@@ -65,6 +65,8 @@ const WORK_MSG: u32 = WM_APP + 11;
 const NORMAL_Z_MSG: u32 = WM_APP + 14;
 const OUTPUT_TIMER: usize = 27;
 const OUTPUT_FRAME_MS: u32 = 33;
+// Bound in-memory conversation growth without silently discarding a transcript.
+const MAX_TRANSCRIPT_BEFORE_SEND: usize = 500_000;
 const SEARCH: u16 = 100;
 const LIST: u16 = 101;
 const EDIT: u16 = 102;
@@ -1293,15 +1295,17 @@ impl App {
         if input.is_empty() {
             return Err("请输入内容后再发送。".into());
         }
+        if self.conv.text.len() >= MAX_TRANSCRIPT_BEFORE_SEND {
+            return Err(
+                "本会话过长，未发送。请保存全文，再从「会话」新建；原文和草稿仍在。".into(),
+            );
+        }
         let p = self
             .settings
             .provider(preset.provider.as_deref().unwrap_or(""))?;
         p.endpoint()?;
         let messages = self.conv.request(&input);
         self.ask(Job::Assistant, p, input.clone(), messages, false)?;
-        if self.conv.text.len() > 500_000 {
-            self.conv.text.clear();
-        }
         self.conv.text.push_str(&format!(
             "{}输入：{input}\n\n回答：\n",
             if self.conv.text.is_empty() {
@@ -1591,13 +1595,18 @@ impl App {
         self.status("已复制。");
         Ok(())
     }
+    fn export_text(&self) -> Option<&str> {
+        match self.view {
+            View::Pick => Some(&self.translation),
+            View::Answer => Some(&self.conv.text),
+            View::Quick => Some(&self.conv.last),
+            View::Log => Some(&self.log),
+            View::Home | View::Plugins => None,
+        }
+    }
     fn save(&self) -> Res<()> {
-        let s = match self.view {
-            View::Pick => &self.translation,
-            View::Answer => &self.conv.text,
-            View::Quick => &self.conv.last,
-            View::Log => &self.log,
-            View::Home | View::Plugins => return Ok(()),
+        let Some(s) = self.export_text() else {
+            return Ok(());
         };
         if s.trim().is_empty() {
             return Err("没有结果可保存。".into());
@@ -2002,6 +2011,20 @@ impl App {
         }
         self.conv.last == smoke::SECOND && worker.join().is_ok_and(|r| r.is_ok())
     }
+    fn exercise_long_transcript(&mut self) -> bool {
+        self.switch(View::Answer);
+        self.conv.text = format!("起始锚点{}末尾锚点", "x".repeat(MAX_TRANSCRIPT_BEFORE_SEND));
+        let before = self.conv.text.clone();
+        let last = self.conv.last.clone();
+        set(self.edit, "需要保留的追问草稿");
+        let error = self.send_ai().unwrap_err();
+        self.busy.is_none()
+            && error.contains("未发送")
+            && self.conv.text == before
+            && self.conv.last == last
+            && self.conv.draft == "需要保留的追问草稿"
+            && self.export_text() == Some(before.as_str())
+    }
     fn exercise_command_workflow(&mut self) -> Res<bool> {
         let root = std::env::temp_dir().join(format!("QingDock app smoke {}", std::process::id()));
         std::fs::create_dir(&root).map_err(|e| e.to_string())?;
@@ -2094,6 +2117,7 @@ impl App {
             && restored
             && settings_ui::smoke(self.h, &self.settings)
             && self.exercise_ai_workflow()
+            && self.exercise_long_transcript()
             && self.exercise_command_workflow().unwrap_or(false)
     }
 }
