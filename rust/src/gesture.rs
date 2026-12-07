@@ -48,9 +48,18 @@ impl Hold {
         }
     }
 }
+pub fn stationary(start: (i32, i32), end: (i32, i32)) -> bool {
+    start.0.abs_diff(end.0) <= 10 && start.1.abs_diff(end.1) <= 10
+}
 #[cfg(test)]
 mod tests {
     use super::{Effect::*, Hold};
+    #[test]
+    fn short_press_only_replays_without_a_pointer_drag() {
+        assert!(super::stationary((-30, 0), (-26, 4)));
+        assert!(!super::stationary((-30, 0), (-19, 4)));
+        assert!(!super::stationary((i32::MIN, 0), (i32::MAX, 0)));
+    }
     #[test]
     fn tap_is_replayed_once() {
         let mut h = Hold::default();

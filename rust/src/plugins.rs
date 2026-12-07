@@ -91,6 +91,7 @@ enum Rule {
 }
 #[derive(Clone)]
 struct Entry {
+    id: String,
     plugin: String,
     title: String,
     surfaces: Vec<Surface>,
@@ -117,12 +118,60 @@ pub struct Registry {
 }
 #[derive(Debug, Clone)]
 pub struct Match {
+    pub id: String,
     pub title: String,
     pub plugin: String,
     pub score: i32,
     pub input: String,
     pub run: Run,
     pub surface: Surface,
+}
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase", deny_unknown_fields)]
+pub struct Pins {
+    launcher: Vec<String>,
+    selection: Vec<String>,
+}
+impl Pins {
+    pub fn load(path: &Path) -> Res<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let mut p: Self = serde_json::from_str(&read(path)?).map_err(|e| e.to_string())?;
+        for list in [&mut p.launcher, &mut p.selection] {
+            list.retain(|s| !s.is_empty() && s.len() <= 370);
+            list.truncate(32);
+        }
+        Ok(p)
+    }
+    fn list(&self, surface: Surface) -> &[String] {
+        match surface {
+            Surface::Launcher => &self.launcher,
+            Surface::Selection => &self.selection,
+        }
+    }
+    pub fn pinned(&self, surface: Surface, id: &str) -> bool {
+        self.list(surface).iter().any(|p| p == id)
+    }
+    pub fn toggle(&mut self, surface: Surface, id: &str) -> bool {
+        let side = match surface {
+            Surface::Launcher => &mut self.launcher,
+            Surface::Selection => &mut self.selection,
+        };
+        if side.iter().any(|p| p == id) {
+            side.retain(|p| p != id);
+            false
+        } else {
+            side.insert(0, id.into());
+            side.truncate(32);
+            true
+        }
+    }
+    pub fn adjust(&self, m: &Match) -> i32 {
+        // Keep match classes in order: literal keyword, contextual URL/regex, then broad actions.
+        // Pinning never inserts an ineligible action and uses a bounded boost within its class.
+        m.score + if self.pinned(m.surface, &m.id) { 12 } else { 0 }
+    }
 }
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
@@ -249,6 +298,7 @@ fn entry(a: &ActionDef, id: &str, root: &Path) -> Res<Entry> {
         return Err("静态参数过多或不合法。".into());
     }
     Ok(Entry {
+        id: format!("{id}/{}", a.id),
         plugin: id.into(),
         title: a.title.clone(),
         surfaces: a.surfaces.clone(),
@@ -271,6 +321,7 @@ fn builtin_entry(plugin: &str, title: String, keyword: &str, run: Run, featured:
         rules.push((Rule::Featured, Some(vec![Surface::Launcher])));
     }
     Entry {
+        id: format!("{plugin}/{}", keyword.to_lowercase()),
         plugin: plugin.into(),
         title,
         surfaces: vec![Surface::Launcher, Surface::Selection],
@@ -296,6 +347,7 @@ impl Registry {
             s.package(&m, None, true);
         }
         s.entries.push(Entry {
+            id: "core/sys".into(),
             plugin: String::new(),
             title: "系统资源速览".into(),
             surfaces: vec![Surface::Launcher],
@@ -304,6 +356,7 @@ impl Registry {
         });
         if s.enabled(ANYWHERE) {
             s.entries.push(Entry {
+                id: "core/panel/translate".into(),
                 plugin: ANYWHERE.into(),
                 title: format!("翻译 → {}", settings.target_language),
                 surfaces: vec![Surface::Selection],
@@ -513,6 +566,7 @@ impl Registry {
             }
             if let Some((score, input)) = best {
                 result.push(Match {
+                    id: a.id.clone(),
                     score: if matches!(a.run, Run::Translation) {
                         score + 42
                     } else {
@@ -704,6 +758,25 @@ mod tests {
             .any(|p| matches!(p.run, Run::External { .. })));
         assert_eq!(r.toggled_json("example.url-inspect").unwrap(), "{}");
         std::fs::remove_dir_all(p).unwrap();
+    }
+    #[test]
+    fn favorites_are_per_surface_and_never_show_an_unmatched_action() {
+        let (root, r) = fixture();
+        let mut pins = Pins::default();
+        let first = r.query(Surface::Launcher, "rw 内容", false).remove(0);
+        assert!(pins.toggle(first.surface, &first.id));
+        assert!(!pins.pinned(Surface::Selection, &first.id));
+        assert_eq!(pins.adjust(&first), first.score + 12);
+        assert!(!r
+            .query(Surface::Launcher, "unmatched text", false)
+            .iter()
+            .any(|m| m.id == first.id));
+        let file = root.join("pins.json");
+        std::fs::write(&file, serde_json::to_vec(&pins).unwrap()).unwrap();
+        let mut pins = Pins::load(&file).unwrap();
+        assert!(pins.pinned(Surface::Launcher, &first.id));
+        assert!(!pins.toggle(first.surface, &first.id));
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn invocation_json_keeps_text_as_data() {

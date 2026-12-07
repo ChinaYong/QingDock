@@ -24,6 +24,7 @@ use windows::Win32::{
 };
 use windows_sys::Win32::{
     Foundation::{GlobalFree, HWND},
+    Globalization::{MultiByteToWideChar, CP_OEMCP},
     System::{
         DataExchange::*,
         Memory::*,
@@ -130,6 +131,16 @@ pub fn system() -> String {
     };
     format!("{total}\n{ours}\n\n工作集是当前驻留页面，不是私有提交；打开本窗口也会改变读数。\n不包含浏览器或 Ollama。")
 }
+pub fn supported_shortcut(path: &Path) -> bool {
+    path.extension()
+        .and_then(|x| x.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "ps1" | "exe" | "cmd" | "bat"
+            )
+        })
+}
 pub fn script_path(s: &Shortcut, exe_dir: &Path, config_dir: &Path) -> Res<PathBuf> {
     let (root, value) = if let Some(v) = s
         .path
@@ -168,16 +179,47 @@ pub fn script_path(s: &Shortcut, exe_dir: &Path, config_dir: &Path) -> Res<PathB
     if d.starts_with(r"\\?\UNC\") || d.starts_with(r"\\.\") || !final_path.is_file() {
         return Err("只支持本地文件，不支持 UNC 或设备路径。".into());
     }
-    match final_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("exe" | "ps1") => Ok(final_path),
-        _ => Err("快捷指令支持本地 .ps1 和 .exe。".into()),
+    if supported_shortcut(&final_path) {
+        Ok(final_path)
+    } else {
+        Err("快捷指令支持本地 .ps1、.exe、.cmd 和 .bat。".into())
     }
 }
+fn decode_console(raw: &[u8]) -> String {
+    if let Some(b) = raw.strip_prefix(&[0xff, 0xfe]) {
+        return String::from_utf16_lossy(
+            &b.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|v| u16::from_le_bytes(*v))
+                .collect::<Vec<_>>(),
+        );
+    }
+    let raw = raw.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(raw);
+    if let Ok(s) = std::str::from_utf8(raw) {
+        return s.into();
+    }
+    // Windows command shells may return OEM text. Try the system OEM code page after UTF-8.
+    unsafe {
+        let n = MultiByteToWideChar(CP_OEMCP, 0, raw.as_ptr(), raw.len() as i32, null_mut(), 0);
+        if n > 0 {
+            let mut buf = vec![0u16; n as usize];
+            let written = MultiByteToWideChar(
+                CP_OEMCP,
+                0,
+                raw.as_ptr(),
+                raw.len() as i32,
+                buf.as_mut_ptr(),
+                n,
+            );
+            if written > 0 {
+                return String::from_utf16_lossy(&buf[..written as usize]);
+            }
+        }
+    }
+    String::from_utf8_lossy(raw).into_owned()
+}
+
 fn read_limited(mut r: impl Read) -> io::Result<String> {
     let mut b = [0u8; 8192];
     let mut out = vec![];
@@ -191,7 +233,7 @@ fn read_limited(mut r: impl Read) -> io::Result<String> {
         out.extend_from_slice(&b[..keep]);
         truncated |= keep < n;
     }
-    let mut s = String::from_utf8_lossy(&out).into_owned();
+    let mut s = decode_console(&out);
     if truncated {
         s.push_str("\n［超出显示上限］");
     }
@@ -252,6 +294,31 @@ pub fn plugin_program(root: &Path, path: &Path) -> Res<PathBuf> {
     }
     Ok(full)
 }
+fn dos_path(p: &Path) -> Res<String> {
+    let raw = p.to_str().ok_or("无法转换脚本路径。")?;
+    if raw.starts_with(r"\\?\UNC\") || raw.starts_with(r"\\.\") {
+        return Err("不支持网络或设备脚本路径。".into());
+    }
+    Ok(raw.strip_prefix(r"\\?\").unwrap_or(raw).to_string())
+}
+fn batch_line(file: &str, args: &[String]) -> Res<String> {
+    fn literal(value: &str) -> Res<String> {
+        if value
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '"' | '%' | '!' | '&' | '|' | '<' | '>' | '^'))
+        {
+            return Err("批处理的路径或静态参数带有命令行特殊字符。复杂参数请改用 PS1 / EXE，选区文本不要放在参数里。".into());
+        }
+        Ok(format!("\"{value}\""))
+    }
+    let mut cmd = literal(file)?;
+    for a in args {
+        cmd.push(' ');
+        cmd.push_str(&literal(a)?);
+    }
+    // /S strips the outer pair before parsing the already quoted path and arguments.
+    Ok(format!("\"{cmd}\""))
+}
 pub fn execute(
     p: &Path,
     args: &[String],
@@ -260,20 +327,40 @@ pub fn execute(
     secret_env: &[String],
     stop: &AtomicBool,
 ) -> Res<String> {
-    let ps = p
+    let ext = p
         .extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|s| s.eq_ignore_ascii_case("ps1"));
-    let mut cmd = if ps {
-        let root = std::env::var_os("SystemRoot").ok_or("无法找到 Windows 路径。")?;
-        let mut c = Command::new(
-            PathBuf::from(root).join("System32/WindowsPowerShell/v1.0/powershell.exe"),
-        );
-        c.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File"])
-            .arg(p);
-        c
-    } else {
-        Command::new(p)
+        .and_then(|x| x.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let root = || {
+        std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .ok_or("无法找到 Windows 路径。")
+    };
+    let mut cmd = match ext.as_str() {
+        "ps1" => {
+            let mut c =
+                Command::new(root()?.join("System32/WindowsPowerShell/v1.0/powershell.exe"));
+            let file = dos_path(p)?;
+            c.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File"])
+                .arg(&file)
+                .args(args);
+            c
+        }
+        "cmd" | "bat" => {
+            let mut c = Command::new(root()?.join("System32/cmd.exe"));
+            // The fixed literal file and configured arguments form the command. Invocation text is
+            // supplied only by the caller via environment or stdin, never as part of this string.
+            c.args(["/D", "/V:OFF", "/S", "/C"])
+                .raw_arg(batch_line(&dos_path(p)?, args)?);
+            c
+        }
+        "exe" => {
+            let mut c = Command::new(p);
+            c.args(args);
+            c
+        }
+        _ => return Err("不是支持的本地程序。".into()),
     };
     for key in secret_env {
         cmd.env_remove(key);
@@ -284,7 +371,6 @@ pub fn execute(
         cmd.env_remove("QINGDOCK_INPUT");
     }
     let mut child = cmd
-        .args(args)
         .current_dir(p.parent().ok_or("指令无父目录。")?)
         .stdin(if stdin.is_some() {
             Stdio::piped()
@@ -628,6 +714,34 @@ pub fn selection(source_id: usize, owner_id: usize, fallback: bool) -> Res<Strin
 #[cfg(test)]
 mod plugin_process_tests {
     use super::*;
+    #[test]
+    fn shortcut_batch_uses_fixed_arguments_and_passes_context_via_env() {
+        let root =
+            std::env::temp_dir().join(format!("QingDock batch smoke {}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("read words.cmd");
+        std::fs::write(
+            &file,
+            b"@echo off\r\necho FIELD=[%~1]\r\necho INPUT=[%QINGDOCK_INPUT%]\r\n",
+        )
+        .unwrap();
+        let full = file.canonicalize().unwrap();
+        let result = execute(
+            &full,
+            &["two words".into()],
+            Some("sample context"),
+            None,
+            &[],
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            result.contains("FIELD=[two words]") && result.contains("INPUT=[sample context]"),
+            "{result}"
+        );
+        assert!(batch_line("fixture.cmd", &["variable%VAR%".into()]).is_err());
+    }
     #[test]
     fn plugin_process_receives_utf8_json_via_stdin() {
         let ps = PathBuf::from(std::env::var_os("SystemRoot").unwrap())

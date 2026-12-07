@@ -1,7 +1,7 @@
-use crate::gesture::{Effect, Hold};
+use crate::gesture::{stationary, Effect, Hold};
 use std::{cell::RefCell, ptr::null_mut, time::Instant};
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         Input::KeyboardAndMouse::{
@@ -22,6 +22,8 @@ struct State {
     start: Instant,
     hold: Hold,
     tap_target: usize,
+    tap_hover: usize,
+    tap_point: (i32, i32),
 }
 thread_local! {static MOUSE:RefCell<Option<State>>=const{RefCell::new(None)};}
 fn time(s: &State) -> u64 {
@@ -55,6 +57,8 @@ pub fn configure(h: HWND, button: &str, ms: u32) -> Result<(), &'static str> {
             start: Instant::now(),
             hold: Hold::default(),
             tap_target: 0,
+            tap_hover: 0,
+            tap_point: (0, 0),
         })
     });
     Ok(())
@@ -91,8 +95,15 @@ pub fn on_timer(h: HWND) {
     }
 }
 pub fn replay(button: u32, target: usize) {
-    if unsafe { GetForegroundWindow() } as usize != target || target == 0 {
-        return;
+    unsafe {
+        let mut point = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut point) == 0 || target == 0 {
+            return;
+        }
+        let h = WindowFromPoint(point);
+        if h as usize != target || GetAncestor(h, GA_ROOT) != GetForegroundWindow() {
+            return;
+        }
     }
     fn input(button: u32, flags: u32) -> INPUT {
         INPUT {
@@ -137,6 +148,8 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     match s.hold.down(now) {
                         Effect::Arm => {
                             s.tap_target = GetForegroundWindow() as usize;
+                            s.tap_hover = WindowFromPoint(e.pt) as usize;
+                            s.tap_point = (e.pt.x, e.pt.y);
                             if SetTimer(s.h, TIMER, s.ms as u32, None) == 0 {
                                 s.hold = Hold::default();
                                 return false;
@@ -150,7 +163,13 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     KillTimer(s.h, TIMER);
                     match s.hold.up(now, s.ms) {
                         Effect::Replay => {
-                            PostMessageW(s.h, RESTORE, s.button as usize, s.tap_target as isize);
+                            if stationary(s.tap_point, (e.pt.x, e.pt.y))
+                                && s.tap_hover != 0
+                                && GetForegroundWindow() as usize == s.tap_target
+                                && WindowFromPoint(e.pt) as usize == s.tap_hover
+                            {
+                                PostMessageW(s.h, RESTORE, s.button as usize, s.tap_hover as isize);
+                            }
                             true
                         }
                         Effect::Capture => {

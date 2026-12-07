@@ -225,10 +225,7 @@ fn confirm(h: HWND, txt: &str) -> bool {
     }
 }
 fn extension_ok(s: &str) -> bool {
-    Path::new(s)
-        .extension()
-        .and_then(|x| x.to_str())
-        .is_some_and(|x| matches!(x.to_ascii_lowercase().as_str(), "ps1" | "exe"))
+    crate::native::supported_shortcut(Path::new(s))
 }
 
 struct Editor {
@@ -698,7 +695,7 @@ impl Editor {
                 valid_keyword(&name, &keyword)?;
                 let path = self.one(2);
                 if path.is_empty() || !extension_ok(&path) {
-                    return Err("请选择 .ps1 或 .exe 文件。".into());
+                    return Err("请选择 .ps1、.exe、.cmd 或 .bat 文件。".into());
                 }
                 let used = self.checked(7);
                 let must_confirm = self.checked(8);
@@ -833,7 +830,7 @@ impl Editor {
     fn browse(&self) {
         unsafe {
             let mut b = vec![0u16; 4096];
-            let filter = wide("本地程序或脚本 (*.exe;*.ps1)\0*.exe;*.ps1\0所有文件\0*.*\0");
+            let filter = wide("本地程序或脚本 (*.exe;*.ps1;*.cmd;*.bat)\0*.exe;*.ps1;*.cmd;*.bat\0所有文件\0*.*\0");
             let mut ofn: OPENFILENAMEW = std::mem::zeroed();
             ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
             ofn.hwndOwner = self.h;

@@ -4,7 +4,7 @@ use crate::{
     mouse,
     native::{self, wide},
     network,
-    plugins::{self, Registry, Run, Surface},
+    plugins::{self, Pins, Registry, Run, Surface},
     settings_ui, smoke,
 };
 use std::{
@@ -47,7 +47,7 @@ use windows_sys::Win32::{
             Ime::{ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR},
             KeyboardAndMouse::{
                 GetAsyncKeyState, GetFocus, RegisterHotKey, SetFocus, UnregisterHotKey, VK_CONTROL,
-                VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
+                VK_DOWN, VK_ESCAPE, VK_F2, VK_RETURN, VK_UP,
             },
         },
         Shell::{
@@ -77,6 +77,7 @@ const SAVE: u16 = 122;
 const CANCEL: u16 = 123;
 const EXIT: u16 = 124;
 const SESSION: u16 = 125;
+const PIN: u16 = 126;
 const SESSION_NEW: usize = 700;
 const SESSION_FIRST: usize = 710;
 const TRAY_ID: u32 = 1;
@@ -198,7 +199,7 @@ struct App {
     list: HWND,
     text: HWND,
     nav: [HWND; 7],
-    buttons: [HWND; 5],
+    buttons: [HWND; 6],
     view: View,
     selection_input: String,
     translation: String,
@@ -208,6 +209,7 @@ struct App {
     items: Vec<Item>,
     settings: Settings,
     registry: Registry,
+    pins: Pins,
     config: PathBuf,
     exe: PathBuf,
     apps: Vec<(String, PathBuf)>,
@@ -336,6 +338,7 @@ impl App {
             (SAVE, "保存"),
             (CANCEL, "取消"),
             (SESSION, "会话"),
+            (PIN, "固定 / 取消"),
         ]
         .map(|(id, name)| ctl(h, "Button", name, WS_VISIBLE | WS_TABSTOP, 0, id));
         if [title, hint, status, search, edit, list, text]
@@ -379,6 +382,7 @@ impl App {
             items: vec![],
             settings: Settings::default(),
             registry: Registry::default(),
+            pins: Pins::default(),
             config: dir.join("config.json"),
             exe,
             apps: vec![],
@@ -504,12 +508,13 @@ impl App {
                 MoveWindow(self.list, gutter, px(top), width, main, 1);
                 MoveWindow(self.text, gutter, px(top), width, main, 1);
             }
+            let step = (width / self.buttons.len() as i32).min(px(115));
             for (i, hw) in self.buttons.iter().enumerate() {
                 MoveWindow(
                     *hw,
-                    gutter + px(115) * i as i32,
+                    gutter + step * i as i32,
                     h - px(60),
-                    px(106),
+                    (step - px(7)).max(1),
                     px(30),
                     1,
                 );
@@ -599,6 +604,7 @@ impl App {
         show(self.buttons[2], !matches!(view, View::Home | View::Plugins));
         show(self.buttons[3], self.busy.is_some());
         show(self.buttons[4], matches!(view, View::Answer | View::Quick));
+        show(self.buttons[5], matches!(view, View::Home | View::Pick));
         unsafe {
             windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
                 self.buttons[0],
@@ -618,7 +624,10 @@ impl App {
                 self.rebuild();
             }
             View::Pick => {
-                set(self.hint, "选区可编辑；译文留在本页，不会替换 AI 对话。");
+                set(
+                    self.hint,
+                    "选区可编辑 · F2 固定当前插件动作 · 译文不覆盖 AI 对话",
+                );
                 set(self.edit, &lines(&self.selection_input));
                 set(self.text, &lines(&self.translation));
                 set(self.buttons[0], "执行所选");
@@ -763,7 +772,15 @@ impl App {
                         .map(|p| format!("{}  ·  {}", p.name, m.title))
                         .unwrap_or(m.title.clone())
                 };
-                rows.push((m.score, (label, Action::Registered(Box::new(m)))));
+                let label = if self.pins.pinned(m.surface, &m.id) {
+                    format!("★  {label}")
+                } else {
+                    label
+                };
+                rows.push((
+                    self.pins.adjust(&m),
+                    (label, Action::Registered(Box::new(m))),
+                ));
             }
             if launcher && !only {
                 for (n, p) in &self.apps {
@@ -791,6 +808,41 @@ impl App {
         unsafe {
             windows_sys::Win32::Graphics::Gdi::InvalidateRect(self.list, null(), 1);
         }
+    }
+    fn toggle_pin(&mut self) -> Res<()> {
+        if !matches!(self.view, View::Home | View::Pick) {
+            return Ok(());
+        }
+        let idx = send(self.list, LB_GETCURSEL, 0, 0);
+        if idx < 0 {
+            return Err("请先选一个动作。".into());
+        }
+        let Some((_, Action::Registered(m))) = self.items.get(idx as usize) else {
+            return Err("固定只适用于插件和内置动作。".into());
+        };
+        let id = m.id.clone();
+        let surface = m.surface;
+        let dir = self.config.parent().ok_or("配置目录不存在。")?;
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let mut next = self.pins.clone();
+        let pinned = next.toggle(surface, &id);
+        let json = serde_json::to_string_pretty(&next).map_err(|e| e.to_string())?;
+        native::save_json(dir, "pinned-actions.json", &json)?;
+        self.pins = next;
+        self.rebuild();
+        if let Some(i) = self
+            .items
+            .iter()
+            .position(|(_, a)| matches!(a,Action::Registered(x) if x.id==id))
+        {
+            send(self.list, LB_SETCURSEL, i, 0);
+        }
+        self.status(if pinned {
+            "已在当前入口固定；只有条件匹配时才出现。"
+        } else {
+            "已取消固定。"
+        });
+        Ok(())
     }
     fn plugin_dir(&self) -> PathBuf {
         self.config.parent().unwrap_or(&self.exe).join("plugins")
@@ -907,6 +959,12 @@ impl App {
             self.settings.mouse_hold_ms,
         ) {
             self.status(e);
+        }
+        if let Some(dir) = self.config.parent() {
+            match Pins::load(&dir.join("pinned-actions.json")) {
+                Ok(x) => self.pins = x,
+                Err(e) => self.status(&format!("固定动作未重载：{e}")),
+            }
         }
         self.refresh_registry();
         self.remember();
@@ -1636,6 +1694,7 @@ impl App {
                 }
                 (COPY, 0) => self.copy_value()?,
                 (SAVE, 0) => self.save()?,
+                (PIN, 0) => self.toggle_pin()?,
                 (SESSION, 0) if self.view == View::Quick => {
                     if self.busy.is_some() {
                         return Err("回答还在生成，可先查看或取消。".into());
@@ -1662,10 +1721,6 @@ impl App {
             return false;
         }
         let key = m.wParam as u16;
-        if key == VK_ESCAPE {
-            show(self.h, false);
-            return true;
-        }
         unsafe {
             let f = GetFocus();
             if (f == self.search || f == self.edit) && !f.is_null() {
@@ -1677,6 +1732,20 @@ impl App {
                         return false;
                     }
                 }
+            }
+            // Escape belongs to the input method while a candidate is active.
+            if key == VK_ESCAPE {
+                show(self.h, false);
+                return true;
+            }
+            if key == VK_F2
+                && matches!(self.view, View::Home | View::Pick)
+                && (f == self.list || f == self.search || f == self.edit)
+            {
+                if let Err(e) = self.toggle_pin() {
+                    self.status(&e);
+                }
+                return true;
             }
             if self.view == View::Home
                 && f == self.search
