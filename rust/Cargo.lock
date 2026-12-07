@@ -179,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "qingdock"
-version = "0.7.7"
+version = "0.7.8"
 dependencies = [
  "regex",
  "serde",

@@ -234,6 +234,7 @@ struct Editor {
     h: HWND,
     parent: HWND,
     font: *mut std::ffi::c_void,
+    font_height: i32,
     cat: HWND,
     list: HWND,
     hint: HWND,
@@ -391,6 +392,7 @@ impl Editor {
             h,
             parent,
             font: null_mut(),
+            font_height: 0,
             cat,
             list,
             hint,
@@ -427,9 +429,16 @@ impl Editor {
         unsafe {
             let dpi = GetDpiForWindow(self.h).max(96) as i32;
             let px = |x: i32| x * dpi / 96;
-            if self.font.is_null() {
-                self.font = CreateFontW(
-                    -px(15),
+            let mut client: RECT = std::mem::zeroed();
+            GetClientRect(self.h, &mut client);
+            let w = client.right * 96 / dpi;
+            let h = client.bottom * 96 / dpi;
+            let compact = w < 630 || h < 510;
+            let font_height = px(if compact { 13 } else { 15 });
+            if self.font.is_null() || self.font_height != font_height {
+                let prior = self.font;
+                let font = CreateFontW(
+                    -font_height,
                     0,
                     0,
                     0,
@@ -444,6 +453,10 @@ impl Editor {
                     0,
                     wide("Microsoft YaHei UI").as_ptr(),
                 );
+                if !font.is_null() {
+                    self.font = font;
+                    self.font_height = font_height;
+                }
                 for h in [
                     self.cat,
                     self.list,
@@ -463,33 +476,57 @@ impl Editor {
                 {
                     msg(h, WM_SETFONT, self.font as usize, 1);
                 }
+                if !prior.is_null() && prior != self.font {
+                    DeleteObject(prior);
+                }
             }
-            let mut r: RECT = std::mem::zeroed();
-            GetClientRect(self.h, &mut r);
-            let w = r.right * 96 / dpi;
-            let h = r.bottom * 96 / dpi;
-            let left = 180;
-            let tag = 155;
+            let m = self.mode;
+            let left = if m == Mode::General {
+                14
+            } else if compact {
+                122
+            } else {
+                180
+            };
+            let tag = if compact { 124 } else { 155 };
+            let form_top = if compact { 73 } else { 100 };
+            let action_y = if compact { h - 91 } else { h - 119 };
+            let err_y = if compact { h - 61 } else { h - 82 };
+            let inline_script = w - left - tag >= 300;
             let rect = |hw: HWND, x: i32, y: i32, ww: i32, hh: i32| {
                 MoveWindow(hw, px(x), px(y), px(ww.max(1)), px(hh.max(1)), 1)
             };
             rect(self.cat, 14, 12, w - 28, 200);
-            rect(self.hint, 14, 52, w - 28, 48);
-            rect(self.list, 14, 101, left - 20, h - 228);
-            rect(self.add, 14, h - 119, 74, 27);
-            rect(self.remove, 94, h - 119, 74, 27);
-            rect(self.err, 14, h - 82, w - 28, 44);
+            rect(
+                self.hint,
+                14,
+                if compact { 43 } else { 52 },
+                w - 28,
+                if compact { 29 } else { 48 },
+            );
+            rect(
+                self.list,
+                14,
+                form_top + 1,
+                left - 20,
+                action_y - form_top - 6,
+            );
+            let add_width = ((left - 28) / 2).max(28);
+            rect(self.add, 14, action_y, add_width, 27);
+            rect(self.remove, 20 + add_width, action_y, add_width, 27);
+            rect(self.err, 14, err_y, w - 28, if compact { 23 } else { 44 });
             rect(self.save, w - 172, h - 38, 72, 28);
             rect(self.cancel, w - 92, h - 38, 72, 28);
-            let mut y = 100;
-            let gap = if h < 530 {
+            let mut y = form_top;
+            let gap = if compact {
+                2
+            } else if h < 530 {
                 3
             } else if h < 570 {
                 6
             } else {
                 9
             };
-            let m = self.mode;
             for i in 0..FIELD_COUNT {
                 let f = fields(m)
                     .get(i)
@@ -498,31 +535,45 @@ impl Editor {
                 show(self.texts[i], f.is_some_and(|f| !f.check));
                 show(self.checks[i], f.is_some_and(|f| f.check));
                 if let Some(f) = f {
-                    put(self.labels[i], f.name);
-                    put(self.checks[i], f.name);
-                    if f.check {
-                        rect(self.checks[i], left, y, w - left - 16, f.tall);
+                    let label = if compact && m == Mode::Commands && i == 5 {
+                        "捕获组（选填）"
                     } else {
-                        rect(self.labels[i], left, y + 3, tag - 5, f.tall);
+                        f.name
+                    };
+                    put(self.labels[i], label);
+                    put(self.checks[i], label);
+                    let row_height = if compact {
+                        match f.tall {
+                            103 => 68,
+                            55 => 38,
+                            24 => 20,
+                            _ => 22,
+                        }
+                    } else {
+                        f.tall
+                    };
+                    let script = i == 2 && m == Mode::Commands;
+                    if f.check {
+                        rect(self.checks[i], left, y, w - left - 16, row_height);
+                    } else {
+                        rect(self.labels[i], left, y + 3, tag - 5, row_height);
+                        let reserved = if script && inline_script { 174 } else { 18 };
                         rect(
                             self.texts[i],
                             left + tag,
                             y,
-                            w - left
-                                - tag
-                                - if i == 2 && m == Mode::Commands {
-                                    174
-                                } else {
-                                    18
-                                },
-                            f.tall,
+                            w - left - tag - reserved,
+                            row_height,
                         );
-                        if i == 2 && m == Mode::Commands {
-                            rect(self.browse, w - 163, y, 68, f.tall);
-                            rect(self.script_editor, w - 88, y, 68, f.tall);
+                        if script {
+                            if !inline_script {
+                                y += row_height + gap;
+                            }
+                            rect(self.browse, w - 163, y, 68, row_height);
+                            rect(self.script_editor, w - 88, y, 68, row_height);
                         }
                     }
-                    y += f.tall + gap;
+                    y += row_height + gap;
                 }
             }
             show(self.browse, m == Mode::Commands && self.index.is_some());
@@ -1223,6 +1274,36 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
     else {
         return false;
     };
+    unsafe {
+        let dpi = GetDpiForWindow(ui.h).max(96) as i32;
+        SetWindowPos(
+            ui.h,
+            null_mut(),
+            0,
+            0,
+            510 * dpi / 96,
+            450 * dpi / 96,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        msg(ui.cat, CB_SETCURSEL, 2, 0);
+        if ui.event(Event::Command(CAT, ON_SEL)).is_err() || ui.index.is_none() {
+            return false;
+        }
+        let mut script: RECT = std::mem::zeroed();
+        let mut save: RECT = std::mem::zeroed();
+        let mut last: RECT = std::mem::zeroed();
+        let mut path: RECT = std::mem::zeroed();
+        if GetWindowRect(ui.script_editor, &mut script) == 0
+            || GetWindowRect(ui.save, &mut save) == 0
+            || GetWindowRect(ui.checks[8], &mut last) == 0
+            || GetWindowRect(ui.texts[2], &mut path) == 0
+            || path.right - path.left < 150 * dpi / 96
+            || script.top < path.bottom
+            || last.bottom >= save.top
+        {
+            return false;
+        }
+    }
     msg(ui.cat, CB_SETCURSEL, 1, 0);
     if ui.event(Event::Command(CAT, ON_SEL)).is_err() {
         return false;
