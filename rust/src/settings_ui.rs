@@ -1,0 +1,1066 @@
+use crate::{
+    core::{self, Preset, Provider, Res, Settings, Shortcut},
+    native::wide,
+};
+use std::{
+    cell::RefCell,
+    path::Path,
+    ptr::{null, null_mut},
+};
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+    Graphics::Gdi::{
+        CreateFontW, DeleteObject, GetMonitorInfoW, GetSysColorBrush, MonitorFromWindow,
+        COLOR_WINDOW, DEFAULT_CHARSET, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    },
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{
+        Controls::{
+            Dialogs::{
+                GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
+                OPENFILENAMEW,
+            },
+            BST_CHECKED,
+        },
+        HiDpi::GetDpiForWindow,
+        Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_ESCAPE},
+        WindowsAndMessaging::*,
+    },
+};
+
+const CAT: u16 = 100;
+const LIST: u16 = 101;
+const ADD: u16 = 102;
+const REMOVE: u16 = 103;
+const SAVE: u16 = 104;
+const CANCEL: u16 = 105;
+const BROWSE: u16 = 106;
+const FIELD_COUNT: usize = 8;
+const ON_SEL: u16 = 1;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    General,
+    Agents,
+    Commands,
+    Providers,
+}
+impl Mode {
+    const ALL: [Mode; 4] = [Self::General, Self::Agents, Self::Commands, Self::Providers];
+    fn label(self) -> &'static str {
+        match self {
+            Self::General => "快捷键与翻译",
+            Self::Agents => "AI Anywhere · 预设",
+            Self::Commands => "快捷指令",
+            Self::Providers => "模型连接",
+        }
+    }
+    fn hint(self) -> &'static str {
+        match self {
+            Self::General => "改动在点「保存」后生效。侧键可选 Back、Forward 或 Off。",
+            Self::Agents => {
+                "「关键字 + 文字」会运行该预设。网页地址有值时，打开官网并复制文字，不直接发送。"
+            }
+            Self::Commands => {
+                "现有文件，不提权。参数一行一个；匹配项可识别纯网址或正则，不把文本拼进代码。"
+            }
+            Self::Providers => "模型端点支持 HTTPS 或本机 HTTP。只填环境变量名，不要填 API 密钥。",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Field {
+    name: &'static str,
+    tall: i32,
+    check: bool,
+}
+const fn field(n: &'static str) -> Field {
+    Field {
+        name: n,
+        tall: 28,
+        check: false,
+    }
+}
+const fn large(n: &'static str, h: i32) -> Field {
+    Field {
+        name: n,
+        tall: h,
+        check: false,
+    }
+}
+const fn check(n: &'static str) -> Field {
+    Field {
+        name: n,
+        tall: 24,
+        check: true,
+    }
+}
+fn fields(m: Mode) -> &'static [Field] {
+    match m {
+        Mode::General => {
+            const {
+                &[
+                    field("启动器快捷键"),
+                    field("划词快捷键"),
+                    field("鼠标侧键"),
+                    field("长按毫秒"),
+                    field("翻译连接 ID"),
+                    field("翻译目标语言"),
+                    check("划词失败时允许临时复制"),
+                    check("自动翻译（远程权限保持原设置）"),
+                ]
+            }
+        }
+        Mode::Agents => {
+            const {
+                &[
+                    field("名称"),
+                    field("关键字"),
+                    field("模型连接 ID"),
+                    field("官方网页 HTTPS 地址"),
+                    large("系统提示词", 122),
+                ]
+            }
+        }
+        Mode::Commands => {
+            const {
+                &[
+                    field("名称"),
+                    field("关键字"),
+                    field("脚本或程序路径"),
+                    large("静态参数，每行一个", 55),
+                    field("附加正则（选填）"),
+                    check("匹配纯网址"),
+                    check("把匹配文字交给脚本"),
+                    check("执行前弹确认"),
+                ]
+            }
+        }
+        Mode::Providers => {
+            const {
+                &[
+                    field("模型连接 ID"),
+                    field("接口 URL"),
+                    field("模型名"),
+                    field("API 密钥环境变量"),
+                ]
+            }
+        }
+    }
+}
+
+enum Event {
+    Command(u16, u16),
+    Close,
+    Resize,
+}
+thread_local! {static EVENTS:RefCell<Vec<Event>>=const{RefCell::new(Vec::new())};}
+unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let event = match m {
+        WM_COMMAND => Event::Command(w as u16, (w >> 16) as u16),
+        WM_CLOSE => Event::Close,
+        WM_SIZE => Event::Resize,
+        _ => return DefWindowProcW(h, m, w, l),
+    };
+    EVENTS.with(|e| e.borrow_mut().push(event));
+    0
+}
+fn win(h: HWND, tag: &str, title: &str, style: u32, ex: u32, id: u16) -> HWND {
+    unsafe {
+        CreateWindowExW(
+            ex,
+            wide(tag).as_ptr(),
+            wide(title).as_ptr(),
+            WS_CHILD | style,
+            0,
+            0,
+            0,
+            0,
+            h,
+            id as usize as HMENU,
+            GetModuleHandleW(null()),
+            null_mut(),
+        )
+    }
+}
+fn msg(h: HWND, m: u32, w: usize, l: isize) -> isize {
+    unsafe { SendMessageW(h, m, w, l) }
+}
+fn put(h: HWND, v: &str) {
+    unsafe {
+        SetWindowTextW(h, wide(v).as_ptr());
+    }
+}
+fn get(h: HWND) -> String {
+    unsafe {
+        let l = GetWindowTextLengthW(h).clamp(0, 25000);
+        let mut b = vec![0u16; l as usize + 1];
+        let n = GetWindowTextW(h, b.as_mut_ptr(), l + 1).max(0);
+        String::from_utf16_lossy(&b[..n as usize]).replace("\r\n", "\n")
+    }
+}
+fn show(h: HWND, v: bool) {
+    unsafe {
+        ShowWindow(h, if v { SW_SHOW } else { SW_HIDE });
+    }
+}
+fn norm(v: String) -> Option<String> {
+    let v = v.trim();
+    (!v.is_empty()).then(|| v.to_owned())
+}
+fn confirm(h: HWND, txt: &str) -> bool {
+    unsafe {
+        MessageBoxW(
+            h,
+            wide(txt).as_ptr(),
+            wide("轻坞设置").as_ptr(),
+            MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2,
+        ) == IDOK
+    }
+}
+fn extension_ok(s: &str) -> bool {
+    Path::new(s)
+        .extension()
+        .and_then(|x| x.to_str())
+        .is_some_and(|x| matches!(x.to_ascii_lowercase().as_str(), "ps1" | "exe"))
+}
+
+struct Editor {
+    h: HWND,
+    parent: HWND,
+    font: *mut std::ffi::c_void,
+    cat: HWND,
+    list: HWND,
+    hint: HWND,
+    err: HWND,
+    add: HWND,
+    remove: HWND,
+    save: HWND,
+    cancel: HWND,
+    browse: HWND,
+    labels: [HWND; FIELD_COUNT],
+    texts: [HWND; FIELD_COUNT],
+    checks: [HWND; FIELD_COUNT],
+    general: Settings,
+    mode: Mode,
+    index: Option<usize>,
+    accept: bool,
+    done: bool,
+}
+impl Drop for Editor {
+    fn drop(&mut self) {
+        unsafe {
+            DestroyWindow(self.h);
+            if !self.font.is_null() {
+                DeleteObject(self.font);
+            }
+            if !self.parent.is_null() {
+                EnableWindow(self.parent, 1);
+                SetForegroundWindow(self.parent);
+            }
+        }
+    }
+}
+impl Editor {
+    unsafe fn create(parent: HWND, current: &Settings) -> Res<Self> {
+        let class = wide("QingDockPreferences");
+        let instance = GetModuleHandleW(null());
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wnd),
+            hInstance: instance,
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: GetSysColorBrush(COLOR_WINDOW),
+            lpszClassName: class.as_ptr(),
+            ..std::mem::zeroed()
+        };
+        // Re-registering the same class on a second open is harmless.
+        RegisterClassW(&wc);
+        let mut pr: RECT = std::mem::zeroed();
+        let (x, y) = if !parent.is_null() && GetWindowRect(parent, &mut pr) != 0 {
+            (pr.left + 12, pr.top + 8)
+        } else {
+            (CW_USEDEFAULT, CW_USEDEFAULT)
+        };
+        let h = CreateWindowExW(
+            WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
+            class.as_ptr(),
+            wide("轻坞设置").as_ptr(),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+            x,
+            y,
+            810,
+            642,
+            parent,
+            null_mut(),
+            instance,
+            null_mut(),
+        );
+        if h.is_null() {
+            return Err("无法打开设置窗口。".into());
+        }
+        let dpi = GetDpiForWindow(h).max(96) as i32;
+        let monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &mut info) != 0 {
+            let rc = info.rcWork;
+            let width = (810 * dpi / 96).min(rc.right - rc.left);
+            let height = (642 * dpi / 96).min(rc.bottom - rc.top);
+            let x = (rc.left + rc.right - width) / 2;
+            let y = (rc.top + rc.bottom - height) / 2;
+            SetWindowPos(
+                h,
+                null_mut(),
+                x,
+                y,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        let cat = win(
+            h,
+            "ComboBox",
+            "",
+            WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST as u32 | WS_VSCROLL,
+            0,
+            CAT,
+        );
+        let list = win(
+            h,
+            "ListBox",
+            "",
+            WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32,
+            WS_EX_CLIENTEDGE,
+            LIST,
+        );
+        let hint = win(h, "Static", "", WS_VISIBLE, 0, 0);
+        let err = win(h, "Static", "", WS_VISIBLE, 0, 0);
+        let add = win(h, "Button", "添加", WS_VISIBLE | WS_TABSTOP, 0, ADD);
+        let remove = win(h, "Button", "移除", WS_VISIBLE | WS_TABSTOP, 0, REMOVE);
+        let save = win(h, "Button", "保存", WS_VISIBLE | WS_TABSTOP, 0, SAVE);
+        let cancel = win(h, "Button", "取消", WS_VISIBLE | WS_TABSTOP, 0, CANCEL);
+        let browse = win(h, "Button", "浏览…", WS_TABSTOP, 0, BROWSE);
+        let labels = std::array::from_fn(|_| win(h, "Static", "", 0, 0, 0));
+        // Each editor is multiline to support font-sized paragraphs; dimensions control how much is shown.
+        let texts = std::array::from_fn(|i| {
+            win(
+                h,
+                "Edit",
+                "",
+                WS_TABSTOP | WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
+                WS_EX_CLIENTEDGE,
+                200 + i as u16,
+            )
+        });
+        let checks = std::array::from_fn(|i| {
+            win(
+                h,
+                "Button",
+                "",
+                WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+                0,
+                220 + i as u16,
+            )
+        });
+        if [cat, list, hint, err, add, remove, save, cancel, browse]
+            .into_iter()
+            .chain(labels)
+            .chain(texts)
+            .chain(checks)
+            .any(|v| v.is_null())
+        {
+            DestroyWindow(h);
+            return Err("无法初始化全部设置控件。".into());
+        }
+        let mut editor = Self {
+            h,
+            parent,
+            font: null_mut(),
+            cat,
+            list,
+            hint,
+            err,
+            add,
+            remove,
+            save,
+            cancel,
+            browse,
+            labels,
+            texts,
+            checks,
+            general: current.clone(),
+            mode: Mode::General,
+            index: None,
+            accept: false,
+            done: false,
+        };
+        if !parent.is_null() {
+            EnableWindow(parent, 0);
+        }
+        for m in Mode::ALL {
+            msg(cat, CB_ADDSTRING, 0, wide(m.label()).as_ptr() as isize);
+        }
+        msg(cat, CB_SETCURSEL, 0, 0);
+        editor.layout();
+        editor.fill();
+        Ok(editor)
+    }
+    fn layout(&mut self) {
+        unsafe {
+            let dpi = GetDpiForWindow(self.h).max(96) as i32;
+            let px = |x: i32| x * dpi / 96;
+            if self.font.is_null() {
+                self.font = CreateFontW(
+                    -px(15),
+                    0,
+                    0,
+                    0,
+                    400,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET as u32,
+                    0,
+                    0,
+                    5,
+                    0,
+                    wide("Microsoft YaHei UI").as_ptr(),
+                );
+                for h in [
+                    self.cat,
+                    self.list,
+                    self.hint,
+                    self.err,
+                    self.add,
+                    self.remove,
+                    self.save,
+                    self.cancel,
+                    self.browse,
+                ]
+                .into_iter()
+                .chain(self.labels)
+                .chain(self.texts)
+                .chain(self.checks)
+                {
+                    msg(h, WM_SETFONT, self.font as usize, 1);
+                }
+            }
+            let mut r: RECT = std::mem::zeroed();
+            GetClientRect(self.h, &mut r);
+            let w = r.right * 96 / dpi;
+            let h = r.bottom * 96 / dpi;
+            let left = 180;
+            let tag = 155;
+            let rect = |hw: HWND, x: i32, y: i32, ww: i32, hh: i32| {
+                MoveWindow(hw, px(x), px(y), px(ww.max(1)), px(hh.max(1)), 1)
+            };
+            rect(self.cat, 14, 12, w - 28, 200);
+            rect(self.hint, 14, 52, w - 28, 48);
+            rect(self.list, 14, 101, left - 20, h - 228);
+            rect(self.add, 14, h - 119, 74, 27);
+            rect(self.remove, 94, h - 119, 74, 27);
+            rect(self.err, 14, h - 82, w - 28, 44);
+            rect(self.save, w - 172, h - 38, 72, 28);
+            rect(self.cancel, w - 92, h - 38, 72, 28);
+            let mut y = 100;
+            let m = self.mode;
+            for i in 0..FIELD_COUNT {
+                let f = fields(m)
+                    .get(i)
+                    .filter(|_| m == Mode::General || self.index.is_some());
+                show(self.labels[i], f.is_some_and(|f| !f.check));
+                show(self.texts[i], f.is_some_and(|f| !f.check));
+                show(self.checks[i], f.is_some_and(|f| f.check));
+                if let Some(f) = f {
+                    put(self.labels[i], f.name);
+                    put(self.checks[i], f.name);
+                    if f.check {
+                        rect(self.checks[i], left, y, w - left - 16, f.tall);
+                    } else {
+                        rect(self.labels[i], left, y + 3, tag - 5, f.tall);
+                        rect(
+                            self.texts[i],
+                            left + tag,
+                            y,
+                            w - left
+                                - tag
+                                - if i == 2 && m == Mode::Commands {
+                                    94
+                                } else {
+                                    18
+                                },
+                            f.tall,
+                        );
+                        if i == 2 && m == Mode::Commands {
+                            rect(self.browse, w - 88, y, 68, f.tall);
+                        }
+                    }
+                    y += f.tall + 9;
+                }
+            }
+            show(self.browse, m == Mode::Commands && self.index.is_some());
+            show(self.list, m != Mode::General);
+            show(self.add, m != Mode::General);
+            show(self.remove, m != Mode::General);
+        }
+    }
+    fn fill(&mut self) {
+        put(self.hint, self.mode.hint());
+        msg(self.list, LB_RESETCONTENT, 0, 0);
+        let options: Vec<String> = match self.mode {
+            Mode::General => vec![],
+            Mode::Agents => self
+                .general
+                .presets
+                .iter()
+                .map(|v| format!("{}   [{}]", v.name, v.keyword))
+                .collect(),
+            Mode::Commands => self
+                .general
+                .shortcuts
+                .iter()
+                .map(|v| format!("{}   [{}]", v.name, v.keyword))
+                .collect(),
+            Mode::Providers => self
+                .general
+                .providers
+                .iter()
+                .map(|v| v.id.clone())
+                .collect(),
+        };
+        for x in &options {
+            msg(self.list, LB_ADDSTRING, 0, wide(x).as_ptr() as isize);
+        }
+        self.index = if options.is_empty() {
+            None
+        } else {
+            Some(self.index.unwrap_or(0).min(options.len() - 1))
+        };
+        if let Some(i) = self.index {
+            msg(self.list, LB_SETCURSEL, i, 0);
+        }
+        match (self.mode, self.index) {
+            (Mode::General, _) => {
+                self.values(&[
+                    self.general.launcher_hotkey.clone(),
+                    self.general.selection_hotkey.clone(),
+                    self.general.mouse_side_button.clone(),
+                    self.general.mouse_hold_ms.to_string(),
+                    self.general.translation_provider.clone(),
+                    self.general.target_language.clone(),
+                ]);
+                self.flag(6, self.general.clipboard_fallback);
+                self.flag(7, self.general.auto_translate);
+            }
+            (Mode::Agents, Some(i)) => {
+                let v = &self.general.presets[i];
+                self.values(&[
+                    v.name.clone(),
+                    v.keyword.clone(),
+                    v.provider.clone().unwrap_or_default(),
+                    v.web_url.clone().unwrap_or_default(),
+                    v.system_prompt.clone(),
+                ]);
+            }
+            (Mode::Commands, Some(i)) => {
+                let v = &self.general.shortcuts[i];
+                let (regex, url) = simple(&v.matchers);
+                self.values(&[
+                    v.name.clone(),
+                    v.keyword.clone(),
+                    v.path.clone(),
+                    v.args.join("\n"),
+                    regex,
+                ]);
+                self.flag(5, url);
+                self.flag(6, v.use_input);
+                self.flag(7, v.confirm);
+            }
+            (Mode::Providers, Some(i)) => {
+                let v = &self.general.providers[i];
+                self.values(&[
+                    v.id.clone(),
+                    v.url.clone(),
+                    v.model.clone(),
+                    v.token_env.clone().unwrap_or_default(),
+                ]);
+            }
+            _ => {}
+        }
+        unsafe {
+            EnableWindow(self.remove, self.index.is_some() as i32);
+        }
+        self.layout();
+    }
+    fn values(&self, v: &[String]) {
+        for (i, s) in v.iter().enumerate() {
+            put(self.texts[i], &s.replace('\n', "\r\n"));
+        }
+    }
+    fn checked(&self, i: usize) -> bool {
+        msg(self.checks[i], BM_GETCHECK, 0, 0) == BST_CHECKED as isize
+    }
+    fn flag(&self, i: usize, v: bool) {
+        msg(
+            self.checks[i],
+            BM_SETCHECK,
+            if v { BST_CHECKED as usize } else { 0 },
+            0,
+        );
+    }
+    fn val(&self, i: usize) -> String {
+        get(self.texts[i])
+    }
+    fn one(&self, i: usize) -> String {
+        get(self.texts[i]).trim().to_owned()
+    }
+    fn capture(&mut self) -> Res<()> {
+        match (self.mode, self.index) {
+            (Mode::General, _) => {
+                let launcher = self.one(0);
+                let selection = self.one(1);
+                if core::hotkey(&launcher).is_none() || core::hotkey(&selection).is_none() {
+                    return Err("快捷键示例：Ctrl+Shift+Space 或 Ctrl+Alt+Q。".into());
+                }
+                if core::hotkey(&launcher) == core::hotkey(&selection) {
+                    return Err("两个快捷键不能相同。".into());
+                }
+                let side = self.one(2);
+                if !["back", "forward", "off"].contains(&side.to_ascii_lowercase().as_str()) {
+                    return Err("鼠标侧键只接受 Back、Forward 或 Off。".into());
+                }
+                let hold = self
+                    .one(3)
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| (230..=1600).contains(n))
+                    .ok_or("长按时间必须在 230–1600 毫秒之间。")?;
+                let provider = self.one(4);
+                let lang = self.one(5);
+                if lang.is_empty() {
+                    return Err("请输入翻译目标语言，例如 zh-CN。".into());
+                }
+                self.general.launcher_hotkey = launcher;
+                self.general.selection_hotkey = selection;
+                self.general.mouse_side_button = side;
+                self.general.mouse_hold_ms = hold;
+                self.general.translation_provider = provider;
+                self.general.target_language = lang;
+                self.general.clipboard_fallback = self.checked(6);
+                self.general.auto_translate = self.checked(7);
+            }
+            (Mode::Agents, Some(i)) => {
+                let name = self.one(0);
+                let keyword = self.one(1);
+                valid_keyword(&name, &keyword)?;
+                let web = norm(self.one(3));
+                let provider = norm(self.one(2));
+                if let Some(w) = &web {
+                    let u = url::Url::parse(w).map_err(|_| "网页地址无效。")?;
+                    if u.scheme() != "https"
+                        || u.host().is_none()
+                        || !u.username().is_empty()
+                        || u.password().is_some()
+                    {
+                        return Err("只接受不带账号密码的 HTTPS 地址。".into());
+                    }
+                } else if provider.is_none() {
+                    return Err("请填写模型连接 ID，或填写 HTTPS 网页地址。".into());
+                }
+                self.general.presets[i] = Preset {
+                    name,
+                    keyword,
+                    provider,
+                    web_url: web,
+                    system_prompt: self.val(4),
+                };
+            }
+            (Mode::Commands, Some(i)) => {
+                let name = self.one(0);
+                let keyword = self.one(1);
+                valid_keyword(&name, &keyword)?;
+                let path = self.one(2);
+                if path.is_empty() || !extension_ok(&path) {
+                    return Err("请选择 .ps1 或 .exe 文件。".into());
+                }
+                let used = self.checked(6);
+                let must_confirm = self.checked(7);
+                let url = self.checked(5);
+                let regex = self.one(4);
+                let args = self.val(3).lines().map(str::to_owned).collect::<Vec<_>>();
+                let rules = merge_simple(&self.general.shortcuts[i].matchers, &regex, url)?;
+                self.general.shortcuts[i] = Shortcut {
+                    name,
+                    keyword,
+                    path,
+                    args,
+                    use_input: used,
+                    confirm: must_confirm,
+                    matchers: rules,
+                };
+            }
+            (Mode::Providers, Some(i)) => {
+                let v = Provider {
+                    id: self.one(0),
+                    url: self.one(1),
+                    model: self.one(2),
+                    token_env: norm(self.one(3)),
+                };
+                if v.id.is_empty() {
+                    return Err("连接 ID 不能为空。".into());
+                }
+                v.endpoint()?;
+                if v.token_env
+                    .as_ref()
+                    .is_some_and(|x| !x.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                {
+                    return Err("这里应填环境变量名，例如 QINGDOCK_API_KEY，不是密钥。".into());
+                }
+                self.general.providers[i] = v;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    fn add_item(&mut self) -> Res<()> {
+        self.capture()?;
+        let n = match self.mode {
+            Mode::General => return Ok(()),
+            Mode::Agents => {
+                let key = unique(
+                    "agent",
+                    self.general
+                        .presets
+                        .iter()
+                        .map(|x| x.keyword.as_str())
+                        .chain(self.general.shortcuts.iter().map(|x| x.keyword.as_str())),
+                );
+                let provider = self.general.providers.first().map(|p| p.id.clone());
+                self.general.presets.push(Preset {
+                    name: "新预设".into(),
+                    keyword: key,
+                    system_prompt: String::new(),
+                    provider,
+                    web_url: None,
+                });
+                self.general.presets.len()
+            }
+            Mode::Commands => {
+                let key = unique(
+                    "cmd",
+                    self.general
+                        .presets
+                        .iter()
+                        .map(|x| x.keyword.as_str())
+                        .chain(self.general.shortcuts.iter().map(|x| x.keyword.as_str())),
+                );
+                self.general.shortcuts.push(Shortcut {
+                    name: "新指令".into(),
+                    keyword: key,
+                    path: String::new(),
+                    args: vec![],
+                    use_input: true,
+                    confirm: true,
+                    matchers: vec![],
+                });
+                self.general.shortcuts.len()
+            }
+            Mode::Providers => {
+                let key = unique(
+                    "model",
+                    self.general.providers.iter().map(|v| v.id.as_str()),
+                );
+                self.general.providers.push(Provider {
+                    id: key,
+                    url: "http://127.0.0.1:11434/v1/chat/completions".into(),
+                    model: "qwen2.5:3b".into(),
+                    token_env: None,
+                });
+                self.general.providers.len()
+            }
+        };
+        self.index = Some(n - 1);
+        self.fill();
+        unsafe {
+            SetFocus(self.texts[0]);
+        }
+        Ok(())
+    }
+    fn remove_item(&mut self) {
+        let Some(i) = self.index else {
+            return;
+        };
+        if !confirm(self.h, "从本次配置草稿移除这一项？不会删除本地文件。") {
+            return;
+        }
+        match self.mode {
+            Mode::General => return,
+            Mode::Agents => {
+                self.general.presets.remove(i);
+            }
+            Mode::Commands => {
+                self.general.shortcuts.remove(i);
+            }
+            Mode::Providers => {
+                self.general.providers.remove(i);
+            }
+        }
+        self.fill();
+    }
+    fn browse(&self) {
+        unsafe {
+            let mut b = vec![0u16; 4096];
+            let filter = wide("本地程序或脚本 (*.exe;*.ps1)\0*.exe;*.ps1\0所有文件\0*.*\0");
+            let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+            ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+            ofn.hwndOwner = self.h;
+            ofn.lpstrFilter = filter.as_ptr();
+            ofn.lpstrFile = b.as_mut_ptr();
+            ofn.nMaxFile = b.len() as u32;
+            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+            if GetOpenFileNameW(&mut ofn) != 0 {
+                put(
+                    self.texts[2],
+                    &String::from_utf16_lossy(
+                        &b[..b.iter().position(|&u| u == 0).unwrap_or(b.len())],
+                    ),
+                );
+            }
+        }
+    }
+    fn event(&mut self, e: Event) -> Res<()> {
+        match e {
+            Event::Close => self.done = true,
+            Event::Resize => self.layout(),
+            Event::Command(CAT, ON_SEL) => {
+                let n = msg(self.cat, CB_GETCURSEL, 0, 0);
+                let new = Mode::ALL
+                    .get(n.max(0) as usize)
+                    .copied()
+                    .unwrap_or(Mode::General);
+                if new == self.mode {
+                    return Ok(());
+                }
+                if let Err(e) = self.capture() {
+                    msg(
+                        self.cat,
+                        CB_SETCURSEL,
+                        Mode::ALL.iter().position(|&m| m == self.mode).unwrap(),
+                        0,
+                    );
+                    return Err(e);
+                }
+                self.mode = new;
+                self.index = None;
+                self.fill();
+            }
+            Event::Command(LIST, ON_SEL) => {
+                let n = msg(self.list, LB_GETCURSEL, 0, 0);
+                if n >= 0 && self.index != Some(n as usize) {
+                    if let Err(e) = self.capture() {
+                        if let Some(i) = self.index {
+                            msg(self.list, LB_SETCURSEL, i, 0);
+                        }
+                        return Err(e);
+                    }
+                    self.index = Some(n as usize);
+                    self.fill();
+                }
+            }
+            Event::Command(ADD, 0) => self.add_item()?,
+            Event::Command(REMOVE, 0) => self.remove_item(),
+            Event::Command(BROWSE, 0) => self.browse(),
+            Event::Command(SAVE, 0) => {
+                self.capture()?;
+                let json = serde_json::to_string(&self.general).map_err(|e| e.to_string())?;
+                self.general = Settings::parse(&json)?;
+                for a in &self.general.presets {
+                    if a.web_url.is_none() {
+                        let id = a.provider.as_deref().unwrap_or("");
+                        if self.general.provider(id).is_err() {
+                            return Err(format!("预设「{}」的模型连接不存在：{}", a.name, id));
+                        }
+                    }
+                }
+                self.done = true;
+                self.accept = true;
+            }
+            Event::Command(CANCEL, 0) => self.done = true,
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn valid_keyword(name: &str, key: &str) -> Res<()> {
+    if name.is_empty() || key.is_empty() || key.chars().any(|c| c.is_whitespace() || c == '>') {
+        Err("请填写名称和不含空格的关键字。".into())
+    } else {
+        Ok(())
+    }
+}
+fn unique<'a>(base: &str, existing: impl Iterator<Item = &'a str>) -> String {
+    let occupied = existing
+        .map(str::to_ascii_lowercase)
+        .collect::<std::collections::HashSet<_>>();
+    (1..)
+        .map(|i| format!("{base}{i}"))
+        .find(|s| !occupied.contains(s))
+        .unwrap()
+}
+fn rule_json(v: &crate::plugins::RuleDef) -> serde_json::Value {
+    serde_json::to_value(v).unwrap_or_default()
+}
+fn has_scope(v: &serde_json::Value) -> bool {
+    v.get("Surfaces").is_some_and(|v| !v.is_null())
+}
+fn basic_regex(v: &serde_json::Value) -> bool {
+    v["Kind"] == "Regex" && !has_scope(v) && v["Capture"].is_null()
+}
+fn basic_url(v: &serde_json::Value) -> bool {
+    v["Kind"] == "Url" && !has_scope(v)
+}
+fn simple(v: &[crate::plugins::RuleDef]) -> (String, bool) {
+    let values = v.iter().map(rule_json).collect::<Vec<_>>();
+    (
+        values
+            .iter()
+            .find(|v| basic_regex(v))
+            .and_then(|v| v["Value"].as_str())
+            .unwrap_or("")
+            .into(),
+        values.iter().any(basic_url),
+    )
+}
+fn merge_simple(
+    existing: &[crate::plugins::RuleDef],
+    re: &str,
+    url: bool,
+) -> Res<Vec<crate::plugins::RuleDef>> {
+    use serde_json::json;
+    let encode =
+        |v| serde_json::from_value::<crate::plugins::RuleDef>(v).map_err(|e| e.to_string());
+    if !re.is_empty() {
+        let r = regex::RegexBuilder::new(re)
+            .size_limit(256 * 1024)
+            .dfa_size_limit(128 * 1024)
+            .build()
+            .map_err(|e| format!("正则无效：{e}"))?;
+        if r.is_match("") {
+            return Err("正则不能匹配空字符串。".into());
+        }
+    }
+    let mut output = vec![];
+    let mut replaced = false;
+    let mut had_url = false;
+    for rule in existing {
+        let j = rule_json(rule);
+        if basic_regex(&j) && !replaced {
+            replaced = true;
+            if !re.is_empty() {
+                output.push(encode(json!({"Kind":"Regex","Value":re}))?);
+            }
+        } else if basic_url(&j) {
+            if !had_url && url {
+                output.push(rule.clone());
+            }
+            had_url = true;
+        } else {
+            output.push(rule.clone());
+        }
+    }
+    if !replaced && !re.is_empty() {
+        output.push(encode(json!({"Kind":"Regex","Value":re}))?);
+    }
+    if !had_url && url {
+        output.push(encode(json!({"Kind":"Url"}))?);
+    }
+    if output.len() > 12 {
+        return Err("每条快捷指令最多 12 个匹配规则。".into());
+    }
+    Ok(output)
+}
+
+pub fn edit(parent: HWND, current: &Settings) -> Res<Option<Settings>> {
+    EVENTS.with(|v| v.borrow_mut().clear());
+    let mut e = unsafe { Editor::create(parent, current) }?;
+    unsafe {
+        ShowWindow(e.h, SW_SHOW);
+        SetFocus(e.cat);
+    }
+    while !e.done {
+        let mut m: MSG = unsafe { std::mem::zeroed() };
+        let r = unsafe { GetMessageW(&mut m, null_mut(), 0, 0) };
+        if r <= 0 {
+            if r == 0 {
+                unsafe {
+                    PostQuitMessage(m.wParam as i32);
+                }
+            }
+            break;
+        }
+        if m.message == WM_KEYDOWN
+            && m.wParam == VK_ESCAPE as usize
+            && (m.hwnd == e.h || unsafe { IsChild(e.h, m.hwnd) != 0 })
+            && msg(e.cat, CB_GETDROPPEDSTATE, 0, 0) == 0
+        {
+            break;
+        }
+        unsafe {
+            if IsDialogMessageW(e.h, &m) == 0 {
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+        }
+        let events = EVENTS.with(|v| std::mem::take(&mut *v.borrow_mut()));
+        for event in events {
+            if let Err(error) = e.event(event) {
+                put(e.err, &error);
+            }
+            if e.done {
+                break;
+            }
+        }
+    }
+    Ok(e.accept.then(|| e.general.clone()))
+}
+
+pub fn smoke(parent: HWND, current: &Settings) -> bool {
+    let Ok(mut ui) = (unsafe { Editor::create(parent, current) }) else {
+        return false;
+    };
+    msg(ui.cat, CB_SETCURSEL, 1, 0);
+    if ui.event(Event::Command(CAT, ON_SEL)).is_err() {
+        return false;
+    }
+    if ui.mode != Mode::Agents || ui.index != Some(0) {
+        return false;
+    }
+    put(ui.texts[0], "CI 预设");
+    put(ui.texts[4], "CI 只读测试提示词");
+    if ui.event(Event::Command(SAVE, 0)).is_err() {
+        return false;
+    }
+    ui.accept
+        && ui.general.presets[0].name == "CI 预设"
+        && ui.general.presets[0].system_prompt == "CI 只读测试提示词"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn editor_preserves_advanced_rules() {
+        let advanced = serde_json::from_str(
+            r#"{"Kind":"Regex","Value":"^(.*)$","Capture":1,"Surfaces":["Selection"]}"#,
+        )
+        .unwrap();
+        let result = merge_simple(&[advanced], r"^hello", true).unwrap();
+        assert_eq!(result.len(), 3);
+        assert_eq!(rule_json(&result[0])["Capture"], 1);
+        assert_eq!(simple(&result), (r"^hello".into(), true));
+        assert!(merge_simple(&result, r".*", true).is_err());
+    }
+}

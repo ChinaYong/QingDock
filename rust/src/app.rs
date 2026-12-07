@@ -1,12 +1,14 @@
 use crate::{
-    core::{self, Preset, Provider, Res, Settings, Turn},
+    conversation::{Conversation, Recent},
+    core::{self, Provider, Res, Settings, Turn},
     mouse,
     native::{self, wide},
     network,
     plugins::{self, Registry, Run, Surface},
+    settings_ui,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::VecDeque,
     ffi::OsStr,
     path::PathBuf,
@@ -57,6 +59,7 @@ use windows_sys::Win32::{
 
 const TRAY_MSG: u32 = WM_APP + 10;
 const WORK_MSG: u32 = WM_APP + 11;
+const NORMAL_Z_MSG: u32 = WM_APP + 14;
 const SEARCH: u16 = 100;
 const LIST: u16 = 101;
 const EDIT: u16 = 102;
@@ -67,17 +70,22 @@ const NAV_LOG: u16 = 113;
 const NAV_SETTINGS: u16 = 114;
 const NAV_RELOAD: u16 = 115;
 const NAV_PLUGINS: u16 = 116;
+const NAV_CONFIG_FILE: u16 = 117;
 const DO: u16 = 120;
 const COPY: u16 = 121;
 const SAVE: u16 = 122;
 const CANCEL: u16 = 123;
 const EXIT: u16 = 124;
+const SESSION: u16 = 125;
+const SESSION_NEW: usize = 700;
+const SESSION_FIRST: usize = 710;
 const TRAY_ID: u32 = 1;
 const EN_CHANGE_CODE: u16 = 0x0300;
 const LBN_DBLCLK_CODE: u16 = 2;
 
 enum Event {
     Layout,
+    RestoreZ,
     Tray(isize),
     Hot(usize),
     MouseCapture(usize),
@@ -88,6 +96,7 @@ enum Event {
     Shutdown,
     Dpi(RECT),
 }
+thread_local! {static SETTINGS_ACTIVE:Cell<bool>=const{Cell::new(false)};}
 thread_local! {static EVENTS:RefCell<VecDeque<Event>>=const{RefCell::new(VecDeque::new())};}
 fn enqueue(e: Event) {
     EVENTS.with(|v| v.borrow_mut().push_back(e));
@@ -104,9 +113,11 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             return 0;
         }
         WM_COMMAND => Event::Command(w as u16, (w >> 16) as u16),
+        WM_HOTKEY if SETTINGS_ACTIVE.with(|x| x.get()) => return 0,
         WM_HOTKEY => Event::Hot(w),
         TRAY_MSG => Event::Tray(l),
         WORK_MSG => Event::Work,
+        NORMAL_Z_MSG => Event::RestoreZ,
         WM_TIMER if w == mouse::TIMER => {
             mouse::on_timer(hwnd);
             return 0;
@@ -148,6 +159,7 @@ enum Action {
 type Item = (String, Action);
 enum Worker {
     Selected(Res<String>),
+    IndexReady(u64, Vec<(String, PathBuf)>),
     Chunk(u64, String),
     Done(u64, Res<String>),
 }
@@ -162,40 +174,6 @@ impl Bridge {
             unsafe {
                 PostMessageW(self.hwnd as HWND, WORK_MSG, 0, 0);
             }
-        }
-    }
-}
-#[derive(Default)]
-struct Conversation {
-    preset: Option<Preset>,
-    draft: String,
-    text: String,
-    last: String,
-    history: Vec<Turn>,
-}
-impl Conversation {
-    fn clear_for(&mut self, p: Preset) {
-        *self = Self {
-            preset: Some(p),
-            ..Self::default()
-        };
-    }
-    fn request(&self, input: &str) -> Vec<Turn> {
-        let mut m = vec![];
-        if let Some(p) = &self.preset {
-            if !p.system_prompt.is_empty() {
-                m.push(Turn::new("system", &p.system_prompt));
-            }
-        }
-        m.extend(self.history.iter().cloned());
-        m.push(Turn::new("user", input));
-        m
-    }
-    fn received(&mut self, question: String, answer: String) {
-        self.history
-            .extend([Turn::new("user", question), Turn::new("assistant", answer)]);
-        while self.history.len() > 12 {
-            self.history.drain(..2);
         }
     }
 }
@@ -219,18 +197,20 @@ struct App {
     list: HWND,
     text: HWND,
     nav: [HWND; 7],
-    buttons: [HWND; 4],
+    buttons: [HWND; 5],
     view: View,
     selection_input: String,
     translation: String,
     log: String,
     conv: Conversation,
+    recent: Recent,
     items: Vec<Item>,
     settings: Settings,
     registry: Registry,
     config: PathBuf,
     exe: PathBuf,
     apps: Vec<(String, PathBuf)>,
+    index_gen: u64,
     rx: Receiver<Worker>,
     bridge: Bridge,
     busy: Option<Active>,
@@ -354,6 +334,7 @@ impl App {
             (COPY, "复制"),
             (SAVE, "保存"),
             (CANCEL, "取消"),
+            (SESSION, "会话"),
         ]
         .map(|(id, name)| ctl(h, "Button", name, WS_VISIBLE | WS_TABSTOP, 0, id));
         if [title, hint, status, search, edit, list, text]
@@ -393,12 +374,14 @@ impl App {
             translation: String::new(),
             log: String::new(),
             conv: Conversation::default(),
+            recent: Recent::default(),
             items: vec![],
             settings: Settings::default(),
             registry: Registry::default(),
             config: dir.join("config.json"),
             exe,
             apps: vec![],
+            index_gen: 0,
             rx,
             bridge: Bridge {
                 tx,
@@ -564,13 +547,14 @@ impl App {
             let y = (pt.y + 18).clamp(w.top, (w.bottom - height).max(w.top));
             SetWindowPos(
                 self.h,
-                null_mut(),
+                HWND_TOPMOST,
                 x,
                 y,
                 0,
                 0,
-                SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
+            PostMessageW(self.h, NORMAL_Z_MSG, 0, 0);
         }
     }
     fn focus(&self) {
@@ -613,6 +597,7 @@ impl App {
         show(self.buttons[1], view != View::Home);
         show(self.buttons[2], !matches!(view, View::Home | View::Plugins));
         show(self.buttons[3], self.busy.is_some());
+        show(self.buttons[4], view == View::Answer);
         unsafe {
             windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
                 self.buttons[0],
@@ -882,7 +867,10 @@ impl App {
             }
             Err(e) => self.status(&format!("无法读取配置：{e}")),
         }
-        self.apps = native::apps();
+        self.index_gen += 1;
+        let idx = self.index_gen;
+        let b = self.bridge.clone();
+        thread::spawn(move || b.send(Worker::IndexReady(idx, native::apps())));
         unsafe {
             UnregisterHotKey(self.h, 1);
             UnregisterHotKey(self.h, 2);
@@ -904,6 +892,25 @@ impl App {
         self.refresh_registry();
         self.remember();
         self.render();
+    }
+    fn graphical_settings(&mut self) -> Res<()> {
+        SETTINGS_ACTIVE.with(|x| x.set(true));
+        mouse::uninstall();
+        let result = settings_ui::edit(self.h, &self.settings);
+        SETTINGS_ACTIVE.with(|x| x.set(false));
+        let _ = mouse::configure(
+            self.h,
+            &self.settings.mouse_side_button,
+            self.settings.mouse_hold_ms,
+        );
+        if let Some(draft) = result? {
+            let parent = self.config.parent().ok_or("找不到配置目录。")?;
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            let data = serde_json::to_string_pretty(&draft).map_err(|e| e.to_string())?;
+            native::save_json(parent, "config.json", &data)?;
+            self.reload(true);
+        }
+        Ok(())
     }
     fn open_config(&self) -> Res<()> {
         let folder = self.config.parent().ok_or("找不到配置目录。")?;
@@ -1167,22 +1174,15 @@ impl App {
                     if self.busy.is_some() {
                         return Err("已有操作在运行，等完成或取消后再开始新对话。".into());
                     }
-                    if !self.conv.text.is_empty()
-                        && dialog(
-                            self.h,
-                            "开始新对话会替换当前对话，继续吗？",
-                            "轻坞",
-                            MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2,
-                        ) != IDOK
-                    {
-                        return Ok(());
+                    let send_now = !input.trim().is_empty();
+                    self.recent.select(&mut self.conv, cfg);
+                    if !input.trim().is_empty() {
+                        self.conv.draft = input;
                     }
-                    self.conv.clear_for(cfg);
-                    self.conv.draft = input;
                     self.view = View::Answer;
                     self.render();
                     self.focus();
-                    if !self.conv.draft.trim().is_empty() {
+                    if send_now {
                         self.send_ai()?;
                     }
                 }
@@ -1263,6 +1263,13 @@ impl App {
         while let Ok(event) = self.rx.try_recv() {
             match event {
                 Worker::Selected(v) => self.capture_done(v),
+                Worker::IndexReady(i, apps) if i == self.index_gen => {
+                    self.apps = apps;
+                    if self.view == View::Home {
+                        self.rebuild();
+                    }
+                }
+                Worker::IndexReady(..) => {}
                 Worker::Chunk(id, s) => {
                     let Some(j) = self.busy.as_ref().filter(|j| j.id == id && !j.stale) else {
                         continue;
@@ -1412,6 +1419,78 @@ impl App {
             Shell_NotifyIconW(if create { NIM_ADD } else { NIM_DELETE }, &n);
         }
     }
+    fn sessions_menu(&mut self) -> Res<()> {
+        if self.busy.is_some() {
+            return Err("会话正在生成结果，请先等完成或取消。".into());
+        }
+        self.remember();
+        let choice = unsafe {
+            let menu = CreatePopupMenu();
+            if menu.is_null() {
+                return Err("无法打开会话菜单。".into());
+            }
+            AppendMenuW(
+                menu,
+                MF_STRING
+                    | if self.conv.preset.is_some() {
+                        0
+                    } else {
+                        MF_GRAYED
+                    },
+                SESSION_NEW,
+                wide("当前预设 · 新对话").as_ptr(),
+            );
+            for (i, row) in self.recent.list().enumerate() {
+                let label = row
+                    .preset
+                    .as_ref()
+                    .map(|p| p.name.as_str())
+                    .unwrap_or("会话");
+                let first = row
+                    .text
+                    .lines()
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&row.draft);
+                let snippet = first
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(35)
+                    .collect::<String>();
+                AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    SESSION_FIRST + i,
+                    wide(&format!("{} · {}", label, snippet).replace('&', "&&")).as_ptr(),
+                );
+            }
+            let mut pos: POINT = std::mem::zeroed();
+            GetCursorPos(&mut pos);
+            let id = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                pos.x,
+                pos.y,
+                0,
+                self.h,
+                null(),
+            ) as usize;
+            DestroyMenu(menu);
+            PostMessageW(self.h, WM_NULL, 0, 0);
+            id
+        };
+        let changed = match choice {
+            SESSION_NEW => self.recent.new_session(&mut self.conv),
+            n if n >= SESSION_FIRST => self.recent.switch(&mut self.conv, n - SESSION_FIRST),
+            _ => false,
+        };
+        if changed {
+            self.view = View::Answer;
+            self.render();
+            self.focus();
+        }
+        Ok(())
+    }
     fn tray_menu(&mut self) {
         unsafe {
             let menu = CreatePopupMenu();
@@ -1420,7 +1499,8 @@ impl App {
             }
             for (id, word) in [
                 (NAV_HOME, "打开启动器"),
-                (NAV_SETTINGS, "打开配置"),
+                (NAV_SETTINGS, "打开设置"),
+                (NAV_CONFIG_FILE, "编辑 config.json"),
                 (NAV_RELOAD, "重载配置"),
                 (EXIT, "退出轻坞"),
             ] {
@@ -1448,6 +1528,17 @@ impl App {
     fn event(&mut self, e: Event) -> Res<()> {
         match e {
             Event::Layout => self.layout(),
+            Event::RestoreZ => unsafe {
+                SetWindowPos(
+                    self.h,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            },
             Event::Dpi(r) => unsafe {
                 SetWindowPos(
                     self.h,
@@ -1499,7 +1590,8 @@ impl App {
                 (NAV_ANSWER, 0) => self.switch(View::Answer),
                 (NAV_LOG, 0) => self.switch(View::Log),
                 (NAV_PLUGINS, 0) => self.switch(View::Plugins),
-                (NAV_SETTINGS, 0) => self.open_config()?,
+                (NAV_SETTINGS, 0) => self.graphical_settings()?,
+                (NAV_CONFIG_FILE, 0) => self.open_config()?,
                 (NAV_RELOAD, 0) => self.reload(true),
                 (COPY, 0) if self.view == View::Plugins => {
                     let p = self.plugin_dir();
@@ -1508,6 +1600,7 @@ impl App {
                 }
                 (COPY, 0) => self.copy_value()?,
                 (SAVE, 0) => self.save()?,
+                (SESSION, 0) => self.sessions_menu()?,
                 (CANCEL, 0) => {
                     self.queued_translation = false;
                     if let Some(j) = &self.busy {
@@ -1586,7 +1679,10 @@ impl App {
         let preserved =
             self.conv.text == "先前回答" && self.conv.last == "原答" && self.view == View::Pick;
         self.switch(View::Answer);
-        first && preserved && get(self.text) == "先前回答"
+        first
+            && preserved
+            && get(self.text) == "先前回答"
+            && settings_ui::smoke(self.h, &self.settings)
     }
 }
 impl Drop for App {
@@ -1609,7 +1705,7 @@ impl Drop for App {
     }
 }
 
-pub fn run(test: bool) -> bool {
+pub fn run(test: bool, tray_start: bool) -> bool {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let m = if test {
@@ -1673,7 +1769,9 @@ pub fn run(test: bool) -> bool {
             if test {
                 app.smoke()
             } else {
-                app.reveal();
+                if !tray_start {
+                    app.reveal();
+                }
                 let mut msg: MSG = std::mem::zeroed();
                 loop {
                     if GetMessageW(&mut msg, null_mut(), 0, 0) <= 0 {

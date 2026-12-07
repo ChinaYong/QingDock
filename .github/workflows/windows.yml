@@ -36,6 +36,26 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or ($result -join ' ') -notmatch 'example\.com' -or ($result -join ' ') -notmatch '/path') {
             throw 'External plugin returned an incorrect result'
           }
+      - name: Sample idle footprint on Windows runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          $p = Start-Process 'rust/target/release/qingdock.exe' -ArgumentList '--tray' -PassThru
+          try {
+            Start-Sleep -Seconds 3
+            $result = @()
+            1..4 | ForEach-Object {
+              $p.Refresh()
+              if ($p.HasExited) { throw 'The tray process unexpectedly exited' }
+              $result += [pscustomobject]@{ Instance='QingDock in tray, no model'; Sample=$_; WorkingSetMiB=[math]::Round($p.WorkingSet64/1MB,2); PrivateMiB=[math]::Round($p.PrivateMemorySize64/1MB,2); CpuTotalSeconds=[math]::Round($p.TotalProcessorTime.TotalSeconds,3) }
+              if ($_ -lt 4) { Start-Sleep -Seconds 1 }
+            }
+            $result | ConvertTo-Json | Set-Content dist/QingDock-runner-footprint.json
+            $result | Format-Table | Out-String | Add-Content $env:GITHUB_STEP_SUMMARY
+          } finally {
+            if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
+          }
       - name: Package portable build
         shell: pwsh
         run: |
@@ -51,4 +71,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: QingDock-win-x64
-          path: dist/QingDock-win-x64.zip
+          path: |
+            dist/QingDock-win-x64.zip
+            dist/QingDock-runner-footprint.json

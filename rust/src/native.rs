@@ -201,9 +201,16 @@ pub fn script(s: &Shortcut, p: &Path, input: &str, stop: &AtomicBool) -> Res<Str
     execute(p, &s.args, s.use_input.then_some(input), None, &[], stop)
 }
 pub fn save_plugin_state(root: &Path, value: &str) -> Res<()> {
+    save_json(root, "plugins-enabled.json", value)
+}
+pub fn save_json(root: &Path, name: &str, value: &str) -> Res<()> {
     use std::fs::OpenOptions;
-    let stage = root.join(format!("plugins-enabled.{}.tmp", std::process::id()));
-    let final_path = root.join("plugins-enabled.json");
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|t| t.as_nanos())
+        .unwrap_or(0);
+    let stage = root.join(format!("{name}.{}.{}.tmp", std::process::id(), stamp));
+    let final_path = root.join(name);
     {
         let mut handle = OpenOptions::new()
             .write(true)

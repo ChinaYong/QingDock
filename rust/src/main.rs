@@ -2,6 +2,8 @@
 #[cfg(windows)]
 mod app;
 #[cfg(any(windows, test))]
+mod conversation;
+#[cfg(any(windows, test))]
 mod core;
 #[cfg(any(windows, test))]
 mod gesture;
@@ -14,11 +16,14 @@ mod network;
 #[cfg(any(windows, test))]
 mod plugins;
 #[cfg(windows)]
+mod settings_ui;
+#[cfg(windows)]
 fn main() {
     if std::env::args().any(|a| a == "--smoke-test") {
-        std::process::exit(if app::run(true) { 0 } else { 1 });
+        std::process::exit(if app::run(true, false) { 0 } else { 1 });
     }
-    let _ = app::run(false);
+    let tray = std::env::args().any(|a| a == "--tray");
+    let _ = app::run(false, tray);
 }
 #[cfg(not(windows))]
 fn main() {}
