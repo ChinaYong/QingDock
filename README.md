@@ -1,6 +1,6 @@
-# 轻坞 QingDock · Rust 0.2.0
+# 轻坞 QingDock · Rust 0.3.0
 
-原生 Windows 启动器、划词和 AI 工具箱。Rust + Win32，不使用 Tauri、WebView2、Electron 或 .NET。没有后台剪贴板监听、开机自启或自动上传日志。第一版 C# 源码保留在 `src/`，见 [C# 版说明](CSHARP-0.1.0.md)。
+原生 Windows 启动器、划词和 AI 工具箱。Rust + Win32，不使用 Tauri、WebView2、Electron 或 .NET。没有后台剪贴板监听、开机自启或自动上传日志。启动器和超级面板共用一套动作注册表，插件只在选中执行时运行。第一版 C# 源码保留在 `src/`，见 [C# 版说明](CSHARP-0.1.0.md)。
 
 ## 试用
 
@@ -9,14 +9,23 @@
 | 功能 | 动作 |
 | --- | --- |
 | 快捷启动 | `Ctrl+Shift+Space` 打开；搜索开始菜单应用，方向键选择，Enter 执行。输入 `sys` 查看系统可用内存和轻坞工作集，不需要 PowerShell。 |
-| 划词面板 | 在别的窗口选中文字，按 `Ctrl+Alt+Q`。优先尝试 UI Automation；必要且能确认安全时，用临时复制来取选区。不会持续读取剪贴板。也可手动把文字粘贴到「选区」。 |
+| 超级面板 | 在别的窗口选中文字，长按「后退」侧键约 420 ms，或按 `Ctrl+Alt+Q`。短按会尝试保留原按键行为。优先尝试 UI Automation；必要且能确认安全时，用临时复制来取选区。不会持续读取剪贴板。也可手动把文字粘贴到「选区」。 |
 | 自动翻译 | 默认启用，但只对像外语正文的选区自动使用配置的本机模型。原文和译文留在「选区」，**不会替换「AI 对话」的内容**。可手动指定翻译，也可设置 `AutoTranslate:false`；远程自动发送须另行开启。 |
 | AI 预设 | 启动器输入 `rw 要润色的文本`（或 `ask 问题`），也可以在选区里点预设。流式结果可滚动、选中、复制、保存。对话页用 `Ctrl+Enter` 追问。新选一个对话预设前会确认是否替换当前对话。 |
 | 网页 AI | `gpt 文本` 和 `gemini 文本` 把内容复制到剪贴板并打开官方网页。在官方输入框手动粘贴、提交，对应原网页账户额度。不开后台网页、不读取 Cookie、不注入文本到别的应用。 |
-| 快捷指令 | 设置里预设本地的 `.ps1` 或 `.exe`。用关键字或从选区执行，输出在独立页。默认需要确认，可显式让指令读取 `QINGDOCK_INPUT` 环境变量。 |
+| 插件 | 启停 AI Anywhere、快捷指令及本地独立插件。用户插件按需启动，无需重新编译宿主。详情见 [插件 API v1](docs/plugin-api.md)。 |
+| 快捷指令 | 设置里预设本地的 `.ps1` 或 `.exe`。可按关键字、正则或 URL 匹配；用启动器或超级面板执行，输出在独立页。默认需要确认，可显式让指令读取 `QINGDOCK_INPUT` 环境变量。 |
 | 退出 | Esc 或关闭窗口只是隐藏。右键托盘图标可退出。 |
 
 选区取不到时不要强行调低安全设置。密码框、部分高权限程序、无法确认的输入类型以及正在使用图片、文件或富文本的剪贴板，会触发保守退出。可手动复制和粘贴。Win+V 有可能保留临时复制文本，敏感任务可关闭 `ClipboardFallback` 和自动翻译。
+
+## 验证两个入口共享同一插件
+
+1. 在「插件」里启用「网址拆解（示例）」。它默认停用。
+2. 打开启动器，直接输入 `https://example.com/path?x=1` 或 `链接：https://example.com/path?x=1`，无需任何命令前缀。会出现「拆解网址」。
+3. 把同一个字符串写进记事本、划选，并长按鼠标后退侧键。超级面板应显示同一插件动作。选择它并确认，输出应显示 `example.com`、`/path`、1 个查询参数，不打开网站。
+
+如 uTools 或鼠标驱动已绑定同一个侧键，先在其中关闭冲突手势。可以在配置中把 `MouseSideButton` 改为 `Forward` 或 `Off`，或调整 `MouseHoldMs`（230–1600 毫秒）。有些厂商侧键会被映射为键盘按键，此时用快捷键测试即可。侧键短按的实际兼容性仍需在自己的设备上验证。
 
 ## 配置
 
@@ -28,6 +37,8 @@
 {
   "LauncherHotkey": "Ctrl+Shift+Space",
   "SelectionHotkey": "Ctrl+Alt+Q",
+  "MouseSideButton": "Back",
+  "MouseHoldMs": 420,
   "AutoTranslate": true,
   "AllowRemoteAutoTranslate": false,
   "TranslationProvider": "local",
@@ -53,11 +64,11 @@ Windows 安装 Rust stable（MSVC）与 C++ Build Tools，在仓库根目录运�
 
 ```powershell
 cargo test --locked --manifest-path rust/Cargo.toml
-cargo build --locked --release --manifest-path rust/Cargo.toml
+cargo build --locked --release --bins --examples --manifest-path rust/Cargo.toml
 $p = Start-Process .\rust\target\release\qingdock.exe -ArgumentList '--smoke-test' -Wait -PassThru
 if ($p.ExitCode -ne 0) { throw 'Win32 UI smoke test failed' }
 ```
 
-普通包也可在 Linux 用 LLVM-MinGW + `x86_64-pc-windows-gnullvm` 交叉编译。开发构建可运行 EXE；便携包另附托盘图标和指令示例。
+普通包也可在 Linux 用 LLVM-MinGW + `x86_64-pc-windows-gnullvm` 交叉编译。开发构建可运行 EXE；便携包另附托盘图标、独立网址插件和指令示例。
 
 试用建议：在记事本选英文试划词，确认原剪贴板仍在；开启本机模型后，先保留一次润色回答，再到记事本划词，确认独立译文和原对话都还在；之后试浏览器、中文输入法、多屏与托盘。对比 C#、Rust 和 uTools 时，关闭另一个版本、使用同样配置和同样前台状态，不要把浏览器和模型进程算进轻坞。文件体积不等于内存。

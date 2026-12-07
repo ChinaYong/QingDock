@@ -1,7 +1,9 @@
 use crate::{
-    core::{self, Preset, Provider, Res, Settings, Shortcut, Turn},
+    core::{self, Preset, Provider, Res, Settings, Turn},
+    mouse,
     native::{self, wide},
     network,
+    plugins::{self, Registry, Run, Surface},
 };
 use std::{
     cell::RefCell,
@@ -21,7 +23,10 @@ use windows_sys::Win32::{
         CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT,
         RECT, WPARAM,
     },
-    Graphics::Gdi::{CreateFontW, DeleteObject, GetSysColorBrush, COLOR_WINDOW, DEFAULT_CHARSET},
+    Graphics::Gdi::{
+        CreateFontW, DeleteObject, GetMonitorInfoW, GetSysColorBrush, MonitorFromPoint,
+        COLOR_WINDOW, DEFAULT_CHARSET, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    },
     System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
     UI::{
         Controls::{
@@ -54,12 +59,14 @@ const TRAY_MSG: u32 = WM_APP + 10;
 const WORK_MSG: u32 = WM_APP + 11;
 const SEARCH: u16 = 100;
 const LIST: u16 = 101;
+const EDIT: u16 = 102;
 const NAV_HOME: u16 = 110;
 const NAV_SELECTION: u16 = 111;
 const NAV_ANSWER: u16 = 112;
 const NAV_LOG: u16 = 113;
 const NAV_SETTINGS: u16 = 114;
 const NAV_RELOAD: u16 = 115;
+const NAV_PLUGINS: u16 = 116;
 const DO: u16 = 120;
 const COPY: u16 = 121;
 const SAVE: u16 = 122;
@@ -73,6 +80,8 @@ enum Event {
     Layout,
     Tray(isize),
     Hot(usize),
+    MouseCapture(usize),
+    MouseReplay(u32, usize),
     Command(u16, u16),
     Hide,
     Work,
@@ -98,6 +107,12 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         WM_HOTKEY => Event::Hot(w),
         TRAY_MSG => Event::Tray(l),
         WORK_MSG => Event::Work,
+        WM_TIMER if w == mouse::TIMER => {
+            mouse::on_timer(hwnd);
+            return 0;
+        }
+        mouse::CAPTURE => Event::MouseCapture(w),
+        mouse::RESTORE => Event::MouseReplay(w as u32, l as usize),
         WM_CLOSE => Event::Hide,
         WM_DESTROY => {
             PostQuitMessage(0);
@@ -116,6 +131,7 @@ enum View {
     Pick,
     Answer,
     Log,
+    Plugins,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Job {
@@ -126,10 +142,8 @@ enum Job {
 #[derive(Clone)]
 enum Action {
     App(PathBuf),
-    AI(Preset, String),
-    Script(Shortcut, String),
-    Translate,
-    System,
+    Registered(Box<plugins::Match>),
+    PluginToggle(String),
 }
 type Item = (String, Action);
 enum Worker {
@@ -204,7 +218,7 @@ struct App {
     edit: HWND,
     list: HWND,
     text: HWND,
-    nav: [HWND; 6],
+    nav: [HWND; 7],
     buttons: [HWND; 4],
     view: View,
     selection_input: String,
@@ -213,6 +227,7 @@ struct App {
     conv: Conversation,
     items: Vec<Item>,
     settings: Settings,
+    registry: Registry,
     config: PathBuf,
     exe: PathBuf,
     apps: Vec<(String, PathBuf)>,
@@ -221,6 +236,7 @@ struct App {
     busy: Option<Active>,
     next: u64,
     capturing: bool,
+    from_mouse: bool,
     queued_translation: bool,
     quit: bool,
     test: bool,
@@ -293,7 +309,7 @@ impl App {
                 | ES_AUTOVSCROLL as u32
                 | ES_WANTRETURN as u32,
             WS_EX_CLIENTEDGE,
-            102,
+            EDIT,
         );
         let list = ctl(
             h,
@@ -325,11 +341,12 @@ impl App {
         send(edit, EM_LIMITTEXT, core::MAX_TEXT, 0);
         let nav = [
             (NAV_HOME, "启动器"),
-            (NAV_SELECTION, "选区"),
+            (NAV_SELECTION, "超级面板"),
             (NAV_ANSWER, "AI 对话"),
             (NAV_LOG, "指令输出"),
             (NAV_SETTINGS, "设置"),
             (NAV_RELOAD, "重载"),
+            (NAV_PLUGINS, "插件"),
         ]
         .map(|(id, name)| ctl(h, "Button", name, WS_VISIBLE | WS_TABSTOP, 0, id));
         let buttons = [
@@ -378,6 +395,7 @@ impl App {
             conv: Conversation::default(),
             items: vec![],
             settings: Settings::default(),
+            registry: Registry::default(),
             config: dir.join("config.json"),
             exe,
             apps: vec![],
@@ -389,6 +407,7 @@ impl App {
             busy: None,
             next: 0,
             capturing: false,
+            from_mouse: false,
             queued_translation: false,
             quit: false,
             test,
@@ -396,6 +415,9 @@ impl App {
         if !test {
             s.reload(false);
             s.tray(true);
+        } else {
+            let root = std::env::temp_dir().join("QingDock-CI-Empty");
+            s.registry = Registry::load(&s.settings, &root, &root);
         }
         s.switch(View::Home);
         Some(s)
@@ -461,14 +483,22 @@ impl App {
             };
             mv(self.title, 12, 24);
             for (i, hw) in self.nav.iter().enumerate() {
-                MoveWindow(*hw, gutter + px(94) * i as i32, px(42), px(86), px(30), 1);
+                let cell = width / self.nav.len() as i32;
+                MoveWindow(
+                    *hw,
+                    gutter + cell * i as i32,
+                    px(42),
+                    (cell - px(6)).max(1),
+                    px(30),
+                    1,
+                );
             }
             mv(self.hint, 81, 27);
             mv(self.search, 111, 32);
             mv(self.edit, 111, 82);
             let top = if self.view == View::Home {
                 149
-            } else if self.view == View::Log {
+            } else if matches!(self.view, View::Log | View::Plugins) {
                 110
             } else {
                 199
@@ -514,6 +544,35 @@ impl App {
         }
         self.focus();
     }
+    fn near_cursor(&mut self) {
+        unsafe {
+            let mut pt = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut pt) == 0 {
+                return;
+            }
+            let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            let mut rect: RECT = std::mem::zeroed();
+            if GetMonitorInfoW(monitor, &mut info) == 0 || GetWindowRect(self.h, &mut rect) == 0 {
+                return;
+            }
+            let w = info.rcWork;
+            let width = rect.right - rect.left;
+            let height = rect.bottom - rect.top;
+            let x = (pt.x + 14).clamp(w.left, (w.right - width).max(w.left));
+            let y = (pt.y + 18).clamp(w.top, (w.bottom - height).max(w.top));
+            SetWindowPos(
+                self.h,
+                null_mut(),
+                x,
+                y,
+                0,
+                0,
+                SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
     fn focus(&self) {
         unsafe {
             SetFocus(match self.view {
@@ -521,12 +580,13 @@ impl App {
                 View::Pick if !self.selection_input.is_empty() => self.list,
                 View::Pick | View::Answer => self.edit,
                 View::Log => self.text,
+                View::Plugins => self.list,
             });
         }
     }
     fn remember(&mut self) {
         match self.view {
-            View::Pick => self.selection_input = get(self.edit),
+            View::Pick => self.selection_input = get(self.edit).replace("\r\n", "\n"),
             View::Answer => self.conv.draft = get(self.edit),
             _ => {}
         }
@@ -541,14 +601,17 @@ impl App {
         let view = self.view;
         show(self.search, view == View::Home);
         show(self.edit, matches!(view, View::Pick | View::Answer));
-        show(self.list, matches!(view, View::Home | View::Pick));
+        show(
+            self.list,
+            matches!(view, View::Home | View::Pick | View::Plugins),
+        );
         show(
             self.text,
             matches!(view, View::Log | View::Answer)
                 || view == View::Pick && !self.translation.is_empty(),
         );
         show(self.buttons[1], view != View::Home);
-        show(self.buttons[2], view != View::Home);
+        show(self.buttons[2], !matches!(view, View::Home | View::Plugins));
         show(self.buttons[3], self.busy.is_some());
         unsafe {
             windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
@@ -561,8 +624,8 @@ impl App {
                 set(
                     self.hint,
                     &format!(
-                        "搜索应用、AI 预设和脚本  ｜  划词 {}",
-                        self.settings.selection_hotkey
+                        "搜索应用和插件动作  ｜  划词 {} / 长按侧键 {}",
+                        self.settings.selection_hotkey, self.settings.mouse_side_button
                     ),
                 );
                 set(self.buttons[0], "打开 / 执行");
@@ -597,6 +660,15 @@ impl App {
                 set(self.text, &lines(&self.log));
                 set(self.buttons[1], "复制输出");
             }
+            View::Plugins => {
+                set(
+                    self.hint,
+                    "只启用信任的插件。打开目录可安装自己的插件包，保存后点重载。",
+                );
+                set(self.buttons[0], "启用 / 停用");
+                set(self.buttons[1], "打开插件目录");
+                self.rebuild();
+            }
         }
         self.layout();
     }
@@ -605,7 +677,7 @@ impl App {
             View::Pick => &self.translation,
             View::Answer => &self.conv.text,
             View::Log => &self.log,
-            View::Home => return,
+            View::Home | View::Plugins => return,
         };
         let active = unsafe { GetFocus() == self.text };
         let mut start = 0u32;
@@ -636,86 +708,66 @@ impl App {
         }
     }
     fn rebuild(&mut self) {
-        let text = if self.view == View::Home {
-            get(self.search)
-        } else {
-            String::new()
-        };
-        let query = text.trim();
-        let (key, input) = core::split_command(query.strip_prefix('>').unwrap_or(query));
         let mut rows: Vec<(i32, Item)> = vec![];
-        if self.view == View::Pick {
-            rows.push((
-                240,
-                (
-                    format!("翻译 → {}", self.settings.target_language),
-                    Action::Translate,
-                ),
-            ));
-        }
-        for p in &self.settings.presets {
-            let score = core::rank(&p.keyword, key).max(core::rank(&p.name, query));
-            if score >= 0 {
+        if self.view == View::Plugins {
+            for p in &self.registry.packages {
                 rows.push((
-                    score + (p.keyword.eq_ignore_ascii_case(key) as i32) * 50,
+                    0,
                     (
-                        format!("AI   ·   {}    [{}]", p.name, p.keyword),
-                        Action::AI(
-                            p.clone(),
-                            if p.keyword.eq_ignore_ascii_case(key) {
-                                input.into()
+                        format!(
+                            "{}  ·  {}  v{}  |  {}",
+                            if p.problem.is_some() {
+                                "启用失败"
+                            } else if p.enabled {
+                                "已启用"
                             } else {
-                                String::new()
+                                "已停用"
                             },
+                            p.name,
+                            p.version,
+                            p.problem.as_deref().unwrap_or(&p.description)
                         ),
+                        Action::PluginToggle(p.id.clone()),
                     ),
                 ));
             }
-        }
-        for s in &self.settings.shortcuts {
-            let score = core::rank(&s.keyword, key).max(core::rank(&s.name, query));
-            if score >= 0 {
-                rows.push((
-                    score + (s.keyword.eq_ignore_ascii_case(key) as i32) * 50,
-                    (
-                        format!("指令   ·   {}    [{}]", s.name, s.keyword),
-                        Action::Script(
-                            s.clone(),
-                            if s.keyword.eq_ignore_ascii_case(key) {
-                                input.into()
-                            } else {
-                                String::new()
-                            },
-                        ),
-                    ),
-                ));
+        } else if matches!(self.view, View::Home | View::Pick) {
+            let launcher = self.view == View::Home;
+            let input = if launcher {
+                get(self.search)
+            } else {
+                self.selection_input.clone()
+            };
+            let mut query = input.trim();
+            let only = launcher && query.starts_with('>');
+            if only {
+                query = query.trim_start_matches('>').trim_start();
             }
-        }
-        if self.view == View::Home {
-            let overridden = self
-                .settings
-                .shortcuts
-                .iter()
-                .any(|x| x.keyword.eq_ignore_ascii_case("sys"))
-                || self
-                    .settings
-                    .presets
-                    .iter()
-                    .any(|x| x.keyword.eq_ignore_ascii_case("sys"));
-            let score = core::rank("sys", query).max(core::rank("系统资源速览", query));
-            if !overridden && score >= 0 {
-                rows.push((
-                    score + (query == "sys") as i32 * 60,
-                    ("工具   ·   系统资源速览    [sys]".into(), Action::System),
-                ));
+            let surface = if launcher {
+                Surface::Launcher
+            } else {
+                Surface::Selection
+            };
+            for m in self.registry.query(surface, query, only) {
+                let label = if m.plugin.is_empty() {
+                    format!("工具  ·  {}", m.title)
+                } else {
+                    self.registry
+                        .packages
+                        .iter()
+                        .find(|p| p.id == m.plugin)
+                        .map(|p| format!("{}  ·  {}", p.name, m.title))
+                        .unwrap_or(m.title.clone())
+                };
+                rows.push((m.score, (label, Action::Registered(Box::new(m)))));
             }
-            if !query.starts_with('>') {
+            if launcher && !only {
                 for (n, p) in &self.apps {
                     let score = core::rank(n, query);
                     if score >= 0 {
                         rows.push((
-                            score + (query.is_empty() as i32) * 40,
-                            (format!("应用   ·   {n}"), Action::App(p.clone())),
+                            score + if query.is_empty() { 40 } else { 0 },
+                            (format!("应用  ·  {n}"), Action::App(p.clone())),
                         ));
                     }
                 }
@@ -735,6 +787,78 @@ impl App {
         unsafe {
             windows_sys::Win32::Graphics::Gdi::InvalidateRect(self.list, null(), 1);
         }
+    }
+    fn plugin_dir(&self) -> PathBuf {
+        self.config.parent().unwrap_or(&self.exe).join("plugins")
+    }
+    fn refresh_registry(&mut self) {
+        let user = self.config.parent().unwrap_or(&self.exe);
+        self.registry = Registry::load(&self.settings, &self.exe, user);
+        if !self.registry.errors.is_empty() {
+            self.status(&format!(
+                "忽略了 {} 个插件配置问题；第一个：{}",
+                self.registry.errors.len(),
+                self.registry.errors[0]
+            ));
+        }
+    }
+    fn toggle_plugin(&mut self, id: &str) -> Res<()> {
+        let old = self
+            .registry
+            .packages
+            .iter()
+            .find(|p| p.id == id)
+            .ok_or("未找到插件。")?;
+        let desc = old.name.clone();
+        let next = !old.enabled;
+        if next
+            && old.root.is_some()
+            && dialog(
+                self.h,
+                &format!(
+                    "启用「{}」？
+
+启用后会显示它的动作；只有你执行并确认时才会启动程序。外部插件没有系统沙箱，只启用信任的来源。",
+                    desc
+                ),
+                "启用外部插件",
+                MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
+            ) != IDOK
+        {
+            return Ok(());
+        }
+        let parent = self.config.parent().ok_or("找不到配置目录。")?;
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        native::save_plugin_state(parent, &self.registry.toggled_json(id)?)?;
+        if !next && id == plugins::ANYWHERE {
+            self.queued_translation = false;
+            if let Some(j) = &self.busy {
+                if matches!(j.kind, Job::Assistant | Job::Translation) {
+                    j.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        self.refresh_registry();
+        self.render();
+        if let Some(n) = self
+            .items
+            .iter()
+            .position(|(_, a)| matches!(a,Action::PluginToggle(k) if k==id))
+        {
+            send(self.list, LB_SETCURSEL, n, 0);
+        }
+        let problem = self
+            .registry
+            .packages
+            .iter()
+            .find(|p| p.id == id)
+            .and_then(|p| p.problem.as_deref());
+        self.status(&format!(
+            "{}：{}",
+            desc,
+            problem.unwrap_or(if next { "已启用" } else { "已停用" })
+        ));
+        Ok(())
     }
     fn reload(&mut self, announce: bool) {
         if self.test {
@@ -770,6 +894,14 @@ impl App {
                 self.status("部分热键无效或已占用。可从托盘打开。");
             }
         }
+        if let Err(e) = mouse::configure(
+            self.h,
+            &self.settings.mouse_side_button,
+            self.settings.mouse_hold_ms,
+        ) {
+            self.status(e);
+        }
+        self.refresh_registry();
         self.remember();
         self.render();
     }
@@ -788,11 +920,12 @@ impl App {
         self.status("配置保存在 config.json，保存后点「重载」。");
         Ok(())
     }
-    fn capture(&mut self) {
+    fn capture(&mut self, from_mouse: bool) {
         if self.capturing {
             return;
         }
         self.capturing = true;
+        self.from_mouse = from_mouse;
         let source = unsafe { GetForegroundWindow() } as usize;
         let b = self.bridge.clone();
         let fallback = self.settings.clipboard_fallback;
@@ -831,9 +964,31 @@ impl App {
         self.render();
         self.reveal();
         self.status(&note);
-        self.queued_translation = self.settings.auto_translate
+        if self.from_mouse {
+            self.near_cursor();
+        }
+        self.from_mouse = false;
+        self.queued_translation = self.registry.enabled(plugins::ANYWHERE)
+            && self.settings.auto_translate
             && core::translate_text(&self.selection_input, &self.settings.target_language);
         self.run_queued_translation();
+    }
+    fn edited_selection(&mut self) {
+        let v = get(self.edit).replace("\r\n", "\n");
+        if v == self.selection_input {
+            return;
+        }
+        self.selection_input = v;
+        self.queued_translation = false;
+        if let Some(j) = &mut self.busy {
+            if j.kind == Job::Translation {
+                j.stale = true;
+                j.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        self.translation.clear();
+        self.update_output();
+        self.rebuild();
     }
     fn run_queued_translation(&mut self) {
         if !self.queued_translation || self.busy.is_some() {
@@ -921,6 +1076,9 @@ impl App {
         Ok(())
     }
     fn send_ai(&mut self) -> Res<()> {
+        if !self.registry.enabled(plugins::ANYWHERE) {
+            return Err("请先启用 AI Anywhere 插件。".into());
+        }
         self.remember();
         let preset = self
             .conv
@@ -958,31 +1116,34 @@ impl App {
         if self.view == View::Answer {
             return self.send_ai();
         }
-        if !matches!(self.view, View::Home | View::Pick) {
+        if !matches!(self.view, View::Home | View::Pick | View::Plugins) {
             return Ok(());
         }
         self.remember();
-        let idx = send(self.list, LB_GETCURSEL, 0, 0).max(0) as usize;
-        let Some((_, a)) = self.items.get(idx).cloned() else {
+        let idx = send(self.list, LB_GETCURSEL, 0, 0);
+        if idx < 0 {
+            return Ok(());
+        }
+        let Some((_, action)) = self.items.get(idx as usize).cloned() else {
             return Ok(());
         };
-        let pick = self.view == View::Pick;
-        match a {
+        let m = match action {
             Action::App(p) => {
                 native::open(p.as_os_str())?;
                 show(self.h, false);
+                return Ok(());
             }
-            Action::System => {
+            Action::PluginToggle(id) => return self.toggle_plugin(&id),
+            Action::Registered(m) => m,
+        };
+        let input = m.input;
+        match m.run {
+            Run::System => {
                 self.log = native::system();
                 self.switch(View::Log);
             }
-            Action::Translate => self.translate(false)?,
-            Action::AI(cfg, text) => {
-                let input = if pick {
-                    self.selection_input.clone()
-                } else {
-                    text
-                };
+            Run::Translation => self.translate(false)?,
+            Run::Preset(cfg) => {
                 if let Some(url) = cfg.web_url.as_ref() {
                     let url = url::Url::parse(url).map_err(|_| "网页地址无效。")?;
                     if url.scheme() != "https"
@@ -1026,12 +1187,8 @@ impl App {
                     }
                 }
             }
-            Action::Script(s, text) => {
-                let v = if pick {
-                    self.selection_input.clone()
-                } else {
-                    text
-                };
+            Run::Shortcut(s) => {
+                let v = input;
                 let p = native::script_path(
                     &s,
                     &self.exe,
@@ -1061,6 +1218,43 @@ impl App {
                 self.switch(View::Log);
                 let b = self.bridge.clone();
                 thread::spawn(move || b.send(Worker::Done(id, native::script(&s, &p, &v, &stop))));
+            }
+            Run::External {
+                plugin,
+                root,
+                action,
+                path,
+                args,
+            } => {
+                if self.busy.is_some() {
+                    return Err("已有操作在运行，请先等待或取消。".into());
+                }
+                let p = native::plugin_program(&root, &path)?;
+                if dialog(self.h,&format!("执行插件动作「{}」？\n{}\n\n它会收到匹配到的文本，并以当前 Windows 用户权限运行。",m.title,p.display()),
+                    &plugin,MB_OKCANCEL|MB_ICONWARNING|MB_DEFBUTTON2)!=IDOK{return Ok(());}
+                let payload = serde_json::to_vec(&plugins::Invocation {
+                    api_version: 1,
+                    action: &action,
+                    surface: m.surface,
+                    text: &input,
+                })
+                .map_err(|e| e.to_string())?;
+                let secret_vars = self
+                    .settings
+                    .providers
+                    .iter()
+                    .filter_map(|p| p.token_env.clone())
+                    .collect::<Vec<_>>();
+                let (id, stop) = self.begin(Job::Script, String::new())?;
+                self.log = format!("正在运行「{}」……", m.title);
+                self.switch(View::Log);
+                let b = self.bridge.clone();
+                thread::spawn(move || {
+                    b.send(Worker::Done(
+                        id,
+                        native::execute(&p, &args, None, Some(payload), &secret_vars, &stop),
+                    ))
+                });
             }
         }
         Ok(())
@@ -1160,7 +1354,7 @@ impl App {
             }
             View::Answer => &self.conv.last,
             View::Log => &self.log,
-            View::Home => "",
+            View::Home | View::Plugins => "",
         };
         if text.trim().is_empty() {
             return Err("没有内容可复制。".into());
@@ -1174,7 +1368,7 @@ impl App {
             View::Pick => &self.translation,
             View::Answer => &self.conv.text,
             View::Log => &self.log,
-            View::Home => return Ok(()),
+            View::Home | View::Plugins => return Ok(()),
         };
         if s.trim().is_empty() {
             return Err("没有结果可保存。".into());
@@ -1285,10 +1479,17 @@ impl App {
                     self.reveal();
                 }
             }
-            Event::Hot(2) => self.capture(),
+            Event::Hot(2) => self.capture(false),
+            Event::MouseCapture(target) => {
+                if unsafe { GetForegroundWindow() } as usize == target {
+                    self.capture(true);
+                }
+            }
+            Event::MouseReplay(button, target) => mouse::replay(button, target),
             Event::Hot(_) => {}
             Event::Command(id, code) => match (id, code) {
                 (SEARCH, EN_CHANGE_CODE) if self.view == View::Home => self.rebuild(),
+                (EDIT, EN_CHANGE_CODE) if self.view == View::Pick => self.edited_selection(),
                 (LIST, LBN_DBLCLK_CODE) | (DO, 0) => self.activate()?,
                 (NAV_HOME, 0) => {
                     self.switch(View::Home);
@@ -1297,8 +1498,14 @@ impl App {
                 (NAV_SELECTION, 0) => self.switch(View::Pick),
                 (NAV_ANSWER, 0) => self.switch(View::Answer),
                 (NAV_LOG, 0) => self.switch(View::Log),
+                (NAV_PLUGINS, 0) => self.switch(View::Plugins),
                 (NAV_SETTINGS, 0) => self.open_config()?,
                 (NAV_RELOAD, 0) => self.reload(true),
+                (COPY, 0) if self.view == View::Plugins => {
+                    let p = self.plugin_dir();
+                    std::fs::create_dir_all(&p).map_err(|e| e.to_string())?;
+                    native::open(p.as_os_str())?;
+                }
                 (COPY, 0) => self.copy_value()?,
                 (SAVE, 0) => self.save()?,
                 (CANCEL, 0) => {
@@ -1367,7 +1574,7 @@ impl App {
     fn smoke(&mut self) -> bool {
         set(self.search, "rw 测试");
         self.rebuild();
-        let first = matches!(self.items.first(),Some((_,Action::AI(_,s))) if s=="测试");
+        let first = matches!(self.items.first(),Some((_,Action::Registered(m))) if matches!(m.run,Run::Preset(_)) && m.input=="测试");
         let old = self.settings.presets[1].clone();
         self.conv.clear_for(old);
         self.conv.text = "先前回答".into();
@@ -1386,6 +1593,7 @@ impl Drop for App {
     fn drop(&mut self) {
         unsafe {
             if !self.test {
+                mouse::uninstall();
                 self.tray(false);
                 UnregisterHotKey(self.h, 1);
                 UnregisterHotKey(self.h, 2);

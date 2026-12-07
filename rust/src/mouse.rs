@@ -1,0 +1,173 @@
+use crate::gesture::{Effect, Hold};
+use std::{cell::RefCell, ptr::null_mut, time::Instant};
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{
+        Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
+        },
+        WindowsAndMessaging::*,
+    },
+};
+
+pub const TIMER: usize = 403;
+pub const CAPTURE: u32 = WM_APP + 12;
+pub const RESTORE: u32 = WM_APP + 13;
+struct State {
+    h: HWND,
+    hook: HHOOK,
+    button: u32,
+    ms: u64,
+    start: Instant,
+    hold: Hold,
+    tap_target: usize,
+}
+thread_local! {static MOUSE:RefCell<Option<State>>=const{RefCell::new(None)};}
+fn time(s: &State) -> u64 {
+    s.start.elapsed().as_millis() as u64
+}
+pub fn configure(h: HWND, button: &str, ms: u32) -> Result<(), &'static str> {
+    uninstall();
+    let button = match button.to_ascii_lowercase().as_str() {
+        "off" => return Ok(()),
+        "back" => XBUTTON1 as u32,
+        "forward" => XBUTTON2 as u32,
+        _ => return Err("侧键只能是 Back、Forward 或 Off。"),
+    };
+    let hook = unsafe {
+        SetWindowsHookExW(
+            WH_MOUSE_LL,
+            Some(mouse),
+            GetModuleHandleW(std::ptr::null()),
+            0,
+        )
+    };
+    if hook.is_null() {
+        return Err("侧键监听未注册，仍可使用键盘划词。");
+    }
+    MOUSE.with(|m| {
+        *m.borrow_mut() = Some(State {
+            h,
+            hook,
+            button,
+            ms: ms.clamp(230, 1600) as u64,
+            start: Instant::now(),
+            hold: Hold::default(),
+            tap_target: 0,
+        })
+    });
+    Ok(())
+}
+pub fn uninstall() {
+    if let Some(s) = MOUSE.with(|m| m.borrow_mut().take()) {
+        unsafe {
+            KillTimer(s.h, TIMER);
+            UnhookWindowsHookEx(s.hook);
+        }
+    }
+}
+pub fn on_timer(h: HWND) {
+    let (effect, target, waiting) = MOUSE.with(|m| {
+        m.borrow_mut()
+            .as_mut()
+            .map_or((Effect::Ignore, 0, false), |s| {
+                let now = time(s);
+                let result = s.hold.tick(now, s.ms);
+                (result, s.tap_target, s.hold.waiting())
+            })
+    });
+    unsafe {
+        if effect == Effect::Capture {
+            KillTimer(h, TIMER);
+            if GetForegroundWindow() as usize == target && target != 0 {
+                PostMessageW(h, CAPTURE, target, 0);
+            }
+        } else if waiting {
+            SetTimer(h, TIMER, 10, None);
+        } else {
+            KillTimer(h, TIMER);
+        }
+    }
+}
+pub fn replay(button: u32, target: usize) {
+    if unsafe { GetForegroundWindow() } as usize != target || target == 0 {
+        return;
+    }
+    fn input(button: u32, flags: u32) -> INPUT {
+        INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: button,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }
+    }
+    let keys = [
+        input(button, MOUSEEVENTF_XDOWN),
+        input(button, MOUSEEVENTF_XUP),
+    ];
+    unsafe {
+        let size = std::mem::size_of::<INPUT>() as i32;
+        if SendInput(2, keys.as_ptr(), size) == 1 {
+            SendInput(1, keys.as_ptr().add(1), size);
+        }
+    }
+}
+unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code >= 0 && l != 0 && matches!(w as u32, WM_XBUTTONDOWN | WM_XBUTTONUP) {
+        let e = &*(l as *const MSLLHOOKSTRUCT);
+        if e.flags & LLMHF_INJECTED == 0 {
+            let eaten = MOUSE.with(|state| {
+                let mut state = state.borrow_mut();
+                let Some(s) = state.as_mut() else {
+                    return false;
+                };
+                if (e.mouseData >> 16) != s.button {
+                    return false;
+                }
+                let now = time(s);
+                if w as u32 == WM_XBUTTONDOWN {
+                    match s.hold.down(now) {
+                        Effect::Arm => {
+                            s.tap_target = GetForegroundWindow() as usize;
+                            if SetTimer(s.h, TIMER, s.ms as u32, None) == 0 {
+                                s.hold = Hold::default();
+                                return false;
+                            }
+                            true
+                        }
+                        Effect::Swallow => true,
+                        _ => false,
+                    }
+                } else {
+                    KillTimer(s.h, TIMER);
+                    match s.hold.up(now, s.ms) {
+                        Effect::Replay => {
+                            PostMessageW(s.h, RESTORE, s.button as usize, s.tap_target as isize);
+                            true
+                        }
+                        Effect::Capture => {
+                            if GetForegroundWindow() as usize == s.tap_target && s.tap_target != 0 {
+                                PostMessageW(s.h, CAPTURE, s.tap_target, 0);
+                            }
+                            true
+                        }
+                        Effect::Swallow => true,
+                        _ => false,
+                    }
+                }
+            });
+            if eaten {
+                return 1;
+            }
+        }
+    }
+    CallNextHookEx(null_mut(), code, w, l)
+}

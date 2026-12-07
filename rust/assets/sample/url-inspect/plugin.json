@@ -1,0 +1,20 @@
+{
+  "ApiVersion": 1,
+  "Id": "example.url-inspect",
+  "Name": "网址拆解（示例）",
+  "Version": "1.0.0",
+  "Description": "只在本地解析网址，不打开网页或联网。",
+  "Actions": [
+    {
+      "Id": "inspect",
+      "Title": "拆解网址",
+      "Surfaces": ["Launcher", "Selection"],
+      "Match": [
+        {"Kind":"Keyword","Value":"url","Surfaces":["Launcher"]},
+        {"Kind":"Url"},
+        {"Kind":"Regex","Value":"(?i)^(?:链接|link)[:：]\\s*(https?://\\S+)\\s*$","Capture":1}
+      ],
+      "Run": {"Kind":"Process","Path":"url-inspect.exe"}
+    }
+  ]
+}

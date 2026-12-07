@@ -3,10 +3,16 @@
 mod app;
 #[cfg(any(windows, test))]
 mod core;
+#[cfg(any(windows, test))]
+mod gesture;
+#[cfg(windows)]
+mod mouse;
 #[cfg(windows)]
 mod native;
 #[cfg(windows)]
 mod network;
+#[cfg(any(windows, test))]
+mod plugins;
 #[cfg(windows)]
 fn main() {
     if std::env::args().any(|a| a == "--smoke-test") {

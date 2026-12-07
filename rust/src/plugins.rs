@@ -1,0 +1,720 @@
+use crate::core::{self, Preset, Res, Settings, Shortcut};
+use regex::{Regex, RegexBuilder};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashSet},
+    io::Read,
+    path::{Component, Path, PathBuf},
+};
+
+const MANIFEST_MAX: u64 = 128 * 1024;
+pub const ANYWHERE: &str = "qingdock.anywhere";
+pub const SHORTCUTS: &str = "qingdock.shortcuts";
+const BUILTIN_ANYWHERE: &str = include_str!("../assets/builtin/anywhere.json");
+const BUILTIN_SHORTCUTS: &str = include_str!("../assets/builtin/shortcuts.json");
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
+pub enum Surface {
+    Launcher,
+    Selection,
+}
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+struct Manifest {
+    api_version: u32,
+    id: String,
+    name: String,
+    version: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    actions: Vec<ActionDef>,
+}
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+struct ActionDef {
+    id: String,
+    title: String,
+    surfaces: Vec<Surface>,
+    #[serde(rename = "Match")]
+    matchers: Vec<RuleDef>,
+    run: RunDef,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub struct RuleDef {
+    kind: RuleKind,
+    #[serde(default)]
+    value: Option<String>,
+    #[serde(default)]
+    capture: Option<usize>,
+    #[serde(default)]
+    surfaces: Option<Vec<Surface>>,
+}
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+enum RuleKind {
+    Keyword,
+    Regex,
+    Url,
+    AnyText,
+}
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "Kind", rename_all_fields = "PascalCase", deny_unknown_fields)]
+enum RunDef {
+    Process {
+        path: String,
+        #[serde(default)]
+        args: Vec<String>,
+    },
+}
+#[derive(Clone, Debug)]
+pub enum Run {
+    System,
+    Translation,
+    Preset(Preset),
+    Shortcut(Shortcut),
+    External {
+        plugin: String,
+        root: PathBuf,
+        action: String,
+        path: PathBuf,
+        args: Vec<String>,
+    },
+}
+#[derive(Clone)]
+enum Rule {
+    Keyword(String),
+    Regex(Regex, Option<usize>),
+    Url,
+    Any,
+    Featured,
+}
+#[derive(Clone)]
+struct Entry {
+    plugin: String,
+    title: String,
+    surfaces: Vec<Surface>,
+    rules: Vec<(Rule, Option<Vec<Surface>>)>,
+    run: Run,
+}
+#[derive(Clone, Debug)]
+pub struct Package {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub default_on: bool,
+    pub enabled: bool,
+    pub problem: Option<String>,
+    pub root: Option<PathBuf>,
+}
+#[derive(Default)]
+pub struct Registry {
+    pub packages: Vec<Package>,
+    entries: Vec<Entry>,
+    pub errors: Vec<String>,
+    state: BTreeMap<String, bool>,
+}
+#[derive(Debug, Clone)]
+pub struct Match {
+    pub title: String,
+    pub plugin: String,
+    pub score: i32,
+    pub input: String,
+    pub run: Run,
+    pub surface: Surface,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Invocation<'a> {
+    pub api_version: u32,
+    pub action: &'a str,
+    pub surface: Surface,
+    pub text: &'a str,
+}
+
+fn ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 80
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+}
+fn read(path: &Path) -> Res<String> {
+    let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut raw = vec![];
+    f.take(MANIFEST_MAX + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| e.to_string())?;
+    if raw.len() as u64 > MANIFEST_MAX {
+        return Err("清单超过 128 KiB。".into());
+    }
+    String::from_utf8(raw).map_err(|_| "清单必须是 UTF-8。".into())
+}
+fn manifest(raw: &str) -> Res<Manifest> {
+    let m: Manifest =
+        serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
+    if m.api_version != 1
+        || !ident(&m.id)
+        || m.name.trim().is_empty()
+        || m.name.len() > 180
+        || m.version.trim().is_empty()
+        || m.actions.len() > 64
+    {
+        return Err("插件 ID / 名称 / API 版本不符合规范。".into());
+    }
+    Ok(m)
+}
+fn relative(raw: &str) -> Res<PathBuf> {
+    if raw.is_empty()
+        || raw.contains(':')
+        || raw.contains('\0')
+        || raw.contains('\\')
+        || raw.starts_with('/')
+        || raw
+            .split('/')
+            .any(|p| p.is_empty() || p == "." || p == "..")
+    {
+        return Err("插件程序必须在自己的目录内，并使用 / 分隔的相对路径。".into());
+    }
+    let p = PathBuf::from(raw);
+    if p.components().any(|x| !matches!(x, Component::Normal(_))) {
+        return Err("插件程序路径无效。".into());
+    }
+    if !matches!(
+        p.extension()
+            .and_then(|v| v.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("exe" | "ps1")
+    ) {
+        return Err("插件程序必须是本地 .exe 或 .ps1。".into());
+    }
+    Ok(p)
+}
+fn compile_rule(r: &RuleDef) -> Res<Rule> {
+    let rule = match r.kind {
+        RuleKind::Keyword => {
+            let val = r
+                .value
+                .as_deref()
+                .filter(|k| {
+                    !k.is_empty()
+                        && k.len() <= 80
+                        && !k.chars().any(|c| c.is_whitespace() || c == '>')
+                })
+                .ok_or("关键字不合法。")?;
+            Rule::Keyword(val.to_owned())
+        }
+        RuleKind::Regex => {
+            let p = r
+                .value
+                .as_deref()
+                .filter(|x| !x.is_empty() && x.len() <= 1024)
+                .ok_or("正则表达式为空或超过上限。")?;
+            let exp = RegexBuilder::new(p)
+                .size_limit(256 * 1024)
+                .dfa_size_limit(128 * 1024)
+                .build()
+                .map_err(|e| e.to_string())?;
+            if exp.is_match("") || r.capture.is_some_and(|i| i >= exp.captures_len()) {
+                return Err("正则不能匹配空输入，捕获组也必须存在。".into());
+            }
+            Rule::Regex(exp, r.capture)
+        }
+        RuleKind::Url => Rule::Url,
+        RuleKind::AnyText => Rule::Any,
+    };
+
+    Ok(rule)
+}
+fn entry(a: &ActionDef, id: &str, root: &Path) -> Res<Entry> {
+    if !ident(&a.id)
+        || a.title.trim().is_empty()
+        || a.title.len() > 180
+        || a.surfaces.is_empty()
+        || a.matchers.is_empty()
+        || a.matchers.len() > 12
+    {
+        return Err("动作需要有效 ID、名称、入口和匹配规则。".into());
+    }
+    let mut rules = vec![];
+    for r in &a.matchers {
+        let rule = compile_rule(r)?;
+        rules.push((rule, r.surfaces.clone()));
+    }
+    let RunDef::Process { path, args } = &a.run;
+    if args.len() > 32 || args.iter().any(|a| a.len() > 2048 || a.contains('\0')) {
+        return Err("静态参数过多或不合法。".into());
+    }
+    Ok(Entry {
+        plugin: id.into(),
+        title: a.title.clone(),
+        surfaces: a.surfaces.clone(),
+        rules,
+        run: Run::External {
+            plugin: id.into(),
+            root: root.to_path_buf(),
+            action: a.id.clone(),
+            path: relative(path)?,
+            args: args.clone(),
+        },
+    })
+}
+fn builtin_entry(plugin: &str, title: String, keyword: &str, run: Run, featured: bool) -> Entry {
+    let mut rules = vec![
+        (Rule::Keyword(keyword.into()), Some(vec![Surface::Launcher])),
+        (Rule::Any, Some(vec![Surface::Selection])),
+    ];
+    if featured {
+        rules.push((Rule::Featured, Some(vec![Surface::Launcher])));
+    }
+    Entry {
+        plugin: plugin.into(),
+        title,
+        surfaces: vec![Surface::Launcher, Surface::Selection],
+        rules,
+        run,
+    }
+}
+
+impl Registry {
+    pub fn load(settings: &Settings, app_dir: &Path, user_dir: &Path) -> Self {
+        let mut s = Self::default();
+        let state = user_dir.join("plugins-enabled.json");
+        if state.is_file() {
+            match read(&state).and_then(|v| {
+                serde_json::from_str::<BTreeMap<String, bool>>(&v).map_err(|e| e.to_string())
+            }) {
+                Ok(v) => s.state = v,
+                Err(e) => s.errors.push(format!("插件启停配置未采用：{e}")),
+            }
+        }
+        for raw in [BUILTIN_ANYWHERE, BUILTIN_SHORTCUTS] {
+            let m = manifest(raw).expect("bundled plugin manifest");
+            s.package(&m, None, true);
+        }
+        s.entries.push(Entry {
+            plugin: String::new(),
+            title: "系统资源速览".into(),
+            surfaces: vec![Surface::Launcher],
+            rules: vec![(Rule::Keyword("sys".into()), None), (Rule::Featured, None)],
+            run: Run::System,
+        });
+        if s.enabled(ANYWHERE) {
+            s.entries.push(Entry {
+                plugin: ANYWHERE.into(),
+                title: format!("翻译 → {}", settings.target_language),
+                surfaces: vec![Surface::Selection],
+                rules: vec![(Rule::Any, None)],
+                run: Run::Translation,
+            });
+            for p in &settings.presets {
+                s.entries.push(builtin_entry(
+                    ANYWHERE,
+                    p.name.clone(),
+                    &p.keyword,
+                    Run::Preset(p.clone()),
+                    true,
+                ));
+            }
+        }
+        if s.enabled(SHORTCUTS) {
+            for v in &settings.shortcuts {
+                let mut item = builtin_entry(
+                    SHORTCUTS,
+                    v.name.clone(),
+                    &v.keyword,
+                    Run::Shortcut(v.clone()),
+                    true,
+                );
+                if v.matchers.iter().any(|r| {
+                    r.surfaces
+                        .as_ref()
+                        .is_none_or(|x| x.contains(&Surface::Selection))
+                }) {
+                    item.rules.retain(|(r, _)| !matches!(r, Rule::Any));
+                }
+                for rule in v.matchers.iter().take(12) {
+                    match compile_rule(rule) {
+                        Ok(r) => item.rules.push((r, rule.surfaces.clone())),
+                        Err(e) => s.errors.push(format!("快捷指令 {}：{e}", v.name)),
+                    }
+                }
+                s.entries.push(item);
+            }
+        }
+        let mut roots = vec![user_dir.join("plugins"), app_dir.join("bundled-plugins")];
+        if roots[0] == roots[1] {
+            roots.pop();
+        }
+        let mut seen: HashSet<String> = s.packages.iter().map(|p| p.id.clone()).collect();
+        for root in roots {
+            let Ok(read) = std::fs::read_dir(&root) else {
+                continue;
+            };
+            let mut sorted: Vec<_> = read
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()))
+                .take(128)
+                .collect();
+            sorted.sort_by_key(|e| e.file_name());
+            for item in sorted {
+                if s.packages.len() >= 128 {
+                    break;
+                }
+                let root = item.path();
+                let file = root.join("plugin.json");
+                if !file
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+                {
+                    continue;
+                }
+                let m = match read_manifest(&file) {
+                    Ok(v) if !seen.contains(&v.id) && !v.id.starts_with("qingdock.") => v,
+                    Ok(_) => {
+                        s.errors.push(format!(
+                            "{}：插件 ID 重复或使用了保留前缀。",
+                            item.file_name().to_string_lossy()
+                        ));
+                        continue;
+                    }
+                    Err(e) => {
+                        s.errors
+                            .push(format!("{}：{e}", item.file_name().to_string_lossy()));
+                        continue;
+                    }
+                };
+                seen.insert(m.id.clone());
+                s.package(&m, Some(root.clone()), false);
+                if !s.enabled(&m.id) {
+                    continue;
+                }
+                let actions = (|| -> Res<Vec<Entry>> {
+                    if m.actions.is_empty() {
+                        return Err("没有声明动作。".into());
+                    }
+                    if s.entries.len().saturating_add(m.actions.len()) > 256 {
+                        return Err("启用的插件动作总数超过上限。".into());
+                    }
+                    let mut ids = HashSet::new();
+                    let mut out = vec![];
+                    for a in &m.actions {
+                        if !ids.insert(&a.id) {
+                            return Err("插件动作 ID 重复。".into());
+                        }
+                        out.push(entry(a, &m.id, &root)?);
+                    }
+                    Ok(out)
+                })();
+                match actions {
+                    Ok(v) => s.entries.extend(v),
+                    Err(e) => {
+                        s.errors.push(format!("{}：{e}", m.name));
+                        if let Some(row) = s.packages.last_mut() {
+                            row.problem = Some(e);
+                        }
+                    }
+                }
+            }
+        }
+        s
+    }
+    fn package(&mut self, m: &Manifest, root: Option<PathBuf>, default_on: bool) {
+        self.packages.push(Package {
+            id: m.id.clone(),
+            name: m.name.clone(),
+            version: m.version.clone(),
+            description: m.description.clone(),
+            default_on,
+            enabled: self.state.get(&m.id).copied().unwrap_or(default_on),
+            root,
+            problem: None,
+        });
+    }
+    pub fn toggled_json(&self, id: &str) -> Res<String> {
+        let p = self
+            .packages
+            .iter()
+            .find(|p| p.id == id)
+            .ok_or("找不到插件。")?;
+        let mut state = self.state.clone();
+        if !p.enabled == p.default_on {
+            state.remove(id);
+        } else {
+            state.insert(id.into(), !p.enabled);
+        }
+        serde_json::to_string_pretty(&state).map_err(|e| e.to_string())
+    }
+    pub fn enabled(&self, id: &str) -> bool {
+        self.packages.iter().any(|p| p.id == id && p.enabled)
+    }
+    pub fn query(&self, surface: Surface, text: &str, command_only: bool) -> Vec<Match> {
+        if text.len() > 64 * 1024 {
+            return vec![];
+        }
+        let t = text.trim();
+        let (head, tail) = core::split_command(t);
+        let mut result = vec![];
+        for a in &self.entries {
+            if !a.surfaces.contains(&surface) || (command_only && a.plugin.is_empty()) {
+                continue;
+            }
+            let mut best: Option<(i32, &str)> = None;
+            for (r, only) in &a.rules {
+                if only.as_ref().is_some_and(|v| !v.contains(&surface)) {
+                    continue;
+                }
+                let res = match r {
+                    Rule::Keyword(k) if !head.is_empty() && head.eq_ignore_ascii_case(k) => {
+                        Some((160, tail))
+                    }
+                    Rule::Keyword(k) if !head.is_empty() && tail.is_empty() => {
+                        let a = core::rank(k, head).max(core::rank(&a.title, head));
+                        (a >= 0).then_some((a, ""))
+                    }
+                    Rule::Regex(p, g) if !t.is_empty() => p.captures(t).and_then(|v| {
+                        if let Some(i) = g {
+                            v.get(*i)
+                                .filter(|x| !x.as_str().trim().is_empty())
+                                .map(|x| (130, x.as_str()))
+                        } else {
+                            Some((130, t))
+                        }
+                    }),
+                    Rule::Url if !t.is_empty() && !t.chars().any(char::is_whitespace) => {
+                        url::Url::parse(t)
+                            .ok()
+                            .filter(|u| {
+                                matches!(u.scheme(), "http" | "https") && u.host().is_some()
+                            })
+                            .map(|_| (135, t))
+                    }
+                    Rule::Any if !t.is_empty() => Some((
+                        if surface == Surface::Selection {
+                            65
+                        } else {
+                            25
+                        },
+                        t,
+                    )),
+                    Rule::Featured if t.is_empty() => {
+                        Some((if command_only { 65 } else { 30 }, ""))
+                    }
+                    _ => None,
+                };
+                if let Some(hit) = res {
+                    if best.is_none_or(|x| x.0 < hit.0) {
+                        best = Some(hit);
+                    }
+                }
+            }
+            if let Some((score, input)) = best {
+                result.push(Match {
+                    score: if matches!(a.run, Run::Translation) {
+                        score + 42
+                    } else {
+                        score
+                    },
+                    title: a.title.clone(),
+                    plugin: a.plugin.clone(),
+                    input: input.into(),
+                    run: a.run.clone(),
+                    surface,
+                });
+            }
+        }
+        result.sort_by_key(|m| std::cmp::Reverse(m.score));
+        result
+    }
+}
+fn read_manifest(path: &Path) -> Res<Manifest> {
+    manifest(&read(path)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> (PathBuf, Registry) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static ID: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "qingdock-plugin-test-{}-{}",
+            std::process::id(),
+            ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(root.join("plugins/sample")).unwrap();
+        std::fs::write(
+            root.join("plugins/sample/plugin.json"),
+            include_str!("../assets/sample/url-inspect/plugin.json"),
+        )
+        .unwrap();
+        let r = Registry::load(&Settings::default(), &root, &root);
+        (root, r)
+    }
+    #[test]
+    fn installed_plugin_is_disabled_and_only_matches_when_enabled() {
+        let (p, r) = fixture();
+        assert!(!r.enabled("example.url-inspect"));
+        assert!(r
+            .query(Surface::Launcher, "https://example.com", false)
+            .is_empty());
+        std::fs::write(
+            p.join("plugins-enabled.json"),
+            r.toggled_json("example.url-inspect").unwrap(),
+        )
+        .unwrap();
+        let r = Registry::load(&Settings::default(), &p, &p);
+        assert!(r.enabled("example.url-inspect"));
+        for (surface, text, expected) in [
+            (
+                Surface::Launcher,
+                "url https://example.com",
+                "https://example.com",
+            ),
+            (
+                Surface::Launcher,
+                "https://example.com",
+                "https://example.com",
+            ),
+            (
+                Surface::Selection,
+                "链接：https://example.com",
+                "https://example.com",
+            ),
+        ] {
+            let matches = r.query(surface, text, false);
+            let m = matches
+                .iter()
+                .find(|m| matches!(m.run, Run::External { .. }))
+                .unwrap();
+            if let Run::External {
+                plugin,
+                root,
+                action,
+                path,
+                args,
+            } = &m.run
+            {
+                assert_eq!(plugin, "example.url-inspect");
+                assert!(root.ends_with("sample"));
+                assert_eq!(action, "inspect");
+                assert_eq!(path, Path::new("url-inspect.exe"));
+                assert!(args.is_empty());
+            }
+            assert_eq!(m.input, expected);
+            assert_eq!(m.surface, surface);
+        }
+        assert!(!r
+            .query(Surface::Launcher, "prefix url https://example.com", false)
+            .iter()
+            .any(|x| matches!(x.run, Run::External { .. })));
+        std::fs::remove_dir_all(p).unwrap();
+    }
+    #[test]
+    fn legacy_adapters_share_search_and_selection() {
+        let (p, r) = fixture();
+        let first = r.query(Surface::Launcher, "rw   片段", false).remove(0);
+        assert!(matches!(&first.run, Run::Preset(p) if p.keyword=="rw"));
+        assert_eq!(first.input, "片段");
+        let results = r.query(Surface::Selection, "选中的文本", false);
+        assert!(results.iter().any(|x| x.plugin == SHORTCUTS
+            && x.input == "选中的文本"
+            && matches!(&x.run,Run::Shortcut(s) if s.keyword=="echo")));
+        assert_eq!(results[0].title, "翻译 → zh-CN");
+        assert!(r
+            .packages
+            .iter()
+            .filter(|p| p.root.is_none())
+            .all(|p| !p.version.is_empty() && !p.description.is_empty()));
+        std::fs::write(
+            p.join("plugins-enabled.json"),
+            r.toggled_json(ANYWHERE).unwrap(),
+        )
+        .unwrap();
+        let r = Registry::load(&Settings::default(), &p, &p);
+        assert!(r.query(Surface::Launcher, "rw 片段", false).is_empty());
+        std::fs::remove_dir_all(p).unwrap();
+    }
+    #[test]
+    fn reject_escape_and_bad_regex() {
+        for v in [
+            "../bad.exe",
+            "../x/b.exe",
+            "/tmp/x.exe",
+            "C:/win.exe",
+            "foo\\bar.exe",
+            "./x.exe",
+            "x/../../app.exe",
+            "x.js",
+        ] {
+            assert!(relative(v).is_err(), "{v}");
+        }
+        let m = manifest(include_str!("../assets/sample/url-inspect/plugin.json")).unwrap();
+        let action = &mut m.actions[0].clone();
+        action.matchers[2].capture = Some(999);
+        assert!(entry(action, &m.id, Path::new(".")).is_err());
+    }
+    #[test]
+    fn user_shortcut_can_match_a_capture_without_its_keyword() {
+        let (p, _) = fixture();
+        let settings=Settings::parse(r#"{"Shortcuts":[{"Name":"链接存档","Keyword":"archive","Path":"archive.ps1","UseInput":true,"Match":[{"Kind":"Regex","Value":"^链接：(.+)$","Capture":1},{"Kind":"Url"}]}]}"#).unwrap();
+        let registry = Registry::load(&settings, &p, &p);
+        for surface in [Surface::Selection, Surface::Launcher] {
+            let m = registry
+                .query(surface, "链接：https://example.com", false)
+                .into_iter()
+                .find(|m| m.plugin == SHORTCUTS)
+                .unwrap();
+            assert_eq!(m.input, "https://example.com");
+            assert!(matches!(m.run, Run::Shortcut(_)));
+            assert!(!registry
+                .query(surface, "no match", false)
+                .iter()
+                .any(|m| m.plugin == SHORTCUTS));
+        }
+        assert!(registry.packages.iter().any(|p| p.name == "快捷指令"));
+        std::fs::remove_dir_all(p).unwrap();
+    }
+    #[test]
+    fn invalid_enabled_package_is_reported_but_can_be_turned_off() {
+        let (p, r) = fixture();
+        let file = p.join("plugins/sample/plugin.json");
+        let malformed = std::fs::read_to_string(&file)
+            .unwrap()
+            .replace("url-inspect.exe", "../url-inspect.exe");
+        std::fs::write(file, malformed).unwrap();
+        std::fs::write(
+            p.join("plugins-enabled.json"),
+            r.toggled_json("example.url-inspect").unwrap(),
+        )
+        .unwrap();
+        let r = Registry::load(&Settings::default(), &p, &p);
+        assert!(r
+            .packages
+            .iter()
+            .find(|p| p.id == "example.url-inspect")
+            .and_then(|p| p.problem.as_ref())
+            .is_some());
+        assert!(!r
+            .query(Surface::Launcher, "https://example.com", false)
+            .iter()
+            .any(|p| matches!(p.run, Run::External { .. })));
+        assert_eq!(r.toggled_json("example.url-inspect").unwrap(), "{}");
+        std::fs::remove_dir_all(p).unwrap();
+    }
+    #[test]
+    fn invocation_json_keeps_text_as_data() {
+        let j = serde_json::to_value(Invocation {
+            api_version: 1,
+            action: "inspect",
+            surface: Surface::Selection,
+            text: "hello\n; 'test'",
+        })
+        .unwrap();
+        assert_eq!(j["Text"], "hello\n; 'test'");
+        assert_eq!(j["Surface"], "Selection");
+    }
+}

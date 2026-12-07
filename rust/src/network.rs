@@ -75,7 +75,7 @@ pub fn ask(
         path.push_str(q);
     }
     let https = url.scheme() == "https";
-    let agent = wide("QingDock/0.2");
+    let agent = wide(concat!("QingDock/", env!("CARGO_PKG_VERSION")));
     let host = wide(&host);
     let path = wide(&path);
     let method = wide("POST");

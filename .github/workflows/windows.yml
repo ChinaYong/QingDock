@@ -17,7 +17,7 @@ jobs:
       - name: Run core and WinHTTP contract tests
         run: cargo test --locked --manifest-path rust/Cargo.toml
       - name: Build release
-        run: cargo build --locked --release --manifest-path rust/Cargo.toml
+        run: cargo build --locked --release --bins --examples --manifest-path rust/Cargo.toml
       - name: Smoke-test native window and selection state
         shell: pwsh
         run: |
@@ -28,13 +28,23 @@ jobs:
             throw 'QingDock smoke test timed out'
           }
           if ($p.ExitCode -ne 0) { throw "QingDock smoke test failed: $($p.ExitCode)" }
+      - name: Verify bundled external plugin
+        shell: pwsh
+        run: |
+          $inputJson = '{"ApiVersion":1,"Action":"inspect","Surface":"Selection","Text":"https://example.com/path?x=1"}'
+          $result = $inputJson | & 'rust/target/release/examples/url-inspect.exe'
+          if ($LASTEXITCODE -ne 0 -or ($result -join ' ') -notmatch 'example\.com' -or ($result -join ' ') -notmatch '/path') {
+            throw 'External plugin returned an incorrect result'
+          }
       - name: Package portable build
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Path dist/QingDock,dist/QingDock/examples -Force
+          New-Item -ItemType Directory -Path dist/QingDock,dist/QingDock/examples,dist/QingDock/docs,dist/QingDock/bundled-plugins/url-inspect -Force
           Copy-Item rust/target/release/qingdock.exe dist/QingDock/QingDock.exe
           Copy-Item src/QingDock/qingdock.ico,README.md dist/QingDock/
           Copy-Item examples/read-selection.ps1 dist/QingDock/examples/
+          Copy-Item docs/plugin-api.md dist/QingDock/docs/
+          Copy-Item rust/assets/sample/url-inspect/plugin.json,rust/target/release/examples/url-inspect.exe dist/QingDock/bundled-plugins/url-inspect/
           New-Item -ItemType File -Path dist/QingDock/portable.flag
           Compress-Archive -Path dist/QingDock -DestinationPath dist/QingDock-win-x64.zip
           Get-FileHash dist/QingDock-win-x64.zip | Format-List

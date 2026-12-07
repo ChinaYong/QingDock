@@ -1,0 +1,83 @@
+# 轻坞插件 API v1
+
+轻坞分为三层：
+
+1. **宿主**：开始菜单启动、托盘、热键和鼠标手势、取词、统一列表、结果区与授权提示。
+2. **动作注册表**：决定动作在哪个入口出现、怎样匹配、向处理程序传什么，以及插件是否启用。启动器和超级面板使用同一注册表，仅 `Surface` 不同。
+3. **处理程序**：用户执行动作时才调用。内置 AI Anywhere 与快捷指令使用宿主内置适配器；外部插件是一个短生命周期进程，增加一个插件不需要改动或重新编译宿主。
+
+## 放置目录
+
+在「插件 → 打开插件目录」中建立子目录，放置 `plugin.json` 和本地程序。示例包在便携目录的 `bundled-plugins/url-inspect`，与用户的插件目录分开。重载后插件会出现，新装插件默认停用。启用只读取清单、编译匹配规则并登记动作，不启动程序、不调用插件发现接口。首次启用和每次执行外部程序都有确认。可以随时停用；停用后的动作不参与匹配。
+
+插件以当前 Windows 用户权限运行，**不是沙箱**。宿主不会把 API 密钥作为请求字段传给插件，并剥离当前配置列出的密钥环境变量；这不是系统级隔离，无法阻止同一用户权限的程序访问本机资源。不要启用来源不明的插件。本版本没有插件市场、自动更新或对 uTools 插件的兼容。
+
+## 清单
+
+```json
+{
+  "ApiVersion": 1,
+  "Id": "example.url-inspect",
+  "Name": "网址拆解",
+  "Version": "1.0.0",
+  "Description": "本地解析网址，不打开网页。",
+  "Actions": [
+    {
+      "Id": "inspect",
+      "Title": "拆解网址",
+      "Surfaces": ["Launcher", "Selection"],
+      "Match": [
+        {"Kind": "Keyword", "Value": "url", "Surfaces": ["Launcher"]},
+        {"Kind": "Url"},
+        {"Kind": "Regex", "Value": "(?i)^(?:链接|link)[:：]\\s*(https?://\\S+)\\s*$", "Capture": 1}
+      ],
+      "Run": {"Kind":"Process", "Path":"url-inspect.exe", "Args":[]}
+    }
+  ]
+}
+```
+
+插件 ID 全局唯一，`qingdock.` 为内置保留前缀；动作 ID 在本包内唯一。`Run.Path` 必须是自身目录中的相对路径，用 `/` 分隔，禁止上级路径和越界链接。程序可用任何能生成 Windows EXE 的语言，也可用本地 PS1。宿主按 Windows 自己的 PowerShell 执行策略运行它，不会提权或改变策略。
+
+### 匹配和输入
+
+| 匹配类型 | 举例 | 传入文本 |
+| --- | --- | --- |
+| `Keyword` | `url https://example.com` | 精确匹配首个词后传入剩余内容；部分匹配只展示该候选 |
+| `Regex` | `链接：https://example.com` | 默认传入整段；设置 `Capture:1` 传入第 1 捕获组 |
+| `Url` | `https://example.com` | 只匹配整个有效 HTTP(S) URL |
+| `AnyText` | `任意非空文本` | 全文，优先级低于特定匹配 |
+
+每条规则可指定自己的入口，且仍受动作的 `Surfaces` 限制。一个动作有多条规则时，选优先级最高的匹配。启动器输入大于号 `>` 可只检索插件动作。超级面板编辑文本只会重新匹配，不会自动执行外部动作。
+
+### 进程协议
+
+宿主向标准输入发送一个 UTF-8 JSON 对象，并关闭 stdin。这里的内容是数据，不会插入进程命令行或变成脚本：
+
+```json
+{"ApiVersion":1,"Action":"inspect","Surface":"Selection","Text":"https://example.com/path"}
+```
+
+插件将待展示文本写到 UTF-8 stdout；错误写到 stderr 并返回非零退出码。宿主把输出放在「指令输出」页并附退出码。保护上限：清单 128 KiB、单包至多 64 个动作、每个动作至多 12 条规则、启用动作总量受限、输出分流有长度上限。运行最多 60 秒；取消会终止直接启动的子进程，不能保证它另行创建的进程退出。
+
+可参考 [示例清单](../rust/assets/sample/url-inspect/plugin.json) 和 [Rust 示例实现](../rust/examples/url-inspect.rs)。
+
+## 从原来的快捷指令升级
+
+现有 `config.json` 继续可用。快捷指令无需改成独立插件包也能添加 `Match`。例如：
+
+```json
+{
+  "Name": "链接存档",
+  "Keyword": "archive",
+  "Path": "scripts/archive.ps1",
+  "UseInput": true,
+  "Confirm": true,
+  "Match": [
+    {"Kind":"Url"},
+    {"Kind":"Regex","Value":"^链接：(.+)$","Capture":1}
+  ]
+}
+```
+
+设置了适用于超级面板的条件后，快捷指令不会再在所有选区出现；仍可以通过启动器的 `archive 内容` 主动调用。快捷指令沿用现有 `QINGDOCK_INPUT` 环境变量；独立插件用 stdin JSON，两者不会把输入拼进指令代码。

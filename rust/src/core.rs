@@ -71,6 +71,8 @@ pub struct Shortcut {
     pub use_input: bool,
     #[serde(default = "yes")]
     pub confirm: bool,
+    #[serde(default, rename = "Match")]
+    pub matchers: Vec<crate::plugins::RuleDef>,
 }
 fn null_vec<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     Ok(Option::<Vec<String>>::deserialize(d)?.unwrap_or_default())
@@ -84,6 +86,8 @@ pub struct Settings {
     pub launcher_hotkey: String,
     pub selection_hotkey: String,
     pub clipboard_fallback: bool,
+    pub mouse_side_button: String,
+    pub mouse_hold_ms: u32,
     pub auto_translate: bool,
     pub allow_remote_auto_translate: bool,
     pub translation_provider: String,
@@ -98,6 +102,8 @@ impl Default for Settings {
             launcher_hotkey: "Ctrl+Shift+Space".into(),
             selection_hotkey: "Ctrl+Alt+Q".into(),
             clipboard_fallback: true,
+            mouse_side_button: "Back".into(),
+            mouse_hold_ms: 420,
             auto_translate: true,
             allow_remote_auto_translate: false,
             translation_provider: "local".into(),
@@ -138,6 +144,7 @@ impl Default for Settings {
                 args: vec![],
                 use_input: true,
                 confirm: true,
+                matchers: vec![],
             }],
         }
     }

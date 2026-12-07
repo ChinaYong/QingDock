@@ -1,7 +1,7 @@
 use crate::core::{self, Res, Shortcut};
 use std::{
     ffi::{c_void, OsStr},
-    io::{self, Read},
+    io::{self, Read, Write},
     os::windows::{ffi::OsStrExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -198,6 +198,61 @@ fn read_limited(mut r: impl Read) -> io::Result<String> {
     Ok(s)
 }
 pub fn script(s: &Shortcut, p: &Path, input: &str, stop: &AtomicBool) -> Res<String> {
+    execute(p, &s.args, s.use_input.then_some(input), None, &[], stop)
+}
+pub fn save_plugin_state(root: &Path, value: &str) -> Res<()> {
+    use std::fs::OpenOptions;
+    let stage = root.join(format!("plugins-enabled.{}.tmp", std::process::id()));
+    let final_path = root.join("plugins-enabled.json");
+    {
+        let mut handle = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&stage)
+            .map_err(|e| e.to_string())?;
+        if let Err(e) = handle
+            .write_all(value.as_bytes())
+            .and_then(|_| handle.sync_all())
+        {
+            drop(handle);
+            let _ = std::fs::remove_file(&stage);
+            return Err(e.to_string());
+        }
+    }
+    if let Err(e) = std::fs::rename(&stage, &final_path) {
+        let _ = std::fs::remove_file(&stage);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+pub fn plugin_program(root: &Path, path: &Path) -> Res<PathBuf> {
+    let base = root.canonicalize().map_err(|_| "找不到插件目录。")?;
+    let full = root
+        .join(path)
+        .canonicalize()
+        .map_err(|_| "找不到插件的可执行文件。")?;
+    if !full.starts_with(&base) || !full.is_file() {
+        return Err("插件程序必须在自己的目录内。".into());
+    }
+    if !matches!(
+        full.extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("exe" | "ps1")
+    ) {
+        return Err("插件程序的实际路径不是支持的 EXE 或 PS1。".into());
+    }
+    Ok(full)
+}
+pub fn execute(
+    p: &Path,
+    args: &[String],
+    env_input: Option<&str>,
+    stdin: Option<Vec<u8>>,
+    secret_env: &[String],
+    stop: &AtomicBool,
+) -> Res<String> {
     let ps = p
         .extension()
         .and_then(|s| s.to_str())
@@ -213,20 +268,32 @@ pub fn script(s: &Shortcut, p: &Path, input: &str, stop: &AtomicBool) -> Res<Str
     } else {
         Command::new(p)
     };
-    if s.use_input {
-        cmd.env("QINGDOCK_INPUT", input);
+    for key in secret_env {
+        cmd.env_remove(key);
+    }
+    if let Some(v) = env_input {
+        cmd.env("QINGDOCK_INPUT", v);
     } else {
         cmd.env_remove("QINGDOCK_INPUT");
     }
     let mut child = cmd
-        .args(&s.args)
+        .args(args)
         .current_dir(p.parent().ok_or("指令无父目录。")?)
-        .stdin(Stdio::null())
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .creation_flags(0x08000000)
         .spawn()
         .map_err(|e| format!("无法启动指令：{e}"))?;
+    if let (Some(mut pipe), Some(data)) = (child.stdin.take(), stdin) {
+        thread::spawn(move || {
+            let _ = pipe.write_all(&data);
+        });
+    }
     let (tx, rx) = mpsc::channel();
     let out = child.stdout.take().unwrap();
     let err = child.stderr.take().unwrap();
@@ -549,4 +616,37 @@ pub fn selection(source_id: usize, owner_id: usize, fallback: bool) -> Res<Strin
         }
     }
     Err("没有复制到文本，可手动复制粘贴。".into())
+}
+
+#[cfg(test)]
+mod plugin_process_tests {
+    use super::*;
+    #[test]
+    fn plugin_process_receives_utf8_json_via_stdin() {
+        let ps = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        let input =
+            r#"{"ApiVersion":1,"Action":"fixture","Surface":"Selection","Text":"中文; $literal"}"#
+                .as_bytes()
+                .to_vec();
+        let code = "[Console]::InputEncoding=[Text.UTF8Encoding]::new($false); [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); [Console]::Write([Console]::In.ReadToEnd())";
+        let result = execute(
+            &ps,
+            &[
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                code.into(),
+            ],
+            None,
+            Some(input),
+            &[],
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(
+            result.contains("\"Action\":\"fixture\"") && result.contains("中文; $literal"),
+            "{result}"
+        );
+    }
 }
