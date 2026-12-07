@@ -93,3 +93,8 @@ Windows CI #7 未通过：含空格路径的批处理在到达脚本前被手工
 
 - L1/P1：保存新热键前先登记所有新组合；被其他窗口占用或配置保存失败时，撤销本次临时登记，保留原组合。两个现有组合互换不需释放重抢。Windows 测试用第二个原生窗口占用一组，验证回滚、互换，以及保存失败不会留下临时热键。手动改 JSON 后重载失败也保留当前已生效配置，但不会替用户重写其手改的文件。[Win32 热键](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-registerhotkey)
 - L1：Explorer 通知任务栏重新创建时重加托盘图标，不重启应用、不轮询。手动实机验收可在任务管理器重启「Windows 资源管理器」后观察图标是否恢复；CI 不重启用户会话。[任务栏创建通知](https://learn.microsoft.com/en-us/windows/win32/shell/taskbar#taskbar-creation-notification)
+
+### 0.7.5 多屏与显示缩放
+
+- P1/L1：按鼠标位置所属屏幕的可用区域同时收住窗口尺寸和位置，保留任务栏空间；恢复窗口或收到 DPI 变化时重新校正。数学测试覆盖负坐标副屏、缩放后大于屏幕和超出边界的位置。[Windows 显示器工作区](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-monitorinfo) 与 [DPI 变化通知](https://learn.microsoft.com/en-us/windows/win32/hidpi/wm-dpichanged)。
+- 真机复测：两个屏幕分别设 100% 和 150%（副屏放左边或上方），鼠标靠右下角划词呼出；面板四边和底部按钮应可见。断开副屏再呼出启动器，不应继续留在不可见区域。自动测试不等于真实显示器热拔插。

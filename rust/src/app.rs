@@ -1,6 +1,7 @@
 use crate::{
     conversation::{Conversation, Recent},
     core::{self, Provider, Res, Settings, Turn},
+    geometry::fit_axis,
     hotkeys::Hotkeys,
     mouse,
     native::{self, wide},
@@ -28,7 +29,8 @@ use windows_sys::Win32::{
     },
     Graphics::Gdi::{
         CreateFontW, DeleteObject, GetMonitorInfoW, GetSysColorBrush, MonitorFromPoint,
-        COLOR_WINDOW, DEFAULT_CHARSET, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        MonitorFromRect, MonitorFromWindow, COLOR_WINDOW, DEFAULT_CHARSET, MONITORINFO,
+        MONITOR_DEFAULTTONEAREST,
     },
     System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
     UI::{
@@ -108,6 +110,22 @@ thread_local! {static EVENTS:RefCell<VecDeque<Event>>=const{RefCell::new(VecDequ
 fn enqueue(e: Event) {
     EVENTS.with(|v| v.borrow_mut().push_back(e));
 }
+unsafe fn monitor_work(monitor: windows_sys::Win32::Graphics::Gdi::HMONITOR) -> Option<RECT> {
+    let mut info: MONITORINFO = std::mem::zeroed();
+    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    (GetMonitorInfoW(monitor, &mut info) != 0).then_some(info.rcWork)
+}
+fn fit_rect(r: RECT, work: Option<RECT>) -> (i32, i32, i32, i32) {
+    let width = r.right - r.left;
+    let height = r.bottom - r.top;
+    if let Some(w) = work {
+        let (x, width) = fit_axis(r.left, width, w.left, w.right);
+        let (y, height) = fit_axis(r.top, height, w.top, w.bottom);
+        (x, y, width, height)
+    } else {
+        (r.left, r.top, width, height)
+    }
+}
 unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let e = match msg {
         WM_SIZE => Event::Layout,
@@ -117,6 +135,10 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             let dpi = GetDpiForWindow(hwnd).max(96) as i32;
             v.ptMinTrackSize.x = 650 * dpi / 96;
             v.ptMinTrackSize.y = 460 * dpi / 96;
+            if let Some(w) = monitor_work(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) {
+                v.ptMinTrackSize.x = v.ptMinTrackSize.x.min((w.right - w.left).max(1));
+                v.ptMinTrackSize.y = v.ptMinTrackSize.y.min((w.bottom - w.top).max(1));
+            }
             return 0;
         }
         WM_COMMAND => Event::Command(w as u16, (w >> 16) as u16),
@@ -544,6 +566,25 @@ impl App {
             } else {
                 ShowWindow(self.h, SW_SHOW);
             }
+            if IsZoomed(self.h) == 0 {
+                let mut r: RECT = std::mem::zeroed();
+                if GetWindowRect(self.h, &mut r) != 0 {
+                    let work = monitor_work(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST));
+                    let (x, y, width, height) = fit_rect(r, work);
+                    if (x, y, width, height) != (r.left, r.top, r.right - r.left, r.bottom - r.top)
+                    {
+                        SetWindowPos(
+                            self.h,
+                            null_mut(),
+                            x,
+                            y,
+                            width,
+                            height,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+            }
             SetForegroundWindow(self.h);
         }
         self.focus();
@@ -554,26 +595,31 @@ impl App {
             if GetCursorPos(&mut pt) == 0 {
                 return;
             }
-            let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-            let mut info: MONITORINFO = std::mem::zeroed();
-            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-            let mut rect: RECT = std::mem::zeroed();
-            if GetMonitorInfoW(monitor, &mut info) == 0 || GetWindowRect(self.h, &mut rect) == 0 {
+            if IsZoomed(self.h) != 0 {
+                ShowWindow(self.h, SW_RESTORE);
+            }
+            let work = monitor_work(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST));
+            let mut r: RECT = std::mem::zeroed();
+            if GetWindowRect(self.h, &mut r) == 0 {
                 return;
             }
-            let w = info.rcWork;
-            let width = rect.right - rect.left;
-            let height = rect.bottom - rect.top;
-            let x = (pt.x + 14).clamp(w.left, (w.right - width).max(w.left));
-            let y = (pt.y + 18).clamp(w.top, (w.bottom - height).max(w.top));
+            let left = pt.x + 14;
+            let top = pt.y + 18;
+            let wanted = RECT {
+                left,
+                top,
+                right: left + r.right - r.left,
+                bottom: top + r.bottom - r.top,
+            };
+            let (x, y, width, height) = fit_rect(wanted, work);
             SetWindowPos(
                 self.h,
                 HWND_TOPMOST,
                 x,
                 y,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                width,
+                height,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             PostMessageW(self.h, NORMAL_Z_MSG, 0, 0);
         }
@@ -1716,13 +1762,17 @@ impl App {
                 );
             },
             Event::Dpi(r) => unsafe {
+                let work = (IsZoomed(self.h) == 0)
+                    .then(|| monitor_work(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST)))
+                    .flatten();
+                let (x, y, width, height) = fit_rect(r, work);
                 SetWindowPos(
                     self.h,
                     null_mut(),
-                    r.left,
-                    r.top,
-                    r.right - r.left,
-                    r.bottom - r.top,
+                    x,
+                    y,
+                    width,
+                    height,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
                 self.layout();

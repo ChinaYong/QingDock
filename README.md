@@ -1,4 +1,4 @@
-# 轻坞 QingDock · Rust 0.7.4
+# 轻坞 QingDock · Rust 0.7.5
 
 原生 Windows 启动器、划词和 AI 工具箱。Rust + Win32，不使用 Tauri、WebView2、Electron 或 .NET。没有后台剪贴板监听、开机自启或自动上传日志。启动器和超级面板共用一套动作注册表，插件只在选中执行时运行。第一版 C# 源码保留在 `src/`，见 [C# 版说明](CSHARP-0.1.0.md)。
 

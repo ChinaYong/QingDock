@@ -6,6 +6,8 @@ mod conversation;
 #[cfg(any(windows, test))]
 mod core;
 #[cfg(any(windows, test))]
+mod geometry;
+#[cfg(any(windows, test))]
 mod gesture;
 #[cfg(windows)]
 mod hotkeys;
