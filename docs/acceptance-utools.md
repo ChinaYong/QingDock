@@ -63,3 +63,8 @@ CI 与硬件证据分列：**CI** 是 Windows 宿主、WinHTTP 与插件/窗口�
 
 - L1：切微软拼音，键入 `nihao` 保留候选，第一次 Esc 应取消组合但保持轻坞打开；第二次 Esc 收起。再观察方向键和 Enter 在候选打开时应先选字，而不是执行插件。0.6.0 将 Escape 与这些键一起放在组合输入检查之后；[微软拼音键说明](https://support.microsoft.com/en-us/windows/hardware/input-devices/microsoft-simplified-chinese-ime)。微软拼音和 Zew 日常输入法都还需实机确认。
 - P1：短按后退侧键不移动时应如常后退；长按不应触发后退。增加“短按时跨控件/窗口或明显移动”的用例：轻坞应宁可取消重放，也不要让另一窗口错误后退。[Windows 鼠标侧键消息路由](https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-xbuttondown)。测试覆盖阈值与移动判定，不是实际鼠标驱动验证。
+
+
+### 0.6.1 批处理修正
+
+Windows CI #7 未通过：含空格路径的批处理在到达脚本前被手工构造的 cmd 参数拒绝。0.6.1 改为通过 Rust 标准库处理批处理文件，不自行拼 cmd 命令行，继续拒绝危险静态参数；选取的输入仍不进入参数表达式。这项必须在 Windows 回归通过才算支持，不以交叉编译代替验收。

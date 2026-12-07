@@ -301,23 +301,18 @@ fn dos_path(p: &Path) -> Res<String> {
     }
     Ok(raw.strip_prefix(r"\\?\").unwrap_or(raw).to_string())
 }
-fn batch_line(file: &str, args: &[String]) -> Res<String> {
-    fn literal(value: &str) -> Res<String> {
-        if value
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '"' | '%' | '!' | '&' | '|' | '<' | '>' | '^'))
-        {
-            return Err("批处理的路径或静态参数带有命令行特殊字符。复杂参数请改用 PS1 / EXE，选区文本不要放在参数里。".into());
-        }
-        Ok(format!("\"{value}\""))
+fn validate_batch_literals(file: &str, args: &[String]) -> Res<()> {
+    if std::iter::once(file)
+        .chain(args.iter().map(String::as_str))
+        .any(|value| {
+            value.chars().any(|c| {
+                c.is_control() || matches!(c, '"' | '%' | '!' | '&' | '|' | '<' | '>' | '^')
+            })
+        })
+    {
+        return Err("批处理的路径或静态参数带有命令行特殊字符。复杂参数请改用 PS1 / EXE，选区文本不要放在参数里。".into());
     }
-    let mut cmd = literal(file)?;
-    for a in args {
-        cmd.push(' ');
-        cmd.push_str(&literal(a)?);
-    }
-    // /S strips the outer pair before parsing the already quoted path and arguments.
-    Ok(format!("\"{cmd}\""))
+    Ok(())
 }
 pub fn execute(
     p: &Path,
@@ -348,11 +343,12 @@ pub fn execute(
             c
         }
         "cmd" | "bat" => {
-            let mut c = Command::new(root()?.join("System32/cmd.exe"));
-            // The fixed literal file and configured arguments form the command. Invocation text is
-            // supplied only by the caller via environment or stdin, never as part of this string.
-            c.args(["/D", "/V:OFF", "/S", "/C"])
-                .raw_arg(batch_line(&dos_path(p)?, args)?);
+            let file = dos_path(p)?;
+            validate_batch_literals(&file, args)?;
+            // Current Rust std detects .cmd/.bat and handles Windows cmd quoting.
+            // Never use raw_arg here; matched content is passed separately via env/stdin.
+            let mut c = Command::new(&file);
+            c.args(args);
             c
         }
         "exe" => {
@@ -740,7 +736,7 @@ mod plugin_process_tests {
             result.contains("FIELD=[two words]") && result.contains("INPUT=[sample context]"),
             "{result}"
         );
-        assert!(batch_line("fixture.cmd", &["variable%VAR%".into()]).is_err());
+        assert!(validate_batch_literals("fixture.cmd", &["variable%VAR%".into()]).is_err());
     }
     #[test]
     fn plugin_process_receives_utf8_json_via_stdin() {
