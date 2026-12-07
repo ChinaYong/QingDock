@@ -667,7 +667,7 @@ impl App {
                     .unwrap_or("AI");
                 set(
                     self.hint,
-                    &format!("快速结果  ·  {name}  ｜  可滚动查看、选中复制"),
+                    &format!("快速结果  ·  {name}  ｜  Enter 展开；可滚动和选中复制"),
                 );
                 set(self.text, &lines(&self.conv.last));
                 set(self.buttons[0], "完整对话");
@@ -1830,13 +1830,17 @@ impl App {
             }
             if key == VK_RETURN
                 && ((self.view == View::Home && f == self.search)
+                    || (self.view == View::Quick && f == self.text)
                     || f == self.list
-                    || (self.view == View::Answer
+                    || (matches!(self.view, View::Pick | View::Answer)
                         && f == self.edit
                         && GetAsyncKeyState(VK_CONTROL as i32) < 0))
             {
-                if let Err(e) = self.activate() {
-                    self.status(&e);
+                // A held key must not reopen a quick result or launch another action.
+                if m.lParam & (1 << 30) == 0 {
+                    if let Err(e) = self.activate() {
+                        self.status(&e);
+                    }
                 }
                 return true;
             }
@@ -1857,6 +1861,20 @@ impl App {
             thread::sleep(std::time::Duration::from_millis(8));
         }
         self.busy.is_none()
+    }
+    fn exercise_key(&mut self, key: u16, target: HWND, repeated: bool) -> bool {
+        unsafe {
+            SetFocus(target);
+            if GetFocus() != target {
+                return false;
+            }
+            let mut msg: MSG = std::mem::zeroed();
+            msg.hwnd = target;
+            msg.message = WM_KEYDOWN;
+            msg.wParam = key as usize;
+            msg.lParam = if repeated { 1 << 30 } else { 0 };
+            self.shortcut(&msg)
+        }
     }
     fn exercise_ai_workflow(&mut self) -> bool {
         let Ok((provider, worker)) = smoke::loopback() else {
@@ -1879,6 +1897,7 @@ impl App {
         self.conv = Conversation::default();
         self.recent = Recent::default();
         self.switch(View::Home);
+        self.reveal();
         set(self.search, &format!("rw {}", smoke::QUESTION));
         self.rebuild();
         let Ok((legacy_id, legacy_stop)) = self.begin(Job::Translation, String::new(), true) else {
@@ -1888,7 +1907,7 @@ impl App {
             .send(Worker::Chunk(legacy_id, "陈旧译文".into()));
         self.bridge
             .send(Worker::Done(legacy_id, Ok("过时工作".into())));
-        if self.activate().is_err()
+        if !self.exercise_key(VK_RETURN, self.search, false)
             || !legacy_stop.load(Ordering::Relaxed)
             || self.view != View::Quick
             || !self.pump_test_reply()
@@ -1899,7 +1918,9 @@ impl App {
             return false;
         }
         // Opening the full conversation is local; the fixture expects a new request only when we deliberately send the follow-up.
-        if self.activate().is_err()
+        if !self.exercise_key(VK_RETURN, self.text, true)
+            || self.view != View::Quick
+            || !self.exercise_key(VK_RETURN, self.text, false)
             || self.view != View::Answer
             || !get(self.text).contains("最后一行要能检查。")
         {
