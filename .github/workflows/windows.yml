@@ -44,12 +44,9 @@ jobs:
           $p = Start-Process 'rust/target/release/qingdock.exe' -ArgumentList '--tray' -PassThru
           try {
             Start-Sleep -Seconds 3
-            $result = @()
-            1..4 | ForEach-Object {
-              $p.Refresh()
-              if ($p.HasExited) { throw 'The tray process unexpectedly exited' }
-              $result += [pscustomobject]@{ Instance='QingDock in tray, no model'; Sample=$_; WorkingSetMiB=[math]::Round($p.WorkingSet64/1MB,2); PrivateMiB=[math]::Round($p.PrivateMemorySize64/1MB,2); CpuTotalSeconds=[math]::Round($p.TotalProcessorTime.TotalSeconds,3) }
-              if ($_ -lt 4) { Start-Sleep -Seconds 1 }
+            $result = @( & './tools/Measure-Launcher.ps1' -Names QingDock -Samples 4 -IntervalSeconds 1 )
+            if ($p.HasExited -or @($result | Where-Object { -not $_.Running }).Count -gt 0) {
+              throw 'The tray process was not present for all samples'
             }
             $result | ConvertTo-Json | Set-Content dist/QingDock-runner-footprint.json
             $result | Format-Table | Out-String | Add-Content $env:GITHUB_STEP_SUMMARY
@@ -59,11 +56,12 @@ jobs:
       - name: Package portable build
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Path dist/QingDock,dist/QingDock/examples,dist/QingDock/docs,dist/QingDock/bundled-plugins/url-inspect -Force
+          New-Item -ItemType Directory -Path dist/QingDock,dist/QingDock/examples,dist/QingDock/docs,dist/QingDock/tools,dist/QingDock/bundled-plugins/url-inspect -Force
           Copy-Item rust/target/release/qingdock.exe dist/QingDock/QingDock.exe
           Copy-Item src/QingDock/qingdock.ico,README.md dist/QingDock/
           Copy-Item examples/read-selection.ps1 dist/QingDock/examples/
-          Copy-Item docs/plugin-api.md dist/QingDock/docs/
+          Copy-Item docs/plugin-api.md,docs/acceptance-utools.md dist/QingDock/docs/
+          Copy-Item tools/Measure-Launcher.ps1 dist/QingDock/tools/
           Copy-Item rust/assets/sample/url-inspect/plugin.json,rust/target/release/examples/url-inspect.exe dist/QingDock/bundled-plugins/url-inspect/
           New-Item -ItemType File -Path dist/QingDock/portable.flag
           Compress-Archive -Path dist/QingDock -DestinationPath dist/QingDock-win-x64.zip

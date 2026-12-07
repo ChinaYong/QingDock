@@ -58,6 +58,8 @@ pub struct Preset {
     pub provider: Option<String>,
     #[serde(default)]
     pub web_url: Option<String>,
+    #[serde(default)]
+    pub quick_reply: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -128,6 +130,7 @@ impl Default for Settings {
                     system_prompt: String::new(),
                     provider: None,
                     web_url: Some("https://chatgpt.com/".into()),
+                    quick_reply: false,
                 },
                 Preset {
                     name: "在 Gemini 网页继续".into(),
@@ -135,6 +138,7 @@ impl Default for Settings {
                     system_prompt: String::new(),
                     provider: None,
                     web_url: Some("https://gemini.google.com/".into()),
+                    quick_reply: false,
                 },
             ],
             shortcuts: vec![Shortcut {
@@ -156,6 +160,7 @@ fn preset(n: &str, k: &str, p: &str) -> Preset {
         system_prompt: p.into(),
         provider: Some("local".into()),
         web_url: None,
+        quick_reply: matches!(k, "tr" | "rw"),
     }
 }
 impl Settings {
@@ -205,6 +210,7 @@ impl Settings {
             ),
             provider: Some(self.translation_provider.clone()),
             web_url: None,
+            quick_reply: false,
         }
     }
 }
@@ -434,6 +440,22 @@ mod tests {
             serde_json::to_value(Turn::new("user", "例文")).unwrap()["content"],
             "例文"
         );
+    }
+    #[test]
+    fn quick_reply_is_an_opt_in_for_legacy_and_on_for_bundled_rewrite() {
+        assert!(
+            Settings::default()
+                .presets
+                .iter()
+                .find(|a| a.keyword == "rw")
+                .unwrap()
+                .quick_reply
+        );
+        let d = Settings::parse(
+            r#"{"Presets":[{"Name":"Legacy","Keyword":"old","Provider":"local"}]}"#,
+        )
+        .unwrap();
+        assert!(!d.presets[0].quick_reply);
     }
     #[test]
     fn endpoint() {

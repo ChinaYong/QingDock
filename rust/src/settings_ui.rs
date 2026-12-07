@@ -7,6 +7,9 @@ use std::{
     path::Path,
     ptr::{null, null_mut},
 };
+use windows_sys::Win32::UI::Input::Ime::{
+    ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR,
+};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Gdi::{
@@ -35,7 +38,7 @@ const REMOVE: u16 = 103;
 const SAVE: u16 = 104;
 const CANCEL: u16 = 105;
 const BROWSE: u16 = 106;
-const FIELD_COUNT: usize = 8;
+const FIELD_COUNT: usize = 9;
 const ON_SEL: u16 = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -119,7 +122,8 @@ fn fields(m: Mode) -> &'static [Field] {
                     field("关键字"),
                     field("模型连接 ID"),
                     field("官方网页 HTTPS 地址"),
-                    large("系统提示词", 122),
+                    large("系统提示词", 103),
+                    check("优先显示快速结果（完整可滚动）"),
                 ]
             }
         }
@@ -131,6 +135,7 @@ fn fields(m: Mode) -> &'static [Field] {
                     field("脚本或程序路径"),
                     large("静态参数，每行一个", 55),
                     field("附加正则（选填）"),
+                    field("传入捕获组编号（选填）"),
                     check("匹配纯网址"),
                     check("把匹配文字交给脚本"),
                     check("执行前弹确认"),
@@ -465,6 +470,13 @@ impl Editor {
             rect(self.save, w - 172, h - 38, 72, 28);
             rect(self.cancel, w - 92, h - 38, 72, 28);
             let mut y = 100;
+            let gap = if h < 530 {
+                3
+            } else if h < 570 {
+                6
+            } else {
+                9
+            };
             let m = self.mode;
             for i in 0..FIELD_COUNT {
                 let f = fields(m)
@@ -497,7 +509,7 @@ impl Editor {
                             rect(self.browse, w - 88, y, 68, f.tall);
                         }
                     }
-                    y += f.tall + 9;
+                    y += f.tall + gap;
                 }
             }
             show(self.browse, m == Mode::Commands && self.index.is_some());
@@ -563,20 +575,22 @@ impl Editor {
                     v.web_url.clone().unwrap_or_default(),
                     v.system_prompt.clone(),
                 ]);
+                self.flag(5, v.quick_reply);
             }
             (Mode::Commands, Some(i)) => {
                 let v = &self.general.shortcuts[i];
-                let (regex, url) = simple(&v.matchers);
+                let (regex, capture, url) = simple(&v.matchers);
                 self.values(&[
                     v.name.clone(),
                     v.keyword.clone(),
                     v.path.clone(),
                     v.args.join("\n"),
                     regex,
+                    capture,
                 ]);
-                self.flag(5, url);
-                self.flag(6, v.use_input);
-                self.flag(7, v.confirm);
+                self.flag(6, url);
+                self.flag(7, v.use_input);
+                self.flag(8, v.confirm);
             }
             (Mode::Providers, Some(i)) => {
                 let v = &self.general.providers[i];
@@ -675,6 +689,7 @@ impl Editor {
                     provider,
                     web_url: web,
                     system_prompt: self.val(4),
+                    quick_reply: self.checked(5),
                 };
             }
             (Mode::Commands, Some(i)) => {
@@ -685,12 +700,17 @@ impl Editor {
                 if path.is_empty() || !extension_ok(&path) {
                     return Err("请选择 .ps1 或 .exe 文件。".into());
                 }
-                let used = self.checked(6);
-                let must_confirm = self.checked(7);
-                let url = self.checked(5);
+                let used = self.checked(7);
+                let must_confirm = self.checked(8);
+                let url = self.checked(6);
                 let regex = self.one(4);
                 let args = self.val(3).lines().map(str::to_owned).collect::<Vec<_>>();
-                let rules = merge_simple(&self.general.shortcuts[i].matchers, &regex, url)?;
+                let rules = merge_simple(
+                    &self.general.shortcuts[i].matchers,
+                    &regex,
+                    &self.one(5),
+                    url,
+                )?;
                 self.general.shortcuts[i] = Shortcut {
                     name,
                     keyword,
@@ -744,6 +764,7 @@ impl Editor {
                     system_prompt: String::new(),
                     provider,
                     web_url: None,
+                    quick_reply: false,
                 });
                 self.general.presets.len()
             }
@@ -917,32 +938,45 @@ fn has_scope(v: &serde_json::Value) -> bool {
     v.get("Surfaces").is_some_and(|v| !v.is_null())
 }
 fn basic_regex(v: &serde_json::Value) -> bool {
-    v["Kind"] == "Regex" && !has_scope(v) && v["Capture"].is_null()
+    v["Kind"] == "Regex" && !has_scope(v)
 }
 fn basic_url(v: &serde_json::Value) -> bool {
     v["Kind"] == "Url" && !has_scope(v)
 }
-fn simple(v: &[crate::plugins::RuleDef]) -> (String, bool) {
+fn simple(v: &[crate::plugins::RuleDef]) -> (String, String, bool) {
     let values = v.iter().map(rule_json).collect::<Vec<_>>();
+    let regex = values.iter().find(|v| basic_regex(v));
     (
-        values
-            .iter()
-            .find(|v| basic_regex(v))
-            .and_then(|v| v["Value"].as_str())
-            .unwrap_or("")
-            .into(),
+        regex.and_then(|v| v["Value"].as_str()).unwrap_or("").into(),
+        regex
+            .and_then(|v| v["Capture"].as_u64())
+            .map(|n| n.to_string())
+            .unwrap_or_default(),
         values.iter().any(basic_url),
     )
 }
 fn merge_simple(
     existing: &[crate::plugins::RuleDef],
     re: &str,
+    number: &str,
     url: bool,
 ) -> Res<Vec<crate::plugins::RuleDef>> {
     use serde_json::json;
     let encode =
         |v| serde_json::from_value::<crate::plugins::RuleDef>(v).map_err(|e| e.to_string());
+    let capture = if number.is_empty() {
+        None
+    } else {
+        Some(
+            number
+                .parse::<usize>()
+                .map_err(|_| "捕获组必须是 0 或正整数。")?,
+        )
+    };
     if !re.is_empty() {
+        if re.len() > 1024 {
+            return Err("正则最多 1024 字节。".into());
+        }
         let r = regex::RegexBuilder::new(re)
             .size_limit(256 * 1024)
             .dfa_size_limit(128 * 1024)
@@ -951,7 +985,13 @@ fn merge_simple(
         if r.is_match("") {
             return Err("正则不能匹配空字符串。".into());
         }
+        if capture.is_some_and(|i| i >= r.captures_len()) {
+            return Err("指定的捕获组不存在。".into());
+        }
+    } else if capture.is_some() {
+        return Err("先填写要提取捕获组的正则。".into());
     }
+    let new_regex = || encode(json!({"Kind":"Regex","Value":re,"Capture":capture}));
     let mut output = vec![];
     let mut replaced = false;
     let mut had_url = false;
@@ -960,7 +1000,7 @@ fn merge_simple(
         if basic_regex(&j) && !replaced {
             replaced = true;
             if !re.is_empty() {
-                output.push(encode(json!({"Kind":"Regex","Value":re}))?);
+                output.push(new_regex()?);
             }
         } else if basic_url(&j) {
             if !had_url && url {
@@ -972,7 +1012,7 @@ fn merge_simple(
         }
     }
     if !replaced && !re.is_empty() {
-        output.push(encode(json!({"Kind":"Regex","Value":re}))?);
+        output.push(new_regex()?);
     }
     if !had_url && url {
         output.push(encode(json!({"Kind":"Url"}))?);
@@ -983,6 +1023,17 @@ fn merge_simple(
     Ok(output)
 }
 
+fn composing(h: HWND) -> bool {
+    unsafe {
+        let ctx = ImmGetContext(h);
+        if ctx.is_null() {
+            return false;
+        }
+        let yes = ImmGetCompositionStringW(ctx, GCS_COMPSTR, null_mut(), 0) > 0;
+        ImmReleaseContext(h, ctx);
+        yes
+    }
+}
 pub fn edit(parent: HWND, current: &Settings) -> Res<Option<Settings>> {
     EVENTS.with(|v| v.borrow_mut().clear());
     let mut e = unsafe { Editor::create(parent, current) }?;
@@ -1005,6 +1056,7 @@ pub fn edit(parent: HWND, current: &Settings) -> Res<Option<Settings>> {
             && m.wParam == VK_ESCAPE as usize
             && (m.hwnd == e.h || unsafe { IsChild(e.h, m.hwnd) != 0 })
             && msg(e.cat, CB_GETDROPPEDSTATE, 0, 0) == 0
+            && !composing(m.hwnd)
         {
             break;
         }
@@ -1057,10 +1109,11 @@ mod tests {
             r#"{"Kind":"Regex","Value":"^(.*)$","Capture":1,"Surfaces":["Selection"]}"#,
         )
         .unwrap();
-        let result = merge_simple(&[advanced], r"^hello", true).unwrap();
+        let result = merge_simple(&[advanced], r"^hello (.+)$", "1", true).unwrap();
         assert_eq!(result.len(), 3);
         assert_eq!(rule_json(&result[0])["Capture"], 1);
-        assert_eq!(simple(&result), (r"^hello".into(), true));
-        assert!(merge_simple(&result, r".*", true).is_err());
+        assert_eq!(simple(&result), (r"^hello (.+)$".into(), "1".into(), true));
+        assert!(merge_simple(&result, r".*", "", true).is_err());
+        assert!(merge_simple(&result, "^hello (.+)$", "4", true).is_err());
     }
 }

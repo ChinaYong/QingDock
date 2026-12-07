@@ -141,6 +141,7 @@ enum View {
     Home,
     Pick,
     Answer,
+    Quick,
     Log,
     Plugins,
 }
@@ -481,7 +482,7 @@ impl App {
             mv(self.edit, 111, 82);
             let top = if self.view == View::Home {
                 149
-            } else if matches!(self.view, View::Log | View::Plugins) {
+            } else if matches!(self.view, View::Log | View::Plugins | View::Quick) {
                 110
             } else {
                 199
@@ -563,7 +564,7 @@ impl App {
                 View::Home => self.search,
                 View::Pick if !self.selection_input.is_empty() => self.list,
                 View::Pick | View::Answer => self.edit,
-                View::Log => self.text,
+                View::Log | View::Quick => self.text,
                 View::Plugins => self.list,
             });
         }
@@ -591,13 +592,13 @@ impl App {
         );
         show(
             self.text,
-            matches!(view, View::Log | View::Answer)
+            matches!(view, View::Log | View::Answer | View::Quick)
                 || view == View::Pick && !self.translation.is_empty(),
         );
         show(self.buttons[1], view != View::Home);
         show(self.buttons[2], !matches!(view, View::Home | View::Plugins));
         show(self.buttons[3], self.busy.is_some());
-        show(self.buttons[4], view == View::Answer);
+        show(self.buttons[4], matches!(view, View::Answer | View::Quick));
         unsafe {
             windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
                 self.buttons[0],
@@ -639,6 +640,23 @@ impl App {
                 set(self.text, &lines(&self.conv.text));
                 set(self.buttons[0], "发送 / 追问");
                 set(self.buttons[1], "复制最近回答");
+                set(self.buttons[4], "会话");
+            }
+            View::Quick => {
+                let name = self
+                    .conv
+                    .preset
+                    .as_ref()
+                    .map(|p| p.name.as_str())
+                    .unwrap_or("AI");
+                set(
+                    self.hint,
+                    &format!("快速结果  ·  {name}  ｜  可滚动查看、选中复制"),
+                );
+                set(self.text, &lines(&self.conv.last));
+                set(self.buttons[0], "完整对话");
+                set(self.buttons[1], "复制全文");
+                set(self.buttons[4], "复制并收起");
             }
             View::Log => {
                 set(self.hint, "本地指令输出");
@@ -661,6 +679,7 @@ impl App {
         let value = match self.view {
             View::Pick => &self.translation,
             View::Answer => &self.conv.text,
+            View::Quick => &self.conv.last,
             View::Log => &self.log,
             View::Home | View::Plugins => return,
         };
@@ -1120,6 +1139,10 @@ impl App {
         Ok(())
     }
     fn activate(&mut self) -> Res<()> {
+        if self.view == View::Quick {
+            self.switch(View::Answer);
+            return Ok(());
+        }
         if self.view == View::Answer {
             return self.send_ai();
         }
@@ -1175,15 +1198,22 @@ impl App {
                         return Err("已有操作在运行，等完成或取消后再开始新对话。".into());
                     }
                     let send_now = !input.trim().is_empty();
+                    let quick = send_now && cfg.quick_reply;
                     self.recent.select(&mut self.conv, cfg);
                     if !input.trim().is_empty() {
                         self.conv.draft = input;
                     }
-                    self.view = View::Answer;
+                    self.view = if quick { View::Quick } else { View::Answer };
                     self.render();
                     self.focus();
                     if send_now {
-                        self.send_ai()?;
+                        if let Err(e) = self.send_ai() {
+                            // If the request never started, don't present a previous answer as the new quick result.
+                            if quick {
+                                self.switch(View::Answer);
+                            }
+                            return Err(e);
+                        }
                     }
                 }
             }
@@ -1284,7 +1314,7 @@ impl App {
                         Job::Assistant => {
                             self.conv.text.push_str(&s);
                             self.conv.last.push_str(&s);
-                            if self.view == View::Answer {
+                            if matches!(self.view, View::Answer | View::Quick) {
                                 self.update_output();
                             }
                         }
@@ -1325,6 +1355,11 @@ impl App {
                                     self.conv.draft = j.input;
                                     set(self.edit, &lines(&self.conv.draft));
                                 }
+                                Job::Assistant
+                                    if self.view == View::Quick && self.conv.draft.is_empty() =>
+                                {
+                                    self.conv.draft = j.input;
+                                }
                                 Job::Translation if self.translation == "译文：\n" => {
                                     self.translation = format!("翻译未完成：{e}");
                                     if self.view == View::Pick {
@@ -1359,7 +1394,7 @@ impl App {
                     &self.selection_input
                 }
             }
-            View::Answer => &self.conv.last,
+            View::Answer | View::Quick => &self.conv.last,
             View::Log => &self.log,
             View::Home | View::Plugins => "",
         };
@@ -1374,6 +1409,7 @@ impl App {
         let s = match self.view {
             View::Pick => &self.translation,
             View::Answer => &self.conv.text,
+            View::Quick => &self.conv.last,
             View::Log => &self.log,
             View::Home | View::Plugins => return Ok(()),
         };
@@ -1600,6 +1636,13 @@ impl App {
                 }
                 (COPY, 0) => self.copy_value()?,
                 (SAVE, 0) => self.save()?,
+                (SESSION, 0) if self.view == View::Quick => {
+                    if self.busy.is_some() {
+                        return Err("回答还在生成，可先查看或取消。".into());
+                    }
+                    self.copy_value()?;
+                    show(self.h, false);
+                }
                 (SESSION, 0) => self.sessions_menu()?,
                 (CANCEL, 0) => {
                     self.queued_translation = false;
@@ -1679,9 +1722,16 @@ impl App {
         let preserved =
             self.conv.text == "先前回答" && self.conv.last == "原答" && self.view == View::Pick;
         self.switch(View::Answer);
+        let round_trip = get(self.text) == "先前回答";
+        self.switch(View::Quick);
+        let compact = get(self.text) == "原答";
+        let restored =
+            self.activate().is_ok() && self.view == View::Answer && get(self.text) == "先前回答";
         first
             && preserved
-            && get(self.text) == "先前回答"
+            && round_trip
+            && compact
+            && restored
             && settings_ui::smoke(self.h, &self.settings)
     }
 }

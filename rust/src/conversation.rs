@@ -101,6 +101,7 @@ mod tests {
             keyword: key.into(),
             provider: Some("local".into()),
             web_url: None,
+            quick_reply: false,
             system_prompt: "规则".into(),
         }
     }
