@@ -18,6 +18,8 @@ mod plugins;
 #[cfg(windows)]
 mod settings_ui;
 #[cfg(windows)]
+mod smoke;
+#[cfg(windows)]
 fn main() {
     if std::env::args().any(|a| a == "--smoke-test") {
         std::process::exit(if app::run(true, false) { 0 } else { 1 });

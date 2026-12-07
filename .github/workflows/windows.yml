@@ -18,12 +18,12 @@ jobs:
         run: cargo test --locked --manifest-path rust/Cargo.toml
       - name: Build release
         run: cargo build --locked --release --bins --examples --manifest-path rust/Cargo.toml
-      - name: Smoke-test native window and selection state
+      - name: Verify keyboard-to-result-to-follow-up flow on Windows
         shell: pwsh
         run: |
           $path = 'rust/target/release/qingdock.exe'
           $p = Start-Process $path -ArgumentList '--smoke-test' -PassThru
-          if (-not $p.WaitForExit(15000)) {
+          if (-not $p.WaitForExit(25000)) {
             Stop-Process -Id $p.Id -Force
             throw 'QingDock smoke test timed out'
           }

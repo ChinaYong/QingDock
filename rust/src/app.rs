@@ -5,7 +5,7 @@ use crate::{
     native::{self, wide},
     network,
     plugins::{self, Registry, Run, Surface},
-    settings_ui,
+    settings_ui, smoke,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -1707,6 +1707,63 @@ impl App {
         }
         false
     }
+    fn pump_test_reply(&mut self) -> bool {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while self.busy.is_some() && std::time::Instant::now() < end {
+            self.workers();
+            unsafe {
+                let mut m: MSG = std::mem::zeroed();
+                while PeekMessageW(&mut m, self.h, 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&m);
+                    DispatchMessageW(&m);
+                }
+            }
+            thread::sleep(std::time::Duration::from_millis(8));
+        }
+        self.busy.is_none()
+    }
+    fn exercise_ai_workflow(&mut self) -> bool {
+        let Ok((provider, worker)) = smoke::loopback() else {
+            return false;
+        };
+        let mut preset = self
+            .settings
+            .presets
+            .iter()
+            .find(|p| p.keyword == "rw")
+            .cloned()
+            .unwrap();
+        preset.provider = Some(provider.id.clone());
+        preset.quick_reply = true;
+        self.settings.providers.push(provider);
+        self.settings.presets.retain(|p| p.keyword != "rw");
+        self.settings.presets.push(preset);
+        let root = std::env::temp_dir().join("QingDock-CI-Empty");
+        self.registry = Registry::load(&self.settings, &root, &root);
+        self.conv = Conversation::default();
+        self.recent = Recent::default();
+        self.switch(View::Home);
+        set(self.search, &format!("rw {}", smoke::QUESTION));
+        self.rebuild();
+        if self.activate().is_err() || self.view != View::Quick || !self.pump_test_reply() {
+            return false;
+        }
+        if self.conv.last != smoke::FIRST || get(self.text).replace("\r\n", "\n") != smoke::FIRST {
+            return false;
+        }
+        // Opening the full conversation is local; the fixture expects a new request only when we deliberately send the follow-up.
+        if self.activate().is_err()
+            || self.view != View::Answer
+            || !get(self.text).contains("最后一行要能检查。")
+        {
+            return false;
+        }
+        set(self.edit, smoke::CONTINUED);
+        if self.send_ai().is_err() || !self.pump_test_reply() {
+            return false;
+        }
+        self.conv.last == smoke::SECOND && worker.join().is_ok_and(|r| r.is_ok())
+    }
     fn smoke(&mut self) -> bool {
         set(self.search, "rw 测试");
         self.rebuild();
@@ -1733,6 +1790,7 @@ impl App {
             && compact
             && restored
             && settings_ui::smoke(self.h, &self.settings)
+            && self.exercise_ai_workflow()
     }
 }
 impl Drop for App {
