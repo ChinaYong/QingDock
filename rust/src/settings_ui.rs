@@ -4,7 +4,8 @@ use crate::{
 };
 use std::{
     cell::RefCell,
-    path::Path,
+    io::Write,
+    path::{Path, PathBuf},
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::UI::Input::Ime::{
@@ -20,8 +21,8 @@ use windows_sys::Win32::{
     UI::{
         Controls::{
             Dialogs::{
-                GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
-                OPENFILENAMEW,
+                GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+                OFN_PATHMUSTEXIST, OPENFILENAMEW,
             },
             BST_CHECKED,
         },
@@ -38,6 +39,7 @@ const REMOVE: u16 = 103;
 const SAVE: u16 = 104;
 const CANCEL: u16 = 105;
 const BROWSE: u16 = 106;
+const SCRIPT_EDITOR: u16 = 107;
 const FIELD_COUNT: usize = 9;
 const ON_SEL: u16 = 1;
 
@@ -241,6 +243,9 @@ struct Editor {
     save: HWND,
     cancel: HWND,
     browse: HWND,
+    script_editor: HWND,
+    config_dir: PathBuf,
+    exe_dir: PathBuf,
     labels: [HWND; FIELD_COUNT],
     texts: [HWND; FIELD_COUNT],
     checks: [HWND; FIELD_COUNT],
@@ -265,7 +270,12 @@ impl Drop for Editor {
     }
 }
 impl Editor {
-    unsafe fn create(parent: HWND, current: &Settings) -> Res<Self> {
+    unsafe fn create(
+        parent: HWND,
+        current: &Settings,
+        config_dir: &Path,
+        exe_dir: &Path,
+    ) -> Res<Self> {
         let class = wide("QingDockPreferences");
         let instance = GetModuleHandleW(null());
         let wc = WNDCLASSW {
@@ -344,6 +354,7 @@ impl Editor {
         let save = win(h, "Button", "保存", WS_VISIBLE | WS_TABSTOP, 0, SAVE);
         let cancel = win(h, "Button", "取消", WS_VISIBLE | WS_TABSTOP, 0, CANCEL);
         let browse = win(h, "Button", "浏览…", WS_TABSTOP, 0, BROWSE);
+        let script_editor = win(h, "Button", "写脚本…", WS_TABSTOP, 0, SCRIPT_EDITOR);
         let labels = std::array::from_fn(|_| win(h, "Static", "", 0, 0, 0));
         // Each editor is multiline to support font-sized paragraphs; dimensions control how much is shown.
         let texts = std::array::from_fn(|i| {
@@ -389,6 +400,9 @@ impl Editor {
             save,
             cancel,
             browse,
+            script_editor,
+            config_dir: config_dir.into(),
+            exe_dir: exe_dir.into(),
             labels,
             texts,
             checks,
@@ -440,6 +454,7 @@ impl Editor {
                     self.save,
                     self.cancel,
                     self.browse,
+                    self.script_editor,
                 ]
                 .into_iter()
                 .chain(self.labels)
@@ -496,20 +511,25 @@ impl Editor {
                             w - left
                                 - tag
                                 - if i == 2 && m == Mode::Commands {
-                                    94
+                                    174
                                 } else {
                                     18
                                 },
                             f.tall,
                         );
                         if i == 2 && m == Mode::Commands {
-                            rect(self.browse, w - 88, y, 68, f.tall);
+                            rect(self.browse, w - 163, y, 68, f.tall);
+                            rect(self.script_editor, w - 88, y, 68, f.tall);
                         }
                     }
                     y += f.tall + gap;
                 }
             }
             show(self.browse, m == Mode::Commands && self.index.is_some());
+            show(
+                self.script_editor,
+                m == Mode::Commands && self.index.is_some(),
+            );
             show(self.list, m != Mode::General);
             show(self.add, m != Mode::General);
             show(self.remove, m != Mode::General);
@@ -848,6 +868,87 @@ impl Editor {
             }
         }
     }
+    fn author_script(&self) -> Res<()> {
+        if self.mode != Mode::Commands || self.index.is_none() {
+            return Ok(());
+        }
+        let path_text = self.one(2);
+        let initial_path = Path::new(&path_text);
+        let is_text_script = initial_path
+            .extension()
+            .and_then(|v| v.to_str())
+            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "ps1" | "cmd" | "bat"));
+        if is_text_script {
+            let draft = Shortcut {
+                name: String::new(),
+                keyword: String::new(),
+                path: path_text,
+                args: vec![],
+                use_input: true,
+                confirm: true,
+                matchers: vec![],
+            };
+            if let Ok(found) = crate::native::script_path(&draft, &self.exe_dir, &self.config_dir) {
+                return self.open_as_text(&found);
+            }
+        }
+        let Some(path) = self.choose_new_script()? else {
+            return Ok(());
+        };
+        if !path
+            .extension()
+            .and_then(|v| v.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("ps1"))
+        {
+            return Err("新脚本请选择 .ps1，程序不会自动执行脚本。".into());
+        }
+        create_script_template(&path)?;
+        put(
+            self.texts[2],
+            &relative_if_in_config(&path, &self.config_dir).to_string_lossy(),
+        );
+        self.flag(7, true);
+        put(
+            self.err,
+            "已创建本地脚本。编辑并保存内容，再在这里点「保存」；不会自动执行。",
+        );
+        self.open_as_text(&path)
+    }
+    fn choose_new_script(&self) -> Res<Option<PathBuf>> {
+        use std::os::windows::ffi::OsStringExt;
+        unsafe {
+            let mut name = wide("new-command.ps1");
+            name.resize(4096, 0);
+            let filter = wide("PowerShell 脚本 (*.ps1)\0*.ps1\0");
+            let dir = crate::native::wide_os(self.config_dir.as_os_str())?;
+            let ext = wide("ps1");
+            let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+            ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+            ofn.hwndOwner = self.h;
+            ofn.lpstrFilter = filter.as_ptr();
+            ofn.lpstrFile = name.as_mut_ptr();
+            ofn.nMaxFile = name.len() as u32;
+            ofn.lpstrInitialDir = dir.as_ptr();
+            ofn.lpstrDefExt = ext.as_ptr();
+            ofn.Flags = OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+            if GetSaveFileNameW(&mut ofn) == 0 {
+                return Ok(None);
+            }
+            let n = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+            Ok(Some(PathBuf::from(std::ffi::OsString::from_wide(
+                &name[..n],
+            ))))
+        }
+    }
+    fn open_as_text(&self, path: &Path) -> Res<()> {
+        let root = std::env::var_os("SystemRoot").ok_or("找不到 Windows 目录。")?;
+        // Opening the file in Notepad, never ShellExecute on a script.
+        std::process::Command::new(PathBuf::from(root).join("System32/notepad.exe"))
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("无法打开记事本：{e}"))?;
+        Ok(())
+    }
     fn event(&mut self, e: Event) -> Res<()> {
         match e {
             Event::Close => self.done = true,
@@ -890,6 +991,7 @@ impl Editor {
             Event::Command(ADD, 0) => self.add_item()?,
             Event::Command(REMOVE, 0) => self.remove_item(),
             Event::Command(BROWSE, 0) => self.browse(),
+            Event::Command(SCRIPT_EDITOR, 0) => self.author_script()?,
             Event::Command(SAVE, 0) => {
                 self.capture()?;
                 let json = serde_json::to_string(&self.general).map_err(|e| e.to_string())?;
@@ -912,6 +1014,41 @@ impl Editor {
     }
 }
 
+fn create_script_template(path: &Path) -> Res<()> {
+    use std::path::{Component, Prefix};
+    if !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+        || !path.is_absolute()
+    {
+        return Err("请选择本地磁盘上的脚本路径。".into());
+    }
+    let parent = path.parent().ok_or("找不到脚本目录。")?;
+    let parent_path = parent.canonicalize().map_err(|e| e.to_string())?;
+    if !matches!(parent_path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+    {
+        return Err("不支持将脚本写到网络共享或设备路径。".into());
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| format!("无法新建脚本（不会覆盖文件）：{e}"))?;
+    let template=b"# Text selected or typed in QingDock, passed as data only.\r\n[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\r\n$selection = [Environment]::GetEnvironmentVariable('QINGDOCK_INPUT')\r\nWrite-Output $selection\r\n";
+    if let Err(e) = file.write_all(template).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return Err(e.to_string());
+    }
+    drop(file);
+    Ok(())
+}
+fn relative_if_in_config(path: &Path, dir: &Path) -> PathBuf {
+    if let (Ok(p), Ok(d)) = (path.canonicalize(), dir.canonicalize()) {
+        if let Ok(rel) = p.strip_prefix(d) {
+            return rel.to_owned();
+        }
+    }
+    path.to_owned()
+}
 fn valid_keyword(name: &str, key: &str) -> Res<()> {
     if name.is_empty() || key.is_empty() || key.chars().any(|c| c.is_whitespace() || c == '>') {
         Err("请填写名称和不含空格的关键字。".into())
@@ -1031,9 +1168,14 @@ fn composing(h: HWND) -> bool {
         yes
     }
 }
-pub fn edit(parent: HWND, current: &Settings) -> Res<Option<Settings>> {
+pub fn edit(
+    parent: HWND,
+    current: &Settings,
+    config_dir: &Path,
+    exe_dir: &Path,
+) -> Res<Option<Settings>> {
     EVENTS.with(|v| v.borrow_mut().clear());
-    let mut e = unsafe { Editor::create(parent, current) }?;
+    let mut e = unsafe { Editor::create(parent, current, config_dir, exe_dir) }?;
     unsafe {
         ShowWindow(e.h, SW_SHOW);
         SetFocus(e.cat);
@@ -1077,7 +1219,8 @@ pub fn edit(parent: HWND, current: &Settings) -> Res<Option<Settings>> {
 }
 
 pub fn smoke(parent: HWND, current: &Settings) -> bool {
-    let Ok(mut ui) = (unsafe { Editor::create(parent, current) }) else {
+    let Ok(mut ui) = (unsafe { Editor::create(parent, current, Path::new("."), Path::new(".")) })
+    else {
         return false;
     };
     msg(ui.cat, CB_SETCURSEL, 1, 0);
@@ -1100,6 +1243,25 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn template_is_created_as_text_without_overwriting_existing_files() {
+        let dir =
+            std::env::temp_dir().join(format!("qingdock-script-template-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hello world.ps1");
+        create_script_template(&path).unwrap();
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("GetEnvironmentVariable('QINGDOCK_INPUT')"));
+        assert!(create_script_template(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+        assert_eq!(
+            relative_if_in_config(&path, &dir),
+            Path::new("hello world.ps1")
+        );
+        assert!(create_script_template(Path::new(r"\\server\share\none.ps1")).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn editor_preserves_advanced_rules() {
         let advanced = serde_json::from_str(

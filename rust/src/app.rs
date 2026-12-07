@@ -973,7 +973,12 @@ impl App {
     fn graphical_settings(&mut self) -> Res<()> {
         SETTINGS_ACTIVE.with(|x| x.set(true));
         mouse::uninstall();
-        let result = settings_ui::edit(self.h, &self.settings);
+        let result = settings_ui::edit(
+            self.h,
+            &self.settings,
+            self.config.parent().unwrap_or(&self.exe),
+            &self.exe,
+        );
         SETTINGS_ACTIVE.with(|x| x.set(false));
         let _ = mouse::configure(
             self.h,

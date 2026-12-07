@@ -267,7 +267,6 @@ pub fn rank(label: &str, q: &str) -> i32 {
 pub fn translate_text(text: &str, target: &str) -> bool {
     let t = text.trim();
     if t.len() > 12_000
-        || t.chars().count() > 4_000
         || t.contains("://")
         || t.contains('`')
         || t.starts_with('{')
@@ -279,21 +278,45 @@ pub fn translate_text(text: &str, target: &str) -> bool {
     {
         return false;
     }
-    let alpha = t.chars().filter(|c| c.is_alphabetic()).count();
-    let han = t
-        .chars()
-        .filter(|&c| matches!(c as u32,0x3400..=0x9fff|0x20000..=0x323af))
-        .count();
-    let latin = t
-        .chars()
-        .filter(|&c| c.is_ascii_alphabetic() || matches!(c as u32, 0xc0..=0x24f))
-        .count();
+    let mut alpha = 0usize;
+    let mut han = 0;
+    let mut latin = 0;
+    let mut kana = 0;
+    let mut hangul = 0;
+    let mut space = false;
+    let mut count = 0;
+    for c in t.chars() {
+        count += 1;
+        if count > 4_000 {
+            return false;
+        }
+        space |= c.is_whitespace();
+        if c.is_alphabetic() {
+            alpha += 1;
+            match c as u32 {
+                0x3400..=0x9fff | 0x20000..=0x323af => han += 1,
+                0x3040..=0x30ff | 0x31f0..=0x31ff | 0xff66..=0xff9f => kana += 1,
+                0xac00..=0xd7af | 0x1100..=0x11ff | 0x3130..=0x318f => hangul += 1,
+                _ if c.is_ascii_alphabetic() || matches!(c as u32, 0xc0..=0x24f) => latin += 1,
+                _ => {}
+            }
+        }
+    }
+    if alpha < 4 {
+        return false;
+    }
     let target = target.to_ascii_lowercase();
-    alpha >= 4
-        && (t.chars().any(char::is_whitespace) || han > 0)
-        && ((target.starts_with("zh") && han == 0 && (latin * 2 >= alpha || alpha >= 8))
-            || (target.starts_with("en") && han * 2 >= alpha))
+    let japanese = kana >= 3 && kana * 4 >= alpha;
+    let korean = hangul >= 4 && hangul * 2 >= alpha;
+    if target.starts_with("zh") {
+        japanese || korean || (space && han == 0 && (latin * 2 >= alpha || alpha >= 8))
+    } else if target.starts_with("en") {
+        japanese || korean || han * 2 >= alpha
+    } else {
+        false
+    }
 }
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Turn {
     pub role: &'static str,
@@ -418,6 +441,15 @@ mod tests {
             assert!(!translate_text(t, "zh-CN"));
         }
         assert!(translate_text("这是一个中文问题", "en-US"));
+    }
+    #[test]
+    fn east_asian_prose_can_match_without_spaces_without_sending_mixed_chinese() {
+        assert!(translate_text("今日はいい天気ですね。", "zh-CN"));
+        assert!(translate_text("안녕하세요", "zh-CN"));
+        assert!(!translate_text("界面已经设置为中文 English", "zh-CN"));
+        assert!(!translate_text("const foo = こんにちは;", "zh-CN"));
+        assert!(!translate_text("http://你好.example", "zh-CN"));
+        assert!(!translate_text("C:\\test\\foo.ps1", "zh-CN"));
     }
     #[test]
     fn settings() {
