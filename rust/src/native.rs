@@ -510,6 +510,46 @@ pub fn copy(h: HWND, s: &str) -> Res<()> {
     let b = wide(s).into_iter().flat_map(u16::to_le_bytes).collect();
     put_formats(&[(13, b)])
 }
+#[derive(PartialEq, Eq)]
+enum ClipChange {
+    Pending,
+    OriginalApp,
+    OtherWriter,
+}
+fn clipboard_change(
+    before: u32,
+    observed: u32,
+    locked: u32,
+    expected_pid: u32,
+    writer_pid: u32,
+) -> ClipChange {
+    if observed == before {
+        ClipChange::Pending
+    } else if observed != locked || expected_pid == 0 || expected_pid != writer_pid {
+        ClipChange::OtherWriter
+    } else {
+        ClipChange::OriginalApp
+    }
+}
+// Call while holding the clipboard open to prevent interleaving restoration with another write.
+fn read_and_restore_text(prev: &[(u32, Vec<u8>)]) -> Res<String> {
+    let new = read_format(13, (core::MAX_TEXT + 1) * 2, true);
+    put_formats(prev)?;
+    let data = new?;
+    let text = String::from_utf16_lossy(
+        &data
+            .chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .take_while(|&c| c != 0)
+            .collect::<Vec<_>>(),
+    );
+    if text.trim().is_empty() {
+        Err("没有找到可处理的文本。".into())
+    } else {
+        Ok(text.trim().into())
+    }
+}
+
 enum Selection {
     Found(String),
     Empty,
@@ -613,13 +653,20 @@ pub fn selection(source_id: usize, owner_id: usize, fallback: bool) -> Res<Strin
     }
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let v = accessibility();
+        let same_source = || unsafe { GetForegroundWindow() as usize == source_id };
+        let result = if same_source() {
+            let selected = accessibility();
+            same_source().then_some(selected)
+        } else {
+            None
+        };
         UIA_BUSY.store(false, Ordering::SeqCst);
-        let _ = tx.send(v);
+        let _ = tx.send(result);
     });
     let selection = rx
         .recv_timeout(Duration::from_millis(380))
-        .map_err(|_| "无障碍选区超时。可手动复制并粘贴。".to_string())?;
+        .map_err(|_| "无障碍选区超时。可手动复制并粘贴。".to_string())?
+        .ok_or("读取过程中前台窗口已改变。")?;
     unsafe {
         if GetForegroundWindow() != source {
             return Err("前台窗口已改变。".into());
@@ -687,26 +734,24 @@ pub fn selection(source_id: usize, owner_id: usize, fallback: bool) -> Res<Strin
                 continue;
             }
             let Ok(_c) = clip(owner) else { continue };
-            if seq != GetClipboardSequenceNumber() || pid(GetClipboardOwner()) != source_pid {
-                return Err("剪贴板由另一个进程写入，没有读取或恢复。".into());
+            match clipboard_change(
+                before,
+                seq,
+                GetClipboardSequenceNumber(),
+                source_pid,
+                pid(GetClipboardOwner()),
+            ) {
+                ClipChange::Pending => continue,
+                ClipChange::OtherWriter => {
+                    return Err("剪贴板由另一个进程写入，没有读取或恢复。".into())
+                }
+                ClipChange::OriginalApp => {}
             }
-            let new = read_format(13, (core::MAX_TEXT + 1) * 2, true);
-            put_formats(&prev)?;
-            let data = new?;
+            let text = read_and_restore_text(&prev)?;
             if GetForegroundWindow() != source {
                 return Err("前台窗口已切换，已恢复原剪贴板。".into());
             }
-            let s = String::from_utf16_lossy(
-                &data
-                    .chunks_exact(2)
-                    .map(|b| u16::from_le_bytes([b[0], b[1]]))
-                    .take_while(|&c| c != 0)
-                    .collect::<Vec<_>>(),
-            );
-            if s.trim().is_empty() {
-                return Err("没有找到可处理的文本。".into());
-            }
-            return Ok(s.trim().into());
+            return Ok(text);
         }
     }
     Err("没有复制到文本，可手动复制粘贴。".into())
@@ -715,6 +760,73 @@ pub fn selection(source_id: usize, owner_id: usize, fallback: bool) -> Res<Strin
 #[cfg(test)]
 mod plugin_process_tests {
     use super::*;
+    #[test]
+    fn clipboard_sequence_prevents_overwriting_a_newer_writer() {
+        assert!(matches!(
+            clipboard_change(9, 9, 9, 11, 11),
+            ClipChange::Pending
+        ));
+        assert!(matches!(
+            clipboard_change(9, 10, 10, 11, 11),
+            ClipChange::OriginalApp
+        ));
+        assert!(matches!(
+            clipboard_change(9, 10, 10, 11, 12),
+            ClipChange::OtherWriter
+        ));
+        assert!(matches!(
+            clipboard_change(9, 10, 11, 11, 11),
+            ClipChange::OtherWriter
+        ));
+    }
+
+    #[test]
+    fn clipboard_fallback_restores_unicode_text_in_actions() {
+        // Write synthetic clipboard data only on our isolated GitHub-hosted runner.
+        if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        {
+            return;
+        }
+        unsafe {
+            let h = CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                wide("QingDock clipboard CI").as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!h.is_null());
+            let encode = |s| {
+                wide(s)
+                    .into_iter()
+                    .flat_map(u16::to_le_bytes)
+                    .collect::<Vec<u8>>()
+            };
+            let original = "原剪贴板 Unicode 🦊";
+            let fixture = "划词结果 sample Ω";
+            {
+                let _locked = clip(h).expect("open isolated runner clipboard");
+                put_formats(&[(13, encode(fixture))]).unwrap();
+                assert_eq!(
+                    read_and_restore_text(&[(13, encode(original))]).unwrap(),
+                    fixture
+                );
+                let saved = read_format(13, 4096, false).unwrap();
+                assert!(saved.starts_with(&encode(original)));
+                EmptyClipboard();
+            }
+            DestroyWindow(h);
+        }
+    }
+
     #[test]
     fn shortcut_batch_uses_fixed_arguments_and_passes_context_via_env() {
         let root =
