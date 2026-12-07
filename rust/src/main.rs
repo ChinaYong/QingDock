@@ -8,6 +8,8 @@ mod core;
 #[cfg(any(windows, test))]
 mod gesture;
 #[cfg(windows)]
+mod hotkeys;
+#[cfg(windows)]
 mod mouse;
 #[cfg(windows)]
 mod native;

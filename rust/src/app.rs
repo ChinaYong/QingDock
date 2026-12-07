@@ -1,6 +1,7 @@
 use crate::{
     conversation::{Conversation, Recent},
     core::{self, Provider, Res, Settings, Turn},
+    hotkeys::Hotkeys,
     mouse,
     native::{self, wide},
     network,
@@ -46,8 +47,8 @@ use windows_sys::Win32::{
         Input::{
             Ime::{ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR},
             KeyboardAndMouse::{
-                GetAsyncKeyState, GetFocus, RegisterHotKey, SetFocus, UnregisterHotKey, VK_CONTROL,
-                VK_DOWN, VK_ESCAPE, VK_F2, VK_RETURN, VK_UP,
+                GetAsyncKeyState, GetFocus, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F2,
+                VK_RETURN, VK_UP,
             },
         },
         Shell::{
@@ -90,7 +91,8 @@ enum Event {
     Layout,
     RestoreZ,
     Tray(isize),
-    Hot(usize),
+    Hot(usize, isize),
+    TaskbarCreated,
     MouseCapture(usize),
     MouseReplay(u32, usize),
     Command(u16, u16),
@@ -100,6 +102,7 @@ enum Event {
     Shutdown,
     Dpi(RECT),
 }
+thread_local! {static TASKBAR_CREATED:Cell<u32>=const{Cell::new(0)};}
 thread_local! {static SETTINGS_ACTIVE:Cell<bool>=const{Cell::new(false)};}
 thread_local! {static EVENTS:RefCell<VecDeque<Event>>=const{RefCell::new(VecDeque::new())};}
 fn enqueue(e: Event) {
@@ -118,7 +121,10 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         }
         WM_COMMAND => Event::Command(w as u16, (w >> 16) as u16),
         WM_HOTKEY if SETTINGS_ACTIVE.with(|x| x.get()) => return 0,
-        WM_HOTKEY => Event::Hot(w),
+        WM_HOTKEY => Event::Hot(w, l),
+        registered if registered >= 0xc000 && TASKBAR_CREATED.with(|m| m.get() == registered) => {
+            Event::TaskbarCreated
+        }
         TRAY_MSG => Event::Tray(l),
         WORK_MSG => Event::Work,
         NORMAL_Z_MSG => Event::RestoreZ,
@@ -213,6 +219,7 @@ struct App {
     recent: Recent,
     items: Vec<Item>,
     settings: Settings,
+    hotkeys: Hotkeys,
     registry: Registry,
     pins: Pins,
     config: PathBuf,
@@ -387,6 +394,7 @@ impl App {
             recent: Recent::default(),
             items: vec![],
             settings: Settings::default(),
+            hotkeys: Hotkeys::default(),
             registry: Registry::default(),
             pins: Pins::default(),
             config: dir.join("config.json"),
@@ -948,39 +956,42 @@ impl App {
         if self.test {
             return;
         }
-        match std::fs::read_to_string(&self.config) {
-            Ok(s) => match Settings::parse(&s) {
-                Ok(v) => {
-                    self.settings = v;
-                    if announce {
-                        self.status("配置已重载。");
-                    }
-                }
-                Err(e) => self.status(&e),
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if announce {
-                    self.settings = Settings::default();
-                    self.status("已恢复默认配置。");
-                }
+        let draft = match std::fs::read_to_string(&self.config) {
+            Ok(input) => Settings::parse(&input),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
+            Err(e) => Err(format!("无法读取配置：{e}")),
+        };
+        let mut warning = None;
+        if !announce {
+            match draft {
+                Ok(draft) => self.settings = draft,
+                Err(e) => warning = Some(e),
             }
-            Err(e) => self.status(&format!("无法读取配置：{e}")),
+            match Hotkeys::desired(&self.settings) {
+                Ok(keys) if self.hotkeys.initial(self.h, keys) => {}
+                _ => warning = Some("部分热键无效或被占用，可用托盘打开并修改。".into()),
+            }
+        } else {
+            match draft.and_then(|draft| {
+                self.hotkeys
+                    .replace(self.h, Hotkeys::desired(&draft)?, || Ok(()))?;
+                self.settings = draft;
+                Ok(())
+            }) {
+                Err(e) => warning = Some(e),
+                Ok(()) => self.status("配置已重载。"),
+            }
         }
+        self.refresh_configuration();
+        if let Some(message) = warning {
+            self.status(&message);
+        }
+    }
+    fn refresh_configuration(&mut self) {
         self.index_gen += 1;
         let idx = self.index_gen;
         let b = self.bridge.clone();
         thread::spawn(move || b.send(Worker::IndexReady(idx, native::apps())));
-        unsafe {
-            UnregisterHotKey(self.h, 1);
-            UnregisterHotKey(self.h, 2);
-            let x = core::hotkey(&self.settings.launcher_hotkey)
-                .is_some_and(|(m, k)| RegisterHotKey(self.h, 1, m, k) != 0);
-            let y = core::hotkey(&self.settings.selection_hotkey)
-                .is_some_and(|(m, k)| RegisterHotKey(self.h, 2, m, k) != 0);
-            if !x || !y {
-                self.status("部分热键无效或已占用。可从托盘打开。");
-            }
-        }
         if let Err(e) = mouse::configure(
             self.h,
             &self.settings.mouse_side_button,
@@ -1017,8 +1028,13 @@ impl App {
             let parent = self.config.parent().ok_or("找不到配置目录。")?;
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             let data = serde_json::to_string_pretty(&draft).map_err(|e| e.to_string())?;
-            native::save_json(parent, "config.json", &data)?;
-            self.reload(true);
+            self.hotkeys
+                .replace(self.h, Hotkeys::desired(&draft)?, || {
+                    native::save_json(parent, "config.json", &data)
+                })?;
+            self.settings = draft;
+            self.refresh_configuration();
+            self.status("配置已保存。");
         }
         Ok(())
     }
@@ -1721,7 +1737,9 @@ impl App {
             }
             Event::Tray(l) if l as u32 == WM_RBUTTONUP => self.tray_menu(),
             Event::Tray(_) => {}
-            Event::Hot(1) => {
+            Event::TaskbarCreated if !self.test => self.tray(true),
+            Event::TaskbarCreated => {}
+            Event::Hot(id, combo) if self.hotkeys.action(id, combo) == Some(0) => {
                 if unsafe { IsWindowVisible(self.h) != 0 && GetForegroundWindow() == self.h }
                     && self.view == View::Home
                 {
@@ -1731,14 +1749,16 @@ impl App {
                     self.reveal();
                 }
             }
-            Event::Hot(2) => self.capture(false),
+            Event::Hot(id, combo) if self.hotkeys.action(id, combo) == Some(1) => {
+                self.capture(false)
+            }
             Event::MouseCapture(target) => {
                 if unsafe { GetForegroundWindow() } as usize == target {
                     self.capture(true);
                 }
             }
             Event::MouseReplay(button, target) => mouse::replay(button, target),
-            Event::Hot(_) => {}
+            Event::Hot(..) => {}
             Event::Command(id, code) => match (id, code) {
                 (SEARCH, EN_CHANGE_CODE) if self.view == View::Home => self.rebuild(),
                 (EDIT, EN_CHANGE_CODE) if self.view == View::Pick => self.edited_selection(),
@@ -2033,8 +2053,7 @@ impl Drop for App {
             if !self.test {
                 mouse::uninstall();
                 self.tray(false);
-                UnregisterHotKey(self.h, 1);
-                UnregisterHotKey(self.h, 2);
+                self.hotkeys.clear(self.h);
             }
             if let Some(j) = &self.busy {
                 j.cancel.store(true, Ordering::Relaxed);
@@ -2050,6 +2069,7 @@ impl Drop for App {
 pub fn run(test: bool, tray_start: bool) -> bool {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        TASKBAR_CREATED.with(|m| m.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr())));
         let m = if test {
             null_mut()
         } else {

@@ -88,3 +88,8 @@ Windows CI #7 未通过：含空格路径的批处理在到达脚本前被手工
 
 - L1/A1：启动器 Enter 执行、在快速结果里再次独立按 Enter 展开；忽略长按回车产生的重复激活，不重复送出。Windows CI 将焦点置于原生控件并送入键盘消息以走同一分支，不等同于物理键盘、输入法或全局热键验收。
 - P1：选区编辑框 Ctrl+Enter 执行列表中的当前动作，普通 Enter 仍换行；README 提供不配模型即可测试启动器与同一插件双入口的步骤。
+
+### 0.7.4 热键与托盘容错
+
+- L1/P1：保存新热键前先登记所有新组合；被其他窗口占用或配置保存失败时，撤销本次临时登记，保留原组合。两个现有组合互换不需释放重抢。Windows 测试用第二个原生窗口占用一组，验证回滚、互换，以及保存失败不会留下临时热键。手动改 JSON 后重载失败也保留当前已生效配置，但不会替用户重写其手改的文件。[Win32 热键](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-registerhotkey)
+- L1：Explorer 通知任务栏重新创建时重加托盘图标，不重启应用、不轮询。手动实机验收可在任务管理器重启「Windows 资源管理器」后观察图标是否恢复；CI 不重启用户会话。[任务栏创建通知](https://learn.microsoft.com/en-us/windows/win32/shell/taskbar#taskbar-creation-notification)
