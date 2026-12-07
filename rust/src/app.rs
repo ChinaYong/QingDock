@@ -60,6 +60,8 @@ use windows_sys::Win32::{
 const TRAY_MSG: u32 = WM_APP + 10;
 const WORK_MSG: u32 = WM_APP + 11;
 const NORMAL_Z_MSG: u32 = WM_APP + 14;
+const OUTPUT_TIMER: usize = 27;
+const OUTPUT_FRAME_MS: u32 = 33;
 const SEARCH: u16 = 100;
 const LIST: u16 = 101;
 const EDIT: u16 = 102;
@@ -94,6 +96,7 @@ enum Event {
     Command(u16, u16),
     Hide,
     Work,
+    OutputFrame,
     Shutdown,
     Dpi(RECT),
 }
@@ -123,6 +126,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             mouse::on_timer(hwnd);
             return 0;
         }
+        WM_TIMER if w == OUTPUT_TIMER => Event::OutputFrame,
         mouse::CAPTURE => Event::MouseCapture(w),
         mouse::RESTORE => Event::MouseReplay(w as u32, l as usize),
         WM_CLOSE => Event::Hide,
@@ -221,6 +225,7 @@ struct App {
     capturing: bool,
     from_mouse: bool,
     queued_translation: bool,
+    output_pending: bool,
     quit: bool,
     test: bool,
 }
@@ -397,6 +402,7 @@ impl App {
             capturing: false,
             from_mouse: false,
             queued_translation: false,
+            output_pending: false,
             quit: false,
             test,
         };
@@ -683,6 +689,27 @@ impl App {
             }
         }
         self.layout();
+    }
+    // Coalesce streaming chunks. Replacing the Win32 edit buffer for every token
+    // repeatedly copies the entire transcript and causes unnecessary redraws.
+    fn schedule_output(&mut self) {
+        if self.output_pending {
+            return;
+        }
+        self.output_pending = unsafe { SetTimer(self.h, OUTPUT_TIMER, OUTPUT_FRAME_MS, None) != 0 };
+        if !self.output_pending {
+            self.update_output();
+        }
+    }
+    fn flush_output(&mut self) {
+        if !self.output_pending {
+            return;
+        }
+        self.output_pending = false;
+        unsafe {
+            KillTimer(self.h, OUTPUT_TIMER);
+        }
+        self.update_output();
     }
     fn update_output(&mut self) {
         let value = match self.view {
@@ -1371,14 +1398,14 @@ impl App {
                         Job::Translation => {
                             self.translation.push_str(&s);
                             if self.view == View::Pick {
-                                self.update_output();
+                                self.schedule_output();
                             }
                         }
                         Job::Assistant => {
                             self.conv.text.push_str(&s);
                             self.conv.last.push_str(&s);
                             if matches!(self.view, View::Answer | View::Quick) {
-                                self.update_output();
+                                self.schedule_output();
                             }
                         }
                         _ => {}
@@ -1388,6 +1415,7 @@ impl App {
                     if self.busy.as_ref().is_none_or(|j| j.id != id) {
                         continue;
                     }
+                    self.flush_output();
                     let j = self.busy.take().unwrap();
                     show(self.buttons[3], false);
                     if j.stale {
@@ -1651,6 +1679,7 @@ impl App {
                 self.layout();
             },
             Event::Work => self.workers(),
+            Event::OutputFrame => self.flush_output(),
             Event::Hide => show(self.h, false),
             Event::Shutdown => self.quit = true,
             Event::Tray(l) if l as u32 == WM_LBUTTONDBLCLK => {
@@ -1838,6 +1867,61 @@ impl App {
         }
         self.conv.last == smoke::SECOND && worker.join().is_ok_and(|r| r.is_ok())
     }
+    fn exercise_command_workflow(&mut self) -> Res<bool> {
+        let root = std::env::temp_dir().join(format!("QingDock app smoke {}", std::process::id()));
+        std::fs::create_dir(&root).map_err(|e| e.to_string())?;
+        let outcome = (|| {
+            std::fs::write(
+                root.join("read context.cmd"),
+                b"@echo off\r\necho INPUT=[%QINGDOCK_INPUT%]\r\n",
+            )
+            .map_err(|e| e.to_string())?;
+            let command: core::Shortcut = serde_json::from_str(
+                r#"{"Name":"CI capture","Keyword":"ciread","Path":"read context.cmd","UseInput":true,"Confirm":false,"Match":[{"Kind":"Regex","Value":"^ticket: ([a-z ]+)$","Capture":1}]}"#,
+            )
+            .map_err(|e| e.to_string())?;
+            self.config = root.join("config.json");
+            self.settings.shortcuts.push(command);
+            self.registry = Registry::load(&self.settings, &root, &root);
+            for (surface, selection, expected) in [
+                (
+                    Surface::Launcher,
+                    "ticket: launcher context",
+                    "INPUT=[launcher context]",
+                ),
+                (
+                    Surface::Selection,
+                    "ticket: selected context",
+                    "INPUT=[selected context]",
+                ),
+            ] {
+                match surface {
+                    Surface::Launcher => {
+                        self.switch(View::Home);
+                        set(self.search, selection);
+                        self.rebuild();
+                    }
+                    Surface::Selection => self.capture_done(Ok(selection.to_string())),
+                }
+                let Some(position) = self.items.iter().position(
+                    |(_, a)| matches!(a, Action::Registered(m) if m.surface == surface && matches!(&m.run, Run::Shortcut(s) if s.keyword == "ciread")),
+                ) else {
+                    return Err("command not found on expected surface".into());
+                };
+                send(self.list, LB_SETCURSEL, position, 0);
+                self.activate()?;
+                if self.view != View::Log
+                    || !self.pump_test_reply()
+                    || !get(self.text).contains(expected)
+                {
+                    return Err(format!("unexpected display: {}", get(self.text)));
+                }
+            }
+            Ok(true)
+        })();
+        let _ = std::fs::remove_dir_all(root);
+        outcome
+    }
     fn smoke(&mut self) -> bool {
         set(self.search, "rw 测试");
         self.rebuild();
@@ -1856,15 +1940,26 @@ impl App {
         let round_trip = get(self.text) == "先前回答";
         self.switch(View::Quick);
         let compact = get(self.text) == "原答";
+        self.conv.last.push_str("；第二段");
+        self.schedule_output();
+        self.conv.last.push_str("；第三段");
+        self.schedule_output();
+        let coalesced = self.output_pending && get(self.text) == "原答";
+        let frame = self.event(Event::OutputFrame).is_ok()
+            && !self.output_pending
+            && get(self.text) == "原答；第二段；第三段";
         let restored =
             self.activate().is_ok() && self.view == View::Answer && get(self.text) == "先前回答";
         first
             && preserved
             && round_trip
             && compact
+            && coalesced
+            && frame
             && restored
             && settings_ui::smoke(self.h, &self.settings)
             && self.exercise_ai_workflow()
+            && self.exercise_command_workflow().unwrap_or(false)
     }
 }
 impl Drop for App {
