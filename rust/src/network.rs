@@ -1,0 +1,271 @@
+use crate::{
+    core::{self, Provider, Res, Turn},
+    native::wide,
+};
+use std::{
+    ffi::c_void,
+    io::{self, BufReader, Read},
+    ptr::{null, null_mut},
+    sync::atomic::{AtomicBool, Ordering},
+};
+use windows_sys::Win32::Networking::WinHttp::*;
+
+struct Handle(*mut c_void);
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.0.is_null() {
+                WinHttpCloseHandle(self.0);
+            }
+        }
+    }
+}
+fn err(context: &str) -> String {
+    format!("{context}：{}", io::Error::last_os_error())
+}
+fn make(h: *mut c_void, stage: &str) -> Res<Handle> {
+    if h.is_null() {
+        Err(err(stage))
+    } else {
+        Ok(Handle(h))
+    }
+}
+fn check(value: i32, stage: &str) -> Res<()> {
+    if value == 0 {
+        Err(err(stage))
+    } else {
+        Ok(())
+    }
+}
+struct Response<'a>(&'a Handle, &'a AtomicBool);
+impl Read for Response<'_> {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        if self.1.load(Ordering::Relaxed) {
+            return Err(io::Error::other("已取消"));
+        }
+        let mut n = 0;
+        if unsafe {
+            WinHttpReadData(
+                self.0 .0,
+                b.as_mut_ptr().cast(),
+                b.len().min(u32::MAX as usize) as u32,
+                &mut n,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(n as usize)
+    }
+}
+pub fn ask(
+    provider: &Provider,
+    turns: &[Turn],
+    cancel: &AtomicBool,
+    on_delta: impl FnMut(&str) -> Res<()>,
+) -> Res<String> {
+    let url = provider.endpoint()?;
+    let host = match url.host().unwrap() {
+        url::Host::Ipv6(ip) => ip.to_string(),
+        h => h.to_string(),
+    };
+    let mut path = url.path().to_string();
+    if let Some(q) = url.query() {
+        path.push('?');
+        path.push_str(q);
+    }
+    let https = url.scheme() == "https";
+    let agent = wide("QingDock/0.2");
+    let host = wide(&host);
+    let path = wide(&path);
+    let method = wide("POST");
+    let body = serde_json::to_vec(
+        &serde_json::json!({"model":provider.model,"stream":true,"messages":turns}),
+    )
+    .map_err(|e| e.to_string())?;
+    let mut header =
+        "Content-Type: application/json\r\nAccept: text/event-stream, application/json\r\n"
+            .to_owned();
+    if let Some(var) = provider
+        .token_env
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let token = std::env::var(var).map_err(|_| format!("未找到密钥环境变量 {var}。"))?;
+        let token = token.trim();
+        if token.is_empty() || token.bytes().any(|b| !(0x21..=0x7e).contains(&b)) {
+            return Err("环境变量中的 API 密钥格式不正确。".into());
+        }
+        header.push_str("Authorization: Bearer ");
+        header.push_str(token);
+        header.push_str("\r\n");
+    }
+    let header = wide(&header);
+    unsafe {
+        // Local servers bypass proxies; HTTPS remote endpoints use Windows proxy defaults.
+        let access = if provider.is_local() {
+            WINHTTP_ACCESS_TYPE_NO_PROXY
+        } else {
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+        };
+        let session = make(
+            WinHttpOpen(agent.as_ptr(), access, null(), null(), 0),
+            "无法初始化 HTTP",
+        )?;
+        check(
+            WinHttpSetTimeouts(session.0, 5000, 5000, 10000, 22000),
+            "无法配置超时",
+        )?;
+        let conn = make(
+            WinHttpConnect(
+                session.0,
+                host.as_ptr(),
+                url.port_or_known_default().unwrap_or(443),
+                0,
+            ),
+            "无法连接模型",
+        )?;
+        let req = make(
+            WinHttpOpenRequest(
+                conn.0,
+                method.as_ptr(),
+                path.as_ptr(),
+                null(),
+                null(),
+                null(),
+                if https { WINHTTP_FLAG_SECURE } else { 0 },
+            ),
+            "无法创建请求",
+        )?;
+        let disable = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS;
+        check(
+            WinHttpSetOption(
+                req.0,
+                WINHTTP_OPTION_DISABLE_FEATURE,
+                (&disable as *const u32).cast(),
+                4,
+            ),
+            "无法禁用 HTTP 重定向及 Cookie",
+        )?;
+        let mut size = 4;
+        let mut status = 0u32;
+        check(
+            WinHttpSendRequest(
+                req.0,
+                header.as_ptr(),
+                (header.len() - 1) as u32,
+                body.as_ptr().cast(),
+                body.len() as u32,
+                body.len() as u32,
+                0,
+            ),
+            "模型请求发送失败",
+        )?;
+        check(
+            WinHttpReceiveResponse(req.0, null_mut()),
+            "没有收到模型响应",
+        )?;
+        check(
+            WinHttpQueryHeaders(
+                req.0,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                null(),
+                (&mut status as *mut u32).cast(),
+                &mut size,
+                null_mut(),
+            ),
+            "无法读取 HTTP 状态",
+        )?;
+        if !(200..300).contains(&status) {
+            return Err(format!("模型返回 HTTP {status}，请检查地址、模型或授权。"));
+        }
+        let mut content_type = [0u16; 512];
+        size = (content_type.len() * 2) as u32;
+        let sse = WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_CONTENT_TYPE,
+            null(),
+            content_type.as_mut_ptr().cast(),
+            &mut size,
+            null_mut(),
+        ) != 0
+            && String::from_utf16_lossy(&content_type[..(size / 2) as usize])
+                .to_ascii_lowercase()
+                .contains("text/event-stream");
+        core::decode_reply(BufReader::new(Response(&req, cancel)), sse, on_delta)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{BufRead, Write},
+        net::TcpListener,
+        thread,
+        time::Duration,
+    };
+    #[test]
+    fn winhttp_posts_local_sse() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let provider = Provider {
+            id: "test".into(),
+            url: format!(
+                "http://{}/v1/chat/completions",
+                listener.local_addr().unwrap()
+            ),
+            model: "test".into(),
+            token_env: None,
+        };
+        let thread = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let start = std::time::Instant::now();
+            let (socket, _) = loop {
+                match listener.accept() {
+                    Ok(x) => break x,
+                    Err(e)
+                        if e.kind() == io::ErrorKind::WouldBlock
+                            && start.elapsed() < Duration::from_secs(8) =>
+                    {
+                        thread::sleep(Duration::from_millis(20))
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            };
+            socket
+                .set_read_timeout(Some(Duration::from_secs(4)))
+                .unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("POST /v1/chat/completions "));
+            let mut length = 0;
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).unwrap();
+                if n == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse::<usize>().unwrap();
+                }
+            }
+            assert!(length > 0 && length < 4096);
+            let mut b = vec![0; length];
+            reader.read_exact(&mut b).unwrap();
+            let payload: serde_json::Value = serde_json::from_slice(&b).unwrap();
+            assert_eq!(payload["messages"][0]["content"], "你好");
+            let body="data: {\"choices\":[{\"delta\":{\"content\":\"窗口已连接\"}}]}\n\ndata: [DONE]\n\n";
+            write!(reader.get_mut(),"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
+        });
+        let answer = ask(
+            &provider,
+            &[Turn::new("user", "你好")],
+            &AtomicBool::new(false),
+            |_| Ok(()),
+        )
+        .unwrap();
+        thread.join().unwrap();
+        assert_eq!(answer, "窗口已连接");
+    }
+}

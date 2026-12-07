@@ -1,0 +1,490 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::io::BufRead;
+use url::Url;
+
+pub type Res<T> = Result<T, String>;
+#[cfg(windows)]
+pub const MAX_TEXT: usize = 16_000;
+pub const MAX_ANSWER: usize = 300_000;
+const MAX_PACKET: usize = 1_000_000;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Provider {
+    pub id: String,
+    pub url: String,
+    pub model: String,
+    #[serde(default)]
+    pub token_env: Option<String>,
+}
+impl Provider {
+    pub fn endpoint(&self) -> Res<Url> {
+        let u = Url::parse(&self.url).map_err(|_| "模型地址无法解析。".to_string())?;
+        if u.host().is_none()
+            || !u.username().is_empty()
+            || u.password().is_some()
+            || u.fragment().is_some()
+            || !(u.scheme() == "https" || (u.scheme() == "http" && local(&u)))
+        {
+            return Err("模型地址必须为 HTTPS 或本机 HTTP，且不能包含登录信息。".into());
+        }
+        if self.model.trim().is_empty() {
+            return Err("模型名不能为空。".into());
+        }
+        Ok(u)
+    }
+    pub fn is_local(&self) -> bool {
+        self.endpoint().is_ok_and(|u| local(&u))
+    }
+}
+fn local(u: &Url) -> bool {
+    use url::Host;
+    match u.host() {
+        Some(Host::Domain(h)) => h.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(a)) => a.is_loopback(),
+        Some(Host::Ipv6(a)) => a.is_loopback(),
+        None => false,
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Preset {
+    pub name: String,
+    pub keyword: String,
+    #[serde(default)]
+    pub system_prompt: String,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub web_url: Option<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Shortcut {
+    pub name: String,
+    pub keyword: String,
+    pub path: String,
+    #[serde(default, deserialize_with = "null_vec")]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub use_input: bool,
+    #[serde(default = "yes")]
+    pub confirm: bool,
+}
+fn null_vec<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Ok(Option::<Vec<String>>::deserialize(d)?.unwrap_or_default())
+}
+fn yes() -> bool {
+    true
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct Settings {
+    pub launcher_hotkey: String,
+    pub selection_hotkey: String,
+    pub clipboard_fallback: bool,
+    pub auto_translate: bool,
+    pub allow_remote_auto_translate: bool,
+    pub translation_provider: String,
+    pub target_language: String,
+    pub providers: Vec<Provider>,
+    pub presets: Vec<Preset>,
+    pub shortcuts: Vec<Shortcut>,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            launcher_hotkey: "Ctrl+Shift+Space".into(),
+            selection_hotkey: "Ctrl+Alt+Q".into(),
+            clipboard_fallback: true,
+            auto_translate: true,
+            allow_remote_auto_translate: false,
+            translation_provider: "local".into(),
+            target_language: "zh-CN".into(),
+            providers: vec![Provider {
+                id: "local".into(),
+                url: "http://127.0.0.1:11434/v1/chat/completions".into(),
+                model: "qwen2.5:3b".into(),
+                token_env: None,
+            }],
+            presets: vec![
+                preset("翻译", "tr", "将文本翻译为简体中文，只输出译文。"),
+                preset("润色", "rw", "润色文本，保持原意与事实，只输出完整改写。"),
+                preset(
+                    "解释 / 总结",
+                    "ask",
+                    "用简体中文先回答要点，再补充必要细节。",
+                ),
+                Preset {
+                    name: "在 ChatGPT 网页继续".into(),
+                    keyword: "gpt".into(),
+                    system_prompt: String::new(),
+                    provider: None,
+                    web_url: Some("https://chatgpt.com/".into()),
+                },
+                Preset {
+                    name: "在 Gemini 网页继续".into(),
+                    keyword: "gemini".into(),
+                    system_prompt: String::new(),
+                    provider: None,
+                    web_url: Some("https://gemini.google.com/".into()),
+                },
+            ],
+            shortcuts: vec![Shortcut {
+                name: "统计并回显输入".into(),
+                keyword: "echo".into(),
+                path: "@app/examples/read-selection.ps1".into(),
+                args: vec![],
+                use_input: true,
+                confirm: true,
+            }],
+        }
+    }
+}
+fn preset(n: &str, k: &str, p: &str) -> Preset {
+    Preset {
+        name: n.into(),
+        keyword: k.into(),
+        system_prompt: p.into(),
+        provider: Some("local".into()),
+        web_url: None,
+    }
+}
+impl Settings {
+    pub fn parse(s: &str) -> Res<Self> {
+        let v: Self = serde_json::from_str(s.trim_start_matches('\u{feff}'))
+            .map_err(|e| format!("配置无法读取：{e}"))?;
+        let mut keys = std::collections::HashSet::new();
+        for (name, k) in v
+            .presets
+            .iter()
+            .map(|p| (&p.name, &p.keyword))
+            .chain(v.shortcuts.iter().map(|p| (&p.name, &p.keyword)))
+        {
+            if name.trim().is_empty()
+                || k.is_empty()
+                || k.chars().any(|c| c.is_whitespace() || c == '>')
+                || !keys.insert(k.to_lowercase())
+            {
+                return Err("预设与指令须有名称，关键字不得为空、重复或包含空格和 >。".into());
+            }
+        }
+        keys.clear();
+        for p in &v.providers {
+            if p.id.trim().is_empty() || !keys.insert(p.id.to_lowercase()) {
+                return Err("模型连接 ID 不得为空或重复。".into());
+            }
+        }
+        if v.target_language.trim().is_empty() {
+            return Err("目标语言不能为空。".into());
+        }
+        Ok(v)
+    }
+    pub fn provider(&self, id: &str) -> Res<Provider> {
+        self.providers
+            .iter()
+            .find(|p| p.id.eq_ignore_ascii_case(id))
+            .cloned()
+            .ok_or_else(|| format!("未找到模型连接「{id}」。"))
+    }
+    pub fn translation(&self) -> Preset {
+        Preset {
+            name: "译文".into(),
+            keyword: "translate".into(),
+            system_prompt: format!(
+                "把用户内容翻译为 {}。保留结构和专有名词，只输出译文。",
+                self.target_language
+            ),
+            provider: Some(self.translation_provider.clone()),
+            web_url: None,
+        }
+    }
+}
+pub fn hotkey(s: &str) -> Option<(u32, u32)> {
+    let (m, k) = s.rsplit_once('+')?;
+    let mut mods = 0x4000;
+    for m in m.split('+') {
+        let bit = match m.trim().to_ascii_lowercase().as_str() {
+            "alt" => 1,
+            "ctrl" => 2,
+            "shift" => 4,
+            "win" => 8,
+            _ => return None,
+        };
+        if mods & bit != 0 {
+            return None;
+        }
+        mods |= bit;
+    }
+    let k = k.trim().to_ascii_uppercase();
+    let code = match k.as_str() {
+        "SPACE" => 32,
+        _ if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => k.as_bytes()[0] as u32,
+        _ => {
+            0x6f + k
+                .strip_prefix('F')?
+                .parse::<u32>()
+                .ok()
+                .filter(|n| (1..=24).contains(n))?
+        }
+    };
+    Some((mods, code))
+}
+pub fn split_command(s: &str) -> (&str, &str) {
+    let s = s.trim_start();
+    match s.find(char::is_whitespace) {
+        Some(i) => (&s[..i], s[i..].trim_start()),
+        None => (s, ""),
+    }
+}
+pub fn rank(label: &str, q: &str) -> i32 {
+    let l = label.to_lowercase();
+    let q = q.to_lowercase();
+    if l == q {
+        100
+    } else if l.starts_with(&q) {
+        80
+    } else if l.contains(&q) {
+        50
+    } else {
+        -1
+    }
+}
+pub fn translate_text(text: &str, target: &str) -> bool {
+    let t = text.trim();
+    if t.len() > 12_000
+        || t.chars().count() > 4_000
+        || t.contains("://")
+        || t.contains('`')
+        || t.starts_with('{')
+        || t.starts_with('<')
+        || t.contains("=>")
+        || t.contains('\\')
+        || t.contains("-----BEGIN")
+        || t.lines().any(|l| l.trim_end().ends_with(';'))
+    {
+        return false;
+    }
+    let alpha = t.chars().filter(|c| c.is_alphabetic()).count();
+    let han = t
+        .chars()
+        .filter(|&c| matches!(c as u32,0x3400..=0x9fff|0x20000..=0x323af))
+        .count();
+    let latin = t
+        .chars()
+        .filter(|&c| c.is_ascii_alphabetic() || matches!(c as u32, 0xc0..=0x24f))
+        .count();
+    let target = target.to_ascii_lowercase();
+    alpha >= 4
+        && (t.chars().any(char::is_whitespace) || han > 0)
+        && ((target.starts_with("zh") && han == 0 && (latin * 2 >= alpha || alpha >= 8))
+            || (target.starts_with("en") && han * 2 >= alpha))
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct Turn {
+    pub role: &'static str,
+    pub content: String,
+}
+impl Turn {
+    pub fn new(role: &'static str, content: impl Into<String>) -> Self {
+        Self {
+            role,
+            content: content.into(),
+        }
+    }
+}
+fn bounded_line(r: &mut impl BufRead, b: &mut Vec<u8>) -> Res<usize> {
+    use std::io::Read;
+    b.clear();
+    let n = r
+        .take((MAX_PACKET + 1) as u64)
+        .read_until(b'\n', b)
+        .map_err(|e| e.to_string())?;
+    if n > MAX_PACKET {
+        return Err("模型返回的数据行过大。".into());
+    }
+    Ok(n)
+}
+pub fn decode_reply(
+    mut r: impl BufRead,
+    streaming: bool,
+    mut delta: impl FnMut(&str) -> Res<()>,
+) -> Res<String> {
+    let mut out = String::new();
+    let mut add = |s: &str| -> Res<()> {
+        if out.len() + s.len() > MAX_ANSWER {
+            return Err("回答超出上限，已保留接收的文本。".into());
+        }
+        out.push_str(s);
+        delta(s)
+    };
+    if streaming {
+        let mut line = vec![];
+        let mut done = false;
+        while bounded_line(&mut r, &mut line)? != 0 {
+            let line =
+                std::str::from_utf8(&line).map_err(|_| "接口返回无效 UTF-8。".to_string())?;
+            let Some(chunk) = line.strip_prefix("data:").map(str::trim) else {
+                continue;
+            };
+            if chunk == "[DONE]" {
+                done = true;
+                break;
+            }
+            if chunk.is_empty() {
+                continue;
+            }
+            let v: Value =
+                serde_json::from_str(chunk).map_err(|_| "流式响应格式不匹配。".to_string())?;
+            if v.get("error").is_some() {
+                return Err("模型接口返回错误。".into());
+            }
+            if let Some(s) = v
+                .pointer("/choices/0/delta/content")
+                .and_then(Value::as_str)
+            {
+                add(s)?;
+            }
+            done |= v
+                .pointer("/choices/0/finish_reason")
+                .is_some_and(Value::is_string);
+        }
+        if !done {
+            return Err("连接提前关闭，已保留部分回答。".into());
+        }
+    } else {
+        use std::io::Read;
+        let mut buf = vec![];
+        r.take((MAX_PACKET + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| e.to_string())?;
+        if buf.len() > MAX_PACKET {
+            return Err("响应体过大。".into());
+        }
+        let v: Value =
+            serde_json::from_slice(&buf).map_err(|_| "不是兼容的 JSON 响应。".to_string())?;
+        if let Some(s) = v
+            .pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+        {
+            add(s)?;
+        }
+    }
+    if out.is_empty() {
+        Err("模型没有返回可显示的文本。".into())
+    } else {
+        Ok(out)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn keys() {
+        assert_eq!(hotkey("ctrl+alt+q"), Some((0x4003, 81)));
+        assert_eq!(hotkey("ctrl+ctrl+q"), None);
+        assert_eq!(hotkey("shift+F12"), Some((0x4004, 123)));
+        assert_eq!(hotkey("shift+F25"), None);
+    }
+    #[test]
+    fn search() {
+        assert_eq!(split_command(" rw   一行"), ("rw", "一行"));
+        assert_eq!(rank("Notepad", "note"), 80);
+        assert_eq!(rank("NOTE", "note"), 100);
+    }
+    #[test]
+    fn detection() {
+        assert!(translate_text("This package has shipped.", "zh-CN"));
+        for t in [
+            "中文 English",
+            "https://example.com/path",
+            "ABC-KEY",
+            "let x = 1;",
+        ] {
+            assert!(!translate_text(t, "zh-CN"));
+        }
+        assert!(translate_text("这是一个中文问题", "en-US"));
+    }
+    #[test]
+    fn settings() {
+        let d = Settings::parse("{}").unwrap();
+        assert!(!d.allow_remote_auto_translate);
+        assert!(d.provider("LOCAL").unwrap().is_local());
+        assert!(Settings::parse(
+            r#"{"Presets":[{"Name":"a","Keyword":"dup"},{"Name":"b","Keyword":"dup"}]}"#
+        )
+        .is_err());
+    }
+    #[test]
+    fn translation_request_keeps_configured_language_and_user_role() {
+        let v =
+            Settings::parse(r#"{"TargetLanguage":"en-US","TranslationProvider":"local"}"#).unwrap();
+        let template = v.translation();
+        assert!(template.system_prompt.contains("en-US"));
+        assert_eq!(template.provider.as_deref(), Some("local"));
+        assert_eq!(
+            serde_json::to_value(Turn::new("user", "例文")).unwrap()["content"],
+            "例文"
+        );
+    }
+    #[test]
+    fn endpoint() {
+        let mut p = Settings::default().providers.remove(0);
+        p.url = "http://localhost.evil.test/v1".into();
+        assert!(p.endpoint().is_err());
+        p.url = "https://user:secret@somewhere.test/v1".into();
+        assert!(p.endpoint().is_err());
+        p.url = "https://somewhere.test/v1".into();
+        assert!(p.endpoint().is_ok());
+        assert!(!p.is_local());
+    }
+    #[test]
+    fn sse() {
+        let input="data: {\"choices\":[{\"delta\":{\"content\":\"你\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"好\"}}]}\n\ndata: [DONE]\n";
+        let mut v = vec![];
+        assert_eq!(
+            decode_reply(input.as_bytes(), true, |s| {
+                v.push(s.to_string());
+                Ok(())
+            })
+            .unwrap(),
+            "你好"
+        );
+        assert_eq!(v.len(), 2);
+    }
+    #[test]
+    fn incomplete() {
+        let input = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n";
+        assert!(decode_reply(input.as_bytes(), true, |_| Ok(())).is_err());
+    }
+    #[test]
+    fn reply_json() {
+        assert_eq!(
+            decode_reply(
+                &br#"{"choices":[{"message":{"content":"reply"}}]}"#[..],
+                false,
+                |_| Ok(())
+            )
+            .unwrap(),
+            "reply"
+        );
+    }
+    #[test]
+    fn cancellation_propagates() {
+        assert_eq!(
+            decode_reply(
+                &br#"{"choices":[{"message":{"content":"reply"}}]}"#[..],
+                false,
+                |_| Err("cancel".into())
+            )
+            .unwrap_err(),
+            "cancel"
+        );
+    }
+    #[test]
+    fn packet_cap() {
+        let v = vec![b'x'; MAX_PACKET + 1];
+        assert!(decode_reply(&v[..], true, |_| Ok(())).is_err());
+    }
+}

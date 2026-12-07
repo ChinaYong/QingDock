@@ -1,27 +1,28 @@
-# 轻坞 QingDock · 0.1.0
+# 轻坞 QingDock · Rust 0.2.0
 
-一个原生 Windows 启动器与划词工具箱。没有 Electron、WebView、账户登录、剪贴板监听或开机自启。空闲只驻留托盘、等待系统快捷键。模型服务（如 Ollama）是独立进程，不计入轻坞自身资源；目前没有 Windows 真机内存实测数据。
+原生 Windows 启动器、划词和 AI 工具箱。Rust + Win32，不使用 Tauri、WebView2、Electron 或 .NET。没有后台剪贴板监听、开机自启或自动上传日志。第一版 C# 源码保留在 `src/`，见 [C# 版说明](CSHARP-0.1.0.md)。
 
-## 双击开始
+## 试用
 
-解压 **整个** Windows x64 包，双击 `QingDock.exe`。包已内置运行时，不依赖管理员权限。窗口右上角关闭或 Esc 只是隐藏，托盘菜单可彻底退出。程序未签名；如果系统提示，应先核对 SHA-256 和来源，不要关闭 Windows 防护。Windows 10 22H2 / Windows 11 x64 是此试用版目标，未做两者的实机兼容测试。
+解压完整 Windows x64 ZIP，双击 `QingDock.exe`。不需要额外安装运行时或管理员权限。当前试用包未签名，建议核对文件哈希；不要为了运行它关闭系统防护。目标是 Windows 10 22H2 / Windows 11 x64。
 
-| 入口 | 怎么用 |
-|---|---|
-| 启动器 `Ctrl+Shift+Space` | 搜索开始菜单快捷方式，↑↓ 选中，Enter 打开。输入 `rw 需要润色的内容` 或 `ask 问题` 调用预设，`>` 前缀只搜索预设和指令。 |
-| 划词 `Ctrl+Alt+Q` | 在别的窗口选择文本，然后按键。轻坞先试 Windows 无障碍选区，再按安全条件临时复制。面板显示原文、翻译、AI、网页和脚本。也可手动复制并粘贴。 |
-| 自动翻译 | 默认只对一次划词捕获、看起来像非中文正文且不超过 4,000 字符的文本，自动发给配置好的**本机**翻译模型。中文、混有汉字、常见 URL 和代码形态会跳过；规则不保证识别机密，请勿在不信任的模型中处理机密。远程自动翻译另外显式开启。 |
-| AI 结果 | 可滚动、选中部分、复制最近完整回答、保存本次会话文本、取消，以及 `Ctrl+Enter` 追问。切换到启动器不结束当前会话，另选预设则开启新会话。默认不自动保存原文或答案。 |
-| 网页预设 | `gpt 内容`、`gemini 内容` 将文本复制到剪贴板并打开官方网页；在浏览器里按 `Ctrl+V` 后自己提交，沿用网页账户。不读取 Cookie，不自动往未知窗口注入内容。 |
-| 快捷指令 | 搜索 `sys` 运行只读系统速览；`echo 文本` 运行文本输入示例。输出和退出码留在面板。可添加本地 PS1 或 EXE，支持参数、确认和显式传入文本。 |
+| 功能 | 动作 |
+| --- | --- |
+| 快捷启动 | `Ctrl+Shift+Space` 打开；搜索开始菜单应用，方向键选择，Enter 执行。输入 `sys` 查看系统可用内存和轻坞工作集，不需要 PowerShell。 |
+| 划词面板 | 在别的窗口选中文字，按 `Ctrl+Alt+Q`。优先尝试 UI Automation；必要且能确认安全时，用临时复制来取选区。不会持续读取剪贴板。也可手动把文字粘贴到「选区」。 |
+| 自动翻译 | 默认启用，但只对像外语正文的选区自动使用配置的本机模型。原文和译文留在「选区」，**不会替换「AI 对话」的内容**。可手动指定翻译，也可设置 `AutoTranslate:false`；远程自动发送须另行开启。 |
+| AI 预设 | 启动器输入 `rw 要润色的文本`（或 `ask 问题`），也可以在选区里点预设。流式结果可滚动、选中、复制、保存。对话页用 `Ctrl+Enter` 追问。新选一个对话预设前会确认是否替换当前对话。 |
+| 网页 AI | `gpt 文本` 和 `gemini 文本` 把内容复制到剪贴板并打开官方网页。在官方输入框手动粘贴、提交，对应原网页账户额度。不开后台网页、不读取 Cookie、不注入文本到别的应用。 |
+| 快捷指令 | 设置里预设本地的 `.ps1` 或 `.exe`。用关键字或从选区执行，输出在独立页。默认需要确认，可显式让指令读取 `QINGDOCK_INPUT` 环境变量。 |
+| 退出 | Esc 或关闭窗口只是隐藏。右键托盘图标可退出。 |
 
-### 模型连接
+选区取不到时不要强行调低安全设置。密码框、部分高权限程序、无法确认的输入类型以及正在使用图片、文件或富文本的剪贴板，会触发保守退出。可手动复制和粘贴。Win+V 有可能保留临时复制文本，敏感任务可关闭 `ClipboardFallback` 和自动翻译。
 
-默认示例是 Ollama 本机 `qwen2.5:3b`，需要用户自己安装/启动和拉取模型。没有模型时，启动、网页预设和脚本照常可用，AI 操作会提示无法连接。也能配置现有的 OpenAI Chat Completions 兼容网关（包括自己使用的 OmniRoute 实例，地址和模型 ID 以其控制台为准）。使用接口可能按各自服务计费；程序不附带账户或赠金额度。
+## 配置
 
-点「设置」以记事本打开配置，保存后在启动器点「重载」，或用托盘重载。带 `portable.flag` 的包把配置放到程序旁，删除该标记后使用 `%LOCALAPPDATA%\QingDock`（如移动配置，请先退出）。不建议将便携配置存入公用或共享目录。
+点「设置」打开 `config.json`，保存后点「重载」。带有 `portable.flag` 的包把配置放在程序旁，否则默认在 `%LOCALAPPDATA%\QingDock`。可拷贝 C# 版的标准 JSON 配置；旧版若有自定义 `sys` 快捷指令，它会覆盖 Rust 版的原生同名工具。提供商和预设数组会替换默认数组，不是追加。修改密钥环境变量后须彻底退出再启动。不要把密钥写入配置或提交到仓库。
 
-默认配置的节选举例：
+默认示例连 Ollama 的本机 `qwen2.5:3b`。模型需自行启动及安装，软件不附带模型、账户或 API 额度；没有模型也能试应用启动、网页预设和指令。可接任意实现所需 Chat Completions 流式或 JSON 响应格式的网关。只允许 HTTPS 或回环 HTTP，不跟随重定向，也不启用 WinHTTP Cookie。示例：
 
 ```json
 {
@@ -39,23 +40,24 @@
     {"Name":"ChatGPT 网页", "Keyword":"gpt", "SystemPrompt":"帮我解释以下内容：", "WebUrl":"https://chatgpt.com/"}
   ],
   "Shortcuts": [
-    {"Name":"系统资源速览", "Keyword":"sys", "Path":"@app/examples/system-summary.ps1", "Confirm":false},
-    {"Name":"我的脚本", "Keyword":"my", "Path":"scripts/my-task.ps1", "Args":["-Mode","Summary"], "UseInput":true,"Confirm":true}
+    {"Name":"我的脚本", "Keyword":"my", "Path":"scripts/my-task.ps1", "Args":["-Mode","Summary"], "UseInput":true, "Confirm":true}
   ]
 }
 ```
 
-数组是替换而不是追加。密钥用 Windows 用户环境变量；修改变量后彻底退出再打开轻坞。普通 API 预设只有用户选择/回车才发送；使用 HTTPS 或回环 HTTP，不跟随重定向。可在配置关闭 `AutoTranslate` 或 `ClipboardFallback`。如果选区不支持、目标以更高权限运行、剪贴板含截图/文件/富文本，或原窗口在复制期间发生变化，优先手动复制粘贴。个别应用用独立进程写剪贴板时也会保守退出；这不保证 Win+V 历史不记录复制，不建议对敏感文本使用回退。
+路径相对于配置目录；`@app/` 相对于程序目录。仅支持本地已有的文件，轻坞不会提权、下载脚本或绕过 Windows PowerShell 策略。脚本的取消尝试结束直接子进程，不能保证脚本启动的其他程序会退出。AI 取消是合作式，若 WinHTTP 正在阻塞读取，可能要等本次读超时。会话默认不落盘；退出程序会清空未保存的结果。
 
-脚本必须是已存在的本地文件，默认弹确认。相对路径相对配置目录，`@app/` 相对程序目录。固定参数按独立参数传入；选中文本只会在勾选 `UseInput` 后作为 `QINGDOCK_INPUT` 环境变量传入，不会拼进代码。请勿运行不认识的脚本。轻坞不提升权限、不绕过 PowerShell 执行策略。
+## 构建与验收
 
-## 构建 / 自检
-
-需要 .NET 10 SDK。使用 Windows x64：
+Windows 安装 Rust stable（MSVC）与 C++ Build Tools，在仓库根目录运行：
 
 ```powershell
-dotnet run --project tests/QingDock.Tests -c Release
-dotnet publish src/QingDock -c Release -r win-x64 --self-contained true -o dist/QingDock
+cargo test --locked --manifest-path rust/Cargo.toml
+cargo build --locked --release --manifest-path rust/Cargo.toml
+$p = Start-Process .\rust\target\release\qingdock.exe -ArgumentList '--smoke-test' -Wait -PassThru
+if ($p.ExitCode -ne 0) { throw 'Win32 UI smoke test failed' }
 ```
 
-验收建议：先在记事本用一句英文测试划词和剪贴板还原；再用浏览器测试 `gpt 内容`，打开但不会发送；然后输入 `sys` 看输出。连接本机模型后测试自动翻译、长回答滚动、取消与追问。可从任务管理器查看 **QingDock.exe** 的托盘空闲内存和 CPU，不混入浏览器或 Ollama。当前不兼容 uTools 插件，不包含鼠标手势、全量 Windows 应用索引、跨进程持久聊天、一键粘贴或 Markdown 渲染。
+普通包也可在 Linux 用 LLVM-MinGW + `x86_64-pc-windows-gnullvm` 交叉编译。开发构建可运行 EXE；便携包另附托盘图标和指令示例。
+
+试用建议：在记事本选英文试划词，确认原剪贴板仍在；开启本机模型后，先保留一次润色回答，再到记事本划词，确认独立译文和原对话都还在；之后试浏览器、中文输入法、多屏与托盘。对比 C#、Rust 和 uTools 时，关闭另一个版本、使用同样配置和同样前台状态，不要把浏览器和模型进程算进轻坞。文件体积不等于内存。

@@ -5,3 +5,5 @@ dist/
 *.suo
 config.json
 *.zip
+
+target/

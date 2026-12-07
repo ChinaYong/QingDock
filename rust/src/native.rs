@@ -1,0 +1,552 @@
+use crate::core::{self, Res, Shortcut};
+use std::{
+    ffi::{c_void, OsStr},
+    io::{self, Read},
+    os::windows::{ffi::OsStrExt, process::CommandExt},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    ptr::{null, null_mut},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use windows::Win32::{
+    System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_MULTITHREADED,
+    },
+    UI::Accessibility::{
+        CUIAutomation, IUIAutomation, IUIAutomationTextPattern, UIA_TextPatternId,
+    },
+};
+use windows_sys::Win32::{
+    Foundation::{GlobalFree, HWND},
+    System::{
+        DataExchange::*,
+        Memory::*,
+        ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+        SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
+        Threading::GetCurrentProcess,
+    },
+    UI::{Input::KeyboardAndMouse::*, Shell::ShellExecuteW, WindowsAndMessaging::*},
+};
+
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+pub fn wide_os(s: &OsStr) -> Res<Vec<u16>> {
+    let data: Vec<_> = s.encode_wide().chain(Some(0)).collect();
+    if data[..data.len() - 1].contains(&0) {
+        return Err("路径含无效字符。".into());
+    }
+    Ok(data)
+}
+pub fn open(path: &OsStr) -> Res<()> {
+    let w = wide_os(path)?;
+    let x = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            null(),
+            w.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if x as usize <= 32 {
+        Err(format!("无法打开目标（错误 {}）。", x as usize))
+    } else {
+        Ok(())
+    }
+}
+pub fn apps() -> Vec<(String, PathBuf)> {
+    fn scan(root: &Path, depth: u8, out: &mut Vec<(String, PathBuf)>) {
+        if depth > 6 || out.len() > 3500 {
+            return;
+        }
+        let Ok(read) = std::fs::read_dir(root) else {
+            return;
+        };
+        for f in read.flatten() {
+            if out.len() > 3500 {
+                break;
+            }
+            let Ok(meta) = f.file_type() else {
+                continue;
+            };
+            if meta.is_dir() {
+                scan(&f.path(), depth + 1, out);
+            } else if meta.is_file()
+                && f.path()
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("lnk"))
+            {
+                if let Some(stem) = f.path().file_stem() {
+                    out.push((stem.to_string_lossy().into_owned(), f.path()));
+                }
+            }
+        }
+    }
+    let mut out = vec![];
+    for key in ["APPDATA", "PROGRAMDATA"] {
+        if let Some(p) = std::env::var_os(key) {
+            scan(
+                &PathBuf::from(p).join("Microsoft/Windows/Start Menu/Programs"),
+                0,
+                &mut out,
+            );
+        }
+    }
+    out.sort_by_cached_key(|a| a.0.to_lowercase());
+    out.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
+    out
+}
+pub fn system() -> String {
+    let mut memory: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    memory.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    let mut own: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    own.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    let mib = 1_048_576;
+    let total = if unsafe { GlobalMemoryStatusEx(&mut memory) } != 0 {
+        format!(
+            "机器可用物理内存：{} MiB / {} MiB",
+            memory.ullAvailPhys / mib,
+            memory.ullTotalPhys / mib
+        )
+    } else {
+        "无法读取系统内存".into()
+    };
+    let ours = if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut own, own.cb) } != 0 {
+        format!(
+            "轻坞当前工作集：{:.1} MiB",
+            own.WorkingSetSize as f64 / mib as f64
+        )
+    } else {
+        "无法读取轻坞工作集".into()
+    };
+    format!("{total}\n{ours}\n\n工作集是当前驻留页面，不是私有提交；打开本窗口也会改变读数。\n不包含浏览器或 Ollama。")
+}
+pub fn script_path(s: &Shortcut, exe_dir: &Path, config_dir: &Path) -> Res<PathBuf> {
+    let (root, value) = if let Some(v) = s
+        .path
+        .strip_prefix("@app/")
+        .or_else(|| s.path.strip_prefix("@app\\"))
+    {
+        (exe_dir, v)
+    } else {
+        (config_dir, s.path.as_str())
+    };
+    let path = Path::new(value);
+    let absolute = path.is_absolute();
+    if (absolute && value.starts_with(r"\\"))
+        || (!absolute
+            && path.components().any(|c| {
+                !matches!(
+                    c,
+                    std::path::Component::Normal(_) | std::path::Component::CurDir
+                )
+            }))
+    {
+        return Err("快捷指令必须是本地文件；相对路径不能走出配置目录。".into());
+    }
+    let p = if absolute {
+        path.to_owned()
+    } else {
+        root.join(path)
+    };
+    let final_path = p
+        .canonicalize()
+        .map_err(|_| format!("找不到指令文件：{}", p.display()))?;
+    if !absolute && !final_path.starts_with(root.canonicalize().map_err(|e| e.to_string())?) {
+        return Err("指令文件指向目录之外。".into());
+    }
+    let d = final_path.to_string_lossy();
+    if d.starts_with(r"\\?\UNC\") || d.starts_with(r"\\.\") || !final_path.is_file() {
+        return Err("只支持本地文件，不支持 UNC 或设备路径。".into());
+    }
+    match final_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("exe" | "ps1") => Ok(final_path),
+        _ => Err("快捷指令支持本地 .ps1 和 .exe。".into()),
+    }
+}
+fn read_limited(mut r: impl Read) -> io::Result<String> {
+    let mut b = [0u8; 8192];
+    let mut out = vec![];
+    let mut truncated = false;
+    loop {
+        let n = r.read(&mut b)?;
+        if n == 0 {
+            break;
+        }
+        let keep = n.min(150_000usize.saturating_sub(out.len()));
+        out.extend_from_slice(&b[..keep]);
+        truncated |= keep < n;
+    }
+    let mut s = String::from_utf8_lossy(&out).into_owned();
+    if truncated {
+        s.push_str("\n［超出显示上限］");
+    }
+    Ok(s)
+}
+pub fn script(s: &Shortcut, p: &Path, input: &str, stop: &AtomicBool) -> Res<String> {
+    let ps = p
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("ps1"));
+    let mut cmd = if ps {
+        let root = std::env::var_os("SystemRoot").ok_or("无法找到 Windows 路径。")?;
+        let mut c = Command::new(
+            PathBuf::from(root).join("System32/WindowsPowerShell/v1.0/powershell.exe"),
+        );
+        c.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File"])
+            .arg(p);
+        c
+    } else {
+        Command::new(p)
+    };
+    if s.use_input {
+        cmd.env("QINGDOCK_INPUT", input);
+    } else {
+        cmd.env_remove("QINGDOCK_INPUT");
+    }
+    let mut child = cmd
+        .args(&s.args)
+        .current_dir(p.parent().ok_or("指令无父目录。")?)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(0x08000000)
+        .spawn()
+        .map_err(|e| format!("无法启动指令：{e}"))?;
+    let (tx, rx) = mpsc::channel();
+    let out = child.stdout.take().unwrap();
+    let err = child.stderr.take().unwrap();
+    let other = tx.clone();
+    thread::spawn(move || {
+        let _ = tx.send((false, read_limited(out)));
+    });
+    thread::spawn(move || {
+        let _ = other.send((true, read_limited(err)));
+    });
+    let start = Instant::now();
+    let status = loop {
+        if stop.load(Ordering::Relaxed) || start.elapsed() > Duration::from_secs(60) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("指令已取消或超时。其另行启动的进程不一定退出。".into());
+        }
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            break status;
+        }
+        thread::sleep(Duration::from_millis(30));
+    };
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    for _ in 0..2 {
+        if let Ok((err, data)) = rx.recv_timeout(Duration::from_millis(600)) {
+            if err {
+                stderr = data.unwrap_or_default();
+            } else {
+                stdout = data.unwrap_or_default();
+            }
+        }
+    }
+    if !stderr.is_empty() {
+        stdout.push_str("\n[stderr]\n");
+        stdout.push_str(&stderr);
+    }
+    Ok(format!(
+        "退出码：{}\n\n{}",
+        status
+            .code()
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "?".into()),
+        stdout
+    ))
+}
+
+struct Clip;
+impl Drop for Clip {
+    fn drop(&mut self) {
+        unsafe {
+            CloseClipboard();
+        }
+    }
+}
+fn clip(owner: HWND) -> Res<Clip> {
+    if unsafe { OpenClipboard(owner) } == 0 {
+        Err("剪贴板暂时被其他程序占用。".into())
+    } else {
+        Ok(Clip)
+    }
+}
+fn read_format(f: u32, limit: usize, trunc: bool) -> Res<Vec<u8>> {
+    unsafe {
+        let h = GetClipboardData(f);
+        if h.is_null() {
+            return Err("无法读取剪贴板数据。".into());
+        }
+        let full = GlobalSize(h);
+        if full == 0 || (full > limit && !trunc) {
+            return Err("剪贴板数据过大或无法安全保存。".into());
+        }
+        let p = GlobalLock(h);
+        if p.is_null() {
+            return Err("无法锁定剪贴板内容。".into());
+        }
+        let data = std::slice::from_raw_parts(p.cast::<u8>(), full.min(limit)).to_vec();
+        GlobalUnlock(h);
+        Ok(data)
+    }
+}
+fn put_formats(data: &[(u32, Vec<u8>)]) -> Res<()> {
+    let mut handles: Vec<(u32, *mut c_void)> = vec![];
+    let result = (|| unsafe {
+        for (f, buf) in data {
+            let h = GlobalAlloc(GMEM_MOVEABLE, buf.len());
+            if h.is_null() {
+                return Err("无法分配剪贴板内存。".into());
+            }
+            handles.push((*f, h));
+            let p = GlobalLock(h);
+            if p.is_null() {
+                return Err("无法写入剪贴板。".into());
+            }
+            std::ptr::copy_nonoverlapping(buf.as_ptr(), p.cast(), buf.len());
+            GlobalUnlock(h);
+        }
+        if EmptyClipboard() == 0 {
+            return Err("无法清空剪贴板。".into());
+        }
+        for (f, h) in handles.iter_mut() {
+            if SetClipboardData(*f, *h).is_null() {
+                return Err("剪贴板写入失败。".into());
+            }
+            *h = null_mut();
+        }
+        Ok(())
+    })();
+    for (_, h) in handles {
+        if !h.is_null() {
+            unsafe {
+                GlobalFree(h);
+            }
+        }
+    }
+    result
+}
+pub fn copy(h: HWND, s: &str) -> Res<()> {
+    let _c = clip(h)?;
+    let b = wide(s).into_iter().flat_map(u16::to_le_bytes).collect();
+    put_formats(&[(13, b)])
+}
+enum Selection {
+    Found(String),
+    Empty,
+    Password,
+    Unknown,
+}
+fn accessibility() -> Selection {
+    unsafe {
+        if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+            return Selection::Unknown;
+        }
+        let res = (|| -> Option<Selection> {
+            let u: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+            let el = u.GetFocusedElement().ok()?;
+            // If the provider cannot tell us whether this is a password, do not synthesize a copy.
+            if el.CurrentIsPassword().ok()?.as_bool() {
+                return Some(Selection::Password);
+            }
+            let Ok(pattern): Result<IUIAutomationTextPattern, _> =
+                el.GetCurrentPatternAs(UIA_TextPatternId)
+            else {
+                return Some(Selection::Empty);
+            };
+            let Ok(ranges) = pattern.GetSelection() else {
+                return Some(Selection::Empty);
+            };
+            let mut s = String::new();
+            for i in 0..ranges.Length().ok()?.min(64) {
+                let limit = core::MAX_TEXT.saturating_sub(s.chars().count());
+                if limit == 0 {
+                    break;
+                }
+                if let Ok(v) = ranges.GetElement(i).and_then(|r| r.GetText(limit as i32)) {
+                    s.push_str(&v.to_string());
+                }
+            }
+            let s = s.trim().to_string();
+            if s.is_empty() {
+                Some(Selection::Empty)
+            } else {
+                Some(Selection::Found(s))
+            }
+        })();
+        CoUninitialize();
+        res.unwrap_or(Selection::Unknown)
+    }
+}
+fn pid(hwnd: HWND) -> u32 {
+    let mut p = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut p);
+    }
+    p
+}
+fn modifiers() -> bool {
+    [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
+        .iter()
+        .any(|k| unsafe { GetAsyncKeyState(*k as i32) } < 0)
+}
+fn send_copy() -> bool {
+    fn key(v: u16, flags: u32) -> INPUT {
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: v,
+                    wScan: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }
+    }
+    unsafe {
+        let keys = [
+            key(VK_CONTROL, 0),
+            key(b'C' as u16, 0),
+            key(b'C' as u16, KEYEVENTF_KEYUP),
+            key(VK_CONTROL, KEYEVENTF_KEYUP),
+        ];
+        let size = std::mem::size_of::<INPUT>() as i32;
+        let n = SendInput(4, keys.as_ptr(), size);
+        if n > 0 && n < 4 {
+            let up = [keys[2], keys[3]];
+            SendInput(2, up.as_ptr(), size);
+        }
+        n == 4
+    }
+}
+static UIA_BUSY: AtomicBool = AtomicBool::new(false);
+pub fn selection(source_id: usize, owner_id: usize, fallback: bool) -> Res<String> {
+    let source = source_id as HWND;
+    let owner = owner_id as HWND;
+    if source.is_null() || source == owner {
+        return Err("请先在别的窗口选中文字。".into());
+    }
+    if UIA_BUSY.swap(true, Ordering::SeqCst) {
+        return Err("源应用的读取尚未结束。可手动复制并粘贴。".into());
+    }
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let v = accessibility();
+        UIA_BUSY.store(false, Ordering::SeqCst);
+        let _ = tx.send(v);
+    });
+    let selection = rx
+        .recv_timeout(Duration::from_millis(380))
+        .map_err(|_| "无障碍选区超时。可手动复制并粘贴。".to_string())?;
+    unsafe {
+        if GetForegroundWindow() != source {
+            return Err("前台窗口已改变。".into());
+        }
+        match selection {
+            Selection::Found(v) => return Ok(v),
+            Selection::Password => return Err("不读取密码字段。".into()),
+            Selection::Empty => {}
+            Selection::Unknown => {
+                return Err("无法确认选区类型；为避免读取敏感输入，请手动复制。".into())
+            }
+        }
+        if !fallback {
+            return Err("没有可读选区。可手动复制粘贴。".into());
+        }
+        // Never replace formats we cannot reconstruct; never take a password control's text.
+        let mut info: GUITHREADINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        if GetGUIThreadInfo(0, &mut info) != 0
+            && !info.hwndFocus.is_null()
+            && (GetWindowLongPtrW(info.hwndFocus, GWL_STYLE) & ES_PASSWORD as isize) != 0
+        {
+            let mut name = [0u16; 64];
+            let n = GetClassNameW(info.hwndFocus, name.as_mut_ptr(), name.len() as i32);
+            if n > 0
+                && String::from_utf16_lossy(&name[..n as usize])
+                    .to_ascii_lowercase()
+                    .contains("edit")
+            {
+                return Err("不读取密码字段。".into());
+            }
+        }
+        let (prev, before) = {
+            let _c = clip(owner)?;
+            let mut prev = vec![];
+            let mut f = EnumClipboardFormats(0);
+            while f != 0 {
+                if !matches!(f, 1 | 7 | 13 | 16) {
+                    return Err("剪贴板含非纯文本，未自动覆盖；请改用手动复制粘贴。".into());
+                }
+                prev.push((f, read_format(f, 1_048_576, false)?));
+                f = EnumClipboardFormats(f);
+            }
+            (prev, GetClipboardSequenceNumber())
+        };
+        for _ in 0..30 {
+            if !modifiers() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        if modifiers() || GetForegroundWindow() != source || GetClipboardSequenceNumber() != before
+        {
+            return Err("请松开快捷键，在原窗口重试。".into());
+        }
+        let source_pid = pid(source);
+        if source_pid == 0 || !send_copy() {
+            return Err("无法向原应用发出复制。".into());
+        }
+        let until = Instant::now() + Duration::from_millis(450);
+        while Instant::now() < until {
+            thread::sleep(Duration::from_millis(15));
+            let seq = GetClipboardSequenceNumber();
+            if seq == before {
+                continue;
+            }
+            let Ok(_c) = clip(owner) else { continue };
+            if seq != GetClipboardSequenceNumber() || pid(GetClipboardOwner()) != source_pid {
+                return Err("剪贴板由另一个进程写入，没有读取或恢复。".into());
+            }
+            let new = read_format(13, (core::MAX_TEXT + 1) * 2, true);
+            put_formats(&prev)?;
+            let data = new?;
+            if GetForegroundWindow() != source {
+                return Err("前台窗口已切换，已恢复原剪贴板。".into());
+            }
+            let s = String::from_utf16_lossy(
+                &data
+                    .chunks_exact(2)
+                    .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                    .take_while(|&c| c != 0)
+                    .collect::<Vec<_>>(),
+            );
+            if s.trim().is_empty() {
+                return Err("没有找到可处理的文本。".into());
+            }
+            return Ok(s.trim().into());
+        }
+    }
+    Err("没有复制到文本，可手动复制粘贴。".into())
+}

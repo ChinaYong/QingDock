@@ -1,0 +1,1504 @@
+use crate::{
+    core::{self, Preset, Provider, Res, Settings, Shortcut, Turn},
+    native::{self, wide},
+    network,
+};
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    ffi::OsStr,
+    path::PathBuf,
+    ptr::{null, null_mut},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender},
+        Arc,
+    },
+    thread,
+};
+use windows_sys::Win32::{
+    Foundation::{
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT,
+        RECT, WPARAM,
+    },
+    Graphics::Gdi::{CreateFontW, DeleteObject, GetSysColorBrush, COLOR_WINDOW, DEFAULT_CHARSET},
+    System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
+    UI::{
+        Controls::{
+            Dialogs::{
+                GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
+                OPENFILENAMEW,
+            },
+            EM_GETFIRSTVISIBLELINE, EM_GETSEL, EM_LIMITTEXT, EM_LINESCROLL, EM_SCROLLCARET,
+            EM_SETSEL,
+        },
+        HiDpi::{
+            GetDpiForWindow, SetProcessDpiAwarenessContext,
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        },
+        Input::{
+            Ime::{ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR},
+            KeyboardAndMouse::{
+                GetAsyncKeyState, GetFocus, RegisterHotKey, SetFocus, UnregisterHotKey, VK_CONTROL,
+                VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
+            },
+        },
+        Shell::{
+            Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+        },
+        WindowsAndMessaging::*,
+    },
+};
+
+const TRAY_MSG: u32 = WM_APP + 10;
+const WORK_MSG: u32 = WM_APP + 11;
+const SEARCH: u16 = 100;
+const LIST: u16 = 101;
+const NAV_HOME: u16 = 110;
+const NAV_SELECTION: u16 = 111;
+const NAV_ANSWER: u16 = 112;
+const NAV_LOG: u16 = 113;
+const NAV_SETTINGS: u16 = 114;
+const NAV_RELOAD: u16 = 115;
+const DO: u16 = 120;
+const COPY: u16 = 121;
+const SAVE: u16 = 122;
+const CANCEL: u16 = 123;
+const EXIT: u16 = 124;
+const TRAY_ID: u32 = 1;
+const EN_CHANGE_CODE: u16 = 0x0300;
+const LBN_DBLCLK_CODE: u16 = 2;
+
+enum Event {
+    Layout,
+    Tray(isize),
+    Hot(usize),
+    Command(u16, u16),
+    Hide,
+    Work,
+    Shutdown,
+    Dpi(RECT),
+}
+thread_local! {static EVENTS:RefCell<VecDeque<Event>>=const{RefCell::new(VecDeque::new())};}
+fn enqueue(e: Event) {
+    EVENTS.with(|v| v.borrow_mut().push_back(e));
+}
+unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let e = match msg {
+        WM_SIZE => Event::Layout,
+        WM_DPICHANGED if l != 0 => Event::Dpi(*(l as *const RECT)),
+        WM_GETMINMAXINFO if l != 0 => {
+            let v = &mut *(l as *mut MINMAXINFO);
+            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+            v.ptMinTrackSize.x = 650 * dpi / 96;
+            v.ptMinTrackSize.y = 460 * dpi / 96;
+            return 0;
+        }
+        WM_COMMAND => Event::Command(w as u16, (w >> 16) as u16),
+        WM_HOTKEY => Event::Hot(w),
+        TRAY_MSG => Event::Tray(l),
+        WORK_MSG => Event::Work,
+        WM_CLOSE => Event::Hide,
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            return 0;
+        }
+        WM_ENDSESSION if w != 0 => Event::Shutdown,
+        _ => return DefWindowProcW(hwnd, msg, w, l),
+    };
+    enqueue(e);
+    0
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum View {
+    Home,
+    Pick,
+    Answer,
+    Log,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Job {
+    Translation,
+    Assistant,
+    Script,
+}
+#[derive(Clone)]
+enum Action {
+    App(PathBuf),
+    AI(Preset, String),
+    Script(Shortcut, String),
+    Translate,
+    System,
+}
+type Item = (String, Action);
+enum Worker {
+    Selected(Res<String>),
+    Chunk(u64, String),
+    Done(u64, Res<String>),
+}
+#[derive(Clone)]
+struct Bridge {
+    tx: Sender<Worker>,
+    hwnd: usize,
+}
+impl Bridge {
+    fn send(&self, w: Worker) {
+        if self.tx.send(w).is_ok() {
+            unsafe {
+                PostMessageW(self.hwnd as HWND, WORK_MSG, 0, 0);
+            }
+        }
+    }
+}
+#[derive(Default)]
+struct Conversation {
+    preset: Option<Preset>,
+    draft: String,
+    text: String,
+    last: String,
+    history: Vec<Turn>,
+}
+impl Conversation {
+    fn clear_for(&mut self, p: Preset) {
+        *self = Self {
+            preset: Some(p),
+            ..Self::default()
+        };
+    }
+    fn request(&self, input: &str) -> Vec<Turn> {
+        let mut m = vec![];
+        if let Some(p) = &self.preset {
+            if !p.system_prompt.is_empty() {
+                m.push(Turn::new("system", &p.system_prompt));
+            }
+        }
+        m.extend(self.history.iter().cloned());
+        m.push(Turn::new("user", input));
+        m
+    }
+    fn received(&mut self, question: String, answer: String) {
+        self.history
+            .extend([Turn::new("user", question), Turn::new("assistant", answer)]);
+        while self.history.len() > 12 {
+            self.history.drain(..2);
+        }
+    }
+}
+struct Active {
+    id: u64,
+    kind: Job,
+    cancel: Arc<AtomicBool>,
+    input: String,
+    stale: bool,
+}
+struct App {
+    h: HWND,
+    font: *mut std::ffi::c_void,
+    icon: *mut std::ffi::c_void,
+    dpi: u32,
+    title: HWND,
+    hint: HWND,
+    status: HWND,
+    search: HWND,
+    edit: HWND,
+    list: HWND,
+    text: HWND,
+    nav: [HWND; 6],
+    buttons: [HWND; 4],
+    view: View,
+    selection_input: String,
+    translation: String,
+    log: String,
+    conv: Conversation,
+    items: Vec<Item>,
+    settings: Settings,
+    config: PathBuf,
+    exe: PathBuf,
+    apps: Vec<(String, PathBuf)>,
+    rx: Receiver<Worker>,
+    bridge: Bridge,
+    busy: Option<Active>,
+    next: u64,
+    capturing: bool,
+    queued_translation: bool,
+    quit: bool,
+    test: bool,
+}
+
+unsafe fn ctl(parent: HWND, tag: &str, label: &str, style: u32, ex: u32, id: u16) -> HWND {
+    CreateWindowExW(
+        ex,
+        wide(tag).as_ptr(),
+        wide(label).as_ptr(),
+        WS_CHILD | style,
+        0,
+        0,
+        0,
+        0,
+        parent,
+        id as usize as HMENU,
+        GetModuleHandleW(null()),
+        null_mut(),
+    )
+}
+fn set(h: HWND, s: &str) {
+    unsafe {
+        SetWindowTextW(h, wide(s).as_ptr());
+    }
+}
+fn get(h: HWND) -> String {
+    unsafe {
+        let n = GetWindowTextLengthW(h).clamp(0, 350_000);
+        let mut b = vec![0u16; n as usize + 1];
+        let read = GetWindowTextW(h, b.as_mut_ptr(), n + 1);
+        String::from_utf16_lossy(&b[..read.max(0) as usize])
+    }
+}
+fn send(h: HWND, m: u32, w: usize, l: isize) -> isize {
+    unsafe { SendMessageW(h, m, w, l) }
+}
+fn show(h: HWND, v: bool) {
+    unsafe {
+        ShowWindow(h, if v { SW_SHOW } else { SW_HIDE });
+    }
+}
+fn lines(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+fn dialog(h: HWND, msg: &str, title: &str, flags: u32) -> i32 {
+    unsafe { MessageBoxW(h, wide(msg).as_ptr(), wide(title).as_ptr(), flags) }
+}
+
+impl App {
+    unsafe fn new(h: HWND, test: bool, icon: *mut std::ffi::c_void) -> Option<Self> {
+        let title = ctl(h, "Static", "轻坞  /  QingDock", WS_VISIBLE, 0, 0);
+        let hint = ctl(h, "Static", "", WS_VISIBLE | 0x4000, 0, 0);
+        let status = ctl(h, "Static", "", WS_VISIBLE | 0x4000, 0, 0);
+        let search = ctl(
+            h,
+            "Edit",
+            "",
+            WS_TABSTOP | ES_AUTOHSCROLL as u32,
+            WS_EX_CLIENTEDGE,
+            SEARCH,
+        );
+        let edit = ctl(
+            h,
+            "Edit",
+            "",
+            WS_TABSTOP
+                | WS_VSCROLL
+                | ES_MULTILINE as u32
+                | ES_AUTOVSCROLL as u32
+                | ES_WANTRETURN as u32,
+            WS_EX_CLIENTEDGE,
+            102,
+        );
+        let list = ctl(
+            h,
+            "ListBox",
+            "",
+            WS_TABSTOP | WS_VSCROLL | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32,
+            WS_EX_CLIENTEDGE,
+            LIST,
+        );
+        let text = ctl(
+            h,
+            "Edit",
+            "",
+            WS_TABSTOP
+                | WS_VSCROLL
+                | ES_MULTILINE as u32
+                | ES_AUTOVSCROLL as u32
+                | ES_READONLY as u32,
+            WS_EX_CLIENTEDGE,
+            103,
+        );
+        send(
+            search,
+            0x1501,
+            0,
+            wide("搜索应用，或输入 rw 文本 / ask 问题").as_ptr() as isize,
+        );
+        send(search, EM_LIMITTEXT, core::MAX_TEXT, 0);
+        send(edit, EM_LIMITTEXT, core::MAX_TEXT, 0);
+        let nav = [
+            (NAV_HOME, "启动器"),
+            (NAV_SELECTION, "选区"),
+            (NAV_ANSWER, "AI 对话"),
+            (NAV_LOG, "指令输出"),
+            (NAV_SETTINGS, "设置"),
+            (NAV_RELOAD, "重载"),
+        ]
+        .map(|(id, name)| ctl(h, "Button", name, WS_VISIBLE | WS_TABSTOP, 0, id));
+        let buttons = [
+            (DO, "执行"),
+            (COPY, "复制"),
+            (SAVE, "保存"),
+            (CANCEL, "取消"),
+        ]
+        .map(|(id, name)| ctl(h, "Button", name, WS_VISIBLE | WS_TABSTOP, 0, id));
+        if [title, hint, status, search, edit, list, text]
+            .into_iter()
+            .chain(nav)
+            .chain(buttons)
+            .any(|x| x.is_null())
+        {
+            return None;
+        }
+        let exe = std::env::current_exe().ok()?.parent()?.to_path_buf();
+        let dir = if exe.join("portable.flag").is_file() {
+            exe.clone()
+        } else {
+            std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| exe.clone())
+                .join("QingDock")
+        };
+        let (tx, rx) = mpsc::channel();
+        let mut s = Self {
+            h,
+            font: null_mut(),
+            icon,
+            dpi: 0,
+            title,
+            hint,
+            status,
+            search,
+            edit,
+            list,
+            text,
+            nav,
+            buttons,
+            view: View::Home,
+            selection_input: String::new(),
+            translation: String::new(),
+            log: String::new(),
+            conv: Conversation::default(),
+            items: vec![],
+            settings: Settings::default(),
+            config: dir.join("config.json"),
+            exe,
+            apps: vec![],
+            rx,
+            bridge: Bridge {
+                tx,
+                hwnd: h as usize,
+            },
+            busy: None,
+            next: 0,
+            capturing: false,
+            queued_translation: false,
+            quit: false,
+            test,
+        };
+        if !test {
+            s.reload(false);
+            s.tray(true);
+        }
+        s.switch(View::Home);
+        Some(s)
+    }
+
+    fn status(&self, s: &str) {
+        set(self.status, s);
+    }
+    fn controls(&self) -> impl Iterator<Item = HWND> {
+        [
+            self.title,
+            self.hint,
+            self.status,
+            self.search,
+            self.edit,
+            self.list,
+            self.text,
+        ]
+        .into_iter()
+        .chain(self.nav)
+        .chain(self.buttons)
+    }
+    fn layout(&mut self) {
+        unsafe {
+            let d = GetDpiForWindow(self.h).max(96);
+            if d != self.dpi {
+                let font = CreateFontW(
+                    -(16 * d as i32 / 96),
+                    0,
+                    0,
+                    0,
+                    400,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET as u32,
+                    0,
+                    0,
+                    5,
+                    0,
+                    wide("Microsoft YaHei UI").as_ptr(),
+                );
+                if !font.is_null() {
+                    for h in self.controls() {
+                        send(h, WM_SETFONT, font as usize, 1);
+                    }
+                    if !self.font.is_null() {
+                        DeleteObject(self.font);
+                    }
+                    self.font = font;
+                }
+                self.dpi = d;
+            }
+            let px = |a: i32| a * d as i32 / 96;
+            let mut r: RECT = std::mem::zeroed();
+            GetClientRect(self.h, &mut r);
+            let w = r.right - r.left;
+            let h = r.bottom - r.top;
+            let gutter = px(16);
+            let width = (w - gutter * 2).max(1);
+            let mv = |hw, y, hgt| {
+                MoveWindow(hw, gutter, px(y), width, px(hgt), 1);
+            };
+            mv(self.title, 12, 24);
+            for (i, hw) in self.nav.iter().enumerate() {
+                MoveWindow(*hw, gutter + px(94) * i as i32, px(42), px(86), px(30), 1);
+            }
+            mv(self.hint, 81, 27);
+            mv(self.search, 111, 32);
+            mv(self.edit, 111, 82);
+            let top = if self.view == View::Home {
+                149
+            } else if self.view == View::Log {
+                110
+            } else {
+                199
+            };
+            let main = (h - px(top) - px(66)).max(1);
+            let split = self.view == View::Pick && !self.translation.is_empty();
+            if split {
+                let up = (main * 45 / 100).max(1);
+                MoveWindow(self.list, gutter, px(top), width, up, 1);
+                MoveWindow(
+                    self.text,
+                    gutter,
+                    px(top) + up + px(6),
+                    width,
+                    (main - up - px(6)).max(1),
+                    1,
+                );
+            } else {
+                MoveWindow(self.list, gutter, px(top), width, main, 1);
+                MoveWindow(self.text, gutter, px(top), width, main, 1);
+            }
+            for (i, hw) in self.buttons.iter().enumerate() {
+                MoveWindow(
+                    *hw,
+                    gutter + px(115) * i as i32,
+                    h - px(60),
+                    px(106),
+                    px(30),
+                    1,
+                );
+            }
+            MoveWindow(self.status, gutter, h - px(26), width, px(22), 1);
+        }
+    }
+    fn reveal(&mut self) {
+        unsafe {
+            if IsIconic(self.h) != 0 {
+                ShowWindow(self.h, SW_RESTORE);
+            } else {
+                ShowWindow(self.h, SW_SHOW);
+            }
+            SetForegroundWindow(self.h);
+        }
+        self.focus();
+    }
+    fn focus(&self) {
+        unsafe {
+            SetFocus(match self.view {
+                View::Home => self.search,
+                View::Pick if !self.selection_input.is_empty() => self.list,
+                View::Pick | View::Answer => self.edit,
+                View::Log => self.text,
+            });
+        }
+    }
+    fn remember(&mut self) {
+        match self.view {
+            View::Pick => self.selection_input = get(self.edit),
+            View::Answer => self.conv.draft = get(self.edit),
+            _ => {}
+        }
+    }
+    fn switch(&mut self, v: View) {
+        self.remember();
+        self.view = v;
+        self.render();
+        self.focus();
+    }
+    fn render(&mut self) {
+        let view = self.view;
+        show(self.search, view == View::Home);
+        show(self.edit, matches!(view, View::Pick | View::Answer));
+        show(self.list, matches!(view, View::Home | View::Pick));
+        show(
+            self.text,
+            matches!(view, View::Log | View::Answer)
+                || view == View::Pick && !self.translation.is_empty(),
+        );
+        show(self.buttons[1], view != View::Home);
+        show(self.buttons[2], view != View::Home);
+        show(self.buttons[3], self.busy.is_some());
+        unsafe {
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
+                self.buttons[0],
+                (view != View::Log) as i32,
+            );
+        }
+        match view {
+            View::Home => {
+                set(
+                    self.hint,
+                    &format!(
+                        "搜索应用、AI 预设和脚本  ｜  划词 {}",
+                        self.settings.selection_hotkey
+                    ),
+                );
+                set(self.buttons[0], "打开 / 执行");
+                self.rebuild();
+            }
+            View::Pick => {
+                set(self.hint, "选区可编辑；译文留在本页，不会替换 AI 对话。");
+                set(self.edit, &lines(&self.selection_input));
+                set(self.text, &lines(&self.translation));
+                set(self.buttons[0], "执行所选");
+                set(self.buttons[1], "复制译文 / 输入");
+                self.rebuild();
+            }
+            View::Answer => {
+                let title = self
+                    .conv
+                    .preset
+                    .as_ref()
+                    .map(|p| p.name.as_str())
+                    .unwrap_or("未选择预设");
+                set(
+                    self.hint,
+                    &format!("AI 对话  ·  {title}  ｜  Ctrl+Enter 发送"),
+                );
+                set(self.edit, &lines(&self.conv.draft));
+                set(self.text, &lines(&self.conv.text));
+                set(self.buttons[0], "发送 / 追问");
+                set(self.buttons[1], "复制最近回答");
+            }
+            View::Log => {
+                set(self.hint, "本地指令输出");
+                set(self.text, &lines(&self.log));
+                set(self.buttons[1], "复制输出");
+            }
+        }
+        self.layout();
+    }
+    fn update_output(&mut self) {
+        let value = match self.view {
+            View::Pick => &self.translation,
+            View::Answer => &self.conv.text,
+            View::Log => &self.log,
+            View::Home => return,
+        };
+        let active = unsafe { GetFocus() == self.text };
+        let mut start = 0u32;
+        let mut end = 0u32;
+        let first_line = send(self.text, EM_GETFIRSTVISIBLELINE, 0, 0);
+        if active {
+            send(
+                self.text,
+                EM_GETSEL,
+                (&mut start as *mut u32) as usize,
+                (&mut end as *mut u32) as isize,
+            );
+        }
+        // Preserve a user's selection and scroll position while tokens arrive.
+        set(self.text, &lines(value));
+        if active {
+            send(self.text, EM_SETSEL, start as usize, end as isize);
+            let now = send(self.text, EM_GETFIRSTVISIBLELINE, 0, 0);
+            send(self.text, EM_LINESCROLL, 0, first_line - now);
+        } else {
+            let end = unsafe { GetWindowTextLengthW(self.text) }.max(0) as usize;
+            send(self.text, EM_SETSEL, end, end as isize);
+            send(self.text, EM_SCROLLCARET, 0, 0);
+        }
+        if self.view == View::Pick {
+            show(self.text, !self.translation.is_empty());
+            self.layout();
+        }
+    }
+    fn rebuild(&mut self) {
+        let text = if self.view == View::Home {
+            get(self.search)
+        } else {
+            String::new()
+        };
+        let query = text.trim();
+        let (key, input) = core::split_command(query.strip_prefix('>').unwrap_or(query));
+        let mut rows: Vec<(i32, Item)> = vec![];
+        if self.view == View::Pick {
+            rows.push((
+                240,
+                (
+                    format!("翻译 → {}", self.settings.target_language),
+                    Action::Translate,
+                ),
+            ));
+        }
+        for p in &self.settings.presets {
+            let score = core::rank(&p.keyword, key).max(core::rank(&p.name, query));
+            if score >= 0 {
+                rows.push((
+                    score + (p.keyword.eq_ignore_ascii_case(key) as i32) * 50,
+                    (
+                        format!("AI   ·   {}    [{}]", p.name, p.keyword),
+                        Action::AI(
+                            p.clone(),
+                            if p.keyword.eq_ignore_ascii_case(key) {
+                                input.into()
+                            } else {
+                                String::new()
+                            },
+                        ),
+                    ),
+                ));
+            }
+        }
+        for s in &self.settings.shortcuts {
+            let score = core::rank(&s.keyword, key).max(core::rank(&s.name, query));
+            if score >= 0 {
+                rows.push((
+                    score + (s.keyword.eq_ignore_ascii_case(key) as i32) * 50,
+                    (
+                        format!("指令   ·   {}    [{}]", s.name, s.keyword),
+                        Action::Script(
+                            s.clone(),
+                            if s.keyword.eq_ignore_ascii_case(key) {
+                                input.into()
+                            } else {
+                                String::new()
+                            },
+                        ),
+                    ),
+                ));
+            }
+        }
+        if self.view == View::Home {
+            let overridden = self
+                .settings
+                .shortcuts
+                .iter()
+                .any(|x| x.keyword.eq_ignore_ascii_case("sys"))
+                || self
+                    .settings
+                    .presets
+                    .iter()
+                    .any(|x| x.keyword.eq_ignore_ascii_case("sys"));
+            let score = core::rank("sys", query).max(core::rank("系统资源速览", query));
+            if !overridden && score >= 0 {
+                rows.push((
+                    score + (query == "sys") as i32 * 60,
+                    ("工具   ·   系统资源速览    [sys]".into(), Action::System),
+                ));
+            }
+            if !query.starts_with('>') {
+                for (n, p) in &self.apps {
+                    let score = core::rank(n, query);
+                    if score >= 0 {
+                        rows.push((
+                            score + (query.is_empty() as i32) * 40,
+                            (format!("应用   ·   {n}"), Action::App(p.clone())),
+                        ));
+                    }
+                }
+            }
+        }
+        rows.sort_by_key(|x| std::cmp::Reverse(x.0));
+        self.items = rows.into_iter().take(160).map(|x| x.1).collect();
+        send(self.list, WM_SETREDRAW, 0, 0);
+        send(self.list, LB_RESETCONTENT, 0, 0);
+        for (s, _) in &self.items {
+            send(self.list, LB_ADDSTRING, 0, wide(s).as_ptr() as isize);
+        }
+        if !self.items.is_empty() {
+            send(self.list, LB_SETCURSEL, 0, 0);
+        }
+        send(self.list, WM_SETREDRAW, 1, 0);
+        unsafe {
+            windows_sys::Win32::Graphics::Gdi::InvalidateRect(self.list, null(), 1);
+        }
+    }
+    fn reload(&mut self, announce: bool) {
+        if self.test {
+            return;
+        }
+        match std::fs::read_to_string(&self.config) {
+            Ok(s) => match Settings::parse(&s) {
+                Ok(v) => {
+                    self.settings = v;
+                    if announce {
+                        self.status("配置已重载。");
+                    }
+                }
+                Err(e) => self.status(&e),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if announce {
+                    self.settings = Settings::default();
+                    self.status("已恢复默认配置。");
+                }
+            }
+            Err(e) => self.status(&format!("无法读取配置：{e}")),
+        }
+        self.apps = native::apps();
+        unsafe {
+            UnregisterHotKey(self.h, 1);
+            UnregisterHotKey(self.h, 2);
+            let x = core::hotkey(&self.settings.launcher_hotkey)
+                .is_some_and(|(m, k)| RegisterHotKey(self.h, 1, m, k) != 0);
+            let y = core::hotkey(&self.settings.selection_hotkey)
+                .is_some_and(|(m, k)| RegisterHotKey(self.h, 2, m, k) != 0);
+            if !x || !y {
+                self.status("部分热键无效或已占用。可从托盘打开。");
+            }
+        }
+        self.remember();
+        self.render();
+    }
+    fn open_config(&self) -> Res<()> {
+        let folder = self.config.parent().ok_or("找不到配置目录。")?;
+        std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+        if !self.config.exists() {
+            let s = serde_json::to_string_pretty(&self.settings).map_err(|e| e.to_string())?;
+            std::fs::write(&self.config, s).map_err(|e| e.to_string())?;
+        }
+        let root = std::env::var_os("SystemRoot").ok_or("无法找到 Windows 路径。")?;
+        std::process::Command::new(PathBuf::from(root).join("System32/notepad.exe"))
+            .arg(&self.config)
+            .spawn()
+            .map_err(|e| format!("无法打开记事本：{e}"))?;
+        self.status("配置保存在 config.json，保存后点「重载」。");
+        Ok(())
+    }
+    fn capture(&mut self) {
+        if self.capturing {
+            return;
+        }
+        self.capturing = true;
+        let source = unsafe { GetForegroundWindow() } as usize;
+        let b = self.bridge.clone();
+        let fallback = self.settings.clipboard_fallback;
+        thread::spawn(move || {
+            b.send(Worker::Selected(native::selection(
+                source, b.hwnd, fallback,
+            )));
+        });
+    }
+    fn capture_done(&mut self, result: Res<String>) {
+        self.capturing = false;
+        if self
+            .busy
+            .as_ref()
+            .is_some_and(|j| j.kind == Job::Translation)
+        {
+            if let Some(j) = &mut self.busy {
+                j.cancel.store(true, Ordering::Relaxed);
+                j.stale = true;
+            }
+            // Keep one worker at a time; old chunks do not belong in the new panel.
+        }
+        self.remember();
+        self.view = View::Pick;
+        self.translation.clear();
+        let note = match result {
+            Ok(s) => {
+                self.selection_input = s;
+                "已读取选区。".into()
+            }
+            Err(e) => {
+                self.selection_input.clear();
+                e
+            }
+        };
+        self.render();
+        self.reveal();
+        self.status(&note);
+        self.queued_translation = self.settings.auto_translate
+            && core::translate_text(&self.selection_input, &self.settings.target_language);
+        self.run_queued_translation();
+    }
+    fn run_queued_translation(&mut self) {
+        if !self.queued_translation || self.busy.is_some() {
+            return;
+        }
+        self.queued_translation = false;
+        if self.view == View::Pick {
+            self.remember();
+            if core::translate_text(&self.selection_input, &self.settings.target_language) {
+                if let Err(e) = self.translate(true) {
+                    self.status(&e);
+                }
+            }
+        }
+    }
+    fn begin(&mut self, kind: Job, input: String) -> Res<(u64, Arc<AtomicBool>)> {
+        if self.busy.is_some() {
+            return Err("已有操作执行中，可等待或取消。".into());
+        }
+        self.next += 1;
+        let stop = Arc::new(AtomicBool::new(false));
+        self.busy = Some(Active {
+            id: self.next,
+            kind,
+            cancel: stop.clone(),
+            input,
+            stale: false,
+        });
+        show(self.buttons[3], true);
+        Ok((self.next, stop))
+    }
+    fn ask(&mut self, kind: Job, p: Provider, input: String, messages: Vec<Turn>) -> Res<()> {
+        let (id, stop) = self.begin(kind, input)?;
+        let b = self.bridge.clone();
+        self.status(&format!("连接 {}……", p.id));
+        thread::spawn(move || {
+            let mut pending = String::new();
+            let mut flush = std::time::Instant::now();
+            let result = network::ask(&p, &messages, &stop, |s| {
+                if stop.load(Ordering::Relaxed) {
+                    return Err("已取消；保留已收到的文本。".into());
+                }
+                pending.push_str(s);
+                if flush.elapsed() >= std::time::Duration::from_millis(65) || pending.len() > 4096 {
+                    b.send(Worker::Chunk(id, std::mem::take(&mut pending)));
+                    flush = std::time::Instant::now();
+                }
+                Ok(())
+            });
+            if !pending.is_empty() {
+                b.send(Worker::Chunk(id, pending));
+            }
+            let result = if stop.load(Ordering::Relaxed) {
+                Err("已取消；保留已收到的文本。".into())
+            } else {
+                result
+            };
+            b.send(Worker::Done(id, result));
+        });
+        Ok(())
+    }
+    fn translate(&mut self, auto: bool) -> Res<()> {
+        self.remember();
+        let input = self.selection_input.trim().to_string();
+        if input.is_empty() {
+            return Err("没有选中的文本。".into());
+        }
+        let cfg = self.settings.translation();
+        let p = self
+            .settings
+            .provider(cfg.provider.as_deref().unwrap_or(""))?;
+        p.endpoint()?;
+        if auto && !p.is_local() && !self.settings.allow_remote_auto_translate {
+            return Err("可能需要翻译；远程自动发送未开启，可手动点翻译。".into());
+        }
+        let turns = vec![
+            Turn::new("system", &cfg.system_prompt),
+            Turn::new("user", &input),
+        ];
+        self.ask(Job::Translation, p, input, turns)?;
+        self.translation = "译文：\n".into();
+        if self.view == View::Pick {
+            self.update_output();
+        }
+        Ok(())
+    }
+    fn send_ai(&mut self) -> Res<()> {
+        self.remember();
+        let preset = self
+            .conv
+            .preset
+            .as_ref()
+            .ok_or("先从启动器或选区选一个 AI 预设。")?;
+        let input = self.conv.draft.trim().to_string();
+        if input.is_empty() {
+            return Err("请输入内容后再发送。".into());
+        }
+        let p = self
+            .settings
+            .provider(preset.provider.as_deref().unwrap_or(""))?;
+        p.endpoint()?;
+        let messages = self.conv.request(&input);
+        self.ask(Job::Assistant, p, input.clone(), messages)?;
+        if self.conv.text.len() > 500_000 {
+            self.conv.text.clear();
+        }
+        self.conv.text.push_str(&format!(
+            "{}输入：{input}\n\n回答：\n",
+            if self.conv.text.is_empty() {
+                ""
+            } else {
+                "\n\n"
+            }
+        ));
+        self.conv.last.clear();
+        self.conv.draft.clear();
+        set(self.edit, "");
+        self.update_output();
+        Ok(())
+    }
+    fn activate(&mut self) -> Res<()> {
+        if self.view == View::Answer {
+            return self.send_ai();
+        }
+        if !matches!(self.view, View::Home | View::Pick) {
+            return Ok(());
+        }
+        self.remember();
+        let idx = send(self.list, LB_GETCURSEL, 0, 0).max(0) as usize;
+        let Some((_, a)) = self.items.get(idx).cloned() else {
+            return Ok(());
+        };
+        let pick = self.view == View::Pick;
+        match a {
+            Action::App(p) => {
+                native::open(p.as_os_str())?;
+                show(self.h, false);
+            }
+            Action::System => {
+                self.log = native::system();
+                self.switch(View::Log);
+            }
+            Action::Translate => self.translate(false)?,
+            Action::AI(cfg, text) => {
+                let input = if pick {
+                    self.selection_input.clone()
+                } else {
+                    text
+                };
+                if let Some(url) = cfg.web_url.as_ref() {
+                    let url = url::Url::parse(url).map_err(|_| "网页地址无效。")?;
+                    if url.scheme() != "https"
+                        || url.host().is_none()
+                        || !url.username().is_empty()
+                        || url.password().is_some()
+                    {
+                        return Err("只接受不含登录信息的 HTTPS 网页。".into());
+                    }
+                    if !input.trim().is_empty() {
+                        let msg = if cfg.system_prompt.is_empty() {
+                            input
+                        } else {
+                            format!("{}\n\n{input}", cfg.system_prompt)
+                        };
+                        native::copy(self.h, &msg)?;
+                    }
+                    native::open(OsStr::new(url.as_str()))?;
+                    show(self.h, false);
+                } else {
+                    if self.busy.is_some() {
+                        return Err("已有操作在运行，等完成或取消后再开始新对话。".into());
+                    }
+                    if !self.conv.text.is_empty()
+                        && dialog(
+                            self.h,
+                            "开始新对话会替换当前对话，继续吗？",
+                            "轻坞",
+                            MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2,
+                        ) != IDOK
+                    {
+                        return Ok(());
+                    }
+                    self.conv.clear_for(cfg);
+                    self.conv.draft = input;
+                    self.view = View::Answer;
+                    self.render();
+                    self.focus();
+                    if !self.conv.draft.trim().is_empty() {
+                        self.send_ai()?;
+                    }
+                }
+            }
+            Action::Script(s, text) => {
+                let v = if pick {
+                    self.selection_input.clone()
+                } else {
+                    text
+                };
+                let p = native::script_path(
+                    &s,
+                    &self.exe,
+                    self.config.parent().ok_or("配置目录不存在。")?,
+                )?;
+                if s.confirm
+                    && dialog(
+                        self.h,
+                        &format!(
+                            "执行本地指令「{}」？\n{}{}",
+                            s.name,
+                            p.display(),
+                            if s.use_input {
+                                "\n当前文本会作为输入传给该指令。"
+                            } else {
+                                ""
+                            }
+                        ),
+                        "确认执行",
+                        MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONQUESTION,
+                    ) != IDOK
+                {
+                    return Ok(());
+                }
+                let (id, stop) = self.begin(Job::Script, v.clone())?;
+                self.log = "正在运行……".into();
+                self.switch(View::Log);
+                let b = self.bridge.clone();
+                thread::spawn(move || b.send(Worker::Done(id, native::script(&s, &p, &v, &stop))));
+            }
+        }
+        Ok(())
+    }
+    fn workers(&mut self) {
+        while let Ok(event) = self.rx.try_recv() {
+            match event {
+                Worker::Selected(v) => self.capture_done(v),
+                Worker::Chunk(id, s) => {
+                    let Some(j) = self.busy.as_ref().filter(|j| j.id == id && !j.stale) else {
+                        continue;
+                    };
+                    match j.kind {
+                        Job::Translation => {
+                            self.translation.push_str(&s);
+                            if self.view == View::Pick {
+                                self.update_output();
+                            }
+                        }
+                        Job::Assistant => {
+                            self.conv.text.push_str(&s);
+                            self.conv.last.push_str(&s);
+                            if self.view == View::Answer {
+                                self.update_output();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Worker::Done(id, v) => {
+                    if self.busy.as_ref().is_none_or(|j| j.id != id) {
+                        continue;
+                    }
+                    let j = self.busy.take().unwrap();
+                    show(self.buttons[3], false);
+                    if j.stale {
+                        self.run_queued_translation();
+                        continue;
+                    }
+                    match v {
+                        Ok(s) => {
+                            match j.kind {
+                                Job::Assistant => self.conv.received(j.input, s),
+                                Job::Script => {
+                                    self.log = s;
+                                    if self.view == View::Log {
+                                        self.update_output();
+                                    }
+                                }
+                                Job::Translation => {}
+                            }
+                            self.status("完成。");
+                        }
+                        Err(e) => {
+                            match j.kind {
+                                Job::Assistant
+                                    if self.conv.draft.is_empty()
+                                        && self.view == View::Answer
+                                        && get(self.edit).is_empty() =>
+                                {
+                                    self.conv.draft = j.input;
+                                    set(self.edit, &lines(&self.conv.draft));
+                                }
+                                Job::Translation if self.translation == "译文：\n" => {
+                                    self.translation = format!("翻译未完成：{e}");
+                                    if self.view == View::Pick {
+                                        self.update_output();
+                                    }
+                                }
+                                Job::Script => {
+                                    self.log = e.clone();
+                                    if self.view == View::Log {
+                                        self.update_output();
+                                    }
+                                }
+                                _ => {}
+                            }
+                            self.status(&e);
+                        }
+                    }
+                    self.run_queued_translation();
+                }
+            }
+        }
+    }
+    fn copy_value(&mut self) -> Res<()> {
+        self.remember();
+        let text = match self.view {
+            View::Pick => {
+                if self.translation.starts_with("译文：\n")
+                    && self.translation.len() > "译文：\n".len()
+                {
+                    &self.translation["译文：\n".len()..]
+                } else {
+                    &self.selection_input
+                }
+            }
+            View::Answer => &self.conv.last,
+            View::Log => &self.log,
+            View::Home => "",
+        };
+        if text.trim().is_empty() {
+            return Err("没有内容可复制。".into());
+        }
+        native::copy(self.h, &lines(text))?;
+        self.status("已复制。");
+        Ok(())
+    }
+    fn save(&self) -> Res<()> {
+        let s = match self.view {
+            View::Pick => &self.translation,
+            View::Answer => &self.conv.text,
+            View::Log => &self.log,
+            View::Home => return Ok(()),
+        };
+        if s.trim().is_empty() {
+            return Err("没有结果可保存。".into());
+        }
+        let mut path = wide("QingDock-result.txt");
+        path.resize(4096, 0);
+        let filter = wide("文本文件 (*.txt)\0*.txt\0所有文件\0*.*\0");
+        let suffix = wide("txt");
+        let picked = unsafe {
+            let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+            ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+            ofn.hwndOwner = self.h;
+            ofn.lpstrFilter = filter.as_ptr();
+            ofn.lpstrFile = path.as_mut_ptr();
+            ofn.nMaxFile = path.len() as u32;
+            ofn.lpstrDefExt = suffix.as_ptr();
+            ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+            GetSaveFileNameW(&mut ofn) != 0
+        };
+        if picked {
+            use std::os::windows::ffi::OsStringExt;
+            let name = std::ffi::OsString::from_wide(
+                &path[..path.iter().position(|x| *x == 0).unwrap_or(path.len())],
+            );
+            std::fs::write(name, s).map_err(|e| e.to_string())?;
+            self.status("已保存。");
+        }
+        Ok(())
+    }
+    fn tray(&self, create: bool) {
+        unsafe {
+            let mut n: NOTIFYICONDATAW = std::mem::zeroed();
+            n.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            n.hWnd = self.h;
+            n.uID = TRAY_ID;
+            n.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+            n.uCallbackMessage = TRAY_MSG;
+            n.hIcon = self.icon;
+            let name = wide("轻坞 QingDock");
+            n.szTip[..name.len()].copy_from_slice(&name);
+            Shell_NotifyIconW(if create { NIM_ADD } else { NIM_DELETE }, &n);
+        }
+    }
+    fn tray_menu(&mut self) {
+        unsafe {
+            let menu = CreatePopupMenu();
+            if menu.is_null() {
+                return;
+            }
+            for (id, word) in [
+                (NAV_HOME, "打开启动器"),
+                (NAV_SETTINGS, "打开配置"),
+                (NAV_RELOAD, "重载配置"),
+                (EXIT, "退出轻坞"),
+            ] {
+                AppendMenuW(menu, MF_STRING, id as usize, wide(word).as_ptr());
+            }
+            let mut p = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut p);
+            SetForegroundWindow(self.h);
+            let id = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                p.x,
+                p.y,
+                0,
+                self.h,
+                null(),
+            );
+            DestroyMenu(menu);
+            PostMessageW(self.h, WM_NULL, 0, 0);
+            if id != 0 {
+                enqueue(Event::Command(id as u16, 0));
+            }
+        }
+    }
+    fn event(&mut self, e: Event) -> Res<()> {
+        match e {
+            Event::Layout => self.layout(),
+            Event::Dpi(r) => unsafe {
+                SetWindowPos(
+                    self.h,
+                    null_mut(),
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                self.layout();
+            },
+            Event::Work => self.workers(),
+            Event::Hide => show(self.h, false),
+            Event::Shutdown => self.quit = true,
+            Event::Tray(l) if l as u32 == WM_LBUTTONDBLCLK => {
+                self.switch(View::Home);
+                self.reveal();
+            }
+            Event::Tray(l) if l as u32 == WM_RBUTTONUP => self.tray_menu(),
+            Event::Tray(_) => {}
+            Event::Hot(1) => {
+                if unsafe { IsWindowVisible(self.h) != 0 && GetForegroundWindow() == self.h }
+                    && self.view == View::Home
+                {
+                    show(self.h, false);
+                } else {
+                    self.switch(View::Home);
+                    self.reveal();
+                }
+            }
+            Event::Hot(2) => self.capture(),
+            Event::Hot(_) => {}
+            Event::Command(id, code) => match (id, code) {
+                (SEARCH, EN_CHANGE_CODE) if self.view == View::Home => self.rebuild(),
+                (LIST, LBN_DBLCLK_CODE) | (DO, 0) => self.activate()?,
+                (NAV_HOME, 0) => {
+                    self.switch(View::Home);
+                    self.reveal();
+                }
+                (NAV_SELECTION, 0) => self.switch(View::Pick),
+                (NAV_ANSWER, 0) => self.switch(View::Answer),
+                (NAV_LOG, 0) => self.switch(View::Log),
+                (NAV_SETTINGS, 0) => self.open_config()?,
+                (NAV_RELOAD, 0) => self.reload(true),
+                (COPY, 0) => self.copy_value()?,
+                (SAVE, 0) => self.save()?,
+                (CANCEL, 0) => {
+                    self.queued_translation = false;
+                    if let Some(j) = &self.busy {
+                        j.cancel.store(true, Ordering::Relaxed);
+                        self.status("正在取消；网络阻塞时会等到本次读取超时。");
+                    }
+                }
+                (EXIT, 0) => self.quit = true,
+                _ => {}
+            },
+        }
+        Ok(())
+    }
+    fn shortcut(&mut self, m: &MSG) -> bool {
+        if m.message != WM_KEYDOWN {
+            return false;
+        }
+        let key = m.wParam as u16;
+        if key == VK_ESCAPE {
+            show(self.h, false);
+            return true;
+        }
+        unsafe {
+            let f = GetFocus();
+            if (f == self.search || f == self.edit) && !f.is_null() {
+                let ctx = ImmGetContext(f);
+                if !ctx.is_null() {
+                    let composing = ImmGetCompositionStringW(ctx, GCS_COMPSTR, null_mut(), 0) > 0;
+                    ImmReleaseContext(f, ctx);
+                    if composing {
+                        return false;
+                    }
+                }
+            }
+            if self.view == View::Home
+                && f == self.search
+                && (key == VK_DOWN || key == VK_UP)
+                && !self.items.is_empty()
+            {
+                let i = send(self.list, LB_GETCURSEL, 0, 0) + if key == VK_DOWN { 1 } else { -1 };
+                send(
+                    self.list,
+                    LB_SETCURSEL,
+                    i.clamp(0, self.items.len() as isize - 1) as usize,
+                    0,
+                );
+                return true;
+            }
+            if key == VK_RETURN
+                && ((self.view == View::Home && f == self.search)
+                    || f == self.list
+                    || (self.view == View::Answer
+                        && f == self.edit
+                        && GetAsyncKeyState(VK_CONTROL as i32) < 0))
+            {
+                if let Err(e) = self.activate() {
+                    self.status(&e);
+                }
+                return true;
+            }
+        }
+        false
+    }
+    fn smoke(&mut self) -> bool {
+        set(self.search, "rw 测试");
+        self.rebuild();
+        let first = matches!(self.items.first(),Some((_,Action::AI(_,s))) if s=="测试");
+        let old = self.settings.presets[1].clone();
+        self.conv.clear_for(old);
+        self.conv.text = "先前回答".into();
+        self.conv.last = "原答".into();
+        self.settings.auto_translate = false;
+        self.capture_done(Ok("sample English sentence".into()));
+        self.translation = "译文：\n之前的话".into();
+        self.update_output();
+        let preserved =
+            self.conv.text == "先前回答" && self.conv.last == "原答" && self.view == View::Pick;
+        self.switch(View::Answer);
+        first && preserved && get(self.text) == "先前回答"
+    }
+}
+impl Drop for App {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.test {
+                self.tray(false);
+                UnregisterHotKey(self.h, 1);
+                UnregisterHotKey(self.h, 2);
+            }
+            if let Some(j) = &self.busy {
+                j.cancel.store(true, Ordering::Relaxed);
+            }
+            DestroyWindow(self.h);
+            if !self.font.is_null() {
+                DeleteObject(self.font);
+            }
+        }
+    }
+}
+
+pub fn run(test: bool) -> bool {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let m = if test {
+            null_mut()
+        } else {
+            CreateMutexW(null(), 1, wide("Local\\QingDock.Rust").as_ptr())
+        };
+        if !test && m.is_null() {
+            return false;
+        }
+        if !m.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
+            dialog(null_mut(), "轻坞已打开。可从系统托盘找回。", "轻坞", MB_OK);
+            CloseHandle(m);
+            return false;
+        }
+        let instance: HINSTANCE = GetModuleHandleW(null());
+        let icon_path = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|p| p.join("qingdock.ico")))
+            .and_then(|p| native::wide_os(p.as_os_str()).ok());
+        let owned = icon_path
+            .map(|p| LoadImageW(null_mut(), p.as_ptr(), IMAGE_ICON, 32, 32, LR_LOADFROMFILE))
+            .unwrap_or(null_mut());
+        let icon = if owned.is_null() {
+            LoadIconW(null_mut(), IDI_APPLICATION)
+        } else {
+            owned
+        };
+        let class = wide("QingDockRustMain");
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(wnd),
+            hInstance: instance,
+            hIcon: icon,
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: GetSysColorBrush(COLOR_WINDOW),
+            lpszClassName: class.as_ptr(),
+            ..std::mem::zeroed()
+        };
+        let h = if RegisterClassW(&wc) == 0 {
+            null_mut()
+        } else {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class.as_ptr(),
+                wide("轻坞 QingDock · Rust").as_ptr(),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                750,
+                560,
+                null_mut(),
+                null_mut(),
+                instance,
+                null_mut(),
+            )
+        };
+        let ok = if h.is_null() {
+            false
+        } else if let Some(mut app) = App::new(h, test, icon) {
+            if test {
+                app.smoke()
+            } else {
+                app.reveal();
+                let mut msg: MSG = std::mem::zeroed();
+                loop {
+                    if GetMessageW(&mut msg, null_mut(), 0, 0) <= 0 {
+                        break;
+                    }
+                    if !app.shortcut(&msg) && IsDialogMessageW(h, &msg) == 0 {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    while let Some(event) = EVENTS.with(|q| q.borrow_mut().pop_front()) {
+                        if let Err(s) = app.event(event) {
+                            app.status(&s);
+                        }
+                        if app.quit {
+                            break;
+                        }
+                    }
+                    if app.quit {
+                        break;
+                    }
+                }
+                true
+            }
+        } else {
+            DestroyWindow(h);
+            false
+        };
+        if !owned.is_null() {
+            DestroyIcon(owned);
+        }
+        if !m.is_null() {
+            CloseHandle(m);
+        }
+        ok
+    }
+}
