@@ -186,6 +186,7 @@ impl Bridge {
 struct Active {
     id: u64,
     kind: Job,
+    automatic: bool,
     cancel: Arc<AtomicBool>,
     input: String,
     stale: bool,
@@ -1120,15 +1121,33 @@ impl App {
             }
         }
     }
-    fn begin(&mut self, kind: Job, input: String) -> Res<(u64, Arc<AtomicBool>)> {
-        if self.busy.is_some() {
+    fn user_job_active(&self) -> bool {
+        self.busy.as_ref().is_some_and(|job| !job.automatic)
+    }
+    fn begin(&mut self, kind: Job, input: String, automatic: bool) -> Res<(u64, Arc<AtomicBool>)> {
+        if self.user_job_active() || (automatic && self.busy.is_some()) {
             return Err("已有操作执行中，可等待或取消。".into());
+        }
+        if !automatic {
+            self.queued_translation = false;
+            if let Some(previous) = self.busy.take() {
+                // A deliberate action wins over automatic translation, which may still be
+                // blocked on its pending read. Its completion carries an obsolete job ID.
+                previous.cancel.store(true, Ordering::Relaxed);
+                if self.translation == "译文：\n" {
+                    self.translation.clear();
+                } else if !self.translation.is_empty() {
+                    self.translation.push_str("\n\n［自动翻译已中断］");
+                }
+                self.flush_output();
+            }
         }
         self.next += 1;
         let stop = Arc::new(AtomicBool::new(false));
         self.busy = Some(Active {
             id: self.next,
             kind,
+            automatic,
             cancel: stop.clone(),
             input,
             stale: false,
@@ -1136,8 +1155,15 @@ impl App {
         show(self.buttons[3], true);
         Ok((self.next, stop))
     }
-    fn ask(&mut self, kind: Job, p: Provider, input: String, messages: Vec<Turn>) -> Res<()> {
-        let (id, stop) = self.begin(kind, input)?;
+    fn ask(
+        &mut self,
+        kind: Job,
+        p: Provider,
+        input: String,
+        messages: Vec<Turn>,
+        automatic: bool,
+    ) -> Res<()> {
+        let (id, stop) = self.begin(kind, input, automatic)?;
         let b = self.bridge.clone();
         self.status(&format!("连接 {}……", p.id));
         thread::spawn(move || {
@@ -1184,7 +1210,7 @@ impl App {
             Turn::new("system", &cfg.system_prompt),
             Turn::new("user", &input),
         ];
-        self.ask(Job::Translation, p, input, turns)?;
+        self.ask(Job::Translation, p, input, turns, auto)?;
         self.translation = "译文：\n".into();
         if self.view == View::Pick {
             self.update_output();
@@ -1210,7 +1236,7 @@ impl App {
             .provider(preset.provider.as_deref().unwrap_or(""))?;
         p.endpoint()?;
         let messages = self.conv.request(&input);
-        self.ask(Job::Assistant, p, input.clone(), messages)?;
+        self.ask(Job::Assistant, p, input.clone(), messages, false)?;
         if self.conv.text.len() > 500_000 {
             self.conv.text.clear();
         }
@@ -1284,7 +1310,7 @@ impl App {
                     native::open(OsStr::new(url.as_str()))?;
                     show(self.h, false);
                 } else {
-                    if self.busy.is_some() {
+                    if self.user_job_active() {
                         return Err("已有操作在运行，等完成或取消后再开始新对话。".into());
                     }
                     let send_now = !input.trim().is_empty();
@@ -1308,6 +1334,9 @@ impl App {
                 }
             }
             Run::Shortcut(s) => {
+                if self.user_job_active() {
+                    return Err("已有操作在运行，请先等待或取消。".into());
+                }
                 let v = input;
                 let p = native::script_path(
                     &s,
@@ -1333,7 +1362,7 @@ impl App {
                 {
                     return Ok(());
                 }
-                let (id, stop) = self.begin(Job::Script, v.clone())?;
+                let (id, stop) = self.begin(Job::Script, v.clone(), false)?;
                 self.log = "正在运行……".into();
                 self.switch(View::Log);
                 let b = self.bridge.clone();
@@ -1346,7 +1375,7 @@ impl App {
                 path,
                 args,
             } => {
-                if self.busy.is_some() {
+                if self.user_job_active() {
                     return Err("已有操作在运行，请先等待或取消。".into());
                 }
                 let p = native::plugin_program(&root, &path)?;
@@ -1365,7 +1394,7 @@ impl App {
                     .iter()
                     .filter_map(|p| p.token_env.clone())
                     .collect::<Vec<_>>();
-                let (id, stop) = self.begin(Job::Script, String::new())?;
+                let (id, stop) = self.begin(Job::Script, String::new(), false)?;
                 self.log = format!("正在运行「{}」……", m.title);
                 self.switch(View::Log);
                 let b = self.bridge.clone();
@@ -1465,7 +1494,11 @@ impl App {
                                 }
                                 _ => {}
                             }
-                            self.status(&e);
+                            if j.kind == Job::Script {
+                                self.status("指令未成功。详情见「输出」。");
+                            } else {
+                                self.status(&e);
+                            }
                         }
                     }
                     self.run_queued_translation();
@@ -1848,7 +1881,18 @@ impl App {
         self.switch(View::Home);
         set(self.search, &format!("rw {}", smoke::QUESTION));
         self.rebuild();
-        if self.activate().is_err() || self.view != View::Quick || !self.pump_test_reply() {
+        let Ok((legacy_id, legacy_stop)) = self.begin(Job::Translation, String::new(), true) else {
+            return false;
+        };
+        self.bridge
+            .send(Worker::Chunk(legacy_id, "陈旧译文".into()));
+        self.bridge
+            .send(Worker::Done(legacy_id, Ok("过时工作".into())));
+        if self.activate().is_err()
+            || !legacy_stop.load(Ordering::Relaxed)
+            || self.view != View::Quick
+            || !self.pump_test_reply()
+        {
             return false;
         }
         if self.conv.last != smoke::FIRST || get(self.text).replace("\r\n", "\n") != smoke::FIRST {

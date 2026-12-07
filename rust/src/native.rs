@@ -420,14 +420,19 @@ pub fn execute(
         stdout.push_str("\n[stderr]\n");
         stdout.push_str(&stderr);
     }
-    Ok(format!(
+    let report = format!(
         "退出码：{}\n\n{}",
         status
             .code()
             .map(|n| n.to_string())
             .unwrap_or_else(|| "?".into()),
         stdout
-    ))
+    );
+    if status.success() {
+        Ok(report)
+    } else {
+        Err(report)
+    }
 }
 
 struct Clip;
@@ -737,6 +742,34 @@ mod plugin_process_tests {
             "{result}"
         );
         assert!(validate_batch_literals("fixture.cmd", &["variable%VAR%".into()]).is_err());
+    }
+    #[test]
+    fn shortcut_failure_keeps_stderr_for_inspection() {
+        let root =
+            std::env::temp_dir().join(format!("QingDock failed batch {}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("return failure.cmd");
+        std::fs::write(
+            &file,
+            b"@echo off\r\necho fixture failure >&2\r\nexit /b 7\r\n",
+        )
+        .unwrap();
+        let result = execute(
+            &file.canonicalize().unwrap(),
+            &[],
+            None,
+            None,
+            &[],
+            &AtomicBool::new(false),
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let error = result.unwrap_err();
+        assert!(
+            error.contains("退出码：7")
+                && error.contains("[stderr]")
+                && error.contains("fixture failure"),
+            "{error}"
+        );
     }
     #[test]
     fn plugin_process_receives_utf8_json_via_stdin() {
