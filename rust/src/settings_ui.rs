@@ -434,6 +434,7 @@ impl Editor {
             let w = client.right * 96 / dpi;
             let h = client.bottom * 96 / dpi;
             let compact = w < 630 || h < 510;
+            let short = h < 388;
             let font_height = px(if compact { 13 } else { 15 });
             if self.font.is_null() || self.font_height != font_height {
                 let prior = self.font;
@@ -489,7 +490,13 @@ impl Editor {
                 180
             };
             let tag = if compact { 124 } else { 155 };
-            let form_top = if compact { 73 } else { 100 };
+            let form_top = if short {
+                66
+            } else if compact {
+                73
+            } else {
+                100
+            };
             let action_y = if compact { h - 91 } else { h - 119 };
             let err_y = if compact { h - 61 } else { h - 82 };
             let inline_script = w - left - tag >= 300;
@@ -502,7 +509,13 @@ impl Editor {
                 14,
                 if compact { 43 } else { 52 },
                 w - 28,
-                if compact { 29 } else { 48 },
+                if short {
+                    22
+                } else if compact {
+                    29
+                } else {
+                    48
+                },
             );
             rect(
                 self.list,
@@ -542,7 +555,14 @@ impl Editor {
                     };
                     put(self.labels[i], label);
                     put(self.checks[i], label);
-                    let row_height = if compact {
+                    let row_height = if short {
+                        match f.tall {
+                            103 => 58,
+                            55 => 30,
+                            24 => 18,
+                            _ => 20,
+                        }
+                    } else if compact {
                         match f.tall {
                             103 => 68,
                             55 => 38,
@@ -1282,7 +1302,7 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
             0,
             0,
             510 * dpi / 96,
-            450 * dpi / 96,
+            400 * dpi / 96,
             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
         msg(ui.cat, CB_SETCURSEL, 2, 0);
@@ -1291,15 +1311,18 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
         }
         let mut script: RECT = std::mem::zeroed();
         let mut save: RECT = std::mem::zeroed();
+        let mut error_row: RECT = std::mem::zeroed();
         let mut last: RECT = std::mem::zeroed();
         let mut path: RECT = std::mem::zeroed();
         if GetWindowRect(ui.script_editor, &mut script) == 0
             || GetWindowRect(ui.save, &mut save) == 0
+            || GetWindowRect(ui.err, &mut error_row) == 0
             || GetWindowRect(ui.checks[8], &mut last) == 0
             || GetWindowRect(ui.texts[2], &mut path) == 0
             || path.right - path.left < 150 * dpi / 96
             || script.top < path.bottom
-            || last.bottom >= save.top
+            || last.bottom > error_row.top
+            || error_row.bottom > save.top
         {
             return false;
         }
