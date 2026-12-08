@@ -1,8 +1,12 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 #[cfg(windows)]
 mod app;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 mod launcher_theme;
+#[cfg(any(windows, test))]
+mod result_layout;
+#[cfg(windows)]
+mod app_icons;
 #[cfg(windows)]
 mod context;
 #[cfg(windows)]

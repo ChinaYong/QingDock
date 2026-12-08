@@ -1,0 +1,195 @@
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ResultLayout {
+    #[default]
+    List,
+    Grouped,
+}
+
+#[cfg(windows)]
+mod native {
+    use super::ResultLayout;
+    use crate::{launcher_theme, native::wide};
+    use std::{cell::Cell, ptr::{null, null_mut}};
+    use windows_sys::Win32::{
+        Foundation::{HWND, POINT, RECT, SIZE},
+        UI::{Controls::*, HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
+    };
+
+    pub struct Results {
+        h: HWND,
+        images: HIMAGELIST,
+        mode: Cell<ResultLayout>,
+        dpi: u32,
+        count: usize,
+    }
+
+    fn send(h: HWND, msg: u32, w: usize, l: isize) -> isize {
+        unsafe { SendMessageW(h, msg, w, l) }
+    }
+
+    impl Results {
+        pub unsafe fn new(parent: HWND, id: u16) -> Self {
+            let h = CreateWindowExW(
+                0,
+                wide("SysListView32").as_ptr(),
+                wide("应用和操作搜索结果").as_ptr(),
+                WS_CHILD | WS_TABSTOP | (LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER | LVS_SHAREIMAGELISTS) as u32,
+                0, 0, 1, 1, parent, id as usize as HMENU,
+                GetWindowLongPtrW(parent, GWLP_HINSTANCE) as _,
+                null(),
+            );
+            if !h.is_null() {
+                send(h, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT) as isize);
+                let mut column: LVCOLUMNW = std::mem::zeroed();
+                column.mask = LVCF_WIDTH;
+                column.cx = 120;
+                send(h, LVM_INSERTCOLUMNW, 0, &column as *const _ as isize);
+            }
+            Self { h, images: 0, mode: Cell::new(ResultLayout::List), dpi: 0, count: 0 }
+        }
+
+        pub fn hwnd(&self) -> HWND { self.h }
+
+        pub fn layout(&mut self, width: i32, mode: ResultLayout) {
+            let dpi = unsafe { GetDpiForWindow(self.h).max(96) };
+            let px = |n: i32| n * dpi as i32 / 96;
+            let mode_changed = self.mode.get() != mode;
+            if dpi != self.dpi {
+                let side = px(28);
+                let images = unsafe { ImageList_Create(side, side, ILC_COLOR32 | ILC_MASK, 0, 16) };
+                if images != 0 {
+                    send(self.h, LVM_SETIMAGELIST, LVSIL_SMALL as usize, images as isize);
+                    send(self.h, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, images as isize);
+                    if self.images != 0 { unsafe { ImageList_Destroy(self.images); } }
+                    self.images = images;
+                    self.dpi = dpi;
+                    for _ in 0..self.count {
+                        self.append_icon();
+                    }
+                }
+            }
+            if mode_changed {
+                self.mode.set(mode);
+                let view = if mode == ResultLayout::List { LV_VIEW_DETAILS } else { LV_VIEW_TILE };
+                let installed = send(self.h, LVM_SETVIEW, view as usize, 0);
+                if installed == -1 && mode == ResultLayout::Grouped {
+                    // Old Common Controls: use its stable icon layout instead of making results disappear.
+                    unsafe {
+                        let s = GetWindowLongW(self.h, GWL_STYLE);
+                        SetWindowLongW(self.h, GWL_STYLE, (s & !(LVS_TYPEMASK as i32)) | LVS_ICON as i32);
+                    }
+                    let spacing = ((px(64) as u32) << 16) | px(152) as u32;
+                    send(self.h, LVM_SETICONSPACING, 0, spacing as isize);
+                } else if installed == -1 && mode == ResultLayout::List {
+                    unsafe {
+                        let s = GetWindowLongW(self.h, GWL_STYLE);
+                        SetWindowLongW(self.h, GWL_STYLE, (s & !(LVS_TYPEMASK as i32)) | LVS_REPORT as i32);
+                    }
+                }
+            }
+            if mode == ResultLayout::Grouped {
+                let tile = LVTILEVIEWINFO {
+                    cbSize: std::mem::size_of::<LVTILEVIEWINFO>() as u32,
+                    dwMask: LVTVIM_TILESIZE,
+                    dwFlags: LVTVIF_FIXEDSIZE,
+                    sizeTile: SIZE { cx: px(152).min((width - px(8)).max(1)), cy: px(56) },
+                    ..unsafe { std::mem::zeroed() }
+                };
+                send(self.h, LVM_SETTILEVIEWINFO, 0, &tile as *const _ as isize);
+            } else {
+                // Reserve the native scrollbar gutter; adding/removing the thumb does not
+                // change the column width or introduce a horizontal scroll range.
+                send(self.h, LVM_SETCOLUMNWIDTH, 0, (width - px(24)).max(1) as isize);
+            }
+        }
+
+        pub fn colors(&self) {
+            use windows_sys::Win32::Graphics::Gdi::{GetSysColor, COLOR_WINDOW, COLOR_WINDOWTEXT};
+            let (bg, fg) = launcher_theme::palette()
+                .map(|p| (p.background, p.text))
+                .unwrap_or_else(|| unsafe { (GetSysColor(COLOR_WINDOW), GetSysColor(COLOR_WINDOWTEXT)) });
+            send(self.h, LVM_SETBKCOLOR, 0, bg as isize);
+            send(self.h, LVM_SETTEXTBKCOLOR, 0, bg as isize);
+            send(self.h, LVM_SETTEXTCOLOR, 0, fg as isize);
+            unsafe { windows_sys::Win32::Graphics::Gdi::InvalidateRect(self.h, null(), 1); }
+        }
+
+        fn append_icon(&self) {
+            if self.images == 0 { return; }
+            unsafe {
+                let generic = LoadIconW(null_mut(), IDI_APPLICATION);
+                if !generic.is_null() { ImageList_ReplaceIcon(self.images, -1, generic); }
+            }
+        }
+
+        pub fn reset<'a>(&mut self, labels: impl IntoIterator<Item = &'a str>) {
+            let visible = unsafe { IsWindowVisible(self.h) != 0 };
+            if visible { send(self.h, WM_SETREDRAW, 0, 0); }
+            send(self.h, LVM_DELETEALLITEMS, 0, 0);
+            if self.images != 0 { unsafe { ImageList_Remove(self.images, -1); } }
+            self.count = 0;
+            for title in labels {
+                self.append_icon();
+                let mut text = wide(title);
+                let mut row: LVITEMW = unsafe { std::mem::zeroed() };
+                row.mask = LVIF_TEXT | LVIF_IMAGE;
+                row.iItem = self.count as i32;
+                row.pszText = text.as_mut_ptr();
+                row.iImage = self.count as i32;
+                if send(self.h, LVM_INSERTITEMW, 0, &row as *const _ as isize) >= 0 {
+                    self.count += 1;
+                }
+            }
+            if self.count != 0 { self.select(0, true); }
+            if visible { send(self.h, WM_SETREDRAW, 1, 0); }
+            unsafe { windows_sys::Win32::Graphics::Gdi::InvalidateRect(self.h, null(), 1); }
+        }
+
+        pub fn update_icon(&self, i: usize, icon: HICON) {
+            if i >= self.count || icon.is_null() || self.images == 0 { return; }
+            unsafe { ImageList_ReplaceIcon(self.images, i as i32, icon); }
+            send(self.h, LVM_REDRAWITEMS, i, i as isize);
+        }
+
+        pub fn selected(&self) -> isize {
+            send(self.h, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize)
+        }
+
+        pub fn select(&self, index: usize, ensure: bool) {
+            let mut row: LVITEMW = unsafe { std::mem::zeroed() };
+            row.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+            // Clear stale selection before a keyboard/wheel surface transition.
+            send(self.h, LVM_SETITEMSTATE, usize::MAX, &row as *const _ as isize);
+            row.state = LVIS_SELECTED | LVIS_FOCUSED;
+            send(self.h, LVM_SETITEMSTATE, index, &row as *const _ as isize);
+            if ensure { send(self.h, LVM_ENSUREVISIBLE, index, 0); }
+        }
+
+        pub fn bounds(&self, i: usize) -> Option<RECT> {
+            let mut r = RECT { left: LVIR_BOUNDS as i32, top: 0, right: 0, bottom: 0 };
+            (send(self.h, LVM_GETITEMRECT, i, &mut r as *mut RECT as isize) != 0).then_some(r)
+        }
+
+        pub fn hit(&self, p: POINT) -> Option<usize> {
+            let mut hit = LVHITTESTINFO { pt: p, ..unsafe { std::mem::zeroed() } };
+            let i = send(self.h, LVM_HITTEST, 0, &mut hit as *mut _ as isize);
+            (i >= 0).then_some(i as usize)
+        }
+
+        pub fn top(&self) -> isize { send(self.h, LVM_GETTOPINDEX, 0, 0) }
+        pub fn reveal_row(&self, i: usize) { send(self.h, LVM_ENSUREVISIBLE, i, 0); }
+        pub fn count(&self) -> usize { self.count }
+        pub fn native_view(&self) -> isize { send(self.h, LVM_GETVIEW, 0, 0) }
+    }
+
+    impl Drop for Results {
+        fn drop(&mut self) {
+            if self.images != 0 {
+                unsafe { ImageList_Destroy(self.images); }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use native::Results;

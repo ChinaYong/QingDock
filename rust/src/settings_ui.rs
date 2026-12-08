@@ -1,7 +1,10 @@
 use crate::{
     core::{self, Preset, Provider, Res, Settings, Shortcut},
     credentials::{self, Changes},
+    launcher_theme::ThemeChoice,
     native::wide,
+    result_layout::ResultLayout,
+    search::ShuangpinScheme,
 };
 use std::{
     cell::RefCell,
@@ -52,6 +55,21 @@ const ENV_FIELD: usize = 4;
 const REMOVE_PASSWORD_FIELD: usize = 5;
 const FIELD_COUNT: usize = 9;
 const ON_SEL: u16 = 1;
+const THEME_CHOICES: [(ThemeChoice, &str); 3] = [
+    (ThemeChoice::Dark, "深色"),
+    (ThemeChoice::Light, "浅色"),
+    (ThemeChoice::System, "跟随 Windows"),
+];
+const LAYOUT_CHOICES: [(ResultLayout, &str); 2] = [
+    (ResultLayout::List, "单列列表"),
+    (ResultLayout::Grouped, "聚合卡片"),
+];
+const SHUANGPIN_CHOICES: [(ShuangpinScheme, &str); 4] = [
+    (ShuangpinScheme::Off, "不启用双拼（保留全拼和首字母）"),
+    (ShuangpinScheme::Xiaohe, "小鹤双拼"),
+    (ShuangpinScheme::Microsoft, "微软双拼"),
+    (ShuangpinScheme::Ziranma, "自然码双拼"),
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -59,15 +77,26 @@ enum Mode {
     Agents,
     Commands,
     Providers,
+    Appearance,
 }
 impl Mode {
-    const ALL: [Mode; 4] = [Self::General, Self::Agents, Self::Commands, Self::Providers];
+    const ALL: [Mode; 5] = [
+        Self::General,
+        Self::Agents,
+        Self::Commands,
+        Self::Providers,
+        Self::Appearance,
+    ];
+    fn has_items(self) -> bool {
+        matches!(self, Self::Agents | Self::Commands | Self::Providers)
+    }
     fn label(self) -> &'static str {
         match self {
             Self::General => "快捷键与翻译",
             Self::Agents => "AI Anywhere · 预设",
             Self::Commands => "快捷指令",
             Self::Providers => "模型连接",
+            Self::Appearance => "外观与搜索",
         }
     }
     fn hint(self) -> &'static str {
@@ -80,6 +109,7 @@ impl Mode {
                 "现有文件，不提权。参数一行一个；匹配项可识别纯网址或正则，不把文本拼进代码。"
             }
             Self::Providers => "密钥保存在当前 Windows 用户的凭据管理器。接口地址变更后请重新填写密钥。",
+            Self::Appearance => "保存后立即生效，无须手动重载。全拼和首字母搜索始终可用。",
         }
     }
 }
@@ -151,6 +181,15 @@ fn fields(m: Mode) -> &'static [Field] {
                     check("匹配纯网址"),
                     check("把匹配文字交给脚本"),
                     check("执行前弹确认"),
+                ]
+            }
+        }
+        Mode::Appearance => {
+            const {
+                &[
+                    field("启动器主题"),
+                    field("搜索结果布局"),
+                    field("双拼方案"),
                 ]
             }
         }
@@ -270,6 +309,8 @@ struct Editor {
     labels: [HWND; FIELD_COUNT],
     texts: [HWND; FIELD_COUNT],
     checks: [HWND; FIELD_COUNT],
+    appearance: [HWND; 3],
+    appearance_labels: [HWND; 3],
     general: Settings,
     mode: Mode,
     index: Option<usize>,
@@ -408,11 +449,29 @@ impl Editor {
                 220 + i as u16,
             )
         });
+        // A Static immediately precedes each ComboBox in native tab order, so
+        // Windows accessibility can associate the visible label with its field.
+        let appearance_fields: [(HWND, HWND); 3] = std::array::from_fn(|i| {
+            let label = win(h, "Static", fields(Mode::Appearance)[i].name, 0, 0, 0);
+            let combo = win(
+                h,
+                "ComboBox",
+                "",
+                WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+                0,
+                240 + i as u16,
+            );
+            (label, combo)
+        });
+        let appearance_labels = appearance_fields.map(|(label, _)| label);
+        let appearance = appearance_fields.map(|(_, combo)| combo);
         if [cat, list, hint, err, add, remove, save, cancel, browse, password]
             .into_iter()
             .chain(labels)
             .chain(texts)
             .chain(checks)
+            .chain(appearance)
+            .chain(appearance_labels)
             .any(|v| v.is_null())
         {
             DestroyWindow(h);
@@ -445,6 +504,8 @@ impl Editor {
             labels,
             texts,
             checks,
+            appearance,
+            appearance_labels,
             general: current.clone(),
             mode: Mode::General,
             index: None,
@@ -458,6 +519,14 @@ impl Editor {
             msg(cat, CB_ADDSTRING, 0, wide(m.label()).as_ptr() as isize);
         }
         msg(cat, CB_SETCURSEL, 0, 0);
+        fn add_choices<T>(h: HWND, choices: &[(T, &str)]) {
+            for &(_, label) in choices {
+                msg(h, CB_ADDSTRING, 0, wide(label).as_ptr() as isize);
+            }
+        }
+        add_choices(appearance[0], &THEME_CHOICES);
+        add_choices(appearance[1], &LAYOUT_CHOICES);
+        add_choices(appearance[2], &SHUANGPIN_CHOICES);
         editor.layout();
         editor.fill();
         Ok(editor)
@@ -512,6 +581,8 @@ impl Editor {
                 .chain(self.labels)
                 .chain(self.texts)
                 .chain(self.checks)
+                .chain(self.appearance)
+                .chain(self.appearance_labels)
                 {
                     msg(h, WM_SETFONT, self.font as usize, 1);
                 }
@@ -520,7 +591,7 @@ impl Editor {
                 }
             }
             let m = self.mode;
-            let left = if m == Mode::General {
+            let left = if !m.has_items() {
                 14
             } else if compact {
                 122
@@ -579,13 +650,22 @@ impl Editor {
                 9
             };
             show(self.password, m == Mode::Providers && self.index.is_some());
+            for h in self.appearance.into_iter().chain(self.appearance_labels) {
+                show(h, m == Mode::Appearance);
+            }
             for i in 0..FIELD_COUNT {
                 let is_password = m == Mode::Providers && i == PASSWORD_FIELD;
                 let f = fields(m)
                     .get(i)
-                    .filter(|_| m == Mode::General || self.index.is_some());
-                show(self.labels[i], f.is_some_and(|f| !f.check));
-                show(self.texts[i], !is_password && f.is_some_and(|f| !f.check));
+                    .filter(|_| !m.has_items() || self.index.is_some());
+                show(
+                    self.labels[i],
+                    m != Mode::Appearance && f.is_some_and(|f| !f.check),
+                );
+                show(
+                    self.texts[i],
+                    m != Mode::Appearance && !is_password && f.is_some_and(|f| !f.check),
+                );
                 show(self.checks[i], f.is_some_and(|f| f.check));
                 if let Some(f) = f {
                     let label = if compact && m == Mode::Commands && i == 5 {
@@ -616,14 +696,23 @@ impl Editor {
                     if f.check {
                         rect(self.checks[i], left, y, w - left - 16, row_height);
                     } else {
-                        rect(self.labels[i], left, y + 3, tag - 5, row_height);
+                        rect(
+                            if m == Mode::Appearance { self.appearance_labels[i] } else { self.labels[i] },
+                            left, y + 3, tag - 5, row_height,
+                        );
                         let reserved = if script && inline_script { 174 } else { 18 };
                         rect(
-                            if is_password { self.password } else { self.texts[i] },
+                            if m == Mode::Appearance {
+                                self.appearance[i]
+                            } else if is_password {
+                                self.password
+                            } else {
+                                self.texts[i]
+                            },
                             left + tag,
                             y,
                             w - left - tag - reserved,
-                            row_height,
+                            if m == Mode::Appearance { 176 } else { row_height },
                         );
                         if script {
                             if !inline_script {
@@ -641,9 +730,9 @@ impl Editor {
                 self.script_editor,
                 m == Mode::Commands && self.index.is_some(),
             );
-            show(self.list, m != Mode::General);
-            show(self.add, m != Mode::General);
-            show(self.remove, m != Mode::General);
+            show(self.list, m.has_items());
+            show(self.add, m.has_items());
+            show(self.remove, m.has_items());
         }
     }
     fn fill(&mut self) {
@@ -653,7 +742,7 @@ impl Editor {
         put(self.hint, self.mode.hint());
         msg(self.list, LB_RESETCONTENT, 0, 0);
         let options: Vec<String> = match self.mode {
-            Mode::General => vec![],
+            Mode::General | Mode::Appearance => vec![],
             Mode::Agents => self
                 .general
                 .presets
@@ -685,6 +774,11 @@ impl Editor {
             msg(self.list, LB_SETCURSEL, i, 0);
         }
         match (self.mode, self.index) {
+            (Mode::Appearance, _) => {
+                select_choice(self.appearance[0], &THEME_CHOICES, &self.general.ui_theme);
+                select_choice(self.appearance[1], &LAYOUT_CHOICES, &self.general.result_layout);
+                select_choice(self.appearance[2], &SHUANGPIN_CHOICES, &self.general.double_pinyin);
+            }
             (Mode::General, _) => {
                 self.values(&[
                     self.general.launcher_hotkey.clone(),
@@ -773,6 +867,11 @@ impl Editor {
     }
     fn capture(&mut self) -> Res<()> {
         match (self.mode, self.index) {
+            (Mode::Appearance, _) => {
+                self.general.ui_theme = current_choice(self.appearance[0], &THEME_CHOICES)?;
+                self.general.result_layout = current_choice(self.appearance[1], &LAYOUT_CHOICES)?;
+                self.general.double_pinyin = current_choice(self.appearance[2], &SHUANGPIN_CHOICES)?;
+            }
             (Mode::General, _) => {
                 let launcher = self.one(0);
                 let selection = self.one(1);
@@ -902,7 +1001,7 @@ impl Editor {
     fn add_item(&mut self) -> Res<()> {
         self.capture()?;
         let n = match self.mode {
-            Mode::General => return Ok(()),
+            Mode::General | Mode::Appearance => return Ok(()),
             Mode::Agents => {
                 let key = unique(
                     "agent",
@@ -972,7 +1071,7 @@ impl Editor {
             return;
         }
         match self.mode {
-            Mode::General => return,
+            Mode::General | Mode::Appearance => return,
             Mode::Agents => {
                 self.general.presets.remove(i);
             }
@@ -1308,6 +1407,19 @@ fn merge_simple(
     Ok(output)
 }
 
+fn select_choice<T: PartialEq>(h: HWND, options: &[(T, &str)], value: &T) {
+    let index = options.iter().position(|(choice, _)| choice == value).unwrap_or(0);
+    msg(h, CB_SETCURSEL, index, 0);
+}
+
+fn current_choice<T: Clone>(h: HWND, options: &[(T, &str)]) -> Res<T> {
+    let index = msg(h, CB_GETCURSEL, 0, 0);
+    options
+        .get(index as usize)
+        .map(|(value, _)| value.clone())
+        .ok_or_else(|| "请选择有效的外观与搜索选项。".into())
+}
+
 fn composing(h: HWND) -> bool {
     unsafe {
         let ctx = ImmGetContext(h);
@@ -1494,13 +1606,38 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
         return false;
     }
     put(ui.password, "ci-test-key-not-a-real-secret");
-    if !exercise_select_all(ui.password) || ui.event(Event::Command(SAVE, 0)).is_err() {
+    if !exercise_select_all(ui.password) {
         return false;
     }
+    msg(ui.cat, CB_SETCURSEL, 4, 0);
+    if ui.event(Event::Command(CAT, ON_SEL)).is_err() || ui.mode != Mode::Appearance {
+        return false;
+    }
+    if msg(ui.appearance[0], CB_GETCOUNT, 0, 0) != 3
+        || msg(ui.appearance[1], CB_GETCOUNT, 0, 0) != 2
+        || msg(ui.appearance[2], CB_GETCOUNT, 0, 0) != 4
+    {
+        return false;
+    }
+    msg(ui.appearance[0], CB_SETCURSEL, 1, 0);
+    msg(ui.appearance[1], CB_SETCURSEL, 0, 0);
+    msg(ui.appearance[2], CB_SETCURSEL, 2, 0);
+    if ui.event(Event::Command(SAVE, 0)).is_err() {
+        return false;
+    }
+    let saved_appearance = serde_json::to_string(&ui.general)
+        .ok()
+        .and_then(|json| Settings::parse(&json).ok())
+        .is_some_and(|settings| {
+            settings.ui_theme == ThemeChoice::Light
+                && settings.result_layout == ResultLayout::List
+                && settings.double_pinyin == ShuangpinScheme::Microsoft
+        });
     let Ok(target) = credentials::target(&ui.config_dir, &ui.general.providers[0]) else {
         return false;
     };
     ui.accept
+        && saved_appearance
         && ui.general.presets[0].name == "CI 预设"
         && ui.general.presets[0].system_prompt == "CI 只读测试提示词"
         && ui.credentials.lookup(&target) == Some(Some("ci-test-key-not-a-real-secret"))

@@ -1,5 +1,27 @@
 //! Name search keys. Construct them when refreshing the app index, not when painting results.
 use pinyin::ToPinyinMulti;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum ShuangpinScheme {
+    Off,
+    #[default]
+    Xiaohe,
+    Microsoft,
+    Ziranma,
+}
+
+impl ShuangpinScheme {
+    fn mode(self) -> Option<Mode> {
+        match self {
+            Self::Off => None,
+            Self::Xiaohe => Some(Mode::Xiaohe),
+            Self::Microsoft => Some(Mode::Microsoft),
+            Self::Ziranma => Some(Mode::Ziranma),
+        }
+    }
+}
 
 const MAX_SPELLING_QUERY: usize = 96;
 
@@ -7,17 +29,27 @@ pub struct SearchQuery {
     literal: String,
     compact: String,
     spelling: String,
+    microsoft_spelling: Option<String>,
 }
 
 impl SearchQuery {
     pub fn new(input: &str) -> Self {
         let literal = input.trim().to_lowercase();
         let compact = compact_alphanumerics(&literal);
-        let spelling = compact_alphanumerics(&normalize_umlaut(&literal));
+        let phonetic = normalize_umlaut(&literal);
+        let spelling = compact_alphanumerics(&phonetic);
+        // The Microsoft scheme uses ';' as the key for -ing.
+        let microsoft_spelling = phonetic.contains(';').then(|| {
+            phonetic
+                .chars()
+                .filter(|c| c.is_alphanumeric() || *c == ';')
+                .collect()
+        });
         Self {
             literal,
             compact,
             spelling,
+            microsoft_spelling,
         }
     }
 }
@@ -50,7 +82,12 @@ impl SearchKey {
         self.rank_query(&SearchQuery::new(query))
     }
 
+    #[cfg(test)]
     pub fn rank_query(&self, query: &SearchQuery) -> i32 {
+        self.rank_query_with(query, ShuangpinScheme::default())
+    }
+
+    pub fn rank_query_with(&self, query: &SearchQuery, scheme: ShuangpinScheme) -> i32 {
         let mut rank = match_rank(&self.literal, &query.literal, [100, 80, 50]);
         if rank >= 80 || query.compact.is_empty() {
             return rank;
@@ -60,12 +97,24 @@ impl SearchKey {
             .max(match_rank(&self.acronym, &query.compact, [89, 63, -1]))
             .max(match_rank(&self.short_name, &query.compact, [89, 62, -1]));
         if let Some(spelling) = &self.spelling {
-            if rank < 80
-                && !query.spelling.is_empty()
-                && query.spelling.len() <= MAX_SPELLING_QUERY
-                && query.spelling.is_ascii()
-            {
-                rank = rank.max(spelling.rank(&query.spelling));
+            if rank < 80 {
+                for mode in [Some(Mode::Full), Some(Mode::Initials), scheme.mode()]
+                    .into_iter()
+                    .flatten()
+                {
+                    let input = if mode == Mode::Microsoft {
+                        query.microsoft_spelling.as_deref().unwrap_or(&query.spelling)
+                    } else if query.microsoft_spelling.is_some()
+                        && matches!(mode, Mode::Xiaohe | Mode::Ziranma)
+                    {
+                        continue;
+                    } else {
+                        &query.spelling
+                    };
+                    if !input.is_empty() && input.len() <= MAX_SPELLING_QUERY && input.is_ascii() {
+                        rank = rank.max(spelling.rank(mode, input));
+                    }
+                }
             }
         }
         rank
@@ -133,30 +182,73 @@ fn english_aliases(name: &str) -> (String, String) {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Mode {
     Full = 0,
-    Initials = 1,
-    Xiaohe = 2,
+    Initials,
+    Xiaohe,
+    Microsoft,
+    Ziranma,
 }
-const MODES: [(Mode, [i32; 3]); 3] = [
-    (Mode::Full, [87, 73, 46]),
-    (Mode::Initials, [82, 59, 41]),
-    (Mode::Xiaohe, [86, 70, 43]),
+const MODES: [Mode; 5] = [
+    Mode::Full,
+    Mode::Initials,
+    Mode::Xiaohe,
+    Mode::Microsoft,
+    Mode::Ziranma,
 ];
+
+impl Mode {
+    fn scores(self) -> [i32; 3] {
+        match self {
+            Self::Full => [87, 73, 46],
+            Self::Initials => [82, 59, 41],
+            Self::Xiaohe | Self::Microsoft | Self::Ziranma => [86, 70, 43],
+        }
+    }
+}
+
+/// At most two codes: canonical plus the alternate spelling in the Rime scheme.
+type Codes = [Option<[u8; 2]>; 2];
 
 struct Syllable {
     full: String,
-    shuangpin: Option<[u8; 2]>,
+    shuangpin: [Codes; 3],
 }
 impl Syllable {
     fn new(plain: &str) -> Self {
         let full = normalize_umlaut(plain);
-        let shuangpin = xiaohe(&full);
+        let shuangpin = [
+            double_pinyin(&full, Mode::Xiaohe),
+            double_pinyin(&full, Mode::Microsoft),
+            double_pinyin(&full, Mode::Ziranma),
+        ];
         Self { full, shuangpin }
     }
-    fn code(&self, mode: Mode) -> Option<&str> {
+    fn codes(&self, mode: Mode, first_only: bool, mut callback: impl FnMut(&str)) {
         match mode {
-            Mode::Full => Some(&self.full),
-            Mode::Initials => self.full.get(..self.full.chars().next()?.len_utf8()),
-            Mode::Xiaohe => self.shuangpin.as_ref().and_then(|b| std::str::from_utf8(b).ok()),
+            Mode::Full => callback(&self.full),
+            Mode::Initials => {
+                if let Some(first) = self.full.chars().next() {
+                    callback(&self.full[..first.len_utf8()]);
+                }
+            }
+            _ => {
+                for code in self.shuangpin[mode as usize - Mode::Xiaohe as usize]
+                    .iter()
+                    .flatten()
+                {
+                    if let Ok(text) = std::str::from_utf8(code) {
+                        callback(text);
+                        if first_only {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fn has_alternates(&self, mode: Mode) -> bool {
+        match mode {
+            Mode::Full | Mode::Initials => false,
+            _ => self.shuangpin[mode as usize - Mode::Xiaohe as usize][1].is_some(),
         }
     }
 }
@@ -171,9 +263,7 @@ impl Token {
             Self::Literal(ch) => callback(ch.encode_utf8(&mut [0; 4])),
             Self::Han(choices) => {
                 for syllable in choices.iter() {
-                    if let Some(code) = syllable.code(mode) {
-                        callback(code);
-                    }
+                    syllable.codes(mode, first_only, &mut callback);
                     if first_only {
                         break;
                     }
@@ -185,14 +275,14 @@ impl Token {
 
 struct Spelling {
     tokens: Vec<Token>,
-    primary: [String; 3],
-    alternate: bool,
+    primary: [String; MODES.len()],
+    alternate: [bool; MODES.len()],
 }
 impl Spelling {
     fn new(label: &str) -> Option<Self> {
         let mut tokens = Vec::new();
         let mut has_han = false;
-        let mut alternate = false;
+        let mut alternate = [false; MODES.len()];
         for c in label.chars() {
             if let Some(readings) = c.to_pinyin_multi() {
                 let mut choices: Vec<Syllable> = Vec::new();
@@ -204,7 +294,10 @@ impl Spelling {
                 }
                 if !choices.is_empty() {
                     has_han = true;
-                    alternate |= choices.len() > 1;
+                    for mode in MODES {
+                        alternate[mode as usize] |= choices.len() > 1
+                            || choices.iter().any(|p| p.has_alternates(mode));
+                    }
                     tokens.push(Token::Han(choices.into_boxed_slice()));
                     continue;
                 }
@@ -220,7 +313,7 @@ impl Spelling {
             let mut value = String::new();
             for token in &tokens {
                 let mut got_code = false;
-                token.codes(MODES[i].0, true, |code| {
+                token.codes(MODES[i], true, |code| {
                     got_code = true;
                     value.push_str(code);
                 });
@@ -238,24 +331,20 @@ impl Spelling {
         })
     }
 
-    fn rank(&self, query: &str) -> i32 {
-        let mut best = -1;
-        for (mode, scores) in MODES {
-            let mut rank = match_rank(&self.primary[mode as usize], query, scores);
-            if self.alternate && rank < scores[0] {
-                // Only compute alternative combinations when the cached key isn't
-                // already exact. Each step tracks query offsets, not name variants.
-                rank = rank.max(if let Some(full) = self.from_tokens(mode, query, false) {
-                    scores[if full { 0 } else { 1 }]
-                } else if rank < 0 && self.from_tokens(mode, query, true).is_some() {
-                    scores[2]
-                } else {
-                    -1
-                });
-            }
-            best = best.max(rank);
+    fn rank(&self, mode: Mode, query: &str) -> i32 {
+        let scores = mode.scores();
+        let mut rank = match_rank(&self.primary[mode as usize], query, scores);
+        if self.alternate[mode as usize] && rank < scores[0] {
+            // Track offsets through alternative syllables, not every full-name variant.
+            rank = rank.max(if let Some(full) = self.from_tokens(mode, query, false) {
+                scores[if full { 0 } else { 1 }]
+            } else if rank < 0 && self.from_tokens(mode, query, true).is_some() {
+                scores[2]
+            } else {
+                -1
+            });
         }
-        best
+        rank
     }
 
     fn from_tokens(&self, mode: Mode, query: &str, anywhere: bool) -> Option<bool> {
@@ -299,9 +388,17 @@ impl Spelling {
     }
 }
 
-// 小鹤双拼 key assignment. Reference: Rime's official 小鹤 schema,
-// https://github.com/rime/rime-double-pinyin/blob/master/double_pinyin_flypy.schema.yaml
-fn xiaohe(pinyin: &str) -> Option<[u8; 2]> {
+// Key assignments follow the official Rime schemas:
+//   https://github.com/rime/rime-double-pinyin/blob/master/double_pinyin_flypy.schema.yaml
+//   https://github.com/rime/rime-double-pinyin/blob/master/double_pinyin_mspy.schema.yaml
+//   https://github.com/rime/rime-double-pinyin/blob/master/double_pinyin.schema.yaml
+fn double_pinyin(pinyin: &str, mode: Mode) -> Codes {
+    // Rime retains these two consonant-only readings verbatim.
+    match pinyin {
+        "hm" => return [Some(*b"hm"), None],
+        "ng" => return [Some(*b"ng"), None],
+        _ => {}
+    }
     let (initial, tail) = if let Some(t) = pinyin.strip_prefix("zh") {
         (b'v', t)
     } else if let Some(t) = pinyin.strip_prefix("ch") {
@@ -309,50 +406,98 @@ fn xiaohe(pinyin: &str) -> Option<[u8; 2]> {
     } else if let Some(t) = pinyin.strip_prefix("sh") {
         (b'u', t)
     } else {
-        let &head = pinyin.as_bytes().first()?;
-        if !head.is_ascii_lowercase() {
-            return None;
-        }
+        let Some(&head) = pinyin.as_bytes().first() else {
+            return [None, None];
+        };
         if matches!(head, b'a' | b'e' | b'o') {
-            return match pinyin {
-                "a" | "e" | "o" => Some([head, head]),
-                "ang" => Some(*b"ah"),
-                "eng" => Some(*b"eg"),
-                "ai" | "an" | "ao" | "ei" | "en" | "er" | "ou" => {
-                    Some([head, pinyin.as_bytes()[1]])
-                }
-                _ => None,
-            };
+            return zero_initial(pinyin, mode, head);
         }
-        (head, pinyin.get(1..)?)
+        if !head.is_ascii_lowercase() {
+            return [None, None];
+        }
+        (head, &pinyin[1..])
     };
-    let final_key = match tail {
+    let Some(final_key) = final_key(tail, mode) else {
+        return [None, None];
+    };
+    let alternate = if tail == "u" && matches!(initial, b'j' | b'q' | b'x' | b'y') {
+        final_variant_for_umlaut(mode)
+    } else if mode == Mode::Microsoft && matches!(tail, "ue" | "ve") {
+        // Rime's Microsoft schema accepts both T and V for üe.
+        Some(b'v')
+    } else {
+        None
+    };
+    [Some([initial, final_key]), alternate.map(|k| [initial, k])]
+}
+
+fn final_variant_for_umlaut(mode: Mode) -> Option<u8> {
+    match mode {
+        Mode::Microsoft => Some(b'y'),
+        Mode::Xiaohe | Mode::Ziranma => Some(b'v'),
+        _ => None,
+    }
+}
+
+fn zero_initial(pinyin: &str, mode: Mode, head: u8) -> Codes {
+    if mode == Mode::Microsoft {
+        let primary = final_key(pinyin, mode).map(|key| [b'o', key]);
+        let alternate = if pinyin == "ou" {
+            Some(*b"ou")
+        } else if head == b'o' {
+            None
+        } else {
+            final_key(pinyin, mode).map(|key| [head, key])
+        };
+        return [primary, alternate.filter(|alt| Some(*alt) != primary)];
+    }
+    match pinyin {
+        "a" | "e" | "o" => [Some([head, head]), None],
+        "ang" => [Some(*b"ah"), None],
+        "eng" => [Some(*b"eg"), None],
+        "ai" | "an" | "ao" | "ei" | "en" | "ou" => [
+            Some([head, pinyin.as_bytes()[1]]),
+            final_key(pinyin, mode).map(|key| [head, key]),
+        ],
+        "er" => [Some(*b"er"), None],
+        _ => [None, None],
+    }
+}
+
+fn final_key(tail: &str, mode: Mode) -> Option<u8> {
+    let xiaohe = mode == Mode::Xiaohe;
+    let microsoft = mode == Mode::Microsoft;
+    Some(match tail {
+        "v" if microsoft => b'y',
         "a" | "e" | "i" | "o" | "u" | "v" => tail.as_bytes()[0],
         "iu" => b'q',
-        "ei" => b'w',
+        "ei" => if xiaohe { b'w' } else { b'z' },
         "uan" => b'r',
+        "van" if !xiaohe => b'r',
+        "er" if microsoft => b'r',
         "ue" | "ve" => b't',
-        "un" => b'y',
+        "un" => if xiaohe { b'y' } else { b'p' },
+        "vn" if !xiaohe => b'p',
         "uo" => b'o',
-        "ie" => b'p',
+        "ie" => if xiaohe { b'p' } else { b'x' },
         "ong" | "iong" => b's',
-        "ing" | "uai" => b'k',
-        "ai" => b'd',
+        "ing" if microsoft => b';',
+        "ing" | "uai" => if xiaohe { b'k' } else { b'y' },
+        "ai" => if xiaohe { b'd' } else { b'l' },
         "en" => b'f',
         "eng" => b'g',
-        "iang" | "uang" => b'l',
+        "iang" | "uang" => if xiaohe { b'l' } else { b'd' },
         "ang" => b'h',
         "ian" => b'm',
         "an" => b'j',
-        "ou" => b'z',
-        "ia" | "ua" => b'x',
-        "iao" => b'n',
-        "ao" => b'c',
+        "ou" => if xiaohe { b'z' } else { b'b' },
+        "ia" | "ua" => if xiaohe { b'x' } else { b'w' },
+        "iao" => if xiaohe { b'n' } else { b'c' },
+        "ao" => if xiaohe { b'c' } else { b'k' },
         "ui" => b'v',
-        "in" => b'b',
+        "in" => if xiaohe { b'b' } else { b'n' },
         _ => return None,
-    };
-    Some([initial, final_key])
+    })
 }
 
 #[cfg(test)]
@@ -413,9 +558,9 @@ mod tests {
             ("er", *b"er"),
             ("en", *b"en"),
         ] {
-            assert_eq!(xiaohe(pinyin), Some(expected), "{pinyin}");
+            assert_eq!(double_pinyin(pinyin, Mode::Xiaohe)[0], Some(expected), "{pinyin}");
         }
-        assert_eq!(xiaohe("ng"), None);
+        assert_eq!(double_pinyin("ng", Mode::Xiaohe), [Some(*b"ng"), None]);
     }
 
     #[test]
@@ -424,6 +569,79 @@ mod tests {
         for name in ["Visual Studio Code", "Video Setup Controller", "微信", "VSC"] {
             let key = SearchKey::new(name);
             assert_eq!(key.rank_query(&query), key.rank("vsc"));
+        }
+    }
+
+    fn score(name: &str, query: &str, mode: ShuangpinScheme) -> i32 {
+        SearchKey::new(name).rank_query_with(&SearchQuery::new(query), mode)
+    }
+
+    #[test]
+    fn only_the_selected_shuangpin_scheme_is_searched() {
+        use ShuangpinScheme::*;
+        for (q, scheme) in [("bw jk", Xiaohe), ("bz j;", Microsoft), ("bz jy", Ziranma)] {
+            assert!(score("北京", q, scheme) > 0, "{q} {scheme:?}");
+            assert_eq!(score("北京", q, Off), -1, "{q}");
+            for other in [Xiaohe, Microsoft, Ziranma] {
+                if other != scheme {
+                    assert!(score("北京", q, other) < 86, "{q} {other:?}");
+                }
+            }
+        }
+        for scheme in [Off, Xiaohe, Microsoft, Ziranma] {
+            for q in ["北京", "beijing", "bj"] {
+                assert!(score("北京", q, scheme) > 0);
+            }
+            assert!(score("Visual Studio Code", "VSC", scheme) > 0);
+        }
+    }
+
+    #[test]
+    fn microsoft_semicolon_and_alternative_vowels() {
+        use Mode::Microsoft;
+        for (pinyin, expected) in [
+            ("ing", [None, None]),
+            ("jing", [Some(*b"j;"), None]),
+            ("ai", [Some(*b"ol"), Some(*b"al")]),
+            ("ou", [Some(*b"ob"), Some(*b"ou")]),
+            ("er", [Some(*b"or"), Some(*b"er")]),
+            ("a", [Some(*b"oa"), Some(*b"aa")]),
+            ("o", [Some(*b"oo"), None]),
+            ("ju", [Some(*b"ju"), Some(*b"jy")]),
+            ("nve", [Some(*b"nt"), Some(*b"nv")]),
+        ] {
+            assert_eq!(double_pinyin(pinyin, Microsoft), expected, "{pinyin}");
+        }
+        for q in ["olhk", "alhk"] {
+            assert!(score("爱好", q, ShuangpinScheme::Microsoft) > 0, "{q}");
+        }
+    }
+
+    #[test]
+    fn ziranma_differs_from_xiaohe_for_final_keys() {
+        for (pinyin, expected) in [
+            ("jing", *b"jy"),
+            ("shuang", *b"ud"),
+            ("xiao", *b"xc"),
+            ("bei", *b"bz"),
+            ("yun", *b"yp"),
+            ("jie", *b"jx"),
+            ("xin", *b"xn"),
+        ] {
+            assert_eq!(double_pinyin(pinyin, Mode::Ziranma)[0], Some(expected), "{pinyin}");
+        }
+    }
+
+    #[test]
+    fn shuangpin_scheme_config_roundtrip() {
+        use ShuangpinScheme::*;
+        assert_eq!(ShuangpinScheme::default(), Xiaohe);
+        for (scheme, json) in [
+            (Off, "\"Off\""), (Xiaohe, "\"Xiaohe\""),
+            (Microsoft, "\"Microsoft\""), (Ziranma, "\"Ziranma\""),
+        ] {
+            assert_eq!(serde_json::to_string(&scheme).unwrap(), json);
+            assert_eq!(serde_json::from_str::<ShuangpinScheme>(json).unwrap(), scheme);
         }
     }
 }

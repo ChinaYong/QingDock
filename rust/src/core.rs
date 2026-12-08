@@ -86,6 +86,9 @@ fn yes() -> bool {
 #[serde(default, rename_all = "PascalCase")]
 pub struct Settings {
     pub launcher_hotkey: String,
+    pub ui_theme: crate::launcher_theme::ThemeChoice,
+    pub result_layout: crate::result_layout::ResultLayout,
+    pub double_pinyin: crate::search::ShuangpinScheme,
     pub selection_hotkey: String,
     pub clipboard_fallback: bool,
     pub mouse_side_button: String,
@@ -102,6 +105,9 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             launcher_hotkey: "Ctrl+Shift+Space".into(),
+            ui_theme: Default::default(),
+            result_layout: Default::default(),
+            double_pinyin: Default::default(),
             selection_hotkey: "Ctrl+Alt+Q".into(),
             clipboard_fallback: true,
             mouse_side_button: "Back".into(),

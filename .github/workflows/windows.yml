@@ -75,6 +75,7 @@ jobs:
             dist/QingDock-win-x64.zip
             dist/QingDock-runner-footprint.json
             dist/QingDock-launcher-fixture.bmp
+            dist/QingDock-grouped-fixture.bmp
   release:
     if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted }}
     needs: build

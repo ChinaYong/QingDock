@@ -1,232 +1,382 @@
-use crate::native::wide;
-use std::{cell::{Cell, RefCell}, ptr::{null, null_mut}};
-use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
-    Graphics::{
-        Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_ROUND},
-        Gdi::*,
-    },
-    UI::{
-        Accessibility::{HIGHCONTRASTW, HCF_HIGHCONTRASTON},
-        Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_FOCUS, ODS_SELECTED},
-        HiDpi::GetDpiForWindow,
-        WindowsAndMessaging::*,
-    },
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum ThemeChoice {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Palette {
+    pub background: u32,
+    pub surface: u32,
+    pub selection: u32,
+    pub outline: u32,
+    pub text: u32,
+    pub muted: u32,
+    pub accent: u32,
+    dark: bool,
+}
+
+// Win32 COLORREF, not HTML RGB byte order. Semantic tokens shared by all
+// launcher surfaces; Windows contrast themes use system brushes instead.
+const fn rgb(r: u32, g: u32, b: u32) -> u32 {
+    r | g << 8 | b << 16
+}
+
+const DARK: Palette = Palette {
+    background: rgb(17, 22, 34),
+    surface: rgb(27, 36, 53),
+    selection: rgb(42, 57, 84),
+    outline: rgb(104, 122, 152),
+    text: rgb(242, 246, 253),
+    muted: rgb(168, 184, 209),
+    accent: rgb(145, 185, 255),
+    dark: true,
 };
 
-const fn rgb(r: u32, g: u32, b: u32) -> u32 { r | g << 8 | b << 16 }
-const BG: u32 = rgb(17, 22, 34);
-const SURFACE: u32 = rgb(27, 36, 53);
-const HIGHLIGHT: u32 = rgb(42, 57, 84);
-const LINE: u32 = rgb(51, 68, 94);
-const TEXT: u32 = rgb(242, 246, 253);
-const MUTED: u32 = rgb(168, 184, 209);
-const ACCENT: u32 = rgb(129, 171, 255);
+const LIGHT: Palette = Palette {
+    background: rgb(244, 247, 252),
+    surface: rgb(255, 255, 255),
+    selection: rgb(219, 233, 255),
+    outline: rgb(108, 125, 151),
+    text: rgb(19, 34, 58),
+    muted: rgb(72, 86, 107),
+    accent: rgb(36, 80, 159),
+    dark: false,
+};
 
-struct Brushes(HBRUSH, HBRUSH);
-impl Drop for Brushes {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.0.is_null() { DeleteObject(self.0); }
-            if !self.1.is_null() { DeleteObject(self.1); }
+fn resolve_palette(
+    requested: bool,
+    choice: ThemeChoice,
+    high_contrast: bool,
+    system_light: bool,
+) -> Option<Palette> {
+    if !requested || high_contrast {
+        return None;
+    }
+    Some(match choice {
+        ThemeChoice::Dark => DARK,
+        ThemeChoice::Light => LIGHT,
+        ThemeChoice::System if system_light => LIGHT,
+        ThemeChoice::System => DARK,
+    })
+}
+
+#[cfg(windows)]
+pub use win::*;
+
+#[cfg(windows)]
+mod win {
+    use super::{resolve_palette, Palette, ThemeChoice};
+    use crate::native::wide;
+    use std::{cell::{Cell, RefCell}, ptr::{null, null_mut}};
+    use windows_sys::Win32::{
+        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Graphics::{
+            Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_ROUND},
+            Gdi::*,
+        },
+        System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
+        UI::{
+            Accessibility::{HIGHCONTRASTW, HCF_HIGHCONTRASTON},
+            Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_FOCUS, ODS_SELECTED},
+            HiDpi::GetDpiForWindow,
+            WindowsAndMessaging::*,
+        },
+    };
+
+    struct Brushes(HBRUSH, HBRUSH);
+    impl Drop for Brushes {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.0.is_null() { DeleteObject(self.0); }
+                if !self.1.is_null() { DeleteObject(self.1); }
+            }
         }
     }
-}
-thread_local! {
-    static ENABLED: Cell<bool> = const { Cell::new(false) };
-    static BODY: RefCell<Option<Brushes>> = const { RefCell::new(None) };
-    static SEARCH: Cell<(RECT, HWND)> = const { Cell::new((RECT { left: 0, top: 0, right: 0, bottom: 0 }, null_mut())) };
-}
-fn dark() -> bool { ENABLED.with(Cell::get) }
-
-pub fn enable(hwnd: HWND, requested: bool) {
-    let themed = unsafe {
-        let mut contrast = HIGHCONTRASTW { cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32, ..std::mem::zeroed() };
-        let high = SystemParametersInfoW(SPI_GETHIGHCONTRAST, contrast.cbSize, (&mut contrast as *mut HIGHCONTRASTW).cast(), 0) != 0
-            && contrast.dwFlags & HCF_HIGHCONTRASTON != 0;
-        requested && !high
-    };
-    if themed {
-        BODY.with(|b| {
-            if b.borrow().is_none() {
-                *b.borrow_mut() = Some(unsafe { Brushes(CreateSolidBrush(BG), CreateSolidBrush(SURFACE)) });
-            }
-        });
+    thread_local! {
+        static ACTIVE: Cell<Option<Palette>> = const { Cell::new(None) };
+        static BODY: RefCell<Option<Brushes>> = const { RefCell::new(None) };
+        static SEARCH: Cell<(RECT, HWND)> = const { Cell::new((RECT { left: 0, top: 0, right: 0, bottom: 0 }, null_mut())) };
     }
-    if ENABLED.with(|e| e.replace(themed)) != themed {
-        let mode = i32::from(themed);
-        let corner = if themed { DWMWCP_ROUND } else { DWMWCP_DEFAULT };
+    pub fn palette() -> Option<Palette> {
+        ACTIVE.with(Cell::get)
+    }
+
+    fn system_prefers_light() -> bool {
+        let path = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+        let value = wide("AppsUseLightTheme");
+        let mut light = 1u32;
+        let mut size = std::mem::size_of_val(&light) as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                path.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_DWORD,
+                null_mut(),
+                (&mut light as *mut u32).cast(),
+                &mut size,
+            )
+        };
+        status != 0 || light != 0
+    }
+
+    pub fn enable(hwnd: HWND, requested: bool, choice: ThemeChoice) {
+        let high = requested && unsafe {
+            let mut contrast = HIGHCONTRASTW {
+                cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
+                ..std::mem::zeroed()
+            };
+            SystemParametersInfoW(
+                SPI_GETHIGHCONTRAST,
+                contrast.cbSize,
+                (&mut contrast as *mut HIGHCONTRASTW).cast(),
+                0,
+            ) != 0 && contrast.dwFlags & HCF_HIGHCONTRASTON != 0
+        };
+        let light = requested && !high && choice == ThemeChoice::System && system_prefers_light();
+        let next = resolve_palette(requested, choice, high, light);
+        if ACTIVE.with(|active| active.replace(next)) == next {
+            return;
+        }
+        BODY.with(|b| {
+            *b.borrow_mut() = next.map(|p| unsafe {
+                Brushes(CreateSolidBrush(p.background), CreateSolidBrush(p.surface))
+            });
+        });
+        let mode = i32::from(next.is_some_and(|p| p.dark));
+        let corner = if next.is_some() { DWMWCP_ROUND } else { DWMWCP_DEFAULT };
         unsafe {
+            // These attributes are optional on older Windows builds.
             DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, (&mode as *const i32).cast(), 4);
             DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE as u32, (&corner as *const i32).cast(), 4);
         }
         invalidate(hwnd);
     }
-}
-pub fn search_frame(rect: RECT, edit: HWND) {
-    SEARCH.with(|s| s.set((rect, edit)));
-}
-pub fn invalidate(hwnd: HWND) {
-    unsafe { RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN); }
-}
-unsafe fn rounded(dc: HDC, rect: &RECT, size: i32, fill: u32) {
-    if rect.left >= rect.right || rect.top >= rect.bottom { return; }
-    let pen = SelectObject(dc, GetStockObject(NULL_PEN));
-    let brush = SelectObject(dc, GetStockObject(DC_BRUSH));
-    SetDCBrushColor(dc, fill);
-    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, size, size);
-    SelectObject(dc, brush);
-    SelectObject(dc, pen);
-}
-unsafe fn fill(dc: HDC, rect: &RECT, color: u32) {
-    SetDCBrushColor(dc, color);
-    FillRect(dc, rect, GetStockObject(DC_BRUSH) as HBRUSH);
-}
-
-pub unsafe fn color(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
-    if !dark() || w == 0 { return None; }
-    let dc = w as HDC;
-    BODY.with(|b| {
-        let brush = b.borrow();
-        let (base, surface) = match brush.as_ref() {
-            Some(brush) if !brush.0.is_null() && !brush.1.is_null() => (brush.0, brush.1),
-            _ => return None,
-        };
-        let (mut frame, edit) = SEARCH.with(Cell::get);
-        if message == WM_ERASEBKGND {
-            let mut client = std::mem::zeroed();
-            GetClientRect(hwnd, &mut client);
-            FillRect(dc, &client, base);
-            let saved = SaveDC(dc);
-            if saved != 0 {
-                let corner = (12 * GetDpiForWindow(hwnd).max(96) / 96) as i32;
-                rounded(dc, &frame, corner, LINE);
-                frame.left += 1; frame.right -= 1; frame.top += 1; frame.bottom -= 1;
-                rounded(dc, &frame, corner, SURFACE);
-                RestoreDC(dc, saved);
-            }
-            return Some(1);
-        }
-        let for_search = l as HWND == edit;
-        SetTextColor(dc, if for_search { TEXT } else { MUTED });
-        SetBkColor(dc, if for_search { SURFACE } else { BG });
-        Some(if for_search { surface as isize } else { base as isize })
-    })
-}
-
-pub unsafe fn measure(hwnd: HWND, l: LPARAM, list: bool) {
-    let item = &mut *(l as *mut MEASUREITEMSTRUCT);
-    let dpi = GetDpiForWindow(hwnd).max(96);
-    item.itemHeight = (if list { 36 } else { 42 }) * dpi / 96;
-}
-
-pub unsafe fn draw(owner: HWND, item: &DRAWITEMSTRUCT, menu: bool) {
-    let dc = item.hDC;
-    let saved = SaveDC(dc);
-    if saved == 0 { return; }
-    let rc = item.rcItem;
-    if rc.right <= rc.left || rc.bottom <= rc.top { RestoreDC(dc, saved); return; }
-    IntersectClipRect(dc, rc.left, rc.top, rc.right, rc.bottom);
-    let dpi = GetDpiForWindow(owner).max(96) as i32;
-    let px = |n: i32| n * dpi / 96;
-    let is_dark = dark();
-    let selected = item.itemState & ODS_SELECTED != 0;
-    let focused = item.itemState & ODS_FOCUS != 0;
-    let text_color = if is_dark { if menu { MUTED } else { TEXT } }
-        else if selected { GetSysColor(COLOR_HIGHLIGHTTEXT) } else { GetSysColor(COLOR_WINDOWTEXT) };
-    if is_dark {
-        fill(dc, &rc, BG);
-        if selected || menu {
-            let pad = px(2);
-            let shaped = RECT { left: rc.left + pad, top: rc.top + pad, right: rc.right - pad, bottom: rc.bottom - pad };
-            rounded(dc, &shaped, px(10), if selected { HIGHLIGHT } else { SURFACE });
-            if selected && !menu {
-                let middle = (rc.top + rc.bottom) / 2;
-                let mark = RECT { left: rc.left + px(7), top: middle - px(6), right: rc.left + px(10), bottom: middle + px(6) };
-                rounded(dc, &mark, px(3), ACCENT);
-            }
-        }
-    } else {
-        FillRect(dc, &rc, GetSysColorBrush(if selected { COLOR_HIGHLIGHT } else { COLOR_WINDOW }));
+    pub fn search_frame(rect: RECT, edit: HWND) {
+        SEARCH.with(|s| s.set((rect, edit)));
     }
-    if (menu || item.itemID != u32::MAX) && rc.bottom - rc.top >= px(16) {
-        let font = SendMessageW(item.hwndItem, WM_GETFONT, 0, 0);
-        if font != 0 { SelectObject(dc, font as _); }
-        let mut label = [0u16; 768];
-        let length = if menu {
-            let label_text = wide("更多  ⋯");
-            label[..label_text.len()].copy_from_slice(&label_text);
-            label_text.len() as i32 - 1
+    pub fn invalidate(hwnd: HWND) {
+        unsafe { RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN); }
+    }
+    unsafe fn rounded(dc: HDC, rect: &RECT, size: i32, fill: u32) {
+        if rect.left >= rect.right || rect.top >= rect.bottom { return; }
+        let pen = SelectObject(dc, GetStockObject(NULL_PEN));
+        let brush = SelectObject(dc, GetStockObject(DC_BRUSH));
+        SetDCBrushColor(dc, fill);
+        RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, size, size);
+        SelectObject(dc, brush);
+        SelectObject(dc, pen);
+    }
+    pub unsafe fn fill(dc: HDC, rect: &RECT, color: u32) {
+        SetDCBrushColor(dc, color);
+        FillRect(dc, rect, GetStockObject(DC_BRUSH) as HBRUSH);
+    }
+
+    pub unsafe fn color(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
+        let p = palette()?;
+        if w == 0 { return None; }
+        let dc = w as HDC;
+        BODY.with(|b| {
+            let brush = b.borrow();
+            let (base, surface) = match brush.as_ref() {
+                Some(brush) if !brush.0.is_null() && !brush.1.is_null() => (brush.0, brush.1),
+                _ => return None,
+            };
+            let (mut frame, edit) = SEARCH.with(Cell::get);
+            if message == WM_ERASEBKGND {
+                let mut client = std::mem::zeroed();
+                GetClientRect(hwnd, &mut client);
+                FillRect(dc, &client, base);
+                let saved = SaveDC(dc);
+                if saved != 0 {
+                    let corner = (12 * GetDpiForWindow(hwnd).max(96) / 96) as i32;
+                    rounded(dc, &frame, corner, p.outline);
+                    frame.left += 1; frame.right -= 1; frame.top += 1; frame.bottom -= 1;
+                    rounded(dc, &frame, corner, p.surface);
+                    RestoreDC(dc, saved);
+                }
+                return Some(1);
+            }
+            let for_search = l as HWND == edit;
+            SetTextColor(dc, if for_search { p.text } else { p.muted });
+            SetBkColor(dc, if for_search { p.surface } else { p.background });
+            Some(if for_search { surface as isize } else { base as isize })
+        })
+    }
+
+    pub unsafe fn measure(hwnd: HWND, l: LPARAM, list: bool) {
+        let item = &mut *(l as *mut MEASUREITEMSTRUCT);
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        item.itemHeight = (if list { 36 } else { 42 }) * dpi / 96;
+    }
+
+    pub unsafe fn draw(owner: HWND, item: &DRAWITEMSTRUCT, menu: bool) {
+        let dc = item.hDC;
+        let saved = SaveDC(dc);
+        if saved == 0 { return; }
+        let rc = item.rcItem;
+        if rc.right <= rc.left || rc.bottom <= rc.top { RestoreDC(dc, saved); return; }
+        IntersectClipRect(dc, rc.left, rc.top, rc.right, rc.bottom);
+        let dpi = GetDpiForWindow(owner).max(96) as i32;
+        let px = |n: i32| n * dpi / 96;
+        let palette = palette();
+        let selected = item.itemState & ODS_SELECTED != 0;
+        let focused = item.itemState & ODS_FOCUS != 0;
+        let text_color = match palette {
+            Some(p) if menu => p.muted,
+            Some(p) => p.text,
+            None if selected => GetSysColor(COLOR_HIGHLIGHTTEXT),
+            None => GetSysColor(COLOR_WINDOWTEXT),
+        };
+        if let Some(p) = palette {
+            fill(dc, &rc, p.background);
+            if selected || menu {
+                let pad = px(2);
+                let shaped = RECT { left: rc.left + pad, top: rc.top + pad, right: rc.right - pad, bottom: rc.bottom - pad };
+                rounded(dc, &shaped, px(10), if selected { p.selection } else { p.surface });
+                if selected && !menu {
+                    let middle = (rc.top + rc.bottom) / 2;
+                    let mark = RECT { left: rc.left + px(7), top: middle - px(6), right: rc.left + px(10), bottom: middle + px(6) };
+                    rounded(dc, &mark, px(3), p.accent);
+                }
+            }
         } else {
-            let length = SendMessageW(item.hwndItem, LB_GETTEXTLEN, item.itemID as usize, 0);
-            if length > 0 && (length as usize) < label.len() {
-                SendMessageW(item.hwndItem, LB_GETTEXT, item.itemID as usize, label.as_mut_ptr() as isize) as i32
-            } else { 0 }
-        };
-        if length > 0 {
-            SetTextColor(dc, text_color);
-            SetBkMode(dc, TRANSPARENT as i32);
-            let mut bounds = RECT { left: rc.left + px(17), right: rc.right - px(12), ..rc };
-            DrawTextW(dc, label.as_ptr(), length, &mut bounds,
-                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX | if menu { DT_CENTER } else { 0 });
+            FillRect(dc, &rc, GetSysColorBrush(if selected { COLOR_HIGHLIGHT } else { COLOR_WINDOW }));
         }
-        if focused {
-            let mut focus = rc;
-            InflateRect(&mut focus, -px(3), -px(3));
-            DrawFocusRect(dc, &focus);
+        if (menu || item.itemID != u32::MAX) && rc.bottom - rc.top >= px(16) {
+            let font = SendMessageW(item.hwndItem, WM_GETFONT, 0, 0);
+            if font != 0 { SelectObject(dc, font as _); }
+            let mut label = [0u16; 768];
+            let length = if menu {
+                let label_text = wide("更多  ⋯");
+                label[..label_text.len()].copy_from_slice(&label_text);
+                label_text.len() as i32 - 1
+            } else {
+                let length = SendMessageW(item.hwndItem, LB_GETTEXTLEN, item.itemID as usize, 0);
+                if length > 0 && (length as usize) < label.len() {
+                    SendMessageW(item.hwndItem, LB_GETTEXT, item.itemID as usize, label.as_mut_ptr() as isize) as i32
+                } else { 0 }
+            };
+            if length > 0 {
+                SetTextColor(dc, text_color);
+                SetBkMode(dc, TRANSPARENT as i32);
+                let mut bounds = RECT { left: rc.left + px(17), right: rc.right - px(12), ..rc };
+                DrawTextW(dc, label.as_ptr(), length, &mut bounds,
+                    DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX | if menu { DT_CENTER } else { 0 });
+            }
+            if focused {
+                let mut focus = rc;
+                InflateRect(&mut focus, -px(3), -px(3));
+                if let Some(p) = palette {
+                    SetDCBrushColor(dc, p.accent);
+                    FrameRect(dc, &focus, GetStockObject(DC_BRUSH) as HBRUSH);
+                } else {
+                    DrawFocusRect(dc, &focus);
+                }
+            }
         }
+        RestoreDC(dc, saved);
     }
-    RestoreDC(dc, saved);
+
+    /// Development-only capture of this window (not the desktop or other apps).
+    pub fn capture_fixture(hwnd: HWND, path: &std::path::Path) -> std::io::Result<()> {
+        use windows_sys::Win32::Storage::Xps::PrintWindow;
+        let image = unsafe {
+            let mut rect: RECT = std::mem::zeroed();
+            GetWindowRect(hwnd, &mut rect);
+            let w = rect.right - rect.left;
+            let h = rect.bottom - rect.top;
+            if !(1..=4096).contains(&w) || !(1..=4096).contains(&h) {
+                return Err(std::io::Error::other("invalid window extent"));
+            }
+            let dc = CreateCompatibleDC(null_mut());
+            if dc.is_null() { return Err(std::io::Error::last_os_error()); }
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: 40, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB,
+                    ..std::mem::zeroed()
+                },
+                ..std::mem::zeroed()
+            };
+            let mut bits = null_mut();
+            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if bitmap.is_null() || bits.is_null() {
+                if !bitmap.is_null() { DeleteObject(bitmap); }
+                DeleteDC(dc);
+                return Err(std::io::Error::last_os_error());
+            }
+            let old = SelectObject(dc, bitmap);
+            UpdateWindow(hwnd);
+            let okay = PrintWindow(hwnd, dc, PW_RENDERFULLCONTENT) != 0;
+            GdiFlush();
+            let bytes = (4 * w * h) as usize;
+            let mut image = Vec::with_capacity(54 + bytes);
+            image.extend(b"BM");
+            image.extend(((54 + bytes) as u32).to_le_bytes());
+            image.extend(0u32.to_le_bytes());
+            image.extend(54u32.to_le_bytes());
+            image.extend(40u32.to_le_bytes());
+            image.extend(w.to_le_bytes()); image.extend((-h).to_le_bytes());
+            image.extend(1u16.to_le_bytes()); image.extend(32u16.to_le_bytes());
+            image.extend(0u32.to_le_bytes()); image.extend((bytes as u32).to_le_bytes());
+            image.extend([0u8; 16]);
+            image.extend(std::slice::from_raw_parts(bits as *const u8, bytes));
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            if !okay { return Err(std::io::Error::other("PrintWindow rejected the fixture")); }
+            image
+        };
+        std::fs::write(path, image)
+    }
 }
 
-/// Development-only capture of this window (not the desktop or other apps).
-pub fn capture_fixture(hwnd: HWND, path: &std::path::Path) -> std::io::Result<()> {
-    use windows_sys::Win32::Storage::Xps::PrintWindow;
-    let image = unsafe {
-        let mut rect: RECT = std::mem::zeroed();
-        GetWindowRect(hwnd, &mut rect);
-        let w = rect.right - rect.left;
-        let h = rect.bottom - rect.top;
-        if !(1..=4096).contains(&w) || !(1..=4096).contains(&h) {
-            return Err(std::io::Error::other("invalid window extent"));
-        }
-        let dc = CreateCompatibleDC(null_mut());
-        if dc.is_null() { return Err(std::io::Error::last_os_error()); }
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: 40, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB,
-                ..std::mem::zeroed()
-            },
-            ..std::mem::zeroed()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn luminance(color: u32) -> f64 {
+        let linear = |n: u32| {
+            let s = n as f64 / 255.0;
+            if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
         };
-        let mut bits = null_mut();
-        let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-        if bitmap.is_null() || bits.is_null() {
-            if !bitmap.is_null() { DeleteObject(bitmap); }
-            DeleteDC(dc);
-            return Err(std::io::Error::last_os_error());
+        0.2126 * linear(color & 255)
+            + 0.7152 * linear(color >> 8 & 255)
+            + 0.0722 * linear(color >> 16 & 255)
+    }
+
+    fn contrast(a: u32, b: u32) -> f64 {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn palette_text_and_control_indicators_meet_contrast_floor() {
+        for p in [DARK, LIGHT] {
+            for bg in [p.background, p.surface, p.selection] {
+                assert!(contrast(p.text, bg) >= 4.5);
+                assert!(contrast(p.muted, bg) >= 4.5);
+                assert!(contrast(p.accent, bg) >= 3.0);
+            }
+            assert!(contrast(p.outline, p.background) >= 3.0);
+            assert!(contrast(p.outline, p.surface) >= 3.0);
         }
-        let old = SelectObject(dc, bitmap);
-        UpdateWindow(hwnd);
-        let okay = PrintWindow(hwnd, dc, PW_RENDERFULLCONTENT) != 0;
-        GdiFlush();
-        let bytes = (4 * w * h) as usize;
-        let mut image = Vec::with_capacity(54 + bytes);
-        image.extend(b"BM");
-        image.extend(((54 + bytes) as u32).to_le_bytes());
-        image.extend(0u32.to_le_bytes());
-        image.extend(54u32.to_le_bytes());
-        image.extend(40u32.to_le_bytes());
-        image.extend(w.to_le_bytes()); image.extend((-h).to_le_bytes());
-        image.extend(1u16.to_le_bytes()); image.extend(32u16.to_le_bytes());
-        image.extend(0u32.to_le_bytes()); image.extend((bytes as u32).to_le_bytes());
-        image.extend([0u8; 16]);
-        image.extend(std::slice::from_raw_parts(bits as *const u8, bytes));
-        SelectObject(dc, old);
-        DeleteObject(bitmap);
-        DeleteDC(dc);
-        if !okay { return Err(std::io::Error::other("PrintWindow rejected the fixture")); }
-        image
-    };
-    std::fs::write(path, image)
+    }
+
+    #[test]
+    fn explicitly_chosen_palettes_do_not_override_high_contrast() {
+        for choice in [ThemeChoice::Dark, ThemeChoice::Light, ThemeChoice::System] {
+            assert!(resolve_palette(true, choice, true, true).is_none());
+            assert!(resolve_palette(false, choice, false, true).is_none());
+        }
+        assert_eq!(resolve_palette(true, ThemeChoice::System, false, true), Some(LIGHT));
+        assert_eq!(resolve_palette(true, ThemeChoice::System, false, false), Some(DARK));
+        assert_eq!(resolve_palette(true, ThemeChoice::Dark, false, true), Some(DARK));
+        assert_eq!(ThemeChoice::default(), ThemeChoice::Dark);
+    }
 }
