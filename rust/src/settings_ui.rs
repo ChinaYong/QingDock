@@ -20,8 +20,12 @@ use windows_sys::Win32::UI::Input::Ime::{
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Gdi::{
-        CreateFontW, CreateSolidBrush, DeleteObject, FillRect, GetSysColorBrush,
-        SetBkColor, SetTextColor, COLOR_WINDOW, DEFAULT_CHARSET, HBRUSH, HDC,
+        BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
+        FillRect, GetStockObject, GetSysColorBrush, InvalidateRect, InflateRect, LineTo, MoveToEx,
+        DT_SINGLELINE, DT_VCENTER, DT_END_ELLIPSIS, DT_NOPREFIX,
+        RestoreDC, SaveDC, SelectObject, SetBkColor, SetBkMode, SetDCPenColor,
+        SetTextColor, COLOR_WINDOW, DC_PEN, DEFAULT_CHARSET, HBRUSH, HDC, PAINTSTRUCT,
+        TRANSPARENT,
     },
     System::LibraryLoader::GetModuleHandleW,
     UI::{
@@ -38,6 +42,7 @@ use windows_sys::Win32::{
             EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, SetFocus, VK_CONTROL, VK_ESCAPE, VK_LWIN,
             VK_MENU, VK_RWIN, VK_SHIFT,
         },
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
     },
 };
@@ -52,6 +57,7 @@ const BROWSE: u16 = 106;
 const SCRIPT_EDITOR: u16 = 107;
 const PASSWORD: u16 = 108;
 const CAT_RAIL: u16 = 109;
+const CHECK_SUBCLASS: usize = 1;
 const RAIL_AT: i32 = 640;
 const EDGE: i32 = 16;
 const RAIL_WIDTH: i32 = 148;
@@ -262,6 +268,88 @@ fn chrome_palette(h: HWND) -> Option<Palette> {
         state.borrow().as_ref().filter(|c| c.window == h).map(|c| c.palette)
     })
 }
+// Keep the system checkbox's input, name, selection state and accessibility
+// provider; only replace its painting when our Settings palette is active.
+unsafe extern "system" fn check_subclass(
+    h: HWND, message: u32, w: WPARAM, l: LPARAM, id: usize, _data: usize,
+) -> LRESULT {
+    if message == WM_NCDESTROY {
+        RemoveWindowSubclass(h, Some(check_subclass), id);
+        return DefSubclassProc(h, message, w, l);
+    }
+    if let Some(p) = chrome_palette(GetParent(h)) {
+        match message {
+            WM_ERASEBKGND => return 1,
+            WM_PAINT => {
+                let mut paint: PAINTSTRUCT = std::mem::zeroed();
+                let dc = BeginPaint(h, &mut paint);
+                if !dc.is_null() { draw_checkbox(h, dc, p); }
+                EndPaint(h, &paint);
+                return 0;
+            }
+            WM_PRINTCLIENT | WM_PRINT if w != 0 => {
+                draw_checkbox(h, w as HDC, p);
+                return 0;
+            }
+            _ => {}
+        }
+        let result = DefSubclassProc(h, message, w, l);
+        // Native state changes still have their normal side effects; make
+        // sure our focus ring and selected glyph follow immediately.
+        if matches!(message, WM_SETFOCUS | WM_KILLFOCUS | WM_ENABLE | BM_SETCHECK
+            | BM_SETSTATE | BM_CLICK)
+        {
+            InvalidateRect(h, null(), 0);
+        }
+        return result;
+    }
+    DefSubclassProc(h, message, w, l)
+}
+
+unsafe fn draw_checkbox(h: HWND, dc: HDC, p: Palette) {
+    let saved = SaveDC(dc);
+    if saved == 0 { return; }
+    let mut r: RECT = std::mem::zeroed();
+    GetClientRect(h, &mut r);
+    let dpi = GetDpiForWindow(h).max(96) as i32;
+    let px = |n: i32| n * dpi / 96;
+    let focused = GetFocus() == h;
+    let disabled = IsWindowEnabled(h) == 0;
+    let held = msg(h, BM_GETSTATE, 0, 0) & BST_PUSHED as isize != 0;
+    let checked = msg(h, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+    let fg = if disabled { p.muted } else { p.text };
+    launcher_theme::fill(dc, &r, p.background);
+    let size = px(13);
+    let top = (r.bottom - size) / 2;
+    let mut mark = RECT { left: px(2), top, right: px(2) + size, bottom: top + size };
+    launcher_theme::fill(dc, &mark, if focused || checked { p.accent } else { p.outline });
+    InflateRect(&mut mark, -1, -1);
+    launcher_theme::fill(dc, &mark, if held || checked { p.selection } else { p.surface });
+    if checked {
+        SelectObject(dc, GetStockObject(DC_PEN));
+        SetDCPenColor(dc, if disabled { p.muted } else { p.accent });
+        let x = px(2);
+        MoveToEx(dc, x + px(3), top + px(6), null_mut());
+        LineTo(dc, x + px(6), top + px(9));
+        LineTo(dc, x + px(10), top + px(4));
+    }
+    let font = msg(h, WM_GETFONT, 0, 0);
+    if font != 0 { SelectObject(dc, font as _); }
+    let mut text = [0u16; 256];
+    let count = GetWindowTextW(h, text.as_mut_ptr(), text.len() as i32);
+    let mut label = RECT { left: px(22), right: r.right - px(4), ..r };
+    SetTextColor(dc, fg);
+    SetBkMode(dc, TRANSPARENT as i32);
+    DrawTextW(dc, text.as_ptr(), count, &mut label,
+        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+    if focused && !disabled {
+        let y = r.bottom - 1;
+        let line = RECT { left: px(1), top: y, right: r.right - px(1), bottom: y + 1 };
+        launcher_theme::fill(dc, &line, p.accent);
+    }
+    RestoreDC(dc, saved);
+}
+
 unsafe fn paint(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
     if w == 0 { return None; }
     let dc = w as HDC;
@@ -391,6 +479,7 @@ struct Editor {
     title_font: *mut std::ffi::c_void,
     font_height: i32,
     applied_theme: ThemeChoice,
+    custom_checks: bool,
     cat: HWND,
     rail: HWND,
     rail_mode: bool,
@@ -575,12 +664,16 @@ impl Editor {
             DestroyWindow(h);
             return Err("无法初始化全部设置控件。".into());
         }
+        let custom_checks = checks.iter().all(|&h| {
+            SetWindowSubclass(h, Some(check_subclass), CHECK_SUBCLASS, 0) != 0
+        });
         let mut editor = Self {
             h,
             font: null_mut(),
             title_font: null_mut(),
             font_height: 0,
             applied_theme: current.ui_theme,
+            custom_checks,
             cat,
             rail,
             rail_mode: false,
@@ -653,7 +746,11 @@ impl Editor {
         self.paragraph(i).map(|j| self.paragraphs[j]).unwrap_or(self.texts[i])
     }
     fn update_chrome(&self) {
-        let next = launcher_theme::controls_palette(self.applied_theme);
+        // A subclass install failure must never leave black native labels
+        // on a custom dark background.
+        let next = if self.custom_checks {
+            launcher_theme::controls_palette(self.applied_theme)
+        } else { None };
         let changed = CHROME.with(|state| {
             let mut state = state.borrow_mut();
             if state.as_ref().filter(|p| p.window == self.h).map(|p| p.palette) == next {
@@ -1842,6 +1939,15 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
     // Keep the earlier standalone 510x400 window's compact client footprint.
     panel.set_bounds(0, 0, 490 * dpi / 96, 361 * dpi / 96);
     let ui = &mut panel.editor;
+    let old_clipboard = ui.checked(6);
+    let old_translation = ui.checked(7);
+    ui.flag(6, false);
+    ui.flag(7, true);
+    if !ui.custom_checks || ui.checked(6) || !ui.checked(7) {
+        return false;
+    }
+    ui.flag(6, old_clipboard);
+    ui.flag(7, old_translation);
     unsafe {
         msg(ui.cat, CB_SETCURSEL, 2, 0);
         if ui.event(Event::Command(CAT, ON_SEL)).is_err() || ui.index.is_none() {

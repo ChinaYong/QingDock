@@ -198,12 +198,30 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             }
             return 0;
         }
+        WM_NCHITTEST => {
+            let hit = DefWindowProcW(hwnd, msg, w, l);
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            if hit == HTCLIENT as LRESULT && style & (WS_CAPTION | WS_POPUP) == 0 && style & WS_THICKFRAME != 0 {
+                let mut point = POINT { x: (l as u16 as i16) as i32, y: ((l >> 16) as u16 as i16) as i32 };
+                if ScreenToClient(hwnd, &mut point) != 0 && (0..(10 * GetDpiForWindow(hwnd).max(96) as i32 / 96)).contains(&point.y) {
+                    return HTCAPTION as LRESULT;
+                }
+            }
+            return hit;
+        }
         WM_MEASUREITEM if (w == LIST as usize || w == NAV_MORE as usize) && l != 0 => {
             launcher_theme::measure(hwnd, l, w == LIST as usize);
             return 1;
         }
         WM_DRAWITEM if w == NAV_THUMBNAIL as usize && l != 0 => {
             paint_thumbnail(&*(l as *const DRAWITEMSTRUCT));
+            return 1;
+        }
+        WM_DRAWITEM if l != 0 && (w == NAV_HOME as usize || w == NAV_INLINE_OPEN as usize
+            || (DO as usize..=PIN as usize).contains(&w)) =>
+        {
+            launcher_theme::draw_settings_button(hwnd, &*(l as *const DRAWITEMSTRUCT),
+                launcher_theme::palette(), w == DO as usize);
             return 1;
         }
         WM_DRAWITEM if (w == LIST as usize || w == NAV_MORE as usize) && l != 0 => {
@@ -547,11 +565,11 @@ impl App {
         send(search, EM_LIMITTEXT, core::MAX_TEXT, 0);
         send(edit, EM_LIMITTEXT, core::MAX_TEXT, 0);
         let nav = [(NAV_HOME, "‹ 返回搜索")]
-        .map(|(id, name)| ctl(h, "Button", name, WS_VISIBLE | WS_TABSTOP, 0, id));
+        .map(|(id, name)| ctl(h, "Button", name, WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, id));
         let more = ctl(h, "Button", "更多  ⋯", WS_TABSTOP | BS_OWNERDRAW as u32, 0, NAV_MORE);
         let preview_heading = ctl(h, "Static", "", 0, 0, 0);
         let preview_body = ctl(h, "Static", "", SS_NOPREFIX_CODE, 0, 0);
-        let preview_open = ctl(h, "Button", "进入应用", WS_TABSTOP, 0, NAV_INLINE_OPEN);
+        let preview_open = ctl(h, "Button", "进入应用", WS_TABSTOP | BS_OWNERDRAW as u32, 0, NAV_INLINE_OPEN);
         let preview_thumbnail = ctl(h, "Static", "本地图片缩略图", 0x000d, 0, NAV_THUMBNAIL);
         let buttons = [
             (DO, "执行"),
@@ -561,7 +579,7 @@ impl App {
             (SESSION, "会话"),
             (PIN, "固定 / 取消"),
         ]
-        .map(|(id, name)| ctl(h, "Button", name, WS_VISIBLE | WS_TABSTOP, 0, id));
+        .map(|(id, name)| ctl(h, "Button", name, WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, id));
         let results = Results::new(h, RESULTS);
         if [title, hint, status, search, edit, list, text, results.hwnd(), preview_heading, preview_body, preview_open, preview_thumbnail]
             .into_iter()
@@ -1046,13 +1064,30 @@ impl App {
         self.render();
         self.focus();
     }
+    fn sync_host_chrome(&self, view: View) {
+        if view == View::Pick { return; }
+        unsafe {
+            let current = GetWindowLongW(self.h, GWL_STYLE) as u32;
+            let flags = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+            let requested = if view == View::Home { current & !flags } else { current | flags };
+            if requested != current {
+                SetWindowLongW(self.h, GWL_STYLE, requested as i32);
+                SetWindowPos(self.h, null_mut(), 0, 0, 0, 0,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
+            }
+        }
+    }
     fn render(&mut self) {
         let view = self.view;
         unsafe { DragAcceptFiles(self.h, i32::from(view == View::Home)); }
         if view != View::Pick {
             self.restore_main_size();
         }
-        launcher_theme::enable(self.h, matches!(view, View::Home | View::Pick), self.settings.ui_theme);
+        self.sync_host_chrome(view);
+        if !matches!(view, View::Home | View::Pick) {
+            launcher_theme::search_frame(RECT { left: 0, top: 0, right: 0, bottom: 0 }, self.search);
+        }
+        launcher_theme::enable(self.h, matches!(view, View::Home | View::Pick | View::Settings | View::Plugins), self.settings.ui_theme);
         set(self.more, match view { View::Home => "轻坞 ▾", View::Pick => "更多", _ => "更多  ⋯" });
         set(self.nav[0], if view == View::Plugins && self.settings_panel.is_some() { "‹ 返回设置" } else { "‹ 返回搜索" });
         self.results.colors();
@@ -2662,7 +2697,7 @@ impl App {
         match e {
             Event::Layout => self.layout(),
             Event::Theme => {
-                launcher_theme::enable(self.h, matches!(self.view, View::Home | View::Pick), self.settings.ui_theme);
+                launcher_theme::enable(self.h, matches!(self.view, View::Home | View::Pick | View::Settings | View::Plugins), self.settings.ui_theme);
                 self.results.colors();
             }
             Event::ResultsScrolled => self.request_visible_icons(),
@@ -3379,6 +3414,13 @@ otes.txt")]) else { return false; };
             let _ = launcher_theme::capture_fixture(self.h, &dest);
         }
         self.capture_done(Ok(String::new()));
+        let empty_back_visible = unsafe {
+            let mut window: RECT = std::mem::zeroed();
+            let mut back: RECT = std::mem::zeroed();
+            GetWindowRect(self.h, &mut window) != 0 && GetWindowRect(self.nav[0], &mut back) != 0
+                && IsWindowVisible(self.nav[0]) != 0 && back.left >= window.left
+                && back.right <= window.right && back.top >= window.top && back.bottom <= window.bottom
+        };
         let empty = get(self.title) == "超级面板"
             && self.selection_input.is_empty()
             && unsafe { IsWindowVisible(self.edit) == 0 }
@@ -3390,8 +3432,8 @@ otes.txt")]) else { return false; };
         }
         self.switch(View::Home);
         let restored = width(self.h) == main_width;
-        Self::record_smoke(format_args!("compact panel: selected={selected}, empty={empty}, restored={restored}"));
-        selected && empty && restored
+        Self::record_smoke(format_args!("compact panel: selected={selected}, empty={empty}, empty_back_visible={empty_back_visible}, restored={restored}"));
+        selected && empty && empty_back_visible && restored
     }
 
     fn pump_mouse_fixture(&mut self, timeout_ms: u32) -> bool {

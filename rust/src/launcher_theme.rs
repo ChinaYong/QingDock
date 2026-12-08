@@ -267,9 +267,7 @@ mod win {
             if font != 0 { SelectObject(dc, font as _); }
             let mut label = [0u16; 768];
             let length = if menu {
-                let label_text = wide("更多  ⋯");
-                label[..label_text.len()].copy_from_slice(&label_text);
-                label_text.len() as i32 - 1
+                GetWindowTextW(item.hwndItem, label.as_mut_ptr(), label.len() as i32)
             } else {
                 let length = SendMessageW(item.hwndItem, LB_GETTEXTLEN, item.itemID as usize, 0);
                 if length > 0 && (length as usize) < label.len() {
@@ -279,7 +277,8 @@ mod win {
             if length > 0 {
                 SetTextColor(dc, text_color);
                 SetBkMode(dc, TRANSPARENT as i32);
-                let mut bounds = RECT { left: rc.left + px(17), right: rc.right - px(12), ..rc };
+                let mut bounds = if menu { RECT { left: rc.left + px(6), right: rc.right - px(6), ..rc } }
+                    else { RECT { left: rc.left + px(17), right: rc.right - px(12), ..rc } };
                 DrawTextW(dc, label.as_ptr(), length, &mut bounds,
                     DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX | if menu { DT_CENTER } else { 0 });
             }
@@ -348,6 +347,7 @@ mod win {
     pub fn capture_fixture(hwnd: HWND, path: &std::path::Path) -> std::io::Result<()> {
         use windows_sys::Win32::Storage::Xps::PrintWindow;
         let image = unsafe {
+            RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
             let mut rect: RECT = std::mem::zeroed();
             GetWindowRect(hwnd, &mut rect);
             let w = rect.right - rect.left;
