@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{GetLastError, GlobalFree, SetLastError, HWND, LPARAM, LRESULT, WPARAM},
+    Foundation::{GlobalFree, HWND, LPARAM, LRESULT, WPARAM},
     System::{
         DataExchange::{
             CloseClipboard, EmptyClipboard, GetClipboardOwner, IsClipboardFormatAvailable,
@@ -163,11 +163,10 @@ unsafe fn install_delayed(owner: HWND) -> bool {
             let installed = if EmptyClipboard() != 0 {
                 // A NULL data handle registers a delayed format. Do not call
                 // GetClipboardData here: we would ask our own blocked thread to render.
-                SetLastError(0);
                 SetClipboardData(CF_UNICODETEXT, null_mut());
-                GetLastError() == 0
-                    && GetClipboardOwner() == owner
-                    && IsClipboardFormatAvailable(CF_UNICODETEXT) != 0
+                // The returned handle is NULL even when delayed registration
+                // succeeds. The format and owner are the positive checks.
+                GetClipboardOwner() == owner && IsClipboardFormatAvailable(CF_UNICODETEXT) != 0
             } else {
                 false
             };

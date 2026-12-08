@@ -3642,12 +3642,16 @@ otes.txt")]) else { return false; };
 
     fn exercise_delayed_launcher_paste(&mut self) -> bool {
         use crate::slow_clipboard_fixture;
-        let Ok(Some(mut first)) = slow_clipboard_fixture::start("旧内容 🦊") else {
-            let required = std::env::var_os("QINGDOCK_CI_CAPTURE").is_some()
-                && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
-                && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted");
-            Self::record_smoke(format_args!("async paste: fixture skipped, required={required}"));
-            return !required;
+        let mut first = match slow_clipboard_fixture::start("旧内容 🦊") {
+            Ok(Some(fixture)) => fixture,
+            Ok(None) => {
+                Self::record_smoke(format_args!("async paste: clipboard fixture disabled outside hosted CI"));
+                return true;
+            }
+            Err(error) => {
+                Self::record_smoke(format_args!("async paste fixture startup: {error}"));
+                return false;
+            }
         };
         self.switch(View::Home);
         self.reveal();
@@ -3671,7 +3675,14 @@ otes.txt")]) else { return false; };
         let rejected = self.pump_paste_test(2200, |s| !s.paste_busy) && get(self.search) == "保留新输入";
         let first_clean = first.finish();
 
-        let Ok(Some(mut next)) = slow_clipboard_fixture::start("Fox 🦊") else { return false; };
+        let mut next = match slow_clipboard_fixture::start("Fox 🦊") {
+            Ok(Some(fixture)) => fixture,
+            Err(error) => {
+                Self::record_smoke(format_args!("async paste second fixture startup: {error}"));
+                return false;
+            }
+            _ => return false,
+        };
         set(self.search, "a旧b");
         send(self.search, EM_SETSEL, 1, 2);
         self.pump_paste_test(100, |_| true);
