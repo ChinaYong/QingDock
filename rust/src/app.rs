@@ -42,7 +42,7 @@ use windows_sys::Win32::{
             },
             DRAWITEMSTRUCT, EM_GETFIRSTVISIBLELINE, EM_GETSEL, EM_LIMITTEXT, EM_LINESCROLL,
             EM_SCROLLCARET, EM_SETSEL, INITCOMMONCONTROLSEX, ICC_WIN95_CLASSES, InitCommonControlsEx,
-            TTTOOLINFOW, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTS_ALWAYSTIP, NMHDR, NM_DBLCLK, NM_RCLICK,
+            TTTOOLINFOW, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTS_ALWAYSTIP, NMHDR, NM_DBLCLK, NM_RCLICK, LVN_ENDSCROLL,
         },
         HiDpi::{
             GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -100,6 +100,7 @@ enum Event {
     Layout,
     Theme,
     IconsReady,
+    ResultsScrolled,
     AppContext(usize, isize),
     RestoreZ,
     Tray(isize),
@@ -168,6 +169,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             let notice = &*(l as *const NMHDR);
             match notice.code {
                 NM_DBLCLK => Event::Command(RESULTS, LBN_DBLCLK_CODE),
+                LVN_ENDSCROLL => Event::ResultsScrolled,
                 NM_RCLICK => {
                     enqueue(Event::AppContext(notice.hwndFrom as usize, GetMessagePos() as i32 as isize));
                     return 1;
@@ -745,12 +747,7 @@ impl App {
             }
             SetForegroundWindow(self.h);
         }
-        if self.view == View::Home && !self.test {
-            self.icons.request(self.items.iter().filter_map(|(_, action)| match action {
-                Action::App(path) => Some(path.as_path()),
-                _ => None,
-            }));
-        }
+        self.request_visible_icons();
         self.focus();
     }
     fn near_cursor(&mut self) {
@@ -1073,12 +1070,7 @@ impl App {
         }
         if self.view == View::Home {
             self.results.reset(self.items.iter().map(|(label, _)| label.as_str()));
-            if !self.test && unsafe { IsWindowVisible(self.h) != 0 } {
-                self.icons.request(self.items.iter().filter_map(|(_, action)| match action {
-                    Action::App(path) => Some(path.as_path()),
-                    _ => None,
-                }));
-            }
+            self.request_visible_icons();
             self.refresh_result_icons(true);
             return;
         }
@@ -1096,6 +1088,16 @@ impl App {
         unsafe {
             windows_sys::Win32::Graphics::Gdi::InvalidateRect(self.list, null(), 1);
         }
+    }
+    fn request_visible_icons(&mut self) {
+        if self.test || self.view != View::Home || unsafe { IsWindowVisible(self.h) == 0 } {
+            return;
+        }
+        let start = self.results.first_visible().saturating_sub(8).min(self.items.len());
+        self.icons.request(self.items[start..].iter().filter_map(|(_, action)| match action {
+            Action::App(path) => Some(path.as_path()),
+            _ => None,
+        }));
     }
     fn refresh_result_icons(&self, refresh: bool) {
         if self.view != View::Home || (!refresh && self.dpi == 0) {
@@ -2113,6 +2115,7 @@ impl App {
                 launcher_theme::enable(self.h, self.view == View::Home, self.settings.ui_theme);
                 self.results.colors();
             }
+            Event::ResultsScrolled => self.request_visible_icons(),
             Event::IconsReady => {
                 if self.icons.collect() { self.refresh_result_icons(true); }
             }

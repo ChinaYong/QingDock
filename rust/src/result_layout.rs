@@ -21,6 +21,7 @@ mod native {
         mode: Cell<ResultLayout>,
         dpi: u32,
         count: usize,
+        copied_icons: Vec<Cell<usize>>,
     }
 
     fn send(h: HWND, msg: u32, w: usize, l: isize) -> isize {
@@ -45,7 +46,7 @@ mod native {
                 column.cx = 120;
                 send(h, LVM_INSERTCOLUMNW, 0, &column as *const _ as isize);
             }
-            Self { h, images: 0, mode: Cell::new(ResultLayout::List), dpi: 0, count: 0 }
+            Self { h, images: 0, mode: Cell::new(ResultLayout::List), dpi: 0, count: 0, copied_icons: Vec::new() }
         }
 
         pub fn hwnd(&self) -> HWND { self.h }
@@ -63,6 +64,7 @@ mod native {
                     if self.images != 0 { unsafe { ImageList_Destroy(self.images); } }
                     self.images = images;
                     self.dpi = dpi;
+                    for copied in &self.copied_icons { copied.set(0); }
                     for _ in 0..self.count {
                         self.append_icon();
                     }
@@ -138,6 +140,7 @@ mod native {
                 row.iImage = self.count as i32;
                 if send(self.h, LVM_INSERTITEMW, 0, &row as *const _ as isize) >= 0 {
                     self.count += 1;
+                    self.copied_icons.push(Cell::new(0));
                 }
             }
             if self.count != 0 { self.select(0, true); }
@@ -147,8 +150,12 @@ mod native {
 
         pub fn update_icon(&self, i: usize, icon: HICON) {
             if i >= self.count || icon.is_null() || self.images == 0 { return; }
-            unsafe { ImageList_ReplaceIcon(self.images, i as i32, icon); }
-            send(self.h, LVM_REDRAWITEMS, i, i as isize);
+            let copied = &self.copied_icons[i];
+            if copied.get() == icon as usize { return; }
+            if unsafe { ImageList_ReplaceIcon(self.images, i as i32, icon) } >= 0 {
+                copied.set(icon as usize);
+                send(self.h, LVM_REDRAWITEMS, i, i as isize);
+            }
         }
 
         pub fn selected(&self) -> isize {
@@ -174,6 +181,17 @@ mod native {
             let mut hit = LVHITTESTINFO { pt: p, ..unsafe { std::mem::zeroed() } };
             let i = send(self.h, LVM_HITTEST, 0, &mut hit as *mut _ as isize);
             (i >= 0).then_some(i as usize)
+        }
+
+        pub fn first_visible(&self) -> usize {
+            if self.mode.get() == ResultLayout::List {
+                return self.top().max(0) as usize;
+            }
+            let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            unsafe { GetClientRect(self.h, &mut client); }
+            (0..self.count).find(|i| self.bounds(*i).is_some_and(|r| {
+                r.bottom > 0 && r.top < client.bottom && r.right > 0 && r.left < client.right
+            })).unwrap_or(0)
         }
 
         pub fn top(&self) -> isize { send(self.h, LVM_GETTOPINDEX, 0, 0) }
