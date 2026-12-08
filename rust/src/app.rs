@@ -42,7 +42,7 @@ use windows_sys::Win32::{
             },
             DRAWITEMSTRUCT, EM_GETFIRSTVISIBLELINE, EM_GETSEL, EM_LIMITTEXT, EM_LINESCROLL,
             EM_SCROLLCARET, EM_SETSEL, INITCOMMONCONTROLSEX, ICC_WIN95_CLASSES, InitCommonControlsEx,
-            TTTOOLINFOW, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTS_ALWAYSTIP, NMHDR, NM_DBLCLK, NM_RCLICK, LVN_ENDSCROLL,
+            TTTOOLINFOW, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTS_ALWAYSTIP, NMHDR, NMITEMACTIVATE, NM_DBLCLK, NM_RCLICK, LVN_ENDSCROLL,
         },
         HiDpi::{
             GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -168,7 +168,9 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         WM_NOTIFY if w == RESULTS as usize && l != 0 => {
             let notice = &*(l as *const NMHDR);
             match notice.code {
-                NM_DBLCLK => Event::Command(RESULTS, LBN_DBLCLK_CODE),
+                NM_DBLCLK if (*(l as *const NMITEMACTIVATE)).iItem >= 0 => {
+                    Event::Command(RESULTS, LBN_DBLCLK_CODE)
+                }
                 LVN_ENDSCROLL => Event::ResultsScrolled,
                 NM_RCLICK => {
                     enqueue(Event::AppContext(notice.hwndFrom as usize, GetMessagePos() as i32 as isize));
@@ -177,7 +179,11 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
                 _ => return DefWindowProcW(hwnd, msg, w, l),
             }
         }
-        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE => Event::Theme,
+        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE => {
+            enqueue(Event::Theme);
+            PostMessageW(hwnd, WM_NULL, 0, 0);
+            return DefWindowProcW(hwnd, msg, w, l);
+        }
         app_icons::ICONS_READY => Event::IconsReady,
         WM_COMMAND => Event::Command(w as u16, (w >> 16) as u16),
         WM_HOTKEY if SETTINGS_ACTIVE.with(|x| x.get()) => return 0,
@@ -653,7 +659,15 @@ impl App {
                 MoveWindow(self.more, gutter + width - more_width, px(45), more_width, px(42), 1);
                 MoveWindow(self.hint, gutter + px(2), px(107), width, px(23), 1);
                 MoveWindow(self.results.hwnd(), gutter, px(134), width, (h - px(172)).max(1), 1);
-                self.results.layout(width, self.settings.result_layout);
+                let selected = self.results.selected();
+                if self.results.layout(width, self.settings.result_layout) {
+                    // Common Controls retains old item positions on a populated view
+                    // switch. Reinsert once after tile geometry is set; never on wheel.
+                    self.results.reset(self.items.iter().map(|(label, _)| label.as_str()));
+                    if selected >= 0 && (selected as usize) < self.items.len() {
+                        self.results.select(selected as usize, true);
+                    }
+                }
                 self.refresh_result_icons(false);
                 MoveWindow(self.status, gutter + px(2), h - px(28), width, px(22), 1);
                 let frame = RECT {
@@ -1062,7 +1076,13 @@ impl App {
         let next: Vec<Item> = rows.into_iter().take(limit).map(|x| x.1).collect();
         // Preserve native scroll and selection when the visible rows did not change.
         let same_labels = self.items_view == Some(self.view) && self.items.len() == next.len()
-            && self.items.iter().zip(&next).all(|(a, b)| a.0 == b.0);
+            && self.items.iter().zip(&next).all(|(a, b)| {
+                a.0 == b.0 && match (&a.1, &b.1) {
+                    (Action::App(pa), Action::App(pb)) => pa == pb,
+                    (Action::App(_), _) | (_, Action::App(_)) => false,
+                    _ => true,
+                }
+            });
         self.items_view = Some(self.view);
         self.items = next;
         if same_labels {

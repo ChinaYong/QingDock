@@ -51,7 +51,7 @@ mod native {
 
         pub fn hwnd(&self) -> HWND { self.h }
 
-        pub fn layout(&mut self, width: i32, mode: ResultLayout) {
+        pub fn layout(&mut self, width: i32, mode: ResultLayout) -> bool {
             let dpi = unsafe { GetDpiForWindow(self.h).max(96) };
             let px = |n: i32| n * dpi as i32 / 96;
             let mode_changed = self.mode.get() != mode;
@@ -74,7 +74,7 @@ mod native {
                 self.mode.set(mode);
                 let view = if mode == ResultLayout::List { LV_VIEW_DETAILS } else { LV_VIEW_TILE };
                 let installed = send(self.h, LVM_SETVIEW, view as usize, 0);
-                if installed == -1 && mode == ResultLayout::Grouped {
+                if installed != 1 && mode == ResultLayout::Grouped {
                     // Old Common Controls: use its stable icon layout instead of making results disappear.
                     unsafe {
                         let s = GetWindowLongW(self.h, GWL_STYLE);
@@ -82,7 +82,7 @@ mod native {
                     }
                     let spacing = ((px(64) as u32) << 16) | px(152) as u32;
                     send(self.h, LVM_SETICONSPACING, 0, spacing as isize);
-                } else if installed == -1 && mode == ResultLayout::List {
+                } else if installed != 1 && mode == ResultLayout::List {
                     unsafe {
                         let s = GetWindowLongW(self.h, GWL_STYLE);
                         SetWindowLongW(self.h, GWL_STYLE, (s & !(LVS_TYPEMASK as i32)) | LVS_REPORT as i32);
@@ -103,6 +103,7 @@ mod native {
                 // change the column width or introduce a horizontal scroll range.
                 send(self.h, LVM_SETCOLUMNWIDTH, 0, (width - px(24)).max(1) as isize);
             }
+            mode_changed
         }
 
         pub fn colors(&self) {
