@@ -158,6 +158,14 @@ struct Entry {
     preview: Option<InlinePreview>,
     run: Run,
 }
+impl Entry {
+    fn rules_for(&self, surface: Surface) -> impl Iterator<Item = &Rule> {
+        self.rules.iter().filter_map(move |(rule, only)| {
+            (self.surfaces.contains(&surface) && only.as_ref().is_none_or(|set| set.contains(&surface)))
+                .then_some(rule)
+        })
+    }
+}
 #[derive(Clone, Debug)]
 pub struct Package {
     pub id: String,
@@ -618,26 +626,27 @@ impl Registry {
         serde_json::to_string_pretty(&state).map_err(|e| e.to_string())
     }
     pub fn action_catalog(&self, plugin: &str) -> Vec<String> {
-        self.entries.iter().filter(|entry| entry.plugin == plugin).take(64).map(|entry| {
-            let surfaces = entry.surfaces.iter().map(|surface| match surface {
-                Surface::Launcher => "键盘搜索", Surface::Selection => "超级面板",
-            }).collect::<Vec<_>>().join(" / ");
-            let mut rules = Vec::new();
-            for (rule, _) in &entry.rules {
-                let label = match rule {
-                    Rule::Keyword(word) => format!("关键字 {word}"),
-                    Rule::Regex(_, _) => "正则文本".into(),
-                    Rule::Url => "网页地址".into(),
-                    Rule::Any => "文本".into(),
-                    Rule::Featured | Rule::Input(InputKind::None) => "无选区".into(),
-                    Rule::Input(InputKind::Text) => "文本".into(),
-                    Rule::Input(InputKind::Image) => "图片".into(),
-                    Rule::Input(InputKind::FileList) => "文件".into(),
-                };
-                if !rules.contains(&label) { rules.push(label); }
+        self.entries.iter().filter(|entry| entry.plugin == plugin).take(64).filter_map(|entry| {
+            let mut lines = vec![entry.title.clone()];
+            for (surface, caption) in [(Surface::Launcher, "键盘搜索"), (Surface::Selection, "超级面板")] {
+                let mut rules = Vec::new();
+                for rule in entry.rules_for(surface) {
+                    let label = match rule {
+                        Rule::Keyword(word) => format!("关键字 {word}"),
+                        Rule::Regex(_, _) => "正则文本".into(),
+                        Rule::Url => "网页地址".into(),
+                        Rule::Any | Rule::Input(InputKind::Text) => "文本".into(),
+                        Rule::Featured | Rule::Input(InputKind::None) if surface == Surface::Launcher =>
+                            "空输入（输入 > 查看）".into(),
+                        Rule::Featured | Rule::Input(InputKind::None) => "无选区".into(),
+                        Rule::Input(InputKind::Image) => "图片".into(),
+                        Rule::Input(InputKind::FileList) => "文件".into(),
+                    };
+                    if !rules.contains(&label) { rules.push(label); }
+                }
+                if !rules.is_empty() { lines.push(format!("{caption}：{}", rules.join(" / "))); }
             }
-            format!("{}
-{} · {}", entry.title, surfaces, rules.join(" / "))
+            (lines.len() > 1).then(|| lines.join("\n"))
         }).collect()
     }
     pub fn enabled(&self, id: &str) -> bool {
@@ -659,10 +668,7 @@ impl Registry {
                 continue;
             }
             let mut best: Option<(i32, &str)> = None;
-            for (r, only) in &a.rules {
-                if only.as_ref().is_some_and(|v| !v.contains(&surface)) {
-                    continue;
-                }
+            for r in a.rules_for(surface) {
                 let res = match r {
                     Rule::Keyword(k) if !head.is_empty() && head.eq_ignore_ascii_case(k) => {
                         Some((160, tail))
@@ -874,6 +880,27 @@ mod tests {
             let raw = format!(r#"{{"Kind":"Window","Path":"window.exe"{extra}}}"#);
             assert!(serde_json::from_str::<RunDef>(&raw).is_err());
         }
+    }
+
+    #[test]
+    fn catalog_uses_same_surface_filters_as_matching() {
+        let (_root, r) = fixture();
+        let rows = r.action_catalog(ANYWHERE);
+        let description = rows.iter().find(|s| s.starts_with("润色\n")).unwrap();
+        assert!(description.lines().any(|s| s.starts_with("键盘搜索：关键字 rw") && s.contains("空输入")));
+        assert_eq!(description.lines().find(|s| s.starts_with("超级面板")), Some("超级面板：文本"));
+        let mut custom = Registry::default();
+        custom.entries.push(Entry {
+            id: "fixture/action".into(), plugin: "fixture".into(), title: "选图".into(),
+            surfaces: vec![Surface::Launcher, Surface::Selection],
+            rules: vec![(Rule::Input(InputKind::Image), Some(vec![Surface::Selection]))],
+            preview: None, run: Run::ObjectDetails,
+        });
+        assert_eq!(custom.action_catalog("fixture"), ["选图\n超级面板：图片"]);
+        let payload = HostInput::image(crate::host_input::ImageMetadata::new(32, 16, crate::host_input::ImageFormat::Dib).unwrap());
+        assert!(custom.query_input(Surface::Launcher, &payload, false).is_empty());
+        assert_eq!(custom.query_input(Surface::Selection, &payload, false).len(), 1);
+        std::fs::remove_dir_all(_root).unwrap();
     }
 
     #[test]

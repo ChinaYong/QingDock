@@ -1208,7 +1208,8 @@ impl App {
                     self.hint,
                     "只启用信任的插件。打开目录可安装自己的插件包，保存后点重载。",
                 );
-                set(self.buttons[0], "启用 / 停用");
+                self.status("↑↓ 浏览插件   ·   Enter 切换启用状态");
+                set(self.buttons[0], "切换状态");
                 set(self.buttons[1], "打开插件目录");
                 self.rebuild();
                 self.refresh_plugin_details();
@@ -1281,19 +1282,7 @@ impl App {
                 rows.push((
                     0,
                     (
-                        format!(
-                            "{}  ·  {}  v{}  |  {}",
-                            if p.problem.is_some() {
-                                "启用失败"
-                            } else if p.enabled {
-                                "已启用"
-                            } else {
-                                "已停用"
-                            },
-                            p.name,
-                            p.version,
-                            p.problem.as_deref().unwrap_or(&p.description)
-                        ),
+                        format!("{}  {}", if p.problem.is_some() { "!" } else if p.enabled { "●" } else { "○" }, p.name),
                         Action::PluginToggle(p.id.clone()),
                     ),
                 ));
@@ -1556,16 +1545,12 @@ impl App {
         let Some((_, Action::PluginToggle(id))) = self.items.get(index) else { return; };
         let Some(package) = self.registry.packages.iter().find(|p| p.id == *id) else { return; };
         let catalog = self.registry.action_catalog(id);
+        let state = if package.problem.is_some() { "启用失败" } else if package.enabled { "已启用" } else { "已停用" };
+        set(self.buttons[0], if package.enabled { "停用" } else { "启用" });
         let actions = if catalog.is_empty() {
             package.problem.as_deref().unwrap_or(if package.enabled { "没有已注册的动作。" } else { "插件停用；启用后可查看已注册的动作。" }).to_string()
-        } else { catalog.join("
-
-") };
-        let body = format!("{}  ·  {}
-{}
-
-触发条件
-{}", package.name, package.version, package.description, actions);
+        } else { catalog.join("\n\n") };
+        let body = format!("{}  ·  {}  ·  {state}\n{}\n\n触发条件\n{actions}", package.name, package.version, package.description);
         set(self.text, &lines(&body));
     }
     fn request_visible_icons(&mut self) {
@@ -3455,8 +3440,7 @@ impl App {
         let clears = self.event(Event::Command(NAV_CLEAR_INPUT, 0)).is_ok()
             && self.launcher_object.kind() == InputKind::None
             && !self.preview_shown && INLINE_THUMBNAIL.with(|stored| stored.borrow().is_none());
-        let Ok(files) = HostInput::files(vec![PathBuf::from(r"C:\QingDock-fixture
-otes.txt")]) else { return false; };
+        let Ok(files) = HostInput::files(vec![PathBuf::from(r"C:\QingDock-fixture\notes.txt")]) else { return false; };
         self.capture_done_object(files);
         let panel_match = self.view == View::Pick && self.items.len() == 1
             && matches!(&self.items[0].1, Action::Registered(m) if matches!(m.run, Run::ObjectDetails));
