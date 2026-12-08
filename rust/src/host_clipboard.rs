@@ -1,4 +1,4 @@
-//! Explicit clipboard object reads. No files are opened and no image pixels are copied.
+//! Explicit clipboard object reads; no file is opened. A bounded local thumbnail is optional.
 use crate::host_input::{ImageFormat, ImageMetadata, MAX_FILE_COUNT, MAX_FILE_PATH_BYTES};
 use std::convert::TryInto;
 
@@ -133,7 +133,7 @@ fn png_crc(data: &[u8]) -> u32 {
 }
 
 #[cfg(windows)]
-pub use win32::read_clipboard_object;
+pub use win32::{read_clipboard_object, take_shell_drop};
 
 #[cfg(windows)]
 mod win32 {
@@ -256,28 +256,62 @@ mod win32 {
         }
     }
 
+    /// Consumes a shell drop handle, including on malformed input.
+    pub fn take_shell_drop(handle: usize) -> Option<HostInput> {
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
+        let handle = handle as HDROP;
+        if handle.is_null() { return None; }
+        struct Finish(HDROP);
+        impl Drop for Finish {
+            fn drop(&mut self) { unsafe { DragFinish(self.0); } }
+        }
+        let _finish = Finish(handle);
+        let count = unsafe { DragQueryFileW(handle, u32::MAX, null_mut(), 0) } as usize;
+        if count == 0 || count > super::MAX_FILE_COUNT { return None; }
+        let mut files = Vec::with_capacity(count);
+        for i in 0..count as u32 {
+            let needed = unsafe { DragQueryFileW(handle, i, null_mut(), 0) } as usize;
+            if needed == 0 || needed > super::MAX_PATH_UNITS { return None; }
+            let mut value = vec![0u16; needed + 1];
+            let copied = unsafe { DragQueryFileW(handle, i, value.as_mut_ptr(), value.len() as u32) } as usize;
+            if copied != needed || value[needed] != 0 || value[..needed].contains(&0) {
+                return None;
+            }
+            files.push(PathBuf::from(std::ffi::OsString::from_wide(&value[..needed])));
+        }
+        HostInput::files(files).ok()
+    }
     /// Call only in response to the user's explicit paste/import request.
     /// Returns None on busy, unsupported, missing or malformed clipboard data.
     /// Normal text remains the native edit control's responsibility.
-    pub fn read_clipboard_object() -> Option<HostInput> {
+    pub fn read_clipboard_object() -> Option<(HostInput, Option<crate::image_thumbnail::Thumbnail>)> {
+        use crate::image_thumbnail::Thumbnail;
+        const PREVIEW_SOURCE_LIMIT: usize = 32 * 1024 * 1024;
         let clipboard = Clipboard::open()?;
         if available(CF_HDROP) {
             if let Some(input) = clipboard.with_data(CF_HDROP, MAX_DROP_BYTES, false, |bytes| {
                 let paths = decode_dropfiles(bytes, decode_ansi)?;
                 HostInput::files(paths.into_iter().map(PathBuf::from).collect()).ok()
             }) {
-                return Some(input);
+                return Some((input, None));
             }
         }
         let png = unsafe { RegisterClipboardFormatW(CF_PNG_NAME.as_ptr()) };
-        if available(png) {
-            if let Some(image) = clipboard.with_data(png, PNG_HEADER, true, png_metadata) {
-                return Some(HostInput::image(image));
-            }
-        }
-        let format = clipboard.first_dib_format()?;
-        clipboard.with_data(format, MAX_DIB_HEADER, true, dib_metadata).map(HostInput::image)
+        let dib = clipboard.first_dib_format();
+        let image = if available(png) {
+            clipboard.with_data(png, PNG_HEADER, true, png_metadata)
+        } else { None }.or_else(|| clipboard.with_data(dib?, MAX_DIB_HEADER, true, dib_metadata))?;
+        // The thumbnail is derived only on explicit paste from an offered DIB
+        // that agrees with the descriptor. No image bytes leave this window.
+        let thumbnail = dib.and_then(|format| {
+            clipboard.with_data(format, PREVIEW_SOURCE_LIMIT, false, |bytes| {
+                Thumbnail::from_dib(bytes, Some((image.width(), image.height())))
+            })
+        });
+        Some((HostInput::image(image), thumbnail))
     }
+
 }
 
 #[cfg(test)]
@@ -302,6 +336,23 @@ mod tests {
         bytes
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn native_drop_handle_returns_unicode_file_paths_without_clipboard_access() {
+        use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+        let value = r"C:\工作 区ixture.txt";
+        let data = drop_wide(&[value]);
+        unsafe {
+            let handle = GlobalAlloc(GMEM_MOVEABLE, data.len());
+            assert!(!handle.is_null());
+            let ptr = GlobalLock(handle);
+            assert!(!ptr.is_null());
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.cast::<u8>(), data.len());
+            GlobalUnlock(handle);
+            let got = super::take_shell_drop(handle as usize).unwrap();
+            assert_eq!(got.as_files().unwrap()[0], std::path::Path::new(value));
+        }
+    }
     #[test]
     fn parses_unicode_dropfiles_without_touching_the_paths() {
         let paths = [r"C:\工作 区\😀.txt", r"Q:\肯定不存在\file.bin"];

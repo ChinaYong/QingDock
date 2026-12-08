@@ -90,6 +90,7 @@ jobs:
             dist/QingDock-selection-fixture.bmp
             dist/QingDock-no-selection-fixture.bmp
             dist/QingDock-object-fixture.bmp
+            dist/QingDock-plugins-fixture.bmp
             dist/QingDock-smoke.log
   release:
     if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted }}

@@ -4,6 +4,7 @@ use crate::{
     geometry::fit_axis,
     hotkeys::Hotkeys,
     host_input::{HostInput, InputKind},
+    image_thumbnail::Thumbnail,
     mouse,
     native::{self, wide},
     network,
@@ -57,7 +58,7 @@ use windows_sys::Win32::{
             },
         },
         Shell::{
-            Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+            DragAcceptFiles, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
         },
         WindowsAndMessaging::*,
     },
@@ -90,6 +91,7 @@ const NAV_PICK_INPUT: u16 = 127;
 const NAV_INLINE_OPEN: u16 = 128;
 const NAV_IMPORT: u16 = 129;
 const NAV_CLEAR_INPUT: u16 = 130;
+const NAV_THUMBNAIL: u16 = 131;
 const DO: u16 = 120;
 const COPY: u16 = 121;
 const SAVE: u16 = 122;
@@ -111,6 +113,7 @@ enum Event {
     ResultsScrolled,
     PreviewChange,
     PickVisibilityTick,
+    Dropped(Option<HostInput>),
     AppContext(usize, isize),
     Tray(isize),
     Hot(usize, isize),
@@ -128,6 +131,40 @@ thread_local! {static TASKBAR_CREATED:Cell<u32>=const{Cell::new(0)};}
 thread_local! {static EVENTS:RefCell<VecDeque<Event>>=const{RefCell::new(VecDeque::new())};}
 fn enqueue(e: Event) {
     EVENTS.with(|v| v.borrow_mut().push_back(e));
+}
+thread_local! {
+    static INLINE_THUMBNAIL: RefCell<Option<Thumbnail>> = const { RefCell::new(None) };
+}
+unsafe fn paint_thumbnail(item: &DRAWITEMSTRUCT) {
+    use windows_sys::Win32::Graphics::Gdi::{BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        FillRect, GetSysColorBrush, StretchDIBits, SRCCOPY};
+    if let Some(p) = launcher_theme::palette() {
+        launcher_theme::fill(item.hDC, &item.rcItem, p.surface);
+    } else {
+        FillRect(item.hDC, &item.rcItem, GetSysColorBrush(COLOR_WINDOW));
+    }
+    INLINE_THUMBNAIL.with(|stored| {
+        let borrow = stored.borrow();
+        let Some(thumb) = borrow.as_ref() else { return; };
+        let available_w = (item.rcItem.right - item.rcItem.left - 6).max(1);
+        let available_h = (item.rcItem.bottom - item.rcItem.top - 6).max(1);
+        let source_w = thumb.width as i32;
+        let source_h = thumb.height as i32;
+        let scale = (f64::from(available_w) / f64::from(source_w)).min(f64::from(available_h) / f64::from(source_h));
+        let (w, h) = (((f64::from(source_w) * scale) as i32).max(1),
+                      ((f64::from(source_h) * scale) as i32).max(1));
+        let mut info: BITMAPINFO = std::mem::zeroed();
+        info.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: source_w, biHeight: -source_h,
+            biPlanes: 1, biBitCount: 32, biCompression: BI_RGB,
+            ..std::mem::zeroed()
+        };
+        let x = (item.rcItem.left + item.rcItem.right - w) / 2;
+        let y = (item.rcItem.top + item.rcItem.bottom - h) / 2;
+        StretchDIBits(item.hDC, x, y, w, h, 0, 0, source_w, source_h,
+            thumb.pixels.as_ptr().cast(), &info, DIB_RGB_COLORS, SRCCOPY);
+    });
 }
 unsafe fn monitor_work(monitor: windows_sys::Win32::Graphics::Gdi::HMONITOR) -> Option<RECT> {
     let mut info: MONITORINFO = std::mem::zeroed();
@@ -165,6 +202,10 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             launcher_theme::measure(hwnd, l, w == LIST as usize);
             return 1;
         }
+        WM_DRAWITEM if w == NAV_THUMBNAIL as usize && l != 0 => {
+            paint_thumbnail(&*(l as *const DRAWITEMSTRUCT));
+            return 1;
+        }
         WM_DRAWITEM if (w == LIST as usize || w == NAV_MORE as usize) && l != 0 => {
             launcher_theme::draw(hwnd, &*(l as *const DRAWITEMSTRUCT), w == NAV_MORE as usize);
             return 1;
@@ -174,6 +215,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
                 .unwrap_or_else(|| DefWindowProcW(hwnd, msg, w, l));
         }
         WM_CONTEXTMENU => Event::AppContext(w, l),
+        WM_DROPFILES => Event::Dropped(crate::host_clipboard::take_shell_drop(w)),
         WM_NOTIFY if w == RESULTS as usize && l != 0 => {
             let notice = &*(l as *const NMHDR);
             match notice.code {
@@ -363,6 +405,7 @@ struct App {
     preview_heading: HWND,
     preview_body: HWND,
     preview_open: HWND,
+    preview_thumbnail: HWND,
     preview_shown: bool,
     launcher_object: HostInput,
     selection_object: HostInput,
@@ -509,6 +552,7 @@ impl App {
         let preview_heading = ctl(h, "Static", "", 0, 0, 0);
         let preview_body = ctl(h, "Static", "", SS_NOPREFIX_CODE, 0, 0);
         let preview_open = ctl(h, "Button", "进入应用", WS_TABSTOP, 0, NAV_INLINE_OPEN);
+        let preview_thumbnail = ctl(h, "Static", "本地图片缩略图", 0x000d, 0, NAV_THUMBNAIL);
         let buttons = [
             (DO, "执行"),
             (COPY, "复制"),
@@ -519,7 +563,7 @@ impl App {
         ]
         .map(|(id, name)| ctl(h, "Button", name, WS_VISIBLE | WS_TABSTOP, 0, id));
         let results = Results::new(h, RESULTS);
-        if [title, hint, status, search, edit, list, text, results.hwnd(), preview_heading, preview_body, preview_open]
+        if [title, hint, status, search, edit, list, text, results.hwnd(), preview_heading, preview_body, preview_open, preview_thumbnail]
             .into_iter()
             .chain(nav)
             .chain([more])
@@ -595,6 +639,7 @@ impl App {
             preview_heading,
             preview_body,
             preview_open,
+            preview_thumbnail,
             preview_shown: false,
             launcher_object: HostInput::None,
             selection_object: HostInput::None,
@@ -662,7 +707,7 @@ impl App {
         ]
         .into_iter()
         .chain(self.nav)
-        .chain([self.more, self.preview_heading, self.preview_body, self.preview_open])
+        .chain([self.more, self.preview_heading, self.preview_body, self.preview_open, self.preview_thumbnail])
         .chain(self.buttons)
     }
     fn layout(&mut self) {
@@ -752,7 +797,14 @@ impl App {
                     let top = h - px(141);
                     MoveWindow(self.preview_heading, gutter + px(2), top + px(6), width - px(108), px(23), 1);
                     MoveWindow(self.preview_open, gutter + width - px(98), top, px(98), px(29), 1);
-                    MoveWindow(self.preview_body, gutter + px(2), top + px(37), width - px(4), px(72), 1);
+                    let has_thumbnail = self.launcher_object.as_image().is_some()
+                        && INLINE_THUMBNAIL.with(|thumb| thumb.borrow().is_some());
+                    let thumbnail = if has_thumbnail { px(132) } else { 0 };
+                    MoveWindow(self.preview_body, gutter + px(2), top + px(37), (width - px(4) - thumbnail).max(1), px(72), 1);
+                    if has_thumbnail {
+                        MoveWindow(self.preview_thumbnail, gutter + width - thumbnail + px(4), top + px(33),
+                            thumbnail - px(4), px(77), 1);
+                    }
                 }
                 let selected = self.results.selected();
                 if self.results.layout(width, self.settings.result_layout) {
@@ -795,8 +847,15 @@ impl App {
                 172
             };
             let main = (h - px(top) - px(66)).max(1);
-            MoveWindow(self.list, gutter, px(top), width, main, 1);
-            MoveWindow(self.text, gutter, px(top), width, main, 1);
+            if self.view == View::Plugins {
+                let sidebar = (width / 3).max(px(144)).min(width / 2);
+                MoveWindow(self.list, gutter, px(top), sidebar, main, 1);
+                MoveWindow(self.text, gutter + sidebar + px(10), px(top),
+                    (width - sidebar - px(10)).max(1), main, 1);
+            } else {
+                MoveWindow(self.list, gutter, px(top), width, main, 1);
+                MoveWindow(self.text, gutter, px(top), width, main, 1);
+            }
             let step = (width / self.buttons.len() as i32).min(px(115));
             for (i, hw) in self.buttons.iter().enumerate() {
                 MoveWindow(
@@ -989,11 +1048,13 @@ impl App {
     }
     fn render(&mut self) {
         let view = self.view;
+        unsafe { DragAcceptFiles(self.h, i32::from(view == View::Home)); }
         if view != View::Pick {
             self.restore_main_size();
         }
         launcher_theme::enable(self.h, matches!(view, View::Home | View::Pick), self.settings.ui_theme);
         set(self.more, match view { View::Home => "轻坞 ▾", View::Pick => "更多", _ => "更多  ⋯" });
+        set(self.nav[0], if view == View::Plugins && self.settings_panel.is_some() { "‹ 返回设置" } else { "‹ 返回搜索" });
         self.results.colors();
         set(self.title, view.title());
         show(self.title, view != View::Home);
@@ -1015,7 +1076,7 @@ impl App {
         show(self.results.hwnd(), view == View::Home);
         show(
             self.text,
-            matches!(view, View::Log | View::Answer | View::Quick)
+            matches!(view, View::Log | View::Answer | View::Quick | View::Plugins)
                 || view == View::Pick && !self.translation.is_empty(),
         );
         show(self.buttons[1], action_view);
@@ -1090,6 +1151,7 @@ impl App {
                 set(self.buttons[0], "启用 / 停用");
                 set(self.buttons[1], "打开插件目录");
                 self.rebuild();
+                self.refresh_plugin_details();
             }
             View::Settings => {}
         }
@@ -1311,7 +1373,7 @@ impl App {
     fn object_details(input: &HostInput) -> String {
         if let Some(image) = input.as_image() {
             format!("{}  ·  {:?}
-仅识别图片信息，未读取或发送像素。", Self::object_label(input), image.format())
+仅在本机预览，不会发送图片像素。", Self::object_label(input), image.format())
         } else if let Some(files) = input.as_files() {
             files.iter().take(32).map(|p| p.display().to_string()).collect::<Vec<_>>().join("
 ")
@@ -1324,15 +1386,13 @@ impl App {
                     Action::Registered(m) => {
                         if let Some(p) = &m.preview {
                             let button = if matches!(m.run, Run::ExternalWindow { .. }) { "进入应用" } else { "执行操作" };
-                            Some((p.heading.clone(), p.lines.join("
-"), button))
+                            Some((p.heading.clone(), p.lines.join("\r\n"), button))
                         } else if matches!(m.run, Run::ObjectDetails) {
                             let head = Self::object_label(&self.launcher_object);
                             let body = if let Some(paths) = self.launcher_object.as_files() {
                                 paths.iter().take(3).map(|p| {
                                     p.file_name().unwrap_or(p.as_os_str()).to_string_lossy()
-                                }).collect::<Vec<_>>().join("
-")
+                                }).collect::<Vec<_>>().join("\r\n")
                             } else { Self::object_details(&self.launcher_object) };
                             Some((head, body, "查看详情"))
                         } else { None }
@@ -1348,19 +1408,51 @@ impl App {
             if get(self.preview_open) != button { set(self.preview_open, button); }
         }
         for control in [self.preview_heading, self.preview_body, self.preview_open] { show(control, self.preview_shown); }
+        let has_thumbnail = self.preview_shown && self.launcher_object.as_image().is_some()
+            && INLINE_THUMBNAIL.with(|thumb| thumb.borrow().is_some());
+        show(self.preview_thumbnail, has_thumbnail);
         if resized && self.view == View::Home { self.layout(); }
     }
     fn import_launcher_object(&mut self) -> bool {
-        let Some(input) = crate::host_clipboard::read_clipboard_object() else { return false; };
-        self.set_launcher_object(input);
+        let Some((input, thumbnail)) = crate::host_clipboard::read_clipboard_object() else { return false; };
+        self.apply_launcher_object(input, thumbnail);
         true
     }
     fn set_launcher_object(&mut self, input: HostInput) {
+        self.apply_launcher_object(input, None);
+    }
+    fn apply_launcher_object(&mut self, input: HostInput, thumbnail: Option<Thumbnail>) {
         if !matches!(input.kind(), InputKind::Image | InputKind::FileList) { return; }
         set(self.search, "");
+        INLINE_THUMBNAIL.with(|stored| *stored.borrow_mut() = thumbnail);
         self.launcher_object = input;
         self.rebuild();
+        self.layout();
         self.status("已接收对象；输入新文字或按 Esc 清除。");
+    }
+    fn clear_launcher_object(&mut self) {
+        self.launcher_object = HostInput::None;
+        INLINE_THUMBNAIL.with(|stored| *stored.borrow_mut() = None);
+    }
+    fn refresh_plugin_details(&self) {
+        let Ok(index) = usize::try_from(self.selected_row()) else {
+            set(self.text, "没有本地插件。");
+            return;
+        };
+        let Some((_, Action::PluginToggle(id))) = self.items.get(index) else { return; };
+        let Some(package) = self.registry.packages.iter().find(|p| p.id == *id) else { return; };
+        let catalog = self.registry.action_catalog(id);
+        let actions = if catalog.is_empty() {
+            package.problem.as_deref().unwrap_or(if package.enabled { "没有已注册的动作。" } else { "插件停用；启用后可查看已注册的动作。" }).to_string()
+        } else { catalog.join("
+
+") };
+        let body = format!("{}  ·  {}
+{}
+
+触发条件
+{}", package.name, package.version, package.description, actions);
+        set(self.text, &lines(&body));
     }
     fn request_visible_icons(&mut self) {
         if self.test || self.view != View::Home || unsafe { IsWindowVisible(self.h) == 0 } {
@@ -1624,6 +1716,7 @@ impl App {
         {
             send(self.list, LB_SETCURSEL, n, 0);
         }
+        self.refresh_plugin_details();
         let problem = self
             .registry
             .packages
@@ -2576,6 +2669,11 @@ impl App {
             Event::PreviewChange if self.view == View::Home => self.refresh_inline_preview(),
             Event::PreviewChange => {},
             Event::PickVisibilityTick => self.check_pick_visibility(),
+            Event::Dropped(input) if self.view == View::Home => {
+                if let Some(input) = input { self.set_launcher_object(input); self.focus(); }
+                else { self.status("不支持该拖放，或一次选择的文件过多。"); }
+            }
+            Event::Dropped(_) => {},
             Event::IconsReady => {
                 if self.icons.collect() { self.refresh_result_icons(true); }
             }
@@ -2620,11 +2718,12 @@ impl App {
             Event::Hot(..) => {}
             Event::Command(id, code) => match (id, code) {
                 (SEARCH, EN_CHANGE_CODE) if self.view == View::Home => {
-                    if !get(self.search).is_empty() { self.launcher_object = HostInput::None; }
+                    if !get(self.search).is_empty() { self.clear_launcher_object(); }
                     self.rebuild();
                 },
                 (EDIT, EN_CHANGE_CODE) if self.view == View::Pick => self.edited_selection(),
                 (LIST, LBN_DBLCLK_CODE) | (DO, 0) => self.activate()?,
+                (LIST, 1) if self.view == View::Plugins => self.refresh_plugin_details(),
                 (RESULTS, LBN_DBLCLK_CODE) if self.view == View::Home => self.activate()?,
                 (NAV_MORE, 0) if self.view == View::Home => self.graphical_settings()?,
                 (NAV_MORE, 0) => self.launcher_menu(),
@@ -2633,12 +2732,15 @@ impl App {
                     if !self.import_launcher_object() { self.status("剪贴板没有可识别的图片或文件。"); }
                 }
                 (NAV_CLEAR_INPUT, 0) if self.view == View::Home => {
-                    self.launcher_object = HostInput::None;
+                    self.clear_launcher_object();
                     set(self.search, "");
                     self.rebuild();
                     self.focus();
                 },
                 (NAV_OPEN_CURRENT, 0) => self.reveal(),
+                (NAV_HOME, 0) if self.view == View::Plugins && self.settings_panel.is_some() => {
+                    self.graphical_settings()?;
+                }
                 (NAV_HOME, 0) => {
                     self.switch(View::Home);
                     self.reveal();
@@ -2743,7 +2845,7 @@ impl App {
             // Escape belongs to the input method while a candidate is active.
             if key == VK_ESCAPE {
                 if self.view == View::Home && self.launcher_object.kind() != InputKind::None {
-                    self.launcher_object = HostInput::None;
+                    self.clear_launcher_object();
                     self.rebuild();
                     self.focus();
                     return true;
@@ -3208,11 +3310,15 @@ impl App {
         self.switch(View::Home);
         self.reveal();
         let Some(metadata) = ImageMetadata::new(320, 180, ImageFormat::Png).ok() else { return false; };
-        self.set_launcher_object(HostInput::image(metadata));
+        self.apply_launcher_object(HostInput::image(metadata), Some(Thumbnail {
+            width: 32,
+            height: 18,
+            pixels: (0..32 * 18).flat_map(|i| if i / 32 < 9 { [235, 133, 84, 255] } else { [142, 188, 51, 255] }).collect(),
+        }));
         let image_match = self.items.len() == 1 && matches!(&self.items[0].1,
             Action::Registered(m) if matches!(m.run, Run::ObjectDetails));
         let preview = self.preview_shown && get(self.preview_heading).contains("320")
-            && get(self.preview_body).contains("像素");
+            && get(self.preview_body).contains("像素") && unsafe { IsWindowVisible(self.preview_thumbnail) != 0 };
         if let Some(path) = std::env::var_os("QINGDOCK_CI_CAPTURE") {
             let dest = std::path::Path::new(&path).with_file_name("QingDock-object-fixture.bmp");
             let _ = launcher_theme::capture_fixture(self.h, &dest);
@@ -3222,7 +3328,7 @@ impl App {
         self.switch(View::Home);
         let clears = self.event(Event::Command(NAV_CLEAR_INPUT, 0)).is_ok()
             && self.launcher_object.kind() == InputKind::None
-            && !self.preview_shown;
+            && !self.preview_shown && INLINE_THUMBNAIL.with(|stored| stored.borrow().is_none());
         let Ok(files) = HostInput::files(vec![PathBuf::from(r"C:\QingDock-fixture
 otes.txt")]) else { return false; };
         self.capture_done_object(files);
@@ -3231,6 +3337,26 @@ otes.txt")]) else { return false; };
         self.switch(View::Home);
         Self::record_smoke(format_args!("typed input: image={image_match}, inline={preview}, opens={opens}, clears={clears}, files={panel_match}"));
         image_match && preview && opens && clears && panel_match
+    }
+    fn exercise_plugin_management(&mut self) -> bool {
+        self.switch(View::Home);
+        self.reveal();
+        if self.graphical_settings().is_err() { return false; }
+        let prior = self.settings_panel.as_ref().map(|p| p.hwnd());
+        if self.event(Event::Command(NAV_PLUGINS, 0)).is_err() { return false; }
+        let text = get(self.text);
+        let lists_actions = self.view == View::Plugins && text.contains("触发条件")
+            && text.contains("键盘搜索") && text.contains("超级面板");
+        if let Some(path) = std::env::var_os("QINGDOCK_CI_CAPTURE") {
+            let dest = std::path::Path::new(&path).with_file_name("QingDock-plugins-fixture.bmp");
+            let _ = launcher_theme::capture_fixture(self.h, &dest);
+        }
+        let returns = self.event(Event::Command(NAV_HOME, 0)).is_ok()
+            && self.view == View::Settings && self.settings_panel.as_ref().map(|p| p.hwnd()) == prior;
+        self.settings_panel = None;
+        self.switch(View::Home);
+        Self::record_smoke(format_args!("plugin catalog: triggers={lists_actions}, return_settings={returns}"));
+        lists_actions && returns
     }
     fn exercise_pick(&mut self) -> bool {
         self.settings.auto_translate = false;
@@ -3371,6 +3497,7 @@ otes.txt")]) else { return false; };
         let launcher = self.exercise_launcher();
         let panel = self.exercise_pick();
         let typed_input = self.exercise_typed_input();
+        let plugin_management = self.exercise_plugin_management();
         let side_button = self.exercise_side_button_selection();
         set(self.search, "rw 测试");
         self.rebuild();
@@ -3407,7 +3534,7 @@ otes.txt")]) else { return false; };
         let transcript = self.exercise_long_transcript();
         let command = self.exercise_command_workflow().unwrap_or(false);
         Self::record_smoke(format_args!("legacy: ai={ai}, transcript={transcript}, command={command}"));
-        navigation && launcher && panel && typed_input && side_button && basics && settings && ai && transcript && command
+        navigation && launcher && panel && typed_input && plugin_management && side_button && basics && settings && ai && transcript && command
     }
 }
 impl Drop for App {

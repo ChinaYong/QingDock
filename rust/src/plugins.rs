@@ -617,6 +617,29 @@ impl Registry {
         }
         serde_json::to_string_pretty(&state).map_err(|e| e.to_string())
     }
+    pub fn action_catalog(&self, plugin: &str) -> Vec<String> {
+        self.entries.iter().filter(|entry| entry.plugin == plugin).take(64).map(|entry| {
+            let surfaces = entry.surfaces.iter().map(|surface| match surface {
+                Surface::Launcher => "键盘搜索", Surface::Selection => "超级面板",
+            }).collect::<Vec<_>>().join(" / ");
+            let mut rules = Vec::new();
+            for (rule, _) in &entry.rules {
+                let label = match rule {
+                    Rule::Keyword(word) => format!("关键字 {word}"),
+                    Rule::Regex(_, _) => "正则文本".into(),
+                    Rule::Url => "网页地址".into(),
+                    Rule::Any => "文本".into(),
+                    Rule::Featured | Rule::Input(InputKind::None) => "无选区".into(),
+                    Rule::Input(InputKind::Text) => "文本".into(),
+                    Rule::Input(InputKind::Image) => "图片".into(),
+                    Rule::Input(InputKind::FileList) => "文件".into(),
+                };
+                if !rules.contains(&label) { rules.push(label); }
+            }
+            format!("{}
+{} · {}", entry.title, surfaces, rules.join(" / "))
+        }).collect()
+    }
     pub fn enabled(&self, id: &str) -> bool {
         self.packages.iter().any(|p| p.id == id && p.enabled)
     }
