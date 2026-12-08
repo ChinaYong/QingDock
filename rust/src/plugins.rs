@@ -121,6 +121,7 @@ enum RunDef {
 pub enum Run {
     System,
     ObjectDetails,
+    CopyObject(ObjectCopy),
     Translation,
     Preset(Preset),
     Shortcut(Shortcut),
@@ -139,6 +140,35 @@ pub enum Run {
         args: Vec<String>,
     },
 }
+#[derive(Clone, Copy, Debug)]
+pub enum ObjectCopy {
+    FilePaths,
+    FileNames,
+    ImageSize,
+}
+
+impl ObjectCopy {
+    pub fn text(self, input: &HostInput) -> Res<String> {
+        match self {
+            Self::ImageSize => input.as_image()
+                .map(|img| format!("{} × {}", img.width(), img.height()))
+                .ok_or_else(|| "当前不是图片。".into()),
+            Self::FilePaths | Self::FileNames => {
+                let items = input.as_files().ok_or("当前不是文件选区。")?;
+                let lines = items.iter().map(|path| {
+                    let item = if matches!(self, Self::FileNames) {
+                        path.file_name().unwrap_or(path.as_os_str())
+                    } else { path.as_os_str() };
+                    let value = item.to_str().ok_or("路径含无法无损复制的字符。")?;
+                    if value.contains(['\r', '\n']) { return Err("路径含换行，无法安全复制为逐行清单。"); }
+                    Ok(value)
+                }).collect::<Result<Vec<_>, _>>()?;
+                Ok(lines.join("\r\n"))
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Rule {
     Keyword(String),
@@ -462,15 +492,17 @@ impl Registry {
             preview: None,
             run: Run::System,
         });
-        for (id, title, kind) in [
-            ("core/object/image", "查看图片信息", InputKind::Image),
-            ("core/object/files", "查看文件清单", InputKind::FileList),
+        for (id, title, kind, run) in [
+            ("core/object/image", "查看图片信息", InputKind::Image, Run::ObjectDetails),
+            ("core/object/files", "查看文件清单", InputKind::FileList, Run::ObjectDetails),
+            ("core/object/copy-size", "复制图片尺寸", InputKind::Image, Run::CopyObject(ObjectCopy::ImageSize)),
+            ("core/object/copy-paths", "复制文件路径", InputKind::FileList, Run::CopyObject(ObjectCopy::FilePaths)),
+            ("core/object/copy-names", "复制文件名", InputKind::FileList, Run::CopyObject(ObjectCopy::FileNames)),
         ] {
             s.entries.push(Entry {
                 id: id.into(), plugin: String::new(), title: title.into(),
                 surfaces: vec![Surface::Launcher, Surface::Selection],
-                rules: vec![(Rule::Input(kind), None)], preview: None,
-                run: Run::ObjectDetails,
+                rules: vec![(Rule::Input(kind), None)], preview: None, run,
             });
         }
         if s.enabled(ANYWHERE) {
@@ -901,6 +933,30 @@ mod tests {
         assert!(custom.query_input(Surface::Launcher, &payload, false).is_empty());
         assert_eq!(custom.query_input(Surface::Selection, &payload, false).len(), 1);
         std::fs::remove_dir_all(_root).unwrap();
+    }
+
+    #[test]
+    fn object_actions_copy_only_explicit_matching_values() {
+        use crate::host_input::{ImageFormat, ImageMetadata};
+        let image = HostInput::image(ImageMetadata::new(320, 180, ImageFormat::Dib).unwrap());
+        let files = if cfg!(windows) {
+            [r"C:\work\notes.txt", r"D:\图像\猫.png"]
+        } else { ["/work/notes.txt", "/图像/猫.png"] };
+        let paths = HostInput::files(files.into_iter().map(PathBuf::from).collect()).unwrap();
+        assert_eq!(ObjectCopy::FilePaths.text(&paths).unwrap(), files.join("\r\n"));
+        assert_eq!(ObjectCopy::FileNames.text(&paths).unwrap(), "notes.txt\r\n猫.png");
+        assert_eq!(ObjectCopy::ImageSize.text(&image).unwrap(), "320 × 180");
+        assert!(ObjectCopy::ImageSize.text(&paths).is_err());
+        assert!(ObjectCopy::FilePaths.text(&image).is_err());
+        let root = std::env::temp_dir().join("QingDock-object-catalog-fixture");
+        let r = Registry::load(&Settings::default(), &root, &root);
+        for surface in [Surface::Launcher, Surface::Selection] {
+            assert_eq!(r.query_input(surface, &image, false).iter()
+                .filter(|m| matches!(m.run, Run::CopyObject(ObjectCopy::ImageSize))).count(), 1);
+            assert_eq!(r.query_input(surface, &paths, false).iter()
+                .filter(|m| matches!(m.run, Run::CopyObject(ObjectCopy::FilePaths | ObjectCopy::FileNames))).count(), 2);
+            assert!(!r.query(surface, "text", false).iter().any(|m| matches!(m.run, Run::CopyObject(_))));
+        }
     }
 
     #[test]

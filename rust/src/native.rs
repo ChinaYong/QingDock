@@ -578,6 +578,16 @@ pub fn copy(h: HWND, s: &str) -> Res<()> {
     let b = wide(s).into_iter().flat_map(u16::to_le_bytes).collect();
     put_formats(&[(13, b)])
 }
+/// Do not let a delayed write replace a more recent explicit clipboard action.
+pub fn copy_if_unchanged(h: HWND, s: &str, expected_sequence: u32) -> Res<()> {
+    let _c = clip(h)?;
+    if expected_sequence == 0 || unsafe { GetClipboardSequenceNumber() } != expected_sequence {
+        return Err("剪贴板已变化，没有覆盖新内容。".into());
+    }
+    let b = wide(s).into_iter().flat_map(u16::to_le_bytes).collect();
+    put_formats(&[(13, b)])
+}
+
 #[derive(PartialEq, Eq)]
 enum ClipChange {
     Pending,

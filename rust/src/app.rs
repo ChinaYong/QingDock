@@ -9,6 +9,7 @@ use crate::{
     mouse,
     native::{self, wide},
     network,
+    pick_click::{Gesture as PickClick, RowKey},
     plugins::{self, Pins, Registry, Run, Surface},
     app_icons, context, launcher_theme, result_layout::{ResultLayout, Results, TileDirection}, settings_ui, smoke,
     search::{SearchKey, SearchQuery},
@@ -54,7 +55,7 @@ use windows_sys::Win32::{
         Input::{
             Ime::{ImmGetCandidateListCountW, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR},
             KeyboardAndMouse::{
-                GetAsyncKeyState, GetFocus, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F2, VK_INSERT,
+                GetAsyncKeyState, GetDoubleClickTime, GetFocus, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F2, VK_INSERT,
                 VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
             },
         },
@@ -392,6 +393,7 @@ struct PasteTarget {
     editor: Option<String>,
 }
 enum Worker {
+    ObjectCopied(Res<()>),
     LauncherPaste(Option<LauncherClipboard>),
     Selected(usize, Res<String>),
     SelectedObject(usize, Box<HostInput>),
@@ -436,6 +438,8 @@ struct App {
     icons: app_icons::IconCache,
     items_view: Option<View>,
     grouped_arrow_navigation: bool,
+    pick_click: PickClick,
+    pick_generation: u64,
     text: HWND,
     nav: [HWND; 1],
     more: HWND,
@@ -446,6 +450,7 @@ struct App {
     preview_shown: bool,
     launcher_object: HostInput,
     paste_busy: bool,
+    object_copy_busy: bool,
     paste_target: Option<PasteTarget>,
     selection_object: HostInput,
     tooltip: HWND,
@@ -673,6 +678,8 @@ impl App {
             icons: app_icons::IconCache::new(h),
             items_view: None,
             grouped_arrow_navigation: false,
+            pick_click: PickClick::default(),
+            pick_generation: 0,
             text,
             nav,
             more,
@@ -683,6 +690,7 @@ impl App {
             preview_shown: false,
             launcher_object: HostInput::None,
             paste_busy: false,
+            object_copy_busy: false,
             paste_target: None,
             selection_object: HostInput::None,
             tooltip,
@@ -1082,7 +1090,10 @@ impl App {
         }
     }
     fn switch(&mut self, v: View) {
-        if self.view != v { self.paste_target = None; }
+        if self.view != v {
+            self.paste_target = None;
+            self.invalidate_pick_click();
+        }
         self.grouped_arrow_navigation = false;
         self.remember();
         self.view = v;
@@ -1276,6 +1287,9 @@ impl App {
         }
     }
     fn rebuild(&mut self) {
+        if self.view == View::Pick || self.items_view == Some(View::Pick) {
+            self.invalidate_pick_click();
+        }
         let mut rows: Vec<(i32, Item)> = vec![];
         if self.view == View::Plugins {
             for p in &self.registry.packages {
@@ -1950,6 +1964,7 @@ impl App {
 
     fn dismiss(&mut self) {
         self.paste_target = None;
+        self.invalidate_pick_click();
         self.grouped_arrow_navigation = false;
         self.remember();
         show(self.h, false);
@@ -2283,6 +2298,20 @@ impl App {
         };
         let input = m.input;
         match m.run {
+            Run::CopyObject(kind) => {
+                let object = if self.view == View::Pick { &self.selection_object } else { &self.launcher_object };
+                let value = kind.text(object)?;
+                if self.object_copy_busy { return Err("上一次复制尚未完成。".into()); }
+                let sequence = host_clipboard::launcher_clipboard_sequence();
+                // Clipboard ownership changes can notify the previous owner;
+                // do not wait for that other application's window on the UI thread.
+                let bridge = self.bridge.clone();
+                thread::Builder::new().name("qingdock-copy-object".into()).spawn(move || {
+                    bridge.send(Worker::ObjectCopied(native::copy_if_unchanged(bridge.hwnd as HWND, &value, sequence)));
+                }).map_err(|_| "无法开始复制对象。")?;
+                self.object_copy_busy = true;
+                self.status("正在复制…");
+            }
             Run::ObjectDetails => {
                 let object = if self.view == View::Pick { &self.selection_object } else { &self.launcher_object };
                 self.log = Self::object_details(object);
@@ -2461,6 +2490,15 @@ impl App {
     fn workers(&mut self) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
+                Worker::ObjectCopied(result) => {
+                    self.object_copy_busy = false;
+                    if matches!(self.view, View::Home | View::Pick) {
+                        match result {
+                            Ok(()) => self.status("已复制到剪贴板。"),
+                            Err(error) => self.status(&error),
+                        }
+                    }
+                }
                 Worker::LauncherPaste(result) => self.finish_launcher_paste(result),
                 Worker::Selected(source, result) => {
                     // The source can change after the worker's final check,
@@ -2763,7 +2801,10 @@ impl App {
     }
     fn event(&mut self, e: Event) -> Res<()> {
         match e {
-            Event::Layout => self.layout(),
+            Event::Layout => {
+                if self.view == View::Pick { self.invalidate_pick_click(); }
+                self.layout();
+            },
             Event::Theme => {
                 launcher_theme::enable(self.h, matches!(self.view, View::Home | View::Pick | View::Settings | View::Plugins), self.settings.ui_theme);
                 self.results.colors();
@@ -2828,6 +2869,7 @@ impl App {
                     self.rebuild();
                 },
                 (EDIT, EN_CHANGE_CODE) if self.view == View::Pick => self.edited_selection(),
+                (LIST, LBN_DBLCLK_CODE) if self.view == View::Pick => {}
                 (LIST, LBN_DBLCLK_CODE) | (DO, 0) => self.activate()?,
                 (LIST, 1) if self.view == View::Plugins => self.refresh_plugin_details(),
                 (RESULTS, LBN_DBLCLK_CODE) if self.view == View::Home => self.activate()?,
@@ -3041,9 +3083,70 @@ impl App {
         false
     }
 
+    fn invalidate_pick_click(&mut self) {
+        self.pick_generation = self.pick_generation.wrapping_add(1);
+        self.pick_click.cancel();
+    }
+
+    fn pick_hit(&self, message: &MSG) -> Option<RowKey> {
+        if self.view != View::Pick || message.hwnd != self.list { return None; }
+        let x = message.lParam as u16 as i16 as i32;
+        let y = (message.lParam >> 16) as u16 as i16 as i32;
+        let contains = |r: RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+        let client = unsafe {
+            let mut r: RECT = std::mem::zeroed();
+            (GetClientRect(self.list, &mut r) != 0).then_some(r)
+        }?;
+        if !contains(client) { return None; }
+        let raw = send(self.list, LB_ITEMFROMPOINT, 0, message.lParam) as u32;
+        if raw >> 16 != 0 { return None; }
+        let index = (raw & 0xffff) as usize;
+        if index >= self.items.len() || !self.row_bounds(index).is_some_and(contains) { return None; }
+        Some(RowKey { generation: self.pick_generation, index })
+    }
+
+    fn filter_pick_click(&mut self, message: &MSG) -> Option<RowKey> {
+        if self.view != View::Pick { return None; }
+        let point = (message.pt.x, message.pt.y);
+        if message.hwnd != self.list {
+            // Ignore internal events, but never activate after releasing outside
+            // the list even if a native control did not capture the pointer.
+            if matches!(message.message, WM_LBUTTONUP | WM_LBUTTONDOWN | WM_KEYDOWN | WM_MOUSEWHEEL) {
+                self.pick_click.cancel();
+            }
+            return None;
+        }
+        match message.message {
+            WM_LBUTTONDOWN => {
+                let hit = self.pick_hit(message);
+                self.pick_click.down(hit, point, message.time);
+            }
+            WM_LBUTTONDBLCLK => self.pick_click.double_down(),
+            WM_MOUSEMOVE => {
+                let drag = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
+                self.pick_click.moved(point, drag);
+            }
+            WM_LBUTTONUP => {
+                let hit = self.pick_hit(message);
+                let (drag, spacing, delay) = unsafe {
+                    ((GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)),
+                     (GetSystemMetrics(SM_CXDOUBLECLK) / 2, GetSystemMetrics(SM_CYDOUBLECLK) / 2),
+                     GetDoubleClickTime())
+                };
+                return self.pick_click.up(hit, point, message.time, drag, delay, spacing);
+            }
+            WM_KEYDOWN | WM_MOUSEWHEEL | WM_VSCROLL | WM_CANCELMODE | WM_CAPTURECHANGED | WM_RBUTTONDOWN => {
+                self.pick_click.cancel();
+            }
+            _ => {}
+        }
+        None
+    }
+
     // The production and native smoke paths share this exact message routing.
     // Dialog preprocessing is only for UI interaction, not internal wakeups.
     fn dispatch_native_message(&mut self, message: &MSG) {
+        let click = self.filter_pick_click(message);
         let private_selection = message.hwnd == self.h
             && matches!(message.message, mouse::CAPTURE | mouse::RESTORE | WORK_MSG);
         let consumed = if private_selection {
@@ -3066,6 +3169,14 @@ impl App {
             }
             if self.quit {
                 break;
+            }
+        }
+        if let Some(row) = click {
+            if !self.quit && self.view == View::Pick && row.generation == self.pick_generation
+                && row.index < self.items.len() && unsafe { IsWindowVisible(self.h) != 0 }
+            {
+                self.select_row(row.index);
+                if let Err(error) = self.activate() { self.status(&error); }
             }
         }
     }
@@ -3426,7 +3537,7 @@ impl App {
             height: 18,
             pixels: (0..32 * 18).flat_map(|i| if i / 32 < 9 { [235, 133, 84, 255] } else { [142, 188, 51, 255] }).collect(),
         }));
-        let image_match = self.items.len() == 1 && matches!(&self.items[0].1,
+        let image_match = self.items.len() == 2 && matches!(&self.items[0].1,
             Action::Registered(m) if matches!(m.run, Run::ObjectDetails));
         let preview = self.preview_shown && get(self.preview_heading).contains("320")
             && get(self.preview_body).contains("像素") && unsafe { IsWindowVisible(self.preview_thumbnail) != 0 };
@@ -3442,12 +3553,47 @@ impl App {
             && !self.preview_shown && INLINE_THUMBNAIL.with(|stored| stored.borrow().is_none());
         let Ok(files) = HostInput::files(vec![PathBuf::from(r"C:\QingDock-fixture\notes.txt")]) else { return false; };
         self.capture_done_object(files);
-        let panel_match = self.view == View::Pick && self.items.len() == 1
+        let panel_match = self.view == View::Pick && self.items.len() == 3
             && matches!(&self.items[0].1, Action::Registered(m) if matches!(m.run, Run::ObjectDetails));
         self.switch(View::Home);
         Self::record_smoke(format_args!("typed input: image={image_match}, inline={preview}, opens={opens}, clears={clears}, files={panel_match}"));
         image_match && preview && opens && clears && panel_match
     }
+    fn send_pick_mouse_fixture(&mut self, message: u32, point: (i32, i32), tick: u32) {
+        let mut mouse: MSG = unsafe { std::mem::zeroed() };
+        mouse.hwnd = self.list;
+        mouse.message = message;
+        mouse.lParam = (((point.1 as u16 as u32) << 16) | point.0 as u16 as u32) as i32 as isize;
+        mouse.time = tick;
+        mouse.pt = POINT { x: point.0, y: point.1 };
+        unsafe { ClientToScreen(self.list, &mut mouse.pt); }
+        self.dispatch_native_message(&mouse);
+    }
+
+    fn exercise_panel_mouse_actions(&mut self) -> bool {
+        let Ok(files) = HostInput::files(vec![PathBuf::from(r"C:\QingDock-fixture\notes.txt")])
+            else { return false; };
+        self.switch(View::Home);
+        self.reveal();
+        self.capture_done_object(files.clone());
+        self.pump_paste_test(100, |_| true);
+        let Some(first) = self.row_bounds(0) else { return false; };
+        let hit = (first.left + 15, (first.top + first.bottom) / 2);
+        self.send_pick_mouse_fixture(WM_LBUTTONDOWN, hit, 1000);
+        self.send_pick_mouse_fixture(WM_MOUSEMOVE, (hit.0 + 70, hit.1), 1010);
+        self.send_pick_mouse_fixture(WM_LBUTTONUP, hit, 1020);
+        let drag_ignored = self.view == View::Pick;
+        self.send_pick_mouse_fixture(WM_LBUTTONDOWN, (hit.0, -5), 1600);
+        self.send_pick_mouse_fixture(WM_LBUTTONUP, (hit.0, -5), 1610);
+        let off_row_ignored = self.view == View::Pick;
+        self.send_pick_mouse_fixture(WM_LBUTTONDOWN, hit, 2300);
+        self.send_pick_mouse_fixture(WM_LBUTTONUP, hit, 2310);
+        let single = self.view == View::Log && get(self.text).contains("notes.txt");
+        self.switch(View::Home);
+        Self::record_smoke(format_args!("mouse actions: drag_ignored={drag_ignored}, off_row_ignored={off_row_ignored}, single_click={single}"));
+        drag_ignored && off_row_ignored && single
+    }
+
     fn exercise_plugin_management(&mut self) -> bool {
         self.switch(View::Home);
         self.reveal();
@@ -3696,14 +3842,40 @@ impl App {
         responsive && asked_owner && escaped && rejected && first_clean && started && completed && replaced && undo && next_clean
     }
 
+    fn exercise_native_object_copy(&mut self) -> bool {
+        if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+            || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        {
+            return true;
+        }
+        let value = r"C:\QingDock-fixture\临时文件.txt";
+        let Ok(files) = HostInput::files(vec![PathBuf::from(value)]) else { return false; };
+        self.capture_done_object(files);
+        let Some(row) = self.items.iter().position(|(_, action)| matches!(action, Action::Registered(m)
+            if matches!(m.run, Run::CopyObject(plugins::ObjectCopy::FilePaths)))) else { return false; };
+        self.select_row(row);
+        let starts = self.activate().is_ok();
+        let completes = self.pump_paste_test(1500, |s| !s.object_copy_busy);
+        let pasted = match host_clipboard::read_launcher_clipboard(host_clipboard::launcher_clipboard_sequence(), true) {
+            Some(LauncherClipboard::Text(units)) => units == value.encode_utf16().collect::<Vec<_>>(),
+            _ => false,
+        };
+        Self::record_smoke(format_args!("object copy: starts={starts}, completes={completes}, exact_path={pasted}"));
+        self.switch(View::Home);
+        starts && completes && pasted
+    }
+
     fn smoke(&mut self) -> bool {
         let navigation = self.exercise_navigation();
         let launcher = self.exercise_launcher();
         let panel = self.exercise_pick();
         let typed_input = self.exercise_typed_input();
+        let panel_click = self.exercise_panel_mouse_actions();
         let plugin_management = self.exercise_plugin_management();
         let side_button = self.exercise_side_button_selection();
         let async_paste = self.exercise_delayed_launcher_paste();
+        let object_copy = self.exercise_native_object_copy();
         set(self.search, "rw 测试");
         self.rebuild();
         let first = matches!(self.items.first(),Some((_,Action::Registered(m))) if matches!(m.run,Run::Preset(_)) && m.input=="测试");
@@ -3739,7 +3911,7 @@ impl App {
         let transcript = self.exercise_long_transcript();
         let command = self.exercise_command_workflow().unwrap_or(false);
         Self::record_smoke(format_args!("legacy: ai={ai}, transcript={transcript}, command={command}"));
-        navigation && launcher && panel && typed_input && plugin_management && side_button && async_paste && basics && settings && ai && transcript && command
+        navigation && launcher && panel && typed_input && panel_click && plugin_management && side_button && async_paste && object_copy && basics && settings && ai && transcript && command
     }
 }
 impl Drop for App {
