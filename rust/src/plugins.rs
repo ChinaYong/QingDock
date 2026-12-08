@@ -1,4 +1,4 @@
-use crate::core::{self, Preset, Res, Settings, Shortcut};
+use crate::{core::{self, Preset, Res, Settings, Shortcut}, host_input::{HostInput, InputKind}};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -38,6 +38,8 @@ struct ActionDef {
     surfaces: Vec<Surface>,
     #[serde(rename = "Match")]
     matchers: Vec<RuleDef>,
+    #[serde(default)]
+    preview: Option<InlinePreview>,
     run: RunDef,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -57,6 +59,49 @@ enum RuleKind {
     Regex,
     Url,
     AnyText,
+    NoInput,
+    Image,
+    Files,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub struct InlinePreview {
+    pub heading: String,
+    pub lines: Vec<String>,
+    #[serde(default)]
+    query_rows: Vec<PreviewRow>,
+}
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+struct PreviewRow {
+    key: String,
+    line: String,
+}
+impl InlinePreview {
+    fn validate(&self) -> Res<()> {
+        let plain = |s: &str, cap| !s.trim().is_empty() && s.chars().count() <= cap
+            && !s.chars().any(char::is_control);
+        if !plain(&self.heading, 48) || self.lines.len() > 3
+            || self.lines.iter().any(|s| !plain(s, 125))
+            || self.query_rows.len() > 128
+            || self.query_rows.iter().any(|r| !plain(&r.key, 64) || !plain(&r.line, 125))
+            || (self.lines.is_empty() && self.query_rows.is_empty()) {
+            return Err("插件预览需要标题，最多 3 行说明以及 128 条本地索引项。".into());
+        }
+        Ok(())
+    }
+    fn resolve(&self, input: &str) -> Option<Self> {
+        let query = input.trim().chars().take(64).collect::<String>().to_lowercase();
+        let rows: Vec<String> = if query.is_empty() {
+            vec![]
+        } else {
+            self.query_rows.iter().filter(|r| r.key.to_lowercase().starts_with(&query))
+                .take(3).map(|r| r.line.clone()).collect()
+        };
+        let lines = if rows.is_empty() { self.lines.clone() } else { rows };
+        (!lines.is_empty()).then(|| Self { heading: self.heading.clone(), lines, query_rows: vec![] })
+    }
 }
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "Kind", rename_all_fields = "PascalCase", deny_unknown_fields)]
@@ -75,6 +120,7 @@ enum RunDef {
 #[derive(Clone, Debug)]
 pub enum Run {
     System,
+    ObjectDetails,
     Translation,
     Preset(Preset),
     Shortcut(Shortcut),
@@ -100,6 +146,7 @@ enum Rule {
     Url,
     Any,
     Featured,
+    Input(InputKind),
 }
 #[derive(Clone)]
 struct Entry {
@@ -108,6 +155,7 @@ struct Entry {
     title: String,
     surfaces: Vec<Surface>,
     rules: Vec<(Rule, Option<Vec<Surface>>)>,
+    preview: Option<InlinePreview>,
     run: Run,
 }
 #[derive(Clone, Debug)]
@@ -135,6 +183,8 @@ pub struct Match {
     pub plugin: String,
     pub score: i32,
     pub input: String,
+    pub preview: Option<InlinePreview>,
+    pub input_kind: InputKind,
     pub run: Run,
     pub surface: Surface,
 }
@@ -286,6 +336,16 @@ fn compile_rule(r: &RuleDef) -> Res<Rule> {
         }
         RuleKind::Url => Rule::Url,
         RuleKind::AnyText => Rule::Any,
+        RuleKind::NoInput | RuleKind::Image | RuleKind::Files => {
+            if r.value.is_some() || r.capture.is_some() {
+                return Err("对象匹配不接受文本表达式或捕获组。".into());
+            }
+            Rule::Input(match r.kind {
+                RuleKind::NoInput => InputKind::None,
+                RuleKind::Image => InputKind::Image,
+                _ => InputKind::FileList,
+            })
+        }
     };
 
     Ok(rule)
@@ -300,6 +360,7 @@ fn entry(a: &ActionDef, id: &str, root: &Path) -> Res<Entry> {
     {
         return Err("动作需要有效 ID、名称、入口和匹配规则。".into());
     }
+    if let Some(preview) = &a.preview { preview.validate()?; }
     let mut rules = vec![];
     for r in &a.matchers {
         let rule = compile_rule(r)?;
@@ -342,6 +403,7 @@ fn entry(a: &ActionDef, id: &str, root: &Path) -> Res<Entry> {
         title: a.title.clone(),
         surfaces: a.surfaces.clone(),
         rules,
+        preview: a.preview.clone(),
         run,
     })
 }
@@ -350,6 +412,9 @@ fn builtin_entry(plugin: &str, title: String, keyword: &str, run: Run, featured:
         (Rule::Keyword(keyword.into()), Some(vec![Surface::Launcher])),
         (Rule::Any, Some(vec![Surface::Selection])),
     ];
+    if matches!(&run, Run::Preset(p) if p.web_url.is_none()) {
+        rules.push((Rule::Any, Some(vec![Surface::Launcher])));
+    }
     if featured {
         rules.push((Rule::Featured, Some(vec![Surface::Launcher])));
     }
@@ -359,6 +424,7 @@ fn builtin_entry(plugin: &str, title: String, keyword: &str, run: Run, featured:
         title,
         surfaces: vec![Surface::Launcher, Surface::Selection],
         rules,
+        preview: None,
         run,
     }
 }
@@ -385,8 +451,20 @@ impl Registry {
             title: "系统资源速览".into(),
             surfaces: vec![Surface::Launcher],
             rules: vec![(Rule::Keyword("sys".into()), None), (Rule::Featured, None)],
+            preview: None,
             run: Run::System,
         });
+        for (id, title, kind) in [
+            ("core/object/image", "查看图片信息", InputKind::Image),
+            ("core/object/files", "查看文件清单", InputKind::FileList),
+        ] {
+            s.entries.push(Entry {
+                id: id.into(), plugin: String::new(), title: title.into(),
+                surfaces: vec![Surface::Launcher, Surface::Selection],
+                rules: vec![(Rule::Input(kind), None)], preview: None,
+                run: Run::ObjectDetails,
+            });
+        }
         if s.enabled(ANYWHERE) {
             s.entries.push(Entry {
                 id: "core/panel/translate".into(),
@@ -394,6 +472,7 @@ impl Registry {
                 title: format!("翻译 → {}", settings.target_language),
                 surfaces: vec![Surface::Selection],
                 rules: vec![(Rule::Any, None)],
+                preview: None,
                 run: Run::Translation,
             });
             for p in &settings.presets {
@@ -423,6 +502,10 @@ impl Registry {
                     item.rules.retain(|(r, _)| !matches!(r, Rule::Any));
                 }
                 for rule in v.matchers.iter().take(12) {
+                    if matches!(rule.kind, RuleKind::NoInput | RuleKind::Image | RuleKind::Files) {
+                        s.errors.push(format!("快捷指令 {}：对象规则只可用于插件清单。", v.name));
+                        continue;
+                    }
                     match compile_rule(rule) {
                         Ok(r) => item.rules.push((r, rule.surfaces.clone())),
                         Err(e) => s.errors.push(format!("快捷指令 {}：{e}", v.name)),
@@ -537,11 +620,15 @@ impl Registry {
     pub fn enabled(&self, id: &str) -> bool {
         self.packages.iter().any(|p| p.id == id && p.enabled)
     }
+    #[cfg(test)]
     pub fn query(&self, surface: Surface, text: &str, command_only: bool) -> Vec<Match> {
-        if text.len() > 64 * 1024 {
-            return vec![];
-        }
-        let t = text.trim();
+        let Ok(input) = (if text.trim().is_empty() { Ok(HostInput::None) } else { HostInput::text(text) })
+            else { return vec![]; };
+        self.query_input(surface, &input, command_only)
+    }
+    pub fn query_input(&self, surface: Surface, input: &HostInput, command_only: bool) -> Vec<Match> {
+        let kind = input.kind();
+        let t = input.as_text().unwrap_or("").trim();
         let (head, tail) = core::split_command(t);
         let mut result = vec![];
         for a in &self.entries {
@@ -586,7 +673,8 @@ impl Registry {
                         },
                         t,
                     )),
-                    Rule::Featured if t.is_empty() => {
+                    Rule::Input(k) if *k == kind => Some((105, "")),
+                    Rule::Featured if kind == InputKind::None => {
                         Some((if command_only { 65 } else { 30 }, ""))
                     }
                     _ => None,
@@ -613,6 +701,8 @@ impl Registry {
                     } else {
                         input.to_owned()
                     },
+                    preview: a.preview.as_ref().and_then(|p| p.resolve(if input.is_empty() { t } else { input })),
+                    input_kind: kind,
                     run: a.run.clone(),
                     surface,
                 });
@@ -650,9 +740,9 @@ mod tests {
     fn installed_plugin_is_disabled_and_only_matches_when_enabled() {
         let (p, r) = fixture();
         assert!(!r.enabled("example.url-inspect"));
-        assert!(r
+        assert!(!r
             .query(Surface::Launcher, "https://example.com", false)
-            .is_empty());
+            .iter().any(|m| m.plugin == "example.url-inspect"));
         std::fs::write(
             p.join("plugins-enabled.json"),
             r.toggled_json("example.url-inspect").unwrap(),
@@ -764,6 +854,34 @@ mod tests {
     }
 
     #[test]
+    fn typed_preview_filters_objects_without_running_plugins() {
+        use crate::host_input::{ImageFormat, ImageMetadata};
+        let parsed = super::manifest(r#"{
+            "ApiVersion":1,"Id":"example.image","Name":"示例","Version":"1.0.0",
+            "Actions":[{"Id":"inspect","Title":"图片检查","Surfaces":["Launcher","Selection"],
+              "Match":[{"Kind":"Image"}],"Preview":{"Heading":"图片","Lines":["离线展示尺寸"]},
+              "Run":{"Kind":"Process","Path":"fixture.exe"}}]
+        }"#).unwrap();
+        let mut registry = Registry::default();
+        registry.entries.push(entry(&parsed.actions[0], &parsed.id, Path::new(".")).unwrap());
+        let image = HostInput::image(ImageMetadata::new(16, 30, ImageFormat::Png).unwrap());
+        for surface in [Surface::Launcher, Surface::Selection] {
+            let found = registry.query_input(surface, &image, false);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].input_kind, InputKind::Image);
+            assert!(found[0].input.is_empty());
+            assert_eq!(found[0].preview.as_ref().unwrap().heading, "图片");
+            assert!(registry.query(surface, "hello", false).is_empty());
+            assert!(registry.query(surface, "", false).is_empty());
+        }
+        let preview: InlinePreview = serde_json::from_str(
+            r#"{"Heading":"Words","Lines":[],"QueryRows":[{"Key":"testing","Line":"testing: 检测"},{"Key":"score","Line":"score: 得分"}]}"#
+        ).unwrap();
+        assert!(preview.validate().is_ok());
+        assert_eq!(preview.resolve("TEST").unwrap().lines, vec!["testing: 检测"]);
+        assert!(preview.resolve("none").is_none());
+    }
+    #[test]
     fn legacy_adapters_share_search_and_selection() {
         let (p, r) = fixture();
         let first = r.query(Surface::Launcher, "rw   片段", false).remove(0);
@@ -859,7 +977,10 @@ mod tests {
     fn favorites_are_per_surface_and_never_show_an_unmatched_action() {
         let (root, r) = fixture();
         let mut pins = Pins::default();
-        let first = r.query(Surface::Launcher, "rw 内容", false).remove(0);
+        std::fs::write(root.join("plugins-enabled.json"), r.toggled_json("example.url-inspect").unwrap()).unwrap();
+        let r = Registry::load(&Settings::default(), &root, &root);
+        let first = r.query(Surface::Launcher, "https://example.com", false)
+            .into_iter().find(|m| m.plugin == "example.url-inspect").unwrap();
         assert!(pins.toggle(first.surface, &first.id));
         assert!(!pins.pinned(Surface::Selection, &first.id));
         assert_eq!(pins.adjust(&first), first.score + 12);

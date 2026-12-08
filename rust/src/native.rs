@@ -21,7 +21,8 @@ use windows::Win32::{
         COINIT_MULTITHREADED,
     },
     UI::Accessibility::{
-        CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern, UIA_TextPatternId,
+        CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
+        IUIAutomationTextRange, UIA_TextPatternId,
     },
 };
 use windows_sys::Win32::{
@@ -625,7 +626,81 @@ enum Selection {
     Unknown,
 }
 
-unsafe fn text_pattern_selection(el: &IUIAutomationElement) -> Selection {
+
+fn rect_covers_anchor(rect: &[f64], point: (i32, i32)) -> bool {
+    if rect.len() != 4 || !rect.iter().all(|n| n.is_finite()) || rect[2] <= 0.0 || rect[3] <= 0.0 {
+        return false;
+    }
+    let (x, y) = (f64::from(point.0), f64::from(point.1));
+    // The cursor often ends a few pixels outside the last glyph when dragged.
+    const PROXIMITY: f64 = 6.0;
+    x >= rect[0] - PROXIMITY && x <= rect[0] + rect[2] + PROXIMITY
+        && y >= rect[1] - PROXIMITY && y <= rect[1] + rect[3] + PROXIMITY
+}
+
+unsafe fn range_covers_anchor(range: &IUIAutomationTextRange, point: (i32, i32)) -> bool {
+    use windows::Win32::System::{
+        Com::SAFEARRAY,
+        Ole::{SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElemsize,
+             SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayGetVartype, SafeArrayUnaccessData},
+        Variant::VT_R8,
+    };
+    struct OwnedRects(*mut SAFEARRAY);
+    impl Drop for OwnedRects {
+        fn drop(&mut self) { unsafe { let _ = SafeArrayDestroy(self.0); } }
+    }
+    let Ok(raw) = range.GetBoundingRectangles() else { return false };
+    if raw.is_null() { return false; }
+    let _owned = OwnedRects(raw);
+    if SafeArrayGetDim(raw) != 1 || SafeArrayGetElemsize(raw) != 8 || SafeArrayGetVartype(raw).ok() != Some(VT_R8) {
+        return false;
+    }
+    let (Ok(low), Ok(high)) = (SafeArrayGetLBound(raw, 1), SafeArrayGetUBound(raw, 1))
+    else { return false; };
+    let count = i64::from(high) - i64::from(low) + 1;
+    if count < 4 || count > 8192 || count % 4 != 0 {
+        return false;
+    }
+    let mut data = null_mut();
+    if SafeArrayAccessData(raw, &mut data).is_err() {
+        return false;
+    }
+    let covers = if data.is_null() || (data as usize) % std::mem::align_of::<f64>() != 0 {
+        false
+    } else {
+        std::slice::from_raw_parts(data.cast::<f64>(), count as usize)
+            .chunks_exact(4)
+            .any(|rect| rect_covers_anchor(rect, point))
+    };
+    let _ = SafeArrayUnaccessData(raw);
+    covers
+}
+
+unsafe fn hovered_selection(
+    automation: &IUIAutomation,
+    source: HWND,
+    point: (i32, i32),
+) -> Option<Selection> {
+    let hit = WindowFromPoint(windows_sys::Win32::Foundation::POINT { x: point.0, y: point.1 });
+    if hit.is_null() || GetAncestor(hit, GA_ROOT) != source {
+        return None;
+    }
+    let hovered = automation.ElementFromPoint(windows::Win32::Foundation::POINT { x: point.0, y: point.1 }).ok()?;
+    if hovered.CurrentIsPassword().ok()?.as_bool() {
+        return Some(Selection::Password);
+    }
+    let under_pointer = text_pattern_selection(&hovered, Some(point));
+    if matches!(under_pointer, Selection::Found(_) | Selection::Password) {
+        Some(under_pointer)
+    } else {
+        bounded_ancestor_selection(automation, source, &hovered, Some(point))
+    }
+}
+
+unsafe fn text_pattern_selection(
+    el: &IUIAutomationElement,
+    anchor: Option<(i32, i32)>,
+) -> Selection {
     let Ok(pattern): Result<IUIAutomationTextPattern, _> = el.GetCurrentPatternAs(UIA_TextPatternId)
     else {
         return Selection::Unsupported;
@@ -636,6 +711,16 @@ unsafe fn text_pattern_selection(el: &IUIAutomationElement) -> Selection {
     let Ok(count) = ranges.Length() else {
         return Selection::Unknown;
     };
+    if let Some(point) = anchor {
+        // Read only a live selection at the cursor, not an unrelated selected
+        // range from a background or neighbouring document.
+        let hit = (0..count.min(64)).any(|i| {
+            ranges.GetElement(i).is_ok_and(|r| range_covers_anchor(&r, point))
+        });
+        if !hit {
+            return Selection::Unsupported;
+        }
+    }
     let mut text = String::new();
     for i in 0..count.min(64) {
         let limit = core::MAX_TEXT.saturating_sub(text.chars().count());
@@ -659,6 +744,7 @@ unsafe fn bounded_ancestor_selection(
     automation: &IUIAutomation,
     source: HWND,
     focused: &IUIAutomationElement,
+    anchor: Option<(i32, i32)>,
 ) -> Option<Selection> {
     let root = automation.ElementFromHandle(windows::Win32::Foundation::HWND(source)).ok()?;
     let walker = automation.ControlViewWalker().ok()?;
@@ -682,8 +768,10 @@ unsafe fn bounded_ancestor_selection(
         if parent.CurrentIsPassword().ok()?.as_bool() {
             return Some(Selection::Password);
         }
-        let selected = text_pattern_selection(&parent);
-        if !matches!(selected, Selection::Unsupported) {
+        let selected = text_pattern_selection(&parent, anchor);
+        if !matches!(selected, Selection::Unsupported)
+            && (anchor.is_none() || matches!(selected, Selection::Found(_) | Selection::Password))
+        {
             return Some(selected);
         }
         el = parent;
@@ -691,7 +779,7 @@ unsafe fn bounded_ancestor_selection(
     Some(Selection::Unsupported)
 }
 
-fn accessibility(source: HWND) -> Selection {
+fn accessibility(source: HWND, anchor: Option<(i32, i32)>) -> Selection {
     unsafe {
         if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
             return Selection::Unknown;
@@ -703,9 +791,19 @@ fn accessibility(source: HWND) -> Selection {
             if focused.CurrentIsPassword().ok()?.as_bool() {
                 return Some(Selection::Password);
             }
-            let mut selected = text_pattern_selection(&focused);
+            let mut selected = text_pattern_selection(&focused, None);
             if matches!(selected, Selection::Unsupported) {
-                selected = bounded_ancestor_selection(&u, source, &focused)?;
+                selected = bounded_ancestor_selection(&u, source, &focused, None)
+                    .unwrap_or(Selection::Unsupported);
+            }
+            if !matches!(selected, Selection::Found(_) | Selection::Password) {
+                if let Some(point) = anchor {
+                    if let Some(under_pointer) = hovered_selection(&u, source, point) {
+                        if matches!(under_pointer, Selection::Found(_) | Selection::Password) {
+                            selected = under_pointer;
+                        }
+                    }
+                }
             }
             if matches!(selected, Selection::Found(_)) {
                 let current = u.GetFocusedElement().ok()?;
@@ -809,7 +907,12 @@ fn send_copy_to_edit(hwnd: HWND) -> bool {
 }
 
 static UIA_BUSY: AtomicBool = AtomicBool::new(false);
-pub fn selection(source_id: usize, owner_id: usize, fallback: bool) -> Res<String> {
+pub fn selection(
+    source_id: usize,
+    owner_id: usize,
+    fallback: bool,
+    mouse_anchor: Option<(i32, i32)>,
+) -> Res<String> {
     let source = source_id as HWND;
     let owner = owner_id as HWND;
     if source.is_null() || source == owner {
@@ -831,7 +934,7 @@ pub fn selection(source_id: usize, owner_id: usize, fallback: bool) -> Res<Strin
         let source = source_id as HWND;
         let focused = focused_id as HWND;
         let result = if same_capture_focus(source, focused) {
-            let selected = accessibility(source);
+            let selected = accessibility(source, mouse_anchor);
             same_capture_focus(source, focused).then_some(selected)
         } else {
             None
@@ -842,7 +945,8 @@ pub fn selection(source_id: usize, owner_id: usize, fallback: bool) -> Res<Strin
         UIA_BUSY.store(false, Ordering::SeqCst);
         return Err("无法开始读取选区。可手动复制并粘贴。".into());
     }
-    let selected = match rx.recv_timeout(Duration::from_millis(430)) {
+    let deadline_ms = if mouse_anchor.is_some() { 650 } else { 430 };
+    let selected = match rx.recv_timeout(Duration::from_millis(deadline_ms)) {
         Ok(Some(selected)) => selected,
         Ok(None) => return Err("读取过程中前台窗口或输入位置已改变。".into()),
         Err(_) => Selection::Unknown,
@@ -1124,6 +1228,14 @@ mod plugin_window_tests {
 mod selection_tests {
     use super::*;
     use windows_sys::Win32::UI::Controls::EM_SETSEL;
+
+    #[test]
+    fn rejects_off_anchor_empty_and_invalid_rectangles() {
+        assert!(rect_covers_anchor(&[10.0, 20.0, 60.0, 15.0], (69, 27)));
+        assert!(!rect_covers_anchor(&[10.0, 20.0, 60.0, 15.0], (90, 27)));
+        assert!(!rect_covers_anchor(&[10.0, 20.0, 0.0, 15.0], (10, 27)));
+        assert!(!rect_covers_anchor(&[f64::NAN, 20.0, 60.0, 15.0], (30, 27)));
+    }
 
     #[test]
     fn verifies_a_native_edit_range_without_changing_the_clipboard() {

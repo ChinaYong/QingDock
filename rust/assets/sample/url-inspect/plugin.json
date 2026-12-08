@@ -14,6 +14,10 @@
         {"Kind":"Url"},
         {"Kind":"Regex","Value":"(?i)^(?:链接|link)[:：]\\s*(https?://\\S+)\\s*$","Capture":1}
       ],
+      "Preview": {
+        "Heading": "网址拆解",
+        "Lines": ["在本地查看主机、路径和查询参数。", "不会打开网站或联网。"]
+      },
       "Run": {"Kind":"Process","Path":"url-inspect.exe"}
     }
   ]

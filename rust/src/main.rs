@@ -21,6 +21,14 @@ mod core;
 mod geometry;
 #[cfg(any(windows, test))]
 mod gesture;
+#[cfg(any(windows, test))]
+mod host_input;
+#[cfg(any(windows, test))]
+mod local_launch;
+#[cfg(any(windows, test))]
+mod host_clipboard;
+#[cfg(windows)]
+mod explorer_selection;
 #[cfg(windows)]
 mod hotkeys;
 #[cfg(windows)]

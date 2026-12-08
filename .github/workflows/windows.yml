@@ -25,7 +25,7 @@ jobs:
           $env:QINGDOCK_CI_CAPTURE = Join-Path $PWD 'dist/QingDock-launcher-fixture.bmp'
           $path = 'rust/target/release/qingdock.exe'
           $p = Start-Process $path -ArgumentList '--smoke-test' -PassThru
-          if (-not $p.WaitForExit(25000)) {
+          if (-not $p.WaitForExit(45000)) {
             Stop-Process -Id $p.Id -Force
             throw 'QingDock smoke test timed out'
           }
@@ -72,7 +72,7 @@ jobs:
           Copy-Item rust/target/release/qingdock.exe dist/QingDock/QingDock.exe
           Copy-Item src/QingDock/qingdock.ico,README.md dist/QingDock/
           Copy-Item examples/read-selection.ps1 dist/QingDock/examples/
-          Copy-Item docs/plugin-api.md,docs/acceptance-utools.md,docs/third-party-pinyin.txt dist/QingDock/docs/
+          Copy-Item docs/plugin-api.md,docs/acceptance-utools.md,docs/acceptance-refactor.md,docs/third-party-pinyin.txt dist/QingDock/docs/
           Copy-Item tools/Measure-Launcher.ps1 dist/QingDock/tools/
           Copy-Item rust/assets/sample/url-inspect/plugin.json,rust/target/release/examples/url-inspect.exe dist/QingDock/bundled-plugins/url-inspect/
           New-Item -ItemType File -Path dist/QingDock/portable.flag
@@ -89,6 +89,7 @@ jobs:
             dist/QingDock-settings-fixture.bmp
             dist/QingDock-selection-fixture.bmp
             dist/QingDock-no-selection-fixture.bmp
+            dist/QingDock-object-fixture.bmp
             dist/QingDock-smoke.log
   release:
     if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted }}

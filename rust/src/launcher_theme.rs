@@ -82,7 +82,7 @@ mod win {
         System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
         UI::{
             Accessibility::{HIGHCONTRASTW, HCF_HIGHCONTRASTON},
-            Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_FOCUS, ODS_SELECTED},
+            Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED},
             HiDpi::GetDpiForWindow,
             WindowsAndMessaging::*,
         },
@@ -125,7 +125,7 @@ mod win {
         status != 0 || light != 0
     }
 
-    pub fn enable(hwnd: HWND, requested: bool, choice: ThemeChoice) {
+    fn resolved(requested: bool, choice: ThemeChoice) -> Option<Palette> {
         let high = requested && unsafe {
             let mut contrast = HIGHCONTRASTW {
                 cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
@@ -139,7 +139,16 @@ mod win {
             ) != 0 && contrast.dwFlags & HCF_HIGHCONTRASTON != 0
         };
         let light = requested && !high && choice == ThemeChoice::System && system_prefers_light();
-        let next = resolve_palette(requested, choice, high, light);
+        resolve_palette(requested, choice, high, light)
+    }
+    /// Use the same literal tokens for embedded surfaces without mutating the
+    /// launcher's palette or window chrome.
+    pub fn controls_palette(choice: ThemeChoice) -> Option<Palette> {
+        resolved(true, choice)
+    }
+
+    pub fn enable(hwnd: HWND, requested: bool, choice: ThemeChoice) {
+        let next = resolved(requested, choice);
         if ACTIVE.with(|active| active.replace(next)) == next {
             return;
         }
@@ -216,6 +225,12 @@ mod win {
     }
 
     pub unsafe fn draw(owner: HWND, item: &DRAWITEMSTRUCT, menu: bool) {
+        draw_palette(owner, item, menu, palette());
+    }
+
+    pub unsafe fn draw_palette(
+        owner: HWND, item: &DRAWITEMSTRUCT, menu: bool, palette: Option<Palette>,
+    ) {
         let dc = item.hDC;
         let saved = SaveDC(dc);
         if saved == 0 { return; }
@@ -224,7 +239,6 @@ mod win {
         IntersectClipRect(dc, rc.left, rc.top, rc.right, rc.bottom);
         let dpi = GetDpiForWindow(owner).max(96) as i32;
         let px = |n: i32| n * dpi / 96;
-        let palette = palette();
         let selected = item.itemState & ODS_SELECTED != 0;
         let focused = item.itemState & ODS_FOCUS != 0;
         let text_color = match palette {
@@ -279,6 +293,53 @@ mod win {
                     DrawFocusRect(dc, &focus);
                 }
             }
+        }
+        RestoreDC(dc, saved);
+    }
+
+    /// Native Button HWNDs keep their keyboard/notification behavior; only
+    /// the paint is replaced, including a system-color fallback.
+    pub unsafe fn draw_settings_button(
+        owner: HWND, item: &DRAWITEMSTRUCT, p: Option<Palette>, primary: bool,
+    ) {
+        let dc = item.hDC;
+        let saved = SaveDC(dc);
+        if saved == 0 { return; }
+        let rc = item.rcItem;
+        let px = |n: i32| n * GetDpiForWindow(owner).max(96) as i32 / 96;
+        let pressed = item.itemState & ODS_SELECTED != 0;
+        let focused = item.itemState & ODS_FOCUS != 0;
+        let disabled = item.itemState & ODS_DISABLED != 0;
+        let text_color = if let Some(p) = p {
+            fill(dc, &rc, p.background);
+            let mut outer = rc;
+            InflateRect(&mut outer, -1, -1);
+            rounded(dc, &outer, px(8), if focused || primary { p.accent } else { p.outline });
+            InflateRect(&mut outer, -1, -1);
+            rounded(dc, &outer, px(7), if pressed || primary { p.selection } else { p.surface });
+            if disabled { p.muted } else { p.text }
+        } else {
+            let mut frame = rc;
+            let mut flags = DFCS_BUTTONPUSH;
+            if pressed { flags |= DFCS_PUSHED; }
+            if disabled { flags |= DFCS_INACTIVE; }
+            DrawFrameControl(dc, &mut frame, DFC_BUTTON, flags);
+            GetSysColor(if disabled { COLOR_GRAYTEXT } else { COLOR_BTNTEXT })
+        };
+        let f = SendMessageW(item.hwndItem, WM_GETFONT, 0, 0);
+        if f != 0 { SelectObject(dc, f as _); }
+        let mut text = [0u16; 64];
+        let n = GetWindowTextW(item.hwndItem, text.as_mut_ptr(), text.len() as i32);
+        let mut label = rc;
+        InflateRect(&mut label, -px(4), 0);
+        SetTextColor(dc, text_color);
+        SetBkMode(dc, TRANSPARENT as i32);
+        DrawTextW(dc, text.as_ptr(), n, &mut label,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if p.is_none() && focused {
+            let mut focus = rc;
+            InflateRect(&mut focus, -px(4), -px(4));
+            DrawFocusRect(dc, &focus);
         }
         RestoreDC(dc, saved);
     }

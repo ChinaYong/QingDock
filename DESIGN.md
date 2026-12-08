@@ -37,3 +37,10 @@ the distinct blue-gray QingDock palette and the native Rust shell, without a web
 Workflow references: [Better Design](https://github.com/Moddingflow/better-design)
 for the design contract and real-window validation; [Windows Native](https://github.com/Destro01400/windows-native)
 for semantic tokens, DPI, native control behavior and profiling discipline.
+
+## 2026-12-08 workflow refactor
+
+- 键盘入口按图 1 和图 2 把输入框置顶，配置入口固定在右侧；输入类型决定候选。空白界面仍遵循「只保留最近使用」。有匹配的插件预览时，候选下方留出 116 DIP，内容限纯文本和一个明确动作；没有预览则让出空间。颜色使用现有轻坞语义色，不复制 uTools 品牌或依赖。
+- 鼠标入口保持指针旁小窗。选区匹配与视图渲染分开；有对象时显示对应动作，无对象时显示固定入口。侧键、热键及鼠标长按时长保留原设。窗口唤醒和文本取得分别验证，真实鼠标设备与跨应用场景人工复验。
+- 依图 3–8，在同一宿主中管理偏好、模型、预设、指令、本地启动与插件。640 DIP 起固定分类；窄窗切换原生选择框。页脚保存与取消统一；配置不带账号、商店或团队。使用暗、亮、系统以及 Windows 高对比语义色。路径/接口用水平滚动单行编辑，长提示与逐行参数使用多行，密钥遮蔽。
+- 本轮明确不使用 Electron/WebView2、不后台运行每个插件，也不重扫磁盘。对照 Better Design 的入口—操作—反馈—恢复流程与 Windows Native 的键盘、焦点和 DPI 检查；100% CI 截图不是多倍率和物理鼠标验收。

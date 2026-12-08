@@ -1,7 +1,8 @@
 use crate::{
     core::{self, Preset, Provider, Res, Settings, Shortcut},
     credentials::{self, Changes},
-    launcher_theme::ThemeChoice,
+    launcher_theme::{self, Palette, ThemeChoice},
+    local_launch::{LocalLaunchEntries, LocalLaunchEntry, MAX_LOCAL_ENTRIES},
     native::wide,
     result_layout::ResultLayout,
     search::ShuangpinScheme,
@@ -19,7 +20,8 @@ use windows_sys::Win32::UI::Input::Ime::{
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Gdi::{
-        CreateFontW, DeleteObject, GetSysColorBrush, COLOR_WINDOW, DEFAULT_CHARSET,
+        CreateFontW, CreateSolidBrush, DeleteObject, FillRect, GetSysColorBrush,
+        SetBkColor, SetTextColor, COLOR_WINDOW, DEFAULT_CHARSET, HBRUSH, HDC,
     },
     System::LibraryLoader::GetModuleHandleW,
     UI::{
@@ -29,7 +31,7 @@ use windows_sys::Win32::{
                 OFN_PATHMUSTEXIST, OPENFILENAMEW,
             },
             BST_CHECKED, EM_EMPTYUNDOBUFFER, EM_GETPASSWORDCHAR, EM_GETSEL, EM_LIMITTEXT,
-            EM_SETSEL,
+            DRAWITEMSTRUCT, EM_SETSEL, MEASUREITEMSTRUCT,
         },
         HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::{
@@ -49,6 +51,11 @@ const CANCEL: u16 = 105;
 const BROWSE: u16 = 106;
 const SCRIPT_EDITOR: u16 = 107;
 const PASSWORD: u16 = 108;
+const CAT_RAIL: u16 = 109;
+const RAIL_AT: i32 = 640;
+const EDGE: i32 = 16;
+const RAIL_WIDTH: i32 = 148;
+const NAV_ROW_HEIGHT: i32 = 36;
 const PASSWORD_FIELD: usize = 3;
 const ENV_FIELD: usize = 4;
 const REMOVE_PASSWORD_FIELD: usize = 5;
@@ -77,17 +84,19 @@ enum Mode {
     Commands,
     Providers,
     Appearance,
+    LocalLaunch,
 }
 impl Mode {
-    const ALL: [Mode; 5] = [
+    const ALL: [Mode; 6] = [
         Self::General,
         Self::Agents,
         Self::Commands,
         Self::Providers,
         Self::Appearance,
+        Self::LocalLaunch,
     ];
     fn has_items(self) -> bool {
-        matches!(self, Self::Agents | Self::Commands | Self::Providers)
+        matches!(self, Self::Agents | Self::Commands | Self::Providers | Self::LocalLaunch)
     }
     fn label(self) -> &'static str {
         match self {
@@ -96,11 +105,21 @@ impl Mode {
             Self::Commands => "快捷指令",
             Self::Providers => "模型连接",
             Self::Appearance => "外观与搜索",
+            Self::LocalLaunch => "本地启动",
+        }
+    }
+    fn empty(self) -> &'static str {
+        match self {
+            Self::Agents => "还没有预设。点「添加」创建一个。",
+            Self::Commands => "还没有快捷指令。点「添加」配置一个。",
+            Self::Providers => "还没有模型连接。点「添加」配置一个。",
+            Self::LocalLaunch => "暂无自定义入口。点「添加」，输入名称和本地路径。",
+            _ => "",
         }
     }
     fn hint(self) -> &'static str {
         match self {
-            Self::General => "改动在点「保存」后生效。侧键可选 Back、Forward 或 Off。",
+            Self::General => "侧键可选 Back、Forward 或 Off。改动保存后生效。",
             Self::Agents => {
                 "「关键字 + 文字」会运行该预设。网页地址有值时，打开官网并复制文字，不直接发送。"
             }
@@ -108,7 +127,8 @@ impl Mode {
                 "现有文件，不提权。参数一行一个；匹配项可识别纯网址或正则，不把文本拼进代码。"
             }
             Self::Providers => "密钥保存在当前 Windows 用户的凭据管理器。接口地址变更后请重新填写密钥。",
-            Self::Appearance => "保存后立即生效，无须手动重载。全拼和首字母搜索始终可用。",
+            Self::Appearance => "全拼和首字母始终可用。保存后无须手动重载。",
+            Self::LocalLaunch => "把程序、文件或文件夹加入搜索，保存后生效。",
         }
     }
 }
@@ -192,6 +212,9 @@ fn fields(m: Mode) -> &'static [Field] {
                 ]
             }
         }
+        Mode::LocalLaunch => {
+            const { &[field("显示名称"), field("本地绝对路径")] }
+        }
         Mode::Providers => {
             const {
                 &[
@@ -212,8 +235,85 @@ enum Event {
     Close,
     Resize,
 }
-thread_local! {static EVENTS:RefCell<Vec<Event>>=const{RefCell::new(Vec::new())};}
+struct Chrome {
+    window: HWND,
+    hint: HWND,
+    empty: HWND,
+    error: HWND,
+    palette: Palette,
+    background: HBRUSH,
+    inset: HBRUSH,
+}
+impl Drop for Chrome {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.background.is_null() { DeleteObject(self.background); }
+            if !self.inset.is_null() { DeleteObject(self.inset); }
+        }
+    }
+}
+thread_local! {
+    static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+    // The launcher has at most one Settings panel.
+    static CHROME: RefCell<Option<Chrome>> = const { RefCell::new(None) };
+}
+fn chrome_palette(h: HWND) -> Option<Palette> {
+    CHROME.with(|state| {
+        state.borrow().as_ref().filter(|c| c.window == h).map(|c| c.palette)
+    })
+}
+unsafe fn paint(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
+    if w == 0 { return None; }
+    let dc = w as HDC;
+    CHROME.with(|state| {
+        let state = state.borrow();
+        let theme = state.as_ref().filter(|c| c.window == h)?;
+        if m == WM_ERASEBKGND {
+            let mut rect: RECT = std::mem::zeroed();
+            GetClientRect(h, &mut rect);
+            FillRect(dc, &rect, theme.background);
+            return Some(1);
+        }
+        let field = l as HWND;
+        let inset = matches!(m, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX);
+        let p = theme.palette;
+        let foreground = if field == theme.error {
+            p.accent
+        } else if field == theme.hint || field == theme.empty {
+            p.muted
+        } else {
+            p.text
+        };
+        SetTextColor(dc, foreground);
+        SetBkColor(dc, if inset { p.surface } else { p.background });
+        Some((if inset { theme.inset } else { theme.background }) as LRESULT)
+    })
+}
 unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match m {
+        WM_MEASUREITEM if w == CAT_RAIL as usize && l != 0 => {
+            let item = &mut *(l as *mut MEASUREITEMSTRUCT);
+            item.itemHeight = NAV_ROW_HEIGHT as u32 * GetDpiForWindow(h).max(96) / 96;
+            return 1;
+        }
+        WM_DRAWITEM if w == CAT_RAIL as usize && l != 0 => {
+            launcher_theme::draw_palette(
+                h, &*(l as *const DRAWITEMSTRUCT), false, chrome_palette(h),
+            );
+            return 1;
+        }
+        WM_DRAWITEM if l != 0 && matches!(w as u16, ADD | REMOVE | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR) => {
+            launcher_theme::draw_settings_button(
+                h, &*(l as *const DRAWITEMSTRUCT), chrome_palette(h), w == SAVE as usize,
+            );
+            return 1;
+        }
+        WM_ERASEBKGND | WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT |
+        WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN => {
+            if let Some(result) = paint(h, m, w, l) { return result; }
+        }
+        _ => {}
+    }
     let event = match m {
         WM_COMMAND => Event::Command(w as u16, (w >> 16) as u16),
         WM_CLOSE => Event::Close,
@@ -288,8 +388,14 @@ pub struct SettingsDraft {
 struct Editor {
     h: HWND,
     font: *mut std::ffi::c_void,
+    title_font: *mut std::ffi::c_void,
     font_height: i32,
+    applied_theme: ThemeChoice,
     cat: HWND,
+    rail: HWND,
+    rail_mode: bool,
+    heading: HWND,
+    empty: HWND,
     list: HWND,
     hint: HWND,
     err: HWND,
@@ -306,22 +412,29 @@ struct Editor {
     exe_dir: PathBuf,
     labels: [HWND; FIELD_COUNT],
     texts: [HWND; FIELD_COUNT],
+    paragraphs: [HWND; 2],
     checks: [HWND; FIELD_COUNT],
     appearance: [HWND; 3],
     appearance_labels: [HWND; 3],
     general: Settings,
     mode: Mode,
     index: Option<usize>,
+    local_new: bool,
     accept: bool,
     done: bool,
 }
 impl Drop for Editor {
     fn drop(&mut self) {
         unsafe {
+            // Keep paint brushes alive until Win32 destroys all child HWNDs.
             DestroyWindow(self.h);
-            if !self.font.is_null() {
-                DeleteObject(self.font);
-            }
+            CHROME.with(|c| {
+                if c.borrow().as_ref().is_some_and(|p| p.window == self.h) {
+                    *c.borrow_mut() = None;
+                }
+            });
+            if !self.font.is_null() { DeleteObject(self.font); }
+            if !self.title_font.is_null() { DeleteObject(self.title_font); }
         }
     }
 }
@@ -372,6 +485,13 @@ impl Editor {
             0,
             CAT,
         );
+        let rail = win(
+            h, "ListBox", "设置类别",
+            WS_TABSTOP | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS) as u32,
+            0, CAT_RAIL,
+        );
+        let heading = win(h, "Static", "", 0, 0, 0);
+        let empty = win(h, "Static", "", 0, 0, 0);
         let list = win(
             h,
             "ListBox",
@@ -382,22 +502,28 @@ impl Editor {
         );
         let hint = win(h, "Static", "", WS_VISIBLE, 0, 0);
         let err = win(h, "Static", "", WS_VISIBLE, 0, 0);
-        let add = win(h, "Button", "添加", WS_VISIBLE | WS_TABSTOP, 0, ADD);
-        let remove = win(h, "Button", "移除", WS_VISIBLE | WS_TABSTOP, 0, REMOVE);
-        let save = win(h, "Button", "保存", WS_VISIBLE | WS_TABSTOP, 0, SAVE);
-        let cancel = win(h, "Button", "取消", WS_VISIBLE | WS_TABSTOP, 0, CANCEL);
-        let browse = win(h, "Button", "浏览…", WS_TABSTOP, 0, BROWSE);
-        let script_editor = win(h, "Button", "写脚本…", WS_TABSTOP, 0, SCRIPT_EDITOR);
+        let add = win(h, "Button", "添加", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, ADD);
+        let remove = win(h, "Button", "移除", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, REMOVE);
+        let save = win(h, "Button", "保存", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, SAVE);
+        let cancel = win(h, "Button", "取消", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, CANCEL);
+        let browse = win(h, "Button", "浏览…", WS_TABSTOP | BS_OWNERDRAW as u32, 0, BROWSE);
+        let script_editor = win(h, "Button", "写脚本…", WS_TABSTOP | BS_OWNERDRAW as u32, 0, SCRIPT_EDITOR);
         let labels = std::array::from_fn(|_| win(h, "Static", "", 0, 0, 0));
-        // Each editor is multiline to support font-sized paragraphs; dimensions control how much is shown.
+        // Most fields are single-line and scroll horizontally rather than
+        // wrapping a path, endpoint or keyword into a one-row viewport.
         let texts = std::array::from_fn(|i| {
             win(
                 h,
                 "Edit",
                 "",
+                WS_TABSTOP | ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, 200 + i as u16,
+            )
+        });
+        let paragraphs = std::array::from_fn(|i| {
+            win(
+                h, "Edit", "",
                 WS_TABSTOP | WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
-                WS_EX_CLIENTEDGE,
-                200 + i as u16,
+                WS_EX_CLIENTEDGE, 260 + i as u16,
             )
         });
         // ES_PASSWORD is only supported by single-line Edit controls.
@@ -436,10 +562,11 @@ impl Editor {
         });
         let appearance_labels = appearance_fields.map(|(label, _)| label);
         let appearance = appearance_fields.map(|(_, combo)| combo);
-        if [cat, list, hint, err, add, remove, save, cancel, browse, password]
+        if [cat, rail, heading, empty, list, hint, err, add, remove, save, cancel, browse, script_editor, password]
             .into_iter()
             .chain(labels)
             .chain(texts)
+            .chain(paragraphs)
             .chain(checks)
             .chain(appearance)
             .chain(appearance_labels)
@@ -451,8 +578,14 @@ impl Editor {
         let mut editor = Self {
             h,
             font: null_mut(),
+            title_font: null_mut(),
             font_height: 0,
+            applied_theme: current.ui_theme,
             cat,
+            rail,
+            rail_mode: false,
+            heading,
+            empty,
             list,
             hint,
             err,
@@ -473,19 +606,23 @@ impl Editor {
             exe_dir: exe_dir.into(),
             labels,
             texts,
+            paragraphs,
             checks,
             appearance,
             appearance_labels,
             general: current.clone(),
             mode: Mode::General,
             index: None,
+            local_new: false,
             accept: false,
             done: false,
         };
         for m in Mode::ALL {
-            msg(cat, CB_ADDSTRING, 0, wide(m.label()).as_ptr() as isize);
+            let label = wide(m.label());
+            msg(cat, CB_ADDSTRING, 0, label.as_ptr() as isize);
+            msg(rail, LB_ADDSTRING, 0, label.as_ptr() as isize);
         }
-        msg(cat, CB_SETCURSEL, 0, 0);
+        editor.select_category(0);
         fn add_choices<T>(h: HWND, choices: &[(T, &str)]) {
             for &(_, label) in choices {
                 msg(h, CB_ADDSTRING, 0, wide(label).as_ptr() as isize);
@@ -498,7 +635,47 @@ impl Editor {
         editor.fill();
         Ok(editor)
     }
+    fn select_category(&self, index: usize) {
+        msg(self.cat, CB_SETCURSEL, index, 0);
+        msg(self.rail, LB_SETCURSEL, index, 0);
+    }
+    fn category(&self) -> HWND {
+        if self.rail_mode { self.rail } else { self.cat }
+    }
+    fn paragraph(&self, i: usize) -> Option<usize> {
+        match (self.mode, i) {
+            (Mode::Agents, 4) => Some(0),
+            (Mode::Commands, 3) => Some(1),
+            _ => None,
+        }
+    }
+    fn text_at(&self, i: usize) -> HWND {
+        self.paragraph(i).map(|j| self.paragraphs[j]).unwrap_or(self.texts[i])
+    }
+    fn update_chrome(&self) {
+        let next = launcher_theme::controls_palette(self.applied_theme);
+        let changed = CHROME.with(|state| {
+            let mut state = state.borrow_mut();
+            if state.as_ref().filter(|p| p.window == self.h).map(|p| p.palette) == next {
+                return false;
+            }
+            *state = next.and_then(|palette| {
+                let c = unsafe {
+                    Chrome {
+                        window: self.h, hint: self.hint,
+                        empty: self.empty, error: self.err, palette,
+                        background: CreateSolidBrush(palette.background),
+                        inset: CreateSolidBrush(palette.surface),
+                    }
+                };
+                (!c.background.is_null() && !c.inset.is_null()).then_some(c)
+            });
+            true
+        });
+        if changed { launcher_theme::invalidate(self.h); }
+    }
     fn layout(&mut self) {
+        self.update_chrome();
         unsafe {
             let dpi = GetDpiForWindow(self.h).max(96) as i32;
             let px = |x: i32| x * dpi / 96;
@@ -506,7 +683,10 @@ impl Editor {
             GetClientRect(self.h, &mut client);
             let w = client.right * 96 / dpi;
             let h = client.bottom * 96 / dpi;
-            let compact = w < 630 || h < 510;
+            let rail_mode = w >= RAIL_AT;
+            let old_navigation = self.category();
+            self.rail_mode = rail_mode;
+            let compact = w < 620 || h < 510;
             let short = h < 388;
             let font_height = px(if compact { 13 } else { 15 });
             if self.font.is_null() || self.font_height != font_height {
@@ -533,6 +713,8 @@ impl Editor {
                 }
                 for h in [
                     self.cat,
+                    self.rail,
+                    self.empty,
                     self.list,
                     self.hint,
                     self.err,
@@ -547,65 +729,58 @@ impl Editor {
                 .into_iter()
                 .chain(self.labels)
                 .chain(self.texts)
+                .chain(self.paragraphs)
                 .chain(self.checks)
                 .chain(self.appearance)
                 .chain(self.appearance_labels)
                 {
                     msg(h, WM_SETFONT, self.font as usize, 1);
                 }
-                if !prior.is_null() && prior != self.font {
-                    DeleteObject(prior);
+                let title_font = CreateFontW(
+                    -px(20), 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET as u32,
+                    0, 0, 5, 0, wide("Microsoft YaHei UI").as_ptr(),
+                );
+                if !title_font.is_null() {
+                    msg(self.heading, WM_SETFONT, title_font as usize, 1);
+                    if !self.title_font.is_null() { DeleteObject(self.title_font); }
+                    self.title_font = title_font;
+                } else {
+                    msg(self.heading, WM_SETFONT, self.font as usize, 1);
                 }
+                if !prior.is_null() && prior != self.font { DeleteObject(prior); }
             }
             let m = self.mode;
-            let left = if !m.has_items() {
-                14
-            } else if compact {
-                122
-            } else {
-                180
-            };
-            let tag = if compact { 124 } else { 155 };
-            let form_top = if short {
-                66
-            } else if compact {
-                73
-            } else {
-                100
-            };
-            let action_y = if compact { h - 91 } else { h - 119 };
-            let err_y = if compact { h - 61 } else { h - 82 };
-            let inline_script = w - left - tag >= 300;
+            let content = if rail_mode { EDGE + RAIL_WIDTH + EDGE } else { EDGE };
+            let collection = if !m.has_items() { 0 } else if rail_mode { 128 } else if compact { 104 } else { 144 };
+            let left = content + collection + if collection == 0 { 0 } else { 8 };
+            let tag = if compact { 124 } else { 144 };
+            let form_top = if short { 66 } else if compact { 76 } else { 88 };
+            let action_y = if compact { h - 92 } else { h - 112 };
+            let err_y = if compact { h - 64 } else { h - 76 };
+            let inline_script = w - left - tag >= 328;
             let rect = |hw: HWND, x: i32, y: i32, ww: i32, hh: i32| {
                 MoveWindow(hw, px(x), px(y), px(ww.max(1)), px(hh.max(1)), 1)
             };
-            rect(self.cat, 14, 12, w - 28, 200);
-            rect(
-                self.hint,
-                14,
-                if compact { 43 } else { 52 },
-                w - 28,
-                if short {
-                    22
-                } else if compact {
-                    29
-                } else {
-                    48
-                },
-            );
-            rect(
-                self.list,
-                14,
-                form_top + 1,
-                left - 20,
-                action_y - form_top - 6,
-            );
-            let add_width = ((left - 28) / 2).max(28);
-            rect(self.add, 14, action_y, add_width, 27);
-            rect(self.remove, 20 + add_width, action_y, add_width, 27);
-            rect(self.err, 14, err_y, w - 28, if compact { 23 } else { 44 });
-            rect(self.save, w - 172, h - 38, 72, 28);
-            rect(self.cancel, w - 92, h - 38, 72, 28);
+            rect(self.cat, EDGE, 12, w - EDGE * 2, 200);
+            rect(self.rail, EDGE, 12, RAIL_WIDTH, NAV_ROW_HEIGHT * Mode::ALL.len() as i32 + 2);
+            msg(self.rail, LB_SETITEMHEIGHT, 0, px(NAV_ROW_HEIGHT) as isize);
+            rect(self.heading, content, 12, w - content - EDGE, 26);
+            rect(self.hint, content, 42, w - content - EDGE, if short { 22 } else { 32 });
+            rect(self.list, content, form_top, collection, action_y - form_top - 8);
+            let add_width = ((collection - 6) / 2).max(28);
+            rect(self.add, content, action_y, add_width, 28);
+            rect(self.remove, content + add_width + 6, action_y, add_width, 28);
+            rect(self.empty, left, form_top + 4, w - left - EDGE, 46);
+            rect(self.err, content, err_y, w - content - EDGE, if compact { 24 } else { 36 });
+            rect(self.save, w - 176, h - 40, 76, 28);
+            rect(self.cancel, w - 92, h - 40, 76, 28);
+            let nav_focused = GetFocus() == old_navigation;
+            show(self.cat, !rail_mode);
+            show(self.rail, rail_mode);
+            show(self.heading, rail_mode);
+            if nav_focused && old_navigation != self.category() {
+                SetFocus(self.category());
+            }
             let mut y = form_top;
             let gap = if compact {
                 2
@@ -617,6 +792,11 @@ impl Editor {
                 9
             };
             show(self.password, m == Mode::Providers && self.index.is_some());
+            show(self.empty, m.has_items() && self.index.is_none());
+            for (j, paragraph) in self.paragraphs.into_iter().enumerate() {
+                show(paragraph, self.index.is_some()
+                    && matches!((m, j), (Mode::Agents, 0) | (Mode::Commands, 1)));
+            }
             for h in self.appearance.into_iter().chain(self.appearance_labels) {
                 show(h, m == Mode::Appearance);
             }
@@ -631,7 +811,8 @@ impl Editor {
                 );
                 show(
                     self.texts[i],
-                    m != Mode::Appearance && !is_password && f.is_some_and(|f| !f.check),
+                    m != Mode::Appearance && !is_password && self.paragraph(i).is_none()
+                        && f.is_some_and(|f| !f.check),
                 );
                 show(self.checks[i], f.is_some_and(|f| f.check));
                 if let Some(f) = f {
@@ -674,7 +855,7 @@ impl Editor {
                             } else if is_password {
                                 self.password
                             } else {
-                                self.texts[i]
+                                self.text_at(i)
                             },
                             left + tag,
                             y,
@@ -706,7 +887,9 @@ impl Editor {
         put(self.password, "");
         msg(self.password, EM_EMPTYUNDOBUFFER, 0, 0);
         self.flag(REMOVE_PASSWORD_FIELD, false);
+        put(self.heading, self.mode.label());
         put(self.hint, self.mode.hint());
+        put(self.empty, self.mode.empty());
         msg(self.list, LB_RESETCONTENT, 0, 0);
         let options: Vec<String> = match self.mode {
             Mode::General | Mode::Appearance => vec![],
@@ -728,6 +911,12 @@ impl Editor {
                 .iter()
                 .map(|v| v.id.clone())
                 .collect(),
+            Mode::LocalLaunch => {
+                let mut labels: Vec<_> = self.general.local_launch.as_slice().iter()
+                    .map(|entry| entry.label().to_owned()).collect();
+                if self.local_new { labels.push("新入口（未保存）".into()); }
+                labels
+            }
         };
         for x in &options {
             msg(self.list, LB_ADDSTRING, 0, wide(x).as_ptr() as isize);
@@ -740,7 +929,24 @@ impl Editor {
         if let Some(i) = self.index {
             msg(self.list, LB_SETCURSEL, i, 0);
         }
+        // Win32 edit handles are shared by all modes. Clear unrelated cues
+        // on mode switches so a local path example never appears in an AI form.
+        let cues = if self.mode == Mode::LocalLaunch {
+            ["例如：我的编辑器", r"例如：D:\Apps\Editor.exe"]
+        } else {
+            ["", ""]
+        };
+        for (i, cue) in cues.into_iter().enumerate() {
+            msg(self.texts[i], 0x1501, 0, wide(cue).as_ptr() as isize);
+        }
         match (self.mode, self.index) {
+            (Mode::LocalLaunch, Some(i)) => {
+                if let Some(entry) = self.general.local_launch.as_slice().get(i) {
+                    self.values(&[entry.label().into(), entry.path().to_string_lossy().into_owned()]);
+                } else {
+                    self.values(&[String::new(), String::new()]);
+                }
+            }
             (Mode::Appearance, _) => {
                 select_choice(self.appearance[0], &THEME_CHOICES, &self.general.ui_theme);
                 select_choice(self.appearance[1], &LAYOUT_CHOICES, &self.general.result_layout);
@@ -812,7 +1018,7 @@ impl Editor {
     }
     fn values(&self, v: &[String]) {
         for (i, s) in v.iter().enumerate() {
-            put(self.texts[i], &s.replace('\n', "\r\n"));
+            put(self.text_at(i), &s.replace('\n', "\r\n"));
         }
     }
     fn checked(&self, i: usize) -> bool {
@@ -827,10 +1033,10 @@ impl Editor {
         );
     }
     fn val(&self, i: usize) -> String {
-        get(self.texts[i])
+        get(self.text_at(i))
     }
     fn one(&self, i: usize) -> String {
-        get(self.texts[i]).trim().to_owned()
+        self.val(i).trim().to_owned()
     }
     fn capture(&mut self) -> Res<()> {
         match (self.mode, self.index) {
@@ -928,6 +1134,27 @@ impl Editor {
                     matchers: rules,
                 };
             }
+            (Mode::LocalLaunch, Some(i)) => {
+                let name = self.one(0);
+                let path = self.one(1);
+                // Explorer's "Copy as path" can include a pair of outer quotes.
+                let path = path.strip_prefix('"').and_then(|p| p.strip_suffix('"')).unwrap_or(&path);
+                let entry = LocalLaunchEntry::new(name, PathBuf::from(path))
+                    .map_err(|error| error.to_string())?;
+                let mut next = self.general.local_launch.as_slice().to_vec();
+                if let Some(old) = next.get_mut(i) {
+                    *old = entry;
+                } else if i == next.len() && self.local_new {
+                    next.push(entry);
+                } else {
+                    return Err("本地启动入口已失效，请重新选择。".into());
+                }
+                // Replace by row, not upsert by path: editing an entry must
+                // never overwrite another existing entry with the new path.
+                self.general.local_launch = LocalLaunchEntries::new(next)
+                    .map_err(|error| error.to_string())?;
+                self.local_new = false;
+            }
             (Mode::Providers, Some(i)) => {
                 let v = Provider {
                     id: self.one(0),
@@ -1009,6 +1236,15 @@ impl Editor {
                 });
                 self.general.shortcuts.len()
             }
+            Mode::LocalLaunch => {
+                if self.general.local_launch.len() >= MAX_LOCAL_ENTRIES {
+                    return Err(format!("最多可添加 {MAX_LOCAL_ENTRIES} 个自定义入口。"));
+                }
+                // A pending empty editor is purely a UI row. No placeholder
+                // name/path is inserted into the valid settings model.
+                self.local_new = true;
+                self.general.local_launch.len() + 1
+            }
             Mode::Providers => {
                 let key = unique(
                     "model",
@@ -1030,15 +1266,28 @@ impl Editor {
         }
         Ok(())
     }
-    fn remove_item(&mut self) {
+    fn remove_local_item(&mut self, i: usize) -> Res<()> {
+        if self.local_new && i == self.general.local_launch.len() {
+            self.local_new = false;
+        } else if let Some(entry) = self.general.local_launch.as_slice().get(i) {
+            self.general.local_launch = self.general.local_launch.without(entry.path())
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn remove_item(&mut self) -> Res<()> {
         let Some(i) = self.index else {
-            return;
+            return Ok(());
         };
-        if !confirm(self.h, "从本次配置草稿移除这一项？不会删除本地文件。") {
-            return;
+        if !(self.mode == Mode::LocalLaunch && self.local_new)
+            && !confirm(self.h, "从本次配置草稿移除这一项？不会删除本地文件。")
+        {
+            return Ok(());
         }
         match self.mode {
-            Mode::General | Mode::Appearance => return,
+            Mode::General | Mode::Appearance => return Ok(()),
+            Mode::LocalLaunch => self.remove_local_item(i)?,
             Mode::Agents => {
                 self.general.presets.remove(i);
             }
@@ -1056,6 +1305,7 @@ impl Editor {
             }
         }
         self.fill();
+        Ok(())
     }
     fn browse(&self) {
         unsafe {
@@ -1163,27 +1413,24 @@ impl Editor {
         match e {
             Event::Close => self.done = true,
             Event::Resize => self.layout(),
-            Event::Command(CAT, ON_SEL) => {
-                let n = msg(self.cat, CB_GETCURSEL, 0, 0);
-                let new = Mode::ALL
-                    .get(n.max(0) as usize)
-                    .copied()
-                    .unwrap_or(Mode::General);
-                if new == self.mode {
-                    return Ok(());
+            Event::Command(id @ (CAT | CAT_RAIL), ON_SEL) => {
+                let index = if id == CAT {
+                    msg(self.cat, CB_GETCURSEL, 0, 0)
+                } else {
+                    msg(self.rail, LB_GETCURSEL, 0, 0)
+                };
+                let Some(new) = Mode::ALL.get(index as usize).copied() else { return Ok(()); };
+                if new != self.mode {
+                    if let Err(error) = self.capture() {
+                        self.select_category(Mode::ALL.iter().position(|m| *m == self.mode).unwrap());
+                        return Err(error);
+                    }
+                    self.select_category(index as usize);
+                    self.mode = new;
+                    self.index = None;
+                    put(self.err, "");
+                    self.fill();
                 }
-                if let Err(e) = self.capture() {
-                    msg(
-                        self.cat,
-                        CB_SETCURSEL,
-                        Mode::ALL.iter().position(|&m| m == self.mode).unwrap(),
-                        0,
-                    );
-                    return Err(e);
-                }
-                self.mode = new;
-                self.index = None;
-                self.fill();
             }
             Event::Command(LIST, ON_SEL) => {
                 let n = msg(self.list, LB_GETCURSEL, 0, 0);
@@ -1199,7 +1446,7 @@ impl Editor {
                 }
             }
             Event::Command(ADD, 0) => self.add_item()?,
-            Event::Command(REMOVE, 0) => self.remove_item(),
+            Event::Command(REMOVE, 0) => self.remove_item()?,
             Event::Command(BROWSE, 0) => self.browse(),
             Event::Command(SCRIPT_EDITOR, 0) => self.author_script()?,
             Event::Command(SAVE, 0) => {
@@ -1475,7 +1722,7 @@ impl Panel {
         EVENTS.with(|v| v.borrow_mut().clear());
         let editor = unsafe { Editor::create(parent, current, config_dir, exe_dir) }?;
         let mut panel = Self {
-            last_focus: Cell::new(editor.cat),
+            last_focus: Cell::new(editor.category()),
             editor,
         };
         let mut bounds: RECT = unsafe { std::mem::zeroed() };
@@ -1521,7 +1768,7 @@ impl Panel {
             {
                 previous
             } else {
-                self.editor.cat
+                self.editor.category()
             };
             SetFocus(field);
         }
@@ -1545,7 +1792,8 @@ impl Panel {
             EVENTS.with(|v| v.borrow_mut().push(Event::Close));
             return true;
         }
-        let is_editor = e.texts.contains(&message.hwnd) || message.hwnd == e.password;
+        let is_editor = e.texts.contains(&message.hwnd)
+            || e.paragraphs.contains(&message.hwnd) || message.hwnd == e.password;
         if is_editor && select_all_edit(message, message.hwnd) {
             return true;
         }
@@ -1625,8 +1873,8 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
         return false;
     }
     put(ui.texts[0], "CI 预设");
-    put(ui.texts[4], "CI 只读测试提示词");
-    if !exercise_select_all(ui.texts[0]) || !exercise_select_all(ui.texts[4]) {
+    put(ui.text_at(4), "CI 只读测试提示词");
+    if !exercise_select_all(ui.texts[0]) || !exercise_select_all(ui.text_at(4)) {
         return false;
     }
     msg(ui.cat, CB_SETCURSEL, 3, 0);
@@ -1676,6 +1924,75 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
         && serde_json::to_string(&ui.general)
             .is_ok_and(|json| !json.contains("ci-test-key-not-a-real-secret"));
     let saved = matches!(panel.take_outcome(), Some(Outcome::Save(_)));
+    panel.set_bounds(0, 0, 760 * dpi / 96, 420 * dpi / 96);
+    let ui = &mut panel.editor;
+    let wide_navigation = ui.rail_mode && ui.category() == ui.rail
+        && msg(ui.rail, LB_GETCOUNT, 0, 0) == Mode::ALL.len() as isize
+        && msg(ui.rail, LB_GETCURSEL, 0, 0) == 4
+        && get(ui.heading) == "外观与搜索";
+    msg(ui.rail, LB_SETCURSEL, 2, 0);
+    let wide_form = ui.event(Event::Command(CAT_RAIL, ON_SEL)).is_ok() && ui.mode == Mode::Commands
+        && msg(ui.cat, CB_GETCURSEL, 0, 0) == 2
+        && unsafe {
+            GetWindowLongW(ui.texts[2], GWL_STYLE) & ES_MULTILINE as i32 == 0
+                && GetWindowLongW(ui.text_at(3), GWL_STYLE) & ES_MULTILINE as i32 != 0
+        };
+    let original_local = ui.general.local_launch.clone();
+    let n = original_local.len();
+    msg(ui.rail, LB_SETCURSEL, 5, 0);
+    if ui.event(Event::Command(CAT_RAIL, ON_SEL)).is_err()
+        || ui.mode != Mode::LocalLaunch
+        || ui.event(Event::Command(ADD, 0)).is_err()
+        || ui.index != Some(n)
+        || ui.general.local_launch != original_local
+        || ui.capture().is_ok()
+    {
+        return false;
+    }
+    // Add, replace by selected row, reject a duplicate/invalid path without
+    // changing the draft, and remove without opening or deleting a fixture.
+    put(ui.texts[0], "CI 自定义入口");
+    put(ui.texts[1], r#""C:\QingDock-CI\Local Launch Fixture.txt""#);
+    if ui.capture().is_err() || ui.general.local_launch.len() != n + 1 {
+        return false;
+    }
+    put(ui.texts[0], "CI 修改后的入口");
+    put(ui.texts[1], r"C:/QingDock-CI/Local Launch Edited.txt");
+    if ui.capture().is_err()
+        || !ui.general.local_launch.as_slice().get(n).is_some_and(|entry| {
+            entry.label() == "CI 修改后的入口"
+                && entry.path() == Path::new(r"C:\QingDock-CI\Local Launch Edited.txt")
+        })
+    {
+        return false;
+    }
+    let edited = ui.general.local_launch.clone();
+    put(ui.texts[1], r"\\test.invalid\path\do-not-read");
+    if ui.capture().is_ok() || ui.general.local_launch != edited {
+        return false;
+    }
+    ui.fill();
+    if ui.event(Event::Command(ADD, 0)).is_err() { return false; }
+    put(ui.texts[0], "重复路径");
+    put(ui.texts[1], r"c:/qingdock-ci/local launch edited.txt");
+    if ui.capture().is_ok() || ui.general.local_launch != edited
+        || ui.event(Event::Command(REMOVE, 0)).is_err()
+        || ui.local_new || ui.general.local_launch != edited
+        || ui.remove_local_item(n).is_err() || ui.general.local_launch != original_local
+    {
+        return false;
+    }
+    ui.fill();
+    if ui.event(Event::Command(ADD, 0)).is_err() {
+        return false;
+    }
+    put(ui.texts[0], "可检索入口");
+    put(ui.texts[1], r"C:\QingDock-CI\Local Launch Saved.txt");
+    if ui.event(Event::Command(SAVE, 0)).is_err() {
+        return false;
+    }
+    let local_saved = matches!(panel.take_outcome(), Some(Outcome::Save(draft))
+        if draft.settings.local_launch.as_slice().get(n).is_some_and(|entry| entry.label() == "可检索入口"));
     drop(panel);
     let Ok(mut canceled) = Panel::open(parent, current, Path::new("."), Path::new(".")) else {
         return false;
@@ -1684,7 +2001,7 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
         hwnd: canceled.hwnd(), message: WM_KEYDOWN, wParam: VK_ESCAPE as usize,
         ..unsafe { std::mem::zeroed() }
     };
-    form_ok && saved
+    form_ok && saved && wide_navigation && wide_form && local_saved
         && canceled.preprocess(&escape)
         && matches!(canceled.take_outcome(), Some(Outcome::Cancel))
 }
