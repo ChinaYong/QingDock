@@ -1,6 +1,12 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 #[cfg(windows)]
 mod app;
+#[cfg(windows)]
+mod context;
+#[cfg(windows)]
+mod credentials;
+#[cfg(any(windows, test))]
+mod search;
 #[cfg(any(windows, test))]
 mod conversation;
 #[cfg(any(windows, test))]

@@ -1,0 +1,242 @@
+use crate::{core::Res, native};
+use std::{
+    ffi::{OsStr, OsString},
+    os::windows::ffi::OsStringExt,
+    path::{Path, PathBuf},
+    ptr::{null, null_mut},
+};
+use windows::{
+    core::{HRESULT, PCWSTR},
+    Win32::{
+        System::Com::{
+            CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile,
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ,
+        },
+        UI::Shell::{IShellLinkW, ShellLink},
+    },
+};
+use windows_sys::Win32::{
+    Foundation::{HWND, POINT},
+    UI::{Shell::ShellExecuteW, WindowsAndMessaging::*},
+};
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MenuState {
+    pub recent: bool,
+    pub launcher_pinned: bool,
+    pub panel_pinned: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MenuAction {
+    Open,
+    RemoveRecent,
+    ToggleLauncherPin,
+    TogglePanelPin,
+    OpenLocation,
+    RunAdmin,
+}
+
+impl MenuAction {
+    fn from_command(id: u32) -> Option<Self> {
+        match id {
+            1 => Some(Self::Open),
+            2 => Some(Self::RemoveRecent),
+            3 => Some(Self::ToggleLauncherPin),
+            4 => Some(Self::TogglePanelPin),
+            5 => Some(Self::OpenLocation),
+            6 => Some(Self::RunAdmin),
+            _ => None,
+        }
+    }
+}
+
+unsafe fn item(menu: HMENU, id: usize, text: &str) {
+    AppendMenuW(menu, MF_STRING, id, native::wide(text).as_ptr());
+}
+
+pub fn show(owner: HWND, at: POINT, state: MenuState) -> Option<MenuAction> {
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return None;
+        }
+        item(menu, 1, "打开");
+        if state.recent {
+            item(menu, 2, "从最近使用中移除");
+        }
+
+        let pins = CreatePopupMenu();
+        if !pins.is_null() {
+            item(
+                pins,
+                3,
+                if state.launcher_pinned { "取消固定到搜索框" } else { "固定到搜索框" },
+            );
+            item(
+                pins,
+                4,
+                if state.panel_pinned { "取消固定到超级面板" } else { "固定到超级面板" },
+            );
+            if AppendMenuW(menu, MF_POPUP, pins as usize, native::wide("固定位置").as_ptr()) == 0 {
+                // Once attached, the parent owns it; otherwise we still do.
+                DestroyMenu(pins);
+            }
+        }
+
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        item(menu, 5, "打开文件位置（找不到目标时打开快捷方式目录）");
+        item(menu, 6, "以管理员身份打开");
+
+        let chosen = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+            at.x,
+            at.y,
+            0,
+            owner,
+            null(),
+        );
+        DestroyMenu(menu);
+        PostMessageW(owner, WM_NULL, 0, 0);
+        MenuAction::from_command(chosen as u32)
+    }
+}
+
+fn extension_is(path: &Path, ext: &str) -> bool {
+    path.extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case(ext))
+}
+
+/// Ask the Windows shell to elevate exactly the selected app, through UAC.
+/// Leave shortcut arguments and working directory to the shell; never construct a command line.
+pub fn run_admin(path: &Path) -> Res<()> {
+    if !path.is_absolute() || !(extension_is(path, "lnk") || extension_is(path, "exe")) {
+        return Err("只能以管理员身份打开已索引的应用。".into());
+    }
+    let target = native::wide_os(path.as_os_str())?;
+    let verb = native::wide("runas");
+    let _com = shell_apartment().map_err(|_| "无法初始化 Windows Shell。".to_owned())?;
+    let code = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    } as usize;
+    if code <= 32 {
+        return Err(format!("没有以管理员身份打开应用（Windows Shell 错误 {code}）。"));
+    }
+    Ok(())
+}
+
+/// Opens the actual app's directory if a file-system target is available.
+/// A stale or virtual shortcut still has a useful fall-back location.
+pub fn open_location(path: &Path) -> Res<()> {
+    if !path.is_absolute() {
+        return Err("无法定位非绝对路径。".into());
+    }
+    let target = if extension_is(path, "lnk") {
+        shortcut_target(path)
+    } else {
+        None
+    };
+    if let Some(folder) = target
+        .as_deref()
+        .filter(|p| p.exists())
+        .and_then(Path::parent)
+        .filter(|p| p.is_dir())
+    {
+        return native::open(folder.as_os_str());
+    }
+    let folder = path.parent().filter(|p| p.is_dir()).ok_or("找不到快捷方式目录。")?;
+    native::open(folder.as_os_str())
+}
+
+struct ComGuard;
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+fn shell_apartment() -> Result<Option<ComGuard>, HRESULT> {
+    let status = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    // RPC_E_CHANGED_MODE means this thread already has another COM apartment.
+    // It remains usable but is owned by the existing initializer.
+    if status.is_ok() {
+        Ok(Some(ComGuard))
+    } else if status.0 == 0x80010106u32 as i32 {
+        Ok(None)
+    } else {
+        Err(status)
+    }
+}
+
+fn shortcut_target(path: &Path) -> Option<PathBuf> {
+    unsafe {
+        let path = native::wide_os(path.as_os_str()).ok()?;
+        let _com = shell_apartment().ok()?;
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let file: IPersistFile = windows::core::Interface::cast(&link).ok()?;
+        file.Load(PCWSTR(path.as_ptr()), STGM_READ).ok()?;
+        let mut target = vec![0u16; 32768];
+        // GetPath reads the stored file-system destination. Don't call Resolve:
+        // it can perform network/location search or prompt to update a dead link.
+        link.GetPath(&mut target, null_mut(), 0).ok()?;
+        let end = target.iter().position(|x| *x == 0)?;
+        let target = PathBuf::from(OsString::from_wide(&target[..end]));
+        target.is_absolute().then_some(target)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn popup_cancellation_and_unknown_ids_are_not_actions() {
+        assert_eq!(MenuAction::from_command(0), None);
+        assert_eq!(MenuAction::from_command(6), Some(MenuAction::RunAdmin));
+        assert_eq!(MenuAction::from_command(9), None);
+    }
+
+    #[test]
+    fn admin_rejects_unindexed_path_types_before_shell_call() {
+        assert!(run_admin(Path::new("relative.exe")).is_err());
+        assert!(run_admin(Path::new(r"C:\Windows\fake.cmd")).is_err());
+    }
+
+    #[test]
+    fn shell_link_metadata_resolves_unicode_target_and_not_its_own_location() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("qd-link-{}-{now}", std::process::id()));
+        let app_dir = root.join("我的应用");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        let target = app_dir.join("test app.txt");
+        std::fs::write(&target, b"metadata test only").unwrap();
+        let shortcut = root.join("快捷方式.lnk");
+        let path_w = native::wide_os(target.as_os_str()).unwrap();
+        let name_w = native::wide_os(shortcut.as_os_str()).unwrap();
+        unsafe {
+            assert!(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
+            let _com = ComGuard;
+            let link: IShellLinkW =
+                CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+            link.SetPath(PCWSTR(path_w.as_ptr())).unwrap();
+            let file: IPersistFile = windows::core::Interface::cast(&link).unwrap();
+            file.Save(PCWSTR(name_w.as_ptr()), false).unwrap();
+        }
+        let actual = shortcut_target(&shortcut).and_then(|p| p.canonicalize().ok());
+        let expected = target.canonicalize().unwrap();
+        let _ = std::fs::remove_dir_all(root);
+        assert_eq!(actual.as_ref(), Some(&expected));
+    }
+}

@@ -1,9 +1,11 @@
 use crate::{
     core::{self, Preset, Provider, Res, Settings, Shortcut},
+    credentials::{self, Changes},
     native::wide,
 };
 use std::{
     cell::RefCell,
+    collections::BTreeSet,
     io::Write,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
@@ -19,7 +21,7 @@ use windows_sys::Win32::{
     },
     System::LibraryLoader::GetModuleHandleW,
     UI::{
-        Controls::{
+        Controls::{EM_LIMITTEXT, EM_EMPTYUNDOBUFFER, EM_GETPASSWORDCHAR,
             Dialogs::{
                 GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
                 OFN_PATHMUSTEXIST, OPENFILENAMEW,
@@ -40,6 +42,10 @@ const SAVE: u16 = 104;
 const CANCEL: u16 = 105;
 const BROWSE: u16 = 106;
 const SCRIPT_EDITOR: u16 = 107;
+const PASSWORD: u16 = 108;
+const PASSWORD_FIELD: usize = 3;
+const ENV_FIELD: usize = 4;
+const REMOVE_PASSWORD_FIELD: usize = 5;
 const FIELD_COUNT: usize = 9;
 const ON_SEL: u16 = 1;
 
@@ -69,7 +75,7 @@ impl Mode {
             Self::Commands => {
                 "现有文件，不提权。参数一行一个；匹配项可识别纯网址或正则，不把文本拼进代码。"
             }
-            Self::Providers => "模型端点支持 HTTPS 或本机 HTTP。只填环境变量名，不要填 API 密钥。",
+            Self::Providers => "密钥保存在当前 Windows 用户的凭据管理器。接口地址变更后请重新填写密钥。",
         }
     }
 }
@@ -150,7 +156,9 @@ fn fields(m: Mode) -> &'static [Field] {
                     field("模型连接 ID"),
                     field("接口 URL"),
                     field("模型名"),
-                    field("API 密钥环境变量"),
+                    field("API 密钥"),
+                    field("密钥环境变量（可选）"),
+                    check("移除已保存密钥（保存后生效）"),
                 ]
             }
         }
@@ -230,6 +238,11 @@ fn extension_ok(s: &str) -> bool {
     crate::native::supported_shortcut(Path::new(s))
 }
 
+pub struct SettingsDraft {
+    pub settings: Settings,
+    pub credentials: Changes,
+}
+
 struct Editor {
     h: HWND,
     parent: HWND,
@@ -245,6 +258,9 @@ struct Editor {
     cancel: HWND,
     browse: HWND,
     script_editor: HWND,
+    password: HWND,
+    credentials: Changes,
+    original_targets: BTreeSet<String>,
     config_dir: PathBuf,
     exe_dir: PathBuf,
     labels: [HWND; FIELD_COUNT],
@@ -368,6 +384,16 @@ impl Editor {
                 200 + i as u16,
             )
         });
+        // ES_PASSWORD is only supported by single-line Edit controls.
+        let password = win(
+            h,
+            "Edit",
+            "",
+            WS_TABSTOP | (ES_PASSWORD | ES_AUTOHSCROLL) as u32,
+            WS_EX_CLIENTEDGE,
+            PASSWORD,
+        );
+        msg(password, EM_LIMITTEXT, credentials::MAX_KEY_LEN + 1, 0);
         let checks = std::array::from_fn(|i| {
             win(
                 h,
@@ -378,7 +404,7 @@ impl Editor {
                 220 + i as u16,
             )
         });
-        if [cat, list, hint, err, add, remove, save, cancel, browse]
+        if [cat, list, hint, err, add, remove, save, cancel, browse, password]
             .into_iter()
             .chain(labels)
             .chain(texts)
@@ -403,6 +429,13 @@ impl Editor {
             cancel,
             browse,
             script_editor,
+            password,
+            credentials: Changes::default(),
+            original_targets: current
+                .providers
+                .iter()
+                .filter_map(|p| credentials::target(config_dir, p).ok())
+                .collect(),
             config_dir: config_dir.into(),
             exe_dir: exe_dir.into(),
             labels,
@@ -469,6 +502,7 @@ impl Editor {
                     self.cancel,
                     self.browse,
                     self.script_editor,
+                    self.password,
                 ]
                 .into_iter()
                 .chain(self.labels)
@@ -540,12 +574,14 @@ impl Editor {
             } else {
                 9
             };
+            show(self.password, m == Mode::Providers && self.index.is_some());
             for i in 0..FIELD_COUNT {
+                let is_password = m == Mode::Providers && i == PASSWORD_FIELD;
                 let f = fields(m)
                     .get(i)
                     .filter(|_| m == Mode::General || self.index.is_some());
                 show(self.labels[i], f.is_some_and(|f| !f.check));
-                show(self.texts[i], f.is_some_and(|f| !f.check));
+                show(self.texts[i], !is_password && f.is_some_and(|f| !f.check));
                 show(self.checks[i], f.is_some_and(|f| f.check));
                 if let Some(f) = f {
                     let label = if compact && m == Mode::Commands && i == 5 {
@@ -579,7 +615,7 @@ impl Editor {
                         rect(self.labels[i], left, y + 3, tag - 5, row_height);
                         let reserved = if script && inline_script { 174 } else { 18 };
                         rect(
-                            self.texts[i],
+                            if is_password { self.password } else { self.texts[i] },
                             left + tag,
                             y,
                             w - left - tag - reserved,
@@ -607,6 +643,9 @@ impl Editor {
         }
     }
     fn fill(&mut self) {
+        put(self.password, "");
+        msg(self.password, EM_EMPTYUNDOBUFFER, 0, 0);
+        self.flag(REMOVE_PASSWORD_FIELD, false);
         put(self.hint, self.mode.hint());
         msg(self.list, LB_RESETCONTENT, 0, 0);
         let options: Vec<String> = match self.mode {
@@ -686,8 +725,18 @@ impl Editor {
                     v.id.clone(),
                     v.url.clone(),
                     v.model.clone(),
-                    v.token_env.clone().unwrap_or_default(),
                 ]);
+                put(self.texts[ENV_FIELD], v.token_env.as_deref().unwrap_or_default());
+                let cue = credentials::target(&self.config_dir, v)
+                    .ok()
+                    .map(|target| match self.credentials.lookup(&target) {
+                        Some(Some(_)) => "新密钥待保存",
+                        Some(None) => "密钥将在保存时移除",
+                        None if credentials::exists(&target) => "已保存，留空不变",
+                        None => "可直接粘贴 API 密钥",
+                    })
+                    .unwrap_or("可直接粘贴 API 密钥");
+                msg(self.password, 0x1501, 1, wide(cue).as_ptr() as isize); // EM_SETCUEBANNER
             }
             _ => {}
         }
@@ -814,7 +863,7 @@ impl Editor {
                     id: self.one(0),
                     url: self.one(1),
                     model: self.one(2),
-                    token_env: norm(self.one(3)),
+                    token_env: norm(self.one(ENV_FIELD)),
                 };
                 if v.id.is_empty() {
                     return Err("连接 ID 不能为空。".into());
@@ -825,6 +874,20 @@ impl Editor {
                     .is_some_and(|x| !x.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
                 {
                     return Err("这里应填环境变量名，例如 QINGDOCK_API_KEY，不是密钥。".into());
+                }
+                let password = get(self.password).trim().to_owned();
+                let remove = self.checked(REMOVE_PASSWORD_FIELD);
+                if remove && !password.is_empty() {
+                    return Err("请只选择填写新密钥或移除已保存密钥。".into());
+                }
+                if remove || !password.is_empty() {
+                    let target = credentials::target(&self.config_dir, &v)?;
+                    if remove {
+                        self.credentials.remove(target);
+                    } else {
+                        credentials::validate(&password)?;
+                        self.credentials.set(target, password);
+                    }
                 }
                 self.general.providers[i] = v;
             }
@@ -913,7 +976,13 @@ impl Editor {
                 self.general.shortcuts.remove(i);
             }
             Mode::Providers => {
-                self.general.providers.remove(i);
+                let provider = self.general.providers.remove(i);
+                if let Ok(target) = credentials::target(&self.config_dir, &provider) {
+                    self.credentials.discard(&target);
+                    if self.original_targets.contains(&target) {
+                        self.credentials.remove(target);
+                    }
+                }
             }
         }
         self.fill();
@@ -1075,6 +1144,13 @@ impl Editor {
                         }
                     }
                 }
+                let current_targets = self
+                    .general
+                    .providers
+                    .iter()
+                    .filter_map(|p| credentials::target(&self.config_dir, p).ok())
+                    .collect();
+                self.credentials.reconcile(&self.original_targets, &current_targets);
                 self.done = true;
                 self.accept = true;
             }
@@ -1244,7 +1320,7 @@ pub fn edit(
     current: &Settings,
     config_dir: &Path,
     exe_dir: &Path,
-) -> Res<Option<Settings>> {
+) -> Res<Option<SettingsDraft>> {
     EVENTS.with(|v| v.borrow_mut().clear());
     let mut e = unsafe { Editor::create(parent, current, config_dir, exe_dir) }?;
     unsafe {
@@ -1286,7 +1362,10 @@ pub fn edit(
             }
         }
     }
-    Ok(e.accept.then(|| e.general.clone()))
+    Ok(e.accept.then(|| SettingsDraft {
+        settings: e.general.clone(),
+        credentials: std::mem::take(&mut e.credentials),
+    }))
 }
 
 pub fn smoke(parent: HWND, current: &Settings) -> bool {
@@ -1336,12 +1415,27 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
     }
     put(ui.texts[0], "CI 预设");
     put(ui.texts[4], "CI 只读测试提示词");
+    msg(ui.cat, CB_SETCURSEL, 3, 0);
+    if ui.event(Event::Command(CAT, ON_SEL)).is_err()
+        || ui.mode != Mode::Providers
+        || ui.index != Some(0)
+        || msg(ui.password, EM_GETPASSWORDCHAR, 0, 0) == 0
+    {
+        return false;
+    }
+    put(ui.password, "ci-test-key-not-a-real-secret");
     if ui.event(Event::Command(SAVE, 0)).is_err() {
         return false;
     }
+    let Ok(target) = credentials::target(&ui.config_dir, &ui.general.providers[0]) else {
+        return false;
+    };
     ui.accept
         && ui.general.presets[0].name == "CI 预设"
         && ui.general.presets[0].system_prompt == "CI 只读测试提示词"
+        && ui.credentials.lookup(&target) == Some(Some("ci-test-key-not-a-real-secret"))
+        && serde_json::to_string(&ui.general)
+            .is_ok_and(|json| !json.contains("ci-test-key-not-a-real-secret"))
 }
 
 #[cfg(test)]
@@ -1380,3 +1474,4 @@ mod tests {
         assert!(merge_simple(&result, "^hello (.+)$", "4", true).is_err());
     }
 }
+

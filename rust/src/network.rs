@@ -1,10 +1,12 @@
 use crate::{
     core::{self, Provider, Res, Turn},
+    credentials,
     native::wide,
 };
 use std::{
     ffi::c_void,
     io::{self, BufReader, Read},
+    path::Path,
     ptr::{null, null_mut},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -58,8 +60,32 @@ impl Read for Response<'_> {
         Ok(n as usize)
     }
 }
-pub fn ask(
+pub fn ask_scoped(
     provider: &Provider,
+    scope: &Path,
+    turns: &[Turn],
+    cancel: &AtomicBool,
+    on_delta: impl FnMut(&str) -> Res<()>,
+) -> Res<String> {
+    let saved_key = credentials::read(&credentials::target(scope, provider)?)?;
+    ask_inner(provider, saved_key, turns, cancel, on_delta)
+}
+
+fn resolve_token(
+    saved_key: Option<String>,
+    token_env: Option<&str>,
+    env: impl FnOnce(&str) -> Res<String>,
+) -> Res<Option<String>> {
+    match (saved_key, token_env.filter(|s| !s.trim().is_empty())) {
+        (Some(key), _) => Ok(Some(key)),
+        (None, Some(var)) => env(var).map(Some),
+        _ => Ok(None),
+    }
+}
+
+fn ask_inner(
+    provider: &Provider,
+    saved_key: Option<String>,
     turns: &[Turn],
     cancel: &AtomicBool,
     on_delta: impl FnMut(&str) -> Res<()>,
@@ -86,16 +112,12 @@ pub fn ask(
     let mut header =
         "Content-Type: application/json\r\nAccept: text/event-stream, application/json\r\n"
             .to_owned();
-    if let Some(var) = provider
-        .token_env
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        let token = std::env::var(var).map_err(|_| format!("未找到密钥环境变量 {var}。"))?;
+    let token = resolve_token(saved_key, provider.token_env.as_deref(), |var| {
+        std::env::var(var).map_err(|_| format!("未找到密钥环境变量 {var}。"))
+    })?;
+    if let Some(token) = token {
         let token = token.trim();
-        if token.is_empty() || token.bytes().any(|b| !(0x21..=0x7e).contains(&b)) {
-            return Err("环境变量中的 API 密钥格式不正确。".into());
-        }
+        credentials::validate_header(token)?;
         header.push_str("Authorization: Bearer ");
         header.push_str(token);
         header.push_str("\r\n");
@@ -206,6 +228,22 @@ mod tests {
         time::Duration,
     };
     #[test]
+    fn saved_key_takes_precedence_then_environment_fallback() {
+        let session_key = resolve_token(Some("direct".into()), Some("ENV"), |_| {
+            panic!("saved key must bypass environment lookup")
+        })
+        .unwrap();
+        assert_eq!(session_key.as_deref(), Some("direct"));
+        let inherited_key = resolve_token(None, Some("ENV"), |name| {
+            assert_eq!(name, "ENV");
+            Ok("inherited".into())
+        })
+        .unwrap();
+        assert_eq!(inherited_key.as_deref(), Some("inherited"));
+        assert!(resolve_token(None, None, |_| unreachable!()).unwrap().is_none());
+    }
+
+    #[test]
     fn winhttp_posts_local_sse() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let provider = Provider {
@@ -240,17 +278,23 @@ mod tests {
             reader.read_line(&mut line).unwrap();
             assert!(line.starts_with("POST /v1/chat/completions "));
             let mut length = 0;
+            let mut authorized = false;
             loop {
                 line.clear();
                 let n = reader.read_line(&mut line).unwrap();
                 if n == 0 || line == "\r\n" {
                     break;
                 }
-                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = v.trim().parse::<usize>().unwrap();
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse::<usize>().unwrap();
+                    } else if name.eq_ignore_ascii_case("authorization") {
+                        authorized = value.trim() == "Bearer test-key";
+                    }
                 }
             }
             assert!(length > 0 && length < 4096);
+            assert!(authorized);
             let mut b = vec![0; length];
             reader.read_exact(&mut b).unwrap();
             let payload: serde_json::Value = serde_json::from_slice(&b).unwrap();
@@ -258,8 +302,9 @@ mod tests {
             let body="data: {\"choices\":[{\"delta\":{\"content\":\"窗口已连接\"}}]}\n\ndata: [DONE]\n\n";
             write!(reader.get_mut(),"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
         });
-        let answer = ask(
+        let answer = ask_inner(
             &provider,
+            Some("test-key".into()),
             &[Turn::new("user", "你好")],
             &AtomicBool::new(false),
             |_| Ok(()),
@@ -269,3 +314,4 @@ mod tests {
         assert_eq!(answer, "窗口已连接");
     }
 }
+

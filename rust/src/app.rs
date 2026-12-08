@@ -7,7 +7,8 @@ use crate::{
     native::{self, wide},
     network,
     plugins::{self, Pins, Registry, Run, Surface},
-    settings_ui, smoke,
+    context, settings_ui, smoke,
+    search::{SearchKey, SearchQuery},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -28,9 +29,12 @@ use windows_sys::Win32::{
         RECT, WPARAM,
     },
     Graphics::Gdi::{
-        CreateFontW, DeleteObject, GetMonitorInfoW, GetSysColorBrush, MonitorFromPoint,
-        MonitorFromRect, MonitorFromWindow, COLOR_WINDOW, DEFAULT_CHARSET, MONITORINFO,
-        MONITOR_DEFAULTTONEAREST,
+        ClientToScreen, CreateFontW, DeleteObject, DrawFocusRect, DrawTextW, FillRect,
+        GetMonitorInfoW, GetSysColor, GetSysColorBrush, MonitorFromPoint, MonitorFromRect,
+        MonitorFromWindow, ScreenToClient, SelectObject, SetBkMode, SetTextColor,
+        COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, DEFAULT_CHARSET,
+        DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, MONITORINFO,
+        MONITOR_DEFAULTTONEAREST, TRANSPARENT,
     },
     System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
     UI::{
@@ -39,8 +43,10 @@ use windows_sys::Win32::{
                 GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
                 OPENFILENAMEW,
             },
-            EM_GETFIRSTVISIBLELINE, EM_GETSEL, EM_LIMITTEXT, EM_LINESCROLL, EM_SCROLLCARET,
-            EM_SETSEL,
+            DRAWITEMSTRUCT, EM_GETFIRSTVISIBLELINE, EM_GETSEL, EM_LIMITTEXT, EM_LINESCROLL,
+            EM_SCROLLCARET, EM_SETSEL, INITCOMMONCONTROLSEX, ICC_WIN95_CLASSES, InitCommonControlsEx,
+            TTTOOLINFOW, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTS_ALWAYSTIP, ODS_FOCUS,
+            ODS_SELECTED,
         },
         HiDpi::{
             GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -50,7 +56,7 @@ use windows_sys::Win32::{
             Ime::{ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR},
             KeyboardAndMouse::{
                 GetAsyncKeyState, GetFocus, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F2,
-                VK_RETURN, VK_UP,
+                VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
             },
         },
         Shell::{
@@ -78,6 +84,8 @@ const NAV_SETTINGS: u16 = 114;
 const NAV_RELOAD: u16 = 115;
 const NAV_PLUGINS: u16 = 116;
 const NAV_CONFIG_FILE: u16 = 117;
+const NAV_MORE: u16 = 118;
+const NAV_ALL_APPS: u16 = 119;
 const DO: u16 = 120;
 const COPY: u16 = 121;
 const SAVE: u16 = 122;
@@ -93,6 +101,7 @@ const LBN_DBLCLK_CODE: u16 = 2;
 
 enum Event {
     Layout,
+    AppContext(usize, isize),
     RestoreZ,
     Tray(isize),
     Hot(usize, isize),
@@ -143,6 +152,11 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             }
             return 0;
         }
+        WM_DRAWITEM if w == LIST as usize && l != 0 => {
+            draw_launcher_row(hwnd, &*(l as *const DRAWITEMSTRUCT));
+            return 1;
+        }
+        WM_CONTEXTMENU => Event::AppContext(w, l),
         WM_COMMAND => Event::Command(w as u16, (w >> 16) as u16),
         WM_HOTKEY if SETTINGS_ACTIVE.with(|x| x.get()) => return 0,
         WM_HOTKEY => Event::Hot(w, l),
@@ -171,6 +185,63 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
     0
 }
 
+// Native selection, scroll, keyboard and accessibility stay with the list box;
+// only the visible items are painted here, without icon/file lookups.
+unsafe fn draw_launcher_row(owner: HWND, item: &DRAWITEMSTRUCT) {
+    let selected = item.itemState & ODS_SELECTED != 0;
+    let bg = if selected { COLOR_HIGHLIGHT } else { COLOR_WINDOW };
+    let fg = if selected { COLOR_HIGHLIGHTTEXT } else { COLOR_WINDOWTEXT };
+    FillRect(item.hDC, &item.rcItem, GetSysColorBrush(bg));
+    if item.itemID == u32::MAX {
+        return;
+    }
+    let len = SendMessageW(item.hwndItem, LB_GETTEXTLEN, item.itemID as usize, 0);
+    if len <= 0 {
+        return;
+    }
+    let mut label = vec![0u16; len as usize + 1];
+    let len = SendMessageW(item.hwndItem, LB_GETTEXT, item.itemID as usize, label.as_mut_ptr() as isize);
+    if len <= 0 {
+        return;
+    }
+    let font = SendMessageW(item.hwndItem, WM_GETFONT, 0, 0);
+    let old_font = if font == 0 { null_mut() } else { SelectObject(item.hDC, font as _) };
+    let old_fg = SetTextColor(item.hDC, GetSysColor(fg));
+    let old_mode = SetBkMode(item.hDC, TRANSPARENT as i32);
+    let mut padding = item.rcItem;
+    let dpi = GetDpiForWindow(owner).max(96) as i32;
+    let tiles = GetWindowLongW(item.hwndItem, GWL_STYLE) & LBS_MULTICOLUMN as i32 != 0;
+    let inset = (if tiles { 6 } else { 12 }) * dpi / 96;
+    padding.left += inset;
+    padding.right -= inset;
+    let mut align = 0;
+    if tiles {
+        align = DT_CENTER;
+        let size = (30 * dpi / 96).min((padding.right - padding.left).max(1));
+        let left = padding.left + ((padding.right - padding.left) - size) / 2;
+        let top = item.rcItem.top + (9 * dpi / 96);
+        let mut badge = RECT { left, top, right: left + size, bottom: top + size };
+        let badge_brush = if selected { COLOR_WINDOW } else { COLOR_HIGHLIGHT };
+        let badge_color = if selected { COLOR_WINDOWTEXT } else { COLOR_HIGHLIGHTTEXT };
+        FillRect(item.hDC, &badge, GetSysColorBrush(badge_brush));
+        SetTextColor(item.hDC, GetSysColor(badge_color));
+        let monogram = String::from_utf16_lossy(&label[..len as usize])
+            .chars().find(|c| c.is_alphanumeric()).unwrap_or('·');
+        let mut glyph = [0u16; 2];
+        let glyph = monogram.encode_utf16(&mut glyph);
+        DrawTextW(item.hDC, glyph.as_ptr(), glyph.len() as i32, &mut badge,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SetTextColor(item.hDC, GetSysColor(fg));
+        padding.top = badge.bottom + (5 * dpi / 96);
+    }
+    DrawTextW(item.hDC, label.as_ptr(), len as i32, &mut padding,
+        align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    SetTextColor(item.hDC, old_fg);
+    SetBkMode(item.hDC, old_mode);
+    if !old_font.is_null() { SelectObject(item.hDC, old_font); }
+    if item.itemState & ODS_FOCUS != 0 { DrawFocusRect(item.hDC, &item.rcItem); }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum View {
     Home,
@@ -193,9 +264,36 @@ enum Action {
     PluginToggle(String),
 }
 type Item = (String, Action);
+struct IndexedApp {
+    label: String,
+    path: PathBuf,
+    search: SearchKey,
+}
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct AppHistory {
+    recent: Vec<PathBuf>,
+    launcher: Vec<PathBuf>,
+    panel: Vec<PathBuf>,
+}
+impl AppHistory {
+    fn touch(&mut self, p: &PathBuf) {
+        self.recent.retain(|x| x != p);
+        self.recent.insert(0, p.clone());
+        self.recent.truncate(24);
+    }
+    fn toggle(list: &mut Vec<PathBuf>, p: PathBuf) {
+        if let Some(i) = list.iter().position(|x| x == &p) {
+            list.remove(i);
+        } else {
+            list.insert(0, p);
+            list.truncate(24);
+        }
+    }
+}
 enum Worker {
     Selected(Res<String>),
-    IndexReady(u64, Vec<(String, PathBuf)>),
+    IndexReady(u64, Vec<IndexedApp>),
     Chunk(u64, String),
     Done(u64, Res<String>),
 }
@@ -232,8 +330,16 @@ struct App {
     search: HWND,
     edit: HWND,
     list: HWND,
+    rows_list: HWND,
+    tile_list: HWND,
     text: HWND,
     nav: [HWND; 7],
+    more: HWND,
+    expand: HWND,
+    tooltip: HWND,
+    _tooltip_text: Vec<Vec<u16>>,
+    all_apps: bool,
+    app_history: AppHistory,
     buttons: [HWND; 6],
     view: View,
     selection_input: String,
@@ -248,7 +354,7 @@ struct App {
     pins: Pins,
     config: PathBuf,
     exe: PathBuf,
-    apps: Vec<(String, PathBuf)>,
+    apps: Vec<IndexedApp>,
     index_gen: u64,
     rx: Receiver<Worker>,
     bridge: Bridge,
@@ -308,6 +414,11 @@ fn dialog(h: HWND, msg: &str, title: &str, flags: u32) -> i32 {
 
 impl App {
     unsafe fn new(h: HWND, test: bool, icon: *mut std::ffi::c_void) -> Option<Self> {
+        let init = INITCOMMONCONTROLSEX {
+            dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_WIN95_CLASSES,
+        };
+        InitCommonControlsEx(&init);
         let title = ctl(h, "Static", "轻坞  /  QingDock", WS_VISIBLE, 0, 0);
         let hint = ctl(h, "Static", "", WS_VISIBLE | 0x4000, 0, 0);
         let status = ctl(h, "Static", "", WS_VISIBLE | 0x4000, 0, 0);
@@ -335,8 +446,16 @@ impl App {
             h,
             "ListBox",
             "",
-            WS_TABSTOP | WS_VSCROLL | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32,
-            WS_EX_CLIENTEDGE,
+            WS_TABSTOP | WS_VSCROLL | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS) as u32,
+            0,
+            LIST,
+        );
+        let tile_list = ctl(
+            h,
+            "ListBox",
+            "",
+            WS_TABSTOP | WS_HSCROLL | (LBS_NOTIFY | LBS_MULTICOLUMN | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS) as u32,
+            0,
             LIST,
         );
         let text = ctl(
@@ -355,7 +474,7 @@ impl App {
             search,
             0x1501,
             0,
-            wide("搜索应用，或输入 rw 文本 / ask 问题").as_ptr() as isize,
+            wide("搜索应用、拼音或输入快捷指令").as_ptr() as isize,
         );
         send(search, EM_LIMITTEXT, core::MAX_TEXT, 0);
         send(edit, EM_LIMITTEXT, core::MAX_TEXT, 0);
@@ -369,6 +488,8 @@ impl App {
             (NAV_PLUGINS, "插件"),
         ]
         .map(|(id, name)| ctl(h, "Button", name, WS_VISIBLE | WS_TABSTOP, 0, id));
+        let more = ctl(h, "Button", "更多  ▾", WS_TABSTOP, 0, NAV_MORE);
+        let expand = ctl(h, "Button", "查看全部应用", WS_TABSTOP, 0, NAV_ALL_APPS);
         let buttons = [
             (DO, "执行"),
             (COPY, "复制"),
@@ -378,13 +499,42 @@ impl App {
             (PIN, "固定 / 取消"),
         ]
         .map(|(id, name)| ctl(h, "Button", name, WS_VISIBLE | WS_TABSTOP, 0, id));
-        if [title, hint, status, search, edit, list, text]
+        if [title, hint, status, search, edit, list, tile_list, text]
             .into_iter()
             .chain(nav)
+            .chain([more, expand])
             .chain(buttons)
             .any(|x| x.is_null())
         {
             return None;
+        }
+        let tooltip = CreateWindowExW(
+            WS_EX_TOPMOST, wide("tooltips_class32").as_ptr(), null(),
+            WS_POPUP | TTS_ALWAYSTIP as u32, CW_USEDEFAULT, CW_USEDEFAULT,
+            CW_USEDEFAULT, CW_USEDEFAULT, h, null_mut(), GetModuleHandleW(null()), null(),
+        );
+        let mut tooltip_text = Vec::new();
+        if !tooltip.is_null() {
+            for (control, label) in [
+                (search, "搜索应用名称、缩写、全拼或小鹤双拼；按 Enter 打开"),
+                (more, "打开超级面板、AI 对话、插件管理和设置"),
+                (expand, "在全部应用和最近使用之间切换"),
+                (list, "Enter 打开；右键查看应用操作"),
+                (tile_list, "Enter 打开；右键固定、定位或查看其他操作"),
+                (buttons[5], "固定或取消固定当前动作"),
+            ] {
+                let mut text = wide(label);
+                let tool = TTTOOLINFOW {
+                    cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+                    uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+                    hwnd: h,
+                    uId: control as usize,
+                    lpszText: text.as_mut_ptr(),
+                    ..std::mem::zeroed()
+                };
+                send(tooltip, TTM_ADDTOOLW, 0, &tool as *const TTTOOLINFOW as isize);
+                tooltip_text.push(text);
+            }
         }
         let exe = std::env::current_exe().ok()?.parent()?.to_path_buf();
         let dir = if exe.join("portable.flag").is_file() {
@@ -394,6 +544,15 @@ impl App {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| exe.clone())
                 .join("QingDock")
+        };
+        let app_history = if test {
+            AppHistory::default()
+        } else {
+            std::fs::read(dir.join("app-history.json"))
+                .ok()
+                .filter(|raw| raw.len() < 1024 * 1024)
+                .and_then(|raw| serde_json::from_slice(&raw).ok())
+                .unwrap_or_default()
         };
         let (tx, rx) = mpsc::channel();
         let mut s = Self {
@@ -407,8 +566,16 @@ impl App {
             search,
             edit,
             list,
+            rows_list: list,
+            tile_list,
             text,
             nav,
+            more,
+            expand,
+            tooltip,
+            _tooltip_text: tooltip_text,
+            all_apps: false,
+            app_history,
             buttons,
             view: View::Home,
             selection_input: String::new(),
@@ -460,11 +627,13 @@ impl App {
             self.status,
             self.search,
             self.edit,
-            self.list,
+            self.rows_list,
+            self.tile_list,
             self.text,
         ]
         .into_iter()
         .chain(self.nav)
+        .chain([self.more, self.expand])
         .chain(self.buttons)
     }
     fn layout(&mut self) {
@@ -496,6 +665,8 @@ impl App {
                     }
                     self.font = font;
                 }
+                let row = (34 * d / 96).max(1);
+                send(self.rows_list, LB_SETITEMHEIGHT, 0, row as isize);
                 self.dpi = d;
             }
             let px = |a: i32| a * d as i32 / 96;
@@ -508,6 +679,26 @@ impl App {
             let mv = |hw, y, hgt| {
                 MoveWindow(hw, gutter, px(y), width, px(hgt), 1);
             };
+            if self.view == View::Home {
+                let more_width = px(90).min(width / 3);
+                let browse = px(135).min(width / 2);
+                MoveWindow(self.search, gutter, px(14), (width - more_width - px(8)).max(1), px(38), 1);
+                MoveWindow(self.more, gutter + width - more_width, px(14), more_width, px(38), 1);
+                MoveWindow(self.hint, gutter, px(67), (width - browse - px(8)).max(1), px(24), 1);
+                MoveWindow(self.expand, gutter + width - browse, px(63), browse, px(28), 1);
+                let available = (h - px(138)).max(1);
+                if self.list == self.tile_list {
+                    let row = ((available - px(18)) / 2).clamp(px(42), px(148));
+                    send(self.tile_list, LB_SETITEMHEIGHT, 0, row as isize);
+                    let columns = (width / px(108)).clamp(2, 8);
+                    send(self.tile_list, LB_SETCOLUMNWIDTH, (width / columns) as usize, 0);
+                    MoveWindow(self.tile_list, gutter, px(99), width, (2 * row + px(18)).min(available), 1);
+                } else {
+                    MoveWindow(self.rows_list, gutter, px(99), width, available, 1);
+                }
+                MoveWindow(self.status, gutter, h - px(28), width, px(22), 1);
+                return;
+            }
             mv(self.title, 12, 24);
             for (i, hw) in self.nav.iter().enumerate() {
                 let cell = width / self.nav.len() as i32;
@@ -652,12 +843,19 @@ impl App {
     }
     fn render(&mut self) {
         let view = self.view;
+        show(self.title, view != View::Home);
+        show(self.more, view == View::Home);
+        for h in self.nav {
+            show(h, view != View::Home);
+        }
+        show(self.expand, view == View::Home && get(self.search).trim().is_empty());
+        show(self.buttons[0], view != View::Home);
         show(self.search, view == View::Home);
         show(self.edit, matches!(view, View::Pick | View::Answer));
-        show(
-            self.list,
-            matches!(view, View::Home | View::Pick | View::Plugins),
-        );
+        if !matches!(view, View::Home | View::Pick | View::Plugins) {
+            show(self.rows_list, false);
+            show(self.tile_list, false);
+        }
         show(
             self.text,
             matches!(view, View::Log | View::Answer | View::Quick)
@@ -665,9 +863,9 @@ impl App {
         );
         show(self.buttons[1], view != View::Home);
         show(self.buttons[2], !matches!(view, View::Home | View::Plugins));
-        show(self.buttons[3], self.busy.is_some());
+        show(self.buttons[3], view != View::Home && self.busy.is_some());
         show(self.buttons[4], matches!(view, View::Answer | View::Quick));
-        show(self.buttons[5], matches!(view, View::Home | View::Pick));
+        show(self.buttons[5], view == View::Pick);
         unsafe {
             windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
                 self.buttons[0],
@@ -676,13 +874,7 @@ impl App {
         }
         match view {
             View::Home => {
-                set(
-                    self.hint,
-                    &format!(
-                        "搜索应用和插件动作  ｜  划词 {} / 长按侧键 {}",
-                        self.settings.selection_hotkey, self.settings.mouse_side_button
-                    ),
-                );
+                self.status("Enter 打开  ·  ↑↓ 选择  ·  右键查看更多操作");
                 set(self.buttons[0], "打开 / 执行");
                 self.rebuild();
             }
@@ -805,6 +997,18 @@ impl App {
         }
     }
     fn rebuild(&mut self) {
+        let dashboard = self.view == View::Home
+            && !self.all_apps
+            && get(self.search).trim().is_empty();
+        let surface_list = if dashboard { self.tile_list } else { self.rows_list };
+        let switched = surface_list != self.list;
+        if switched {
+            show(self.list, false);
+            self.list = surface_list;
+        }
+        if matches!(self.view, View::Home | View::Pick | View::Plugins) {
+            show(self.list, true);
+        }
         let mut rows: Vec<(i32, Item)> = vec![];
         if self.view == View::Plugins {
             for p in &self.registry.packages {
@@ -866,22 +1070,62 @@ impl App {
                     (label, Action::Registered(Box::new(m))),
                 ));
             }
-            if launcher && !only {
-                for (n, p) in &self.apps {
-                    let score = core::rank(n, query);
-                    if score >= 0 {
-                        rows.push((
-                            score + if query.is_empty() { 40 } else { 0 },
-                            (format!("应用  ·  {n}"), Action::App(p.clone())),
-                        ));
-                    }
+            if launcher {
+                let blank = input.trim().is_empty();
+                set(self.hint, if !blank { "搜索结果" } else if self.all_apps { "全部应用" }
+                    else if self.app_history.launcher.is_empty() && self.app_history.recent.is_empty() {
+                        "常用入口"
+                    } else { "固定 / 最近使用" });
+                set(self.expand, if self.all_apps { "返回最近使用" } else { "查看全部应用" });
+                show(self.expand, blank);
+            }
+            if launcher && !only || !launcher {
+                let existing = |paths: &[PathBuf], target: &PathBuf| paths.iter().position(|p| p == target);
+                let empty_dashboard = launcher && query.is_empty() && !self.all_apps;
+                let backfill = empty_dashboard && self.app_history.launcher.is_empty() && self.app_history.recent.is_empty();
+                let mut suggested = 0;
+                let searched = SearchQuery::new(query);
+                for a in &self.apps {
+                    let pinned = if launcher { existing(&self.app_history.launcher, &a.path) } else { existing(&self.app_history.panel, &a.path) };
+                    let recent = existing(&self.app_history.recent, &a.path);
+                    let score = if !launcher {
+                        let Some(i) = pinned else { continue };
+                        90 - i as i32
+                    } else if empty_dashboard {
+                        if let Some(i) = pinned { 260 - i as i32 }
+                        else if let Some(i) = recent { 200 - i as i32 }
+                        else if backfill && suggested < 12 { suggested += 1; 70 }
+                        else { continue }
+                    } else if query.is_empty() {
+                        if let Some(i) = pinned { 120 - i as i32 } else { 80 }
+                    } else {
+                        let base = a.search.rank_query(&searched);
+                        if base < 0 { continue }
+                        base + if pinned.is_some() { 4 } else { 0 }
+                    };
+                    let prefix = if pinned.is_some() { "★  " } else { "" };
+                    rows.push((score, (format!("{prefix}{}", a.label), Action::App(a.path.clone()))));
                 }
             }
         }
         rows.sort_by_key(|x| std::cmp::Reverse(x.0));
-        self.items = rows.into_iter().take(160).map(|x| x.1).collect();
+        let limit = if self.view == View::Home && self.all_apps && get(self.search).trim().is_empty() {
+            3_600
+        } else {
+            160
+        };
+        let next: Vec<Item> = rows.into_iter().take(limit).map(|x| x.1).collect();
+        // Preserve native scroll and selection when the visible rows did not change.
+        let same_labels = self.items.len() == next.len()
+            && self.items.iter().zip(&next).all(|(a, b)| a.0 == b.0);
+        self.items = next;
+        if same_labels && !switched {
+            return;
+        }
         send(self.list, WM_SETREDRAW, 0, 0);
         send(self.list, LB_RESETCONTENT, 0, 0);
+        let bytes: usize = self.items.iter().map(|(s, _)| (s.encode_utf16().count() + 1) * 2).sum();
+        send(self.list, LB_INITSTORAGE, self.items.len(), bytes as isize);
         for (s, _) in &self.items {
             send(self.list, LB_ADDSTRING, 0, wide(s).as_ptr() as isize);
         }
@@ -891,6 +1135,120 @@ impl App {
         send(self.list, WM_SETREDRAW, 1, 0);
         unsafe {
             windows_sys::Win32::Graphics::Gdi::InvalidateRect(self.list, null(), 1);
+        }
+        if switched {
+            self.layout();
+        }
+    }
+    fn save_app_history(&mut self, history: AppHistory) -> Res<()> {
+        if !self.test {
+            let dir = self.config.parent().ok_or("配置目录不存在。")?;
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            let json = serde_json::to_string(&history).map_err(|e| e.to_string())?;
+            native::save_json(dir, "app-history.json", &json)?;
+        }
+        self.app_history = history;
+        Ok(())
+    }
+    fn open_app(&mut self, path: PathBuf, admin: bool) -> Res<()> {
+        if admin {
+            context::run_admin(&path)?;
+        } else {
+            native::open(path.as_os_str())?;
+        }
+        let mut next = self.app_history.clone();
+        next.touch(&path);
+        if let Err(e) = self.save_app_history(next) {
+            self.status(&format!("应用已打开；最近使用未保存：{e}"));
+        }
+        show(self.h, false);
+        Ok(())
+    }
+    fn app_context(&mut self, window: HWND, coordinates: isize) -> Res<()> {
+        if window != self.list || !matches!(self.view, View::Home | View::Pick) {
+            return Ok(());
+        }
+        unsafe {
+            let mut pos = POINT {
+                x: (coordinates as u16 as i16) as i32,
+                y: ((coordinates >> 16) as u16 as i16) as i32,
+            };
+            let selected = if coordinates == -1 {
+                let idx = send(self.list, LB_GETCURSEL, 0, 0);
+                if idx < 0 { return Ok(()) }
+                let mut rect: RECT = std::mem::zeroed();
+                if send(self.list, LB_GETITEMRECT, idx as usize, &mut rect as *mut RECT as isize) < 0 {
+                    return Ok(());
+                }
+                pos = POINT { x: rect.left + 16, y: rect.bottom };
+                ClientToScreen(self.list, &mut pos);
+                idx as usize
+            } else {
+                let mut client = pos;
+                ScreenToClient(self.list, &mut client);
+                let point = (client.x as u16 as isize) | ((client.y as u16 as isize) << 16);
+                let hit = send(self.list, LB_ITEMFROMPOINT, 0, point);
+                if (hit >> 16) != 0 { return Ok(()) }
+                let idx = hit as u16 as usize;
+                let mut rect: RECT = std::mem::zeroed();
+                if send(self.list, LB_GETITEMRECT, idx, &mut rect as *mut RECT as isize) < 0
+                    || client.y < rect.top || client.y >= rect.bottom
+                {
+                    return Ok(());
+                }
+                send(self.list, LB_SETCURSEL, idx, 0);
+                idx
+            };
+            let Some((_, Action::App(path))) = self.items.get(selected) else {
+                return Ok(());
+            };
+            let path = path.clone();
+            let mut next = self.app_history.clone();
+            let state = context::MenuState {
+                recent: next.recent.contains(&path),
+                launcher_pinned: next.launcher.contains(&path),
+                panel_pinned: next.panel.contains(&path),
+            };
+            use context::MenuAction::*;
+            match context::show(self.h, pos, state) {
+                Some(Open) => return self.open_app(path, false),
+                Some(OpenLocation) => return context::open_location(&path),
+                Some(RunAdmin) => return self.open_app(path, true),
+                Some(RemoveRecent) => next.recent.retain(|p| p != &path),
+                Some(ToggleLauncherPin) => AppHistory::toggle(&mut next.launcher, path),
+                Some(TogglePanelPin) => AppHistory::toggle(&mut next.panel, path),
+                None => return Ok(()),
+            }
+            self.save_app_history(next)?;
+            self.rebuild();
+        }
+        Ok(())
+    }
+    fn launcher_menu(&self) {
+        unsafe {
+            let menu = CreatePopupMenu();
+            if menu.is_null() { return; }
+            for (id, name) in [(NAV_SELECTION, "超级面板"), (NAV_ANSWER, "AI 对话"), (NAV_LOG, "指令输出")] {
+                AppendMenuW(menu, MF_STRING, id as usize, wide(name).as_ptr());
+            }
+            let management = CreatePopupMenu();
+            if !management.is_null() {
+                for (id, name) in [(NAV_PLUGINS, "插件管理"), (NAV_RELOAD, "重载配置")] {
+                    AppendMenuW(management, MF_STRING, id as usize, wide(name).as_ptr());
+                }
+                if AppendMenuW(menu, MF_POPUP, management as usize, wide("管理").as_ptr()) == 0 {
+                    DestroyMenu(management);
+                }
+            }
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            AppendMenuW(menu, MF_STRING, NAV_SETTINGS as usize, wide("设置").as_ptr());
+            let mut rect: RECT = std::mem::zeroed();
+            GetWindowRect(self.more, &mut rect);
+            let command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_RIGHTALIGN,
+                rect.right, rect.bottom, 0, self.h, null());
+            DestroyMenu(menu);
+            PostMessageW(self.h, WM_NULL, 0, 0);
+            if command != 0 { enqueue(Event::Command(command as u16, 0)); }
         }
     }
     fn toggle_pin(&mut self) -> Res<()> {
@@ -1039,7 +1397,13 @@ impl App {
         self.index_gen += 1;
         let idx = self.index_gen;
         let b = self.bridge.clone();
-        thread::spawn(move || b.send(Worker::IndexReady(idx, native::apps())));
+        thread::spawn(move || {
+            let apps = native::apps()
+                .into_iter()
+                .map(|(label, path)| IndexedApp { search: SearchKey::new(&label), label, path })
+                .collect();
+            b.send(Worker::IndexReady(idx, apps));
+        });
         if let Err(e) = mouse::configure(
             self.h,
             &self.settings.mouse_side_button,
@@ -1072,13 +1436,15 @@ impl App {
             &self.settings.mouse_side_button,
             self.settings.mouse_hold_ms,
         );
-        if let Some(draft) = result? {
+        if let Some(edit) = result? {
+            let draft = edit.settings;
+            let changes = edit.credentials;
             let parent = self.config.parent().ok_or("找不到配置目录。")?;
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             let data = serde_json::to_string_pretty(&draft).map_err(|e| e.to_string())?;
             self.hotkeys
                 .replace(self.h, Hotkeys::desired(&draft)?, || {
-                    native::save_json(parent, "config.json", &data)
+                    changes.commit_with(|| native::save_json(parent, "config.json", &data))
                 })?;
             self.settings = draft;
             self.refresh_configuration();
@@ -1230,10 +1596,11 @@ impl App {
         let (id, stop) = self.begin(kind, input, automatic)?;
         let b = self.bridge.clone();
         self.status(&format!("连接 {}……", p.id));
+        let credential_scope = self.config.parent().unwrap_or(&self.exe).to_path_buf();
         thread::spawn(move || {
             let mut pending = String::new();
             let mut flush = std::time::Instant::now();
-            let result = network::ask(&p, &messages, &stop, |s| {
+            let result = network::ask_scoped(&p, &credential_scope, &messages, &stop, |s| {
                 if stop.load(Ordering::Relaxed) {
                     return Err("已取消；保留已收到的文本。".into());
                 }
@@ -1341,9 +1708,7 @@ impl App {
         };
         let m = match action {
             Action::App(p) => {
-                native::open(p.as_os_str())?;
-                show(self.h, false);
-                return Ok(());
+                return self.open_app(p, false);
             }
             Action::PluginToggle(id) => return self.toggle_plugin(&id),
             Action::Registered(m) => m,
@@ -1759,6 +2124,7 @@ impl App {
     fn event(&mut self, e: Event) -> Res<()> {
         match e {
             Event::Layout => self.layout(),
+            Event::AppContext(window, coordinates) => self.app_context(window as HWND, coordinates)?,
             Event::RestoreZ => unsafe {
                 SetWindowPos(
                     self.h,
@@ -1822,6 +2188,12 @@ impl App {
                 (SEARCH, EN_CHANGE_CODE) if self.view == View::Home => self.rebuild(),
                 (EDIT, EN_CHANGE_CODE) if self.view == View::Pick => self.edited_selection(),
                 (LIST, LBN_DBLCLK_CODE) | (DO, 0) => self.activate()?,
+                (NAV_MORE, 0) => self.launcher_menu(),
+                (NAV_ALL_APPS, 0) if self.view == View::Home => {
+                    self.all_apps = !self.all_apps;
+                    self.rebuild();
+                    self.focus();
+                }
                 (NAV_HOME, 0) => {
                     self.switch(View::Home);
                     self.reveal();
@@ -1884,6 +2256,14 @@ impl App {
                 show(self.h, false);
                 return true;
             }
+            if self.view == View::Home && f == self.search
+                && (key == 0x5d || key == 0x79 && GetAsyncKeyState(0x10) < 0)
+            {
+                if let Err(e) = self.app_context(self.list, -1) {
+                    self.status(&e);
+                }
+                return true;
+            }
             if key == VK_F2
                 && matches!(self.view, View::Home | View::Pick)
                 && (f == self.list || f == self.search || f == self.edit)
@@ -1893,12 +2273,20 @@ impl App {
                 }
                 return true;
             }
+            let tile_mode = self.list == self.tile_list;
             if self.view == View::Home
-                && f == self.search
-                && (key == VK_DOWN || key == VK_UP)
+                && (f == self.search || (tile_mode && f == self.list))
+                && (matches!(key, VK_DOWN | VK_UP)
+                    || (tile_mode && f == self.list && matches!(key, VK_LEFT | VK_RIGHT)))
                 && !self.items.is_empty()
             {
-                let i = send(self.list, LB_GETCURSEL, 0, 0) + if key == VK_DOWN { 1 } else { -1 };
+                let step = match key {
+                    VK_DOWN => 1,
+                    VK_UP => -1,
+                    VK_RIGHT => 2,
+                    _ => -2,
+                };
+                let i = send(self.list, LB_GETCURSEL, 0, 0) + step;
                 send(
                     self.list,
                     LB_SETCURSEL,
@@ -2080,7 +2468,49 @@ impl App {
         let _ = std::fs::remove_dir_all(root);
         outcome
     }
+    fn exercise_launcher(&mut self) -> bool {
+        let code = PathBuf::from(r"C:\Fixture\Visual Studio Code.lnk");
+        self.apps = ["Visual Studio Code".to_string(), "微信".into()]
+            .into_iter()
+            .chain((0..200).map(|i| format!("Fixture {i:03}")))
+            .map(|label| {
+                let path = if label == "Visual Studio Code" {
+                    code.clone()
+                } else {
+                    PathBuf::from(format!("{label}.lnk"))
+                };
+                IndexedApp { search: SearchKey::new(&label), label, path }
+            })
+            .collect();
+        self.switch(View::Home);
+        set(self.search, "");
+        self.rebuild();
+        let grid = self.list == self.tile_list;
+        set(self.search, "VSC");
+        self.rebuild();
+        let ranked = self.list == self.rows_list
+            && matches!(self.items.first(), Some((_, Action::App(path))) if *path == code);
+        set(self.search, "weixin");
+        self.rebuild();
+        let pinyin = matches!(self.items.first(), Some((name, Action::App(_))) if name == "微信");
+        set(self.search, "");
+        self.all_apps = true;
+        self.rebuild();
+        let scrollable = self.list == self.rows_list && self.items.len() >= 202;
+        send(self.list, LB_SETTOPINDEX, 31, 0);
+        self.rebuild();
+        let stable = send(self.list, LB_GETTOPINDEX, 0, 0) == 31;
+        self.all_apps = false;
+        AppHistory::toggle(&mut self.app_history.panel, code.clone());
+        self.switch(View::Pick);
+        let pinned = self.items.iter().any(|(_, action)| matches!(action, Action::App(p) if *p == code));
+        self.app_history = AppHistory::default();
+        self.apps.clear();
+        self.switch(View::Home);
+        grid && ranked && pinyin && scrollable && stable && pinned
+    }
     fn smoke(&mut self) -> bool {
+        let launcher = self.exercise_launcher();
         set(self.search, "rw 测试");
         self.rebuild();
         let first = matches!(self.items.first(),Some((_,Action::Registered(m))) if matches!(m.run,Run::Preset(_)) && m.input=="测试");
@@ -2108,7 +2538,8 @@ impl App {
             && get(self.text) == "原答；第二段；第三段";
         let restored =
             self.activate().is_ok() && self.view == View::Answer && get(self.text) == "先前回答";
-        first
+        launcher
+            && first
             && preserved
             && round_trip
             && compact
@@ -2132,6 +2563,7 @@ impl Drop for App {
             if let Some(j) = &self.busy {
                 j.cancel.store(true, Ordering::Relaxed);
             }
+            if !self.tooltip.is_null() { DestroyWindow(self.tooltip); }
             DestroyWindow(self.h);
             if !self.font.is_null() {
                 DeleteObject(self.font);
@@ -2187,7 +2619,7 @@ pub fn run(test: bool, tray_start: bool) -> bool {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW,
                 class.as_ptr(),
-                wide("轻坞 QingDock · Rust").as_ptr(),
+                wide("轻坞").as_ptr(),
                 WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,

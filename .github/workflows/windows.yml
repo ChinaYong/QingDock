@@ -60,7 +60,7 @@ jobs:
           Copy-Item rust/target/release/qingdock.exe dist/QingDock/QingDock.exe
           Copy-Item src/QingDock/qingdock.ico,README.md dist/QingDock/
           Copy-Item examples/read-selection.ps1 dist/QingDock/examples/
-          Copy-Item docs/plugin-api.md,docs/acceptance-utools.md dist/QingDock/docs/
+          Copy-Item docs/plugin-api.md,docs/acceptance-utools.md,docs/third-party-pinyin.txt dist/QingDock/docs/
           Copy-Item tools/Measure-Launcher.ps1 dist/QingDock/tools/
           Copy-Item rust/assets/sample/url-inspect/plugin.json,rust/target/release/examples/url-inspect.exe dist/QingDock/bundled-plugins/url-inspect/
           New-Item -ItemType File -Path dist/QingDock/portable.flag
