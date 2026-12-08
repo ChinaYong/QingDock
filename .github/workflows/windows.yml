@@ -89,6 +89,7 @@ jobs:
             dist/QingDock-settings-fixture.bmp
             dist/QingDock-selection-fixture.bmp
             dist/QingDock-no-selection-fixture.bmp
+            dist/QingDock-manual-input-fixture.bmp
             dist/QingDock-object-fixture.bmp
             dist/QingDock-plugins-fixture.bmp
             dist/QingDock-smoke.log

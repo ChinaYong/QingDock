@@ -3843,7 +3843,12 @@ impl App {
             r.right - r.left
         };
         let main_width = width(self.h);
+        // Drain native resize/layout notifications before capturing the new popup.
+        let mut message: MSG = unsafe { std::mem::zeroed() };
+        message.hwnd = self.h;
+        message.message = WM_NULL;
         self.capture_done(Ok("sample English selection".into()));
+        self.dispatch_native_message(&message);
         let selected = get(self.title) == "选中文本"
             && get(self.edit) == "sample English selection"
             && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::Translation)))
@@ -3854,6 +3859,7 @@ impl App {
             let _ = launcher_theme::capture_fixture(self.h, &dest);
         }
         self.capture_done(Ok(String::new()));
+        self.dispatch_native_message(&message);
         let empty_back_visible = unsafe {
             let mut window: RECT = std::mem::zeroed();
             let mut back: RECT = std::mem::zeroed();
@@ -3882,9 +3888,6 @@ impl App {
         };
         self.settings.auto_translate = true;
         send(self.nav[1], BM_CLICK, 0, 0);
-        let mut message: MSG = unsafe { std::mem::zeroed() };
-        message.hwnd = self.h;
-        message.message = WM_NULL;
         self.dispatch_native_message(&message);
         let manual_opens = self.panel_input_visible && unsafe {
             IsWindowVisible(self.edit) != 0 && IsWindowVisible(self.nav[1]) == 0 && GetFocus() == self.edit
@@ -3894,6 +3897,10 @@ impl App {
         let manual_actions = self.selection_input == "sample typed text"
             && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::Translation)))
             && !self.queued_translation && self.busy.is_none();
+        if let Some(path) = std::env::var_os("QINGDOCK_CI_CAPTURE") {
+            let dest = std::path::Path::new(&path).with_file_name("QingDock-manual-input-fixture.bmp");
+            let _ = launcher_theme::capture_fixture(self.h, &dest);
+        }
         self.settings.auto_translate = false;
         self.switch(View::Home);
         let restored = width(self.h) == main_width;

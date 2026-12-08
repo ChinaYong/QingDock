@@ -373,7 +373,15 @@ mod win {
             }
             let old = SelectObject(dc, bitmap);
             UpdateWindow(hwnd);
-            let okay = PrintWindow(hwnd, dc, PW_RENDERFULLCONTENT) != 0;
+            // A popup can shrink beside the pointer immediately before this call.
+            // Refresh it through the live window's WM_PRINT paint path instead
+            // of requesting compositor full content, which can be one frame old.
+            let popup = GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_POPUP != 0;
+            let okay = if popup {
+                PrintWindow(hwnd, dc, 0) != 0
+            } else {
+                PrintWindow(hwnd, dc, PW_RENDERFULLCONTENT) != 0
+            };
             GdiFlush();
             let bytes = (4 * w * h) as usize;
             let mut image = Vec::with_capacity(54 + bytes);
