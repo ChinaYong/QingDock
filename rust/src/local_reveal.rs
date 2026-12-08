@@ -113,9 +113,18 @@ mod platform {
             assert_ne!(unsafe { SHGetPathFromIDListW(item.0, returned.as_mut_ptr()) }, 0);
             let length = returned.iter().position(|&c| c == 0).unwrap();
             let back = String::from_utf16(&returned[..length]).unwrap();
-            assert!(back.eq_ignore_ascii_case(checked_path(&file).unwrap().to_str().unwrap()));
+            // Windows TEMP can be reported using an 8.3 alias, while the
+            // Shell expands one or more directory components. Require the
+            // actual same fixture and Unicode filename, not identical spelling.
+            let returned_path = Path::new(&back);
+            let unicode_name = returned_path.file_name() == file.file_name();
+            let original = fs::canonicalize(&file).unwrap();
+            let returned = fs::canonicalize(returned_path).unwrap();
             drop(item);
             fs::remove_dir_all(&dir).unwrap();
+            assert!(unicode_name, "Shell changed the fixture's Unicode name");
+            assert!(original.to_str().unwrap().eq_ignore_ascii_case(returned.to_str().unwrap()),
+                "Shell returned a different item: {original:?} versus {returned:?}");
         }
     }
 }
