@@ -3625,7 +3625,7 @@ otes.txt")]) else { return false; };
         result
     }
 
-    fn pump_paste_test(&mut self, max_ms: u64, done: impl Fn(&Self) -> bool) -> bool {
+    fn pump_paste_test(&mut self, max_ms: u64, mut done: impl FnMut(&Self) -> bool) -> bool {
         let until = std::time::Instant::now() + std::time::Duration::from_millis(max_ms);
         loop {
             unsafe {
@@ -3638,6 +3638,17 @@ otes.txt")]) else { return false; };
             if std::time::Instant::now() >= until { return false; }
             thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    fn wait_paste_owner(&mut self, fixture: &mut crate::slow_clipboard_fixture::Fixture) -> bool {
+        let mut error = None;
+        let ready = self.pump_paste_test(2000, |_| match fixture.ready() {
+            Ok(ready) => ready,
+            Err(reason) => { error = Some(reason); true }
+        });
+        if let Some(reason) = error { Self::record_smoke(format_args!("async paste fixture owner: {reason}")); }
+        if !ready { Self::record_smoke(format_args!("async paste fixture owner did not become ready")); }
+        ready && error.is_none()
     }
 
     fn exercise_delayed_launcher_paste(&mut self) -> bool {
@@ -3656,7 +3667,7 @@ otes.txt")]) else { return false; };
         self.switch(View::Home);
         self.reveal();
         set(self.search, "等待");
-        self.pump_paste_test(100, |_| true);
+        if !self.wait_paste_owner(&mut first) { return false; }
         unsafe { PostMessageW(self.search, WM_PASTE, 0, 0); }
         let responsive = self.pump_paste_test(800, |s| s.paste_busy);
         let wait = std::time::Instant::now() + std::time::Duration::from_millis(1500);
@@ -3685,7 +3696,7 @@ otes.txt")]) else { return false; };
         };
         set(self.search, "a旧b");
         send(self.search, EM_SETSEL, 1, 2);
-        self.pump_paste_test(100, |_| true);
+        if !self.wait_paste_owner(&mut next) { return false; }
         unsafe { PostMessageW(self.search, WM_PASTE, 0, 0); }
         let started = self.pump_paste_test(800, |s| s.paste_busy);
         next.release();

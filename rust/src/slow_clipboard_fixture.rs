@@ -3,7 +3,11 @@ use crate::native;
 use std::{
     cell::RefCell,
     ptr::{null, null_mut},
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender, TryRecvError},
+        Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -35,6 +39,8 @@ thread_local! {
 
 pub struct Fixture {
     owner: Option<usize>,
+    startup: Receiver<Result<usize, &'static str>>,
+    stop: Arc<AtomicBool>,
     asked: Receiver<()>,
     release: Option<Sender<()>>,
     done: Receiver<bool>,
@@ -42,6 +48,18 @@ pub struct Fixture {
 }
 
 impl Fixture {
+    /// Poll while dispatching UI messages: EmptyClipboard can notify the
+    /// previous owner synchronously, and that owner may be the launcher.
+    pub fn ready(&mut self) -> Result<bool, &'static str> {
+        if self.owner.is_some() { return Ok(true); }
+        match self.startup.try_recv() {
+            Ok(Ok(owner)) => { self.owner = Some(owner); Ok(true) }
+            Ok(Err(error)) => Err(error),
+            Err(TryRecvError::Empty) => Ok(false),
+            Err(TryRecvError::Disconnected) => Err("delayed clipboard owner thread exited"),
+        }
+    }
+
     /// True once Windows actually asked this owner to render the Unicode format.
     pub fn requested(&mut self) -> bool {
         self.saw_request |= self.asked.try_recv().is_ok();
@@ -63,7 +81,9 @@ impl Fixture {
     }
 
     fn close(&mut self) {
+        self.stop.store(true, Ordering::Release);
         self.release();
+        let _ = self.ready();
         if let Some(owner) = self.owner.take() {
             unsafe { PostMessageW(owner as HWND, WM_CLOSE, 0, 0); }
         }
@@ -97,14 +117,16 @@ pub fn start(text: &str) -> Result<Option<Fixture>, &'static str> {
         release: Some(release_rx),
         rendered: false,
     };
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = stop.clone();
     thread::Builder::new()
         .name("qingdock-ci-clipboard-owner".into())
-        .spawn(move || run(renderer, ready, done_tx))
+        .spawn(move || run(renderer, ready, done_tx, thread_stop))
         .map_err(|_| "could not start delayed clipboard owner thread")?;
-    let owner = startup.recv_timeout(Duration::from_millis(1500))
-        .map_err(|_| "delayed clipboard owner startup timed out")??;
     Ok(Some(Fixture {
-        owner: Some(owner),
+        owner: None,
+        startup,
+        stop,
         asked,
         release: Some(release_tx),
         done,
@@ -112,7 +134,7 @@ pub fn start(text: &str) -> Result<Option<Fixture>, &'static str> {
     }))
 }
 
-fn run(renderer: Renderer, ready: mpsc::SyncSender<Result<usize, &'static str>>, done: mpsc::SyncSender<bool>) {
+fn run(renderer: Renderer, ready: mpsc::SyncSender<Result<usize, &'static str>>, done: mpsc::SyncSender<bool>, stop: Arc<AtomicBool>) {
     unsafe {
         let instance = GetModuleHandleW(null());
         let class = native::wide("QingDockCiDelayedClipboardOwner");
@@ -137,7 +159,7 @@ fn run(renderer: Renderer, ready: mpsc::SyncSender<Result<usize, &'static str>>,
             return;
         }
         if install_delayed(owner) {
-            if ready.send(Ok(owner as usize)).is_ok() {
+            if ready.send(Ok(owner as usize)).is_ok() && !stop.load(Ordering::Acquire) {
                 let mut msg: MSG = std::mem::zeroed();
                 while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                     DispatchMessageW(&msg);
