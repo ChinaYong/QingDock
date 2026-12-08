@@ -3,6 +3,7 @@ use crate::{
     core::{self, Provider, Res, Settings, Turn},
     geometry::fit_axis,
     hotkeys::Hotkeys,
+    host_clipboard::{self, LauncherClipboard},
     host_input::{HostInput, InputKind},
     image_thumbnail::Thumbnail,
     mouse,
@@ -43,7 +44,7 @@ use windows_sys::Win32::{
                 OPENFILENAMEW,
             },
             DRAWITEMSTRUCT, EM_GETFIRSTVISIBLELINE, EM_GETSEL, EM_LIMITTEXT, EM_LINESCROLL,
-            EM_SCROLLCARET, EM_SETSEL, INITCOMMONCONTROLSEX, ICC_WIN95_CLASSES, InitCommonControlsEx,
+            EM_SCROLLCARET, EM_SETSEL, EM_REPLACESEL, INITCOMMONCONTROLSEX, ICC_WIN95_CLASSES, InitCommonControlsEx,
             TTTOOLINFOW, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTS_ALWAYSTIP, NMHDR, NMITEMACTIVATE, NM_DBLCLK, NM_RCLICK, LVN_ENDSCROLL, LVN_ITEMCHANGED, NMLISTVIEW, LVIF_STATE, LVIS_SELECTED,
         },
         HiDpi::{
@@ -53,12 +54,12 @@ use windows_sys::Win32::{
         Input::{
             Ime::{ImmGetCandidateListCountW, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR},
             KeyboardAndMouse::{
-                GetAsyncKeyState, GetFocus, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F2,
+                GetAsyncKeyState, GetFocus, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F2, VK_INSERT,
                 VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
             },
         },
         Shell::{
-            DragAcceptFiles, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+            DefSubclassProc, DragAcceptFiles, SetWindowSubclass, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
         },
         WindowsAndMessaging::*,
     },
@@ -114,6 +115,7 @@ enum Event {
     PreviewChange,
     PickVisibilityTick,
     Dropped(Option<HostInput>),
+    LauncherPaste(u32),
     AppContext(usize, isize),
     Tray(isize),
     Hot(usize, isize),
@@ -134,6 +136,18 @@ fn enqueue(e: Event) {
 }
 thread_local! {
     static INLINE_THUMBNAIL: RefCell<Option<Thumbnail>> = const { RefCell::new(None) };
+}
+// Context-menu Paste and any programmatic WM_PASTE use the same async path
+// as Ctrl+V and Shift+Insert. We do not send WM_PASTE again in the reply.
+unsafe extern "system" fn launcher_edit_proc(
+    hwnd: HWND, message: u32, w: WPARAM, l: LPARAM, _id: usize, parent: usize,
+) -> LRESULT {
+    if message == WM_PASTE {
+        enqueue(Event::LauncherPaste(host_clipboard::launcher_clipboard_sequence()));
+        PostMessageW(parent as HWND, WM_NULL, 0, 0);
+        return 0;
+    }
+    DefSubclassProc(hwnd, message, w, l)
 }
 unsafe fn paint_thumbnail(item: &DRAWITEMSTRUCT) {
     use windows_sys::Win32::Graphics::Gdi::{BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
@@ -373,7 +387,12 @@ impl AppHistory {
         }
     }
 }
+struct PasteTarget {
+    selection: (u32, u32),
+    editor: Option<String>,
+}
 enum Worker {
+    LauncherPaste(Option<LauncherClipboard>),
     Selected(usize, Res<String>),
     SelectedObject(usize, Box<HostInput>),
     IndexReady(u64, Vec<IndexedApp>),
@@ -426,6 +445,8 @@ struct App {
     preview_thumbnail: HWND,
     preview_shown: bool,
     launcher_object: HostInput,
+    paste_busy: bool,
+    paste_target: Option<PasteTarget>,
     selection_object: HostInput,
     tooltip: HWND,
     _tooltip_text: Vec<Vec<u16>>,
@@ -563,6 +584,7 @@ impl App {
             wide("搜索应用、拼音或输入快捷指令").as_ptr() as isize,
         );
         send(search, EM_LIMITTEXT, core::MAX_TEXT, 0);
+        SetWindowSubclass(search, Some(launcher_edit_proc), 1, h as usize);
         send(edit, EM_LIMITTEXT, core::MAX_TEXT, 0);
         let nav = [(NAV_HOME, "‹ 返回搜索")]
         .map(|(id, name)| ctl(h, "Button", name, WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, id));
@@ -660,6 +682,8 @@ impl App {
             preview_thumbnail,
             preview_shown: false,
             launcher_object: HostInput::None,
+            paste_busy: false,
+            paste_target: None,
             selection_object: HostInput::None,
             tooltip,
             _tooltip_text: tooltip_text,
@@ -1058,6 +1082,7 @@ impl App {
         }
     }
     fn switch(&mut self, v: View) {
+        if self.view != v { self.paste_target = None; }
         self.grouped_arrow_navigation = false;
         self.remember();
         self.view = v;
@@ -1448,15 +1473,68 @@ impl App {
         show(self.preview_thumbnail, has_thumbnail);
         if resized && self.view == View::Home { self.layout(); }
     }
-    fn import_launcher_object(&mut self) -> bool {
-        let Some((input, thumbnail)) = crate::host_clipboard::read_clipboard_object() else { return false; };
-        self.apply_launcher_object(input, thumbnail);
-        true
+    fn launch_paste(&mut self, sequence: u32, include_text: bool) {
+        if self.paste_busy {
+            self.paste_target = None;
+            self.status("剪贴板仍在读取；已取消上一次粘贴，请稍后重试。");
+            return;
+        }
+        self.paste_target = Some(PasteTarget {
+            selection: self.search_selection(),
+            editor: include_text.then(|| get(self.search)),
+        });
+        self.paste_busy = true;
+        let bridge = self.bridge.clone();
+        if thread::Builder::new().name("qingdock-launcher-paste".into()).spawn(move || {
+            bridge.send(Worker::LauncherPaste(host_clipboard::read_launcher_clipboard(sequence, include_text)));
+        }).is_err() {
+            self.paste_busy = false;
+            self.paste_target = None;
+            self.status("无法开始读取剪贴板。");
+        } else {
+            self.status("正在读取剪贴板…");
+        }
+    }
+    fn search_selection(&self) -> (u32, u32) {
+        let (mut first, mut last) = (0u32, 0u32);
+        send(self.search, EM_GETSEL, (&mut first as *mut u32) as usize, (&mut last as *mut u32) as isize);
+        (first, last)
+    }
+    fn finish_launcher_paste(&mut self, result: Option<LauncherClipboard>) {
+        self.paste_busy = false;
+        let Some(target) = self.paste_target.take() else { return; };
+        let foreground = unsafe { GetForegroundWindow() == self.h && IsWindowVisible(self.h) != 0 };
+        if self.view != View::Home || !foreground { return; }
+        if let Some(original) = &target.editor {
+            if unsafe { GetFocus() } != self.search || get(self.search) != *original
+                || self.search_selection() != target.selection {
+                self.status("输入位置已改变，没有插入剪贴板内容。");
+                return;
+            }
+        }
+        match result {
+            Some(LauncherClipboard::Object(input, thumbnail)) => self.apply_launcher_object(input, thumbnail),
+            Some(LauncherClipboard::Text(mut units)) if target.editor.is_some() => {
+                if units.is_empty() { self.status("剪贴板文本为空。"); return; }
+                units.push(0);
+                self.clear_launcher_object();
+                // Native edit semantics: replace the selection and make it undoable.
+                send(self.search, EM_REPLACESEL, 1, units.as_ptr() as isize);
+                self.rebuild();
+                self.status("已粘贴文本。");
+            }
+            _ => self.status(if target.editor.is_some() {
+                "无法读取剪贴板，或内容已更改；请重试。"
+            } else {
+                "剪贴板没有可用的图片或文件。"
+            }),
+        }
     }
     fn set_launcher_object(&mut self, input: HostInput) {
         self.apply_launcher_object(input, None);
     }
     fn apply_launcher_object(&mut self, input: HostInput, thumbnail: Option<Thumbnail>) {
+        self.paste_target = None;
         if !matches!(input.kind(), InputKind::Image | InputKind::FileList) { return; }
         set(self.search, "");
         INLINE_THUMBNAIL.with(|stored| *stored.borrow_mut() = thumbnail);
@@ -1466,6 +1544,7 @@ impl App {
         self.status("已接收对象；输入新文字或按 Esc 清除。");
     }
     fn clear_launcher_object(&mut self) {
+        self.paste_target = None;
         self.launcher_object = HostInput::None;
         INLINE_THUMBNAIL.with(|stored| *stored.borrow_mut() = None);
     }
@@ -1885,6 +1964,7 @@ impl App {
     }
 
     fn dismiss(&mut self) {
+        self.paste_target = None;
         self.grouped_arrow_navigation = false;
         self.remember();
         show(self.h, false);
@@ -1972,6 +2052,7 @@ impl App {
         self.finish_capture(result, HostInput::None);
     }
     fn finish_capture(&mut self, result: Res<String>, object: HostInput) {
+        self.paste_target = None;
         self.capturing = false;
         if self
             .busy
@@ -2189,6 +2270,7 @@ impl App {
         Ok(())
     }
     fn activate(&mut self) -> Res<()> {
+        self.paste_target = None;
         if self.view == View::Quick {
             self.switch(View::Answer);
             return Ok(());
@@ -2394,6 +2476,7 @@ impl App {
     fn workers(&mut self) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
+                Worker::LauncherPaste(result) => self.finish_launcher_paste(result),
                 Worker::Selected(source, result) => {
                     // The source can change after the worker's final check,
                     // before it can deliver its reply to the UI message loop.
@@ -2709,6 +2792,8 @@ impl App {
                 else { self.status("不支持该拖放，或一次选择的文件过多。"); }
             }
             Event::Dropped(_) => {},
+            Event::LauncherPaste(sequence) if self.view == View::Home => self.launch_paste(sequence, true),
+            Event::LauncherPaste(_) => {},
             Event::IconsReady => {
                 if self.icons.collect() { self.refresh_result_icons(true); }
             }
@@ -2753,6 +2838,7 @@ impl App {
             Event::Hot(..) => {}
             Event::Command(id, code) => match (id, code) {
                 (SEARCH, EN_CHANGE_CODE) if self.view == View::Home => {
+                    if self.paste_target.take().is_some() { self.status("已取消旧粘贴，保留当前输入。"); }
                     if !get(self.search).is_empty() { self.clear_launcher_object(); }
                     self.rebuild();
                 },
@@ -2764,7 +2850,7 @@ impl App {
                 (NAV_MORE, 0) => self.launcher_menu(),
                 (NAV_INLINE_OPEN, 0) if self.view == View::Home => self.activate()?,
                 (NAV_IMPORT, 0) if self.view == View::Home => {
-                    if !self.import_launcher_object() { self.status("剪贴板没有可识别的图片或文件。"); }
+                    self.launch_paste(host_clipboard::launcher_clipboard_sequence(), false);
                 }
                 (NAV_CLEAR_INPUT, 0) if self.view == View::Home => {
                     self.clear_launcher_object();
@@ -2836,11 +2922,16 @@ impl App {
         let key = m.wParam as u16;
         unsafe {
             let f = GetFocus();
-            if self.view == View::Home && f == self.search && key == b'V' as u16
-                && GetAsyncKeyState(VK_CONTROL as i32) < 0 && GetAsyncKeyState(VK_MENU as i32) >= 0
-                && self.import_launcher_object()
-            {
+            let ctrl = GetAsyncKeyState(VK_CONTROL as i32) < 0;
+            let shift = GetAsyncKeyState(VK_SHIFT as i32) < 0;
+            let alt = GetAsyncKeyState(VK_MENU as i32) < 0;
+            let paste = (ctrl && !shift && key == b'V' as u16)
+                || (!ctrl && shift && key == VK_INSERT);
+            if self.view == View::Home && f == self.search && paste && !alt {
                 self.grouped_arrow_navigation = false;
+                if m.lParam & (1 << 30) == 0 {
+                    self.launch_paste(host_clipboard::launcher_clipboard_sequence(), true);
+                }
                 return true;
             }
             let direction = match key {
@@ -3534,6 +3625,71 @@ otes.txt")]) else { return false; };
         result
     }
 
+    fn pump_paste_test(&mut self, max_ms: u64, done: impl Fn(&Self) -> bool) -> bool {
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(max_ms);
+        loop {
+            unsafe {
+                let mut message: MSG = std::mem::zeroed();
+                while PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    self.dispatch_native_message(&message);
+                }
+            }
+            if done(self) { return true; }
+            if std::time::Instant::now() >= until { return false; }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    fn exercise_delayed_launcher_paste(&mut self) -> bool {
+        use crate::slow_clipboard_fixture;
+        let Ok(Some(mut first)) = slow_clipboard_fixture::start("旧内容 🦊") else {
+            let required = std::env::var_os("QINGDOCK_CI_CAPTURE").is_some()
+                && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+                && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted");
+            Self::record_smoke(format_args!("async paste: fixture skipped, required={required}"));
+            return !required;
+        };
+        self.switch(View::Home);
+        self.reveal();
+        set(self.search, "等待");
+        self.pump_paste_test(100, |_| true);
+        unsafe { PostMessageW(self.search, WM_PASTE, 0, 0); }
+        let responsive = self.pump_paste_test(800, |s| s.paste_busy);
+        let wait = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        let asked_owner = loop {
+            self.pump_paste_test(50, |_| true);
+            if first.requested() { break true; }
+            if std::time::Instant::now() >= wait { break false; }
+            thread::sleep(std::time::Duration::from_millis(10));
+        };
+        unsafe { PostMessageW(self.search, WM_KEYDOWN, VK_ESCAPE as usize, 0); }
+        let escaped = asked_owner && self.pump_paste_test(800, |s| unsafe { IsWindowVisible(s.h) } == 0)
+            && self.paste_busy;
+        self.reveal();
+        set(self.search, "保留新输入");
+        first.release();
+        let rejected = self.pump_paste_test(2200, |s| !s.paste_busy) && get(self.search) == "保留新输入";
+        let first_clean = first.finish();
+
+        let Ok(Some(mut next)) = slow_clipboard_fixture::start("Fox 🦊") else { return false; };
+        set(self.search, "a旧b");
+        send(self.search, EM_SETSEL, 1, 2);
+        self.pump_paste_test(100, |_| true);
+        unsafe { PostMessageW(self.search, WM_PASTE, 0, 0); }
+        let started = self.pump_paste_test(800, |s| s.paste_busy);
+        next.release();
+        let completed = self.pump_paste_test(2200, |s| !s.paste_busy);
+        let replaced = get(self.search) == "aFox 🦊b";
+        send(self.search, WM_UNDO, 0, 0);
+        let undo = get(self.search) == "a旧b";
+        let next_clean = next.finish();
+        Self::record_smoke(format_args!(
+            "async paste: busy={responsive} owner={asked_owner} esc={escaped} stale_rejected={rejected} started={started} completed={completed} replaced={replaced} undo={undo} cleanup={}",
+            first_clean && next_clean
+        ));
+        responsive && asked_owner && escaped && rejected && first_clean && started && completed && replaced && undo && next_clean
+    }
+
     fn smoke(&mut self) -> bool {
         let navigation = self.exercise_navigation();
         let launcher = self.exercise_launcher();
@@ -3541,6 +3697,7 @@ otes.txt")]) else { return false; };
         let typed_input = self.exercise_typed_input();
         let plugin_management = self.exercise_plugin_management();
         let side_button = self.exercise_side_button_selection();
+        let async_paste = self.exercise_delayed_launcher_paste();
         set(self.search, "rw 测试");
         self.rebuild();
         let first = matches!(self.items.first(),Some((_,Action::Registered(m))) if matches!(m.run,Run::Preset(_)) && m.input=="测试");
@@ -3576,7 +3733,7 @@ otes.txt")]) else { return false; };
         let transcript = self.exercise_long_transcript();
         let command = self.exercise_command_workflow().unwrap_or(false);
         Self::record_smoke(format_args!("legacy: ai={ai}, transcript={transcript}, command={command}"));
-        navigation && launcher && panel && typed_input && plugin_management && side_button && basics && settings && ai && transcript && command
+        navigation && launcher && panel && typed_input && plugin_management && side_button && async_paste && basics && settings && ai && transcript && command
     }
 }
 impl Drop for App {

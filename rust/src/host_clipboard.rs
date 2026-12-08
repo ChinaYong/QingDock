@@ -7,6 +7,42 @@ const MAX_DROP_BYTES: usize = 256 * 1024;
 const MAX_PATH_UNITS: usize = MAX_FILE_PATH_BYTES;
 const MAX_DIB_HEADER: usize = 124;
 const PNG_HEADER: usize = 33;
+// Bound the copy but leave input trimming, newline rules and selected range to
+// the native edit control. The terminating NUL is not part of the returned text.
+const MAX_CLIPBOARD_TEXT_UNITS: usize = 32 * 1024;
+
+fn decode_unicode_text(data: &[u8]) -> Option<Vec<u16>> {
+    let mut text = Vec::new();
+    for pair in data.chunks_exact(2).take(MAX_CLIPBOARD_TEXT_UNITS + 1) {
+        let unit = u16::from_le_bytes([pair[0], pair[1]]);
+        if unit == 0 {
+            return Some(text);
+        }
+        if text.len() == MAX_CLIPBOARD_TEXT_UNITS {
+            return None;
+        }
+        text.push(unit);
+    }
+    None
+}
+
+fn with_current_clipboard<C, T>(
+    expected: u32,
+    mut sequence: impl FnMut() -> u32,
+    open: impl FnOnce() -> Option<C>,
+    read: impl FnOnce(&C) -> Option<T>,
+) -> Option<T> {
+    if expected == 0 || sequence() != expected {
+        return None;
+    }
+    let clipboard = open()?;
+    if sequence() != expected {
+        return None; // Contents changed between scheduling/reading and opening.
+    }
+    // Never look at the sequence again: a valid read may materialize delayed
+    // data and advance the sequence while this request holds the clipboard.
+    read(&clipboard)
+}
 
 fn u16_le(data: &[u8], offset: usize) -> Option<u16> {
     Some(u16::from_le_bytes(data.get(offset..offset + 2)?.try_into().ok()?))
@@ -133,20 +169,26 @@ fn png_crc(data: &[u8]) -> u32 {
 }
 
 #[cfg(windows)]
-pub use win32::{read_clipboard_object, take_shell_drop};
+pub use win32::{
+    launcher_clipboard_sequence, read_launcher_clipboard, take_shell_drop,
+    LauncherClipboard,
+};
 
 #[cfg(windows)]
 mod win32 {
-    use super::{decode_dropfiles, dib_metadata, png_metadata, MAX_DIB_HEADER, MAX_DROP_BYTES, PNG_HEADER};
-    use crate::host_input::HostInput;
+    use super::{
+        decode_dropfiles, decode_unicode_text, dib_metadata, png_metadata, with_current_clipboard,
+        MAX_CLIPBOARD_TEXT_UNITS, MAX_DIB_HEADER, MAX_DROP_BYTES, PNG_HEADER,
+    };
+    use crate::{host_input::HostInput, image_thumbnail::Thumbnail};
     use std::{path::PathBuf, ptr::null_mut};
     use windows_sys::Win32::{
         Foundation::HGLOBAL,
         Globalization::{MultiByteToWideChar, CP_ACP, MB_ERR_INVALID_CHARS},
         System::{
             DataExchange::{
-                CloseClipboard, EnumClipboardFormats, GetClipboardData, IsClipboardFormatAvailable,
-                OpenClipboard, RegisterClipboardFormatW,
+                CloseClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardSequenceNumber,
+                IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
             },
             Memory::{GlobalLock, GlobalSize, GlobalUnlock},
         },
@@ -154,6 +196,7 @@ mod win32 {
 
     const CF_BITMAP: u32 = 2;
     const CF_DIB: u32 = 8;
+    const CF_UNICODETEXT: u32 = 13;
     const CF_HDROP: u32 = 15;
     const CF_DIBV5: u32 = 17;
     const CF_PNG_NAME: &[u16] = &[b'P' as u16, b'N' as u16, b'G' as u16, 0];
@@ -282,13 +325,50 @@ mod win32 {
         }
         HostInput::files(files).ok()
     }
-    /// Call only in response to the user's explicit paste/import request.
-    /// Returns None on busy, unsupported, missing or malformed clipboard data.
-    /// Normal text remains the native edit control's responsibility.
-    pub fn read_clipboard_object() -> Option<(HostInput, Option<crate::image_thumbnail::Thumbnail>)> {
-        use crate::image_thumbnail::Thumbnail;
+    /// Payload from a single explicit launcher clipboard read.
+    pub enum LauncherClipboard {
+        Object(HostInput, Option<Thumbnail>),
+        /// Exact UTF-16 without the trailing NUL; append one when passing to Win32.
+        Text(Vec<u16>),
+    }
+
+    /// Capture this on the UI thread when the user asks to paste/import.
+    pub fn launcher_clipboard_sequence() -> u32 {
+        unsafe { GetClipboardSequenceNumber() }
+    }
+
+    /// Read once on a worker thread; a delayed clipboard owner may block.
+    /// File and image descriptors take precedence over optional Unicode text.
+    pub fn read_launcher_clipboard(
+        expected_sequence: u32,
+        include_text: bool,
+    ) -> Option<LauncherClipboard> {
+        with_current_clipboard(
+            expected_sequence,
+            launcher_clipboard_sequence,
+            Clipboard::open,
+            |clipboard| {
+                if let Some((input, thumbnail)) = clipboard_object(clipboard) {
+                    return Some(LauncherClipboard::Object(input, thumbnail));
+                }
+                // Short-circuit even checking text availability on object-only import.
+                if !include_text || !available(CF_UNICODETEXT) {
+                    return None;
+                }
+                clipboard
+                    .with_data(
+                        CF_UNICODETEXT,
+                        (MAX_CLIPBOARD_TEXT_UNITS + 1) * 2,
+                        true,
+                        decode_unicode_text,
+                    )
+                    .map(LauncherClipboard::Text)
+            },
+        )
+    }
+
+    fn clipboard_object(clipboard: &Clipboard) -> Option<(HostInput, Option<Thumbnail>)> {
         const PREVIEW_SOURCE_LIMIT: usize = 32 * 1024 * 1024;
-        let clipboard = Clipboard::open()?;
         if available(CF_HDROP) {
             if let Some(input) = clipboard.with_data(CF_HDROP, MAX_DROP_BYTES, false, |bytes| {
                 let paths = decode_dropfiles(bytes, decode_ansi)?;
@@ -318,6 +398,57 @@ mod win32 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn keeps_native_utf16_and_requires_a_terminator_within_the_limit() {
+        let mut units: Vec<u16> = "  A😀\r\n第二行\t ".encode_utf16().collect();
+        units.push(0xd800); // Preserve original UTF-16 units; do not re-encode via UTF-8.
+        let mut bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        assert_eq!(decode_unicode_text(&bytes), None);
+        bytes.extend([0, 0, 0xff]); // trailing allocation bytes are not part of the text.
+        assert_eq!(decode_unicode_text(&bytes), Some(units));
+        assert_eq!(decode_unicode_text(&[0, 0]), Some(vec![]));
+
+        let mut full = vec![1; MAX_CLIPBOARD_TEXT_UNITS * 2];
+        full.extend([0, 0]);
+        assert_eq!(decode_unicode_text(&full).unwrap().len(), MAX_CLIPBOARD_TEXT_UNITS);
+        full.push(0);
+        full.push(0);
+        full[MAX_CLIPBOARD_TEXT_UNITS * 2] = 1;
+        assert_eq!(decode_unicode_text(&full), None);
+    }
+
+    #[test]
+    fn stale_clipboard_never_reaches_read_and_rendering_may_advance_sequence() {
+        use std::cell::Cell;
+        let sequence = Cell::new(7);
+        let calls = Cell::new(0);
+        let sample = || { calls.set(calls.get() + 1); sequence.get() };
+        let before_open = with_current_clipboard(
+            6,
+            sample,
+            || -> Option<()> { panic!("must not open an already changed clipboard") },
+            |_| Some(()),
+        );
+        assert_eq!(before_open, None);
+        assert_eq!(calls.get(), 1);
+
+        let changed_by_open = with_current_clipboard(
+            7,
+            sample,
+            || { sequence.set(8); Some(()) },
+            |_| -> Option<()> { panic!("must not read a clipboard changed before opening") },
+        );
+        assert_eq!(changed_by_open, None);
+        assert_eq!(calls.get(), 3);
+
+        let delayed_render = with_current_clipboard(8, sample, || Some(()), |_| {
+            sequence.set(9);
+            Some("valid")
+        });
+        assert_eq!(delayed_render, Some("valid"));
+        assert_eq!(calls.get(), 5, "no sequence check after delayed rendering");
+    }
+
     fn drop_header(wide: bool) -> Vec<u8> {
         let mut bytes = vec![0; DROPFILES_HEADER];
         bytes[0..4].copy_from_slice(&(DROPFILES_HEADER as u32).to_le_bytes());
@@ -340,7 +471,7 @@ mod tests {
     #[test]
     fn native_drop_handle_returns_unicode_file_paths_without_clipboard_access() {
         use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-        let value = r"C:\工作 区ixture.txt";
+        let value = r"C:\工作 区\fixture.txt";
         let data = drop_wide(&[value]);
         unsafe {
             let handle = GlobalAlloc(GMEM_MOVEABLE, data.len());
