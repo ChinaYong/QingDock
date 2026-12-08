@@ -2450,6 +2450,15 @@ impl App {
         let _ = std::fs::remove_dir_all(root);
         outcome
     }
+    fn record_smoke(args: std::fmt::Arguments<'_>) {
+        use std::io::Write;
+        let Some(path) = std::env::var_os("QINGDOCK_CI_CAPTURE") else { return };
+        let log = std::path::Path::new(&path).with_file_name("QingDock-smoke.log");
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+            let _ = writeln!(file, "{args}");
+        }
+    }
+
     fn exercise_launcher(&mut self) -> bool {
         let code = PathBuf::from(r"C:\Fixture\Visual Studio Code.lnk");
         self.apps = ["Visual Studio Code".to_string(), "微信".into()]
@@ -2501,6 +2510,10 @@ impl App {
         let stable = stable && advanced && self.results.top() == before;
         self.settings.result_layout = crate::result_layout::ResultLayout::Grouped;
         self.layout();
+        Self::record_smoke(format_args!("native view={}, count={}, bounds0={:?}, bounds1={:?}",
+            self.results.native_view(), self.results.count(),
+            self.results.bounds(0).map(|r| (r.left,r.top,r.right,r.bottom)),
+            self.results.bounds(1).map(|r| (r.left,r.top,r.right,r.bottom))));
         let tiles = self.results.native_view() == 4 && self.results.count() == 80
             && self.results.bounds(0).is_some_and(|a| {
                 (1..16).filter_map(|i| self.results.bounds(i))
@@ -2530,6 +2543,7 @@ impl App {
         self.app_history = AppHistory::default();
         self.apps.clear();
         self.switch(View::Home);
+        Self::record_smoke(format_args!("launcher: empty={no_recent}, ctrl+a={all_search}, rows={measured_rows}, recent={recent_only}, acronym={ranked}, pinyin={pinyin}, results={scrollable}, scroll_stable={stable}, top_before={before}, advanced={advanced}, tiles={tiles}, pin={pinned}"));
         no_recent && all_search && measured_rows && recent_only && ranked && pinyin && scrollable && stable && tiles && pinned
     }
     fn smoke(&mut self) -> bool {
@@ -2561,18 +2575,15 @@ impl App {
             && get(self.text) == "原答；第二段；第三段";
         let restored =
             self.activate().is_ok() && self.view == View::Answer && get(self.text) == "先前回答";
-        launcher
-            && first
-            && preserved
-            && round_trip
-            && compact
-            && coalesced
-            && frame
-            && restored
-            && settings_ui::smoke(self.h, &self.settings)
-            && self.exercise_ai_workflow()
-            && self.exercise_long_transcript()
-            && self.exercise_command_workflow().unwrap_or(false)
+        let basics = first && preserved && round_trip && compact && coalesced && frame && restored;
+        Self::record_smoke(format_args!("base: first={first} preserved={preserved} round_trip={round_trip} compact={compact} coalesced={coalesced} frame={frame} restored={restored}"));
+        let settings = settings_ui::smoke(self.h, &self.settings);
+        Self::record_smoke(format_args!("settings={settings}"));
+        let ai = self.exercise_ai_workflow();
+        let transcript = self.exercise_long_transcript();
+        let command = self.exercise_command_workflow().unwrap_or(false);
+        Self::record_smoke(format_args!("legacy: ai={ai}, transcript={transcript}, command={command}"));
+        launcher && basics && settings && ai && transcript && command
     }
 }
 impl Drop for App {

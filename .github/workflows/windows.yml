@@ -29,7 +29,17 @@ jobs:
             Stop-Process -Id $p.Id -Force
             throw 'QingDock smoke test timed out'
           }
+          if (Test-Path 'dist/QingDock-smoke.log') { Get-Content 'dist/QingDock-smoke.log' }
           if ($p.ExitCode -ne 0) { throw "QingDock smoke test failed: $($p.ExitCode)" }
+      - name: Retain window diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: QingDock-window-diagnostics
+          path: |
+            dist/QingDock-*-fixture.bmp
+            dist/QingDock-smoke.log
+          if-no-files-found: ignore
       - name: Verify bundled external plugin
         shell: pwsh
         run: |
