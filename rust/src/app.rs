@@ -83,6 +83,7 @@ const NAV_RELOAD: u16 = 115;
 const NAV_PLUGINS: u16 = 116;
 const NAV_CONFIG_FILE: u16 = 117;
 const NAV_MORE: u16 = 118;
+const NAV_OPEN_CURRENT: u16 = 119;
 const DO: u16 = 120;
 const COPY: u16 = 121;
 const SAVE: u16 = 122;
@@ -98,6 +99,7 @@ const LBN_DBLCLK_CODE: u16 = 2;
 
 enum Event {
     Layout,
+    ForegroundLost,
     Theme,
     IconsReady,
     ResultsScrolled,
@@ -116,7 +118,6 @@ enum Event {
     Dpi(RECT),
 }
 thread_local! {static TASKBAR_CREATED:Cell<u32>=const{Cell::new(0)};}
-thread_local! {static SETTINGS_ACTIVE:Cell<bool>=const{Cell::new(false)};}
 thread_local! {static EVENTS:RefCell<VecDeque<Event>>=const{RefCell::new(VecDeque::new())};}
 fn enqueue(e: Event) {
     EVENTS.with(|v| v.borrow_mut().push_back(e));
@@ -186,7 +187,12 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         }
         app_icons::ICONS_READY => Event::IconsReady,
         WM_COMMAND => Event::Command(w as u16, (w >> 16) as u16),
-        WM_HOTKEY if SETTINGS_ACTIVE.with(|x| x.get()) => return 0,
+        WM_ACTIVATEAPP if w == 0 => {
+            enqueue(Event::ForegroundLost);
+            // Activation is delivered synchronously; wake the private event queue.
+            PostMessageW(hwnd, WM_NULL, 0, 0);
+            return DefWindowProcW(hwnd, msg, w, l);
+        }
         WM_HOTKEY => Event::Hot(w, l),
         registered if registered >= 0xc000 && TASKBAR_CREATED.with(|m| m.get() == registered) => {
             Event::TaskbarCreated
@@ -232,6 +238,23 @@ enum View {
     Quick,
     Log,
     Plugins,
+    Settings,
+}
+impl View {
+    fn dismiss_on_external_focus(self) -> bool {
+        matches!(self, Self::Home | Self::Pick | Self::Quick)
+    }
+    fn title(self) -> &'static str {
+        match self {
+            Self::Home => "轻坞   /   应用启动器",
+            Self::Pick => "超级面板",
+            Self::Answer => "AI 对话",
+            Self::Quick => "AI 快速结果",
+            Self::Log => "快捷指令输出",
+            Self::Plugins => "插件管理",
+            Self::Settings => "设置",
+        }
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Job {
@@ -316,13 +339,14 @@ struct App {
     icons: app_icons::IconCache,
     items_view: Option<View>,
     text: HWND,
-    nav: [HWND; 7],
+    nav: [HWND; 1],
     more: HWND,
     tooltip: HWND,
     _tooltip_text: Vec<Vec<u16>>,
     app_history: AppHistory,
     buttons: [HWND; 6],
     view: View,
+    settings_panel: Option<settings_ui::Panel>,
     selection_input: String,
     translation: String,
     log: String,
@@ -451,15 +475,7 @@ impl App {
         );
         send(search, EM_LIMITTEXT, core::MAX_TEXT, 0);
         send(edit, EM_LIMITTEXT, core::MAX_TEXT, 0);
-        let nav = [
-            (NAV_HOME, "启动器"),
-            (NAV_SELECTION, "超级面板"),
-            (NAV_ANSWER, "AI 对话"),
-            (NAV_LOG, "指令输出"),
-            (NAV_SETTINGS, "设置"),
-            (NAV_RELOAD, "重载"),
-            (NAV_PLUGINS, "插件"),
-        ]
+        let nav = [(NAV_HOME, "‹ 返回搜索")]
         .map(|(id, name)| ctl(h, "Button", name, WS_VISIBLE | WS_TABSTOP, 0, id));
         let more = ctl(h, "Button", "更多  ⋯", WS_TABSTOP | BS_OWNERDRAW as u32, 0, NAV_MORE);
         let buttons = [
@@ -489,7 +505,7 @@ impl App {
         let mut tooltip_text = Vec::new();
         if !tooltip.is_null() {
             for (control, label) in [
-                (search, "搜索应用名称、缩写、全拼或小鹤双拼；按 Enter 打开"),
+                (search, "搜索应用名称、缩写、全拼或所选双拼；按 Enter 打开"),
                 (more, "打开超级面板、AI 对话、插件管理和设置"),
                 (list, "Enter 打开；右键查看应用操作"),
                 (results.hwnd(), "Enter 打开；右键查看应用操作"),
@@ -549,6 +565,7 @@ impl App {
             app_history,
             buttons,
             view: View::Home,
+            settings_panel: None,
             selection_input: String::new(),
             translation: String::new(),
             log: String::new(),
@@ -680,27 +697,24 @@ impl App {
                 launcher_theme::invalidate(self.h);
                 return;
             }
-            mv(self.title, 12, 24);
-            for (i, hw) in self.nav.iter().enumerate() {
-                let cell = width / self.nav.len() as i32;
-                MoveWindow(
-                    *hw,
-                    gutter + cell * i as i32,
-                    px(42),
-                    (cell - px(6)).max(1),
-                    px(30),
-                    1,
-                );
+            MoveWindow(self.nav[0], gutter, px(10), px(110), px(31), 1);
+            let more_width = px(92).min(width / 3);
+            MoveWindow(self.title, gutter + px(126), px(15),
+                (width - px(126) - more_width - px(8)).max(1), px(24), 1);
+            MoveWindow(self.more, gutter + width - more_width, px(10), more_width, px(31), 1);
+            if self.view == View::Settings {
+                if let Some(panel) = &mut self.settings_panel {
+                    panel.set_bounds(0, px(46), w, (h - px(46)).max(1));
+                }
+                return;
             }
-            mv(self.hint, 81, 27);
+            mv(self.hint, 54, 27);
             mv(self.search, 111, 32);
-            mv(self.edit, 111, 82);
-            let top = if self.view == View::Home {
-                149
-            } else if matches!(self.view, View::Log | View::Plugins | View::Quick) {
-                110
+            mv(self.edit, 82, 82);
+            let top = if matches!(self.view, View::Log | View::Plugins | View::Quick) {
+                82
             } else {
-                199
+                172
             };
             let main = (h - px(top) - px(66)).max(1);
             let split = self.view == View::Pick && !self.translation.is_empty();
@@ -800,6 +814,10 @@ impl App {
         }
     }
     fn focus(&self) {
+        if self.view == View::Settings {
+            if let Some(panel) = &self.settings_panel { panel.focus(); }
+            return;
+        }
         unsafe {
             SetFocus(match self.view {
                 View::Home => self.search,
@@ -807,6 +825,7 @@ impl App {
                 View::Pick | View::Answer => self.edit,
                 View::Log | View::Quick => self.text,
                 View::Plugins => self.list,
+                View::Settings => return,
             });
         }
     }
@@ -827,13 +846,19 @@ impl App {
         let view = self.view;
         launcher_theme::enable(self.h, view == View::Home, self.settings.ui_theme);
         self.results.colors();
-        set(self.title, if view == View::Home { "轻坞   /   应用启动器" } else { "轻坞  /  QingDock" });
+        set(self.title, view.title());
         show(self.title, true);
-        show(self.more, view == View::Home);
-        for h in self.nav {
-            show(h, view != View::Home);
+        show(self.more, true);
+        for (i, h) in self.nav.into_iter().enumerate() {
+            show(h, i == 0 && view != View::Home);
         }
-        show(self.buttons[0], view != View::Home);
+        if let Some(panel) = &self.settings_panel {
+            show(panel.hwnd(), view == View::Settings);
+        }
+        let action_view = !matches!(view, View::Home | View::Settings);
+        show(self.hint, view != View::Settings);
+        show(self.status, view != View::Settings);
+        show(self.buttons[0], action_view);
         show(self.search, view == View::Home);
         show(self.edit, matches!(view, View::Pick | View::Answer));
         show(self.list, matches!(view, View::Pick | View::Plugins));
@@ -843,9 +868,9 @@ impl App {
             matches!(view, View::Log | View::Answer | View::Quick)
                 || view == View::Pick && !self.translation.is_empty(),
         );
-        show(self.buttons[1], view != View::Home);
-        show(self.buttons[2], !matches!(view, View::Home | View::Plugins));
-        show(self.buttons[3], view != View::Home && self.busy.is_some());
+        show(self.buttons[1], action_view);
+        show(self.buttons[2], action_view && view != View::Plugins);
+        show(self.buttons[3], action_view && self.busy.is_some());
         show(self.buttons[4], matches!(view, View::Answer | View::Quick));
         show(self.buttons[5], view == View::Pick);
         unsafe {
@@ -918,6 +943,7 @@ impl App {
                 set(self.buttons[1], "打开插件目录");
                 self.rebuild();
             }
+            View::Settings => {}
         }
         self.layout();
     }
@@ -948,7 +974,7 @@ impl App {
             View::Answer => &self.conv.text,
             View::Quick => &self.conv.last,
             View::Log => &self.log,
-            View::Home | View::Plugins => return,
+            View::Home | View::Plugins | View::Settings => return,
         };
         let active = unsafe { GetFocus() == self.text };
         let mut start = 0u32;
@@ -1235,15 +1261,22 @@ impl App {
         unsafe {
             let menu = CreatePopupMenu();
             if menu.is_null() { return; }
-            for (id, name) in [(NAV_SELECTION, "超级面板"), (NAV_ANSWER, "AI 对话"), (NAV_LOG, "指令输出")] {
-                AppendMenuW(menu, MF_STRING, id as usize, wide(name).as_ptr());
+            AppendMenuW(menu, MF_STRING, NAV_HOME as usize, wide("返回搜索").as_ptr());
+            let tools = CreatePopupMenu();
+            if !tools.is_null() {
+                for (id, name) in [(NAV_SELECTION, "超级面板"), (NAV_ANSWER, "AI 对话"), (NAV_LOG, "快捷指令输出")] {
+                    AppendMenuW(tools, MF_STRING, id as usize, wide(name).as_ptr());
+                }
+                if AppendMenuW(menu, MF_POPUP, tools as usize, wide("工具").as_ptr()) == 0 {
+                    DestroyMenu(tools);
+                }
             }
             let management = CreatePopupMenu();
             if !management.is_null() {
-                for (id, name) in [(NAV_PLUGINS, "插件管理"), (NAV_RELOAD, "重新读取配置文件")] {
+                for (id, name) in [(NAV_PLUGINS, "插件管理"), (NAV_CONFIG_FILE, "编辑 config.json"), (NAV_RELOAD, "重新读取配置文件")] {
                     AppendMenuW(management, MF_STRING, id as usize, wide(name).as_ptr());
                 }
-                if AppendMenuW(menu, MF_POPUP, management as usize, wide("管理").as_ptr()) == 0 {
+                if AppendMenuW(menu, MF_POPUP, management as usize, wide("高级").as_ptr()) == 0 {
                     DestroyMenu(management);
                 }
             }
@@ -1429,35 +1462,82 @@ impl App {
         self.render();
     }
     fn graphical_settings(&mut self) -> Res<()> {
-        SETTINGS_ACTIVE.with(|x| x.set(true));
-        mouse::uninstall();
-        let result = settings_ui::edit(
-            self.h,
-            &self.settings,
-            self.config.parent().unwrap_or(&self.exe),
-            &self.exe,
-        );
-        SETTINGS_ACTIVE.with(|x| x.set(false));
-        let _ = mouse::configure(
-            self.h,
-            &self.settings.mouse_side_button,
-            self.settings.mouse_hold_ms,
-        );
-        if let Some(edit) = result? {
-            let draft = edit.settings;
-            let changes = edit.credentials;
-            let parent = self.config.parent().ok_or("找不到配置目录。")?;
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            let data = serde_json::to_string_pretty(&draft).map_err(|e| e.to_string())?;
-            self.hotkeys
-                .replace(self.h, Hotkeys::desired(&draft)?, || {
-                    changes.commit_with(|| native::save_json(parent, "config.json", &data))
-                })?;
-            self.settings = draft;
-            self.refresh_configuration();
-            self.status("配置已保存。");
+        if self.settings_panel.is_none() {
+            self.settings_panel = Some(settings_ui::Panel::open(
+                self.h,
+                &self.settings,
+                self.config.parent().unwrap_or(&self.exe),
+                &self.exe,
+            )?);
         }
+        self.switch(View::Settings);
+        self.reveal();
         Ok(())
+    }
+
+    fn apply_graphical_settings(&mut self, edit: settings_ui::SettingsDraft) -> Res<()> {
+        let draft = edit.settings;
+        let changes = edit.credentials;
+        let parent = self.config.parent().ok_or("找不到配置目录。")?;
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let data = serde_json::to_string_pretty(&draft).map_err(|e| e.to_string())?;
+        self.hotkeys.replace(self.h, Hotkeys::desired(&draft)?, || {
+            changes.commit_with(|| native::save_json(parent, "config.json", &data))
+        })?;
+        self.settings = draft;
+        self.settings_panel = None;
+        self.switch(View::Home);
+        self.refresh_configuration();
+        self.status("配置已保存。");
+        Ok(())
+    }
+
+    fn process_settings_outcome(&mut self) {
+        let result = self.settings_panel.as_mut().and_then(|p| p.take_outcome());
+        match result {
+            Some(settings_ui::Outcome::Cancel) => {
+                self.settings_panel = None;
+                self.switch(View::Home);
+            }
+            Some(settings_ui::Outcome::Save(edit)) => {
+                if let Err(error) = self.apply_graphical_settings(edit) {
+                    if let Some(p) = &mut self.settings_panel { p.show_error(&error); }
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn dismiss(&mut self) {
+        self.remember();
+        show(self.h, false);
+    }
+
+    fn launcher_hotkey(&mut self) {
+        if unsafe { IsWindowVisible(self.h) != 0 && GetForegroundWindow() == self.h } {
+            self.dismiss();
+        } else {
+            self.reveal();
+        }
+    }
+
+    fn external_focus_changed(&mut self) {
+        if !self.view.dismiss_on_external_focus() {
+            return;
+        }
+        unsafe {
+            let foreground = GetForegroundWindow();
+            if foreground.is_null() || foreground == self.h || IsWindowVisible(self.h) == 0 {
+                return;
+            }
+            let mut our_pid = 0;
+            let mut other_pid = 0;
+            GetWindowThreadProcessId(self.h, &mut our_pid);
+            GetWindowThreadProcessId(foreground, &mut other_pid);
+            if our_pid != 0 && other_pid != 0 && our_pid != other_pid {
+                self.dismiss();
+            }
+        }
     }
     fn open_config(&self) -> Res<()> {
         let folder = self.config.parent().ok_or("找不到配置目录。")?;
@@ -1806,6 +1886,27 @@ impl App {
                 let b = self.bridge.clone();
                 thread::spawn(move || b.send(Worker::Done(id, native::script(&s, &p, &v, &stop))));
             }
+            Run::ExternalWindow { plugin, root, path, args } => {
+                let program = native::plugin_window_program(&root, &path)?;
+                if dialog(
+                    self.h,
+                    &format!("打开插件窗口「{}」？\n{}\n\n程序以当前 Windows 用户权限运行，不会收到搜索或选区文本。",
+                        m.title, program.display()),
+                    &plugin,
+                    MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
+                ) != IDOK {
+                    return Ok(());
+                }
+                let checked = native::plugin_window_program(&root, &path)?;
+                if checked != program {
+                    return Err("插件程序路径已变化，请重新确认。".into());
+                }
+                let secret_vars = self.settings.providers.iter()
+                    .filter_map(|provider| provider.token_env.clone())
+                    .collect::<Vec<_>>();
+                native::launch_plugin_window(&checked, &args, &secret_vars)?;
+                self.dismiss();
+            }
             Run::External {
                 plugin,
                 root,
@@ -1958,7 +2059,7 @@ impl App {
             }
             View::Answer | View::Quick => &self.conv.last,
             View::Log => &self.log,
-            View::Home | View::Plugins => "",
+            View::Home | View::Plugins | View::Settings => "",
         };
         if text.trim().is_empty() {
             return Err("没有内容可复制。".into());
@@ -1973,7 +2074,7 @@ impl App {
             View::Answer => Some(&self.conv.text),
             View::Quick => Some(&self.conv.last),
             View::Log => Some(&self.log),
-            View::Home | View::Plugins => None,
+            View::Home | View::Plugins | View::Settings => None,
         }
     }
     fn save(&self) -> Res<()> {
@@ -2101,7 +2202,7 @@ impl App {
                 return;
             }
             for (id, word) in [
-                (NAV_HOME, "打开启动器"),
+                (NAV_OPEN_CURRENT, "打开轻坞"),
                 (NAV_SETTINGS, "打开设置"),
                 (NAV_CONFIG_FILE, "编辑 config.json"),
                 (NAV_RELOAD, "重新读取配置文件"),
@@ -2169,26 +2270,15 @@ impl App {
             },
             Event::Work => self.workers(),
             Event::OutputFrame => self.flush_output(),
-            Event::Hide => show(self.h, false),
+            Event::Hide => self.dismiss(),
+            Event::ForegroundLost => self.external_focus_changed(),
             Event::Shutdown => self.quit = true,
-            Event::Tray(l) if l as u32 == WM_LBUTTONDBLCLK => {
-                self.switch(View::Home);
-                self.reveal();
-            }
+            Event::Tray(l) if l as u32 == WM_LBUTTONDBLCLK => self.reveal(),
             Event::Tray(l) if l as u32 == WM_RBUTTONUP => self.tray_menu(),
             Event::Tray(_) => {}
             Event::TaskbarCreated if !self.test => self.tray(true),
             Event::TaskbarCreated => {}
-            Event::Hot(id, combo) if self.hotkeys.action(id, combo) == Some(0) => {
-                if unsafe { IsWindowVisible(self.h) != 0 && GetForegroundWindow() == self.h }
-                    && self.view == View::Home
-                {
-                    show(self.h, false);
-                } else {
-                    self.switch(View::Home);
-                    self.reveal();
-                }
-            }
+            Event::Hot(id, combo) if self.hotkeys.action(id, combo) == Some(0) => self.launcher_hotkey(),
             Event::Hot(id, combo) if self.hotkeys.action(id, combo) == Some(1) => {
                 self.capture(false)
             }
@@ -2205,6 +2295,7 @@ impl App {
                 (LIST, LBN_DBLCLK_CODE) | (DO, 0) => self.activate()?,
                 (RESULTS, LBN_DBLCLK_CODE) if self.view == View::Home => self.activate()?,
                 (NAV_MORE, 0) => self.launcher_menu(),
+                (NAV_OPEN_CURRENT, 0) => self.reveal(),
                 (NAV_HOME, 0) => {
                     self.switch(View::Home);
                     self.reveal();
@@ -2269,7 +2360,8 @@ impl App {
             }
             // Escape belongs to the input method while a candidate is active.
             if key == VK_ESCAPE {
-                show(self.h, false);
+                if self.view == View::Settings { self.switch(View::Home); }
+                else { self.dismiss(); }
                 return true;
             }
             if self.view == View::Home && f == self.search
@@ -2494,6 +2586,8 @@ impl App {
             })
             .collect();
         self.switch(View::Home);
+        let icon_recopy = self.results.exercise_icon_recopy();
+        self.items_view = None;
         set(self.search, "");
         self.rebuild();
         let no_recent = self.items.is_empty();
@@ -2563,10 +2657,50 @@ impl App {
         self.app_history = AppHistory::default();
         self.apps.clear();
         self.switch(View::Home);
-        Self::record_smoke(format_args!("launcher: empty={no_recent}, ctrl+a={all_search}, rows={measured_rows}, recent={recent_only}, acronym={ranked}, pinyin={pinyin}, results={scrollable}, scroll_stable={stable}, top_before={before}, advanced={advanced}, tiles={tiles}, pin={pinned}"));
-        no_recent && all_search && measured_rows && recent_only && ranked && pinyin && scrollable && stable && tiles && pinned
+        Self::record_smoke(format_args!("launcher: icon_recopy={icon_recopy}, empty={no_recent}, ctrl+a={all_search}, rows={measured_rows}, recent={recent_only}, acronym={ranked}, pinyin={pinyin}, results={scrollable}, scroll_stable={stable}, top_before={before}, advanced={advanced}, tiles={tiles}, pin={pinned}"));
+        icon_recopy && no_recent && all_search && measured_rows && recent_only && ranked && pinyin && scrollable && stable && tiles && pinned
+    }
+    fn exercise_navigation(&mut self) -> bool {
+        self.switch(View::Home);
+        self.reveal();
+        if self.event(Event::Command(NAV_SETTINGS, 0)).is_err() {
+            return false;
+        }
+        let Some(panel) = &self.settings_panel else { return false };
+        let panel_hwnd = panel.hwnd();
+        let embedded = unsafe { GetParent(panel_hwnd) == self.h
+            && windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(self.h) != 0 };
+        self.dismiss();
+        let hidden = unsafe { IsWindowVisible(self.h) == 0 };
+        // The global-hotkey handler calls this same path, even while the settings page exists.
+        self.launcher_hotkey();
+        let recalled = unsafe { IsWindowVisible(self.h) != 0 && IsWindowVisible(panel_hwnd) != 0 }
+            && self.view == View::Settings;
+        self.dismiss();
+        let tray = self.event(Event::Tray(WM_LBUTTONDBLCLK as isize)).is_ok()
+            && self.settings_panel.as_ref().is_some_and(|p| p.hwnd() == panel_hwnd)
+            && self.view == View::Settings;
+        let back = self.event(Event::Command(NAV_HOME, 0)).is_ok()
+            && self.view == View::Home
+            && unsafe { IsWindowVisible(panel_hwnd) == 0 };
+        let resume = self.graphical_settings().is_ok()
+            && self.settings_panel.as_ref().is_some_and(|p| p.hwnd() == panel_hwnd);
+        if let Some(path) = std::env::var_os("QINGDOCK_CI_CAPTURE") {
+            let dest = std::path::Path::new(&path).with_file_name("QingDock-settings-fixture.bmp");
+            let _ = launcher_theme::capture_fixture(self.h, &dest);
+        }
+        self.settings_panel = None;
+        self.switch(View::Home);
+        let auto = View::Home.dismiss_on_external_focus()
+            && View::Pick.dismiss_on_external_focus()
+            && View::Quick.dismiss_on_external_focus()
+            && !View::Settings.dismiss_on_external_focus()
+            && !View::Answer.dismiss_on_external_focus();
+        Self::record_smoke(format_args!("navigation: embedded={embedded}, hidden={hidden}, recalled={recalled}, tray={tray}, back={back}, resume={resume}, auto={auto}"));
+        embedded && hidden && recalled && tray && back && resume && auto
     }
     fn smoke(&mut self) -> bool {
+        let navigation = self.exercise_navigation();
         let launcher = self.exercise_launcher();
         set(self.search, "rw 测试");
         self.rebuild();
@@ -2603,7 +2737,7 @@ impl App {
         let transcript = self.exercise_long_transcript();
         let command = self.exercise_command_workflow().unwrap_or(false);
         Self::record_smoke(format_args!("legacy: ai={ai}, transcript={transcript}, command={command}"));
-        launcher && basics && settings && ai && transcript && command
+        navigation && launcher && basics && settings && ai && transcript && command
     }
 }
 impl Drop for App {
@@ -2618,6 +2752,7 @@ impl Drop for App {
                 j.cancel.store(true, Ordering::Relaxed);
             }
             if !self.tooltip.is_null() { DestroyWindow(self.tooltip); }
+            self.settings_panel = None;
             self.icons.shutdown();
             DestroyWindow(self.h);
             if !self.font.is_null() {
@@ -2700,10 +2835,18 @@ pub fn run(test: bool, tray_start: bool) -> bool {
                     if GetMessageW(&mut msg, null_mut(), 0, 0) <= 0 {
                         break;
                     }
-                    if !app.shortcut(&msg) && IsDialogMessageW(h, &msg) == 0 {
+                    let covered = app.settings_panel.as_mut()
+                        .filter(|_| app.view == View::Settings);
+                    let consumed = if let Some(panel) = covered {
+                        panel.preprocess(&msg)
+                    } else {
+                        app.shortcut(&msg) || IsDialogMessageW(h, &msg) != 0
+                    };
+                    if !consumed {
                         TranslateMessage(&msg);
                         DispatchMessageW(&msg);
                     }
+                    app.process_settings_outcome();
                     while let Some(event) = EVENTS.with(|q| q.borrow_mut().pop_front()) {
                         if let Err(s) = app.event(event) {
                             app.status(&s);
@@ -2765,6 +2908,28 @@ mod tray_callback_tests {
         let first = message.message;
         PeekMessageW(&mut message, h, WATCHDOG_MSG, WATCHDOG_MSG, PM_REMOVE);
         first
+    }
+
+    #[test]
+    fn external_deactivation_queues_a_dismiss_check_and_wakes_the_ui_loop() {
+        unsafe {
+            let instance = GetModuleHandleW(null());
+            let class = wide("QingDockActivationCallbackTest");
+            let wc = WNDCLASSW { lpfnWndProc: Some(wnd), hInstance: instance,
+                lpszClassName: class.as_ptr(), ..std::mem::zeroed() };
+            assert_ne!(RegisterClassW(&wc), 0);
+            let hwnd = CreateWindowExW(0, class.as_ptr(), null(), 0, 0, 0, 0, 0,
+                HWND_MESSAGE, null_mut(), instance, null());
+            assert!(!hwnd.is_null());
+            EVENTS.with(|q| q.borrow_mut().clear());
+            SendMessageW(hwnd, WM_ACTIVATEAPP, 0, 0);
+            assert!(EVENTS.with(|q| matches!(q.borrow_mut().pop_front(), Some(Event::ForegroundLost))));
+            let mut wake: MSG = std::mem::zeroed();
+            assert_ne!(PeekMessageW(&mut wake, hwnd, WM_NULL, WM_NULL, PM_REMOVE), 0);
+            assert_eq!(wake.message, WM_NULL);
+            DestroyWindow(hwnd);
+            UnregisterClassW(class.as_ptr(), instance);
+        }
     }
 
     #[test]

@@ -66,6 +66,11 @@ enum RunDef {
         #[serde(default)]
         args: Vec<String>,
     },
+    Window {
+        path: String,
+        #[serde(default)]
+        args: Vec<String>,
+    },
 }
 #[derive(Clone, Debug)]
 pub enum Run {
@@ -77,6 +82,13 @@ pub enum Run {
         plugin: String,
         root: PathBuf,
         action: String,
+        path: PathBuf,
+        args: Vec<String>,
+    },
+    #[cfg_attr(not(windows), allow(dead_code))]
+    ExternalWindow {
+        plugin: String,
+        root: PathBuf,
         path: PathBuf,
         args: Vec<String>,
     },
@@ -293,23 +305,44 @@ fn entry(a: &ActionDef, id: &str, root: &Path) -> Res<Entry> {
         let rule = compile_rule(r)?;
         rules.push((rule, r.surfaces.clone()));
     }
-    let RunDef::Process { path, args } = &a.run;
+    let (raw_path, args) = match &a.run {
+        RunDef::Process { path, args } | RunDef::Window { path, args } => (path, args),
+    };
     if args.len() > 32 || args.iter().any(|a| a.len() > 2048 || a.contains('\0')) {
         return Err("静态参数过多或不合法。".into());
     }
+    let path = relative(raw_path)?;
+    let run = match &a.run {
+        RunDef::Process { .. } => Run::External {
+            plugin: id.into(),
+            root: root.to_path_buf(),
+            action: a.id.clone(),
+            path,
+            args: args.clone(),
+        },
+        RunDef::Window { .. } => {
+            if !path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("exe"))
+            {
+                return Err("独立窗口动作只支持插件目录内的本地 EXE。".into());
+            }
+            Run::ExternalWindow {
+                plugin: id.into(),
+                root: root.to_path_buf(),
+                path,
+                args: args.clone(),
+            }
+        }
+    };
     Ok(Entry {
         id: format!("{id}/{}", a.id),
         plugin: id.into(),
         title: a.title.clone(),
         surfaces: a.surfaces.clone(),
         rules,
-        run: Run::External {
-            plugin: id.into(),
-            root: root.to_path_buf(),
-            action: a.id.clone(),
-            path: relative(path)?,
-            args: args.clone(),
-        },
+        run,
     })
 }
 fn builtin_entry(plugin: &str, title: String, keyword: &str, run: Run, featured: bool) -> Entry {
@@ -574,7 +607,12 @@ impl Registry {
                     },
                     title: a.title.clone(),
                     plugin: a.plugin.clone(),
-                    input: input.into(),
+                    // The text may make a window eligible, but never goes to the executable.
+                    input: if matches!(a.run, Run::ExternalWindow { .. }) {
+                        String::new()
+                    } else {
+                        input.to_owned()
+                    },
                     run: a.run.clone(),
                     surface,
                 });
@@ -667,6 +705,64 @@ mod tests {
             .any(|x| matches!(x.run, Run::External { .. })));
         std::fs::remove_dir_all(p).unwrap();
     }
+    #[test]
+    fn standalone_window_is_opt_in_and_does_not_get_query_input() {
+        let (p, r) = fixture();
+        let file = p.join("plugins/sample/plugin.json");
+        let mut json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let actions = json["Actions"].as_array_mut().unwrap();
+        let mut window = actions[0].clone();
+        window["Id"] = "window".into();
+        window["Run"] = serde_json::json!({
+            "Kind": "Window",
+            "Path": "bin/window.EXE",
+            "Args": ["--name", "a title with spaces"]
+        });
+        actions.push(window);
+        std::fs::write(file, serde_json::to_vec(&json).unwrap()).unwrap();
+        let disabled = Registry::load(&Settings::default(), &p, &p);
+        assert!(!disabled.enabled("example.url-inspect"));
+        for surface in [Surface::Launcher, Surface::Selection] {
+            assert!(!disabled.query(surface, "https://example.com/private", false)
+                .iter().any(|m| matches!(m.run, Run::ExternalWindow { .. })));
+        }
+        std::fs::write(
+            p.join("plugins-enabled.json"),
+            r.toggled_json("example.url-inspect").unwrap(),
+        ).unwrap();
+        let enabled = Registry::load(&Settings::default(), &p, &p);
+        for surface in [Surface::Launcher, Surface::Selection] {
+            let items = enabled.query(surface, "https://example.com/private", false);
+            let window = items.iter().find(|m| matches!(m.run, Run::ExternalWindow { .. })).unwrap();
+            let Run::ExternalWindow { plugin, root, path, args } = &window.run else {
+                unreachable!()
+            };
+            assert_eq!(plugin, "example.url-inspect");
+            assert_eq!(root, &p.join("plugins/sample"));
+            assert_eq!(path, Path::new("bin/window.EXE"));
+            assert_eq!(args, &["--name", "a title with spaces"]);
+            assert!(window.input.is_empty());
+            assert!(items.iter().any(|m| matches!(m.run, Run::External { .. })
+                && m.input == "https://example.com/private"));
+        }
+        std::fs::remove_dir_all(p).unwrap();
+    }
+
+    #[test]
+    fn standalone_window_rejects_scripts_and_unsafe_launch_options() {
+        let m = manifest(include_str!("../assets/sample/url-inspect/plugin.json")).unwrap();
+        let mut action = m.actions[0].clone();
+        for path in ["window.ps1", "window.bat", "../window.exe", "//server/share/window.exe", "C:/Tools/window.exe"] {
+            action.run = RunDef::Window { path: path.into(), args: vec![] };
+            assert!(entry(&action, &m.id, Path::new(".")).is_err(), "{path}");
+        }
+        for extra in [r#","Elevate":true"#,r#","Input":true"#] {
+            let raw = format!(r#"{{"Kind":"Window","Path":"window.exe"{extra}}}"#);
+            assert!(serde_json::from_str::<RunDef>(&raw).is_err());
+        }
+    }
+
     #[test]
     fn legacy_adapters_share_search_and_selection() {
         let (p, r) = fixture();

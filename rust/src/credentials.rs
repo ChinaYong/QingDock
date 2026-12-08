@@ -137,7 +137,7 @@ fn write(target: &str, value: Option<&str>) -> Res<()> {
     Ok(())
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Changes(BTreeMap<String, Option<String>>);
 
 impl Changes {

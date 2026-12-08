@@ -7,7 +7,7 @@ use crate::{
     search::ShuangpinScheme,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeSet,
     io::Write,
     path::{Path, PathBuf},
@@ -19,8 +19,7 @@ use windows_sys::Win32::UI::Input::Ime::{
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Gdi::{
-        CreateFontW, DeleteObject, GetMonitorInfoW, GetSysColorBrush, MonitorFromWindow,
-        COLOR_WINDOW, DEFAULT_CHARSET, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        CreateFontW, DeleteObject, GetSysColorBrush, COLOR_WINDOW, DEFAULT_CHARSET,
     },
     System::LibraryLoader::GetModuleHandleW,
     UI::{
@@ -34,7 +33,7 @@ use windows_sys::Win32::{
         },
         HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::{
-            EnableWindow, GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_LWIN,
+            EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, SetFocus, VK_CONTROL, VK_ESCAPE, VK_LWIN,
             VK_MENU, VK_RWIN, VK_SHIFT,
         },
         WindowsAndMessaging::*,
@@ -288,7 +287,6 @@ pub struct SettingsDraft {
 
 struct Editor {
     h: HWND,
-    parent: HWND,
     font: *mut std::ffi::c_void,
     font_height: i32,
     cat: HWND,
@@ -324,10 +322,6 @@ impl Drop for Editor {
             if !self.font.is_null() {
                 DeleteObject(self.font);
             }
-            if !self.parent.is_null() {
-                EnableWindow(self.parent, 1);
-                SetForegroundWindow(self.parent);
-            }
         }
     }
 }
@@ -350,48 +344,25 @@ impl Editor {
         };
         // Re-registering the same class on a second open is harmless.
         RegisterClassW(&wc);
-        let mut pr: RECT = std::mem::zeroed();
-        let (x, y) = if !parent.is_null() && GetWindowRect(parent, &mut pr) != 0 {
-            (pr.left + 12, pr.top + 8)
-        } else {
-            (CW_USEDEFAULT, CW_USEDEFAULT)
-        };
+        if parent.is_null() {
+            return Err("找不到轻坞窗口。".into());
+        }
         let h = CreateWindowExW(
-            WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
+            WS_EX_CONTROLPARENT,
             class.as_ptr(),
-            wide("轻坞设置").as_ptr(),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
-            x,
-            y,
-            810,
-            642,
+            wide("设置").as_ptr(),
+            WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+            0,
+            0,
+            1,
+            1,
             parent,
             null_mut(),
             instance,
             null_mut(),
         );
         if h.is_null() {
-            return Err("无法打开设置窗口。".into());
-        }
-        let dpi = GetDpiForWindow(h).max(96) as i32;
-        let monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
-        let mut info: MONITORINFO = std::mem::zeroed();
-        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(monitor, &mut info) != 0 {
-            let rc = info.rcWork;
-            let width = (810 * dpi / 96).min(rc.right - rc.left);
-            let height = (642 * dpi / 96).min(rc.bottom - rc.top);
-            let x = (rc.left + rc.right - width) / 2;
-            let y = (rc.top + rc.bottom - height) / 2;
-            SetWindowPos(
-                h,
-                null_mut(),
-                x,
-                y,
-                width,
-                height,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            return Err("无法打开设置。".into());
         }
         let cat = win(
             h,
@@ -479,7 +450,6 @@ impl Editor {
         }
         let mut editor = Self {
             h,
-            parent,
             font: null_mut(),
             font_height: 0,
             cat,
@@ -512,9 +482,6 @@ impl Editor {
             accept: false,
             done: false,
         };
-        if !parent.is_null() {
-            EnableWindow(parent, 0);
-        }
         for m in Mode::ALL {
             msg(cat, CB_ADDSTRING, 0, wide(m.label()).as_ptr() as isize);
         }
@@ -1491,78 +1458,143 @@ pub(crate) fn exercise_select_all(field: HWND) -> bool {
         && selected() == (0, length as u32)
 }
 
-pub fn edit(
-    parent: HWND,
-    current: &Settings,
-    config_dir: &Path,
-    exe_dir: &Path,
-) -> Res<Option<SettingsDraft>> {
-    EVENTS.with(|v| v.borrow_mut().clear());
-    let mut e = unsafe { Editor::create(parent, current, config_dir, exe_dir) }?;
-    unsafe {
-        ShowWindow(e.h, SW_SHOW);
-        SetFocus(e.cat);
+/// Settings is a child surface of the launcher. The launcher remains enabled
+/// and its one message pump keeps processing tray and registered hotkeys.
+pub struct Panel {
+    editor: Editor,
+    last_focus: Cell<HWND>,
+}
+
+pub enum Outcome {
+    Cancel,
+    Save(SettingsDraft),
+}
+
+impl Panel {
+    pub fn open(parent: HWND, current: &Settings, config_dir: &Path, exe_dir: &Path) -> Res<Self> {
+        EVENTS.with(|v| v.borrow_mut().clear());
+        let editor = unsafe { Editor::create(parent, current, config_dir, exe_dir) }?;
+        let mut panel = Self {
+            last_focus: Cell::new(editor.cat),
+            editor,
+        };
+        let mut bounds: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(parent, &mut bounds); }
+        panel.set_bounds(0, 0, bounds.right, bounds.bottom);
+        Ok(panel)
     }
-    while !e.done {
-        let mut m: MSG = unsafe { std::mem::zeroed() };
-        let r = unsafe { GetMessageW(&mut m, null_mut(), 0, 0) };
-        if r <= 0 {
-            if r == 0 {
-                unsafe {
-                    PostQuitMessage(m.wParam as i32);
-                }
-            }
-            break;
+
+    pub fn hwnd(&self) -> HWND {
+        self.editor.h
+    }
+
+    /// Coordinates and sizes are parent-client pixels (already DPI scaled).
+    pub fn set_bounds(&mut self, x: i32, y: i32, width: i32, height: i32) {
+        unsafe {
+            SetWindowPos(
+                self.hwnd(), HWND_TOP, x, y, width.max(1), height.max(1),
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
         }
-        if m.message == WM_KEYDOWN
-            && m.wParam == VK_ESCAPE as usize
-            && (m.hwnd == e.h || unsafe { IsChild(e.h, m.hwnd) != 0 })
-            && msg(e.cat, CB_GETDROPPEDSTATE, 0, 0) == 0
-            && !composing(m.hwnd)
+        self.editor.layout();
+    }
+
+    fn owns(&self, h: HWND) -> bool {
+        !h.is_null() && (h == self.hwnd() || unsafe { IsChild(self.hwnd(), h) } != 0)
+    }
+
+    pub fn owns_message(&self, message: &MSG) -> bool {
+        self.owns(message.hwnd)
+    }
+
+    pub fn focus(&self) {
+        unsafe {
+            let active = GetFocus();
+            if active != self.hwnd() && self.owns(active) {
+                self.last_focus.set(active);
+                return;
+            }
+            let previous = self.last_focus.get();
+            let field = if self.owns(previous)
+                && IsWindowVisible(previous) != 0
+                && IsWindowEnabled(previous) != 0
+            {
+                previous
+            } else {
+                self.editor.cat
+            };
+            SetFocus(field);
+        }
+    }
+
+    pub fn preprocess(&self, message: &MSG) -> bool {
+        let focus = unsafe { GetFocus() };
+        if focus != self.hwnd() && self.owns(focus) {
+            self.last_focus.set(focus);
+        }
+        if !self.owns_message(message) {
+            return false;
+        }
+        let e = &self.editor;
+        if message.message == WM_KEYDOWN
+            && message.wParam == VK_ESCAPE as usize
+            && ![e.cat].into_iter().chain(e.appearance)
+                .any(|h| msg(h, CB_GETDROPPEDSTATE, 0, 0) != 0)
+            && !composing(message.hwnd)
         {
-            break;
+            EVENTS.with(|v| v.borrow_mut().push(Event::Close));
+            return true;
         }
-        let is_editor = e.texts.contains(&m.hwnd) || m.hwnd == e.password;
-        if !is_editor || !select_all_edit(&m, m.hwnd) {
-            unsafe {
-                if IsDialogMessageW(e.h, &m) == 0 {
-                    TranslateMessage(&m);
-                    DispatchMessageW(&m);
-                }
-            }
+        let is_editor = e.texts.contains(&message.hwnd) || message.hwnd == e.password;
+        if is_editor && select_all_edit(message, message.hwnd) {
+            return true;
         }
+        unsafe { IsDialogMessageW(self.hwnd(), message) != 0 }
+    }
+
+    pub fn show_error(&self, error: &str) {
+        put(self.editor.err, error);
+    }
+
+    pub fn take_outcome(&mut self) -> Option<Outcome> {
+        let editor = &mut self.editor;
         let events = EVENTS.with(|v| std::mem::take(&mut *v.borrow_mut()));
         for event in events {
-            if let Err(error) = e.event(event) {
-                put(e.err, &error);
-            }
-            if e.done {
+            if editor.done {
                 break;
             }
+            if let Err(error) = editor.event(event) {
+                put(editor.err, &error);
+            }
+        }
+        if !std::mem::take(&mut editor.done) {
+            None
+        } else if std::mem::take(&mut editor.accept) {
+            Some(Outcome::Save(SettingsDraft {
+                settings: editor.general.clone(),
+                credentials: editor.credentials.clone(),
+            }))
+        } else {
+            Some(Outcome::Cancel)
         }
     }
-    Ok(e.accept.then(|| SettingsDraft {
-        settings: e.general.clone(),
-        credentials: std::mem::take(&mut e.credentials),
-    }))
 }
 
 pub fn smoke(parent: HWND, current: &Settings) -> bool {
-    let Ok(mut ui) = (unsafe { Editor::create(parent, current, Path::new("."), Path::new(".")) })
-    else {
+    let Ok(mut panel) = Panel::open(parent, current, Path::new("."), Path::new(".")) else {
         return false;
     };
+    let global = MSG { hwnd: parent, message: WM_HOTKEY, ..unsafe { std::mem::zeroed() } };
+    if unsafe { GetParent(panel.hwnd()) != parent || IsWindowEnabled(parent) == 0 }
+        || panel.owns_message(&global) || panel.preprocess(&global)
+    {
+        return false;
+    }
+    let dpi = unsafe { GetDpiForWindow(panel.hwnd()).max(96) as i32 };
+    // Keep the earlier standalone 510x400 window's compact client footprint.
+    panel.set_bounds(0, 0, 490 * dpi / 96, 361 * dpi / 96);
+    let ui = &mut panel.editor;
     unsafe {
-        let dpi = GetDpiForWindow(ui.h).max(96) as i32;
-        SetWindowPos(
-            ui.h,
-            null_mut(),
-            0,
-            0,
-            510 * dpi / 96,
-            400 * dpi / 96,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
         msg(ui.cat, CB_SETCURSEL, 2, 0);
         if ui.event(Event::Command(CAT, ON_SEL)).is_err() || ui.index.is_none() {
             return false;
@@ -1636,13 +1668,25 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
     let Ok(target) = credentials::target(&ui.config_dir, &ui.general.providers[0]) else {
         return false;
     };
-    ui.accept
+    let form_ok = ui.accept
         && saved_appearance
         && ui.general.presets[0].name == "CI 预设"
         && ui.general.presets[0].system_prompt == "CI 只读测试提示词"
         && ui.credentials.lookup(&target) == Some(Some("ci-test-key-not-a-real-secret"))
         && serde_json::to_string(&ui.general)
-            .is_ok_and(|json| !json.contains("ci-test-key-not-a-real-secret"))
+            .is_ok_and(|json| !json.contains("ci-test-key-not-a-real-secret"));
+    let saved = matches!(panel.take_outcome(), Some(Outcome::Save(_)));
+    drop(panel);
+    let Ok(mut canceled) = Panel::open(parent, current, Path::new("."), Path::new(".")) else {
+        return false;
+    };
+    let escape = MSG {
+        hwnd: canceled.hwnd(), message: WM_KEYDOWN, wParam: VK_ESCAPE as usize,
+        ..unsafe { std::mem::zeroed() }
+    };
+    form_ok && saved
+        && canceled.preprocess(&escape)
+        && matches!(canceled.take_outcome(), Some(Outcome::Cancel))
 }
 
 #[cfg(test)]
@@ -1681,5 +1725,3 @@ mod tests {
         assert!(merge_simple(&result, "^hello (.+)$", "4", true).is_err());
     }
 }
-
-

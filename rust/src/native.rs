@@ -3,7 +3,7 @@ use std::{
     ffi::{c_void, OsStr},
     io::{self, Read, Write},
     os::windows::{ffi::OsStrExt, process::CommandExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf, Prefix},
     process::{Command, Stdio},
     ptr::{null, null_mut},
     sync::{
@@ -13,7 +13,9 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use windows::core::PCWSTR;
 use windows::Win32::{
+    Storage::FileSystem::GetDriveTypeW,
     System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
         COINIT_MULTITHREADED,
@@ -30,7 +32,7 @@ use windows_sys::Win32::{
         Memory::*,
         ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
         SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
-        Threading::GetCurrentProcess,
+        Threading::{GetCurrentProcess, CREATE_NO_WINDOW},
     },
     UI::{Input::KeyboardAndMouse::*, Shell::ShellExecuteW, WindowsAndMessaging::*},
 };
@@ -294,6 +296,71 @@ pub fn plugin_program(root: &Path, path: &Path) -> Res<PathBuf> {
     }
     Ok(full)
 }
+/// Resolve an EXE below the package root, and reject UNC, device and mapped
+/// network paths even when the plug-in root itself is on such a volume.
+pub fn plugin_window_program(root: &Path, relative: &Path) -> Res<PathBuf> {
+    let path = plugin_program(root, relative)?;
+    if !path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("exe"))
+    {
+        return Err("独立窗口动作只支持本地 EXE。".into());
+    }
+    let disk = match path.components().next() {
+        Some(Component::Prefix(p)) => match p.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => letter,
+            _ => return Err("独立窗口不从网络或设备路径启动。".into()),
+        },
+        _ => return Err("独立窗口需要本地磁盘路径。".into()),
+    };
+    let drive_root = [u16::from(disk), b':' as u16, b'\\' as u16, 0];
+    let drive_type = unsafe { GetDriveTypeW(PCWSTR(drive_root.as_ptr())) };
+    // DRIVE_REMOVABLE, DRIVE_FIXED, DRIVE_CDROM, DRIVE_RAMDISK. Excludes
+    // DRIVE_REMOTE (mapped network drive), UNKNOWN and NO_ROOT_DIR.
+    if !matches!(drive_type, 2 | 3 | 5 | 6) {
+        return Err("独立窗口只从本地磁盘启动。".into());
+    }
+    Ok(path)
+}
+
+const GUI_OS_ENV: &[&str] = &[
+    "SystemRoot", "WINDIR", "SystemDrive", "COMSPEC", "USERPROFILE",
+    "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "TEMP", "TMP",
+    "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432",
+];
+
+fn window_command(path: &Path, args: &[String], secret_env: &[String]) -> Res<Command> {
+    let mut command = Command::new(path);
+    command.env_clear();
+    for &key in GUI_OS_ENV {
+        if secret_env.iter().any(|secret| secret.eq_ignore_ascii_case(key)) {
+            continue;
+        }
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    command
+        .current_dir(path.parent().ok_or("插件程序无父目录。")?)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    Ok(command)
+}
+
+/// Launch the verified EXE without a shell or a supervised job. A GUI's own
+/// top-level window, taskbar entry, single-instance policy and lifetime remain
+/// its responsibility. Dropping Child does not terminate it.
+pub fn launch_plugin_window(path: &Path, args: &[String], secret_env: &[String]) -> Res<()> {
+    window_command(path, args, secret_env)?
+        .spawn()
+        .map(drop)
+        .map_err(|e| format!("无法打开插件窗口：{e}"))
+}
+
 fn dos_path(p: &Path) -> Res<String> {
     let raw = p.to_str().ok_or("无法转换脚本路径。")?;
     if raw.starts_with(r"\\?\UNC\") || raw.starts_with(r"\\.\") {
@@ -910,5 +977,46 @@ mod plugin_process_tests {
             result.contains("\"Action\":\"fixture\"") && result.contains("中文; $literal"),
             "{result}"
         );
+    }
+}
+
+#[cfg(test)]
+mod plugin_window_tests {
+    use super::*;
+
+    #[test]
+    fn window_argv_and_environment_are_independent_of_the_parent_process() {
+        let exe = std::env::current_exe().unwrap();
+        let command = window_command(
+            &exe,
+            &["--title".into(), "one argument with spaces".into()],
+            &["systemroot".into(), "TEMP".into()],
+        ).unwrap();
+        assert_eq!(command.get_program(), exe.as_os_str());
+        assert_eq!(command.get_current_dir(), exe.parent());
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            vec![OsStr::new("--title"), OsStr::new("one argument with spaces")]
+        );
+        let safe = command.get_envs().filter(|(_, v)| v.is_some()).collect::<Vec<_>>();
+        assert!(safe.iter().all(|(key, _)| GUI_OS_ENV.iter().any(|v| key.eq_ignore_ascii_case(v))));
+        assert!(!safe.iter().any(|(key, _)| {
+            key.eq_ignore_ascii_case("SystemRoot") || key.eq_ignore_ascii_case("TEMP")
+                || key.eq_ignore_ascii_case("QINGDOCK_INPUT")
+        }));
+    }
+
+    #[test]
+    fn window_resolver_reuses_package_containment_and_requires_exe() {
+        let dir = std::env::temp_dir().join(format!("qingdock-window-tests-{}", std::process::id()));
+        let plug = dir.join("plug");
+        std::fs::create_dir_all(&plug).unwrap();
+        std::fs::write(dir.join("outside.exe"), []).unwrap();
+        std::fs::write(plug.join("launch.exe"), []).unwrap();
+        std::fs::write(plug.join("script.ps1"), []).unwrap();
+        assert!(plugin_window_program(&plug, Path::new("launch.exe")).is_ok());
+        assert!(plugin_window_program(&plug, Path::new("script.ps1")).is_err());
+        assert!(plugin_window_program(&plug, Path::new("../outside.exe")).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

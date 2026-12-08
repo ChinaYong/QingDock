@@ -131,6 +131,9 @@ mod native {
             send(self.h, LVM_DELETEALLITEMS, 0, 0);
             if self.images != 0 { unsafe { ImageList_Remove(self.images, -1); } }
             self.count = 0;
+            // The native image slots were cleared above; an old HICON identity
+            // must never suppress the first copy into a rebuilt row.
+            self.copied_icons.clear();
             for title in labels {
                 self.append_icon();
                 let mut text = wide(title);
@@ -149,14 +152,25 @@ mod native {
             unsafe { windows_sys::Win32::Graphics::Gdi::InvalidateRect(self.h, null(), 1); }
         }
 
-        pub fn update_icon(&self, i: usize, icon: HICON) {
-            if i >= self.count || icon.is_null() || self.images == 0 { return; }
+        pub fn update_icon(&self, i: usize, icon: HICON) -> bool {
+            if i >= self.count || icon.is_null() || self.images == 0 { return false; }
             let copied = &self.copied_icons[i];
-            if copied.get() == icon as usize { return; }
+            if copied.get() == icon as usize { return false; }
             if unsafe { ImageList_ReplaceIcon(self.images, i as i32, icon) } >= 0 {
                 copied.set(icon as usize);
                 send(self.h, LVM_REDRAWITEMS, i, i as isize);
+                return true;
             }
+            false
+        }
+
+        pub fn exercise_icon_recopy(&mut self) -> bool {
+            let icon = unsafe { LoadIconW(null_mut(), IDI_INFORMATION) };
+            self.reset(["Visual Studio Code"]);
+            let first = self.update_icon(0, icon);
+            let dedup = !self.update_icon(0, icon);
+            self.reset(["Visual Studio Code"]);
+            first && dedup && self.update_icon(0, icon)
         }
 
         pub fn selected(&self) -> isize {

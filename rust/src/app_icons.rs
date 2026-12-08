@@ -31,6 +31,7 @@ use windows_sys::Win32::Foundation::HWND;
 
 pub const ICONS_READY: u32 = WM_APP + 23;
 pub const CACHE_LIMIT: usize = 64;
+const MISS_LIMIT: usize = 64;
 const MAX_LINK_BYTES: u64 = 256 * 1024;
 const MAX_ICON_SOURCE_BYTES: u64 = 768 * 1024 * 1024;
 
@@ -49,6 +50,43 @@ impl Drop for Icon {
     }
 }
 
+struct Lru<T> {
+    entries: HashMap<PathBuf, (T, u64)>,
+    clock: u64,
+}
+
+impl<T> Default for Lru<T> {
+    fn default() -> Self {
+        Self { entries: HashMap::new(), clock: 0 }
+    }
+}
+
+impl<T> Lru<T> {
+    fn get(&self, path: &Path) -> Option<&T> {
+        self.entries.get(path).map(|(value, _)| value)
+    }
+
+    fn touch(&mut self, path: &Path) -> bool {
+        let Some((_, last)) = self.entries.get_mut(path) else { return false };
+        self.clock = self.clock.saturating_add(1);
+        *last = self.clock;
+        true
+    }
+
+    fn insert(&mut self, path: PathBuf, value: T, limit: usize) {
+        self.clock = self.clock.saturating_add(1);
+        self.entries.insert(path, (value, self.clock));
+        if self.entries.len() > limit {
+            if let Some(path) = self.entries.iter().min_by_key(|(_, (_, last))| *last)
+                .map(|(path, _)| path.clone())
+            {
+                // Dropping a positive entry also releases its owned HICON.
+                self.entries.remove(&path);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Work {
     wanted: HashSet<PathBuf>,
@@ -56,6 +94,27 @@ struct Work {
     working: Option<PathBuf>,
     done: Vec<(PathBuf, Option<Icon>)>,
     closed: bool,
+}
+
+impl Work {
+    // Coalesce in-flight UI updates. Never displace a resolved icon for a miss.
+    fn publish(&mut self, path: PathBuf, icon: Option<Icon>) -> bool {
+        if icon.is_none() && !self.wanted.contains(&path) {
+            return false;
+        }
+        let notify = self.done.is_empty();
+        if self.done.len() >= CACHE_LIMIT {
+            if let Some(i) = self.done.iter().position(|(_, icon)| icon.is_none()) {
+                self.done.remove(i);
+            } else if icon.is_some() {
+                self.done.remove(0);
+            } else {
+                return false;
+            }
+        }
+        self.done.push((path, icon));
+        notify
+    }
 }
 
 #[derive(Default)]
@@ -74,8 +133,9 @@ pub struct IconCache {
     inbox: Arc<Inbox>,
     worker_started: bool,
     desired: Vec<PathBuf>,
-    // None is a cached miss so broken or virtual links do not retrigger work.
-    icons: HashMap<PathBuf, Option<Icon>>,
+    icons: Lru<Icon>,
+    // Cache misses independently; they never take an owned icon's slot.
+    misses: Lru<()>,
 }
 
 impl IconCache {
@@ -85,7 +145,8 @@ impl IconCache {
             inbox: Arc::new(Inbox::default()),
             worker_started: false,
             desired: Vec::new(),
-            icons: HashMap::new(),
+            icons: Lru::default(),
+            misses: Lru::default(),
         }
     }
 
@@ -124,17 +185,18 @@ impl IconCache {
         }
         let next: Vec<PathBuf> = next.into_iter().map(Path::to_path_buf).collect();
         let wanted: HashSet<PathBuf> = next.iter().cloned().collect();
-        self.icons.retain(|path, _| wanted.contains(path));
-        work.done.retain(|(path, _)| wanted.contains(path));
-        let todo = next
-            .iter()
-            .filter(|path| {
-                !self.icons.contains_key(path.as_path())
-                    && work.working.as_ref() != Some(*path)
-                    && !work.done.iter().any(|(p, _)| p == *path)
-            })
-            .cloned()
-            .collect();
+        // Current candidates govern what work starts, not what icons live.
+        // Mark visible/near paths last so a later prefetch is oldest first.
+        let mut todo = VecDeque::new();
+        for path in next.iter().rev() {
+            if !self.icons.touch(path)
+                && !self.misses.touch(path)
+                && work.working.as_ref() != Some(path)
+                && !work.done.iter().any(|(p, _)| p == path)
+            {
+                todo.push_front(path.clone());
+            }
+        }
         work.wanted = wanted;
         work.todo = todo;
         self.desired = next;
@@ -146,15 +208,20 @@ impl IconCache {
         let done = std::mem::take(&mut self.inbox.lock().done);
         let mut changed = false;
         for (path, icon) in done {
-            changed |= icon.is_some();
-            self.icons.insert(path, icon);
+            if let Some(icon) = icon {
+                self.misses.entries.remove(&path);
+                self.icons.insert(path, icon, CACHE_LIMIT);
+                changed = true;
+            } else if self.icons.get(&path).is_none() {
+                self.misses.insert(path, (), MISS_LIMIT);
+            }
         }
         changed
     }
 
     /// Non-owning HICON; use immediately, before the next update or shutdown.
     pub fn get(&self, path: &Path) -> Option<HICON> {
-        self.icons.get(path)?.as_ref().map(Icon::handle)
+        self.icons.get(path).map(Icon::handle)
     }
 
     pub fn shutdown(&mut self) {
@@ -163,7 +230,8 @@ impl IconCache {
         work.todo.clear();
         work.wanted.clear();
         work.done.clear();
-        self.icons.clear();
+        self.icons.entries.clear();
+        self.misses.entries.clear();
         self.desired.clear();
         self.inbox.available.notify_one();
     }
@@ -213,14 +281,12 @@ fn worker(inbox: Arc<Inbox>, notify: usize) {
         if work.closed {
             return;
         }
-        if work.wanted.contains(&path) {
-            let notify_gui = work.done.is_empty();
-            work.done.push((path, icon));
-            if notify_gui {
-                // Only the first result of each pending batch needs a wake.
-                // Posting under this lock orders it before shutdown closes it.
-                unsafe { PostMessageW(notify as HWND, ICONS_READY, 0, 0) };
-            }
+        // Even if the user has cleared or narrowed the query, a successful
+        // icon for its indexed path remains useful when that path reappears.
+        if work.publish(path, icon) {
+            // Only the first result of each pending batch needs a wake.
+            // Posting under this lock orders it before shutdown closes it.
+            unsafe { PostMessageW(notify as HWND, ICONS_READY, 0, 0) };
         }
     }
 }
@@ -350,6 +416,55 @@ fn extract_resource(path: &Path, index: i32) -> Option<Icon> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn positive_lru_is_bounded_and_a_recent_hit_survives() {
+        let mut cache = Lru::default();
+        let path = |i| PathBuf::from(format!("App{i}.lnk"));
+        for i in 0..CACHE_LIMIT {
+            cache.insert(path(i), i, CACHE_LIMIT);
+        }
+        assert!(cache.touch(&path(0)));
+        cache.insert(path(CACHE_LIMIT), CACHE_LIMIT, CACHE_LIMIT);
+        assert_eq!(cache.entries.len(), CACHE_LIMIT);
+        assert_eq!(cache.get(&path(0)), Some(&0));
+        assert_eq!(cache.get(&path(1)), None);
+    }
+
+    #[test]
+    fn keeps_resolved_icon_when_query_clears_or_narrows_and_misses_accumulate() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CopyIcon, LoadIconW, IDI_APPLICATION};
+        let h = unsafe { CopyIcon(LoadIconW(null_mut(), IDI_APPLICATION)) };
+        assert!(!h.is_null());
+        let vsc = PathBuf::from(r"C:\Fixture\Visual Studio Code.lnk");
+        let visual_studio = PathBuf::from(r"C:\Fixture\Visual Studio.lnk");
+        let mut cache = IconCache::new(null_mut());
+        cache.worker_started = true; // Exercise the exact mailbox without spawning a worker.
+
+        // Search "vs", then clear the query while the VSC extraction is in flight.
+        cache.request([visual_studio.as_path(), vsc.as_path()]);
+        cache.request(std::iter::empty::<&Path>());
+        assert!(cache.inbox.lock().publish(vsc.clone(), Some(Icon(h as usize))));
+
+        // A narrow query must reuse the still-pending completed icon.
+        cache.request([vsc.as_path()]);
+        assert!(cache.inbox.lock().todo.is_empty());
+        assert!(cache.collect());
+        assert_eq!(cache.get(&vsc), Some(h));
+
+        // Scrolling among many unavailable apps must not evict the good result.
+        for i in 0..(MISS_LIMIT + 8) {
+            let missing = PathBuf::from(format!("Missing{i}.lnk"));
+            cache.request([missing.as_path()]);
+            assert!(cache.inbox.lock().publish(missing, None));
+            assert!(!cache.collect());
+        }
+        cache.request(std::iter::empty::<&Path>());
+        cache.request([vsc.as_path()]);
+        assert_eq!(cache.get(&vsc), Some(h));
+        assert!(cache.inbox.lock().todo.is_empty());
+        assert_eq!(cache.misses.entries.len(), MISS_LIMIT);
+    }
 
     #[test]
     fn refuses_non_disk_and_non_file_paths_before_touching_disk() {
