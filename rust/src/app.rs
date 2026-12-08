@@ -3645,6 +3645,74 @@ impl App {
         Self::record_smoke(format_args!("typed input: image={image_match}, inline={preview}, opens={opens}, clears={clears}, files={panel_match}"));
         image_match && preview && opens && clears && panel_match
     }
+    fn exercise_native_file_drop(&mut self) -> bool {
+        use windows_sys::Win32::Foundation::GlobalFree;
+        use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+        use windows_sys::Win32::UI::Shell::DragFinish;
+
+        // Use the same posted message and ownership transfer as a shell drop.
+        // These are Unicode paths only; no real file, clipboard or Explorer is needed.
+        fn dispatch_drop(app: &mut App, paths: &[&str]) -> bool {
+            let mut blob: Vec<u16> = vec![20, 0, 0, 0, 0, 0, 0, 0, 1, 0];
+            for path in paths { blob.extend(path.encode_utf16().chain([0])); }
+            blob.push(0);
+            unsafe {
+                let bytes = std::mem::size_of_val(blob.as_slice());
+                let drop = GlobalAlloc(GMEM_MOVEABLE, bytes);
+                if drop.is_null() { return false; }
+                let data = GlobalLock(drop).cast::<u16>();
+                if data.is_null() {
+                    GlobalFree(drop);
+                    return false;
+                }
+                std::ptr::copy_nonoverlapping(blob.as_ptr(), data, blob.len());
+                GlobalUnlock(drop);
+                if PostMessageW(app.h, WM_DROPFILES, drop as usize, 0) == 0 {
+                    DragFinish(drop);
+                    return false;
+                }
+                let mut message: MSG = std::mem::zeroed();
+                if PeekMessageW(&mut message, app.h, WM_DROPFILES, WM_DROPFILES, PM_REMOVE) == 0
+                    || message.wParam != drop as usize
+                {
+                    return false;
+                }
+                app.dispatch_native_message(&message);
+            }
+            true
+        }
+
+        let one = r"C:\QingDock-fixture\验 收.txt";
+        let two = r"C:\QingDock-fixture\第二份.txt";
+        let locate = |app: &App| app.items.iter().any(|(_, action)|
+            matches!(action, Action::Registered(m) if matches!(m.run, Run::RevealLocalFile)));
+        let accepted = |app: &App| unsafe {
+            (GetWindowLongW(app.h, GWL_EXSTYLE) as u32 & WS_EX_ACCEPTFILES) != 0
+        };
+        self.switch(View::Home);
+        self.reveal();
+        set(self.search, "测试原有输入");
+        self.rebuild();
+        let single = accepted(self) && dispatch_drop(self, &[one])
+            && self.launcher_object.as_files().is_some_and(|f| f == [PathBuf::from(one)])
+            && get(self.search).is_empty() && self.preview_shown
+            && get(self.preview_body).contains("验 收.txt") && locate(self);
+        let multiple = dispatch_drop(self, &[one, two])
+            && self.launcher_object.as_files().is_some_and(|f| f == [PathBuf::from(one), PathBuf::from(two)])
+            && self.preview_shown && get(self.preview_body).contains("第二份.txt") && !locate(self);
+        let details = self.event(Event::Command(NAV_INLINE_OPEN, 0)).is_ok()
+            && self.view == View::Log && get(self.text).contains(one) && get(self.text).contains(two);
+        // A drop queued as the launcher switches pages must be consumed but ignored.
+        let ignored = !accepted(self) && dispatch_drop(self, &[two])
+            && self.view == View::Log && get(self.text).contains(one)
+            && self.launcher_object.as_files().is_some_and(|f| f.len() == 2);
+        self.switch(View::Home);
+        let clear = self.exercise_key(VK_ESCAPE, self.search, false)
+            && self.view == View::Home && self.launcher_object.kind() == InputKind::None
+            && !self.preview_shown;
+        Self::record_smoke(format_args!("native file drop: single={single}, multiple={multiple}, details={details}, ignored={ignored}, clear={clear}"));
+        single && multiple && details && ignored && clear
+    }
     fn send_pick_mouse_fixture(&mut self, message: u32, point: (i32, i32), tick: u32) {
         let mut mouse: MSG = unsafe { std::mem::zeroed() };
         mouse.hwnd = self.list;
@@ -3976,6 +4044,7 @@ impl App {
         let launcher = self.exercise_launcher();
         let panel = self.exercise_pick();
         let typed_input = self.exercise_typed_input();
+        let file_drop = self.exercise_native_file_drop();
         let panel_click = self.exercise_panel_mouse_actions();
         let plugin_management = self.exercise_plugin_management();
         let side_button = self.exercise_side_button_selection();
@@ -4016,7 +4085,7 @@ impl App {
         let transcript = self.exercise_long_transcript();
         let command = self.exercise_command_workflow().unwrap_or(false);
         Self::record_smoke(format_args!("legacy: ai={ai}, transcript={transcript}, command={command}"));
-        navigation && launcher && panel && typed_input && panel_click && plugin_management && side_button && async_paste && object_copy && basics && settings && ai && transcript && command
+        navigation && launcher && panel && typed_input && file_drop && panel_click && plugin_management && side_button && async_paste && object_copy && basics && settings && ai && transcript && command
     }
 }
 impl Drop for App {
