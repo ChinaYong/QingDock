@@ -21,7 +21,7 @@ use windows::Win32::{
         COINIT_MULTITHREADED,
     },
     UI::Accessibility::{
-        CUIAutomation, IUIAutomation, IUIAutomationTextPattern, UIA_TextPatternId,
+        CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern, UIA_TextPatternId,
     },
 };
 use windows_sys::Win32::{
@@ -34,7 +34,7 @@ use windows_sys::Win32::{
         SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
         Threading::{GetCurrentProcess, CREATE_NO_WINDOW},
     },
-    UI::{Input::KeyboardAndMouse::*, Shell::ShellExecuteW, WindowsAndMessaging::*},
+    UI::{Shell::ShellExecuteW, WindowsAndMessaging::*},
 };
 
 pub fn wide(s: &str) -> Vec<u16> {
@@ -621,9 +621,77 @@ enum Selection {
     Found(String),
     Empty,
     Password,
+    Unsupported,
     Unknown,
 }
-fn accessibility() -> Selection {
+
+unsafe fn text_pattern_selection(el: &IUIAutomationElement) -> Selection {
+    let Ok(pattern): Result<IUIAutomationTextPattern, _> = el.GetCurrentPatternAs(UIA_TextPatternId)
+    else {
+        return Selection::Unsupported;
+    };
+    let Ok(ranges) = pattern.GetSelection() else {
+        return Selection::Unknown;
+    };
+    let Ok(count) = ranges.Length() else {
+        return Selection::Unknown;
+    };
+    let mut text = String::new();
+    for i in 0..count.min(64) {
+        let limit = core::MAX_TEXT.saturating_sub(text.chars().count());
+        if limit == 0 {
+            break;
+        }
+        let Ok(part) = ranges.GetElement(i).and_then(|r| r.GetText(limit as i32)) else {
+            return Selection::Unknown;
+        };
+        text.push_str(&part.to_string());
+    }
+    let selected = text.trim();
+    if selected.is_empty() {
+        Selection::Empty
+    } else {
+        Selection::Found(selected.into())
+    }
+}
+
+unsafe fn bounded_ancestor_selection(
+    automation: &IUIAutomation,
+    source: HWND,
+    focused: &IUIAutomationElement,
+) -> Option<Selection> {
+    let root = automation.ElementFromHandle(windows::Win32::Foundation::HWND(source)).ok()?;
+    let walker = automation.ControlViewWalker().ok()?;
+    let focused_pid = focused.CurrentProcessId().ok()?;
+    let source_pid = pid(source);
+    let mut el = focused.clone();
+    // Some browsers expose the selected range on the document containing the
+    // focused element, not on the focused leaf. Never walk past this window.
+    for _ in 0..6 {
+        if automation.CompareElements(&el, &root).ok()?.as_bool() {
+            break;
+        }
+        let parent = walker.GetParentElement(&el).ok()?;
+        let hwnd = parent.CurrentNativeWindowHandle().ok()?.0;
+        let process = parent.CurrentProcessId().ok()?;
+        if (!hwnd.is_null() && GetAncestor(hwnd, GA_ROOT) != source)
+            || (process != focused_pid && process as u32 != source_pid)
+        {
+            break;
+        }
+        if parent.CurrentIsPassword().ok()?.as_bool() {
+            return Some(Selection::Password);
+        }
+        let selected = text_pattern_selection(&parent);
+        if !matches!(selected, Selection::Unsupported) {
+            return Some(selected);
+        }
+        el = parent;
+    }
+    Some(Selection::Unsupported)
+}
+
+fn accessibility(source: HWND) -> Selection {
     unsafe {
         if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
             return Selection::Unknown;
@@ -631,40 +699,27 @@ fn accessibility() -> Selection {
         let res = (|| -> Option<Selection> {
             let u: IUIAutomation =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
-            let el = u.GetFocusedElement().ok()?;
-            // If the provider cannot tell us whether this is a password, do not synthesize a copy.
-            if el.CurrentIsPassword().ok()?.as_bool() {
+            let focused = u.GetFocusedElement().ok()?;
+            if focused.CurrentIsPassword().ok()?.as_bool() {
                 return Some(Selection::Password);
             }
-            let Ok(pattern): Result<IUIAutomationTextPattern, _> =
-                el.GetCurrentPatternAs(UIA_TextPatternId)
-            else {
-                return Some(Selection::Empty);
-            };
-            let Ok(ranges) = pattern.GetSelection() else {
-                return Some(Selection::Empty);
-            };
-            let mut s = String::new();
-            for i in 0..ranges.Length().ok()?.min(64) {
-                let limit = core::MAX_TEXT.saturating_sub(s.chars().count());
-                if limit == 0 {
-                    break;
-                }
-                if let Ok(v) = ranges.GetElement(i).and_then(|r| r.GetText(limit as i32)) {
-                    s.push_str(&v.to_string());
+            let mut selected = text_pattern_selection(&focused);
+            if matches!(selected, Selection::Unsupported) {
+                selected = bounded_ancestor_selection(&u, source, &focused)?;
+            }
+            if matches!(selected, Selection::Found(_)) {
+                let current = u.GetFocusedElement().ok()?;
+                if !u.CompareElements(&focused, &current).ok()?.as_bool() {
+                    return None;
                 }
             }
-            let s = s.trim().to_string();
-            if s.is_empty() {
-                Some(Selection::Empty)
-            } else {
-                Some(Selection::Found(s))
-            }
+            Some(selected)
         })();
         CoUninitialize();
         res.unwrap_or(Selection::Unknown)
     }
 }
+
 fn pid(hwnd: HWND) -> u32 {
     let mut p = 0;
     unsafe {
@@ -672,42 +727,87 @@ fn pid(hwnd: HWND) -> u32 {
     }
     p
 }
-fn modifiers() -> bool {
-    [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
-        .iter()
-        .any(|k| unsafe { GetAsyncKeyState(*k as i32) } < 0)
-}
-fn send_copy() -> bool {
-    fn key(v: u16, flags: u32) -> INPUT {
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: v,
-                    wScan: 0,
-                    dwFlags: flags,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
+
+fn focused_window(source: HWND) -> HWND {
+    unsafe {
+        let thread = GetWindowThreadProcessId(source, null_mut());
+        let mut info: GUITHREADINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        if thread != 0
+            && GetGUIThreadInfo(thread, &mut info) != 0
+            && GetAncestor(info.hwndFocus, GA_ROOT) == source
+        {
+            info.hwndFocus
+        } else {
+            null_mut()
         }
+    }
+}
+
+fn same_capture_focus(source: HWND, focused: HWND) -> bool {
+    (unsafe { GetForegroundWindow() == source })
+        && (focused.is_null() || focused_window(source) == focused)
+}
+
+fn standard_edit_password(hwnd: HWND) -> Option<bool> {
+    if hwnd.is_null() {
+        return None;
     }
     unsafe {
-        let keys = [
-            key(VK_CONTROL, 0),
-            key(b'C' as u16, 0),
-            key(b'C' as u16, KEYEVENTF_KEYUP),
-            key(VK_CONTROL, KEYEVENTF_KEYUP),
-        ];
-        let size = std::mem::size_of::<INPUT>() as i32;
-        let n = SendInput(4, keys.as_ptr(), size);
-        if n > 0 && n < 4 {
-            let up = [keys[2], keys[3]];
-            SendInput(2, up.as_ptr(), size);
+        let mut buf = [0u16; 32];
+        let n = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if n == 0 {
+            return None;
         }
-        n == 4
+        let class = String::from_utf16_lossy(&buf[..n as usize]);
+        if !["Edit", "RichEdit20W", "RichEdit20A", "RichEdit50W"]
+            .iter()
+            .any(|name| class.eq_ignore_ascii_case(name))
+        {
+            return None;
+        }
+        Some(GetWindowLongPtrW(hwnd, GWL_STYLE) & ES_PASSWORD as isize != 0)
     }
 }
+
+#[derive(Debug, PartialEq, Eq)]
+enum EditEvidence {
+    Unknown,
+    Password,
+    Empty,
+    Selected,
+}
+
+fn native_edit_selection(hwnd: HWND) -> EditEvidence {
+    use windows_sys::Win32::UI::Controls::EM_GETSEL;
+    match standard_edit_password(hwnd) {
+        Some(true) => return EditEvidence::Password,
+        Some(false) => {}
+        None => return EditEvidence::Unknown,
+    }
+    let mut range = 0;
+    if unsafe {
+        SendMessageTimeoutW(hwnd, EM_GETSEL, 0, 0, SMTO_ABORTIFHUNG, 100, &mut range)
+    } == 0
+        || range as u32 == u32::MAX
+    {
+        return EditEvidence::Unknown;
+    }
+    // EM_GETSEL returns two packed 16-bit endpoints (or -1 for larger indices).
+    if (range & 0xffff) == ((range >> 16) & 0xffff) {
+        EditEvidence::Empty
+    } else {
+        EditEvidence::Selected
+    }
+}
+
+fn send_copy_to_edit(hwnd: HWND) -> bool {
+    let mut ignored = 0;
+    // Settle on the verified control instead of injecting a global Ctrl+C:
+    // Ctrl+C in an unrelated application may stop a command rather than copy.
+    (unsafe { SendMessageTimeoutW(hwnd, WM_COPY, 0, 0, SMTO_ABORTIFHUNG, 300, &mut ignored) }) != 0
+}
+
 static UIA_BUSY: AtomicBool = AtomicBool::new(false);
 pub fn selection(source_id: usize, owner_id: usize, fallback: bool) -> Res<String> {
     let source = source_id as HWND;
@@ -715,57 +815,59 @@ pub fn selection(source_id: usize, owner_id: usize, fallback: bool) -> Res<Strin
     if source.is_null() || source == owner {
         return Err("请先在别的窗口选中文字。".into());
     }
+    let focused = focused_window(source);
+    if !same_capture_focus(source, focused) {
+        return Err("前台窗口或输入位置已改变。".into());
+    }
+    if standard_edit_password(focused) == Some(true) {
+        return Err("不读取密码字段。".into());
+    }
     if UIA_BUSY.swap(true, Ordering::SeqCst) {
         return Err("源应用的读取尚未结束。可手动复制并粘贴。".into());
     }
+    let focused_id = focused as usize;
     let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let same_source = || unsafe { GetForegroundWindow() as usize == source_id };
-        let result = if same_source() {
-            let selected = accessibility();
-            same_source().then_some(selected)
+    if thread::Builder::new().name("qingdock-uia".into()).spawn(move || {
+        let source = source_id as HWND;
+        let focused = focused_id as HWND;
+        let result = if same_capture_focus(source, focused) {
+            let selected = accessibility(source);
+            same_capture_focus(source, focused).then_some(selected)
         } else {
             None
         };
         UIA_BUSY.store(false, Ordering::SeqCst);
         let _ = tx.send(result);
-    });
-    let selection = rx
-        .recv_timeout(Duration::from_millis(380))
-        .map_err(|_| "无障碍选区超时。可手动复制并粘贴。".to_string())?
-        .ok_or("读取过程中前台窗口已改变。")?;
+    }).is_err() {
+        UIA_BUSY.store(false, Ordering::SeqCst);
+        return Err("无法开始读取选区。可手动复制并粘贴。".into());
+    }
+    let selected = match rx.recv_timeout(Duration::from_millis(430)) {
+        Ok(Some(selected)) => selected,
+        Ok(None) => return Err("读取过程中前台窗口或输入位置已改变。".into()),
+        Err(_) => Selection::Unknown,
+    };
+    if !same_capture_focus(source, focused) {
+        return Err("前台窗口或输入位置已改变。".into());
+    }
+    match selected {
+        Selection::Found(text) => return Ok(text),
+        Selection::Password => return Err("不读取密码字段。".into()),
+        Selection::Empty | Selection::Unsupported | Selection::Unknown => {}
+    }
+    let no_selection = matches!(selected, Selection::Empty);
+    if !fallback {
+        return Err(if no_selection { "未检测到选中文字。" } else { "没有可读选区。可手动复制并粘贴。" }.into());
+    }
+    match native_edit_selection(focused) {
+        EditEvidence::Password => return Err("不读取密码字段。".into()),
+        EditEvidence::Empty => return Err("未检测到选中文字。".into()),
+        EditEvidence::Unknown => {
+            return Err(if no_selection { "未检测到选中文字。" } else { "无法确认选区。未向原应用发送复制，请手动复制并粘贴。" }.into());
+        }
+        EditEvidence::Selected => {}
+    }
     unsafe {
-        if GetForegroundWindow() != source {
-            return Err("前台窗口已改变。".into());
-        }
-        match selection {
-            Selection::Found(v) => return Ok(v),
-            Selection::Password => return Err("不读取密码字段。".into()),
-            Selection::Empty => {}
-            Selection::Unknown => {
-                return Err("无法确认选区类型；为避免读取敏感输入，请手动复制。".into())
-            }
-        }
-        if !fallback {
-            return Err("没有可读选区。可手动复制粘贴。".into());
-        }
-        // Never replace formats we cannot reconstruct; never take a password control's text.
-        let mut info: GUITHREADINFO = std::mem::zeroed();
-        info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
-        if GetGUIThreadInfo(0, &mut info) != 0
-            && !info.hwndFocus.is_null()
-            && (GetWindowLongPtrW(info.hwndFocus, GWL_STYLE) & ES_PASSWORD as isize) != 0
-        {
-            let mut name = [0u16; 64];
-            let n = GetClassNameW(info.hwndFocus, name.as_mut_ptr(), name.len() as i32);
-            if n > 0
-                && String::from_utf16_lossy(&name[..n as usize])
-                    .to_ascii_lowercase()
-                    .contains("edit")
-            {
-                return Err("不读取密码字段。".into());
-            }
-        }
         let (prev, before) = {
             let _c = clip(owner)?;
             let mut prev = vec![];
@@ -779,21 +881,18 @@ pub fn selection(source_id: usize, owner_id: usize, fallback: bool) -> Res<Strin
             }
             (prev, GetClipboardSequenceNumber())
         };
-        for _ in 0..30 {
-            if !modifiers() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        if modifiers() || GetForegroundWindow() != source || GetClipboardSequenceNumber() != before
+        let source_pid = pid(focused);
+        if source_pid == 0
+            || !same_capture_focus(source, focused)
+            || native_edit_selection(focused) != EditEvidence::Selected
+            || GetClipboardSequenceNumber() != before
         {
-            return Err("请松开快捷键，在原窗口重试。".into());
+            return Err("选区、输入位置或剪贴板已改变，请在原窗口重试。".into());
         }
-        let source_pid = pid(source);
-        if source_pid == 0 || !send_copy() {
-            return Err("无法向原应用发出复制。".into());
-        }
-        let until = Instant::now() + Duration::from_millis(450);
+        let copy_replied = send_copy_to_edit(focused);
+        // Even if the source did not return in time, restore a write already
+        // made by that exact process; never overwrite a concurrent writer.
+        let until = Instant::now() + Duration::from_millis(if copy_replied { 450 } else { 150 });
         while Instant::now() < until {
             thread::sleep(Duration::from_millis(15));
             let seq = GetClipboardSequenceNumber();
@@ -815,13 +914,13 @@ pub fn selection(source_id: usize, owner_id: usize, fallback: bool) -> Res<Strin
                 ClipChange::OriginalApp => {}
             }
             let text = read_and_restore_text(&prev)?;
-            if GetForegroundWindow() != source {
-                return Err("前台窗口已切换，已恢复原剪贴板。".into());
+            if !same_capture_focus(source, focused) {
+                return Err("前台窗口或输入位置已切换，已恢复原剪贴板。".into());
             }
             return Ok(text);
         }
     }
-    Err("没有复制到文本，可手动复制粘贴。".into())
+    Err("没有复制到文本，可手动复制并粘贴。".into())
 }
 
 #[cfg(test)]
@@ -1018,5 +1117,37 @@ mod plugin_window_tests {
         assert!(plugin_window_program(&plug, Path::new("script.ps1")).is_err());
         assert!(plugin_window_program(&plug, Path::new("../outside.exe")).is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+    use windows_sys::Win32::UI::Controls::EM_SETSEL;
+
+    #[test]
+    fn verifies_a_native_edit_range_without_changing_the_clipboard() {
+        unsafe {
+            let window = |class, style| {
+                CreateWindowExW(
+                    0, wide(class).as_ptr(), wide("sample text").as_ptr(), style,
+                    0, 0, 80, 24, null_mut(), null_mut(), null_mut(), null(),
+                )
+            };
+            let edit = window("Edit", 0);
+            let secret = window("Edit", ES_PASSWORD as u32);
+            let non_text = window("Static", 0);
+            assert!(!edit.is_null() && !secret.is_null() && !non_text.is_null());
+            SendMessageW(edit, EM_SETSEL, 4, 4);
+            assert_eq!(native_edit_selection(edit), EditEvidence::Empty);
+            SendMessageW(edit, EM_SETSEL, 0, 6);
+            assert_eq!(native_edit_selection(edit), EditEvidence::Selected);
+            SendMessageW(secret, EM_SETSEL, 0, 6);
+            assert_eq!(native_edit_selection(secret), EditEvidence::Password);
+            assert_eq!(native_edit_selection(non_text), EditEvidence::Unknown);
+            DestroyWindow(non_text);
+            DestroyWindow(secret);
+            DestroyWindow(edit);
+        }
     }
 }

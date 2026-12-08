@@ -5,9 +5,54 @@ pub enum ResultLayout {
     Grouped,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TileRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+fn tile_neighbor(
+    from: TileRect,
+    direction: TileDirection,
+    tiles: impl IntoIterator<Item = (usize, TileRect)>,
+) -> Option<usize> {
+    let center = |r: TileRect| (i64::from(r.left) + i64::from(r.right), i64::from(r.top) + i64::from(r.bottom));
+    let height = |r: TileRect| (i64::from(r.bottom) - i64::from(r.top)).max(1);
+    let (x, y) = center(from);
+    tiles
+        .into_iter()
+        .filter_map(|(index, tile)| {
+            let (tx, ty) = center(tile);
+            let (dx, dy) = (tx - x, ty - y);
+            // Center coordinates are doubled. Row membership allows less than half
+            // one tile height of jitter; do not wrap at the left or right edges.
+            let same_row = dy.abs() < height(from).min(height(tile));
+            let (primary, cross) = match direction {
+                TileDirection::Left if same_row && dx < 0 => (-dx, dy.abs()),
+                TileDirection::Right if same_row && dx > 0 => (dx, dy.abs()),
+                TileDirection::Up if !same_row && dy < 0 => (-dy, dx.abs()),
+                TileDirection::Down if !same_row && dy > 0 => (dy, dx.abs()),
+                _ => return None,
+            };
+            Some((primary, cross, index))
+        })
+        .min()
+        .map(|(_, _, index)| index)
+}
+
 #[cfg(windows)]
 mod native {
-    use super::ResultLayout;
+    use super::{tile_neighbor, ResultLayout, TileDirection, TileRect};
     use crate::{launcher_theme, native::wide};
     use std::{cell::Cell, ptr::{null, null_mut}};
     use windows_sys::Win32::{
@@ -187,6 +232,38 @@ mod native {
             if ensure { send(self.h, LVM_ENSUREVISIBLE, index, 0); }
         }
 
+        pub fn move_tile(&self, direction: TileDirection) -> bool {
+            if self.mode.get() != ResultLayout::Grouped || self.count == 0 {
+                return false;
+            }
+            let selected = self.selected();
+            if selected < 0 {
+                self.select(0, true);
+                return true;
+            }
+            let bounds = |i| {
+                self.bounds(i).map(|r| TileRect {
+                    left: r.left,
+                    top: r.top,
+                    right: r.right,
+                    bottom: r.bottom,
+                })
+            };
+            let selected = selected as usize;
+            let Some(from) = bounds(selected) else { return false };
+            let target = tile_neighbor(
+                from,
+                direction,
+                (0..self.count).filter_map(|i| bounds(i).map(|r| (i, r))),
+            );
+            if let Some(index) = target {
+                self.select(index, true);
+                true
+            } else {
+                false
+            }
+        }
+
         pub fn bounds(&self, i: usize) -> Option<RECT> {
             let mut r = RECT { left: LVIR_BOUNDS as i32, top: 0, right: 0, bottom: 0 };
             (send(self.h, LVM_GETITEMRECT, i, &mut r as *mut RECT as isize) != 0).then_some(r)
@@ -226,3 +303,41 @@ mod native {
 
 #[cfg(windows)]
 pub use native::Results;
+
+#[cfg(test)]
+mod tests {
+    use super::{tile_neighbor, TileDirection::*, TileRect};
+
+    fn tile(x: i32, y: i32) -> TileRect {
+        TileRect { left: x, top: y, right: x + 140, bottom: y + 50 }
+    }
+
+    #[test]
+    fn grid_navigation_follows_geometry_not_sort_order_or_visible_origin() {
+        // Column-major native order, part-scrolled below the origin.
+        let tiles = [
+            (0, tile(0, -24)), (1, tile(0, 30)), (2, tile(0, 84)),
+            (3, tile(144, -24)), (4, tile(144, 30)), (5, tile(144, 84)),
+        ];
+        assert_eq!(tile_neighbor(tiles[0].1, Right, tiles), Some(3));
+        assert_eq!(tile_neighbor(tiles[3].1, Down, tiles), Some(4));
+        assert_eq!(tile_neighbor(tiles[4].1, Left, tiles), Some(1));
+        assert_eq!(tile_neighbor(tiles[1].1, Up, tiles), Some(0));
+        assert_eq!(tile_neighbor(tiles[4].1, Right, tiles), None);
+    }
+
+    #[test]
+    fn ragged_rows_choose_nearest_column_without_horizontal_wrapping() {
+        let tiles = [
+            (0, tile(0, 0)), (1, tile(144, 0)), (2, tile(288, 0)),
+            (3, tile(0, 54)), (4, tile(144, 54)),
+        ];
+        assert_eq!(tile_neighbor(tiles[2].1, Down, tiles), Some(4));
+        assert_eq!(tile_neighbor(tiles[4].1, Right, tiles), None);
+        assert_eq!(tile_neighbor(tiles[3].1, Left, tiles), None);
+        assert_eq!(tile_neighbor(tiles[2].1, Up, tiles), None);
+        let one_column = [(0, tile(0, 0)), (1, tile(0, 54))];
+        assert_eq!(tile_neighbor(one_column[0].1, Down, one_column), Some(1));
+        assert_eq!(tile_neighbor(one_column[0].1, Right, one_column), None);
+    }
+}

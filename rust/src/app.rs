@@ -7,7 +7,7 @@ use crate::{
     native::{self, wide},
     network,
     plugins::{self, Pins, Registry, Run, Surface},
-    app_icons, context, launcher_theme, result_layout::Results, settings_ui, smoke,
+    app_icons, context, launcher_theme, result_layout::{ResultLayout, Results, TileDirection}, settings_ui, smoke,
     search::{SearchKey, SearchQuery},
 };
 use std::{
@@ -49,10 +49,10 @@ use windows_sys::Win32::{
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         },
         Input::{
-            Ime::{ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR},
+            Ime::{ImmGetCandidateListCountW, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR},
             KeyboardAndMouse::{
                 GetAsyncKeyState, GetFocus, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F2,
-                VK_RETURN, VK_UP,
+                VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
             },
         },
         Shell::{
@@ -64,7 +64,6 @@ use windows_sys::Win32::{
 
 const TRAY_MSG: u32 = WM_APP + 10;
 const WORK_MSG: u32 = WM_APP + 11;
-const NORMAL_Z_MSG: u32 = WM_APP + 14;
 const TRAY_WAKE_MSG: u32 = WM_APP + 15;
 const OUTPUT_TIMER: usize = 27;
 const OUTPUT_FRAME_MS: u32 = 33;
@@ -84,6 +83,7 @@ const NAV_PLUGINS: u16 = 116;
 const NAV_CONFIG_FILE: u16 = 117;
 const NAV_MORE: u16 = 118;
 const NAV_OPEN_CURRENT: u16 = 119;
+const NAV_PICK_INPUT: u16 = 127;
 const DO: u16 = 120;
 const COPY: u16 = 121;
 const SAVE: u16 = 122;
@@ -104,7 +104,6 @@ enum Event {
     IconsReady,
     ResultsScrolled,
     AppContext(usize, isize),
-    RestoreZ,
     Tray(isize),
     Hot(usize, isize),
     TaskbarCreated,
@@ -145,8 +144,9 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         WM_GETMINMAXINFO if l != 0 => {
             let v = &mut *(l as *mut MINMAXINFO);
             let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-            v.ptMinTrackSize.x = 650 * dpi / 96;
-            v.ptMinTrackSize.y = 460 * dpi / 96;
+            let compact = GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_POPUP != 0;
+            v.ptMinTrackSize.x = (if compact { 216 } else { 650 }) * dpi / 96;
+            v.ptMinTrackSize.y = (if compact { 110 } else { 460 }) * dpi / 96;
             if let Some(w) = monitor_work(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) {
                 v.ptMinTrackSize.x = v.ptMinTrackSize.x.min((w.right - w.left).max(1));
                 v.ptMinTrackSize.y = v.ptMinTrackSize.y.min((w.bottom - w.top).max(1));
@@ -210,7 +210,6 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         }
         TRAY_WAKE_MSG => return 0,
         WORK_MSG => Event::Work,
-        NORMAL_Z_MSG => Event::RestoreZ,
         WM_TIMER if w == mouse::TIMER => {
             mouse::on_timer(hwnd);
             return 0;
@@ -297,7 +296,7 @@ impl AppHistory {
     }
 }
 enum Worker {
-    Selected(Res<String>),
+    Selected(usize, Res<String>),
     IndexReady(u64, Vec<IndexedApp>),
     Chunk(u64, String),
     Done(u64, Res<String>),
@@ -338,6 +337,7 @@ struct App {
     results: Results,
     icons: app_icons::IconCache,
     items_view: Option<View>,
+    grouped_arrow_navigation: bool,
     text: HWND,
     nav: [HWND; 1],
     more: HWND,
@@ -347,6 +347,9 @@ struct App {
     buttons: [HWND; 6],
     view: View,
     settings_panel: Option<settings_ui::Panel>,
+    main_placement: Option<WINDOWPLACEMENT>,
+    panel_reanchor: bool,
+    panel_input_visible: bool,
     selection_input: String,
     translation: String,
     log: String,
@@ -366,7 +369,6 @@ struct App {
     busy: Option<Active>,
     next: u64,
     capturing: bool,
-    from_mouse: bool,
     queued_translation: bool,
     output_pending: bool,
     quit: bool,
@@ -557,6 +559,7 @@ impl App {
             results,
             icons: app_icons::IconCache::new(h),
             items_view: None,
+            grouped_arrow_navigation: false,
             text,
             nav,
             more,
@@ -566,6 +569,9 @@ impl App {
             buttons,
             view: View::Home,
             settings_panel: None,
+            main_placement: None,
+            panel_reanchor: false,
+            panel_input_visible: false,
             selection_input: String::new(),
             translation: String::new(),
             log: String::new(),
@@ -588,7 +594,6 @@ impl App {
             busy: None,
             next: 0,
             capturing: false,
-            from_mouse: false,
             queued_translation: false,
             output_pending: false,
             quit: false,
@@ -667,6 +672,38 @@ impl App {
             let mv = |hw, y, hgt| {
                 MoveWindow(hw, gutter, px(y), width, px(hgt), 1);
             };
+            if self.view == View::Pick {
+                let content = self.panel_input_visible || !self.selection_input.trim().is_empty();
+                let translated = !self.translation.is_empty();
+                let rows = self.items.len().clamp(1, 6) as i32;
+                let tools = px(70).min(width / 4);
+                MoveWindow(self.title, gutter, px(12), width - tools - px(6), px(28), 1);
+                MoveWindow(self.more, w - gutter - tools, px(7), tools, px(30), 1);
+                let mut top = 45;
+                if content {
+                    mv(self.edit, top, 39);
+                    top += 46;
+                }
+                if translated {
+                    mv(self.text, top, 61);
+                    top += 68;
+                }
+                let list_height = (h - px(top + 64)).max(1).min(px(rows * 34) + 1);
+                MoveWindow(self.list, gutter, px(top), width, list_height, 1);
+                mv(self.hint, top, 34);
+                let bar = (h - px(60)).max(px(top));
+                let back = px(83).min(width / 3);
+                let side = px(76).min(width / 4);
+                MoveWindow(self.nav[0], gutter, bar, back, px(27), 1);
+                MoveWindow(self.buttons[1], gutter + back + px(6), bar, side, px(27), 1);
+                let right = w - gutter - side;
+                MoveWindow(self.buttons[3], right, bar, side, px(27), 1);
+                MoveWindow(self.buttons[5], right, bar, side, px(27), 1);
+                MoveWindow(self.status, gutter, h - px(23), width, px(20), 1);
+                launcher_theme::search_frame(RECT { left: 0, top: 0, right: 0, bottom: 0 }, self.edit);
+                launcher_theme::invalidate(self.h);
+                return;
+            }
             if self.view == View::Home {
                 let more_width = px(92).min(width / 3);
                 let search_width = (width - more_width - px(18)).max(1);
@@ -717,22 +754,8 @@ impl App {
                 172
             };
             let main = (h - px(top) - px(66)).max(1);
-            let split = self.view == View::Pick && !self.translation.is_empty();
-            if split {
-                let up = (main * 45 / 100).max(1);
-                MoveWindow(self.list, gutter, px(top), width, up, 1);
-                MoveWindow(
-                    self.text,
-                    gutter,
-                    px(top) + up + px(6),
-                    width,
-                    (main - up - px(6)).max(1),
-                    1,
-                );
-            } else {
-                MoveWindow(self.list, gutter, px(top), width, main, 1);
-                MoveWindow(self.text, gutter, px(top), width, main, 1);
-            }
+            MoveWindow(self.list, gutter, px(top), width, main, 1);
+            MoveWindow(self.text, gutter, px(top), width, main, 1);
             let step = (width / self.buttons.len() as i32).min(px(115));
             for (i, hw) in self.buttons.iter().enumerate() {
                 MoveWindow(
@@ -778,40 +801,72 @@ impl App {
         self.request_visible_icons();
         self.focus();
     }
-    fn near_cursor(&mut self) {
+    fn panel_size(&mut self) {
         unsafe {
-            let mut pt = POINT { x: 0, y: 0 };
-            if GetCursorPos(&mut pt) == 0 {
+            let entering = self.main_placement.is_none();
+            let reanchor = entering || std::mem::take(&mut self.panel_reanchor);
+            let mut current: RECT = std::mem::zeroed();
+            if GetWindowRect(self.h, &mut current) == 0 {
                 return;
             }
-            if IsZoomed(self.h) != 0 {
-                ShowWindow(self.h, SW_RESTORE);
+            let mut point = POINT { x: current.left, y: current.top };
+            if entering {
+                let mut original: WINDOWPLACEMENT = std::mem::zeroed();
+                original.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+                if GetWindowPlacement(self.h, &mut original) != 0 {
+                    self.main_placement = Some(original);
+                } else {
+                    return;
+                }
+                if IsZoomed(self.h) != 0 || IsIconic(self.h) != 0 {
+                    ShowWindow(self.h, SW_RESTORE);
+                }
+                let style = GetWindowLongW(self.h, GWL_STYLE) as u32;
+                SetWindowLongW(self.h, GWL_STYLE, ((style & !WS_OVERLAPPEDWINDOW) | WS_POPUP | WS_BORDER) as i32);
             }
-            let work = monitor_work(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST));
-            let mut r: RECT = std::mem::zeroed();
-            if GetWindowRect(self.h, &mut r) == 0 {
-                return;
+            let cursor = reanchor && GetCursorPos(&mut point) != 0;
+            let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+            let work = monitor_work(monitor);
+            if cursor {
+                point.x += 12;
+                point.y += 14;
             }
-            let left = pt.x + 14;
-            let top = pt.y + 18;
-            let wanted = RECT {
-                left,
-                top,
-                right: left + r.right - r.left,
-                bottom: top + r.bottom - r.top,
-            };
-            let (x, y, width, height) = fit_rect(wanted, work);
-            SetWindowPos(
-                self.h,
-                HWND_TOPMOST,
-                x,
-                y,
-                width,
-                height,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-            PostMessageW(self.h, NORMAL_Z_MSG, 0, 0);
+            let dpi = GetDpiForWindow(self.h).max(96) as i32;
+            let width = 336 * dpi / 96;
+            let rows = self.items.len().clamp(1, 6) as i32;
+            let height = (111 + rows * 34
+                + if self.panel_input_visible || !self.selection_input.trim().is_empty() { 46 } else { 0 }
+                + if self.translation.is_empty() { 0 } else { 68 }) * dpi / 96;
+            let wanted = RECT { left: point.x, top: point.y, right: point.x + width, bottom: point.y + height };
+            let (x, y, w, h) = fit_rect(wanted, work);
+            if entering || (x, y, x + w, y + h) != (current.left, current.top, current.right, current.bottom) {
+                SetWindowPos(self.h, null_mut(), x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED);
+            }
         }
+    }
+    fn restore_main_size(&mut self) {
+        let Some(original) = self.main_placement.take() else { return; };
+        unsafe {
+            let style = GetWindowLongW(self.h, GWL_STYLE) as u32;
+            SetWindowLongW(self.h, GWL_STYLE, ((style & !(WS_POPUP | WS_BORDER)) | WS_OVERLAPPEDWINDOW) as i32);
+            SetWindowPlacement(self.h, &original);
+            SetWindowPos(self.h, null_mut(), 0, 0, 0, 0,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
+        }
+    }
+    fn refresh_pick(&mut self) {
+        let has_text = !self.selection_input.trim().is_empty();
+        show(self.edit, has_text || self.panel_input_visible);
+        show(self.list, !self.items.is_empty());
+        show(self.hint, self.items.is_empty());
+        show(self.buttons[1], has_text);
+        let translating = self.busy.as_ref().is_some_and(|j| j.kind == Job::Translation && !j.stale);
+        show(self.buttons[3], translating);
+        show(self.buttons[5], !self.items.is_empty() && !translating);
+        set(self.hint, if has_text { "没有匹配的动作。" } else { "暂无固定动作，可从搜索结果右键固定。" });
+        set(self.title, if has_text { "选中文本" } else { "超级面板" });
+        self.panel_size();
+        self.layout();
     }
     fn focus(&self) {
         if self.view == View::Settings {
@@ -821,8 +876,9 @@ impl App {
         unsafe {
             SetFocus(match self.view {
                 View::Home => self.search,
-                View::Pick if !self.selection_input.is_empty() => self.list,
-                View::Pick | View::Answer => self.edit,
+                View::Pick if !self.items.is_empty() => self.list,
+                View::Pick => self.more,
+                View::Answer => self.edit,
                 View::Log | View::Quick => self.text,
                 View::Plugins => self.list,
                 View::Settings => return,
@@ -837,6 +893,7 @@ impl App {
         }
     }
     fn switch(&mut self, v: View) {
+        self.grouped_arrow_navigation = false;
         self.remember();
         self.view = v;
         self.render();
@@ -844,7 +901,11 @@ impl App {
     }
     fn render(&mut self) {
         let view = self.view;
-        launcher_theme::enable(self.h, view == View::Home, self.settings.ui_theme);
+        if view != View::Pick {
+            self.restore_main_size();
+        }
+        launcher_theme::enable(self.h, matches!(view, View::Home | View::Pick), self.settings.ui_theme);
+        set(self.more, if view == View::Pick { "更多" } else { "更多  ⋯" });
         self.results.colors();
         set(self.title, view.title());
         show(self.title, true);
@@ -886,15 +947,13 @@ impl App {
                 self.rebuild();
             }
             View::Pick => {
-                set(
-                    self.hint,
-                    "选区可编辑 · F2 固定当前插件动作 · 译文不覆盖 AI 对话",
-                );
                 set(self.edit, &lines(&self.selection_input));
                 set(self.text, &lines(&self.translation));
-                set(self.buttons[0], "执行所选");
-                set(self.buttons[1], "复制译文 / 输入");
+                set(self.buttons[1], "复制");
+                show(self.buttons[0], false);
+                show(self.buttons[2], false);
                 self.rebuild();
+                self.refresh_pick();
             }
             View::Answer => {
                 let title = self
@@ -1001,7 +1060,7 @@ impl App {
         }
         if self.view == View::Pick {
             show(self.text, !self.translation.is_empty());
-            self.layout();
+            self.refresh_pick();
         }
     }
     fn rebuild(&mut self) {
@@ -1262,6 +1321,10 @@ impl App {
             let menu = CreatePopupMenu();
             if menu.is_null() { return; }
             AppendMenuW(menu, MF_STRING, NAV_HOME as usize, wide("返回搜索").as_ptr());
+            if self.view == View::Pick {
+                AppendMenuW(menu, MF_STRING, NAV_PICK_INPUT as usize, wide("手动输入文字").as_ptr());
+                AppendMenuW(menu, MF_STRING, NAV_PLUGINS as usize, wide("插件管理").as_ptr());
+            }
             let tools = CreatePopupMenu();
             if !tools.is_null() {
                 for (id, name) in [(NAV_SELECTION, "超级面板"), (NAV_ANSWER, "AI 对话"), (NAV_LOG, "快捷指令输出")] {
@@ -1509,6 +1572,7 @@ impl App {
     }
 
     fn dismiss(&mut self) {
+        self.grouped_arrow_navigation = false;
         self.remember();
         show(self.h, false);
     }
@@ -1554,20 +1618,23 @@ impl App {
         self.status("手动编辑 config.json 后请点「重新读取配置文件」；设置页保存后立即生效。");
         Ok(())
     }
-    fn capture(&mut self, from_mouse: bool) {
-        if self.capturing {
+    fn capture(&mut self) {
+        let source = unsafe { GetForegroundWindow() } as usize;
+        self.capture_from(source);
+    }
+    fn capture_from(&mut self, source: usize) {
+        if self.capturing || source == 0 || unsafe { GetForegroundWindow() } as usize != source {
             return;
         }
         self.capturing = true;
-        self.from_mouse = from_mouse;
-        let source = unsafe { GetForegroundWindow() } as usize;
         let b = self.bridge.clone();
         let fallback = self.settings.clipboard_fallback;
-        thread::spawn(move || {
-            b.send(Worker::Selected(native::selection(
-                source, b.hwnd, fallback,
-            )));
-        });
+        if thread::Builder::new().name("qingdock-selection".into()).spawn(move || {
+            b.send(Worker::Selected(source, native::selection(source, b.hwnd, fallback)));
+        }).is_err() {
+            self.capturing = false;
+            self.status("无法开始读取选区。");
+        }
     }
     fn capture_done(&mut self, result: Res<String>) {
         self.capturing = false;
@@ -1584,11 +1651,13 @@ impl App {
         }
         self.remember();
         self.view = View::Pick;
+        self.panel_reanchor = true;
+        self.panel_input_visible = false;
         self.translation.clear();
         let note = match result {
             Ok(s) => {
                 self.selection_input = s;
-                "已读取选区。".into()
+                if self.selection_input.trim().is_empty() { String::new() } else { "已读取选区。".into() }
             }
             Err(e) => {
                 self.selection_input.clear();
@@ -1598,10 +1667,6 @@ impl App {
         self.render();
         self.reveal();
         self.status(&note);
-        if self.from_mouse {
-            self.near_cursor();
-        }
-        self.from_mouse = false;
         self.queued_translation = self.registry.enabled(plugins::ANYWHERE)
             && self.settings.auto_translate
             && core::translate_text(&self.selection_input, &self.settings.target_language);
@@ -1621,8 +1686,11 @@ impl App {
             }
         }
         self.translation.clear();
-        self.update_output();
         self.rebuild();
+        self.update_output();
+        if self.selection_input.trim().is_empty() && !self.panel_input_visible {
+            self.focus();
+        }
     }
     fn run_queued_translation(&mut self) {
         if !self.queued_translation || self.busy.is_some() {
@@ -1669,7 +1737,11 @@ impl App {
             input,
             stale: false,
         });
-        show(self.buttons[3], true);
+        if self.view == View::Pick {
+            self.refresh_pick();
+        } else {
+            show(self.buttons[3], true);
+        }
         Ok((self.next, stop))
     }
     fn ask(
@@ -1950,11 +2022,22 @@ impl App {
     fn workers(&mut self) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
-                Worker::Selected(v) => self.capture_done(v),
+                Worker::Selected(source, result) => {
+                    // The source can change after the worker's final check,
+                    // before it can deliver its reply to the UI message loop.
+                    if unsafe { GetForegroundWindow() } as usize == source {
+                        self.capture_done(result);
+                    } else {
+                        self.capturing = false;
+                    }
+                }
                 Worker::IndexReady(i, apps) if i == self.index_gen => {
                     self.apps = apps;
-                    if self.view == View::Home {
+                    if matches!(self.view, View::Home | View::Pick) {
                         self.rebuild();
+                        if self.view == View::Pick {
+                            self.refresh_pick();
+                        }
                     }
                 }
                 Worker::IndexReady(..) => {}
@@ -1986,6 +2069,9 @@ impl App {
                     self.flush_output();
                     let j = self.busy.take().unwrap();
                     show(self.buttons[3], false);
+                    if self.view == View::Pick {
+                        self.refresh_pick();
+                    }
                     if j.stale {
                         self.run_queued_translation();
                         continue;
@@ -2233,7 +2319,7 @@ impl App {
         match e {
             Event::Layout => self.layout(),
             Event::Theme => {
-                launcher_theme::enable(self.h, self.view == View::Home, self.settings.ui_theme);
+                launcher_theme::enable(self.h, matches!(self.view, View::Home | View::Pick), self.settings.ui_theme);
                 self.results.colors();
             }
             Event::ResultsScrolled => self.request_visible_icons(),
@@ -2241,17 +2327,6 @@ impl App {
                 if self.icons.collect() { self.refresh_result_icons(true); }
             }
             Event::AppContext(window, coordinates) => self.app_context(window as HWND, coordinates)?,
-            Event::RestoreZ => unsafe {
-                SetWindowPos(
-                    self.h,
-                    HWND_NOTOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-            },
             Event::Dpi(r) => unsafe {
                 let work = (IsZoomed(self.h) == 0)
                     .then(|| monitor_work(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST)))
@@ -2280,13 +2355,9 @@ impl App {
             Event::TaskbarCreated => {}
             Event::Hot(id, combo) if self.hotkeys.action(id, combo) == Some(0) => self.launcher_hotkey(),
             Event::Hot(id, combo) if self.hotkeys.action(id, combo) == Some(1) => {
-                self.capture(false)
+                self.capture()
             }
-            Event::MouseCapture(target) => {
-                if unsafe { GetForegroundWindow() } as usize == target {
-                    self.capture(true);
-                }
-            }
+            Event::MouseCapture(target) => self.capture_from(target),
             Event::MouseReplay(button, target) => mouse::replay(button, target),
             Event::Hot(..) => {}
             Event::Command(id, code) => match (id, code) {
@@ -2300,7 +2371,13 @@ impl App {
                     self.switch(View::Home);
                     self.reveal();
                 }
-                (NAV_SELECTION, 0) => self.switch(View::Pick),
+                (NAV_SELECTION, 0) => self.capture_done(Ok(String::new())),
+                (NAV_PICK_INPUT, 0) if self.view == View::Pick => {
+                    self.panel_input_visible = true;
+                    self.refresh_pick();
+                    unsafe { SetFocus(self.edit); }
+                }
+
                 (NAV_ANSWER, 0) => self.switch(View::Answer),
                 (NAV_LOG, 0) => self.switch(View::Log),
                 (NAV_PLUGINS, 0) => self.switch(View::Plugins),
@@ -2338,11 +2415,32 @@ impl App {
     }
     fn shortcut(&mut self, m: &MSG) -> bool {
         if m.message != WM_KEYDOWN {
+            if matches!(
+                m.message,
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_IME_STARTCOMPOSITION
+                    | WM_IME_COMPOSITION | WM_CHAR
+            ) {
+                self.grouped_arrow_navigation = false;
+            }
             return false;
         }
         let key = m.wParam as u16;
         unsafe {
             let f = GetFocus();
+            let direction = match key {
+                VK_LEFT => Some(TileDirection::Left),
+                VK_RIGHT => Some(TileDirection::Right),
+                VK_UP => Some(TileDirection::Up),
+                VK_DOWN => Some(TileDirection::Down),
+                _ => None,
+            };
+            let vertical = matches!(direction, Some(TileDirection::Up | TileDirection::Down));
+            let grouped = self.view == View::Home && self.settings.result_layout == ResultLayout::Grouped;
+            let plain_arrow = direction.is_some()
+                && [VK_CONTROL, VK_SHIFT, VK_MENU].into_iter().all(|k| GetAsyncKeyState(k as i32) >= 0);
+            if !grouped || !plain_arrow || f != self.search {
+                self.grouped_arrow_navigation = false;
+            }
             if (f == self.search || f == self.edit || f == self.text)
                 && settings_ui::select_all_edit(m, f)
             {
@@ -2351,9 +2449,14 @@ impl App {
             if (f == self.search || f == self.edit) && !f.is_null() {
                 let ctx = ImmGetContext(f);
                 if !ctx.is_null() {
-                    let composing = ImmGetCompositionStringW(ctx, GCS_COMPSTR, null_mut(), 0) > 0;
+                    let mut candidates = 0;
+                    let composing = ImmGetCompositionStringW(ctx, GCS_COMPSTR, null_mut(), 0) > 0
+                        || (direction.is_some()
+                            && ImmGetCandidateListCountW(ctx, &mut candidates) > 0
+                            && candidates > 0);
                     ImmReleaseContext(f, ctx);
                     if composing {
+                        self.grouped_arrow_navigation = false;
                         return false;
                     }
                 }
@@ -2381,8 +2484,39 @@ impl App {
                 }
                 return true;
             }
-            if self.view == View::Home && f == self.search
-                && matches!(key, VK_DOWN | VK_UP) && !self.items.is_empty()
+            if grouped && plain_arrow && key == VK_RIGHT && f == self.search
+                && !self.grouped_arrow_navigation && !self.items.is_empty()
+            {
+                let mut start = 0u32;
+                let mut end = 0u32;
+                send(self.search, EM_GETSEL, (&mut start as *mut u32) as usize,
+                    (&mut end as *mut u32) as isize);
+                // At a collapsed caret on the right edge, Right can leave the
+                // search field logically without taking actual focus away.
+                if start == end && end == GetWindowTextLengthW(self.search).max(0) as u32
+                    && self.results.move_tile(TileDirection::Right)
+                {
+                    self.grouped_arrow_navigation = true;
+                    self.request_visible_icons();
+                    return true;
+                }
+            }
+            if grouped && plain_arrow && !self.items.is_empty()
+                && (f == self.results.hwnd()
+                    || (f == self.search && (vertical || self.grouped_arrow_navigation)))
+            {
+                // Keep actual focus in the edit after Up/Down so normal typing,
+                // IME, or text shortcuts work without an extra click or Tab.
+                self.grouped_arrow_navigation = f == self.search;
+                if let Some(direction) = direction {
+                    if self.results.move_tile(direction) {
+                        self.request_visible_icons();
+                    }
+                }
+                return true;
+            }
+            if !grouped && self.view == View::Home && f == self.search
+                && vertical && !self.items.is_empty()
             {
                 let step = if key == VK_DOWN { 1 } else { -1 };
                 let i = self.selected_row() + step;
@@ -2571,6 +2705,54 @@ impl App {
         }
     }
 
+    fn exercise_grouped_arrows(&mut self) -> bool {
+        self.select_row(0);
+        self.grouped_arrow_navigation = false;
+        let Some(first) = self.results.bounds(0) else { return false };
+        let Some((_, below)) = (1..self.results.count())
+            .filter_map(|i| self.results.bounds(i).map(|r| (i, r)))
+            .filter(|(_, r)| r.left == first.left && r.top > first.top)
+            .map(|(i, r)| (r.top, i))
+            .min()
+        else { return false };
+        let Some(below_bounds) = self.results.bounds(below) else { return false };
+        let Some((_, right)) = (1..self.results.count())
+            .filter_map(|i| self.results.bounds(i).map(|r| (i, r)))
+            .filter(|(_, r)| r.top == below_bounds.top && r.left > below_bounds.left)
+            .map(|(i, r)| (r.left, i))
+            .min()
+        else { return false };
+
+        self.select_row(below);
+        let end = unsafe { GetWindowTextLengthW(self.search) }.max(0) as usize;
+        send(self.search, EM_SETSEL, end, end as isize);
+        let right_from_end = self.exercise_key(VK_RIGHT, self.search, false)
+            && self.selected_row() == right as isize;
+        self.select_row(0);
+        self.grouped_arrow_navigation = false;
+        send(self.search, EM_SETSEL, 0, 0);
+        let edit_caret = !self.exercise_key(VK_RIGHT, self.search, false)
+            && self.selected_row() == 0;
+        let down = self.exercise_key(VK_DOWN, self.search, false)
+            && self.selected_row() == below as isize
+            && unsafe { GetFocus() == self.search };
+        let next = self.exercise_key(VK_RIGHT, self.search, false)
+            && self.selected_row() == right as isize;
+        let back = self.exercise_key(VK_LEFT, self.search, false)
+            && self.selected_row() == below as isize;
+        let up = self.exercise_key(VK_UP, self.search, false)
+            && self.selected_row() == 0;
+        let resumed_text = !self.exercise_key(b'Q' as u16, self.search, false)
+            && !self.exercise_key(VK_LEFT, self.search, false);
+        self.select_row(below);
+        let focused_grid = self.exercise_key(VK_RIGHT, self.results.hwnd(), false)
+            && self.selected_row() == right as isize;
+        Self::record_smoke(format_args!(
+            "grouped arrows: right_at_end={right_from_end}, edit_caret={edit_caret}, down={down}, right={next}, left={back}, up={up}, typing={resumed_text}, grid_focused={focused_grid}"
+        ));
+        right_from_end && edit_caret && down && next && back && up && resumed_text && focused_grid
+    }
+
     fn exercise_launcher(&mut self) -> bool {
         let code = PathBuf::from(r"C:\Fixture\Visual Studio Code.lnk");
         self.apps = ["Visual Studio Code".to_string(), "微信".into()]
@@ -2622,7 +2804,13 @@ impl App {
         let advanced = self.results.top() > before;
         send(self.results.hwnd(), WM_VSCROLL, SB_LINEUP as usize, 0);
         let stable = stable && advanced && self.results.top() == before;
-        self.settings.result_layout = crate::result_layout::ResultLayout::Grouped;
+        self.select_row(0);
+        let list_keys = !self.exercise_key(VK_LEFT, self.search, false)
+            && self.exercise_key(VK_DOWN, self.search, false)
+            && self.selected_row() == 1
+            && self.exercise_key(VK_UP, self.search, false)
+            && self.selected_row() == 0;
+        self.settings.result_layout = ResultLayout::Grouped;
         self.layout();
         Self::record_smoke(format_args!("native view={}, count={}, bounds0={:?}, bounds1={:?}",
             self.results.native_view(), self.results.count(),
@@ -2633,6 +2821,7 @@ impl App {
                 (1..16).filter_map(|i| self.results.bounds(i))
                     .any(|b| a.left != b.left && a.top == b.top)
             });
+        let grid_keys = tiles && self.exercise_grouped_arrows();
         if let Some(path) = std::env::var_os("QINGDOCK_CI_CAPTURE") {
             self.apps = ["Visual Studio Code", "Windows Terminal", "Firefox", "PowerShell 7",
                 "OBS Studio", "Notepad", "微信", "画图"].into_iter().map(|label| IndexedApp {
@@ -2657,8 +2846,8 @@ impl App {
         self.app_history = AppHistory::default();
         self.apps.clear();
         self.switch(View::Home);
-        Self::record_smoke(format_args!("launcher: icon_recopy={icon_recopy}, empty={no_recent}, ctrl+a={all_search}, rows={measured_rows}, recent={recent_only}, acronym={ranked}, pinyin={pinyin}, results={scrollable}, scroll_stable={stable}, top_before={before}, advanced={advanced}, tiles={tiles}, pin={pinned}"));
-        icon_recopy && no_recent && all_search && measured_rows && recent_only && ranked && pinyin && scrollable && stable && tiles && pinned
+        Self::record_smoke(format_args!("launcher: icon_recopy={icon_recopy}, empty={no_recent}, ctrl+a={all_search}, rows={measured_rows}, recent={recent_only}, acronym={ranked}, pinyin={pinyin}, results={scrollable}, scroll_stable={stable}, top_before={before}, advanced={advanced}, tiles={tiles}, list_keys={list_keys}, grid_keys={grid_keys}, pin={pinned}"));
+        icon_recopy && no_recent && all_search && measured_rows && recent_only && ranked && pinyin && scrollable && stable && tiles && list_keys && grid_keys && pinned
     }
     fn exercise_navigation(&mut self) -> bool {
         self.switch(View::Home);
@@ -2699,9 +2888,45 @@ impl App {
         Self::record_smoke(format_args!("navigation: embedded={embedded}, hidden={hidden}, recalled={recalled}, tray={tray}, back={back}, resume={resume}, auto={auto}"));
         embedded && hidden && recalled && tray && back && resume && auto
     }
+    fn exercise_pick(&mut self) -> bool {
+        self.settings.auto_translate = false;
+        self.switch(View::Home);
+        self.reveal();
+        let width = |h| unsafe {
+            let mut r: RECT = std::mem::zeroed();
+            GetWindowRect(h, &mut r);
+            r.right - r.left
+        };
+        let main_width = width(self.h);
+        self.capture_done(Ok("sample English selection".into()));
+        let selected = get(self.title) == "选中文本"
+            && get(self.edit) == "sample English selection"
+            && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::Translation)))
+            && width(self.h) < main_width
+            && unsafe { IsWindowVisible(self.edit) != 0 };
+        if let Some(path) = std::env::var_os("QINGDOCK_CI_CAPTURE") {
+            let dest = std::path::Path::new(&path).with_file_name("QingDock-selection-fixture.bmp");
+            let _ = launcher_theme::capture_fixture(self.h, &dest);
+        }
+        self.capture_done(Ok(String::new()));
+        let empty = get(self.title) == "超级面板"
+            && self.selection_input.is_empty()
+            && unsafe { IsWindowVisible(self.edit) == 0 }
+            && !self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::Translation)))
+            && width(self.h) < main_width;
+        if let Some(path) = std::env::var_os("QINGDOCK_CI_CAPTURE") {
+            let dest = std::path::Path::new(&path).with_file_name("QingDock-no-selection-fixture.bmp");
+            let _ = launcher_theme::capture_fixture(self.h, &dest);
+        }
+        self.switch(View::Home);
+        let restored = width(self.h) == main_width;
+        Self::record_smoke(format_args!("compact panel: selected={selected}, empty={empty}, restored={restored}"));
+        selected && empty && restored
+    }
     fn smoke(&mut self) -> bool {
         let navigation = self.exercise_navigation();
         let launcher = self.exercise_launcher();
+        let panel = self.exercise_pick();
         set(self.search, "rw 测试");
         self.rebuild();
         let first = matches!(self.items.first(),Some((_,Action::Registered(m))) if matches!(m.run,Run::Preset(_)) && m.input=="测试");
@@ -2737,7 +2962,7 @@ impl App {
         let transcript = self.exercise_long_transcript();
         let command = self.exercise_command_workflow().unwrap_or(false);
         Self::record_smoke(format_args!("legacy: ai={ai}, transcript={transcript}, command={command}"));
-        navigation && launcher && basics && settings && ai && transcript && command
+        navigation && launcher && panel && basics && settings && ai && transcript && command
     }
 }
 impl Drop for App {
