@@ -869,10 +869,36 @@ impl App {
                 MoveWindow(self.search, gutter + px(8), px(23), search_width, px(31), 1);
                 MoveWindow(self.more, gutter + width - more_width, px(15), more_width, px(41), 1);
                 MoveWindow(self.hint, gutter + px(2), px(70), width, px(22), 1);
+                let results_hwnd = self.results.hwnd();
+                let results_top = px(96);
                 let preview_space = if self.preview_shown { px(116) } else { 0 };
-                MoveWindow(self.results.hwnd(), gutter, px(96), width, (h - px(128) - preview_space).max(1), 1);
+                let max_results_height = (h - px(128) - preview_space).max(1);
+                let mut current: RECT = std::mem::zeroed();
+                GetWindowRect(results_hwnd, &mut current);
+                let width_changed = current.right - current.left != width;
+                // Tiles must be measured at the new width after a resize or DPI change.
+                if width_changed {
+                    MoveWindow(results_hwnd, gutter, results_top, width, max_results_height, 0);
+                }
+                let selected = self.results.selected();
+                if self.results.layout(width, self.settings.result_layout) {
+                    // Common Controls retains old item positions on a populated view
+                    // switch. Reinsert once after tile geometry is set; never on wheel.
+                    self.results.reset(self.items.iter().map(|(label, _)| label.as_str()));
+                    if selected >= 0 && (selected as usize) < self.items.len() {
+                        self.results.select(selected as usize, true);
+                    }
+                }
+                let results_height = if self.preview_shown {
+                    self.results.short_content_bottom()
+                        .map(|bottom| bottom.saturating_add(px(8)).min(max_results_height))
+                        .unwrap_or(max_results_height)
+                } else {
+                    max_results_height
+                };
+                MoveWindow(results_hwnd, gutter, results_top, width, results_height, 1);
                 if self.preview_shown {
-                    let top = h - px(141);
+                    let top = results_top + results_height + px(7);
                     MoveWindow(self.preview_heading, gutter + px(2), top + px(6), width - px(108), px(23), 1);
                     MoveWindow(self.preview_open, gutter + width - px(98), top, px(98), px(29), 1);
                     let has_thumbnail = self.launcher_object.as_image().is_some()
@@ -882,15 +908,6 @@ impl App {
                     if has_thumbnail {
                         MoveWindow(self.preview_thumbnail, gutter + width - thumbnail + px(4), top + px(33),
                             thumbnail - px(4), px(77), 1);
-                    }
-                }
-                let selected = self.results.selected();
-                if self.results.layout(width, self.settings.result_layout) {
-                    // Common Controls retains old item positions on a populated view
-                    // switch. Reinsert once after tile geometry is set; never on wheel.
-                    self.results.reset(self.items.iter().map(|(label, _)| label.as_str()));
-                    if selected >= 0 && (selected as usize) < self.items.len() {
-                        self.results.select(selected as usize, true);
                     }
                 }
                 self.refresh_result_icons(false);
@@ -1435,7 +1452,11 @@ impl App {
             self.results.reset(self.items.iter().map(|(label, _)| label.as_str()));
             self.request_visible_icons();
             self.refresh_result_icons(true);
+            let had_preview = self.preview_shown;
             self.refresh_inline_preview();
+            // Visibility changes already lay out the controls. If the preview
+            // stays open, a changed match set can still change its anchor.
+            if had_preview && self.preview_shown { self.layout(); }
             return;
         }
         send(self.list, WM_SETREDRAW, 0, 0);
@@ -3612,6 +3633,39 @@ impl App {
         Self::record_smoke(format_args!("navigation: embedded={embedded}, hidden={hidden}, recalled={recalled}, tray={tray}, back={back}, resume={resume}, auto={auto}"));
         embedded && hidden && recalled && tray && back && resume && auto
     }
+    fn exercise_short_preview_layout(&mut self) -> bool {
+        let compact = |app: &App| unsafe {
+            let mut results: RECT = std::mem::zeroed();
+            let mut preview: RECT = std::mem::zeroed();
+            let dpi = GetDpiForWindow(app.h).max(96) as i32;
+            let px = |n: i32| n * dpi / 96;
+            if GetWindowRect(app.results.hwnd(), &mut results) == 0
+                || GetWindowRect(app.preview_heading, &mut preview) == 0
+            { return false; }
+            let Some(bottom) = app.results.short_content_bottom() else { return false; };
+            let gap = preview.top - results.top - bottom;
+            bottom > 0 && results.bottom - results.top >= bottom
+                && (0..=px(26)).contains(&gap) && app.results.selected() == 0
+        };
+        let mode = self.settings.result_layout;
+        let get_bounds = |app: &App| unsafe {
+            let mut r: RECT = std::mem::zeroed();
+            GetWindowRect(app.h, &mut r);
+            (r.left, r.top, r.right, r.bottom)
+        };
+        let before = get_bounds(self);
+        self.settings.result_layout = ResultLayout::List;
+        self.layout();
+        let list = compact(self);
+        self.settings.result_layout = ResultLayout::Grouped;
+        self.layout();
+        let grouped = compact(self);
+        self.settings.result_layout = mode;
+        self.layout();
+        let stable = before == get_bounds(self);
+        Self::record_smoke(format_args!("short preview layout: list={list}, grouped={grouped}, stable_window={stable}"));
+        list && grouped && stable
+    }
     fn exercise_typed_input(&mut self) -> bool {
         use crate::host_input::{ImageFormat, ImageMetadata};
         self.switch(View::Home);
@@ -3630,6 +3684,7 @@ impl App {
             let dest = std::path::Path::new(&path).with_file_name("QingDock-object-fixture.bmp");
             let _ = launcher_theme::capture_fixture(self.h, &dest);
         }
+        let compact = self.exercise_short_preview_layout();
         let opens = self.event(Event::Command(NAV_INLINE_OPEN, 0)).is_ok()
             && self.view == View::Log && get(self.text).contains("320");
         self.switch(View::Home);
@@ -3643,7 +3698,7 @@ impl App {
             && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::RevealLocalFile)));
         self.switch(View::Home);
         Self::record_smoke(format_args!("typed input: image={image_match}, inline={preview}, opens={opens}, clears={clears}, files={panel_match}"));
-        image_match && preview && opens && clears && panel_match
+        image_match && preview && compact && opens && clears && panel_match
     }
     fn exercise_native_file_drop(&mut self) -> bool {
         use windows_sys::Win32::Foundation::GlobalFree;

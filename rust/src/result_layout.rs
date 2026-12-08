@@ -269,6 +269,18 @@ mod native {
             (send(self.h, LVM_GETITEMRECT, i, &mut r as *mut RECT as isize) != 0).then_some(r)
         }
 
+        /// The bottom of a short, unscrolled set of native rows or tiles.
+        /// Avoid per-item geometry work when the list is expected to scroll.
+        pub fn short_content_bottom(&self) -> Option<i32> {
+            if !(1..=8).contains(&self.count) || self.first_visible() != 0 {
+                return None;
+            }
+            (0..self.count).try_fold(0, |bottom, i| {
+                let r = self.bounds(i)?;
+                (r.top >= 0 && r.bottom > r.top).then_some(bottom.max(r.bottom))
+            })
+        }
+
         pub fn hit(&self, p: POINT) -> Option<usize> {
             let mut hit = LVHITTESTINFO { pt: p, ..unsafe { std::mem::zeroed() } };
             let i = send(self.h, LVM_HITTEST, 0, &mut hit as *mut _ as isize);

@@ -50,3 +50,8 @@ resize borders and a small drag area stay native. Management chrome and panel co
 use their current semantic palette and real labels; high-contrast stays system-owned.
 Check text legibility for dark settings toggles, and assert the compact empty state's
 Back control is visible inside the window, in addition to inspecting a forced redraw.
+
+Following figure 1, a short native result set keeps the preview immediately below
+its last row or tile. Measure native bounds for at most eight unscrolled results;
+longer or partially visible results keep the standard scrollable viewport. Layout
+changes stay inside the existing window, with unchanged search position and focus.
