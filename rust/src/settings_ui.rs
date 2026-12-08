@@ -21,15 +21,19 @@ use windows_sys::Win32::{
     },
     System::LibraryLoader::GetModuleHandleW,
     UI::{
-        Controls::{EM_LIMITTEXT, EM_EMPTYUNDOBUFFER, EM_GETPASSWORDCHAR,
+        Controls::{
             Dialogs::{
                 GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
                 OFN_PATHMUSTEXIST, OPENFILENAMEW,
             },
-            BST_CHECKED,
+            BST_CHECKED, EM_EMPTYUNDOBUFFER, EM_GETPASSWORDCHAR, EM_GETSEL, EM_LIMITTEXT,
+            EM_SETSEL,
         },
         HiDpi::GetDpiForWindow,
-        Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_ESCAPE},
+        Input::KeyboardAndMouse::{
+            EnableWindow, GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_LWIN,
+            VK_MENU, VK_RWIN, VK_SHIFT,
+        },
         WindowsAndMessaging::*,
     },
 };
@@ -1315,6 +1319,66 @@ fn composing(h: HWND) -> bool {
         yes
     }
 }
+// Standard Win32 Edit controls don't consistently implement Select All. Keep
+// this shared by the launcher and settings rather than registering a hotkey.
+pub(crate) fn select_all_edit(m: &MSG, field: HWND) -> bool {
+    if !is_select_all_message(m, field) || unsafe { GetFocus() } != field {
+        return false;
+    }
+    let down = |vk| unsafe { GetKeyState(vk as i32) < 0 };
+    let ctrl_only = down(VK_CONTROL) && ![VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(down);
+    select_all_if_ready(m, field, ctrl_only, composing)
+}
+
+fn is_select_all_message(m: &MSG, field: HWND) -> bool {
+    !field.is_null() && m.hwnd == field && m.message == WM_KEYDOWN && m.wParam == b'A' as usize
+}
+
+fn select_all_if_ready(
+    m: &MSG,
+    field: HWND,
+    ctrl_only: bool,
+    is_composing: impl FnOnce(HWND) -> bool,
+) -> bool {
+    if !ctrl_only || !is_select_all_message(m, field) || is_composing(field) {
+        return false;
+    }
+    msg(field, EM_SETSEL, 0, -1);
+    true
+}
+
+// Smoke uses an actual Edit buffer, but supplies modifier and IME state to
+// avoid sending input to the desktop or depending on the runner's active IME.
+pub(crate) fn exercise_select_all(field: HWND) -> bool {
+    let length = unsafe { GetWindowTextLengthW(field) };
+    if length <= 1 {
+        return false;
+    }
+    let selected = || {
+        let mut start = 0u32;
+        let mut end = 0u32;
+        msg(
+            field,
+            EM_GETSEL,
+            (&mut start as *mut u32) as usize,
+            (&mut end as *mut u32) as isize,
+        );
+        (start, end)
+    };
+    msg(field, EM_SETSEL, 1, 1);
+    let event = MSG {
+        hwnd: field,
+        message: WM_KEYDOWN,
+        wParam: b'A' as usize,
+        ..unsafe { std::mem::zeroed() }
+    };
+    !select_all_if_ready(&event, field, false, |_| false)
+        && !select_all_if_ready(&event, field, true, |_| true)
+        && selected() == (1, 1)
+        && select_all_if_ready(&event, field, true, |_| false)
+        && selected() == (0, length as u32)
+}
+
 pub fn edit(
     parent: HWND,
     current: &Settings,
@@ -1346,10 +1410,13 @@ pub fn edit(
         {
             break;
         }
-        unsafe {
-            if IsDialogMessageW(e.h, &m) == 0 {
-                TranslateMessage(&m);
-                DispatchMessageW(&m);
+        let is_editor = e.texts.contains(&m.hwnd) || m.hwnd == e.password;
+        if !is_editor || !select_all_edit(&m, m.hwnd) {
+            unsafe {
+                if IsDialogMessageW(e.h, &m) == 0 {
+                    TranslateMessage(&m);
+                    DispatchMessageW(&m);
+                }
             }
         }
         let events = EVENTS.with(|v| std::mem::take(&mut *v.borrow_mut()));
@@ -1415,6 +1482,9 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
     }
     put(ui.texts[0], "CI 预设");
     put(ui.texts[4], "CI 只读测试提示词");
+    if !exercise_select_all(ui.texts[0]) || !exercise_select_all(ui.texts[4]) {
+        return false;
+    }
     msg(ui.cat, CB_SETCURSEL, 3, 0);
     if ui.event(Event::Command(CAT, ON_SEL)).is_err()
         || ui.mode != Mode::Providers
@@ -1424,7 +1494,7 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
         return false;
     }
     put(ui.password, "ci-test-key-not-a-real-secret");
-    if ui.event(Event::Command(SAVE, 0)).is_err() {
+    if !exercise_select_all(ui.password) || ui.event(Event::Command(SAVE, 0)).is_err() {
         return false;
     }
     let Ok(target) = credentials::target(&ui.config_dir, &ui.general.providers[0]) else {
@@ -1474,4 +1544,5 @@ mod tests {
         assert!(merge_simple(&result, "^hello (.+)$", "4", true).is_err());
     }
 }
+
 

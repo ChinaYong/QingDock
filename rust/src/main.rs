@@ -2,6 +2,8 @@
 #[cfg(windows)]
 mod app;
 #[cfg(windows)]
+mod launcher_theme;
+#[cfg(windows)]
 mod context;
 #[cfg(windows)]
 mod credentials;
