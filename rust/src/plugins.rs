@@ -121,6 +121,7 @@ enum RunDef {
 pub enum Run {
     System,
     ObjectDetails,
+    RevealLocalFile,
     CopyObject(ObjectCopy),
     Translation,
     Preset(Preset),
@@ -498,6 +499,7 @@ impl Registry {
             ("core/object/copy-size", "复制图片尺寸", InputKind::Image, Run::CopyObject(ObjectCopy::ImageSize)),
             ("core/object/copy-paths", "复制文件路径", InputKind::FileList, Run::CopyObject(ObjectCopy::FilePaths)),
             ("core/object/copy-names", "复制文件名", InputKind::FileList, Run::CopyObject(ObjectCopy::FileNames)),
+            ("core/object/reveal", "在资源管理器中定位", InputKind::FileList, Run::RevealLocalFile),
         ] {
             s.entries.push(Entry {
                 id: id.into(), plugin: String::new(), title: title.into(),
@@ -696,7 +698,9 @@ impl Registry {
         let (head, tail) = core::split_command(t);
         let mut result = vec![];
         for a in &self.entries {
-            if !a.surfaces.contains(&surface) || (command_only && a.plugin.is_empty()) {
+            if !a.surfaces.contains(&surface) || (command_only && a.plugin.is_empty())
+                || (matches!(a.run, Run::RevealLocalFile) && crate::local_reveal::candidate(input).is_none())
+            {
                 continue;
             }
             let mut best: Option<(i32, &str)> = None;

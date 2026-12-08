@@ -414,6 +414,7 @@ struct PasteTarget {
     editor: Option<String>,
 }
 enum Worker {
+    LocalFileRevealed(Res<()>),
     ObjectCopied(Option<u64>, Res<()>),
     LauncherPaste(Option<LauncherClipboard>),
     Selected(usize, Res<String>),
@@ -474,6 +475,7 @@ struct App {
     launcher_object: HostInput,
     paste_busy: bool,
     object_copy_busy: bool,
+    local_reveal_busy: bool,
     paste_target: Option<PasteTarget>,
     selection_object: HostInput,
     tooltip: HWND,
@@ -716,6 +718,7 @@ impl App {
             launcher_object: HostInput::None,
             paste_busy: false,
             object_copy_busy: false,
+            local_reveal_busy: false,
             paste_target: None,
             selection_object: HostInput::None,
             tooltip,
@@ -2364,6 +2367,17 @@ impl App {
                 self.object_copy_busy = true;
                 self.status("正在复制…");
             }
+            Run::RevealLocalFile => {
+                let object = if self.view == View::Pick { &self.selection_object } else { &self.launcher_object };
+                let path = crate::local_reveal::candidate(object).ok_or("只能定位一个普通的本地文件或文件夹。")?;
+                if self.local_reveal_busy { return Err("资源管理器定位仍在进行。".into()); }
+                let bridge = self.bridge.clone();
+                thread::Builder::new().name("qingdock-local-reveal".into()).spawn(move || {
+                    bridge.send(Worker::LocalFileRevealed(crate::local_reveal::reveal(&path)));
+                }).map_err(|_| "无法启动资源管理器定位。")?;
+                self.local_reveal_busy = true;
+                self.status("正在为资源管理器准备位置…");
+            }
             Run::ObjectDetails => {
                 let object = if self.view == View::Pick { &self.selection_object } else { &self.launcher_object };
                 self.log = Self::object_details(object);
@@ -2542,6 +2556,15 @@ impl App {
     fn workers(&mut self) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
+                Worker::LocalFileRevealed(result) => {
+                    self.local_reveal_busy = false;
+                    if matches!(self.view, View::Home | View::Pick) && unsafe { GetForegroundWindow() == self.h } {
+                        match result {
+                            Ok(()) => self.status("已请求资源管理器定位。"),
+                            Err(error) => self.status(&error),
+                        }
+                    }
+                }
                 Worker::ObjectCopied(return_session, result) => {
                     self.object_copy_busy = false;
                     if matches!(self.view, View::Home | View::Pick) {
@@ -3615,8 +3638,9 @@ impl App {
             && !self.preview_shown && INLINE_THUMBNAIL.with(|stored| stored.borrow().is_none());
         let Ok(files) = HostInput::files(vec![PathBuf::from(r"C:\QingDock-fixture\notes.txt")]) else { return false; };
         self.capture_done_object(files);
-        let panel_match = self.view == View::Pick && self.items.len() == 3
-            && matches!(&self.items[0].1, Action::Registered(m) if matches!(m.run, Run::ObjectDetails));
+        let panel_match = self.view == View::Pick && self.items.len() == 4
+            && matches!(&self.items[0].1, Action::Registered(m) if matches!(m.run, Run::ObjectDetails))
+            && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::RevealLocalFile)));
         self.switch(View::Home);
         Self::record_smoke(format_args!("typed input: image={image_match}, inline={preview}, opens={opens}, clears={clears}, files={panel_match}"));
         image_match && preview && opens && clears && panel_match

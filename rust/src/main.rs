@@ -30,6 +30,8 @@ mod image_thumbnail;
 #[cfg(any(windows, test))]
 mod local_launch;
 #[cfg(any(windows, test))]
+mod local_reveal;
+#[cfg(any(windows, test))]
 mod host_clipboard;
 #[cfg(windows)]
 mod explorer_selection;
