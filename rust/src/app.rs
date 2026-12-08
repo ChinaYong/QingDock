@@ -388,12 +388,33 @@ impl AppHistory {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PickOrigin {
+    window: usize,
+    process: u32,
+    thread: u32,
+}
+impl PickOrigin {
+    fn read(window: HWND) -> Option<Self> {
+        if window.is_null() || unsafe { IsWindow(window) } == 0 { return None; }
+        let mut process = 0u32;
+        let thread = unsafe { GetWindowThreadProcessId(window, &mut process) };
+        (process != 0 && thread != 0).then_some(Self { window: window as usize, process, thread })
+    }
+    fn target(self) -> Option<HWND> {
+        let window = self.window as HWND;
+        (Self::read(window) == Some(self)
+            && unsafe { IsWindowVisible(window) != 0 && IsIconic(window) == 0 })
+            .then_some(window)
+    }
+}
+
 struct PasteTarget {
     selection: (u32, u32),
     editor: Option<String>,
 }
 enum Worker {
-    ObjectCopied(Res<()>),
+    ObjectCopied(Option<u64>, Res<()>),
     LauncherPaste(Option<LauncherClipboard>),
     Selected(usize, Res<String>),
     SelectedObject(usize, Box<HostInput>),
@@ -440,6 +461,8 @@ struct App {
     grouped_arrow_navigation: bool,
     pick_click: PickClick,
     pick_generation: u64,
+    pick_session: u64,
+    pick_origin: Option<PickOrigin>,
     text: HWND,
     nav: [HWND; 1],
     more: HWND,
@@ -680,6 +703,8 @@ impl App {
             grouped_arrow_navigation: false,
             pick_click: PickClick::default(),
             pick_generation: 0,
+            pick_session: 0,
+            pick_origin: None,
             text,
             nav,
             more,
@@ -1093,6 +1118,7 @@ impl App {
         if self.view != v {
             self.paste_target = None;
             self.invalidate_pick_click();
+            if self.view == View::Pick { self.invalidate_pick_session(); }
         }
         self.grouped_arrow_navigation = false;
         self.remember();
@@ -1962,20 +1988,44 @@ impl App {
         }
     }
 
+    fn invalidate_pick_session(&mut self) {
+        self.pick_session = self.pick_session.wrapping_add(1);
+        self.pick_origin = None;
+    }
+
     fn dismiss(&mut self) {
         self.paste_target = None;
         self.invalidate_pick_click();
+        self.invalidate_pick_session();
         self.grouped_arrow_navigation = false;
         self.remember();
         show(self.h, false);
         if self.view == View::Pick { self.normalize_pick_z(); }
     }
 
+    fn dismiss_and_return(&mut self) {
+        if self.view == View::Pick && unsafe { GetForegroundWindow() == self.h } {
+            if let Some(origin) = self.pick_origin.and_then(PickOrigin::target) {
+                // Windows may decline activation. Do not attach input queues,
+                // simulate keys, or bring back the old window after another app wins.
+                unsafe { SetForegroundWindow(origin); }
+            }
+        }
+        self.dismiss();
+    }
+
+    fn reveal_launcher(&mut self) {
+        // The primary entry opens the launcher, not a previously captured
+        // selection. Settings and full conversation still recall their own page.
+        if self.view == View::Pick { self.switch(View::Home); }
+        self.reveal();
+    }
+
     fn launcher_hotkey(&mut self) {
-        if unsafe { IsWindowVisible(self.h) != 0 && GetForegroundWindow() == self.h } {
+        if self.view != View::Pick && unsafe { IsWindowVisible(self.h) != 0 && GetForegroundWindow() == self.h } {
             self.dismiss();
         } else {
-            self.reveal();
+            self.reveal_launcher();
         }
     }
 
@@ -2052,6 +2102,7 @@ impl App {
         self.finish_capture(result, HostInput::None);
     }
     fn finish_capture(&mut self, result: Res<String>, object: HostInput) {
+        self.invalidate_pick_session();
         self.paste_target = None;
         self.capturing = false;
         if self
@@ -2303,11 +2354,12 @@ impl App {
                 let value = kind.text(object)?;
                 if self.object_copy_busy { return Err("上一次复制尚未完成。".into()); }
                 let sequence = host_clipboard::launcher_clipboard_sequence();
+                let return_session = (self.view == View::Pick && self.pick_origin.is_some()).then_some(self.pick_session);
                 // Clipboard ownership changes can notify the previous owner;
                 // do not wait for that other application's window on the UI thread.
                 let bridge = self.bridge.clone();
                 thread::Builder::new().name("qingdock-copy-object".into()).spawn(move || {
-                    bridge.send(Worker::ObjectCopied(native::copy_if_unchanged(bridge.hwnd as HWND, &value, sequence)));
+                    bridge.send(Worker::ObjectCopied(return_session, native::copy_if_unchanged(bridge.hwnd as HWND, &value, sequence)));
                 }).map_err(|_| "无法开始复制对象。")?;
                 self.object_copy_busy = true;
                 self.status("正在复制…");
@@ -2490,10 +2542,16 @@ impl App {
     fn workers(&mut self) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
-                Worker::ObjectCopied(result) => {
+                Worker::ObjectCopied(return_session, result) => {
                     self.object_copy_busy = false;
                     if matches!(self.view, View::Home | View::Pick) {
                         match result {
+                            Ok(()) if return_session == Some(self.pick_session) && self.view == View::Pick
+                                && self.pick_origin.is_some() && unsafe { GetForegroundWindow() == self.h } =>
+                            {
+                                self.status("已复制到剪贴板。");
+                                self.dismiss_and_return();
+                            }
                             Ok(()) => self.status("已复制到剪贴板。"),
                             Err(error) => self.status(&error),
                         }
@@ -2501,10 +2559,12 @@ impl App {
                 }
                 Worker::LauncherPaste(result) => self.finish_launcher_paste(result),
                 Worker::Selected(source, result) => {
-                    // The source can change after the worker's final check,
-                    // before it can deliver its reply to the UI message loop.
+                    // A result racing a focus change must not open the panel or
+                    // make a later explicit close return to the wrong program.
                     if unsafe { GetForegroundWindow() } as usize == source {
+                        let origin = (source != self.h as usize).then(|| PickOrigin::read(source as HWND)).flatten();
                         self.capture_done(result);
+                        self.pick_origin = origin;
                     } else {
                         self.capturing = false;
                     }
@@ -2512,7 +2572,9 @@ impl App {
                 Worker::SelectedObject(source, input) => {
                     self.capturing = false;
                     if unsafe { GetForegroundWindow() } as usize == source {
+                        let origin = (source != self.h as usize).then(|| PickOrigin::read(source as HWND)).flatten();
                         self.capture_done_object(*input);
+                        self.pick_origin = origin;
                     }
                 }
                 Worker::IndexReady(i, apps) if i == self.index_gen => {
@@ -2843,10 +2905,10 @@ impl App {
             },
             Event::Work => self.workers(),
             Event::OutputFrame => self.flush_output(),
-            Event::Hide => self.dismiss(),
+            Event::Hide => self.dismiss_and_return(),
             Event::ForegroundLost => self.external_focus_changed(),
             Event::Shutdown => self.quit = true,
-            Event::Tray(l) if l as u32 == WM_LBUTTONDBLCLK => self.reveal(),
+            Event::Tray(l) if l as u32 == WM_LBUTTONDBLCLK => self.reveal_launcher(),
             Event::Tray(l) if l as u32 == WM_RBUTTONUP => self.tray_menu(),
             Event::Tray(_) => {}
             Event::TaskbarCreated if !self.test => self.tray(true),
@@ -2885,7 +2947,7 @@ impl App {
                     self.rebuild();
                     self.focus();
                 },
-                (NAV_OPEN_CURRENT, 0) => self.reveal(),
+                (NAV_OPEN_CURRENT, 0) => self.reveal_launcher(),
                 (NAV_HOME, 0) if self.view == View::Plugins && self.settings_panel.is_some() => {
                     self.graphical_settings()?;
                 }
@@ -3004,7 +3066,7 @@ impl App {
                     return true;
                 }
                 if self.view == View::Settings { self.switch(View::Home); }
-                else { self.dismiss(); }
+                else { self.dismiss_and_return(); }
                 return true;
             }
             if self.view == View::Home && f == self.search
@@ -3724,12 +3786,31 @@ impl App {
                     let selected = a_focused && mouse::smoke_hold(self.h, a).is_ok_and(|_hold| {
                         self.pump_mouse_fixture(2500) && self.selection_input == TEXT
                     });
+                    let dismiss_returns = selected && if GetForegroundWindow() == self.h {
+                        let mut escape: MSG = std::mem::zeroed();
+                        escape.hwnd = self.list;
+                        escape.message = WM_KEYDOWN;
+                        escape.wParam = VK_ESCAPE as usize;
+                        self.dispatch_native_message(&escape);
+                        IsWindowVisible(self.h) == 0 && GetForegroundWindow() == a
+                    } else {
+                        // Nonactivating display already leaves the original
+                        // window in front. Explicit hide must leave that alone.
+                        self.dismiss_and_return();
+                        IsWindowVisible(self.h) == 0 && GetForegroundWindow() == a
+                    };
+                    self.launcher_hotkey();
+                    let launcher_home = self.view == View::Home && IsWindowVisible(self.h) != 0;
                     self.dismiss();
                     self.switch(View::Home);
                     let b_focused = foreground(b, b_edit, false);
                     let empty = b_focused && mouse::smoke_hold(self.h, b).is_ok_and(|_hold| {
                         self.pump_mouse_fixture(2500) && self.selection_input.trim().is_empty()
                     });
+                    let no_steal = empty && foreground(a, a_edit, true) && {
+                        self.dismiss_and_return();
+                        GetForegroundWindow() == a && IsWindowVisible(self.h) == 0
+                    };
                     self.dismiss();
                     self.switch(View::Home);
                     let stale = foreground(a, a_edit, true) && mouse::smoke_hold(self.h, a).is_ok_and(|_hold| {
@@ -3737,10 +3818,10 @@ impl App {
                             && self.view == View::Home && !self.capturing
                     });
                     Self::record_smoke(format_args!(
-                        "side-button native pump: sourceA={a_focused} sourceB={b_focused} selected={selected} empty={empty} stale_rejected={stale}"
+                        "side-button native pump: sourceA={a_focused} sourceB={b_focused} selected={selected} empty={empty} stale_rejected={stale} escape_returns={dismiss_returns} main_reopens_home={launcher_home} no_focus_steal={no_steal}"
                     ));
                     DestroyWindow(b);
-                    selected && empty && stale
+                    selected && empty && stale && dismiss_returns && launcher_home && no_steal
                 } else {
                     false
                 };
