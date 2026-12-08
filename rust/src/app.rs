@@ -232,7 +232,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             paint_thumbnail(&*(l as *const DRAWITEMSTRUCT));
             return 1;
         }
-        WM_DRAWITEM if l != 0 && (w == NAV_HOME as usize || w == NAV_INLINE_OPEN as usize
+        WM_DRAWITEM if l != 0 && (w == NAV_HOME as usize || w == NAV_INLINE_OPEN as usize || w == NAV_PICK_INPUT as usize
             || (DO as usize..=PIN as usize).contains(&w)) =>
         {
             launcher_theme::draw_settings_button(hwnd, &*(l as *const DRAWITEMSTRUCT),
@@ -465,7 +465,7 @@ struct App {
     pick_session: u64,
     pick_origin: Option<PickOrigin>,
     text: HWND,
-    nav: [HWND; 1],
+    nav: [HWND; 2],
     more: HWND,
     preview_heading: HWND,
     preview_body: HWND,
@@ -616,7 +616,7 @@ impl App {
         send(search, EM_LIMITTEXT, core::MAX_TEXT, 0);
         SetWindowSubclass(search, Some(launcher_edit_proc), 1, h as usize);
         send(edit, EM_LIMITTEXT, core::MAX_TEXT, 0);
-        let nav = [(NAV_HOME, "‹ 返回搜索")]
+        let nav = [(NAV_HOME, "‹ 返回搜索"), (NAV_PICK_INPUT, "手动输入")]
         .map(|(id, name)| ctl(h, "Button", name, WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, id));
         let more = ctl(h, "Button", "更多  ⋯", WS_TABSTOP | BS_OWNERDRAW as u32, 0, NAV_MORE);
         let preview_heading = ctl(h, "Static", "", 0, 0, 0);
@@ -655,6 +655,7 @@ impl App {
                 (list, "Enter 打开；右键查看应用操作"),
                 (results.hwnd(), "Enter 打开；右键查看应用操作"),
                 (buttons[5], "固定或取消固定当前动作"),
+                (nav[1], "没读到选区时，可手动输入或粘贴文字"),
             ] {
                 let mut text = wide(label);
                 let tool = TTTOOLINFOW {
@@ -856,6 +857,9 @@ impl App {
                 MoveWindow(self.nav[0], gutter, bar, back, px(27), 1);
                 MoveWindow(self.buttons[1], gutter + back + px(6), bar, side, px(27), 1);
                 let right = w - gutter - side;
+                let manual_left = gutter + back + px(6);
+                let manual_width = (right - manual_left - px(6)).clamp(1, px(84));
+                MoveWindow(self.nav[1], manual_left, bar, manual_width, px(27), 1);
                 MoveWindow(self.buttons[3], right, bar, side, px(27), 1);
                 MoveWindow(self.buttons[5], right, bar, side, px(27), 1);
                 MoveWindow(self.status, gutter, h - px(23), width, px(20), 1);
@@ -1097,14 +1101,19 @@ impl App {
     fn refresh_pick(&mut self) {
         let has_text = !self.selection_input.trim().is_empty();
         show(self.edit, has_text || self.panel_input_visible);
+        show(self.nav[1], !has_text && !self.panel_input_visible
+            && self.selection_object.kind() == InputKind::None);
         show(self.list, !self.items.is_empty());
         show(self.hint, self.items.is_empty());
         show(self.buttons[1], has_text);
         let translating = self.busy.as_ref().is_some_and(|j| j.kind == Job::Translation && !j.stale);
         show(self.buttons[3], translating);
         show(self.buttons[5], !self.items.is_empty() && !translating);
-        set(self.hint, if has_text { "没有匹配的动作。" } else { "暂无固定动作，可从搜索结果右键固定。" });
-        set(self.title, if has_text { "选中文本" } else if self.selection_object.kind() != InputKind::None {
+        set(self.hint, if has_text { "没有匹配的动作。" }
+            else if self.panel_input_visible { "输入文字后显示匹配动作。" }
+            else { "暂无固定动作，可从搜索结果右键固定。" });
+        set(self.title, if self.panel_input_visible { "手动输入" }
+            else if has_text { "选中文本" } else if self.selection_object.kind() != InputKind::None {
             "选中的对象"
         } else { "超级面板" });
         self.panel_size();
@@ -3004,6 +3013,7 @@ impl App {
                     self.panel_input_visible = true;
                     self.refresh_pick();
                     unsafe { SetFocus(self.edit); }
+                    self.status("输入文字，或按 Ctrl+V 粘贴；不会自动翻译。");
                 }
 
                 (NAV_ANSWER, 0) => self.switch(View::Answer),
@@ -3838,7 +3848,7 @@ impl App {
             && get(self.edit) == "sample English selection"
             && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::Translation)))
             && width(self.h) < main_width
-            && unsafe { IsWindowVisible(self.edit) != 0 };
+            && unsafe { IsWindowVisible(self.edit) != 0 && IsWindowVisible(self.nav[1]) == 0 };
         if let Some(path) = std::env::var_os("QINGDOCK_CI_CAPTURE") {
             let dest = std::path::Path::new(&path).with_file_name("QingDock-selection-fixture.bmp");
             let _ = launcher_theme::capture_fixture(self.h, &dest);
@@ -3860,10 +3870,36 @@ impl App {
             let dest = std::path::Path::new(&path).with_file_name("QingDock-no-selection-fixture.bmp");
             let _ = launcher_theme::capture_fixture(self.h, &dest);
         }
+        self.capture_done(Err("没有可读选区。可手动复制并粘贴。".into()));
+        let visible = unsafe {
+            let mut window: RECT = std::mem::zeroed();
+            let mut back: RECT = std::mem::zeroed();
+            let mut manual: RECT = std::mem::zeroed();
+            GetWindowRect(self.h, &mut window) != 0 && GetWindowRect(self.nav[0], &mut back) != 0
+                && GetWindowRect(self.nav[1], &mut manual) != 0
+                && IsWindowVisible(self.nav[1]) != 0 && manual.left >= back.right
+                && manual.right <= window.right && manual.top >= window.top && manual.bottom <= window.bottom
+        };
+        self.settings.auto_translate = true;
+        send(self.nav[1], BM_CLICK, 0, 0);
+        let mut message: MSG = unsafe { std::mem::zeroed() };
+        message.hwnd = self.h;
+        message.message = WM_NULL;
+        self.dispatch_native_message(&message);
+        let manual_opens = self.panel_input_visible && unsafe {
+            IsWindowVisible(self.edit) != 0 && IsWindowVisible(self.nav[1]) == 0 && GetFocus() == self.edit
+        };
+        send(self.edit, EM_REPLACESEL, 1, wide("sample typed text").as_ptr() as isize);
+        self.dispatch_native_message(&message);
+        let manual_actions = self.selection_input == "sample typed text"
+            && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::Translation)))
+            && !self.queued_translation && self.busy.is_none();
+        self.settings.auto_translate = false;
         self.switch(View::Home);
         let restored = width(self.h) == main_width;
         Self::record_smoke(format_args!("compact panel: selected={selected}, empty={empty}, empty_back_visible={empty_back_visible}, restored={restored}"));
-        selected && empty && empty_back_visible && restored
+        Self::record_smoke(format_args!("manual panel input: visible={visible}, opens={manual_opens}, actions_without_auto_translation={manual_actions}"));
+        selected && empty && empty_back_visible && visible && manual_opens && manual_actions && restored
     }
 
     fn pump_mouse_fixture(&mut self, timeout_ms: u32) -> bool {
