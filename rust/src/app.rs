@@ -4777,16 +4777,17 @@ impl App {
             SetCursorPos(cursor.x, cursor.y);
         }
         let samples = DRAG_TOPS.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
-        let moved_down = samples.windows(2).any(|pair| pair[1] < pair[0]);
-        let moved_back = samples.windows(2).any(|pair| pair[1] > pair[0]);
+        // Windows can send an initial track notice at the untouched origin
+        // on mouse-down. Require the subsequent down/down/back sequence.
+        let moves = samples.iter().copied().skip_while(|&top| top == origin).collect::<Vec<_>>();
+        let followed = moves.windows(3).any(|p| p[0] < origin && p[1] < p[0] && p[2] > p[1]);
         let final_top = content_top(h);
         let no_release_jump = final_top.is_some() && final_top == samples.last().copied();
         let selection_stable = self.results.selected() == 0;
         Self::record_smoke(format_args!(
-            "native thumb drag: layout={layout:?} sent={sent} origin={origin} before_release={samples:?} after={final_top:?} down={moved_down} back={moved_back} no_release_jump={no_release_jump} selection_stable={selection_stable}"
+            "native thumb drag: layout={layout:?} sent={sent} origin={origin} before_release={samples:?} after={final_top:?} followed={followed} no_release_jump={no_release_jump} selection_stable={selection_stable}"
         ));
-        sent && samples.first().is_some_and(|first| *first < origin)
-            && moved_down && moved_back && no_release_jump && selection_stable
+        sent && followed && no_release_jump && selection_stable
     }
 
     fn exercise_scroll_response(&mut self) -> bool {
