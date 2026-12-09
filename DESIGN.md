@@ -24,8 +24,9 @@ the distinct blue-gray QingDock palette and the native Rust shell, without a web
   At narrower widths there are fewer columns, rather than smaller labels. When needed,
   the full name remains available to the native control and its accessibility provider.
 - Blank search shows only applications opened from QingDock; blank history has a clear
-  empty state. While icon extraction is pending, a small generic app icon preserves
-  layout, and icon completion never rebuilds rows or repositions the scrollbar.
+  empty state. Pending results share one generic app image slot, preserving layout
+  without copying placeholders per row. A ready icon switches only its own row;
+  completion never rebuilds rows or repositions the scrollbar.
 - Enter opens the selected result; Esc dismisses; opening an app is never triggered by
   hovering or by changing layout. Keep launch/scroll motion native and avoid decorative
   animation. High contrast uses Windows colors. Light/dark/system are launcher options.

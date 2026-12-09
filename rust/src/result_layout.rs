@@ -107,13 +107,20 @@ mod native {
         UI::{Controls::*, HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
     };
 
+    #[derive(Clone, Copy)]
+    struct IconSlot {
+        index: i32,
+        handle: usize,
+    }
+
     pub struct Results {
         h: HWND,
         images: HIMAGELIST,
         mode: Cell<ResultLayout>,
         dpi: u32,
         count: usize,
-        copied_icons: Vec<Cell<usize>>,
+        placeholder: i32,
+        copied_icons: Vec<Cell<Option<IconSlot>>>,
     }
 
     fn send(h: HWND, msg: u32, w: usize, l: isize) -> isize {
@@ -138,7 +145,7 @@ mod native {
                 column.cx = 120;
                 send(h, LVM_INSERTCOLUMNW, 0, &column as *const _ as isize);
             }
-            Self { h, images: 0, mode: Cell::new(ResultLayout::List), dpi: 0, count: 0, copied_icons: Vec::new() }
+            Self { h, images: 0, mode: Cell::new(ResultLayout::List), dpi: 0, count: 0, placeholder: I_IMAGENONE, copied_icons: Vec::new() }
         }
 
         pub fn hwnd(&self) -> HWND { self.h }
@@ -156,9 +163,10 @@ mod native {
                     if self.images != 0 { unsafe { ImageList_Destroy(self.images); } }
                     self.images = images;
                     self.dpi = dpi;
-                    for copied in &self.copied_icons { copied.set(0); }
-                    for _ in 0..self.count {
-                        self.append_icon();
+                    self.placeholder = self.make_placeholder();
+                    for (index, copied) in self.copied_icons.iter().enumerate() {
+                        copied.set(None);
+                        self.set_row_image(index, self.placeholder);
                     }
                 }
             }
@@ -209,34 +217,48 @@ mod native {
             unsafe { windows_sys::Win32::Graphics::Gdi::InvalidateRect(self.h, null(), 1); }
         }
 
-        fn append_icon(&self) {
-            if self.images == 0 { return; }
+        fn make_placeholder(&self) -> i32 {
+            if self.images == 0 { return I_IMAGENONE; }
             unsafe {
                 let generic = LoadIconW(null_mut(), IDI_APPLICATION);
-                if !generic.is_null() { ImageList_ReplaceIcon(self.images, -1, generic); }
+                if !generic.is_null() {
+                    let slot = ImageList_ReplaceIcon(self.images, -1, generic);
+                    if slot >= 0 { return slot; }
+                }
             }
+            I_IMAGENONE
+        }
+
+        fn set_row_image(&self, index: usize, image: i32) -> bool {
+            let item = LVITEMW { mask: LVIF_IMAGE, iItem: index as i32, iImage: image,
+                ..unsafe { std::mem::zeroed() } };
+            send(self.h, LVM_SETITEMW, 0, &item as *const _ as isize) != 0
         }
 
         pub fn reset<'a>(&mut self, labels: impl IntoIterator<Item = &'a str>, selected: Option<usize>) {
             let visible = unsafe { IsWindowVisible(self.h) != 0 };
             if visible { send(self.h, WM_SETREDRAW, 0, 0); }
             send(self.h, LVM_DELETEALLITEMS, 0, 0);
-            if self.images != 0 { unsafe { ImageList_Remove(self.images, -1); } }
+            if self.images != 0 {
+                // Reuse the existing shared placeholder on a cold-to-cold
+                // search. Otherwise discard only the prior result image set.
+                if self.placeholder != 0 || unsafe { ImageList_GetImageCount(self.images) } != 1 {
+                    unsafe { ImageList_Remove(self.images, -1); }
+                    self.placeholder = self.make_placeholder();
+                }
+            }
             self.count = 0;
-            // The native image slots were cleared above; an old HICON identity
-            // must never suppress the first copy into a rebuilt row.
             self.copied_icons.clear();
             for title in labels {
-                self.append_icon();
                 let mut text = wide(title);
                 let mut row: LVITEMW = unsafe { std::mem::zeroed() };
                 row.mask = LVIF_TEXT | LVIF_IMAGE;
                 row.iItem = self.count as i32;
                 row.pszText = text.as_mut_ptr();
-                row.iImage = self.count as i32;
+                row.iImage = self.placeholder;
                 if send(self.h, LVM_INSERTITEMW, 0, &row as *const _ as isize) >= 0 {
                     self.count += 1;
-                    self.copied_icons.push(Cell::new(0));
+                    self.copied_icons.push(Cell::new(None));
                 }
             }
             if let Some(index) = selected.filter(|&index| index < self.count) {
@@ -251,22 +273,50 @@ mod native {
         pub fn update_icon(&self, i: usize, icon: HICON) -> bool {
             if i >= self.count || icon.is_null() || self.images == 0 { return false; }
             let copied = &self.copied_icons[i];
-            if copied.get() == icon as usize { return false; }
-            if unsafe { ImageList_ReplaceIcon(self.images, i as i32, icon) } >= 0 {
-                copied.set(icon as usize);
-                send(self.h, LVM_REDRAWITEMS, i, i as isize);
-                return true;
+            let old = copied.get();
+            if old.is_some_and(|slot| slot.handle == icon as usize) { return false; }
+            let index = unsafe {
+                ImageList_ReplaceIcon(self.images, old.map_or(-1, |slot| slot.index), icon)
+            };
+            if index < 0 { return false; }
+            if old.is_none() && !self.set_row_image(i, index) {
+                // This was just appended; removing it leaves other indices intact.
+                unsafe { ImageList_Remove(self.images, index); }
+                return false;
             }
-            false
+            copied.set(Some(IconSlot { index, handle: icon as usize }));
+            send(self.h, LVM_REDRAWITEMS, i, i as isize);
+            true
         }
 
         pub fn exercise_icon_recopy(&mut self) -> bool {
             let icon = unsafe { LoadIconW(null_mut(), IDI_INFORMATION) };
-            self.reset(["Visual Studio Code"], Some(0));
-            let first = self.update_icon(0, icon);
+            let other_icon = unsafe { LoadIconW(null_mut(), IDI_WARNING) };
+            let native_image = |app: &Self, index| {
+                let mut i = LVITEMW { mask: LVIF_IMAGE, iItem: index, ..unsafe { std::mem::zeroed() } };
+                (send(app.h, LVM_GETITEMW, 0, &mut i as *mut _ as isize) != 0).then_some(i.iImage)
+            };
+            let count = |app: &Self| unsafe { ImageList_GetImageCount(app.images) };
+            self.reset(["Visual Studio Code"; 80], Some(0));
+            let shared = count(self) == 1 && (0..80).all(|i| native_image(self, i) == Some(0));
+            let first = self.update_icon(0, icon) && count(self) == 2
+                && native_image(self, 0) == Some(1) && native_image(self, 1) == Some(0);
             let dedup = !self.update_icon(0, icon);
+            let replacement = self.update_icon(0, other_icon) && count(self) == 2
+                && native_image(self, 0) == Some(1) && self.selected() == 0;
             self.reset(["Visual Studio Code"], Some(0));
-            first && dedup && self.update_icon(0, icon)
+            let reset = count(self) == 1 && native_image(self, 0) == Some(0)
+                && self.update_icon(0, other_icon) && count(self) == 2;
+            // Force the same rebuild used on DPI change without changing
+            // the runner's monitor settings.
+            let mut client: RECT = unsafe { std::mem::zeroed() };
+            unsafe { GetClientRect(self.h, &mut client); }
+            self.dpi = 0;
+            self.layout(client.right, self.mode.get());
+            let dpi_reset = count(self) == 1 && native_image(self, 0) == Some(0)
+                && self.selected() == 0 && self.update_icon(0, other_icon)
+                && native_image(self, 0) == Some(1);
+            shared && first && dedup && replacement && reset && dpi_reset
         }
 
         pub fn selected(&self) -> isize {
