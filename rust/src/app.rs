@@ -32,12 +32,16 @@ use windows_sys::Win32::{
         CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT,
         RECT, WPARAM,
     },
+    Globalization::{CompareStringOrdinal, CSTR_EQUAL},
     Graphics::Gdi::{
         ClientToScreen, CreateFontW, DeleteObject, GetMonitorInfoW, GetSysColorBrush,
         MonitorFromPoint, MonitorFromRect, MonitorFromWindow, ScreenToClient, COLOR_WINDOW,
         DEFAULT_CHARSET, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     },
-    System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
+    System::{
+        LibraryLoader::GetModuleHandleW,
+        Threading::{CreateMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION},
+    },
     UI::{
         Controls::{
             Dialogs::{
@@ -69,6 +73,8 @@ use windows_sys::Win32::{
 const TRAY_MSG: u32 = WM_APP + 10;
 const WORK_MSG: u32 = WM_APP + 11;
 const TRAY_WAKE_MSG: u32 = WM_APP + 15;
+const REOPEN_MSG: u32 = WM_APP + 24;
+const MAIN_WINDOW_CLASS: &str = "QingDockRustMain";
 const OUTPUT_TIMER: usize = 27;
 const PICK_VISIBILITY_TIMER: usize = 28;
 const SIDE_TEST_TIMER: usize = 29;
@@ -129,6 +135,7 @@ enum Event {
     Tray(isize),
     Hot(usize, isize),
     TaskbarCreated,
+    Reopen,
     MouseCapture(usize),
     MouseReplay(u32, usize),
     Command(u16, u16),
@@ -318,6 +325,9 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             return 0;
         }
         TRAY_WAKE_MSG => return 0,
+        // Receiving this cannot launch an action or opt in to reading a
+        // selection. It reuses exactly the same surface as the tray's Open.
+        REOPEN_MSG if w == 0 && l == 0 => Event::Reopen,
         WORK_MSG => Event::Work,
         WM_TIMER if w == OUTPUT_TIMER => Event::OutputFrame,
         WM_TIMER if w == PICK_VISIBILITY_TIMER => Event::PickVisibilityTick,
@@ -3060,6 +3070,7 @@ impl App {
             Event::Hide => self.dismiss_and_return(),
             Event::ForegroundLost => self.external_focus_changed(),
             Event::Shutdown => self.quit = true,
+            Event::Reopen => self.reveal_launcher(),
             Event::Tray(l) if l as u32 == WM_LBUTTONDBLCLK => self.reveal_launcher(),
             Event::Tray(l) if l as u32 == WM_RBUTTONUP => self.tray_menu(),
             Event::Tray(_) => {}
@@ -3373,7 +3384,7 @@ impl App {
     fn dispatch_native_message(&mut self, message: &MSG) {
         let click = self.filter_pick_click(message);
         let private_selection = message.hwnd == self.h
-            && matches!(message.message, mouse::CAPTURE | mouse::RESTORE | WORK_MSG);
+            && matches!(message.message, mouse::CAPTURE | mouse::RESTORE | WORK_MSG | REOPEN_MSG);
         let consumed = if private_selection {
             false
         } else if let Some(panel) = self.settings_panel.as_mut().filter(|_| self.view == View::Settings) {
@@ -3434,6 +3445,66 @@ impl App {
             msg.lParam = if repeated { 1 << 30 } else { 0 };
             self.shortcut(&msg)
         }
+    }
+    fn exercise_reopen_workflow() -> bool {
+        // The production process uses isolated portable settings on a hosted
+        // runner. Do not start another instance or touch the tray in a local smoke.
+        if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+            || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        {
+            return true;
+        }
+        use std::{process::{Child, Command}, time::{Duration, Instant}};
+        struct Process(Child);
+        impl Drop for Process {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        fn wait_until(ms: u64, mut check: impl FnMut() -> bool) -> bool {
+            let end = Instant::now() + Duration::from_millis(ms);
+            loop {
+                if check() { return true; }
+                if Instant::now() >= end { return false; }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+        let root = std::env::temp_dir().join(format!("QingDock-reopen-fixture-{}", std::process::id()));
+        if std::fs::create_dir(&root).is_err() { return false; }
+        let ok = (|| -> Option<bool> {
+            let exe = root.join("QingDock.exe");
+            std::fs::copy(std::env::current_exe().ok()?, &exe).ok()?;
+            std::fs::write(root.join("portable.flag"), b"").ok()?;
+            let class = wide(MAIN_WINDOW_CLASS);
+            let mut resident = Process(Command::new(&exe).arg("--tray").spawn().ok()?);
+            let mut hwnd = null_mut();
+            let ready = wait_until(5000, || unsafe {
+                hwnd = FindWindowW(class.as_ptr(), null());
+                let mut pid = 0;
+                !hwnd.is_null() && GetWindowThreadProcessId(hwnd, &mut pid) != 0 && pid == resident.0.id()
+            });
+            let hidden = ready && unsafe { IsWindowVisible(hwnd) == 0 };
+            if !hidden {
+                Self::record_smoke(format_args!("reopen: ready={ready} tray_hidden={hidden}"));
+                return Some(false);
+            }
+            let mut tray_copy = Process(Command::new(&exe).arg("--tray").spawn().ok()?);
+            let tray_quiet = wait_until(3500, || tray_copy.0.try_wait().is_ok_and(|s| s.is_some_and(|s| s.success())))
+                && unsafe { IsWindowVisible(hwnd) == 0 };
+            let mut again = Process(Command::new(&exe).spawn().ok()?);
+            let exits = wait_until(3500, || again.0.try_wait().is_ok_and(|s| s.is_some_and(|s| s.success())));
+            let recalled = wait_until(2200, || unsafe { IsWindowVisible(hwnd) != 0 });
+            let same = resident.0.try_wait().is_ok_and(|s| s.is_none())
+                && unsafe { FindWindowW(class.as_ptr(), null()) == hwnd };
+            Self::record_smoke(format_args!(
+                "reopen: ready={ready} tray_hidden={hidden} tray_duplicate_quiet={tray_quiet} duplicate_exits={exits} original_visible={recalled} same_window={same}"
+            ));
+            Some(tray_quiet && exits && recalled && same)
+        })().unwrap_or(false);
+        let _ = std::fs::remove_dir_all(root);
+        ok
     }
     fn exercise_ai_workflow(&mut self) -> bool {
         let Ok((provider, worker)) = smoke::loopback() else {
@@ -4497,7 +4568,8 @@ impl App {
         let transcript = self.exercise_long_transcript();
         let command = self.exercise_command_workflow().unwrap_or(false);
         Self::record_smoke(format_args!("legacy: ai={ai}, transcript={transcript}, command={command}"));
-        navigation && launcher && scroll && panel && typed_input && file_drop && panel_click && plugin_management && side_button && async_paste && object_copy && basics && search_name && settings && ai && transcript && command
+        let reopen = Self::exercise_reopen_workflow();
+        navigation && launcher && scroll && panel && typed_input && file_drop && panel_click && plugin_management && side_button && async_paste && object_copy && basics && search_name && settings && ai && transcript && command && reopen
     }
 }
 impl Drop for App {
@@ -4522,6 +4594,47 @@ impl Drop for App {
     }
 }
 
+// Compare the running executable, not its name: starting a preview copied
+// to a new folder must not silently open the previous build.
+unsafe fn is_same_executable(pid: u32, executable: &[u16]) -> bool {
+    let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+    if process.is_null() { return false; }
+    let mut path = vec![0u16; 32_768];
+    let mut len = path.len() as u32;
+    let ok = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len);
+    CloseHandle(process);
+    ok != 0 && len != 0 && CompareStringOrdinal(path.as_ptr(), len as i32,
+        executable.as_ptr(), executable.len() as i32, 1) == CSTR_EQUAL
+}
+
+unsafe fn reopen_existing() -> bool {
+    let Some(exe) = std::env::current_exe().ok().and_then(|path| native::wide_os(path.as_os_str()).ok()) else {
+        return false;
+    };
+    let Some(exe) = exe.strip_suffix(&[0]) else { return false; };
+    let class = wide(MAIN_WINDOW_CLASS);
+    // When both invocations start together the resident application might
+    // own the mutex but not yet have registered its window.
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(800);
+    loop {
+        let hwnd = FindWindowW(class.as_ptr(), null());
+        if !hwnd.is_null() {
+            let mut pid = 0;
+            if GetWindowThreadProcessId(hwnd, &mut pid) == 0
+                || pid == 0 || !is_same_executable(pid, exe)
+            {
+                return false;
+            }
+            // Windows enforces the current foreground policy. No simulated
+            // input, elevated access or clipboard is needed.
+            AllowSetForegroundWindow(pid);
+            return PostMessageW(hwnd, REOPEN_MSG, 0, 0) != 0;
+        }
+        if std::time::Instant::now() >= end { return false; }
+        thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
 pub fn run(test: bool, tray_start: bool) -> bool {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -4535,8 +4648,9 @@ pub fn run(test: bool, tray_start: bool) -> bool {
             return false;
         }
         if !m.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
-            dialog(null_mut(), "轻坞已打开。可从系统托盘找回。", "轻坞", MB_OK);
             CloseHandle(m);
+            if tray_start || reopen_existing() { return true; }
+            dialog(null_mut(), "轻坞已在运行，但未能唤回。如果要试用另一个目录中的版本，请先从托盘退出当前版本。", "轻坞", MB_OK);
             return false;
         }
         let instance: HINSTANCE = GetModuleHandleW(null());
@@ -4552,7 +4666,7 @@ pub fn run(test: bool, tray_start: bool) -> bool {
         } else {
             owned
         };
-        let class = wide("QingDockRustMain");
+        let class = wide(if test { "QingDockRustSmoke" } else { MAIN_WINDOW_CLASS });
         let wc = WNDCLASSW {
             style: 0,
             lpfnWndProc: Some(wnd),
@@ -4649,6 +4763,18 @@ mod tray_callback_tests {
         let first = message.message;
         PeekMessageW(&mut message, h, WATCHDOG_MSG, WATCHDOG_MSG, PM_REMOVE);
         first
+    }
+
+    #[test]
+    fn reopen_only_targets_the_same_executable_path() {
+        let path = std::env::current_exe().unwrap();
+        let exact = native::wide_os(path.as_os_str()).unwrap();
+        let other = native::wide_os(path.with_file_name("QingDock-other-copy.exe").as_os_str()).unwrap();
+        unsafe {
+            let pid = windows_sys::Win32::System::Threading::GetCurrentProcessId();
+            assert!(is_same_executable(pid, exact.strip_suffix(&[0]).unwrap()));
+            assert!(!is_same_executable(pid, other.strip_suffix(&[0]).unwrap()));
+        }
     }
 
     #[test]
