@@ -18,10 +18,10 @@ use windows_sys::Win32::UI::Input::Ime::{
     ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR,
 };
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{
         BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
-        FillRect, GetStockObject, GetSysColorBrush, InvalidateRect, InflateRect, LineTo, MoveToEx,
+        FillRect, GetStockObject, GetSysColorBrush, InvalidateRect, InflateRect, LineTo, MapWindowPoints, MoveToEx,
         DT_SINGLELINE, DT_VCENTER, DT_END_ELLIPSIS, DT_NOPREFIX,
         RestoreDC, SaveDC, SelectObject, SetBkColor, SetBkMode, SetDCPenColor,
         SetTextColor, COLOR_WINDOW, DC_PEN, DEFAULT_CHARSET, HBRUSH, HDC, PAINTSTRUCT,
@@ -35,7 +35,7 @@ use windows_sys::Win32::{
                 OFN_PATHMUSTEXIST, OPENFILENAMEW,
             },
             BST_CHECKED, EM_EMPTYUNDOBUFFER, EM_GETPASSWORDCHAR, EM_GETSEL, EM_LIMITTEXT,
-            DRAWITEMSTRUCT, EM_SETSEL, MEASUREITEMSTRUCT,
+            DRAWITEMSTRUCT, EM_SETSEL, MEASUREITEMSTRUCT, SetScrollInfo, ShowScrollBar,
         },
         HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::{
@@ -62,6 +62,7 @@ const RAIL_AT: i32 = 640;
 const EDGE: i32 = 16;
 const RAIL_WIDTH: i32 = 148;
 const NAV_ROW_HEIGHT: i32 = 36;
+const MIN_FORM_HEIGHT: i32 = 361;
 const PASSWORD_FIELD: usize = 3;
 const AGENT_PROMPT_FIELD: usize = 4;
 const COMMAND_ARGUMENTS_FIELD: usize = 3;
@@ -379,8 +380,97 @@ unsafe fn paint(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
         Some((if inset { theme.inset } else { theme.background }) as LRESULT)
     })
 }
+unsafe fn scroll_info(h: HWND, mask: u32) -> SCROLLINFO {
+    let mut info = SCROLLINFO {
+        cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+        fMask: mask,
+        ..std::mem::zeroed()
+    };
+    GetScrollInfo(h, SB_VERT, &mut info);
+    info
+}
+
+fn scroll_limit(info: &SCROLLINFO) -> i32 {
+    info.nMax.saturating_sub(info.nPage.saturating_sub(1) as i32).max(0)
+}
+
+unsafe fn settings_child_rect(h: HWND, child: HWND) -> Option<RECT> {
+    let mut rect: RECT = std::mem::zeroed();
+    if GetWindowRect(child, &mut rect) == 0 { return None; }
+    MapWindowPoints(null_mut(), h, (&mut rect as *mut RECT).cast::<POINT>(), 2);
+    Some(rect)
+}
+
+unsafe fn scroll_form(h: HWND, info: &SCROLLINFO, requested: i32) {
+    let next = requested.clamp(0, scroll_limit(info));
+    let delta = info.nPos - next;
+    if delta == 0 { return; }
+    // Run inside the native scrollbar's modal message loop. Posting this to
+    // the outer app would let the thumb move without moving the fields.
+    // Move the controls in a batch, without touching focus, Z-order or values.
+    let mut children = Vec::new();
+    let mut child = GetWindow(h, GW_CHILD);
+    while !child.is_null() {
+        if let Some(r) = settings_child_rect(h, child) {
+            children.push((child, r.left, r.top + delta));
+        }
+        child = GetWindow(child, GW_HWNDNEXT);
+    }
+    let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE;
+    let mut batch = BeginDeferWindowPos(children.len() as i32);
+    for &(child, x, y) in &children {
+        if batch.is_null() { break; }
+        batch = DeferWindowPos(batch, child, null_mut(), x, y, 0, 0, flags);
+    }
+    if batch.is_null() || EndDeferWindowPos(batch) == 0 {
+        for (child, x, y) in children {
+            SetWindowPos(child, null_mut(), x, y, 0, 0, flags);
+        }
+    }
+    let pos = SCROLLINFO { fMask: SIF_POS, nPos: next, ..*info };
+    SetScrollInfo(h, SB_VERT, &pos, 1);
+    InvalidateRect(h, null(), 1);
+}
+
+unsafe fn make_field_visible(h: HWND, field: HWND) {
+    let info = scroll_info(h, SIF_RANGE | SIF_PAGE | SIF_POS);
+    if scroll_limit(&info) == 0 || GetParent(field) != h { return; }
+    if let Some(r) = settings_child_rect(h, field) {
+        let next = crate::geometry::reveal_scroll_y(info.nPos, info.nPage as i32,
+            r.top, r.bottom, scroll_limit(&info));
+        scroll_form(h, &info, next);
+    }
+}
+
 unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
+        WM_VSCROLL if l == 0 => {
+            let info = scroll_info(h, SIF_RANGE | SIF_PAGE | SIF_POS | SIF_TRACKPOS);
+            let step = (24 * GetDpiForWindow(h).max(96) / 96) as i32;
+            let page = (info.nPage as i32 - step).max(step);
+            let pos = match w as u16 as i32 {
+                SB_LINEUP => info.nPos - step,
+                SB_LINEDOWN => info.nPos + step,
+                SB_PAGEUP => info.nPos - page,
+                SB_PAGEDOWN => info.nPos + page,
+                SB_TOP => 0,
+                SB_BOTTOM => scroll_limit(&info),
+                SB_THUMBTRACK => info.nTrackPos,
+                SB_THUMBPOSITION => (w >> 16) as u16 as i32,
+                _ => return 0,
+            };
+            scroll_form(h, &info, pos);
+            return 0;
+        }
+        WM_MOUSEWHEEL => {
+            let info = scroll_info(h, SIF_RANGE | SIF_PAGE | SIF_POS);
+            if scroll_limit(&info) != 0 {
+                let delta = (w >> 16) as u16 as i16 as i32;
+                let stride = (54 * GetDpiForWindow(h).max(96) / 96) as i32;
+                scroll_form(h, &info, info.nPos - delta * stride / 120);
+                return 0;
+            }
+        }
         WM_MEASUREITEM if w == CAT_RAIL as usize && l != 0 => {
             let item = &mut *(l as *mut MEASUREITEMSTRUCT);
             item.itemHeight = NAV_ROW_HEIGHT as u32 * GetDpiForWindow(h).max(96) / 96;
@@ -788,8 +878,28 @@ impl Editor {
             let px = |x: i32| x * dpi / 96;
             let mut client: RECT = std::mem::zeroed();
             GetClientRect(self.h, &mut client);
+            let height = px(MIN_FORM_HEIGHT).max(client.bottom);
+            let previous = scroll_info(self.h, SIF_POS).nPos;
+            let scroll = SCROLLINFO {
+                cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+                nMin: 0,
+                nMax: height - 1,
+                nPage: client.bottom.max(0) as u32,
+                nPos: previous,
+                nTrackPos: 0,
+            };
+            let needs_bar = height > client.bottom;
+            let shows_bar = GetWindowLongW(self.h, GWL_STYLE) as u32 & WS_VSCROLL != 0;
+            if needs_bar != shows_bar {
+                ShowScrollBar(self.h, SB_VERT, needs_bar as i32);
+            }
+            SetScrollInfo(self.h, SB_VERT, &scroll, 1);
+            let offset = previous.clamp(0, (height - client.bottom).max(0));
+            // Adding the vertical bar can change the available client width.
+            GetClientRect(self.h, &mut client);
             let w = client.right * 96 / dpi;
-            let h = client.bottom * 96 / dpi;
+            let h = (client.bottom * 96 / dpi).max(MIN_FORM_HEIGHT);
             let rail_mode = w >= RAIL_AT;
             let old_navigation = self.category();
             self.rail_mode = rail_mode;
@@ -869,7 +979,7 @@ impl Editor {
             let err_y = if compact { h - 64 } else { h - 76 };
             let inline_script = w - left - tag >= 328;
             let rect = |hw: HWND, x: i32, y: i32, ww: i32, hh: i32| {
-                MoveWindow(hw, px(x), px(y), px(ww.max(1)), px(hh.max(1)), 1)
+                MoveWindow(hw, px(x), px(y) - offset, px(ww.max(1)), px(hh.max(1)), 1)
             };
             rect(self.cat, EDGE, 12, w - EDGE * 2, 200);
             rect(self.rail, EDGE, 12, RAIL_WIDTH, NAV_ROW_HEIGHT * Mode::ALL.len() as i32 + 2);
@@ -1830,6 +1940,7 @@ pub(crate) fn exercise_select_all(field: HWND) -> bool {
 pub struct Panel {
     editor: Editor,
     last_focus: Cell<HWND>,
+    revealed_focus: HWND,
 }
 
 pub enum Outcome {
@@ -1843,6 +1954,7 @@ impl Panel {
         let editor = unsafe { Editor::create(parent, current, config_dir, exe_dir) }?;
         let mut panel = Self {
             last_focus: Cell::new(editor.category()),
+            revealed_focus: null_mut(),
             editor,
         };
         let mut bounds: RECT = unsafe { std::mem::zeroed() };
@@ -1935,6 +2047,11 @@ impl Panel {
                 put(editor.err, &error);
             }
         }
+        let focus = unsafe { GetFocus() };
+        if focus != self.revealed_focus {
+            self.revealed_focus = focus;
+            unsafe { make_field_visible(editor.h, focus); }
+        }
         if !std::mem::take(&mut editor.done) {
             None
         } else if std::mem::take(&mut editor.accept) {
@@ -2026,6 +2143,41 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
             return false;
         }
     }
+    // Emulate a short work area without altering the runner's monitor settings.
+    // This tests real positioning/focus. It does not set a different monitor DPI.
+    panel.set_bounds(0, 0, 490 * dpi / 96, 260 * dpi / 96);
+    let h = panel.hwnd();
+    let field = panel.editor.checks[8];
+    let save = panel.editor.save;
+    let top = panel.editor.cat;
+    let short_layout = unsafe {
+        let info = scroll_info(h, SIF_ALL);
+        let view = info.nPage as i32;
+        let init = scroll_limit(&info) > 0 && info.nPos == 0
+            && GetWindowLongW(h, GWL_STYLE) as u32 & WS_VSCROLL != 0
+            && settings_child_rect(h, save).is_some_and(|r| r.top >= view);
+        let wheel_down = ((-120i16 as u16 as u32) << 16) as usize;
+        msg(h, WM_MOUSEWHEEL, wheel_down, 0);
+        let wheel = scroll_info(h, SIF_ALL).nPos > 0;
+        msg(h, WM_VSCROLL, SB_BOTTOM as usize, 0);
+        let bottom = settings_child_rect(h, save).is_some_and(|r| r.top >= 0 && r.bottom <= view);
+        msg(h, WM_VSCROLL, SB_TOP as usize, 0);
+        let returns = scroll_info(h, SIF_ALL).nPos == 0
+            && settings_child_rect(h, top).is_some_and(|r| r.top >= 0 && r.bottom <= view);
+        SetFocus(field);
+        let focused = GetFocus() == field;
+        let _ = panel.take_outcome();
+        let revealed = settings_child_rect(h, field).is_some_and(|r| r.top >= 0 && r.bottom <= view);
+        SetFocus(top);
+        let _ = panel.take_outcome();
+        init && wheel && bottom && returns && focused && revealed
+    };
+    panel.set_bounds(0, 0, 490 * dpi / 96, 361 * dpi / 96);
+    let ui = &mut panel.editor;
+    let normal_layout = unsafe {
+        GetWindowLongW(h, GWL_STYLE) as u32 & WS_VSCROLL == 0 && scroll_info(h, SIF_ALL).nPos == 0
+    };
+    if !short_layout || !normal_layout { return false; }
     msg(ui.cat, CB_SETCURSEL, 1, 0);
     if ui.event(Event::Command(CAT, ON_SEL)).is_err() {
         return false;

@@ -28,3 +28,28 @@ mod tests {
         assert_eq!(fit_axis(37, 200, 0, 0), (37, 200));
     }
 }
+
+/// Keep a focused item visible in a vertically scrolled client area. If
+/// the item is taller than the viewport, favor its leading edge.
+pub fn reveal_scroll_y(offset: i32, viewport: i32, top: i32, bottom: i32, max: i32) -> i32 {
+    let delta = if top < 0 || bottom.saturating_sub(top) > viewport {
+        top
+    } else {
+        bottom.saturating_sub(viewport).max(0)
+    };
+    offset.saturating_add(delta).clamp(0, max.max(0))
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::reveal_scroll_y;
+
+    #[test]
+    fn scrolls_only_far_enough_to_reveal_a_field() {
+        assert_eq!(reveal_scroll_y(0, 260, 322, 350, 101), 90);
+        assert_eq!(reveal_scroll_y(90, 260, 232, 260, 101), 90);
+        assert_eq!(reveal_scroll_y(90, 260, -18, 2, 101), 72);
+        assert_eq!(reveal_scroll_y(101, 260, 255, 283, 101), 101);
+        assert_eq!(reveal_scroll_y(40, 80, 15, 120, 250), 55);
+    }
+}
