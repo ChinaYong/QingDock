@@ -2,7 +2,7 @@ use crate::core::{self, Res, Shortcut};
 use std::{
     ffi::{c_void, OsStr},
     io::{self, Read, Write},
-    os::windows::{ffi::OsStrExt, process::CommandExt},
+    os::windows::{ffi::OsStrExt, io::AsRawHandle, process::CommandExt},
     path::{Component, Path, PathBuf, Prefix},
     process::{Command, Stdio},
     ptr::{null, null_mut},
@@ -26,11 +26,12 @@ use windows::Win32::{
     },
 };
 use windows_sys::Win32::{
-    Foundation::{GlobalFree, HWND},
+    Foundation::{GlobalFree, HWND, ERROR_BROKEN_PIPE, ERROR_NO_DATA},
     Globalization::{MultiByteToWideChar, CP_OEMCP},
     System::{
         DataExchange::*,
         Memory::*,
+        Pipes::PeekNamedPipe,
         ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
         SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
         Threading::{GetCurrentProcess, CREATE_NO_WINDOW},
@@ -223,25 +224,66 @@ fn decode_console(raw: &[u8]) -> String {
     String::from_utf8_lossy(raw).into_owned()
 }
 
-fn read_limited(mut r: impl Read) -> io::Result<String> {
-    let mut b = [0u8; 8192];
-    let mut out = vec![];
-    let mut truncated = false;
-    loop {
-        let n = r.read(&mut b)?;
-        if n == 0 {
-            break;
-        }
-        let keep = n.min(150_000usize.saturating_sub(out.len()));
-        out.extend_from_slice(&b[..keep]);
-        truncated |= keep < n;
-    }
-    let mut s = decode_console(&out);
-    if truncated {
-        s.push_str("\n［超出显示上限］");
-    }
-    Ok(s)
+// Drain each pipe fairly on the existing process worker. A descendant can
+// inherit a writer after the primary program exits; don't wait for EOF in
+// that case, but don't throw away the bytes the primary program did write.
+#[derive(Default)]
+struct PipeOutput {
+    bytes: Vec<u8>,
+    truncated: bool,
+    finished: bool,
+    read_error: bool,
 }
+
+impl PipeOutput {
+    fn poll(&mut self, pipe: &mut (impl Read + AsRawHandle)) -> bool {
+        if self.finished { return false; }
+        let mut available = 0;
+        let ok = unsafe {
+            PeekNamedPipe(pipe.as_raw_handle(), null_mut(), 0, null_mut(), &mut available, null_mut())
+        };
+        if ok == 0 {
+            let error = io::Error::last_os_error().raw_os_error();
+            self.finished = true;
+            self.read_error = !error.is_some_and(|n| {
+                n == ERROR_BROKEN_PIPE as i32 || n == ERROR_NO_DATA as i32
+            });
+            return false;
+        }
+        let mut buffer = [0u8; 8192];
+        let budget = (available as usize).min(64 * 1024);
+        let mut remaining = budget;
+        while remaining != 0 {
+            // This is the only reader. Never ask for bytes beyond the
+            // available snapshot, even if another writer keeps its end open.
+            let wanted = remaining.min(buffer.len());
+            match pipe.read(&mut buffer[..wanted]) {
+                Ok(0) => { self.finished = true; break; }
+                Ok(n) => {
+                    remaining -= n;
+                    let keep = n.min(150_000usize.saturating_sub(self.bytes.len()));
+                    self.bytes.extend_from_slice(&buffer[..keep]);
+                    self.truncated |= keep < n;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => { self.finished = true; self.read_error = true; break; }
+            }
+        }
+        remaining < budget
+    }
+
+    fn render(self) -> String {
+        let mut text = decode_console(&self.bytes);
+        if self.truncated { text.push_str("\n［超出显示上限］"); }
+        if self.read_error {
+            text.push_str("\n［部分输出无法读取］");
+        } else if !self.finished {
+            text.push_str("\n［输出通道尚未关闭；仅显示指令退出时已收到的内容］");
+        }
+        text
+    }
+}
+
 pub fn script(s: &Shortcut, p: &Path, input: &str, stop: &AtomicBool) -> Res<String> {
     execute(p, &s.args, s.use_input.then_some(input), None, &[], stop)
 }
@@ -451,16 +493,9 @@ pub fn execute(
             let _ = pipe.write_all(&data);
         });
     }
-    let (tx, rx) = mpsc::channel();
-    let out = child.stdout.take().unwrap();
-    let err = child.stderr.take().unwrap();
-    let other = tx.clone();
-    thread::spawn(move || {
-        let _ = tx.send((false, read_limited(out)));
-    });
-    thread::spawn(move || {
-        let _ = other.send((true, read_limited(err)));
-    });
+    let mut out = child.stdout.take().unwrap();
+    let mut err = child.stderr.take().unwrap();
+    let (mut captured_out, mut captured_err) = (PipeOutput::default(), PipeOutput::default());
     let start = Instant::now();
     let status = loop {
         if stop.load(Ordering::Relaxed) || start.elapsed() > Duration::from_secs(60) {
@@ -468,22 +503,21 @@ pub fn execute(
             let _ = child.wait();
             return Err("指令已取消或超时。其另行启动的进程不一定退出。".into());
         }
+        let stdout_progress = captured_out.poll(&mut out);
+        let stderr_progress = captured_err.poll(&mut err);
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            // Collect anything written since the last poll. A second peek
+            // distinguishes an open pipe from buffered output followed by EOF.
+            for _ in 0..2 {
+                captured_out.poll(&mut out);
+                captured_err.poll(&mut err);
+            }
             break status;
         }
-        thread::sleep(Duration::from_millis(30));
+        if !stdout_progress && !stderr_progress { thread::sleep(Duration::from_millis(15)); }
     };
-    let mut stdout = String::new();
-    let mut stderr = String::new();
-    for _ in 0..2 {
-        if let Ok((err, data)) = rx.recv_timeout(Duration::from_millis(600)) {
-            if err {
-                stderr = data.unwrap_or_default();
-            } else {
-                stdout = data.unwrap_or_default();
-            }
-        }
-    }
+    let mut stdout = captured_out.render();
+    let stderr = captured_err.render();
     if !stderr.is_empty() {
         stdout.push_str("\n[stderr]\n");
         stdout.push_str(&stderr);
@@ -1370,6 +1404,57 @@ mod selection_tests {
             DestroyWindow(non_text);
             DestroyWindow(secret);
             DestroyWindow(edit);
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod process_output_tests {
+    use super::*;
+
+    #[test]
+    fn retains_output_without_waiting_for_inherited_writers() {
+        const NAME: &str = "native::process_output_tests::retains_output_without_waiting_for_inherited_writers";
+        const ARGS: [&str; 3] = ["--exact", NAME, "--nocapture"];
+        let executable = std::env::current_exe().unwrap();
+        match std::env::var("QINGDOCK_INPUT").as_deref() {
+            Ok("qingdock-test-inherited-reader-parent") => {
+                write!(io::stdout(), "stdout-before-exit").unwrap();
+                write!(io::stderr(), "stderr-before-exit").unwrap();
+                io::stdout().flush().unwrap();
+                io::stderr().flush().unwrap();
+                Command::new(executable).args(ARGS).stdin(Stdio::null())
+                    .stdout(Stdio::inherit()).stderr(Stdio::inherit())
+                    .env("QINGDOCK_INPUT", "qingdock-test-inherited-reader-child")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn().unwrap();
+            }
+            Ok("qingdock-test-inherited-reader-volume") => {
+                for _ in 0..32 {
+                    io::stdout().write_all(&[b'x'; 8192]).unwrap();
+                }
+                io::stderr().write_all(b"stderr-after-large-stdout").unwrap();
+            }
+            Ok("qingdock-test-inherited-reader-child") => {
+                thread::sleep(Duration::from_secs(3));
+                // No test-harness write after the caller drops the read ends.
+                std::process::exit(0);
+            }
+            _ => {
+                let args = ARGS.map(str::to_owned);
+                let result = execute(&executable, &args,
+                    Some("qingdock-test-inherited-reader-parent"), None, &[], &AtomicBool::new(false))
+                    .unwrap();
+                assert!(result.contains("stdout-before-exit"), "{result}");
+                assert!(result.contains("stderr-before-exit"), "{result}");
+                assert!(result.contains("输出通道尚未关闭"), "{result}");
+                let volume = execute(&executable, &args,
+                    Some("qingdock-test-inherited-reader-volume"), None, &[], &AtomicBool::new(false))
+                    .unwrap();
+                assert!(volume.contains("超出显示上限") && volume.contains("stderr-after-large-stdout"));
+                assert!(!volume.contains("输出通道尚未关闭") && volume.len() < 151_000);
+            }
         }
     }
 }
