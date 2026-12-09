@@ -634,6 +634,7 @@ enum Selection {
     Password,
     Unsupported,
     Unknown,
+    Busy,
 }
 
 
@@ -917,11 +918,56 @@ fn send_copy_to_edit(hwnd: HWND) -> bool {
 }
 
 static UIA_BUSY: AtomicBool = AtomicBool::new(false);
+
+fn request_accessibility(
+    source_id: usize,
+    focused_id: usize,
+    mouse_anchor: Option<(i32, i32)>,
+    lease: &'static AtomicBool,
+) -> Res<Selection> {
+    if lease.swap(true, Ordering::SeqCst) {
+        // Do not queue another UIA request or clear the outstanding lease.
+        return Ok(Selection::Busy);
+    }
+    let (tx, rx) = mpsc::channel();
+    if thread::Builder::new().name("qingdock-uia".into()).spawn(move || {
+        let source = source_id as HWND;
+        let focused = focused_id as HWND;
+        let result = if same_capture_focus(source, focused) {
+            let selected = accessibility(source, mouse_anchor);
+            same_capture_focus(source, focused).then_some(selected)
+        } else {
+            None
+        };
+        lease.store(false, Ordering::SeqCst);
+        let _ = tx.send(result);
+    }).is_err() {
+        lease.store(false, Ordering::SeqCst);
+        return Err("无法开始读取选区。可手动复制并粘贴。".into());
+    }
+    let deadline_ms = if mouse_anchor.is_some() { 650 } else { 430 };
+    match rx.recv_timeout(Duration::from_millis(deadline_ms)) {
+        Ok(Some(selected)) => Ok(selected),
+        Ok(None) => Err("读取过程中前台窗口或输入位置已改变。".into()),
+        Err(_) => Ok(Selection::Unknown),
+    }
+}
+
 pub fn selection(
     source_id: usize,
     owner_id: usize,
     fallback: bool,
     mouse_anchor: Option<(i32, i32)>,
+) -> Res<String> {
+    selection_with_lease(source_id, owner_id, fallback, mouse_anchor, &UIA_BUSY)
+}
+
+fn selection_with_lease(
+    source_id: usize,
+    owner_id: usize,
+    fallback: bool,
+    mouse_anchor: Option<(i32, i32)>,
+    lease: &'static AtomicBool,
 ) -> Res<String> {
     let source = source_id as HWND;
     let owner = owner_id as HWND;
@@ -935,49 +981,28 @@ pub fn selection(
     if standard_edit_password(focused) == Some(true) {
         return Err("不读取密码字段。".into());
     }
-    if UIA_BUSY.swap(true, Ordering::SeqCst) {
-        return Err("源应用的读取尚未结束。可手动复制并粘贴。".into());
-    }
-    let focused_id = focused as usize;
-    let (tx, rx) = mpsc::channel();
-    if thread::Builder::new().name("qingdock-uia".into()).spawn(move || {
-        let source = source_id as HWND;
-        let focused = focused_id as HWND;
-        let result = if same_capture_focus(source, focused) {
-            let selected = accessibility(source, mouse_anchor);
-            same_capture_focus(source, focused).then_some(selected)
-        } else {
-            None
-        };
-        UIA_BUSY.store(false, Ordering::SeqCst);
-        let _ = tx.send(result);
-    }).is_err() {
-        UIA_BUSY.store(false, Ordering::SeqCst);
-        return Err("无法开始读取选区。可手动复制并粘贴。".into());
-    }
-    let deadline_ms = if mouse_anchor.is_some() { 650 } else { 430 };
-    let selected = match rx.recv_timeout(Duration::from_millis(deadline_ms)) {
-        Ok(Some(selected)) => selected,
-        Ok(None) => return Err("读取过程中前台窗口或输入位置已改变。".into()),
-        Err(_) => Selection::Unknown,
-    };
+    let selected = request_accessibility(source_id, focused as usize, mouse_anchor, lease)?;
     if !same_capture_focus(source, focused) {
         return Err("前台窗口或输入位置已改变。".into());
     }
     match selected {
         Selection::Found(text) => return Ok(text),
         Selection::Password => return Err("不读取密码字段。".into()),
-        Selection::Empty | Selection::Unsupported | Selection::Unknown => {}
+        Selection::Empty | Selection::Unsupported | Selection::Unknown | Selection::Busy => {}
     }
     let no_selection = matches!(selected, Selection::Empty);
+    let uia_busy = matches!(selected, Selection::Busy);
+    const BUSY: &str = "上次选区读取尚未结束。可手动复制并粘贴。";
     if !fallback {
-        return Err(if no_selection { "未检测到选中文字。" } else { "没有可读选区。可手动复制并粘贴。" }.into());
+        return Err(if uia_busy { BUSY } else if no_selection { "未检测到选中文字。" } else { "没有可读选区。可手动复制并粘贴。" }.into());
     }
+    // A busy UIA provider does not prevent checking an independently verifiable
+    // native edit. All the existing same-focus/clipboard safeguards still apply.
     match native_edit_selection(focused) {
         EditEvidence::Password => return Err("不读取密码字段。".into()),
         EditEvidence::Empty => return Err("未检测到选中文字。".into()),
         EditEvidence::Unknown => {
-            return Err(if no_selection { "未检测到选中文字。" } else { "无法确认选区。未向原应用发送复制，请手动复制并粘贴。" }.into());
+            return Err(if uia_busy { BUSY } else if no_selection { "未检测到选中文字。" } else { "无法确认选区。未向原应用发送复制，请手动复制并粘贴。" }.into());
         }
         EditEvidence::Selected => {}
     }
@@ -1035,6 +1060,48 @@ pub fn selection(
         }
     }
     Err("没有复制到文本，可手动复制并粘贴。".into())
+}
+
+// This exercises real native copying only on a GitHub-hosted test desktop,
+// with a synthetic edit and synthetic clipboard data. It is not a user diagnostic.
+pub fn smoke_busy_provider(source: HWND, edit: HWND, owner: HWND, fixture: &str) -> bool {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+        || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+    {
+        return true;
+    }
+    use windows_sys::Win32::UI::Controls::EM_SETSEL;
+    static STALLED: AtomicBool = AtomicBool::new(true);
+    let value = wide("轻坞 CI 剪贴板 🦊").into_iter()
+        .flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+    let capture = |allowed| selection_with_lease(source as usize, owner as usize, allowed, None, &STALLED);
+    let sequence = unsafe {
+        let Ok(_c) = clip(owner) else { return false; };
+        if put_formats(&[(13, value.clone())]).is_err() { return false; }
+        GetClipboardSequenceNumber()
+    };
+    let off = capture(false).is_err_and(|e| e.contains("上次"))
+        && unsafe { GetClipboardSequenceNumber() == sequence };
+    unsafe { SendMessageW(edit, EM_SETSEL, 0, 0); }
+    let empty = capture(true).is_err_and(|e| e.contains("未检测到"))
+        && unsafe { GetClipboardSequenceNumber() == sequence };
+    unsafe { SendMessageW(edit, EM_SETSEL, 0, -1); }
+    let password_blocked = unsafe {
+        let style = GetWindowLongPtrW(edit, GWL_STYLE);
+        SetWindowLongPtrW(edit, GWL_STYLE, style | ES_PASSWORD as isize);
+        let blocked = capture(true).is_err_and(|e| e.contains("密码"))
+            && GetClipboardSequenceNumber() == sequence;
+        SetWindowLongPtrW(edit, GWL_STYLE, style);
+        blocked
+    };
+    let copied = capture(true).as_deref() == Ok(fixture);
+    let restored = unsafe {
+        let Ok(_c) = clip(owner) else { return false; };
+        let restored = read_format(13, 4096, false).is_ok_and(|bytes| bytes.starts_with(&value));
+        if restored { EmptyClipboard(); }
+        restored
+    };
+    off && empty && password_blocked && copied && restored && STALLED.load(Ordering::SeqCst)
 }
 
 #[cfg(test)]

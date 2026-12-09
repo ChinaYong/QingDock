@@ -3997,6 +3997,7 @@ impl App {
                     self.dismiss();
                     self.switch(View::Home);
                     let a_focused = foreground(a, a_edit, true);
+                    let busy_safe_fallback = a_focused && native::smoke_busy_provider(a, a_edit, self.h, TEXT);
                     let selected = a_focused && mouse::smoke_hold(self.h, a).is_ok_and(|_hold| {
                         self.pump_mouse_fixture(2500) && self.selection_input == TEXT
                     });
@@ -4032,10 +4033,10 @@ impl App {
                             && self.view == View::Home && !self.capturing
                     });
                     Self::record_smoke(format_args!(
-                        "side-button native pump: sourceA={a_focused} sourceB={b_focused} selected={selected} empty={empty} stale_rejected={stale} escape_returns={dismiss_returns} main_reopens_home={launcher_home} no_focus_steal={no_steal}"
+                        "side-button native pump: sourceA={a_focused} sourceB={b_focused} selected={selected} empty={empty} stale_rejected={stale} escape_returns={dismiss_returns} main_reopens_home={launcher_home} no_focus_steal={no_steal} busy_safe_fallback={busy_safe_fallback}"
                     ));
                     DestroyWindow(b);
-                    selected && empty && stale && dismiss_returns && launcher_home && no_steal
+                    selected && empty && stale && dismiss_returns && launcher_home && no_steal && busy_safe_fallback
                 } else {
                     false
                 };
