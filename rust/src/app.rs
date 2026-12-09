@@ -390,6 +390,21 @@ enum Action {
     PluginToggle(String),
     PluginIssues,
 }
+impl Action {
+    fn same_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::App(a), Self::App(b)) => a == b,
+            (Self::Registered(a), Self::Registered(b)) => a.id == b.id && a.surface == b.surface,
+            (Self::PluginToggle(a), Self::PluginToggle(b)) => a == b,
+            (Self::PluginIssues, Self::PluginIssues) => true,
+            _ => false,
+        }
+    }
+}
+enum RebuildSelection<'a> {
+    First,
+    Restore(Option<&'a Action>),
+}
 type Item = (String, Action);
 struct IndexedApp {
     label: String,
@@ -933,10 +948,8 @@ impl App {
                 if self.results.layout(width, self.settings.result_layout) {
                     // Common Controls retains old item positions on a populated view
                     // switch. Reinsert once after tile geometry is set; never on wheel.
-                    self.results.reset(self.items.iter().map(|(label, _)| label.as_str()));
-                    if selected >= 0 && (selected as usize) < self.items.len() {
-                        self.results.select(selected as usize, true);
-                    }
+                    self.results.reset(self.items.iter().map(|(label, _)| label.as_str()),
+                        usize::try_from(selected).ok());
                 }
                 let results_height = if self.preview_shown {
                     self.results.short_content_bottom()
@@ -1406,6 +1419,9 @@ impl App {
         }
     }
     fn rebuild(&mut self) {
+        self.rebuild_with_selection(RebuildSelection::First);
+    }
+    fn rebuild_with_selection(&mut self, selection: RebuildSelection<'_>) {
         if self.view == View::Pick || self.items_view == Some(View::Pick) {
             self.invalidate_pick_click();
         }
@@ -1478,11 +1494,12 @@ impl App {
             }
             if launcher {
                 let blank = input.trim().is_empty();
-                let any_recent = self.apps.iter().any(|a| self.app_history.recent.contains(&a.path));
                 let label = if object {
                     Self::object_label(&self.launcher_object)
-                } else if !blank { "匹配结果".into() } else if any_recent { "最近使用".into() }
-                    else { "最近使用 · 打开的应用会显示在这里".into() };
+                } else if !blank { "匹配结果".into() }
+                    else if self.apps.iter().any(|a| self.app_history.recent.contains(&a.path)) {
+                        "最近使用".into()
+                    } else { "最近使用 · 打开的应用会显示在这里".into() };
                 set(self.hint, &label);
             }
             if (!object && launcher && !only) || (!launcher && kind == InputKind::None) {
@@ -1514,23 +1531,27 @@ impl App {
             _ => 80,
         };
         let next: Vec<Item> = rows.into_iter().take(limit).map(|x| x.1).collect();
-        // Preserve native scroll and selection when the visible rows did not change.
+        let (selected, removed) = match selection {
+            RebuildSelection::First => (Some(0), false),
+            RebuildSelection::Restore(previous) => {
+                let selected = previous.and_then(|old| next.iter().position(|(_, action)| old.same_target(action)));
+                (selected, selected.is_none() && previous.is_some())
+            }
+        };
+        // Preserve native scroll and selection when neither the labels nor targets changed.
         let same_labels = self.items_view == Some(self.view) && self.items.len() == next.len()
-            && self.items.iter().zip(&next).all(|(a, b)| {
-                a.0 == b.0 && match (&a.1, &b.1) {
-                    (Action::App(pa), Action::App(pb)) => pa == pb,
-                    (Action::App(_), _) | (_, Action::App(_)) => false,
-                    _ => true,
-                }
-            });
+            && self.items.iter().zip(&next).all(|(a, b)| a.0 == b.0 && a.1.same_target(&b.1));
         self.items_view = Some(self.view);
         self.items = next;
         if same_labels {
             if self.view == View::Home { self.refresh_inline_preview(); }
             return;
         }
+        if removed {
+            self.status("原选中项已不在结果中，请重新选择。");
+        }
         if self.view == View::Home {
-            self.results.reset(self.items.iter().map(|(label, _)| label.as_str()));
+            self.results.reset(self.items.iter().map(|(label, _)| label.as_str()), selected);
             self.request_visible_icons();
             self.refresh_result_icons(true);
             let had_preview = self.preview_shown;
@@ -1547,8 +1568,8 @@ impl App {
         for (s, _) in &self.items {
             send(self.list, LB_ADDSTRING, 0, wide(s).as_ptr() as isize);
         }
-        if !self.items.is_empty() {
-            send(self.list, LB_SETCURSEL, 0, 0);
+        if let Some(index) = selected.filter(|&index| index < self.items.len()) {
+            send(self.list, LB_SETCURSEL, index, 0);
         }
         send(self.list, WM_SETREDRAW, 1, 0);
         unsafe {
@@ -1575,7 +1596,8 @@ impl App {
     }
     fn refresh_inline_preview(&mut self) {
         let candidate = if self.view == View::Home {
-            self.items.get(self.results.selected().max(0) as usize)
+            usize::try_from(self.results.selected()).ok()
+                .and_then(|index| self.items.get(index))
                 .and_then(|(_, action)| match action {
                     Action::Registered(m) => {
                         if let Some(p) = &m.preview {
@@ -2828,7 +2850,15 @@ impl App {
                 Worker::IndexReady(i, apps) if i == self.index_gen => {
                     self.apps = apps;
                     if matches!(self.view, View::Home | View::Pick) {
-                        self.rebuild();
+                        let previous = usize::try_from(self.selected_row()).ok()
+                            .and_then(|index| self.items.get(index))
+                            .map(|(_, action)| action.clone());
+                        let selection = if self.items_view == Some(self.view) && !self.items.is_empty() {
+                            RebuildSelection::Restore(previous.as_ref())
+                        } else {
+                            RebuildSelection::First
+                        };
+                        self.rebuild_with_selection(selection);
                         if self.view == View::Pick {
                             self.refresh_pick();
                         }
@@ -3842,6 +3872,44 @@ impl App {
         right_from_end && edit_caret && down && next && back && up && resumed_text && focused_grid
     }
 
+    fn exercise_index_selection(&mut self) -> bool {
+        self.switch(View::Home);
+        let old_mode = self.settings.result_layout;
+        let old_apps = std::mem::take(&mut self.apps);
+        let make = |path| IndexedApp {
+            label: "RefreshFixture".into(), search: SearchKey::new("RefreshFixture"),
+            path: PathBuf::from(path),
+        };
+        let other = "fixture-first.lnk";
+        let target = "fixture-chosen.lnk";
+        let chosen = |app: &Self, path: &str| matches!(app.items.get(app.selected_row() as usize),
+            Some((_, Action::App(found))) if found == std::path::Path::new(path));
+        let mut ok = true;
+        for mode in [ResultLayout::List, ResultLayout::Grouped] {
+            self.settings.result_layout = mode;
+            self.render();
+            self.apps = vec![make(other), make(target)];
+            set(self.search, "RefreshFixture");
+            self.rebuild();
+            self.select_row(1);
+            let was_selected = chosen(self, target);
+            self.bridge.send(Worker::IndexReady(self.index_gen, vec![make(target), make(other)]));
+            self.workers();
+            let reordered = was_selected && chosen(self, target) && self.selected_row() == 0;
+            self.bridge.send(Worker::IndexReady(self.index_gen, vec![make(other)]));
+            self.workers();
+            let removed = self.selected_row() < 0 && self.items.len() == 1
+                && !self.preview_shown && get(self.status).contains("请重新选择");
+            let next = removed && self.exercise_key(VK_DOWN, self.search, false) && chosen(self, other);
+            Self::record_smoke(format_args!("background index: layout={mode:?} identity_kept={reordered} cleared_when_removed={removed} explicit_next={next}"));
+            ok &= reordered && removed && next;
+        }
+        self.apps = old_apps;
+        self.settings.result_layout = old_mode;
+        set(self.search, "");
+        self.render();
+        ok
+    }
     fn exercise_registered_pins(&mut self) -> bool {
         self.switch(View::Home);
         let original = std::mem::take(&mut self.pins);
@@ -4781,6 +4849,7 @@ impl App {
         let navigation = self.exercise_navigation();
         let launcher = self.exercise_launcher();
         let action_pins = self.exercise_registered_pins();
+        let index_selection = self.exercise_index_selection();
         let scroll = self.exercise_scroll_response();
         let panel = self.exercise_pick();
         let typed_input = self.exercise_typed_input();
@@ -4829,7 +4898,7 @@ impl App {
         let command = self.exercise_command_workflow().unwrap_or(false);
         Self::record_smoke(format_args!("legacy: ai={ai}, recovery={recovery}, transcript={transcript}, command={command}"));
         let reopen = Self::exercise_reopen_workflow();
-        navigation && launcher && action_pins && scroll && panel && typed_input && file_drop && panel_click && plugin_management && side_button && async_paste && object_copy && basics && search_name && settings && ai && recovery && transcript && command && reopen
+        navigation && launcher && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && side_button && async_paste && object_copy && basics && search_name && settings && ai && recovery && transcript && command && reopen
     }
 }
 impl Drop for App {

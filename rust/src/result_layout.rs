@@ -217,7 +217,7 @@ mod native {
             }
         }
 
-        pub fn reset<'a>(&mut self, labels: impl IntoIterator<Item = &'a str>) {
+        pub fn reset<'a>(&mut self, labels: impl IntoIterator<Item = &'a str>, selected: Option<usize>) {
             let visible = unsafe { IsWindowVisible(self.h) != 0 };
             if visible { send(self.h, WM_SETREDRAW, 0, 0); }
             send(self.h, LVM_DELETEALLITEMS, 0, 0);
@@ -239,7 +239,7 @@ mod native {
                     self.copied_icons.push(Cell::new(0));
                 }
             }
-            if self.count != 0 { self.select(0, true); }
+            if let Some(index) = selected.filter(|&index| index < self.count) { self.select(index, true); }
             if visible { send(self.h, WM_SETREDRAW, 1, 0); }
             unsafe { windows_sys::Win32::Graphics::Gdi::InvalidateRect(self.h, null(), 1); }
         }
@@ -258,10 +258,10 @@ mod native {
 
         pub fn exercise_icon_recopy(&mut self) -> bool {
             let icon = unsafe { LoadIconW(null_mut(), IDI_INFORMATION) };
-            self.reset(["Visual Studio Code"]);
+            self.reset(["Visual Studio Code"], Some(0));
             let first = self.update_icon(0, icon);
             let dedup = !self.update_icon(0, icon);
-            self.reset(["Visual Studio Code"]);
+            self.reset(["Visual Studio Code"], Some(0));
             first && dedup && self.update_icon(0, icon)
         }
 
