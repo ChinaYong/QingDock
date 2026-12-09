@@ -467,6 +467,7 @@ struct App {
     list: HWND,
     results: Results,
     icons: app_icons::IconCache,
+    scroll_fixture_icons: bool,
     items_view: Option<View>,
     grouped_arrow_navigation: bool,
     pick_click: PickClick,
@@ -714,6 +715,7 @@ impl App {
             list,
             results,
             icons: app_icons::IconCache::new(h),
+            scroll_fixture_icons: false,
             items_view: None,
             grouped_arrow_navigation: false,
             pick_click: PickClick::default(),
@@ -1644,7 +1646,7 @@ impl App {
         set(self.text, &lines(&body));
     }
     fn request_visible_icons(&mut self) {
-        if self.test || self.view != View::Home || unsafe { IsWindowVisible(self.h) == 0 } {
+        if self.test && !self.scroll_fixture_icons || self.view != View::Home || unsafe { IsWindowVisible(self.h) == 0 } {
             return;
         }
         let start = self.results.first_visible().saturating_sub(8).min(self.items.len());
@@ -4272,9 +4274,117 @@ impl App {
         starts && completes && pasted
     }
 
+    fn exercise_scroll_response(&mut self) -> bool {
+        use windows_sys::Win32::Graphics::Gdi::{GetUpdateRect, UpdateWindow};
+        if !self.test || std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+            || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        {
+            return true;
+        }
+        fn summary_us(values: &mut [u128]) -> (u128, u128, u128) {
+            if values.is_empty() { return (0, 0, 0); }
+            values.sort_unstable();
+            let last = values.len() - 1;
+            (values[last / 2], values[(values.len() * 95).div_ceil(100) - 1], values[last])
+        }
+        let root = std::env::temp_dir().join(format!("QingDock-scroll-fixtures-{}", std::process::id()));
+        if std::fs::create_dir(&root).is_err() { return false; }
+        let old_mode = self.settings.result_layout;
+        let checked = (|| {
+            let paths = app_icons::create_scroll_fixture(&root, 80)?;
+            let known_icons = |app: &Self| paths.iter().filter(|p| app.icons.get(p).is_some()).count();
+            self.apps = paths.iter().enumerate().map(|(i, path)| {
+                let label = format!("ScrollFixture {i:02}");
+                IndexedApp { search: SearchKey::new(&label), label, path: path.clone() }
+            }).collect();
+            self.switch(View::Home);
+            self.reveal();
+            set(self.search, "ScrollFixture");
+            self.rebuild();
+            if self.items.len() != 80 || self.results.count() != 80 { return Some(false); }
+            let mut all = true;
+            for layout in [ResultLayout::List, ResultLayout::Grouped] {
+                self.settings.result_layout = layout;
+                self.layout();
+                let mut client: RECT = unsafe { std::mem::zeroed() };
+                unsafe { GetWindowRect(self.results.hwnd(), &mut client); }
+                let x = (client.left + client.right) / 2;
+                let y = (client.top + client.bottom) / 2;
+                let point = (((y as u16 as u32) << 16) | (x as u16 as u32)) as isize;
+                let mut moved = true;
+                self.icons = app_icons::IconCache::for_fixture(self.h, &root);
+                for phase in ["placeholder", "worker_cold", "worker_settled_start"] {
+                    self.select_row(0);
+                    let selected = self.results.selected();
+                    let mut last = self.results.first_visible();
+                    let origin = last;
+                    self.scroll_fixture_icons = phase != "placeholder";
+                    if self.scroll_fixture_icons { self.request_visible_icons(); }
+                    if phase == "worker_settled_start" {
+                        let settled = self.pump_paste_test(3000, |app| {
+                            paths.iter().take(8).all(|p| app.icons.get(p).is_some())
+                        });
+                        moved &= settled;
+                    }
+                    let cached_start = known_icons(self);
+                    unsafe { UpdateWindow(self.results.hwnd()); }
+                    let mut dispatch = Vec::new();
+                    let mut paint = Vec::new();
+                    let mut down = 0;
+                    let mut up = 0;
+                    for &wheel in &[-120i16, 120] {
+                        for _ in 0..10 {
+                            let message = MSG {
+                                hwnd: self.results.hwnd(), message: WM_MOUSEWHEEL,
+                                wParam: ((wheel as u16 as u32) << 16) as usize, lParam: point,
+                                ..unsafe { std::mem::zeroed() }
+                            };
+                            let at = std::time::Instant::now();
+                            self.dispatch_native_message(&message);
+                            let row = self.results.first_visible();
+                            dispatch.push(at.elapsed().as_micros());
+                            if wheel < 0 { moved &= row >= last; down += usize::from(row > last); }
+                            else { moved &= row <= last; up += usize::from(row < last); }
+                            last = row;
+                            if unsafe { GetUpdateRect(self.results.hwnd(), null_mut(), 0) } != 0 {
+                                let at = std::time::Instant::now();
+                                unsafe { UpdateWindow(self.results.hwnd()); }
+                                paint.push(at.elapsed().as_micros());
+                            }
+                            if self.scroll_fixture_icons { self.pump_paste_test(5, |_| false); }
+                        }
+                    }
+                    let stable = self.results.selected() == selected;
+                    moved &= down > 0 && up > 0 && last == origin && stable;
+                    let (d50, d95, dmax) = summary_us(&mut dispatch);
+                    let (p50, p95, pmax) = summary_us(&mut paint);
+                    let cached_end = known_icons(self);
+                    Self::record_smoke(format_args!(
+                        "native scroll: layout={layout:?} phase={phase} results=80 down={down} up={up} top_returned={} selection_stable={stable} cached_start={cached_start} cached_end={cached_end} dispatch_us={d50}/{d95}/{dmax} paint_us={p50}/{p95}/{pmax} paint_samples={}",
+                        last == origin, paint.len()
+                    ));
+                }
+                self.scroll_fixture_icons = false;
+                all &= moved;
+            }
+            Some(all)
+        })().unwrap_or(false);
+        self.scroll_fixture_icons = false;
+        self.icons = app_icons::IconCache::new(self.h);
+        self.apps.clear();
+        self.settings.result_layout = old_mode;
+        set(self.search, "");
+        self.rebuild();
+        self.layout();
+        let _ = std::fs::remove_dir_all(root);
+        checked
+    }
+
     fn smoke(&mut self) -> bool {
         let navigation = self.exercise_navigation();
         let launcher = self.exercise_launcher();
+        let scroll = self.exercise_scroll_response();
         let panel = self.exercise_pick();
         let typed_input = self.exercise_typed_input();
         let file_drop = self.exercise_native_file_drop();
@@ -4318,7 +4428,7 @@ impl App {
         let transcript = self.exercise_long_transcript();
         let command = self.exercise_command_workflow().unwrap_or(false);
         Self::record_smoke(format_args!("legacy: ai={ai}, transcript={transcript}, command={command}"));
-        navigation && launcher && panel && typed_input && file_drop && panel_click && plugin_management && side_button && async_paste && object_copy && basics && settings && ai && transcript && command
+        navigation && launcher && scroll && panel && typed_input && file_drop && panel_click && plugin_management && side_button && async_paste && object_copy && basics && settings && ai && transcript && command
     }
 }
 impl Drop for App {

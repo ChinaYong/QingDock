@@ -130,6 +130,7 @@ impl Inbox {
 
 pub struct IconCache {
     notify: usize,
+    fixture_root: Option<PathBuf>,
     inbox: Arc<Inbox>,
     worker_started: bool,
     desired: Vec<PathBuf>,
@@ -142,12 +143,21 @@ impl IconCache {
     pub fn new(notify: HWND) -> Self {
         Self {
             notify: notify as usize,
+            fixture_root: None,
             inbox: Arc::new(Inbox::default()),
             worker_started: false,
             desired: Vec::new(),
             icons: Lru::default(),
             misses: Lru::default(),
         }
+    }
+
+    // A smoke-only worker for generated temporary links. Never indexes or
+    // modifies the installed Start menu, even on a user-started smoke run.
+    pub fn for_fixture(notify: HWND, root: &Path) -> Self {
+        let mut cache = Self::new(notify);
+        cache.fixture_root = Some(root.to_owned());
+        cache
     }
 
     /// Pass indexed app paths in viewport / prefetch order; ignore extra items.
@@ -169,9 +179,10 @@ impl IconCache {
         if !next.is_empty() && !self.worker_started {
             let inbox = self.inbox.clone();
             let notify = self.notify;
+            let fixture_root = self.fixture_root.clone();
             if thread::Builder::new()
                 .name("qingdock-icons".into())
-                .spawn(move || worker(inbox, notify))
+                .spawn(move || worker(inbox, notify, fixture_root))
                 .is_err()
             {
                 return;
@@ -242,7 +253,39 @@ impl Drop for IconCache {
     }
 }
 
-fn worker(inbox: Arc<Inbox>, notify: usize) {
+pub fn create_scroll_fixture(root: &Path, count: usize) -> Option<Vec<PathBuf>> {
+    let resource = root.join("fixture.ico");
+    // One 32x32 32-bit image and its 1-bit mask, no external binary or shell command.
+    let mut ico = vec![0, 0, 1, 0, 1, 0, 32, 32, 0, 0, 1, 0, 32, 0];
+    for n in [4264u32, 22, 40, 32, 64] { ico.extend(n.to_le_bytes()); }
+    ico.extend([1, 0, 32, 0]);
+    for n in [0u32, 4096, 0, 0, 0, 0] { ico.extend(n.to_le_bytes()); }
+    for _ in 0..1024 { ico.extend([0x60, 0xa0, 0xff, 0xff]); }
+    ico.extend([0; 128]);
+    fs::write(&resource, ico).ok()?;
+    let source = native::wide_os(resource.as_os_str()).ok()?;
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok()?;
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) { unsafe { CoUninitialize(); } }
+        }
+        let _guard = Guard;
+        (0..count).map(|i| {
+            let path = root.join(format!("fixture-{i:03}.lnk"));
+            let name = native::wide_os(path.as_os_str()).ok()?;
+            let link: IShellLinkW =
+                CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+            link.SetPath(PCWSTR(source.as_ptr())).ok()?;
+            link.SetIconLocation(PCWSTR(source.as_ptr()), 0).ok()?;
+            let file: IPersistFile = link.cast().ok()?;
+            file.Save(PCWSTR(name.as_ptr()), false).ok()?;
+            Some(path)
+        }).collect()
+    }
+}
+
+fn worker(inbox: Arc<Inbox>, notify: usize, fixture_root: Option<PathBuf>) {
     unsafe {
         if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
             inbox.lock().closed = true;
@@ -256,11 +299,14 @@ fn worker(inbox: Arc<Inbox>, notify: usize) {
         }
     }
     let _com = ComGuard;
-    let roots: Vec<PathBuf> = ["APPDATA", "PROGRAMDATA"]
-        .into_iter()
-        .filter_map(|name| std::env::var_os(name))
-        .map(|root| PathBuf::from(root).join("Microsoft/Windows/Start Menu/Programs"))
-        .collect();
+    let roots: Vec<PathBuf> = if let Some(root) = fixture_root {
+        vec![root]
+    } else {
+        ["APPDATA", "PROGRAMDATA"].into_iter()
+            .filter_map(|name| std::env::var_os(name))
+            .map(|root| PathBuf::from(root).join("Microsoft/Windows/Start Menu/Programs"))
+            .collect()
+    };
     loop {
         let path = {
             let mut work = inbox.lock();
