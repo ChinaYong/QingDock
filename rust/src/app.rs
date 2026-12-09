@@ -456,7 +456,7 @@ impl PickOrigin {
 
 struct SelectionRead {
     origin: PickOrigin,
-    discard: bool,
+    cancel: Arc<AtomicBool>,
 }
 
 struct PasteTarget {
@@ -2340,12 +2340,12 @@ impl App {
     fn discard_selection_read(&mut self) {
         // A UIA/clipboard call already in progress may still need to finish
         // safely. Keep its single-flight slot occupied until its reply arrives.
-        if let Some(pending) = &mut self.selection_read { pending.discard = true; }
+        if let Some(pending) = &self.selection_read { pending.cancel.store(true, Ordering::Release); }
     }
     fn capture_origin_for_reply(&mut self, source: usize) -> Option<PickOrigin> {
         if self.selection_read.as_ref()?.origin.window != source { return None; }
         let pending = self.selection_read.take()?;
-        (!pending.discard
+        (!pending.cancel.load(Ordering::Acquire)
             && unsafe { GetForegroundWindow() } as usize == source
             && pending.origin.target().is_some()).then_some(pending.origin)
     }
@@ -2354,11 +2354,16 @@ impl App {
             return;
         }
         let Some(origin) = PickOrigin::read(source as HWND) else { return; };
-        self.selection_read = Some(SelectionRead { origin, discard: false });
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.selection_read = Some(SelectionRead { origin, cancel: cancel.clone() });
         let b = self.bridge.clone();
         let fallback = self.settings.clipboard_fallback;
         if thread::Builder::new().name("qingdock-selection".into()).spawn(move || {
             use crate::explorer_selection::ExplorerFiles;
+            if cancel.load(Ordering::Acquire) {
+                b.send(Worker::Selected(source, mouse_anchor, Err("已取消读取选区。".into())));
+                return;
+            }
             let selected = match crate::explorer_selection::capture(source as HWND) {
                 ExplorerFiles::Files(paths) => {
                     match HostInput::files(paths) {
@@ -2368,10 +2373,10 @@ impl App {
                 }
                 ExplorerFiles::NoFiles => Worker::Selected(source, mouse_anchor, Ok(String::new())),
                 ExplorerFiles::Unavailable => Worker::Selected(
-                    source, mouse_anchor, native::selection(source, b.hwnd, false, mouse_anchor),
+                    source, mouse_anchor, native::selection(source, b.hwnd, false, mouse_anchor, &cancel),
                 ),
                 ExplorerFiles::NotExplorer => Worker::Selected(
-                    source, mouse_anchor, native::selection(source, b.hwnd, fallback, mouse_anchor),
+                    source, mouse_anchor, native::selection(source, b.hwnd, fallback, mouse_anchor, &cancel),
                 ),
             };
             b.send(selected);
@@ -4658,10 +4663,10 @@ impl App {
                     let late = |app: &mut Self, object| {
                         if !foreground(a, a_edit, true) { return false; }
                         let Some(origin) = PickOrigin::read(a) else { return false; };
-                        app.selection_read = Some(SelectionRead { origin, discard: false });
+                        app.selection_read = Some(SelectionRead { origin, cancel: Arc::new(AtomicBool::new(false)) });
                         app.launcher_hotkey();
                         let reopened = app.view == View::Home && IsWindowVisible(app.h) != 0
-                            && app.selection_read.as_ref().is_some_and(|pending| pending.discard);
+                            && app.selection_read.as_ref().is_some_and(|pending| pending.cancel.load(Ordering::Acquire));
                         let returned = foreground(a, a_edit, true);
                         let before = app.selection_input.clone();
                         let reply = if object {

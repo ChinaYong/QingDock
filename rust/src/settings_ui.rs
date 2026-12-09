@@ -128,7 +128,7 @@ impl Mode {
     }
     fn hint(self) -> &'static str {
         match self {
-            Self::General => "侧键可选 Back、Forward 或 Off。改动保存后生效。",
+            Self::General => "临时复制可能被剪贴板历史或同步工具记录。",
             Self::Agents => {
                 "「关键字 + 文字」会运行该预设。网页地址有值时，打开官网并复制文字，不直接发送。"
             }

@@ -910,11 +910,21 @@ fn native_edit_selection(hwnd: HWND) -> EditEvidence {
     }
 }
 
-fn send_copy_to_edit(hwnd: HWND) -> bool {
+fn selection_still_requested(cancel: &AtomicBool) -> Res<()> {
+    if cancel.load(Ordering::Acquire) {
+        Err("已取消读取选区。".into())
+    } else {
+        Ok(())
+    }
+}
+
+fn send_copy_to_edit(hwnd: HWND, cancel: &AtomicBool) -> Res<bool> {
+    // Recheck after inspecting clipboard contents, edit selection and focus.
+    selection_still_requested(cancel)?;
     let mut ignored = 0;
     // Settle on the verified control instead of injecting a global Ctrl+C:
     // Ctrl+C in an unrelated application may stop a command rather than copy.
-    (unsafe { SendMessageTimeoutW(hwnd, WM_COPY, 0, 0, SMTO_ABORTIFHUNG, 300, &mut ignored) }) != 0
+    Ok((unsafe { SendMessageTimeoutW(hwnd, WM_COPY, 0, 0, SMTO_ABORTIFHUNG, 300, &mut ignored) }) != 0)
 }
 
 static UIA_BUSY: AtomicBool = AtomicBool::new(false);
@@ -958,8 +968,9 @@ pub fn selection(
     owner_id: usize,
     fallback: bool,
     mouse_anchor: Option<(i32, i32)>,
+    cancel: &AtomicBool,
 ) -> Res<String> {
-    selection_with_lease(source_id, owner_id, fallback, mouse_anchor, &UIA_BUSY)
+    selection_with_lease(source_id, owner_id, fallback, mouse_anchor, &UIA_BUSY, cancel)
 }
 
 fn selection_with_lease(
@@ -968,7 +979,9 @@ fn selection_with_lease(
     fallback: bool,
     mouse_anchor: Option<(i32, i32)>,
     lease: &'static AtomicBool,
+    cancel: &AtomicBool,
 ) -> Res<String> {
+    selection_still_requested(cancel)?;
     let source = source_id as HWND;
     let owner = owner_id as HWND;
     if source.is_null() || source == owner {
@@ -982,6 +995,7 @@ fn selection_with_lease(
         return Err("不读取密码字段。".into());
     }
     let selected = request_accessibility(source_id, focused as usize, mouse_anchor, lease)?;
+    selection_still_requested(cancel)?;
     if !same_capture_focus(source, focused) {
         return Err("前台窗口或输入位置已改变。".into());
     }
@@ -1028,7 +1042,7 @@ fn selection_with_lease(
         {
             return Err("选区、输入位置或剪贴板已改变，请在原窗口重试。".into());
         }
-        let copy_replied = send_copy_to_edit(focused);
+        let copy_replied = send_copy_to_edit(focused, cancel)?;
         // Even if the source did not return in time, restore a write already
         // made by that exact process; never overwrite a concurrent writer.
         let until = Instant::now() + Duration::from_millis(if copy_replied { 450 } else { 150 });
@@ -1053,6 +1067,8 @@ fn selection_with_lease(
                 ClipChange::OriginalApp => {}
             }
             let text = read_and_restore_text(&prev)?;
+            // Never interrupt the clipboard restoration after sending WM_COPY.
+            selection_still_requested(cancel)?;
             if !same_capture_focus(source, focused) {
                 return Err("前台窗口或输入位置已切换，已恢复原剪贴板。".into());
             }
@@ -1074,7 +1090,8 @@ pub fn smoke_busy_provider(source: HWND, edit: HWND, owner: HWND, fixture: &str)
     static STALLED: AtomicBool = AtomicBool::new(true);
     let value = wide("轻坞 CI 剪贴板 🦊").into_iter()
         .flat_map(u16::to_le_bytes).collect::<Vec<_>>();
-    let capture = |allowed| selection_with_lease(source as usize, owner as usize, allowed, None, &STALLED);
+    let cancel = AtomicBool::new(false);
+    let capture = |allowed| selection_with_lease(source as usize, owner as usize, allowed, None, &STALLED, &cancel);
     {
         let Ok(_c) = clip(owner) else { return (false, "fixture clipboard open failed".into()); };
         if put_formats(&[(13, value.clone())]).is_err() {
@@ -1098,6 +1115,13 @@ pub fn smoke_busy_provider(source: HWND, edit: HWND, owner: HWND, fixture: &str)
         blocked
     };
     unsafe { SendMessageW(edit, EM_SETSEL, 0, -1); }
+    cancel.store(true, Ordering::Release);
+    let canceled_request = capture(true).is_err_and(|e| e.contains("已取消"))
+        && unsafe { GetClipboardSequenceNumber() == sequence };
+    let canceled_before_copy = native_edit_selection(edit) == EditEvidence::Selected
+        && send_copy_to_edit(edit, &cancel).is_err_and(|e| e.contains("已取消"))
+        && unsafe { GetClipboardSequenceNumber() == sequence };
+    cancel.store(false, Ordering::Release);
     let copy_result = capture(true);
     let copied = copy_result.as_deref() == Ok(fixture);
     let restored = unsafe {
@@ -1109,8 +1133,8 @@ pub fn smoke_busy_provider(source: HWND, edit: HWND, owner: HWND, fixture: &str)
     let lease_held = STALLED.load(Ordering::SeqCst);
     // The only possible error text here is from this isolated synthetic fixture.
     let reason = copy_result.err().unwrap_or_default();
-    (off && empty && password_blocked && copied && restored && lease_held,
-     format!("off={off} empty={empty} password={password_blocked} copied={copied} restored={restored} lease={lease_held} copy_error={reason}"))
+    (off && empty && password_blocked && canceled_request && canceled_before_copy && copied && restored && lease_held,
+     format!("off={off} empty={empty} password={password_blocked} canceled_request={canceled_request} canceled_before_copy={canceled_before_copy} copied={copied} restored={restored} lease={lease_held} copy_error={reason}"))
 }
 
 #[cfg(test)]
