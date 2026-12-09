@@ -1303,7 +1303,7 @@ impl App {
                     self.hint,
                     &format!("快速结果  ·  {name}  ｜  Enter 展开；可滚动和选中复制"),
                 );
-                set(self.text, &lines(&self.conv.last));
+                set(self.text, &lines(&self.conv.quick_display()));
                 set(self.buttons[0], "完整对话");
                 set(self.buttons[1], "复制全文");
                 set(self.buttons[4], "复制并收起");
@@ -1350,10 +1350,14 @@ impl App {
         self.update_output();
     }
     fn update_output(&mut self) {
-        let value = match self.view {
+        let quick;
+        let value: &str = match self.view {
             View::Pick => &self.translation,
             View::Answer => &self.conv.text,
-            View::Quick => &self.conv.last,
+            View::Quick => {
+                quick = self.conv.quick_display();
+                &quick
+            }
             View::Log => &self.log,
             View::Home | View::Plugins | View::Settings => return,
         };
@@ -2462,7 +2466,7 @@ impl App {
                 "\n\n"
             }
         ));
-        self.conv.last.clear();
+        self.conv.begin_answer();
         self.conv.draft.clear();
         set(self.edit, "");
         self.update_output();
@@ -2805,6 +2809,10 @@ impl App {
                             self.status("完成。");
                         }
                         Err(e) => {
+                            if j.kind == Job::Assistant {
+                                self.conv.mark_incomplete();
+                                if matches!(self.view, View::Answer | View::Quick) { self.update_output(); }
+                            }
                             match j.kind {
                                 Job::Assistant
                                     if self.conv.draft.is_empty()

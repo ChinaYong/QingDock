@@ -243,8 +243,7 @@ mod tests {
         assert!(resolve_token(None, None, |_| unreachable!()).unwrap().is_none());
     }
 
-    #[test]
-    fn winhttp_posts_local_sse() {
+    fn local_sse(body: &'static str) -> (Res<String>, String) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let provider = Provider {
             id: "test".into(),
@@ -299,19 +298,58 @@ mod tests {
             reader.read_exact(&mut b).unwrap();
             let payload: serde_json::Value = serde_json::from_slice(&b).unwrap();
             assert_eq!(payload["messages"][0]["content"], "你好");
-            let body="data: {\"choices\":[{\"delta\":{\"content\":\"窗口已连接\"}}]}\n\ndata: [DONE]\n\n";
             write!(reader.get_mut(),"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
         });
+        let mut visible = String::new();
         let answer = ask_inner(
             &provider,
             Some("test-key".into()),
             &[Turn::new("user", "你好")],
             &AtomicBool::new(false),
-            |_| Ok(()),
-        )
-        .unwrap();
+            |part| { visible.push_str(part); Ok(()) },
+        );
         thread.join().unwrap();
-        assert_eq!(answer, "窗口已连接");
+        (answer, visible)
+    }
+
+    #[test]
+    fn winhttp_posts_local_sse() {
+        let (reply, visible) = local_sse(concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"窗口已连接\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        ));
+        assert_eq!(reply.unwrap(), "窗口已连接");
+        assert_eq!(visible, "窗口已连接");
+    }
+
+    #[test]
+    fn winhttp_reports_length_without_answer() {
+        let (reply, visible) = local_sse(concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\"not an answer\"}}]}\n\n",
+            "data: {\"choices\":[{\"finish_reason\":\"length\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ));
+        assert!(reply.unwrap_err().contains("没有生成正文"));
+        assert!(visible.is_empty());
+    }
+
+    #[test]
+    fn winhttp_preserves_partial_text_on_length_or_stream_loss() {
+        const LENGTH: &str = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"部分回答\"}}]}\n\n",
+            "data: {\"choices\":[{\"finish_reason\":\"length\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        const ERROR: &str = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"部分回答\"}}]}\n\n",
+            "data: {\"error\":{\"message\":\"not injected into UI\"}}\n\n",
+        );
+        const CLOSED: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"部分回答\"}}]}\n\n";
+        for (body, expected) in [(LENGTH, "输出上限"), (ERROR, "中断"), (CLOSED, "提前关闭")] {
+            let (reply, visible) = local_sse(body);
+            assert!(reply.unwrap_err().contains(expected));
+            assert_eq!(visible, "部分回答");
+        }
     }
 }
 

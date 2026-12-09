@@ -350,19 +350,36 @@ fn bounded_line(r: &mut impl BufRead, b: &mut Vec<u8>) -> Res<usize> {
     }
     Ok(n)
 }
+const REPLY_STREAM_ERROR: &str = "模型接口中断了回答。";
+const REPLY_FILTERED: &str = "模型阻止了本次输出。";
+
+fn check_reply_finish(reason: Option<&str>, has_text: bool) -> Res<()> {
+    match reason {
+        Some("length") if has_text => Err("回答达到模型输出上限，已保留收到的正文。".into()),
+        Some("length") => Err("模型达到输出上限，没有生成正文。可试着缩短请求。".into()),
+        Some("content_filter") => Err(REPLY_FILTERED.into()),
+        Some("error") => Err(REPLY_STREAM_ERROR.into()),
+        _ => Ok(()),
+    }
+}
+
 pub fn decode_reply(
     mut r: impl BufRead,
     streaming: bool,
     mut delta: impl FnMut(&str) -> Res<()>,
 ) -> Res<String> {
     let mut out = String::new();
+    let mut has_text = false;
     let mut add = |s: &str| -> Res<()> {
+        if s.is_empty() { return Ok(()); }
         if out.len() + s.len() > MAX_ANSWER {
             return Err("回答超出上限，已保留接收的文本。".into());
         }
+        has_text |= !s.trim().is_empty();
         out.push_str(s);
         delta(s)
     };
+    let mut finish = None;
     if streaming {
         let mut line = vec![];
         let mut done = false;
@@ -381,21 +398,28 @@ pub fn decode_reply(
             }
             let v: Value =
                 serde_json::from_str(chunk).map_err(|_| "流式响应格式不匹配。".to_string())?;
-            if v.get("error").is_some() {
-                return Err("模型接口返回错误。".into());
-            }
-            if let Some(s) = v
-                .pointer("/choices/0/delta/content")
-                .and_then(Value::as_str)
+            if v.get("error").is_some_and(|v| !v.is_null())
+                || v.pointer("/choices/0/error").is_some_and(|v| !v.is_null())
             {
+                return Err(REPLY_STREAM_ERROR.into());
+            }
+            if let Some(s) = v.pointer("/choices/0/delta/content").and_then(Value::as_str) {
                 add(s)?;
             }
-            done |= v
-                .pointer("/choices/0/finish_reason")
-                .is_some_and(Value::is_string);
+            if let Some(reason) = v.pointer("/choices/0/finish_reason").and_then(Value::as_str) {
+                // Retain adverse terminal metadata when the provider sends
+                // trailing usage or an additional terminal chunk.
+                if !matches!(finish.as_deref(), Some("length" | "error" | "content_filter"))
+                    || matches!(reason, "error" | "content_filter")
+                {
+                    finish = Some(reason.to_owned());
+                }
+                done = true;
+            }
         }
         if !done {
-            return Err("连接提前关闭，已保留部分回答。".into());
+            return Err(if has_text { "连接提前关闭，已保留部分回答。" }
+                else { "连接在模型生成正文前关闭。" }.into());
         }
     } else {
         use std::io::Read;
@@ -408,17 +432,21 @@ pub fn decode_reply(
         }
         let v: Value =
             serde_json::from_slice(&buf).map_err(|_| "不是兼容的 JSON 响应。".to_string())?;
-        if let Some(s) = v
-            .pointer("/choices/0/message/content")
-            .and_then(Value::as_str)
+        if v.get("error").is_some_and(|v| !v.is_null())
+            || v.pointer("/choices/0/error").is_some_and(|v| !v.is_null())
         {
+            return Err(REPLY_STREAM_ERROR.into());
+        }
+        if let Some(s) = v.pointer("/choices/0/message/content").and_then(Value::as_str) {
             add(s)?;
         }
+        finish = v.pointer("/choices/0/finish_reason").and_then(Value::as_str).map(str::to_owned);
     }
-    if out.is_empty() {
-        Err("模型没有返回可显示的文本。".into())
-    } else {
+    check_reply_finish(finish.as_deref(), has_text)?;
+    if has_text {
         Ok(out)
+    } else {
+        Err("模型没有返回可显示的文本。".into())
     }
 }
 #[cfg(test)]
@@ -526,6 +554,57 @@ mod tests {
     fn incomplete() {
         let input = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n";
         assert!(decode_reply(input.as_bytes(), true, |_| Ok(())).is_err());
+    }
+    #[test]
+    fn length_without_visible_text_does_not_show_reasoning() {
+        let wire = br#"data: {"choices":[{"delta":{"reasoning":"do not display"}}]}
+
+data: {"choices":[{"delta":{"content":""},"finish_reason":"length"}]}
+
+data: {"choices":[],"usage":{"completion_tokens":600}}
+
+data: [DONE]
+
+"#;
+        let err = decode_reply(&wire[..], true, |_| panic!("no visible fragment")).unwrap_err();
+        assert!(err.contains("输出上限") && err.contains("没有生成正文"));
+        assert!(!err.contains("do not display"));
+    }
+    #[test]
+    fn partial_length_is_not_a_completed_reply() {
+        let wire = br#"data: {"choices":[{"delta":{"content":"partial"}}]}
+
+data: {"choices":[{"finish_reason":"length"}]}
+
+data: {"choices":[{"finish_reason":"stop"}]}
+
+data: [DONE]
+
+"#;
+        let mut got = String::new();
+        let err = decode_reply(&wire[..], true, |part| { got.push_str(part); Ok(()) }).unwrap_err();
+        assert!(err.contains("输出上限") && err.contains("已保留"));
+        assert_eq!(got, "partial");
+        let json = br#"{"choices":[{"message":{"content":"partial"},"finish_reason":"length"}]}"#;
+        assert!(decode_reply(&json[..], false, |_| Ok(())).unwrap_err().contains("输出上限"));
+    }
+    #[test]
+    fn partial_error_or_disconnect_keeps_only_visible_fragments() {
+        let visible = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n";
+        let endings = [
+            ("data: {\"error\":{\"message\":\"private provider detail\"}}\n", "中断"),
+            ("data: {\"choices\":[{\"error\":{\"message\":\"private provider detail\"}}]}\n", "中断"),
+            ("data: {\"choices\":[{\"finish_reason\":\"content_filter\"}]}\n", "阻止"),
+            ("", "提前关闭"),
+        ];
+        for (end, expected) in endings {
+            let wire = format!("{visible}{end}");
+            let mut got = String::new();
+            let err = decode_reply(wire.as_bytes(), true, |part| { got.push_str(part); Ok(()) }).unwrap_err();
+            assert!(err.contains(expected), "{err}");
+            assert!(!err.contains("private provider detail"));
+            assert_eq!(got, "ok");
+        }
     }
     #[test]
     fn reply_json() {

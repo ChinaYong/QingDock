@@ -1,5 +1,5 @@
 use crate::core::{Preset, Turn};
-use std::collections::VecDeque;
+use std::{borrow::Cow, collections::VecDeque};
 
 #[derive(Default)]
 pub struct Conversation {
@@ -7,6 +7,7 @@ pub struct Conversation {
     pub draft: String,
     pub text: String,
     pub last: String,
+    last_incomplete: Option<&'static str>,
     history: Vec<Turn>,
 }
 impl Conversation {
@@ -29,6 +30,27 @@ impl Conversation {
         m.extend(self.history.iter().cloned());
         m.push(Turn::new("user", input));
         m
+    }
+    pub fn begin_answer(&mut self) {
+        self.last.clear();
+        self.last_incomplete = None;
+    }
+    pub fn mark_incomplete(&mut self) {
+        let notice = if self.last.trim().is_empty() {
+            "［本次未生成正文］"
+        } else {
+            "［回答未完成，已保留收到的正文］"
+        };
+        self.last_incomplete = Some(notice);
+        self.text.push_str("\n\n");
+        self.text.push_str(notice);
+    }
+    pub fn quick_display(&self) -> Cow<'_, str> {
+        match self.last_incomplete {
+            Some(notice) if self.last.trim().is_empty() => Cow::Borrowed(notice),
+            Some(notice) => Cow::Owned(format!("{}\n\n{notice}", self.last)),
+            None => Cow::Borrowed(&self.last),
+        }
     }
     pub fn received(&mut self, question: String, answer: String) {
         self.history
@@ -92,6 +114,28 @@ impl Recent {
         }
     }
 }
+#[cfg(test)]
+mod incomplete_answer_tests {
+    use super::Conversation;
+
+    #[test]
+    fn incomplete_notice_is_visible_but_not_copied_or_sent_as_chat_history() {
+        let mut conv = Conversation::default();
+        conv.last = "部分正文".into();
+        conv.text = "回答：\n部分正文".into();
+        conv.mark_incomplete();
+        assert!(conv.quick_display().contains("未完成"));
+        assert!(conv.text.contains("未完成"));
+        assert_eq!(conv.last, "部分正文");
+        assert_eq!(conv.request("重试").len(), 1);
+        conv.begin_answer();
+        assert!(conv.quick_display().is_empty());
+        conv.mark_incomplete();
+        assert_eq!(conv.quick_display(), "［本次未生成正文］");
+        assert!(conv.last.is_empty());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
