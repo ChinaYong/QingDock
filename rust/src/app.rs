@@ -3997,7 +3997,12 @@ impl App {
                     self.dismiss();
                     self.switch(View::Home);
                     let a_focused = foreground(a, a_edit, true);
-                    let busy_safe_fallback = a_focused && native::smoke_busy_provider(a, a_edit, self.h, TEXT);
+                    let (busy_safe_fallback, busy_result) = if a_focused {
+                        native::smoke_busy_provider(a, a_edit, self.h, TEXT)
+                    } else {
+                        (false, "fixture focus unavailable".into())
+                    };
+                    Self::record_smoke(format_args!("busy UIA synthetic fallback: {busy_result}"));
                     let selected = a_focused && mouse::smoke_hold(self.h, a).is_ok_and(|_hold| {
                         self.pump_mouse_fixture(2500) && self.selection_input == TEXT
                     });

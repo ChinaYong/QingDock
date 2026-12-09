@@ -1064,22 +1064,25 @@ fn selection_with_lease(
 
 // This exercises real native copying only on a GitHub-hosted test desktop,
 // with a synthetic edit and synthetic clipboard data. It is not a user diagnostic.
-pub fn smoke_busy_provider(source: HWND, edit: HWND, owner: HWND, fixture: &str) -> bool {
+pub fn smoke_busy_provider(source: HWND, edit: HWND, owner: HWND, fixture: &str) -> (bool, String) {
     if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
         || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
     {
-        return true;
+        return (true, "skipped outside hosted fixture".into());
     }
     use windows_sys::Win32::UI::Controls::EM_SETSEL;
     static STALLED: AtomicBool = AtomicBool::new(true);
     let value = wide("轻坞 CI 剪贴板 🦊").into_iter()
         .flat_map(u16::to_le_bytes).collect::<Vec<_>>();
     let capture = |allowed| selection_with_lease(source as usize, owner as usize, allowed, None, &STALLED);
-    let sequence = unsafe {
-        let Ok(_c) = clip(owner) else { return false; };
-        if put_formats(&[(13, value.clone())]).is_err() { return false; }
-        GetClipboardSequenceNumber()
-    };
+    {
+        let Ok(_c) = clip(owner) else { return (false, "fixture clipboard open failed".into()); };
+        if put_formats(&[(13, value.clone())]).is_err() {
+            return (false, "fixture clipboard write failed".into());
+        }
+    }
+    // Closing the clipboard can synthesize locale and alternate text formats.
+    let sequence = unsafe { GetClipboardSequenceNumber() };
     let off = capture(false).is_err_and(|e| e.contains("上次"))
         && unsafe { GetClipboardSequenceNumber() == sequence };
     unsafe { SendMessageW(edit, EM_SETSEL, 0, 0); }
@@ -1094,14 +1097,20 @@ pub fn smoke_busy_provider(source: HWND, edit: HWND, owner: HWND, fixture: &str)
         SetWindowLongPtrW(edit, GWL_STYLE, style);
         blocked
     };
-    let copied = capture(true).as_deref() == Ok(fixture);
+    unsafe { SendMessageW(edit, EM_SETSEL, 0, -1); }
+    let copy_result = capture(true);
+    let copied = copy_result.as_deref() == Ok(fixture);
     let restored = unsafe {
-        let Ok(_c) = clip(owner) else { return false; };
+        let Ok(_c) = clip(owner) else { return (false, "fixture clipboard re-open failed".into()); };
         let restored = read_format(13, 4096, false).is_ok_and(|bytes| bytes.starts_with(&value));
         if restored { EmptyClipboard(); }
         restored
     };
-    off && empty && password_blocked && copied && restored && STALLED.load(Ordering::SeqCst)
+    let lease_held = STALLED.load(Ordering::SeqCst);
+    // The only possible error text here is from this isolated synthetic fixture.
+    let reason = copy_result.err().unwrap_or_default();
+    (off && empty && password_blocked && copied && restored && lease_held,
+     format!("off={off} empty={empty} password={password_blocked} copied={copied} restored={restored} lease={lease_held} copy_error={reason}"))
 }
 
 #[cfg(test)]
