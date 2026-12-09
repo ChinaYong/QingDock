@@ -68,6 +68,18 @@ jobs:
             if ($p.HasExited -or @($result | Where-Object { -not $_.Running }).Count -gt 0) {
               throw 'The tray process was not present for all samples'
             }
+            if (@($result | Where-Object {
+                $null -eq $_.PrivateWorkingSetMiB -or $_.PrivateWorkingSetMiB -le 0 -or
+                $_.PrivateWorkingSetPIDCount -ne $_.PIDCount
+              }).Count -ne 0) {
+              throw 'Private working-set sampling did not cover all active QingDock processes'
+            }
+            $absent = @( & './tools/Measure-Launcher.ps1' -Names 'QingDock-CI-absent-1b594b' -Samples 2 -IntervalSeconds 1 )
+            if ($absent.Count -ne 2 -or @($absent | Where-Object {
+                $_.Running -or $_.PIDCount -ne 0 -or $null -ne $_.PrivateWorkingSetMiB
+              }).Count -ne 0) {
+              throw 'Absent process should not be reported as using zero memory'
+            }
             $result | ConvertTo-Json | Set-Content dist/QingDock-runner-footprint.json
             $result | Format-Table | Out-String | Add-Content $env:GITHUB_STEP_SUMMARY
           } finally {
