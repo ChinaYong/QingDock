@@ -71,6 +71,12 @@ const WORK_MSG: u32 = WM_APP + 11;
 const TRAY_WAKE_MSG: u32 = WM_APP + 15;
 const OUTPUT_TIMER: usize = 27;
 const PICK_VISIBILITY_TIMER: usize = 28;
+const SIDE_TEST_TIMER: usize = 29;
+const SIDE_TEST_MS: u32 = 15_000;
+const SIDE_TEST_READY: &str = "15 秒内切到记事本并长按侧键，本次不读选区。";
+const SIDE_TEST_RECEIVED: &str = "已收到长按，未读选区或剪贴板。";
+const SIDE_TEST_TIMEOUT: &str = "未收到长按。请检查侧键、长按时长和按键冲突。";
+const SIDE_TEST_CANCELED: &str = "已取消侧键测试。";
 const OUTPUT_FRAME_MS: u32 = 33;
 // Bound in-memory conversation growth without silently discarding a transcript.
 const MAX_TRANSCRIPT_BEFORE_SEND: usize = 500_000;
@@ -94,6 +100,7 @@ const NAV_INLINE_OPEN: u16 = 128;
 const NAV_IMPORT: u16 = 129;
 const NAV_CLEAR_INPUT: u16 = 130;
 const NAV_THUMBNAIL: u16 = 131;
+const NAV_SIDE_TEST: u16 = 132;
 const DO: u16 = 120;
 const COPY: u16 = 121;
 const SAVE: u16 = 122;
@@ -115,6 +122,7 @@ enum Event {
     ResultsScrolled,
     PreviewChange,
     PickVisibilityTick,
+    SideTestTick,
     Dropped(Option<HostInput>),
     LauncherPaste(u32),
     AppContext(usize, isize),
@@ -303,6 +311,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         WORK_MSG => Event::Work,
         WM_TIMER if w == OUTPUT_TIMER => Event::OutputFrame,
         WM_TIMER if w == PICK_VISIBILITY_TIMER => Event::PickVisibilityTick,
+        WM_TIMER if w == SIDE_TEST_TIMER => Event::SideTestTick,
         mouse::CAPTURE => Event::MouseCapture(w),
         mouse::RESTORE => Event::MouseReplay(w as u32, l as usize),
         WM_CLOSE => Event::Hide,
@@ -497,6 +506,8 @@ struct App {
     settings: Settings,
     hotkeys: Hotkeys,
     mouse_registration_issue: Option<&'static str>,
+    side_test_until: Option<std::time::Instant>,
+    side_test_notice: Option<&'static str>,
     registry: Registry,
     pins: Pins,
     config: PathBuf,
@@ -742,6 +753,8 @@ impl App {
             settings: Settings::default(),
             hotkeys: Hotkeys::default(),
             mouse_registration_issue: None,
+            side_test_until: None,
+            side_test_notice: None,
             registry: Registry::default(),
             pins: Pins::default(),
             config: dir.join("config.json"),
@@ -1146,6 +1159,7 @@ impl App {
         }
     }
     fn switch(&mut self, v: View) {
+        if v != View::Settings { self.finish_side_test(SIDE_TEST_CANCELED); }
         if self.view != v {
             self.paste_target = None;
             self.invalidate_pick_click();
@@ -1779,6 +1793,8 @@ impl App {
             }
             let management = CreatePopupMenu();
             if !management.is_null() {
+                let side_test = if self.side_test_until.is_some() { "取消侧键测试" } else { "测试侧键长按" };
+                AppendMenuW(management, MF_STRING, NAV_SIDE_TEST as usize, wide(side_test).as_ptr());
                 for (id, name) in [(NAV_PLUGINS, "插件管理"), (NAV_CONFIG_FILE, "编辑 config.json"), (NAV_RELOAD, "重新读取配置文件")] {
                     AppendMenuW(management, MF_STRING, id as usize, wide(name).as_ptr());
                 }
@@ -1945,6 +1961,8 @@ impl App {
         }
     }
     fn refresh_configuration(&mut self, retry_mouse: bool) {
+        self.finish_side_test(SIDE_TEST_CANCELED);
+        self.side_test_notice = None;
         self.index_gen += 1;
         let idx = self.index_gen;
         let b = self.bridge.clone();
@@ -1980,6 +1998,38 @@ impl App {
         self.remember();
         self.render();
     }
+    fn side_test_report(&mut self, notice: &'static str) {
+        self.side_test_notice = Some(notice);
+        if let Some(panel) = &self.settings_panel { panel.show_error(notice); }
+    }
+
+    fn finish_side_test(&mut self, notice: &'static str) {
+        if self.side_test_until.take().is_some() {
+            unsafe { KillTimer(self.h, SIDE_TEST_TIMER); }
+            self.side_test_report(notice);
+        }
+    }
+
+    fn toggle_side_test(&mut self) -> Res<()> {
+        self.graphical_settings()?;
+        if self.side_test_until.is_some() {
+            self.finish_side_test(SIDE_TEST_CANCELED);
+        } else if self.settings.mouse_side_button.eq_ignore_ascii_case("off") {
+            self.side_test_report("当前侧键已关闭。请先保存 Back 或 Forward。");
+        } else if self.mouse_registration_issue.is_some() {
+            self.side_test_report("侧键监听未生效。请检查设置后重新读取配置。");
+        } else if self.capturing {
+            self.side_test_report("仍在读取上一处选区，结束后再测试。");
+        } else if unsafe { SetTimer(self.h, SIDE_TEST_TIMER, SIDE_TEST_MS, None) } == 0 {
+            self.side_test_report("无法启动本次侧键测试。");
+        } else {
+            self.side_test_until = Some(std::time::Instant::now()
+                + std::time::Duration::from_millis(u64::from(SIDE_TEST_MS)));
+            self.side_test_report(SIDE_TEST_READY);
+        }
+        Ok(())
+    }
+
     fn graphical_settings(&mut self) -> Res<()> {
         if self.settings_panel.is_none() {
             let panel = settings_ui::Panel::open(
@@ -1996,6 +2046,9 @@ impl App {
             }
             self.settings_panel = Some(panel);
         }
+        if let (Some(panel), Some(notice)) = (&self.settings_panel, self.side_test_notice) {
+            panel.show_error(notice);
+        }
         self.switch(View::Settings);
         self.reveal();
         Ok(())
@@ -2011,6 +2064,8 @@ impl App {
             changes.commit_with(|| native::save_json(parent, "config.json", &data))
         })?;
         self.settings = draft;
+        self.finish_side_test(SIDE_TEST_CANCELED);
+        self.side_test_notice = None;
         self.settings_panel = None;
         self.switch(View::Home);
         self.refresh_configuration(false);
@@ -2022,6 +2077,8 @@ impl App {
         let result = self.settings_panel.as_mut().and_then(|p| p.take_outcome());
         match result {
             Some(settings_ui::Outcome::Cancel) => {
+                self.finish_side_test(SIDE_TEST_CANCELED);
+                self.side_test_notice = None;
                 self.settings_panel = None;
                 self.switch(View::Home);
             }
@@ -2040,6 +2097,7 @@ impl App {
     }
 
     fn dismiss(&mut self) {
+        self.finish_side_test(SIDE_TEST_CANCELED);
         self.paste_target = None;
         self.invalidate_pick_click();
         self.invalidate_pick_session();
@@ -2907,6 +2965,7 @@ impl App {
             for (id, word) in [
                 (NAV_OPEN_CURRENT, "打开轻坞"),
                 (NAV_SETTINGS, settings),
+                (NAV_SIDE_TEST, if self.side_test_until.is_some() { "取消侧键测试" } else { "测试侧键长按" }),
                 (NAV_CONFIG_FILE, "编辑 config.json"),
                 (NAV_RELOAD, "重新读取配置文件"),
                 (EXIT, "退出轻坞"),
@@ -2946,6 +3005,11 @@ impl App {
             Event::PreviewChange if self.view == View::Home => self.refresh_inline_preview(),
             Event::PreviewChange => {},
             Event::PickVisibilityTick => self.check_pick_visibility(),
+            Event::SideTestTick => {
+                if self.side_test_until.is_some_and(|until| std::time::Instant::now() >= until) {
+                    self.finish_side_test(SIDE_TEST_TIMEOUT);
+                }
+            }
             Event::Dropped(input) if self.view == View::Home => {
                 if let Some(input) = input { self.set_launcher_object(input); self.focus(); }
                 else { self.status("不支持该拖放，或一次选择的文件过多。"); }
@@ -2989,6 +3053,15 @@ impl App {
                 self.capture()
             }
             Event::MouseCapture(target) => {
+                if let Some(until) = self.side_test_until {
+                    if std::time::Instant::now() >= until {
+                        self.finish_side_test(SIDE_TEST_TIMEOUT);
+                    } else if target != 0 && unsafe { GetForegroundWindow() as usize } == target {
+                        self.finish_side_test(SIDE_TEST_RECEIVED);
+                    }
+                    // Gesture-only test: skip all selection/clipboard/translation paths.
+                    return Ok(());
+                }
                 let mut point = POINT { x: 0, y: 0 };
                 let anchor = (unsafe { GetCursorPos(&mut point) } != 0).then_some((point.x, point.y));
                 self.capture_from(target, anchor);
@@ -3038,6 +3111,7 @@ impl App {
                 (NAV_LOG, 0) => self.switch(View::Log),
                 (NAV_PLUGINS, 0) => self.switch(View::Plugins),
                 (NAV_SETTINGS, 0) => self.graphical_settings()?,
+                (NAV_SIDE_TEST, 0) => self.toggle_side_test()?,
                 (NAV_CONFIG_FILE, 0) => self.open_config()?,
                 (NAV_RELOAD, 0) => self.reload(true),
                 (COPY, 0) if self.view == View::Plugins => {
@@ -3958,6 +4032,36 @@ impl App {
         }
     }
 
+    fn exercise_gesture_test(&mut self, source: HWND, edit: HWND) -> bool {
+        use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
+        let start = |app: &mut Self| app.event(Event::Command(NAV_SIDE_TEST, 0)).is_ok()
+            && app.side_test_notice == Some(SIDE_TEST_READY) && app.side_test_until.is_some();
+        let cancel = start(self) && self.event(Event::Command(NAV_SIDE_TEST, 0)).is_ok()
+            && self.side_test_notice == Some(SIDE_TEST_CANCELED) && self.side_test_until.is_none();
+        let timeout = start(self) && {
+            self.side_test_until = Some(std::time::Instant::now());
+            self.event(Event::SideTestTick).is_ok()
+                && self.side_test_notice == Some(SIDE_TEST_TIMEOUT) && self.side_test_until.is_none()
+        };
+        let received = start(self) && unsafe {
+            ShowWindow(source, SW_SHOW);
+            SetForegroundWindow(source);
+            SetFocus(edit);
+            let before = GetClipboardSequenceNumber();
+            let ok = GetForegroundWindow() == source && mouse::smoke_hold(self.h, source).is_ok_and(|_hold| {
+                self.pump_paste_test(2500, |app| app.side_test_until.is_none())
+                    && self.side_test_notice == Some(SIDE_TEST_RECEIVED)
+                    && self.view == View::Settings && !self.capturing && !self.queued_translation
+            });
+            ok && GetForegroundWindow() == source && GetClipboardSequenceNumber() == before
+        };
+        self.finish_side_test(SIDE_TEST_CANCELED);
+        self.side_test_notice = None;
+        self.settings_panel = None;
+        Self::record_smoke(format_args!("side-button gesture-only test: cancel={cancel} timeout={timeout} received_no_capture={received}"));
+        cancel && timeout && received
+    }
+
     fn exercise_side_button_selection(&mut self) -> bool {
         const TEXT: &str = "QingDock 选中文本 🦊";
         unsafe fn fixture(text: &str) -> Option<(HWND, HWND)> {
@@ -3994,6 +4098,7 @@ impl App {
         let result = unsafe {
             if let Some((a, a_edit)) = fixture(TEXT) {
                 let result = if let Some((b, b_edit)) = fixture("No selected text in this window") {
+                    let gesture_only = self.exercise_gesture_test(a, a_edit);
                     self.dismiss();
                     self.switch(View::Home);
                     let a_focused = foreground(a, a_edit, true);
@@ -4041,7 +4146,7 @@ impl App {
                         "side-button native pump: sourceA={a_focused} sourceB={b_focused} selected={selected} empty={empty} stale_rejected={stale} escape_returns={dismiss_returns} main_reopens_home={launcher_home} no_focus_steal={no_steal} busy_safe_fallback={busy_safe_fallback}"
                     ));
                     DestroyWindow(b);
-                    selected && empty && stale && dismiss_returns && launcher_home && no_steal && busy_safe_fallback
+                    selected && empty && stale && dismiss_returns && launcher_home && no_steal && busy_safe_fallback && gesture_only
                 } else {
                     false
                 };
