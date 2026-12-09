@@ -136,7 +136,7 @@ enum Event {
     Hot(usize, isize),
     TaskbarCreated,
     Reopen,
-    MouseCapture(usize),
+    MouseCapture(usize, Option<(i32, i32)>),
     MouseReplay(u32, usize),
     Command(u16, u16),
     Hide,
@@ -332,7 +332,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         WM_TIMER if w == OUTPUT_TIMER => Event::OutputFrame,
         WM_TIMER if w == PICK_VISIBILITY_TIMER => Event::PickVisibilityTick,
         WM_TIMER if w == SIDE_TEST_TIMER => Event::SideTestTick,
-        mouse::CAPTURE => Event::MouseCapture(w),
+        mouse::CAPTURE => Event::MouseCapture(w, mouse::decode_capture_point(l)),
         mouse::RESTORE => Event::MouseReplay(w as u32, l as usize),
         WM_CLOSE => Event::Hide,
         WM_DESTROY => {
@@ -447,8 +447,8 @@ enum Worker {
     LocalFileRevealed(Res<()>),
     ObjectCopied(Option<u64>, Res<()>),
     LauncherPaste(Option<LauncherClipboard>),
-    Selected(usize, Res<String>),
-    SelectedObject(usize, Box<HostInput>),
+    Selected(usize, Option<(i32, i32)>, Res<String>),
+    SelectedObject(usize, Option<(i32, i32)>, Box<HostInput>),
     IndexReady(u64, Vec<IndexedApp>),
     Chunk(u64, String),
     Done(u64, Res<String>),
@@ -517,6 +517,7 @@ struct App {
     settings_panel: Option<settings_ui::Panel>,
     main_placement: Option<WINDOWPLACEMENT>,
     panel_reanchor: bool,
+    panel_trigger_anchor: Option<(i32, i32)>,
     panel_fallback_source: usize,
     panel_input_visible: bool,
     selection_input: String,
@@ -769,6 +770,7 @@ impl App {
             settings_panel: None,
             main_placement: None,
             panel_reanchor: false,
+            panel_trigger_anchor: None,
             panel_fallback_source: 0,
             panel_input_visible: false,
             selection_input: String::new(),
@@ -1110,12 +1112,19 @@ impl App {
                 let style = GetWindowLongW(self.h, GWL_STYLE) as u32;
                 SetWindowLongW(self.h, GWL_STYLE, ((style & !WS_OVERLAPPEDWINDOW) | WS_POPUP | WS_BORDER) as i32);
             }
-            let cursor = reanchor && GetCursorPos(&mut point) != 0;
+            let cursor = if reanchor {
+                if let Some((x, y)) = self.panel_trigger_anchor.take() {
+                    point = POINT { x, y };
+                    true
+                } else {
+                    GetCursorPos(&mut point) != 0
+                }
+            } else { false };
             let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
             let work = monitor_work(monitor);
             if cursor {
-                point.x += 12;
-                point.y += 14;
+                point.x = point.x.saturating_add(12);
+                point.y = point.y.saturating_add(14);
             }
             let dpi = GetDpiForWindow(self.h).max(96) as i32;
             let width = 336 * dpi / 96;
@@ -1123,7 +1132,8 @@ impl App {
             let height = (111 + rows * 34
                 + if self.panel_input_visible || !self.selection_input.trim().is_empty() { 46 } else { 0 }
                 + if self.translation.is_empty() { 0 } else { 68 }) * dpi / 96;
-            let wanted = RECT { left: point.x, top: point.y, right: point.x + width, bottom: point.y + height };
+            let wanted = RECT { left: point.x, top: point.y,
+                right: point.x.saturating_add(width), bottom: point.y.saturating_add(height) };
             let (x, y, w, h) = fit_rect(wanted, work);
             if entering || (x, y, x + w, y + h) != (current.left, current.top, current.right, current.bottom) {
                 SetWindowPos(self.h, null_mut(), x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED);
@@ -2276,16 +2286,16 @@ impl App {
             let selected = match crate::explorer_selection::capture(source as HWND) {
                 ExplorerFiles::Files(paths) => {
                     match HostInput::files(paths) {
-                        Ok(input) => Worker::SelectedObject(source, Box::new(input)),
-                        Err(_) => Worker::Selected(source, Err("无法接收这个文件选区。".into())),
+                        Ok(input) => Worker::SelectedObject(source, mouse_anchor, Box::new(input)),
+                        Err(_) => Worker::Selected(source, mouse_anchor, Err("无法接收这个文件选区。".into())),
                     }
                 }
-                ExplorerFiles::NoFiles => Worker::Selected(source, Ok(String::new())),
+                ExplorerFiles::NoFiles => Worker::Selected(source, mouse_anchor, Ok(String::new())),
                 ExplorerFiles::Unavailable => Worker::Selected(
-                    source, native::selection(source, b.hwnd, false, mouse_anchor),
+                    source, mouse_anchor, native::selection(source, b.hwnd, false, mouse_anchor),
                 ),
                 ExplorerFiles::NotExplorer => Worker::Selected(
-                    source, native::selection(source, b.hwnd, fallback, mouse_anchor),
+                    source, mouse_anchor, native::selection(source, b.hwnd, fallback, mouse_anchor),
                 ),
             };
             b.send(selected);
@@ -2295,9 +2305,9 @@ impl App {
         }
     }
     fn capture_done(&mut self, result: Res<String>) {
-        self.finish_capture(result, HostInput::None);
+        self.finish_capture(result, HostInput::None, None);
     }
-    fn finish_capture(&mut self, result: Res<String>, object: HostInput) {
+    fn finish_capture(&mut self, result: Res<String>, object: HostInput, anchor: Option<(i32, i32)>) {
         self.invalidate_pick_session();
         self.paste_target = None;
         self.capturing = false;
@@ -2315,6 +2325,7 @@ impl App {
         self.remember();
         self.view = View::Pick;
         self.panel_reanchor = true;
+        self.panel_trigger_anchor = anchor;
         self.panel_input_visible = false;
         self.translation.clear();
         self.selection_object = object;
@@ -2339,7 +2350,7 @@ impl App {
         self.run_queued_translation();
     }
     fn capture_done_object(&mut self, input: HostInput) {
-        self.finish_capture(Ok(String::new()), input);
+        self.finish_capture(Ok(String::new()), input, None);
     }
     fn edited_selection(&mut self) {
         let v = get(self.edit).replace("\r\n", "\n");
@@ -2776,22 +2787,22 @@ impl App {
                     }
                 }
                 Worker::LauncherPaste(result) => self.finish_launcher_paste(result),
-                Worker::Selected(source, result) => {
+                Worker::Selected(source, anchor, result) => {
                     // A result racing a focus change must not open the panel or
                     // make a later explicit close return to the wrong program.
                     if unsafe { GetForegroundWindow() } as usize == source {
                         let origin = (source != self.h as usize).then(|| PickOrigin::read(source as HWND)).flatten();
-                        self.capture_done(result);
+                        self.finish_capture(result, HostInput::None, anchor);
                         self.pick_origin = origin;
                     } else {
                         self.capturing = false;
                     }
                 }
-                Worker::SelectedObject(source, input) => {
+                Worker::SelectedObject(source, anchor, input) => {
                     self.capturing = false;
                     if unsafe { GetForegroundWindow() } as usize == source {
                         let origin = (source != self.h as usize).then(|| PickOrigin::read(source as HWND)).flatten();
-                        self.capture_done_object(*input);
+                        self.finish_capture(Ok(String::new()), *input, anchor);
                         self.pick_origin = origin;
                     }
                 }
@@ -3148,7 +3159,7 @@ impl App {
             Event::Hot(id, combo) if self.hotkeys.action(id, combo) == Some(1) => {
                 self.capture()
             }
-            Event::MouseCapture(target) => {
+            Event::MouseCapture(target, anchor) => {
                 if let Some(until) = self.side_test_until {
                     if std::time::Instant::now() >= until {
                         self.finish_side_test(SIDE_TEST_TIMEOUT);
@@ -3158,8 +3169,10 @@ impl App {
                     // Gesture-only test: skip all selection/clipboard/translation paths.
                     return Ok(());
                 }
-                let mut point = POINT { x: 0, y: 0 };
-                let anchor = (unsafe { GetCursorPos(&mut point) } != 0).then_some((point.x, point.y));
+                let anchor = anchor.or_else(|| {
+                    let mut point = POINT { x: 0, y: 0 };
+                    (unsafe { GetCursorPos(&mut point) } != 0).then_some((point.x, point.y))
+                });
                 self.capture_from(target, anchor);
             }
             Event::MouseReplay(button, target) => mouse::replay(button, target),
@@ -4362,9 +4375,22 @@ impl App {
                         (false, "fixture focus unavailable".into())
                     };
                     Self::record_smoke(format_args!("busy UIA synthetic fallback: {busy_result}"));
-                    let selected = a_focused && mouse::smoke_hold(self.h, a).is_ok_and(|_hold| {
+                    let mut edit_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                    let have_geometry = GetWindowRect(a_edit, &mut edit_rect) != 0;
+                    let trigger = (edit_rect.left + 31, edit_rect.top + 10);
+                    let selected = a_focused && mouse::smoke_hold_at(self.h, a, Some(trigger)).is_ok_and(|_hold| {
                         self.pump_mouse_fixture(2500) && self.selection_input == TEXT
                     });
+                    let anchored = usize::BITS != 64 || have_geometry && selected && {
+                        let mut frame: RECT = std::mem::zeroed();
+                        let anchor = POINT { x: trigger.0, y: trigger.1 };
+                        GetWindowRect(self.h, &mut frame) != 0
+                            && monitor_work(MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST)).is_some_and(|work| {
+                                let expected_x = fit_axis(trigger.0 + 12, frame.right - frame.left, work.left, work.right).0;
+                                let expected_y = fit_axis(trigger.1 + 14, frame.bottom - frame.top, work.top, work.bottom).0;
+                                (frame.left, frame.top) == (expected_x, expected_y)
+                            })
+                    };
                     let dismiss_returns = selected && if GetForegroundWindow() == self.h {
                         let mut escape: MSG = std::mem::zeroed();
                         escape.hwnd = self.list;
@@ -4397,10 +4423,10 @@ impl App {
                             && self.view == View::Home && !self.capturing
                     });
                     Self::record_smoke(format_args!(
-                        "side-button native pump: sourceA={a_focused} sourceB={b_focused} selected={selected} empty={empty} stale_rejected={stale} escape_returns={dismiss_returns} main_reopens_home={launcher_home} no_focus_steal={no_steal} busy_safe_fallback={busy_safe_fallback}"
+                        "side-button native pump: sourceA={a_focused} sourceB={b_focused} selected={selected} at_trigger={anchored} empty={empty} stale_rejected={stale} escape_returns={dismiss_returns} main_reopens_home={launcher_home} no_focus_steal={no_steal} busy_safe_fallback={busy_safe_fallback}"
                     ));
                     DestroyWindow(b);
-                    selected && empty && stale && dismiss_returns && launcher_home && no_steal && busy_safe_fallback && gesture_only
+                    selected && anchored && empty && stale && dismiss_returns && launcher_home && no_steal && busy_safe_fallback && gesture_only
                 } else {
                     false
                 };

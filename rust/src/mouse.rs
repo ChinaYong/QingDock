@@ -37,6 +37,7 @@ struct State {
     tap_target: usize,
     tap_hover: usize,
     tap_point: (i32, i32),
+    fixture_point: Option<(i32, i32)>,
     pending_until: Option<u64>,
 }
 struct Listener {
@@ -112,7 +113,7 @@ fn start_listener(
     owner: HWND,
     button: u32,
     ms: u32,
-    fixture_target: Option<usize>,
+    fixture: Option<(usize, Option<(i32, i32)>)>,
 ) -> Result<Listener, &'static str> {
     let owner = owner as usize;
     let stop = Arc::new(AtomicBool::new(false));
@@ -124,14 +125,14 @@ fn start_listener(
             // A low-level hook is delivered to the thread that installed it.
             // Keep that thread pumping even when our launcher is busy or modal.
             PeekMessageW(&mut message, null_mut(), 0, 0, PM_NOREMOVE);
-            let hook = if fixture_target.is_none() {
+            let hook = if fixture.is_none() {
                 SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), GetModuleHandleW(null()), 0)
             } else {
                 // The native smoke fixture runs the actual hold timer and event
                 // route without installing a global hook or injecting mouse input.
                 null_mut()
             };
-            if hook.is_null() && fixture_target.is_none() {
+            if hook.is_null() && fixture.is_none() {
                 let _ = ready.send(None);
                 return;
             }
@@ -146,9 +147,10 @@ fn start_listener(
                 tap_target: 0,
                 tap_hover: 0,
                 tap_point: (0, 0),
+                fixture_point: fixture.and_then(|(_, point)| point),
                 pending_until: None,
             };
-            if let Some(target) = fixture_target {
+            if let Some((target, _)) = fixture {
                 state.hold.down(0);
                 state.tap_target = target;
                 if !arm_timer(&mut state, ms) {
@@ -191,7 +193,10 @@ pub struct SmokeHold {
     _listener: Listener,
 }
 pub fn smoke_hold(owner: HWND, source: HWND) -> Result<SmokeHold, &'static str> {
-    start_listener(owner, XBUTTON1 as u32, 230, Some(source as usize))
+    smoke_hold_at(owner, source, None)
+}
+pub fn smoke_hold_at(owner: HWND, source: HWND, point: Option<(i32, i32)>) -> Result<SmokeHold, &'static str> {
+    start_listener(owner, XBUTTON1 as u32, 230, Some((source as usize, point)))
         .map(|listener| SmokeHold { _listener: listener })
 }
 
@@ -231,9 +236,25 @@ fn primary_button_pressed() -> bool {
 fn matching_foreground(target: usize) -> bool {
     target != 0 && unsafe { GetForegroundWindow() as usize == target }
 }
+// Pass coordinates by value. LPARAM is wide enough for two signed screen
+// coordinates on the packaged x64 build; 32-bit builds use the dispatch point.
+fn encode_point((x, y): (i32, i32)) -> LPARAM {
+    (((y as u32 as u64) << 32) | x as u32 as u64) as LPARAM
+}
+
+pub fn decode_capture_point(payload: LPARAM) -> Option<(i32, i32)> {
+    if usize::BITS != 64 { return None; }
+    let bits = payload as u64;
+    Some((bits as u32 as i32, (bits >> 32) as u32 as i32))
+}
+
 fn post_capture(s: &State) {
     if !s.stop.load(Ordering::Acquire) && matching_foreground(s.tap_target) {
-        unsafe { PostMessageW(s.owner, CAPTURE, s.tap_target, 0); }
+        let anchor = s.fixture_point.unwrap_or_else(|| unsafe {
+            let mut point = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut point) != 0 { (point.x, point.y) } else { s.tap_point }
+        });
+        unsafe { PostMessageW(s.owner, CAPTURE, s.tap_target, encode_point(anchor)); }
     }
 }
 fn on_timer(timer: usize) {
@@ -385,7 +406,14 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 
 #[cfg(test)]
 mod tests {
-    use super::{deferred_release, Deferred, HookSpec};
+    use super::{decode_capture_point, deferred_release, encode_point, Deferred, HookSpec};
+
+    #[test]
+    fn capture_message_preserves_signed_virtual_desktop_coordinates() {
+        for point in [(0, 0), (-1920, -40), (40000, -45000)] {
+            assert_eq!(decode_capture_point(encode_point(point)), (usize::BITS == 64).then_some(point));
+        }
+    }
 
     #[test]
     fn equivalent_side_key_settings_share_the_same_listener_spec() {
