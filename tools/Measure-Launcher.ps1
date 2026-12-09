@@ -6,34 +6,74 @@ param(
   [ValidateRange(2, 60)][int] $Samples = 6,
   [ValidateRange(1, 15)][int] $IntervalSeconds = 2
 )
-$started = [System.Diagnostics.Stopwatch]::StartNew()
 $measurements = [System.Collections.Generic.List[object]]::new()
+
+# Compile once outside the sampling window; this type isn't loaded by QingDock itself.
+$canReadPrivateWorkingSet = $false
+try {
+  if (-not ('QingDockMeasurement.Memory' -as [type])) {
+    Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+namespace QingDockMeasurement {
+    public static class Memory {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct CountersEx2 {
+            public uint Size;
+            public uint PageFaultCount;
+            public UIntPtr PeakWorkingSet, WorkingSet;
+            public UIntPtr PeakPagedPool, PagedPool, PeakNonPagedPool, NonPagedPool;
+            public UIntPtr Commit, PeakCommit, PrivateCommit, PrivateWorkingSet;
+            public ulong SharedCommit;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(uint access, bool inheritHandle, int processId);
+        [DllImport("kernel32.dll")]
+        private static extern bool CloseHandle(IntPtr process);
+        [DllImport("psapi.dll", SetLastError = true)]
+        private static extern bool GetProcessMemoryInfo(IntPtr process, ref CountersEx2 counters, uint size);
+
+        public static ulong? PrivateWorkingSetBytes(int pid) {
+            const uint QueryLimitedInformation = 0x1000;
+            IntPtr process = OpenProcess(QueryLimitedInformation, false, pid);
+            if (process == IntPtr.Zero) return null;
+            try {
+                var counters = new CountersEx2();
+                counters.Size = (uint)Marshal.SizeOf(typeof(CountersEx2));
+                if (!GetProcessMemoryInfo(process, ref counters, counters.Size) ||
+                    counters.PrivateWorkingSet.ToUInt64() > counters.WorkingSet.ToUInt64()) return null;
+                return counters.PrivateWorkingSet.ToUInt64();
+            } finally {
+                CloseHandle(process);
+            }
+        }
+    }
+}
+'@
+  }
+  $canReadPrivateWorkingSet = $true
+} catch {
+  # Older systems or policy can make the counter unavailable. Never convert that to zero.
+}
 
 function Get-PrivateWorkingSet {
   param([System.Diagnostics.Process[]] $Instances)
-  # The provider has invariant property names, unlike Get-Counter path labels.
-  # Join by PID rather than perfmon instance names such as app, app#1.
-  $filter = ($Instances | ForEach-Object { 'IDProcess = ' + [int] $_.Id }) -join ' OR '
-  $privateByPid = @{}
-  try {
-    foreach ($row in @(Get-CimInstance -ClassName Win32_PerfRawData_PerfProc_Process -Filter $filter -OperationTimeoutSec 2 -ErrorAction Stop)) {
-      $counter = $row.CimInstanceProperties['WorkingSetPrivate']
-      if ($null -ne $counter -and $null -ne $counter.Value) {
-        $privateByPid[[int] $row.IDProcess] = [double] $counter.Value
-      }
+  $total = [double] 0
+  $found = 0
+  if ($canReadPrivateWorkingSet) {
+    foreach ($p in $Instances) {
+      $bytes = [QingDockMeasurement.Memory]::PrivateWorkingSetBytes($p.Id)
+      if ($null -ne $bytes) { $found++; $total += $bytes }
     }
-  } catch {
-    # A missing/disabled performance provider must not turn into a zero-MiB sample.
-    $privateByPid.Clear()
   }
-  $found = @($Instances | Where-Object { $privateByPid.ContainsKey([int] $_.Id) })
-  $mib = if ($found.Count -eq $Instances.Count -and $found.Count -gt 0) {
-    $total = [double] 0
-    foreach ($p in $found) { $total += $privateByPid[[int] $p.Id] }
+  $mib = if ($found -eq $Instances.Count -and $found -gt 0) {
     [math]::Round($total / 1MB, 2)
   } else { $null }
-  [pscustomobject]@{ MiB = $mib; PIDCount = $found.Count }
+  [pscustomobject]@{ MiB = $mib; PIDCount = $found }
 }
+$started = [System.Diagnostics.Stopwatch]::StartNew()
 1..$Samples | ForEach-Object {
   $sample = $_
   foreach ($name in $Names) {

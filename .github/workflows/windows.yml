@@ -72,6 +72,7 @@ jobs:
                 $null -eq $_.PrivateWorkingSetMiB -or $_.PrivateWorkingSetMiB -le 0 -or
                 $_.PrivateWorkingSetPIDCount -ne $_.PIDCount
               }).Count -ne 0) {
+              $result | Format-Table | Out-String | Write-Host
               throw 'Private working-set sampling did not cover all active QingDock processes'
             }
             $absent = @( & './tools/Measure-Launcher.ps1' -Names 'QingDock-CI-absent-1b594b' -Samples 2 -IntervalSeconds 1 )
