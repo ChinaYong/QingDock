@@ -454,6 +454,11 @@ impl PickOrigin {
     }
 }
 
+struct SelectionRead {
+    origin: PickOrigin,
+    discard: bool,
+}
+
 struct PasteTarget {
     selection: (u32, u32),
     editor: Option<String>,
@@ -557,7 +562,7 @@ struct App {
     bridge: Bridge,
     busy: Option<Active>,
     next: u64,
-    capturing: bool,
+    selection_read: Option<SelectionRead>,
     queued_translation: bool,
     output_pending: bool,
     quit: bool,
@@ -813,7 +818,7 @@ impl App {
             },
             busy: None,
             next: 0,
-            capturing: false,
+            selection_read: None,
             queued_translation: false,
             output_pending: false,
             quit: false,
@@ -1210,6 +1215,7 @@ impl App {
         }
     }
     fn switch(&mut self, v: View) {
+        self.discard_selection_read();
         if v != View::Settings { self.finish_side_test(SIDE_TEST_CANCELED); }
         if self.view != v {
             self.paste_target = None;
@@ -2151,7 +2157,7 @@ impl App {
             self.side_test_report("当前侧键已关闭。请先保存 Back 或 Forward。");
         } else if self.mouse_registration_issue.is_some() {
             self.side_test_report("侧键监听未生效。请检查设置后重新读取配置。");
-        } else if self.capturing {
+        } else if self.selection_read.is_some() {
             self.side_test_report("仍在读取上一处选区，结束后再测试。");
         } else if unsafe { SetTimer(self.h, SIDE_TEST_TIMER, SIDE_TEST_MS, None) } == 0 {
             self.side_test_report("无法启动本次侧键测试。");
@@ -2231,6 +2237,7 @@ impl App {
     }
 
     fn dismiss(&mut self) {
+        self.discard_selection_read();
         self.finish_side_test(SIDE_TEST_CANCELED);
         self.paste_target = None;
         self.invalidate_pick_click();
@@ -2253,6 +2260,7 @@ impl App {
     }
 
     fn reveal_launcher(&mut self) {
+        self.discard_selection_read();
         // The primary entry opens the launcher, not a previously captured
         // selection. Settings and full conversation still recall their own page.
         if self.view == View::Pick { self.switch(View::Home); }
@@ -2275,6 +2283,11 @@ impl App {
     }
 
     fn external_focus_changed(&mut self) {
+        if self.selection_read.as_ref().is_some_and(|read|
+            unsafe { GetForegroundWindow() } as usize != read.origin.window)
+        {
+            self.discard_selection_read();
+        }
         if !self.view.dismiss_on_external_focus() {
             return;
         }
@@ -2313,11 +2326,24 @@ impl App {
         let source = unsafe { GetForegroundWindow() } as usize;
         self.capture_from(source, None);
     }
+    fn discard_selection_read(&mut self) {
+        // A UIA/clipboard call already in progress may still need to finish
+        // safely. Keep its single-flight slot occupied until its reply arrives.
+        if let Some(pending) = &mut self.selection_read { pending.discard = true; }
+    }
+    fn capture_origin_for_reply(&mut self, source: usize) -> Option<PickOrigin> {
+        if self.selection_read.as_ref()?.origin.window != source { return None; }
+        let pending = self.selection_read.take()?;
+        (!pending.discard
+            && unsafe { GetForegroundWindow() } as usize == source
+            && pending.origin.target().is_some()).then_some(pending.origin)
+    }
     fn capture_from(&mut self, source: usize, mouse_anchor: Option<(i32, i32)>) {
-        if self.capturing || source == 0 || unsafe { GetForegroundWindow() } as usize != source {
+        if self.selection_read.is_some() || source == 0 || unsafe { GetForegroundWindow() } as usize != source {
             return;
         }
-        self.capturing = true;
+        let Some(origin) = PickOrigin::read(source as HWND) else { return; };
+        self.selection_read = Some(SelectionRead { origin, discard: false });
         let b = self.bridge.clone();
         let fallback = self.settings.clipboard_fallback;
         if thread::Builder::new().name("qingdock-selection".into()).spawn(move || {
@@ -2339,7 +2365,7 @@ impl App {
             };
             b.send(selected);
         }).is_err() {
-            self.capturing = false;
+            self.selection_read = None;
             self.status("无法开始读取选区。");
         }
     }
@@ -2349,7 +2375,7 @@ impl App {
     fn finish_capture(&mut self, result: Res<String>, object: HostInput, anchor: Option<(i32, i32)>) {
         self.invalidate_pick_session();
         self.paste_target = None;
-        self.capturing = false;
+        self.discard_selection_read();
         if self
             .busy
             .as_ref()
@@ -2827,22 +2853,15 @@ impl App {
                 }
                 Worker::LauncherPaste(result) => self.finish_launcher_paste(result),
                 Worker::Selected(source, anchor, result) => {
-                    // A result racing a focus change must not open the panel or
-                    // make a later explicit close return to the wrong program.
-                    if unsafe { GetForegroundWindow() } as usize == source {
-                        let origin = (source != self.h as usize).then(|| PickOrigin::read(source as HWND)).flatten();
+                    if let Some(origin) = self.capture_origin_for_reply(source) {
                         self.finish_capture(result, HostInput::None, anchor);
-                        self.pick_origin = origin;
-                    } else {
-                        self.capturing = false;
+                        self.pick_origin = (source != self.h as usize).then_some(origin);
                     }
                 }
                 Worker::SelectedObject(source, anchor, input) => {
-                    self.capturing = false;
-                    if unsafe { GetForegroundWindow() } as usize == source {
-                        let origin = (source != self.h as usize).then(|| PickOrigin::read(source as HWND)).flatten();
+                    if let Some(origin) = self.capture_origin_for_reply(source) {
                         self.finish_capture(Ok(String::new()), *input, anchor);
-                        self.pick_origin = origin;
+                        self.pick_origin = (source != self.h as usize).then_some(origin);
                     }
                 }
                 Worker::IndexReady(i, apps) if i == self.index_gen => {
@@ -4424,7 +4443,7 @@ impl App {
                 }
                 // No manually calling capture_done and no hotkey to unblock it.
                 self.dispatch_native_message(&message);
-                if self.view == View::Pick && !self.capturing && IsWindowVisible(self.h) != 0 {
+                if self.view == View::Pick && self.selection_read.is_none() && IsWindowVisible(self.h) != 0 {
                     break true;
                 }
             };
@@ -4452,7 +4471,7 @@ impl App {
             let ok = GetForegroundWindow() == source && mouse::smoke_hold(self.h, source).is_ok_and(|_hold| {
                 self.pump_paste_test(2500, |app| app.side_test_until.is_none())
                     && self.side_test_notice == Some(SIDE_TEST_RECEIVED)
-                    && self.view == View::Settings && !self.capturing && !self.queued_translation
+                    && self.view == View::Settings && self.selection_read.is_none() && !self.queued_translation
             });
             ok && GetForegroundWindow() == source && GetClipboardSequenceNumber() == before
         };
@@ -4554,13 +4573,41 @@ impl App {
                     self.switch(View::Home);
                     let stale = foreground(a, a_edit, true) && mouse::smoke_hold(self.h, a).is_ok_and(|_hold| {
                         foreground(b, b_edit, false) && !self.pump_mouse_fixture(500)
-                            && self.view == View::Home && !self.capturing
+                            && self.view == View::Home && self.selection_read.is_none()
                     });
+                    let late = |app: &mut Self, object| {
+                        if !foreground(a, a_edit, true) { return false; }
+                        let Some(origin) = PickOrigin::read(a) else { return false; };
+                        app.selection_read = Some(SelectionRead { origin, discard: false });
+                        app.launcher_hotkey();
+                        let reopened = app.view == View::Home && IsWindowVisible(app.h) != 0
+                            && app.selection_read.as_ref().is_some_and(|pending| pending.discard);
+                        let returned = foreground(a, a_edit, true);
+                        let before = app.selection_input.clone();
+                        let reply = if object {
+                            let Ok(input) = HostInput::files([PathBuf::from(r"C:\fixture\sample.txt")].into()) else { return false; };
+                            Worker::SelectedObject(a as usize, None, Box::new(input))
+                        } else {
+                            Worker::Selected(a as usize, None, Ok(TEXT.into()))
+                        };
+                        app.bridge.send(reply);
+                        app.workers();
+                        let ignored = app.view == View::Home && app.selection_read.is_none()
+                            && app.selection_input == before && app.pick_origin.is_none()
+                            && !app.queued_translation && GetForegroundWindow() == a;
+                        app.dismiss();
+                        reopened && returned && ignored
+                    };
+                    let late_text = late(self, false);
+                    let late_files = late(self, true);
+                    Self::record_smoke(format_args!(
+                        "late selection after returning to search: text={late_text} files={late_files}"
+                    ));
                     Self::record_smoke(format_args!(
                         "side-button native pump: sourceA={a_focused} sourceB={b_focused} selected={selected} at_trigger={anchored} empty={empty} stale_rejected={stale} escape_returns={dismiss_returns} main_reopens_home={launcher_home} no_focus_steal={no_steal} busy_safe_fallback={busy_safe_fallback}"
                     ));
                     DestroyWindow(b);
-                    selected && anchored && empty && stale && dismiss_returns && launcher_home && no_steal && busy_safe_fallback && gesture_only
+                    selected && anchored && empty && stale && dismiss_returns && launcher_home && no_steal && busy_safe_fallback && gesture_only && late_text && late_files
                 } else {
                     false
                 };
