@@ -4,6 +4,7 @@ use crate::core::{Provider, Res};
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::TcpListener,
+    sync::{Arc, atomic::{AtomicU8, Ordering}},
     thread,
     time::{Duration, Instant},
 };
@@ -13,7 +14,85 @@ pub const CONTINUED: &str = "请继续。";
 pub const FIRST: &str = "完整答案第一段。\n\n最后一行要能检查。";
 pub const SECOND: &str = "已在原会话续答。";
 
-pub fn loopback() -> Res<(Provider, thread::JoinHandle<Res<()>>)> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientTrace {
+    pub stage: &'static str,
+    pub os_error: Option<i32>,
+}
+
+pub fn client_trace(label: &str) -> ClientTrace {
+    let label = label.trim();
+    let os_error = label.rsplit_once("(os error ").and_then(|(_, suffix)| suffix.strip_suffix(')'))
+        .and_then(|n| n.parse::<i32>().ok());
+    let stage = if label.starts_with("完成") { "done" }
+        else if label.starts_with("连接 ") { "pending" }
+        else if label.starts_with("无法读取 Windows 凭据") { "credentials" }
+        else if label.starts_with("无法初始化 HTTP") { "initialize" }
+        else if label.starts_with("无法配置超时") { "configure" }
+        else if label.starts_with("无法连接模型") { "connect" }
+        else if label.starts_with("无法创建请求") { "request" }
+        else if label.starts_with("无法禁用 HTTP 重定向及 Cookie") { "headers_setup" }
+        else if label.starts_with("模型请求发送失败") { "send" }
+        else if label.starts_with("没有收到模型响应") { "receive_headers" }
+        else if label.starts_with("无法读取 HTTP 状态") || label.starts_with("模型返回 HTTP ") { "http_status" }
+        else if label.starts_with("连接提前关闭") || label.starts_with("连接在模型生成正文前关闭") { "early_close" }
+        else if label.starts_with("流式响应格式不匹配") || label.starts_with("不是兼容的 JSON 响应")
+            || label.starts_with("接口返回无效 UTF-8") { "decode" }
+        else if label.starts_with("模型没有返回可显示的文本") { "no_text" }
+        else if label.starts_with("已取消") { "cancel" }
+        else if os_error.is_some() { "body_io" }
+        else { "other" };
+    ClientTrace { stage, os_error }
+}
+
+#[derive(Debug)]
+pub struct ServerTrace {
+    pub stage: &'static str,
+    pub state: &'static str,
+    pub os_error: Option<i32>,
+}
+struct Failure {
+    state: &'static str,
+    os_error: Option<i32>,
+}
+fn fail(state: &'static str) -> Failure { Failure { state, os_error: None } }
+fn io_fail(state: &'static str, error: io::Error) -> Failure {
+    Failure { state, os_error: error.raw_os_error() }
+}
+
+pub struct LoopbackProbe {
+    stage: Arc<AtomicU8>,
+    worker: thread::JoinHandle<Result<(), Failure>>,
+}
+impl LoopbackProbe {
+    pub fn finish(self, response_received: bool) -> ServerTrace {
+        let end = Instant::now() + Duration::from_millis(250);
+        while !self.worker.is_finished() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(4));
+        }
+        // A confirmed second answer means the server has already written its
+        // last bytes. Preserve the original successful join in that case.
+        let (state, os_error) = if response_received || self.worker.is_finished() {
+            match self.worker.join() {
+                Ok(Ok(())) => ("served", None),
+                Ok(Err(Failure { state, os_error })) => (state, os_error),
+                Err(_) => ("panic", None),
+            }
+        } else { ("pending", None) };
+        let stage = match self.stage.load(Ordering::Relaxed) {
+            0 => "first_accept",
+            1 => "first_read",
+            2 => "first_write",
+            3 => "follow_up_accept",
+            4 => "follow_up_read",
+            5 => "follow_up_write",
+            _ => "complete",
+        };
+        ServerTrace { stage, state, os_error }
+    }
+}
+
+pub fn loopback() -> Res<(Provider, LoopbackProbe)> {
     let server = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     server.set_nonblocking(true).map_err(|e| e.to_string())?;
     let address = server.local_addr().map_err(|e| e.to_string())?;
@@ -23,36 +102,41 @@ pub fn loopback() -> Res<(Provider, thread::JoinHandle<Res<()>>)> {
         model: "qingdock-smoke".into(),
         token_env: None,
     };
-    let handle = thread::spawn(move || serve(server));
-    Ok((provider, handle))
+    let stage = Arc::new(AtomicU8::new(0));
+    let worker_stage = stage.clone();
+    let worker = thread::spawn(move || serve(server, &worker_stage));
+    Ok((provider, LoopbackProbe { stage, worker }))
 }
 
-fn serve(server: TcpListener) -> Res<()> {
+fn serve(server: TcpListener, stage: &AtomicU8) -> Result<(), Failure> {
     let end = Instant::now() + Duration::from_secs(9);
-    for (ask, answer) in [(QUESTION, FIRST), (CONTINUED, SECOND)] {
+    for (i, (ask, answer)) in [(QUESTION, FIRST), (CONTINUED, SECOND)].into_iter().enumerate() {
+        let offset = i as u8 * 3;
+        stage.store(offset, Ordering::Relaxed);
         let mut socket = loop {
             match server.accept() {
                 Ok((s, _)) => break s,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < end => {
                     thread::sleep(Duration::from_millis(12));
                 }
-                Err(e) => return Err(format!("no loopback test request: {e}")),
+                Err(e) => return Err(io_fail("accept", e)),
             }
         };
+        stage.store(offset + 1, Ordering::Relaxed);
         socket
             .set_read_timeout(Some(Duration::from_secs(2)))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| io_fail("socket_setup", e))?;
         socket
             .set_write_timeout(Some(Duration::from_secs(2)))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| io_fail("socket_setup", e))?;
         let mut reader = BufReader::new(&mut socket);
         let mut header = String::new();
         let got = (&mut reader)
             .take(8000)
             .read_line(&mut header)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| io_fail("request_line_io", e))?;
         if got == 0 || !header.starts_with("POST /v1/chat/completions ") {
-            return Err("incorrect request path".into());
+            return Err(fail(if got == 0 { "request_line_empty" } else { "request_path" }));
         }
         let mut length = 0usize;
         for _ in 0..40 {
@@ -60,34 +144,75 @@ fn serve(server: TcpListener) -> Res<()> {
             let n = (&mut reader)
                 .take(8000)
                 .read_line(&mut header)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| io_fail("request_headers_io", e))?;
             if n == 0 || header == "\r\n" {
                 break;
             }
             if let Some(s) = header.to_ascii_lowercase().strip_prefix("content-length:") {
-                length = s.trim().parse().map_err(|_| "bad Content-Length")?;
+                length = s.trim().parse().map_err(|_| fail("content_length"))?;
             }
         }
         if !(1..=16_000).contains(&length) {
-            return Err("unexpected request size".into());
+            return Err(fail("request_size"));
         }
         let mut bytes = vec![0; length];
-        reader.read_exact(&mut bytes).map_err(|e| e.to_string())?;
-        let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        let messages = value["messages"].as_array().ok_or("missing messages")?;
+        reader.read_exact(&mut bytes).map_err(|e| io_fail("request_body_io", e))?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| fail("request_json"))?;
+        let messages = value["messages"].as_array().ok_or_else(|| fail("request_messages"))?;
         if messages.last().and_then(|m| m["content"].as_str()) != Some(ask) {
-            return Err("incorrect current prompt".into());
+            return Err(fail("prompt_mismatch"));
         }
         if ask == CONTINUED
             && !messages
                 .iter()
                 .any(|m| m["role"] == "assistant" && m["content"] == FIRST)
         {
-            return Err("previous reply was not retained".into());
+            return Err(fail("history_mismatch"));
         }
+        stage.store(offset + 2, Ordering::Relaxed);
         let data = serde_json::json!({"choices":[{"delta":{"content":answer}}]});
         let body = format!("data: {data}\n\ndata: [DONE]\n\n");
-        write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).map_err(|e|e.to_string())?;
+        write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).map_err(|e|io_fail("response_write", e))?;
     }
+    stage.store(6, Ordering::Relaxed);
     Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_diagnostics_do_not_echo_arbitrary_error_text() {
+        assert_eq!(client_trace("没有收到模型响应：synthetic secret (os error 12030)"),
+            ClientTrace { stage: "receive_headers", os_error: Some(12030) });
+        let unrecognized = client_trace("example message with a pretend key or URL");
+        assert_eq!(unrecognized, ClientTrace { stage: "other", os_error: None });
+        assert_eq!(client_trace("流式响应格式不匹配。").stage, "decode");
+        assert_eq!(client_trace("模型没有返回可显示的文本。").stage, "no_text");
+    }
+
+    #[test]
+    fn probe_reports_missing_prior_answer_without_echoing_request_body() {
+        fn post(port: u16, prompt: &str) {
+            use std::net::{Shutdown, TcpStream};
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let bytes = serde_json::to_vec(&serde_json::json!({"messages":[{"role":"user","content":prompt}]})).unwrap();
+            write!(stream, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n", bytes.len()).unwrap();
+            stream.write_all(&bytes).unwrap();
+            stream.shutdown(Shutdown::Write).unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).unwrap();
+        }
+        let (provider, probe) = loopback().unwrap();
+        let port = provider.endpoint().unwrap().port().unwrap();
+        post(port, QUESTION);
+        post(port, CONTINUED);
+        let trace = probe.finish(false);
+        assert_eq!(trace.stage, "follow_up_read");
+        assert_eq!(trace.state, "history_mismatch");
+        assert_eq!(trace.os_error, None);
+    }
 }

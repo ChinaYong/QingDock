@@ -3690,7 +3690,13 @@ impl App {
         Self::record_smoke(format_args!(
             "AI fixture first: key={started} stale_cancelled={cancelled} quick={quick} completed={first_done} reply={reply} displayed={quick_text}"
         ));
-        if !quick_text { return false; }
+        if !quick_text {
+            let client = smoke::client_trace(&get(self.status));
+            let server = worker.finish(false);
+            Self::record_smoke(format_args!("AI fixture first diagnostics: client={}/{:?} server={}/{}/{:?}",
+                client.stage, client.os_error, server.stage, server.state, server.os_error));
+            return false;
+        }
         // Opening the full conversation is local; the fixture expects a new
         // request only when we deliberately send the follow-up.
         let repeated = self.exercise_key(VK_RETURN, self.text, true) && self.view == View::Quick;
@@ -3699,14 +3705,19 @@ impl App {
         Self::record_smoke(format_args!("AI fixture expanded: repeat_ignored={repeated} opened={opened} full={full}"));
         if !full { return false; }
         set(self.edit, smoke::CONTINUED);
-        let follow_up = self.send_ai().is_ok();
+        let sent = self.send_ai();
+        let follow_up = sent.is_ok();
         let finished = follow_up && self.pump_test_reply();
         let continued = finished && self.conv.last == smoke::SECOND;
-        let verified_history = continued && worker.join().is_ok_and(|r| r.is_ok());
+        let status = sent.err().unwrap_or_else(|| get(self.status));
+        let client = smoke::client_trace(&status);
+        let server = worker.finish(continued);
+        let verified_history = server.state == "served";
         Self::record_smoke(format_args!(
-            "AI fixture follow-up: sent={follow_up} completed={finished} reply={continued} fixture_history={verified_history}"
+            "AI fixture follow-up: sent={follow_up} completed={finished} reply={continued} fixture_history={verified_history} client={}/{:?} server={}/{}/{:?} visible_bytes={}",
+            client.stage, client.os_error, server.stage, server.state, server.os_error, self.conv.last.len()
         ));
-        verified_history
+        continued && verified_history
     }
     fn exercise_failed_ai_navigation(&mut self) -> bool {
         let Some(preset) = self.conv.preset.clone() else { return false; };
