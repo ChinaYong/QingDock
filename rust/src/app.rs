@@ -4686,6 +4686,109 @@ impl App {
         starts && completes && pasted
     }
 
+    // Uses mouse input only on the isolated GitHub-hosted desktop (the caller
+    // enforces that guard). Observe the content position inside the native
+    // modal thumb loop, not only after it returns or via fake scroll messages.
+    fn exercise_scrollbar_drag(&mut self, layout: ResultLayout) -> bool {
+        use windows_sys::Win32::UI::{
+            Controls::{LVM_GETITEMRECT, LVIR_BOUNDS, STATE_SYSTEM_INVISIBLE, STATE_SYSTEM_UNAVAILABLE},
+            Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT,
+                MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, VK_LBUTTON},
+            Shell::RemoveWindowSubclass,
+        };
+        thread_local! {
+            static DRAG_TOPS: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
+        }
+        fn content_top(h: HWND) -> Option<i32> {
+            let mut r = RECT { left: LVIR_BOUNDS as i32, top: 0, right: 0, bottom: 0 };
+            (send(h, LVM_GETITEMRECT, 0, &mut r as *mut RECT as isize) != 0).then_some(r.top)
+        }
+        unsafe extern "system" fn observe(
+            h: HWND, msg: u32, w: WPARAM, l: LPARAM, _id: usize, _data: usize,
+        ) -> LRESULT {
+            let result = DefSubclassProc(h, msg, w, l);
+            if msg == WM_VSCROLL && w as u16 as i32 == SB_THUMBTRACK {
+                if let Some(y) = content_top(h) {
+                    DRAG_TOPS.with(|slot| {
+                        let mut samples = slot.borrow_mut();
+                        if samples.len() < 32 && samples.last().copied() != Some(y) {
+                            samples.push(y);
+                        }
+                    });
+                }
+            }
+            result
+        }
+        fn mouse_button(flags: u32) -> bool {
+            let input = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 {
+                mi: MOUSEINPUT { dwFlags: flags, ..unsafe { std::mem::zeroed() } },
+            } };
+            unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) == 1 }
+        }
+        let h = self.results.hwnd();
+        let mut bar = SCROLLBARINFO { cbSize: std::mem::size_of::<SCROLLBARINFO>() as u32,
+            ..unsafe { std::mem::zeroed() } };
+        let available = unsafe {
+            GetForegroundWindow() == self.h && GetAsyncKeyState(VK_LBUTTON as i32) >= 0
+                && GetScrollBarInfo(h, OBJID_VSCROLL, &mut bar) != 0
+        } && (bar.rgstate[0] | bar.rgstate[3]) & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_UNAVAILABLE) == 0;
+        let travel = bar.rcScrollBar.bottom - bar.rcScrollBar.top - bar.dxyLineButton - bar.xyThumbBottom;
+        if !available || travel < 18 {
+            Self::record_smoke(format_args!("native thumb drag: layout={layout:?} available={available} travel={travel}"));
+            return false;
+        }
+        let x = (bar.rcScrollBar.left + bar.rcScrollBar.right) / 2;
+        let y = bar.rcScrollBar.top + (bar.xyThumbTop + bar.xyThumbBottom) / 2;
+        let point = POINT { x, y };
+        let hit = ((y as u16 as u32 as usize) << 16) | x as u16 as usize;
+        if unsafe { WindowFromPoint(point) != h } || send(h, WM_NCHITTEST, 0, hit as isize) != HTVSCROLL as isize {
+            Self::record_smoke(format_args!("native thumb drag: layout={layout:?} hit=false"));
+            return false;
+        }
+        let Some(origin) = content_top(h) else { return false; };
+        let mut cursor = POINT { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut cursor) == 0 || SetWindowSubclass(h, Some(observe), 9, 0) == 0 } {
+            return false;
+        }
+        DRAG_TOPS.with(|slot| slot.borrow_mut().clear());
+        let parent = self.h as usize;
+        let worker = thread::spawn(move || {
+            let pause = || thread::sleep(std::time::Duration::from_millis(100));
+            let own_foreground = || unsafe { GetForegroundWindow() == parent as HWND };
+            if !own_foreground() || unsafe { SetCursorPos(x, y) == 0 } || !mouse_button(MOUSEEVENTF_LEFTDOWN) {
+                return false;
+            }
+            pause();
+            let mut moved = true;
+            for offset in [travel / 4, travel * 3 / 4, travel / 2] {
+                if !own_foreground() || unsafe { SetCursorPos(x, y + offset) == 0 } {
+                    moved = false;
+                    break;
+                }
+                pause();
+            }
+            mouse_button(MOUSEEVENTF_LEFTUP) && moved
+        });
+        self.pump_paste_test(2000, |_| worker.is_finished());
+        let sent = worker.join().unwrap_or(false);
+        self.pump_paste_test(80, |_| false);
+        unsafe {
+            RemoveWindowSubclass(h, Some(observe), 9);
+            SetCursorPos(cursor.x, cursor.y);
+        }
+        let samples = DRAG_TOPS.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+        let moved_down = samples.windows(2).any(|pair| pair[1] < pair[0]);
+        let moved_back = samples.windows(2).any(|pair| pair[1] > pair[0]);
+        let final_top = content_top(h);
+        let no_release_jump = final_top.is_some() && final_top == samples.last().copied();
+        let selection_stable = self.results.selected() == 0;
+        Self::record_smoke(format_args!(
+            "native thumb drag: layout={layout:?} sent={sent} origin={origin} before_release={samples:?} after={final_top:?} down={moved_down} back={moved_back} no_release_jump={no_release_jump} selection_stable={selection_stable}"
+        ));
+        sent && samples.first().is_some_and(|first| *first < origin)
+            && moved_down && moved_back && no_release_jump && selection_stable
+    }
+
     fn exercise_scroll_response(&mut self) -> bool {
         use windows_sys::Win32::{
             Graphics::Gdi::{GetUpdateRect, UpdateWindow},
@@ -4830,6 +4933,8 @@ impl App {
                 Self::record_smoke(format_args!(
                     "native scrollbar page: layout={layout:?} down={page_down} up={page_up} selection_stable={scroll_selection}"
                 ));
+                self.select_row(0);
+                let thumb = self.exercise_scrollbar_drag(layout);
                 // Keyboard paging starts in the search Edit and retains its
                 // caret and focus. Page movement cannot launch any result.
                 send(self.search, EM_SETSEL, 4, 4);
@@ -4846,7 +4951,7 @@ impl App {
                 Self::record_smoke(format_args!(
                     "native keyboard page: layout={layout:?} down={down_key} jumped={jumped} up={up_key} returned={round_trip} caret_unchanged={unchanged}"
                 ));
-                all &= moved && page_down && page_up && scroll_selection
+                all &= moved && page_down && page_up && scroll_selection && thumb
                     && down_key && jumped > 1 && up_key && round_trip && unchanged;
             }
             Some(all)
