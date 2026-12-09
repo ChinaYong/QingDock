@@ -60,7 +60,7 @@ use windows_sys::Win32::{
             Ime::{ImmGetCandidateListCountW, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR},
             KeyboardAndMouse::{
                 GetAsyncKeyState, GetDoubleClickTime, GetFocus, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F2, VK_INSERT,
-                VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
+                VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
             },
         },
         Shell::{
@@ -687,7 +687,7 @@ impl App {
         let mut tooltip_text = Vec::new();
         if !tooltip.is_null() {
             for (control, label) in [
-                (search, "搜索应用名称、缩写、全拼或所选双拼；按 Enter 打开"),
+                (search, "搜索名称、缩写、全拼或双拼；PageUp / PageDown 翻页，Enter 打开"),
                 (more, "打开设置；右键打开轻坞菜单"),
                 (list, "Enter 打开；右键查看应用操作"),
                 (results.hwnd(), "Enter 打开；右键查看应用操作"),
@@ -3231,8 +3231,9 @@ impl App {
             };
             let vertical = matches!(direction, Some(TileDirection::Up | TileDirection::Down));
             let grouped = self.view == View::Home && self.settings.result_layout == ResultLayout::Grouped;
-            let plain_arrow = direction.is_some()
-                && [VK_CONTROL, VK_SHIFT, VK_MENU].into_iter().all(|k| GetAsyncKeyState(k as i32) >= 0);
+            let page = matches!(key, VK_PRIOR | VK_NEXT);
+            let plain = !ctrl && !shift && !alt;
+            let plain_arrow = direction.is_some() && plain;
             if !grouped || !plain_arrow || f != self.search {
                 self.grouped_arrow_navigation = false;
             }
@@ -3246,7 +3247,7 @@ impl App {
                 if !ctx.is_null() {
                     let mut candidates = 0;
                     let composing = ImmGetCompositionStringW(ctx, GCS_COMPSTR, null_mut(), 0) > 0
-                        || (direction.is_some()
+                        || ((direction.is_some() || page)
                             && ImmGetCandidateListCountW(ctx, &mut candidates) > 0
                             && candidates > 0);
                     ImmReleaseContext(f, ctx);
@@ -3283,6 +3284,15 @@ impl App {
                 if let Err(e) = self.toggle_pin() {
                     self.status(&e);
                 }
+                return true;
+            }
+            if page && plain && self.view == View::Home && !self.items.is_empty()
+                && (f == self.search || f == self.results.hwnd())
+            {
+                if self.results.move_page(key == VK_NEXT) {
+                    self.request_visible_icons();
+                }
+                self.grouped_arrow_navigation = grouped && f == self.search;
                 return true;
             }
             if grouped && plain_arrow && key == VK_RIGHT && f == self.search
@@ -4533,7 +4543,24 @@ impl App {
                 Self::record_smoke(format_args!(
                     "native scrollbar page: layout={layout:?} down={page_down} up={page_up} selection_stable={scroll_selection}"
                 ));
-                all &= moved && page_down && page_up && scroll_selection;
+                // Keyboard paging starts in the search Edit and retains its
+                // caret and focus. Page movement cannot launch any result.
+                send(self.search, EM_SETSEL, 4, 4);
+                self.select_row(0);
+                let down_key = self.exercise_key(VK_NEXT, self.search, false);
+                let jumped = self.results.selected();
+                let up_key = self.exercise_key(VK_PRIOR, self.search, false);
+                let mut start = 0u32;
+                let mut end = 0u32;
+                send(self.search, EM_GETSEL, (&mut start as *mut u32) as usize, (&mut end as *mut u32) as isize);
+                let unchanged = unsafe { GetFocus() == self.search }
+                    && get(self.search) == "ScrollFixture" && start == 4 && end == 4;
+                let round_trip = self.results.selected() == 0;
+                Self::record_smoke(format_args!(
+                    "native keyboard page: layout={layout:?} down={down_key} jumped={jumped} up={up_key} returned={round_trip} caret_unchanged={unchanged}"
+                ));
+                all &= moved && page_down && page_up && scroll_selection
+                    && down_key && jumped > 1 && up_key && round_trip && unchanged;
             }
             Some(all)
         })().unwrap_or(false);

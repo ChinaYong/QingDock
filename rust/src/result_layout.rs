@@ -50,6 +50,42 @@ fn tile_neighbor(
         .map(|(_, _, index)| index)
 }
 
+// Keep one tile row of context when paging. Use geometry rather than
+// indices: a native fallback view may lay out tiles column-first.
+fn page_tile(
+    from: TileRect,
+    viewport_height: i32,
+    down: bool,
+    tiles: impl IntoIterator<Item = (usize, TileRect)>,
+) -> Option<usize> {
+    let height = (i64::from(from.bottom) - i64::from(from.top)).max(1);
+    let stride = (i64::from(viewport_height) - height).max(height) * 2;
+    let center_x = i64::from(from.left) + i64::from(from.right);
+    let center_y = i64::from(from.top) + i64::from(from.bottom);
+    let sign = if down { 1 } else { -1 };
+    // Choose closest row to a page away, then the nearest column in
+    // that row. Quantize minor geometry jitter by half the current tile.
+    tiles.into_iter()
+        .filter_map(|(index, tile)| {
+            let dy = (i64::from(tile.top) + i64::from(tile.bottom) - center_y) * sign;
+            if dy < height { return None; }
+            let row_error = ((dy - stride).abs() + height / 2) / height;
+            let column_error = (i64::from(tile.left) + i64::from(tile.right) - center_x).abs();
+            Some((row_error, column_error, (dy - stride).abs(), index))
+        })
+        .min()
+        .map(|(_, _, _, index)| index)
+}
+
+fn page_row(selected: usize, rows_per_page: usize, count: usize, down: bool) -> usize {
+    let step = rows_per_page.saturating_sub(1).max(1);
+    if down {
+        selected.saturating_add(step).min(count.saturating_sub(1))
+    } else {
+        selected.saturating_sub(step)
+    }
+}
+
 // The native control returns sorted, unique visible indices. Prefetch only
 // nearby rows; enqueue what the person can see before anything off-screen.
 fn icon_priority(visible: &[usize], count: usize) -> Vec<usize> {
@@ -63,7 +99,7 @@ fn icon_priority(visible: &[usize], count: usize) -> Vec<usize> {
 
 #[cfg(windows)]
 mod native {
-    use super::{icon_priority, tile_neighbor, ResultLayout, TileDirection, TileRect};
+    use super::{icon_priority, page_row, page_tile, tile_neighbor, ResultLayout, TileDirection, TileRect};
     use crate::{launcher_theme, native::wide};
     use std::{cell::Cell, ptr::{null, null_mut}};
     use windows_sys::Win32::{
@@ -275,6 +311,35 @@ mod native {
             }
         }
 
+        pub fn move_page(&self, down: bool) -> bool {
+            if self.count == 0 { return false; }
+            let current = self.selected();
+            if current < 0 {
+                self.select(0, true);
+                return true;
+            }
+            let current = current as usize;
+            let next = if self.mode.get() == ResultLayout::List {
+                let page = send(self.h, LVM_GETCOUNTPERPAGE, 0, 0).max(1) as usize;
+                Some(page_row(current, page, self.count, down))
+            } else {
+                let bounds = |i| self.bounds(i).map(|r| TileRect {
+                    left: r.left, top: r.top, right: r.right, bottom: r.bottom,
+                });
+                let Some(from) = bounds(current) else { return false; };
+                let mut client: RECT = unsafe { std::mem::zeroed() };
+                if unsafe { GetClientRect(self.h, &mut client) } == 0 { return false; }
+                page_tile(from, client.bottom, down,
+                    (0..self.count).filter_map(|i| bounds(i).map(|r| (i, r))))
+            };
+            if let Some(next) = next.filter(|&i| i != current) {
+                self.select(next, true);
+                true
+            } else {
+                false
+            }
+        }
+
         pub fn bounds(&self, i: usize) -> Option<RECT> {
             let mut r = RECT { left: LVIR_BOUNDS as i32, top: 0, right: 0, bottom: 0 };
             (send(self.h, LVM_GETITEMRECT, i, &mut r as *mut RECT as isize) != 0).then_some(r)
@@ -347,7 +412,7 @@ pub use native::Results;
 
 #[cfg(test)]
 mod tests {
-    use super::{icon_priority, tile_neighbor, TileDirection::*, TileRect};
+    use super::{icon_priority, page_row, page_tile, tile_neighbor, TileDirection::*, TileRect};
 
     fn tile(x: i32, y: i32) -> TileRect {
         TileRect { left: x, top: y, right: x + 140, bottom: y + 50 }
@@ -376,6 +441,23 @@ mod tests {
         assert_eq!(tile_neighbor(tiles[4].1, Left, tiles), Some(1));
         assert_eq!(tile_neighbor(tiles[1].1, Up, tiles), Some(0));
         assert_eq!(tile_neighbor(tiles[4].1, Right, tiles), None);
+    }
+
+    #[test]
+    fn result_paging_uses_visible_height_and_stays_in_the_nearest_tile_column() {
+        assert_eq!(page_row(1, 7, 25, true), 7);
+        assert_eq!(page_row(7, 7, 25, false), 1);
+        assert_eq!(page_row(22, 7, 25, true), 24);
+        assert_eq!(page_row(1, 1, 25, false), 0);
+        let tiles = [
+            (0, tile(0, -30)), (1, tile(0, 25)), (2, tile(0, 80)), (3, tile(0, 135)),
+            (4, tile(144, -29)), (5, tile(144, 26)), (6, tile(144, 81)), (7, tile(144, 136)),
+            (8, tile(288, -30)), (9, tile(288, 25)), (10, tile(288, 80)),
+        ];
+        assert_eq!(page_tile(tiles[4].1, 160, true, tiles), Some(6));
+        assert_eq!(page_tile(tiles[6].1, 160, false, tiles), Some(4));
+        assert_eq!(page_tile(tiles[9].1, 160, true, tiles), Some(7));
+        assert_eq!(page_tile(tiles[7].1, 160, true, tiles), None);
     }
 
     #[test]
