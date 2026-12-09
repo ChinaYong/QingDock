@@ -141,7 +141,17 @@ enum Event {
 thread_local! {static TASKBAR_CREATED:Cell<u32>=const{Cell::new(0)};}
 thread_local! {static EVENTS:RefCell<VecDeque<Event>>=const{RefCell::new(VecDeque::new())};}
 fn enqueue(e: Event) {
-    EVENTS.with(|v| v.borrow_mut().push_back(e));
+    EVENTS.with(|v| {
+        let mut pending = v.borrow_mut();
+        // Native thumb tracking can deliver multiple end-scroll notices before
+        // the launcher regains control. Only the latest viewport needs icons.
+        if matches!(e, Event::ResultsScrolled)
+            && pending.iter().any(|event| matches!(event, Event::ResultsScrolled))
+        {
+            return;
+        }
+        pending.push_back(e);
+    });
 }
 thread_local! {
     static INLINE_THUMBNAIL: RefCell<Option<Thumbnail>> = const { RefCell::new(None) };
@@ -4277,7 +4287,31 @@ impl App {
     }
 
     fn exercise_scroll_response(&mut self) -> bool {
-        use windows_sys::Win32::Graphics::Gdi::{GetUpdateRect, UpdateWindow};
+        use windows_sys::Win32::{
+            Graphics::Gdi::{GetUpdateRect, UpdateWindow},
+            UI::Shell::RemoveWindowSubclass,
+        };
+        thread_local! {
+            static PAINT_SAMPLES: RefCell<Option<Vec<u128>>> = const { RefCell::new(None) };
+        }
+        // Observe the native list view itself, including paints inside scroll
+        // dispatch and the subsequent icon-worker message pump.
+        unsafe extern "system" fn measure_paint(
+            hwnd: HWND, message: u32, w: WPARAM, l: LPARAM, _id: usize, _data: usize,
+        ) -> LRESULT {
+            if message != WM_PAINT || GetUpdateRect(hwnd, null_mut(), 0) == 0 {
+                return DefSubclassProc(hwnd, message, w, l);
+            }
+            let at = std::time::Instant::now();
+            let result = DefSubclassProc(hwnd, message, w, l);
+            let elapsed = at.elapsed().as_micros();
+            PAINT_SAMPLES.with(|slot| {
+                if let Some(samples) = slot.borrow_mut().as_mut() {
+                    samples.push(elapsed);
+                }
+            });
+            result
+        }
         if !self.test || std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
             || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
             || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
@@ -4332,7 +4366,12 @@ impl App {
                     let cached_start = known_icons(self);
                     unsafe { UpdateWindow(self.results.hwnd()); }
                     let mut dispatch = Vec::new();
-                    let mut paint = Vec::new();
+                    let track_paint = unsafe {
+                        SetWindowSubclass(self.results.hwnd(), Some(measure_paint), 8, 0) != 0
+                    };
+                    if track_paint {
+                        PAINT_SAMPLES.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+                    }
                     let mut down = 0;
                     let mut up = 0;
                     for &wheel in &[-120i16, 120] {
@@ -4350,9 +4389,7 @@ impl App {
                             else { moved &= row <= last; up += usize::from(row < last); }
                             last = row;
                             if unsafe { GetUpdateRect(self.results.hwnd(), null_mut(), 0) } != 0 {
-                                let at = std::time::Instant::now();
                                 unsafe { UpdateWindow(self.results.hwnd()); }
-                                paint.push(at.elapsed().as_micros());
                             }
                             if self.scroll_fixture_icons { self.pump_paste_test(5, |_| false); }
                         }
@@ -4360,10 +4397,19 @@ impl App {
                     let stable = self.results.selected() == selected;
                     moved &= down > 0 && up > 0 && last == origin && stable;
                     let (d50, d95, dmax) = summary_us(&mut dispatch);
-                    let (p50, p95, pmax) = summary_us(&mut paint);
+                    if track_paint {
+                        unsafe { RemoveWindowSubclass(self.results.hwnd(), Some(measure_paint), 8); }
+                    }
+                    let mut paint = PAINT_SAMPLES.with(|slot| slot.borrow_mut().take().unwrap_or_default());
+                    let paint_us = if paint.is_empty() {
+                        "not-sampled".into()
+                    } else {
+                        let (p50, p95, pmax) = summary_us(&mut paint);
+                        format!("{p50}/{p95}/{pmax}")
+                    };
                     let cached_end = known_icons(self);
                     Self::record_smoke(format_args!(
-                        "native scroll: layout={layout:?} phase={phase} results=80 down={down} up={up} top_returned={} selection_stable={stable} cached_start={cached_start} cached_end={cached_end} dispatch_us={d50}/{d95}/{dmax} paint_us={p50}/{p95}/{pmax} paint_samples={}",
+                        "native scroll: layout={layout:?} phase={phase} results=80 down={down} up={up} top_returned={} selection_stable={stable} cached_start={cached_start} cached_end={cached_end} dispatch_us={d50}/{d95}/{dmax} native_wm_paint_us={paint_us} paint_samples={}",
                         last == origin, paint.len()
                     ));
                 }
@@ -4598,6 +4644,24 @@ mod tray_callback_tests {
         let first = message.message;
         PeekMessageW(&mut message, h, WATCHDOG_MSG, WATCHDOG_MSG, PM_REMOVE);
         first
+    }
+
+    #[test]
+    fn scroll_notices_coalesce_without_dropping_other_events() {
+        EVENTS.with(|q| q.borrow_mut().clear());
+        for _ in 0..80 {
+            enqueue(Event::ResultsScrolled);
+        }
+        enqueue(Event::PreviewChange);
+        enqueue(Event::ResultsScrolled);
+        EVENTS.with(|q| {
+            let mut pending = q.borrow_mut();
+            assert!(matches!(pending.pop_front(), Some(Event::ResultsScrolled)));
+            assert!(matches!(pending.pop_front(), Some(Event::PreviewChange)));
+            assert!(pending.is_empty());
+        });
+        enqueue(Event::ResultsScrolled);
+        assert!(EVENTS.with(|q| matches!(q.borrow_mut().pop_front(), Some(Event::ResultsScrolled))));
     }
 
     #[test]
