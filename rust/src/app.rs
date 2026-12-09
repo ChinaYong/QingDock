@@ -1306,7 +1306,7 @@ impl App {
                     &format!("快速结果  ·  {name}  ｜  Enter 展开；可滚动和选中复制"),
                 );
                 set(self.text, &lines(&self.conv.quick_display()));
-                set(self.buttons[0], "完整对话");
+                self.update_quick_action();
                 set(self.buttons[1], "复制全文");
                 set(self.buttons[4], "复制并收起");
             }
@@ -1351,6 +1351,9 @@ impl App {
             KillTimer(self.h, OUTPUT_TIMER);
         }
         self.update_output();
+    }
+    fn update_quick_action(&self) {
+        set(self.buttons[0], if self.conv.incomplete() { "编辑后重试" } else { "完整对话" });
     }
     fn update_output(&mut self) {
         let quick;
@@ -2508,6 +2511,7 @@ impl App {
             }
         ));
         self.conv.begin_answer();
+        if self.view == View::Quick { self.update_quick_action(); }
         self.conv.draft.clear();
         set(self.edit, "");
         self.update_output();
@@ -2853,22 +2857,19 @@ impl App {
                         Err(e) => {
                             if j.kind == Job::Assistant {
                                 self.conv.mark_incomplete();
+                                // On the conversation page the live editor owns its draft.
+                                // When elsewhere, switching away already saved the text.
+                                if self.view == View::Answer { self.remember(); }
+                                if self.conv.draft.is_empty() {
+                                    self.conv.draft = j.input;
+                                    if self.view == View::Answer {
+                                        set(self.edit, &lines(&self.conv.draft));
+                                    }
+                                }
+                                if self.view == View::Quick { self.update_quick_action(); }
                                 if matches!(self.view, View::Answer | View::Quick) { self.update_output(); }
                             }
                             match j.kind {
-                                Job::Assistant
-                                    if self.conv.draft.is_empty()
-                                        && self.view == View::Answer
-                                        && get(self.edit).is_empty() =>
-                                {
-                                    self.conv.draft = j.input;
-                                    set(self.edit, &lines(&self.conv.draft));
-                                }
-                                Job::Assistant
-                                    if self.view == View::Quick && self.conv.draft.is_empty() =>
-                                {
-                                    self.conv.draft = j.input;
-                                }
                                 Job::Translation if self.translation == "译文：\n" => {
                                     self.translation = format!("翻译未完成：{e}");
                                     if self.view == View::Pick {
@@ -3643,6 +3644,42 @@ impl App {
             "AI fixture follow-up: sent={follow_up} completed={finished} reply={continued} fixture_history={verified_history}"
         ));
         verified_history
+    }
+    fn exercise_failed_ai_navigation(&mut self) -> bool {
+        let Some(preset) = self.conv.preset.clone() else { return false; };
+        self.conv.clear_for(preset);
+        let prompt = "合成测试提问";
+        let partial = "已收到的部分正文";
+        let fail = "合成中断";
+        self.switch(View::Quick);
+        let Ok((quick_id, _)) = self.begin(Job::Assistant, prompt.into(), false) else { return false; };
+        self.bridge.send(Worker::Chunk(quick_id, partial.into()));
+        self.bridge.send(Worker::Done(quick_id, Err(fail.into())));
+        self.workers();
+        let partial_visible = get(self.text).contains(partial) && get(self.text).contains("未完成")
+            && get(self.buttons[0]) == "编辑后重试" && self.conv.last == partial;
+        let manual = self.event(Event::Command(DO, 0)).is_ok() && self.view == View::Answer
+            && get(self.edit) == prompt && self.busy.is_none() && get(self.text).contains("未完成")
+            && !self.conv.request("新问题").iter().any(|turn| turn.content == prompt || turn.content == partial);
+        let Ok((hidden_id, _)) = self.begin(Job::Assistant, "切页前发送的原文".into(), false) else { return false; };
+        self.conv.begin_answer();
+        self.conv.draft.clear();
+        set(self.edit, "");
+        self.switch(View::Home);
+        self.bridge.send(Worker::Done(hidden_id, Err(fail.into())));
+        self.workers();
+        self.switch(View::Answer);
+        let hidden_restored = get(self.edit) == "切页前发送的原文" && self.conv.last.is_empty()
+            && get(self.text).contains("本次未生成正文");
+        let Ok((draft_id, _)) = self.begin(Job::Assistant, "不应覆盖新的输入".into(), false) else { return false; };
+        self.conv.begin_answer();
+        self.conv.draft.clear();
+        set(self.edit, "更新的草稿");
+        self.bridge.send(Worker::Done(draft_id, Err(fail.into())));
+        self.workers();
+        let newer_kept = get(self.edit) == "更新的草稿" && self.conv.draft == "更新的草稿";
+        Self::record_smoke(format_args!("AI recovery: partial_visible={partial_visible} manual_retry={manual} hidden_restored={hidden_restored} newer_draft_kept={newer_kept}"));
+        partial_visible && manual && hidden_restored && newer_kept
     }
     fn exercise_long_transcript(&mut self) -> bool {
         self.switch(View::Answer);
@@ -4711,11 +4748,12 @@ impl App {
         let settings = settings_ui::smoke(self.h, &self.settings);
         Self::record_smoke(format_args!("settings={settings}"));
         let ai = self.exercise_ai_workflow();
+        let recovery = ai && self.exercise_failed_ai_navigation();
         let transcript = self.exercise_long_transcript();
         let command = self.exercise_command_workflow().unwrap_or(false);
-        Self::record_smoke(format_args!("legacy: ai={ai}, transcript={transcript}, command={command}"));
+        Self::record_smoke(format_args!("legacy: ai={ai}, recovery={recovery}, transcript={transcript}, command={command}"));
         let reopen = Self::exercise_reopen_workflow();
-        navigation && launcher && scroll && panel && typed_input && file_drop && panel_click && plugin_management && side_button && async_paste && object_copy && basics && search_name && settings && ai && transcript && command && reopen
+        navigation && launcher && scroll && panel && typed_input && file_drop && panel_click && plugin_management && side_button && async_paste && object_copy && basics && search_name && settings && ai && recovery && transcript && command && reopen
     }
 }
 impl Drop for App {

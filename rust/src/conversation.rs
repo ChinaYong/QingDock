@@ -45,6 +45,9 @@ impl Conversation {
         self.text.push_str("\n\n");
         self.text.push_str(notice);
     }
+    pub fn incomplete(&self) -> bool {
+        self.last_incomplete.is_some()
+    }
     pub fn quick_display(&self) -> Cow<'_, str> {
         match self.last_incomplete {
             Some(notice) if self.last.trim().is_empty() => Cow::Borrowed(notice),
@@ -124,11 +127,13 @@ mod incomplete_answer_tests {
         conv.last = "部分正文".into();
         conv.text = "回答：\n部分正文".into();
         conv.mark_incomplete();
+        assert!(conv.incomplete());
         assert!(conv.quick_display().contains("未完成"));
         assert!(conv.text.contains("未完成"));
         assert_eq!(conv.last, "部分正文");
         assert_eq!(conv.request("重试").len(), 1);
         conv.begin_answer();
+        assert!(!conv.incomplete());
         assert!(conv.quick_display().is_empty());
         conv.mark_incomplete();
         assert_eq!(conv.quick_display(), "［本次未生成正文］");
