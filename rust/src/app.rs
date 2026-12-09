@@ -1591,6 +1591,19 @@ impl App {
         // Preserve native scroll and selection when neither the labels nor targets changed.
         let same_labels = self.items_view == Some(self.view) && self.items.len() == next.len()
             && self.items.iter().zip(&next).all(|(a, b)| a.0 == b.0 && a.1.same_target(&b.1));
+        // The highlighted row and the viewport can diverge after a mouse scroll.
+        let anchor = if !same_labels && self.view == View::Home && self.items_view == Some(View::Home)
+            && matches!(selection, RebuildSelection::Restore(_))
+        {
+            let row = self.results.first_visible();
+            self.results.visible_bounds(row).filter(|r| row != 0 || r.top < 0).and_then(|r| {
+                let (_, old) = self.items.get(row)?;
+                let index = next.iter().position(|(_, action)| old.same_target(action))?;
+                Some((index, r.top))
+            })
+        } else {
+            None
+        };
         self.items_view = Some(self.view);
         self.items = next;
         if same_labels {
@@ -1601,14 +1614,19 @@ impl App {
             self.status("原选中项已不在结果中，请重新选择。");
         }
         if self.view == View::Home {
-            self.results.reset(self.items.iter().map(|(label, _)| label.as_str()), selected);
-            self.request_visible_icons();
-            self.refresh_result_icons(true);
+            self.results.reset_with_reveal(
+                self.items.iter().map(|(label, _)| label.as_str()), selected, anchor.is_none(),
+            );
             let had_preview = self.preview_shown;
             self.refresh_inline_preview();
             // Visibility changes already lay out the controls. If the preview
             // stays open, a changed match set can still change its anchor.
             if had_preview && self.preview_shown { self.layout(); }
+            if let Some((index, previous_y)) = anchor {
+                self.results.restore_viewport(index, previous_y);
+            }
+            self.request_visible_icons();
+            self.refresh_result_icons(true);
             return;
         }
         send(self.list, WM_SETREDRAW, 0, 0);
@@ -4090,7 +4108,7 @@ impl App {
         self.switch(View::Home);
         let old_mode = self.settings.result_layout;
         let old_apps = std::mem::take(&mut self.apps);
-        let make = |path| IndexedApp {
+        let make = |path: &str| IndexedApp {
             label: "RefreshFixture".into(), search: SearchKey::new("RefreshFixture"),
             path: PathBuf::from(path),
         };
@@ -4125,6 +4143,45 @@ impl App {
             let next = removed && self.exercise_key(VK_DOWN, self.search, false) && chosen(self, other);
             Self::record_smoke(format_args!("background index: layout={mode:?} identity_kept={reordered} cleared_when_removed={removed} no_selection={no_selection} other_app_only={only_other} notice_visible={hinted} explicit_next={next}"));
             ok &= reordered && removed && next;
+
+            let names: Vec<_> = (0..78).map(|i| format!("fixture-refresh-{i:02}.lnk")).collect();
+            self.apps = names.iter().map(|p| make(p.as_str())).collect();
+            self.rebuild();
+            self.select_row(0);
+            let selected = self.items[0].1.clone();
+            for _ in 0..2 {
+                send(self.results.hwnd(), WM_VSCROLL, SB_PAGEDOWN as usize, 0);
+            }
+            let row = self.results.first_visible();
+            let previous = self.results.visible_bounds(row).zip(self.items.get(row));
+            let displaced = row > 0 && self.results.visible_bounds(0).is_none()
+                && self.selected_row() == 0;
+            let kept = if let Some((bounds, (_, action))) = previous {
+                let anchor = action.clone();
+                let shifted = || std::iter::once(make("fixture-inserted.lnk"))
+                    .chain(names.iter().map(|p| make(p.as_str()))).collect();
+                self.bridge.send(Worker::IndexReady(self.index_gen, shifted()));
+                self.workers();
+                let selected_kept = usize::try_from(self.selected_row()).ok()
+                    .and_then(|i| self.items.get(i))
+                    .is_some_and(|(_, action)| selected.same_target(action));
+                let location = self.items.iter().position(|(_, action)| anchor.same_target(action));
+                let new_bounds = location.and_then(|i| self.results.visible_bounds(i));
+                let anchor_kept = location.is_some_and(|i| i != row)
+                    && new_bounds.is_some_and(|r| r.top.abs_diff(bounds.top) <= 1);
+                let selected_index = self.selected_row();
+                self.bridge.send(Worker::IndexReady(self.index_gen, shifted()));
+                self.workers();
+                let unchanged = self.selected_row() == selected_index && new_bounds.is_some()
+                    && location.and_then(|i| self.results.visible_bounds(i)).map(|r| r.top)
+                        == new_bounds.map(|r| r.top);
+                Self::record_smoke(format_args!(
+                    "background viewport: layout={mode:?} displaced={displaced} row={row} new_row={location:?} old_top={} new_top={:?} anchor_kept={anchor_kept} selection_kept={selected_kept} unchanged={unchanged}",
+                    bounds.top, new_bounds.map(|r| r.top),
+                ));
+                displaced && anchor_kept && selected_kept && unchanged && self.view == View::Home
+            } else { false };
+            ok &= kept;
         }
         self.apps = old_apps;
         self.settings.result_layout = old_mode;

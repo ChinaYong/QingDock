@@ -236,6 +236,12 @@ mod native {
         }
 
         pub fn reset<'a>(&mut self, labels: impl IntoIterator<Item = &'a str>, selected: Option<usize>) {
+            self.reset_with_reveal(labels, selected, true);
+        }
+
+        pub fn reset_with_reveal<'a>(
+            &mut self, labels: impl IntoIterator<Item = &'a str>, selected: Option<usize>, reveal: bool,
+        ) {
             let visible = unsafe { IsWindowVisible(self.h) != 0 };
             if visible { send(self.h, WM_SETREDRAW, 0, 0); }
             send(self.h, LVM_DELETEALLITEMS, 0, 0);
@@ -262,7 +268,7 @@ mod native {
                 }
             }
             if let Some(index) = selected.filter(|&index| index < self.count) {
-                self.select(index, true);
+                self.select(index, reveal);
             } else {
                 self.clear_selection();
             }
@@ -447,6 +453,27 @@ mod native {
             (0..self.count).find(|i| self.bounds(*i).is_some_and(|r| {
                 r.bottom > 0 && r.top < client.bottom && r.right > 0 && r.left < client.right
             })).unwrap_or(0)
+        }
+
+        pub fn visible_bounds(&self, i: usize) -> Option<RECT> {
+            let r = self.bounds(i)?;
+            let mut client: RECT = unsafe { std::mem::zeroed() };
+            let valid = unsafe { GetClientRect(self.h, &mut client) } != 0;
+            (valid && client.bottom > 0 && client.right > 0
+                && r.bottom > 0 && r.top < client.bottom && r.right > 0 && r.left < client.right)
+                .then_some(r)
+        }
+
+        pub fn restore_viewport(&self, index: usize, previous_y: i32) {
+            self.reveal_row(index);
+            if let Some(r) = self.bounds(index) {
+                let delta = r.top.saturating_sub(previous_y);
+                if delta != 0 {
+                    // Report view rounds to whole rows. The control clamps
+                    // at each edge; it owns the scrollbar and selection.
+                    send(self.h, LVM_SCROLL, 0, delta as isize);
+                }
+            }
         }
 
         pub fn top(&self) -> isize { send(self.h, LVM_GETTOPINDEX, 0, 0) }
