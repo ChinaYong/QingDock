@@ -1568,9 +1568,7 @@ impl App {
         for (s, _) in &self.items {
             send(self.list, LB_ADDSTRING, 0, wide(s).as_ptr() as isize);
         }
-        if let Some(index) = selected.filter(|&index| index < self.items.len()) {
-            send(self.list, LB_SETCURSEL, index, 0);
-        }
+        send(self.list, LB_SETCURSEL, selected.filter(|&index| index < self.items.len()).unwrap_or(usize::MAX), 0);
         send(self.list, WM_SETREDRAW, 1, 0);
         unsafe {
             windows_sys::Win32::Graphics::Gdi::InvalidateRect(self.list, null(), 1);
@@ -3898,10 +3896,18 @@ impl App {
             let reordered = was_selected && chosen(self, target) && self.selected_row() == 0;
             self.bridge.send(Worker::IndexReady(self.index_gen, vec![make(other)]));
             self.workers();
-            let removed = self.selected_row() < 0 && self.items.len() == 1
-                && !self.preview_shown && get(self.status).contains("请重新选择");
+            // Broad AI actions still match this text, so check application identities
+            // rather than expecting the native result set to have a single row.
+            let apps: Vec<_> = self.items.iter().filter_map(|(_, action)| match action {
+                Action::App(path) => Some(path.as_path()),
+                _ => None,
+            }).collect();
+            let only_other = apps == [std::path::Path::new(other)];
+            let no_selection = self.selected_row() < 0;
+            let hinted = get(self.status).contains("请重新选择");
+            let removed = no_selection && only_other && !self.preview_shown && hinted;
             let next = removed && self.exercise_key(VK_DOWN, self.search, false) && chosen(self, other);
-            Self::record_smoke(format_args!("background index: layout={mode:?} identity_kept={reordered} cleared_when_removed={removed} explicit_next={next}"));
+            Self::record_smoke(format_args!("background index: layout={mode:?} identity_kept={reordered} cleared_when_removed={removed} no_selection={no_selection} other_app_only={only_other} notice_visible={hinted} explicit_next={next}"));
             ok &= reordered && removed && next;
         }
         self.apps = old_apps;

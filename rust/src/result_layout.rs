@@ -239,7 +239,11 @@ mod native {
                     self.copied_icons.push(Cell::new(0));
                 }
             }
-            if let Some(index) = selected.filter(|&index| index < self.count) { self.select(index, true); }
+            if let Some(index) = selected.filter(|&index| index < self.count) {
+                self.select(index, true);
+            } else {
+                self.clear_selection();
+            }
             if visible { send(self.h, WM_SETREDRAW, 1, 0); }
             unsafe { windows_sys::Win32::Graphics::Gdi::InvalidateRect(self.h, null(), 1); }
         }
@@ -269,12 +273,15 @@ mod native {
             send(self.h, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize)
         }
 
-        pub fn select(&self, index: usize, ensure: bool) {
-            let mut row: LVITEMW = unsafe { std::mem::zeroed() };
-            row.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
-            // Clear stale selection before a keyboard/wheel surface transition.
+        fn clear_selection(&self) {
+            let row = LVITEMW { stateMask: LVIS_SELECTED | LVIS_FOCUSED, ..unsafe { std::mem::zeroed() } };
             send(self.h, LVM_SETITEMSTATE, usize::MAX, &row as *const _ as isize);
-            row.state = LVIS_SELECTED | LVIS_FOCUSED;
+        }
+
+        pub fn select(&self, index: usize, ensure: bool) {
+            self.clear_selection();
+            let row = LVITEMW { stateMask: LVIS_SELECTED | LVIS_FOCUSED, state: LVIS_SELECTED | LVIS_FOCUSED,
+                ..unsafe { std::mem::zeroed() } };
             send(self.h, LVM_SETITEMSTATE, index, &row as *const _ as isize);
             if ensure { send(self.h, LVM_ENSUREVISIBLE, index, 0); }
         }
