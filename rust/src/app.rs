@@ -535,6 +535,7 @@ struct App {
     exe: PathBuf,
     apps: Vec<IndexedApp>,
     index_gen: u64,
+    index_scan_at: Option<std::time::Instant>,
     rx: Receiver<Worker>,
     bridge: Bridge,
     busy: Option<Active>,
@@ -786,6 +787,7 @@ impl App {
             exe,
             apps: vec![],
             index_gen: 0,
+            index_scan_at: None,
             rx,
             bridge: Bridge {
                 tx,
@@ -1982,19 +1984,17 @@ impl App {
                 Ok(()) => self.status("配置已重载。"),
             }
         }
-        self.refresh_configuration(announce);
+        self.refresh_configuration(announce, true);
         if let Some(message) = warning {
             self.status(&message);
         }
     }
-    fn refresh_configuration(&mut self, retry_mouse: bool) {
-        self.finish_side_test(SIDE_TEST_CANCELED);
-        self.side_test_notice = None;
-        self.index_gen += 1;
-        let idx = self.index_gen;
+    fn request_app_index(&mut self) {
+        let idx = self.index_gen.wrapping_add(1);
+        let now = std::time::Instant::now();
         let b = self.bridge.clone();
         let local = self.settings.local_launch.clone();
-        thread::spawn(move || {
+        if thread::Builder::new().name("qingdock-app-index".into()).spawn(move || {
             let mut seen = local.as_slice().iter()
                 .map(|e| e.path().to_string_lossy().to_lowercase())
                 .collect::<std::collections::HashSet<_>>();
@@ -2008,7 +2008,16 @@ impl App {
                 .filter(|(_, path)| seen.insert(path.to_string_lossy().to_lowercase()))
                 .map(|(label, path)| IndexedApp { search: SearchKey::new(&label), label, path }));
             b.send(Worker::IndexReady(idx, apps));
-        });
+        }).is_ok() {
+            self.index_gen = idx;
+            self.index_scan_at = Some(now);
+        }
+    }
+
+    fn refresh_configuration(&mut self, retry_mouse: bool, refresh_apps: bool) {
+        self.finish_side_test(SIDE_TEST_CANCELED);
+        self.side_test_notice = None;
+        if refresh_apps { self.request_app_index(); }
         self.mouse_registration_issue = mouse::configure(
             self.h,
             &self.settings.mouse_side_button,
@@ -2090,12 +2099,13 @@ impl App {
         self.hotkeys.replace(self.h, Hotkeys::desired(&draft)?, || {
             changes.commit_with(|| native::save_json(parent, "config.json", &data))
         })?;
+        let refresh_apps = self.settings.local_launch != draft.local_launch;
         self.settings = draft;
         self.finish_side_test(SIDE_TEST_CANCELED);
         self.side_test_notice = None;
         self.settings_panel = None;
         self.switch(View::Home);
-        self.refresh_configuration(false);
+        self.refresh_configuration(false, refresh_apps);
         self.status(self.mouse_registration_issue.unwrap_or("配置已保存。"));
         Ok(())
     }
@@ -2150,6 +2160,13 @@ impl App {
         // selection. Settings and full conversation still recall their own page.
         if self.view == View::Pick { self.switch(View::Home); }
         self.reveal();
+        // Recheck installed apps only when a person uses the launcher after
+        // the index is old. Keep the prior index visible while the worker runs.
+        if !self.test && self.view == View::Home
+            && app_index_due(self.index_scan_at, std::time::Instant::now())
+        {
+            self.request_app_index();
+        }
     }
 
     fn launcher_hotkey(&mut self) {
@@ -4594,6 +4611,11 @@ impl Drop for App {
     }
 }
 
+fn app_index_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    const REFRESH_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
+    last.is_none_or(|when| now.saturating_duration_since(when) >= REFRESH_AFTER)
+}
+
 // Compare the running executable, not its name: starting a preview copied
 // to a new folder must not silently open the previous build.
 unsafe fn is_same_executable(pid: u32, executable: &[u16]) -> bool {
@@ -4763,6 +4785,16 @@ mod tray_callback_tests {
         let first = message.message;
         PeekMessageW(&mut message, h, WATCHDOG_MSG, WATCHDOG_MSG, PM_REMOVE);
         first
+    }
+
+    #[test]
+    fn refreshing_search_on_reopen_is_rate_limited() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        assert!(app_index_due(None, now));
+        assert!(!app_index_due(Some(now), now));
+        assert!(!app_index_due(Some(now), now + Duration::from_secs(119)));
+        assert!(app_index_due(Some(now), now + Duration::from_secs(120)));
     }
 
     #[test]
