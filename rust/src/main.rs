@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 #[cfg(windows)]
 mod app;
+mod build_info;
 #[cfg(any(windows, test))]
 mod launcher_theme;
 #[cfg(any(windows, test))]
@@ -53,6 +54,9 @@ mod smoke;
 mod slow_clipboard_fixture;
 #[cfg(windows)]
 fn main() {
+    if let Some(code) = build_info::run_cli() {
+        std::process::exit(code);
+    }
     if std::env::args().any(|a| a == "--smoke-test") {
         std::process::exit(if app::run(true, false) { 0 } else { 1 });
     }
@@ -60,4 +64,8 @@ fn main() {
     let _ = app::run(false, tray);
 }
 #[cfg(not(windows))]
-fn main() {}
+fn main() {
+    if let Some(code) = build_info::run_cli() {
+        std::process::exit(code);
+    }
+}

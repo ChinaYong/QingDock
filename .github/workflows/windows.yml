@@ -12,6 +12,14 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Record checkout identity
+        shell: pwsh
+        run: |
+          $commit = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $commit -cnotmatch '^[a-f0-9]{40}$') {
+            throw 'Unable to identify the build checkout'
+          }
+          "QINGDOCK_BUILD_COMMIT=$commit" | Add-Content $env:GITHUB_ENV
       - name: Rust version
         run: rustc --version
       - name: Run core and WinHTTP contract tests
@@ -70,6 +78,14 @@ jobs:
         run: |
           New-Item -ItemType Directory -Path dist/QingDock,dist/QingDock/examples,dist/QingDock/docs,dist/QingDock/tools,dist/QingDock/bundled-plugins/url-inspect -Force
           Copy-Item rust/target/release/qingdock.exe dist/QingDock/QingDock.exe
+          $exe = (Resolve-Path dist/QingDock/QingDock.exe).Path
+          $identity = Join-Path (Split-Path $exe) 'build-info.json'
+          $p = Start-Process -FilePath $exe -ArgumentList ('--write-build-info "' + $identity + '"') -PassThru
+          if (-not $p.WaitForExit(10000)) {
+            Stop-Process -Id $p.Id -Force
+            throw 'QingDock build identity query timed out'
+          }
+          if ($p.ExitCode -ne 0) { throw "QingDock build identity query failed: $($p.ExitCode)" }
           Copy-Item src/QingDock/qingdock.ico,README.md dist/QingDock/
           Copy-Item examples/read-selection.ps1 dist/QingDock/examples/
           Copy-Item docs/plugin-api.md,docs/acceptance-utools.md,docs/acceptance-refactor.md,docs/third-party-pinyin.txt dist/QingDock/docs/
@@ -77,12 +93,22 @@ jobs:
           Copy-Item rust/assets/sample/url-inspect/plugin.json,rust/target/release/examples/url-inspect.exe dist/QingDock/bundled-plugins/url-inspect/
           New-Item -ItemType File -Path dist/QingDock/portable.flag
           Compress-Archive -Path dist/QingDock -DestinationPath dist/QingDock-win-x64.zip
-          Get-FileHash dist/QingDock-win-x64.zip | Format-List
+          $digest = (Get-FileHash -Algorithm SHA256 dist/QingDock-win-x64.zip).Hash.ToLowerInvariant()
+          "$digest  QingDock-win-x64.zip" | Set-Content -Encoding ascii dist/QingDock-win-x64.zip.sha256
+      - name: Verify exact portable package
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            python tools/verify-portable.py dist/QingDock-win-x64.zip $env:QINGDOCK_BUILD_COMMIT --tag $env:GITHUB_REF_NAME
+          } else {
+            python tools/verify-portable.py dist/QingDock-win-x64.zip $env:QINGDOCK_BUILD_COMMIT
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: QingDock-win-x64
           path: |
             dist/QingDock-win-x64.zip
+            dist/QingDock-win-x64.zip.sha256
             dist/QingDock-runner-footprint.json
             dist/QingDock-launcher-fixture.bmp
             dist/QingDock-grouped-fixture.bmp
@@ -100,6 +126,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: QingDock-win-x64
@@ -110,9 +139,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           asset=dist/QingDock-win-x64.zip
-          test -s "$asset"
+          set -eu
+          python3 tools/verify-portable.py "$asset" "$(git rev-parse HEAD)" --tag "$GITHUB_REF_NAME"
           args=(--repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes)
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             args+=(--prerelease)
           fi
-          gh release create "$GITHUB_REF_NAME" "$asset" "${args[@]}"
+          gh release create "$GITHUB_REF_NAME" "$asset" "$asset.sha256" "${args[@]}"

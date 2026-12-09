@@ -27,7 +27,7 @@ use windows_sys::Win32::{
         SetTextColor, COLOR_WINDOW, DC_PEN, DEFAULT_CHARSET, HBRUSH, HDC, PAINTSTRUCT,
         TRANSPARENT,
     },
-    System::LibraryLoader::GetModuleHandleW,
+    System::{LibraryLoader::GetModuleHandleW, SystemServices::{SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_NOPREFIX}},
     UI::{
         Controls::{
             Dialogs::{
@@ -487,6 +487,7 @@ struct Editor {
     empty: HWND,
     list: HWND,
     hint: HWND,
+    build_label: HWND,
     err: HWND,
     add: HWND,
     remove: HWND,
@@ -590,6 +591,8 @@ impl Editor {
             LIST,
         );
         let hint = win(h, "Static", "", WS_VISIBLE, 0, 0);
+        let build_label = win(h, "Static", &crate::build_info::label(),
+            WS_VISIBLE | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX, 0, 0);
         let err = win(h, "Static", "", WS_VISIBLE, 0, 0);
         let add = win(h, "Button", "添加", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, ADD);
         let remove = win(h, "Button", "移除", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, REMOVE);
@@ -681,6 +684,7 @@ impl Editor {
             empty,
             list,
             hint,
+            build_label,
             err,
             add,
             remove,
@@ -814,6 +818,7 @@ impl Editor {
                     self.empty,
                     self.list,
                     self.hint,
+                    self.build_label,
                     self.err,
                     self.add,
                     self.remove,
@@ -869,6 +874,7 @@ impl Editor {
             rect(self.remove, content + add_width + 6, action_y, add_width, 28);
             rect(self.empty, left, form_top + 4, w - left - EDGE, 46);
             rect(self.err, content, err_y, w - content - EDGE, if compact { 24 } else { 36 });
+            rect(self.build_label, EDGE, h - 40, w - 184 - EDGE, 28);
             rect(self.save, w - 176, h - 40, 76, 28);
             rect(self.cancel, w - 92, h - 40, 76, 28);
             let nav_focused = GetFocus() == old_navigation;

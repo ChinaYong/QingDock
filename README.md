@@ -6,6 +6,8 @@
 
 解压完整 Windows x64 ZIP，双击 `QingDock.exe`。不需要额外安装运行时或管理员权限。当前试用包未签名，建议核对文件哈希；不要为了运行它关闭系统防护。目标是 Windows 10 22H2 / Windows 11 x64。
 
+反馈问题时，附上「设置」左下角的版本和短提交号。同一个版本可能有多个试用包；手动编译且无构建标识时会显示「本地构建」。便携包根目录的 `build-info.json` 来自该包内的 EXE。可用 PowerShell 的 `Get-FileHash .\QingDock-win-x64.zip -Algorithm SHA256` 与同批的 `QingDock-win-x64.zip.sha256` 比对；这是里面的便携 ZIP，不是 GitHub Actions 外层下载包的哈希。校验值不等于数字签名。
+
 | 功能 | 动作 |
 | --- | --- |
 | 快捷启动 | `Ctrl+Shift+Space` 打开；搜索开始菜单应用，方向键选择，Enter 执行。输入 `sys` 查看系统可用内存和轻坞工作集，不需要 PowerShell。 |
