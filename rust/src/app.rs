@@ -388,6 +388,7 @@ enum Action {
     App(PathBuf),
     Registered(Box<plugins::Match>),
     PluginToggle(String),
+    PluginIssues,
 }
 type Item = (String, Action);
 struct IndexedApp {
@@ -1249,7 +1250,8 @@ impl App {
                 || view == View::Pick && !self.translation.is_empty(),
         );
         show(self.buttons[1], action_view);
-        show(self.buttons[2], action_view && view != View::Plugins);
+        set(self.buttons[2], "保存");
+        show(self.buttons[2], action_view);
         show(self.buttons[3], action_view && self.busy.is_some());
         show(self.buttons[4], matches!(view, View::Answer | View::Quick));
         show(self.buttons[5], view == View::Pick);
@@ -1316,11 +1318,12 @@ impl App {
             View::Plugins => {
                 set(
                     self.hint,
-                    "只启用信任的插件。打开目录可安装自己的插件包，保存后点重载。",
+                    "只启用信任的插件。放入插件包或修改清单后，点「刷新插件」。",
                 );
                 self.status("↑↓ 浏览插件   ·   Enter 切换启用状态");
                 set(self.buttons[0], "切换状态");
                 set(self.buttons[1], "打开插件目录");
+                set(self.buttons[2], "刷新插件");
                 self.rebuild();
                 self.refresh_plugin_details();
             }
@@ -1395,6 +1398,10 @@ impl App {
         }
         let mut rows: Vec<(i32, Item)> = vec![];
         if self.view == View::Plugins {
+            let issues = self.registry.errors.len();
+            if issues > 0 {
+                rows.push((0, (format!("!  加载问题 ({issues})"), Action::PluginIssues)));
+            }
             for p in &self.registry.packages {
                 rows.push((
                     0,
@@ -1488,7 +1495,11 @@ impl App {
             }
         }
         rows.sort_by_key(|x| std::cmp::Reverse(x.0));
-        let limit = if self.view == View::Home && get(self.search).trim().is_empty() { 12 } else { 80 };
+        let limit = match self.view {
+            View::Plugins => 129, // 128 packages and a diagnostic row.
+            View::Home if get(self.search).trim().is_empty() => 12,
+            _ => 80,
+        };
         let next: Vec<Item> = rows.into_iter().take(limit).map(|x| x.1).collect();
         // Preserve native scroll and selection when the visible rows did not change.
         let same_labels = self.items_view == Some(self.view) && self.items.len() == next.len()
@@ -1663,7 +1674,18 @@ impl App {
             set(self.text, "没有本地插件。");
             return;
         };
-        let Some((_, Action::PluginToggle(id))) = self.items.get(index) else { return; };
+        let Some((_, action)) = self.items.get(index) else { return; };
+        let enable = |on| unsafe {
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(self.buttons[0], i32::from(on));
+        };
+        if matches!(action, Action::PluginIssues) {
+            enable(false);
+            set(self.buttons[0], "启用 / 停用");
+            set(self.text, &lines(&self.registry.issue_details()));
+            return;
+        }
+        let Action::PluginToggle(id) = action else { return; };
+        enable(true);
         let Some(package) = self.registry.packages.iter().find(|p| p.id == *id) else { return; };
         let catalog = self.registry.action_catalog(id);
         let state = if package.problem.is_some() { "启用失败" } else if package.enabled { "已启用" } else { "已停用" };
@@ -1894,6 +1916,25 @@ impl App {
                 self.registry.errors[0]
             ));
         }
+    }
+    fn rescan_plugins(&mut self) {
+        let selected = self.items.get(self.selected_row().max(0) as usize)
+            .and_then(|(_, action)| match action {
+                Action::PluginToggle(id) => Some(id.clone()),
+                _ => None,
+            });
+        self.refresh_registry();
+        self.rebuild();
+        if let Some(index) = self.items.iter().position(|(_, action)| {
+            matches!(action, Action::PluginToggle(id) if Some(id) == selected.as_ref())
+                || selected.is_none() && matches!(action, Action::PluginIssues)
+        }) {
+            self.select_row(index);
+        }
+        self.refresh_plugin_details();
+        let count = self.registry.errors.len();
+        self.status(&if count == 0 { "插件列表已刷新，未发现加载问题。".into() }
+            else { format!("插件列表已刷新。选择「加载问题」查看 {count} 条诊断。") });
     }
     fn toggle_plugin(&mut self, id: &str) -> Res<()> {
         let old = self
@@ -2497,6 +2538,7 @@ impl App {
                 return self.open_app(p, false);
             }
             Action::PluginToggle(id) => return self.toggle_plugin(&id),
+            Action::PluginIssues => return Ok(()),
             Action::Registered(m) => m,
         };
         let input = m.input;
@@ -3173,6 +3215,7 @@ impl App {
                     native::open(p.as_os_str())?;
                 }
                 (COPY, 0) => self.copy_value()?,
+                (SAVE, 0) if self.view == View::Plugins => self.rescan_plugins(),
                 (SAVE, 0) => self.save()?,
                 (PIN, 0) => self.toggle_pin()?,
                 (SESSION, 0) if self.view == View::Quick => {
@@ -4051,12 +4094,59 @@ impl App {
             let dest = std::path::Path::new(&path).with_file_name("QingDock-plugins-fixture.bmp");
             let _ = launcher_theme::capture_fixture(self.h, &dest);
         }
+        let button = get(self.buttons[2]) == "刷新插件" && unsafe { IsWindowVisible(self.buttons[2]) != 0 };
+        let rescan = button && self.exercise_plugin_rescan();
         let returns = self.event(Event::Command(NAV_HOME, 0)).is_ok()
             && self.view == View::Settings && self.settings_panel.as_ref().map(|p| p.hwnd()) == prior;
         self.settings_panel = None;
         self.switch(View::Home);
-        Self::record_smoke(format_args!("plugin catalog: triggers={lists_actions}, return_settings={returns}"));
-        lists_actions && returns
+        Self::record_smoke(format_args!("plugin catalog: triggers={lists_actions}, rescan={rescan}, return_settings={returns}"));
+        lists_actions && rescan && returns
+    }
+
+    fn exercise_plugin_rescan(&mut self) -> bool {
+        let root = std::env::temp_dir().join(format!("QingDock-PluginRescan-{}", std::process::id()));
+        if std::fs::create_dir(&root).is_err() { return false; }
+        let config = std::mem::replace(&mut self.config, root.join("config.json"));
+        let exe = std::mem::replace(&mut self.exe, root.clone());
+        let registry = std::mem::take(&mut self.registry);
+        let index_gen = self.index_gen;
+        let done = (|| -> Option<bool> {
+            let folder = root.join("plugins/nested-fixture");
+            std::fs::create_dir_all(folder.join("inner")).ok()?;
+            // A real global settings read would see a different target language.
+            let old_lang = self.settings.target_language.clone();
+            std::fs::write(&self.config, r#"{"TargetLanguage":"fixture-only"}"#).ok()?;
+            self.registry = Registry::load(&self.settings, &root.join("unused-app"), &root.join("unused-user"));
+            self.rebuild();
+            self.refresh_plugin_details();
+            let refresh = Event::Command(SAVE, 0);
+            self.event(refresh).ok()?;
+            let found = self.items.iter().position(|(_, a)| matches!(a, Action::PluginIssues))?;
+            let stays = matches!(self.items.get(self.selected_row() as usize),
+                Some((_, Action::PluginToggle(id))) if id == plugins::ANYWHERE);
+            self.select_row(found);
+            self.event(Event::Command(LIST, 1)).ok()?;
+            let detail = get(self.text).contains("plugins/nested-fixture")
+                && get(self.text).contains("缺少 plugin.json")
+                && unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(self.buttons[0]) == 0 };
+            std::fs::write(folder.join("plugin.json"), include_str!("../assets/sample/url-inspect/plugin.json")).ok()?;
+            self.event(Event::Command(SAVE, 0)).ok()?;
+            let repaired = self.registry.errors.is_empty()
+                && self.registry.packages.iter().any(|p| p.id == "example.url-inspect" && !p.enabled)
+                && !self.items.iter().any(|(_, a)| matches!(a, Action::PluginIssues));
+            let isolated = self.settings.target_language == old_lang && self.index_gen == index_gen
+                && !root.join("plugins-enabled.json").exists();
+            Self::record_smoke(format_args!("plugin rescan: selected_kept={stays} diagnostic={detail} repaired_and_disabled={repaired} settings_untouched={isolated}"));
+            Some(stays && detail && repaired && isolated)
+        })().unwrap_or(false);
+        self.config = config;
+        self.exe = exe;
+        self.registry = registry;
+        self.rebuild();
+        self.refresh_plugin_details();
+        let _ = std::fs::remove_dir_all(root);
+        done
     }
     fn exercise_pick(&mut self) -> bool {
         self.settings.auto_translate = false;

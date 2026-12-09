@@ -562,8 +562,14 @@ impl Registry {
         }
         let mut seen: HashSet<String> = s.packages.iter().map(|p| p.id.clone()).collect();
         for root in roots {
-            let Ok(read) = std::fs::read_dir(&root) else {
-                continue;
+            let location = root.file_name().unwrap_or_default().to_string_lossy();
+            let read = match std::fs::read_dir(&root) {
+                Ok(read) => read,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    s.errors.push(format!("无法读取 {location}：{e}"));
+                    continue;
+                }
             };
             let mut sorted: Vec<_> = read
                 .flatten()
@@ -577,24 +583,30 @@ impl Registry {
                 }
                 let root = item.path();
                 let file = root.join("plugin.json");
-                if !file
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
-                {
+                let folder = item.file_name();
+                let source = format!("{location}/{}", folder.to_string_lossy());
+                let problem = match file.symlink_metadata() {
+                    Ok(m) if m.is_file() && !m.file_type().is_symlink() => None,
+                    Ok(_) => Some("plugin.json 必须是普通文件，不能是链接或目录。".into()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound =>
+                        Some("缺少 plugin.json。请检查是否多解压了一层目录。".into()),
+                    Err(e) => Some(format!("无法读取 plugin.json：{e}")),
+                };
+                if let Some(problem) = problem {
+                    s.errors.push(format!("{source}：{problem}"));
                     continue;
                 }
                 let m = match read_manifest(&file) {
                     Ok(v) if !seen.contains(&v.id) && !v.id.starts_with("qingdock.") => v,
                     Ok(_) => {
                         s.errors.push(format!(
-                            "{}：插件 ID 重复或使用了保留前缀。",
-                            item.file_name().to_string_lossy()
+                            "{source}：插件 ID 重复或使用了保留前缀。"
                         ));
                         continue;
                     }
                     Err(e) => {
                         s.errors
-                            .push(format!("{}：{e}", item.file_name().to_string_lossy()));
+                            .push(format!("{source}：{e}"));
                         continue;
                     }
                 };
@@ -644,6 +656,21 @@ impl Registry {
             root,
             problem: None,
         });
+    }
+    pub fn issue_details(&self) -> String {
+        const MAX_LINES: usize = 32;
+        let mut body = String::from("加载问题\n检查清单或目录后，点击「刷新插件」。\n\n");
+        for issue in self.errors.iter().take(MAX_LINES) {
+            body.push_str("• ");
+            // Keep each issue readable; malformed manifests may contain control characters
+            // or a very long unexpected field name in the parser diagnostic.
+            body.extend(issue.chars().take(420).map(|ch| if ch.is_control() { ' ' } else { ch }));
+            body.push('\n');
+        }
+        if self.errors.len() > MAX_LINES {
+            body.push_str(&format!("另有 {} 条。修正后刷新可查看剩余问题。", self.errors.len() - MAX_LINES));
+        }
+        body
     }
     pub fn toggled_json(&self, id: &str) -> Res<String> {
         let p = self
@@ -800,6 +827,23 @@ mod tests {
         .unwrap();
         let r = Registry::load(&Settings::default(), &root, &root);
         (root, r)
+    }
+    #[test]
+    fn manifest_problems_have_actionable_locations_and_clear_on_rescan() {
+        let (root, _) = fixture();
+        std::fs::create_dir_all(root.join("plugins/wrapped/inner")).unwrap();
+        std::fs::write(root.join("plugins/wrapped/inner/plugin.json"), "{}").unwrap();
+        std::fs::create_dir_all(root.join("plugins/broken/plugin.json")).unwrap();
+        let r = Registry::load(&Settings::default(), &root, &root);
+        let details = r.issue_details();
+        assert!(details.contains("plugins/wrapped：缺少 plugin.json"));
+        assert!(details.contains("plugins/broken：plugin.json 必须是普通文件"));
+        assert_eq!(r.errors.len(), 2);
+        assert!(!r.enabled("example.url-inspect"));
+        std::fs::remove_dir_all(root.join("plugins/wrapped")).unwrap();
+        std::fs::remove_dir_all(root.join("plugins/broken")).unwrap();
+        assert!(Registry::load(&Settings::default(), &root, &root).errors.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn installed_plugin_is_disabled_and_only_matches_when_enabled() {
