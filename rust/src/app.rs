@@ -4726,6 +4726,17 @@ impl App {
             unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) == 1 }
         }
         let h = self.results.hwnd();
+        let mut cursor = POINT { x: 0, y: 0 };
+        let mut search: RECT = unsafe { std::mem::zeroed() };
+        if unsafe {
+            GetForegroundWindow() != self.h || GetAsyncKeyState(VK_LBUTTON as i32) < 0
+                || GetCursorPos(&mut cursor) == 0 || GetWindowRect(self.search, &mut search) == 0
+        } { return false; }
+        // Park away from the result hover tips between the two layouts.
+        if unsafe { SetCursorPos((search.left + search.right) / 2, (search.top + search.bottom) / 2) } == 0 {
+            return false;
+        }
+        self.pump_paste_test(150, |_| false);
         let mut bar = SCROLLBARINFO { cbSize: std::mem::size_of::<SCROLLBARINFO>() as u32,
             ..unsafe { std::mem::zeroed() } };
         let available = unsafe {
@@ -4737,17 +4748,31 @@ impl App {
             Self::record_smoke(format_args!("native thumb drag: layout={layout:?} available={available} travel={travel}"));
             return false;
         }
-        let x = (bar.rcScrollBar.left + bar.rcScrollBar.right) / 2;
-        let y = bar.rcScrollBar.top + (bar.xyThumbTop + bar.xyThumbBottom) / 2;
-        let point = POINT { x, y };
-        let hit = ((y as u16 as u32 as usize) << 16) | x as u16 as usize;
-        if unsafe { WindowFromPoint(point) != h } || send(h, WM_NCHITTEST, 0, hit as isize) != HTVSCROLL as isize {
-            Self::record_smoke(format_args!("native thumb drag: layout={layout:?} hit=false"));
+        let width = bar.rcScrollBar.right - bar.rcScrollBar.left;
+        let height = bar.xyThumbBottom - bar.xyThumbTop;
+        let candidates = [2, 1, 3].into_iter().flat_map(|h|
+            [2, 1, 3].into_iter().map(move |v| POINT {
+                x: bar.rcScrollBar.left + width * h / 4,
+                y: bar.rcScrollBar.top + bar.xyThumbTop + height * v / 4,
+            }));
+        let mut hit_codes = Vec::new();
+        let mut correct_window = 0;
+        let hit = candidates.into_iter().find(|&p| {
+            let xy = ((p.y as u16 as u32 as usize) << 16) | p.x as u16 as usize;
+            let code = send(h, WM_NCHITTEST, 0, xy as isize);
+            let same = unsafe { WindowFromPoint(p) == h };
+            correct_window += usize::from(same);
+            hit_codes.push(code);
+            same && code == HTVSCROLL as isize
+        });
+        let Some(POINT { x, y }) = hit else {
+            Self::record_smoke(format_args!(
+                "native thumb drag: layout={layout:?} hit=false thumb_size={width}x{height} correct_window={correct_window} hit_codes={hit_codes:?}"
+            ));
             return false;
-        }
+        };
         let Some(origin) = content_top(h) else { return false; };
-        let mut cursor = POINT { x: 0, y: 0 };
-        if unsafe { GetCursorPos(&mut cursor) == 0 || SetWindowSubclass(h, Some(observe), 9, 0) == 0 } {
+        if unsafe { SetWindowSubclass(h, Some(observe), 9, 0) } == 0 {
             return false;
         }
         DRAG_TOPS.with(|slot| slot.borrow_mut().clear());
