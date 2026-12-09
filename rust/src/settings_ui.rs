@@ -2060,6 +2060,15 @@ impl Panel {
             && msg(field, EM_GETSEL, 0, 0) == ((3 << 16) | 3)
     }
 
+    pub(crate) fn stage_config_save_fixture(&self) {
+        put(self.editor.texts[5], "zh-TW");
+        msg(self.editor.save, BM_CLICK, 0, 0);
+    }
+
+    pub(crate) fn config_fixture_preserved(&self, message: &str) -> bool {
+        get(self.editor.texts[5]) == "zh-TW" && get(self.editor.err) == message
+    }
+
     pub fn show_error(&self, error: &str) {
         put(self.editor.err, error);
     }

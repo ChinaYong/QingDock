@@ -454,6 +454,37 @@ impl PickOrigin {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum ConfigRevision {
+    Missing,
+    File(String),
+}
+impl ConfigRevision {
+    const MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+    fn read(path: &std::path::Path) -> Res<Self> {
+        use std::io::Read;
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::Missing),
+            Err(e) => return Err(format!("无法读取配置：{e}")),
+        };
+        let mut text = String::new();
+        file.take(Self::MAX_BYTES + 1).read_to_string(&mut text)
+            .map_err(|e| format!("无法读取配置：{e}"))?;
+        if text.len() as u64 > Self::MAX_BYTES { return Err("配置文件超过 2 MiB。".into()); }
+        Ok(Self::File(text))
+    }
+    fn settings(&self) -> Res<Settings> {
+        match self {
+            Self::Missing => Ok(Settings::default()),
+            Self::File(raw) => Settings::parse(raw),
+        }
+    }
+}
+const SETTINGS_FILE_CONFLICT: &str = "磁盘配置已改变。未覆盖文件；取消本页后可重新读取配置。";
+const SETTINGS_RELOAD_DRAFT: &str = "设置页仍打开。先保存或取消本页，再重新读取配置。";
+
 struct SelectionRead {
     origin: PickOrigin,
     cancel: Arc<AtomicBool>,
@@ -554,6 +585,7 @@ struct App {
     registry: Registry,
     pins: Pins,
     config: PathBuf,
+    config_revision: Option<ConfigRevision>,
     exe: PathBuf,
     apps: Vec<IndexedApp>,
     index_gen: u64,
@@ -807,6 +839,7 @@ impl App {
             registry: Registry::default(),
             pins: Pins::default(),
             config: dir.join("config.json"),
+            config_revision: None,
             exe,
             apps: vec![],
             index_gen: 0,
@@ -2068,18 +2101,23 @@ impl App {
         if self.test { None } else { self.hotkeys.registration_issue(&self.settings) }
     }
     fn reload(&mut self, announce: bool) {
-        if self.test {
-            return;
+        if announce {
+            if let Some(panel) = &self.settings_panel {
+                panel.show_error(SETTINGS_RELOAD_DRAFT);
+                self.status(SETTINGS_RELOAD_DRAFT);
+                return;
+            }
         }
-        let draft = match std::fs::read_to_string(&self.config) {
-            Ok(input) => Settings::parse(&input),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
-            Err(e) => Err(format!("无法读取配置：{e}")),
-        };
+        if self.test { return; }
+        let draft = ConfigRevision::read(&self.config).and_then(|revision|
+            revision.settings().map(|settings| (settings, revision)));
         let mut warning = None;
         if !announce {
             match draft {
-                Ok(draft) => self.settings = draft,
+                Ok((draft, revision)) => {
+                    self.settings = draft;
+                    self.config_revision = Some(revision);
+                }
                 Err(e) => warning = Some(e),
             }
             match Hotkeys::desired(&self.settings) {
@@ -2088,10 +2126,11 @@ impl App {
                 _ => {},
             }
         } else {
-            match draft.and_then(|draft| {
+            match draft.and_then(|(draft, revision)| {
                 self.hotkeys
                     .replace(self.h, Hotkeys::desired(&draft)?, || Ok(()))?;
                 self.settings = draft;
+                self.config_revision = Some(revision);
                 Ok(())
             }) {
                 Err(e) => warning = Some(e),
@@ -2204,15 +2243,31 @@ impl App {
         Ok(())
     }
 
+    fn ensure_config_revision(&self) -> Res<()> {
+        let disk = ConfigRevision::read(&self.config)?;
+        if self.config_revision.as_ref() == Some(&disk) { Ok(()) }
+        else { Err(SETTINGS_FILE_CONFLICT.into()) }
+    }
+
     fn apply_graphical_settings(&mut self, edit: settings_ui::SettingsDraft) -> Res<()> {
+        self.ensure_config_revision()?;
         let draft = edit.settings;
         let changes = edit.credentials;
         let parent = self.config.parent().ok_or("找不到配置目录。")?;
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         let data = serde_json::to_string_pretty(&draft).map_err(|e| e.to_string())?;
+        if data.len() as u64 > ConfigRevision::MAX_BYTES { return Err("配置超过 2 MiB。".into()); }
+        let config = &self.config;
+        let previous = &self.config_revision;
         self.hotkeys.replace(self.h, Hotkeys::desired(&draft)?, || {
-            changes.commit_with(|| native::save_json(parent, "config.json", &data))
+            changes.commit_with(|| {
+                if previous.as_ref() != Some(&ConfigRevision::read(config)?) {
+                    return Err(SETTINGS_FILE_CONFLICT.into());
+                }
+                native::save_json(parent, "config.json", &data)
+            })
         })?;
+        self.config_revision = Some(ConfigRevision::File(data));
         let refresh_apps = self.settings.local_launch != draft.local_launch;
         self.settings = draft;
         self.finish_side_test(SIDE_TEST_CANCELED);
@@ -2318,12 +2373,22 @@ impl App {
             }
         }
     }
-    fn open_config(&self) -> Res<()> {
+    fn open_config(&mut self) -> Res<()> {
+        use std::io::Write;
         let folder = self.config.parent().ok_or("找不到配置目录。")?;
         std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
         if !self.config.exists() {
             let s = serde_json::to_string_pretty(&self.settings).map_err(|e| e.to_string())?;
-            std::fs::write(&self.config, s).map_err(|e| e.to_string())?;
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&self.config) {
+                Ok(mut file) => {
+                    file.write_all(s.as_bytes()).map_err(|e| e.to_string())?;
+                    if self.config_revision == Some(ConfigRevision::Missing) {
+                        self.config_revision = Some(ConfigRevision::File(s));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.to_string()),
+            }
         }
         let root = std::env::var_os("SystemRoot").ok_or("无法找到 Windows 路径。")?;
         std::process::Command::new(PathBuf::from(root).join("System32/notepad.exe"))
@@ -3794,6 +3859,42 @@ impl App {
         Self::record_smoke(format_args!("AI recovery: partial_visible={partial_visible} manual_retry={manual} hidden_restored={hidden_restored} newer_draft_kept={newer_kept}"));
         partial_visible && manual && hidden_restored && newer_kept
     }
+    fn exercise_config_conflict(&mut self) -> bool {
+        let root = std::env::temp_dir().join(format!("QingDock config fixture {}", std::process::id()));
+        if std::fs::create_dir(&root).is_err() { return false; }
+        let old_cfg = std::mem::replace(&mut self.config, root.join("config.json"));
+        let old_revision = self.config_revision.take();
+        let ok = (|| {
+            let baseline = serde_json::to_string(&self.settings).ok()?;
+            std::fs::write(&self.config, &baseline).ok()?;
+            self.config_revision = Some(ConfigRevision::File(baseline.clone()));
+            let unchanged = self.ensure_config_revision().is_ok();
+            self.graphical_settings().ok()?;
+            let mut external = self.settings.clone();
+            external.target_language = "ja-JP".into();
+            if external.target_language == self.settings.target_language {
+                external.target_language = "en-US".into();
+            }
+            let external = serde_json::to_string(&external).ok()?;
+            std::fs::write(&self.config, &external).ok()?;
+            self.settings_panel.as_ref()?.stage_config_save_fixture();
+            self.process_settings_outcome();
+            let blocked = self.settings_panel.as_ref()?.config_fixture_preserved(SETTINGS_FILE_CONFLICT)
+                && std::fs::read_to_string(&self.config).ok()? == external;
+            self.reload(true);
+            let reload_blocked = self.settings_panel.as_ref()?.config_fixture_preserved(SETTINGS_RELOAD_DRAFT)
+                && self.view == View::Settings
+                && serde_json::to_string(&self.settings).ok()? == baseline;
+            Self::record_smoke(format_args!("external config edit: unchanged_accepted={unchanged} disk_preserved={blocked} open_draft_protected={reload_blocked}"));
+            Some(unchanged && blocked && reload_blocked)
+        })().unwrap_or(false);
+        self.settings_panel = None;
+        self.config = old_cfg;
+        self.config_revision = old_revision;
+        self.switch(View::Home);
+        let _ = std::fs::remove_dir_all(root);
+        ok
+    }
     fn exercise_settings_theme_broadcast(&mut self) -> bool {
         if self.graphical_settings().is_err() { return false; }
         let mut message: MSG = unsafe { std::mem::zeroed() };
@@ -5173,6 +5274,7 @@ impl App {
         let settings = settings_ui::smoke(self.h, &self.settings);
         Self::record_smoke(format_args!("settings={settings}"));
         let settings_theme = self.exercise_settings_theme_broadcast();
+        let config_conflict = self.exercise_config_conflict();
         let ai = self.exercise_ai_workflow();
         let recovery = ai && self.exercise_failed_ai_navigation();
         let reading_position = self.exercise_output_reading_position();
@@ -5180,7 +5282,7 @@ impl App {
         let command = self.exercise_command_workflow().unwrap_or(false);
         Self::record_smoke(format_args!("legacy: ai={ai}, recovery={recovery}, transcript={transcript}, command={command}"));
         let reopen = Self::exercise_reopen_workflow();
-        navigation && launcher && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && side_button && async_paste && object_copy && basics && search_name && settings && settings_theme && ai && recovery && reading_position && transcript && command && reopen
+        navigation && launcher && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && side_button && async_paste && object_copy && basics && search_name && settings && settings_theme && config_conflict && ai && recovery && reading_position && transcript && command && reopen
     }
 }
 impl Drop for App {
