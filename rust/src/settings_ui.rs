@@ -63,6 +63,8 @@ const EDGE: i32 = 16;
 const RAIL_WIDTH: i32 = 148;
 const NAV_ROW_HEIGHT: i32 = 36;
 const PASSWORD_FIELD: usize = 3;
+const AGENT_PROMPT_FIELD: usize = 4;
+const COMMAND_ARGUMENTS_FIELD: usize = 3;
 const ENV_FIELD: usize = 4;
 const REMOVE_PASSWORD_FIELD: usize = 5;
 const FIELD_COUNT: usize = 9;
@@ -503,6 +505,8 @@ struct Editor {
     labels: [HWND; FIELD_COUNT],
     texts: [HWND; FIELD_COUNT],
     paragraphs: [HWND; 2],
+    paragraph_labels: [HWND; 2],
+    password_label: HWND,
     checks: [HWND; FIELD_COUNT],
     appearance: [HWND; 3],
     appearance_labels: [HWND; 3],
@@ -593,51 +597,47 @@ impl Editor {
         let hint = win(h, "Static", "", WS_VISIBLE, 0, 0);
         let build_label = win(h, "Static", &crate::build_info::label(),
             WS_VISIBLE | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX, 0, 0);
-        let err = win(h, "Static", "", WS_VISIBLE, 0, 0);
         let add = win(h, "Button", "添加", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, ADD);
         let remove = win(h, "Button", "移除", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, REMOVE);
-        let save = win(h, "Button", "保存", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, SAVE);
-        let cancel = win(h, "Button", "取消", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, CANCEL);
-        let browse = win(h, "Button", "浏览…", WS_TABSTOP | BS_OWNERDRAW as u32, 0, BROWSE);
-        let script_editor = win(h, "Button", "写脚本…", WS_TABSTOP | BS_OWNERDRAW as u32, 0, SCRIPT_EDITOR);
-        let labels = std::array::from_fn(|_| win(h, "Static", "", 0, 0, 0));
-        // Most fields are single-line and scroll horizontally rather than
-        // wrapping a path, endpoint or keyword into a one-row viewport.
-        let texts = std::array::from_fn(|i| {
-            win(
-                h,
-                "Edit",
-                "",
-                WS_TABSTOP | ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, 200 + i as u16,
-            )
+        let mut paragraphs = [null_mut(); 2];
+        let mut paragraph_labels = [null_mut(); 2];
+        let mut password = null_mut();
+        let mut password_label = null_mut();
+        let mut browse = null_mut();
+        let mut script_editor = null_mut();
+        // Keep each native label just before its edit control so its accessible
+        // Name describes the field, not another row's label or its value.
+        let rows: [(HWND, HWND, HWND); FIELD_COUNT] = std::array::from_fn(|i| {
+            let label = win(h, "Static", "", 0, 0, 0);
+            let edit = win(h, "Edit", "", WS_TABSTOP | ES_AUTOHSCROLL as u32,
+                WS_EX_CLIENTEDGE, 200 + i as u16);
+            if i == PASSWORD_FIELD {
+                password_label = win(h, "Static", "", 0, 0, 0);
+                password = win(h, "Edit", "", WS_TABSTOP | (ES_PASSWORD | ES_AUTOHSCROLL) as u32,
+                    WS_EX_CLIENTEDGE, PASSWORD);
+                msg(password, EM_LIMITTEXT, credentials::MAX_KEY_LEN + 1, 0);
+            }
+            let paragraph = match i {
+                AGENT_PROMPT_FIELD => Some(0),
+                COMMAND_ARGUMENTS_FIELD => Some(1),
+                _ => None,
+            };
+            if let Some(j) = paragraph {
+                paragraph_labels[j] = win(h, "Static", "", 0, 0, 0);
+                paragraphs[j] = win(h, "Edit", "",
+                    WS_TABSTOP | WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
+                    WS_EX_CLIENTEDGE, 260 + j as u16);
+            }
+            if i == 2 {
+                browse = win(h, "Button", "浏览…", WS_TABSTOP | BS_OWNERDRAW as u32, 0, BROWSE);
+                script_editor = win(h, "Button", "写脚本…", WS_TABSTOP | BS_OWNERDRAW as u32, 0, SCRIPT_EDITOR);
+            }
+            let check = win(h, "Button", "", WS_TABSTOP | BS_AUTOCHECKBOX as u32, 0, 220 + i as u16);
+            (label, edit, check)
         });
-        let paragraphs = std::array::from_fn(|i| {
-            win(
-                h, "Edit", "",
-                WS_TABSTOP | WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
-                WS_EX_CLIENTEDGE, 260 + i as u16,
-            )
-        });
-        // ES_PASSWORD is only supported by single-line Edit controls.
-        let password = win(
-            h,
-            "Edit",
-            "",
-            WS_TABSTOP | (ES_PASSWORD | ES_AUTOHSCROLL) as u32,
-            WS_EX_CLIENTEDGE,
-            PASSWORD,
-        );
-        msg(password, EM_LIMITTEXT, credentials::MAX_KEY_LEN + 1, 0);
-        let checks = std::array::from_fn(|i| {
-            win(
-                h,
-                "Button",
-                "",
-                WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-                0,
-                220 + i as u16,
-            )
-        });
+        let labels = rows.map(|(label, _, _)| label);
+        let texts = rows.map(|(_, edit, _)| edit);
+        let checks = rows.map(|(_, _, check)| check);
         // A Static immediately precedes each ComboBox in native tab order, so
         // Windows accessibility can associate the visible label with its field.
         let appearance_fields: [(HWND, HWND); 3] = std::array::from_fn(|i| {
@@ -654,11 +654,15 @@ impl Editor {
         });
         let appearance_labels = appearance_fields.map(|(label, _)| label);
         let appearance = appearance_fields.map(|(_, combo)| combo);
-        if [cat, rail, heading, empty, list, hint, err, add, remove, save, cancel, browse, script_editor, password]
+        let err = win(h, "Static", "", WS_VISIBLE, 0, 0);
+        let save = win(h, "Button", "保存", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, SAVE);
+        let cancel = win(h, "Button", "取消", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, CANCEL);
+        if [cat, rail, heading, empty, list, hint, err, add, remove, save, cancel, browse, script_editor, password, password_label]
             .into_iter()
             .chain(labels)
             .chain(texts)
             .chain(paragraphs)
+            .chain(paragraph_labels)
             .chain(checks)
             .chain(appearance)
             .chain(appearance_labels)
@@ -704,6 +708,8 @@ impl Editor {
             labels,
             texts,
             paragraphs,
+            paragraph_labels,
+            password_label,
             checks,
             appearance,
             appearance_labels,
@@ -741,8 +747,8 @@ impl Editor {
     }
     fn paragraph(&self, i: usize) -> Option<usize> {
         match (self.mode, i) {
-            (Mode::Agents, 4) => Some(0),
-            (Mode::Commands, 3) => Some(1),
+            (Mode::Agents, AGENT_PROMPT_FIELD) => Some(0),
+            (Mode::Commands, COMMAND_ARGUMENTS_FIELD) => Some(1),
             _ => None,
         }
     }
@@ -827,11 +833,13 @@ impl Editor {
                     self.browse,
                     self.script_editor,
                     self.password,
+                    self.password_label,
                 ]
                 .into_iter()
                 .chain(self.labels)
                 .chain(self.texts)
                 .chain(self.paragraphs)
+                .chain(self.paragraph_labels)
                 .chain(self.checks)
                 .chain(self.appearance)
                 .chain(self.appearance_labels)
@@ -894,11 +902,15 @@ impl Editor {
             } else {
                 9
             };
-            show(self.password, m == Mode::Providers && self.index.is_some());
+            let password_visible = m == Mode::Providers && self.index.is_some();
+            show(self.password, password_visible);
+            show(self.password_label, password_visible);
             show(self.empty, m.has_items() && self.index.is_none());
             for (j, paragraph) in self.paragraphs.into_iter().enumerate() {
-                show(paragraph, self.index.is_some()
-                    && matches!((m, j), (Mode::Agents, 0) | (Mode::Commands, 1)));
+                let visible = self.index.is_some()
+                    && matches!((m, j), (Mode::Agents, 0) | (Mode::Commands, 1));
+                show(paragraph, visible);
+                show(self.paragraph_labels[j], visible);
             }
             for h in self.appearance.into_iter().chain(self.appearance_labels) {
                 show(h, m == Mode::Appearance);
@@ -908,15 +920,20 @@ impl Editor {
                 let f = fields(m)
                     .get(i)
                     .filter(|_| !m.has_items() || self.index.is_some());
-                show(
-                    self.labels[i],
-                    m != Mode::Appearance && f.is_some_and(|f| !f.check),
-                );
-                show(
-                    self.texts[i],
-                    m != Mode::Appearance && !is_password && self.paragraph(i).is_none()
-                        && f.is_some_and(|f| !f.check),
-                );
+                let paragraph = self.paragraph(i);
+                let active_label = if m == Mode::Appearance && i < self.appearance_labels.len() {
+                    self.appearance_labels[i]
+                } else if is_password {
+                    self.password_label
+                } else if let Some(j) = paragraph {
+                    self.paragraph_labels[j]
+                } else {
+                    self.labels[i]
+                };
+                let standard_edit = m != Mode::Appearance && !is_password && paragraph.is_none()
+                    && f.is_some_and(|f| !f.check);
+                show(self.labels[i], standard_edit);
+                show(self.texts[i], standard_edit);
                 show(self.checks[i], f.is_some_and(|f| f.check));
                 if let Some(f) = f {
                     let label = if compact && m == Mode::Commands && i == 5 {
@@ -924,7 +941,7 @@ impl Editor {
                     } else {
                         f.name
                     };
-                    put(self.labels[i], label);
+                    put(active_label, label);
                     put(self.checks[i], label);
                     let row_height = if short {
                         match f.tall {
@@ -948,7 +965,7 @@ impl Editor {
                         rect(self.checks[i], left, y, w - left - 16, row_height);
                     } else {
                         rect(
-                            if m == Mode::Appearance { self.appearance_labels[i] } else { self.labels[i] },
+                            active_label,
                             left, y + 3, tag - 5, row_height,
                         );
                         let reserved = if script && inline_script { 174 } else { 18 };
@@ -1931,6 +1948,35 @@ impl Panel {
     }
 }
 
+// Query the native label, never the Value of the form or a password.
+pub fn smoke_accessible_name(hwnd: HWND, expected: &str) -> bool {
+    use windows::{
+        core::Interface,
+        Win32::{
+            Foundation::HWND as ComWindow,
+            System::{Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED}, Variant::VARIANT},
+            UI::Accessibility::{AccessibleObjectFromWindow, IAccessible},
+        },
+    };
+    unsafe {
+        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        // A pre-existing MTA is also initialized; do not uninitialize it.
+        if init.is_err() && init != windows::core::HRESULT(0x80010106u32 as i32) {
+            return false;
+        }
+        let ok = (|| {
+            let mut raw = null_mut();
+            AccessibleObjectFromWindow(ComWindow(hwnd), OBJID_CLIENT as u32, &IAccessible::IID, &mut raw).ok()?;
+            if raw.is_null() { return None; }
+            let element = IAccessible::from_raw(raw);
+            let name = element.get_accName(&VARIANT::from(CHILDID_SELF as i32)).ok()?;
+            Some(name.to_string().trim_end_matches([':', '：']).trim_end() == expected)
+        })().unwrap_or(false);
+        if init.is_ok() { CoUninitialize(); }
+        ok
+    }
+}
+
 pub fn smoke(parent: HWND, current: &Settings) -> bool {
     let Ok(mut panel) = Panel::open(parent, current, Path::new("."), Path::new(".")) else {
         return false;
@@ -1949,7 +1995,10 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
     let old_translation = ui.checked(7);
     ui.flag(6, false);
     ui.flag(7, true);
-    if !ui.custom_checks || ui.checked(6) || !ui.checked(7) {
+    if !ui.custom_checks || ui.checked(6) || !ui.checked(7)
+        || !smoke_accessible_name(ui.texts[0], "启动器快捷键")
+        || !smoke_accessible_name(ui.texts[1], "划词快捷键")
+    {
         return false;
     }
     ui.flag(6, old_clipboard);
@@ -1986,7 +2035,10 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
     }
     put(ui.texts[0], "CI 预设");
     put(ui.text_at(4), "CI 只读测试提示词");
-    if !exercise_select_all(ui.texts[0]) || !exercise_select_all(ui.text_at(4)) {
+    if !exercise_select_all(ui.texts[0]) || !exercise_select_all(ui.text_at(4))
+        || !smoke_accessible_name(ui.texts[0], "名称")
+        || !smoke_accessible_name(ui.text_at(4), "系统提示词")
+    {
         return false;
     }
     msg(ui.cat, CB_SETCURSEL, 3, 0);
@@ -1998,7 +2050,13 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
         return false;
     }
     put(ui.password, "ci-test-key-not-a-real-secret");
-    if !exercise_select_all(ui.password) {
+    if !exercise_select_all(ui.password)
+        || !smoke_accessible_name(ui.password, "API 密钥")
+        || !smoke_accessible_name(ui.texts[4], "密钥环境变量（可选）")
+        || unsafe { GetNextDlgTabItem(ui.h, ui.texts[2], 0) != ui.password
+            || GetNextDlgTabItem(ui.h, ui.password, 0) != ui.texts[4]
+            || GetNextDlgTabItem(ui.h, ui.checks[5], 0) != ui.save }
+    {
         return false;
     }
     msg(ui.cat, CB_SETCURSEL, 4, 0);

@@ -590,6 +590,9 @@ impl App {
         let title = ctl(h, "Static", "轻坞  /  QingDock", WS_VISIBLE, 0, 0);
         let hint = ctl(h, "Static", "", WS_VISIBLE | 0x4000, 0, 0);
         let status = ctl(h, "Static", "", WS_VISIBLE | 0x4000, 0, 0);
+        // A non-visible native label gives the edit a stable accessibility
+        // name when the cue banner has been replaced by the user's search.
+        let search_label = ctl(h, "Static", "搜索应用和操作", 0, 0, 0);
         let search = ctl(
             h,
             "Edit",
@@ -656,7 +659,7 @@ impl App {
         ]
         .map(|(id, name)| ctl(h, "Button", name, WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, id));
         let results = Results::new(h, RESULTS);
-        if [title, hint, status, search, edit, list, text, results.hwnd(), preview_heading, preview_body, preview_open, preview_thumbnail]
+        if [title, hint, status, search_label, search, edit, list, text, results.hwnd(), preview_heading, preview_body, preview_open, preview_thumbnail]
             .into_iter()
             .chain(nav)
             .chain([more])
@@ -4460,6 +4463,8 @@ impl App {
         set(self.search, "rw 测试");
         self.rebuild();
         let first = matches!(self.items.first(),Some((_,Action::Registered(m))) if matches!(m.run,Run::Preset(_)) && m.input=="测试");
+        let search_name = settings_ui::smoke_accessible_name(self.search, "搜索应用和操作");
+        Self::record_smoke(format_args!("launcher search accessible name={search_name}"));
         let old = self.settings.presets[1].clone();
         self.conv.clear_for(old);
         self.conv.text = "先前回答".into();
@@ -4492,7 +4497,7 @@ impl App {
         let transcript = self.exercise_long_transcript();
         let command = self.exercise_command_workflow().unwrap_or(false);
         Self::record_smoke(format_args!("legacy: ai={ai}, transcript={transcript}, command={command}"));
-        navigation && launcher && scroll && panel && typed_input && file_drop && panel_click && plugin_management && side_button && async_paste && object_copy && basics && settings && ai && transcript && command
+        navigation && launcher && scroll && panel && typed_input && file_drop && panel_click && plugin_management && side_button && async_paste && object_copy && basics && search_name && settings && ai && transcript && command
     }
 }
 impl Drop for App {
