@@ -3182,7 +3182,11 @@ impl App {
             },
             Event::Theme => {
                 launcher_theme::enable(self.h, matches!(self.view, View::Home | View::Pick | View::Settings | View::Plugins), self.settings.ui_theme);
+                if let Some(panel) = &self.settings_panel { panel.refresh_theme(); }
                 self.results.colors();
+                // Even if both palettes remain in system mode, the actual
+                // contrast colors can have changed. Repaint the child controls.
+                launcher_theme::invalidate(self.h);
             }
             Event::ResultsScrolled => self.request_visible_icons(),
             Event::PreviewChange if self.view == View::Home => self.refresh_inline_preview(),
@@ -3784,6 +3788,27 @@ impl App {
         let newer_kept = get(self.edit) == "更新的草稿" && self.conv.draft == "更新的草稿";
         Self::record_smoke(format_args!("AI recovery: partial_visible={partial_visible} manual_retry={manual} hidden_restored={hidden_restored} newer_draft_kept={newer_kept}"));
         partial_visible && manual && hidden_restored && newer_kept
+    }
+    fn exercise_settings_theme_broadcast(&mut self) -> bool {
+        if self.graphical_settings().is_err() { return false; }
+        let mut message: MSG = unsafe { std::mem::zeroed() };
+        message.hwnd = self.h;
+        message.message = WM_NULL;
+        self.dispatch_native_message(&message);
+        let Some(panel) = self.settings_panel.as_ref() else { return false; };
+        let original_panel = panel.hwnd();
+        let (staged, field) = panel.stage_theme_fixture();
+        message.message = WM_SYSCOLORCHANGE;
+        self.dispatch_native_message(&message);
+        let reconciled = self.settings_panel.as_ref().is_some_and(|panel|
+            panel.hwnd() == original_panel && panel.theme_fixture_reconciled(field));
+        let remains_open = self.view == View::Settings;
+        self.settings_panel = None;
+        self.switch(View::Home);
+        Self::record_smoke(format_args!(
+            "settings system-theme broadcast: staged_override={staged} refresh_and_draft={reconciled} same_view={remains_open}"
+        ));
+        reconciled && remains_open
     }
     fn exercise_output_reading_position(&mut self) -> bool {
         self.switch(View::Answer);
@@ -5142,6 +5167,7 @@ impl App {
         Self::record_smoke(format_args!("base: first={first} preserved={preserved} round_trip={round_trip} compact={compact} coalesced={coalesced} frame={frame} restored={restored}"));
         let settings = settings_ui::smoke(self.h, &self.settings);
         Self::record_smoke(format_args!("settings={settings}"));
+        let settings_theme = self.exercise_settings_theme_broadcast();
         let ai = self.exercise_ai_workflow();
         let recovery = ai && self.exercise_failed_ai_navigation();
         let reading_position = self.exercise_output_reading_position();
@@ -5149,7 +5175,7 @@ impl App {
         let command = self.exercise_command_workflow().unwrap_or(false);
         Self::record_smoke(format_args!("legacy: ai={ai}, recovery={recovery}, transcript={transcript}, command={command}"));
         let reopen = Self::exercise_reopen_workflow();
-        navigation && launcher && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && side_button && async_paste && object_copy && basics && search_name && settings && ai && recovery && reading_position && transcript && command && reopen
+        navigation && launcher && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && side_button && async_paste && object_copy && basics && search_name && settings && settings_theme && ai && recovery && reading_position && transcript && command && reopen
     }
 }
 impl Drop for App {

@@ -851,6 +851,9 @@ impl Editor {
         let next = if self.custom_checks {
             launcher_theme::controls_palette(self.applied_theme)
         } else { None };
+        self.use_chrome(next);
+    }
+    fn use_chrome(&self, next: Option<Palette>) {
         let changed = CHROME.with(|state| {
             let mut state = state.borrow_mut();
             if state.as_ref().filter(|p| p.window == self.h).map(|p| p.palette) == next {
@@ -2030,6 +2033,31 @@ impl Panel {
             return true;
         }
         unsafe { IsDialogMessageW(self.hwnd(), message) != 0 }
+    }
+
+    /// System broadcasts update brushes only. Rebuilding the settings editor
+    /// here would discard pending inputs or move focus while someone types.
+    pub fn refresh_theme(&self) {
+        self.editor.update_chrome();
+    }
+
+    pub(crate) fn stage_theme_fixture(&self) -> (bool, HWND) {
+        let field = self.editor.texts[0];
+        put(field, "CI 未保存的设置");
+        unsafe { SetFocus(field); }
+        msg(field, EM_SETSEL, 3, 3);
+        let expected = launcher_theme::controls_palette(self.editor.applied_theme);
+        // Use an explicitly stale brush and the real system-color broadcast.
+        // A system fallback already has no app-owned brush to clear.
+        if expected.is_some() { self.editor.use_chrome(None); }
+        (expected.is_some(), field)
+    }
+
+    pub(crate) fn theme_fixture_reconciled(&self, field: HWND) -> bool {
+        let expected = launcher_theme::controls_palette(self.editor.applied_theme);
+        chrome_palette(self.hwnd()) == expected
+            && get(field) == "CI 未保存的设置" && unsafe { GetFocus() == field }
+            && msg(field, EM_GETSEL, 0, 0) == ((3 << 16) | 3)
     }
 
     pub fn show_error(&self, error: &str) {
