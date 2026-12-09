@@ -24,6 +24,8 @@ jobs:
         run: rustc --version
       - name: Run core and WinHTTP contract tests
         run: cargo test --locked --manifest-path rust/Cargo.toml
+      - name: Test portable package verification
+        run: python tools/test_verify_portable.py
       - name: Build release
         run: cargo build --locked --release --bins --examples --manifest-path rust/Cargo.toml
       - name: Verify keyboard-to-result-to-follow-up flow on Windows
@@ -48,14 +50,6 @@ jobs:
             dist/QingDock-*-fixture.bmp
             dist/QingDock-smoke.log
           if-no-files-found: ignore
-      - name: Verify bundled external plugin
-        shell: pwsh
-        run: |
-          $inputJson = '{"ApiVersion":1,"Action":"inspect","Surface":"Selection","Text":"https://example.com/path?x=1"}'
-          $result = $inputJson | & 'rust/target/release/examples/url-inspect.exe'
-          if ($LASTEXITCODE -ne 0 -or ($result -join ' ') -notmatch 'example\.com' -or ($result -join ' ') -notmatch '/path') {
-            throw 'External plugin returned an incorrect result'
-          }
       - name: Sample idle footprint on Windows runner
         shell: pwsh
         run: |
@@ -112,9 +106,9 @@ jobs:
         shell: pwsh
         run: |
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
-            python tools/verify-portable.py dist/QingDock-win-x64.zip $env:QINGDOCK_BUILD_COMMIT --tag $env:GITHUB_REF_NAME
+            python tools/verify-portable.py dist/QingDock-win-x64.zip $env:QINGDOCK_BUILD_COMMIT --tag $env:GITHUB_REF_NAME --run-unpacked
           } else {
-            python tools/verify-portable.py dist/QingDock-win-x64.zip $env:QINGDOCK_BUILD_COMMIT
+            python tools/verify-portable.py dist/QingDock-win-x64.zip $env:QINGDOCK_BUILD_COMMIT --run-unpacked
           }
       - uses: actions/upload-artifact@v4
         with:

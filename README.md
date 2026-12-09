@@ -8,6 +8,9 @@
 
 反馈问题时，附上「设置」左下角的版本和短提交号。同一个版本可能有多个试用包；手动编译且无构建标识时会显示「本地构建」。便携包根目录的 `build-info.json` 来自该包内的 EXE。可用 PowerShell 的 `Get-FileHash .\QingDock-win-x64.zip -Algorithm SHA256` 与同批的 `QingDock-win-x64.zip.sha256` 比对；这是里面的便携 ZIP，不是 GitHub Actions 外层下载包的哈希。校验值不等于数字签名。
 
+普通 Windows CI 会从最终 ZIP 解出主程序、便携标记和内置示例插件，运行主程序的版本探针和插件的本地解析测试，不发布 Release。实际发布由版本标签触发。如果发布步骤失败，先检查同一标签是否留下草稿、资产是否齐全，以及 ZIP 哈希是否与 Actions 产物一致，再判断能否从 Actions 重试。不要用手工上传的 ZIP 替代这次构建。参见 [GitHub CLI 的发布顺序](https://cli.github.com/manual/gh_release_create)。
+
+
 | 功能 | 动作 |
 | --- | --- |
 | 快捷启动 | `Ctrl+Shift+Space` 打开；搜索开始菜单应用，方向键选择，Enter 执行。输入 `sys` 查看系统可用内存和轻坞工作集，不需要 PowerShell。 |
