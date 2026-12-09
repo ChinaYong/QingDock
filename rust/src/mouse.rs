@@ -41,6 +41,9 @@ struct State {
 }
 struct Listener {
     id: u32,
+    owner: usize,
+    spec: HookSpec,
+    thread: thread::JoinHandle<()>,
     stop: Arc<AtomicBool>,
 }
 impl Drop for Listener {
@@ -56,15 +59,44 @@ thread_local! {
     static LISTENER: RefCell<Option<Listener>> = const { RefCell::new(None) };
 }
 
-pub fn configure(h: HWND, button: &str, ms: u32) -> Result<(), &'static str> {
-    let button = match button.to_ascii_lowercase().as_str() {
-        "off" => { uninstall(); return Ok(()); }
-        "back" => XBUTTON1 as u32,
-        "forward" => XBUTTON2 as u32,
-        _ => return Err("侧键只能是 Back、Forward 或 Off。"),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HookSpec {
+    button: u32,
+    ms: u32,
+}
+
+impl HookSpec {
+    fn parse(button: &str, ms: u32) -> Result<Option<Self>, &'static str> {
+        let button = match button.to_ascii_lowercase().as_str() {
+            "off" => return Ok(None),
+            "back" => XBUTTON1 as u32,
+            "forward" => XBUTTON2 as u32,
+            _ => return Err("侧键只能是 Back、Forward 或 Off。"),
+        };
+        Ok(Some(Self { button, ms: ms.clamp(230, 1600) }))
+    }
+}
+
+pub fn configure(h: HWND, button: &str, ms: u32, retry: bool) -> Result<(), &'static str> {
+    let Some(spec) = HookSpec::parse(button, ms)? else {
+        uninstall();
+        return Ok(());
     };
-    // Keep the old listener working if the new hook cannot be installed.
-    let next = start_listener(h, button, ms.clamp(230, 1600), None)?;
+    let live = LISTENER.with(|slot| {
+        slot.borrow().as_ref().filter(|listener| !listener.thread.is_finished())
+            .map(|listener| (listener.owner, listener.spec))
+    });
+    if !retry && live == Some((h as usize, spec)) {
+        // A theme/provider/etc. update must not drop an in-flight side-key hold.
+        return Ok(());
+    }
+    let next = start_listener(h, spec.button, spec.ms, None).map_err(|error| {
+        if live.is_some() {
+            "侧键设置未能应用，保留原监听。可通过「重新读取配置文件」重试。"
+        } else {
+            error
+        }
+    })?;
     LISTENER.with(|slot| {
         *slot.borrow_mut() = Some(next);
     });
@@ -146,13 +178,13 @@ fn start_listener(
             }
         }
     });
-    if spawned.is_ok() {
+    if let Ok(thread) = spawned {
         if let Ok(Some(id)) = startup.recv_timeout(Duration::from_millis(800)) {
-            return Ok(Listener { id, stop });
+            return Ok(Listener { id, owner, spec: HookSpec { button, ms }, thread, stop });
         }
     }
     stop.store(true, Ordering::Release);
-    Err("侧键监听未注册，仍可使用键盘划词。")
+    Err("侧键监听未注册。可用划词快捷键单独测试。")
 }
 
 pub struct SmokeHold {
@@ -353,7 +385,17 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 
 #[cfg(test)]
 mod tests {
-    use super::{deferred_release, Deferred};
+    use super::{deferred_release, Deferred, HookSpec};
+
+    #[test]
+    fn equivalent_side_key_settings_share_the_same_listener_spec() {
+        assert_eq!(HookSpec::parse("BACK", 10), HookSpec::parse("back", 230));
+        assert_eq!(HookSpec::parse("Forward", 9999), HookSpec::parse("forward", 1600));
+        assert_ne!(HookSpec::parse("Back", 420), HookSpec::parse("Forward", 420));
+        assert_ne!(HookSpec::parse("Back", 420), HookSpec::parse("Back", 421));
+        assert_eq!(HookSpec::parse("Off", 420), Ok(None));
+        assert!(HookSpec::parse("bad", 420).is_err());
+    }
 
     #[test]
     fn long_side_release_waits_for_selection_but_not_an_old_window() {

@@ -496,6 +496,7 @@ struct App {
     items: Vec<Item>,
     settings: Settings,
     hotkeys: Hotkeys,
+    mouse_registration_issue: Option<&'static str>,
     registry: Registry,
     pins: Pins,
     config: PathBuf,
@@ -740,6 +741,7 @@ impl App {
             items: vec![],
             settings: Settings::default(),
             hotkeys: Hotkeys::default(),
+            mouse_registration_issue: None,
             registry: Registry::default(),
             pins: Pins::default(),
             config: dir.join("config.json"),
@@ -1218,7 +1220,7 @@ impl App {
         }
         match view {
             View::Home => {
-                self.status(self.hotkey_registration_issue()
+                self.status(self.hotkey_registration_issue().or(self.mouse_registration_issue)
                     .unwrap_or("Enter 打开   ·   Ctrl+V 粘贴   ·   右键更多操作"));
                 set(self.buttons[0], "打开 / 执行");
                 self.rebuild();
@@ -1937,12 +1939,12 @@ impl App {
                 Ok(()) => self.status("配置已重载。"),
             }
         }
-        self.refresh_configuration();
+        self.refresh_configuration(announce);
         if let Some(message) = warning {
             self.status(&message);
         }
     }
-    fn refresh_configuration(&mut self) {
+    fn refresh_configuration(&mut self, retry_mouse: bool) {
         self.index_gen += 1;
         let idx = self.index_gen;
         let b = self.bridge.clone();
@@ -1962,13 +1964,12 @@ impl App {
                 .map(|(label, path)| IndexedApp { search: SearchKey::new(&label), label, path }));
             b.send(Worker::IndexReady(idx, apps));
         });
-        if let Err(e) = mouse::configure(
+        self.mouse_registration_issue = mouse::configure(
             self.h,
             &self.settings.mouse_side_button,
             self.settings.mouse_hold_ms,
-        ) {
-            self.status(e);
-        }
+            retry_mouse,
+        ).err();
         if let Some(dir) = self.config.parent() {
             match Pins::load(&dir.join("pinned-actions.json")) {
                 Ok(x) => self.pins = x,
@@ -1987,7 +1988,12 @@ impl App {
                 self.config.parent().unwrap_or(&self.exe),
                 &self.exe,
             )?;
-            if let Some(issue) = self.hotkey_registration_issue() { panel.show_error(issue); }
+            let keyboard = self.hotkey_registration_issue();
+            match (keyboard, self.mouse_registration_issue) {
+                (Some(keys), Some(mouse)) => panel.show_error(&format!("{keys} {mouse}")),
+                (Some(issue), None) | (None, Some(issue)) => panel.show_error(issue),
+                (None, None) => {}
+            }
             self.settings_panel = Some(panel);
         }
         self.switch(View::Settings);
@@ -2007,8 +2013,8 @@ impl App {
         self.settings = draft;
         self.settings_panel = None;
         self.switch(View::Home);
-        self.refresh_configuration();
-        self.status("配置已保存。");
+        self.refresh_configuration(false);
+        self.status(self.mouse_registration_issue.unwrap_or("配置已保存。"));
         Ok(())
     }
 
@@ -2895,6 +2901,8 @@ impl App {
             }
             let settings = if self.hotkey_registration_issue().is_some() {
                 "打开设置（检查快捷键）"
+            } else if self.mouse_registration_issue.is_some() {
+                "打开设置（检查侧键）"
             } else { "打开设置" };
             for (id, word) in [
                 (NAV_OPEN_CURRENT, "打开轻坞"),
@@ -3615,7 +3623,13 @@ impl App {
         icon_recopy && no_recent && all_search && measured_rows && recent_only && ranked && pinyin && scrollable && stable && tiles && list_keys && grid_keys && pinned
     }
     fn exercise_navigation(&mut self) -> bool {
+        let warning = "侧键监听测试警告";
+        self.mouse_registration_issue = Some(warning);
         self.switch(View::Home);
+        self.render();
+        let persistent_mouse_notice = get(self.status) == warning;
+        self.mouse_registration_issue = None;
+        self.render();
         self.reveal();
         if self.event(Event::Command(NAV_SETTINGS, 0)).is_err() {
             return false;
@@ -3650,8 +3664,8 @@ impl App {
             && View::Quick.dismiss_on_external_focus()
             && !View::Settings.dismiss_on_external_focus()
             && !View::Answer.dismiss_on_external_focus();
-        Self::record_smoke(format_args!("navigation: embedded={embedded}, hidden={hidden}, recalled={recalled}, tray={tray}, back={back}, resume={resume}, auto={auto}"));
-        embedded && hidden && recalled && tray && back && resume && auto
+        Self::record_smoke(format_args!("navigation: embedded={embedded}, hidden={hidden}, recalled={recalled}, tray={tray}, back={back}, resume={resume}, auto={auto}, persistent_mouse_notice={persistent_mouse_notice}"));
+        embedded && hidden && recalled && tray && back && resume && auto && persistent_mouse_notice
     }
     fn exercise_short_preview_layout(&mut self) -> bool {
         let compact = |app: &App| unsafe {
