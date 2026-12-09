@@ -28,6 +28,24 @@ impl Hotkeys {
         Ok([a, b])
     }
 
+    fn missing(&self, desired: [Combo; 2]) -> [bool; 2] {
+        std::array::from_fn(|slot| {
+            !self.held[slot].is_some_and(|binding| binding.combo == desired[slot])
+        })
+    }
+
+    pub fn registration_issue(&self, settings: &Settings) -> Option<&'static str> {
+        let Ok(desired) = Self::desired(settings) else {
+            return Some("快捷键配置无效，请在设置中修改。");
+        };
+        match self.missing(desired) {
+            [false, false] => None,
+            [true, false] => Some("启动器快捷键未启用，可从托盘打开设置。"),
+            [false, true] => Some("超级面板快捷键未启用，可在设置中修改。"),
+            [true, true] => Some("两个快捷键均未启用，可从托盘打开设置。"),
+        }
+    }
+
     fn register(&mut self, h: HWND, combo: Combo) -> Option<Binding> {
         self.serial = self.serial % 0xbfff + 1;
         while self.held.iter().flatten().any(|b| b.id == self.serial) {
@@ -175,6 +193,13 @@ mod tests {
             keys.action(binding.id as usize, ((a.1 << 16) | (a.0 & 0xf)) as isize),
             Some(1)
         );
+        keys.clear(left);
+        assert!(!keys.initial(left, [a, d]), "startup collision must be reported");
+        assert_eq!(keys.missing([a, d]), [false, true]);
+        assert_eq!(keys.missing([d, a]), [true, true]);
+        unsafe { UnregisterHotKey(right, 1) };
+        keys.replace(left, [a, d], || Ok(())).unwrap();
+        assert_eq!(keys.missing([a, d]), [false, false]);
         keys.clear(left);
         unsafe {
             DestroyWindow(left);

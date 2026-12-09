@@ -1218,7 +1218,8 @@ impl App {
         }
         match view {
             View::Home => {
-                self.status("Enter 打开   ·   Ctrl+V 粘贴   ·   右键更多操作");
+                self.status(self.hotkey_registration_issue()
+                    .unwrap_or("Enter 打开   ·   Ctrl+V 粘贴   ·   右键更多操作"));
                 set(self.buttons[0], "打开 / 执行");
                 self.rebuild();
             }
@@ -1902,6 +1903,9 @@ impl App {
         ));
         Ok(())
     }
+    fn hotkey_registration_issue(&self) -> Option<&'static str> {
+        if self.test { None } else { self.hotkeys.registration_issue(&self.settings) }
+    }
     fn reload(&mut self, announce: bool) {
         if self.test {
             return;
@@ -1919,7 +1923,8 @@ impl App {
             }
             match Hotkeys::desired(&self.settings) {
                 Ok(keys) if self.hotkeys.initial(self.h, keys) => {}
-                _ => warning = Some("部分热键无效或被占用，可用托盘打开并修改。".into()),
+                _ if warning.is_none() => warning = self.hotkey_registration_issue().map(str::to_owned),
+                _ => {},
             }
         } else {
             match draft.and_then(|draft| {
@@ -1976,12 +1981,14 @@ impl App {
     }
     fn graphical_settings(&mut self) -> Res<()> {
         if self.settings_panel.is_none() {
-            self.settings_panel = Some(settings_ui::Panel::open(
+            let panel = settings_ui::Panel::open(
                 self.h,
                 &self.settings,
                 self.config.parent().unwrap_or(&self.exe),
                 &self.exe,
-            )?);
+            )?;
+            if let Some(issue) = self.hotkey_registration_issue() { panel.show_error(issue); }
+            self.settings_panel = Some(panel);
         }
         self.switch(View::Settings);
         self.reveal();
@@ -2886,9 +2893,12 @@ impl App {
             if menu.is_null() {
                 return;
             }
+            let settings = if self.hotkey_registration_issue().is_some() {
+                "打开设置（检查快捷键）"
+            } else { "打开设置" };
             for (id, word) in [
                 (NAV_OPEN_CURRENT, "打开轻坞"),
-                (NAV_SETTINGS, "打开设置"),
+                (NAV_SETTINGS, settings),
                 (NAV_CONFIG_FILE, "编辑 config.json"),
                 (NAV_RELOAD, "重新读取配置文件"),
                 (EXIT, "退出轻坞"),
