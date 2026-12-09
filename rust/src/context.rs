@@ -103,6 +103,49 @@ pub fn show(owner: HWND, at: POINT, state: MenuState) -> Option<MenuAction> {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct PinMenu {
+    // None means no action can match that surface at all.
+    pub launcher: Option<bool>,
+    pub panel: Option<bool>,
+}
+
+unsafe fn build_pin_menu(state: PinMenu) -> HMENU {
+    if state.launcher.is_none() && state.panel.is_none() { return null_mut(); }
+    let menu = CreatePopupMenu();
+    if menu.is_null() { return menu; }
+    if let Some(pinned) = state.launcher {
+        item(menu, 1, if pinned { "取消固定到搜索框" } else { "固定到搜索框" });
+    }
+    if let Some(pinned) = state.panel {
+        item(menu, 2, if pinned { "取消固定到超级面板" } else { "固定到超级面板" });
+    }
+    menu
+}
+
+fn pin_target(command: i32, state: PinMenu) -> Option<crate::plugins::Surface> {
+    use crate::plugins::Surface;
+    match command {
+        1 if state.launcher.is_some() => Some(Surface::Launcher),
+        2 if state.panel.is_some() => Some(Surface::Selection),
+        _ => None,
+    }
+}
+
+pub fn show_pins(owner: HWND, at: POINT, state: PinMenu) -> Option<crate::plugins::Surface> {
+    unsafe {
+        let menu = build_pin_menu(state);
+        if menu.is_null() { return None; }
+        let command = TrackPopupMenu(
+            menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+            at.x, at.y, 0, owner, null(),
+        );
+        DestroyMenu(menu);
+        PostMessageW(owner, WM_NULL, 0, 0);
+        pin_target(command, state)
+    }
+}
+
 fn extension_is(path: &Path, ext: &str) -> bool {
     path.extension()
         .and_then(OsStr::to_str)
@@ -203,6 +246,23 @@ mod tests {
         assert_eq!(MenuAction::from_command(0), None);
         assert_eq!(MenuAction::from_command(6), Some(MenuAction::RunAdmin));
         assert_eq!(MenuAction::from_command(9), None);
+    }
+
+    #[test]
+    fn registered_pin_menu_only_offers_supported_targets() {
+        use crate::plugins::Surface;
+        let state = PinMenu { launcher: None, panel: Some(true) };
+        let menu = unsafe { build_pin_menu(state) };
+        assert!(!menu.is_null());
+        let mut label = [0u16; 64];
+        let count = unsafe { GetMenuItemCount(menu) };
+        let len = unsafe { GetMenuStringW(menu, 2, label.as_mut_ptr(), 64, MF_BYCOMMAND) };
+        unsafe { DestroyMenu(menu); }
+        assert_eq!(count, 1);
+        assert_eq!(String::from_utf16_lossy(&label[..len as usize]), "取消固定到超级面板");
+        assert_eq!(pin_target(0, state), None);
+        assert_eq!(pin_target(1, state), None);
+        assert_eq!(pin_target(2, state), Some(Surface::Selection));
     }
 
     #[test]

@@ -686,6 +686,9 @@ impl Registry {
         }
         serde_json::to_string_pretty(&state).map_err(|e| e.to_string())
     }
+    pub fn action_supports(&self, id: &str, surface: Surface) -> bool {
+        self.entries.iter().any(|entry| entry.id == id && entry.rules_for(surface).next().is_some())
+    }
     pub fn action_catalog(&self, plugin: &str) -> Vec<String> {
         self.entries.iter().filter(|entry| entry.plugin == plugin).take(64).filter_map(|entry| {
             let mut lines = vec![entry.title.clone()];

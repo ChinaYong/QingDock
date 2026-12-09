@@ -59,7 +59,7 @@ use windows_sys::Win32::{
         Input::{
             Ime::{ImmGetCandidateListCountW, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR},
             KeyboardAndMouse::{
-                GetAsyncKeyState, GetDoubleClickTime, GetFocus, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F2, VK_INSERT,
+                GetAsyncKeyState, GetDoubleClickTime, GetFocus, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_APPS, VK_F10, VK_F2, VK_INSERT,
                 VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
             },
         },
@@ -691,8 +691,8 @@ impl App {
             for (control, label) in [
                 (search, "搜索名称、缩写、全拼或双拼；PageUp / PageDown 翻页，Enter 打开"),
                 (more, "打开设置；右键打开轻坞菜单"),
-                (list, "Enter 打开；右键查看应用操作"),
-                (results.hwnd(), "Enter 打开；右键查看应用操作"),
+                (list, "Enter 执行；右键查看可用操作"),
+                (results.hwnd(), "Enter 执行；右键查看可用操作"),
                 (buttons[5], "固定或取消固定当前动作"),
                 (nav[1], "没读到选区时，可手动输入或粘贴文字"),
             ] {
@@ -1808,10 +1808,21 @@ impl App {
                 self.select_row(idx);
                 idx
             };
-            let Some((_, Action::App(path))) = self.items.get(selected) else {
-                return Ok(());
+            let Some((_, action)) = self.items.get(selected) else { return Ok(()); };
+            let path = match action {
+                Action::Registered(m) => {
+                    let id = m.id.clone();
+                    let slot = |surface| self.registry.action_supports(&id, surface)
+                        .then(|| self.pins.pinned(surface, &id));
+                    let targets = context::PinMenu { launcher: slot(Surface::Launcher), panel: slot(Surface::Selection) };
+                    if let Some(surface) = context::show_pins(self.h, pos, targets) {
+                        self.change_action_pin(&id, surface)?;
+                    }
+                    return Ok(());
+                }
+                Action::App(path) => path.clone(),
+                _ => return Ok(()),
             };
-            let path = path.clone();
             let mut next = self.app_history.clone();
             let state = context::MenuState {
                 recent: next.recent.contains(&path),
@@ -1893,13 +1904,20 @@ impl App {
             return Err("固定只适用于插件和内置动作。".into());
         };
         let id = m.id.clone();
-        let surface = m.surface;
-        let dir = self.config.parent().ok_or("配置目录不存在。")?;
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        self.change_action_pin(&id, m.surface)
+    }
+    fn change_action_pin(&mut self, id: &str, surface: Surface) -> Res<()> {
+        if !self.registry.action_supports(id, surface) {
+            return Err("这个动作不支持该入口。".into());
+        }
         let mut next = self.pins.clone();
-        let pinned = next.toggle(surface, &id);
-        let json = serde_json::to_string_pretty(&next).map_err(|e| e.to_string())?;
-        native::save_json(dir, "pinned-actions.json", &json)?;
+        let pinned = next.toggle(surface, id);
+        if !self.test {
+            let dir = self.config.parent().ok_or("配置目录不存在。")?;
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            let json = serde_json::to_string_pretty(&next).map_err(|e| e.to_string())?;
+            native::save_json(dir, "pinned-actions.json", &json)?;
+        }
         self.pins = next;
         self.rebuild();
         if let Some(i) = self
@@ -1909,10 +1927,11 @@ impl App {
         {
             self.select_row(i);
         }
-        self.status(if pinned {
-            "已在当前入口固定；只有条件匹配时才出现。"
+        let name = if surface == Surface::Launcher { "搜索框" } else { "超级面板" };
+        self.status(&if pinned {
+            format!("已固定到{name}；只有条件匹配时才出现。")
         } else {
-            "已取消固定。"
+            format!("已取消固定到{name}。")
         });
         Ok(())
     }
@@ -3254,7 +3273,7 @@ impl App {
         Ok(())
     }
     fn shortcut(&mut self, m: &MSG) -> bool {
-        if m.message != WM_KEYDOWN {
+        if m.message != WM_KEYDOWN && !(m.message == WM_SYSKEYDOWN && m.wParam == VK_F10 as usize) {
             if matches!(
                 m.message,
                 WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_IME_STARTCOMPOSITION
@@ -3326,11 +3345,14 @@ impl App {
                 else { self.dismiss_and_return(); }
                 return true;
             }
-            if self.view == View::Home && f == self.search
-                && (key == 0x5d || key == 0x79 && GetAsyncKeyState(0x10) < 0)
+            if matches!(self.view, View::Home | View::Pick)
+                && (f == self.active_results() || self.view == View::Home && f == self.search)
+                && (key == VK_APPS || key == VK_F10 && shift) && !ctrl && !alt
             {
-                if let Err(e) = self.app_context(self.active_results(), -1) {
-                    self.status(&e);
+                if m.lParam & (1 << 30) == 0 {
+                    if let Err(e) = self.app_context(self.active_results(), -1) {
+                        self.status(&e);
+                    }
                 }
                 return true;
             }
@@ -3820,6 +3842,33 @@ impl App {
         right_from_end && edit_caret && down && next && back && up && resumed_text && focused_grid
     }
 
+    fn exercise_registered_pins(&mut self) -> bool {
+        self.switch(View::Home);
+        let original = std::mem::take(&mut self.pins);
+        let text = "rw 仅用于测试的选区";
+        set(self.search, text);
+        self.rebuild();
+        let ready = self.items.iter().position(|(_, action)|
+            matches!(action, Action::Registered(m) if m.id == "qingdock.anywhere/rw"));
+        let passed = if let Some(index) = ready {
+            self.select_row(index);
+            let id = "qingdock.anywhere/rw";
+            let pinned = self.change_action_pin(id, Surface::Selection).is_ok()
+                && self.pins.pinned(Surface::Selection, id) && !self.pins.pinned(Surface::Launcher, id);
+            let no_forced_match = self.registry.query_input(Surface::Selection, &HostInput::None, false).iter().all(|m| m.id != id)
+                && self.change_action_pin("core/sys", Surface::Selection).is_err();
+            let preserved = matches!(self.items.get(self.selected_row() as usize),
+                Some((label, Action::Registered(m))) if m.id == id && !label.starts_with('★'));
+            let removed = self.change_action_pin(id, Surface::Selection).is_ok()
+                && !self.pins.pinned(Surface::Selection, id) && self.busy.is_none();
+            Self::record_smoke(format_args!("plugin pin targets: panel_only={pinned} eligibility_kept={no_forced_match} selected={preserved} unpin_no_execute={removed}"));
+            pinned && no_forced_match && preserved && removed
+        } else { false };
+        self.pins = original;
+        set(self.search, "");
+        self.rebuild();
+        passed
+    }
     fn exercise_launcher(&mut self) -> bool {
         let code = PathBuf::from(r"C:\Fixture\Visual Studio Code.lnk");
         self.apps = ["Visual Studio Code".to_string(), "微信".into()]
@@ -4731,6 +4780,7 @@ impl App {
     fn smoke(&mut self) -> bool {
         let navigation = self.exercise_navigation();
         let launcher = self.exercise_launcher();
+        let action_pins = self.exercise_registered_pins();
         let scroll = self.exercise_scroll_response();
         let panel = self.exercise_pick();
         let typed_input = self.exercise_typed_input();
@@ -4779,7 +4829,7 @@ impl App {
         let command = self.exercise_command_workflow().unwrap_or(false);
         Self::record_smoke(format_args!("legacy: ai={ai}, recovery={recovery}, transcript={transcript}, command={command}"));
         let reopen = Self::exercise_reopen_workflow();
-        navigation && launcher && scroll && panel && typed_input && file_drop && panel_click && plugin_management && side_button && async_paste && object_copy && basics && search_name && settings && ai && recovery && transcript && command && reopen
+        navigation && launcher && action_pins && scroll && panel && typed_input && file_drop && panel_click && plugin_management && side_button && async_paste && object_copy && basics && search_name && settings && ai && recovery && transcript && command && reopen
     }
 }
 impl Drop for App {
