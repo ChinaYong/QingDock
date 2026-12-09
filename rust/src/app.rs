@@ -3525,6 +3525,7 @@ impl App {
     }
     fn exercise_ai_workflow(&mut self) -> bool {
         let Ok((provider, worker)) = smoke::loopback() else {
+            Self::record_smoke(format_args!("AI fixture: loopback_bind=false"));
             return false;
         };
         let mut preset = self
@@ -3548,36 +3549,39 @@ impl App {
         set(self.search, &format!("rw {}", smoke::QUESTION));
         self.rebuild();
         let Ok((legacy_id, legacy_stop)) = self.begin(Job::Translation, String::new(), true) else {
+            Self::record_smoke(format_args!("AI fixture: seed_stale_job=false"));
             return false;
         };
         self.bridge
             .send(Worker::Chunk(legacy_id, "陈旧译文".into()));
         self.bridge
             .send(Worker::Done(legacy_id, Ok("过时工作".into())));
-        if !self.exercise_key(VK_RETURN, self.search, false)
-            || !legacy_stop.load(Ordering::Relaxed)
-            || self.view != View::Quick
-            || !self.pump_test_reply()
-        {
-            return false;
-        }
-        if self.conv.last != smoke::FIRST || get(self.text).replace("\r\n", "\n") != smoke::FIRST {
-            return false;
-        }
-        // Opening the full conversation is local; the fixture expects a new request only when we deliberately send the follow-up.
-        if !self.exercise_key(VK_RETURN, self.text, true)
-            || self.view != View::Quick
-            || !self.exercise_key(VK_RETURN, self.text, false)
-            || self.view != View::Answer
-            || !get(self.text).contains("最后一行要能检查。")
-        {
-            return false;
-        }
+        let started = self.exercise_key(VK_RETURN, self.search, false);
+        let cancelled = legacy_stop.load(Ordering::Relaxed);
+        let quick = self.view == View::Quick;
+        let first_done = started && cancelled && quick && self.pump_test_reply();
+        let reply = first_done && self.conv.last == smoke::FIRST;
+        let quick_text = reply && get(self.text).replace("\r\n", "\n") == smoke::FIRST;
+        Self::record_smoke(format_args!(
+            "AI fixture first: key={started} stale_cancelled={cancelled} quick={quick} completed={first_done} reply={reply} displayed={quick_text}"
+        ));
+        if !quick_text { return false; }
+        // Opening the full conversation is local; the fixture expects a new
+        // request only when we deliberately send the follow-up.
+        let repeated = self.exercise_key(VK_RETURN, self.text, true) && self.view == View::Quick;
+        let opened = repeated && self.exercise_key(VK_RETURN, self.text, false) && self.view == View::Answer;
+        let full = opened && get(self.text).contains("最后一行要能检查。");
+        Self::record_smoke(format_args!("AI fixture expanded: repeat_ignored={repeated} opened={opened} full={full}"));
+        if !full { return false; }
         set(self.edit, smoke::CONTINUED);
-        if self.send_ai().is_err() || !self.pump_test_reply() {
-            return false;
-        }
-        self.conv.last == smoke::SECOND && worker.join().is_ok_and(|r| r.is_ok())
+        let follow_up = self.send_ai().is_ok();
+        let finished = follow_up && self.pump_test_reply();
+        let continued = finished && self.conv.last == smoke::SECOND;
+        let verified_history = continued && worker.join().is_ok_and(|r| r.is_ok());
+        Self::record_smoke(format_args!(
+            "AI fixture follow-up: sent={follow_up} completed={finished} reply={continued} fixture_history={verified_history}"
+        ));
+        verified_history
     }
     fn exercise_long_transcript(&mut self) -> bool {
         self.switch(View::Answer);
