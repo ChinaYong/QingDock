@@ -1384,7 +1384,23 @@ impl App {
     fn update_quick_action(&self) {
         set(self.buttons[0], if self.conv.incomplete() { "编辑后重试" } else { "完整对话" });
     }
+    fn output_at_bottom(&self) -> bool {
+        let mut info = SCROLLINFO {
+            cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+            fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+            ..unsafe { std::mem::zeroed() }
+        };
+        if unsafe { GetScrollInfo(self.text, SB_VERT, &mut info) } == 0 {
+            // No vertical range (for example the first short response).
+            return true;
+        }
+        let last = i64::from(info.nMax) - i64::from(info.nPage.saturating_sub(1));
+        i64::from(info.nPos) >= last.max(i64::from(info.nMin))
+    }
     fn update_output(&mut self) {
+        self.refresh_output(false);
+    }
+    fn refresh_output(&mut self, follow_new_request: bool) {
         let quick;
         let value: &str = match self.view {
             View::Pick => &self.translation,
@@ -1396,28 +1412,23 @@ impl App {
             View::Log => &self.log,
             View::Home | View::Plugins | View::Settings => return,
         };
-        let active = unsafe { GetFocus() == self.text };
         let mut start = 0u32;
         let mut end = 0u32;
+        send(self.text, EM_GETSEL, (&mut start as *mut u32) as usize,
+            (&mut end as *mut u32) as isize);
         let first_line = send(self.text, EM_GETFIRSTVISIBLELINE, 0, 0);
-        if active {
-            send(
-                self.text,
-                EM_GETSEL,
-                (&mut start as *mut u32) as usize,
-                (&mut end as *mut u32) as isize,
-            );
-        }
-        // Preserve a user's selection and scroll position while tokens arrive.
+        // Scrolling with a wheel or thumb need not move keyboard focus away
+        // from the question field. Use the actual viewport and selection.
+        let follow = follow_new_request || (start == end && self.output_at_bottom());
         set(self.text, &lines(value));
-        if active {
-            send(self.text, EM_SETSEL, start as usize, end as isize);
-            let now = send(self.text, EM_GETFIRSTVISIBLELINE, 0, 0);
-            send(self.text, EM_LINESCROLL, 0, first_line - now);
-        } else {
+        if follow {
             let end = unsafe { GetWindowTextLengthW(self.text) }.max(0) as usize;
             send(self.text, EM_SETSEL, end, end as isize);
             send(self.text, EM_SCROLLCARET, 0, 0);
+        } else {
+            send(self.text, EM_SETSEL, start as usize, end as isize);
+            let now = send(self.text, EM_GETFIRSTVISIBLELINE, 0, 0);
+            send(self.text, EM_LINESCROLL, 0, first_line - now);
         }
         if self.view == View::Pick {
             show(self.text, !self.translation.is_empty());
@@ -2549,7 +2560,7 @@ impl App {
         self.ask(Job::Translation, p, input, turns, auto)?;
         self.translation = "译文：\n".into();
         if self.view == View::Pick {
-            self.update_output();
+            self.refresh_output(true);
         }
         Ok(())
     }
@@ -2590,7 +2601,7 @@ impl App {
         if self.view == View::Quick { self.update_quick_action(); }
         self.conv.draft.clear();
         set(self.edit, "");
-        self.update_output();
+        self.refresh_output(true);
         Ok(())
     }
     fn activate(&mut self) -> Res<()> {
@@ -3773,6 +3784,50 @@ impl App {
         let newer_kept = get(self.edit) == "更新的草稿" && self.conv.draft == "更新的草稿";
         Self::record_smoke(format_args!("AI recovery: partial_visible={partial_visible} manual_retry={manual} hidden_restored={hidden_restored} newer_draft_kept={newer_kept}"));
         partial_visible && manual && hidden_restored && newer_kept
+    }
+    fn exercise_output_reading_position(&mut self) -> bool {
+        self.switch(View::Answer);
+        self.conv.text = (0..100).map(|i| format!("本地回归第 {i} 行 🦊\n")).collect();
+        self.refresh_output(true);
+        let first = |app: &Self| send(app.text, EM_GETFIRSTVISIBLELINE, 0, 0);
+        let tail = first(self);
+        let at_tail = self.output_at_bottom() && tail > 15;
+        let Ok((id, _)) = self.begin(Job::Assistant, String::new(), false) else { return false; };
+        let chunk = |app: &mut Self, marker| {
+            let body: String = (0..20).map(|_| format!("{marker}\n")).collect();
+            app.bridge.send(Worker::Chunk(id, body));
+            app.workers();
+            app.flush_output();
+        };
+        // Simulate reading earlier content while keeping the question edit focused.
+        unsafe { SetFocus(self.edit); }
+        send(self.text, EM_LINESCROLL, 0, -30);
+        let reading_at = first(self);
+        let focused_editor = unsafe { GetFocus() == self.edit };
+        chunk(self, "while reading");
+        let held = reading_at < tail && first(self) == reading_at
+            && get(self.text).contains("while reading") && focused_editor
+            && unsafe { GetFocus() == self.edit };
+        let a = send(self.text, windows_sys::Win32::UI::Controls::EM_LINEINDEX, reading_at as usize, 0);
+        send(self.text, EM_SETSEL, a as usize, a + 4);
+        chunk(self, "while selecting");
+        let mut start = 0u32;
+        let mut end = 0u32;
+        send(self.text, EM_GETSEL, (&mut start as *mut u32) as usize, (&mut end as *mut u32) as isize);
+        let selection = a >= 0 && start as isize == a && end as isize == a + 4
+            && first(self) == reading_at && get(self.text).contains("while selecting");
+        let len = unsafe { GetWindowTextLengthW(self.text) };
+        send(self.text, EM_SETSEL, len as usize, len as isize);
+        send(self.text, EM_SCROLLCARET, 0, 0);
+        let returned = self.output_at_bottom();
+        let before_chunk = first(self);
+        chunk(self, "now following");
+        let follows = first(self) > before_chunk && self.output_at_bottom()
+            && get(self.text).ends_with("now following\r\n");
+        self.busy = None;
+        show(self.buttons[3], false);
+        Self::record_smoke(format_args!("stream viewport: at_tail={at_tail} held={held} selection={selection} returned={returned} follows={follows}"));
+        at_tail && held && selection && returned && follows
     }
     fn exercise_long_transcript(&mut self) -> bool {
         self.switch(View::Answer);
@@ -5089,11 +5144,12 @@ impl App {
         Self::record_smoke(format_args!("settings={settings}"));
         let ai = self.exercise_ai_workflow();
         let recovery = ai && self.exercise_failed_ai_navigation();
+        let reading_position = self.exercise_output_reading_position();
         let transcript = self.exercise_long_transcript();
         let command = self.exercise_command_workflow().unwrap_or(false);
         Self::record_smoke(format_args!("legacy: ai={ai}, recovery={recovery}, transcript={transcript}, command={command}"));
         let reopen = Self::exercise_reopen_workflow();
-        navigation && launcher && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && side_button && async_paste && object_copy && basics && search_name && settings && ai && recovery && transcript && command && reopen
+        navigation && launcher && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && side_button && async_paste && object_copy && basics && search_name && settings && ai && recovery && reading_position && transcript && command && reopen
     }
 }
 impl Drop for App {
