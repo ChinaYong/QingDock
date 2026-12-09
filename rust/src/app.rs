@@ -1649,10 +1649,12 @@ impl App {
         if self.test && !self.scroll_fixture_icons || self.view != View::Home || unsafe { IsWindowVisible(self.h) == 0 } {
             return;
         }
-        let start = self.results.first_visible().saturating_sub(8).min(self.items.len());
-        self.icons.request(self.items[start..].iter().filter_map(|(_, action)| match action {
-            Action::App(path) => Some(path.as_path()),
-            _ => None,
+        let order = self.results.icon_rows();
+        self.icons.request(order.into_iter().filter_map(|index| {
+            match self.items.get(index) {
+                Some((_, Action::App(path))) => Some(path.as_path()),
+                _ => None,
+            }
         }));
     }
     fn refresh_result_icons(&self, refresh: bool) {
@@ -4366,7 +4368,23 @@ impl App {
                     ));
                 }
                 self.scroll_fixture_icons = false;
-                all &= moved;
+                self.select_row(0);
+                let origin = self.results.first_visible();
+                let scroll_page = |app: &mut Self, code| {
+                    let message = MSG {
+                        hwnd: app.results.hwnd(), message: WM_VSCROLL, wParam: code,
+                        ..unsafe { std::mem::zeroed() }
+                    };
+                    app.dispatch_native_message(&message);
+                    app.results.first_visible()
+                };
+                let page_down = scroll_page(self, SB_PAGEDOWN as usize) > origin;
+                let page_up = scroll_page(self, SB_PAGEUP as usize) == origin;
+                let scroll_selection = self.results.selected() == 0;
+                Self::record_smoke(format_args!(
+                    "native scrollbar page: layout={layout:?} down={page_down} up={page_up} selection_stable={scroll_selection}"
+                ));
+                all &= moved && page_down && page_up && scroll_selection;
             }
             Some(all)
         })().unwrap_or(false);

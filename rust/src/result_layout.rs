@@ -50,9 +50,20 @@ fn tile_neighbor(
         .map(|(_, _, index)| index)
 }
 
+// The native control returns sorted, unique visible indices. Prefetch only
+// nearby rows; enqueue what the person can see before anything off-screen.
+fn icon_priority(visible: &[usize], count: usize) -> Vec<usize> {
+    let Some((&first, &last)) = visible.first().zip(visible.last()) else { return Vec::new(); };
+    let after = last.saturating_add(1).min(count);
+    visible.iter().copied()
+        .chain(after..after.saturating_add(12).min(count))
+        .chain((first.saturating_sub(8)..first).rev())
+        .collect()
+}
+
 #[cfg(windows)]
 mod native {
-    use super::{tile_neighbor, ResultLayout, TileDirection, TileRect};
+    use super::{icon_priority, tile_neighbor, ResultLayout, TileDirection, TileRect};
     use crate::{launcher_theme, native::wide};
     use std::{cell::Cell, ptr::{null, null_mut}};
     use windows_sys::Win32::{
@@ -287,6 +298,24 @@ mod native {
             (i >= 0).then_some(i as usize)
         }
 
+        pub fn icon_rows(&self) -> Vec<usize> {
+            if self.count == 0 { return Vec::new(); }
+            let visible: Vec<_> = if self.mode.get() == ResultLayout::List {
+                let top = self.top().max(0) as usize;
+                let page = send(self.h, LVM_GETCOUNTPERPAGE, 0, 0).max(1) as usize;
+                (top.min(self.count)..top.saturating_add(page + 1).min(self.count)).collect()
+            } else {
+                let mut client: RECT = unsafe { std::mem::zeroed() };
+                unsafe { GetClientRect(self.h, &mut client); }
+                // A native fallback icon view need not use row-major ordering.
+                // Bound the scan to the current result set; include partial tiles.
+                (0..self.count).filter(|&i| self.bounds(i).is_some_and(|r| {
+                    r.bottom > 0 && r.top < client.bottom && r.right > 0 && r.left < client.right
+                })).collect()
+            };
+            icon_priority(&visible, self.count)
+        }
+
         pub fn first_visible(&self) -> usize {
             if self.mode.get() == ResultLayout::List {
                 return self.top().max(0) as usize;
@@ -318,10 +347,21 @@ pub use native::Results;
 
 #[cfg(test)]
 mod tests {
-    use super::{tile_neighbor, TileDirection::*, TileRect};
+    use super::{icon_priority, tile_neighbor, TileDirection::*, TileRect};
 
     fn tile(x: i32, y: i32) -> TileRect {
         TileRect { left: x, top: y, right: x + 140, bottom: y + 50 }
+    }
+
+    #[test]
+    fn prefetch_does_not_displace_visible_tiles_or_scan_the_list() {
+        let order = icon_priority(&[34, 35, 39, 40], 80);
+        assert_eq!(&order[..4], [34, 35, 39, 40]);
+        assert_eq!(&order[4..16], (41..53).collect::<Vec<_>>());
+        assert_eq!(&order[16..], (26..34).rev().collect::<Vec<_>>());
+        assert_eq!(icon_priority(&[78, 79], 80), [78, 79, 77, 76, 75, 74, 73, 72, 71, 70]);
+        assert_eq!(icon_priority(&[0], 2), [0, 1]);
+        assert!(icon_priority(&[], 80).is_empty());
     }
 
     #[test]
