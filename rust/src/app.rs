@@ -4320,8 +4320,10 @@ impl App {
             let id = "qingdock.anywhere/rw";
             let pinned = self.change_action_pin(id, Surface::Selection).is_ok()
                 && self.pins.pinned(Surface::Selection, id) && !self.pins.pinned(Surface::Launcher, id);
-            let no_forced_match = self.registry.query_input(Surface::Selection, &HostInput::None, false).iter().all(|m| m.id != id)
-                && self.change_action_pin("core/sys", Surface::Selection).is_err();
+            let empty = self.registry.query_input(Surface::Selection, &HostInput::None, false);
+            let no_forced_match = empty.iter().all(|m| m.id != id)
+                && empty.iter().any(|m| m.id == "core/sys")
+                && self.change_action_pin("core/panel/settings", Surface::Launcher).is_err();
             let preserved = matches!(self.items.get(self.selected_row() as usize),
                 Some((label, Action::Registered(m))) if m.id == id && !label.starts_with('★'));
             let removed = self.change_action_pin(id, Surface::Selection).is_ok()
