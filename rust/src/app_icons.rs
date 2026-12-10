@@ -75,17 +75,19 @@ impl<T> Lru<T> {
         true
     }
 
-    fn insert(&mut self, path: PathBuf, value: T, limit: usize) {
+    fn insert(
+        &mut self, path: PathBuf, value: T, limit: usize, protected: impl Fn(&Path) -> bool,
+    ) -> bool {
+        if self.entries.len() >= limit && !self.entries.contains_key(&path) {
+            let victim = self.entries.iter().filter(|(path, _)| !protected(path))
+                .min_by_key(|(_, (_, last))| *last).map(|(path, _)| path.clone());
+            let Some(victim) = victim else { return false; };
+            // Dropping a positive entry also releases its owned HICON.
+            self.entries.remove(&victim);
+        }
         self.clock = self.clock.saturating_add(1);
         self.entries.insert(path, (value, self.clock));
-        if self.entries.len() > limit {
-            if let Some(path) = self.entries.iter().min_by_key(|(_, (_, last))| *last)
-                .map(|(path, _)| path.clone())
-            {
-                // Dropping a positive entry also releases its owned HICON.
-                self.entries.remove(&path);
-            }
-        }
+        true
     }
 }
 
@@ -99,20 +101,20 @@ struct Work {
 }
 
 impl Work {
-    // Coalesce in-flight UI updates. Never displace a resolved icon for a miss.
+    // Coalesce in-flight updates without dropping a current viewport result
+    // in favor of work completed for an earlier query.
     fn publish(&mut self, path: PathBuf, icon: Option<Icon>) -> bool {
         if icon.is_none() && !self.wanted.contains(&path) {
             return false;
         }
         let notify = self.done.is_empty();
         if self.done.len() >= CACHE_LIMIT {
-            if let Some(i) = self.done.iter().position(|(_, icon)| icon.is_none()) {
-                self.done.remove(i);
-            } else if icon.is_some() {
-                self.done.remove(0);
-            } else {
-                return false;
-            }
+            let victim = self.done.iter().enumerate()
+                .filter(|(_, (path, _))| !self.wanted.contains(path))
+                .min_by_key(|(_, (_, icon))| icon.is_some())
+                .map(|(index, _)| index);
+            let Some(victim) = victim else { return false; };
+            self.done.remove(victim);
         }
         self.done.push((path, icon));
         notify
@@ -231,14 +233,15 @@ impl IconCache {
     /// Handle ICONS_READY in the normal GUI event loop, then redraw if true.
     pub fn collect(&mut self) -> bool {
         let done = std::mem::take(&mut self.inbox.lock().done);
+        if done.is_empty() { return false; }
+        let wanted: HashSet<_> = self.desired.iter().map(PathBuf::as_path).collect();
         let mut changed = false;
         for (path, icon) in done {
             if let Some(icon) = icon {
                 self.misses.entries.remove(&path);
-                self.icons.insert(path, icon, CACHE_LIMIT);
-                changed = true;
+                changed |= self.icons.insert(path, icon, CACHE_LIMIT, |p| wanted.contains(p));
             } else if self.icons.get(&path).is_none() {
-                self.misses.insert(path, Instant::now(), MISS_LIMIT);
+                self.misses.insert(path, Instant::now(), MISS_LIMIT, |_| false);
             }
         }
         changed
@@ -482,10 +485,10 @@ mod tests {
         let mut cache = Lru::default();
         let path = |i| PathBuf::from(format!("App{i}.lnk"));
         for i in 0..CACHE_LIMIT {
-            cache.insert(path(i), i, CACHE_LIMIT);
+            cache.insert(path(i), i, CACHE_LIMIT, |_| false);
         }
         assert!(cache.touch(&path(0)));
-        cache.insert(path(CACHE_LIMIT), CACHE_LIMIT, CACHE_LIMIT);
+        cache.insert(path(CACHE_LIMIT), CACHE_LIMIT, CACHE_LIMIT, |_| false);
         assert_eq!(cache.entries.len(), CACHE_LIMIT);
         assert_eq!(cache.get(&path(0)), Some(&0));
         assert_eq!(cache.get(&path(1)), None);
@@ -524,6 +527,83 @@ mod tests {
         assert_eq!(cache.get(&vsc), Some(h));
         assert!(cache.inbox.lock().todo.is_empty());
         assert_eq!(cache.misses.entries.len(), MISS_LIMIT);
+    }
+
+    fn fixture_icon() -> Icon {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CopyIcon, LoadIconW, IDI_APPLICATION};
+        let icon = unsafe { CopyIcon(LoadIconW(null_mut(), IDI_APPLICATION)) };
+        assert!(!icon.is_null());
+        Icon(icon as usize)
+    }
+
+    #[test]
+    fn current_completion_survives_an_older_full_mailbox() {
+        let app = PathBuf::from("Visual Studio Code.lnk");
+        let other = PathBuf::from("Visual Studio.lnk");
+        let old: Vec<_> = (1..CACHE_LIMIT).map(|i| PathBuf::from(format!("Old{i}.lnk"))).collect();
+        let mut cache = IconCache::new(null_mut());
+        cache.worker_started = true;
+        cache.request(std::iter::once(app.as_path()).chain(old.iter().map(PathBuf::as_path)));
+
+        let icon = fixture_icon();
+        let original = icon.handle();
+        {
+            let mut work = cache.inbox.lock();
+            assert_eq!(work.todo.pop_front().as_ref(), Some(&app));
+            assert!(work.publish(app.clone(), Some(icon)));
+            for path in old {
+                assert_eq!(work.todo.pop_front().as_ref(), Some(&path));
+                work.publish(path, Some(fixture_icon()));
+            }
+        }
+        cache.request([other.as_path(), app.as_path()]);
+
+        {
+            let mut work = cache.inbox.lock();
+            assert_eq!(work.todo.pop_front().as_ref(), Some(&other));
+            assert!(work.todo.is_empty());
+            work.publish(other.clone(), Some(fixture_icon()));
+            assert_eq!(work.done.len(), CACHE_LIMIT);
+        }
+        assert!(cache.collect());
+        assert_eq!(cache.get(&app), Some(original));
+        assert!(cache.get(&other).is_some());
+        cache.request([app.as_path()]);
+        assert!(cache.inbox.lock().todo.is_empty());
+    }
+
+    #[test]
+    fn late_positive_batch_does_not_evict_the_narrowed_query_icon() {
+        let app = PathBuf::from("Visual Studio Code.lnk");
+        let other = PathBuf::from("Visual Studio.lnk");
+        let old: Vec<_> = (0..CACHE_LIMIT).map(|i| PathBuf::from(format!("Old{i}.lnk"))).collect();
+        let mut cache = IconCache::new(null_mut());
+        cache.worker_started = true;
+        cache.request([app.as_path()]);
+        let icon = fixture_icon();
+        let original = icon.handle();
+        {
+            let mut work = cache.inbox.lock();
+            assert_eq!(work.todo.pop_front().as_ref(), Some(&app));
+            work.publish(app.clone(), Some(icon));
+        }
+        assert!(cache.collect());
+
+        cache.request(old.iter().map(PathBuf::as_path));
+        {
+            let mut work = cache.inbox.lock();
+            for path in &old {
+                assert_eq!(work.todo.pop_front().as_ref(), Some(path));
+                work.publish(path.clone(), Some(fixture_icon()));
+            }
+        }
+        cache.request([app.as_path()]);
+        assert!(cache.collect());
+        assert_eq!(cache.get(&app), Some(original));
+        assert_eq!(cache.icons.entries.len(), CACHE_LIMIT);
+        cache.request([app.as_path(), other.as_path()]);
+        assert_eq!(cache.inbox.lock().todo.front(), Some(&other));
+        assert_eq!(cache.get(&app), Some(original));
     }
 
     #[test]
