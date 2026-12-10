@@ -7,7 +7,10 @@ use crate::{
     host_clipboard::{self, LauncherClipboard},
     host_input::{HostInput, InputKind},
     image_thumbnail::Thumbnail,
-    keyboard_menu::{self, BoxRect, ImeProbe, ImeUiState, PostMenuContext},
+    keyboard_menu::{
+        self, BoxRect, ImeProbe, ImeUiState, MenuWatchdogStep, PostMenuContext,
+        SuppressedContextKeyup,
+    },
     mouse,
     native::{self, wide},
     network,
@@ -240,24 +243,15 @@ unsafe fn track_ime_subclass(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> 
         WM_IME_SETCONTEXT if w == 0 => update_ime_state(hwnd, ImeUiState::reset),
         WM_KILLFOCUS => update_ime_state(hwnd, ImeUiState::reset),
         WM_NCDESTROY => remove_ime_state(hwnd),
-        WM_CONTEXTMENU
-            if l == -1
-                && keyboard_menu::should_ignore_keyboard_context_menu(
-                    true,
-                    true,
-                    probe_ime(hwnd),
-                ) =>
-        {
-            return Some(0);
-        }
+        WM_CONTEXTMENU if l == -1 && probe_ime(hwnd).is_active() => return Some(0),
         _ => {}
     }
     None
 }
 
-fn has_pending_session_event() -> bool {
+fn has_pending_session_event_since(start: usize) -> bool {
     EVENTS.with(|v| {
-        v.borrow().iter().any(|e| {
+        v.borrow().iter().skip(start).any(|e| {
             matches!(
                 e,
                 Event::ForegroundLost
@@ -768,6 +762,7 @@ struct UrlCheck {
 
 struct HomeMenuSnapshot {
     epoch: u64,
+    pending_events: usize,
     text: String,
     selection: (u32, u32),
     selected_row: isize,
@@ -789,7 +784,7 @@ struct App {
     scroll_fixture_icons: bool,
     items_view: Option<View>,
     grouped_arrow_navigation: bool,
-    suppress_context_keyup: Option<u16>,
+    suppress_context_keyup: Option<SuppressedContextKeyup>,
     pick_click: PickClick,
     pick_generation: u64,
     pick_session: u64,
@@ -946,15 +941,18 @@ const MENU_SMOKE_TIMER: usize = 928;
 enum MenuSmokeMode {
     Escape,
     SwitchForeground(usize),
+    SelectLauncherPin,
+    FailAction,
     WatchdogOnly,
 }
 
 #[derive(Clone, Copy)]
 struct MenuSmoke {
     mode: MenuSmokeMode,
-    ticks: u32,
+    deadline: std::time::Instant,
     menu_seen: bool,
     menu_rect: [i32; 4],
+    stage: u8,
     acted: bool,
     watchdog: bool,
 }
@@ -963,17 +961,22 @@ thread_local! {
     static MENU_SMOKE: Cell<Option<MenuSmoke>> = const { Cell::new(None) };
 }
 
-unsafe fn find_thread_popup_menu() -> HWND {
+unsafe fn count_thread_popup_menus() -> (usize, HWND) {
     let class = wide("#32768");
     let tid = GetCurrentThreadId();
     let mut menu = null_mut();
+    let mut first = null_mut();
+    let mut count = 0usize;
     loop {
         menu = FindWindowExW(null_mut(), menu, class.as_ptr(), null());
         if menu.is_null() {
-            return null_mut();
+            return (count, first);
         }
         if GetWindowThreadProcessId(menu, null_mut()) == tid && IsWindowVisible(menu) != 0 {
-            return menu;
+            if first.is_null() {
+                first = menu;
+            }
+            count += 1;
         }
     }
 }
@@ -981,15 +984,25 @@ unsafe fn find_thread_popup_menu() -> HWND {
 unsafe extern "system" fn answer_menu_smoke(owner: HWND, _: u32, _: usize, _: u32) {
     MENU_SMOKE.with(|state| {
         let Some(mut fixture) = state.get() else { return; };
-        fixture.ticks = fixture.ticks.saturating_add(1);
-        let menu = find_thread_popup_menu();
-        if !menu.is_null() && !fixture.acted {
+        let (menu_count, menu) = count_thread_popup_menus();
+        let menu_visible = menu_count > 0;
+        if menu_visible && !fixture.menu_seen {
             fixture.menu_seen = true;
             let mut rect: RECT = std::mem::zeroed();
             if GetWindowRect(menu, &mut rect) != 0 {
                 fixture.menu_rect = [rect.left, rect.top, rect.right, rect.bottom];
             }
-            match fixture.mode {
+        }
+        let expired = std::time::Instant::now() >= fixture.deadline;
+        let fail_on_menu = fixture.mode == MenuSmokeMode::WatchdogOnly;
+        match keyboard_menu::menu_watchdog_step(expired, menu_visible, fixture.acted, fail_on_menu) {
+            MenuWatchdogStep::Timeout => {
+                fixture.watchdog = true;
+                EndMenu();
+                PostMessageW(owner, WM_CANCELMODE, 0, 0);
+                KillTimer(owner, MENU_SMOKE_TIMER);
+            }
+            MenuWatchdogStep::Act => match fixture.mode {
                 MenuSmokeMode::Escape => {
                     let target = GetFocus();
                     let target = if target.is_null() { owner } else { target };
@@ -998,17 +1011,30 @@ unsafe extern "system" fn answer_menu_smoke(owner: HWND, _: u32, _: usize, _: u3
                 MenuSmokeMode::SwitchForeground(other) => {
                     fixture.acted = SetForegroundWindow(other as HWND) != 0;
                 }
-                MenuSmokeMode::WatchdogOnly => {
-                    fixture.watchdog = true;
-                    fixture.acted = true;
-                    PostMessageW(owner, WM_CANCELMODE, 0, 0);
-                    KillTimer(owner, MENU_SMOKE_TIMER);
+                MenuSmokeMode::SelectLauncherPin => {
+                    let target = GetFocus();
+                    let target = if target.is_null() { owner } else { target };
+                    if fixture.stage == 0 {
+                        // Non-recent app menu: item 0 = 打开, item 1 = 固定位置 -> submenu item 0 = 固定到搜索框.
+                        let ok = PostMessageW(target, WM_KEYDOWN, VK_DOWN as usize, 0) != 0
+                            && PostMessageW(target, WM_KEYDOWN, VK_DOWN as usize, 0) != 0
+                            && PostMessageW(target, WM_KEYDOWN, VK_RIGHT as usize, 0) != 0;
+                        if ok {
+                            fixture.stage = 1;
+                        }
+                    } else if menu_count >= 2 {
+                        fixture.acted =
+                            PostMessageW(target, WM_KEYDOWN, VK_RETURN as usize, 0) != 0;
+                    }
                 }
-            }
-        } else if fixture.ticks >= 16 {
-            fixture.watchdog = true;
-            PostMessageW(owner, WM_CANCELMODE, 0, 0);
-            KillTimer(owner, MENU_SMOKE_TIMER);
+                MenuSmokeMode::FailAction => {
+                    // Simulate a failing dismissal (acted stays false) so the monotonic
+                    // deadline must still terminate TrackPopupMenu via EndMenu().
+                    fixture.acted = false;
+                }
+                MenuSmokeMode::WatchdogOnly => {}
+            },
+            MenuWatchdogStep::Wait => {}
         }
         state.set(Some(fixture));
     });
@@ -1449,6 +1475,7 @@ impl App {
         }
     }
     fn reveal(&mut self) {
+        self.suppress_context_keyup = None;
         if self.view == View::Pick {
             self.reveal_pick();
             return;
@@ -2424,8 +2451,10 @@ impl App {
         Ok(())
     }
     fn ime_blocks_focus(&self, focus: HWND) -> bool {
-        let is_input = !focus.is_null() && (focus == self.search || focus == self.edit);
-        keyboard_menu::should_bypass_host_for_ime(is_input, unsafe { probe_ime(focus) })
+        if focus.is_null() || (focus != self.search && focus != self.edit) {
+            return false;
+        }
+        unsafe { probe_ime(focus) }.is_active()
     }
     fn ensure_row_visible_for_menu(&mut self, window: HWND, index: usize) -> Option<(RECT, RECT)> {
         let mut client: RECT = unsafe { std::mem::zeroed() };
@@ -2452,6 +2481,7 @@ impl App {
     fn capture_home_menu_snapshot(&self, selected: usize) -> Option<HomeMenuSnapshot> {
         (self.view == View::Home).then(|| HomeMenuSnapshot {
             epoch: INPUT_EPOCH.with(InputEpoch::current),
+            pending_events: EVENTS.with(|v| v.borrow().len()),
             text: get(self.search),
             selection: self.search_selection(),
             selected_row: selected as isize,
@@ -2464,11 +2494,12 @@ impl App {
     ) {
         let Some(before) = before else { return; };
         let ctx = PostMenuContext {
+            is_keyboard_trigger: true,
             is_home_view: self.view == View::Home,
             window_visible: unsafe { IsWindowVisible(self.h) != 0 },
             still_foreground: unsafe { GetForegroundWindow() == self.h },
             epoch_unchanged: INPUT_EPOCH.with(InputEpoch::current) == before.epoch,
-            has_pending_session_event: has_pending_session_event(),
+            has_pending_session_event: has_pending_session_event_since(before.pending_events),
             text_unchanged: get(self.search) == before.text,
         };
         if !keyboard_menu::should_restore_search_focus(ctx) {
@@ -2485,27 +2516,27 @@ impl App {
             if GetFocus() != self.search {
                 SetFocus(self.search);
             }
-            send(
-                self.search,
-                EM_SETSEL,
-                before.selection.0 as usize,
-                before.selection.1 as isize,
-            );
+            if keyboard_menu::needs_selection_restore(self.search_selection(), before.selection) {
+                send(
+                    self.search,
+                    EM_SETSEL,
+                    before.selection.0 as usize,
+                    before.selection.1 as isize,
+                );
+            }
         }
     }
     fn app_context(&mut self, window: HWND, coordinates: isize) -> Res<()> {
         if window != self.active_results() || !matches!(self.view, View::Home | View::Pick) {
             return Ok(());
         }
-        if coordinates == -1 && self.ime_blocks_focus(unsafe { GetFocus() }) {
-            return Ok(());
-        }
+        let is_keyboard = coordinates == -1;
         unsafe {
             let mut pos = POINT {
                 x: (coordinates as u16 as i16) as i32,
                 y: ((coordinates >> 16) as u16 as i16) as i32,
             };
-            let selected = if coordinates == -1 {
+            let selected = if is_keyboard {
                 let idx = self.selected_row();
                 if idx < 0 || (idx as usize) >= self.items.len() { return Ok(()) }
                 let idx = idx as usize;
@@ -2542,7 +2573,9 @@ impl App {
                 idx
             };
             let Some((_, action)) = self.items.get(selected) else { return Ok(()); };
-            let home_before = self.capture_home_menu_snapshot(selected);
+            let home_before = is_keyboard
+                .then(|| self.capture_home_menu_snapshot(selected))
+                .flatten();
             let path = match action {
                 Action::Registered(m) => {
                     let id = m.id.clone();
@@ -3039,6 +3072,7 @@ impl App {
     }
 
     fn external_focus_changed(&mut self) {
+        self.suppress_context_keyup = None;
         if self.selection_read.as_ref().is_some_and(|read|
             unsafe { GetForegroundWindow() } as usize != read.origin.window)
         {
@@ -4356,12 +4390,17 @@ impl App {
         Ok(())
     }
     fn shortcut(&mut self, m: &MSG) -> bool {
+        self.shortcut_after_ime(m, true)
+    }
+    fn shortcut_after_ime(&mut self, m: &MSG, check_ime: bool) -> bool {
         if matches!(m.message, WM_KEYUP | WM_SYSKEYUP) {
-            if self.suppress_context_keyup == Some(m.wParam as u16) {
-                self.suppress_context_keyup = None;
-                return true;
-            }
-            return false;
+            return SuppressedContextKeyup::consume_if_matching(
+                &mut self.suppress_context_keyup,
+                m.wParam as u16,
+                INPUT_EPOCH.with(InputEpoch::current),
+                self.view as u8,
+                unsafe { GetForegroundWindow() == self.h },
+            );
         }
         if m.message != WM_KEYDOWN && !(m.message == WM_SYSKEYDOWN && m.wParam == VK_F10 as usize) {
             if matches!(
@@ -4370,6 +4409,7 @@ impl App {
                     | WM_IME_COMPOSITION | WM_CHAR
             ) {
                 self.grouped_arrow_navigation = false;
+                self.suppress_context_keyup = None;
             }
             return false;
         }
@@ -4377,15 +4417,20 @@ impl App {
         let key = m.wParam as u16;
         unsafe {
             let f = GetFocus();
-            // Active IME composition or an open candidate list (even with an
-            // empty composition string) takes priority over all host shortcuts.
-            if self.ime_blocks_focus(f) {
-                self.grouped_arrow_navigation = false;
-                return false;
-            }
             let ctrl = GetAsyncKeyState(VK_CONTROL as i32) < 0;
             let shift = GetAsyncKeyState(VK_SHIFT as i32) < 0;
             let alt = GetAsyncKeyState(VK_MENU as i32) < 0;
+            if check_ime
+                && keyboard_menu::key_needs_ime_check(
+                    m.message == WM_SYSKEYDOWN,
+                    key,
+                    ctrl || GetKeyState(VK_CONTROL as i32) < 0,
+                )
+                && self.ime_blocks_focus(f)
+            {
+                self.grouped_arrow_navigation = false;
+                return false;
+            }
             let paste = (ctrl && !shift && key == b'V' as u16)
                 || (!ctrl && shift && key == VK_INSERT);
             if self.view == View::Home && f == self.search && paste && !alt {
@@ -4433,7 +4478,13 @@ impl App {
                 && (f == self.active_results() || self.view == View::Home && f == self.search)
                 && (key == VK_APPS || key == VK_F10 && menu_shift) && !menu_ctrl && !menu_alt
             {
-                self.suppress_context_keyup = Some(key);
+                let epoch = INPUT_EPOCH.with(InputEpoch::current);
+                let view_tag = self.view as u8;
+                self.suppress_context_keyup = Some(SuppressedContextKeyup {
+                    key,
+                    epoch,
+                    view_tag,
+                });
                 if m.lParam & (1 << 30) == 0 {
                     if let Err(e) = self.app_context(self.active_results(), -1) {
                         self.status(&e);
@@ -4626,17 +4677,31 @@ impl App {
         let click = self.filter_pick_click(message);
         let private_selection = message.hwnd == self.h
             && matches!(message.message, mouse::CAPTURE | mouse::RESTORE | mouse::PANEL_PRESS | WORK_MSG | REOPEN_MSG | URL_COMMIT_MSG);
-        let ime_key = matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP)
-            && self.ime_blocks_focus(unsafe { GetFocus() });
+        let is_key_trigger = message.message == WM_KEYDOWN
+            || (message.message == WM_SYSKEYDOWN && message.wParam == VK_F10 as usize);
+        let ime_active = if !private_selection && self.view != View::Settings && is_key_trigger {
+            let focus = unsafe { GetFocus() };
+            let ctrl = unsafe {
+                GetAsyncKeyState(VK_CONTROL as i32) < 0 || GetKeyState(VK_CONTROL as i32) < 0
+            };
+            keyboard_menu::key_needs_ime_check(
+                message.message == WM_SYSKEYDOWN,
+                message.wParam as u16,
+                ctrl,
+            ) && self.ime_blocks_focus(focus)
+        } else {
+            false
+        };
         let consumed = if private_selection {
             false
         } else if let Some(panel) = self.settings_panel.as_mut().filter(|_| self.view == View::Settings) {
             panel.preprocess(message)
-        } else if ime_key {
+        } else if ime_active {
             self.grouped_arrow_navigation = false;
+            self.suppress_context_keyup = None;
             false
         } else {
-            self.shortcut(message) || unsafe { IsDialogMessageW(self.h, message) != 0 }
+            self.shortcut_after_ime(message, false) || unsafe { IsDialogMessageW(self.h, message) != 0 }
         };
         if !consumed {
             unsafe {
@@ -6990,14 +7055,17 @@ impl App {
         fn run_with_menu_smoke(
             app: &mut App,
             mode: MenuSmokeMode,
+            timeout_ms: u64,
             action: impl FnOnce(&mut App),
         ) -> MenuSmoke {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
             MENU_SMOKE.with(|slot| {
                 slot.set(Some(MenuSmoke {
                     mode,
-                    ticks: 0,
+                    deadline,
                     menu_seen: false,
                     menu_rect: [0; 4],
+                    stage: 0,
                     acted: false,
                     watchdog: false,
                 }));
@@ -7019,9 +7087,10 @@ impl App {
                 })
                 .unwrap_or(MenuSmoke {
                     mode,
-                    ticks: 0,
+                    deadline,
                     menu_seen: false,
                     menu_rect: [0; 4],
+                    stage: 0,
                     acted: false,
                     watchdog: true,
                 })
@@ -7032,6 +7101,13 @@ impl App {
             msg.hwnd = hwnd;
             msg.message = message;
             msg.wParam = key as usize;
+            app.dispatch_native_message(&msg);
+        }
+
+        fn drain_pending_events(app: &mut App) {
+            let mut msg: MSG = unsafe { std::mem::zeroed() };
+            msg.hwnd = app.h;
+            msg.message = WM_NULL;
             app.dispatch_native_message(&msg);
         }
 
@@ -7056,6 +7132,7 @@ impl App {
 
         let old_mode = self.settings.result_layout;
         let old_apps = std::mem::take(&mut self.apps);
+        let old_history = std::mem::take(&mut self.app_history);
         self.apps = (0..80)
             .map(|i| {
                 let label = format!("MenuFixture {i:02}");
@@ -7068,7 +7145,8 @@ impl App {
             .collect();
         self.switch(View::Home);
         set(self.search, "MenuFixture");
-        self.rebuild();
+        // SetWindowTextW queues EN_CHANGE synchronously; drain it before menu tests start.
+        drain_pending_events(self);
         let mut layouts_ok = self.items.len() == 80;
 
         for (layout, target_idx, scroll_away) in [
@@ -7076,8 +7154,8 @@ impl App {
             (ResultLayout::Grouped, 50usize, 0usize),
         ] {
             self.settings.result_layout = layout;
-            self.layout();
             self.reveal();
+            self.layout();
             self.select_row(target_idx);
             // Scroll away so the selected item sits off-screen (above in List, below in Grouped).
             self.results.reveal_row(scroll_away);
@@ -7096,14 +7174,14 @@ impl App {
             };
             unsafe { SetFocus(trigger_focus); }
             let mut shifted_ok = true;
-            let opened = run_with_menu_smoke(self, MenuSmokeMode::Escape, |app| {
+            let opened = run_with_menu_smoke(self, MenuSmokeMode::Escape, 400, |app| {
                 if layout == ResultLayout::List {
                     dispatch_key(app, trigger_focus, WM_KEYDOWN, VK_APPS);
                 } else {
                     shifted_ok = dispatch_shift_f10(app, trigger_focus, WM_SYSKEYDOWN);
                 }
             });
-            let keyup = run_with_menu_smoke(self, MenuSmokeMode::WatchdogOnly, |app| {
+            let keyup = run_with_menu_smoke(self, MenuSmokeMode::WatchdogOnly, 150, |app| {
                 if layout == ResultLayout::List {
                     dispatch_key(app, trigger_focus, WM_KEYUP, VK_APPS);
                 } else {
@@ -7119,8 +7197,8 @@ impl App {
             let anchor_near_viewport = unsafe { GetWindowRect(self.results.hwnd(), &mut res_screen) != 0 }
                 && opened.menu_rect[2] > opened.menu_rect[0]
                 && opened.menu_rect[3] > opened.menu_rect[1]
-                && ((opened.menu_rect[1] >= res_screen.top - 16 && opened.menu_rect[1] <= res_screen.bottom + 16)
-                    || (opened.menu_rect[3] >= res_screen.top - 16 && opened.menu_rect[3] <= res_screen.bottom + 16));
+                && opened.menu_rect[1] <= res_screen.bottom + 16
+                && opened.menu_rect[3] >= res_screen.top - 16;
             let menu_ok = shifted_ok && opened.menu_seen && !opened.watchdog && anchor_near_viewport;
             let no_dup_keyup = !keyup.menu_seen && !keyup.watchdog;
             let stays_open = unsafe { IsWindowVisible(self.h) != 0 && GetForegroundWindow() == self.h }
@@ -7151,10 +7229,75 @@ impl App {
                 && second_esc_hides;
         }
 
-        // Foreground loss while a real Win32 menu is open must never steal foreground back.
+        // Mouse right-click cancel must NOT move focus to search or rewrite search selection.
         self.settings.result_layout = ResultLayout::List;
-        self.layout();
         self.reveal();
+        self.layout();
+        self.select_row(0);
+        send(self.search, EM_SETSEL, 2, 6);
+        unsafe { SetFocus(self.results.hwnd()); }
+        let mouse_ok = if let Some(row0) = self.row_bounds(0) {
+            let mut pt = POINT {
+                x: (row0.left + row0.right) / 2,
+                y: (row0.top + row0.bottom) / 2,
+            };
+            unsafe { ClientToScreen(self.results.hwnd(), &mut pt); }
+            let coords = (((pt.y as u16 as u32) << 16) | (pt.x as u16 as u32)) as i32 as isize;
+            let mouse_res = run_with_menu_smoke(self, MenuSmokeMode::Escape, 400, |app| {
+                let mut msg: MSG = unsafe { std::mem::zeroed() };
+                msg.hwnd = app.h;
+                msg.message = WM_CONTEXTMENU;
+                msg.wParam = app.results.hwnd() as usize;
+                msg.lParam = coords;
+                app.dispatch_native_message(&msg);
+            });
+            let focus_kept = unsafe { GetFocus() == self.results.hwnd() };
+            let sel_kept = self.search_selection() == (2, 6);
+            let open_fg = unsafe { IsWindowVisible(self.h) != 0 && GetForegroundWindow() == self.h };
+            let ok = mouse_res.menu_seen && !mouse_res.watchdog && focus_kept && sel_kept && open_fg;
+            Self::record_smoke(format_args!(
+                "keyboard app menu mouse non-regression (real_win32_menu): menu_seen={} watchdog={} focus_kept={focus_kept} sel_kept={sel_kept} open_fg={open_fg}",
+                mouse_res.menu_seen, mouse_res.watchdog
+            ));
+            ok
+        } else {
+            false
+        };
+
+        // Real native menu pin action toggles ONLY the selected target path when two
+        // synthetic apps start with different launcher pin states.
+        let app_a = PathBuf::from(r"C:\Fixture\MenuFixture 00.lnk");
+        let app_b = PathBuf::from(r"C:\Fixture\MenuFixture 01.lnk");
+        AppHistory::toggle(&mut self.app_history.launcher, app_a.clone());
+        self.rebuild();
+        let pin_ok = if let Some(idx_b) = self
+            .items
+            .iter()
+            .position(|(_, action)| matches!(action, Action::App(path) if path == &app_b))
+        {
+            self.select_row(idx_b);
+            unsafe { SetFocus(self.search); }
+            let pin_res = run_with_menu_smoke(self, MenuSmokeMode::SelectLauncherPin, 400, |app| {
+                dispatch_key(app, app.search, WM_KEYDOWN, VK_APPS);
+            });
+            let target_pinned = self.app_history.launcher.contains(&app_b);
+            let other_untouched = self.app_history.launcher.contains(&app_a)
+                && self.app_history.launcher.len() == 2
+                && self.app_history.panel.is_empty();
+            let focus_back = unsafe { GetFocus() == self.search };
+            let ok = pin_res.menu_seen && !pin_res.watchdog && target_pinned && other_untouched && focus_back;
+            Self::record_smoke(format_args!(
+                "keyboard app menu pin action (real_win32_menu): menu_seen={} watchdog={} target_pinned={target_pinned} other_untouched={other_untouched} focus_back={focus_back}",
+                pin_res.menu_seen, pin_res.watchdog
+            ));
+            ok
+        } else {
+            false
+        };
+        self.app_history = AppHistory::default();
+        self.rebuild();
+
+        // Foreground loss while a real Win32 menu is open must never steal foreground back.
         self.select_row(0);
         let other = unsafe {
             let hwnd = CreateWindowExW(
@@ -7182,6 +7325,7 @@ impl App {
             let fg_loss = run_with_menu_smoke(
                 self,
                 MenuSmokeMode::SwitchForeground(other as usize),
+                400,
                 |app| {
                     dispatch_key(app, app.search, WM_KEYDOWN, VK_APPS);
                 },
@@ -7197,6 +7341,23 @@ impl App {
             ok
         };
 
+        // Failure-path check: a failing dismissal (acted stays false) must still hit the
+        // monotonic deadline, exit TrackPopupMenu via EndMenu() on the menu thread, and fail cleanly.
+        self.reveal();
+        self.select_row(0);
+        unsafe { SetFocus(self.search); }
+        let fail_started = std::time::Instant::now();
+        let fail_res = run_with_menu_smoke(self, MenuSmokeMode::FailAction, 100, |app| {
+            dispatch_key(app, app.search, WM_KEYDOWN, VK_APPS);
+        });
+        let fail_ms = fail_started.elapsed().as_millis();
+        let watchdog_fail_ok =
+            fail_res.menu_seen && fail_res.watchdog && !fail_res.acted && fail_ms < 1000;
+        Self::record_smoke(format_args!(
+            "keyboard app menu watchdog failure path (real_win32_menu): menu_seen={} watchdog={} acted={} elapsed_ms={fail_ms}",
+            fail_res.menu_seen, fail_res.watchdog, fail_res.acted
+        ));
+
         // Synthetic WM_IME_NOTIFY candidate window with empty composition string
         // (not a substitute for real Microsoft Pinyin / third-party IME hardware tests).
         self.reveal();
@@ -7205,13 +7366,13 @@ impl App {
         send(self.search, WM_IME_NOTIFY, IMN_OPENCANDIDATE, 1);
         dispatch_key(self, self.search, WM_KEYDOWN, VK_ESCAPE);
         let ime_esc_stays = unsafe { IsWindowVisible(self.h) != 0 } && self.view == View::Home;
-        let ime_shift_f10 = run_with_menu_smoke(self, MenuSmokeMode::WatchdogOnly, |app| {
+        let ime_shift_f10 = run_with_menu_smoke(self, MenuSmokeMode::WatchdogOnly, 150, |app| {
             let _ = dispatch_shift_f10(app, app.search, WM_SYSKEYDOWN);
         });
-        let ime_apps = run_with_menu_smoke(self, MenuSmokeMode::WatchdogOnly, |app| {
+        let ime_apps = run_with_menu_smoke(self, MenuSmokeMode::WatchdogOnly, 150, |app| {
             dispatch_key(app, app.search, WM_KEYDOWN, VK_APPS);
         });
-        let ime_ctx_results = run_with_menu_smoke(self, MenuSmokeMode::WatchdogOnly, |app| {
+        let ime_ctx_results = run_with_menu_smoke(self, MenuSmokeMode::WatchdogOnly, 150, |app| {
             let mut msg: MSG = unsafe { std::mem::zeroed() };
             msg.hwnd = app.h;
             msg.message = WM_CONTEXTMENU;
@@ -7219,7 +7380,7 @@ impl App {
             msg.lParam = -1;
             app.dispatch_native_message(&msg);
         });
-        let ime_ctx_search = run_with_menu_smoke(self, MenuSmokeMode::WatchdogOnly, |app| {
+        let ime_ctx_search = run_with_menu_smoke(self, MenuSmokeMode::WatchdogOnly, 150, |app| {
             send(app.search, WM_CONTEXTMENU, app.search as usize, -1);
         });
         send(self.search, WM_IME_NOTIFY, IMN_CLOSECANDIDATE, 1);
@@ -7244,13 +7405,15 @@ impl App {
         ));
 
         self.settings.result_layout = old_mode;
+        self.app_history = old_history;
         self.apps = old_apps;
         set(self.search, "");
+        drain_pending_events(self);
         self.switch(View::Home);
         self.rebuild();
         self.layout();
         self.reveal();
-        layouts_ok && fg_loss_ok && ime_ok
+        layouts_ok && mouse_ok && pin_ok && fg_loss_ok && watchdog_fail_ok && ime_ok
     }
 
     fn smoke(&mut self) -> bool {

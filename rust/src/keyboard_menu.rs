@@ -1,5 +1,6 @@
 //! Pure decision and geometry helpers for keyboard-triggered app/action menus,
-//! post-menu search focus restoration, and IME composition/candidate priority.
+//! post-menu search focus restoration, IME composition/candidate priority,
+//! scoped context-keyup suppression, and bounded menu smoke watchdogs.
 
 /// Screen- or client-space axis-aligned rectangle.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -77,6 +78,7 @@ pub fn keyboard_menu_anchor(item: BoxRect, client: BoxRect, inset_x: i32) -> Opt
 /// Snapshot of launcher state right after a popup menu closes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PostMenuContext {
+    pub is_keyboard_trigger: bool,
     pub is_home_view: bool,
     pub window_visible: bool,
     pub still_foreground: bool,
@@ -86,15 +88,73 @@ pub struct PostMenuContext {
 }
 
 /// Restoring focus to the search input box after closing a popup menu is only
-/// safe when QingDock is still in the Home view, visible, foreground, and its
-/// input session has not changed (never steal foreground from another app).
+/// performed for keyboard-invoked Home menus when QingDock is still visible,
+/// foreground, and its input session has not changed. Mouse right-click menus
+/// never steal focus or rewrite search selection.
 pub fn should_restore_search_focus(ctx: PostMenuContext) -> bool {
-    ctx.is_home_view
+    ctx.is_keyboard_trigger
+        && ctx.is_home_view
         && ctx.window_visible
         && ctx.still_foreground
         && ctx.epoch_unchanged
         && !ctx.has_pending_session_event
         && ctx.text_unchanged
+}
+
+/// Avoid redundant `EM_SETSEL` writes when the edit caret/selection already matches.
+pub fn needs_selection_restore(current: (u32, u32), saved: (u32, u32)) -> bool {
+    current != saved
+}
+
+/// Binds duplicate-keyup suppression for `VK_APPS` / `Shift+F10` to the exact
+/// original key, input epoch, and view so unrelated keys, foreground changes,
+/// or view switches can never leave stale suppression behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SuppressedContextKeyup {
+    pub key: u16,
+    pub epoch: u64,
+    pub view_tag: u8,
+}
+
+impl SuppressedContextKeyup {
+    const VK_SHIFT: u16 = 0x10;
+    const VK_F10: u16 = 0x79;
+
+    pub fn consume_if_matching(
+        slot: &mut Option<Self>,
+        key: u16,
+        epoch: u64,
+        view_tag: u8,
+        still_foreground: bool,
+    ) -> bool {
+        let Some(saved) = *slot else {
+            return false;
+        };
+        let same_session = still_foreground && saved.epoch == epoch && saved.view_tag == view_tag;
+        // Releasing Shift just before F10 in the same session keeps F10 armed.
+        if same_session && saved.key == Self::VK_F10 && key == Self::VK_SHIFT {
+            return false;
+        }
+        *slot = None;
+        same_session && saved.key == key
+    }
+}
+
+/// Returns true only for keydown/syskeydown messages that host shortcuts or
+/// `IsDialogMessageW` could intercept on an input control, avoiding IMM queries
+/// on plain character typing.
+pub fn key_needs_ime_check(is_syskeydown: bool, key: u16, ctrl_down: bool) -> bool {
+    if is_syskeydown {
+        return key == 0x79; // VK_F10
+    }
+    match key {
+        // VK_TAB, VK_RETURN, VK_ESCAPE, VK_PRIOR, VK_NEXT,
+        // VK_LEFT..=VK_DOWN, VK_INSERT, VK_APPS, VK_F2, VK_F10
+        0x09 | 0x0D | 0x1B | 0x21 | 0x22 | 0x25..=0x28 | 0x2D | 0x5D | 0x71 | 0x79 => true,
+        // Ctrl+A, Ctrl+I, Ctrl+V
+        0x41 | 0x49 | 0x56 => ctrl_down,
+        _ => false,
+    }
 }
 
 /// Per-edit tracked IME composition and candidate window state observed from
@@ -158,22 +218,30 @@ impl ImeProbe {
     }
 }
 
-/// Host shortcuts and dialog preprocessing (`IsDialogMessageW`) must yield to
-/// the IME whenever an edit control has active composition OR an open candidate
-/// window—even if the composition string itself is empty.
-pub fn should_bypass_host_for_ime(is_input_control: bool, ime: ImeProbe) -> bool {
-    is_input_control && ime.is_active()
+/// Decision for one timer tick of the bounded native-menu smoke watchdog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuWatchdogStep {
+    Wait,
+    Act,
+    Timeout,
 }
 
-/// Keyboard `(-1, -1)` `WM_CONTEXTMENU` must not fall through to the host menu
-/// while IME composition or candidates are active. Mouse right-click menus
-/// (`is_keyboard == false`) are unaffected.
-pub fn should_ignore_keyboard_context_menu(
-    is_keyboard: bool,
-    focus_is_input: bool,
-    ime: ImeProbe,
-) -> bool {
-    is_keyboard && should_bypass_host_for_ime(focus_is_input, ime)
+/// Deadline expiration always wins—even when the popup menu is visible and a
+/// previous dismissal attempt failed (`acted == false`)—so the modal menu loop
+/// can never retry past the monotonic deadline.
+pub fn menu_watchdog_step(
+    expired: bool,
+    menu_visible: bool,
+    acted: bool,
+    fail_on_menu: bool,
+) -> MenuWatchdogStep {
+    if expired || (menu_visible && fail_on_menu) {
+        MenuWatchdogStep::Timeout
+    } else if menu_visible && !acted {
+        MenuWatchdogStep::Act
+    } else {
+        MenuWatchdogStep::Wait
+    }
 }
 
 #[cfg(test)]
@@ -186,50 +254,39 @@ mod tests {
         assert!(!needs_reveal(BoxRect::new(0, 40, 540, 72), client));
         assert!(!needs_reveal(BoxRect::new(156, 56, 308, 112), client));
         assert!(!needs_reveal(BoxRect::new(0, 248, 540, 280), client));
-        // Off-screen above or below after scrolling.
         assert!(needs_reveal(BoxRect::new(0, -64, 540, -32), client));
         assert!(needs_reveal(BoxRect::new(0, 310, 540, 342), client));
-        // Partially clipped rows or tiles.
         assert!(needs_reveal(BoxRect::new(0, -8, 540, 24), client));
         assert!(needs_reveal(BoxRect::new(0, 260, 540, 292), client));
         assert!(needs_reveal(BoxRect::new(500, 40, 620, 96), client));
-        // Zero-sized viewport cannot scroll meaningfully.
         assert!(!needs_reveal(BoxRect::new(0, 40, 540, 72), BoxRect::default()));
     }
 
     #[test]
     fn listbox_minimal_scroll_never_jumps_back_to_top() {
-        // Already visible in [10..16): no scroll.
         assert_eq!(listbox_reveal_top(10, 10, 6), None);
         assert_eq!(listbox_reveal_top(10, 13, 6), None);
         assert_eq!(listbox_reveal_top(10, 15, 6), None);
-        // Above viewport: scroll up minimally to bring item to top (not 0).
         assert_eq!(listbox_reveal_top(10, 5, 6), Some(5));
-        // Below viewport: scroll down minimally to bring item to bottom.
         assert_eq!(listbox_reveal_top(10, 20, 6), Some(15));
-        // Degenerate 0 visible rows clamps to 1.
         assert_eq!(listbox_reveal_top(4, 7, 0), Some(7));
     }
 
     #[test]
     fn keyboard_menu_anchor_stays_inside_visible_client_for_list_and_grouped_tiles() {
         let client = BoxRect::new(0, 0, 560, 280);
-        // Standard list row.
         assert_eq!(
             keyboard_menu_anchor(BoxRect::new(0, 60, 540, 92), client, 16),
             Some((16, 92))
         );
-        // Grouped tile in second column at 150% DPI (24px inset).
         assert_eq!(
             keyboard_menu_anchor(BoxRect::new(156, 112, 308, 168), client, 24),
             Some((180, 168))
         );
-        // Narrow tile clamps x inside tile width.
         assert_eq!(
             keyboard_menu_anchor(BoxRect::new(20, 40, 30, 70), client, 24),
             Some((29, 70))
         );
-        // Degenerate off-viewport item still clamps within client bounds.
         assert_eq!(
             keyboard_menu_anchor(BoxRect::new(-40, -50, 20, -10), client, 16),
             Some((0, 0))
@@ -245,8 +302,9 @@ mod tests {
     }
 
     #[test]
-    fn post_menu_focus_restore_requires_foreground_home_and_unchanged_session() {
+    fn post_menu_focus_restore_is_keyboard_only_and_skips_unchanged_selection() {
         let valid = PostMenuContext {
+            is_keyboard_trigger: true,
             is_home_view: true,
             window_visible: true,
             still_foreground: true,
@@ -255,17 +313,19 @@ mod tests {
             text_unchanged: true,
         };
         assert!(should_restore_search_focus(valid));
-        // Never steal foreground from a third-party app.
+        // Mouse right-click menus must never move focus or touch search selection.
+        assert!(!should_restore_search_focus(PostMenuContext {
+            is_keyboard_trigger: false,
+            ..valid
+        }));
         assert!(!should_restore_search_focus(PostMenuContext {
             still_foreground: false,
             ..valid
         }));
-        // Never interfere with Super Panel passive/active Pick view.
         assert!(!should_restore_search_focus(PostMenuContext {
             is_home_view: false,
             ..valid
         }));
-        // Never restore onto a hidden window or stale session.
         assert!(!should_restore_search_focus(PostMenuContext {
             window_visible: false,
             ..valid
@@ -282,54 +342,90 @@ mod tests {
             text_unchanged: false,
             ..valid
         }));
+        assert!(!needs_selection_restore((4, 8), (4, 8)));
+        assert!(needs_selection_restore((0, 0), (4, 8)));
     }
 
     #[test]
-    fn ime_candidate_window_with_empty_composition_blocks_host_and_keyboard_context_menu() {
-        // Case 1: IMM32 reports candidate list while composition string is empty.
+    fn suppressed_context_keyup_binds_to_key_and_session_without_residue() {
+        let mut slot = Some(SuppressedContextKeyup { key: 0x5D, epoch: 7, view_tag: 0 });
+        assert!(SuppressedContextKeyup::consume_if_matching(&mut slot, 0x5D, 7, 0, true));
+        assert_eq!(slot, None);
+
+        // Unrelated key clears slot without suppressing.
+        slot = Some(SuppressedContextKeyup { key: 0x5D, epoch: 7, view_tag: 0 });
+        assert!(!SuppressedContextKeyup::consume_if_matching(&mut slot, 0x41, 7, 0, true));
+        assert_eq!(slot, None);
+
+        // Foreground loss or session/view change invalidates and clears slot.
+        for (epoch, view, fg) in [(8, 0, true), (7, 1, true), (7, 0, false)] {
+            slot = Some(SuppressedContextKeyup { key: 0x5D, epoch: 7, view_tag: 0 });
+            assert!(!SuppressedContextKeyup::consume_if_matching(&mut slot, 0x5D, epoch, view, fg));
+            assert_eq!(slot, None);
+        }
+
+        // Shift release before F10 release in the same session keeps F10 armed once.
+        slot = Some(SuppressedContextKeyup { key: 0x79, epoch: 7, view_tag: 0 });
+        assert!(!SuppressedContextKeyup::consume_if_matching(&mut slot, 0x10, 7, 0, true));
+        assert!(slot.is_some());
+        assert!(SuppressedContextKeyup::consume_if_matching(&mut slot, 0x79, 7, 0, true));
+        assert_eq!(slot, None);
+    }
+
+    #[test]
+    fn ime_candidate_window_and_key_filter_preserve_priority_without_plain_key_queries() {
+        // Plain typing does not trigger IMM queries.
+        assert!(!key_needs_ime_check(false, b'B' as u16, false));
+        assert!(!key_needs_ime_check(false, b'A' as u16, false));
+        assert!(!key_needs_ime_check(false, b'V' as u16, false));
+        assert!(!key_needs_ime_check(false, b'I' as u16, false));
+        // Host/dialog/menu keys do check IME.
+        assert!(key_needs_ime_check(false, 0x1B, false)); // Esc
+        assert!(key_needs_ime_check(false, 0x5D, false)); // VK_APPS
+        assert!(key_needs_ime_check(true, 0x79, false)); // Shift+F10 syskeydown
+        assert!(key_needs_ime_check(false, 0x0D, false)); // Enter
+        assert!(key_needs_ime_check(false, b'A' as u16, true)); // Ctrl+A
+        assert!(key_needs_ime_check(false, b'V' as u16, true)); // Ctrl+V
+        assert!(key_needs_ime_check(false, b'I' as u16, true)); // Ctrl+I
+
+        // Empty composition + IMM32 candidate count > 0 is active.
         let imm_candidate_only = ImeProbe {
             comp_str_bytes: 0,
             candidate_list_bytes: 64,
             candidate_list_count: 1,
             tracked: ImeUiState::default(),
         };
-        assert!(should_bypass_host_for_ime(true, imm_candidate_only));
-        assert!(should_ignore_keyboard_context_menu(true, true, imm_candidate_only));
-        // Mouse right-click is never blocked by the keyboard (-1, -1) IME guard.
-        assert!(!should_ignore_keyboard_context_menu(false, true, imm_candidate_only));
-        // Non-edit controls (e.g. results ListView) do not own the edit's IME state.
-        assert!(!should_bypass_host_for_ime(false, imm_candidate_only));
+        assert!(imm_candidate_only.is_active());
 
-        // Case 2: TSF / associative candidates open via WM_IME_NOTIFY with empty compstr.
+        // TSF / associative candidates open via WM_IME_NOTIFY with empty compstr.
         let mut tracked = ImeUiState::default();
         tracked.on_start_composition();
         assert!(tracked.is_active());
         tracked.on_open_candidate(0x1);
         tracked.on_end_composition();
-        // Defensively cleared on end composition so buggy IMEs cannot stick.
         assert!(!tracked.is_active());
 
-        // Post-commit associative candidate window opens without composition.
         tracked.on_open_candidate(0x1);
-        let notify_candidate_only = ImeProbe {
-            comp_str_bytes: 0,
-            candidate_list_bytes: 0,
-            candidate_list_count: 0,
-            tracked,
-        };
-        assert!(should_bypass_host_for_ime(true, notify_candidate_only));
-        assert!(should_ignore_keyboard_context_menu(true, true, notify_candidate_only));
-
-        // Closing candidate list restores normal host handling.
+        assert!(ImeProbe { tracked, ..ImeProbe::default() }.is_active());
         tracked.on_close_candidate(0x1);
-        let idle = ImeProbe { tracked, ..notify_candidate_only };
-        assert!(!should_bypass_host_for_ime(true, idle));
-        assert!(!should_ignore_keyboard_context_menu(true, true, idle));
+        assert!(!ImeProbe { tracked, ..ImeProbe::default() }.is_active());
 
-        // Focus loss resets any open candidate bits.
         tracked.on_open_candidate(0x3);
-        assert!(tracked.is_active());
         tracked.reset();
         assert!(!tracked.is_active());
+    }
+
+    #[test]
+    fn menu_watchdog_deadline_overrides_failed_dismissal_retries() {
+        // Before deadline: act when menu visible and not yet acted.
+        assert_eq!(menu_watchdog_step(false, false, false, false), MenuWatchdogStep::Wait);
+        assert_eq!(menu_watchdog_step(false, true, false, false), MenuWatchdogStep::Act);
+        assert_eq!(menu_watchdog_step(false, true, true, false), MenuWatchdogStep::Wait);
+        // Deadline ALWAYS wins, even when menu is visible and acted stayed false.
+        assert_eq!(menu_watchdog_step(true, true, false, false), MenuWatchdogStep::Timeout);
+        assert_eq!(menu_watchdog_step(true, true, true, false), MenuWatchdogStep::Timeout);
+        assert_eq!(menu_watchdog_step(true, false, false, false), MenuWatchdogStep::Timeout);
+        // Negative-test mode fails immediately if an unexpected menu appears.
+        assert_eq!(menu_watchdog_step(false, true, false, true), MenuWatchdogStep::Timeout);
     }
 }
