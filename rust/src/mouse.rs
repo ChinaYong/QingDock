@@ -25,7 +25,7 @@ pub const CAPTURE: u32 = WM_APP + 12;
 pub const RESTORE: u32 = WM_APP + 13;
 pub const PANEL_PRESS: u32 = WM_APP + 14;
 
-// Only armed while a visible panel has failed to become foreground. Reuse
+// Only armed while a visible panel is outside the foreground. Reuse
 // the existing side-button listener; don't install another global hook.
 static PANEL_WATCH: AtomicUsize = AtomicUsize::new(0);
 

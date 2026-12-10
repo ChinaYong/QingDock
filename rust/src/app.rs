@@ -265,6 +265,9 @@ fn fit_rect(r: RECT, work: Option<RECT>) -> (i32, i32, i32, i32) {
 }
 unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let e = match msg {
+        WM_MOUSEACTIVATE if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE != 0 => {
+            return MA_NOACTIVATE as LRESULT;
+        }
         WM_SIZE => Event::Layout,
         WM_DPICHANGED if l != 0 => Event::Dpi(*(l as *const RECT)),
         WM_GETMINMAXINFO if l != 0 => {
@@ -547,6 +550,7 @@ const SETTINGS_RELOAD_DRAFT: &str = "设置页仍打开。先保存或取消本�
 struct SelectionRead {
     request: u64,
     origin: PickOrigin,
+    passive: bool,
     cancel: Arc<AtomicBool>,
 }
 
@@ -1256,13 +1260,40 @@ impl App {
         self.request_visible_icons();
         self.focus();
     }
+    fn pick_is_passive(&self) -> bool {
+        unsafe { GetWindowLongW(self.h, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE != 0 }
+    }
+
+    fn set_pick_passive(&self, passive: bool) {
+        unsafe {
+            let style = GetWindowLongW(self.h, GWL_EXSTYLE) as u32;
+            let next = if passive { style | WS_EX_NOACTIVATE } else { style & !WS_EX_NOACTIVATE };
+            if style != next {
+                SetWindowLongW(self.h, GWL_EXSTYLE, next as i32);
+                SetWindowPos(self.h, null_mut(), 0, 0, 0, 0,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
+            }
+        }
+    }
+
     fn reveal_pick(&mut self) {
         unsafe {
             let source = GetForegroundWindow();
-            // A swallowed mouse trigger does not grant foreground rights on
-            // every Windows build. Make the popup visible independently of activation.
-            SetWindowPos(self.h, HWND_TOPMOST, 0, 0, 0, 0,
+            let passive = self.pick_is_passive();
+            if passive && self.pick_origin.and_then(PickOrigin::target) != Some(source) {
+                self.dismiss();
+                return;
+            }
+            let shown = SetWindowPos(self.h, HWND_TOPMOST, 0, 0, 0, 0,
                 SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+            if passive {
+                if shown != 0 && GetForegroundWindow() == source {
+                    self.watch_unfocused_pick(source);
+                } else {
+                    self.dismiss();
+                }
+                return;
+            }
             SetForegroundWindow(self.h);
             if GetForegroundWindow() == self.h {
                 self.stop_pick_watch();
@@ -1302,8 +1333,9 @@ impl App {
             }
         }
     }
-    fn normalize_pick_z(&mut self) {
+    fn clear_pick_window_state(&mut self) {
         self.stop_pick_watch();
+        self.set_pick_passive(false);
         unsafe {
             SetWindowPos(self.h, HWND_NOTOPMOST, 0, 0, 0, 0,
                 SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
@@ -1311,7 +1343,7 @@ impl App {
     }
     fn check_pick_visibility(&mut self) {
         if self.view != View::Pick || unsafe { IsWindowVisible(self.h) } == 0 {
-            self.normalize_pick_z();
+            self.clear_pick_window_state();
             return;
         }
         let current = unsafe { GetForegroundWindow() } as usize;
@@ -1339,7 +1371,7 @@ impl App {
                     return;
                 }
                 if IsZoomed(self.h) != 0 || IsIconic(self.h) != 0 {
-                    ShowWindow(self.h, SW_RESTORE);
+                    ShowWindow(self.h, if self.pick_is_passive() { SW_SHOWNOACTIVATE } else { SW_RESTORE });
                 }
                 let style = GetWindowLongW(self.h, GWL_STYLE) as u32;
                 SetWindowLongW(self.h, GWL_STYLE, ((style & !WS_OVERLAPPEDWINDOW) | WS_POPUP | WS_BORDER) as i32);
@@ -1374,8 +1406,10 @@ impl App {
         }
     }
     fn restore_main_size(&mut self) {
+        if self.main_placement.is_some() || self.panel_fallback_source != 0 || self.pick_is_passive() {
+            self.clear_pick_window_state();
+        }
         let Some(original) = self.main_placement.take() else { return; };
-        self.normalize_pick_z();
         unsafe {
             let style = GetWindowLongW(self.h, GWL_STYLE) as u32;
             SetWindowLongW(self.h, GWL_STYLE, ((style & !(WS_POPUP | WS_BORDER)) | WS_OVERLAPPEDWINDOW) as i32);
@@ -1399,7 +1433,70 @@ impl App {
     fn pick_summary(&self) -> String {
         self.pick_view().title
     }
+    fn focus_for_pick_action(&mut self) -> bool {
+        self.focus_pick_if_current(|window| unsafe { SetForegroundWindow(window); })
+    }
+
+    fn focus_pick_if_current(&mut self, request: impl FnOnce(HWND)) -> bool {
+        if self.view != View::Pick { return true; }
+        if unsafe { IsWindowVisible(self.h) } == 0 { return false; }
+        if !self.pick_is_passive() { return true; }
+
+        let Some(source) = self.pick_origin.and_then(PickOrigin::target) else {
+            self.dismiss();
+            return false;
+        };
+        let foreground = unsafe { GetForegroundWindow() };
+        if foreground != source && foreground != self.h {
+            self.dismiss();
+            return false;
+        }
+        self.stop_pick_watch();
+        if foreground != self.h { request(self.h); }
+        let foreground = unsafe { GetForegroundWindow() };
+        if foreground == self.h {
+            self.set_pick_passive(false);
+            return true;
+        }
+        if self.pick_origin.and_then(PickOrigin::target) == Some(foreground) {
+            self.watch_unfocused_pick(foreground);
+            self.status("未能聚焦轻坞。可用划词快捷键打开面板后重试。");
+        } else {
+            self.dismiss();
+        }
+        false
+    }
+
+    fn with_pick_menu<T>(&mut self, show_menu: impl FnOnce(&Self) -> Option<T>) -> Option<T> {
+        if self.view != View::Pick || !self.pick_is_passive() {
+            return show_menu(self);
+        }
+        let origin = self.pick_origin;
+        if !self.focus_for_pick_action() { return None; }
+
+        // TrackPopupMenu owns its own pump and can extend beyond the panel.
+        // Older outside-press tickets became invalid when we took foreground.
+        let choice = show_menu(self);
+        if unsafe { GetForegroundWindow() } == self.h {
+            if let Some(source) = origin.and_then(PickOrigin::target) {
+                self.set_pick_passive(true);
+                unsafe { SetForegroundWindow(source); }
+            }
+        }
+        let foreground = unsafe { GetForegroundWindow() };
+        if origin.and_then(PickOrigin::target) == Some(foreground) {
+            self.set_pick_passive(true);
+            self.watch_unfocused_pick(foreground);
+            choice
+        } else {
+            // An unrelated window won foreground, or Windows declined the return.
+            self.dismiss();
+            None
+        }
+    }
+
     fn open_manual_input(&mut self) {
+        if !self.focus_for_pick_action() { return; }
         if !self.panel_input_visible {
             // Manual entry is a new explicit input, not a preview of
             // the captured payload. Do not put captured text in Edit.
@@ -2099,7 +2196,7 @@ impl App {
         if let Err(e) = self.save_app_history(next) {
             self.status(&format!("应用已打开；最近使用未保存：{e}"));
         }
-        show(self.h, false);
+        self.hide_after_open();
         Ok(())
     }
     fn app_context(&mut self, window: HWND, coordinates: isize) -> Res<()> {
@@ -2143,7 +2240,7 @@ impl App {
                     let slot = |surface| self.registry.action_supports(&id, surface)
                         .then(|| self.pins.pinned(surface, &id));
                     let targets = context::PinMenu { launcher: slot(Surface::Launcher), panel: slot(Surface::Selection) };
-                    if let Some(surface) = context::show_pins(self.h, pos, targets) {
+                    if let Some(surface) = self.with_pick_menu(|app| context::show_pins(app.h, pos, targets)) {
                         self.change_action_pin(&id, surface)?;
                     }
                     return Ok(());
@@ -2158,7 +2255,7 @@ impl App {
                 panel_pinned: next.panel.contains(&path),
             };
             use context::MenuAction::*;
-            match context::show(self.h, pos, state) {
+            match self.with_pick_menu(|app| context::show(app.h, pos, state)) {
                 Some(Open) => return self.open_app(path, false),
                 Some(OpenLocation) => return context::open_location(&path),
                 Some(RunAdmin) => return self.open_app(path, true),
@@ -2172,21 +2269,21 @@ impl App {
         }
         Ok(())
     }
-    fn launcher_menu(&self) {
-        unsafe {
+    fn launcher_menu(&mut self) {
+        let command = self.with_pick_menu(|app| unsafe {
             let menu = CreatePopupMenu();
-            if menu.is_null() { return; }
+            if menu.is_null() { return None; }
             AppendMenuW(menu, MF_STRING, NAV_HOME as usize, wide("返回搜索").as_ptr());
-            if self.view == View::Home {
+            if app.view == View::Home {
                 AppendMenuW(menu, MF_STRING, NAV_IMPORT as usize, wide("粘贴图片或文件").as_ptr());
-                if self.launcher_object.kind() != InputKind::None {
+                if app.launcher_object.kind() != InputKind::None {
                     AppendMenuW(menu, MF_STRING, NAV_CLEAR_INPUT as usize, wide("清除输入对象").as_ptr());
                 }
             }
-            if self.view == View::Pick {
+            if app.view == View::Pick {
                 AppendMenuW(menu, MF_STRING, NAV_PICK_INPUT as usize, wide("手动输入文字").as_ptr());
             }
-            if matches!(self.view, View::Settings | View::Pick) {
+            if matches!(app.view, View::Settings | View::Pick) {
                 AppendMenuW(menu, MF_STRING, NAV_PLUGINS as usize, wide("本地插件").as_ptr());
             }
             let tools = CreatePopupMenu();
@@ -2200,7 +2297,7 @@ impl App {
             }
             let management = CreatePopupMenu();
             if !management.is_null() {
-                let side_test = if self.side_test_until.is_some() { "取消侧键测试" } else { "测试侧键长按" };
+                let side_test = if app.side_test_until.is_some() { "取消侧键测试" } else { "测试侧键长按" };
                 AppendMenuW(management, MF_STRING, NAV_SIDE_TEST as usize, wide(side_test).as_ptr());
                 for (id, name) in [(NAV_PLUGINS, "插件管理"), (NAV_CONFIG_FILE, "编辑 config.json"), (NAV_RELOAD, "重新读取配置文件")] {
                     AppendMenuW(management, MF_STRING, id as usize, wide(name).as_ptr());
@@ -2212,13 +2309,14 @@ impl App {
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             AppendMenuW(menu, MF_STRING, NAV_SETTINGS as usize, wide("设置").as_ptr());
             let mut rect: RECT = std::mem::zeroed();
-            GetWindowRect(self.more, &mut rect);
+            GetWindowRect(app.more, &mut rect);
             let command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_RIGHTALIGN,
-                rect.right, rect.bottom, 0, self.h, null());
+                rect.right, rect.bottom, 0, app.h, null());
             DestroyMenu(menu);
-            PostMessageW(self.h, WM_NULL, 0, 0);
-            if command != 0 { enqueue(Event::Command(command as u16, 0)); }
-        }
+            PostMessageW(app.h, WM_NULL, 0, 0);
+            (command != 0).then_some(command as u16)
+        });
+        if let Some(command) = command { enqueue(Event::Command(command, 0)); }
     }
     fn toggle_pin(&mut self) -> Res<()> {
         if !matches!(self.view, View::Home | View::Pick) {
@@ -2575,7 +2673,15 @@ impl App {
         self.grouped_arrow_navigation = false;
         self.remember();
         show(self.h, false);
-        if self.view == View::Pick { self.normalize_pick_z(); }
+        if self.view == View::Pick { self.clear_pick_window_state(); }
+    }
+
+    fn hide_after_open(&mut self) {
+        if self.view == View::Pick {
+            self.dismiss();
+        } else {
+            show(self.h, false);
+        }
     }
 
     fn dismiss_and_return(&mut self) {
@@ -2664,21 +2770,21 @@ impl App {
     }
     fn capture(&mut self) {
         let source = unsafe { GetForegroundWindow() } as usize;
-        self.capture_from(source, None);
+        self.capture_from(source, None, false);
     }
     fn discard_selection_read(&mut self) {
         // A UIA/clipboard call already in progress may still need to finish
         // safely. Keep its single-flight slot occupied until its reply arrives.
         if let Some(pending) = &self.selection_read { pending.cancel.store(true, Ordering::Release); }
     }
-    fn capture_origin_for_reply(&mut self, request: u64) -> Option<PickOrigin> {
+    fn capture_origin_for_reply(&mut self, request: u64) -> Option<(PickOrigin, bool)> {
         if self.selection_read.as_ref()?.request != request { return None; }
         let pending = self.selection_read.take()?;
         (!pending.cancel.load(Ordering::Acquire)
             && unsafe { GetForegroundWindow() } as usize == pending.origin.window
-            && pending.origin.target().is_some()).then_some(pending.origin)
+            && pending.origin.target().is_some()).then_some((pending.origin, pending.passive))
     }
-    fn capture_from(&mut self, source: usize, mouse_anchor: Option<(i32, i32)>) {
+    fn capture_from(&mut self, source: usize, mouse_anchor: Option<(i32, i32)>, passive: bool) {
         if self.selection_read.is_some() || source == 0 || unsafe { GetForegroundWindow() } as usize != source {
             return;
         }
@@ -2688,7 +2794,7 @@ impl App {
             epoch.current()
         });
         let cancel = Arc::new(AtomicBool::new(false));
-        self.selection_read = Some(SelectionRead { request, origin, cancel: cancel.clone() });
+        self.selection_read = Some(SelectionRead { request, origin, passive, cancel: cancel.clone() });
         let b = self.bridge.clone();
         let fallback = self.settings.clipboard_fallback;
         if thread::Builder::new().name("qingdock-selection".into()).spawn(move || {
@@ -2719,9 +2825,12 @@ impl App {
         }
     }
     fn capture_done(&mut self, result: Res<String>) {
-        self.finish_capture(result.map(|s| (!s.trim().is_empty()).then_some(s)), HostInput::None, None, 0);
+        self.finish_capture(result.map(|s| (!s.trim().is_empty()).then_some(s)), HostInput::None, None, 0, None);
     }
-    fn finish_capture(&mut self, result: Res<Option<String>>, object: HostInput, anchor: Option<(i32, i32)>, folders: usize) {
+    fn finish_capture(
+        &mut self, result: Res<Option<String>>, object: HostInput, anchor: Option<(i32, i32)>,
+        folders: usize, source: Option<(PickOrigin, bool)>,
+    ) {
         self.invalidate_pick_session();
         self.paste_target = None;
         self.discard_selection_read();
@@ -2738,6 +2847,9 @@ impl App {
         }
         self.remember();
         self.view = View::Pick;
+        self.pick_origin = source.map(|(origin, _)| origin).filter(|origin| origin.window != self.h as usize);
+        let passive = self.pick_origin.is_some() && source.is_some_and(|(_, passive)| passive);
+        self.set_pick_passive(passive);
         self.panel_reanchor = true;
         self.panel_trigger_anchor = anchor;
         self.panel_input_visible = false;
@@ -2752,6 +2864,7 @@ impl App {
         self.selection_error = error;
         self.render();
         self.reveal();
+        if passive && unsafe { IsWindowVisible(self.h) } == 0 { return; }
         self.status(if self.selection_input.trim().is_empty() { "" } else { "已读取选区。" });
         self.queued_translation = INPUT_EPOCH.with(|epoch| epoch.automatic_translation(
             self.registry.enabled(plugins::ANYWHERE) && self.settings.auto_translate,
@@ -2761,7 +2874,7 @@ impl App {
         self.run_queued_translation();
     }
     fn capture_done_object(&mut self, input: HostInput) {
-        self.finish_capture(Ok(None), input, None, 0);
+        self.finish_capture(Ok(None), input, None, 0, None);
     }
     fn edited_selection(&mut self) {
         if !self.panel_input_visible { return; }
@@ -3197,6 +3310,13 @@ impl App {
         if m.id == plugins::URL_INSPECT {
             return self.authorize_url(m.as_ref());
         }
+        let opens_ui = match &m.run {
+            Run::ObjectDetails | Run::System | Run::OpenSettings | Run::OpenConversation
+                | Run::Shortcut(_) | Run::ExternalWindow { .. } | Run::External { .. } => true,
+            Run::Preset(cfg) => cfg.web_url.is_none(),
+            _ => false,
+        };
+        if opens_ui && !self.focus_for_pick_action() { return Ok(()); }
         let input = m.input;
         match m.run {
             Run::CopyObject(kind) => {
@@ -3256,7 +3376,7 @@ impl App {
                         native::copy(self.h, &msg)?;
                     }
                     native::open(OsStr::new(url.as_str()))?;
-                    show(self.h, false);
+                    self.hide_after_open();
                 } else {
                     if self.user_job_active() {
                         return Err("已有操作在运行，等完成或取消后再开始新对话。".into());
@@ -3267,9 +3387,7 @@ impl App {
                     if !input.trim().is_empty() {
                         self.conv.draft = input;
                     }
-                    self.view = if quick { View::Quick } else { View::Answer };
-                    self.render();
-                    self.focus();
+                    self.switch(if quick { View::Quick } else { View::Answer });
                     if send_now {
                         if let Err(e) = self.send_ai() {
                             // If the request never started, don't present a previous answer as the new quick result.
@@ -3436,15 +3554,13 @@ impl App {
                 }
                 Worker::LauncherPaste(result) => self.finish_launcher_paste(result),
                 Worker::Selected(request, anchor, result) => {
-                    if let Some(origin) = self.capture_origin_for_reply(request) {
-                        self.finish_capture(result, HostInput::None, anchor, 0);
-                        self.pick_origin = (origin.window != self.h as usize).then_some(origin);
+                    if let Some(source) = self.capture_origin_for_reply(request) {
+                        self.finish_capture(result, HostInput::None, anchor, 0, Some(source));
                     }
                 }
                 Worker::SelectedObject(request, anchor, input, folders) => {
-                    if let Some(origin) = self.capture_origin_for_reply(request) {
-                        self.finish_capture(Ok(None), *input, anchor, folders);
-                        self.pick_origin = (origin.window != self.h as usize).then_some(origin);
+                    if let Some(source) = self.capture_origin_for_reply(request) {
+                        self.finish_capture(Ok(None), *input, anchor, folders, Some(source));
                     }
                 }
                 Worker::IndexReady(i, apps) if i == self.index_gen => {
@@ -3845,7 +3961,7 @@ impl App {
                     let mut point = POINT { x: 0, y: 0 };
                     (unsafe { GetCursorPos(&mut point) } != 0).then_some((point.x, point.y))
                 });
-                self.capture_from(target, anchor);
+                self.capture_from(target, anchor, true);
             }
             Event::MouseReplay(button, target) => mouse::replay(button, target),
             Event::Hot(..) => {}
@@ -3876,18 +3992,18 @@ impl App {
                 (NAV_HOME, 0) if self.view == View::Plugins && self.settings_panel.is_some() => {
                     self.graphical_settings()?;
                 }
-                (NAV_HOME, 0) => {
+                (NAV_HOME, 0) if self.focus_for_pick_action() => {
                     self.switch(View::Home);
                     self.reveal();
                 }
-                (NAV_SELECTION, 0) => self.capture_done(Ok(String::new())),
+                (NAV_SELECTION, 0) if self.focus_for_pick_action() => self.capture_done(Ok(String::new())),
                 (NAV_PICK_INPUT, 0) if self.view == View::Pick => self.open_manual_input(),
 
-                (NAV_ANSWER, 0) => self.switch(View::Answer),
-                (NAV_LOG, 0) => self.switch(View::Log),
-                (NAV_PLUGINS, 0) => self.switch(View::Plugins),
-                (NAV_SETTINGS, 0) => self.graphical_settings()?,
-                (NAV_SIDE_TEST, 0) => self.toggle_side_test()?,
+                (NAV_ANSWER, 0) if self.focus_for_pick_action() => self.switch(View::Answer),
+                (NAV_LOG, 0) if self.focus_for_pick_action() => self.switch(View::Log),
+                (NAV_PLUGINS, 0) if self.focus_for_pick_action() => self.switch(View::Plugins),
+                (NAV_SETTINGS, 0) if self.focus_for_pick_action() => self.graphical_settings()?,
+                (NAV_SIDE_TEST, 0) if self.focus_for_pick_action() => self.toggle_side_test()?,
                 (NAV_CONFIG_FILE, 0) => self.open_config()?,
                 (NAV_RELOAD, 0) => self.reload(true),
                 (COPY, 0) if self.view == View::Plugins => {
@@ -5000,9 +5116,9 @@ impl App {
             && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::RevealLocalFile)));
         let folder = PathBuf::from(r"C:\QingDock-fixture\Folder");
         let second = PathBuf::from(r"C:\QingDock-fixture\other.txt");
-        self.finish_capture(Ok(None), HostInput::files(vec![folder.clone()]).unwrap(), None, 1);
+        self.finish_capture(Ok(None), HostInput::files(vec![folder.clone()]).unwrap(), None, 1, None);
         let folder_label = get(self.title) == "已选中文件夹：Folder";
-        self.finish_capture(Ok(None), HostInput::files(vec![folder, second]).unwrap(), None, 1);
+        self.finish_capture(Ok(None), HostInput::files(vec![folder, second]).unwrap(), None, 1, None);
         let group_label = get(self.title) == "已选中 2 项（1 个文件夹）"
             && !get(self.title).contains("other.txt") && get(self.edit).is_empty();
         self.switch(View::Home);
@@ -5748,6 +5864,7 @@ impl App {
                     let trigger = (edit_rect.left + 31, edit_rect.bottom + 27);
                     let selected = a_focused && mouse::smoke_hold_at(self.h, a, Some(trigger)).is_ok_and(|_hold| {
                         self.pump_mouse_fixture(2500) && self.selection_input == TEXT
+                            && self.pick_is_passive() && GetForegroundWindow() == a
                     });
                     let anchored = usize::BITS != 64 || have_geometry && selected && {
                         let mut frame: RECT = std::mem::zeroed();
@@ -5771,18 +5888,24 @@ impl App {
                                 matches
                             })
                     };
-                    let dismiss_returns = selected && if GetForegroundWindow() == self.h {
-                        let mut escape: MSG = std::mem::zeroed();
-                        escape.hwnd = self.list;
-                        escape.message = WM_KEYDOWN;
-                        escape.wParam = VK_ESCAPE as usize;
-                        self.dispatch_native_message(&escape);
-                        IsWindowVisible(self.h) == 0 && GetForegroundWindow() == a
-                    } else {
-                        // Nonactivating display already leaves the original
-                        // window in front. Explicit hide must leave that alone.
+                    let old_press = self.panel_press_ticket;
+                    let outside = (edit_rect.left - 200, edit_rect.top - 200);
+                    let menu_restores = selected && self.with_pick_menu(|app| {
+                        let suspended = app.panel_fallback_source == 0
+                            && !mouse::smoke_panel_press(app.h, outside)
+                            && GetForegroundWindow() == app.h;
+                        suspended.then_some(())
+                    }).is_some()
+                        && self.pick_is_passive() && self.panel_fallback_source == a as usize
+                        && GetForegroundWindow() == a;
+                    self.dismiss_on_pick_press(old_press, Some(outside));
+                    let denied_keeps_panel = menu_restores && !self.focus_pick_if_current(|_| {})
+                        && self.pick_is_passive() && self.panel_fallback_source == a as usize
+                        && IsWindowVisible(self.h) != 0 && GetForegroundWindow() == a
+                        && get(self.status).contains("未能聚焦轻坞");
+                    let dismiss_returns = selected && {
                         self.dismiss_and_return();
-                        IsWindowVisible(self.h) == 0 && GetForegroundWindow() == a
+                        self.pick_exit_is_clean() && GetForegroundWindow() == a
                     };
                     self.launcher_hotkey();
                     let launcher_home = self.view == View::Home && IsWindowVisible(self.h) != 0;
@@ -5792,10 +5915,45 @@ impl App {
                     let empty = b_focused && mouse::smoke_hold(self.h, b).is_ok_and(|_hold| {
                         self.pump_mouse_fixture(2500) && self.selection_input.trim().is_empty()
                     });
-                    let no_steal = empty && foreground(a, a_edit, true) && {
-                        self.dismiss_and_return();
-                        GetForegroundWindow() == a && IsWindowVisible(self.h) == 0
+                    let menu_drops_stale_action = empty && self.with_pick_menu(|_| {
+                        // Simulate another owned window winning while the native menu pumps.
+                        foreground(a, a_edit, true);
+                        Some(())
+                    }).is_none() && GetForegroundWindow() == a && self.pick_exit_is_clean();
+                    let hidden_after_launch = foreground(b, b_edit, false)
+                        && mouse::smoke_hold(self.h, b).is_ok_and(|_hold| self.pump_mouse_fixture(2500)) && {
+                            self.hide_after_open();
+                            self.pick_exit_is_clean() && GetForegroundWindow() == b
+                        };
+                    self.dismiss();
+                    self.switch(View::Home);
+                    let no_steal = foreground(b, b_edit, false)
+                        && mouse::smoke_hold(self.h, b).is_ok_and(|_hold| self.pump_mouse_fixture(2500))
+                        && foreground(a, a_edit, true) && {
+                            self.dismiss_and_return();
+                            GetForegroundWindow() == a && self.pick_exit_is_clean()
+                        };
+                    self.dismiss();
+                    self.switch(View::Home);
+                    let keyboard_focus = foreground(a, a_edit, true) && {
+                        self.capture();
+                        self.pump_mouse_fixture(2500) && !self.pick_is_passive()
+                            && self.selection_input == TEXT && GetForegroundWindow() == self.h
                     };
+                    let keyboard_returns = keyboard_focus && {
+                        self.dismiss_and_return();
+                        IsWindowVisible(self.h) == 0 && GetForegroundWindow() == a
+                    };
+                    self.dismiss();
+                    self.switch(View::Home);
+                    let manual_focus = foreground(b, b_edit, false)
+                        && mouse::smoke_hold(self.h, b).is_ok_and(|_hold| self.pump_mouse_fixture(2500))
+                        && self.pick_is_passive() && IsWindowVisible(self.nav[1]) != 0 && {
+                            send(self.h, WM_COMMAND, NAV_PICK_INPUT as usize, self.nav[1] as LPARAM);
+                            self.pump_paste_test(400, |app| app.panel_input_visible)
+                                && !self.pick_is_passive() && GetForegroundWindow() == self.h
+                                && GetFocus() == self.edit && get(self.edit).is_empty()
+                        };
                     self.dismiss();
                     self.switch(View::Home);
                     let stale = foreground(a, a_edit, true) && mouse::smoke_hold(self.h, a).is_ok_and(|_hold| {
@@ -5805,7 +5963,7 @@ impl App {
                     let late = |app: &mut Self, object| {
                         if !foreground(a, a_edit, true) { return false; }
                         let Some(origin) = PickOrigin::read(a) else { return false; };
-                        app.selection_read = Some(SelectionRead { request: 1, origin, cancel: Arc::new(AtomicBool::new(false)) });
+                        app.selection_read = Some(SelectionRead { request: 1, origin, passive: true, cancel: Arc::new(AtomicBool::new(false)) });
                         app.launcher_hotkey();
                         let reopened = app.view == View::Home && IsWindowVisible(app.h) != 0
                             && app.selection_read.as_ref().is_some_and(|pending| pending.cancel.load(Ordering::Acquire));
@@ -5832,10 +5990,16 @@ impl App {
                         "late selection after returning to search: text={late_text} files={late_files}"
                     ));
                     Self::record_smoke(format_args!(
-                        "side-button native pump: sourceA={a_focused} sourceB={b_focused} selected={selected} at_trigger={anchored} empty={empty} stale_rejected={stale} escape_returns={dismiss_returns} main_reopens_home={launcher_home} no_focus_steal={no_steal} busy_safe_fallback={busy_safe_fallback}"
+                        "passive pick handoff: menu_restore_and_old_press_ignored={menu_restores} focus_denied_keeps_visible_status={denied_keeps_panel} menu_unrelated_drops_action={menu_drops_stale_action} open_hides_cleanly={hidden_after_launch}"
+                    ));
+                    Self::record_smoke(format_args!(
+                        "side-button native pump: sourceA={a_focused} sourceB={b_focused} selected={selected} at_trigger={anchored} empty={empty} stale_rejected={stale} escape_returns={dismiss_returns} main_reopens_home={launcher_home} no_focus_steal={no_steal} keyboard_focus={keyboard_focus} keyboard_returns={keyboard_returns} explicit_manual_focus={manual_focus} busy_safe_fallback={busy_safe_fallback}"
                     ));
                     DestroyWindow(b);
-                    selected && anchored && empty && stale && dismiss_returns && launcher_home && no_steal && busy_safe_fallback && gesture_only && late_text && late_files && outside_click
+                    selected && anchored && empty && stale && dismiss_returns && launcher_home && no_steal
+                        && keyboard_returns && manual_focus && busy_safe_fallback && gesture_only
+                        && late_text && late_files && outside_click && denied_keeps_panel
+                        && menu_drops_stale_action && hidden_after_launch
                 } else {
                     false
                 };
@@ -5848,6 +6012,197 @@ impl App {
         self.settings.auto_translate = saved;
         self.reveal();
         result
+    }
+
+    fn pick_exit_is_clean(&self) -> bool {
+        (unsafe {
+            IsWindowVisible(self.h) == 0
+                && GetWindowLongW(self.h, GWL_EXSTYLE) as u32 & (WS_EX_TOPMOST | WS_EX_NOACTIVATE) == 0
+        }) && self.panel_fallback_source == 0 && !mouse::smoke_panel_press(self.h, (0, 0))
+    }
+
+    fn exercise_cross_process_outside_click(&mut self) -> bool {
+        if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+            || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        {
+            return true;
+        }
+        use std::{process::Command, time::Instant};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+            MOUSEINPUT, VK_LBUTTON, VK_RBUTTON,
+        };
+
+        fn request(source: HWND, message: u32, value: usize) -> Option<usize> {
+            let mut result = 0;
+            let sent = unsafe { SendMessageTimeoutW(source, message, value, 0,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK, 250, &mut result) };
+            (sent != 0).then_some(result)
+        }
+
+        fn mouse_input(flags: u32) -> INPUT {
+            INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT {
+                dwFlags: flags, ..MOUSEINPUT::default()
+            } } }
+        }
+
+        let Ok(exe) = std::env::current_exe().map(|exe| exe.with_file_name("examples/panel-source.exe"))
+            else { return false; };
+        let host_pid = std::process::id();
+        let title = format!("QingDock outside-click fixture {host_pid}");
+        self.switch(View::Home);
+        self.reveal();
+        let mut child = match Command::new(exe).arg(&title).spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                Self::record_smoke(format_args!("mouse outside-click: fixture launch failed: {error}"));
+                return false;
+            }
+        };
+        let class = wide("QingDockOutsideClickFixture");
+        let title = wide(&title);
+        let saved_translation = self.settings.auto_translate;
+        self.settings.auto_translate = false;
+        let mut original_cursor = POINT::default();
+        if unsafe { GetCursorPos(&mut original_cursor) } == 0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            self.settings.auto_translate = saved_translation;
+            return false;
+        }
+        let mut moved_cursor = false;
+        let mut click_owned_button = |source: HWND, button: HWND, click: POINT| {
+            let over_fixture = || unsafe {
+                GetForegroundWindow() == source && WindowFromPoint(click) == button
+            };
+            if !over_fixture() || unsafe {
+                GetSystemMetrics(SM_SWAPBUTTON) != 0 || GetAsyncKeyState(VK_LBUTTON as i32) < 0
+                    || GetAsyncKeyState(VK_RBUTTON as i32) < 0
+            } {
+                return Err("unsafe fixture click geometry or input state");
+            }
+            moved_cursor |= unsafe { SetCursorPos(click.x, click.y) } != 0;
+            let mut current = POINT::default();
+            if unsafe { GetCursorPos(&mut current) } == 0
+                || (current.x, current.y) != (click.x, click.y) || !over_fixture()
+            {
+                return Err("cursor did not reach the owned fixture button");
+            }
+            let input = [mouse_input(MOUSEEVENTF_LEFTDOWN), mouse_input(MOUSEEVENTF_LEFTUP)];
+            let started = Instant::now();
+            let count = unsafe { SendInput(2, input.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
+            if count == 1 {
+                unsafe { SendInput(1, &input[1], std::mem::size_of::<INPUT>() as i32); }
+            }
+            if count != 2 { return Err("fixture SendInput rejected"); }
+            Ok(started)
+        };
+        let mut hook_installed = false;
+        let result = (|| -> Result<(), &'static str> {
+            let mut source = null_mut();
+            let belongs_to_fixture = |window: HWND| unsafe {
+                let mut pid = 0;
+                GetWindowThreadProcessId(window, &mut pid) != 0 && pid == child.id()
+            };
+            if !self.pump_paste_test(2200, |_| unsafe {
+                source = FindWindowW(class.as_ptr(), title.as_ptr());
+                belongs_to_fixture(source) && IsWindowVisible(source) != 0
+            }) {
+                return Err("fixture window unavailable");
+            }
+            // Explicitly grant foreground rights in both directions so the smoke
+            // does not depend on Windows declining the old attempt to activate.
+            unsafe { AllowSetForegroundWindow(child.id()); }
+            let focus_source = |app: &mut Self, select_all: bool| {
+                let expected = if select_all { 2 } else { 1 };
+                (unsafe { PostMessageW(source, WM_APP + 1, host_pid as usize, isize::from(select_all)) != 0 })
+                    && app.pump_paste_test(650, |_| unsafe { GetForegroundWindow() == source }
+                        && request(source, WM_APP + 3, 0) == Some(expected))
+            };
+            if !focus_source(self, true) {
+                return Err("fixture did not obtain foreground and grant activation rights");
+            }
+            let before = request(source, WM_APP + 2, 0).ok_or("counter unavailable")?;
+            let button = unsafe { GetDlgItem(source, 2) };
+            let mut bounds = RECT::default();
+            if !belongs_to_fixture(button) || unsafe { GetWindowRect(button, &mut bounds) } == 0 {
+                return Err("fixture button unavailable");
+            }
+            let click = POINT { x: (bounds.left + bounds.right) / 2, y: (bounds.top + bounds.bottom) / 2 };
+            // Real hold timer and capture dispatch, without a physical XButton.
+            // The single production hook sees the subsequent primary click.
+            mouse::configure(self.h, "Back", 230, false)?;
+            hook_installed = true;
+            let hold = mouse::smoke_hold_at(self.h, source, Some((bounds.right + 26, bounds.top)))?;
+            let visible = self.pump_mouse_fixture(2200);
+            drop(hold);
+            if !visible || !self.pick_is_passive()
+                || self.selection_input != "QingDock fixture selection 42"
+                || unsafe { GetForegroundWindow() } != source || request(source, WM_APP + 2, 0) != Some(before)
+            {
+                return Err("mouse capture was unavailable or changed source focus");
+            }
+
+            if !belongs_to_fixture(button) {
+                return Err("original button no longer belongs to fixture");
+            }
+            let started = click_owned_button(source, button, click)?;
+            let hidden = self.pump_paste_test(700, |app| unsafe { IsWindowVisible(app.h) == 0 });
+            let elapsed = started.elapsed().as_millis();
+            // Drain a brief dwell to detect a duplicate real button notification.
+            self.pump_paste_test(100, |_| false);
+            let after = request(source, WM_APP + 2, 0);
+            let kept_focus = unsafe { GetForegroundWindow() } == source;
+            let once = before as u16 == 0 && after == Some(before + 1);
+            Self::record_smoke(format_args!(
+                "mouse outside-click: cross_process=true hidden={hidden} source_foreground={kept_focus} exactly_one_and_no_deactivation={once} dismiss_ms={elapsed} before={before} after={after:?}"
+            ));
+            let clean = self.pick_exit_is_clean();
+            if !hidden || !kept_focus || !once || !clean {
+                return Err("original click or dismissal missing");
+            }
+
+            if !focus_source(self, false) { return Err("source edit did not regain focus with an empty selection"); }
+            let hold = mouse::smoke_hold_at(self.h, source, Some((bounds.right + 26, bounds.top)))?;
+            let visible = self.pump_mouse_fixture(2200);
+            drop(hold);
+            let manual = self.nav[1];
+            if !visible || !self.pick_is_passive() || !self.selection_input.is_empty()
+                || self.selection_error.is_some() || self.panel_input_visible
+                || request(source, WM_APP + 3, 0) != Some(1)
+                || unsafe { IsWindowVisible(manual) == 0 || GetWindowRect(manual, &mut bounds) == 0 }
+            {
+                return Err("empty passive panel or its manual input button unavailable");
+            }
+            let click = POINT { x: (bounds.left + bounds.right) / 2, y: (bounds.top + bounds.bottom) / 2 };
+            click_owned_button(source, manual, click)?;
+            let focused = self.pump_paste_test(700, |app| app.view == View::Pick && app.panel_input_visible
+                && unsafe { GetForegroundWindow() == app.h && GetFocus() == app.edit });
+            let blank = focused && get(self.edit).is_empty();
+            let promoted = !self.pick_is_passive() && self.panel_fallback_source == 0;
+            self.dismiss_and_return();
+            let closed_cleanly = self.pick_exit_is_clean();
+            let source_clicks_unchanged = request(source, WM_APP + 2, 0)
+                .is_some_and(|counts| counts as u16 == 1);
+            Self::record_smoke(format_args!(
+                "mouse in-panel click: cross_process=true source_no_selection=true manual_focused={focused} edit_blank={blank} watch_disarmed={promoted} exit_clean={closed_cleanly} outside_exit_clean={clean} source_clicks_unchanged={source_clicks_unchanged}"
+            ));
+            if blank && promoted && closed_cleanly && source_clicks_unchanged { Ok(()) }
+            else { Err("manual input focus, blank editor or passive cleanup missing") }
+        })();
+        if let Err(reason) = result {
+            Self::record_smoke(format_args!("mouse outside-click: {reason}"));
+        }
+        self.dismiss();
+        if hook_installed { mouse::uninstall(); }
+        if moved_cursor { unsafe { SetCursorPos(original_cursor.x, original_cursor.y); } }
+        self.settings.auto_translate = saved_translation;
+        let _ = child.kill();
+        let _ = child.wait();
+        self.switch(View::Home);
+        self.reveal();
+        result.is_ok()
     }
 
     fn pump_paste_test(&mut self, max_ms: u64, mut done: impl FnMut(&Self) -> bool) -> bool {
@@ -6317,6 +6672,7 @@ impl App {
         let url_candidates = self.exercise_url_candidates();
         let translation_completion = self.exercise_translation_completion();
         let side_button = self.exercise_side_button_selection();
+        let first_outside_click = self.exercise_cross_process_outside_click();
         let async_paste = self.exercise_delayed_launcher_paste();
         let object_copy = self.exercise_native_object_copy();
         set(self.search, "rw 测试");
@@ -6361,7 +6717,7 @@ impl App {
         let command = self.exercise_command_workflow().unwrap_or(false);
         Self::record_smoke(format_args!("legacy: ai={ai}, recovery={recovery}, transcript={transcript}, command={command}"));
         let reopen = Self::exercise_reopen_workflow();
-        navigation && launcher && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && async_paste && object_copy && basics && search_name && settings && settings_theme && config_conflict && ai && recovery && reading_position && transcript && command && reopen
+        navigation && launcher && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && first_outside_click && async_paste && object_copy && basics && search_name && settings && settings_theme && config_conflict && ai && recovery && reading_position && transcript && command && reopen
     }
 }
 impl Drop for App {
