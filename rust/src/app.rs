@@ -4598,11 +4598,13 @@ impl App {
         self.settings.auto_translate = false;
         self.switch(View::Home);
         self.reveal();
-        let width = |h| unsafe {
+        let frame = |h| unsafe {
             let mut r: RECT = std::mem::zeroed();
-            GetWindowRect(h, &mut r);
-            r.right - r.left
+            (GetWindowRect(h, &mut r) != 0).then_some((r.left, r.top, r.right, r.bottom))
         };
+        let width = |h| frame(h).map_or(0, |(left, _, right, _)| right - left);
+        let original = frame(self.h);
+        let original_monitor = unsafe { MonitorFromWindow(self.h, MONITOR_DEFAULTTONEAREST) };
         let main_width = width(self.h);
         // Drain native resize/layout notifications before capturing the new popup.
         let mut message: MSG = unsafe { std::mem::zeroed() };
@@ -4664,10 +4666,14 @@ impl App {
         }
         self.settings.auto_translate = false;
         self.switch(View::Home);
+        self.dispatch_native_message(&message);
         let restored = width(self.h) == main_width;
-        Self::record_smoke(format_args!("compact panel: selected={selected}, empty={empty}, empty_back_visible={empty_back_visible}, restored={restored}"));
+        let original_frame = original.is_some() && frame(self.h) == original;
+        let original_display = !original_monitor.is_null()
+            && unsafe { MonitorFromWindow(self.h, MONITOR_DEFAULTTONEAREST) } == original_monitor;
+        Self::record_smoke(format_args!("compact panel: selected={selected}, empty={empty}, empty_back_visible={empty_back_visible}, restored={restored}, original_frame={original_frame}, original_display={original_display}"));
         Self::record_smoke(format_args!("manual panel input: visible={visible}, opens={manual_opens}, actions_without_auto_translation={manual_actions}"));
-        selected && empty && empty_back_visible && visible && manual_opens && manual_actions && restored
+        selected && empty && empty_back_visible && visible && manual_opens && manual_actions && restored && original_frame && original_display
     }
 
     fn pump_mouse_fixture(&mut self, timeout_ms: u32) -> bool {
@@ -4780,11 +4786,23 @@ impl App {
                     let anchored = usize::BITS != 64 || have_geometry && selected && {
                         let mut frame: RECT = std::mem::zeroed();
                         let anchor = POINT { x: trigger.0, y: trigger.1 };
-                        GetWindowRect(self.h, &mut frame) != 0
-                            && monitor_work(MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST)).is_some_and(|work| {
-                                let expected_x = fit_axis(trigger.0 + 12, frame.right - frame.left, work.left, work.right).0;
-                                let expected_y = fit_axis(trigger.1 + 14, frame.bottom - frame.top, work.top, work.bottom).0;
-                                (frame.left, frame.top) == (expected_x, expected_y)
+                        let target = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
+                        let source_on_target = MonitorFromWindow(a, MONITOR_DEFAULTTONEAREST) == target;
+                        let landed_on_target = MonitorFromWindow(self.h, MONITOR_DEFAULTTONEAREST) == target;
+                        // The source HWND is already on the trigger monitor.
+                        // Its DPI is independent of the popup under test.
+                        let target_dpi = GetDpiForWindow(a).max(96) as i32;
+                        let expected_height = (111 + self.items.len().clamp(1, 6) as i32 * 34 + 46)
+                            * target_dpi / 96; // Nonempty text, no automatic translation.
+                        GetWindowRect(self.h, &mut frame) != 0 && source_on_target && landed_on_target
+                            && monitor_work(target).is_some_and(|work| {
+                                let (x, w) = fit_axis(trigger.0 + 12, 336 * target_dpi / 96, work.left, work.right);
+                                let (y, h) = fit_axis(trigger.1 + 14, expected_height, work.top, work.bottom);
+                                let matches = (frame.left, frame.top, frame.right - frame.left, frame.bottom - frame.top)
+                                    == (x, y, w, h);
+                                Self::record_smoke(format_args!("panel anchor geometry: target_dpi={target_dpi} expected=({x}, {y}, {w}, {h}) actual=({}, {}, {}, {}) matched={matches}",
+                                    frame.left, frame.top, frame.right - frame.left, frame.bottom - frame.top));
+                                matches
                             })
                     };
                     let dismiss_returns = selected && if GetForegroundWindow() == self.h {
