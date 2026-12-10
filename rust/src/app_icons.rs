@@ -11,6 +11,7 @@ use std::{
     ptr::null_mut,
     sync::{Arc, Condvar, Mutex, MutexGuard},
     thread,
+    time::{Duration, Instant},
 };
 use windows::{
     core::{Interface, PCWSTR},
@@ -32,6 +33,7 @@ use windows_sys::Win32::Foundation::HWND;
 pub const ICONS_READY: u32 = WM_APP + 23;
 pub const CACHE_LIMIT: usize = 64;
 const MISS_LIMIT: usize = 64;
+const MISS_RETRY_AFTER: Duration = Duration::from_secs(30);
 const MAX_LINK_BYTES: u64 = 256 * 1024;
 const MAX_ICON_SOURCE_BYTES: u64 = 768 * 1024 * 1024;
 
@@ -136,7 +138,7 @@ pub struct IconCache {
     desired: Vec<PathBuf>,
     icons: Lru<Icon>,
     // Cache misses independently; they never take an owned icon's slot.
-    misses: Lru<()>,
+    misses: Lru<Instant>,
 }
 
 impl IconCache {
@@ -163,6 +165,11 @@ impl IconCache {
     /// Pass indexed app paths in viewport / prefetch order; ignore extra items.
     /// Never called from paint. The list is coalesced to the latest request.
     pub fn request<'a>(&mut self, paths: impl IntoIterator<Item = &'a Path>) {
+        self.request_at(paths, Instant::now());
+    }
+
+    fn request_at<'a>(&mut self, paths: impl IntoIterator<Item = &'a Path>, now: Instant) {
+        let retry_due = |failed: &Instant| now.saturating_duration_since(*failed) >= MISS_RETRY_AFTER;
         let mut seen = HashSet::new();
         let mut next = Vec::new();
         for path in paths.into_iter().take(CACHE_LIMIT * 2) {
@@ -173,7 +180,11 @@ impl IconCache {
                 }
             }
         }
-        if next.iter().copied().eq(self.desired.iter().map(PathBuf::as_path)) {
+        // A reopened launcher or a repeated query can have exactly the same
+        // viewport. Only reconsider its cached misses when the cooldown expires.
+        if next.iter().copied().eq(self.desired.iter().map(PathBuf::as_path))
+            && !next.iter().any(|path| self.misses.get(path).is_some_and(retry_due))
+        {
             return;
         }
         if !next.is_empty() && !self.worker_started {
@@ -200,6 +211,9 @@ impl IconCache {
         // Mark visible/near paths last so a later prefetch is oldest first.
         let mut todo = VecDeque::new();
         for path in next.iter().rev() {
+            if self.misses.get(path).is_some_and(retry_due) {
+                self.misses.entries.remove(path);
+            }
             if !self.icons.touch(path)
                 && !self.misses.touch(path)
                 && work.working.as_ref() != Some(path)
@@ -224,7 +238,7 @@ impl IconCache {
                 self.icons.insert(path, icon, CACHE_LIMIT);
                 changed = true;
             } else if self.icons.get(&path).is_none() {
-                self.misses.insert(path, (), MISS_LIMIT);
+                self.misses.insert(path, Instant::now(), MISS_LIMIT);
             }
         }
         changed
@@ -510,6 +524,57 @@ mod tests {
         assert_eq!(cache.get(&vsc), Some(h));
         assert!(cache.inbox.lock().todo.is_empty());
         assert_eq!(cache.misses.entries.len(), MISS_LIMIT);
+    }
+
+    #[test]
+    fn retries_real_missing_link_icon_on_unchanged_demand_after_cooldown() {
+        fn wait_for(cache: &mut IconCache, condition: impl Fn(&IconCache) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                cache.collect();
+                if condition(cache) { return; }
+                assert!(Instant::now() < deadline, "icon test worker timed out");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        let id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("qd-icon-retry-{}-{id}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let healthy = root.join("healthy");
+        fs::create_dir(&healthy).unwrap();
+        let bad = create_scroll_fixture(&root, 1).unwrap().pop().unwrap();
+        let good = create_scroll_fixture(&healthy, 1).unwrap().pop().unwrap();
+        let source = root.join("fixture.ico");
+        let saved = fs::read(&source).unwrap();
+        fs::remove_file(&source).unwrap();
+
+        let mut cache = IconCache::for_fixture(null_mut(), &root);
+        let paths = [bad.as_path(), good.as_path()];
+        cache.request(paths);
+        wait_for(&mut cache, |cache| cache.misses.get(&bad).is_some() && cache.get(&good).is_some());
+        assert!(cache.get(&bad).is_none());
+        let failed = *cache.misses.get(&bad).unwrap();
+        let icon = cache.get(&good);
+        fs::write(&source, saved).unwrap();
+
+        for _ in 0..16 {
+            cache.request_at(paths, failed + MISS_RETRY_AFTER - Duration::from_millis(1));
+        }
+        assert_eq!(cache.misses.get(&bad), Some(&failed));
+        assert!(cache.inbox.lock().todo.is_empty());
+        assert_eq!(cache.get(&good), icon);
+
+        cache.request_at(paths, failed + MISS_RETRY_AFTER);
+        wait_for(&mut cache, |cache| cache.get(&bad).is_some());
+        assert!(cache.misses.get(&bad).is_none());
+        assert_eq!(cache.get(&good), icon);
     }
 
     #[test]

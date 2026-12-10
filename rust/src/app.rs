@@ -1634,7 +1634,10 @@ impl App {
         self.items_view = Some(self.view);
         self.items = next;
         if same_labels {
-            if self.view == View::Home { self.refresh_inline_preview(); }
+            if self.view == View::Home {
+                self.refresh_inline_preview();
+                self.request_visible_icons();
+            }
             return;
         }
         if removed {
@@ -5336,6 +5339,41 @@ impl App {
                 ));
                 all &= moved && page_down && page_up && scroll_selection && thumb
                     && down_key && jumped > 1 && up_key && round_trip && unchanged;
+            }
+            // Same installed path, distinct queries: a real row must retain
+            // the settled icon rather than momentarily reverting to default.
+            self.icons = app_icons::IconCache::for_fixture(self.h, &root);
+            self.scroll_fixture_icons = true;
+            self.apps = ["Visual Studio", "Visual Studio Code"].iter().zip(&paths)
+                .map(|(label, path)| IndexedApp {
+                    search: SearchKey::new(label), label: (*label).to_string(), path: path.clone(),
+                }).collect();
+            let alias_path = &paths[1];
+            let displayed = |app: &Self| {
+                use windows_sys::Win32::UI::Controls::{LVIF_IMAGE, LVITEMW, LVM_GETITEMW};
+                let Some(index) = app.items.iter().position(|(_, action)|
+                    matches!(action, Action::App(path) if path == alias_path)
+                ) else { return false; };
+                let mut row = LVITEMW { mask: LVIF_IMAGE, iItem: index as i32,
+                    ..unsafe { std::mem::zeroed() } };
+                send(app.results.hwnd(), LVM_GETITEMW, 0, &mut row as *mut _ as isize) != 0
+                    && row.iImage > 0
+            };
+            for layout in [ResultLayout::List, ResultLayout::Grouped] {
+                self.settings.result_layout = layout;
+                self.layout();
+                set(self.search, "vs");
+                self.rebuild();
+                let broad = self.items.len() >= 2 && self.pump_paste_test(3000, |app|
+                    app.icons.get(alias_path).is_some() && displayed(app));
+                let icon = self.icons.get(alias_path);
+                set(self.search, "vsc");
+                self.rebuild();
+                let narrow = icon.is_some() && self.icons.get(alias_path) == icon && displayed(self);
+                Self::record_smoke(format_args!(
+                    "native icon alias: layout={layout:?} vs={broad} vsc={narrow}"
+                ));
+                all &= broad && narrow;
             }
             Some(all)
         })().unwrap_or(false);
