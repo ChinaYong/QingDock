@@ -123,6 +123,9 @@ fn serve(server: TcpListener, stage: &AtomicU8) -> Result<(), Failure> {
             }
         };
         stage.store(offset + 1, Ordering::Relaxed);
+        // Winsock may inherit the listening socket's nonblocking mode.
+        // Keep accept bounded by its polling deadline and reads by their timeout.
+        socket.set_nonblocking(false).map_err(|e| io_fail("socket_setup", e))?;
         socket
             .set_read_timeout(Some(Duration::from_secs(2)))
             .map_err(|e| io_fail("socket_setup", e))?;

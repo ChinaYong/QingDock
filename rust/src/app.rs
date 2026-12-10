@@ -5845,10 +5845,10 @@ impl App {
             SetCursorPos(cursor.x, cursor.y);
         }
         let samples = DRAG_TOPS.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
-        // Windows can send an initial track notice at the untouched origin
-        // on mouse-down. Require the subsequent down/down/back sequence.
-        let moves = samples.iter().copied().skip_while(|&top| top == origin).collect::<Vec<_>>();
-        let followed = moves.windows(3).any(|p| p[0] < origin && p[1] < p[0] && p[2] > p[1]);
+        // Only THUMBTRACK notices are recorded. A move away from the origin
+        // and a reversal prove live tracking even if Windows coalesces an
+        // intermediate pointer move on a hosted runner.
+        let followed = samples.windows(2).any(|p| p[0] < origin && p[1] > p[0]);
         let final_top = content_top(h);
         let no_release_jump = final_top.is_some() && final_top == samples.last().copied();
         let selection_stable = self.results.selected() == 0;
