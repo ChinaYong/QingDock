@@ -293,7 +293,7 @@ fn ident(s: &str) -> bool {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
         })
 }
-fn read(path: &Path) -> Res<String> {
+pub(crate) fn read(path: &Path) -> Res<String> {
     let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut raw = vec![];
     f.take(MANIFEST_MAX + 1)
@@ -740,6 +740,24 @@ impl Registry {
             else { return vec![]; };
         self.query_input(surface, &input, command_only)
     }
+    // Recheck only the selected package and its state at authorization time.
+    #[cfg(any(windows, test))]
+    pub(crate) fn check_url_sample(root: &Path, state: &str, raw: &str, surface: Surface, input: &HostInput) -> Res<Match> {
+        let state: BTreeMap<String, bool> = serde_json::from_str(state).map_err(|e| e.to_string())?;
+        let package = manifest(raw)?;
+        if package.id != "example.url-inspect" || state.get(&package.id) != Some(&true) {
+            return Err("网址拆解插件未启用。".into());
+        }
+        let mut actions = package.actions.iter().filter(|action| action.id == "inspect");
+        let action = actions.next().ok_or("网址拆解动作已移除。")?;
+        if actions.next().is_some() {
+            return Err("网址拆解动作 ID 重复。".into());
+        }
+        let entry = entry(action, &package.id, root)?;
+        let registry = Self { entries: vec![entry], ..Self::default() };
+        registry.query_input(surface, input, false).pop().ok_or_else(|| "网址拆解动作已不匹配。".into())
+    }
+
     pub fn query_input(&self, surface: Surface, input: &HostInput, command_only: bool) -> Vec<Match> {
         let kind = input.kind();
         let t = input.as_text().unwrap_or("").trim();
@@ -799,6 +817,9 @@ impl Registry {
                 }
             }
             if let Some((score, input)) = best {
+                if a.id == URL_INSPECT && crate::url_input::parse(input).is_none() {
+                    continue;
+                }
                 result.push(Match {
                     id: a.id.clone(),
                     score: if matches!(a.run, Run::Translation) {
@@ -825,6 +846,8 @@ impl Registry {
         result
     }
 }
+pub(crate) const URL_INSPECT: &str = "example.url-inspect/inspect";
+
 fn read_manifest(path: &Path) -> Res<Manifest> {
     manifest(&read(path)?)
 }
@@ -896,6 +919,11 @@ mod tests {
                 "链接：https://example.com",
                 "https://example.com",
             ),
+            (
+                Surface::Selection,
+                "https://example.invalid/a?x=1",
+                "https://example.invalid/a?x=1",
+            ),
         ] {
             let matches = r.query(surface, text, false);
             let m = matches
@@ -918,13 +946,51 @@ mod tests {
             }
             assert_eq!(m.input, expected);
             assert_eq!(m.surface, surface);
+            assert_eq!(m.id, URL_INSPECT);
+            assert!(m.preview.is_some());
+            // The fixture has only the manifest. Discovery and preview need no executable.
+            assert!(!p.join("plugins/sample/url-inspect.exe").exists());
         }
         assert!(!r
             .query(Surface::Launcher, "prefix url https://example.com", false)
             .iter()
             .any(|x| matches!(x.run, Run::External { .. })));
+        for input in [
+            "url",
+            "url https:/example.invalid",
+            "url https:///example.invalid",
+            "url https://exa mple.invalid",
+            "url file:///C:/test",
+            "url https://",
+            "https://example.invalid\\path",
+        ] {
+            assert!(!r.query(Surface::Launcher, input, false).iter().any(|m| m.id == URL_INSPECT), "{input}");
+        }
+        std::fs::write(p.join("plugins-enabled.json"), r.toggled_json("example.url-inspect").unwrap()).unwrap();
+        let disabled = Registry::load(&Settings::default(), &p, &p);
+        for surface in [Surface::Launcher, Surface::Selection] {
+            assert!(!disabled.query(surface, "https://example.invalid/a?x=1", false)
+                .iter().any(|m| m.id == URL_INSPECT));
+        }
         std::fs::remove_dir_all(p).unwrap();
     }
+    #[test]
+    fn url_sample_authorization_rechecks_enabled_state_and_live_rules() {
+        let root = Path::new("url-inspect");
+        let manifest = include_str!("../assets/sample/url-inspect/plugin.json");
+        let input = HostInput::text("https://example.invalid/a?x=1").unwrap();
+        let enabled = r#"{"example.url-inspect":true}"#;
+        for surface in [Surface::Launcher, Surface::Selection] {
+            let action = Registry::check_url_sample(root, enabled, manifest, surface, &input).unwrap();
+            assert_eq!(action.id, URL_INSPECT);
+            assert_eq!(action.input, input.as_text().unwrap());
+            assert!(Registry::check_url_sample(root, "{}", manifest, surface, &input).is_err());
+        }
+
+        let renamed = manifest.replace(r#""Kind":"Url""#, r#""Kind":"Keyword","Value":"changed""#);
+        assert!(Registry::check_url_sample(root, enabled, &renamed, Surface::Launcher, &input).is_err());
+    }
+
     #[test]
     fn standalone_window_is_opt_in_and_does_not_get_query_input() {
         let (p, r) = fixture();

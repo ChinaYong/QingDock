@@ -3,6 +3,10 @@
 mod app;
 mod build_info;
 #[cfg(any(windows, test))]
+mod action_session;
+#[cfg(any(windows, test))]
+mod url_input;
+#[cfg(any(windows, test))]
 mod launcher_theme;
 #[cfg(any(windows, test))]
 mod result_layout;

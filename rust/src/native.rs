@@ -4,7 +4,7 @@ use std::{
     io::{self, Read, Write},
     os::windows::{ffi::OsStrExt, io::AsRawHandle, process::CommandExt},
     path::{Component, Path, PathBuf, Prefix},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     ptr::{null, null_mut},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -342,29 +342,65 @@ pub fn plugin_program(root: &Path, path: &Path) -> Res<PathBuf> {
 /// Resolve an EXE below the package root, and reject UNC, device and mapped
 /// network paths even when the plug-in root itself is on such a volume.
 pub fn plugin_window_program(root: &Path, relative: &Path) -> Res<PathBuf> {
+    local_plugin_exe(root, relative)
+}
+
+pub(crate) fn local_plugin_exe(root: &Path, relative: &Path) -> Res<PathBuf> {
     let path = plugin_program(root, relative)?;
     if !path
         .extension()
         .and_then(|s| s.to_str())
         .is_some_and(|s| s.eq_ignore_ascii_case("exe"))
     {
-        return Err("独立窗口动作只支持本地 EXE。".into());
+        return Err("插件动作只支持本地 EXE。".into());
     }
     let disk = match path.components().next() {
         Some(Component::Prefix(p)) => match p.kind() {
             Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => letter,
-            _ => return Err("独立窗口不从网络或设备路径启动。".into()),
+            _ => return Err("插件不从网络或设备路径启动。".into()),
         },
-        _ => return Err("独立窗口需要本地磁盘路径。".into()),
+        _ => return Err("插件需要本地磁盘路径。".into()),
     };
     let drive_root = [u16::from(disk), b':' as u16, b'\\' as u16, 0];
     let drive_type = unsafe { GetDriveTypeW(PCWSTR(drive_root.as_ptr())) };
     // DRIVE_REMOVABLE, DRIVE_FIXED, DRIVE_CDROM, DRIVE_RAMDISK. Excludes
     // DRIVE_REMOTE (mapped network drive), UNKNOWN and NO_ROOT_DIR.
     if !matches!(drive_type, 2 | 3 | 5 | 6) {
-        return Err("独立窗口只从本地磁盘启动。".into());
+        return Err("插件只从本地磁盘启动。".into());
     }
     Ok(path)
+}
+
+// Compare the file's identity and bytes at the two explicit confirmation boundaries.
+// Windows still opens the image by path at spawn. This is not an execution sandbox.
+#[derive(PartialEq, Eq)]
+pub(crate) struct ExecutableIdentity {
+    volume: u32,
+    file_index: u64,
+    bytes: Vec<u8>,
+}
+
+pub(crate) fn sample_executable_identity(path: &Path) -> Res<ExecutableIdentity> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut info) } == 0 {
+        return Err(format!("无法确认样例文件身份：{}", io::Error::last_os_error()));
+    }
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > LIMIT {
+        return Err("网址拆解样例程序超过 8 MiB。".into());
+    }
+    Ok(ExecutableIdentity {
+        volume: info.dwVolumeSerialNumber,
+        file_index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        bytes,
+    })
 }
 
 const GUI_OS_ENV: &[&str] = &[
@@ -432,6 +468,17 @@ pub fn execute(
     secret_env: &[String],
     stop: &AtomicBool,
 ) -> Res<String> {
+    let child = spawn_process(p, args, env_input, stdin.is_some(), secret_env)?;
+    collect_process(child, stdin, stop)
+}
+
+pub(crate) fn spawn_process(
+    p: &Path,
+    args: &[String],
+    env_input: Option<&str>,
+    has_stdin: bool,
+    secret_env: &[String],
+) -> Res<Child> {
     let ext = p
         .extension()
         .and_then(|x| x.to_str())
@@ -476,9 +523,8 @@ pub fn execute(
     } else {
         cmd.env_remove("QINGDOCK_INPUT");
     }
-    let mut child = cmd
-        .current_dir(p.parent().ok_or("指令无父目录。")?)
-        .stdin(if stdin.is_some() {
+    cmd.current_dir(p.parent().ok_or("指令无父目录。")?)
+        .stdin(if has_stdin {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -487,7 +533,10 @@ pub fn execute(
         .stderr(Stdio::piped())
         .creation_flags(0x08000000)
         .spawn()
-        .map_err(|e| format!("无法启动指令：{e}"))?;
+        .map_err(|e| format!("无法启动指令：{e}"))
+}
+
+pub(crate) fn collect_process(mut child: Child, stdin: Option<Vec<u8>>, stop: &AtomicBool) -> Res<String> {
     if let (Some(mut pipe), Some(data)) = (child.stdin.take(), stdin) {
         thread::spawn(move || {
             let _ = pipe.write_all(&data);
@@ -931,7 +980,7 @@ pub fn selection(
     owner_id: usize,
     fallback: bool,
     cancel: &AtomicBool,
-) -> Res<String> {
+) -> Res<Option<String>> {
     selection_with_lease(source_id, owner_id, fallback, &UIA_BUSY, cancel)
 }
 
@@ -941,7 +990,7 @@ fn selection_with_lease(
     fallback: bool,
     lease: &'static AtomicBool,
     cancel: &AtomicBool,
-) -> Res<String> {
+) -> Res<Option<String>> {
     selection_still_requested(cancel)?;
     let source = source_id as HWND;
     let owner = owner_id as HWND;
@@ -961,7 +1010,7 @@ fn selection_with_lease(
         return Err("前台窗口或输入位置已改变。".into());
     }
     match selected {
-        Selection::Found(text) => return Ok(text),
+        Selection::Found(text) => return Ok(Some(text)),
         Selection::Password => return Err("不读取密码字段。".into()),
         Selection::Empty | Selection::Unsupported | Selection::Unknown | Selection::Busy => {}
     }
@@ -969,15 +1018,20 @@ fn selection_with_lease(
     let uia_busy = matches!(selected, Selection::Busy);
     const BUSY: &str = "上次选区读取尚未结束。可手动复制并粘贴。";
     if !fallback {
-        return Err(if uia_busy { BUSY } else if no_selection { "未检测到选中文字。" } else { "没有可读选区。可手动复制并粘贴。" }.into());
+        return if no_selection {
+            Ok(None)
+        } else {
+            Err(if uia_busy { BUSY } else { "没有可读选区。可手动复制并粘贴。" }.into())
+        };
     }
     // A busy UIA provider does not prevent checking an independently verifiable
     // native edit. All the existing same-focus/clipboard safeguards still apply.
     match native_edit_selection(focused) {
         EditEvidence::Password => return Err("不读取密码字段。".into()),
-        EditEvidence::Empty => return Err("未检测到选中文字。".into()),
+        EditEvidence::Empty => return Ok(None),
+        EditEvidence::Unknown if no_selection => return Ok(None),
         EditEvidence::Unknown => {
-            return Err(if uia_busy { BUSY } else if no_selection { "未检测到选中文字。" } else { "无法确认选区。未向原应用发送复制，请手动复制并粘贴。" }.into());
+            return Err(if uia_busy { BUSY } else { "无法确认选区。未向原应用发送复制，请手动复制并粘贴。" }.into());
         }
         EditEvidence::Selected => {}
     }
@@ -1033,7 +1087,7 @@ fn selection_with_lease(
             if !same_capture_focus(source, focused) {
                 return Err("前台窗口或输入位置已切换，已恢复原剪贴板。".into());
             }
-            return Ok(text);
+            return Ok(Some(text));
         }
     }
     Err("没有复制到文本，可手动复制并粘贴。".into())
@@ -1064,7 +1118,7 @@ pub fn smoke_busy_provider(source: HWND, edit: HWND, owner: HWND, fixture: &str)
     let off = capture(false).is_err_and(|e| e.contains("上次"))
         && unsafe { GetClipboardSequenceNumber() == sequence };
     unsafe { SendMessageW(edit, EM_SETSEL, 0, 0); }
-    let empty = capture(true).is_err_and(|e| e.contains("未检测到"))
+    let empty = capture(true).is_ok_and(|value| value.is_none())
         && unsafe { GetClipboardSequenceNumber() == sequence };
     unsafe { SendMessageW(edit, EM_SETSEL, 0, -1); }
     let password_blocked = unsafe {
@@ -1084,7 +1138,7 @@ pub fn smoke_busy_provider(source: HWND, edit: HWND, owner: HWND, fixture: &str)
         && unsafe { GetClipboardSequenceNumber() == sequence };
     cancel.store(false, Ordering::Release);
     let copy_result = capture(true);
-    let copied = copy_result.as_deref() == Ok(fixture);
+    let copied = copy_result.as_ref().is_ok_and(|value| value.as_deref() == Some(fixture));
     let restored = unsafe {
         let Ok(_c) = clip(owner) else { return (false, "fixture clipboard re-open failed".into()); };
         let restored = read_format(13, 4096, false).is_ok_and(|bytes| bytes.starts_with(&value));
