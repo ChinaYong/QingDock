@@ -51,6 +51,7 @@ impl InputEpoch {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct TranslationPermit(Arc<AtomicU64>, u64);
 
 impl TranslationPermit {

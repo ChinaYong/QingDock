@@ -180,9 +180,9 @@ fn enqueue(e: Event) {
     // A modal loop may dispatch these callbacks while App is still suspended in
     // the confirmation. Record invalidation now and apply UI events in the usual pump.
     if matches!(e, Event::ForegroundLost | Event::Hide | Event::Shutdown | Event::Reopen
-        | Event::Hot(..) | Event::MouseCapture(..) | Event::Dropped(_) | Event::LauncherPaste(_)
+        | Event::MouseCapture(..) | Event::Dropped(_) | Event::LauncherPaste(_)
         | Event::Command(SEARCH | EDIT, EN_CHANGE_CODE)
-        | Event::Command(NAV_HOME | NAV_SELECTION | NAV_PLUGINS | NAV_SETTINGS | NAV_RELOAD | CANCEL | EXIT, 0))
+        | Event::Command(NAV_HOME | NAV_SELECTION | NAV_PLUGINS | NAV_SETTINGS | NAV_RELOAD | EXIT, 0))
     {
         INPUT_EPOCH.with(InputEpoch::invalidate);
     }
@@ -579,10 +579,16 @@ impl Bridge {
 struct Active {
     id: u64,
     kind: Job,
-    automatic: bool,
+    automatic: Option<TranslationPermit>,
     cancel: Arc<AtomicBool>,
     input: String,
     stale: bool,
+}
+
+impl Active {
+    fn is_stale(&self) -> bool {
+        self.stale || self.automatic.as_ref().is_some_and(|permit| !permit.is_current())
+    }
 }
 #[derive(PartialEq, Eq)]
 struct UrlSampleEvidence {
@@ -1411,7 +1417,7 @@ impl App {
         show(self.list, !self.items.is_empty());
         show(self.hint, self.items.is_empty() || self.selection_error.is_some());
         show(self.buttons[1], has_text);
-        let translating = self.busy.as_ref().is_some_and(|j| j.kind == Job::Translation && !j.stale);
+        let translating = self.busy.as_ref().is_some_and(|j| j.kind == Job::Translation && !j.is_stale());
         show(self.buttons[3], translating);
         show(self.buttons[5], !self.items.is_empty() && !translating);
         set(self.hint, self.selection_error.as_deref().unwrap_or(if has_text { "没有匹配的动作。" }
@@ -1612,7 +1618,9 @@ impl App {
         unsafe {
             KillTimer(self.h, OUTPUT_TIMER);
         }
-        self.update_output();
+        if !self.busy.as_ref().is_some_and(Active::is_stale) {
+            self.update_output();
+        }
     }
     fn quick_copy_text(&self, dismiss: bool) -> Result<&str, &'static str> {
         if self.busy.is_some() {
@@ -2789,13 +2797,13 @@ impl App {
         }
     }
     fn user_job_active(&self) -> bool {
-        self.busy.as_ref().is_some_and(|job| !job.automatic)
+        self.busy.as_ref().is_some_and(|job| job.automatic.is_none())
     }
-    fn begin(&mut self, kind: Job, input: String, automatic: bool) -> Res<(u64, Arc<AtomicBool>)> {
-        if self.user_job_active() || (automatic && self.busy.is_some()) {
+    fn begin(&mut self, kind: Job, input: String, automatic: Option<TranslationPermit>) -> Res<(u64, Arc<AtomicBool>)> {
+        if self.user_job_active() || (automatic.is_some() && self.busy.is_some()) {
             return Err("已有操作执行中，可等待或取消。".into());
         }
-        if !automatic {
+        if automatic.is_none() {
             self.queued_translation = None;
             if let Some(previous) = self.busy.take() {
                 // A deliberate action wins over automatic translation, which may still be
@@ -2835,7 +2843,7 @@ impl App {
         messages: Vec<Turn>,
         automatic: Option<TranslationPermit>,
     ) -> Res<()> {
-        let (id, stop) = self.begin(kind, input, automatic.is_some())?;
+        let (id, stop) = self.begin(kind, input, automatic.clone())?;
         let b = self.bridge.clone();
         self.status(&format!("连接 {}……", p.id));
         let credential_scope = self.config.parent().unwrap_or(&self.exe).to_path_buf();
@@ -3123,7 +3131,7 @@ impl App {
             self.url_smoke_launches += 1;
         }
         let mut child = native::spawn_process(&launch.evidence.program, &[], None, true, &secret_vars)?;
-        let (id, stop) = match self.begin(Job::Script, String::new(), false) {
+        let (id, stop) = match self.begin(Job::Script, String::new(), None) {
             Ok(job) => job,
             Err(error) => {
                 let _ = child.kill();
@@ -3284,7 +3292,7 @@ impl App {
                 {
                     return Ok(());
                 }
-                let (id, stop) = self.begin(Job::Script, v.clone(), false)?;
+                let (id, stop) = self.begin(Job::Script, v.clone(), None)?;
                 self.log = "正在运行……".into();
                 self.switch(View::Log);
                 let b = self.bridge.clone();
@@ -3362,7 +3370,7 @@ impl App {
                     .iter()
                     .filter_map(|p| p.token_env.clone())
                     .collect::<Vec<_>>();
-                let (id, stop) = self.begin(Job::Script, String::new(), false)?;
+                let (id, stop) = self.begin(Job::Script, String::new(), None)?;
                 self.log = format!("正在运行「{}」……", m.title);
                 self.switch(View::Log);
                 let b = self.bridge.clone();
@@ -3440,7 +3448,7 @@ impl App {
                 }
                 Worker::IndexReady(..) => {}
                 Worker::Chunk(id, s) => {
-                    let Some(j) = self.busy.as_ref().filter(|j| j.id == id && !j.stale) else {
+                    let Some(j) = self.busy.as_ref().filter(|j| j.id == id && !j.is_stale()) else {
                         continue;
                     };
                     match j.kind {
@@ -3470,7 +3478,13 @@ impl App {
                     if self.view == View::Pick {
                         self.refresh_pick();
                     }
-                    if j.stale {
+                    if j.is_stale() {
+                        if j.automatic.is_some() && self.view == View::Pick
+                            && self.translation == "译文：\n"
+                        {
+                            self.translation.clear();
+                            self.update_output();
+                        }
                         self.run_queued_translation();
                         continue;
                     }
@@ -3787,8 +3801,12 @@ impl App {
             Event::Tray(_) => {}
             Event::TaskbarCreated if !self.test => self.tray(true),
             Event::TaskbarCreated => {}
-            Event::Hot(id, combo) if self.hotkeys.action(id, combo) == Some(0) => self.launcher_hotkey(),
+            Event::Hot(id, combo) if self.hotkeys.action(id, combo) == Some(0) => {
+                INPUT_EPOCH.with(InputEpoch::invalidate);
+                self.launcher_hotkey()
+            }
             Event::Hot(id, combo) if self.hotkeys.action(id, combo) == Some(1) => {
+                INPUT_EPOCH.with(InputEpoch::invalidate);
                 self.capture()
             }
             Event::MouseCapture(target, anchor) => {
@@ -4276,7 +4294,10 @@ impl App {
         self.reveal();
         set(self.search, &format!("rw {}", smoke::QUESTION));
         self.rebuild();
-        let Ok((legacy_id, legacy_stop)) = self.begin(Job::Translation, String::new(), true) else {
+        let permit = INPUT_EPOCH.with(|epoch|
+            epoch.automatic_translation(true, "A synthetic stale translation.", "zh-CN"));
+        let Some(permit) = permit else { return false; };
+        let Ok((legacy_id, legacy_stop)) = self.begin(Job::Translation, String::new(), Some(permit)) else {
             Self::record_smoke(format_args!("AI fixture: seed_stale_job=false"));
             return false;
         };
@@ -4332,7 +4353,7 @@ impl App {
         let partial = "已收到的部分正文";
         let fail = "合成中断";
         self.switch(View::Quick);
-        let Ok((quick_id, _)) = self.begin(Job::Assistant, prompt.into(), false) else { return false; };
+        let Ok((quick_id, _)) = self.begin(Job::Assistant, prompt.into(), None) else { return false; };
         self.bridge.send(Worker::Chunk(quick_id, partial.into()));
         self.workers();
         let generating = get(self.buttons[1]) == "回答生成中"
@@ -4350,7 +4371,7 @@ impl App {
         let manual = self.event(Event::Command(DO, 0)).is_ok() && self.view == View::Answer
             && get(self.edit) == prompt && self.busy.is_none() && get(self.text).contains("未完成")
             && !self.conv.request("新问题").iter().any(|turn| turn.content == prompt || turn.content == partial);
-        let Ok((hidden_id, _)) = self.begin(Job::Assistant, "切页前发送的原文".into(), false) else { return false; };
+        let Ok((hidden_id, _)) = self.begin(Job::Assistant, "切页前发送的原文".into(), None) else { return false; };
         self.conv.begin_answer();
         self.conv.draft.clear();
         set(self.edit, "");
@@ -4367,7 +4388,7 @@ impl App {
             && self.event(Event::Command(COPY, 0)).is_err()
             && self.event(Event::Command(SESSION, 0)).is_err();
         self.switch(View::Answer);
-        let Ok((draft_id, _)) = self.begin(Job::Assistant, "不应覆盖新的输入".into(), false) else { return false; };
+        let Ok((draft_id, _)) = self.begin(Job::Assistant, "不应覆盖新的输入".into(), None) else { return false; };
         self.conv.begin_answer();
         self.conv.draft.clear();
         set(self.edit, "更新的草稿");
@@ -4442,7 +4463,7 @@ impl App {
         let first = |app: &Self| send(app.text, EM_GETFIRSTVISIBLELINE, 0, 0);
         let tail = first(self);
         let at_tail = self.output_at_bottom() && tail > 15;
-        let Ok((id, _)) = self.begin(Job::Assistant, String::new(), false) else { return false; };
+        let Ok((id, _)) = self.begin(Job::Assistant, String::new(), None) else { return false; };
         let chunk = |app: &mut Self, marker| {
             let body: String = (0..20).map(|_| format!("{marker}\n")).collect();
             app.bridge.send(Worker::Chunk(id, body));
@@ -5106,6 +5127,50 @@ impl App {
         let _ = std::fs::remove_dir_all(root);
         done
     }
+    fn exercise_translation_completion(&mut self) -> bool {
+        const TEXT: &str = "A synthetic English sentence for the test.";
+        let auto_translate = self.settings.auto_translate;
+        self.settings.auto_translate = false;
+        self.capture_done(Ok(TEXT.into()));
+
+        let mut wake: MSG = unsafe { std::mem::zeroed() };
+        wake.hwnd = self.h;
+        wake.message = WM_NULL;
+        self.dispatch_native_message(&wake);
+        let result = (|| -> Option<bool> {
+            let permit = || INPUT_EPOCH.with(|epoch| epoch.automatic_translation(true, TEXT, "zh-CN"));
+            let complete = |app: &mut Self, id, error: &str| {
+                app.bridge.send(Worker::Done(id, Err(error.into())));
+                unsafe { SendMessageW(app.h, WORK_MSG, 0, 0); }
+                app.dispatch_native_message(&wake);
+            };
+            let (old, _) = self.begin(Job::Translation, TEXT.into(), permit()).ok()?;
+            self.translation = "译文：\n".into();
+            unsafe { SendMessageW(self.h, WM_ACTIVATEAPP, 0, 0); }
+            complete(self, old, "本次发送已取消。");
+            let stale_silent = self.translation.is_empty() && self.busy.is_none();
+
+            let (current, _) = self.begin(Job::Translation, TEXT.into(), permit()).ok()?;
+            self.translation = "译文：\n".into();
+            unsafe { SendMessageW(self.h, WM_HOTKEY, u16::MAX as usize, 0); }
+            complete(self, current, "合成模型错误。");
+            let genuine_visible = self.translation.contains("翻译未完成：合成模型错误。");
+
+            let (manual, stop) = self.begin(Job::Translation, TEXT.into(), None).ok()?;
+            self.translation = "译文：\n".into();
+            unsafe { SendMessageW(self.h, WM_COMMAND, CANCEL as usize, 0); }
+            complete(self, manual, "已取消；保留已收到的文本。");
+            let manual_visible = stop.load(Ordering::Relaxed) && self.translation.contains("翻译未完成：已取消");
+            Self::record_smoke(format_args!(
+                "translation completion: stale_silent={stale_silent} genuine_error_after_unbound_hotkey={genuine_visible} manual_cancel={manual_visible}"
+            ));
+            Some(stale_silent && genuine_visible && manual_visible)
+        })().unwrap_or(false);
+        self.settings.auto_translate = auto_translate;
+        self.switch(View::Home);
+        result
+    }
+
     fn exercise_url_launch(&mut self, invalidate: bool) -> bool {
         let Some(row) = self.items.iter().position(|(_, action)|
             matches!(action, Action::Registered(hit) if hit.id == plugins::URL_INSPECT))
@@ -6083,6 +6148,7 @@ impl App {
         let panel_click = self.exercise_panel_mouse_actions();
         let plugin_management = self.exercise_plugin_management();
         let url_candidates = self.exercise_url_candidates();
+        let translation_completion = self.exercise_translation_completion();
         let side_button = self.exercise_side_button_selection();
         let async_paste = self.exercise_delayed_launcher_paste();
         let object_copy = self.exercise_native_object_copy();
@@ -6128,7 +6194,7 @@ impl App {
         let command = self.exercise_command_workflow().unwrap_or(false);
         Self::record_smoke(format_args!("legacy: ai={ai}, recovery={recovery}, transcript={transcript}, command={command}"));
         let reopen = Self::exercise_reopen_workflow();
-        navigation && launcher && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && side_button && async_paste && object_copy && basics && search_name && settings && settings_theme && config_conflict && ai && recovery && reading_position && transcript && command && reopen
+        navigation && launcher && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && async_paste && object_copy && basics && search_name && settings && settings_theme && config_conflict && ai && recovery && reading_position && transcript && command && reopen
     }
 }
 impl Drop for App {
