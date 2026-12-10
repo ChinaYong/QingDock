@@ -2,6 +2,8 @@
 
 原生 Windows 启动器、划词和 AI 工具箱。Rust + Win32，不使用 Tauri、WebView2、Electron 或 .NET。没有后台剪贴板监听、开机自启或自动上传日志。启动器和超级面板共用一套动作注册表，插件只在选中执行时运行。
 
+[架构评审草案](docs/architecture.md) · [双入口验收契约](docs/workflow-acceptance.md)
+
 ## 试用
 
 解压完整 Windows x64 ZIP，双击 `QingDock.exe`。不需要额外安装运行时或管理员权限。当前试用包未签名，建议核对文件哈希；不要为了运行它关闭系统防护。目标是 Windows 10 22H2 / Windows 11 x64。
