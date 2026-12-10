@@ -10,6 +10,8 @@ mod url_input;
 mod launcher_theme;
 #[cfg(any(windows, test))]
 mod result_layout;
+#[cfg(any(windows, test))]
+mod keyboard_menu;
 #[cfg(windows)]
 mod app_icons;
 #[cfg(windows)]
