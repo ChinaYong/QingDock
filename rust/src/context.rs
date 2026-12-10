@@ -55,7 +55,9 @@ unsafe fn item(menu: HMENU, id: usize, text: &str) {
     AppendMenuW(menu, MF_STRING, id, native::wide(text).as_ptr());
 }
 
-pub fn show(owner: HWND, at: POINT, state: MenuState) -> Option<MenuAction> {
+pub fn show(
+    owner: HWND, at: POINT, state: MenuState, observe_track: Option<fn(Option<i32>)>,
+) -> Option<MenuAction> {
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
@@ -88,6 +90,7 @@ pub fn show(owner: HWND, at: POINT, state: MenuState) -> Option<MenuAction> {
         item(menu, 5, "打开文件位置（找不到目标时打开快捷方式目录）");
         item(menu, 6, "以管理员身份打开");
 
+        if let Some(observe) = observe_track { observe(None); }
         let chosen = TrackPopupMenu(
             menu,
             TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
@@ -97,6 +100,7 @@ pub fn show(owner: HWND, at: POINT, state: MenuState) -> Option<MenuAction> {
             owner,
             null(),
         );
+        if let Some(observe) = observe_track { observe(Some(chosen)); }
         DestroyMenu(menu);
         PostMessageW(owner, WM_NULL, 0, 0);
         MenuAction::from_command(chosen as u32)

@@ -76,7 +76,7 @@ use windows_sys::Win32::{
             },
         },
         Shell::{
-            DefSubclassProc, DragAcceptFiles, SetWindowSubclass, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+            DefSubclassProc, DragAcceptFiles, RemoveWindowSubclass, SetWindowSubclass, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
         },
         WindowsAndMessaging::*,
     },
@@ -97,6 +97,8 @@ const SIDE_TEST_RECEIVED: &str = "已收到长按，未读选区或剪贴板。"
 const SIDE_TEST_TIMEOUT: &str = "未收到长按。请检查侧键、长按时长和按键冲突。";
 const SIDE_TEST_CANCELED: &str = "已取消侧键测试。";
 const OUTPUT_FRAME_MS: u32 = 33;
+const CLIPBOARD_READING: &str = "正在读取剪贴板…";
+const PANEL_MANUAL_PASTE_HINT: &str = "可输入文字，或按 Ctrl+V 粘贴图片、文件。不会自动翻译。";
 // Bound in-memory conversation growth without silently discarding a transcript.
 const MAX_TRANSCRIPT_BEFORE_SEND: usize = 500_000;
 const SS_NOPREFIX_CODE: u32 = 0x0080;
@@ -151,6 +153,7 @@ enum Event {
     SideTestTick,
     Dropped(Option<HostInput>),
     LauncherPaste(u32),
+    PanelPaste(PanelPasteRequest),
     AppContext(usize, isize),
     Tray(isize),
     Hot(usize, isize),
@@ -261,7 +264,7 @@ fn has_pending_session_event_since(start: usize) -> bool {
                     | Event::Hot(..)
                     | Event::MouseCapture(..)
                     | Event::Dropped(_)
-                    | Event::LauncherPaste(_)
+                    | Event::LauncherPaste(_) | Event::PanelPaste(_)
                     | Event::Command(SEARCH | EDIT, EN_CHANGE_CODE)
                     | Event::Command(
                         NAV_HOME
@@ -325,6 +328,8 @@ fn enqueue(e: Event) {
 }
 thread_local! {
     static INLINE_THUMBNAIL: RefCell<Option<Thumbnail>> = const { RefCell::new(None) };
+    static PICK_PASTE_EDIT: Cell<Option<(usize, bool)>> = const { Cell::new(None) };
+    static PICK_EDIT_FOCUS_EPOCH: Cell<u64> = const { Cell::new(0) };
 }
 // Context-menu Paste and any programmatic WM_PASTE use the same async path
 // as Ctrl+V and Shift+Insert. We do not send WM_PASTE again in the reply.
@@ -341,9 +346,53 @@ unsafe extern "system" fn launcher_edit_proc(
     }
     DefSubclassProc(hwnd, message, w, l)
 }
+fn panel_edit_has_focus(edit: HWND, owner: HWND) -> bool {
+    unsafe { IsWindowVisible(edit) != 0 && GetFocus() == edit && GetForegroundWindow() == owner }
+}
+
+fn edit_selection(edit: HWND) -> (u32, u32) {
+    let (mut first, mut last) = (0u32, 0u32);
+    send(edit, EM_GETSEL, (&mut first as *mut u32) as usize, (&mut last as *mut u32) as isize);
+    (first, last)
+}
+
+fn queue_panel_object_paste(edit: HWND, owner: HWND, repeated: bool) -> bool {
+    if PICK_PASTE_EDIT.get() != Some((edit as usize, true))
+        || !panel_edit_has_focus(edit, owner)
+    {
+        return false;
+    }
+    let sequence = host_clipboard::launcher_clipboard_sequence();
+    if !host_clipboard::object_available_for_paste() { return false; }
+
+    if !repeated {
+        let input = INPUT_EPOCH.with(|epoch| {
+            epoch.invalidate();
+            epoch.current()
+        });
+        enqueue(Event::PanelPaste(PanelPasteRequest {
+            sequence,
+            input,
+            focus: PICK_EDIT_FOCUS_EPOCH.get(),
+            selection: edit_selection(edit),
+        }));
+        unsafe { PostMessageW(owner, WM_NULL, 0, 0); }
+    }
+    true
+}
+
 unsafe extern "system" fn edit_ime_proc(
-    hwnd: HWND, message: u32, w: WPARAM, l: LPARAM, _id: usize, _data: usize,
+    hwnd: HWND, message: u32, w: WPARAM, l: LPARAM, _id: usize, parent: usize,
 ) -> LRESULT {
+    if let Some((_, manual)) = PICK_PASTE_EDIT.get().filter(|(edit, _)| *edit == hwnd as usize) {
+        let owner = parent as HWND;
+        match message {
+            WM_KILLFOCUS => PICK_EDIT_FOCUS_EPOCH.set(PICK_EDIT_FOCUS_EPOCH.get().wrapping_add(1)),
+            WM_PASTE if !manual || !panel_edit_has_focus(hwnd, owner) => return 0,
+            WM_PASTE if queue_panel_object_paste(hwnd, owner, false) => return 0,
+            _ => {}
+        }
+    }
     if let Some(handled) = track_ime_subclass(hwnd, message, w, l) {
         return handled;
     }
@@ -687,14 +736,23 @@ struct SelectionRead {
     cancel: Arc<AtomicBool>,
 }
 
+#[derive(Clone, Copy)]
+struct PanelPasteRequest {
+    sequence: u32,
+    input: u64,
+    focus: u64,
+    selection: (u32, u32),
+}
+
 struct PasteTarget {
     selection: (u32, u32),
     editor: Option<String>,
+    panel: Option<PanelPasteRequest>,
 }
 enum Worker {
     LocalFileRevealed(Res<()>),
     ObjectCopied(Option<u64>, Res<()>),
-    LauncherPaste(Option<LauncherClipboard>),
+    ClipboardPaste(Option<LauncherClipboard>),
     Selected(u64, Option<(i32, i32)>, Res<Option<String>>),
     SelectedObject(u64, Option<(i32, i32)>, Box<HostInput>, usize),
     IndexReady(u64, Vec<IndexedApp>),
@@ -802,6 +860,7 @@ struct App {
     object_copy_busy: bool,
     local_reveal_busy: bool,
     paste_target: Option<PasteTarget>,
+    panel_paste_notice: Cell<Option<u64>>,
     selection_object: HostInput,
     tooltip: HWND,
     _tooltip_text: Vec<Vec<u16>>,
@@ -817,7 +876,7 @@ struct App {
     panel_input_visible: bool,
     selection_input: String,
     selection_error: Option<String>,
-    selection_folders: usize,
+    selection_folders: Option<usize>,
     translation: String,
     log: String,
     conv: Conversation,
@@ -935,9 +994,44 @@ unsafe extern "system" fn answer_url_smoke_dialog(owner: HWND, _: u32, _: usize,
     });
 }
 
-const MENU_SMOKE_TIMER: usize = 928;
+const OBJECT_PASTE_SMOKE_TIMER: usize = 929;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+struct ObjectPasteSmokeDialog {
+    choice: i32,
+    invalidate: bool,
+    replied: bool,
+}
+
+thread_local! {
+    static OBJECT_PASTE_SMOKE: Cell<Option<ObjectPasteSmokeDialog>> = const { Cell::new(None) };
+}
+
+unsafe extern "system" fn answer_object_paste_dialog(owner: HWND, _: u32, _: usize, _: u32) {
+    OBJECT_PASTE_SMOKE.with(|state| {
+        let Some(mut fixture) = state.get().filter(|f| !f.replied) else { return; };
+        let dialog = GetWindow(owner, GW_ENABLEDPOPUP);
+        if dialog.is_null() || dialog == owner || GetWindow(dialog, GW_OWNER) != owner
+            || get(dialog) != "example.panel-paste"
+        {
+            return;
+        }
+        let button = GetDlgItem(dialog, fixture.choice);
+        if button.is_null() { return; }
+        if fixture.invalidate {
+            SendMessageW(owner, WM_ACTIVATEAPP, 0, 0);
+        }
+        fixture.replied = PostMessageW(dialog, WM_COMMAND, fixture.choice as usize, button as isize) != 0;
+        if fixture.replied { KillTimer(owner, OBJECT_PASTE_SMOKE_TIMER); }
+        state.set(Some(fixture));
+    });
+}
+
+const MENU_SMOKE_TIMER: usize = 928;
+const MENU_SMOKE_SUBCLASS: usize = 10;
+const MENU_SMOKE_CANCEL: u32 = WM_APP + 26;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MenuSmokeMode {
     Escape,
     SwitchForeground(usize),
@@ -949,16 +1043,74 @@ enum MenuSmokeMode {
 #[derive(Clone, Copy)]
 struct MenuSmoke {
     mode: MenuSmokeMode,
+    ticket: usize,
+    started: std::time::Instant,
     deadline: std::time::Instant,
     menu_seen: bool,
     menu_rect: [i32; 4],
     stage: u8,
     acted: bool,
     watchdog: bool,
+    trace: MenuSmokeTrace,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct MenuSmokeTrace {
+    // (elapsed ms, message, key, destination, expected owner, actual foreground, actual focus)
+    key: Option<(u128, u32, usize, usize, usize, usize, usize)>,
+    track_entered: Option<u128>,
+    track_returned: Option<(u128, i32)>,
+    popup: Option<(u128, usize)>,
+    escape: Option<(u128, usize, bool)>,
+    end_menu: Option<bool>,
+    cancel_posted: bool,
+    cancel_received: bool,
+    cancel_dispatched: Option<u128>,
+    cancel_drained: bool,
 }
 
 thread_local! {
     static MENU_SMOKE: Cell<Option<MenuSmoke>> = const { Cell::new(None) };
+    static MENU_SMOKE_TICKET: Cell<usize> = const { Cell::new(0) };
+}
+
+fn observe_menu_track(result: Option<i32>) {
+    MENU_SMOKE.with(|slot| {
+        let Some(mut fixture) = slot.get() else { return; };
+        let elapsed = fixture.started.elapsed().as_millis();
+        if let Some(command) = result {
+            fixture.trace.track_returned = Some((elapsed, command));
+        } else {
+            fixture.trace.track_entered = Some(elapsed);
+        }
+        slot.set(Some(fixture));
+    });
+}
+
+// Installed only while smoke owns the host window. Tag the fallback before
+// posting it so an ended scenario cannot cancel the next real menu.
+unsafe extern "system" fn menu_smoke_owner_proc(
+    hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, _: usize,
+) -> LRESULT {
+    if msg == MENU_SMOKE_CANCEL {
+        let same_menu = MENU_SMOKE.with(|slot| {
+            let Some(mut fixture) = slot.get().filter(|f| f.ticket == w) else { return false; };
+            fixture.trace.cancel_received = true;
+            slot.set(Some(fixture));
+            fixture.trace.track_entered.is_some() && fixture.trace.track_returned.is_none()
+        });
+        if same_menu { SendMessageW(hwnd, WM_CANCELMODE, 0, 0); }
+        return 0;
+    }
+    if msg == WM_CANCELMODE {
+        MENU_SMOKE.with(|slot| {
+            if let Some(mut fixture) = slot.get() {
+                fixture.trace.cancel_dispatched = Some(fixture.started.elapsed().as_millis());
+                slot.set(Some(fixture));
+            }
+        });
+    }
+    DefSubclassProc(hwnd, msg, w, l)
 }
 
 unsafe fn count_thread_popup_menus() -> (usize, HWND) {
@@ -988,6 +1140,7 @@ unsafe extern "system" fn answer_menu_smoke(owner: HWND, _: u32, _: usize, _: u3
         let menu_visible = menu_count > 0;
         if menu_visible && !fixture.menu_seen {
             fixture.menu_seen = true;
+            fixture.trace.popup = Some((fixture.started.elapsed().as_millis(), menu as usize));
             let mut rect: RECT = std::mem::zeroed();
             if GetWindowRect(menu, &mut rect) != 0 {
                 fixture.menu_rect = [rect.left, rect.top, rect.right, rect.bottom];
@@ -998,15 +1151,21 @@ unsafe extern "system" fn answer_menu_smoke(owner: HWND, _: u32, _: usize, _: u3
         match keyboard_menu::menu_watchdog_step(expired, menu_visible, fixture.acted, fail_on_menu) {
             MenuWatchdogStep::Timeout => {
                 fixture.watchdog = true;
-                EndMenu();
-                PostMessageW(owner, WM_CANCELMODE, 0, 0);
+                fixture.trace.end_menu = Some(EndMenu() != 0);
+                fixture.trace.cancel_posted = PostMessageW(owner, MENU_SMOKE_CANCEL, fixture.ticket, 0) != 0;
                 KillTimer(owner, MENU_SMOKE_TIMER);
+                if !fixture.trace.cancel_posted && fixture.trace.end_menu == Some(false) {
+                    state.set(Some(fixture));
+                    SendMessageW(owner, WM_CANCELMODE, 0, 0);
+                    return;
+                }
             }
             MenuWatchdogStep::Act => match fixture.mode {
                 MenuSmokeMode::Escape => {
                     let target = GetFocus();
                     let target = if target.is_null() { owner } else { target };
                     fixture.acted = PostMessageW(target, WM_KEYDOWN, VK_ESCAPE as usize, 0) != 0;
+                    fixture.trace.escape = Some((fixture.started.elapsed().as_millis(), target as usize, fixture.acted));
                 }
                 MenuSmokeMode::SwitchForeground(other) => {
                     fixture.acted = SetForegroundWindow(other as HWND) != 0;
@@ -1102,7 +1261,7 @@ impl App {
         send(search, EM_LIMITTEXT, core::MAX_TEXT, 0);
         SetWindowSubclass(search, Some(launcher_edit_proc), 1, h as usize);
         send(edit, EM_LIMITTEXT, core::MAX_TEXT, 0);
-        SetWindowSubclass(edit, Some(edit_ime_proc), 1, 0);
+        SetWindowSubclass(edit, Some(edit_ime_proc), 1, h as usize);
         let nav = [(NAV_HOME, "‹ 返回搜索"), (NAV_PICK_INPUT, "手动输入")]
         .map(|(id, name)| ctl(h, "Button", name, WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, id));
         let more = ctl(h, "Button", "更多  ⋯", WS_TABSTOP | BS_OWNERDRAW as u32, 0, NAV_MORE);
@@ -1210,6 +1369,7 @@ impl App {
             object_copy_busy: false,
             local_reveal_busy: false,
             paste_target: None,
+            panel_paste_notice: Cell::new(None),
             selection_object: HostInput::None,
             tooltip,
             _tooltip_text: tooltip_text,
@@ -1225,7 +1385,7 @@ impl App {
             panel_input_visible: false,
             selection_input: String::new(),
             selection_error: None,
-            selection_folders: 0,
+            selection_folders: None,
             translation: String::new(),
             log: String::new(),
             conv: Conversation::default(),
@@ -1275,7 +1435,17 @@ impl App {
     }
 
     fn status(&self, s: &str) {
+        self.panel_paste_notice.set(None);
         set(self.status, s);
+    }
+
+    fn clear_panel_paste_notice(&self) {
+        if self.panel_paste_notice.take() == Some(self.pick_session)
+            && self.view == View::Pick && self.panel_input_visible
+            && unsafe { IsWindowVisible(self.h) } != 0
+        {
+            self.status(PANEL_MANUAL_PASTE_HINT);
+        }
     }
     fn controls(&self) -> impl Iterator<Item = HWND> {
         [
@@ -1757,9 +1927,15 @@ impl App {
             self.refresh_pick();
         }
         unsafe { SetFocus(self.edit); }
-        self.status("输入文字，或按 Ctrl+V 粘贴；不会自动翻译。");
+        self.status(PANEL_MANUAL_PASTE_HINT);
     }
+    fn sync_pick_paste_edit(&self) {
+        PICK_PASTE_EDIT.set((self.view == View::Pick)
+            .then_some((self.edit as usize, self.panel_input_visible)));
+    }
+
     fn refresh_pick(&mut self) {
+        self.sync_pick_paste_edit();
         let view = self.pick_view();
         show(self.edit, view.show_manual_edit);
         show(self.nav[1], view.show_manual_button);
@@ -1831,6 +2007,7 @@ impl App {
         }
     }
     fn render(&mut self) {
+        self.sync_pick_paste_edit();
         let view = self.view;
         unsafe { DragAcceptFiles(self.h, i32::from(view == View::Home)); }
         if view != View::Pick {
@@ -2284,35 +2461,79 @@ impl App {
         if resized && self.view == View::Home { self.layout(); }
     }
     fn launch_paste(&mut self, sequence: u32, include_text: bool) {
+        self.launch_clipboard_paste(sequence, PasteTarget {
+            selection: self.search_selection(),
+            editor: include_text.then(|| get(self.search)),
+            panel: None,
+        });
+    }
+
+    fn panel_paste_current(&self, request: PanelPasteRequest) -> bool {
+        self.view == View::Pick && self.panel_input_visible
+            && INPUT_EPOCH.with(InputEpoch::current) == request.input
+            && PICK_EDIT_FOCUS_EPOCH.get() == request.focus
+            && panel_edit_has_focus(self.edit, self.h)
+            && edit_selection(self.edit) == request.selection
+    }
+
+    fn launch_panel_paste(&mut self, request: PanelPasteRequest) {
+        if !self.panel_paste_current(request) { return; }
+        self.launch_clipboard_paste(request.sequence, PasteTarget {
+            selection: request.selection,
+            editor: Some(get(self.edit)),
+            panel: Some(request),
+        });
+    }
+
+    fn launch_clipboard_paste(&mut self, sequence: u32, target: PasteTarget) {
         if self.paste_busy {
             self.paste_target = None;
             self.status("剪贴板仍在读取；已取消上一次粘贴，请稍后重试。");
             return;
         }
-        self.paste_target = Some(PasteTarget {
-            selection: self.search_selection(),
-            editor: include_text.then(|| get(self.search)),
-        });
+        let panel = target.panel.is_some();
+        let include_text = target.editor.is_some();
+        self.paste_target = Some(target);
         self.paste_busy = true;
         let bridge = self.bridge.clone();
-        if thread::Builder::new().name("qingdock-launcher-paste".into()).spawn(move || {
-            bridge.send(Worker::LauncherPaste(host_clipboard::read_launcher_clipboard(sequence, include_text)));
+        if thread::Builder::new().name("qingdock-clipboard-paste".into()).spawn(move || {
+            let result = if panel {
+                host_clipboard::read_panel_clipboard(sequence)
+            } else {
+                host_clipboard::read_launcher_clipboard(sequence, include_text)
+            };
+            bridge.send(Worker::ClipboardPaste(result));
         }).is_err() {
             self.paste_busy = false;
             self.paste_target = None;
             self.status("无法开始读取剪贴板。");
         } else {
-            self.status("正在读取剪贴板…");
+            self.status(CLIPBOARD_READING);
+            // Only the single in-flight panel read owns this status.
+            if panel {
+                self.panel_paste_notice.set(Some(self.pick_session));
+            }
         }
     }
+
     fn search_selection(&self) -> (u32, u32) {
-        let (mut first, mut last) = (0u32, 0u32);
-        send(self.search, EM_GETSEL, (&mut first as *mut u32) as usize, (&mut last as *mut u32) as isize);
-        (first, last)
+        edit_selection(self.search)
     }
-    fn finish_launcher_paste(&mut self, result: Option<LauncherClipboard>) {
+
+    fn finish_clipboard_paste(&mut self, result: Option<LauncherClipboard>) {
         self.paste_busy = false;
-        let Some(target) = self.paste_target.take() else { return; };
+        let Some(target) = self.paste_target.take() else {
+            self.clear_panel_paste_notice();
+            return;
+        };
+        if let Some(request) = target.panel {
+            if self.panel_paste_current(request) && target.editor.as_ref().is_some_and(|text| get(self.edit) == *text) {
+                self.finish_panel_paste(result);
+            } else {
+                self.clear_panel_paste_notice();
+            }
+            return;
+        }
         let foreground = unsafe { GetForegroundWindow() == self.h && IsWindowVisible(self.h) != 0 };
         if self.view != View::Home || !foreground { return; }
         if let Some(original) = &target.editor {
@@ -2340,6 +2561,34 @@ impl App {
             }),
         }
     }
+
+    fn finish_panel_paste(&mut self, result: Option<LauncherClipboard>) {
+        match result {
+            Some(LauncherClipboard::Object(input, _))
+                if matches!(input.kind(), InputKind::Image | InputKind::FileList) =>
+            {
+                self.panel_input_visible = false;
+                self.selection_input.clear();
+                self.selection_error = None;
+                self.selection_object = input;
+                self.selection_folders = None;
+                self.queued_translation = None;
+                INPUT_EPOCH.with(InputEpoch::invalidate);
+                set(self.edit, "");
+                self.rebuild();
+                self.refresh_pick();
+                self.focus();
+                self.status("已粘贴对象。请选择操作。");
+            }
+            Some(LauncherClipboard::Text(mut units)) if !units.is_empty() => {
+                units.push(0);
+                send(self.edit, EM_REPLACESEL, 1, units.as_ptr() as isize);
+                self.status("已粘贴文本。");
+            }
+            _ => self.status("无法读取剪贴板，或内容已更改；请重试。"),
+        }
+    }
+
     fn set_launcher_object(&mut self, input: HostInput) {
         self.apply_launcher_object(input, None);
     }
@@ -2603,7 +2852,8 @@ impl App {
                 panel_pinned: next.panel.contains(&path),
             };
             use context::MenuAction::*;
-            match self.with_pick_menu(|app| context::show(app.h, pos, state)) {
+            let observe = self.test.then_some(observe_menu_track as fn(Option<i32>));
+            match self.with_pick_menu(|app| context::show(app.h, pos, state, observe)) {
                 Some(Open) => return self.open_app(path, false),
                 Some(OpenLocation) => return context::open_location(&path),
                 Some(RunAdmin) => return self.open_app(path, true),
@@ -3209,7 +3459,7 @@ impl App {
         self.panel_input_visible = false;
         self.translation.clear();
         self.selection_object = object;
-        self.selection_folders = folders;
+        self.selection_folders = Some(folders);
         let (text, error) = match selection_panel::validate_captured_text(result) {
             Ok(text) => (text.unwrap_or_default(), None),
             Err(error) => (String::new(), Some(error)),
@@ -3240,7 +3490,7 @@ impl App {
         self.selection_error = None;
         self.selection_input = v;
         self.selection_object = HostInput::None;
-        self.selection_folders = 0;
+        self.selection_folders = None;
         self.queued_translation = None;
         if let Some(j) = &mut self.busy {
             if j.kind == Job::Translation {
@@ -3820,6 +4070,9 @@ impl App {
                     return Err("已有操作在运行，请先等待或取消。".into());
                 }
                 let p = native::plugin_program(&root, &path)?;
+                let panel_object_stamp = (self.view == View::Pick && !self.pick_is_passive()
+                    && matches!(m.input_kind, InputKind::Image | InputKind::FileList))
+                    .then(|| self.action_stamp());
                 let consent = match m.input_kind {
                     InputKind::Image => "它只会收到图片尺寸和格式，不会收到像素或文件。",
                     InputKind::FileList => "它会收到选中文件的路径，程序可自行访问当前用户有权访问的文件。",
@@ -3832,6 +4085,11 @@ impl App {
 {consent}
 程序以当前 Windows 用户权限运行。",m.title,p.display()),
                     &plugin,MB_OKCANCEL|MB_ICONWARNING|MB_DEFBUTTON2)!=IDOK{return Ok(());}
+                if panel_object_stamp.is_some_and(|stamp| stamp != self.action_stamp()
+                    || unsafe { GetForegroundWindow() != self.h || IsWindowVisible(self.h) == 0 })
+                {
+                    return Err("对象或面板已改变，请重新选择。".into());
+                }
                 if native::plugin_program(&root, &path)? != p {
                     return Err("插件程序路径已变化，请重新确认。".into());
                 }
@@ -3906,7 +4164,7 @@ impl App {
                         }
                     }
                 }
-                Worker::LauncherPaste(result) => self.finish_launcher_paste(result),
+                Worker::ClipboardPaste(result) => self.finish_clipboard_paste(result),
                 Worker::Selected(request, anchor, result) => {
                     if let Some(source) = self.capture_origin_for_reply(request) {
                         self.finish_capture(result, HostInput::None, anchor, 0, Some(source));
@@ -4256,6 +4514,7 @@ impl App {
             Event::Dropped(_) => {},
             Event::LauncherPaste(sequence) if self.view == View::Home => self.launch_paste(sequence, true),
             Event::LauncherPaste(_) => {},
+            Event::PanelPaste(request) => self.launch_panel_paste(request),
             Event::IconsReady => {
                 if self.icons.collect() { self.refresh_result_icons(true); }
             }
@@ -4436,6 +4695,15 @@ impl App {
                 if m.lParam & (1 << 30) == 0 {
                     self.launch_paste(host_clipboard::launcher_clipboard_sequence(), true);
                 }
+                return true;
+            }
+            // Keep text-only paste in the native edit, including its undo behavior.
+            if self.view == View::Pick && self.panel_input_visible && f == self.edit
+                && m.hwnd == self.edit && key == b'V' as u16 && !shift && !alt
+                && (ctrl || GetKeyState(VK_CONTROL as i32) < 0)
+                && queue_panel_object_paste(self.edit, self.h, m.lParam & (1 << 30) != 0)
+            {
+                self.grouped_arrow_navigation = false;
                 return true;
             }
             let direction = match key {
@@ -6690,6 +6958,248 @@ impl App {
         responsive && asked_owner && escaped && rejected && first_clean && started && completed && replaced && undo && next_clean
     }
 
+    fn exercise_panel_object_paste(&mut self) -> bool {
+        use crate::slow_clipboard_fixture;
+        use serde_json::json;
+
+        if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+            || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        {
+            return true;
+        }
+
+        fn manual(app: &mut App) {
+            app.capture_done(Ok(String::new()));
+            app.open_manual_input();
+        }
+
+        fn dib_fixture() -> Vec<u8> {
+            let mut image = vec![0; 40 + 5 * 4 * 4];
+            image[..4].copy_from_slice(&40u32.to_le_bytes());
+            image[4..8].copy_from_slice(&5i32.to_le_bytes());
+            image[8..12].copy_from_slice(&4i32.to_le_bytes());
+            image[12..14].copy_from_slice(&1u16.to_le_bytes());
+            image[14..16].copy_from_slice(&32u16.to_le_bytes());
+            image
+        }
+
+        fn ctrl_v(app: &mut App) -> bool {
+            unsafe {
+                let mut saved = [0u8; 256];
+                if GetKeyboardState(saved.as_mut_ptr()) == 0 { return false; }
+                let mut modified = saved;
+                modified[VK_CONTROL as usize] = 0x80;
+                modified[VK_SHIFT as usize] = 0;
+                modified[VK_MENU as usize] = 0;
+                if SetKeyboardState(modified.as_ptr()) == 0 { return false; }
+                let message = MSG { hwnd: app.edit, message: WM_KEYDOWN, wParam: b'V' as usize,
+                    ..std::mem::zeroed() };
+                app.dispatch_native_message(&message);
+                SetKeyboardState(saved.as_ptr()) != 0
+            }
+        }
+
+        fn files_fixture(paths: &[&str]) -> Vec<u8> {
+            let mut data = vec![0; 20];
+            data[..4].copy_from_slice(&20u32.to_le_bytes());
+            data[16..20].copy_from_slice(&1u32.to_le_bytes());
+            for path in paths {
+                data.extend(path.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+            }
+            data.extend([0, 0]);
+            data
+        }
+
+        fn paste(app: &mut App, fixture: &mut slow_clipboard_fixture::Fixture) -> bool {
+            if !app.wait_paste_owner(fixture) { return false; }
+            send(app.edit, WM_PASTE, 0, 0);
+            app.pump_paste_test(800, |app| app.paste_busy)
+        }
+
+        fn reply(app: &mut App, choice: i32, invalidate: bool) -> Option<bool> {
+            OBJECT_PASTE_SMOKE.set(Some(ObjectPasteSmokeDialog { choice, invalidate, replied: false }));
+            let timer = unsafe { SetTimer(app.h, OBJECT_PASTE_SMOKE_TIMER, 20, Some(answer_object_paste_dialog)) };
+            let accepted = timer != 0 && app.activate().is_ok();
+            unsafe { KillTimer(app.h, OBJECT_PASTE_SMOKE_TIMER); }
+            let answered = OBJECT_PASTE_SMOKE.take().is_some_and(|fixture| fixture.replied);
+            answered.then_some(accepted)
+        }
+
+        fn probe(app: &mut App, report: &Path, expected: serde_json::Value) -> bool {
+            let Some(row) = app.items.iter().position(|(_, action)|
+                matches!(action, Action::Registered(m) if m.id == "example.panel-paste/probe"))
+            else { return false; };
+            app.select_row(row);
+            if report.exists() || reply(app, IDOK, false) != Some(true)
+                || !app.pump_paste_test(2200, |app| app.busy.is_none())
+            {
+                return false;
+            }
+            let received = std::fs::read(report).ok()
+                .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok());
+            let _ = std::fs::remove_file(report);
+            received == Some(expected)
+        }
+
+        let root = std::env::temp_dir().join(format!("QingDock-PanelPasteSmoke-{}", std::process::id()));
+        if std::fs::create_dir(&root).is_err() { return false; }
+        let config = std::mem::replace(&mut self.config, root.join("config.json"));
+        let exe = std::mem::replace(&mut self.exe, root.clone());
+        let registry = std::mem::take(&mut self.registry);
+        let auto_translate = self.settings.auto_translate;
+        self.settings.auto_translate = false;
+
+        let result = (|| -> Option<bool> {
+            let folder = root.join("plugins/panel-paste");
+            std::fs::create_dir_all(&folder).ok()?;
+            std::fs::copy(exe.join("examples/panel-input-probe.exe"), folder.join("probe.exe")).ok()?;
+            std::fs::write(folder.join("plugin.json"), r#"{
+                "ApiVersion":1,"Id":"example.panel-paste","Name":"Clipboard fixture","Version":"1",
+                "Actions":[{"Id":"probe","Title":"Object probe","Surfaces":["Launcher","Selection"],
+                    "Match":[{"Kind":"Image"},{"Kind":"Files"}],"Run":{"Kind":"Process","Path":"probe.exe"}}]
+            }"#).ok()?;
+            native::save_plugin_state(&root, r#"{"example.panel-paste":true}"#).ok()?;
+            self.refresh_registry();
+            let report = folder.join("received.json");
+
+            manual(self);
+            let shortcut_shown = get(self.status).contains("Ctrl+V");
+            let mut text = slow_clipboard_fixture::start("文字 🦊").ok()??;
+            if !self.wait_paste_owner(&mut text) { return None; }
+            text.release();
+            set(self.edit, "a旧b");
+            send(self.edit, EM_SETSEL, 1, 2);
+            send(self.edit, WM_PASTE, 0, 0);
+            let replaced = get(self.edit) == "a文字 🦊b" && !self.paste_busy;
+            send(self.edit, WM_UNDO, 0, 0);
+            let text_kept_native = replaced && get(self.edit) == "a旧b" && text.finish();
+
+            let mut image = slow_clipboard_fixture::start_data(8, dib_fixture()).ok()??;
+            self.capture_done(Ok(String::new()));
+            if !self.wait_paste_owner(&mut image) { return None; }
+            send(self.edit, WM_PASTE, 0, 0);
+            self.pump_paste_test(25, |_| false);
+            let ordinary_panel_idle = !self.paste_busy && !image.requested()
+                && self.selection_object.kind() == InputKind::None;
+            self.open_manual_input();
+            let image_started = paste(self, &mut image);
+            image.release();
+            let image_ready = image_started && self.pump_paste_test(1500, |p| !p.paste_busy)
+                && get(self.title) == "已选中图片 · 5 × 4" && !self.panel_input_visible && image.finish();
+
+            let row = self.items.iter().position(|(_, action)|
+                matches!(action, Action::Registered(m) if m.id == "example.panel-paste/probe"))?;
+            self.select_row(row);
+            let cancelled = reply(self, IDCANCEL, false) == Some(true)
+                && self.busy.is_none() && !report.exists();
+            let stale_consent = reply(self, IDOK, true) == Some(false)
+                && self.busy.is_none() && !report.exists();
+            let image_received = probe(self, &report, json!({
+                "ApiVersion":1,"Action":"probe","Surface":"Selection","Text":"",
+                "Input":{"Kind":"Image","Width":5,"Height":4,"Format":"Dib"}
+            }));
+
+            // Exercise Ctrl+V separately from the native WM_PASTE DIB case.
+            let png_format = unsafe {
+                windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(wide("PNG").as_ptr())
+            };
+            let png = vec![
+                0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+                0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03,
+                0x08, 0x02, 0x00, 0x00, 0x00, 0x36, 0x88, 0x49, 0xd6, 0x00, 0x00, 0x00,
+                0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60, 0xc0, 0x02, 0x00,
+                0x00, 0x15, 0x00, 0x01, 0xaa, 0x65, 0x97, 0xc4, 0x00, 0x00, 0x00, 0x00,
+                0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+            ];
+            manual(self);
+            let mut png_owner = slow_clipboard_fixture::start_data(png_format, png).ok()??;
+            if !self.wait_paste_owner(&mut png_owner) { return None; }
+            let png_started = ctrl_v(self) && self.paste_busy;
+            png_owner.release();
+            let png_ready = png_started && self.pump_paste_test(1500, |p| !p.paste_busy)
+                && get(self.title) == "已选中图片 · 2 × 3" && png_owner.finish();
+            let png_received = probe(self, &report, json!({
+                "ApiVersion":1,"Action":"probe","Surface":"Selection","Text":"",
+                "Input":{"Kind":"Image","Width":2,"Height":3,"Format":"Png"}
+            }));
+
+            let paths = [r"C:\QingDock-fixture\资料 一.txt", r"\\qingdock-fixture.invalid\share\图片目录"];
+            manual(self);
+            let mut files = slow_clipboard_fixture::start_data(15, files_fixture(&paths)).ok()??;
+            let files_started = paste(self, &mut files);
+            files.release();
+            let files_ready = files_started && self.pump_paste_test(1500, |p| !p.paste_busy)
+                && get(self.title) == "已粘贴 2 项" && get(self.edit).is_empty()
+                && files.finish();
+            let files_received = probe(self, &report, json!({
+                "ApiVersion":1,"Action":"probe","Surface":"Selection","Text":"",
+                "Input":{"Kind":"FileList","Paths":paths}
+            }));
+
+            let mut stale = [false; 6];
+            for (case, ignored) in stale.iter_mut().enumerate() {
+                manual(self);
+                set(self.edit, "原有输入");
+                send(self.edit, EM_SETSEL, 0, 0);
+                let mut fixture = slow_clipboard_fixture::start_data(8, dib_fixture()).ok()??;
+                let started = paste(self, &mut fixture) && get(self.status) == CLIPBOARD_READING;
+                let mut expected_input = "原有输入";
+                let mut expected_status = PANEL_MANUAL_PASTE_HINT;
+                match case {
+                    0 => {
+                        expected_input = "继续输入";
+                        set(self.edit, expected_input);
+                    }
+                    1 => {
+                        send(self.edit, EM_SETSEL, 1, 3);
+                        if edit_selection(self.edit) != (1, 3) { return None; }
+                    }
+                    2 => {
+                        unsafe { SetFocus(self.more); }
+                        if unsafe { GetFocus() } != self.more { return None; }
+                    }
+                    3 => {
+                        unsafe { SetFocus(self.more); SetFocus(self.edit); }
+                        if unsafe { GetFocus() } != self.edit { return None; }
+                    }
+                    4 => {
+                        send(self.edit, EM_SETSEL, 2, 2);
+                        expected_status = "较新的面板提示";
+                        self.status(expected_status);
+                    }
+                    _ => {
+                        self.dismiss();
+                        self.switch(View::Home);
+                        manual(self);
+                        expected_input = "";
+                        expected_status = "新会话提示";
+                        self.status(expected_status);
+                    }
+                }
+                fixture.release();
+                *ignored = started && self.pump_paste_test(1700, |p| !p.paste_busy)
+                    && self.panel_input_visible && self.selection_object.kind() == InputKind::None
+                    && get(self.edit) == expected_input && get(self.status) == expected_status
+                    && self.busy.is_none() && !report.exists() && fixture.finish();
+            }
+
+            Self::record_smoke(format_args!(
+                "panel object paste: shortcut={shortcut_shown} native_text_undo={text_kept_native} ordinary_idle={ordinary_panel_idle} image_ready={image_ready} image_stdin={image_received} png_ctrl_v={png_ready} png_stdin={png_received} files_ready={files_ready} files_stdin={files_received} cancel_no_launch={cancelled} stale_consent_no_launch={stale_consent} stale_edit_selection_focus_focus_return_notice_session={stale:?}"
+            ));
+            Some(shortcut_shown && text_kept_native && ordinary_panel_idle && image_ready && image_received
+                && png_ready && png_received && files_ready && files_received && cancelled && stale_consent && stale.iter().all(|ok| *ok))
+        })().unwrap_or(false);
+
+        self.settings.auto_translate = auto_translate;
+        self.config = config;
+        self.exe = exe;
+        self.registry = registry;
+        self.switch(View::Home);
+        let _ = std::fs::remove_dir_all(root);
+        result
+    }
+
     fn exercise_native_object_copy(&mut self) -> bool {
         if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
             || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
@@ -7059,22 +7569,30 @@ impl App {
     fn exercise_keyboard_app_menu(&mut self) -> bool {
         fn run_with_menu_smoke(
             app: &mut App,
+            case: &str,
             mode: MenuSmokeMode,
             timeout_ms: u64,
             action: impl FnOnce(&mut App),
         ) -> MenuSmoke {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-            MENU_SMOKE.with(|slot| {
-                slot.set(Some(MenuSmoke {
-                    mode,
-                    deadline,
-                    menu_seen: false,
-                    menu_rect: [0; 4],
-                    stage: 0,
-                    acted: false,
-                    watchdog: false,
-                }));
+            let ticket = MENU_SMOKE_TICKET.with(|slot| {
+                let ticket = slot.get() + 1;
+                slot.set(ticket);
+                ticket
             });
+            let started = std::time::Instant::now();
+            let initial = MenuSmoke {
+                mode,
+                ticket,
+                started,
+                deadline: started + std::time::Duration::from_millis(timeout_ms),
+                menu_seen: false,
+                menu_rect: [0; 4],
+                stage: 0,
+                acted: false,
+                watchdog: false,
+                trace: MenuSmokeTrace::default(),
+            };
+            MENU_SMOKE.set(Some(initial));
             let armed = unsafe {
                 SetTimer(app.h, MENU_SMOKE_TIMER, 25, Some(answer_menu_smoke)) != 0
             };
@@ -7082,26 +7600,38 @@ impl App {
                 action(app);
                 unsafe { KillTimer(app.h, MENU_SMOKE_TIMER); }
             }
-            MENU_SMOKE
-                .with(|slot| slot.take())
-                .map(|mut fixture| {
-                    if !armed {
-                        fixture.watchdog = true;
+            let mut fixture = MENU_SMOKE.take().unwrap_or(initial);
+            fixture.watchdog |= !armed;
+            // The exact private message and owner identify smoke work. Leave
+            // ordinary Win32 cancellations and unrelated input in the queue.
+            unsafe {
+                let mut msg: MSG = std::mem::zeroed();
+                while PeekMessageW(&mut msg, app.h, MENU_SMOKE_CANCEL, MENU_SMOKE_CANCEL, PM_REMOVE) != 0 {
+                    if msg.message == WM_QUIT {
+                        PostQuitMessage(msg.wParam as i32);
+                        break;
                     }
-                    fixture
-                })
-                .unwrap_or(MenuSmoke {
-                    mode,
-                    deadline,
-                    menu_seen: false,
-                    menu_rect: [0; 4],
-                    stage: 0,
-                    acted: false,
-                    watchdog: true,
-                })
+                    fixture.trace.cancel_drained |= msg.wParam == ticket;
+                }
+            }
+            App::record_smoke(format_args!(
+                "keyboard menu trace: case={case} ticket={ticket} mode={mode:?} timeout_ms={timeout_ms} elapsed_ms={} {:?}",
+                started.elapsed().as_millis(),
+                fixture.trace,
+            ));
+            fixture
         }
 
         fn dispatch_key(app: &mut App, hwnd: HWND, message: u32, key: u16) {
+            MENU_SMOKE.with(|slot| {
+                if let Some(mut fixture) = slot.get() {
+                    fixture.trace.key = Some(unsafe {
+                        (fixture.started.elapsed().as_millis(), message, key as usize, hwnd as usize,
+                            app.h as usize, GetForegroundWindow() as usize, GetFocus() as usize)
+                    });
+                    slot.set(Some(fixture));
+                }
+            });
             let mut msg: MSG = unsafe { std::mem::zeroed() };
             msg.hwnd = hwnd;
             msg.message = message;
@@ -7135,6 +7665,10 @@ impl App {
             }
         }
 
+        if unsafe { SetWindowSubclass(self.h, Some(menu_smoke_owner_proc), MENU_SMOKE_SUBCLASS, 0) } == 0 {
+            Self::record_smoke(format_args!("keyboard menu trace: cannot install fixture observer"));
+            return false;
+        }
         let old_mode = self.settings.result_layout;
         let old_apps = std::mem::take(&mut self.apps);
         let old_history = std::mem::take(&mut self.app_history);
@@ -7154,9 +7688,11 @@ impl App {
         drain_pending_events(self);
         let mut layouts_ok = self.items.len() == 80;
 
-        for (layout, target_idx, scroll_away) in [
-            (ResultLayout::List, 28usize, 79usize),
-            (ResultLayout::Grouped, 50usize, 0usize),
+        for (case, layout, target_idx, scroll_away, force_timeout) in [
+            ("list", ResultLayout::List, 28usize, 79usize, false),
+            ("grouped", ResultLayout::Grouped, 50, 0, false),
+            ("list-timeout", ResultLayout::List, 28, 79, true),
+            ("grouped-after-timeout", ResultLayout::Grouped, 50, 0, false),
         ] {
             self.settings.result_layout = layout;
             self.reveal();
@@ -7179,14 +7715,19 @@ impl App {
             };
             unsafe { SetFocus(trigger_focus); }
             let mut shifted_ok = true;
-            let opened = run_with_menu_smoke(self, MenuSmokeMode::Escape, 400, |app| {
+            let (mode, deadline) = if force_timeout {
+                (MenuSmokeMode::FailAction, 100)
+            } else {
+                (MenuSmokeMode::Escape, 400)
+            };
+            let opened = run_with_menu_smoke(self, case, mode, deadline, |app| {
                 if layout == ResultLayout::List {
                     dispatch_key(app, trigger_focus, WM_KEYDOWN, VK_APPS);
                 } else {
                     shifted_ok = dispatch_shift_f10(app, trigger_focus, WM_SYSKEYDOWN);
                 }
             });
-            let keyup = run_with_menu_smoke(self, MenuSmokeMode::WatchdogOnly, 150, |app| {
+            let keyup = run_with_menu_smoke(self, case, MenuSmokeMode::WatchdogOnly, 150, |app| {
                 if layout == ResultLayout::List {
                     dispatch_key(app, trigger_focus, WM_KEYUP, VK_APPS);
                 } else {
@@ -7204,7 +7745,26 @@ impl App {
                 && opened.menu_rect[3] > opened.menu_rect[1]
                 && opened.menu_rect[1] <= res_screen.bottom + 16
                 && opened.menu_rect[3] >= res_screen.top - 16;
-            let menu_ok = shifted_ok && opened.menu_seen && !opened.watchdog && anchor_near_viewport;
+            let trace = opened.trace;
+            let native_dismissed = matches!(
+                (trace.track_entered, trace.popup, trace.track_returned),
+                (Some(entered), Some((seen, _)), Some((returned, 0))) if entered <= seen && seen <= returned
+            );
+            let triggered_with_focus = opened.trace.key.is_some_and(|(_, _, _, target, owner, foreground, focus)| {
+                foreground == owner && focus == target
+            });
+            let closed_as_expected = if force_timeout {
+                opened.watchdog && !opened.acted
+                    && trace.track_returned.is_some_and(|(ms, _)| (100..1000).contains(&ms))
+                    && trace.cancel_posted && (trace.cancel_drained || trace.cancel_received)
+            } else {
+                !opened.watchdog && !trace.cancel_posted && !trace.cancel_received
+                    && matches!((trace.popup, trace.escape, trace.track_returned),
+                        (Some((seen, _)), Some((escape, _, true)), Some((returned, _)))
+                        if seen <= escape && escape <= returned)
+            };
+            let menu_ok = shifted_ok && triggered_with_focus && opened.menu_seen
+                && native_dismissed && anchor_near_viewport && closed_as_expected;
             let no_dup_keyup = !keyup.menu_seen && !keyup.watchdog;
             let stays_open = unsafe { IsWindowVisible(self.h) != 0 && GetForegroundWindow() == self.h }
                 && self.view == View::Home;
@@ -7219,7 +7779,7 @@ impl App {
             dispatch_key(self, self.search, WM_KEYDOWN, VK_ESCAPE);
             let second_esc_hides = unsafe { IsWindowVisible(self.h) == 0 };
             Self::record_smoke(format_args!(
-                "keyboard app menu ({layout:?}, real_win32_menu+synthetic_keys): offscreen_before={offscreen_before} visible_after={visible_after} no_jump_top={no_jump_top} menu_seen={} watchdog={} anchor_near_viewport={anchor_near_viewport} no_dup_keyup={no_dup_keyup} stays_open={stays_open} focus_restored={focus_restored} text_and_caret={text_and_caret} selection_kept={selection_kept} second_esc_hides={second_esc_hides} menu_rect={:?}",
+                "keyboard app menu ({layout:?}, real_win32_menu+synthetic_keys): case={case} menu_result={menu_ok} offscreen_before={offscreen_before} visible_after={visible_after} no_jump_top={no_jump_top} menu_seen={} watchdog={} anchor_near_viewport={anchor_near_viewport} no_dup_keyup={no_dup_keyup} stays_open={stays_open} focus_restored={focus_restored} text_and_caret={text_and_caret} selection_kept={selection_kept} second_esc_hides={second_esc_hides} menu_rect={:?}",
                 opened.menu_seen, opened.watchdog, opened.menu_rect
             ));
             layouts_ok &= offscreen_before
@@ -7241,22 +7801,22 @@ impl App {
         self.rebuild();
         self.select_row(3);
         send(self.search, EM_SETSEL, 10, 10);
-        let interleaved = run_with_menu_smoke(self, MenuSmokeMode::Escape, 400, |app| {
+        let interleaved = run_with_menu_smoke(self, "interleaved", MenuSmokeMode::Escape, 400, |app| {
             dispatch_key(app, app.search, WM_KEYDOWN, VK_APPS);
         });
         dispatch_key(self, self.search, WM_KEYDOWN, b'E' as u16);
         let typed = self.pump_paste_test(250, |app| get(app.search).eq_ignore_ascii_case("MenuFixture"));
         dispatch_key(self, self.search, WM_KEYUP, b'E' as u16);
         let still_armed = self.suppress_context_keyup.is_some_and(|saved| saved.key == VK_APPS);
-        let release = run_with_menu_smoke(self, MenuSmokeMode::WatchdogOnly, 150, |app| {
+        let release = run_with_menu_smoke(self, "release", MenuSmokeMode::WatchdogOnly, 150, |app| {
             dispatch_key(app, app.search, WM_KEYUP, VK_APPS);
         });
         let released_once = self.suppress_context_keyup.is_none() && !release.menu_seen && !release.watchdog;
-        let next = run_with_menu_smoke(self, MenuSmokeMode::Escape, 400, |app| {
+        let next = run_with_menu_smoke(self, "next", MenuSmokeMode::Escape, 400, |app| {
             dispatch_key(app, app.search, WM_KEYDOWN, VK_APPS);
         });
         let next_opens = next.menu_seen && next.acted && !next.watchdog;
-        let next_release = run_with_menu_smoke(self, MenuSmokeMode::WatchdogOnly, 150, |app| {
+        let next_release = run_with_menu_smoke(self, "next_release", MenuSmokeMode::WatchdogOnly, 150, |app| {
             dispatch_key(app, app.search, WM_KEYUP, VK_APPS);
         });
         let first_escape_only_menu = unsafe { IsWindowVisible(self.h) != 0 };
@@ -7284,7 +7844,7 @@ impl App {
             };
             unsafe { ClientToScreen(self.results.hwnd(), &mut pt); }
             let coords = (((pt.y as u16 as u32) << 16) | (pt.x as u16 as u32)) as i32 as isize;
-            let mouse_res = run_with_menu_smoke(self, MenuSmokeMode::Escape, 400, |app| {
+            let mouse_res = run_with_menu_smoke(self, "mouse_res", MenuSmokeMode::Escape, 400, |app| {
                 let mut msg: MSG = unsafe { std::mem::zeroed() };
                 msg.hwnd = app.h;
                 msg.message = WM_CONTEXTMENU;
@@ -7318,7 +7878,7 @@ impl App {
         {
             self.select_row(idx_b);
             unsafe { SetFocus(self.search); }
-            let pin_res = run_with_menu_smoke(self, MenuSmokeMode::SelectLauncherPin, 400, |app| {
+            let pin_res = run_with_menu_smoke(self, "pin_res", MenuSmokeMode::SelectLauncherPin, 400, |app| {
                 dispatch_key(app, app.search, WM_KEYDOWN, VK_APPS);
             });
             let target_pinned = self.app_history.launcher.contains(&app_b);
@@ -7365,6 +7925,7 @@ impl App {
         } else {
             let fg_loss = run_with_menu_smoke(
                 self,
+                "foreground-loss",
                 MenuSmokeMode::SwitchForeground(other as usize),
                 400,
                 |app| {
@@ -7382,23 +7943,6 @@ impl App {
             ok
         };
 
-        // Failure-path check: a failing dismissal (acted stays false) must still hit the
-        // monotonic deadline, exit TrackPopupMenu via EndMenu() on the menu thread, and fail cleanly.
-        self.reveal();
-        self.select_row(0);
-        unsafe { SetFocus(self.search); }
-        let fail_started = std::time::Instant::now();
-        let fail_res = run_with_menu_smoke(self, MenuSmokeMode::FailAction, 100, |app| {
-            dispatch_key(app, app.search, WM_KEYDOWN, VK_APPS);
-        });
-        let fail_ms = fail_started.elapsed().as_millis();
-        let watchdog_fail_ok =
-            fail_res.menu_seen && fail_res.watchdog && !fail_res.acted && fail_ms < 1000;
-        Self::record_smoke(format_args!(
-            "keyboard app menu watchdog failure path (real_win32_menu): menu_seen={} watchdog={} acted={} elapsed_ms={fail_ms}",
-            fail_res.menu_seen, fail_res.watchdog, fail_res.acted
-        ));
-
         // Synthetic WM_IME_NOTIFY candidate window with empty composition string
         // (not a substitute for real Microsoft Pinyin / third-party IME hardware tests).
         self.reveal();
@@ -7407,13 +7951,13 @@ impl App {
         send(self.search, WM_IME_NOTIFY, IMN_OPENCANDIDATE, 1);
         dispatch_key(self, self.search, WM_KEYDOWN, VK_ESCAPE);
         let ime_esc_stays = unsafe { IsWindowVisible(self.h) != 0 } && self.view == View::Home;
-        let ime_shift_f10 = run_with_menu_smoke(self, MenuSmokeMode::WatchdogOnly, 150, |app| {
+        let ime_shift_f10 = run_with_menu_smoke(self, "ime_shift_f10", MenuSmokeMode::WatchdogOnly, 150, |app| {
             let _ = dispatch_shift_f10(app, app.search, WM_SYSKEYDOWN);
         });
-        let ime_apps = run_with_menu_smoke(self, MenuSmokeMode::WatchdogOnly, 150, |app| {
+        let ime_apps = run_with_menu_smoke(self, "ime_apps", MenuSmokeMode::WatchdogOnly, 150, |app| {
             dispatch_key(app, app.search, WM_KEYDOWN, VK_APPS);
         });
-        let ime_ctx_results = run_with_menu_smoke(self, MenuSmokeMode::WatchdogOnly, 150, |app| {
+        let ime_ctx_results = run_with_menu_smoke(self, "ime_ctx_results", MenuSmokeMode::WatchdogOnly, 150, |app| {
             let mut msg: MSG = unsafe { std::mem::zeroed() };
             msg.hwnd = app.h;
             msg.message = WM_CONTEXTMENU;
@@ -7421,7 +7965,7 @@ impl App {
             msg.lParam = -1;
             app.dispatch_native_message(&msg);
         });
-        let ime_ctx_search = run_with_menu_smoke(self, MenuSmokeMode::WatchdogOnly, 150, |app| {
+        let ime_ctx_search = run_with_menu_smoke(self, "ime_ctx_search", MenuSmokeMode::WatchdogOnly, 150, |app| {
             send(app.search, WM_CONTEXTMENU, app.search as usize, -1);
         });
         send(self.search, WM_IME_NOTIFY, IMN_CLOSECANDIDATE, 1);
@@ -7454,7 +7998,10 @@ impl App {
         self.rebuild();
         self.layout();
         self.reveal();
-        layouts_ok && mouse_ok && pin_ok && fg_loss_ok && watchdog_fail_ok && ime_ok
+        let observer_removed = unsafe {
+            RemoveWindowSubclass(self.h, Some(menu_smoke_owner_proc), MENU_SMOKE_SUBCLASS) != 0
+        };
+        layouts_ok && mouse_ok && pin_ok && fg_loss_ok && ime_ok && observer_removed
     }
 
     fn smoke(&mut self) -> bool {
@@ -7474,6 +8021,7 @@ impl App {
         let side_button = self.exercise_side_button_selection();
         let first_outside_click = self.exercise_cross_process_outside_click();
         let async_paste = self.exercise_delayed_launcher_paste();
+        let panel_object_paste = self.exercise_panel_object_paste();
         let object_copy = self.exercise_native_object_copy();
         set(self.search, "rw 测试");
         self.rebuild();
@@ -7517,7 +8065,7 @@ impl App {
         let command = self.exercise_command_workflow().unwrap_or(false);
         Self::record_smoke(format_args!("legacy: ai={ai}, recovery={recovery}, transcript={transcript}, command={command}"));
         let reopen = Self::exercise_reopen_workflow();
-        navigation && launcher && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && first_outside_click && async_paste && object_copy && basics && search_name && settings && settings_theme && config_conflict && ai && recovery && reading_position && transcript && command && reopen
+        navigation && launcher && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && first_outside_click && async_paste && panel_object_paste && object_copy && basics && search_name && settings && settings_theme && config_conflict && ai && recovery && reading_position && transcript && command && reopen
     }
 }
 impl Drop for App {

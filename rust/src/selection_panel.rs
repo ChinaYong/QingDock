@@ -60,7 +60,7 @@ pub(crate) struct PanelSnapshot<'a> {
     pub manual_input_visible: bool,
     pub text: &'a str,
     pub object: &'a HostInput,
-    pub folders: usize,
+    pub folders: Option<usize>,
     pub error: Option<&'a str>,
     pub has_items: bool,
     pub translating: bool,
@@ -201,25 +201,34 @@ pub(crate) fn compact_reason(raw: &str) -> String {
     truncate_chars(base, MAX_REASON_CHARS)
 }
 
-fn object_summary(object: &HostInput, folders: usize) -> String {
+fn object_summary(object: &HostInput, folders: Option<usize>) -> String {
     if let Some(files) = object.as_files() {
         if let [path] = files {
-            let label = if folders == 1 { "文件夹" } else { "文件" };
+            let (verb, label) = match folders {
+                Some(1) => ("已选中", "文件夹"),
+                Some(_) => ("已选中", "文件"),
+                None => ("已粘贴", "项目"),
+            };
             if let Some(name) = path.file_name() {
                 let short = truncate_chars(
                     &name.to_string_lossy().chars().filter(|c| !c.is_control()).collect::<String>(),
                     MAX_FILE_NAME_CHARS,
                 );
                 if !short.is_empty() {
-                    return format!("已选中{label}：{short}");
+                    return format!("{verb}{label}：{short}");
                 }
             }
-            return format!("已选中 1 个{label}");
+            return if folders.is_some() {
+                format!("{verb} 1 个{label}")
+            } else {
+                "已粘贴 1 项".to_owned()
+            };
         }
         return match folders {
-            0 => format!("已选中 {} 个文件", files.len()),
-            n if n == files.len() => format!("已选中 {n} 个文件夹"),
-            n => format!("已选中 {} 项（{n} 个文件夹）", files.len()),
+            Some(0) => format!("已选中 {} 个文件", files.len()),
+            Some(n) if n == files.len() => format!("已选中 {n} 个文件夹"),
+            Some(n) => format!("已选中 {} 项（{n} 个文件夹）", files.len()),
+            None => format!("已粘贴 {} 项", files.len()),
         };
     }
     if let Some(image) = object.as_image() {
@@ -266,7 +275,7 @@ mod tests {
             manual_input_visible: false,
             text: "",
             object: &HostInput::None,
-            folders: 0,
+            folders: None,
             error: None,
             has_items: true,
             translating: false,
@@ -343,7 +352,7 @@ mod tests {
         let file = HostInput::files(vec![root.join("report-with-very-long-name-2026.txt")]).unwrap();
         let file_view = build_view(&PanelSnapshot {
             object: &file,
-            folders: 0,
+            folders: Some(0),
             ..snapshot()
         });
         assert_eq!(file_view.state, PanelState::Ready);
@@ -356,11 +365,17 @@ mod tests {
         let mixed = HostInput::files(vec![root.join("dir-a"), root.join("note.md")]).unwrap();
         let mixed_view = build_view(&PanelSnapshot {
             object: &mixed,
-            folders: 1,
+            folders: Some(1),
             ..snapshot()
         });
         assert_eq!(mixed_view.title, "已选中 2 项（1 个文件夹）");
         assert!(!mixed_view.title.contains("note.md"));
+
+        let pasted = build_view(&PanelSnapshot { object: &mixed, ..snapshot() });
+        assert_eq!(pasted.title, "已粘贴 2 项");
+        let single_paste = build_view(&PanelSnapshot { object: &file, ..snapshot() });
+        assert!(single_paste.title.starts_with("已粘贴项目："));
+        assert!(!single_paste.title.contains("private-secret-folder"));
 
         let image = HostInput::image(ImageMetadata::new(1920, 1080, ImageFormat::Png).unwrap());
         let image_view = build_view(&PanelSnapshot {
