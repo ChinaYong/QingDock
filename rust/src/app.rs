@@ -265,6 +265,9 @@ fn fit_rect(r: RECT, work: Option<RECT>) -> (i32, i32, i32, i32) {
 }
 unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let e = match msg {
+        WM_MOUSEACTIVATE if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE != 0 => {
+            return MA_NOACTIVATE as LRESULT;
+        }
         WM_SIZE => Event::Layout,
         WM_DPICHANGED if l != 0 => Event::Dpi(*(l as *const RECT)),
         WM_GETMINMAXINFO if l != 0 => {
@@ -547,6 +550,7 @@ const SETTINGS_RELOAD_DRAFT: &str = "设置页仍打开。先保存或取消本�
 struct SelectionRead {
     request: u64,
     origin: PickOrigin,
+    passive: bool,
     cancel: Arc<AtomicBool>,
 }
 
@@ -1256,13 +1260,40 @@ impl App {
         self.request_visible_icons();
         self.focus();
     }
+    fn pick_is_passive(&self) -> bool {
+        unsafe { GetWindowLongW(self.h, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE != 0 }
+    }
+
+    fn set_pick_passive(&self, passive: bool) {
+        unsafe {
+            let style = GetWindowLongW(self.h, GWL_EXSTYLE) as u32;
+            let next = if passive { style | WS_EX_NOACTIVATE } else { style & !WS_EX_NOACTIVATE };
+            if style != next {
+                SetWindowLongW(self.h, GWL_EXSTYLE, next as i32);
+                SetWindowPos(self.h, null_mut(), 0, 0, 0, 0,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
+            }
+        }
+    }
+
     fn reveal_pick(&mut self) {
         unsafe {
             let source = GetForegroundWindow();
-            // A swallowed mouse trigger does not grant foreground rights on
-            // every Windows build. Make the popup visible independently of activation.
-            SetWindowPos(self.h, HWND_TOPMOST, 0, 0, 0, 0,
+            let passive = self.pick_is_passive();
+            if passive && self.pick_origin.and_then(PickOrigin::target) != Some(source) {
+                self.dismiss();
+                return;
+            }
+            let shown = SetWindowPos(self.h, HWND_TOPMOST, 0, 0, 0, 0,
                 SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+            if passive {
+                if shown != 0 && GetForegroundWindow() == source {
+                    self.watch_unfocused_pick(source);
+                } else {
+                    self.dismiss();
+                }
+                return;
+            }
             SetForegroundWindow(self.h);
             if GetForegroundWindow() == self.h {
                 self.stop_pick_watch();
@@ -1339,7 +1370,7 @@ impl App {
                     return;
                 }
                 if IsZoomed(self.h) != 0 || IsIconic(self.h) != 0 {
-                    ShowWindow(self.h, SW_RESTORE);
+                    ShowWindow(self.h, if self.pick_is_passive() { SW_SHOWNOACTIVATE } else { SW_RESTORE });
                 }
                 let style = GetWindowLongW(self.h, GWL_STYLE) as u32;
                 SetWindowLongW(self.h, GWL_STYLE, ((style & !WS_OVERLAPPEDWINDOW) | WS_POPUP | WS_BORDER) as i32);
@@ -1400,6 +1431,17 @@ impl App {
         self.pick_view().title
     }
     fn open_manual_input(&mut self) {
+        if self.pick_is_passive() {
+            // The explicit input command may activate the editor for keyboard and IME.
+            self.set_pick_passive(false);
+            unsafe { SetForegroundWindow(self.h); }
+            if unsafe { GetForegroundWindow() } != self.h {
+                self.set_pick_passive(true);
+                self.status("未能聚焦输入框。可用划词快捷键后再按 Ctrl+I。");
+                return;
+            }
+            self.stop_pick_watch();
+        }
         if !self.panel_input_visible {
             // Manual entry is a new explicit input, not a preview of
             // the captured payload. Do not put captured text in Edit.
@@ -1486,6 +1528,7 @@ impl App {
         let view = self.view;
         unsafe { DragAcceptFiles(self.h, i32::from(view == View::Home)); }
         if view != View::Pick {
+            self.set_pick_passive(false);
             self.restore_main_size();
         }
         self.sync_host_chrome(view);
@@ -2664,21 +2707,21 @@ impl App {
     }
     fn capture(&mut self) {
         let source = unsafe { GetForegroundWindow() } as usize;
-        self.capture_from(source, None);
+        self.capture_from(source, None, false);
     }
     fn discard_selection_read(&mut self) {
         // A UIA/clipboard call already in progress may still need to finish
         // safely. Keep its single-flight slot occupied until its reply arrives.
         if let Some(pending) = &self.selection_read { pending.cancel.store(true, Ordering::Release); }
     }
-    fn capture_origin_for_reply(&mut self, request: u64) -> Option<PickOrigin> {
+    fn capture_origin_for_reply(&mut self, request: u64) -> Option<(PickOrigin, bool)> {
         if self.selection_read.as_ref()?.request != request { return None; }
         let pending = self.selection_read.take()?;
         (!pending.cancel.load(Ordering::Acquire)
             && unsafe { GetForegroundWindow() } as usize == pending.origin.window
-            && pending.origin.target().is_some()).then_some(pending.origin)
+            && pending.origin.target().is_some()).then_some((pending.origin, pending.passive))
     }
-    fn capture_from(&mut self, source: usize, mouse_anchor: Option<(i32, i32)>) {
+    fn capture_from(&mut self, source: usize, mouse_anchor: Option<(i32, i32)>, passive: bool) {
         if self.selection_read.is_some() || source == 0 || unsafe { GetForegroundWindow() } as usize != source {
             return;
         }
@@ -2688,7 +2731,7 @@ impl App {
             epoch.current()
         });
         let cancel = Arc::new(AtomicBool::new(false));
-        self.selection_read = Some(SelectionRead { request, origin, cancel: cancel.clone() });
+        self.selection_read = Some(SelectionRead { request, origin, passive, cancel: cancel.clone() });
         let b = self.bridge.clone();
         let fallback = self.settings.clipboard_fallback;
         if thread::Builder::new().name("qingdock-selection".into()).spawn(move || {
@@ -2719,9 +2762,12 @@ impl App {
         }
     }
     fn capture_done(&mut self, result: Res<String>) {
-        self.finish_capture(result.map(|s| (!s.trim().is_empty()).then_some(s)), HostInput::None, None, 0);
+        self.finish_capture(result.map(|s| (!s.trim().is_empty()).then_some(s)), HostInput::None, None, 0, None);
     }
-    fn finish_capture(&mut self, result: Res<Option<String>>, object: HostInput, anchor: Option<(i32, i32)>, folders: usize) {
+    fn finish_capture(
+        &mut self, result: Res<Option<String>>, object: HostInput, anchor: Option<(i32, i32)>,
+        folders: usize, source: Option<(PickOrigin, bool)>,
+    ) {
         self.invalidate_pick_session();
         self.paste_target = None;
         self.discard_selection_read();
@@ -2738,6 +2784,9 @@ impl App {
         }
         self.remember();
         self.view = View::Pick;
+        self.pick_origin = source.map(|(origin, _)| origin).filter(|origin| origin.window != self.h as usize);
+        let passive = self.pick_origin.is_some() && source.is_some_and(|(_, passive)| passive);
+        self.set_pick_passive(passive);
         self.panel_reanchor = true;
         self.panel_trigger_anchor = anchor;
         self.panel_input_visible = false;
@@ -2752,6 +2801,7 @@ impl App {
         self.selection_error = error;
         self.render();
         self.reveal();
+        if passive && unsafe { IsWindowVisible(self.h) } == 0 { return; }
         self.status(if self.selection_input.trim().is_empty() { "" } else { "已读取选区。" });
         self.queued_translation = INPUT_EPOCH.with(|epoch| epoch.automatic_translation(
             self.registry.enabled(plugins::ANYWHERE) && self.settings.auto_translate,
@@ -2761,7 +2811,7 @@ impl App {
         self.run_queued_translation();
     }
     fn capture_done_object(&mut self, input: HostInput) {
-        self.finish_capture(Ok(None), input, None, 0);
+        self.finish_capture(Ok(None), input, None, 0, None);
     }
     fn edited_selection(&mut self) {
         if !self.panel_input_visible { return; }
@@ -3436,15 +3486,13 @@ impl App {
                 }
                 Worker::LauncherPaste(result) => self.finish_launcher_paste(result),
                 Worker::Selected(request, anchor, result) => {
-                    if let Some(origin) = self.capture_origin_for_reply(request) {
-                        self.finish_capture(result, HostInput::None, anchor, 0);
-                        self.pick_origin = (origin.window != self.h as usize).then_some(origin);
+                    if let Some(source) = self.capture_origin_for_reply(request) {
+                        self.finish_capture(result, HostInput::None, anchor, 0, Some(source));
                     }
                 }
                 Worker::SelectedObject(request, anchor, input, folders) => {
-                    if let Some(origin) = self.capture_origin_for_reply(request) {
-                        self.finish_capture(Ok(None), *input, anchor, folders);
-                        self.pick_origin = (origin.window != self.h as usize).then_some(origin);
+                    if let Some(source) = self.capture_origin_for_reply(request) {
+                        self.finish_capture(Ok(None), *input, anchor, folders, Some(source));
                     }
                 }
                 Worker::IndexReady(i, apps) if i == self.index_gen => {
@@ -3845,7 +3893,7 @@ impl App {
                     let mut point = POINT { x: 0, y: 0 };
                     (unsafe { GetCursorPos(&mut point) } != 0).then_some((point.x, point.y))
                 });
-                self.capture_from(target, anchor);
+                self.capture_from(target, anchor, true);
             }
             Event::MouseReplay(button, target) => mouse::replay(button, target),
             Event::Hot(..) => {}
@@ -5000,9 +5048,9 @@ impl App {
             && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::RevealLocalFile)));
         let folder = PathBuf::from(r"C:\QingDock-fixture\Folder");
         let second = PathBuf::from(r"C:\QingDock-fixture\other.txt");
-        self.finish_capture(Ok(None), HostInput::files(vec![folder.clone()]).unwrap(), None, 1);
+        self.finish_capture(Ok(None), HostInput::files(vec![folder.clone()]).unwrap(), None, 1, None);
         let folder_label = get(self.title) == "已选中文件夹：Folder";
-        self.finish_capture(Ok(None), HostInput::files(vec![folder, second]).unwrap(), None, 1);
+        self.finish_capture(Ok(None), HostInput::files(vec![folder, second]).unwrap(), None, 1, None);
         let group_label = get(self.title) == "已选中 2 项（1 个文件夹）"
             && !get(self.title).contains("other.txt") && get(self.edit).is_empty();
         self.switch(View::Home);
@@ -5805,7 +5853,7 @@ impl App {
                     let late = |app: &mut Self, object| {
                         if !foreground(a, a_edit, true) { return false; }
                         let Some(origin) = PickOrigin::read(a) else { return false; };
-                        app.selection_read = Some(SelectionRead { request: 1, origin, cancel: Arc::new(AtomicBool::new(false)) });
+                        app.selection_read = Some(SelectionRead { request: 1, origin, passive: true, cancel: Arc::new(AtomicBool::new(false)) });
                         app.launcher_hotkey();
                         let reopened = app.view == View::Home && IsWindowVisible(app.h) != 0
                             && app.selection_read.as_ref().is_some_and(|pending| pending.cancel.load(Ordering::Acquire));
