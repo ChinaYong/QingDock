@@ -6,8 +6,8 @@ fn main() {
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Controls::EM_SETSEL,
-            Input::KeyboardAndMouse::SetFocus,
+            Controls::{EM_GETSEL, EM_SETSEL},
+            Input::KeyboardAndMouse::{GetFocus, SetFocus},
             WindowsAndMessaging::*,
         },
     };
@@ -37,14 +37,20 @@ fn main() {
                 SetForegroundWindow(h);
                 let edit = GetDlgItem(h, EDIT);
                 SetFocus(edit);
-                SendMessageW(edit, EM_SETSEL, 0, -1);
+                SendMessageW(edit, EM_SETSEL, 0, if l == 0 { 0 } else { -1 });
                 FOCUS_GRANTED.set(GetForegroundWindow() == h && AllowSetForegroundWindow(w as u32) != 0);
                 return 0;
             }
             n if n == WM_APP + 2 => {
                 return CLICKS.get() as LRESULT | ((DEACTIVATIONS.get() as LRESULT) << 16);
             }
-            n if n == WM_APP + 3 => return isize::from(FOCUS_GRANTED.get()),
+            n if n == WM_APP + 3 => {
+                let edit = GetDlgItem(h, EDIT);
+                if !FOCUS_GRANTED.get() || GetForegroundWindow() != h || GetFocus() != edit {
+                    return 0;
+                }
+                return if SendMessageW(edit, EM_GETSEL, 0, 0) == 0 { 1 } else { 2 };
+            }
             WM_TIMER => {
                 DestroyWindow(h);
                 return 0;
