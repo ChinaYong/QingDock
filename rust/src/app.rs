@@ -991,6 +991,39 @@ unsafe extern "system" fn answer_url_smoke_dialog(owner: HWND, _: u32, _: usize,
     });
 }
 
+const OBJECT_PASTE_SMOKE_TIMER: usize = 929;
+
+#[derive(Clone, Copy)]
+struct ObjectPasteSmokeDialog {
+    choice: i32,
+    invalidate: bool,
+    replied: bool,
+}
+
+thread_local! {
+    static OBJECT_PASTE_SMOKE: Cell<Option<ObjectPasteSmokeDialog>> = const { Cell::new(None) };
+}
+
+unsafe extern "system" fn answer_object_paste_dialog(owner: HWND, _: u32, _: usize, _: u32) {
+    OBJECT_PASTE_SMOKE.with(|state| {
+        let Some(mut fixture) = state.get().filter(|f| !f.replied) else { return; };
+        let dialog = GetWindow(owner, GW_ENABLEDPOPUP);
+        if dialog.is_null() || dialog == owner || GetWindow(dialog, GW_OWNER) != owner
+            || get(dialog) != "example.panel-paste"
+        {
+            return;
+        }
+        let button = GetDlgItem(dialog, fixture.choice);
+        if button.is_null() { return; }
+        if fixture.invalidate {
+            SendMessageW(owner, WM_ACTIVATEAPP, 0, 0);
+        }
+        fixture.replied = PostMessageW(dialog, WM_COMMAND, fixture.choice as usize, button as isize) != 0;
+        if fixture.replied { KillTimer(owner, OBJECT_PASTE_SMOKE_TIMER); }
+        state.set(Some(fixture));
+    });
+}
+
 const MENU_SMOKE_TIMER: usize = 928;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4575,7 +4608,8 @@ impl App {
             }
             // Keep text-only paste in the native edit, including its undo behavior.
             if self.view == View::Pick && self.panel_input_visible && f == self.edit
-                && m.hwnd == self.edit && ctrl && !shift && !alt && key == b'V' as u16
+                && m.hwnd == self.edit && key == b'V' as u16 && !shift && !alt
+                && (ctrl || GetKeyState(VK_CONTROL as i32) < 0)
                 && queue_panel_object_paste(self.edit, self.h, m.lParam & (1 << 30) != 0)
             {
                 self.grouped_arrow_navigation = false;
@@ -6833,6 +6867,225 @@ impl App {
         responsive && asked_owner && escaped && rejected && first_clean && started && completed && replaced && undo && next_clean
     }
 
+    fn exercise_panel_object_paste(&mut self) -> bool {
+        use crate::slow_clipboard_fixture;
+        use serde_json::json;
+
+        if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+            || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        {
+            return true;
+        }
+
+        fn manual(app: &mut App) {
+            app.capture_done(Ok(String::new()));
+            app.open_manual_input();
+        }
+
+        fn dib_fixture() -> Vec<u8> {
+            let mut image = vec![0; 40 + 5 * 4 * 4];
+            image[..4].copy_from_slice(&40u32.to_le_bytes());
+            image[4..8].copy_from_slice(&5i32.to_le_bytes());
+            image[8..12].copy_from_slice(&4i32.to_le_bytes());
+            image[12..14].copy_from_slice(&1u16.to_le_bytes());
+            image[14..16].copy_from_slice(&32u16.to_le_bytes());
+            image
+        }
+
+        fn ctrl_v(app: &mut App) -> bool {
+            unsafe {
+                let mut saved = [0u8; 256];
+                if GetKeyboardState(saved.as_mut_ptr()) == 0 { return false; }
+                let mut modified = saved;
+                modified[VK_CONTROL as usize] = 0x80;
+                modified[VK_SHIFT as usize] = 0;
+                modified[VK_MENU as usize] = 0;
+                if SetKeyboardState(modified.as_ptr()) == 0 { return false; }
+                let message = MSG { hwnd: app.edit, message: WM_KEYDOWN, wParam: b'V' as usize,
+                    ..std::mem::zeroed() };
+                app.dispatch_native_message(&message);
+                SetKeyboardState(saved.as_ptr()) != 0
+            }
+        }
+
+        fn files_fixture(paths: &[&str]) -> Vec<u8> {
+            let mut data = vec![0; 20];
+            data[..4].copy_from_slice(&20u32.to_le_bytes());
+            data[16..20].copy_from_slice(&1u32.to_le_bytes());
+            for path in paths {
+                data.extend(path.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+            }
+            data.extend([0, 0]);
+            data
+        }
+
+        fn paste(app: &mut App, fixture: &mut slow_clipboard_fixture::Fixture) -> bool {
+            if !app.wait_paste_owner(fixture) { return false; }
+            send(app.edit, WM_PASTE, 0, 0);
+            app.pump_paste_test(800, |app| app.paste_busy)
+        }
+
+        fn reply(app: &mut App, choice: i32, invalidate: bool) -> Option<bool> {
+            OBJECT_PASTE_SMOKE.set(Some(ObjectPasteSmokeDialog { choice, invalidate, replied: false }));
+            let timer = unsafe { SetTimer(app.h, OBJECT_PASTE_SMOKE_TIMER, 20, Some(answer_object_paste_dialog)) };
+            let accepted = timer != 0 && app.activate().is_ok();
+            unsafe { KillTimer(app.h, OBJECT_PASTE_SMOKE_TIMER); }
+            let answered = OBJECT_PASTE_SMOKE.take().is_some_and(|fixture| fixture.replied);
+            answered.then_some(accepted)
+        }
+
+        fn probe(app: &mut App, report: &Path, expected: serde_json::Value) -> bool {
+            let Some(row) = app.items.iter().position(|(_, action)|
+                matches!(action, Action::Registered(m) if m.id == "example.panel-paste/probe"))
+            else { return false; };
+            app.select_row(row);
+            if report.exists() || reply(app, IDOK, false) != Some(true)
+                || !app.pump_paste_test(2200, |app| app.busy.is_none())
+            {
+                return false;
+            }
+            let received = std::fs::read(report).ok()
+                .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok());
+            let _ = std::fs::remove_file(report);
+            received == Some(expected)
+        }
+
+        let root = std::env::temp_dir().join(format!("QingDock-PanelPasteSmoke-{}", std::process::id()));
+        if std::fs::create_dir(&root).is_err() { return false; }
+        let config = std::mem::replace(&mut self.config, root.join("config.json"));
+        let exe = std::mem::replace(&mut self.exe, root.clone());
+        let registry = std::mem::take(&mut self.registry);
+        let auto_translate = self.settings.auto_translate;
+        self.settings.auto_translate = false;
+
+        let result = (|| -> Option<bool> {
+            let folder = root.join("plugins/panel-paste");
+            std::fs::create_dir_all(&folder).ok()?;
+            std::fs::copy(exe.join("examples/panel-input-probe.exe"), folder.join("probe.exe")).ok()?;
+            std::fs::write(folder.join("plugin.json"), r#"{
+                "ApiVersion":1,"Id":"example.panel-paste","Name":"Clipboard fixture","Version":"1",
+                "Actions":[{"Id":"probe","Title":"Object probe","Surfaces":["Launcher","Selection"],
+                    "Match":[{"Kind":"Image"},{"Kind":"Files"}],"Run":{"Kind":"Process","Path":"probe.exe"}}]
+            }"#).ok()?;
+            native::save_plugin_state(&root, r#"{"example.panel-paste":true}"#).ok()?;
+            self.refresh_registry();
+            let report = folder.join("received.json");
+
+            manual(self);
+            let mut text = slow_clipboard_fixture::start("文字 🦊").ok()??;
+            if !self.wait_paste_owner(&mut text) { return None; }
+            text.release();
+            set(self.edit, "a旧b");
+            send(self.edit, EM_SETSEL, 1, 2);
+            send(self.edit, WM_PASTE, 0, 0);
+            let replaced = get(self.edit) == "a文字 🦊b" && !self.paste_busy;
+            send(self.edit, WM_UNDO, 0, 0);
+            let text_kept_native = replaced && get(self.edit) == "a旧b" && text.finish();
+
+            let mut image = slow_clipboard_fixture::start_data(8, dib_fixture()).ok()??;
+            self.capture_done(Ok(String::new()));
+            if !self.wait_paste_owner(&mut image) { return None; }
+            send(self.edit, WM_PASTE, 0, 0);
+            self.pump_paste_test(25, |_| false);
+            let ordinary_panel_idle = !self.paste_busy && !image.requested()
+                && self.selection_object.kind() == InputKind::None;
+            self.open_manual_input();
+            let image_started = paste(self, &mut image);
+            image.release();
+            let image_ready = image_started && self.pump_paste_test(1500, |p| !p.paste_busy)
+                && get(self.title) == "已选中图片 · 5 × 4" && !self.panel_input_visible && image.finish();
+
+            let row = self.items.iter().position(|(_, action)|
+                matches!(action, Action::Registered(m) if m.id == "example.panel-paste/probe"))?;
+            self.select_row(row);
+            let cancelled = reply(self, IDCANCEL, false) == Some(true)
+                && self.busy.is_none() && !report.exists();
+            let stale_consent = reply(self, IDOK, true) == Some(false)
+                && self.busy.is_none() && !report.exists();
+            let image_received = probe(self, &report, json!({
+                "ApiVersion":1,"Action":"probe","Surface":"Selection","Text":"",
+                "Input":{"Kind":"Image","Width":5,"Height":4,"Format":"Dib"}
+            }));
+
+            // Exercise Ctrl+V separately from the native WM_PASTE DIB case.
+            let png_format = unsafe {
+                windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(wide("PNG").as_ptr())
+            };
+            let png = vec![
+                0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+                0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03,
+                0x08, 0x02, 0x00, 0x00, 0x00, 0x36, 0x88, 0x49, 0xd6, 0x00, 0x00, 0x00,
+                0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60, 0xc0, 0x02, 0x00,
+                0x00, 0x15, 0x00, 0x01, 0xaa, 0x65, 0x97, 0xc4, 0x00, 0x00, 0x00, 0x00,
+                0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+            ];
+            manual(self);
+            let mut png_owner = slow_clipboard_fixture::start_data(png_format, png).ok()??;
+            if !self.wait_paste_owner(&mut png_owner) { return None; }
+            let png_started = ctrl_v(self) && self.paste_busy;
+            png_owner.release();
+            let png_ready = png_started && self.pump_paste_test(1500, |p| !p.paste_busy)
+                && get(self.title) == "已选中图片 · 2 × 3" && png_owner.finish();
+            let png_received = probe(self, &report, json!({
+                "ApiVersion":1,"Action":"probe","Surface":"Selection","Text":"",
+                "Input":{"Kind":"Image","Width":2,"Height":3,"Format":"Png"}
+            }));
+
+            let paths = [r"C:\QingDock-fixture\资料 一.txt", r"C:\QingDock-fixture\图片.png"];
+            manual(self);
+            let mut files = slow_clipboard_fixture::start_data(15, files_fixture(&paths)).ok()??;
+            let files_started = paste(self, &mut files);
+            files.release();
+            let files_ready = files_started && self.pump_paste_test(1500, |p| !p.paste_busy)
+                && get(self.title) == "已选中 2 个文件" && get(self.edit).is_empty()
+                && files.finish();
+            let files_received = probe(self, &report, json!({
+                "ApiVersion":1,"Action":"probe","Surface":"Selection","Text":"",
+                "Input":{"Kind":"FileList","Paths":paths}
+            }));
+
+            let mut stale = [false; 3];
+            for (case, ignored) in stale.iter_mut().enumerate() {
+                manual(self);
+                let mut fixture = slow_clipboard_fixture::start_data(8, dib_fixture()).ok()??;
+                let started = paste(self, &mut fixture);
+                let expected = if case == 0 {
+                    set(self.edit, "继续输入");
+                    "继续输入"
+                } else {
+                    if case == 1 {
+                        unsafe { SetFocus(self.more); SetFocus(self.edit); }
+                    } else {
+                        self.dismiss();
+                        self.switch(View::Home);
+                        manual(self);
+                    }
+                    ""
+                };
+                fixture.release();
+                *ignored = started && self.pump_paste_test(1700, |p| !p.paste_busy)
+                    && self.panel_input_visible && self.selection_object.kind() == InputKind::None
+                    && get(self.edit) == expected && self.busy.is_none()
+                    && !report.exists() && fixture.finish();
+            }
+
+            Self::record_smoke(format_args!(
+                "panel object paste: native_text_undo={text_kept_native} ordinary_idle={ordinary_panel_idle} image_ready={image_ready} image_stdin={image_received} png_ctrl_v={png_ready} png_stdin={png_received} files_ready={files_ready} files_stdin={files_received} cancel_no_launch={cancelled} stale_consent_no_launch={stale_consent} stale_edit_focus_session={stale:?}"
+            ));
+            Some(text_kept_native && ordinary_panel_idle && image_ready && image_received
+                && png_ready && png_received && files_ready && files_received && cancelled && stale_consent && stale.iter().all(|ok| *ok))
+        })().unwrap_or(false);
+
+        self.settings.auto_translate = auto_translate;
+        self.config = config;
+        self.exe = exe;
+        self.registry = registry;
+        self.switch(View::Home);
+        let _ = std::fs::remove_dir_all(root);
+        result
+    }
+
     fn exercise_native_object_copy(&mut self) -> bool {
         if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
             || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
@@ -7617,6 +7870,7 @@ impl App {
         let side_button = self.exercise_side_button_selection();
         let first_outside_click = self.exercise_cross_process_outside_click();
         let async_paste = self.exercise_delayed_launcher_paste();
+        let panel_object_paste = self.exercise_panel_object_paste();
         let object_copy = self.exercise_native_object_copy();
         set(self.search, "rw 测试");
         self.rebuild();
@@ -7660,7 +7914,7 @@ impl App {
         let command = self.exercise_command_workflow().unwrap_or(false);
         Self::record_smoke(format_args!("legacy: ai={ai}, recovery={recovery}, transcript={transcript}, command={command}"));
         let reopen = Self::exercise_reopen_workflow();
-        navigation && launcher && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && first_outside_click && async_paste && object_copy && basics && search_name && settings && settings_theme && config_conflict && ai && recovery && reading_position && transcript && command && reopen
+        navigation && launcher && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && first_outside_click && async_paste && panel_object_paste && object_copy && basics && search_name && settings && settings_theme && config_conflict && ai && recovery && reading_position && transcript && command && reopen
     }
 }
 impl Drop for App {
