@@ -5796,6 +5796,7 @@ impl App {
                     let trigger = (edit_rect.left + 31, edit_rect.bottom + 27);
                     let selected = a_focused && mouse::smoke_hold_at(self.h, a, Some(trigger)).is_ok_and(|_hold| {
                         self.pump_mouse_fixture(2500) && self.selection_input == TEXT
+                            && self.pick_is_passive() && GetForegroundWindow() == a
                     });
                     let anchored = usize::BITS != 64 || have_geometry && selected && {
                         let mut frame: RECT = std::mem::zeroed();
@@ -5819,16 +5820,7 @@ impl App {
                                 matches
                             })
                     };
-                    let dismiss_returns = selected && if GetForegroundWindow() == self.h {
-                        let mut escape: MSG = std::mem::zeroed();
-                        escape.hwnd = self.list;
-                        escape.message = WM_KEYDOWN;
-                        escape.wParam = VK_ESCAPE as usize;
-                        self.dispatch_native_message(&escape);
-                        IsWindowVisible(self.h) == 0 && GetForegroundWindow() == a
-                    } else {
-                        // Nonactivating display already leaves the original
-                        // window in front. Explicit hide must leave that alone.
+                    let dismiss_returns = selected && {
                         self.dismiss_and_return();
                         IsWindowVisible(self.h) == 0 && GetForegroundWindow() == a
                     };
@@ -5844,6 +5836,27 @@ impl App {
                         self.dismiss_and_return();
                         GetForegroundWindow() == a && IsWindowVisible(self.h) == 0
                     };
+                    self.dismiss();
+                    self.switch(View::Home);
+                    let keyboard_focus = foreground(a, a_edit, true) && {
+                        self.capture();
+                        self.pump_mouse_fixture(2500) && !self.pick_is_passive()
+                            && self.selection_input == TEXT && GetForegroundWindow() == self.h
+                    };
+                    let keyboard_returns = keyboard_focus && {
+                        self.dismiss_and_return();
+                        IsWindowVisible(self.h) == 0 && GetForegroundWindow() == a
+                    };
+                    self.dismiss();
+                    self.switch(View::Home);
+                    let manual_focus = foreground(b, b_edit, false)
+                        && mouse::smoke_hold(self.h, b).is_ok_and(|_hold| self.pump_mouse_fixture(2500))
+                        && self.pick_is_passive() && IsWindowVisible(self.nav[1]) != 0 && {
+                            send(self.h, WM_COMMAND, NAV_PICK_INPUT as usize, self.nav[1] as LPARAM);
+                            self.pump_paste_test(400, |app| app.panel_input_visible)
+                                && !self.pick_is_passive() && GetForegroundWindow() == self.h
+                                && GetFocus() == self.edit && get(self.edit).is_empty()
+                        };
                     self.dismiss();
                     self.switch(View::Home);
                     let stale = foreground(a, a_edit, true) && mouse::smoke_hold(self.h, a).is_ok_and(|_hold| {
@@ -5880,10 +5893,12 @@ impl App {
                         "late selection after returning to search: text={late_text} files={late_files}"
                     ));
                     Self::record_smoke(format_args!(
-                        "side-button native pump: sourceA={a_focused} sourceB={b_focused} selected={selected} at_trigger={anchored} empty={empty} stale_rejected={stale} escape_returns={dismiss_returns} main_reopens_home={launcher_home} no_focus_steal={no_steal} busy_safe_fallback={busy_safe_fallback}"
+                        "side-button native pump: sourceA={a_focused} sourceB={b_focused} selected={selected} at_trigger={anchored} empty={empty} stale_rejected={stale} escape_returns={dismiss_returns} main_reopens_home={launcher_home} no_focus_steal={no_steal} keyboard_focus={keyboard_focus} keyboard_returns={keyboard_returns} explicit_manual_focus={manual_focus} busy_safe_fallback={busy_safe_fallback}"
                     ));
                     DestroyWindow(b);
-                    selected && anchored && empty && stale && dismiss_returns && launcher_home && no_steal && busy_safe_fallback && gesture_only && late_text && late_files && outside_click
+                    selected && anchored && empty && stale && dismiss_returns && launcher_home && no_steal
+                        && keyboard_returns && manual_focus && busy_safe_fallback && gesture_only
+                        && late_text && late_files && outside_click
                 } else {
                     false
                 };
@@ -5896,6 +5911,145 @@ impl App {
         self.settings.auto_translate = saved;
         self.reveal();
         result
+    }
+
+    fn exercise_cross_process_outside_click(&mut self) -> bool {
+        if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+            || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        {
+            return true;
+        }
+        use std::{process::Command, time::Instant};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+            MOUSEINPUT, VK_LBUTTON, VK_RBUTTON,
+        };
+
+        fn request(source: HWND, message: u32, value: usize) -> Option<usize> {
+            let mut result = 0;
+            let sent = unsafe { SendMessageTimeoutW(source, message, value, 0,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK, 250, &mut result) };
+            (sent != 0).then_some(result)
+        }
+
+        fn mouse_input(flags: u32) -> INPUT {
+            INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT {
+                dwFlags: flags, ..MOUSEINPUT::default()
+            } } }
+        }
+
+        let Ok(exe) = std::env::current_exe().map(|exe| exe.with_file_name("examples/panel-source.exe"))
+            else { return false; };
+        let host_pid = std::process::id();
+        let title = format!("QingDock outside-click fixture {host_pid}");
+        self.switch(View::Home);
+        self.reveal();
+        let mut child = match Command::new(exe).arg(&title).spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                Self::record_smoke(format_args!("mouse outside-click: fixture launch failed: {error}"));
+                return false;
+            }
+        };
+        let class = wide("QingDockOutsideClickFixture");
+        let title = wide(&title);
+        let saved_translation = self.settings.auto_translate;
+        self.settings.auto_translate = false;
+        let mut original_cursor = POINT::default();
+        let mut moved_cursor = false;
+        let mut hook_installed = false;
+        let result = (|| -> Result<(), &'static str> {
+            let mut source = null_mut();
+            let belongs_to_fixture = |window: HWND| unsafe {
+                let mut pid = 0;
+                GetWindowThreadProcessId(window, &mut pid) != 0 && pid == child.id()
+            };
+            if !self.pump_paste_test(2200, |_| unsafe {
+                source = FindWindowW(class.as_ptr(), title.as_ptr());
+                belongs_to_fixture(source) && IsWindowVisible(source) != 0
+            }) {
+                return Err("fixture window unavailable");
+            }
+            // Explicitly grant foreground rights in both directions so the smoke
+            // does not depend on Windows declining the old attempt to activate.
+            unsafe { AllowSetForegroundWindow(child.id()); }
+            if unsafe { PostMessageW(source, WM_APP + 1, host_pid as usize, 0) } == 0
+                || !self.pump_paste_test(650, |_| unsafe { GetForegroundWindow() == source })
+                || request(source, WM_APP + 3, 0) != Some(1)
+            {
+                return Err("fixture did not obtain foreground and grant activation rights");
+            }
+            let before = request(source, WM_APP + 2, 0).ok_or("counter unavailable")?;
+            let button = unsafe { GetDlgItem(source, 2) };
+            let mut bounds = RECT::default();
+            if !belongs_to_fixture(button) || unsafe { GetWindowRect(button, &mut bounds) } == 0 {
+                return Err("fixture button unavailable");
+            }
+            let click = POINT { x: (bounds.left + bounds.right) / 2, y: (bounds.top + bounds.bottom) / 2 };
+            // Real hold timer and capture dispatch, without a physical XButton.
+            // The single production hook sees the subsequent primary click.
+            mouse::configure(self.h, "Back", 230, false)?;
+            hook_installed = true;
+            let hold = mouse::smoke_hold_at(self.h, source, Some((bounds.right + 26, bounds.top)))?;
+            let visible = self.pump_mouse_fixture(2200);
+            drop(hold);
+            if !visible || !self.pick_is_passive()
+                || self.selection_input != "QingDock fixture selection 42"
+                || unsafe { GetForegroundWindow() } != source || request(source, WM_APP + 2, 0) != Some(before)
+            {
+                return Err("mouse capture was unavailable or changed source focus");
+            }
+
+            let over_fixture = || unsafe {
+                GetForegroundWindow() == source && belongs_to_fixture(button)
+                    && WindowFromPoint(click) == button
+            };
+            if !over_fixture() || unsafe {
+                GetSystemMetrics(SM_SWAPBUTTON) != 0 || GetAsyncKeyState(VK_LBUTTON as i32) < 0
+                    || GetAsyncKeyState(VK_RBUTTON as i32) < 0 || GetCursorPos(&mut original_cursor) == 0
+            } {
+                return Err("unsafe fixture click geometry or input state");
+            }
+            moved_cursor = unsafe { SetCursorPos(click.x, click.y) } != 0;
+            let mut current = POINT::default();
+            if !moved_cursor || unsafe { GetCursorPos(&mut current) } == 0
+                || (current.x, current.y) != (click.x, click.y) || !over_fixture()
+            {
+                return Err("cursor did not reach the owned fixture button");
+            }
+
+            let input = [mouse_input(MOUSEEVENTF_LEFTDOWN), mouse_input(MOUSEEVENTF_LEFTUP)];
+            let started = Instant::now();
+            let count = unsafe { SendInput(2, input.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
+            if count == 1 {
+                unsafe { SendInput(1, &input[1], std::mem::size_of::<INPUT>() as i32); }
+            }
+            if count != 2 { return Err("fixture SendInput rejected"); }
+            let hidden = self.pump_paste_test(700, |app| unsafe { IsWindowVisible(app.h) == 0 });
+            let elapsed = started.elapsed().as_millis();
+            // Drain a brief dwell to detect a duplicate real button notification.
+            self.pump_paste_test(100, |_| false);
+            let after = request(source, WM_APP + 2, 0);
+            let kept_focus = unsafe { GetForegroundWindow() } == source;
+            let once = before as u16 == 0 && after == Some(before + 1);
+            Self::record_smoke(format_args!(
+                "mouse outside-click: cross_process=true hidden={hidden} source_foreground={kept_focus} exactly_one_and_no_deactivation={once} dismiss_ms={elapsed} before={before} after={after:?}"
+            ));
+            if hidden && kept_focus && once { Ok(()) } else { Err("original click or dismissal missing") }
+        })();
+        if let Err(reason) = result {
+            Self::record_smoke(format_args!("mouse outside-click: {reason}"));
+        }
+        self.dismiss();
+        if hook_installed { mouse::uninstall(); }
+        if moved_cursor { unsafe { SetCursorPos(original_cursor.x, original_cursor.y); } }
+        self.settings.auto_translate = saved_translation;
+        let _ = child.kill();
+        let _ = child.wait();
+        self.switch(View::Home);
+        self.reveal();
+        result.is_ok()
     }
 
     fn pump_paste_test(&mut self, max_ms: u64, mut done: impl FnMut(&Self) -> bool) -> bool {
@@ -6365,6 +6519,7 @@ impl App {
         let url_candidates = self.exercise_url_candidates();
         let translation_completion = self.exercise_translation_completion();
         let side_button = self.exercise_side_button_selection();
+        let first_outside_click = self.exercise_cross_process_outside_click();
         let async_paste = self.exercise_delayed_launcher_paste();
         let object_copy = self.exercise_native_object_copy();
         set(self.search, "rw 测试");
@@ -6409,7 +6564,7 @@ impl App {
         let command = self.exercise_command_workflow().unwrap_or(false);
         Self::record_smoke(format_args!("legacy: ai={ai}, recovery={recovery}, transcript={transcript}, command={command}"));
         let reopen = Self::exercise_reopen_workflow();
-        navigation && launcher && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && async_paste && object_copy && basics && search_name && settings && settings_theme && config_conflict && ai && recovery && reading_position && transcript && command && reopen
+        navigation && launcher && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && first_outside_click && async_paste && object_copy && basics && search_name && settings && settings_theme && config_conflict && ai && recovery && reading_position && transcript && command && reopen
     }
 }
 impl Drop for App {
