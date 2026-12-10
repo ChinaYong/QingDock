@@ -24,6 +24,7 @@ pub struct Sample {
     pub at: Instant,
     pub input: Input,
     pub motion: Option<(Instant, i32)>,
+    pub offset_after: Option<i32>,
     pub painted: Option<Instant>,
     pub superseded: bool,
 }
@@ -48,12 +49,16 @@ pub fn content_top(h: HWND) -> Option<i32> {
 }
 
 impl Trace {
-    fn input(&mut self, input: Input, at: Instant) {
+    fn input(&mut self, input: Input, at: Instant) -> Option<usize> {
         if self.samples.len() == CAPACITY {
             self.dropped += 1;
-            return;
+            return None;
         }
-        self.samples.push(Sample { at, input, motion: None, painted: None, superseded: false });
+        let index = self.samples.len();
+        self.samples.push(Sample {
+            at, input, motion: None, offset_after: None, painted: None, superseded: false,
+        });
+        Some(index)
     }
 
     fn offset(&mut self, offset: i32, at: Instant) {
@@ -111,7 +116,7 @@ pub fn icons_finish(start: Instant) {
     });
 }
 
-fn sample_offset(h: HWND) -> Option<usize> {
+fn sample_offset(h: HWND) -> Option<(i32, Option<usize>)> {
     // One native item rectangle also works for clipped and offscreen row zero.
     let offset = content_top(h)?;
     let at = Instant::now();
@@ -119,7 +124,7 @@ fn sample_offset(h: HWND) -> Option<usize> {
         let mut state = slot.borrow_mut();
         let trace = state.as_mut()?;
         trace.offset(offset, at);
-        trace.pending_paint
+        Some((offset, trace.pending_paint))
     })
 }
 
@@ -144,20 +149,22 @@ unsafe extern "system" fn observe(
     };
     if let Some(input) = input {
         let at = Instant::now();
-        TRACE.with(|slot| {
-            if let Some(trace) = slot.borrow_mut().as_mut() {
-                trace.input(input, at);
-            }
-        });
+        let index = TRACE.with(|slot| slot.borrow_mut().as_mut()?.input(input, at));
         let result = DefSubclassProc(h, msg, w, l);
-        sample_offset(h);
+        if let (Some(index), Some((offset, _))) = (index, sample_offset(h)) {
+            TRACE.with(|slot| {
+                if let Some(sample) = slot.borrow_mut().as_mut().and_then(|trace| trace.samples.get_mut(index)) {
+                    sample.offset_after = Some(offset);
+                }
+            });
+        }
         return result;
     }
 
     // A native scroll may paint within its own dispatch. Read geometry before
     // the actual paint, without forcing an invalidation or calling UpdateWindow.
     if msg == WM_PAINT && GetUpdateRect(h, null_mut(), 0) != 0 {
-        let pending = sample_offset(h);
+        let pending = sample_offset(h).and_then(|(_, pending)| pending);
         let result = DefSubclassProc(h, msg, w, l);
         let end = Instant::now();
         if let Some(pending) = pending {

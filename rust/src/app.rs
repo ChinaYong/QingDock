@@ -7371,20 +7371,14 @@ impl App {
         sent && followed && no_release_jump && selection_stable
     }
 
-    fn exercise_scroll_wheel(
-        &mut self, layout: ResultLayout, phase: &str, phase_index: usize, cached_start: usize,
-    ) -> bool {
-        use crate::scroll_smoke::{self, Input as ScrollInput};
+    fn capture_scroll_wheel(
+        &mut self, tag_base: usize, deltas: Vec<i16>,
+    ) -> Option<(crate::scroll_smoke::Trace, Vec<(usize, std::time::Instant)>)> {
+        use crate::scroll_smoke;
         use std::time::{Duration, Instant};
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
             SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT, MOUSEEVENTF_WHEEL,
         };
-
-        fn summary(values: &mut [u128]) -> Option<(u128, u128, u128)> {
-            if values.is_empty() { return None; }
-            values.sort_unstable();
-            Some((values[(values.len() - 1) / 2], values[(values.len() * 95).div_ceil(100) - 1], *values.last()?))
-        }
 
         let h = self.results.hwnd();
         let mut previous = POINT { x: 0, y: 0 };
@@ -7393,28 +7387,19 @@ impl App {
             GetForegroundWindow() != self.h || GetCursorPos(&mut previous) == 0
                 || GetWindowRect(h, &mut rect) == 0
         } {
-            return false;
+            return None;
         }
         let point = POINT { x: rect.left + 5, y: (rect.top + rect.bottom) / 2 };
-        let selected = self.results.selected();
-        let origin = self.results.first_visible();
         let owner = self.h as usize;
-        let case = phase_index + 3 * usize::from(layout == ResultLayout::Grouped);
-        let tag_base = scroll_smoke::WHEEL_TAG | (case << 8);
-        let focus = unsafe { GetFocus() };
-        unsafe { SetFocus(h); }
-        if unsafe { GetFocus() } != h || !scroll_smoke::start(h) {
-            unsafe { SetFocus(focus); }
-            return false;
-        }
+        if !scroll_smoke::start(h) { return None; }
         let worker = thread::spawn(move || {
-            let mut sent = Vec::with_capacity(20);
+            let mut sent = Vec::with_capacity(deltas.len());
             if unsafe { GetForegroundWindow() as usize } != owner
                 || unsafe { SetCursorPos(point.x, point.y) } == 0
             {
                 return sent;
             }
-            for index in 1..=20 {
+            for (index, delta) in deltas.into_iter().enumerate() {
                 let mut current = POINT { x: 0, y: 0 };
                 if unsafe { GetForegroundWindow() as usize } != owner
                     || unsafe { GetCursorPos(&mut current) == 0
@@ -7422,8 +7407,7 @@ impl App {
                 {
                     break;
                 }
-                let tag = tag_base | index;
-                let delta = if index <= 10 { -120i32 } else { 120 };
+                let tag = tag_base | (index + 1);
                 let input = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 {
                     mi: MOUSEINPUT { mouseData: delta as u32, dwFlags: MOUSEEVENTF_WHEEL,
                         dwExtraInfo: tag, ..unsafe { std::mem::zeroed() } },
@@ -7440,10 +7424,36 @@ impl App {
         self.pump_scroll_smoke(100, || false);
         let trace = scroll_smoke::finish(h);
         unsafe { SetCursorPos(previous.x, previous.y); }
+        trace.filter(|_| finished).map(|trace| (trace, sent))
+    }
+
+    fn exercise_scroll_wheel(
+        &mut self, layout: ResultLayout, phase: &str, phase_index: usize, cached_start: usize,
+    ) -> bool {
+        use crate::scroll_smoke::{self, Input as ScrollInput};
+
+        fn summary(values: &mut [u128]) -> Option<(u128, u128, u128)> {
+            if values.is_empty() { return None; }
+            values.sort_unstable();
+            Some((values[(values.len() - 1) / 2], values[(values.len() * 95).div_ceil(100) - 1], *values.last()?))
+        }
+
+        let h = self.results.hwnd();
+        let origin = self.results.first_visible();
+        let selected = self.results.selected();
+        let case = phase_index + 3 * usize::from(layout == ResultLayout::Grouped);
+        let tag_base = scroll_smoke::WHEEL_TAG | (case << 8);
+        let deltas = [-120; 10].into_iter().chain([120; 10]).collect();
+        let focus = unsafe { GetFocus() };
+        if unsafe { GetForegroundWindow() } != self.h { return false; }
+        unsafe { SetFocus(h); }
+        let captured = (unsafe { GetFocus() } == h)
+            .then(|| self.capture_scroll_wheel(tag_base, deltas))
+            .flatten();
         if unsafe { GetForegroundWindow() } == self.h {
             unsafe { SetFocus(focus); }
         }
-        let Some(trace) = trace else { return false; };
+        let Some((trace, sent)) = captured else { return false; };
 
         let mut dispatch = Vec::new();
         let mut motion = Vec::new();
@@ -7500,8 +7510,85 @@ impl App {
         Self::record_smoke(format_args!(
             "queued wheel pairs: layout={layout:?} phase={phase} input_motion_us_paint_us_icon_overlap={wheel_pairs:?}"
         ));
-        finished && sent.len() == 20 && !tags.is_empty() && down > 0 && up > 0
+        sent.len() == 20 && !tags.is_empty() && down > 0 && up > 0
             && wrong_direction == 0 && returned && stable
+    }
+
+    fn exercise_fractional_wheel(&mut self, layout: ResultLayout) -> bool {
+        use crate::scroll_smoke::{self, Input as ScrollInput};
+
+        let h = self.results.hwnd();
+        let focus = unsafe { GetFocus() };
+        let mut covered = true;
+        for (direction, delta) in [-120i16, 120].into_iter().enumerate() {
+            let mut outcomes = [None; 2];
+            for (variant, outcome) in outcomes.iter_mut().enumerate() {
+                // Reveal from the top each time, without changing focus or settings.
+                self.results.reveal_row(0);
+                self.select_row(40);
+                let start_row = self.results.first_visible();
+                let case = 8 + 4 * usize::from(layout == ResultLayout::Grouped) + 2 * direction + variant;
+                let tag_base = scroll_smoke::WHEEL_TAG | (case << 8);
+                let (portion, portions) = if variant == 0 { (delta, 1) } else { (delta / 4, 4) };
+                let deltas: Vec<_> = [portion, -portion].into_iter()
+                    .flat_map(|step| std::iter::repeat_n(step, portions)).collect();
+                let Some((trace, sent)) = self.capture_scroll_wheel(tag_base, deltas.clone()) else {
+                    Self::record_smoke(format_args!("fractional wheel: layout={layout:?} delta={delta} portions={portions} capture_failed=true"));
+                    covered = false;
+                    continue;
+                };
+
+                let mut offsets = vec![None; deltas.len()];
+                let mut next = 0;
+                let mut unpaired_received = 0;
+                for sample in &trace.samples {
+                    let ScrollInput::Wheel { tag, delta } = sample.input else { continue; };
+                    let Some(index) = sent.iter().position(|(id, _)| *id == tag) else {
+                        unpaired_received += 1;
+                        continue;
+                    };
+                    if index != next || deltas.get(index) != Some(&delta) {
+                        unpaired_received += 1;
+                        continue;
+                    }
+                    offsets[index] = sample.offset_after.map(|offset| (offset, sample.motion.is_some()));
+                    next += 1;
+                }
+                let paired = next;
+                let still = offsets.iter().flatten().filter(|(_, moved)| !moved).count();
+                let missing_geometry = paired.saturating_sub(offsets.iter().flatten().count());
+                let outward = offsets[portions - 1].map(|(offset, _)| offset);
+                let reversed = scroll_smoke::content_top(h);
+                let stable = self.results.selected() == 40
+                    && unsafe { GetFocus() == focus && GetForegroundWindow() == self.h };
+                let valid = (10..=60).contains(&start_row) && trace.dropped == 0
+                    && sent.len() == deltas.len() && paired == sent.len() && unpaired_received == 0
+                    && missing_geometry == 0 && stable && reversed.is_some();
+                covered &= valid;
+                if valid {
+                    *outcome = outward.zip(reversed).map(|(out, back)| (start_row, trace.origin, out, back));
+                }
+                Self::record_smoke(format_args!(
+                    "fractional wheel: layout={layout:?} delta={delta} portions={portions} start_row={start_row} origin={} sent={} paired={paired} unpaired_sent={} unpaired_received={unpaired_received} no_motion={still} missing_geometry={missing_geometry} outward={outward:?} reversed={reversed:?} selection_and_focus_stable={stable} offsets_moved={offsets:?}",
+                    trace.origin, sent.len(), sent.len().saturating_sub(paired),
+                ));
+            }
+            let comparable = matches!(outcomes, [Some((row_a, start_a, _, _)), Some((row_b, start_b, _, _))]
+                if row_a == row_b && start_a == start_b);
+            let (equal_outward, equal_reversal) = if let [Some((_, _, out_a, back_a)), Some((_, _, out_b, back_b))] = outcomes {
+                (comparable.then_some(out_a == out_b), comparable.then_some(back_a == back_b))
+            } else {
+                (None, None)
+            };
+            // Native controls may quantize or accumulate fractional deltas
+            // differently. Keep measured differences visible without equating
+            // a platform-dependent displacement with missing input coverage.
+            Self::record_smoke(format_args!(
+                "fractional wheel comparison: layout={layout:?} delta={delta} same_start={comparable} equal_outward={equal_outward:?} equal_reversal={equal_reversal:?} row_start_out_back={outcomes:?}"
+            ));
+            covered &= comparable;
+        }
+        covered
     }
 
     fn exercise_scroll_response(&mut self) -> bool {
@@ -7566,6 +7653,7 @@ impl App {
                 ));
                 self.select_row(0);
                 let thumb = self.exercise_scrollbar_drag(layout);
+                let fractional = self.exercise_fractional_wheel(layout);
                 // Keyboard paging starts in the search Edit and retains its
                 // caret and focus. Page movement cannot launch any result.
                 send(self.search, EM_SETSEL, 4, 4);
@@ -7582,7 +7670,7 @@ impl App {
                 Self::record_smoke(format_args!(
                     "native keyboard page: layout={layout:?} down={down_key} jumped={jumped} up={up_key} returned={round_trip} caret_unchanged={unchanged}"
                 ));
-                all &= moved && page_down && page_up && scroll_selection && thumb
+                all &= moved && page_down && page_up && scroll_selection && thumb && fractional
                     && down_key && jumped > 1 && up_key && round_trip && unchanged;
             }
             // Same installed path, distinct queries: a real row must retain
