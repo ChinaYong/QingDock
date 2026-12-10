@@ -97,6 +97,8 @@ const SIDE_TEST_RECEIVED: &str = "已收到长按，未读选区或剪贴板。"
 const SIDE_TEST_TIMEOUT: &str = "未收到长按。请检查侧键、长按时长和按键冲突。";
 const SIDE_TEST_CANCELED: &str = "已取消侧键测试。";
 const OUTPUT_FRAME_MS: u32 = 33;
+const CLIPBOARD_READING: &str = "正在读取剪贴板…";
+const PANEL_MANUAL_PASTE_HINT: &str = "可输入文字，或按 Ctrl+V 粘贴图片、文件。不会自动翻译。";
 // Bound in-memory conversation growth without silently discarding a transcript.
 const MAX_TRANSCRIPT_BEFORE_SEND: usize = 500_000;
 const SS_NOPREFIX_CODE: u32 = 0x0080;
@@ -858,6 +860,7 @@ struct App {
     object_copy_busy: bool,
     local_reveal_busy: bool,
     paste_target: Option<PasteTarget>,
+    panel_paste_notice: Cell<Option<u64>>,
     selection_object: HostInput,
     tooltip: HWND,
     _tooltip_text: Vec<Vec<u16>>,
@@ -873,7 +876,7 @@ struct App {
     panel_input_visible: bool,
     selection_input: String,
     selection_error: Option<String>,
-    selection_folders: usize,
+    selection_folders: Option<usize>,
     translation: String,
     log: String,
     conv: Conversation,
@@ -1299,6 +1302,7 @@ impl App {
             object_copy_busy: false,
             local_reveal_busy: false,
             paste_target: None,
+            panel_paste_notice: Cell::new(None),
             selection_object: HostInput::None,
             tooltip,
             _tooltip_text: tooltip_text,
@@ -1314,7 +1318,7 @@ impl App {
             panel_input_visible: false,
             selection_input: String::new(),
             selection_error: None,
-            selection_folders: 0,
+            selection_folders: None,
             translation: String::new(),
             log: String::new(),
             conv: Conversation::default(),
@@ -1364,7 +1368,17 @@ impl App {
     }
 
     fn status(&self, s: &str) {
+        self.panel_paste_notice.set(None);
         set(self.status, s);
+    }
+
+    fn clear_panel_paste_notice(&self) {
+        if self.panel_paste_notice.take() == Some(self.pick_session)
+            && self.view == View::Pick && self.panel_input_visible
+            && unsafe { IsWindowVisible(self.h) } != 0
+        {
+            self.status(PANEL_MANUAL_PASTE_HINT);
+        }
     }
     fn controls(&self) -> impl Iterator<Item = HWND> {
         [
@@ -1846,7 +1860,7 @@ impl App {
             self.refresh_pick();
         }
         unsafe { SetFocus(self.edit); }
-        self.status("可输入文字或粘贴图片、文件。不会自动翻译。");
+        self.status(PANEL_MANUAL_PASTE_HINT);
     }
     fn sync_pick_paste_edit(&self) {
         PICK_PASTE_EDIT.set((self.view == View::Pick)
@@ -2427,7 +2441,11 @@ impl App {
             self.paste_target = None;
             self.status("无法开始读取剪贴板。");
         } else {
-            self.status("正在读取剪贴板…");
+            self.status(CLIPBOARD_READING);
+            // Only the single in-flight panel read owns this status.
+            if panel {
+                self.panel_paste_notice.set(Some(self.pick_session));
+            }
         }
     }
 
@@ -2437,10 +2455,15 @@ impl App {
 
     fn finish_clipboard_paste(&mut self, result: Option<LauncherClipboard>) {
         self.paste_busy = false;
-        let Some(target) = self.paste_target.take() else { return; };
+        let Some(target) = self.paste_target.take() else {
+            self.clear_panel_paste_notice();
+            return;
+        };
         if let Some(request) = target.panel {
             if self.panel_paste_current(request) && target.editor.as_ref().is_some_and(|text| get(self.edit) == *text) {
                 self.finish_panel_paste(result);
+            } else {
+                self.clear_panel_paste_notice();
             }
             return;
         }
@@ -2481,7 +2504,7 @@ impl App {
                 self.selection_input.clear();
                 self.selection_error = None;
                 self.selection_object = input;
-                self.selection_folders = 0;
+                self.selection_folders = None;
                 self.queued_translation = None;
                 INPUT_EPOCH.with(InputEpoch::invalidate);
                 set(self.edit, "");
@@ -3368,7 +3391,7 @@ impl App {
         self.panel_input_visible = false;
         self.translation.clear();
         self.selection_object = object;
-        self.selection_folders = folders;
+        self.selection_folders = Some(folders);
         let (text, error) = match selection_panel::validate_captured_text(result) {
             Ok(text) => (text.unwrap_or_default(), None),
             Err(error) => (String::new(), Some(error)),
@@ -3399,7 +3422,7 @@ impl App {
         self.selection_error = None;
         self.selection_input = v;
         self.selection_object = HostInput::None;
-        self.selection_folders = 0;
+        self.selection_folders = None;
         self.queued_translation = None;
         if let Some(j) = &mut self.busy {
             if j.kind == Job::Translation {
@@ -6973,6 +6996,7 @@ impl App {
             let report = folder.join("received.json");
 
             manual(self);
+            let shortcut_shown = get(self.status).contains("Ctrl+V");
             let mut text = slow_clipboard_fixture::start("文字 🦊").ok()??;
             if !self.wait_paste_owner(&mut text) { return None; }
             text.release();
@@ -7032,48 +7056,70 @@ impl App {
                 "Input":{"Kind":"Image","Width":2,"Height":3,"Format":"Png"}
             }));
 
-            let paths = [r"C:\QingDock-fixture\资料 一.txt", r"C:\QingDock-fixture\图片.png"];
+            let paths = [r"C:\QingDock-fixture\资料 一.txt", r"\\qingdock-fixture.invalid\share\图片目录"];
             manual(self);
             let mut files = slow_clipboard_fixture::start_data(15, files_fixture(&paths)).ok()??;
             let files_started = paste(self, &mut files);
             files.release();
             let files_ready = files_started && self.pump_paste_test(1500, |p| !p.paste_busy)
-                && get(self.title) == "已选中 2 个文件" && get(self.edit).is_empty()
+                && get(self.title) == "已粘贴 2 项" && get(self.edit).is_empty()
                 && files.finish();
             let files_received = probe(self, &report, json!({
                 "ApiVersion":1,"Action":"probe","Surface":"Selection","Text":"",
                 "Input":{"Kind":"FileList","Paths":paths}
             }));
 
-            let mut stale = [false; 3];
+            let mut stale = [false; 6];
             for (case, ignored) in stale.iter_mut().enumerate() {
                 manual(self);
+                set(self.edit, "原有输入");
+                send(self.edit, EM_SETSEL, 0, 0);
                 let mut fixture = slow_clipboard_fixture::start_data(8, dib_fixture()).ok()??;
-                let started = paste(self, &mut fixture);
-                let expected = if case == 0 {
-                    set(self.edit, "继续输入");
-                    "继续输入"
-                } else {
-                    if case == 1 {
+                let started = paste(self, &mut fixture) && get(self.status) == CLIPBOARD_READING;
+                let mut expected_input = "原有输入";
+                let mut expected_status = PANEL_MANUAL_PASTE_HINT;
+                match case {
+                    0 => {
+                        expected_input = "继续输入";
+                        set(self.edit, expected_input);
+                    }
+                    1 => {
+                        send(self.edit, EM_SETSEL, 1, 3);
+                        if edit_selection(self.edit) != (1, 3) { return None; }
+                    }
+                    2 => {
+                        unsafe { SetFocus(self.more); }
+                        if unsafe { GetFocus() } != self.more { return None; }
+                    }
+                    3 => {
                         unsafe { SetFocus(self.more); SetFocus(self.edit); }
-                    } else {
+                        if unsafe { GetFocus() } != self.edit { return None; }
+                    }
+                    4 => {
+                        send(self.edit, EM_SETSEL, 2, 2);
+                        expected_status = "较新的面板提示";
+                        self.status(expected_status);
+                    }
+                    _ => {
                         self.dismiss();
                         self.switch(View::Home);
                         manual(self);
+                        expected_input = "";
+                        expected_status = "新会话提示";
+                        self.status(expected_status);
                     }
-                    ""
-                };
+                }
                 fixture.release();
                 *ignored = started && self.pump_paste_test(1700, |p| !p.paste_busy)
                     && self.panel_input_visible && self.selection_object.kind() == InputKind::None
-                    && get(self.edit) == expected && self.busy.is_none()
-                    && !report.exists() && fixture.finish();
+                    && get(self.edit) == expected_input && get(self.status) == expected_status
+                    && self.busy.is_none() && !report.exists() && fixture.finish();
             }
 
             Self::record_smoke(format_args!(
-                "panel object paste: native_text_undo={text_kept_native} ordinary_idle={ordinary_panel_idle} image_ready={image_ready} image_stdin={image_received} png_ctrl_v={png_ready} png_stdin={png_received} files_ready={files_ready} files_stdin={files_received} cancel_no_launch={cancelled} stale_consent_no_launch={stale_consent} stale_edit_focus_session={stale:?}"
+                "panel object paste: shortcut={shortcut_shown} native_text_undo={text_kept_native} ordinary_idle={ordinary_panel_idle} image_ready={image_ready} image_stdin={image_received} png_ctrl_v={png_ready} png_stdin={png_received} files_ready={files_ready} files_stdin={files_received} cancel_no_launch={cancelled} stale_consent_no_launch={stale_consent} stale_edit_selection_focus_focus_return_notice_session={stale:?}"
             ));
-            Some(text_kept_native && ordinary_panel_idle && image_ready && image_received
+            Some(shortcut_shown && text_kept_native && ordinary_panel_idle && image_ready && image_received
                 && png_ready && png_received && files_ready && files_received && cancelled && stale_consent && stale.iter().all(|ok| *ok))
         })().unwrap_or(false);
 
