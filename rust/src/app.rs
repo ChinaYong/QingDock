@@ -4394,12 +4394,12 @@ impl App {
     }
     fn shortcut_after_ime(&mut self, m: &MSG, check_ime: bool) -> bool {
         if matches!(m.message, WM_KEYUP | WM_SYSKEYUP) {
+            if self.suppress_context_keyup.is_none() { return false; }
             return SuppressedContextKeyup::consume_if_matching(
                 &mut self.suppress_context_keyup,
                 m.wParam as u16,
-                INPUT_EPOCH.with(InputEpoch::current),
                 self.view as u8,
-                unsafe { GetForegroundWindow() == self.h },
+                unsafe { GetForegroundWindow() == self.h && GetAncestor(m.hwnd, GA_ROOT) == self.h },
             );
         }
         if m.message != WM_KEYDOWN && !(m.message == WM_SYSKEYDOWN && m.wParam == VK_F10 as usize) {
@@ -4409,11 +4409,9 @@ impl App {
                     | WM_IME_COMPOSITION | WM_CHAR
             ) {
                 self.grouped_arrow_navigation = false;
-                self.suppress_context_keyup = None;
             }
             return false;
         }
-        self.suppress_context_keyup = None;
         let key = m.wParam as u16;
         unsafe {
             let f = GetFocus();
@@ -4478,12 +4476,9 @@ impl App {
                 && (f == self.active_results() || self.view == View::Home && f == self.search)
                 && (key == VK_APPS || key == VK_F10 && menu_shift) && !menu_ctrl && !menu_alt
             {
-                let epoch = INPUT_EPOCH.with(InputEpoch::current);
-                let view_tag = self.view as u8;
                 self.suppress_context_keyup = Some(SuppressedContextKeyup {
                     key,
-                    epoch,
-                    view_tag,
+                    view_tag: self.view as u8,
                 });
                 if m.lParam & (1 << 30) == 0 {
                     if let Err(e) = self.app_context(self.active_results(), -1) {
@@ -4679,7 +4674,17 @@ impl App {
             && matches!(message.message, mouse::CAPTURE | mouse::RESTORE | mouse::PANEL_PRESS | WORK_MSG | REOPEN_MSG | URL_COMMIT_MSG);
         let is_key_trigger = message.message == WM_KEYDOWN
             || (message.message == WM_SYSKEYDOWN && message.wParam == VK_F10 as usize);
-        let ime_active = if !private_selection && self.view != View::Settings && is_key_trigger {
+        let matching_menu_key = self.suppress_context_keyup
+            .is_some_and(|saved| saved.key == message.wParam as u16);
+        if matching_menu_key && is_key_trigger && message.lParam & (1 << 30) == 0 {
+            // The modal loop may have handled the old release itself. A
+            // fresh press of the same key starts a different key sequence.
+            self.suppress_context_keyup = None;
+        }
+        let matching_release = matching_menu_key && matches!(message.message, WM_KEYUP | WM_SYSKEYUP);
+        let ime_active = if !private_selection && self.view != View::Settings && matching_release {
+            self.ime_blocks_focus(unsafe { GetFocus() })
+        } else if !private_selection && self.view != View::Settings && is_key_trigger {
             let focus = unsafe { GetFocus() };
             let ctrl = unsafe {
                 GetAsyncKeyState(VK_CONTROL as i32) < 0 || GetKeyState(VK_CONTROL as i32) < 0
@@ -4698,7 +4703,7 @@ impl App {
             panel.preprocess(message)
         } else if ime_active {
             self.grouped_arrow_navigation = false;
-            self.suppress_context_keyup = None;
+            if matching_release { self.suppress_context_keyup = None; }
             false
         } else {
             self.shortcut_after_ime(message, false) || unsafe { IsDialogMessageW(self.h, message) != 0 }
@@ -7228,6 +7233,42 @@ impl App {
                 && selection_kept
                 && second_esc_hides;
         }
+
+        // Type between a native menu's Escape and the original menu-key
+        // release. This includes the Edit's EN_CHANGE and actual text rebuild.
+        self.reveal();
+        set(self.search, "MenuFixtur");
+        self.rebuild();
+        self.select_row(3);
+        send(self.search, EM_SETSEL, 10, 10);
+        let interleaved = run_with_menu_smoke(self, MenuSmokeMode::Escape, 400, |app| {
+            dispatch_key(app, app.search, WM_KEYDOWN, VK_APPS);
+        });
+        dispatch_key(self, self.search, WM_KEYDOWN, b'E' as u16);
+        let typed = self.pump_paste_test(250, |app| get(app.search).eq_ignore_ascii_case("MenuFixture"));
+        dispatch_key(self, self.search, WM_KEYUP, b'E' as u16);
+        let still_armed = self.suppress_context_keyup.is_some_and(|saved| saved.key == VK_APPS);
+        let release = run_with_menu_smoke(self, MenuSmokeMode::WatchdogOnly, 150, |app| {
+            dispatch_key(app, app.search, WM_KEYUP, VK_APPS);
+        });
+        let released_once = self.suppress_context_keyup.is_none() && !release.menu_seen && !release.watchdog;
+        let next = run_with_menu_smoke(self, MenuSmokeMode::Escape, 400, |app| {
+            dispatch_key(app, app.search, WM_KEYDOWN, VK_APPS);
+        });
+        let next_opens = next.menu_seen && next.acted && !next.watchdog;
+        let next_release = run_with_menu_smoke(self, MenuSmokeMode::WatchdogOnly, 150, |app| {
+            dispatch_key(app, app.search, WM_KEYUP, VK_APPS);
+        });
+        let first_escape_only_menu = unsafe { IsWindowVisible(self.h) != 0 };
+        dispatch_key(self, self.search, WM_KEYDOWN, VK_ESCAPE);
+        let second_escape_hides = unsafe { IsWindowVisible(self.h) == 0 };
+        Self::record_smoke(format_args!(
+            "keyboard app menu interleaved typing: typed={typed} original_release_still_armed={still_armed} original_release_once={released_once} next_menu_opens={next_opens} first_escape_only_menu={first_escape_only_menu} second_escape_hides={second_escape_hides}"
+        ));
+        layouts_ok &= interleaved.menu_seen && interleaved.acted && !interleaved.watchdog
+            && typed && still_armed && released_once && next_opens
+            && !next_release.menu_seen && !next_release.watchdog
+            && first_escape_only_menu && second_escape_hides;
 
         // Mouse right-click cancel must NOT move focus to search or rewrite search selection.
         self.settings.result_layout = ResultLayout::List;

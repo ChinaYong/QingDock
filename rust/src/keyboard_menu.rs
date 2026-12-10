@@ -106,37 +106,31 @@ pub fn needs_selection_restore(current: (u32, u32), saved: (u32, u32)) -> bool {
     current != saved
 }
 
-/// Binds duplicate-keyup suppression for `VK_APPS` / `Shift+F10` to the exact
-/// original key, input epoch, and view so unrelated keys, foreground changes,
-/// or view switches can never leave stale suppression behind.
+/// The release owed by a keyboard menu opened in the current launcher view.
+/// The host clears it when that view or foreground session ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SuppressedContextKeyup {
     pub key: u16,
-    pub epoch: u64,
     pub view_tag: u8,
 }
 
 impl SuppressedContextKeyup {
-    const VK_SHIFT: u16 = 0x10;
-    const VK_F10: u16 = 0x79;
-
     pub fn consume_if_matching(
         slot: &mut Option<Self>,
         key: u16,
-        epoch: u64,
         view_tag: u8,
-        still_foreground: bool,
+        still_owned_foreground: bool,
     ) -> bool {
-        let Some(saved) = *slot else {
+        let Some(saved) = *slot else { return false; };
+        if !still_owned_foreground || saved.view_tag != view_tag {
+            *slot = None;
             return false;
-        };
-        let same_session = still_foreground && saved.epoch == epoch && saved.view_tag == view_tag;
-        // Releasing Shift just before F10 in the same session keeps F10 armed.
-        if same_session && saved.key == Self::VK_F10 && key == Self::VK_SHIFT {
+        }
+        if saved.key != key {
             return false;
         }
         *slot = None;
-        same_session && saved.key == key
+        true
     }
 }
 
@@ -347,29 +341,23 @@ mod tests {
     }
 
     #[test]
-    fn suppressed_context_keyup_binds_to_key_and_session_without_residue() {
-        let mut slot = Some(SuppressedContextKeyup { key: 0x5D, epoch: 7, view_tag: 0 });
-        assert!(SuppressedContextKeyup::consume_if_matching(&mut slot, 0x5D, 7, 0, true));
-        assert_eq!(slot, None);
-
-        // Unrelated key clears slot without suppressing.
-        slot = Some(SuppressedContextKeyup { key: 0x5D, epoch: 7, view_tag: 0 });
-        assert!(!SuppressedContextKeyup::consume_if_matching(&mut slot, 0x41, 7, 0, true));
-        assert_eq!(slot, None);
-
-        // Foreground loss or session/view change invalidates and clears slot.
-        for (epoch, view, fg) in [(8, 0, true), (7, 1, true), (7, 0, false)] {
-            slot = Some(SuppressedContextKeyup { key: 0x5D, epoch: 7, view_tag: 0 });
-            assert!(!SuppressedContextKeyup::consume_if_matching(&mut slot, 0x5D, epoch, view, fg));
+    fn suppressed_context_keyup_survives_unrelated_releases_in_the_same_view() {
+        for original in [0x5D, 0x79] {
+            let mut slot = Some(SuppressedContextKeyup { key: original, view_tag: 0 });
+            for unrelated in [0x10, 0x41, 0x42] {
+                assert!(!SuppressedContextKeyup::consume_if_matching(&mut slot, unrelated, 0, true));
+                assert!(slot.is_some());
+            }
+            assert!(SuppressedContextKeyup::consume_if_matching(&mut slot, original, 0, true));
             assert_eq!(slot, None);
+            assert!(!SuppressedContextKeyup::consume_if_matching(&mut slot, original, 0, true));
         }
 
-        // Shift release before F10 release in the same session keeps F10 armed once.
-        slot = Some(SuppressedContextKeyup { key: 0x79, epoch: 7, view_tag: 0 });
-        assert!(!SuppressedContextKeyup::consume_if_matching(&mut slot, 0x10, 7, 0, true));
-        assert!(slot.is_some());
-        assert!(SuppressedContextKeyup::consume_if_matching(&mut slot, 0x79, 7, 0, true));
-        assert_eq!(slot, None);
+        for (view, foreground) in [(1, true), (0, false)] {
+            let mut slot = Some(SuppressedContextKeyup { key: 0x5D, view_tag: 0 });
+            assert!(!SuppressedContextKeyup::consume_if_matching(&mut slot, 0x41, view, foreground));
+            assert_eq!(slot, None);
+        }
     }
 
     #[test]
