@@ -39,6 +39,33 @@ fn check(value: i32, stage: &str) -> Res<()> {
         Ok(())
     }
 }
+pub(crate) fn http_failure(status: u32, wait_seconds: Option<u32>) -> String {
+    let hint = match status {
+        401 => "身份验证未通过，请检查 API 密钥。",
+        402 => "请求因额度或预算限制被拒绝，请检查账户额度和密钥上限。",
+        403 => "请求被拒绝，请检查模型访问权限或服务策略。",
+        429 => "请求过于频繁或已达用量限制，请稍后再试。",
+        503 => "服务暂时不可用，或当前没有可用的模型路由，请稍后再试。",
+        500..=599 => "模型服务暂时出错，请稍后再试。",
+        _ => "请求未成功，请检查服务地址、模型和配置。",
+    };
+    let mut message = format!("模型返回 HTTP {status}。{hint}");
+    if let Some(seconds) = wait_seconds.filter(|s| (1..=3600).contains(s) && matches!(status, 429 | 503)) {
+        message.push_str(&format!(" 服务建议等待约 {seconds} 秒。"));
+    }
+    message
+}
+
+fn retry_seconds(value: &[u16]) -> Option<u32> {
+    let text = String::from_utf16(value).ok()?;
+    let text = text.trim();
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // Interpret only a short numeric delay. Dates or out-of-range values are
+    // irrelevant to the generic message and are never surfaced as raw headers.
+    text.parse().ok().filter(|s| (1..=3600).contains(s))
+}
 struct Response<'a>(&'a Handle, &'a AtomicBool);
 impl Read for Response<'_> {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
@@ -199,7 +226,17 @@ fn ask_inner(
             "无法读取 HTTP 状态",
         )?;
         if !(200..300).contains(&status) {
-            return Err(format!("模型返回 HTTP {status}，请检查地址、模型或授权。"));
+            let wait_seconds = if matches!(status, 429 | 503) {
+                let name = wide("Retry-After");
+                let mut value = [0u16; 32];
+                let mut length = std::mem::size_of_val(&value) as u32;
+                if WinHttpQueryHeaders(req.0, WINHTTP_QUERY_CUSTOM, name.as_ptr(),
+                    value.as_mut_ptr().cast(), &mut length, null_mut()) != 0
+                {
+                    value.get(..(length / 2) as usize).and_then(retry_seconds)
+                } else { None }
+            } else { None };
+            return Err(http_failure(status, wait_seconds));
         }
         let mut content_type = [0u16; 512];
         size = (content_type.len() * 2) as u32;
@@ -244,6 +281,10 @@ mod tests {
     }
 
     fn local_sse(body: &'static str) -> (Res<String>, String) {
+        local_reply(200, None, body)
+    }
+
+    fn local_reply(status: u32, retry_after: Option<&'static str>, body: &'static str) -> (Res<String>, String) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let provider = Provider {
             id: "test".into(),
@@ -298,7 +339,9 @@ mod tests {
             reader.read_exact(&mut b).unwrap();
             let payload: serde_json::Value = serde_json::from_slice(&b).unwrap();
             assert_eq!(payload["messages"][0]["content"], "你好");
-            write!(reader.get_mut(),"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
+            let extra = retry_after.map_or(String::new(), |value| format!("Retry-After: {value}\r\n"));
+            write!(reader.get_mut(), "HTTP/1.1 {status} Fixture\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{body}", body.len()).unwrap();
+            listener
         });
         let mut visible = String::new();
         let answer = ask_inner(
@@ -308,8 +351,29 @@ mod tests {
             &AtomicBool::new(false),
             |part| { visible.push_str(part); Ok(()) },
         );
-        thread.join().unwrap();
+        let listener = thread.join().unwrap();
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+            "a single user request must not open a second connection");
         (answer, visible)
+    }
+
+    #[test]
+    fn winhttp_reports_sanitized_status_without_repeating_request() {
+        for (status, retry_after, hint, delay) in [
+            (401, Some("17"), "API 密钥", false),
+            (402, None, "预算", false),
+            (403, None, "访问权限", false),
+            (429, Some("17"), "用量限制", true),
+            (503, None, "暂时不可用", false),
+            (503, Some("99999"), "暂时不可用", false),
+        ] {
+            let (reply, visible) = local_reply(status, retry_after, "untrusted server body");
+            let error = reply.unwrap_err();
+            assert!(error.contains(&format!("HTTP {status}")) && error.contains(hint), "{error}");
+            assert_eq!(error.contains("17 秒"), delay, "{error}");
+            assert!(!error.contains("99999") && !error.contains("untrusted server body"));
+            assert!(visible.is_empty());
+        }
     }
 
     #[test]

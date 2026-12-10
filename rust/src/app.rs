@@ -3862,10 +3862,11 @@ impl App {
         self.conv.draft.clear();
         set(self.edit, "");
         self.switch(View::Home);
-        self.bridge.send(Worker::Done(hidden_id, Err(fail.into())));
+        self.bridge.send(Worker::Done(hidden_id, Err(network::http_failure(429, Some(17)))));
         self.workers();
+        let visible_quota = get(self.status).contains("用量限制") && self.busy.is_none();
         self.switch(View::Answer);
-        let hidden_restored = get(self.edit) == "切页前发送的原文" && self.conv.last.is_empty()
+        let hidden_restored = visible_quota && get(self.edit) == "切页前发送的原文" && self.conv.last.is_empty()
             && get(self.text).contains("本次未生成正文");
         let Ok((draft_id, _)) = self.begin(Job::Assistant, "不应覆盖新的输入".into(), false) else { return false; };
         self.conv.begin_answer();
