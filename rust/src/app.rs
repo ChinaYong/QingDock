@@ -145,7 +145,7 @@ enum Event {
     Command(u16, u16),
     Hide,
     Work,
-    UrlCommit,
+    UrlCommit(usize),
     OutputFrame,
     Shutdown,
     Dpi(RECT),
@@ -382,7 +382,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         // selection. It reuses exactly the same surface as the tray's Open.
         REOPEN_MSG if w == 0 && l == 0 => Event::Reopen,
         WORK_MSG => Event::Work,
-        URL_COMMIT_MSG => Event::UrlCommit,
+        URL_COMMIT_MSG => Event::UrlCommit(w),
         WM_TIMER if w == OUTPUT_TIMER => Event::OutputFrame,
         WM_TIMER if w == PICK_VISIBILITY_TIMER => Event::PickVisibilityTick,
         WM_TIMER if w == SIDE_TEST_TIMER => Event::SideTestTick,
@@ -681,7 +681,7 @@ struct App {
     side_test_notice: Option<&'static str>,
     registry: Registry,
     catalog_revision: u64,
-    url_consent: Option<Consent<CheckedUrl>>,
+    url_consent: Option<(usize, Consent<CheckedUrl>)>,
     url_commit_ready: bool,
     url_check: Option<UrlCheck>,
     url_fingerprint: Option<(u64, Res<u64>)>,
@@ -2562,6 +2562,8 @@ impl App {
     }
 
     fn dismiss(&mut self) {
+        self.url_consent = None;
+        self.url_commit_ready = false;
         self.discard_selection_read();
         self.finish_side_test(SIDE_TEST_CANCELED);
         self.paste_target = None;
@@ -3059,11 +3061,11 @@ impl App {
             }
             self.launch_verified_url(check.stamp, check.launch)
         } else {
-            self.confirm_url(check.stamp, CheckedUrl { launch: check.launch, seed: check.seed, digest })
+            self.confirm_url(id as usize, check.stamp, CheckedUrl { launch: check.launch, seed: check.seed, digest })
         }
     }
 
-    fn confirm_url(&mut self, stamp: ActionStamp, checked: CheckedUrl) -> Res<()> {
+    fn confirm_url(&mut self, request: usize, stamp: ActionStamp, checked: CheckedUrl) -> Res<()> {
         let prompt = format!("执行「{}」？\n{}\n\n当前匹配的网址将传给本地示例程序。",
             checked.launch.title, checked.launch.evidence.program.display());
         let mut consent = Consent::new(stamp, checked);
@@ -3081,13 +3083,26 @@ impl App {
         let confirmed = dialog(self.h, &prompt, "确认网址拆解",
             MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDOK;
         URL_MODAL_FOCUS.with(|state| state.set(None));
-        if !fallback_source.is_null() && unsafe { GetForegroundWindow() } != self.h {
-            self.watch_unfocused_pick(fallback_source);
-        }
         consent.decide(confirmed);
-        if confirmed {
-            self.url_consent = Some(consent);
-            if unsafe { PostMessageW(self.h, URL_COMMIT_MSG, 0, 0) } == 0 {
+        self.finish_url_confirmation(request, fallback_source, confirmed.then_some(consent))
+    }
+
+    fn finish_url_confirmation(
+        &mut self, request: usize, fallback_source: HWND, consent: Option<Consent<CheckedUrl>>,
+    ) -> Res<()> {
+        let foreground = unsafe { GetForegroundWindow() };
+        if !fallback_source.is_null() && foreground != self.h {
+            if foreground != fallback_source
+                || self.pick_origin.and_then(PickOrigin::target) != Some(foreground)
+            {
+                self.dismiss();
+                return Ok(());
+            }
+            self.watch_unfocused_pick(foreground);
+        }
+        if let Some(consent) = consent {
+            self.url_consent = Some((request, consent));
+            if unsafe { PostMessageW(self.h, URL_COMMIT_MSG, request, 0) } == 0 {
                 self.url_consent = None;
                 return Err("无法提交网址拆解。".into());
             }
@@ -3096,7 +3111,7 @@ impl App {
     }
 
     fn commit_url(&mut self) -> Res<()> {
-        let Some(mut consent) = self.url_consent.take() else { return Ok(()); };
+        let Some((_, mut consent)) = self.url_consent.take() else { return Ok(()); };
         let stamp = self.action_stamp();
         let checked = consent.take(stamp).ok_or("网址确认已失效，请重新选择。")?;
         if self.user_job_active() || !self.url_source_is_current(checked.launch.surface) {
@@ -3790,7 +3805,11 @@ impl App {
                 self.layout();
             },
             Event::Work => self.workers(),
-            Event::UrlCommit => self.url_commit_ready = true,
+            Event::UrlCommit(request) => {
+                if self.url_consent.as_ref().is_some_and(|(pending, _)| *pending == request) {
+                    self.url_commit_ready = true;
+                }
+            }
             Event::OutputFrame => self.flush_output(),
             Event::Hide => self.dismiss_and_return(),
             Event::ForegroundLost => self.external_focus_changed(),
@@ -5226,15 +5245,76 @@ impl App {
         reply && modal_foreground && outcome
     }
 
+    fn exercise_url_focus_loss(&mut self, source: HWND, third: HWND) -> Option<bool> {
+        const URL: &str = "https://example.invalid/a?x=1";
+        const OLD: usize = usize::MAX - 1;
+        const FRESH: usize = usize::MAX;
+        let old_launches = self.url_smoke_launches;
+        let root = self.config.parent()?.join("plugins/url-inspect");
+        let prepare = |app: &mut Self| -> Option<Consent<CheckedUrl>> {
+            app.capture_done(Ok(URL.into()));
+            unsafe { SetForegroundWindow(source); }
+            if unsafe { GetForegroundWindow() } != source { return None; }
+            app.pick_origin = PickOrigin::read(source);
+            let launch = UrlLaunch {
+                surface: Surface::Selection, input: URL.into(), title: "URL fixture".into(),
+                evidence: app.url_sample_evidence(Surface::Selection, &root, URL).ok()?,
+                root: root.clone(),
+            };
+            let mut consent = Consent::new(app.action_stamp(), CheckedUrl {
+                launch, seed: RandomState::new(), digest: 0,
+            });
+            consent.decide(true);
+            Some(consent)
+        };
+        let mut hidden = true;
+        for confirmed in [false, true] {
+            let consent = prepare(self)?;
+            self.stop_pick_watch();
+            unsafe { SetForegroundWindow(third); }
+            if unsafe { GetForegroundWindow() } != third { return None; }
+            self.finish_url_confirmation(OLD, source, confirmed.then_some(consent)).ok()?;
+            hidden &= unsafe { IsWindowVisible(self.h) == 0 && GetForegroundWindow() == third }
+                && self.panel_fallback_source == 0 && self.url_consent.is_none() && !self.url_commit_ready;
+        }
+
+        // Reopen at the original window and queue a fresh authorization.
+        // Deliver the old native wake first. It must not consume the new one.
+        let fresh = prepare(self)?;
+        self.finish_url_confirmation(FRESH, source, Some(fresh)).ok()?;
+        unsafe { SendMessageW(self.h, URL_COMMIT_MSG, OLD, 0); }
+        let mut message: MSG = unsafe { std::mem::zeroed() };
+        message.hwnd = self.h;
+        message.message = WM_NULL;
+        self.dispatch_native_message(&message);
+        let fresh_preserved = self.url_consent.as_ref().is_some_and(|(id, _)| *id == FRESH)
+            && self.url_check.is_none();
+        let no_launch = self.url_smoke_launches == old_launches;
+        self.dismiss();
+        Self::record_smoke(format_args!(
+            "url unrelated foreground: dismissed={hidden} fresh_consent_preserved={fresh_preserved} no_launch={no_launch}"
+        ));
+        Some(hidden && fresh_preserved && no_launch)
+    }
+
     fn exercise_url_selection_launch(&mut self) -> bool {
         unsafe {
-            let source = CreateWindowExW(
-                WS_EX_TOOLWINDOW, wide("Static").as_ptr(), wide("URL selection fixture").as_ptr(),
-                WS_OVERLAPPEDWINDOW, 40, 40, 220, 100, null_mut(), null_mut(),
+            let fixture = |title: &str, x| CreateWindowExW(
+                WS_EX_TOOLWINDOW, wide("Static").as_ptr(), wide(title).as_ptr(),
+                WS_OVERLAPPEDWINDOW, x, 40, 220, 100, null_mut(), null_mut(),
                 GetModuleHandleW(null()), null(),
             );
-            if source.is_null() { return false; }
+            let source = fixture("URL selection fixture", 40);
+            let third = fixture("Unrelated foreground fixture", 280);
+            if source.is_null() || third.is_null() {
+                if !source.is_null() { DestroyWindow(source); }
+                if !third.is_null() { DestroyWindow(third); }
+                return false;
+            }
             ShowWindow(source, SW_SHOW);
+            ShowWindow(third, SW_SHOW);
+            let focus_loss = self.exercise_url_focus_loss(source, third).unwrap_or(false);
+            self.capture_done(Ok("https://example.invalid/a?x=1".into()));
             SetForegroundWindow(source);
             let result = if GetForegroundWindow() == source {
                 self.pick_origin = PickOrigin::read(source);
@@ -5244,8 +5324,9 @@ impl App {
                 Self::record_smoke(format_args!("url modal: could not activate original fixture window"));
                 false
             };
+            DestroyWindow(third);
             DestroyWindow(source);
-            result
+            focus_loss && result
         }
     }
 
