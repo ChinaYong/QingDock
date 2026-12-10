@@ -12,6 +12,7 @@ use crate::{
     network,
     pick_click::{Gesture as PickClick, RowKey},
     plugins::{self, Pins, Registry, Run, Surface},
+    selection_panel::{self, PanelSnapshot, PanelView, PickFocus, PickKey},
     app_icons, context, launcher_theme, result_layout::{ResultLayout, Results, TileDirection}, settings_ui, smoke,
     search::{SearchKey, SearchQuery},
 };
@@ -1381,49 +1382,45 @@ impl App {
                 SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
         }
     }
+    fn pick_view(&self) -> PanelView {
+        let translating = self.busy.as_ref().is_some_and(|j| j.kind == Job::Translation && !j.is_stale());
+        selection_panel::build_view(&PanelSnapshot {
+            manual_input_visible: self.panel_input_visible,
+            text: &self.selection_input,
+            object: &self.selection_object,
+            folders: self.selection_folders,
+            error: self.selection_error.as_deref(),
+            has_items: !self.items.is_empty(),
+            translating,
+        })
+    }
     fn pick_summary(&self) -> String {
-        if self.panel_input_visible { return "手动输入".into(); }
-        if let Some(files) = self.selection_object.as_files() {
-            if let [path] = files {
-                let label = if self.selection_folders == 1 { "文件夹" } else { "文件" };
-                if let Some(name) = path.file_name() {
-                    let name = name.to_string_lossy();
-                    let mut chars = name.chars().filter(|c| !c.is_control());
-                    let mut short: String = chars.by_ref().take(20).collect();
-                    if chars.next().is_some() { short.push('…'); }
-                    if !short.is_empty() { return format!("已选中{label}：{short}"); }
-                }
-                return format!("已选中 1 个{label}");
-            }
-            return match self.selection_folders {
-                0 => format!("已选中 {} 个文件", files.len()),
-                n if n == files.len() => format!("已选中 {n} 个文件夹"),
-                n => format!("已选中 {} 项（{n} 个文件夹）", files.len()),
-            };
+        self.pick_view().title
+    }
+    fn open_manual_input(&mut self) {
+        if !self.panel_input_visible {
+            // Manual entry is a new explicit input, not a preview of
+            // the captured payload. Do not put captured text in Edit.
+            set(self.edit, "");
+            self.panel_input_visible = true;
+            self.selection_error = None;
+            self.edited_selection();
+            self.refresh_pick();
         }
-        if let Some(image) = self.selection_object.as_image() {
-            return format!("已选中图片 · {} × {}", image.width(), image.height());
-        }
-        if !self.selection_input.trim().is_empty() {
-            return format!("已选中 {} 个字符", self.selection_input.chars().count());
-        }
-        "超级面板".into()
+        unsafe { SetFocus(self.edit); }
+        self.status("输入文字，或按 Ctrl+V 粘贴；不会自动翻译。");
     }
     fn refresh_pick(&mut self) {
-        let has_text = !self.selection_input.trim().is_empty();
-        show(self.edit, self.panel_input_visible);
-        show(self.nav[1], !has_text && !self.panel_input_visible
-            && self.selection_object.kind() == InputKind::None);
-        show(self.list, !self.items.is_empty());
-        show(self.hint, self.items.is_empty() || self.selection_error.is_some());
-        show(self.buttons[1], has_text);
-        let translating = self.busy.as_ref().is_some_and(|j| j.kind == Job::Translation && !j.is_stale());
-        show(self.buttons[3], translating);
-        show(self.buttons[5], !self.items.is_empty() && !translating);
-        set(self.hint, self.selection_error.as_deref().unwrap_or(if has_text { "没有匹配的动作。" }
-            else if self.panel_input_visible { "输入文字后显示匹配动作。" }
-            else { "当前没有可用的快捷动作。" }));
-        set(self.title, &self.pick_summary());
+        let view = self.pick_view();
+        show(self.edit, view.show_manual_edit);
+        show(self.nav[1], view.show_manual_button);
+        show(self.list, view.show_list);
+        show(self.hint, view.show_hint);
+        show(self.buttons[1], view.show_copy_button);
+        show(self.buttons[3], view.show_cancel_button);
+        show(self.buttons[5], view.show_pin_button);
+        set(self.hint, view.hint_text());
+        set(self.title, &view.title);
         self.panel_size();
         self.layout();
     }
@@ -1435,8 +1432,12 @@ impl App {
         unsafe {
             SetFocus(match self.view {
                 View::Home => self.search,
-                View::Pick if !self.items.is_empty() => self.list,
-                View::Pick => self.more,
+                View::Pick => match selection_panel::initial_focus(&self.pick_view()) {
+                    PickFocus::ManualEdit => self.edit,
+                    PickFocus::List => self.list,
+                    PickFocus::ManualButton => self.nav[1],
+                    PickFocus::More | PickFocus::Other => self.more,
+                },
                 View::Answer => self.edit,
                 View::Log | View::Quick => self.text,
                 View::Plugins => self.list,
@@ -3859,19 +3860,7 @@ impl App {
                     self.reveal();
                 }
                 (NAV_SELECTION, 0) => self.capture_done(Ok(String::new())),
-                (NAV_PICK_INPUT, 0) if self.view == View::Pick => {
-                    if !self.panel_input_visible {
-                        // Manual entry is a new explicit input, not a preview of
-                        // the captured payload. Do not put captured text in Edit.
-                        set(self.edit, "");
-                        self.panel_input_visible = true;
-                        self.selection_error = None;
-                        self.edited_selection();
-                        self.refresh_pick();
-                    }
-                    unsafe { SetFocus(self.edit); }
-                    self.status("输入文字，或按 Ctrl+V 粘贴；不会自动翻译。");
-                }
+                (NAV_PICK_INPUT, 0) if self.view == View::Pick => self.open_manual_input(),
 
                 (NAV_ANSWER, 0) => self.switch(View::Answer),
                 (NAV_LOG, 0) => self.switch(View::Log),
@@ -4048,6 +4037,36 @@ impl App {
                 let i = self.selected_row() + step;
                 self.select_row(i.clamp(0, self.items.len() as isize - 1) as usize);
                 return true;
+            }
+            if self.view == View::Pick {
+                let focus = if f == self.edit {
+                    PickFocus::ManualEdit
+                } else if f == self.list {
+                    PickFocus::List
+                } else if f == self.nav[1] {
+                    PickFocus::ManualButton
+                } else if f == self.more {
+                    PickFocus::More
+                } else {
+                    PickFocus::Other
+                };
+                let pick_key = match key {
+                    VK_RETURN => PickKey::Enter,
+                    k if k == b'I' as u16 => PickKey::KeyI,
+                    _ => PickKey::Other,
+                };
+                if selection_panel::keyboard_opens_manual_input(
+                    &self.pick_view(),
+                    focus,
+                    pick_key,
+                    ctrl,
+                    shift,
+                    alt,
+                    m.lParam & (1 << 30) != 0,
+                ) {
+                    self.open_manual_input();
+                    return true;
+                }
             }
             if key == VK_RETURN
                 && ((self.view == View::Home && f == self.search)
@@ -5375,7 +5394,7 @@ impl App {
                 && IsWindowVisible(self.nav[0]) != 0 && back.left >= window.left
                 && back.right <= window.right && back.top >= window.top && back.bottom <= window.bottom
         };
-        let empty = get(self.title) == "超级面板"
+        let empty = get(self.title) == "快捷菜单"
             && self.selection_input.is_empty()
             && unsafe { IsWindowVisible(self.edit) == 0 }
             && !self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::Translation)))
@@ -5390,7 +5409,9 @@ impl App {
         let error_survives_refresh = {
             self.status("无关状态更新");
             self.refresh_pick();
-            get(self.hint).contains("没有可读选区") && unsafe { IsWindowVisible(self.hint) != 0 }
+            get(self.title) == "未能读取选区"
+                && get(self.hint) == "没有可读选区"
+                && unsafe { IsWindowVisible(self.hint) != 0 }
         };
         let visible = unsafe {
             let mut window: RECT = std::mem::zeroed();
@@ -5402,9 +5423,13 @@ impl App {
                 && manual.right <= window.right && manual.top >= window.top && manual.bottom <= window.bottom
         };
         self.settings.auto_translate = true;
+        let keyboard_manual = self.exercise_key(VK_RETURN, self.nav[1], false)
+            && self.panel_input_visible && get(self.title) == "手动输入" && get(self.edit).is_empty()
+            && unsafe { IsWindowVisible(self.edit) != 0 && IsWindowVisible(self.nav[1]) == 0 && GetFocus() == self.edit };
+        self.capture_done(Err("没有可读选区。可手动复制并粘贴。".into()));
         send(self.nav[1], BM_CLICK, 0, 0);
         self.dispatch_native_message(&message);
-        let manual_opens = self.panel_input_visible && unsafe {
+        let manual_opens = self.panel_input_visible && get(self.edit).is_empty() && unsafe {
             IsWindowVisible(self.edit) != 0 && IsWindowVisible(self.nav[1]) == 0 && GetFocus() == self.edit
         };
         send(self.edit, EM_REPLACESEL, 1, wide("sample typed text").as_ptr() as isize);
@@ -5424,8 +5449,8 @@ impl App {
         let original_display = !original_monitor.is_null()
             && unsafe { MonitorFromWindow(self.h, MONITOR_DEFAULTTONEAREST) } == original_monitor;
         Self::record_smoke(format_args!("compact panel: selected={selected}, empty={empty}, empty_back_visible={empty_back_visible}, restored={restored}, original_frame={original_frame}, original_display={original_display}"));
-        Self::record_smoke(format_args!("manual panel input: visible={visible}, opens={manual_opens}, actions_without_auto_translation={manual_actions}"));
-        selected && empty && empty_back_visible && visible && error_survives_refresh && manual_opens && manual_actions && restored && original_frame && original_display
+        Self::record_smoke(format_args!("manual panel input: visible={visible}, keyboard={keyboard_manual}, opens={manual_opens}, actions_without_auto_translation={manual_actions}"));
+        selected && empty && empty_back_visible && visible && error_survives_refresh && keyboard_manual && manual_opens && manual_actions && restored && original_frame && original_display
     }
 
     fn pump_mouse_fixture(&mut self, timeout_ms: u32) -> bool {

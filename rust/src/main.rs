@@ -29,6 +29,8 @@ mod gesture;
 #[cfg(any(windows, test))]
 mod pick_click;
 #[cfg(any(windows, test))]
+mod selection_panel;
+#[cfg(any(windows, test))]
 mod host_input;
 #[cfg(any(windows, test))]
 mod image_thumbnail;

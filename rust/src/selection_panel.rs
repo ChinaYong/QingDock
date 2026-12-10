@@ -1,0 +1,468 @@
+//! Pure view model and keyboard-entry rules for the compact Selection Panel.
+//!
+//! This module does not touch Win32 handles, focus hooks, network I/O, or plugin
+//! execution. It guarantees that the panel clearly distinguishes `NoInput`
+//! ("快捷菜单"), `Unavailable` ("未能读取选区" + compact persistent reason),
+//! `Ready` (summary-only title without body text or full paths), and explicit
+//! blank `ManualInput`.
+
+use crate::host_input::{HostInput, InputKind};
+
+pub(crate) const MAX_FILE_NAME_CHARS: usize = 20;
+pub(crate) const MAX_REASON_CHARS: usize = 22;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PanelState {
+    NoInput,
+    Ready,
+    Unavailable,
+    ManualInput,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PickFocus {
+    List,
+    ManualButton,
+    ManualEdit,
+    More,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PickKey {
+    Enter,
+    KeyI,
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PanelView {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub state: PanelState,
+    pub title: String,
+    pub reason: Option<String>,
+    pub empty_hint: &'static str,
+    pub show_manual_edit: bool,
+    pub show_manual_button: bool,
+    pub show_copy_button: bool,
+    pub show_list: bool,
+    pub show_hint: bool,
+    pub show_cancel_button: bool,
+    pub show_pin_button: bool,
+}
+
+impl PanelView {
+    pub(crate) fn hint_text(&self) -> &str {
+        self.reason.as_deref().unwrap_or(self.empty_hint)
+    }
+}
+
+pub(crate) struct PanelSnapshot<'a> {
+    pub manual_input_visible: bool,
+    pub text: &'a str,
+    pub object: &'a HostInput,
+    pub folders: usize,
+    pub error: Option<&'a str>,
+    pub has_items: bool,
+    pub translating: bool,
+}
+
+pub(crate) fn build_view(snapshot: &PanelSnapshot<'_>) -> PanelView {
+    let has_text = !snapshot.text.trim().is_empty();
+    let has_object = snapshot.object.kind() != InputKind::None;
+
+    let (state, title, reason) = if snapshot.manual_input_visible {
+        (PanelState::ManualInput, "手动输入".to_owned(), None)
+    } else if has_object {
+        (
+            PanelState::Ready,
+            object_summary(snapshot.object, snapshot.folders),
+            None,
+        )
+    } else if has_text {
+        (
+            PanelState::Ready,
+            format!("已选中 {} 个字符", snapshot.text.chars().count()),
+            None,
+        )
+    } else if let Some(error) = snapshot.error {
+        (
+            PanelState::Unavailable,
+            "未能读取选区".to_owned(),
+            Some(compact_reason(error)),
+        )
+    } else {
+        (PanelState::NoInput, "快捷菜单".to_owned(), None)
+    };
+
+    let empty_hint = if has_text {
+        "没有匹配的动作。"
+    } else if snapshot.manual_input_visible {
+        "输入文字后显示匹配动作。"
+    } else {
+        "当前没有可用的快捷动作。"
+    };
+
+    let show_manual_button = matches!(state, PanelState::NoInput | PanelState::Unavailable);
+    let show_hint = !snapshot.has_items || reason.is_some();
+
+    PanelView {
+        state,
+        title,
+        reason,
+        empty_hint,
+        show_manual_edit: snapshot.manual_input_visible,
+        show_manual_button,
+        show_copy_button: has_text,
+        show_list: snapshot.has_items,
+        show_hint,
+        show_cancel_button: snapshot.translating,
+        show_pin_button: snapshot.has_items && !snapshot.translating,
+    }
+}
+
+pub(crate) fn initial_focus(view: &PanelView) -> PickFocus {
+    if view.show_manual_edit {
+        PickFocus::ManualEdit
+    } else if view.show_list {
+        PickFocus::List
+    } else if view.show_manual_button {
+        PickFocus::ManualButton
+    } else {
+        PickFocus::More
+    }
+}
+
+pub(crate) fn keyboard_opens_manual_input(
+    view: &PanelView,
+    focus: PickFocus,
+    key: PickKey,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    repeat: bool,
+) -> bool {
+    if repeat || !view.show_manual_button {
+        return false;
+    }
+    match key {
+        PickKey::Enter => focus == PickFocus::ManualButton && !ctrl && !shift && !alt,
+        PickKey::KeyI => ctrl && !shift && !alt && focus != PickFocus::ManualEdit,
+        PickKey::Other => false,
+    }
+}
+
+/// Produce a short, single-line, persistent reason suitable for compact panel
+/// display without leaking verbose diagnostics or overflowing at high DPI.
+pub(crate) fn compact_reason(raw: &str) -> String {
+    let cleaned = sanitize_single_line(raw);
+    if cleaned.is_empty() {
+        return "未能读取当前选区".to_owned();
+    }
+    let first = cleaned
+        .split(['。', '；'])
+        .next()
+        .unwrap_or(&cleaned)
+        .trim();
+    let trimmed = first
+        .strip_suffix("，可手动复制并粘贴")
+        .or_else(|| first.strip_suffix("，请手动复制并粘贴"))
+        .or_else(|| first.strip_suffix("，请改用手动复制粘贴"))
+        .unwrap_or(first)
+        .trim();
+    let base = if trimmed.is_empty() { &cleaned } else { trimmed };
+    truncate_chars(base, MAX_REASON_CHARS)
+}
+
+fn object_summary(object: &HostInput, folders: usize) -> String {
+    if let Some(files) = object.as_files() {
+        if let [path] = files {
+            let label = if folders == 1 { "文件夹" } else { "文件" };
+            if let Some(name) = path.file_name() {
+                let short = truncate_chars(
+                    &name.to_string_lossy().chars().filter(|c| !c.is_control()).collect::<String>(),
+                    MAX_FILE_NAME_CHARS,
+                );
+                if !short.is_empty() {
+                    return format!("已选中{label}：{short}");
+                }
+            }
+            return format!("已选中 1 个{label}");
+        }
+        return match folders {
+            0 => format!("已选中 {} 个文件", files.len()),
+            n if n == files.len() => format!("已选中 {n} 个文件夹"),
+            n => format!("已选中 {} 项（{n} 个文件夹）", files.len()),
+        };
+    }
+    if let Some(image) = object.as_image() {
+        return format!("已选中图片 · {} × {}", image.width(), image.height());
+    }
+    "快捷菜单".to_owned()
+}
+
+fn sanitize_single_line(raw: &str) -> String {
+    let mut out = String::new();
+    let mut pending_space = false;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let mut short: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        short.push('…');
+    }
+    short
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host_input::{ImageFormat, ImageMetadata};
+
+    fn snapshot<'a>() -> PanelSnapshot<'a> {
+        PanelSnapshot {
+            manual_input_visible: false,
+            text: "",
+            object: &HostInput::None,
+            folders: 0,
+            error: None,
+            has_items: true,
+            translating: false,
+        }
+    }
+
+    #[test]
+    fn distinguishes_no_input_shortcut_menu_from_unavailable_selection() {
+        let no_input = build_view(&snapshot());
+        assert_eq!(no_input.state, PanelState::NoInput);
+        assert_eq!(no_input.title, "快捷菜单");
+        assert_eq!(no_input.reason, None);
+        assert!(no_input.show_manual_button);
+        assert!(!no_input.show_manual_edit);
+        assert!(!no_input.show_copy_button);
+        assert!(!no_input.show_hint);
+        assert!(no_input.show_list);
+
+        let unavailable = build_view(&PanelSnapshot {
+            error: Some("没有可读选区。可手动复制并粘贴。"),
+            ..snapshot()
+        });
+        assert_eq!(unavailable.state, PanelState::Unavailable);
+        assert_eq!(unavailable.title, "未能读取选区");
+        assert_eq!(unavailable.reason.as_deref(), Some("没有可读选区"));
+        assert_eq!(unavailable.hint_text(), "没有可读选区");
+        assert!(unavailable.show_manual_button);
+        assert!(unavailable.show_hint);
+        assert!(unavailable.show_list);
+        assert_ne!(no_input.title, unavailable.title);
+    }
+
+    #[test]
+    fn unavailable_reasons_stay_compact_single_line_and_bounded() {
+        for (raw, expected) in [
+            ("不读取密码字段。", "不读取密码字段"),
+            ("没有可读选区。可手动复制并粘贴。", "没有可读选区"),
+            ("上次选区读取尚未结束。可手动复制并粘贴。", "上次选区读取尚未结束"),
+            ("无法确认选区。未向原应用发送复制，请手动复制并粘贴。", "无法确认选区"),
+            ("剪贴板含非纯文本，未自动覆盖；请改用手动复制粘贴。", "剪贴板含非纯文本，未自动覆盖"),
+            ("没有复制到文本，可手动复制并粘贴。", "没有复制到文本"),
+            (" \r\n\t\0 ", "未能读取当前选区"),
+        ] {
+            let reason = compact_reason(raw);
+            assert_eq!(reason, expected, "raw={raw:?}");
+            assert!(!reason.chars().any(char::is_control));
+            assert!(reason.chars().count() <= MAX_REASON_CHARS + 1);
+        }
+
+        let long = format!("这是一段非常长的错误说明\n包含换行\t并且超过二十二个字符限制的详细诊断");
+        let compact = compact_reason(&long);
+        assert!(compact.ends_with('…'));
+        assert_eq!(compact.chars().count(), MAX_REASON_CHARS + 1);
+        assert!(!compact.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn ready_titles_show_summaries_only_never_body_text_or_full_paths() {
+        let secret_url = "https://example.invalid/private?token=secret-value-99";
+        let text_view = build_view(&PanelSnapshot {
+            text: secret_url,
+            error: Some("旧错误不应盖过已读到状态"),
+            ..snapshot()
+        });
+        assert_eq!(text_view.state, PanelState::Ready);
+        assert_eq!(text_view.title, format!("已选中 {} 个字符", secret_url.chars().count()));
+        assert!(!text_view.title.contains("example.invalid"));
+        assert!(!text_view.title.contains("secret-value-99"));
+        assert_eq!(text_view.reason, None);
+        assert!(!text_view.show_manual_button);
+        assert!(text_view.show_copy_button);
+
+        let root = std::env::temp_dir().join("private-secret-folder");
+        let file = HostInput::files(vec![root.join("report-with-very-long-name-2026.txt")]).unwrap();
+        let file_view = build_view(&PanelSnapshot {
+            object: &file,
+            folders: 0,
+            ..snapshot()
+        });
+        assert_eq!(file_view.state, PanelState::Ready);
+        assert!(file_view.title.starts_with("已选中文件："));
+        assert!(file_view.title.ends_with('…'));
+        assert!(!file_view.title.contains("private-secret-folder"));
+        assert!(!file_view.show_manual_button);
+        assert!(!file_view.show_copy_button);
+
+        let mixed = HostInput::files(vec![root.join("dir-a"), root.join("note.md")]).unwrap();
+        let mixed_view = build_view(&PanelSnapshot {
+            object: &mixed,
+            folders: 1,
+            ..snapshot()
+        });
+        assert_eq!(mixed_view.title, "已选中 2 项（1 个文件夹）");
+        assert!(!mixed_view.title.contains("note.md"));
+
+        let image = HostInput::image(ImageMetadata::new(1920, 1080, ImageFormat::Png).unwrap());
+        let image_view = build_view(&PanelSnapshot {
+            object: &image,
+            ..snapshot()
+        });
+        assert_eq!(image_view.title, "已选中图片 · 1920 × 1080");
+        assert!(!image_view.show_manual_button);
+    }
+
+    #[test]
+    fn whitespace_only_selection_falls_back_to_no_input() {
+        let view = build_view(&PanelSnapshot {
+            text: "  \r\n\t ",
+            ..snapshot()
+        });
+        assert_eq!(view.state, PanelState::NoInput);
+        assert_eq!(view.title, "快捷菜单");
+        assert!(view.show_manual_button);
+        assert!(!view.show_copy_button);
+    }
+
+    #[test]
+    fn manual_input_clears_unavailable_reason_and_focuses_blank_editor() {
+        let view = build_view(&PanelSnapshot {
+            manual_input_visible: true,
+            text: "",
+            error: Some("没有可读选区。可手动复制并粘贴。"),
+            has_items: false,
+            ..snapshot()
+        });
+        assert_eq!(view.state, PanelState::ManualInput);
+        assert_eq!(view.title, "手动输入");
+        assert_eq!(view.reason, None);
+        assert_eq!(view.hint_text(), "输入文字后显示匹配动作。");
+        assert!(view.show_manual_edit);
+        assert!(!view.show_manual_button);
+        assert_eq!(initial_focus(&view), PickFocus::ManualEdit);
+    }
+
+    #[test]
+    fn keyboard_can_enter_blank_manual_input_without_clobbering_ready_selection() {
+        let empty_unavailable = build_view(&PanelSnapshot {
+            error: Some("不读取密码字段。"),
+            has_items: false,
+            ..snapshot()
+        });
+        assert_eq!(initial_focus(&empty_unavailable), PickFocus::ManualButton);
+        assert!(keyboard_opens_manual_input(
+            &empty_unavailable,
+            PickFocus::ManualButton,
+            PickKey::Enter,
+            false,
+            false,
+            false,
+            false,
+        ));
+        assert!(!keyboard_opens_manual_input(
+            &empty_unavailable,
+            PickFocus::ManualButton,
+            PickKey::Enter,
+            false,
+            false,
+            false,
+            true,
+        ));
+        assert!(keyboard_opens_manual_input(
+            &empty_unavailable,
+            PickFocus::Other,
+            PickKey::KeyI,
+            true,
+            false,
+            false,
+            false,
+        ));
+        assert!(!keyboard_opens_manual_input(
+            &empty_unavailable,
+            PickFocus::Other,
+            PickKey::Other,
+            true,
+            false,
+            false,
+            false,
+        ));
+
+        let with_items = build_view(&snapshot());
+        assert_eq!(initial_focus(&with_items), PickFocus::List);
+        assert!(keyboard_opens_manual_input(
+            &with_items,
+            PickFocus::List,
+            PickKey::KeyI,
+            true,
+            false,
+            false,
+            false,
+        ));
+        assert!(!keyboard_opens_manual_input(
+            &with_items,
+            PickFocus::List,
+            PickKey::Enter,
+            false,
+            false,
+            false,
+            false,
+        ));
+        assert!(!keyboard_opens_manual_input(
+            &with_items,
+            PickFocus::List,
+            PickKey::KeyI,
+            true,
+            true,
+            false,
+            false,
+        ));
+
+        let ready_empty = build_view(&PanelSnapshot {
+            text: "https://example.invalid/a?x=1",
+            has_items: false,
+            ..snapshot()
+        });
+        assert_eq!(initial_focus(&ready_empty), PickFocus::More);
+        assert!(!keyboard_opens_manual_input(
+            &ready_empty,
+            PickFocus::List,
+            PickKey::KeyI,
+            true,
+            false,
+            false,
+            false,
+        ));
+    }
+}
