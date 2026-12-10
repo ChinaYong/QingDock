@@ -61,6 +61,8 @@ mod smoke;
 #[cfg(windows)]
 mod slow_clipboard_fixture;
 #[cfg(windows)]
+mod scroll_smoke;
+#[cfg(windows)]
 fn main() {
     if let Some(code) = build_info::run_cli() {
         std::process::exit(code);

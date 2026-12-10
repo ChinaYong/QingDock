@@ -4516,7 +4516,9 @@ impl App {
             Event::LauncherPaste(_) => {},
             Event::PanelPaste(request) => self.launch_panel_paste(request),
             Event::IconsReady => {
+                let trace = if self.test { crate::scroll_smoke::icons_start() } else { None };
                 if self.icons.collect() { self.refresh_result_icons(true); }
+                if let Some(start) = trace { crate::scroll_smoke::icons_finish(start); }
             }
             Event::AppContext(_, -1) if self.ime_blocks_focus(unsafe { GetFocus() }) => {}
             Event::AppContext(window, _) if window == self.more as usize => self.launcher_menu(),
@@ -7227,36 +7229,35 @@ impl App {
     // Uses mouse input only on the isolated GitHub-hosted desktop (the caller
     // enforces that guard). Observe the content position inside the native
     // modal thumb loop, not only after it returns or via fake scroll messages.
-    fn exercise_scrollbar_drag(&mut self, layout: ResultLayout) -> bool {
-        use windows_sys::Win32::UI::{
-            Controls::{LVM_GETITEMRECT, LVIR_BOUNDS, STATE_SYSTEM_INVISIBLE, STATE_SYSTEM_UNAVAILABLE},
-            Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT,
-                MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, VK_LBUTTON},
-            Shell::RemoveWindowSubclass,
-        };
-        thread_local! {
-            static DRAG_TOPS: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
-        }
-        fn content_top(h: HWND) -> Option<i32> {
-            let mut r = RECT { left: LVIR_BOUNDS as i32, top: 0, right: 0, bottom: 0 };
-            (send(h, LVM_GETITEMRECT, 0, &mut r as *mut RECT as isize) != 0).then_some(r.top)
-        }
-        unsafe extern "system" fn observe(
-            h: HWND, msg: u32, w: WPARAM, l: LPARAM, _id: usize, _data: usize,
-        ) -> LRESULT {
-            let result = DefSubclassProc(h, msg, w, l);
-            if msg == WM_VSCROLL && w as u16 as i32 == SB_THUMBTRACK {
-                if let Some(y) = content_top(h) {
-                    DRAG_TOPS.with(|slot| {
-                        let mut samples = slot.borrow_mut();
-                        if samples.len() < 32 && samples.last().copied() != Some(y) {
-                            samples.push(y);
-                        }
-                    });
+    fn pump_scroll_smoke(&mut self, ms: u64, done: impl Fn() -> bool) -> bool {
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        unsafe {
+            let mut msg: MSG = std::mem::zeroed();
+            while std::time::Instant::now() < until {
+                if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    if msg.message == WM_QUIT {
+                        PostQuitMessage(msg.wParam as i32);
+                        return false;
+                    }
+                    self.dispatch_native_message(&msg);
+                } else {
+                    if done() { return true; }
+                    let remaining = until.saturating_duration_since(std::time::Instant::now());
+                    MsgWaitForMultipleObjectsEx(0, null(), remaining.as_millis().clamp(1, 25) as u32,
+                        QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 }
             }
-            result
         }
+        done()
+    }
+
+    fn exercise_scrollbar_drag(&mut self, layout: ResultLayout) -> bool {
+        use crate::scroll_smoke;
+        use windows_sys::Win32::UI::{
+            Controls::{STATE_SYSTEM_INVISIBLE, STATE_SYSTEM_UNAVAILABLE},
+            Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT,
+                MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, VK_LBUTTON},
+        };
         fn mouse_button(flags: u32) -> bool {
             let input = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 {
                 mi: MOUSEINPUT { dwFlags: flags, ..unsafe { std::mem::zeroed() } },
@@ -7309,11 +7310,7 @@ impl App {
             ));
             return false;
         };
-        let Some(origin) = content_top(h) else { return false; };
-        if unsafe { SetWindowSubclass(h, Some(observe), 9, 0) } == 0 {
-            return false;
-        }
-        DRAG_TOPS.with(|slot| slot.borrow_mut().clear());
+        if !scroll_smoke::start(h) { return false; }
         let parent = self.h as usize;
         let worker = thread::spawn(move || {
             let pause = || thread::sleep(std::time::Duration::from_millis(100));
@@ -7323,8 +7320,8 @@ impl App {
             }
             pause();
             let mut moved = true;
-            for offset in [travel / 4, travel * 3 / 4, travel / 2] {
-                if !own_foreground() || unsafe { SetCursorPos(x, y + offset) == 0 } {
+            for step in [1, 2, 3, 4, 3, 2, 1] {
+                if !own_foreground() || unsafe { SetCursorPos(x, y + travel * step / 5) == 0 } {
                     moved = false;
                     break;
                 }
@@ -7332,64 +7329,187 @@ impl App {
             }
             mouse_button(MOUSEEVENTF_LEFTUP) && moved
         });
-        self.pump_paste_test(2000, |_| worker.is_finished());
-        let sent = worker.join().unwrap_or(false);
-        self.pump_paste_test(80, |_| false);
-        unsafe {
-            RemoveWindowSubclass(h, Some(observe), 9);
-            SetCursorPos(cursor.x, cursor.y);
-        }
-        let samples = DRAG_TOPS.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
-        // Only THUMBTRACK notices are recorded. A move away from the origin
-        // and a reversal prove live tracking even if Windows coalesces an
-        // intermediate pointer move on a hosted runner.
-        let followed = samples.windows(2).any(|p| p[0] < origin && p[1] > p[0]);
-        let final_top = content_top(h);
-        let no_release_jump = final_top.is_some() && final_top == samples.last().copied();
+        let finished = self.pump_scroll_smoke(2500, || worker.is_finished());
+        let sent = worker.join().unwrap_or(false) && finished;
+        self.pump_scroll_smoke(80, || false);
+        let trace = scroll_smoke::finish(h);
+        unsafe { SetCursorPos(cursor.x, cursor.y); }
+        let Some(trace) = trace else { return false; };
+
+        let samples: Vec<_> = trace.samples.iter().filter_map(|sample| match sample.input {
+            scroll_smoke::Input::Thumb { message_pos, track_pos, cursor_y } => {
+                Some((i32::from(cursor_y) - y, message_pos, track_pos, sample.motion.map(|(at, offset)| {
+                    (offset, at.duration_since(sample.at).as_micros(),
+                        sample.painted.map(|paint| paint.duration_since(sample.at).as_micros()))
+                })))
+            }
+            _ => None,
+        }).collect();
+        let offsets: Vec<_> = samples.iter().filter_map(|step| step.3.map(|(y, _, _)| y)).collect();
+        let followed = offsets.windows(2).any(|p| p[0] < trace.origin && p[1] > p[0]);
+        let final_top = scroll_smoke::content_top(h);
+        let no_release_jump = final_top.is_some() && final_top == offsets.last().copied();
         let selection_stable = self.results.selected() == 0;
+        let requested = [1, 2, 3, 4, 3, 2, 1].map(|step| travel * step / 5);
+        let mut observed = samples.iter().peekable();
+        let mut unmatched_steps = 0;
+        for offset in requested {
+            while observed.peek().is_some_and(|sample| !requested.contains(&sample.0)) {
+                observed.next();
+            }
+            if observed.peek().is_some_and(|sample| sample.0 == offset) {
+                observed.next();
+            } else {
+                unmatched_steps += 1;
+            }
+        }
+        let row_height = self.results.bounds(0).map(|r| r.bottom - r.top);
         Self::record_smoke(format_args!(
-            "native thumb drag: layout={layout:?} sent={sent} origin={origin} before_release={samples:?} after={final_top:?} followed={followed} no_release_jump={no_release_jump} selection_stable={selection_stable}"
+            "native thumb drag: layout={layout:?} sent={sent} origin={} after={final_top:?} followed={followed} no_release_jump={no_release_jump} selection_stable={selection_stable} travel={travel} requested_steps=7 steps_without_matching_track={unmatched_steps} row_height_px={row_height:?} trace_dropped={} samples_cursor_delta_msgpos_trackpos_offset_motion_us_paint_us={samples:?}",
+            trace.origin, trace.dropped,
         ));
         sent && followed && no_release_jump && selection_stable
     }
 
-    fn exercise_scroll_response(&mut self) -> bool {
-        use windows_sys::Win32::{
-            Graphics::Gdi::{GetUpdateRect, UpdateWindow},
-            UI::Shell::RemoveWindowSubclass,
+    fn exercise_scroll_wheel(
+        &mut self, layout: ResultLayout, phase: &str, phase_index: usize, cached_start: usize,
+    ) -> bool {
+        use crate::scroll_smoke::{self, Input as ScrollInput};
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT, MOUSEEVENTF_WHEEL,
         };
-        thread_local! {
-            static PAINT_SAMPLES: RefCell<Option<Vec<u128>>> = const { RefCell::new(None) };
+
+        fn summary(values: &mut [u128]) -> Option<(u128, u128, u128)> {
+            if values.is_empty() { return None; }
+            values.sort_unstable();
+            Some((values[(values.len() - 1) / 2], values[(values.len() * 95).div_ceil(100) - 1], *values.last()?))
         }
-        // Observe the native list view itself, including paints inside scroll
-        // dispatch and the subsequent icon-worker message pump.
-        unsafe extern "system" fn measure_paint(
-            hwnd: HWND, message: u32, w: WPARAM, l: LPARAM, _id: usize, _data: usize,
-        ) -> LRESULT {
-            if message != WM_PAINT || GetUpdateRect(hwnd, null_mut(), 0) == 0 {
-                return DefSubclassProc(hwnd, message, w, l);
+
+        let h = self.results.hwnd();
+        let mut previous = POINT { x: 0, y: 0 };
+        let mut rect: RECT = unsafe { std::mem::zeroed() };
+        if unsafe {
+            GetForegroundWindow() != self.h || GetCursorPos(&mut previous) == 0
+                || GetWindowRect(h, &mut rect) == 0
+        } {
+            return false;
+        }
+        let point = POINT { x: rect.left + 5, y: (rect.top + rect.bottom) / 2 };
+        let selected = self.results.selected();
+        let origin = self.results.first_visible();
+        let owner = self.h as usize;
+        let case = phase_index + 3 * usize::from(layout == ResultLayout::Grouped);
+        let tag_base = scroll_smoke::WHEEL_TAG | (case << 8);
+        let focus = unsafe { GetFocus() };
+        unsafe { SetFocus(h); }
+        if unsafe { GetFocus() } != h || !scroll_smoke::start(h) {
+            unsafe { SetFocus(focus); }
+            return false;
+        }
+        let worker = thread::spawn(move || {
+            let mut sent = Vec::with_capacity(20);
+            if unsafe { GetForegroundWindow() as usize } != owner
+                || unsafe { SetCursorPos(point.x, point.y) } == 0
+            {
+                return sent;
             }
-            let at = std::time::Instant::now();
-            let result = DefSubclassProc(hwnd, message, w, l);
-            let elapsed = at.elapsed().as_micros();
-            PAINT_SAMPLES.with(|slot| {
-                if let Some(samples) = slot.borrow_mut().as_mut() {
-                    samples.push(elapsed);
+            for index in 1..=20 {
+                let mut current = POINT { x: 0, y: 0 };
+                if unsafe { GetForegroundWindow() as usize } != owner
+                    || unsafe { GetCursorPos(&mut current) == 0
+                        || GetAncestor(WindowFromPoint(current), GA_ROOT) as usize != owner }
+                {
+                    break;
                 }
-            });
-            result
+                let tag = tag_base | index;
+                let delta = if index <= 10 { -120i32 } else { 120 };
+                let input = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT { mouseData: delta as u32, dwFlags: MOUSEEVENTF_WHEEL,
+                        dwExtraInfo: tag, ..unsafe { std::mem::zeroed() } },
+                } };
+                let at = Instant::now();
+                if unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) } != 1 { break; }
+                sent.push((tag, at));
+                thread::sleep(Duration::from_millis(25));
+            }
+            sent
+        });
+        let finished = self.pump_scroll_smoke(2500, || worker.is_finished());
+        let sent = worker.join().unwrap_or_default();
+        self.pump_scroll_smoke(100, || false);
+        let trace = scroll_smoke::finish(h);
+        unsafe { SetCursorPos(previous.x, previous.y); }
+        if unsafe { GetForegroundWindow() } == self.h {
+            unsafe { SetFocus(focus); }
         }
+        let Some(trace) = trace else { return false; };
+
+        let mut dispatch = Vec::new();
+        let mut motion = Vec::new();
+        let mut paint = Vec::new();
+        let mut wheel_pairs = Vec::new();
+        let mut tags = Vec::new();
+        let mut down = 0;
+        let mut up = 0;
+        let mut wrong_direction = 0;
+        let mut coalesced_paint = 0;
+        let mut paint_with_icons = 0;
+        let mut received = 0usize;
+        let mut offset = trace.origin;
+        for sample in &trace.samples {
+            let ScrollInput::Wheel { tag, delta } = sample.input else { continue; };
+            received += 1;
+            let source = sent.iter().find(|(id, _)| *id == tag)
+                .and_then(|(_, at)| (!tags.contains(&tag)).then_some(*at));
+            if let Some(source) = source {
+                tags.push(tag);
+                dispatch.push(sample.at.duration_since(source).as_micros());
+            }
+            let Some((at, position)) = sample.motion else { continue; };
+            down += usize::from(delta < 0 && position < offset);
+            up += usize::from(delta > 0 && position > offset);
+            wrong_direction += usize::from((delta < 0 && position > offset) || (delta > 0 && position < offset));
+            offset = position;
+            coalesced_paint += usize::from(sample.superseded);
+            let Some(source) = source else { continue; };
+            let motion_us = at.duration_since(source).as_micros();
+            motion.push(motion_us);
+            let paint_us = sample.painted.map(|end| end.duration_since(source).as_micros());
+            let icon_overlap = sample.painted.is_some_and(|end|
+                trace.icons.iter().any(|(start, stop)| *start <= end && *stop >= source));
+            if let Some(us) = paint_us {
+                paint.push(us);
+                paint_with_icons += usize::from(icon_overlap);
+            }
+            wheel_pairs.push((tag & 0xff, motion_us, paint_us, icon_overlap));
+        }
+        let mut icons: Vec<_> = trace.icons.iter().map(|(a, b)| b.duration_since(*a).as_micros()).collect();
+        let icon_batches = icons.len();
+        let returned = self.results.first_visible() == origin;
+        let stable = self.results.selected() == selected;
+        let unpaired_sent = sent.len().saturating_sub(tags.len());
+        let unpaired_received = received.saturating_sub(tags.len());
+        let no_motion = received.saturating_sub(down + up + wrong_direction);
+        let paired_motion_without_paint = motion.len().saturating_sub(paint.len());
+        Self::record_smoke(format_args!(
+            "queued wheel: layout={layout:?} phase={phase} results=80 cached_start={cached_start} sent={} received={received} paired={} unpaired_sent={unpaired_sent} unpaired_received={unpaired_received} down={down} up={up} wrong_direction={wrong_direction} no_motion={no_motion} paired_motion_without_paint={paired_motion_without_paint} superseded_paint={coalesced_paint} trace_dropped={} top_returned={returned} selection_stable={stable} dispatch_us={:?} first_motion_us={:?} paint_complete_us={:?} icon_batches={icon_batches} icon_batch_us={:?} paint_with_icon_overlap={paint_with_icons}",
+            sent.len(), tags.len(), trace.dropped, summary(&mut dispatch), summary(&mut motion),
+            summary(&mut paint), summary(&mut icons),
+        ));
+        Self::record_smoke(format_args!(
+            "queued wheel pairs: layout={layout:?} phase={phase} input_motion_us_paint_us_icon_overlap={wheel_pairs:?}"
+        ));
+        finished && sent.len() == 20 && !tags.is_empty() && down > 0 && up > 0
+            && wrong_direction == 0 && returned && stable
+    }
+
+    fn exercise_scroll_response(&mut self) -> bool {
         if !self.test || std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
             || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
             || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
         {
             return true;
-        }
-        fn summary_us(values: &mut [u128]) -> (u128, u128, u128) {
-            if values.is_empty() { return (0, 0, 0); }
-            values.sort_unstable();
-            let last = values.len() - 1;
-            (values[last / 2], values[(values.len() * 95).div_ceil(100) - 1], values[last])
         }
         let root = std::env::temp_dir().join(format!("QingDock-scroll-fixtures-{}", std::process::id()));
         if std::fs::create_dir(&root).is_err() { return false; }
@@ -7410,18 +7530,10 @@ impl App {
             for layout in [ResultLayout::List, ResultLayout::Grouped] {
                 self.settings.result_layout = layout;
                 self.layout();
-                let mut client: RECT = unsafe { std::mem::zeroed() };
-                unsafe { GetWindowRect(self.results.hwnd(), &mut client); }
-                let x = (client.left + client.right) / 2;
-                let y = (client.top + client.bottom) / 2;
-                let point = (((y as u16 as u32) << 16) | (x as u16 as u32)) as isize;
                 let mut moved = true;
                 self.icons = app_icons::IconCache::for_fixture(self.h, &root);
-                for phase in ["placeholder", "worker_cold", "worker_settled_start"] {
+                for (phase_index, phase) in ["placeholder", "worker_cold", "worker_settled_start"].into_iter().enumerate() {
                     self.select_row(0);
-                    let selected = self.results.selected();
-                    let mut last = self.results.first_visible();
-                    let origin = last;
                     self.scroll_fixture_icons = phase != "placeholder";
                     if self.scroll_fixture_icons { self.request_visible_icons(); }
                     if phase == "worker_settled_start" {
@@ -7431,54 +7543,9 @@ impl App {
                         moved &= settled;
                     }
                     let cached_start = known_icons(self);
-                    unsafe { UpdateWindow(self.results.hwnd()); }
-                    let mut dispatch = Vec::new();
-                    let track_paint = unsafe {
-                        SetWindowSubclass(self.results.hwnd(), Some(measure_paint), 8, 0) != 0
-                    };
-                    if track_paint {
-                        PAINT_SAMPLES.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
-                    }
-                    let mut down = 0;
-                    let mut up = 0;
-                    for &wheel in &[-120i16, 120] {
-                        for _ in 0..10 {
-                            let message = MSG {
-                                hwnd: self.results.hwnd(), message: WM_MOUSEWHEEL,
-                                wParam: ((wheel as u16 as u32) << 16) as usize, lParam: point,
-                                ..unsafe { std::mem::zeroed() }
-                            };
-                            let at = std::time::Instant::now();
-                            self.dispatch_native_message(&message);
-                            let row = self.results.first_visible();
-                            dispatch.push(at.elapsed().as_micros());
-                            if wheel < 0 { moved &= row >= last; down += usize::from(row > last); }
-                            else { moved &= row <= last; up += usize::from(row < last); }
-                            last = row;
-                            if unsafe { GetUpdateRect(self.results.hwnd(), null_mut(), 0) } != 0 {
-                                unsafe { UpdateWindow(self.results.hwnd()); }
-                            }
-                            if self.scroll_fixture_icons { self.pump_paste_test(5, |_| false); }
-                        }
-                    }
-                    let stable = self.results.selected() == selected;
-                    moved &= down > 0 && up > 0 && last == origin && stable;
-                    let (d50, d95, dmax) = summary_us(&mut dispatch);
-                    if track_paint {
-                        unsafe { RemoveWindowSubclass(self.results.hwnd(), Some(measure_paint), 8); }
-                    }
-                    let mut paint = PAINT_SAMPLES.with(|slot| slot.borrow_mut().take().unwrap_or_default());
-                    let paint_us = if paint.is_empty() {
-                        "not-sampled".into()
-                    } else {
-                        let (p50, p95, pmax) = summary_us(&mut paint);
-                        format!("{p50}/{p95}/{pmax}")
-                    };
+                    moved &= self.exercise_scroll_wheel(layout, phase, phase_index, cached_start);
                     let cached_end = known_icons(self);
-                    Self::record_smoke(format_args!(
-                        "native scroll: layout={layout:?} phase={phase} results=80 down={down} up={up} top_returned={} selection_stable={stable} cached_start={cached_start} cached_end={cached_end} dispatch_us={d50}/{d95}/{dmax} native_wm_paint_us={paint_us} paint_samples={}",
-                        last == origin, paint.len()
-                    ));
+                    Self::record_smoke(format_args!("queued wheel cache: layout={layout:?} phase={phase} cached_end={cached_end}"));
                 }
                 self.scroll_fixture_icons = false;
                 self.select_row(0);
