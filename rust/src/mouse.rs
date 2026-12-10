@@ -3,7 +3,7 @@ use std::{
     cell::RefCell,
     ptr::{null, null_mut},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, Arc,
     },
     thread,
@@ -23,6 +23,23 @@ use windows_sys::Win32::{
 
 pub const CAPTURE: u32 = WM_APP + 12;
 pub const RESTORE: u32 = WM_APP + 13;
+pub const PANEL_PRESS: u32 = WM_APP + 14;
+
+// Only armed while a visible panel has failed to become foreground. Reuse
+// the existing side-button listener; don't install another global hook.
+static PANEL_WATCH: AtomicUsize = AtomicUsize::new(0);
+
+pub fn watch_panel_press(ticket: usize) {
+    PANEL_WATCH.store(ticket, Ordering::Release);
+}
+
+fn post_panel_press(owner: HWND, ticket: usize, point: (i32, i32)) -> bool {
+    ticket != 0 && unsafe { PostMessageW(owner, PANEL_PRESS, ticket, encode_point(point)) != 0 }
+}
+
+pub fn smoke_panel_press(owner: HWND, point: (i32, i32)) -> bool {
+    post_panel_press(owner, PANEL_WATCH.load(Ordering::Acquire), point)
+}
 const DRAG_GRACE_MS: u64 = 350;
 const DRAG_POLL_MS: u32 = 20;
 
@@ -337,6 +354,22 @@ pub fn replay(button: u32, target: usize) {
     }
 }
 unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code >= 0 && l != 0
+        && matches!(w as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN)
+    {
+        let ticket = PANEL_WATCH.load(Ordering::Acquire);
+        if ticket != 0 {
+            // The original app must get the first click. Observe no movement
+            // or key input here, and leave the press itself untouched.
+            let point = (*(l as *const MSLLHOOKSTRUCT)).pt;
+            MOUSE.with(|slot| {
+                if let Some(s) = slot.borrow().as_ref().filter(|s| !s.stop.load(Ordering::Acquire)) {
+                    post_panel_press(s.owner, ticket, (point.x, point.y));
+                }
+            });
+        }
+    }
+
     if code >= 0 && l != 0 && matches!(w as u32, WM_XBUTTONDOWN | WM_XBUTTONUP) {
         let e = &*(l as *const MSLLHOOKSTRUCT);
         if e.flags & LLMHF_INJECTED == 0 {

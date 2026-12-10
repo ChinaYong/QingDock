@@ -128,6 +128,7 @@ enum Event {
     ResultsScrolled,
     PreviewChange,
     PickVisibilityTick,
+    PickPress(usize, Option<(i32, i32)>),
     SideTestTick,
     Dropped(Option<HostInput>),
     LauncherPaste(u32),
@@ -332,6 +333,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         WM_TIMER if w == OUTPUT_TIMER => Event::OutputFrame,
         WM_TIMER if w == PICK_VISIBILITY_TIMER => Event::PickVisibilityTick,
         WM_TIMER if w == SIDE_TEST_TIMER => Event::SideTestTick,
+        mouse::PANEL_PRESS => Event::PickPress(w, mouse::decode_capture_point(l)),
         mouse::CAPTURE => Event::MouseCapture(w, mouse::decode_capture_point(l)),
         mouse::RESTORE => Event::MouseReplay(w as u32, l as usize),
         WM_CLOSE => Event::Hide,
@@ -570,6 +572,7 @@ struct App {
     panel_reanchor: bool,
     panel_trigger_anchor: Option<(i32, i32)>,
     panel_fallback_source: usize,
+    panel_press_ticket: usize,
     panel_input_visible: bool,
     selection_input: String,
     translation: String,
@@ -824,6 +827,7 @@ impl App {
             panel_reanchor: false,
             panel_trigger_anchor: None,
             panel_fallback_source: 0,
+            panel_press_ticket: 0,
             panel_input_visible: false,
             selection_input: String::new(),
             translation: String::new(),
@@ -1112,14 +1116,39 @@ impl App {
                 self.stop_pick_watch();
                 self.focus();
             } else {
-                self.panel_fallback_source = source as usize;
-                SetTimer(self.h, PICK_VISIBILITY_TIMER, 100, None);
+                self.watch_unfocused_pick(source);
             }
         }
     }
+    fn watch_unfocused_pick(&mut self, source: HWND) {
+        self.panel_fallback_source = source as usize;
+        self.panel_press_ticket = self.panel_press_ticket.wrapping_add(1).max(1);
+        mouse::watch_panel_press(self.panel_press_ticket);
+        unsafe { SetTimer(self.h, PICK_VISIBILITY_TIMER, 100, None); }
+    }
     fn stop_pick_watch(&mut self) {
         self.panel_fallback_source = 0;
+        mouse::watch_panel_press(0);
+        // Ignore queued clicks after a dismissal, view switch or new panel.
+        self.panel_press_ticket = self.panel_press_ticket.wrapping_add(1);
         unsafe { KillTimer(self.h, PICK_VISIBILITY_TIMER); }
+    }
+    fn dismiss_on_pick_press(&mut self, ticket: usize, point: Option<(i32, i32)>) {
+        let Some((x, y)) = point else { return; };
+        if ticket == 0 || ticket != self.panel_press_ticket || self.view != View::Pick {
+            return;
+        }
+        unsafe {
+            let mut bounds: RECT = std::mem::zeroed();
+            if IsWindowVisible(self.h) != 0 && GetForegroundWindow() != self.h
+                && GetWindowRect(self.h, &mut bounds) != 0
+                && (x < bounds.left || x >= bounds.right || y < bounds.top || y >= bounds.bottom)
+            {
+                // This is an outside click, not Escape: never activate a
+                // different window or try to restore the original focus.
+                self.dismiss();
+            }
+        }
     }
     fn normalize_pick_z(&mut self) {
         self.stop_pick_watch();
@@ -3314,6 +3343,7 @@ impl App {
             Event::PreviewChange if self.view == View::Home => self.refresh_inline_preview(),
             Event::PreviewChange => {},
             Event::PickVisibilityTick => self.check_pick_visibility(),
+            Event::PickPress(ticket, point) => self.dismiss_on_pick_press(ticket, point),
             Event::SideTestTick => {
                 if self.side_test_until.is_some_and(|until| std::time::Instant::now() >= until) {
                     self.finish_side_test(SIDE_TEST_TIMEOUT);
@@ -3680,7 +3710,7 @@ impl App {
     fn dispatch_native_message(&mut self, message: &MSG) {
         let click = self.filter_pick_click(message);
         let private_selection = message.hwnd == self.h
-            && matches!(message.message, mouse::CAPTURE | mouse::RESTORE | WORK_MSG | REOPEN_MSG);
+            && matches!(message.message, mouse::CAPTURE | mouse::RESTORE | mouse::PANEL_PRESS | WORK_MSG | REOPEN_MSG);
         let consumed = if private_selection {
             false
         } else if let Some(panel) = self.settings_panel.as_mut().filter(|_| self.view == View::Settings) {
@@ -4783,6 +4813,51 @@ impl App {
         cancel && timeout && received
     }
 
+    fn exercise_unfocused_pick_dismissal(&mut self, source: HWND) -> bool {
+        if usize::BITS != 64 { return true; }
+        self.dismiss();
+        self.switch(View::Pick);
+        unsafe {
+            // Force precisely the no-activation branch even on CI desktops
+            // that normally grant SetForegroundWindow to the launcher.
+            SetForegroundWindow(source);
+            let visible = SetWindowPos(self.h, HWND_TOPMOST, 0, 0, 0, 0,
+                SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE) != 0;
+            if !visible || GetForegroundWindow() != source {
+                self.dismiss();
+                return false;
+            }
+            let mut bounds: RECT = std::mem::zeroed();
+            if GetWindowRect(self.h, &mut bounds) == 0 {
+                self.dismiss();
+                return false;
+            }
+            let inside = (bounds.left + 2, bounds.top + 2);
+            let outside = (bounds.right + 12, bounds.bottom + 12);
+            let remains_open = |app: &Self| IsWindowVisible(app.h) != 0 && GetForegroundWindow() == source;
+
+            self.watch_unfocused_pick(source);
+            let posted_inside = mouse::smoke_panel_press(self.h, inside);
+            self.pump_paste_test(40, |_| false);
+            let kept_inside = posted_inside && remains_open(self);
+
+            let posted_old = mouse::smoke_panel_press(self.h, outside);
+            self.watch_unfocused_pick(source);
+            self.pump_paste_test(40, |_| false);
+            let ignored_old = posted_old && remains_open(self);
+
+            let posted_outside = mouse::smoke_panel_press(self.h, outside);
+            let dismissed = posted_outside && self.pump_paste_test(500, |app| IsWindowVisible(app.h) == 0)
+                && GetForegroundWindow() == source;
+            let disarmed = !mouse::smoke_panel_press(self.h, outside);
+            self.dismiss();
+            Self::record_smoke(format_args!(
+                "unfocused pick outside press: inside_stays={kept_inside} stale_ignored={ignored_old} outside_hides={dismissed} disarmed={disarmed}"
+            ));
+            kept_inside && ignored_old && dismissed && disarmed
+        }
+    }
+
     fn exercise_side_button_selection(&mut self) -> bool {
         const TEXT: &str = "QingDock 选中文本 🦊";
         unsafe fn fixture(text: &str) -> Option<(HWND, HWND)> {
@@ -4913,6 +4988,7 @@ impl App {
                     };
                     let late_text = late(self, false);
                     let late_files = late(self, true);
+                    let outside_click = foreground(a, a_edit, true) && self.exercise_unfocused_pick_dismissal(a);
                     Self::record_smoke(format_args!(
                         "late selection after returning to search: text={late_text} files={late_files}"
                     ));
@@ -4920,7 +4996,7 @@ impl App {
                         "side-button native pump: sourceA={a_focused} sourceB={b_focused} selected={selected} at_trigger={anchored} empty={empty} stale_rejected={stale} escape_returns={dismiss_returns} main_reopens_home={launcher_home} no_focus_steal={no_steal} busy_safe_fallback={busy_safe_fallback}"
                     ));
                     DestroyWindow(b);
-                    selected && anchored && empty && stale && dismiss_returns && launcher_home && no_steal && busy_safe_fallback && gesture_only && late_text && late_files
+                    selected && anchored && empty && stale && dismiss_returns && launcher_home && no_steal && busy_safe_fallback && gesture_only && late_text && late_files && outside_click
                 } else {
                     false
                 };
