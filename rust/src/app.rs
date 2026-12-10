@@ -6735,13 +6735,19 @@ impl App {
                         let landed_on_target = MonitorFromWindow(self.h, MONITOR_DEFAULTTONEAREST) == target;
                         // The source HWND is already on the trigger monitor.
                         // Its DPI is independent of the popup under test.
-                        let target_dpi = GetDpiForWindow(a).max(96) as i32;
-                        let expected_height = (111 + self.items.len().clamp(1, 6) as i32 * 34)
-                            * target_dpi / 96; // Summary only, no input editor or translation.
+                        let target_dpi = GetDpiForWindow(a).max(96);
+                        let expected = selection_panel::compute_layout(PanelLayoutInput {
+                            dpi: target_dpi,
+                            item_count: self.items.len(),
+                            has_manual_edit: false,
+                            has_translation: false,
+                            has_hint: self.items.is_empty(),
+                            has_status: false,
+                        }, None);
                         GetWindowRect(self.h, &mut frame) != 0 && source_on_target && landed_on_target
                             && monitor_work(target).is_some_and(|work| {
-                                let (x, w) = fit_axis(trigger.0 + 12, 336 * target_dpi / 96, work.left, work.right);
-                                let (y, h) = fit_axis(trigger.1 + 14, expected_height, work.top, work.bottom);
+                                let (x, w) = fit_axis(trigger.0 + 12, expected.window_width, work.left, work.right);
+                                let (y, h) = fit_axis(trigger.1 + 14, expected.window_height, work.top, work.bottom);
                                 let matches = (frame.left, frame.top, frame.right - frame.left, frame.bottom - frame.top)
                                     == (x, y, w, h);
                                 Self::record_smoke(format_args!("panel anchor geometry: target_dpi={target_dpi} expected=({x}, {y}, {w}, {h}) actual=({}, {}, {}, {}) matched={matches}",
