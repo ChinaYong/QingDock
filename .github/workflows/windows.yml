@@ -93,7 +93,7 @@ jobs:
             throw 'QingDock build identity query timed out'
           }
           if ($p.ExitCode -ne 0) { throw "QingDock build identity query failed: $($p.ExitCode)" }
-          Copy-Item src/QingDock/qingdock.ico,README.md dist/QingDock/
+          Copy-Item rust/assets/qingdock.ico,README.md dist/QingDock/
           Copy-Item examples/read-selection.ps1 dist/QingDock/examples/
           Copy-Item docs/plugin-api.md,docs/acceptance-utools.md,docs/acceptance-refactor.md,docs/third-party-pinyin.txt dist/QingDock/docs/
           Copy-Item tools/Measure-Launcher.ps1 dist/QingDock/tools/
