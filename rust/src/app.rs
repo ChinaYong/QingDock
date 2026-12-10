@@ -151,6 +151,7 @@ enum Event {
     SideTestTick,
     Dropped(Option<HostInput>),
     LauncherPaste(u32),
+    PanelPaste(PanelPasteRequest),
     AppContext(usize, isize),
     Tray(isize),
     Hot(usize, isize),
@@ -261,7 +262,7 @@ fn has_pending_session_event_since(start: usize) -> bool {
                     | Event::Hot(..)
                     | Event::MouseCapture(..)
                     | Event::Dropped(_)
-                    | Event::LauncherPaste(_)
+                    | Event::LauncherPaste(_) | Event::PanelPaste(_)
                     | Event::Command(SEARCH | EDIT, EN_CHANGE_CODE)
                     | Event::Command(
                         NAV_HOME
@@ -325,6 +326,8 @@ fn enqueue(e: Event) {
 }
 thread_local! {
     static INLINE_THUMBNAIL: RefCell<Option<Thumbnail>> = const { RefCell::new(None) };
+    static PICK_PASTE_EDIT: Cell<Option<(usize, bool)>> = const { Cell::new(None) };
+    static PICK_EDIT_FOCUS_EPOCH: Cell<u64> = const { Cell::new(0) };
 }
 // Context-menu Paste and any programmatic WM_PASTE use the same async path
 // as Ctrl+V and Shift+Insert. We do not send WM_PASTE again in the reply.
@@ -341,9 +344,53 @@ unsafe extern "system" fn launcher_edit_proc(
     }
     DefSubclassProc(hwnd, message, w, l)
 }
+fn panel_edit_has_focus(edit: HWND, owner: HWND) -> bool {
+    unsafe { IsWindowVisible(edit) != 0 && GetFocus() == edit && GetForegroundWindow() == owner }
+}
+
+fn edit_selection(edit: HWND) -> (u32, u32) {
+    let (mut first, mut last) = (0u32, 0u32);
+    send(edit, EM_GETSEL, (&mut first as *mut u32) as usize, (&mut last as *mut u32) as isize);
+    (first, last)
+}
+
+fn queue_panel_object_paste(edit: HWND, owner: HWND, repeated: bool) -> bool {
+    if PICK_PASTE_EDIT.get() != Some((edit as usize, true))
+        || !panel_edit_has_focus(edit, owner)
+    {
+        return false;
+    }
+    let sequence = host_clipboard::launcher_clipboard_sequence();
+    if !host_clipboard::object_available_for_paste() { return false; }
+
+    if !repeated {
+        let input = INPUT_EPOCH.with(|epoch| {
+            epoch.invalidate();
+            epoch.current()
+        });
+        enqueue(Event::PanelPaste(PanelPasteRequest {
+            sequence,
+            input,
+            focus: PICK_EDIT_FOCUS_EPOCH.get(),
+            selection: edit_selection(edit),
+        }));
+        unsafe { PostMessageW(owner, WM_NULL, 0, 0); }
+    }
+    true
+}
+
 unsafe extern "system" fn edit_ime_proc(
-    hwnd: HWND, message: u32, w: WPARAM, l: LPARAM, _id: usize, _data: usize,
+    hwnd: HWND, message: u32, w: WPARAM, l: LPARAM, _id: usize, parent: usize,
 ) -> LRESULT {
+    if let Some((_, manual)) = PICK_PASTE_EDIT.get().filter(|(edit, _)| *edit == hwnd as usize) {
+        let owner = parent as HWND;
+        match message {
+            WM_KILLFOCUS => PICK_EDIT_FOCUS_EPOCH.set(PICK_EDIT_FOCUS_EPOCH.get().wrapping_add(1)),
+            WM_PASTE if !manual || !panel_edit_has_focus(hwnd, owner) => return 0,
+            WM_PASTE if queue_panel_object_paste(hwnd, owner, false) => return 0,
+            _ => {}
+        }
+    }
     if let Some(handled) = track_ime_subclass(hwnd, message, w, l) {
         return handled;
     }
@@ -687,14 +734,23 @@ struct SelectionRead {
     cancel: Arc<AtomicBool>,
 }
 
+#[derive(Clone, Copy)]
+struct PanelPasteRequest {
+    sequence: u32,
+    input: u64,
+    focus: u64,
+    selection: (u32, u32),
+}
+
 struct PasteTarget {
     selection: (u32, u32),
     editor: Option<String>,
+    panel: Option<PanelPasteRequest>,
 }
 enum Worker {
     LocalFileRevealed(Res<()>),
     ObjectCopied(Option<u64>, Res<()>),
-    LauncherPaste(Option<LauncherClipboard>),
+    ClipboardPaste(Option<LauncherClipboard>),
     Selected(u64, Option<(i32, i32)>, Res<Option<String>>),
     SelectedObject(u64, Option<(i32, i32)>, Box<HostInput>, usize),
     IndexReady(u64, Vec<IndexedApp>),
@@ -1102,7 +1158,7 @@ impl App {
         send(search, EM_LIMITTEXT, core::MAX_TEXT, 0);
         SetWindowSubclass(search, Some(launcher_edit_proc), 1, h as usize);
         send(edit, EM_LIMITTEXT, core::MAX_TEXT, 0);
-        SetWindowSubclass(edit, Some(edit_ime_proc), 1, 0);
+        SetWindowSubclass(edit, Some(edit_ime_proc), 1, h as usize);
         let nav = [(NAV_HOME, "‹ 返回搜索"), (NAV_PICK_INPUT, "手动输入")]
         .map(|(id, name)| ctl(h, "Button", name, WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, id));
         let more = ctl(h, "Button", "更多  ⋯", WS_TABSTOP | BS_OWNERDRAW as u32, 0, NAV_MORE);
@@ -1757,9 +1813,15 @@ impl App {
             self.refresh_pick();
         }
         unsafe { SetFocus(self.edit); }
-        self.status("输入文字，或按 Ctrl+V 粘贴；不会自动翻译。");
+        self.status("可输入文字或粘贴图片、文件。不会自动翻译。");
     }
+    fn sync_pick_paste_edit(&self) {
+        PICK_PASTE_EDIT.set((self.view == View::Pick)
+            .then_some((self.edit as usize, self.panel_input_visible)));
+    }
+
     fn refresh_pick(&mut self) {
+        self.sync_pick_paste_edit();
         let view = self.pick_view();
         show(self.edit, view.show_manual_edit);
         show(self.nav[1], view.show_manual_button);
@@ -1831,6 +1893,7 @@ impl App {
         }
     }
     fn render(&mut self) {
+        self.sync_pick_paste_edit();
         let view = self.view;
         unsafe { DragAcceptFiles(self.h, i32::from(view == View::Home)); }
         if view != View::Pick {
@@ -2284,19 +2347,48 @@ impl App {
         if resized && self.view == View::Home { self.layout(); }
     }
     fn launch_paste(&mut self, sequence: u32, include_text: bool) {
+        self.launch_clipboard_paste(sequence, PasteTarget {
+            selection: self.search_selection(),
+            editor: include_text.then(|| get(self.search)),
+            panel: None,
+        });
+    }
+
+    fn panel_paste_current(&self, request: PanelPasteRequest) -> bool {
+        self.view == View::Pick && self.panel_input_visible
+            && INPUT_EPOCH.with(InputEpoch::current) == request.input
+            && PICK_EDIT_FOCUS_EPOCH.get() == request.focus
+            && panel_edit_has_focus(self.edit, self.h)
+            && edit_selection(self.edit) == request.selection
+    }
+
+    fn launch_panel_paste(&mut self, request: PanelPasteRequest) {
+        if !self.panel_paste_current(request) { return; }
+        self.launch_clipboard_paste(request.sequence, PasteTarget {
+            selection: request.selection,
+            editor: Some(get(self.edit)),
+            panel: Some(request),
+        });
+    }
+
+    fn launch_clipboard_paste(&mut self, sequence: u32, target: PasteTarget) {
         if self.paste_busy {
             self.paste_target = None;
             self.status("剪贴板仍在读取；已取消上一次粘贴，请稍后重试。");
             return;
         }
-        self.paste_target = Some(PasteTarget {
-            selection: self.search_selection(),
-            editor: include_text.then(|| get(self.search)),
-        });
+        let panel = target.panel.is_some();
+        let include_text = target.editor.is_some();
+        self.paste_target = Some(target);
         self.paste_busy = true;
         let bridge = self.bridge.clone();
-        if thread::Builder::new().name("qingdock-launcher-paste".into()).spawn(move || {
-            bridge.send(Worker::LauncherPaste(host_clipboard::read_launcher_clipboard(sequence, include_text)));
+        if thread::Builder::new().name("qingdock-clipboard-paste".into()).spawn(move || {
+            let result = if panel {
+                host_clipboard::read_panel_clipboard(sequence)
+            } else {
+                host_clipboard::read_launcher_clipboard(sequence, include_text)
+            };
+            bridge.send(Worker::ClipboardPaste(result));
         }).is_err() {
             self.paste_busy = false;
             self.paste_target = None;
@@ -2305,14 +2397,20 @@ impl App {
             self.status("正在读取剪贴板…");
         }
     }
+
     fn search_selection(&self) -> (u32, u32) {
-        let (mut first, mut last) = (0u32, 0u32);
-        send(self.search, EM_GETSEL, (&mut first as *mut u32) as usize, (&mut last as *mut u32) as isize);
-        (first, last)
+        edit_selection(self.search)
     }
-    fn finish_launcher_paste(&mut self, result: Option<LauncherClipboard>) {
+
+    fn finish_clipboard_paste(&mut self, result: Option<LauncherClipboard>) {
         self.paste_busy = false;
         let Some(target) = self.paste_target.take() else { return; };
+        if let Some(request) = target.panel {
+            if self.panel_paste_current(request) && target.editor.as_ref().is_some_and(|text| get(self.edit) == *text) {
+                self.finish_panel_paste(result);
+            }
+            return;
+        }
         let foreground = unsafe { GetForegroundWindow() == self.h && IsWindowVisible(self.h) != 0 };
         if self.view != View::Home || !foreground { return; }
         if let Some(original) = &target.editor {
@@ -2340,6 +2438,34 @@ impl App {
             }),
         }
     }
+
+    fn finish_panel_paste(&mut self, result: Option<LauncherClipboard>) {
+        match result {
+            Some(LauncherClipboard::Object(input, _))
+                if matches!(input.kind(), InputKind::Image | InputKind::FileList) =>
+            {
+                self.panel_input_visible = false;
+                self.selection_input.clear();
+                self.selection_error = None;
+                self.selection_object = input;
+                self.selection_folders = 0;
+                self.queued_translation = None;
+                INPUT_EPOCH.with(InputEpoch::invalidate);
+                set(self.edit, "");
+                self.rebuild();
+                self.refresh_pick();
+                self.focus();
+                self.status("已粘贴对象。请选择操作。");
+            }
+            Some(LauncherClipboard::Text(mut units)) if !units.is_empty() => {
+                units.push(0);
+                send(self.edit, EM_REPLACESEL, 1, units.as_ptr() as isize);
+                self.status("已粘贴文本。");
+            }
+            _ => self.status("无法读取剪贴板，或内容已更改；请重试。"),
+        }
+    }
+
     fn set_launcher_object(&mut self, input: HostInput) {
         self.apply_launcher_object(input, None);
     }
@@ -3820,6 +3946,9 @@ impl App {
                     return Err("已有操作在运行，请先等待或取消。".into());
                 }
                 let p = native::plugin_program(&root, &path)?;
+                let panel_object_stamp = (self.view == View::Pick && !self.pick_is_passive()
+                    && matches!(m.input_kind, InputKind::Image | InputKind::FileList))
+                    .then(|| self.action_stamp());
                 let consent = match m.input_kind {
                     InputKind::Image => "它只会收到图片尺寸和格式，不会收到像素或文件。",
                     InputKind::FileList => "它会收到选中文件的路径，程序可自行访问当前用户有权访问的文件。",
@@ -3832,6 +3961,11 @@ impl App {
 {consent}
 程序以当前 Windows 用户权限运行。",m.title,p.display()),
                     &plugin,MB_OKCANCEL|MB_ICONWARNING|MB_DEFBUTTON2)!=IDOK{return Ok(());}
+                if panel_object_stamp.is_some_and(|stamp| stamp != self.action_stamp()
+                    || unsafe { GetForegroundWindow() != self.h || IsWindowVisible(self.h) == 0 })
+                {
+                    return Err("对象或面板已改变，请重新选择。".into());
+                }
                 if native::plugin_program(&root, &path)? != p {
                     return Err("插件程序路径已变化，请重新确认。".into());
                 }
@@ -3906,7 +4040,7 @@ impl App {
                         }
                     }
                 }
-                Worker::LauncherPaste(result) => self.finish_launcher_paste(result),
+                Worker::ClipboardPaste(result) => self.finish_clipboard_paste(result),
                 Worker::Selected(request, anchor, result) => {
                     if let Some(source) = self.capture_origin_for_reply(request) {
                         self.finish_capture(result, HostInput::None, anchor, 0, Some(source));
@@ -4256,6 +4390,7 @@ impl App {
             Event::Dropped(_) => {},
             Event::LauncherPaste(sequence) if self.view == View::Home => self.launch_paste(sequence, true),
             Event::LauncherPaste(_) => {},
+            Event::PanelPaste(request) => self.launch_panel_paste(request),
             Event::IconsReady => {
                 if self.icons.collect() { self.refresh_result_icons(true); }
             }
@@ -4436,6 +4571,14 @@ impl App {
                 if m.lParam & (1 << 30) == 0 {
                     self.launch_paste(host_clipboard::launcher_clipboard_sequence(), true);
                 }
+                return true;
+            }
+            // Keep text-only paste in the native edit, including its undo behavior.
+            if self.view == View::Pick && self.panel_input_visible && f == self.edit
+                && m.hwnd == self.edit && ctrl && !shift && !alt && key == b'V' as u16
+                && queue_panel_object_paste(self.edit, self.h, m.lParam & (1 << 30) != 0)
+            {
+                self.grouped_arrow_navigation = false;
                 return true;
             }
             let direction = match key {
