@@ -62,8 +62,10 @@ use windows_sys::Win32::{
         Input::{
             Ime::{ImmGetCandidateListCountW, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR},
             KeyboardAndMouse::{
-                GetAsyncKeyState, GetDoubleClickTime, GetFocus, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_APPS, VK_F10, VK_F2, VK_INSERT,
-                VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
+                GetAsyncKeyState, GetDoubleClickTime, GetFocus, GetKeyState, GetKeyboardState,
+                SetFocus, SetKeyboardState, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_APPS, VK_F10,
+                VK_F2, VK_INSERT, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
+                VK_SHIFT, VK_UP,
             },
         },
         Shell::{
@@ -4038,34 +4040,46 @@ impl App {
                 self.select_row(i.clamp(0, self.items.len() as isize - 1) as usize);
                 return true;
             }
-            if self.view == View::Pick {
-                let focus = if f == self.edit {
-                    PickFocus::ManualEdit
-                } else if f == self.list {
-                    PickFocus::List
-                } else if f == self.nav[1] {
-                    PickFocus::ManualButton
-                } else if f == self.more {
-                    PickFocus::More
-                } else {
-                    PickFocus::Other
-                };
+            if self.view == View::Pick && m.lParam & (1 << 30) == 0 {
                 let pick_key = match key {
-                    VK_RETURN => PickKey::Enter,
-                    k if k == b'I' as u16 => PickKey::KeyI,
-                    _ => PickKey::Other,
+                    VK_RETURN => Some(PickKey::Enter),
+                    k if k == b'I' as u16 => Some(PickKey::KeyI),
+                    _ => None,
                 };
-                if selection_panel::keyboard_opens_manual_input(
-                    &self.pick_view(),
-                    focus,
-                    pick_key,
-                    ctrl,
-                    shift,
-                    alt,
-                    m.lParam & (1 << 30) != 0,
-                ) {
-                    self.open_manual_input();
-                    return true;
+                if let Some(pick_key) = pick_key {
+                    let manual_available = selection_panel::can_open_manual_input(
+                        self.panel_input_visible,
+                        &self.selection_input,
+                        self.selection_object.kind(),
+                    );
+                    if manual_available {
+                        let focus = if f == self.edit {
+                            PickFocus::ManualEdit
+                        } else if f == self.list {
+                            PickFocus::List
+                        } else if f == self.nav[1] {
+                            PickFocus::ManualButton
+                        } else if f == self.more {
+                            PickFocus::More
+                        } else {
+                            PickFocus::Other
+                        };
+                        let pick_ctrl = ctrl || GetKeyState(VK_CONTROL as i32) < 0;
+                        let pick_shift = shift || GetKeyState(VK_SHIFT as i32) < 0;
+                        let pick_alt = alt || GetKeyState(VK_MENU as i32) < 0;
+                        if selection_panel::keyboard_opens_manual_input(
+                            manual_available,
+                            focus,
+                            pick_key,
+                            pick_ctrl,
+                            pick_shift,
+                            pick_alt,
+                            false,
+                        ) {
+                            self.open_manual_input();
+                            return true;
+                        }
+                    }
                 }
             }
             if key == VK_RETURN
@@ -5423,9 +5437,42 @@ impl App {
                 && manual.right <= window.right && manual.top >= window.top && manual.bottom <= window.bottom
         };
         self.settings.auto_translate = true;
-        let keyboard_manual = self.exercise_key(VK_RETURN, self.nav[1], false)
-            && self.panel_input_visible && get(self.title) == "手动输入" && get(self.edit).is_empty()
-            && unsafe { IsWindowVisible(self.edit) != 0 && IsWindowVisible(self.nav[1]) == 0 && GetFocus() == self.edit };
+        let keyboard_ctrl_i = unsafe {
+            SetFocus(self.list);
+            let mut saved = [0u8; 256];
+            let has_state = GetKeyboardState(saved.as_mut_ptr()) != 0;
+            let mut ctrl_down = saved;
+            ctrl_down[VK_CONTROL as usize] = 0x80;
+            ctrl_down[VK_SHIFT as usize] = 0;
+            ctrl_down[VK_MENU as usize] = 0;
+            let armed = has_state && GetFocus() == self.list && SetKeyboardState(ctrl_down.as_ptr()) != 0;
+            if armed {
+                let mut key_msg: MSG = std::mem::zeroed();
+                key_msg.hwnd = self.list;
+                key_msg.message = WM_KEYDOWN;
+                key_msg.wParam = b'I' as usize;
+                self.dispatch_native_message(&key_msg);
+            }
+            if has_state {
+                SetKeyboardState(saved.as_ptr());
+            }
+            armed && self.panel_input_visible && get(self.title) == "手动输入" && get(self.edit).is_empty()
+                && IsWindowVisible(self.edit) != 0 && IsWindowVisible(self.nav[1]) == 0 && GetFocus() == self.edit
+        };
+        self.capture_done(Err("没有可读选区。可手动复制并粘贴。".into()));
+        let keyboard_enter = unsafe {
+            SetFocus(self.nav[1]);
+            let focused = GetFocus() == self.nav[1];
+            if focused {
+                let mut key_msg: MSG = std::mem::zeroed();
+                key_msg.hwnd = self.nav[1];
+                key_msg.message = WM_KEYDOWN;
+                key_msg.wParam = VK_RETURN as usize;
+                self.dispatch_native_message(&key_msg);
+            }
+            focused && self.panel_input_visible && get(self.title) == "手动输入" && get(self.edit).is_empty()
+                && IsWindowVisible(self.edit) != 0 && IsWindowVisible(self.nav[1]) == 0 && GetFocus() == self.edit
+        };
         self.capture_done(Err("没有可读选区。可手动复制并粘贴。".into()));
         send(self.nav[1], BM_CLICK, 0, 0);
         self.dispatch_native_message(&message);
@@ -5449,8 +5496,8 @@ impl App {
         let original_display = !original_monitor.is_null()
             && unsafe { MonitorFromWindow(self.h, MONITOR_DEFAULTTONEAREST) } == original_monitor;
         Self::record_smoke(format_args!("compact panel: selected={selected}, empty={empty}, empty_back_visible={empty_back_visible}, restored={restored}, original_frame={original_frame}, original_display={original_display}"));
-        Self::record_smoke(format_args!("manual panel input: visible={visible}, keyboard={keyboard_manual}, opens={manual_opens}, actions_without_auto_translation={manual_actions}"));
-        selected && empty && empty_back_visible && visible && error_survives_refresh && keyboard_manual && manual_opens && manual_actions && restored && original_frame && original_display
+        Self::record_smoke(format_args!("manual panel input: visible={visible}, ctrl_i={keyboard_ctrl_i}, enter={keyboard_enter}, opens={manual_opens}, actions_without_auto_translation={manual_actions}"));
+        selected && empty && empty_back_visible && visible && error_survives_refresh && keyboard_ctrl_i && keyboard_enter && manual_opens && manual_actions && restored && original_frame && original_display
     }
 
     fn pump_mouse_fixture(&mut self, timeout_ms: u32) -> bool {

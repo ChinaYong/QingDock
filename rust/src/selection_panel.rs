@@ -32,7 +32,6 @@ pub(crate) enum PickFocus {
 pub(crate) enum PickKey {
     Enter,
     KeyI,
-    Other,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,6 +64,14 @@ pub(crate) struct PanelSnapshot<'a> {
     pub error: Option<&'a str>,
     pub has_items: bool,
     pub translating: bool,
+}
+
+pub(crate) fn can_open_manual_input(
+    manual_input_visible: bool,
+    text: &str,
+    object_kind: InputKind,
+) -> bool {
+    !manual_input_visible && object_kind == InputKind::None && text.trim().is_empty()
 }
 
 pub(crate) fn build_view(snapshot: &PanelSnapshot<'_>) -> PanelView {
@@ -103,7 +110,11 @@ pub(crate) fn build_view(snapshot: &PanelSnapshot<'_>) -> PanelView {
         "当前没有可用的快捷动作。"
     };
 
-    let show_manual_button = matches!(state, PanelState::NoInput | PanelState::Unavailable);
+    let show_manual_button = can_open_manual_input(
+        snapshot.manual_input_visible,
+        snapshot.text,
+        snapshot.object.kind(),
+    );
     let show_hint = !snapshot.has_items || reason.is_some();
 
     PanelView {
@@ -134,7 +145,7 @@ pub(crate) fn initial_focus(view: &PanelView) -> PickFocus {
 }
 
 pub(crate) fn keyboard_opens_manual_input(
-    view: &PanelView,
+    manual_button_available: bool,
     focus: PickFocus,
     key: PickKey,
     ctrl: bool,
@@ -142,13 +153,12 @@ pub(crate) fn keyboard_opens_manual_input(
     alt: bool,
     repeat: bool,
 ) -> bool {
-    if repeat || !view.show_manual_button {
+    if repeat || !manual_button_available {
         return false;
     }
     match key {
         PickKey::Enter => focus == PickFocus::ManualButton && !ctrl && !shift && !alt,
         PickKey::KeyI => ctrl && !shift && !alt && focus != PickFocus::ManualEdit,
-        PickKey::Other => false,
     }
 }
 
@@ -376,6 +386,12 @@ mod tests {
 
     #[test]
     fn keyboard_can_enter_blank_manual_input_without_clobbering_ready_selection() {
+        assert!(can_open_manual_input(false, "", InputKind::None));
+        assert!(can_open_manual_input(false, " \t\n", InputKind::None));
+        assert!(!can_open_manual_input(true, "", InputKind::None));
+        assert!(!can_open_manual_input(false, "hello", InputKind::None));
+        assert!(!can_open_manual_input(false, "", InputKind::FileList));
+
         let empty_unavailable = build_view(&PanelSnapshot {
             error: Some("不读取密码字段。"),
             has_items: false,
@@ -383,7 +399,7 @@ mod tests {
         });
         assert_eq!(initial_focus(&empty_unavailable), PickFocus::ManualButton);
         assert!(keyboard_opens_manual_input(
-            &empty_unavailable,
+            empty_unavailable.show_manual_button,
             PickFocus::ManualButton,
             PickKey::Enter,
             false,
@@ -392,7 +408,7 @@ mod tests {
             false,
         ));
         assert!(!keyboard_opens_manual_input(
-            &empty_unavailable,
+            empty_unavailable.show_manual_button,
             PickFocus::ManualButton,
             PickKey::Enter,
             false,
@@ -401,7 +417,7 @@ mod tests {
             true,
         ));
         assert!(keyboard_opens_manual_input(
-            &empty_unavailable,
+            empty_unavailable.show_manual_button,
             PickFocus::Other,
             PickKey::KeyI,
             true,
@@ -410,9 +426,9 @@ mod tests {
             false,
         ));
         assert!(!keyboard_opens_manual_input(
-            &empty_unavailable,
-            PickFocus::Other,
-            PickKey::Other,
+            empty_unavailable.show_manual_button,
+            PickFocus::ManualEdit,
+            PickKey::KeyI,
             true,
             false,
             false,
@@ -422,7 +438,7 @@ mod tests {
         let with_items = build_view(&snapshot());
         assert_eq!(initial_focus(&with_items), PickFocus::List);
         assert!(keyboard_opens_manual_input(
-            &with_items,
+            with_items.show_manual_button,
             PickFocus::List,
             PickKey::KeyI,
             true,
@@ -431,7 +447,7 @@ mod tests {
             false,
         ));
         assert!(!keyboard_opens_manual_input(
-            &with_items,
+            with_items.show_manual_button,
             PickFocus::List,
             PickKey::Enter,
             false,
@@ -440,7 +456,7 @@ mod tests {
             false,
         ));
         assert!(!keyboard_opens_manual_input(
-            &with_items,
+            with_items.show_manual_button,
             PickFocus::List,
             PickKey::KeyI,
             true,
@@ -456,7 +472,7 @@ mod tests {
         });
         assert_eq!(initial_focus(&ready_empty), PickFocus::More);
         assert!(!keyboard_opens_manual_input(
-            &ready_empty,
+            ready_empty.show_manual_button,
             PickFocus::List,
             PickKey::KeyI,
             true,
