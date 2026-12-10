@@ -371,36 +371,119 @@ pub(crate) fn local_plugin_exe(root: &Path, relative: &Path) -> Res<PathBuf> {
     Ok(path)
 }
 
-// Compare the file's identity and bytes at the two explicit confirmation boundaries.
-// Windows still opens the image by path at spawn. This is not an execution sandbox.
-#[derive(PartialEq, Eq)]
+// Targeted metadata stays on the UI thread. The two content fingerprints are
+// streamed on workers. Windows still opens the image by path at spawn.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ExecutableIdentity {
     volume: u32,
     file_index: u64,
-    bytes: Vec<u8>,
+    length: u64,
+    last_write: i64,
+    change: i64,
 }
 
-pub(crate) fn sample_executable_identity(path: &Path) -> Res<ExecutableIdentity> {
+fn executable_identity(file: &std::fs::File) -> Res<ExecutableIdentity> {
     use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO,
     };
 
     const LIMIT: u64 = 8 * 1024 * 1024;
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut info) } == 0 {
+    let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    let handle = file.as_raw_handle().cast();
+    if unsafe {
+        GetFileInformationByHandle(handle, &mut info) == 0
+            || GetFileInformationByHandleEx(
+                handle, FileBasicInfo, (&mut basic as *mut FILE_BASIC_INFO).cast(),
+                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            ) == 0
+    } {
         return Err(format!("无法确认样例文件身份：{}", io::Error::last_os_error()));
     }
-    let mut bytes = Vec::new();
-    file.take(LIMIT + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > LIMIT {
+    let length = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+    if length > LIMIT {
         return Err("网址拆解样例程序超过 8 MiB。".into());
     }
     Ok(ExecutableIdentity {
         volume: info.dwVolumeSerialNumber,
         file_index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-        bytes,
+        length,
+        last_write: basic.LastWriteTime,
+        change: basic.ChangeTime,
     })
+}
+
+pub(crate) fn sample_executable_identity(path: &Path) -> Res<ExecutableIdentity> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+
+    let file = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).open(path)
+        .map_err(|e| e.to_string())?;
+    executable_identity(&file)
+}
+
+pub(crate) fn sample_fingerprint(
+    path: &Path,
+    expected: ExecutableIdentity,
+    seed: &std::hash::RandomState,
+) -> Res<u64> {
+    use std::hash::{BuildHasher, Hasher};
+
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let changed = "网址拆解样例文件已改变，请重新选择。";
+    if executable_identity(&file)? != expected {
+        return Err(changed.into());
+    }
+    let mut hasher = seed.build_hasher();
+    let mut remaining = expected.length as usize;
+    let mut buffer = [0; 32 * 1024];
+    while remaining != 0 {
+        let count = remaining.min(buffer.len());
+        file.read_exact(&mut buffer[..count]).map_err(|e| e.to_string())?;
+        hasher.write(&buffer[..count]);
+        remaining -= count;
+    }
+    if executable_identity(&file)? != expected {
+        return Err(changed.into());
+    }
+    Ok(hasher.finish())
+}
+
+#[cfg(test)]
+#[test]
+fn sample_fingerprint_detects_same_size_rewrite_and_same_path_replacement() {
+    use std::fs::{self, FileTimes, OpenOptions};
+    use std::hash::RandomState;
+
+    let stem = format!("QingDockFingerprint-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+    let root = std::env::temp_dir().join(stem);
+    fs::create_dir(&root).unwrap();
+    let path = root.join("url-inspect.exe");
+    fs::write(&path, b"old sample").unwrap();
+    let seed = RandomState::new();
+    let before = sample_executable_identity(&path).unwrap();
+    let digest = sample_fingerprint(&path, before, &seed).unwrap();
+
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    {
+        let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.write_all(b"new sample").unwrap();
+        file.sync_all().unwrap();
+        file.set_times(FileTimes::new().set_modified(modified)).unwrap();
+    }
+    let rewritten = sample_executable_identity(&path).unwrap();
+    assert_eq!(rewritten.file_index, before.file_index);
+    assert_eq!(rewritten.length, before.length);
+    assert_ne!(sample_fingerprint(&path, rewritten, &seed).unwrap(), digest);
+    assert_ne!(sample_fingerprint(&path, before, &seed).ok(), Some(digest));
+
+    let replacement = root.join("replacement.exe");
+    fs::write(&replacement, b"new sample").unwrap();
+    fs::rename(&replacement, &path).unwrap();
+    assert!(sample_fingerprint(&path, rewritten, &seed).is_err());
+    fs::remove_dir_all(root).unwrap();
 }
 
 const GUI_OS_ENV: &[&str] = &[
@@ -537,6 +620,12 @@ pub(crate) fn spawn_process(
 }
 
 pub(crate) fn collect_process(mut child: Child, stdin: Option<Vec<u8>>, stop: &AtomicBool) -> Res<String> {
+    const CANCELLED: &str = "指令已取消或超时。其另行启动的进程不一定退出。";
+    if stop.load(Ordering::Acquire) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(CANCELLED.into());
+    }
     if let (Some(mut pipe), Some(data)) = (child.stdin.take(), stdin) {
         thread::spawn(move || {
             let _ = pipe.write_all(&data);
@@ -550,7 +639,7 @@ pub(crate) fn collect_process(mut child: Child, stdin: Option<Vec<u8>>, stop: &A
         if stop.load(Ordering::Relaxed) || start.elapsed() > Duration::from_secs(60) {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("指令已取消或超时。其另行启动的进程不一定退出。".into());
+            return Err(CANCELLED.into());
         }
         let stdout_progress = captured_out.poll(&mut out);
         let stderr_progress = captured_err.poll(&mut err);

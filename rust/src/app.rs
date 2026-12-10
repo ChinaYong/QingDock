@@ -19,6 +19,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
     ffi::OsStr,
+    hash::RandomState,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
     sync::{
@@ -152,6 +153,28 @@ enum Event {
 thread_local! {static TASKBAR_CREATED:Cell<u32>=const{Cell::new(0)};}
 thread_local! {static EVENTS:RefCell<VecDeque<Event>>=const{RefCell::new(VecDeque::new())};}
 thread_local! {static INPUT_EPOCH: InputEpoch = InputEpoch::default();}
+
+#[derive(Clone, Copy)]
+struct UrlModalFocus {
+    owner: usize,
+    source_thread: u32,
+    owner_enabled: bool,
+}
+
+thread_local! {
+    static URL_MODAL_FOCUS: Cell<Option<UrlModalFocus>> = const { Cell::new(None) };
+}
+
+fn expected_url_focus_restore(owner: HWND, thread: u32) -> bool {
+    URL_MODAL_FOCUS.with(|state| {
+        let expected = state.get().is_some_and(|focus|
+            focus.owner == owner as usize && focus.owner_enabled && focus.source_thread == thread);
+        if expected {
+            state.set(None);
+        }
+        expected
+    })
+}
 
 fn enqueue(e: Event) {
     // A modal loop may dispatch these callbacks while App is still suspended in
@@ -318,7 +341,22 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         }
         app_icons::ICONS_READY => Event::IconsReady,
         WM_COMMAND => Event::Command(w as u16, (w >> 16) as u16),
+        WM_ENABLE => {
+            URL_MODAL_FOCUS.with(|state| {
+                if let Some(mut focus) = state.get().filter(|focus| focus.owner == hwnd as usize) {
+                    focus.owner_enabled = w != 0;
+                    state.set(Some(focus));
+                }
+            });
+            return DefWindowProcW(hwnd, msg, w, l);
+        }
         WM_ACTIVATEAPP if w == 0 => {
+            // The original foreground thread is expected only as the owned
+            // dialog re-enables its owner. Loss while the dialog is open
+            // invalidates consent even if the user returns before clicking OK.
+            if expected_url_focus_restore(hwnd, l as u32) {
+                return DefWindowProcW(hwnd, msg, w, l);
+            }
             enqueue(Event::ForegroundLost);
             // Activation is delivered synchronously; wake the private event queue.
             PostMessageW(hwnd, WM_NULL, 0, 0);
@@ -522,6 +560,7 @@ enum Worker {
     IndexReady(u64, Vec<IndexedApp>),
     Chunk(u64, String),
     Done(u64, Res<String>),
+    UrlFingerprint(u64, Res<u64>),
 }
 #[derive(Clone)]
 struct Bridge {
@@ -559,6 +598,20 @@ struct UrlLaunch {
     title: String,
     root: PathBuf,
     evidence: UrlSampleEvidence,
+}
+
+struct CheckedUrl {
+    launch: UrlLaunch,
+    seed: RandomState,
+    digest: u64,
+}
+
+struct UrlCheck {
+    id: u64,
+    stamp: ActionStamp,
+    launch: UrlLaunch,
+    seed: RandomState,
+    expected_digest: Option<u64>,
 }
 
 struct App {
@@ -622,8 +675,11 @@ struct App {
     side_test_notice: Option<&'static str>,
     registry: Registry,
     catalog_revision: u64,
-    url_consent: Option<Consent<UrlLaunch>>,
+    url_consent: Option<Consent<CheckedUrl>>,
     url_commit_ready: bool,
+    url_check: Option<UrlCheck>,
+    url_fingerprint: Option<(u64, Res<u64>)>,
+    url_smoke_launches: u32,
     pins: Pins,
     config: PathBuf,
     config_revision: Option<ConfigRevision>,
@@ -684,6 +740,44 @@ fn lines(s: &str) -> String {
 }
 fn dialog(h: HWND, msg: &str, title: &str, flags: u32) -> i32 {
     unsafe { MessageBoxW(h, wide(msg).as_ptr(), wide(title).as_ptr(), flags) }
+}
+
+const URL_SMOKE_TIMER: usize = 927;
+
+#[derive(Clone, Copy)]
+struct UrlSmokeDialog {
+    invalidate: bool,
+    replied: bool,
+    foreground: bool,
+}
+
+thread_local! {
+    static URL_SMOKE_DIALOG: Cell<Option<UrlSmokeDialog>> = const { Cell::new(None) };
+}
+
+unsafe extern "system" fn answer_url_smoke_dialog(owner: HWND, _: u32, _: usize, _: u32) {
+    URL_SMOKE_DIALOG.with(|state| {
+        let Some(mut fixture) = state.get().filter(|fixture| !fixture.replied) else { return; };
+        let dialog = GetWindow(owner, GW_ENABLEDPOPUP);
+        if dialog.is_null() || dialog == owner || GetWindow(dialog, GW_OWNER) != owner {
+            return;
+        }
+        let ok = GetDlgItem(dialog, IDOK);
+        if ok.is_null() {
+            return;
+        }
+        fixture.foreground = GetForegroundWindow() == dialog;
+        if fixture.invalidate {
+            // Deliver the real callback while App is blocked inside MessageBoxW.
+            // The owner queues it before the dialog sees its OK command.
+            SendMessageW(owner, WM_ACTIVATEAPP, 0, 0);
+        }
+        fixture.replied = PostMessageW(dialog, WM_COMMAND, IDOK as usize, ok as isize) != 0;
+        if fixture.replied {
+            KillTimer(owner, URL_SMOKE_TIMER);
+        }
+        state.set(Some(fixture));
+    });
 }
 
 impl App {
@@ -884,6 +978,9 @@ impl App {
             catalog_revision: 0,
             url_consent: None,
             url_commit_ready: false,
+            url_check: None,
+            url_fingerprint: None,
+            url_smoke_launches: 0,
             pins: Pins::default(),
             config: dir.join("config.json"),
             config_revision: None,
@@ -2891,7 +2988,10 @@ impl App {
     }
 
     fn authorize_url(&mut self, matched: &plugins::Match) -> Res<()> {
-        if self.url_consent.is_some() || self.user_job_active() {
+        if self.url_check.as_ref().is_some_and(|check| check.stamp != self.action_stamp()) {
+            self.url_check = None;
+        }
+        if self.url_consent.is_some() || self.url_check.is_some() || self.user_job_active() {
             return Err("已有操作等待启动或正在运行。".into());
         }
         if !self.url_source_is_current(matched.surface) {
@@ -2905,23 +3005,74 @@ impl App {
         }
         let stamp = self.action_stamp();
         let evidence = self.url_sample_evidence(matched.surface, root, &matched.input)?;
-        let prompt = format!("执行「{}」？\n{}\n\n当前匹配的网址将传给本地示例程序。",
-            matched.title, evidence.program.display());
-        let mut consent = Consent::new(stamp, UrlLaunch {
+        let launch = UrlLaunch {
             surface: matched.surface,
             input: matched.input.clone(),
             title: matched.title.clone(),
             root: root.clone(),
             evidence,
-        });
+        };
+        self.check_url_on_worker(stamp, launch, RandomState::new(), None)
+    }
+
+    fn check_url_on_worker(
+        &mut self, stamp: ActionStamp, launch: UrlLaunch, seed: RandomState,
+        expected_digest: Option<u64>,
+    ) -> Res<()> {
+        self.next += 1;
+        let id = self.next;
+        let program = launch.evidence.program.clone();
+        let identity = launch.evidence.executable;
+        let worker_seed = seed.clone();
+        let bridge = self.bridge.clone();
+        thread::Builder::new().name("qingdock-url-check".into()).spawn(move || {
+            let fingerprint = native::sample_fingerprint(&program, identity, &worker_seed);
+            bridge.send(Worker::UrlFingerprint(id, fingerprint));
+        }).map_err(|e| e.to_string())?;
+        self.url_check = Some(UrlCheck { id, stamp, launch, seed, expected_digest });
+        self.status("正在校验网址拆解样例…");
+        Ok(())
+    }
+
+    fn finish_url_check(&mut self, id: u64, result: Res<u64>) -> Res<()> {
+        if self.url_check.as_ref().is_none_or(|check| check.id != id) {
+            return Ok(());
+        }
+        let Some(check) = self.url_check.take() else { return Ok(()); };
+        if self.user_job_active() || check.stamp != self.action_stamp()
+            || !self.url_source_is_current(check.launch.surface)
+        {
+            return Err("网址确认已失效，请重新选择。".into());
+        }
+        let digest = result?;
+        if let Some(expected) = check.expected_digest {
+            if digest != expected {
+                return Err("网址拆解样例文件已改变，请重新选择。".into());
+            }
+            self.launch_verified_url(check.stamp, check.launch)
+        } else {
+            self.confirm_url(check.stamp, CheckedUrl { launch: check.launch, seed: check.seed, digest })
+        }
+    }
+
+    fn confirm_url(&mut self, stamp: ActionStamp, checked: CheckedUrl) -> Res<()> {
+        let prompt = format!("执行「{}」？\n{}\n\n当前匹配的网址将传给本地示例程序。",
+            checked.launch.title, checked.launch.evidence.program.display());
+        let mut consent = Consent::new(stamp, checked);
         let fallback_source = self.panel_fallback_source as HWND;
         if !fallback_source.is_null() {
             // A click inside our owned confirmation is outside the panel's
             // bounds. Suspend its dismissal watcher for the modal handoff.
             self.stop_pick_watch();
+            if let Some(origin) = self.pick_origin.filter(|origin| origin.window == fallback_source as usize) {
+                URL_MODAL_FOCUS.with(|state| state.set(Some(UrlModalFocus {
+                    owner: self.h as usize, source_thread: origin.thread, owner_enabled: false,
+                })));
+            }
         }
         let confirmed = dialog(self.h, &prompt, "确认网址拆解",
             MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDOK;
+        URL_MODAL_FOCUS.with(|state| state.set(None));
         if !fallback_source.is_null() && unsafe { GetForegroundWindow() } != self.h {
             self.watch_unfocused_pick(fallback_source);
         }
@@ -2939,10 +3090,18 @@ impl App {
     fn commit_url(&mut self) -> Res<()> {
         let Some(mut consent) = self.url_consent.take() else { return Ok(()); };
         let stamp = self.action_stamp();
-        let launch = consent.take(stamp).ok_or("网址确认已失效，请重新选择。")?;
-        if self.user_job_active() || !self.url_source_is_current(launch.surface)
-            || self.url_sample_evidence(launch.surface, &launch.root, &launch.input)? != launch.evidence
-        {
+        let checked = consent.take(stamp).ok_or("网址确认已失效，请重新选择。")?;
+        if self.user_job_active() || !self.url_source_is_current(checked.launch.surface) {
+            return Err("网址确认已失效，请重新选择。".into());
+        }
+        self.check_url_on_worker(stamp, checked.launch, checked.seed, Some(checked.digest))
+    }
+
+    fn launch_verified_url(&mut self, stamp: ActionStamp, launch: UrlLaunch) -> Res<()> {
+        // Compare the two worker fingerprints, then re-read the bounded
+        // declarations and targeted metadata. This cannot pin a pathname
+        // against unrelated processes replacing it before Windows loads it.
+        if self.url_sample_evidence(launch.surface, &launch.root, &launch.input)? != launch.evidence {
             return Err("网址输入或插件已改变，请重新选择。".into());
         }
         let payload = serde_json::to_vec(&plugins::Invocation {
@@ -2959,6 +3118,9 @@ impl App {
         // dispatch, or queued worker launch separates this check from spawning.
         if stamp != self.action_stamp() || !self.url_source_is_current(launch.surface) {
             return Err("网址确认已失效，请重新选择。".into());
+        }
+        if self.test {
+            self.url_smoke_launches += 1;
         }
         let mut child = native::spawn_process(&launch.evidence.program, &[], None, true, &secret_vars)?;
         let (id, stop) = match self.begin(Job::Script, String::new(), false) {
@@ -3217,6 +3379,11 @@ impl App {
     fn workers(&mut self) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
+                Worker::UrlFingerprint(id, result) => {
+                    if self.url_check.as_ref().is_some_and(|check| check.id == id) {
+                        self.url_fingerprint = Some((id, result));
+                    }
+                }
                 Worker::LocalFileRevealed(result) => {
                     self.local_reveal_busy = false;
                     if matches!(self.view, View::Home | View::Pick) && unsafe { GetForegroundWindow() == self.h } {
@@ -3977,6 +4144,13 @@ impl App {
             // Apply any settings outcome it queued before committing.
             self.process_settings_outcome();
             if let Err(error) = self.commit_url() { self.status(&error); }
+        }
+        if !self.quit {
+            if let Some((id, result)) = self.url_fingerprint.take() {
+                if let Err(error) = self.finish_url_check(id, result) {
+                    self.status(&error);
+                }
+            }
         }
         if let Some(row) = click {
             if !self.quit && self.view == View::Pick && row.generation == self.pick_generation
@@ -4932,6 +5106,84 @@ impl App {
         let _ = std::fs::remove_dir_all(root);
         done
     }
+    fn exercise_url_launch(&mut self, invalidate: bool) -> bool {
+        let Some(row) = self.items.iter().position(|(_, action)|
+            matches!(action, Action::Registered(hit) if hit.id == plugins::URL_INSPECT))
+        else { return false; };
+        self.select_row(row);
+
+        let attempts = self.url_smoke_launches;
+        let started = std::time::Instant::now();
+        let initial_foreground = unsafe { GetForegroundWindow() };
+        URL_SMOKE_DIALOG.with(|state| state.set(Some(UrlSmokeDialog {
+            invalidate, replied: false, foreground: false,
+        })));
+        let posted = unsafe {
+            SetTimer(self.h, URL_SMOKE_TIMER, 25, Some(answer_url_smoke_dialog)) != 0
+                && PostMessageW(self.h, WM_COMMAND, DO as usize, 0) != 0
+        };
+        // The hosted smoke process also has the workflow's outer timeout.
+        let exhausted = std::time::Duration::from_secs(3);
+        if posted {
+            while started.elapsed() < exhausted {
+                let mut message: MSG = unsafe { std::mem::zeroed() };
+                if unsafe { PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                    if message.message == WM_QUIT { break; }
+                    self.dispatch_native_message(&message);
+                } else {
+                    let replied = URL_SMOKE_DIALOG.with(|state| state.get().is_some_and(|fixture| fixture.replied));
+                    if replied && self.url_check.is_none() && self.url_consent.is_none() && self.busy.is_none() {
+                        break;
+                    }
+                    thread::sleep(std::time::Duration::from_millis(4));
+                }
+            }
+        }
+        unsafe { KillTimer(self.h, URL_SMOKE_TIMER); }
+        let fixture = URL_SMOKE_DIALOG.with(|state| state.take());
+        let reply = fixture.is_some_and(|fixture| fixture.replied);
+        let modal_foreground = fixture.is_some_and(|fixture| fixture.foreground);
+        let end_foreground = unsafe { GetForegroundWindow() };
+        let output = get(self.text);
+        let outcome = if invalidate {
+            self.url_smoke_launches == attempts && self.view != View::Log
+        } else {
+            self.url_smoke_launches == attempts + 1 && self.view == View::Log
+                && ["example.invalid", "/a", "x=1"].iter().all(|part| output.contains(part))
+        };
+        Self::record_smoke(format_args!(
+            "url modal: invalidate={invalidate} reply={reply} modal_foreground={modal_foreground} source_restored={} host_foreground={} launches={} outcome={outcome} elapsed_ms={}",
+            initial_foreground != self.h && end_foreground == initial_foreground,
+            end_foreground == self.h,
+            self.url_smoke_launches - attempts,
+            started.elapsed().as_millis(),
+        ));
+        reply && modal_foreground && outcome
+    }
+
+    fn exercise_url_selection_launch(&mut self) -> bool {
+        unsafe {
+            let source = CreateWindowExW(
+                WS_EX_TOOLWINDOW, wide("Static").as_ptr(), wide("URL selection fixture").as_ptr(),
+                WS_OVERLAPPEDWINDOW, 40, 40, 220, 100, null_mut(), null_mut(),
+                GetModuleHandleW(null()), null(),
+            );
+            if source.is_null() { return false; }
+            ShowWindow(source, SW_SHOW);
+            SetForegroundWindow(source);
+            let result = if GetForegroundWindow() == source {
+                self.pick_origin = PickOrigin::read(source);
+                self.watch_unfocused_pick(source);
+                self.exercise_url_launch(false)
+            } else {
+                Self::record_smoke(format_args!("url modal: could not activate original fixture window"));
+                false
+            };
+            DestroyWindow(source);
+            result
+        }
+    }
+
     fn exercise_url_candidates(&mut self) -> bool {
         const URL: &str = "https://example.invalid/a?x=1";
         let root = std::env::temp_dir().join(format!("QingDock-UrlSmoke-{}", std::process::id()));
@@ -4941,6 +5193,11 @@ impl App {
         let registry = std::mem::take(&mut self.registry);
         let auto_translate = self.settings.auto_translate;
         self.settings.auto_translate = true;
+        // The hosted workflow builds this exact trusted fixture before its
+        // smoke step; keep modal automation off user desktops.
+        let hosted = std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+            && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted");
+        let sample = exe.join("examples/url-inspect.exe");
         let check = |app: &Self, surface| app.items.iter().any(|(_, item)| {
             matches!(item, Action::Registered(hit) if hit.id == plugins::URL_INSPECT
                 && hit.surface == surface && hit.input == URL)
@@ -4950,6 +5207,9 @@ impl App {
             std::fs::create_dir_all(&folder).ok()?;
             std::fs::write(folder.join("plugin.json"), include_str!("../assets/sample/url-inspect/plugin.json")).ok()?;
             native::save_plugin_state(&root, r#"{"example.url-inspect":true}"#).ok()?;
+            if hosted {
+                std::fs::copy(&sample, folder.join("url-inspect.exe")).ok()?;
+            }
             self.refresh_registry();
             self.switch(View::Home);
             let launcher = [format!("url {URL}"), URL.to_owned()].iter().all(|text| {
@@ -4960,9 +5220,30 @@ impl App {
             set(self.search, "url https:///example.invalid");
             self.event(Event::Command(SEARCH, EN_CHANGE_CODE)).ok()?;
             let malformed = !check(self, Surface::Launcher);
+            let (launcher_launch, stale, cancelled) = if hosted {
+                self.reveal();
+                set(self.search, &format!("url {URL}"));
+                self.event(Event::Command(SEARCH, EN_CHANGE_CODE)).ok()?;
+                let launcher_launch = self.exercise_url_launch(false);
+                self.switch(View::Home);
+                self.reveal();
+                set(self.search, URL);
+                self.event(Event::Command(SEARCH, EN_CHANGE_CODE)).ok()?;
+                let stale = self.exercise_url_launch(true);
+
+                let child = native::spawn_process(&sample, &[], None, true, &[]).ok()?;
+                let stop = AtomicBool::new(true);
+                let cancelled = native::collect_process(child, Some(Vec::new()), &stop)
+                    .is_err_and(|err| err.contains("已取消"));
+                Self::record_smoke(format_args!("url sample: pre-stdin cancellation={cancelled}"));
+                (launcher_launch, stale, cancelled)
+            } else {
+                (true, true, true)
+            };
             self.capture_done(Ok(URL.into()));
             let panel = check(self, Surface::Selection) && self.pick_summary().contains("字符")
                 && self.queued_translation.is_none() && self.busy.is_none();
+            let panel_launch = !hosted || self.exercise_url_selection_launch();
 
             // Invoke the existing management button with the sample enabled.
             self.graphical_settings().ok()?;
@@ -4980,7 +5261,8 @@ impl App {
             self.capture_done(Ok(URL.into()));
             let absent_panel = !check(self, Surface::Selection);
             Self::record_smoke(format_args!("url candidates: launcher={launcher} panel={panel} malformed={malformed} disabled_launcher={absent_launcher} disabled_panel={absent_panel}"));
-            Some(launcher && panel && malformed && absent_launcher && absent_panel)
+            Some(launcher && panel && malformed && absent_launcher && absent_panel
+                && launcher_launch && panel_launch && stale && cancelled)
         })().unwrap_or(false);
         self.settings_panel = None;
         self.settings.auto_translate = auto_translate;
@@ -6111,6 +6393,18 @@ mod tray_callback_tests {
             let mut wake: MSG = std::mem::zeroed();
             assert_ne!(PeekMessageW(&mut wake, hwnd, WM_NULL, WM_NULL, PM_REMOVE), 0);
             assert_eq!(wake.message, WM_NULL);
+
+            URL_MODAL_FOCUS.with(|state| state.set(Some(UrlModalFocus {
+                owner: hwnd as usize, source_thread: 42, owner_enabled: false,
+            })));
+            let before = stamp();
+            SendMessageW(hwnd, WM_ENABLE, 1, 0);
+            SendMessageW(hwnd, WM_ACTIVATEAPP, 0, 42);
+            assert!(before == stamp());
+            assert!(EVENTS.with(|q| q.borrow().is_empty()));
+            // The exception is one-use and tied to this original source.
+            SendMessageW(hwnd, WM_ACTIVATEAPP, 0, 42);
+            assert!(before != stamp());
             DestroyWindow(hwnd);
             UnregisterClassW(class.as_ptr(), instance);
         }
