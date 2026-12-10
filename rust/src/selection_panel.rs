@@ -162,6 +162,23 @@ pub(crate) fn keyboard_opens_manual_input(
     }
 }
 
+/// Validate captured text once at the selection capture boundary so inputs
+/// exceeding the 64 KiB UTF-8 ceiling or containing NUL become an explicit
+/// `Unavailable` state instead of being silently dropped by the query layer.
+pub(crate) fn validate_captured_text(
+    result: Result<Option<String>, String>,
+) -> Result<Option<String>, String> {
+    match result {
+        Ok(Some(text)) if !text.trim().is_empty() => match HostInput::text(text) {
+            Ok(HostInput::Text(bounded)) => Ok(Some(bounded.into_string())),
+            Ok(_) => Ok(None),
+            Err(error) => Err(error.to_string()),
+        },
+        Ok(_) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Produce a short, single-line, persistent reason suitable for compact panel
 /// display without leaking verbose diagnostics or overflowing at high DPI.
 pub(crate) fn compact_reason(raw: &str) -> String {
@@ -480,5 +497,45 @@ mod tests {
             false,
             false,
         ));
+    }
+
+    #[test]
+    fn captured_cjk_over_64kib_and_nul_map_to_unavailable_with_manual_recovery() {
+        let within_limit = "汉".repeat(21_845);
+        assert_eq!(within_limit.len(), 65_535);
+        assert_eq!(
+            validate_captured_text(Ok(Some(within_limit.clone()))),
+            Ok(Some(within_limit))
+        );
+
+        let oversized_cjk = "汉".repeat(22_000);
+        assert_eq!(oversized_cjk.len(), 66_000);
+        let cjk_err = validate_captured_text(Ok(Some(oversized_cjk))).unwrap_err();
+        let cjk_view = build_view(&PanelSnapshot {
+            error: Some(&cjk_err),
+            has_items: true,
+            ..snapshot()
+        });
+        assert_eq!(cjk_view.state, PanelState::Unavailable);
+        assert_eq!(cjk_view.title, "未能读取选区");
+        assert_eq!(cjk_view.hint_text(), "输入文本超出 64 KiB");
+        assert!(cjk_view.show_manual_button);
+        assert!(cjk_view.show_list);
+
+        for raw in ["abc\0def", " \0 "] {
+            let nul_err = validate_captured_text(Ok(Some(raw.to_owned()))).unwrap_err();
+            let nul_view = build_view(&PanelSnapshot {
+                error: Some(&nul_err),
+                has_items: true,
+                ..snapshot()
+            });
+            assert_eq!(nul_view.state, PanelState::Unavailable);
+            assert_eq!(nul_view.title, "未能读取选区");
+            assert_eq!(nul_view.hint_text(), "输入文本包含无效的空字符");
+            assert!(nul_view.show_manual_button);
+            assert!(nul_view.show_list);
+        }
+
+        assert_eq!(validate_captured_text(Ok(Some(" \r\n\t ".to_owned()))), Ok(None));
     }
 }

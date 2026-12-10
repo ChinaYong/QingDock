@@ -2742,7 +2742,7 @@ impl App {
         self.translation.clear();
         self.selection_object = object;
         self.selection_folders = folders;
-        let (text, error) = match result {
+        let (text, error) = match selection_panel::validate_captured_text(result) {
             Ok(text) => (text.unwrap_or_default(), None),
             Err(error) => (String::new(), Some(error)),
         };
@@ -5419,6 +5419,20 @@ impl App {
             let dest = std::path::Path::new(&path).with_file_name("QingDock-no-selection-fixture.bmp");
             let _ = launcher_theme::capture_fixture(self.h, &dest);
         }
+        self.capture_done(Ok("汉".repeat(22_000)));
+        let oversized_cjk_unavailable = get(self.title) == "未能读取选区"
+            && get(self.hint) == "输入文本超出 64 KiB"
+            && self.selection_input.is_empty()
+            && self.queued_translation.is_none()
+            && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::OpenConversation)))
+            && unsafe { IsWindowVisible(self.hint) != 0 && IsWindowVisible(self.nav[1]) != 0 };
+        self.capture_done(Ok("abc\0def".into()));
+        let nul_unavailable = get(self.title) == "未能读取选区"
+            && get(self.hint) == "输入文本包含无效的空字符"
+            && self.selection_input.is_empty()
+            && self.queued_translation.is_none()
+            && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::OpenConversation)))
+            && unsafe { IsWindowVisible(self.hint) != 0 && IsWindowVisible(self.nav[1]) != 0 };
         self.capture_done(Err("没有可读选区。可手动复制并粘贴。".into()));
         let error_survives_refresh = {
             self.status("无关状态更新");
@@ -5496,8 +5510,8 @@ impl App {
         let original_display = !original_monitor.is_null()
             && unsafe { MonitorFromWindow(self.h, MONITOR_DEFAULTTONEAREST) } == original_monitor;
         Self::record_smoke(format_args!("compact panel: selected={selected}, empty={empty}, empty_back_visible={empty_back_visible}, restored={restored}, original_frame={original_frame}, original_display={original_display}"));
-        Self::record_smoke(format_args!("manual panel input: visible={visible}, ctrl_i={keyboard_ctrl_i}, enter={keyboard_enter}, opens={manual_opens}, actions_without_auto_translation={manual_actions}"));
-        selected && empty && empty_back_visible && visible && error_survives_refresh && keyboard_ctrl_i && keyboard_enter && manual_opens && manual_actions && restored && original_frame && original_display
+        Self::record_smoke(format_args!("manual panel input: visible={visible}, oversized_cjk={oversized_cjk_unavailable}, nul={nul_unavailable}, ctrl_i={keyboard_ctrl_i}, enter={keyboard_enter}, opens={manual_opens}, actions_without_auto_translation={manual_actions}"));
+        selected && empty && empty_back_visible && visible && oversized_cjk_unavailable && nul_unavailable && error_survives_refresh && keyboard_ctrl_i && keyboard_enter && manual_opens && manual_actions && restored && original_frame && original_display
     }
 
     fn pump_mouse_fixture(&mut self, timeout_ms: u32) -> bool {
