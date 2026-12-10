@@ -1,4 +1,5 @@
 use crate::{
+    action_session::{send_if_current, TranslationPermit},
     core::{self, Provider, Res, Turn},
     credentials,
     native::wide,
@@ -92,10 +93,11 @@ pub fn ask_scoped(
     scope: &Path,
     turns: &[Turn],
     cancel: &AtomicBool,
+    auto: Option<&TranslationPermit>,
     on_delta: impl FnMut(&str) -> Res<()>,
 ) -> Res<String> {
     let saved_key = credentials::read(&credentials::target(scope, provider)?)?;
-    ask_inner(provider, saved_key, turns, cancel, on_delta)
+    ask_inner(provider, saved_key, turns, cancel, auto, on_delta)
 }
 
 fn resolve_token(
@@ -115,6 +117,7 @@ fn ask_inner(
     saved_key: Option<String>,
     turns: &[Turn],
     cancel: &AtomicBool,
+    auto: Option<&TranslationPermit>,
     on_delta: impl FnMut(&str) -> Res<()>,
 ) -> Res<String> {
     let url = provider.endpoint()?;
@@ -199,15 +202,17 @@ fn ask_inner(
         let mut size = 4;
         let mut status = 0u32;
         check(
-            WinHttpSendRequest(
-                req.0,
-                header.as_ptr(),
-                (header.len() - 1) as u32,
-                body.as_ptr().cast(),
-                body.len() as u32,
-                body.len() as u32,
-                0,
-            ),
+            send_if_current(auto, cancel, || {
+                WinHttpSendRequest(
+                    req.0,
+                    header.as_ptr(),
+                    (header.len() - 1) as u32,
+                    body.as_ptr().cast(),
+                    body.len() as u32,
+                    body.len() as u32,
+                    0,
+                )
+            }).ok_or("本次发送已取消。")?,
             "模型请求发送失败",
         )?;
         check(
@@ -349,6 +354,7 @@ mod tests {
             Some("test-key".into()),
             &[Turn::new("user", "你好")],
             &AtomicBool::new(false),
+            None,
             |part| { visible.push_str(part); Ok(()) },
         );
         let listener = thread.join().unwrap();

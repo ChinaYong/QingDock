@@ -4,7 +4,7 @@ use std::{
     io::{self, Read, Write},
     os::windows::{ffi::OsStrExt, io::AsRawHandle, process::CommandExt},
     path::{Component, Path, PathBuf, Prefix},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     ptr::{null, null_mut},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -342,29 +342,148 @@ pub fn plugin_program(root: &Path, path: &Path) -> Res<PathBuf> {
 /// Resolve an EXE below the package root, and reject UNC, device and mapped
 /// network paths even when the plug-in root itself is on such a volume.
 pub fn plugin_window_program(root: &Path, relative: &Path) -> Res<PathBuf> {
+    local_plugin_exe(root, relative)
+}
+
+pub(crate) fn local_plugin_exe(root: &Path, relative: &Path) -> Res<PathBuf> {
     let path = plugin_program(root, relative)?;
     if !path
         .extension()
         .and_then(|s| s.to_str())
         .is_some_and(|s| s.eq_ignore_ascii_case("exe"))
     {
-        return Err("独立窗口动作只支持本地 EXE。".into());
+        return Err("插件动作只支持本地 EXE。".into());
     }
     let disk = match path.components().next() {
         Some(Component::Prefix(p)) => match p.kind() {
             Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => letter,
-            _ => return Err("独立窗口不从网络或设备路径启动。".into()),
+            _ => return Err("插件不从网络或设备路径启动。".into()),
         },
-        _ => return Err("独立窗口需要本地磁盘路径。".into()),
+        _ => return Err("插件需要本地磁盘路径。".into()),
     };
     let drive_root = [u16::from(disk), b':' as u16, b'\\' as u16, 0];
     let drive_type = unsafe { GetDriveTypeW(PCWSTR(drive_root.as_ptr())) };
     // DRIVE_REMOVABLE, DRIVE_FIXED, DRIVE_CDROM, DRIVE_RAMDISK. Excludes
     // DRIVE_REMOTE (mapped network drive), UNKNOWN and NO_ROOT_DIR.
     if !matches!(drive_type, 2 | 3 | 5 | 6) {
-        return Err("独立窗口只从本地磁盘启动。".into());
+        return Err("插件只从本地磁盘启动。".into());
     }
     Ok(path)
+}
+
+// Targeted metadata stays on the UI thread. The two content fingerprints are
+// streamed on workers. Windows still opens the image by path at spawn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExecutableIdentity {
+    volume: u32,
+    file_index: u64,
+    length: u64,
+    last_write: i64,
+    change: i64,
+}
+
+fn executable_identity(file: &std::fs::File) -> Res<ExecutableIdentity> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO,
+    };
+
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    let handle = file.as_raw_handle().cast();
+    if unsafe {
+        GetFileInformationByHandle(handle, &mut info) == 0
+            || GetFileInformationByHandleEx(
+                handle, FileBasicInfo, (&mut basic as *mut FILE_BASIC_INFO).cast(),
+                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            ) == 0
+    } {
+        return Err(format!("无法确认样例文件身份：{}", io::Error::last_os_error()));
+    }
+    let length = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+    if length > LIMIT {
+        return Err("网址拆解样例程序超过 8 MiB。".into());
+    }
+    Ok(ExecutableIdentity {
+        volume: info.dwVolumeSerialNumber,
+        file_index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        length,
+        last_write: basic.LastWriteTime,
+        change: basic.ChangeTime,
+    })
+}
+
+pub(crate) fn sample_executable_identity(path: &Path) -> Res<ExecutableIdentity> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+
+    let file = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).open(path)
+        .map_err(|e| e.to_string())?;
+    executable_identity(&file)
+}
+
+pub(crate) fn sample_fingerprint(
+    path: &Path,
+    expected: ExecutableIdentity,
+    seed: &std::hash::RandomState,
+) -> Res<u64> {
+    use std::hash::{BuildHasher, Hasher};
+
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let changed = "网址拆解样例文件已改变，请重新选择。";
+    if executable_identity(&file)? != expected {
+        return Err(changed.into());
+    }
+    let mut hasher = seed.build_hasher();
+    let mut remaining = expected.length as usize;
+    let mut buffer = [0; 32 * 1024];
+    while remaining != 0 {
+        let count = remaining.min(buffer.len());
+        file.read_exact(&mut buffer[..count]).map_err(|e| e.to_string())?;
+        hasher.write(&buffer[..count]);
+        remaining -= count;
+    }
+    if executable_identity(&file)? != expected {
+        return Err(changed.into());
+    }
+    Ok(hasher.finish())
+}
+
+#[cfg(test)]
+#[test]
+fn sample_fingerprint_detects_same_size_rewrite_and_same_path_replacement() {
+    use std::fs::{self, FileTimes, OpenOptions};
+    use std::hash::RandomState;
+
+    let stem = format!("QingDockFingerprint-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+    let root = std::env::temp_dir().join(stem);
+    fs::create_dir(&root).unwrap();
+    let path = root.join("url-inspect.exe");
+    fs::write(&path, b"old sample").unwrap();
+    let seed = RandomState::new();
+    let before = sample_executable_identity(&path).unwrap();
+    let digest = sample_fingerprint(&path, before, &seed).unwrap();
+
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    {
+        let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.write_all(b"new sample").unwrap();
+        file.sync_all().unwrap();
+        file.set_times(FileTimes::new().set_modified(modified)).unwrap();
+    }
+    let rewritten = sample_executable_identity(&path).unwrap();
+    assert_eq!(rewritten.file_index, before.file_index);
+    assert_eq!(rewritten.length, before.length);
+    assert_ne!(sample_fingerprint(&path, rewritten, &seed).unwrap(), digest);
+    assert_ne!(sample_fingerprint(&path, before, &seed).ok(), Some(digest));
+
+    let replacement = root.join("replacement.exe");
+    fs::write(&replacement, b"new sample").unwrap();
+    fs::rename(&replacement, &path).unwrap();
+    assert!(sample_fingerprint(&path, rewritten, &seed).is_err());
+    fs::remove_dir_all(root).unwrap();
 }
 
 const GUI_OS_ENV: &[&str] = &[
@@ -432,6 +551,17 @@ pub fn execute(
     secret_env: &[String],
     stop: &AtomicBool,
 ) -> Res<String> {
+    let child = spawn_process(p, args, env_input, stdin.is_some(), secret_env)?;
+    collect_process(child, stdin, stop)
+}
+
+pub(crate) fn spawn_process(
+    p: &Path,
+    args: &[String],
+    env_input: Option<&str>,
+    has_stdin: bool,
+    secret_env: &[String],
+) -> Res<Child> {
     let ext = p
         .extension()
         .and_then(|x| x.to_str())
@@ -476,9 +606,8 @@ pub fn execute(
     } else {
         cmd.env_remove("QINGDOCK_INPUT");
     }
-    let mut child = cmd
-        .current_dir(p.parent().ok_or("指令无父目录。")?)
-        .stdin(if stdin.is_some() {
+    cmd.current_dir(p.parent().ok_or("指令无父目录。")?)
+        .stdin(if has_stdin {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -487,7 +616,16 @@ pub fn execute(
         .stderr(Stdio::piped())
         .creation_flags(0x08000000)
         .spawn()
-        .map_err(|e| format!("无法启动指令：{e}"))?;
+        .map_err(|e| format!("无法启动指令：{e}"))
+}
+
+pub(crate) fn collect_process(mut child: Child, stdin: Option<Vec<u8>>, stop: &AtomicBool) -> Res<String> {
+    const CANCELLED: &str = "指令已取消或超时。其另行启动的进程不一定退出。";
+    if stop.load(Ordering::Acquire) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(CANCELLED.into());
+    }
     if let (Some(mut pipe), Some(data)) = (child.stdin.take(), stdin) {
         thread::spawn(move || {
             let _ = pipe.write_all(&data);
@@ -501,7 +639,7 @@ pub fn execute(
         if stop.load(Ordering::Relaxed) || start.elapsed() > Duration::from_secs(60) {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("指令已取消或超时。其另行启动的进程不一定退出。".into());
+            return Err(CANCELLED.into());
         }
         let stdout_progress = captured_out.poll(&mut out);
         let stderr_progress = captured_err.poll(&mut err);
@@ -931,7 +1069,7 @@ pub fn selection(
     owner_id: usize,
     fallback: bool,
     cancel: &AtomicBool,
-) -> Res<String> {
+) -> Res<Option<String>> {
     selection_with_lease(source_id, owner_id, fallback, &UIA_BUSY, cancel)
 }
 
@@ -941,7 +1079,7 @@ fn selection_with_lease(
     fallback: bool,
     lease: &'static AtomicBool,
     cancel: &AtomicBool,
-) -> Res<String> {
+) -> Res<Option<String>> {
     selection_still_requested(cancel)?;
     let source = source_id as HWND;
     let owner = owner_id as HWND;
@@ -961,7 +1099,7 @@ fn selection_with_lease(
         return Err("前台窗口或输入位置已改变。".into());
     }
     match selected {
-        Selection::Found(text) => return Ok(text),
+        Selection::Found(text) => return Ok(Some(text)),
         Selection::Password => return Err("不读取密码字段。".into()),
         Selection::Empty | Selection::Unsupported | Selection::Unknown | Selection::Busy => {}
     }
@@ -969,15 +1107,20 @@ fn selection_with_lease(
     let uia_busy = matches!(selected, Selection::Busy);
     const BUSY: &str = "上次选区读取尚未结束。可手动复制并粘贴。";
     if !fallback {
-        return Err(if uia_busy { BUSY } else if no_selection { "未检测到选中文字。" } else { "没有可读选区。可手动复制并粘贴。" }.into());
+        return if no_selection {
+            Ok(None)
+        } else {
+            Err(if uia_busy { BUSY } else { "没有可读选区。可手动复制并粘贴。" }.into())
+        };
     }
     // A busy UIA provider does not prevent checking an independently verifiable
     // native edit. All the existing same-focus/clipboard safeguards still apply.
     match native_edit_selection(focused) {
         EditEvidence::Password => return Err("不读取密码字段。".into()),
-        EditEvidence::Empty => return Err("未检测到选中文字。".into()),
+        EditEvidence::Empty => return Ok(None),
+        EditEvidence::Unknown if no_selection => return Ok(None),
         EditEvidence::Unknown => {
-            return Err(if uia_busy { BUSY } else if no_selection { "未检测到选中文字。" } else { "无法确认选区。未向原应用发送复制，请手动复制并粘贴。" }.into());
+            return Err(if uia_busy { BUSY } else { "无法确认选区。未向原应用发送复制，请手动复制并粘贴。" }.into());
         }
         EditEvidence::Selected => {}
     }
@@ -1033,7 +1176,7 @@ fn selection_with_lease(
             if !same_capture_focus(source, focused) {
                 return Err("前台窗口或输入位置已切换，已恢复原剪贴板。".into());
             }
-            return Ok(text);
+            return Ok(Some(text));
         }
     }
     Err("没有复制到文本，可手动复制并粘贴。".into())
@@ -1064,7 +1207,7 @@ pub fn smoke_busy_provider(source: HWND, edit: HWND, owner: HWND, fixture: &str)
     let off = capture(false).is_err_and(|e| e.contains("上次"))
         && unsafe { GetClipboardSequenceNumber() == sequence };
     unsafe { SendMessageW(edit, EM_SETSEL, 0, 0); }
-    let empty = capture(true).is_err_and(|e| e.contains("未检测到"))
+    let empty = capture(true).is_ok_and(|value| value.is_none())
         && unsafe { GetClipboardSequenceNumber() == sequence };
     unsafe { SendMessageW(edit, EM_SETSEL, 0, -1); }
     let password_blocked = unsafe {
@@ -1084,7 +1227,7 @@ pub fn smoke_busy_provider(source: HWND, edit: HWND, owner: HWND, fixture: &str)
         && unsafe { GetClipboardSequenceNumber() == sequence };
     cancel.store(false, Ordering::Release);
     let copy_result = capture(true);
-    let copied = copy_result.as_deref() == Ok(fixture);
+    let copied = copy_result.as_ref().is_ok_and(|value| value.as_deref() == Some(fixture));
     let restored = unsafe {
         let Ok(_c) = clip(owner) else { return (false, "fixture clipboard re-open failed".into()); };
         let restored = read_format(13, 4096, false).is_ok_and(|bytes| bytes.starts_with(&value));

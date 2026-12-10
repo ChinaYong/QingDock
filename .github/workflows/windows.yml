@@ -148,7 +148,12 @@ jobs:
           asset=dist/QingDock-win-x64.zip
           set -eu
           python3 tools/verify-portable.py "$asset" "$(git rev-parse HEAD)" --tag "$GITHUB_REF_NAME"
-          args=(--repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes)
+          notes="docs/releases/$GITHUB_REF_NAME.md"
+          if [[ ! -s "$notes" ]]; then
+            echo "Missing release notes for $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+          args=(--repo "$GITHUB_REPOSITORY" --verify-tag --notes-file "$notes")
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             args+=(--prerelease)
           fi

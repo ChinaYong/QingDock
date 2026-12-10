@@ -185,7 +185,7 @@ checksum = "e225f595052d9c46045755be4b8d7950b6d9f3c33e0c0b74ba58f11bbfa8c64b"
 
 [[package]]
 name = "qingdock"
-version = "0.7.9"
+version = "0.8.0-alpha.1"
 dependencies = [
  "pinyin",
  "regex",

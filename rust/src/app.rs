@@ -1,4 +1,5 @@
 use crate::{
+    action_session::{ActionStamp, Consent, InputEpoch, TranslationPermit},
     conversation::{Conversation, Recent},
     core::{self, Provider, Res, Settings, Turn},
     geometry::fit_axis,
@@ -18,7 +19,8 @@ use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
     ffi::OsStr,
-    path::PathBuf,
+    hash::RandomState,
+    path::{Path, PathBuf},
     ptr::{null, null_mut},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -74,6 +76,7 @@ const TRAY_MSG: u32 = WM_APP + 10;
 const WORK_MSG: u32 = WM_APP + 11;
 const TRAY_WAKE_MSG: u32 = WM_APP + 15;
 const REOPEN_MSG: u32 = WM_APP + 24;
+const URL_COMMIT_MSG: u32 = WM_APP + 25;
 const MAIN_WINDOW_CLASS: &str = "QingDockRustMain";
 const OUTPUT_TIMER: usize = 27;
 const PICK_VISIBILITY_TIMER: usize = 28;
@@ -142,13 +145,47 @@ enum Event {
     Command(u16, u16),
     Hide,
     Work,
+    UrlCommit(usize),
     OutputFrame,
     Shutdown,
     Dpi(RECT),
 }
 thread_local! {static TASKBAR_CREATED:Cell<u32>=const{Cell::new(0)};}
 thread_local! {static EVENTS:RefCell<VecDeque<Event>>=const{RefCell::new(VecDeque::new())};}
+thread_local! {static INPUT_EPOCH: InputEpoch = InputEpoch::default();}
+
+#[derive(Clone, Copy)]
+struct UrlModalFocus {
+    owner: usize,
+    source_thread: u32,
+    owner_enabled: bool,
+}
+
+thread_local! {
+    static URL_MODAL_FOCUS: Cell<Option<UrlModalFocus>> = const { Cell::new(None) };
+}
+
+fn expected_url_focus_restore(owner: HWND, thread: u32) -> bool {
+    URL_MODAL_FOCUS.with(|state| {
+        let expected = state.get().is_some_and(|focus|
+            focus.owner == owner as usize && focus.owner_enabled && focus.source_thread == thread);
+        if expected {
+            state.set(None);
+        }
+        expected
+    })
+}
+
 fn enqueue(e: Event) {
+    // A modal loop may dispatch these callbacks while App is still suspended in
+    // the confirmation. Record invalidation now and apply UI events in the usual pump.
+    if matches!(e, Event::ForegroundLost | Event::Hide | Event::Shutdown | Event::Reopen
+        | Event::MouseCapture(..) | Event::Dropped(_) | Event::LauncherPaste(_)
+        | Event::Command(SEARCH | EDIT, EN_CHANGE_CODE)
+        | Event::Command(NAV_HOME | NAV_SELECTION | NAV_PLUGINS | NAV_SETTINGS | NAV_RELOAD | EXIT, 0))
+    {
+        INPUT_EPOCH.with(InputEpoch::invalidate);
+    }
     EVENTS.with(|v| {
         let mut pending = v.borrow_mut();
         // Native thumb tracking can deliver multiple end-scroll notices before
@@ -304,7 +341,22 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         }
         app_icons::ICONS_READY => Event::IconsReady,
         WM_COMMAND => Event::Command(w as u16, (w >> 16) as u16),
+        WM_ENABLE => {
+            URL_MODAL_FOCUS.with(|state| {
+                if let Some(mut focus) = state.get().filter(|focus| focus.owner == hwnd as usize) {
+                    focus.owner_enabled = w != 0;
+                    state.set(Some(focus));
+                }
+            });
+            return DefWindowProcW(hwnd, msg, w, l);
+        }
         WM_ACTIVATEAPP if w == 0 => {
+            // The original foreground thread is expected only as the owned
+            // dialog re-enables its owner. Loss while the dialog is open
+            // invalidates consent even if the user returns before clicking OK.
+            if expected_url_focus_restore(hwnd, l as u32) {
+                return DefWindowProcW(hwnd, msg, w, l);
+            }
             enqueue(Event::ForegroundLost);
             // Activation is delivered synchronously; wake the private event queue.
             PostMessageW(hwnd, WM_NULL, 0, 0);
@@ -330,6 +382,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         // selection. It reuses exactly the same surface as the tray's Open.
         REOPEN_MSG if w == 0 && l == 0 => Event::Reopen,
         WORK_MSG => Event::Work,
+        URL_COMMIT_MSG => Event::UrlCommit(w),
         WM_TIMER if w == OUTPUT_TIMER => Event::OutputFrame,
         WM_TIMER if w == PICK_VISIBILITY_TIMER => Event::PickVisibilityTick,
         WM_TIMER if w == SIDE_TEST_TIMER => Event::SideTestTick,
@@ -338,6 +391,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         mouse::RESTORE => Event::MouseReplay(w as u32, l as usize),
         WM_CLOSE => Event::Hide,
         WM_DESTROY => {
+            INPUT_EPOCH.with(InputEpoch::invalidate);
             PostQuitMessage(0);
             return 0;
         }
@@ -488,6 +542,7 @@ const SETTINGS_FILE_CONFLICT: &str = "磁盘配置已改变。未覆盖文件；
 const SETTINGS_RELOAD_DRAFT: &str = "设置页仍打开。先保存或取消本页，再重新读取配置。";
 
 struct SelectionRead {
+    request: u64,
     origin: PickOrigin,
     cancel: Arc<AtomicBool>,
 }
@@ -500,11 +555,12 @@ enum Worker {
     LocalFileRevealed(Res<()>),
     ObjectCopied(Option<u64>, Res<()>),
     LauncherPaste(Option<LauncherClipboard>),
-    Selected(usize, Option<(i32, i32)>, Res<String>),
-    SelectedObject(usize, Option<(i32, i32)>, Box<HostInput>, usize),
+    Selected(u64, Option<(i32, i32)>, Res<Option<String>>),
+    SelectedObject(u64, Option<(i32, i32)>, Box<HostInput>, usize),
     IndexReady(u64, Vec<IndexedApp>),
     Chunk(u64, String),
     Done(u64, Res<String>),
+    UrlFingerprint(u64, Res<u64>),
 }
 #[derive(Clone)]
 struct Bridge {
@@ -523,11 +579,47 @@ impl Bridge {
 struct Active {
     id: u64,
     kind: Job,
-    automatic: bool,
+    automatic: Option<TranslationPermit>,
     cancel: Arc<AtomicBool>,
     input: String,
     stale: bool,
 }
+
+impl Active {
+    fn is_stale(&self) -> bool {
+        self.stale || self.automatic.as_ref().is_some_and(|permit| !permit.is_current())
+    }
+}
+#[derive(PartialEq, Eq)]
+struct UrlSampleEvidence {
+    program: PathBuf,
+    state: String,
+    manifest: String,
+    executable: native::ExecutableIdentity,
+}
+
+struct UrlLaunch {
+    surface: Surface,
+    input: String,
+    title: String,
+    root: PathBuf,
+    evidence: UrlSampleEvidence,
+}
+
+struct CheckedUrl {
+    launch: UrlLaunch,
+    seed: RandomState,
+    digest: u64,
+}
+
+struct UrlCheck {
+    id: u64,
+    stamp: ActionStamp,
+    launch: UrlLaunch,
+    seed: RandomState,
+    expected_digest: Option<u64>,
+}
+
 struct App {
     h: HWND,
     font: *mut std::ffi::c_void,
@@ -575,6 +667,7 @@ struct App {
     panel_press_ticket: usize,
     panel_input_visible: bool,
     selection_input: String,
+    selection_error: Option<String>,
     selection_folders: usize,
     translation: String,
     log: String,
@@ -587,6 +680,12 @@ struct App {
     side_test_until: Option<std::time::Instant>,
     side_test_notice: Option<&'static str>,
     registry: Registry,
+    catalog_revision: u64,
+    url_consent: Option<(usize, Consent<CheckedUrl>)>,
+    url_commit_ready: bool,
+    url_check: Option<UrlCheck>,
+    url_fingerprint: Option<(u64, Res<u64>)>,
+    url_smoke_launches: u32,
     pins: Pins,
     config: PathBuf,
     config_revision: Option<ConfigRevision>,
@@ -599,7 +698,7 @@ struct App {
     busy: Option<Active>,
     next: u64,
     selection_read: Option<SelectionRead>,
-    queued_translation: bool,
+    queued_translation: Option<TranslationPermit>,
     output_pending: bool,
     quit: bool,
     test: bool,
@@ -647,6 +746,44 @@ fn lines(s: &str) -> String {
 }
 fn dialog(h: HWND, msg: &str, title: &str, flags: u32) -> i32 {
     unsafe { MessageBoxW(h, wide(msg).as_ptr(), wide(title).as_ptr(), flags) }
+}
+
+const URL_SMOKE_TIMER: usize = 927;
+
+#[derive(Clone, Copy)]
+struct UrlSmokeDialog {
+    invalidate: bool,
+    replied: bool,
+    foreground: bool,
+}
+
+thread_local! {
+    static URL_SMOKE_DIALOG: Cell<Option<UrlSmokeDialog>> = const { Cell::new(None) };
+}
+
+unsafe extern "system" fn answer_url_smoke_dialog(owner: HWND, _: u32, _: usize, _: u32) {
+    URL_SMOKE_DIALOG.with(|state| {
+        let Some(mut fixture) = state.get().filter(|fixture| !fixture.replied) else { return; };
+        let dialog = GetWindow(owner, GW_ENABLEDPOPUP);
+        if dialog.is_null() || dialog == owner || GetWindow(dialog, GW_OWNER) != owner {
+            return;
+        }
+        let ok = GetDlgItem(dialog, IDOK);
+        if ok.is_null() {
+            return;
+        }
+        fixture.foreground = GetForegroundWindow() == dialog;
+        if fixture.invalidate {
+            // Deliver the real callback while App is blocked inside MessageBoxW.
+            // The owner queues it before the dialog sees its OK command.
+            SendMessageW(owner, WM_ACTIVATEAPP, 0, 0);
+        }
+        fixture.replied = PostMessageW(dialog, WM_COMMAND, IDOK as usize, ok as isize) != 0;
+        if fixture.replied {
+            KillTimer(owner, URL_SMOKE_TIMER);
+        }
+        state.set(Some(fixture));
+    });
 }
 
 impl App {
@@ -831,6 +968,7 @@ impl App {
             panel_press_ticket: 0,
             panel_input_visible: false,
             selection_input: String::new(),
+            selection_error: None,
             selection_folders: 0,
             translation: String::new(),
             log: String::new(),
@@ -843,6 +981,12 @@ impl App {
             side_test_until: None,
             side_test_notice: None,
             registry: Registry::default(),
+            catalog_revision: 0,
+            url_consent: None,
+            url_commit_ready: false,
+            url_check: None,
+            url_fingerprint: None,
+            url_smoke_launches: 0,
             pins: Pins::default(),
             config: dir.join("config.json"),
             config_revision: None,
@@ -858,7 +1002,7 @@ impl App {
             busy: None,
             next: 0,
             selection_read: None,
-            queued_translation: false,
+            queued_translation: None,
             output_pending: false,
             quit: false,
             test,
@@ -952,9 +1096,12 @@ impl App {
                     mv(self.text, top, 61);
                     top += 68;
                 }
+                mv(self.hint, top, 34);
+                if self.selection_error.is_some() && !self.items.is_empty() {
+                    top += 34;
+                }
                 let list_height = (h - px(top + 64)).max(1).min(px(rows * 34) + 1);
                 MoveWindow(self.list, gutter, px(top), width, list_height, 1);
-                mv(self.hint, top, 34);
                 let bar = (h - px(60)).max(px(top));
                 let back = px(83).min(width / 3);
                 let side = px(76).min(width / 4);
@@ -1212,6 +1359,7 @@ impl App {
             let width = 336 * dpi / 96;
             let rows = self.items.len().clamp(1, 6) as i32;
             let height = (111 + rows * 34
+                + if self.selection_error.is_some() && !self.items.is_empty() { 34 } else { 0 }
                 + if self.panel_input_visible { 46 } else { 0 }
                 + if self.translation.is_empty() { 0 } else { 68 }) * dpi / 96;
             let wanted = RECT { left: point.x, top: point.y,
@@ -1267,14 +1415,14 @@ impl App {
         show(self.nav[1], !has_text && !self.panel_input_visible
             && self.selection_object.kind() == InputKind::None);
         show(self.list, !self.items.is_empty());
-        show(self.hint, self.items.is_empty());
+        show(self.hint, self.items.is_empty() || self.selection_error.is_some());
         show(self.buttons[1], has_text);
-        let translating = self.busy.as_ref().is_some_and(|j| j.kind == Job::Translation && !j.stale);
+        let translating = self.busy.as_ref().is_some_and(|j| j.kind == Job::Translation && !j.is_stale());
         show(self.buttons[3], translating);
         show(self.buttons[5], !self.items.is_empty() && !translating);
-        set(self.hint, if has_text { "没有匹配的动作。" }
+        set(self.hint, self.selection_error.as_deref().unwrap_or(if has_text { "没有匹配的动作。" }
             else if self.panel_input_visible { "输入文字后显示匹配动作。" }
-            else { "当前没有可用的快捷动作。" });
+            else { "当前没有可用的快捷动作。" }));
         set(self.title, &self.pick_summary());
         self.panel_size();
         self.layout();
@@ -1307,6 +1455,7 @@ impl App {
         self.discard_selection_read();
         if v != View::Settings { self.finish_side_test(SIDE_TEST_CANCELED); }
         if self.view != v {
+            INPUT_EPOCH.with(InputEpoch::invalidate);
             self.paste_target = None;
             self.invalidate_pick_click();
             if self.view == View::Pick { self.invalidate_pick_session(); }
@@ -1469,7 +1618,9 @@ impl App {
         unsafe {
             KillTimer(self.h, OUTPUT_TIMER);
         }
-        self.update_output();
+        if !self.busy.as_ref().is_some_and(Active::is_stale) {
+            self.update_output();
+        }
     }
     fn quick_copy_text(&self, dismiss: bool) -> Result<&str, &'static str> {
         if self.busy.is_some() {
@@ -2113,6 +2264,8 @@ impl App {
         self.config.parent().unwrap_or(&self.exe).join("plugins")
     }
     fn refresh_registry(&mut self) {
+        self.catalog_revision = self.catalog_revision.wrapping_add(1);
+        INPUT_EPOCH.with(InputEpoch::invalidate);
         let user = self.config.parent().unwrap_or(&self.exe);
         self.registry = Registry::load(&self.settings, &self.exe, user);
         if !self.registry.errors.is_empty() {
@@ -2171,7 +2324,7 @@ impl App {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         native::save_plugin_state(parent, &self.registry.toggled_json(id)?)?;
         if !next && id == plugins::ANYWHERE {
-            self.queued_translation = false;
+            self.queued_translation = None;
             if let Some(j) = &self.busy {
                 if matches!(j.kind, Job::Assistant | Job::Translation) {
                     j.cancel.store(true, Ordering::Relaxed);
@@ -2402,11 +2555,15 @@ impl App {
     }
 
     fn invalidate_pick_session(&mut self) {
+        INPUT_EPOCH.with(InputEpoch::invalidate);
+        self.queued_translation = None;
         self.pick_session = self.pick_session.wrapping_add(1);
         self.pick_origin = None;
     }
 
     fn dismiss(&mut self) {
+        self.url_consent = None;
+        self.url_commit_ready = false;
         self.discard_selection_read();
         self.finish_side_test(SIDE_TEST_CANCELED);
         self.paste_target = None;
@@ -2511,11 +2668,11 @@ impl App {
         // safely. Keep its single-flight slot occupied until its reply arrives.
         if let Some(pending) = &self.selection_read { pending.cancel.store(true, Ordering::Release); }
     }
-    fn capture_origin_for_reply(&mut self, source: usize) -> Option<PickOrigin> {
-        if self.selection_read.as_ref()?.origin.window != source { return None; }
+    fn capture_origin_for_reply(&mut self, request: u64) -> Option<PickOrigin> {
+        if self.selection_read.as_ref()?.request != request { return None; }
         let pending = self.selection_read.take()?;
         (!pending.cancel.load(Ordering::Acquire)
-            && unsafe { GetForegroundWindow() } as usize == source
+            && unsafe { GetForegroundWindow() } as usize == pending.origin.window
             && pending.origin.target().is_some()).then_some(pending.origin)
     }
     fn capture_from(&mut self, source: usize, mouse_anchor: Option<(i32, i32)>) {
@@ -2523,29 +2680,33 @@ impl App {
             return;
         }
         let Some(origin) = PickOrigin::read(source as HWND) else { return; };
+        let request = INPUT_EPOCH.with(|epoch| {
+            epoch.invalidate();
+            epoch.current()
+        });
         let cancel = Arc::new(AtomicBool::new(false));
-        self.selection_read = Some(SelectionRead { origin, cancel: cancel.clone() });
+        self.selection_read = Some(SelectionRead { request, origin, cancel: cancel.clone() });
         let b = self.bridge.clone();
         let fallback = self.settings.clipboard_fallback;
         if thread::Builder::new().name("qingdock-selection".into()).spawn(move || {
             use crate::explorer_selection::ExplorerFiles;
             if cancel.load(Ordering::Acquire) {
-                b.send(Worker::Selected(source, mouse_anchor, Err("已取消读取选区。".into())));
+                b.send(Worker::Selected(request, mouse_anchor, Err("已取消读取选区。".into())));
                 return;
             }
             let selected = match crate::explorer_selection::capture(source as HWND) {
                 ExplorerFiles::Files { paths, folders } => {
                     match HostInput::files(paths) {
-                        Ok(input) => Worker::SelectedObject(source, mouse_anchor, Box::new(input), folders),
-                        Err(_) => Worker::Selected(source, mouse_anchor, Err("无法接收这个文件选区。".into())),
+                        Ok(input) => Worker::SelectedObject(request, mouse_anchor, Box::new(input), folders),
+                        Err(_) => Worker::Selected(request, mouse_anchor, Err("无法接收这个文件选区。".into())),
                     }
                 }
-                ExplorerFiles::NoFiles => Worker::Selected(source, mouse_anchor, Ok(String::new())),
+                ExplorerFiles::NoFiles => Worker::Selected(request, mouse_anchor, Ok(None)),
                 ExplorerFiles::Unavailable => Worker::Selected(
-                    source, mouse_anchor, native::selection(source, b.hwnd, false, &cancel),
+                    request, mouse_anchor, native::selection(source, b.hwnd, false, &cancel),
                 ),
                 ExplorerFiles::NotExplorer => Worker::Selected(
-                    source, mouse_anchor, native::selection(source, b.hwnd, fallback, &cancel),
+                    request, mouse_anchor, native::selection(source, b.hwnd, fallback, &cancel),
                 ),
             };
             b.send(selected);
@@ -2555,9 +2716,9 @@ impl App {
         }
     }
     fn capture_done(&mut self, result: Res<String>) {
-        self.finish_capture(result, HostInput::None, None, 0);
+        self.finish_capture(result.map(|s| (!s.trim().is_empty()).then_some(s)), HostInput::None, None, 0);
     }
-    fn finish_capture(&mut self, result: Res<String>, object: HostInput, anchor: Option<(i32, i32)>, folders: usize) {
+    fn finish_capture(&mut self, result: Res<Option<String>>, object: HostInput, anchor: Option<(i32, i32)>, folders: usize) {
         self.invalidate_pick_session();
         self.paste_target = None;
         self.discard_selection_read();
@@ -2580,26 +2741,24 @@ impl App {
         self.translation.clear();
         self.selection_object = object;
         self.selection_folders = folders;
-        let note = match result {
-            Ok(s) => {
-                self.selection_input = s;
-                if self.selection_input.trim().is_empty() { String::new() } else { "已读取选区。".into() }
-            }
-            Err(e) => {
-                self.selection_input.clear();
-                e
-            }
+        let (text, error) = match result {
+            Ok(text) => (text.unwrap_or_default(), None),
+            Err(error) => (String::new(), Some(error)),
         };
+        self.selection_input = text;
+        self.selection_error = error;
         self.render();
         self.reveal();
-        self.status(&note);
-        self.queued_translation = self.registry.enabled(plugins::ANYWHERE)
-            && self.settings.auto_translate
-            && core::translate_text(&self.selection_input, &self.settings.target_language);
+        self.status(if self.selection_input.trim().is_empty() { "" } else { "已读取选区。" });
+        self.queued_translation = INPUT_EPOCH.with(|epoch| epoch.automatic_translation(
+            self.registry.enabled(plugins::ANYWHERE) && self.settings.auto_translate,
+            &self.selection_input,
+            &self.settings.target_language,
+        ));
         self.run_queued_translation();
     }
     fn capture_done_object(&mut self, input: HostInput) {
-        self.finish_capture(Ok(String::new()), input, None, 0);
+        self.finish_capture(Ok(None), input, None, 0);
     }
     fn edited_selection(&mut self) {
         if !self.panel_input_visible { return; }
@@ -2607,10 +2766,12 @@ impl App {
         if v == self.selection_input && self.selection_object.kind() == InputKind::None {
             return;
         }
+        INPUT_EPOCH.with(InputEpoch::invalidate);
+        self.selection_error = None;
         self.selection_input = v;
         self.selection_object = HostInput::None;
         self.selection_folders = 0;
-        self.queued_translation = false;
+        self.queued_translation = None;
         if let Some(j) = &mut self.busy {
             if j.kind == Job::Translation {
                 j.stale = true;
@@ -2625,28 +2786,27 @@ impl App {
         }
     }
     fn run_queued_translation(&mut self) {
-        if !self.queued_translation || self.busy.is_some() {
+        if self.busy.is_some() {
             return;
         }
-        self.queued_translation = false;
-        if self.view == View::Pick {
-            self.remember();
-            if core::translate_text(&self.selection_input, &self.settings.target_language) {
-                if let Err(e) = self.translate(true) {
-                    self.status(&e);
-                }
+        let Some(permit) = self.queued_translation.take() else { return; };
+        if self.view == View::Pick && permit.is_current()
+            && self.registry.enabled(plugins::ANYWHERE) && self.settings.auto_translate
+        {
+            if let Err(error) = self.translate(Some(permit)) {
+                self.status(&error);
             }
         }
     }
     fn user_job_active(&self) -> bool {
-        self.busy.as_ref().is_some_and(|job| !job.automatic)
+        self.busy.as_ref().is_some_and(|job| job.automatic.is_none())
     }
-    fn begin(&mut self, kind: Job, input: String, automatic: bool) -> Res<(u64, Arc<AtomicBool>)> {
-        if self.user_job_active() || (automatic && self.busy.is_some()) {
+    fn begin(&mut self, kind: Job, input: String, automatic: Option<TranslationPermit>) -> Res<(u64, Arc<AtomicBool>)> {
+        if self.user_job_active() || (automatic.is_some() && self.busy.is_some()) {
             return Err("已有操作执行中，可等待或取消。".into());
         }
-        if !automatic {
-            self.queued_translation = false;
+        if automatic.is_none() {
+            self.queued_translation = None;
             if let Some(previous) = self.busy.take() {
                 // A deliberate action wins over automatic translation, which may still be
                 // blocked on its pending read. Its completion carries an obsolete job ID.
@@ -2683,16 +2843,16 @@ impl App {
         p: Provider,
         input: String,
         messages: Vec<Turn>,
-        automatic: bool,
+        automatic: Option<TranslationPermit>,
     ) -> Res<()> {
-        let (id, stop) = self.begin(kind, input, automatic)?;
+        let (id, stop) = self.begin(kind, input, automatic.clone())?;
         let b = self.bridge.clone();
         self.status(&format!("连接 {}……", p.id));
         let credential_scope = self.config.parent().unwrap_or(&self.exe).to_path_buf();
         thread::spawn(move || {
             let mut pending = String::new();
             let mut flush = std::time::Instant::now();
-            let result = network::ask_scoped(&p, &credential_scope, &messages, &stop, |s| {
+            let result = network::ask_scoped(&p, &credential_scope, &messages, &stop, automatic.as_ref(), |s| {
                 if stop.load(Ordering::Relaxed) {
                     return Err("已取消；保留已收到的文本。".into());
                 }
@@ -2715,7 +2875,7 @@ impl App {
         });
         Ok(())
     }
-    fn translate(&mut self, auto: bool) -> Res<()> {
+    fn translate(&mut self, auto: Option<TranslationPermit>) -> Res<()> {
         self.remember();
         let input = self.selection_input.trim().to_string();
         if input.is_empty() {
@@ -2726,7 +2886,7 @@ impl App {
             .settings
             .provider(cfg.provider.as_deref().unwrap_or(""))?;
         p.endpoint()?;
-        if auto && !p.is_local() && !self.settings.allow_remote_auto_translate {
+        if auto.is_some() && !p.is_local() && !self.settings.allow_remote_auto_translate {
             return Err("可能需要翻译；远程自动发送未开启，可手动点翻译。".into());
         }
         let turns = vec![
@@ -2764,7 +2924,7 @@ impl App {
             .provider(preset.provider.as_deref().unwrap_or(""))?;
         p.endpoint()?;
         let messages = self.conv.request(&input);
-        self.ask(Job::Assistant, p, input.clone(), messages, false)?;
+        self.ask(Job::Assistant, p, input.clone(), messages, None)?;
         self.conv.text.push_str(&format!(
             "{}输入：{input}\n\n回答：\n",
             if self.conv.text.is_empty() {
@@ -2780,6 +2940,229 @@ impl App {
         self.refresh_output(true);
         Ok(())
     }
+    fn action_stamp(&self) -> ActionStamp {
+        ActionStamp {
+            input: INPUT_EPOCH.with(InputEpoch::current),
+            catalog: self.catalog_revision,
+        }
+    }
+
+    fn url_source_is_current(&self, surface: Surface) -> bool {
+        // A relevant worker reply may already be in the channel with its native
+        // wake still pending. The read remains registered until the outer pump
+        // accepts or discards that reply.
+        if self.quit || self.selection_read.is_some() || unsafe { IsWindowVisible(self.h) } == 0 {
+            return false;
+        }
+        let foreground = unsafe { GetForegroundWindow() };
+        match (surface, self.view) {
+            (Surface::Launcher, View::Home) => foreground == self.h,
+            (Surface::Selection, View::Pick) => {
+                // A non-activating panel can legitimately return to its original
+                // foreground window after the owned confirmation closes.
+                let origin = self.pick_origin.and_then(PickOrigin::target);
+                if self.pick_origin.is_some() && origin.is_none() {
+                    return false;
+                }
+                foreground == self.h || (!foreground.is_null()
+                    && self.panel_fallback_source == foreground as usize && origin == Some(foreground))
+            }
+            _ => false,
+        }
+    }
+
+    fn url_sample_evidence(&self, surface: Surface, root: &Path, input: &str) -> Res<UrlSampleEvidence> {
+        let sample_path = Path::new("url-inspect.exe");
+        let program = native::local_plugin_exe(root, sample_path)?;
+        let state_path = self.config.parent().ok_or("找不到配置目录。")?.join("plugins-enabled.json");
+        let state = plugins::read(&state_path)?;
+        let manifest = plugins::read(&root.join("plugin.json"))?;
+        let text = if surface == Surface::Launcher {
+            let search = get(self.search);
+            search.trim().trim_start_matches('>').trim_start().to_owned()
+        } else if self.panel_input_visible {
+            get(self.edit)
+        } else {
+            self.selection_input.clone()
+        };
+        let text = HostInput::text(text.trim()).map_err(|e| e.to_string())?;
+        let current = Registry::check_url_sample(root, &state, &manifest, surface, &text)?;
+        let Run::External { path, args, .. } = current.run else {
+            return Err("网址拆解必须使用本地样例进程。".into());
+        };
+        if current.input != input || path != sample_path || !args.is_empty() {
+            return Err("网址拆解输入或样例程序已改变，请重新选择。".into());
+        }
+        let executable = native::sample_executable_identity(&program)?;
+        Ok(UrlSampleEvidence { program, state, manifest, executable })
+    }
+
+    fn authorize_url(&mut self, matched: &plugins::Match) -> Res<()> {
+        if self.url_check.as_ref().is_some_and(|check| check.stamp != self.action_stamp()) {
+            self.url_check = None;
+        }
+        if self.url_consent.is_some() || self.url_check.is_some() || self.user_job_active() {
+            return Err("已有操作等待启动或正在运行。".into());
+        }
+        if !self.url_source_is_current(matched.surface) {
+            return Err("网址选择已失效，请从当前入口重新选择。".into());
+        }
+        let Run::External { root, path, args, .. } = &matched.run else {
+            return Err("网址拆解必须使用本地样例进程。".into());
+        };
+        if path != Path::new("url-inspect.exe") || !args.is_empty() {
+            return Err("网址拆解程序与本地样例不符。".into());
+        }
+        let stamp = self.action_stamp();
+        let evidence = self.url_sample_evidence(matched.surface, root, &matched.input)?;
+        let launch = UrlLaunch {
+            surface: matched.surface,
+            input: matched.input.clone(),
+            title: matched.title.clone(),
+            root: root.clone(),
+            evidence,
+        };
+        self.check_url_on_worker(stamp, launch, RandomState::new(), None)
+    }
+
+    fn check_url_on_worker(
+        &mut self, stamp: ActionStamp, launch: UrlLaunch, seed: RandomState,
+        expected_digest: Option<u64>,
+    ) -> Res<()> {
+        self.next += 1;
+        let id = self.next;
+        let program = launch.evidence.program.clone();
+        let identity = launch.evidence.executable;
+        let worker_seed = seed.clone();
+        let bridge = self.bridge.clone();
+        thread::Builder::new().name("qingdock-url-check".into()).spawn(move || {
+            let fingerprint = native::sample_fingerprint(&program, identity, &worker_seed);
+            bridge.send(Worker::UrlFingerprint(id, fingerprint));
+        }).map_err(|e| e.to_string())?;
+        self.url_check = Some(UrlCheck { id, stamp, launch, seed, expected_digest });
+        self.status("正在校验网址拆解样例…");
+        Ok(())
+    }
+
+    fn finish_url_check(&mut self, id: u64, result: Res<u64>) -> Res<()> {
+        if self.url_check.as_ref().is_none_or(|check| check.id != id) {
+            return Ok(());
+        }
+        let Some(check) = self.url_check.take() else { return Ok(()); };
+        if self.user_job_active() || check.stamp != self.action_stamp()
+            || !self.url_source_is_current(check.launch.surface)
+        {
+            return Err("网址确认已失效，请重新选择。".into());
+        }
+        let digest = result?;
+        if let Some(expected) = check.expected_digest {
+            if digest != expected {
+                return Err("网址拆解样例文件已改变，请重新选择。".into());
+            }
+            self.launch_verified_url(check.stamp, check.launch)
+        } else {
+            self.confirm_url(id as usize, check.stamp, CheckedUrl { launch: check.launch, seed: check.seed, digest })
+        }
+    }
+
+    fn confirm_url(&mut self, request: usize, stamp: ActionStamp, checked: CheckedUrl) -> Res<()> {
+        let prompt = format!("执行「{}」？\n{}\n\n当前匹配的网址将传给本地示例程序。",
+            checked.launch.title, checked.launch.evidence.program.display());
+        let mut consent = Consent::new(stamp, checked);
+        let fallback_source = self.panel_fallback_source as HWND;
+        if !fallback_source.is_null() {
+            // A click inside our owned confirmation is outside the panel's
+            // bounds. Suspend its dismissal watcher for the modal handoff.
+            self.stop_pick_watch();
+            if let Some(origin) = self.pick_origin.filter(|origin| origin.window == fallback_source as usize) {
+                URL_MODAL_FOCUS.with(|state| state.set(Some(UrlModalFocus {
+                    owner: self.h as usize, source_thread: origin.thread, owner_enabled: false,
+                })));
+            }
+        }
+        let confirmed = dialog(self.h, &prompt, "确认网址拆解",
+            MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDOK;
+        URL_MODAL_FOCUS.with(|state| state.set(None));
+        consent.decide(confirmed);
+        self.finish_url_confirmation(request, fallback_source, confirmed.then_some(consent))
+    }
+
+    fn finish_url_confirmation(
+        &mut self, request: usize, fallback_source: HWND, consent: Option<Consent<CheckedUrl>>,
+    ) -> Res<()> {
+        let foreground = unsafe { GetForegroundWindow() };
+        if !fallback_source.is_null() && foreground != self.h {
+            if foreground != fallback_source
+                || self.pick_origin.and_then(PickOrigin::target) != Some(foreground)
+            {
+                self.dismiss();
+                return Ok(());
+            }
+            self.watch_unfocused_pick(foreground);
+        }
+        if let Some(consent) = consent {
+            self.url_consent = Some((request, consent));
+            if unsafe { PostMessageW(self.h, URL_COMMIT_MSG, request, 0) } == 0 {
+                self.url_consent = None;
+                return Err("无法提交网址拆解。".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn commit_url(&mut self) -> Res<()> {
+        let Some((_, mut consent)) = self.url_consent.take() else { return Ok(()); };
+        let stamp = self.action_stamp();
+        let checked = consent.take(stamp).ok_or("网址确认已失效，请重新选择。")?;
+        if self.user_job_active() || !self.url_source_is_current(checked.launch.surface) {
+            return Err("网址确认已失效，请重新选择。".into());
+        }
+        self.check_url_on_worker(stamp, checked.launch, checked.seed, Some(checked.digest))
+    }
+
+    fn launch_verified_url(&mut self, stamp: ActionStamp, launch: UrlLaunch) -> Res<()> {
+        // Compare the two worker fingerprints, then re-read the bounded
+        // declarations and targeted metadata. This cannot pin a pathname
+        // against unrelated processes replacing it before Windows loads it.
+        if self.url_sample_evidence(launch.surface, &launch.root, &launch.input)? != launch.evidence {
+            return Err("网址输入或插件已改变，请重新选择。".into());
+        }
+        let payload = serde_json::to_vec(&plugins::Invocation {
+            api_version: 1,
+            action: "inspect",
+            surface: launch.surface,
+            text: &launch.input,
+        }).map_err(|e| e.to_string())?;
+        let secret_vars = self.settings.providers.iter()
+            .filter_map(|provider| provider.token_env.clone())
+            .collect::<Vec<_>>();
+
+        // The outer pump owns settings publication and launch. No dialog, nested
+        // dispatch, or queued worker launch separates this check from spawning.
+        if stamp != self.action_stamp() || !self.url_source_is_current(launch.surface) {
+            return Err("网址确认已失效，请重新选择。".into());
+        }
+        if self.test {
+            self.url_smoke_launches += 1;
+        }
+        let mut child = native::spawn_process(&launch.evidence.program, &[], None, true, &secret_vars)?;
+        let (id, stop) = match self.begin(Job::Script, String::new(), None) {
+            Ok(job) => job,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
+        self.log = format!("正在运行「{}」……", launch.title);
+        self.switch(View::Log);
+        let bridge = self.bridge.clone();
+        thread::spawn(move || {
+            bridge.send(Worker::Done(id, native::collect_process(child, Some(payload), &stop)));
+        });
+        Ok(())
+    }
+
     fn activate(&mut self) -> Res<()> {
         self.paste_target = None;
         if self.view == View::Quick {
@@ -2808,6 +3191,9 @@ impl App {
             Action::PluginIssues => return Ok(()),
             Action::Registered(m) => m,
         };
+        if m.id == plugins::URL_INSPECT {
+            return self.authorize_url(m.as_ref());
+        }
         let input = m.input;
         match m.run {
             Run::CopyObject(kind) => {
@@ -2847,7 +3233,7 @@ impl App {
             }
             Run::OpenSettings => self.graphical_settings()?,
             Run::OpenConversation => self.switch(View::Answer),
-            Run::Translation => self.translate(false)?,
+            Run::Translation => self.translate(None)?,
             Run::Preset(cfg) => {
                 if let Some(url) = cfg.web_url.as_ref() {
                     let url = url::Url::parse(url).map_err(|_| "网页地址无效。")?;
@@ -2921,7 +3307,7 @@ impl App {
                 {
                     return Ok(());
                 }
-                let (id, stop) = self.begin(Job::Script, v.clone(), false)?;
+                let (id, stop) = self.begin(Job::Script, v.clone(), None)?;
                 self.log = "正在运行……".into();
                 self.switch(View::Log);
                 let b = self.bridge.clone();
@@ -2999,7 +3385,7 @@ impl App {
                     .iter()
                     .filter_map(|p| p.token_env.clone())
                     .collect::<Vec<_>>();
-                let (id, stop) = self.begin(Job::Script, String::new(), false)?;
+                let (id, stop) = self.begin(Job::Script, String::new(), None)?;
                 self.log = format!("正在运行「{}」……", m.title);
                 self.switch(View::Log);
                 let b = self.bridge.clone();
@@ -3016,6 +3402,11 @@ impl App {
     fn workers(&mut self) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
+                Worker::UrlFingerprint(id, result) => {
+                    if self.url_check.as_ref().is_some_and(|check| check.id == id) {
+                        self.url_fingerprint = Some((id, result));
+                    }
+                }
                 Worker::LocalFileRevealed(result) => {
                     self.local_reveal_busy = false;
                     if matches!(self.view, View::Home | View::Pick) && unsafe { GetForegroundWindow() == self.h } {
@@ -3041,16 +3432,16 @@ impl App {
                     }
                 }
                 Worker::LauncherPaste(result) => self.finish_launcher_paste(result),
-                Worker::Selected(source, anchor, result) => {
-                    if let Some(origin) = self.capture_origin_for_reply(source) {
+                Worker::Selected(request, anchor, result) => {
+                    if let Some(origin) = self.capture_origin_for_reply(request) {
                         self.finish_capture(result, HostInput::None, anchor, 0);
-                        self.pick_origin = (source != self.h as usize).then_some(origin);
+                        self.pick_origin = (origin.window != self.h as usize).then_some(origin);
                     }
                 }
-                Worker::SelectedObject(source, anchor, input, folders) => {
-                    if let Some(origin) = self.capture_origin_for_reply(source) {
-                        self.finish_capture(Ok(String::new()), *input, anchor, folders);
-                        self.pick_origin = (source != self.h as usize).then_some(origin);
+                Worker::SelectedObject(request, anchor, input, folders) => {
+                    if let Some(origin) = self.capture_origin_for_reply(request) {
+                        self.finish_capture(Ok(None), *input, anchor, folders);
+                        self.pick_origin = (origin.window != self.h as usize).then_some(origin);
                     }
                 }
                 Worker::IndexReady(i, apps) if i == self.index_gen => {
@@ -3072,7 +3463,7 @@ impl App {
                 }
                 Worker::IndexReady(..) => {}
                 Worker::Chunk(id, s) => {
-                    let Some(j) = self.busy.as_ref().filter(|j| j.id == id && !j.stale) else {
+                    let Some(j) = self.busy.as_ref().filter(|j| j.id == id && !j.is_stale()) else {
                         continue;
                     };
                     match j.kind {
@@ -3102,7 +3493,13 @@ impl App {
                     if self.view == View::Pick {
                         self.refresh_pick();
                     }
-                    if j.stale {
+                    if j.is_stale() {
+                        if j.automatic.is_some() && self.view == View::Pick
+                            && self.translation == "译文：\n"
+                        {
+                            self.translation.clear();
+                            self.update_output();
+                        }
                         self.run_queued_translation();
                         continue;
                     }
@@ -3408,6 +3805,11 @@ impl App {
                 self.layout();
             },
             Event::Work => self.workers(),
+            Event::UrlCommit(request) => {
+                if self.url_consent.as_ref().is_some_and(|(pending, _)| *pending == request) {
+                    self.url_commit_ready = true;
+                }
+            }
             Event::OutputFrame => self.flush_output(),
             Event::Hide => self.dismiss_and_return(),
             Event::ForegroundLost => self.external_focus_changed(),
@@ -3418,8 +3820,12 @@ impl App {
             Event::Tray(_) => {}
             Event::TaskbarCreated if !self.test => self.tray(true),
             Event::TaskbarCreated => {}
-            Event::Hot(id, combo) if self.hotkeys.action(id, combo) == Some(0) => self.launcher_hotkey(),
+            Event::Hot(id, combo) if self.hotkeys.action(id, combo) == Some(0) => {
+                INPUT_EPOCH.with(InputEpoch::invalidate);
+                self.launcher_hotkey()
+            }
             Event::Hot(id, combo) if self.hotkeys.action(id, combo) == Some(1) => {
+                INPUT_EPOCH.with(InputEpoch::invalidate);
                 self.capture()
             }
             Event::MouseCapture(target, anchor) => {
@@ -3478,6 +3884,7 @@ impl App {
                         // the captured payload. Do not put captured text in Edit.
                         set(self.edit, "");
                         self.panel_input_visible = true;
+                        self.selection_error = None;
                         self.edited_selection();
                         self.refresh_pick();
                     }
@@ -3508,7 +3915,7 @@ impl App {
                 }
                 (SESSION, 0) => self.sessions_menu()?,
                 (CANCEL, 0) => {
-                    self.queued_translation = false;
+                    self.queued_translation = None;
                     if let Some(j) = &self.busy {
                         j.cancel.store(true, Ordering::Relaxed);
                         self.status("正在取消；网络阻塞时会等到本次读取超时。");
@@ -3746,7 +4153,7 @@ impl App {
     fn dispatch_native_message(&mut self, message: &MSG) {
         let click = self.filter_pick_click(message);
         let private_selection = message.hwnd == self.h
-            && matches!(message.message, mouse::CAPTURE | mouse::RESTORE | mouse::PANEL_PRESS | WORK_MSG | REOPEN_MSG);
+            && matches!(message.message, mouse::CAPTURE | mouse::RESTORE | mouse::PANEL_PRESS | WORK_MSG | REOPEN_MSG | URL_COMMIT_MSG);
         let consumed = if private_selection {
             false
         } else if let Some(panel) = self.settings_panel.as_mut().filter(|_| self.view == View::Settings) {
@@ -3767,6 +4174,19 @@ impl App {
             }
             if self.quit {
                 break;
+            }
+        }
+        if std::mem::take(&mut self.url_commit_ready) && !self.quit {
+            // A modal loop can deliver the wake during normal event handling.
+            // Apply any settings outcome it queued before committing.
+            self.process_settings_outcome();
+            if let Err(error) = self.commit_url() { self.status(&error); }
+        }
+        if !self.quit {
+            if let Some((id, result)) = self.url_fingerprint.take() {
+                if let Err(error) = self.finish_url_check(id, result) {
+                    self.status(&error);
+                }
             }
         }
         if let Some(row) = click {
@@ -3893,7 +4313,10 @@ impl App {
         self.reveal();
         set(self.search, &format!("rw {}", smoke::QUESTION));
         self.rebuild();
-        let Ok((legacy_id, legacy_stop)) = self.begin(Job::Translation, String::new(), true) else {
+        let permit = INPUT_EPOCH.with(|epoch|
+            epoch.automatic_translation(true, "A synthetic stale translation.", "zh-CN"));
+        let Some(permit) = permit else { return false; };
+        let Ok((legacy_id, legacy_stop)) = self.begin(Job::Translation, String::new(), Some(permit)) else {
             Self::record_smoke(format_args!("AI fixture: seed_stale_job=false"));
             return false;
         };
@@ -3949,7 +4372,7 @@ impl App {
         let partial = "已收到的部分正文";
         let fail = "合成中断";
         self.switch(View::Quick);
-        let Ok((quick_id, _)) = self.begin(Job::Assistant, prompt.into(), false) else { return false; };
+        let Ok((quick_id, _)) = self.begin(Job::Assistant, prompt.into(), None) else { return false; };
         self.bridge.send(Worker::Chunk(quick_id, partial.into()));
         self.workers();
         let generating = get(self.buttons[1]) == "回答生成中"
@@ -3967,7 +4390,7 @@ impl App {
         let manual = self.event(Event::Command(DO, 0)).is_ok() && self.view == View::Answer
             && get(self.edit) == prompt && self.busy.is_none() && get(self.text).contains("未完成")
             && !self.conv.request("新问题").iter().any(|turn| turn.content == prompt || turn.content == partial);
-        let Ok((hidden_id, _)) = self.begin(Job::Assistant, "切页前发送的原文".into(), false) else { return false; };
+        let Ok((hidden_id, _)) = self.begin(Job::Assistant, "切页前发送的原文".into(), None) else { return false; };
         self.conv.begin_answer();
         self.conv.draft.clear();
         set(self.edit, "");
@@ -3984,7 +4407,7 @@ impl App {
             && self.event(Event::Command(COPY, 0)).is_err()
             && self.event(Event::Command(SESSION, 0)).is_err();
         self.switch(View::Answer);
-        let Ok((draft_id, _)) = self.begin(Job::Assistant, "不应覆盖新的输入".into(), false) else { return false; };
+        let Ok((draft_id, _)) = self.begin(Job::Assistant, "不应覆盖新的输入".into(), None) else { return false; };
         self.conv.begin_answer();
         self.conv.draft.clear();
         set(self.edit, "更新的草稿");
@@ -4059,7 +4482,7 @@ impl App {
         let first = |app: &Self| send(app.text, EM_GETFIRSTVISIBLELINE, 0, 0);
         let tail = first(self);
         let at_tail = self.output_at_bottom() && tail > 15;
-        let Ok((id, _)) = self.begin(Job::Assistant, String::new(), false) else { return false; };
+        let Ok((id, _)) = self.begin(Job::Assistant, String::new(), None) else { return false; };
         let chunk = |app: &mut Self, marker| {
             let body: String = (0..20).map(|_| format!("{marker}\n")).collect();
             app.bridge.send(Worker::Chunk(id, body));
@@ -4544,9 +4967,9 @@ impl App {
             && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::RevealLocalFile)));
         let folder = PathBuf::from(r"C:\QingDock-fixture\Folder");
         let second = PathBuf::from(r"C:\QingDock-fixture\other.txt");
-        self.finish_capture(Ok(String::new()), HostInput::files(vec![folder.clone()]).unwrap(), None, 1);
+        self.finish_capture(Ok(None), HostInput::files(vec![folder.clone()]).unwrap(), None, 1);
         let folder_label = get(self.title) == "已选中文件夹：Folder";
-        self.finish_capture(Ok(String::new()), HostInput::files(vec![folder, second]).unwrap(), None, 1);
+        self.finish_capture(Ok(None), HostInput::files(vec![folder, second]).unwrap(), None, 1);
         let group_label = get(self.title) == "已选中 2 项（1 个文件夹）"
             && !get(self.title).contains("other.txt") && get(self.edit).is_empty();
         self.switch(View::Home);
@@ -4723,6 +5146,280 @@ impl App {
         let _ = std::fs::remove_dir_all(root);
         done
     }
+    fn exercise_translation_completion(&mut self) -> bool {
+        const TEXT: &str = "A synthetic English sentence for the test.";
+        let auto_translate = self.settings.auto_translate;
+        self.settings.auto_translate = false;
+        self.capture_done(Ok(TEXT.into()));
+
+        let mut wake: MSG = unsafe { std::mem::zeroed() };
+        wake.hwnd = self.h;
+        wake.message = WM_NULL;
+        self.dispatch_native_message(&wake);
+        let result = (|| -> Option<bool> {
+            let permit = || INPUT_EPOCH.with(|epoch| epoch.automatic_translation(true, TEXT, "zh-CN"));
+            let complete = |app: &mut Self, id, error: &str| {
+                app.bridge.send(Worker::Done(id, Err(error.into())));
+                unsafe { SendMessageW(app.h, WORK_MSG, 0, 0); }
+                app.dispatch_native_message(&wake);
+            };
+            let (old, _) = self.begin(Job::Translation, TEXT.into(), permit()).ok()?;
+            self.translation = "译文：\n".into();
+            unsafe { SendMessageW(self.h, WM_ACTIVATEAPP, 0, 0); }
+            complete(self, old, "本次发送已取消。");
+            let stale_silent = self.translation.is_empty() && self.busy.is_none();
+
+            let (current, _) = self.begin(Job::Translation, TEXT.into(), permit()).ok()?;
+            self.translation = "译文：\n".into();
+            unsafe { SendMessageW(self.h, WM_HOTKEY, u16::MAX as usize, 0); }
+            complete(self, current, "合成模型错误。");
+            let genuine_visible = self.translation.contains("翻译未完成：合成模型错误。");
+
+            let (manual, stop) = self.begin(Job::Translation, TEXT.into(), None).ok()?;
+            self.translation = "译文：\n".into();
+            unsafe { SendMessageW(self.h, WM_COMMAND, CANCEL as usize, 0); }
+            complete(self, manual, "已取消；保留已收到的文本。");
+            let manual_visible = stop.load(Ordering::Relaxed) && self.translation.contains("翻译未完成：已取消");
+            Self::record_smoke(format_args!(
+                "translation completion: stale_silent={stale_silent} genuine_error_after_unbound_hotkey={genuine_visible} manual_cancel={manual_visible}"
+            ));
+            Some(stale_silent && genuine_visible && manual_visible)
+        })().unwrap_or(false);
+        self.settings.auto_translate = auto_translate;
+        self.switch(View::Home);
+        result
+    }
+
+    fn exercise_url_launch(&mut self, invalidate: bool) -> bool {
+        let Some(row) = self.items.iter().position(|(_, action)|
+            matches!(action, Action::Registered(hit) if hit.id == plugins::URL_INSPECT))
+        else { return false; };
+        self.select_row(row);
+
+        let attempts = self.url_smoke_launches;
+        let started = std::time::Instant::now();
+        let initial_foreground = unsafe { GetForegroundWindow() };
+        URL_SMOKE_DIALOG.with(|state| state.set(Some(UrlSmokeDialog {
+            invalidate, replied: false, foreground: false,
+        })));
+        let posted = unsafe {
+            SetTimer(self.h, URL_SMOKE_TIMER, 25, Some(answer_url_smoke_dialog)) != 0
+                && PostMessageW(self.h, WM_COMMAND, DO as usize, 0) != 0
+        };
+        // The hosted smoke process also has the workflow's outer timeout.
+        let exhausted = std::time::Duration::from_secs(3);
+        if posted {
+            while started.elapsed() < exhausted {
+                let mut message: MSG = unsafe { std::mem::zeroed() };
+                if unsafe { PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                    if message.message == WM_QUIT { break; }
+                    self.dispatch_native_message(&message);
+                } else {
+                    let replied = URL_SMOKE_DIALOG.with(|state| state.get().is_some_and(|fixture| fixture.replied));
+                    if replied && self.url_check.is_none() && self.url_consent.is_none() && self.busy.is_none() {
+                        break;
+                    }
+                    thread::sleep(std::time::Duration::from_millis(4));
+                }
+            }
+        }
+        unsafe { KillTimer(self.h, URL_SMOKE_TIMER); }
+        let fixture = URL_SMOKE_DIALOG.with(|state| state.take());
+        let reply = fixture.is_some_and(|fixture| fixture.replied);
+        let modal_foreground = fixture.is_some_and(|fixture| fixture.foreground);
+        let end_foreground = unsafe { GetForegroundWindow() };
+        let output = get(self.text);
+        let outcome = if invalidate {
+            self.url_smoke_launches == attempts && self.view != View::Log
+        } else {
+            self.url_smoke_launches == attempts + 1 && self.view == View::Log
+                && ["example.invalid", "/a", "x=1"].iter().all(|part| output.contains(part))
+        };
+        Self::record_smoke(format_args!(
+            "url modal: invalidate={invalidate} reply={reply} modal_foreground={modal_foreground} source_restored={} host_foreground={} launches={} outcome={outcome} elapsed_ms={}",
+            initial_foreground != self.h && end_foreground == initial_foreground,
+            end_foreground == self.h,
+            self.url_smoke_launches - attempts,
+            started.elapsed().as_millis(),
+        ));
+        reply && modal_foreground && outcome
+    }
+
+    fn exercise_url_focus_loss(&mut self, source: HWND, third: HWND) -> Option<bool> {
+        const URL: &str = "https://example.invalid/a?x=1";
+        const OLD: usize = usize::MAX - 1;
+        const FRESH: usize = usize::MAX;
+        let old_launches = self.url_smoke_launches;
+        let root = self.config.parent()?.join("plugins/url-inspect");
+        let prepare = |app: &mut Self| -> Option<Consent<CheckedUrl>> {
+            app.capture_done(Ok(URL.into()));
+            unsafe { SetForegroundWindow(source); }
+            if unsafe { GetForegroundWindow() } != source { return None; }
+            app.pick_origin = PickOrigin::read(source);
+            let launch = UrlLaunch {
+                surface: Surface::Selection, input: URL.into(), title: "URL fixture".into(),
+                evidence: app.url_sample_evidence(Surface::Selection, &root, URL).ok()?,
+                root: root.clone(),
+            };
+            let mut consent = Consent::new(app.action_stamp(), CheckedUrl {
+                launch, seed: RandomState::new(), digest: 0,
+            });
+            consent.decide(true);
+            Some(consent)
+        };
+        let mut hidden = true;
+        for confirmed in [false, true] {
+            let consent = prepare(self)?;
+            self.stop_pick_watch();
+            unsafe { SetForegroundWindow(third); }
+            if unsafe { GetForegroundWindow() } != third { return None; }
+            self.finish_url_confirmation(OLD, source, confirmed.then_some(consent)).ok()?;
+            hidden &= unsafe { IsWindowVisible(self.h) == 0 && GetForegroundWindow() == third }
+                && self.panel_fallback_source == 0 && self.url_consent.is_none() && !self.url_commit_ready;
+        }
+
+        // Reopen at the original window and queue a fresh authorization.
+        // Deliver the old native wake first. It must not consume the new one.
+        let fresh = prepare(self)?;
+        self.finish_url_confirmation(FRESH, source, Some(fresh)).ok()?;
+        unsafe { SendMessageW(self.h, URL_COMMIT_MSG, OLD, 0); }
+        let mut message: MSG = unsafe { std::mem::zeroed() };
+        message.hwnd = self.h;
+        message.message = WM_NULL;
+        self.dispatch_native_message(&message);
+        let fresh_preserved = self.url_consent.as_ref().is_some_and(|(id, _)| *id == FRESH)
+            && self.url_check.is_none();
+        let no_launch = self.url_smoke_launches == old_launches;
+        self.dismiss();
+        Self::record_smoke(format_args!(
+            "url unrelated foreground: dismissed={hidden} fresh_consent_preserved={fresh_preserved} no_launch={no_launch}"
+        ));
+        Some(hidden && fresh_preserved && no_launch)
+    }
+
+    fn exercise_url_selection_launch(&mut self) -> bool {
+        unsafe {
+            let fixture = |title: &str, x| CreateWindowExW(
+                WS_EX_TOOLWINDOW, wide("Static").as_ptr(), wide(title).as_ptr(),
+                WS_OVERLAPPEDWINDOW, x, 40, 220, 100, null_mut(), null_mut(),
+                GetModuleHandleW(null()), null(),
+            );
+            let source = fixture("URL selection fixture", 40);
+            let third = fixture("Unrelated foreground fixture", 280);
+            if source.is_null() || third.is_null() {
+                if !source.is_null() { DestroyWindow(source); }
+                if !third.is_null() { DestroyWindow(third); }
+                return false;
+            }
+            ShowWindow(source, SW_SHOW);
+            ShowWindow(third, SW_SHOW);
+            let focus_loss = self.exercise_url_focus_loss(source, third).unwrap_or(false);
+            self.capture_done(Ok("https://example.invalid/a?x=1".into()));
+            SetForegroundWindow(source);
+            let result = if GetForegroundWindow() == source {
+                self.pick_origin = PickOrigin::read(source);
+                self.watch_unfocused_pick(source);
+                self.exercise_url_launch(false)
+            } else {
+                Self::record_smoke(format_args!("url modal: could not activate original fixture window"));
+                false
+            };
+            DestroyWindow(third);
+            DestroyWindow(source);
+            focus_loss && result
+        }
+    }
+
+    fn exercise_url_candidates(&mut self) -> bool {
+        const URL: &str = "https://example.invalid/a?x=1";
+        let root = std::env::temp_dir().join(format!("QingDock-UrlSmoke-{}", std::process::id()));
+        if std::fs::create_dir(&root).is_err() { return false; }
+        let config = std::mem::replace(&mut self.config, root.join("config.json"));
+        let exe = std::mem::replace(&mut self.exe, root.clone());
+        let registry = std::mem::take(&mut self.registry);
+        let auto_translate = self.settings.auto_translate;
+        self.settings.auto_translate = true;
+        // The hosted workflow builds this exact trusted fixture before its
+        // smoke step; keep modal automation off user desktops.
+        let hosted = std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+            && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted");
+        let sample = exe.join("examples/url-inspect.exe");
+        let check = |app: &Self, surface| app.items.iter().any(|(_, item)| {
+            matches!(item, Action::Registered(hit) if hit.id == plugins::URL_INSPECT
+                && hit.surface == surface && hit.input == URL)
+        });
+        let observed = (|| -> Option<bool> {
+            let folder = root.join("plugins/url-inspect");
+            std::fs::create_dir_all(&folder).ok()?;
+            std::fs::write(folder.join("plugin.json"), include_str!("../assets/sample/url-inspect/plugin.json")).ok()?;
+            native::save_plugin_state(&root, r#"{"example.url-inspect":true}"#).ok()?;
+            if hosted {
+                std::fs::copy(&sample, folder.join("url-inspect.exe")).ok()?;
+            }
+            self.refresh_registry();
+            self.switch(View::Home);
+            let launcher = [format!("url {URL}"), URL.to_owned()].iter().all(|text| {
+                set(self.search, text);
+                self.event(Event::Command(SEARCH, EN_CHANGE_CODE)).is_ok()
+                    && check(self, Surface::Launcher)
+            });
+            set(self.search, "url https:///example.invalid");
+            self.event(Event::Command(SEARCH, EN_CHANGE_CODE)).ok()?;
+            let malformed = !check(self, Surface::Launcher);
+            let (launcher_launch, stale, cancelled) = if hosted {
+                self.reveal();
+                set(self.search, &format!("url {URL}"));
+                self.event(Event::Command(SEARCH, EN_CHANGE_CODE)).ok()?;
+                let launcher_launch = self.exercise_url_launch(false);
+                self.switch(View::Home);
+                self.reveal();
+                set(self.search, URL);
+                self.event(Event::Command(SEARCH, EN_CHANGE_CODE)).ok()?;
+                let stale = self.exercise_url_launch(true);
+
+                let child = native::spawn_process(&sample, &[], None, true, &[]).ok()?;
+                let stop = AtomicBool::new(true);
+                let cancelled = native::collect_process(child, Some(Vec::new()), &stop)
+                    .is_err_and(|err| err.contains("已取消"));
+                Self::record_smoke(format_args!("url sample: pre-stdin cancellation={cancelled}"));
+                (launcher_launch, stale, cancelled)
+            } else {
+                (true, true, true)
+            };
+            self.capture_done(Ok(URL.into()));
+            let panel = check(self, Surface::Selection) && self.pick_summary().contains("字符")
+                && self.queued_translation.is_none() && self.busy.is_none();
+            let panel_launch = !hosted || self.exercise_url_selection_launch();
+
+            // Invoke the existing management button with the sample enabled.
+            self.graphical_settings().ok()?;
+            self.event(Event::Command(NAV_PLUGINS, 0)).ok()?;
+            let row = self.items.iter().position(|(_, item)| {
+                matches!(item, Action::PluginToggle(id) if id == "example.url-inspect")
+            })?;
+            self.select_row(row);
+            self.event(Event::Command(DO, 0)).ok()?;
+            self.settings_panel = None;
+            self.switch(View::Home);
+            set(self.search, URL);
+            self.event(Event::Command(SEARCH, EN_CHANGE_CODE)).ok()?;
+            let absent_launcher = !check(self, Surface::Launcher);
+            self.capture_done(Ok(URL.into()));
+            let absent_panel = !check(self, Surface::Selection);
+            Self::record_smoke(format_args!("url candidates: launcher={launcher} panel={panel} malformed={malformed} disabled_launcher={absent_launcher} disabled_panel={absent_panel}"));
+            Some(launcher && panel && malformed && absent_launcher && absent_panel
+                && launcher_launch && panel_launch && stale && cancelled)
+        })().unwrap_or(false);
+        self.settings_panel = None;
+        self.settings.auto_translate = auto_translate;
+        self.config = config;
+        self.exe = exe;
+        self.registry = registry;
+        self.switch(View::Home);
+        let _ = std::fs::remove_dir_all(root);
+        observed
+    }
+
     fn exercise_pick(&mut self) -> bool {
         self.settings.auto_translate = false;
         self.switch(View::Home);
@@ -4771,6 +5468,11 @@ impl App {
             let _ = launcher_theme::capture_fixture(self.h, &dest);
         }
         self.capture_done(Err("没有可读选区。可手动复制并粘贴。".into()));
+        let error_survives_refresh = {
+            self.status("无关状态更新");
+            self.refresh_pick();
+            get(self.hint).contains("没有可读选区") && unsafe { IsWindowVisible(self.hint) != 0 }
+        };
         let visible = unsafe {
             let mut window: RECT = std::mem::zeroed();
             let mut back: RECT = std::mem::zeroed();
@@ -4790,7 +5492,7 @@ impl App {
         self.dispatch_native_message(&message);
         let manual_actions = self.selection_input == "sample typed text"
             && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::Translation)))
-            && !self.queued_translation && self.busy.is_none();
+            && self.queued_translation.is_none() && self.busy.is_none();
         if let Some(path) = std::env::var_os("QINGDOCK_CI_CAPTURE") {
             let dest = std::path::Path::new(&path).with_file_name("QingDock-manual-input-fixture.bmp");
             let _ = launcher_theme::capture_fixture(self.h, &dest);
@@ -4804,7 +5506,7 @@ impl App {
             && unsafe { MonitorFromWindow(self.h, MONITOR_DEFAULTTONEAREST) } == original_monitor;
         Self::record_smoke(format_args!("compact panel: selected={selected}, empty={empty}, empty_back_visible={empty_back_visible}, restored={restored}, original_frame={original_frame}, original_display={original_display}"));
         Self::record_smoke(format_args!("manual panel input: visible={visible}, opens={manual_opens}, actions_without_auto_translation={manual_actions}"));
-        selected && empty && empty_back_visible && visible && manual_opens && manual_actions && restored && original_frame && original_display
+        selected && empty && empty_back_visible && visible && error_survives_refresh && manual_opens && manual_actions && restored && original_frame && original_display
     }
 
     fn pump_mouse_fixture(&mut self, timeout_ms: u32) -> bool {
@@ -4851,7 +5553,7 @@ impl App {
             let ok = GetForegroundWindow() == source && mouse::smoke_hold(self.h, source).is_ok_and(|_hold| {
                 self.pump_paste_test(2500, |app| app.side_test_until.is_none())
                     && self.side_test_notice == Some(SIDE_TEST_RECEIVED)
-                    && self.view == View::Settings && self.selection_read.is_none() && !self.queued_translation
+                    && self.view == View::Settings && self.selection_read.is_none() && self.queued_translation.is_none()
             });
             ok && GetForegroundWindow() == source && GetClipboardSequenceNumber() == before
         };
@@ -5017,7 +5719,7 @@ impl App {
                     let late = |app: &mut Self, object| {
                         if !foreground(a, a_edit, true) { return false; }
                         let Some(origin) = PickOrigin::read(a) else { return false; };
-                        app.selection_read = Some(SelectionRead { origin, cancel: Arc::new(AtomicBool::new(false)) });
+                        app.selection_read = Some(SelectionRead { request: 1, origin, cancel: Arc::new(AtomicBool::new(false)) });
                         app.launcher_hotkey();
                         let reopened = app.view == View::Home && IsWindowVisible(app.h) != 0
                             && app.selection_read.as_ref().is_some_and(|pending| pending.cancel.load(Ordering::Acquire));
@@ -5025,15 +5727,15 @@ impl App {
                         let before = app.selection_input.clone();
                         let reply = if object {
                             let Ok(input) = HostInput::files([PathBuf::from(r"C:\fixture\sample.txt")].into()) else { return false; };
-                            Worker::SelectedObject(a as usize, None, Box::new(input), 0)
+                            Worker::SelectedObject(1, None, Box::new(input), 0)
                         } else {
-                            Worker::Selected(a as usize, None, Ok(TEXT.into()))
+                            Worker::Selected(1, None, Ok(Some(TEXT.into())))
                         };
                         app.bridge.send(reply);
                         app.workers();
                         let ignored = app.view == View::Home && app.selection_read.is_none()
                             && app.selection_input == before && app.pick_origin.is_none()
-                            && !app.queued_translation && GetForegroundWindow() == a;
+                            && app.queued_translation.is_none() && GetForegroundWindow() == a;
                         app.dismiss();
                         reopened && returned && ignored
                     };
@@ -5289,10 +5991,10 @@ impl App {
             SetCursorPos(cursor.x, cursor.y);
         }
         let samples = DRAG_TOPS.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
-        // Windows can send an initial track notice at the untouched origin
-        // on mouse-down. Require the subsequent down/down/back sequence.
-        let moves = samples.iter().copied().skip_while(|&top| top == origin).collect::<Vec<_>>();
-        let followed = moves.windows(3).any(|p| p[0] < origin && p[1] < p[0] && p[2] > p[1]);
+        // Only THUMBTRACK notices are recorded. A move away from the origin
+        // and a reversal prove live tracking even if Windows coalesces an
+        // intermediate pointer move on a hosted runner.
+        let followed = samples.windows(2).any(|p| p[0] < origin && p[1] > p[0]);
         let final_top = content_top(h);
         let no_release_jump = final_top.is_some() && final_top == samples.last().copied();
         let selection_stable = self.results.selected() == 0;
@@ -5526,6 +6228,8 @@ impl App {
         let file_drop = self.exercise_native_file_drop();
         let panel_click = self.exercise_panel_mouse_actions();
         let plugin_management = self.exercise_plugin_management();
+        let url_candidates = self.exercise_url_candidates();
+        let translation_completion = self.exercise_translation_completion();
         let side_button = self.exercise_side_button_selection();
         let async_paste = self.exercise_delayed_launcher_paste();
         let object_copy = self.exercise_native_object_copy();
@@ -5571,7 +6275,7 @@ impl App {
         let command = self.exercise_command_workflow().unwrap_or(false);
         Self::record_smoke(format_args!("legacy: ai={ai}, recovery={recovery}, transcript={transcript}, command={command}"));
         let reopen = Self::exercise_reopen_workflow();
-        navigation && launcher && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && side_button && async_paste && object_copy && basics && search_name && settings && settings_theme && config_conflict && ai && recovery && reading_position && transcript && command && reopen
+        navigation && launcher && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && async_paste && object_copy && basics && search_name && settings && settings_theme && config_conflict && ai && recovery && reading_position && transcript && command && reopen
     }
 }
 impl Drop for App {
@@ -5824,11 +6528,30 @@ mod tray_callback_tests {
                 HWND_MESSAGE, null_mut(), instance, null());
             assert!(!hwnd.is_null());
             EVENTS.with(|q| q.borrow_mut().clear());
+            let stamp = || ActionStamp { input: INPUT_EPOCH.with(InputEpoch::current), catalog: 0 };
+            let mut consent = Consent::new(stamp(), "https://example.invalid/a?x=1");
+            // Deliver a real window callback before any App event is applied,
+            // just as the MessageBox modal pump can do during confirmation.
             SendMessageW(hwnd, WM_ACTIVATEAPP, 0, 0);
+            assert!(EVENTS.with(|q| matches!(q.borrow().front(), Some(Event::ForegroundLost))));
+            consent.decide(true);
+            assert!(consent.take(stamp()).is_none());
             assert!(EVENTS.with(|q| matches!(q.borrow_mut().pop_front(), Some(Event::ForegroundLost))));
             let mut wake: MSG = std::mem::zeroed();
             assert_ne!(PeekMessageW(&mut wake, hwnd, WM_NULL, WM_NULL, PM_REMOVE), 0);
             assert_eq!(wake.message, WM_NULL);
+
+            URL_MODAL_FOCUS.with(|state| state.set(Some(UrlModalFocus {
+                owner: hwnd as usize, source_thread: 42, owner_enabled: false,
+            })));
+            let before = stamp();
+            SendMessageW(hwnd, WM_ENABLE, 1, 0);
+            SendMessageW(hwnd, WM_ACTIVATEAPP, 0, 42);
+            assert!(before == stamp());
+            assert!(EVENTS.with(|q| q.borrow().is_empty()));
+            // The exception is one-use and tied to this original source.
+            SendMessageW(hwnd, WM_ACTIVATEAPP, 0, 42);
+            assert!(before != stamp());
             DestroyWindow(hwnd);
             UnregisterClassW(class.as_ptr(), instance);
         }
