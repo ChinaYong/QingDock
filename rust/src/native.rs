@@ -22,7 +22,7 @@ use windows::Win32::{
     },
     UI::Accessibility::{
         CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
-        IUIAutomationTextRange, UIA_TextPatternId,
+        UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_TextPatternId,
     },
 };
 use windows_sys::Win32::{
@@ -671,81 +671,29 @@ enum Selection {
     Busy,
 }
 
-
-fn rect_covers_anchor(rect: &[f64], point: (i32, i32)) -> bool {
-    if rect.len() != 4 || !rect.iter().all(|n| n.is_finite()) || rect[2] <= 0.0 || rect[3] <= 0.0 {
-        return false;
+fn scoped_text_selection(candidates: impl IntoIterator<Item = (bool, Selection)>) -> Selection {
+    let mut empty = false;
+    let mut unknown = false;
+    for (at_text_boundary, candidate) in candidates {
+        match candidate {
+            // An empty passive descendant (e.g., a text run) cannot disprove
+            // selection on its containing document. An editor/document can.
+            Selection::Empty if !at_text_boundary => empty = true,
+            Selection::Unsupported if !at_text_boundary => {}
+            Selection::Unknown if !at_text_boundary => unknown = true,
+            result => return result,
+        }
     }
-    let (x, y) = (f64::from(point.0), f64::from(point.1));
-    // The cursor often ends a few pixels outside the last glyph when dragged.
-    const PROXIMITY: f64 = 6.0;
-    x >= rect[0] - PROXIMITY && x <= rect[0] + rect[2] + PROXIMITY
-        && y >= rect[1] - PROXIMITY && y <= rect[1] + rect[3] + PROXIMITY
-}
-
-unsafe fn range_covers_anchor(range: &IUIAutomationTextRange, point: (i32, i32)) -> bool {
-    use windows::Win32::System::{
-        Com::SAFEARRAY,
-        Ole::{SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElemsize,
-             SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayGetVartype, SafeArrayUnaccessData},
-        Variant::VT_R8,
-    };
-    struct OwnedRects(*mut SAFEARRAY);
-    impl Drop for OwnedRects {
-        fn drop(&mut self) { unsafe { let _ = SafeArrayDestroy(self.0); } }
-    }
-    let Ok(raw) = range.GetBoundingRectangles() else { return false };
-    if raw.is_null() { return false; }
-    let _owned = OwnedRects(raw);
-    if SafeArrayGetDim(raw) != 1 || SafeArrayGetElemsize(raw) != 8 || SafeArrayGetVartype(raw).ok() != Some(VT_R8) {
-        return false;
-    }
-    let (Ok(low), Ok(high)) = (SafeArrayGetLBound(raw, 1), SafeArrayGetUBound(raw, 1))
-    else { return false; };
-    let count = i64::from(high) - i64::from(low) + 1;
-    if count < 4 || count > 8192 || count % 4 != 0 {
-        return false;
-    }
-    let mut data = null_mut();
-    if SafeArrayAccessData(raw, &mut data).is_err() {
-        return false;
-    }
-    let covers = if data.is_null() || (data as usize) % std::mem::align_of::<f64>() != 0 {
-        false
+    if unknown {
+        Selection::Unknown
+    } else if empty {
+        Selection::Empty
     } else {
-        std::slice::from_raw_parts(data.cast::<f64>(), count as usize)
-            .chunks_exact(4)
-            .any(|rect| rect_covers_anchor(rect, point))
-    };
-    let _ = SafeArrayUnaccessData(raw);
-    covers
-}
-
-unsafe fn hovered_selection(
-    automation: &IUIAutomation,
-    source: HWND,
-    point: (i32, i32),
-) -> Option<Selection> {
-    let hit = WindowFromPoint(windows_sys::Win32::Foundation::POINT { x: point.0, y: point.1 });
-    if hit.is_null() || GetAncestor(hit, GA_ROOT) != source {
-        return None;
-    }
-    let hovered = automation.ElementFromPoint(windows::Win32::Foundation::POINT { x: point.0, y: point.1 }).ok()?;
-    if hovered.CurrentIsPassword().ok()?.as_bool() {
-        return Some(Selection::Password);
-    }
-    let under_pointer = text_pattern_selection(&hovered, Some(point));
-    if matches!(under_pointer, Selection::Found(_) | Selection::Password) {
-        Some(under_pointer)
-    } else {
-        bounded_ancestor_selection(automation, source, &hovered, Some(point))
+        Selection::Unsupported
     }
 }
 
-unsafe fn text_pattern_selection(
-    el: &IUIAutomationElement,
-    anchor: Option<(i32, i32)>,
-) -> Selection {
+unsafe fn text_pattern_selection(el: &IUIAutomationElement) -> Selection {
     let Ok(pattern): Result<IUIAutomationTextPattern, _> = el.GetCurrentPatternAs(UIA_TextPatternId)
     else {
         return Selection::Unsupported;
@@ -756,16 +704,6 @@ unsafe fn text_pattern_selection(
     let Ok(count) = ranges.Length() else {
         return Selection::Unknown;
     };
-    if let Some(point) = anchor {
-        // Read only a live selection at the cursor, not an unrelated selected
-        // range from a background or neighbouring document.
-        let hit = (0..count.min(64)).any(|i| {
-            ranges.GetElement(i).is_ok_and(|r| range_covers_anchor(&r, point))
-        });
-        if !hit {
-            return Selection::Unsupported;
-        }
-    }
     let mut text = String::new();
     for i in 0..count.min(64) {
         let limit = core::MAX_TEXT.saturating_sub(text.chars().count());
@@ -785,46 +723,45 @@ unsafe fn text_pattern_selection(
     }
 }
 
-unsafe fn bounded_ancestor_selection(
+unsafe fn focused_path(
     automation: &IUIAutomation,
     source: HWND,
     focused: &IUIAutomationElement,
-    anchor: Option<(i32, i32)>,
-) -> Option<Selection> {
-    let root = automation.ElementFromHandle(windows::Win32::Foundation::HWND(source)).ok()?;
-    let walker = automation.ControlViewWalker().ok()?;
-    let focused_pid = focused.CurrentProcessId().ok()?;
-    let source_pid = pid(source);
-    let mut el = focused.clone();
-    // Some browsers expose the selected range on the document containing the
-    // focused element, not on the focused leaf. Never walk past this window.
-    for _ in 0..6 {
-        if automation.CompareElements(&el, &root).ok()?.as_bool() {
-            break;
+) -> Result<Vec<IUIAutomationElement>, Selection> {
+    let root = automation.ElementFromHandle(windows::Win32::Foundation::HWND(source))
+        .map_err(|_| Selection::Unknown)?;
+    let walker = automation.RawViewWalker().map_err(|_| Selection::Unknown)?;
+    let mut path = Vec::new();
+    let mut current = focused.clone();
+    // The focus element may not have a HWND (e.g. a text run inside a web
+    // document). Prove it belongs to the captured foreground window before
+    // reading a single range. Never search sibling trees, tabs or the pointer.
+    for _ in 0..24 {
+        let hwnd = current.CurrentNativeWindowHandle().map_err(|_| Selection::Unknown)?.0;
+        if !hwnd.is_null() && GetAncestor(hwnd, GA_ROOT) != source {
+            return Err(Selection::Unknown);
         }
-        let parent = walker.GetParentElement(&el).ok()?;
-        let hwnd = parent.CurrentNativeWindowHandle().ok()?.0;
-        let process = parent.CurrentProcessId().ok()?;
-        if (!hwnd.is_null() && GetAncestor(hwnd, GA_ROOT) != source)
-            || (process != focused_pid && process as u32 != source_pid)
-        {
-            break;
+        if current.CurrentIsPassword().map_err(|_| Selection::Unknown)?.as_bool() {
+            return Err(Selection::Password);
         }
-        if parent.CurrentIsPassword().ok()?.as_bool() {
-            return Some(Selection::Password);
+        let is_root = automation.CompareElements(&current, &root)
+            .map_err(|_| Selection::Unknown)?.as_bool();
+        if is_root {
+            // Don't read selection from the generic window root unless it
+            // actually holds keyboard focus.
+            if path.is_empty() {
+                path.push(current);
+            }
+            return Ok(path);
         }
-        let selected = text_pattern_selection(&parent, anchor);
-        if !matches!(selected, Selection::Unsupported)
-            && (anchor.is_none() || matches!(selected, Selection::Found(_) | Selection::Password))
-        {
-            return Some(selected);
-        }
-        el = parent;
+        let parent = walker.GetParentElement(&current).map_err(|_| Selection::Unknown)?;
+        path.push(current);
+        current = parent;
     }
-    Some(Selection::Unsupported)
+    Err(Selection::Unknown)
 }
 
-fn accessibility(source: HWND, anchor: Option<(i32, i32)>) -> Selection {
+fn accessibility(source: HWND) -> Selection {
     unsafe {
         if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
             return Selection::Unknown;
@@ -833,23 +770,17 @@ fn accessibility(source: HWND, anchor: Option<(i32, i32)>) -> Selection {
             let u: IUIAutomation =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
             let focused = u.GetFocusedElement().ok()?;
-            if focused.CurrentIsPassword().ok()?.as_bool() {
-                return Some(Selection::Password);
-            }
-            let mut selected = text_pattern_selection(&focused, None);
-            if matches!(selected, Selection::Unsupported) {
-                selected = bounded_ancestor_selection(&u, source, &focused, None)
-                    .unwrap_or(Selection::Unsupported);
-            }
-            if !matches!(selected, Selection::Found(_) | Selection::Password) {
-                if let Some(point) = anchor {
-                    if let Some(under_pointer) = hovered_selection(&u, source, point) {
-                        if matches!(under_pointer, Selection::Found(_) | Selection::Password) {
-                            selected = under_pointer;
-                        }
-                    }
-                }
-            }
+            let path = match focused_path(&u, source, &focused) {
+                Ok(path) => path,
+                Err(result) => return Some(result),
+            };
+            let selected = scoped_text_selection(path.iter().map(|element| {
+                let Ok(role) = element.CurrentControlType() else {
+                    return (true, Selection::Unknown);
+                };
+                let at_text_boundary = role == UIA_EditControlTypeId || role == UIA_DocumentControlTypeId;
+                (at_text_boundary, text_pattern_selection(element))
+            }));
             if matches!(selected, Selection::Found(_)) {
                 let current = u.GetFocusedElement().ok()?;
                 if !u.CompareElements(&focused, &current).ok()?.as_bool() {
@@ -966,7 +897,6 @@ static UIA_BUSY: AtomicBool = AtomicBool::new(false);
 fn request_accessibility(
     source_id: usize,
     focused_id: usize,
-    mouse_anchor: Option<(i32, i32)>,
     lease: &'static AtomicBool,
 ) -> Res<Selection> {
     if lease.swap(true, Ordering::SeqCst) {
@@ -978,7 +908,7 @@ fn request_accessibility(
         let source = source_id as HWND;
         let focused = focused_id as HWND;
         let result = if same_capture_focus(source, focused) {
-            let selected = accessibility(source, mouse_anchor);
+            let selected = accessibility(source);
             same_capture_focus(source, focused).then_some(selected)
         } else {
             None
@@ -989,8 +919,7 @@ fn request_accessibility(
         lease.store(false, Ordering::SeqCst);
         return Err("无法开始读取选区。可手动复制并粘贴。".into());
     }
-    let deadline_ms = if mouse_anchor.is_some() { 650 } else { 430 };
-    match rx.recv_timeout(Duration::from_millis(deadline_ms)) {
+    match rx.recv_timeout(Duration::from_millis(650)) {
         Ok(Some(selected)) => Ok(selected),
         Ok(None) => Err("读取过程中前台窗口或输入位置已改变。".into()),
         Err(_) => Ok(Selection::Unknown),
@@ -1001,17 +930,15 @@ pub fn selection(
     source_id: usize,
     owner_id: usize,
     fallback: bool,
-    mouse_anchor: Option<(i32, i32)>,
     cancel: &AtomicBool,
 ) -> Res<String> {
-    selection_with_lease(source_id, owner_id, fallback, mouse_anchor, &UIA_BUSY, cancel)
+    selection_with_lease(source_id, owner_id, fallback, &UIA_BUSY, cancel)
 }
 
 fn selection_with_lease(
     source_id: usize,
     owner_id: usize,
     fallback: bool,
-    mouse_anchor: Option<(i32, i32)>,
     lease: &'static AtomicBool,
     cancel: &AtomicBool,
 ) -> Res<String> {
@@ -1028,7 +955,7 @@ fn selection_with_lease(
     if standard_edit_password(focused) == Some(true) {
         return Err("不读取密码字段。".into());
     }
-    let selected = request_accessibility(source_id, focused as usize, mouse_anchor, lease)?;
+    let selected = request_accessibility(source_id, focused as usize, lease)?;
     selection_still_requested(cancel)?;
     if !same_capture_focus(source, focused) {
         return Err("前台窗口或输入位置已改变。".into());
@@ -1125,7 +1052,7 @@ pub fn smoke_busy_provider(source: HWND, edit: HWND, owner: HWND, fixture: &str)
     let value = wide("轻坞 CI 剪贴板 🦊").into_iter()
         .flat_map(u16::to_le_bytes).collect::<Vec<_>>();
     let cancel = AtomicBool::new(false);
-    let capture = |allowed| selection_with_lease(source as usize, owner as usize, allowed, None, &STALLED, &cancel);
+    let capture = |allowed| selection_with_lease(source as usize, owner as usize, allowed, &STALLED, &cancel);
     {
         let Ok(_c) = clip(owner) else { return (false, "fixture clipboard open failed".into()); };
         if put_formats(&[(13, value.clone())]).is_err() {
@@ -1374,11 +1301,23 @@ mod selection_tests {
     use windows_sys::Win32::UI::Controls::EM_SETSEL;
 
     #[test]
-    fn rejects_off_anchor_empty_and_invalid_rectangles() {
-        assert!(rect_covers_anchor(&[10.0, 20.0, 60.0, 15.0], (69, 27)));
-        assert!(!rect_covers_anchor(&[10.0, 20.0, 60.0, 15.0], (90, 27)));
-        assert!(!rect_covers_anchor(&[10.0, 20.0, 0.0, 15.0], (10, 27)));
-        assert!(!rect_covers_anchor(&[f64::NAN, 20.0, 60.0, 15.0], (30, 27)));
+    fn empty_or_unavailable_text_run_does_not_hide_document_selection() {
+        let selection = scoped_text_selection([
+            (false, Selection::Empty),
+            (false, Selection::Unknown),
+            (false, Selection::Unsupported),
+            (true, Selection::Found("selected in the document".into())),
+        ]);
+        assert!(matches!(selection, Selection::Found(text) if text == "selected in the document"));
+    }
+
+    #[test]
+    fn does_not_probe_an_outer_document_past_the_focused_text_scope() {
+        for candidate in [Selection::Empty, Selection::Unsupported, Selection::Unknown] {
+            let candidates = std::iter::once((true, candidate))
+                .chain(std::iter::once_with(|| panic!("read past the active text scope")));
+            assert!(!matches!(scoped_text_selection(candidates), Selection::Found(_)));
+        }
     }
 
     #[test]

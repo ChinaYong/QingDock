@@ -120,6 +120,8 @@ enum RunDef {
 #[derive(Clone, Debug)]
 pub enum Run {
     System,
+    OpenSettings,
+    OpenConversation,
     ObjectDetails,
     RevealLocalFile,
     CopyObject(ObjectCopy),
@@ -488,11 +490,27 @@ impl Registry {
             id: "core/sys".into(),
             plugin: String::new(),
             title: "系统资源速览".into(),
-            surfaces: vec![Surface::Launcher],
-            rules: vec![(Rule::Keyword("sys".into()), None), (Rule::Featured, None)],
+            surfaces: vec![Surface::Launcher, Surface::Selection],
+            rules: vec![
+                (Rule::Keyword("sys".into()), Some(vec![Surface::Launcher])),
+                (Rule::Featured, Some(vec![Surface::Launcher])),
+                (Rule::Input(InputKind::None), Some(vec![Surface::Selection])),
+            ],
             preview: None,
             run: Run::System,
         });
+        for (id, title, run) in [
+            ("core/panel/conversation", "打开 AI 对话", Run::OpenConversation),
+            ("core/panel/settings", "打开设置", Run::OpenSettings),
+        ] {
+            s.entries.push(Entry {
+                id: id.into(), plugin: String::new(), title: title.into(),
+                surfaces: vec![Surface::Selection],
+                rules: vec![(Rule::Input(InputKind::None), None)],
+                preview: None,
+                run,
+            });
+        }
         for (id, title, kind, run) in [
             ("core/object/image", "查看图片信息", InputKind::Image, Run::ObjectDetails),
             ("core/object/files", "查看文件清单", InputKind::FileList, Run::ObjectDetails),
@@ -1038,6 +1056,30 @@ mod tests {
         assert_eq!(preview.resolve("TEST").unwrap().lines, vec!["testing: 检测"]);
         assert!(preview.resolve("none").is_none());
     }
+    #[test]
+    fn empty_panel_shows_core_and_opted_in_plugin_actions_without_text() {
+        let (root, mut r) = fixture();
+        let parsed = manifest(r#"{
+            "ApiVersion":1,"Id":"example.no-input","Name":"No input","Version":"1",
+            "Actions":[{
+                "Id":"open","Title":"Open","Surfaces":["Selection"],
+                "Match":[{"Kind":"NoInput"}],
+                "Run":{"Kind":"Window","Path":"bin/example.exe"}
+            }]
+        }"#).unwrap();
+        r.entries.push(entry(&parsed.actions[0], &parsed.id, &root).unwrap());
+        let empty = r.query_input(Surface::Selection, &HostInput::None, false);
+        for id in ["core/sys", "core/panel/conversation", "core/panel/settings", "example.no-input/open"] {
+            assert!(empty.iter().any(|m| m.id == id && m.input.is_empty()), "{id}");
+        }
+        assert!(!empty.iter().any(|m| matches!(m.run, Run::Translation)));
+        let selected = r.query(Surface::Selection, "some text", false);
+        assert!(!selected.iter().any(|m| empty.iter().any(|n| m.id == n.id)));
+        let launcher = r.query_input(Surface::Launcher, &HostInput::None, false);
+        assert!(!launcher.iter().any(|m| m.id.starts_with("core/panel/")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn legacy_adapters_share_search_and_selection() {
         let (p, r) = fixture();

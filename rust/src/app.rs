@@ -501,7 +501,7 @@ enum Worker {
     ObjectCopied(Option<u64>, Res<()>),
     LauncherPaste(Option<LauncherClipboard>),
     Selected(usize, Option<(i32, i32)>, Res<String>),
-    SelectedObject(usize, Option<(i32, i32)>, Box<HostInput>),
+    SelectedObject(usize, Option<(i32, i32)>, Box<HostInput>, usize),
     IndexReady(u64, Vec<IndexedApp>),
     Chunk(u64, String),
     Done(u64, Res<String>),
@@ -575,6 +575,7 @@ struct App {
     panel_press_ticket: usize,
     panel_input_visible: bool,
     selection_input: String,
+    selection_folders: usize,
     translation: String,
     log: String,
     conv: Conversation,
@@ -655,7 +656,7 @@ impl App {
             dwICC: ICC_WIN95_CLASSES,
         };
         InitCommonControlsEx(&init);
-        let title = ctl(h, "Static", "轻坞  /  QingDock", WS_VISIBLE, 0, 0);
+        let title = ctl(h, "Static", "轻坞  /  QingDock", WS_VISIBLE | SS_NOPREFIX_CODE | 0x4000, 0, 0);
         let hint = ctl(h, "Static", "", WS_VISIBLE | 0x4000, 0, 0);
         let status = ctl(h, "Static", "", WS_VISIBLE | 0x4000, 0, 0);
         // A non-visible native label gives the edit a stable accessibility
@@ -830,6 +831,7 @@ impl App {
             panel_press_ticket: 0,
             panel_input_visible: false,
             selection_input: String::new(),
+            selection_folders: 0,
             translation: String::new(),
             log: String::new(),
             conv: Conversation::default(),
@@ -935,7 +937,7 @@ impl App {
                 MoveWindow(hw, gutter, px(y), width, px(hgt), 1);
             };
             if self.view == View::Pick {
-                let content = self.panel_input_visible || !self.selection_input.trim().is_empty();
+                let content = self.panel_input_visible;
                 let translated = !self.translation.is_empty();
                 let rows = self.items.len().clamp(1, 6) as i32;
                 let tools = px(70).min(width / 4);
@@ -1210,7 +1212,7 @@ impl App {
             let width = 336 * dpi / 96;
             let rows = self.items.len().clamp(1, 6) as i32;
             let height = (111 + rows * 34
-                + if self.panel_input_visible || !self.selection_input.trim().is_empty() { 46 } else { 0 }
+                + if self.panel_input_visible { 46 } else { 0 }
                 + if self.translation.is_empty() { 0 } else { 68 }) * dpi / 96;
             let wanted = RECT { left: point.x, top: point.y,
                 right: point.x.saturating_add(width), bottom: point.y.saturating_add(height) };
@@ -1231,9 +1233,37 @@ impl App {
                 SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
         }
     }
+    fn pick_summary(&self) -> String {
+        if self.panel_input_visible { return "手动输入".into(); }
+        if let Some(files) = self.selection_object.as_files() {
+            if let [path] = files {
+                let label = if self.selection_folders == 1 { "文件夹" } else { "文件" };
+                if let Some(name) = path.file_name() {
+                    let name = name.to_string_lossy();
+                    let mut chars = name.chars().filter(|c| !c.is_control());
+                    let mut short: String = chars.by_ref().take(20).collect();
+                    if chars.next().is_some() { short.push('…'); }
+                    if !short.is_empty() { return format!("已选中{label}：{short}"); }
+                }
+                return format!("已选中 1 个{label}");
+            }
+            return match self.selection_folders {
+                0 => format!("已选中 {} 个文件", files.len()),
+                n if n == files.len() => format!("已选中 {n} 个文件夹"),
+                n => format!("已选中 {} 项（{n} 个文件夹）", files.len()),
+            };
+        }
+        if let Some(image) = self.selection_object.as_image() {
+            return format!("已选中图片 · {} × {}", image.width(), image.height());
+        }
+        if !self.selection_input.trim().is_empty() {
+            return format!("已选中 {} 个字符", self.selection_input.chars().count());
+        }
+        "超级面板".into()
+    }
     fn refresh_pick(&mut self) {
         let has_text = !self.selection_input.trim().is_empty();
-        show(self.edit, has_text || self.panel_input_visible);
+        show(self.edit, self.panel_input_visible);
         show(self.nav[1], !has_text && !self.panel_input_visible
             && self.selection_object.kind() == InputKind::None);
         show(self.list, !self.items.is_empty());
@@ -1244,11 +1274,8 @@ impl App {
         show(self.buttons[5], !self.items.is_empty() && !translating);
         set(self.hint, if has_text { "没有匹配的动作。" }
             else if self.panel_input_visible { "输入文字后显示匹配动作。" }
-            else { "暂无固定动作，可从搜索结果右键固定。" });
-        set(self.title, if self.panel_input_visible { "手动输入" }
-            else if has_text { "选中文本" } else if self.selection_object.kind() != InputKind::None {
-            "选中的对象"
-        } else { "超级面板" });
+            else { "当前没有可用的快捷动作。" });
+        set(self.title, &self.pick_summary());
         self.panel_size();
         self.layout();
     }
@@ -1271,7 +1298,7 @@ impl App {
     }
     fn remember(&mut self) {
         match self.view {
-            View::Pick => self.selection_input = get(self.edit).replace("\r\n", "\n"),
+            View::Pick if self.panel_input_visible => self.selection_input = get(self.edit).replace("\r\n", "\n"),
             View::Answer => self.conv.draft = get(self.edit),
             _ => {}
         }
@@ -1332,7 +1359,7 @@ impl App {
         show(self.status, view != View::Settings);
         show(self.buttons[0], action_view);
         show(self.search, view == View::Home);
-        show(self.edit, matches!(view, View::Pick | View::Answer));
+        show(self.edit, view == View::Answer || view == View::Pick && self.panel_input_visible);
         show(self.list, matches!(view, View::Pick | View::Plugins));
         show(self.results.hwnd(), view == View::Home);
         show(
@@ -1363,7 +1390,7 @@ impl App {
                 self.rebuild();
             }
             View::Pick => {
-                set(self.edit, &lines(&self.selection_input));
+                set(self.edit, &if self.panel_input_visible { lines(&self.selection_input) } else { String::new() });
                 set(self.text, &lines(&self.translation));
                 set(self.buttons[1], "复制");
                 show(self.buttons[0], false);
@@ -2507,18 +2534,18 @@ impl App {
                 return;
             }
             let selected = match crate::explorer_selection::capture(source as HWND) {
-                ExplorerFiles::Files(paths) => {
+                ExplorerFiles::Files { paths, folders } => {
                     match HostInput::files(paths) {
-                        Ok(input) => Worker::SelectedObject(source, mouse_anchor, Box::new(input)),
+                        Ok(input) => Worker::SelectedObject(source, mouse_anchor, Box::new(input), folders),
                         Err(_) => Worker::Selected(source, mouse_anchor, Err("无法接收这个文件选区。".into())),
                     }
                 }
                 ExplorerFiles::NoFiles => Worker::Selected(source, mouse_anchor, Ok(String::new())),
                 ExplorerFiles::Unavailable => Worker::Selected(
-                    source, mouse_anchor, native::selection(source, b.hwnd, false, mouse_anchor, &cancel),
+                    source, mouse_anchor, native::selection(source, b.hwnd, false, &cancel),
                 ),
                 ExplorerFiles::NotExplorer => Worker::Selected(
-                    source, mouse_anchor, native::selection(source, b.hwnd, fallback, mouse_anchor, &cancel),
+                    source, mouse_anchor, native::selection(source, b.hwnd, fallback, &cancel),
                 ),
             };
             b.send(selected);
@@ -2528,9 +2555,9 @@ impl App {
         }
     }
     fn capture_done(&mut self, result: Res<String>) {
-        self.finish_capture(result, HostInput::None, None);
+        self.finish_capture(result, HostInput::None, None, 0);
     }
-    fn finish_capture(&mut self, result: Res<String>, object: HostInput, anchor: Option<(i32, i32)>) {
+    fn finish_capture(&mut self, result: Res<String>, object: HostInput, anchor: Option<(i32, i32)>, folders: usize) {
         self.invalidate_pick_session();
         self.paste_target = None;
         self.discard_selection_read();
@@ -2552,6 +2579,7 @@ impl App {
         self.panel_input_visible = false;
         self.translation.clear();
         self.selection_object = object;
+        self.selection_folders = folders;
         let note = match result {
             Ok(s) => {
                 self.selection_input = s;
@@ -2564,8 +2592,6 @@ impl App {
         };
         self.render();
         self.reveal();
-        let note = if self.selection_object.kind() == InputKind::None { note }
-            else { Self::object_label(&self.selection_object) };
         self.status(&note);
         self.queued_translation = self.registry.enabled(plugins::ANYWHERE)
             && self.settings.auto_translate
@@ -2573,15 +2599,17 @@ impl App {
         self.run_queued_translation();
     }
     fn capture_done_object(&mut self, input: HostInput) {
-        self.finish_capture(Ok(String::new()), input, None);
+        self.finish_capture(Ok(String::new()), input, None, 0);
     }
     fn edited_selection(&mut self) {
+        if !self.panel_input_visible { return; }
         let v = get(self.edit).replace("\r\n", "\n");
-        if v == self.selection_input {
+        if v == self.selection_input && self.selection_object.kind() == InputKind::None {
             return;
         }
         self.selection_input = v;
         self.selection_object = HostInput::None;
+        self.selection_folders = 0;
         self.queued_translation = false;
         if let Some(j) = &mut self.busy {
             if j.kind == Job::Translation {
@@ -2817,6 +2845,8 @@ impl App {
                 self.log = native::system();
                 self.switch(View::Log);
             }
+            Run::OpenSettings => self.graphical_settings()?,
+            Run::OpenConversation => self.switch(View::Answer),
             Run::Translation => self.translate(false)?,
             Run::Preset(cfg) => {
                 if let Some(url) = cfg.web_url.as_ref() {
@@ -3013,13 +3043,13 @@ impl App {
                 Worker::LauncherPaste(result) => self.finish_launcher_paste(result),
                 Worker::Selected(source, anchor, result) => {
                     if let Some(origin) = self.capture_origin_for_reply(source) {
-                        self.finish_capture(result, HostInput::None, anchor);
+                        self.finish_capture(result, HostInput::None, anchor, 0);
                         self.pick_origin = (source != self.h as usize).then_some(origin);
                     }
                 }
-                Worker::SelectedObject(source, anchor, input) => {
+                Worker::SelectedObject(source, anchor, input, folders) => {
                     if let Some(origin) = self.capture_origin_for_reply(source) {
-                        self.finish_capture(Ok(String::new()), *input, anchor);
+                        self.finish_capture(Ok(String::new()), *input, anchor, folders);
                         self.pick_origin = (source != self.h as usize).then_some(origin);
                     }
                 }
@@ -3443,8 +3473,14 @@ impl App {
                 }
                 (NAV_SELECTION, 0) => self.capture_done(Ok(String::new())),
                 (NAV_PICK_INPUT, 0) if self.view == View::Pick => {
-                    self.panel_input_visible = true;
-                    self.refresh_pick();
+                    if !self.panel_input_visible {
+                        // Manual entry is a new explicit input, not a preview of
+                        // the captured payload. Do not put captured text in Edit.
+                        set(self.edit, "");
+                        self.panel_input_visible = true;
+                        self.edited_selection();
+                        self.refresh_pick();
+                    }
                     unsafe { SetFocus(self.edit); }
                     self.status("输入文字，或按 Ctrl+V 粘贴；不会自动翻译。");
                 }
@@ -4499,12 +4535,21 @@ impl App {
             && !self.preview_shown && INLINE_THUMBNAIL.with(|stored| stored.borrow().is_none());
         let Ok(files) = HostInput::files(vec![PathBuf::from(r"C:\QingDock-fixture\notes.txt")]) else { return false; };
         self.capture_done_object(files);
-        let panel_match = self.view == View::Pick && self.items.len() == 4
+        let panel_match = get(self.title) == "已选中文件：notes.txt"
+            && !get(self.title).contains("QingDock-fixture")
+            && self.view == View::Pick && self.items.len() == 4
             && matches!(&self.items[0].1, Action::Registered(m) if matches!(m.run, Run::ObjectDetails))
             && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::RevealLocalFile)));
+        let folder = PathBuf::from(r"C:\QingDock-fixture\Folder");
+        let second = PathBuf::from(r"C:\QingDock-fixture\other.txt");
+        self.finish_capture(Ok(String::new()), HostInput::files(vec![folder.clone()]).unwrap(), None, 1);
+        let folder_label = get(self.title) == "已选中文件夹：Folder";
+        self.finish_capture(Ok(String::new()), HostInput::files(vec![folder, second]).unwrap(), None, 1);
+        let group_label = get(self.title) == "已选中 2 项（1 个文件夹）"
+            && !get(self.title).contains("other.txt") && get(self.edit).is_empty();
         self.switch(View::Home);
-        Self::record_smoke(format_args!("typed input: image={image_match}, inline={preview}, opens={opens}, clears={clears}, files={panel_match}"));
-        image_match && preview && compact && opens && clears && panel_match
+        Self::record_smoke(format_args!("typed input: image={image_match}, inline={preview}, opens={opens}, clears={clears}, files={panel_match}, folder_summary={folder_label}, mixed_summary={group_label}"));
+        image_match && preview && compact && opens && clears && panel_match && folder_label && group_label
     }
     fn exercise_native_file_drop(&mut self) -> bool {
         use windows_sys::Win32::Foundation::GlobalFree;
@@ -4694,11 +4739,11 @@ impl App {
         message.message = WM_NULL;
         self.capture_done(Ok("sample English selection".into()));
         self.dispatch_native_message(&message);
-        let selected = get(self.title) == "选中文本"
-            && get(self.edit) == "sample English selection"
+        let selected = get(self.title) == "已选中 24 个字符"
+            && get(self.edit).is_empty() && self.selection_input == "sample English selection"
             && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::Translation)))
             && width(self.h) < main_width
-            && unsafe { IsWindowVisible(self.edit) != 0 && IsWindowVisible(self.nav[1]) == 0 };
+            && unsafe { IsWindowVisible(self.edit) == 0 && IsWindowVisible(self.nav[1]) == 0 };
         if let Some(path) = std::env::var_os("QINGDOCK_CI_CAPTURE") {
             let dest = std::path::Path::new(&path).with_file_name("QingDock-selection-fixture.bmp");
             let _ = launcher_theme::capture_fixture(self.h, &dest);
@@ -4716,7 +4761,9 @@ impl App {
             && self.selection_input.is_empty()
             && unsafe { IsWindowVisible(self.edit) == 0 }
             && !self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::Translation)))
-            && width(self.h) < main_width;
+            && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::OpenConversation)))
+            && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::OpenSettings)))
+            && unsafe { IsWindowVisible(self.list) != 0 } && width(self.h) < main_width;
         if let Some(path) = std::env::var_os("QINGDOCK_CI_CAPTURE") {
             let dest = std::path::Path::new(&path).with_file_name("QingDock-no-selection-fixture.bmp");
             let _ = launcher_theme::capture_fixture(self.h, &dest);
@@ -4906,7 +4953,9 @@ impl App {
                     Self::record_smoke(format_args!("busy UIA synthetic fallback: {busy_result}"));
                     let mut edit_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
                     let have_geometry = GetWindowRect(a_edit, &mut edit_rect) != 0;
-                    let trigger = (edit_rect.left + 31, edit_rect.top + 10);
+                    // The side-key point is outside the text control. It is
+                    // only the display anchor; the focused Edit owns input.
+                    let trigger = (edit_rect.left + 31, edit_rect.bottom + 27);
                     let selected = a_focused && mouse::smoke_hold_at(self.h, a, Some(trigger)).is_ok_and(|_hold| {
                         self.pump_mouse_fixture(2500) && self.selection_input == TEXT
                     });
@@ -4919,8 +4968,8 @@ impl App {
                         // The source HWND is already on the trigger monitor.
                         // Its DPI is independent of the popup under test.
                         let target_dpi = GetDpiForWindow(a).max(96) as i32;
-                        let expected_height = (111 + self.items.len().clamp(1, 6) as i32 * 34 + 46)
-                            * target_dpi / 96; // Nonempty text, no automatic translation.
+                        let expected_height = (111 + self.items.len().clamp(1, 6) as i32 * 34)
+                            * target_dpi / 96; // Summary only, no input editor or translation.
                         GetWindowRect(self.h, &mut frame) != 0 && source_on_target && landed_on_target
                             && monitor_work(target).is_some_and(|work| {
                                 let (x, w) = fit_axis(trigger.0 + 12, 336 * target_dpi / 96, work.left, work.right);
@@ -4974,7 +5023,7 @@ impl App {
                         let before = app.selection_input.clone();
                         let reply = if object {
                             let Ok(input) = HostInput::files([PathBuf::from(r"C:\fixture\sample.txt")].into()) else { return false; };
-                            Worker::SelectedObject(a as usize, None, Box::new(input))
+                            Worker::SelectedObject(a as usize, None, Box::new(input), 0)
                         } else {
                             Worker::Selected(a as usize, None, Ok(TEXT.into()))
                         };

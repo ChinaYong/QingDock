@@ -1,4 +1,4 @@
-//! Read-only selection of filesystem files in the focused File Explorer view.
+//! Read-only selection of filesystem items in the focused File Explorer view.
 //! Call on the selection worker, before activating QingDock.
 
 use std::{
@@ -39,7 +39,7 @@ const MAX_BATCH_UNITS: usize = 16_384;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ExplorerFiles {
-    Files(Vec<PathBuf>),
+    Files { paths: Vec<PathBuf>, folders: usize },
     NotExplorer,
     NoFiles,
     /// An unverified view, changing focus, oversized selection, or Shell failure.
@@ -189,13 +189,12 @@ fn selection(view: &IShellView) -> Option<ExplorerFiles> {
             return None;
         }
         let mut files = Vec::new();
+        let mut folders = 0;
         let mut batch_units = 0;
         for n in 0..count {
             let item = items.GetItemAt(n).ok()?;
             let attributes = item.GetAttributes(SFGAO_FILESYSTEM | SFGAO_FOLDER).ok()?;
-            if attributes & SFGAO_FILESYSTEM != SFGAO_FILESYSTEM
-                || attributes & SFGAO_FOLDER == SFGAO_FOLDER
-            {
+            if attributes & SFGAO_FILESYSTEM != SFGAO_FILESYSTEM {
                 continue;
             }
             // Use the Shell's filesystem metadata. No path resolution, file IO,
@@ -212,9 +211,11 @@ fn selection(view: &IShellView) -> Option<ExplorerFiles> {
             let path = path?;
             if !files.contains(&path) {
                 files.push(path);
+                folders += usize::from(attributes & SFGAO_FOLDER == SFGAO_FOLDER);
             }
         }
-        Some(if files.is_empty() { ExplorerFiles::NoFiles } else { ExplorerFiles::Files(files) })
+        Some(if files.is_empty() { ExplorerFiles::NoFiles }
+            else { ExplorerFiles::Files { paths: files, folders } })
     }
 }
 
@@ -289,6 +290,6 @@ mod tests {
         );
         std::thread::sleep(std::time::Duration::from_secs(4));
         let target = unsafe { GetForegroundWindow() };
-        assert_eq!(capture(target), ExplorerFiles::Files(vec![expected]));
+        assert_eq!(capture(target), ExplorerFiles::Files { paths: vec![expected], folders: 0 });
     }
 }
