@@ -16,7 +16,7 @@ use crate::{
     network,
     pick_click::{Gesture as PickClick, RowKey},
     plugins::{self, Pins, Registry, Run, Surface},
-    selection_panel::{self, PanelSnapshot, PanelView, PickFocus, PickKey},
+    selection_panel::{self, LayoutRect, PanelLayoutInput, PanelSnapshot, PanelView, PickFocus, PickKey},
     app_icons, context, launcher_theme, result_layout::{ResultLayout, Results, TileDirection}, settings_ui, smoke,
     search::{SearchKey, SearchQuery},
 };
@@ -102,6 +102,7 @@ const PANEL_MANUAL_PASTE_HINT: &str = "可输入文字，或按 Ctrl+V 粘贴图
 // Bound in-memory conversation growth without silently discarding a transcript.
 const MAX_TRANSCRIPT_BEFORE_SEND: usize = 500_000;
 const SS_NOPREFIX_CODE: u32 = 0x0080;
+const SS_CENTERIMAGE_CODE: u32 = 0x0200;
 const SEARCH: u16 = 100;
 const LIST: u16 = 101;
 const RESULTS: u16 = 104;
@@ -1206,9 +1207,10 @@ impl App {
             dwICC: ICC_WIN95_CLASSES,
         };
         InitCommonControlsEx(&init);
-        let title = ctl(h, "Static", "轻坞  /  QingDock", WS_VISIBLE | SS_NOPREFIX_CODE | 0x4000, 0, 0);
-        let hint = ctl(h, "Static", "", WS_VISIBLE | 0x4000, 0, 0);
-        let status = ctl(h, "Static", "", WS_VISIBLE | 0x4000, 0, 0);
+        let title = ctl(h, "Static", "轻坞  /  QingDock", WS_VISIBLE | SS_CENTERIMAGE_CODE | SS_NOPREFIX_CODE | 0x4000, 0, 0);
+        let hint = ctl(h, "Static", "", WS_VISIBLE | SS_CENTERIMAGE_CODE | SS_NOPREFIX_CODE | 0x4000, 0, 0);
+        let status = ctl(h, "Static", "", WS_VISIBLE | SS_CENTERIMAGE_CODE | SS_NOPREFIX_CODE | 0x4000, 0, 0);
+        launcher_theme::primary_static(title);
         // A non-visible native label gives the edit a stable accessibility
         // name when the cue banner has been replaced by the user's search.
         let search_label = ctl(h, "Static", "搜索应用和操作", 0, 0, 0);
@@ -1437,6 +1439,91 @@ impl App {
     fn status(&self, s: &str) {
         self.panel_paste_notice.set(None);
         set(self.status, s);
+        if self.view == View::Pick {
+            let want = !s.trim().is_empty();
+            let was = unsafe { IsWindowVisible(self.status) != 0 };
+            show(self.status, want);
+            if want != was && self.main_placement.is_some() {
+                self.resize_pick_popup_inplace();
+            }
+        }
+    }
+
+    fn pick_has_status(&self) -> bool {
+        !get(self.status).trim().is_empty()
+    }
+
+    fn pick_layout_input(&self, dpi: u32) -> PanelLayoutInput {
+        let has_hint = self.items.is_empty()
+            || (self.selection_error.is_some()
+                && !self.panel_input_visible
+                && self.selection_object.kind() == InputKind::None
+                && self.selection_input.trim().is_empty());
+        PanelLayoutInput {
+            dpi,
+            item_count: self.items.len(),
+            has_manual_edit: self.panel_input_visible,
+            has_translation: !self.translation.is_empty(),
+            has_hint,
+            has_status: self.pick_has_status(),
+        }
+    }
+
+    fn layout_pick(&self) {
+        unsafe {
+            let d = GetDpiForWindow(self.h).max(96);
+            let mut r: RECT = std::mem::zeroed();
+            GetClientRect(self.h, &mut r);
+            let w = r.right - r.left;
+            let h = r.bottom - r.top;
+            let layout = selection_panel::compute_layout(self.pick_layout_input(d), Some((w, h)));
+            let place = |hw, rect: LayoutRect| {
+                if rect.height > 0 {
+                    MoveWindow(hw, rect.x, rect.y, rect.width, rect.height, 1);
+                }
+            };
+            place(self.title, layout.title);
+            place(self.more, layout.more);
+            place(self.edit, layout.edit);
+            place(self.text, layout.translation);
+            place(self.hint, layout.hint);
+            place(self.list, layout.list);
+            place(self.nav[0], layout.back);
+            place(self.nav[1], layout.manual);
+            place(self.buttons[1], layout.copy);
+            place(self.buttons[3], layout.cancel);
+            place(self.buttons[5], layout.pin);
+            place(self.status, layout.status);
+            launcher_theme::search_frame(RECT { left: 0, top: 0, right: 0, bottom: 0 }, self.edit);
+            launcher_theme::invalidate(self.h);
+        }
+    }
+
+    fn resize_pick_popup_inplace(&self) {
+        if self.view != View::Pick || self.main_placement.is_none() {
+            return;
+        }
+        unsafe {
+            let mut current: RECT = std::mem::zeroed();
+            if GetWindowRect(self.h, &mut current) == 0 {
+                return;
+            }
+            let point = POINT { x: current.left, y: current.top };
+            let work = monitor_work(MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST));
+            let dpi = GetDpiForWindow(self.h).max(96);
+            let layout = selection_panel::compute_layout(self.pick_layout_input(dpi), None);
+            let wanted = RECT {
+                left: point.x,
+                top: point.y,
+                right: point.x.saturating_add(layout.window_width),
+                bottom: point.y.saturating_add(layout.window_height),
+            };
+            let (x, y, w, h) = fit_rect(wanted, work);
+            if (x, y, x + w, y + h) != (current.left, current.top, current.right, current.bottom) {
+                SetWindowPos(self.h, null_mut(), x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED);
+            }
+        }
+        self.layout_pick();
     }
 
     fn clear_panel_paste_notice(&self) {
@@ -1492,7 +1579,7 @@ impl App {
                     }
                     self.font = font;
                 }
-                let row = (34 * d / 96).max(1);
+                let row = (selection_panel::PANEL_ROW_HEIGHT_DIP as u32 * d / 96).max(1);
                 send(self.list, LB_SETITEMHEIGHT, 0, row as isize);
                 self.dpi = d;
             }
@@ -1507,41 +1594,7 @@ impl App {
                 MoveWindow(hw, gutter, px(y), width, px(hgt), 1);
             };
             if self.view == View::Pick {
-                let content = self.panel_input_visible;
-                let translated = !self.translation.is_empty();
-                let rows = self.items.len().clamp(1, 6) as i32;
-                let tools = px(70).min(width / 4);
-                MoveWindow(self.title, gutter, px(12), width - tools - px(6), px(28), 1);
-                MoveWindow(self.more, w - gutter - tools, px(7), tools, px(30), 1);
-                let mut top = 45;
-                if content {
-                    mv(self.edit, top, 39);
-                    top += 46;
-                }
-                if translated {
-                    mv(self.text, top, 61);
-                    top += 68;
-                }
-                mv(self.hint, top, 34);
-                if self.selection_error.is_some() && !self.items.is_empty() {
-                    top += 34;
-                }
-                let list_height = (h - px(top + 64)).max(1).min(px(rows * 34) + 1);
-                MoveWindow(self.list, gutter, px(top), width, list_height, 1);
-                let bar = (h - px(60)).max(px(top));
-                let back = px(83).min(width / 3);
-                let side = px(76).min(width / 4);
-                MoveWindow(self.nav[0], gutter, bar, back, px(27), 1);
-                MoveWindow(self.buttons[1], gutter + back + px(6), bar, side, px(27), 1);
-                let right = w - gutter - side;
-                let manual_left = gutter + back + px(6);
-                let manual_width = (right - manual_left - px(6)).clamp(1, px(84));
-                MoveWindow(self.nav[1], manual_left, bar, manual_width, px(27), 1);
-                MoveWindow(self.buttons[3], right, bar, side, px(27), 1);
-                MoveWindow(self.buttons[5], right, bar, side, px(27), 1);
-                MoveWindow(self.status, gutter, h - px(23), width, px(20), 1);
-                launcher_theme::search_frame(RECT { left: 0, top: 0, right: 0, bottom: 0 }, self.edit);
-                launcher_theme::invalidate(self.h);
+                self.layout_pick();
                 return;
             }
             if self.view == View::Home {
@@ -1810,15 +1863,10 @@ impl App {
                 point.x = point.x.saturating_add(12);
                 point.y = point.y.saturating_add(14);
             }
-            let dpi = GetDpiForWindow(self.h).max(96) as i32;
-            let width = 336 * dpi / 96;
-            let rows = self.items.len().clamp(1, 6) as i32;
-            let height = (111 + rows * 34
-                + if self.selection_error.is_some() && !self.items.is_empty() { 34 } else { 0 }
-                + if self.panel_input_visible { 46 } else { 0 }
-                + if self.translation.is_empty() { 0 } else { 68 }) * dpi / 96;
+            let dpi = GetDpiForWindow(self.h).max(96);
+            let layout = selection_panel::compute_layout(self.pick_layout_input(dpi), None);
             let wanted = RECT { left: point.x, top: point.y,
-                right: point.x.saturating_add(width), bottom: point.y.saturating_add(height) };
+                right: point.x.saturating_add(layout.window_width), bottom: point.y.saturating_add(layout.window_height) };
             let (x, y, w, h) = fit_rect(wanted, work);
             if entering || (x, y, x + w, y + h) != (current.left, current.top, current.right, current.bottom) {
                 SetWindowPos(self.h, null_mut(), x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED);
@@ -1944,6 +1992,7 @@ impl App {
         show(self.buttons[1], view.show_copy_button);
         show(self.buttons[3], view.show_cancel_button);
         show(self.buttons[5], view.show_pin_button);
+        show(self.status, self.pick_has_status());
         set(self.hint, view.hint_text());
         set(self.title, &view.title);
         self.panel_size();
@@ -1985,6 +2034,10 @@ impl App {
             self.paste_target = None;
             self.invalidate_pick_click();
             if self.view == View::Pick { self.invalidate_pick_session(); }
+            if v == View::Pick {
+                self.panel_paste_notice.set(None);
+                set(self.status, "");
+            }
         }
         self.grouped_arrow_navigation = false;
         self.suppress_context_keyup = None;
@@ -2033,7 +2086,7 @@ impl App {
         }
         let action_view = !matches!(view, View::Home | View::Settings);
         show(self.hint, view != View::Settings);
-        show(self.status, view != View::Settings);
+        show(self.status, view != View::Settings && (view != View::Pick || self.pick_has_status()));
         show(self.buttons[0], action_view);
         show(self.search, view == View::Home);
         show(self.edit, view == View::Answer || view == View::Pick && self.panel_input_visible);
@@ -2070,6 +2123,7 @@ impl App {
                 set(self.edit, &if self.panel_input_visible { lines(&self.selection_input) } else { String::new() });
                 set(self.text, &lines(&self.translation));
                 set(self.buttons[1], "复制");
+                set(self.buttons[5], "固定");
                 show(self.buttons[0], false);
                 show(self.buttons[2], false);
                 self.rebuild();
@@ -3466,10 +3520,11 @@ impl App {
         };
         self.selection_input = text;
         self.selection_error = error;
+        self.panel_paste_notice.set(None);
+        set(self.status, "");
         self.render();
         self.reveal();
         if passive && unsafe { IsWindowVisible(self.h) } == 0 { return; }
-        self.status(if self.selection_input.trim().is_empty() { "" } else { "已读取选区。" });
         self.queued_translation = INPUT_EPOCH.with(|epoch| epoch.automatic_translation(
             self.registry.enabled(plugins::ANYWHERE) && self.settings.auto_translate,
             &self.selection_input,
@@ -6244,6 +6299,80 @@ impl App {
             (GetWindowRect(h, &mut r) != 0).then_some((r.left, r.top, r.right, r.bottom))
         };
         let width = |h| frame(h).map_or(0, |(left, _, right, _)| right - left);
+        let height = |h| frame(h).map_or(0, |(_, top, _, bottom)| bottom - top);
+        let panel_geometry_ok = |app: &App| unsafe {
+            let rect_of = |hw: HWND| {
+                let mut r: RECT = std::mem::zeroed();
+                (GetWindowRect(hw, &mut r) != 0).then_some(r)
+            };
+            let inside = |outer: RECT, inner: RECT| {
+                inner.right > inner.left
+                    && inner.bottom > inner.top
+                    && inner.left >= outer.left
+                    && inner.right <= outer.right
+                    && inner.top >= outer.top
+                    && inner.bottom <= outer.bottom
+            };
+            let Some(window) = rect_of(app.h) else { return false; };
+            let (Some(title), Some(more)) = (rect_of(app.title), rect_of(app.more)) else { return false; };
+            if IsWindowVisible(app.title) == 0 || IsWindowVisible(app.more) == 0
+                || !inside(window, title) || !inside(window, more)
+                || title.right > more.left || title.top != more.top || title.bottom != more.bottom
+            {
+                return false;
+            }
+            let mut cursor = title.bottom;
+            for hw in [app.edit, app.text, app.hint, app.list] {
+                if IsWindowVisible(hw) != 0 {
+                    let Some(r) = rect_of(hw) else { return false; };
+                    if !inside(window, r) || cursor > r.top { return false; }
+                    cursor = r.bottom;
+                }
+            }
+            let Some(back) = rect_of(app.nav[0]) else { return false; };
+            if IsWindowVisible(app.nav[0]) == 0 || !inside(window, back) || cursor > back.top {
+                return false;
+            }
+            let mut manual_rect = None;
+            let mut copy_rect = None;
+            let mut right_rect = None;
+            for (hw, slot) in [
+                (app.nav[1], 0u8),
+                (app.buttons[1], 1),
+                (app.buttons[3], 2),
+                (app.buttons[5], 2),
+            ] {
+                if IsWindowVisible(hw) != 0 {
+                    let Some(r) = rect_of(hw) else { return false; };
+                    if !inside(window, r) || cursor > r.top || r.top != back.top { return false; }
+                    match slot {
+                        0 => manual_rect = Some(r),
+                        1 => copy_rect = Some(r),
+                        _ => right_rect = Some(r),
+                    }
+                }
+            }
+            if let Some(m) = manual_rect {
+                if back.right > m.left { return false; }
+                if let Some(r) = right_rect {
+                    if m.right > r.left { return false; }
+                }
+            }
+            if let Some(c) = copy_rect {
+                if back.right > c.left { return false; }
+                if let Some(r) = right_rect {
+                    if c.right > r.left { return false; }
+                }
+            }
+            if let Some(r) = right_rect {
+                if back.right > r.left { return false; }
+            }
+            if IsWindowVisible(app.status) != 0 {
+                let Some(st) = rect_of(app.status) else { return false; };
+                if !inside(window, st) || back.bottom > st.top { return false; }
+            }
+            true
+        };
         let original = frame(self.h);
         let original_monitor = unsafe { MonitorFromWindow(self.h, MONITOR_DEFAULTTONEAREST) };
         let main_width = width(self.h);
@@ -6253,17 +6382,20 @@ impl App {
         message.message = WM_NULL;
         self.capture_done(Ok("sample English selection".into()));
         self.dispatch_native_message(&message);
+        let text_height = height(self.h);
         let selected = get(self.title) == "已选中 24 个字符"
             && get(self.edit).is_empty() && self.selection_input == "sample English selection"
             && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::Translation)))
             && width(self.h) < main_width
-            && unsafe { IsWindowVisible(self.edit) == 0 && IsWindowVisible(self.nav[1]) == 0 };
+            && unsafe { IsWindowVisible(self.edit) == 0 && IsWindowVisible(self.nav[1]) == 0 && IsWindowVisible(self.status) == 0 }
+            && panel_geometry_ok(self);
         if let Some(path) = std::env::var_os("QINGDOCK_CI_CAPTURE") {
             let dest = std::path::Path::new(&path).with_file_name("QingDock-selection-fixture.bmp");
             let _ = launcher_theme::capture_fixture(self.h, &dest);
         }
         self.capture_done(Ok(String::new()));
         self.dispatch_native_message(&message);
+        let empty_height = height(self.h);
         let empty_back_visible = unsafe {
             let mut window: RECT = std::mem::zeroed();
             let mut back: RECT = std::mem::zeroed();
@@ -6273,15 +6405,70 @@ impl App {
         };
         let empty = get(self.title) == "快捷菜单"
             && self.selection_input.is_empty()
-            && unsafe { IsWindowVisible(self.edit) == 0 }
+            && unsafe { IsWindowVisible(self.edit) == 0 && IsWindowVisible(self.status) == 0 }
             && !self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::Translation)))
             && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::OpenConversation)))
             && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::OpenSettings)))
-            && unsafe { IsWindowVisible(self.list) != 0 } && width(self.h) < main_width;
+            && unsafe { IsWindowVisible(self.list) != 0 } && width(self.h) < main_width
+            && panel_geometry_ok(self);
         if let Some(path) = std::env::var_os("QINGDOCK_CI_CAPTURE") {
             let dest = std::path::Path::new(&path).with_file_name("QingDock-no-selection-fixture.bmp");
             let _ = launcher_theme::capture_fixture(self.h, &dest);
         }
+        let Ok(cjk_files) = HostInput::files(vec![PathBuf::from(r"C:\QingDock-fixture\长文件名示例-用于布局检查-2026.txt")])
+            else { return false; };
+        self.capture_done_object(cjk_files);
+        self.dispatch_native_message(&message);
+        let object_panel = get(self.title).starts_with("已选中文件：")
+            && !get(self.title).contains("QingDock-fixture")
+            && unsafe { IsWindowVisible(self.list) != 0 && IsWindowVisible(self.status) == 0 }
+            && panel_geometry_ok(self);
+        if let Some(path) = std::env::var_os("QINGDOCK_CI_CAPTURE") {
+            let dest = std::path::Path::new(&path).with_file_name("QingDock-panel-object-fixture.bmp");
+            let _ = launcher_theme::capture_fixture(self.h, &dest);
+        }
+        let saved_registry = std::mem::take(&mut self.registry);
+        self.capture_done(Ok("no matching action sample".into()));
+        self.dispatch_native_message(&message);
+        let no_match_height = height(self.h);
+        let no_match = self.items.is_empty()
+            && get(self.title) == "已选中 25 个字符"
+            && get(self.hint) == "没有匹配的动作。"
+            && unsafe { IsWindowVisible(self.list) == 0 && IsWindowVisible(self.hint) != 0 && IsWindowVisible(self.status) == 0 }
+            && no_match_height < text_height
+            && panel_geometry_ok(self);
+        if let Some(path) = std::env::var_os("QINGDOCK_CI_CAPTURE") {
+            let dest = std::path::Path::new(&path).with_file_name("QingDock-panel-nomatch-fixture.bmp");
+            let _ = launcher_theme::capture_fixture(self.h, &dest);
+        }
+        self.registry = saved_registry;
+        let saved_apps = std::mem::take(&mut self.apps);
+        let saved_history = std::mem::take(&mut self.app_history);
+        for idx in 1..=8 {
+            let label = format!("轻坞长名称示例应用{idx} · 紧凑面板列表验证");
+            let path = PathBuf::from(format!(r"C:\QingDock-fixture\app-{idx}.lnk"));
+            self.apps.push(IndexedApp { label: label.clone(), path: path.clone(), search: SearchKey::new(&label) });
+            AppHistory::toggle(&mut self.app_history.panel, path);
+        }
+        self.capture_done(Ok(String::new()));
+        self.dispatch_native_message(&message);
+        let long_height = height(self.h);
+        let list_count = send(self.list, LB_GETCOUNT, 0, 0) as usize;
+        let dpi = unsafe { GetDpiForWindow(self.h).max(96) as i32 };
+        let row_px = (selection_panel::PANEL_ROW_HEIGHT_DIP * dpi / 96).max(1);
+        let max_list_h = selection_panel::PANEL_MAX_VISIBLE_ROWS as i32 * row_px + 4;
+        let long_list = self.items.len() > selection_panel::PANEL_MAX_VISIBLE_ROWS
+            && list_count == self.items.len()
+            && long_height > empty_height
+            && height(self.list) <= max_list_h
+            && unsafe { IsWindowVisible(self.list) != 0 && IsWindowVisible(self.status) == 0 }
+            && panel_geometry_ok(self);
+        if let Some(path) = std::env::var_os("QINGDOCK_CI_CAPTURE") {
+            let dest = std::path::Path::new(&path).with_file_name("QingDock-panel-long-fixture.bmp");
+            let _ = launcher_theme::capture_fixture(self.h, &dest);
+        }
+        self.apps = saved_apps;
+        self.app_history = saved_history;
         self.capture_done(Ok("汉".repeat(22_000)));
         let oversized_cjk_unavailable = get(self.title) == "未能读取选区"
             && get(self.hint) == "输入文本超出 64 KiB"
@@ -6297,12 +6484,18 @@ impl App {
             && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::OpenConversation)))
             && unsafe { IsWindowVisible(self.hint) != 0 && IsWindowVisible(self.nav[1]) != 0 };
         self.capture_done(Err("没有可读选区。可手动复制并粘贴。".into()));
+        self.dispatch_native_message(&message);
+        let unavail_no_status_h = height(self.h);
+        let unavail_collapsed = unsafe { IsWindowVisible(self.status) == 0 } && panel_geometry_ok(self);
         let error_survives_refresh = {
             self.status("无关状态更新");
             self.refresh_pick();
             get(self.title) == "未能读取选区"
                 && get(self.hint) == "没有可读选区"
-                && unsafe { IsWindowVisible(self.hint) != 0 }
+                && unsafe { IsWindowVisible(self.hint) != 0 && IsWindowVisible(self.status) != 0 }
+                && height(self.h) > unavail_no_status_h
+                && unavail_collapsed
+                && panel_geometry_ok(self)
         };
         let visible = unsafe {
             let mut window: RECT = std::mem::zeroed();
@@ -6360,7 +6553,9 @@ impl App {
         self.dispatch_native_message(&message);
         let manual_actions = self.selection_input == "sample typed text"
             && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::Translation)))
-            && self.queued_translation.is_none() && self.busy.is_none();
+            && self.queued_translation.is_none() && self.busy.is_none()
+            && unsafe { IsWindowVisible(self.status) != 0 }
+            && panel_geometry_ok(self);
         if let Some(path) = std::env::var_os("QINGDOCK_CI_CAPTURE") {
             let dest = std::path::Path::new(&path).with_file_name("QingDock-manual-input-fixture.bmp");
             let _ = launcher_theme::capture_fixture(self.h, &dest);
@@ -6372,9 +6567,9 @@ impl App {
         let original_frame = original.is_some() && frame(self.h) == original;
         let original_display = !original_monitor.is_null()
             && unsafe { MonitorFromWindow(self.h, MONITOR_DEFAULTTONEAREST) } == original_monitor;
-        Self::record_smoke(format_args!("compact panel: selected={selected}, empty={empty}, empty_back_visible={empty_back_visible}, restored={restored}, original_frame={original_frame}, original_display={original_display}"));
+        Self::record_smoke(format_args!("compact panel: selected={selected}, empty={empty}, object={object_panel}, no_match={no_match}, long_list={long_list}, empty_back_visible={empty_back_visible}, restored={restored}, original_frame={original_frame}, original_display={original_display}"));
         Self::record_smoke(format_args!("manual panel input: visible={visible}, oversized_cjk={oversized_cjk_unavailable}, nul={nul_unavailable}, ctrl_i={keyboard_ctrl_i}, enter={keyboard_enter}, opens={manual_opens}, actions_without_auto_translation={manual_actions}"));
-        selected && empty && empty_back_visible && visible && oversized_cjk_unavailable && nul_unavailable && error_survives_refresh && keyboard_ctrl_i && keyboard_enter && manual_opens && manual_actions && restored && original_frame && original_display
+        selected && empty && object_panel && no_match && long_list && empty_back_visible && visible && oversized_cjk_unavailable && nul_unavailable && error_survives_refresh && keyboard_ctrl_i && keyboard_enter && manual_opens && manual_actions && restored && original_frame && original_display
     }
 
     fn pump_mouse_fixture(&mut self, timeout_ms: u32) -> bool {
