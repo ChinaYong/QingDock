@@ -1322,6 +1322,9 @@ impl App {
                 self.buttons[0],
                 (view != View::Log) as i32,
             );
+            for button in [self.buttons[1], self.buttons[4]] {
+                windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(button, 1);
+            }
         }
         match view {
             View::Home => {
@@ -1369,8 +1372,6 @@ impl App {
                 );
                 set(self.text, &lines(&self.conv.quick_display()));
                 self.update_quick_action();
-                set(self.buttons[1], "复制全文");
-                set(self.buttons[4], "复制并收起");
             }
             View::Log => {
                 set(self.hint, "本地指令输出");
@@ -1414,8 +1415,34 @@ impl App {
         }
         self.update_output();
     }
+    fn quick_copy_text(&self, dismiss: bool) -> Result<&str, &'static str> {
+        if self.busy.is_some() {
+            return Err("回答还在生成，可先阅读或复制选中的文字。");
+        }
+        if self.conv.last.trim().is_empty() {
+            return Err("没有回答正文可复制。");
+        }
+        if dismiss && self.conv.incomplete() {
+            return Err("回答未完成。可复制已收到的内容，提示会保留。");
+        }
+        Ok(&self.conv.last)
+    }
     fn update_quick_action(&self) {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
         set(self.buttons[0], if self.conv.incomplete() { "编辑后重试" } else { "完整对话" });
+        let can_copy = self.quick_copy_text(false).is_ok();
+        let can_dismiss = self.quick_copy_text(true).is_ok();
+        let copy_label = if self.busy.is_some() { "回答生成中" }
+            else if !can_copy { "无正文可复制" }
+            else if self.conv.incomplete() { "复制已收到内容" }
+            else { "复制全文" };
+        set(self.buttons[1], copy_label);
+        set(self.buttons[4], "复制并收起");
+        show(self.buttons[4], can_dismiss);
+        unsafe {
+            EnableWindow(self.buttons[1], i32::from(can_copy));
+            EnableWindow(self.buttons[4], i32::from(can_dismiss));
+        }
     }
     fn output_at_bottom(&self) -> bool {
         let mut info = SCROLLINFO {
@@ -2587,6 +2614,7 @@ impl App {
         } else {
             show(self.buttons[3], true);
         }
+        if self.view == View::Quick { self.update_quick_action(); }
         Ok((self.next, stop))
     }
     fn ask(
@@ -3042,7 +3070,6 @@ impl App {
                                         set(self.edit, &lines(&self.conv.draft));
                                     }
                                 }
-                                if self.view == View::Quick { self.update_quick_action(); }
                                 if matches!(self.view, View::Answer | View::Quick) { self.update_output(); }
                             }
                             match j.kind {
@@ -3067,6 +3094,7 @@ impl App {
                             }
                         }
                     }
+                    if self.view == View::Quick { self.update_quick_action(); }
                     self.run_queued_translation();
                 }
             }
@@ -3084,7 +3112,8 @@ impl App {
                     &self.selection_input
                 }
             }
-            View::Answer | View::Quick => &self.conv.last,
+            View::Answer => &self.conv.last,
+            View::Quick => self.quick_copy_text(false)?,
             View::Log => &self.log,
             View::Home | View::Plugins | View::Settings => "",
         };
@@ -3092,7 +3121,9 @@ impl App {
             return Err("没有内容可复制。".into());
         }
         native::copy(self.h, &lines(text))?;
-        self.status("已复制。");
+        self.status(if self.view == View::Quick && self.conv.incomplete() {
+            "已复制收到的部分；回答未完成。"
+        } else { "已复制。" });
         Ok(())
     }
     fn export_text(&self) -> Option<&str> {
@@ -3402,9 +3433,7 @@ impl App {
                 (SAVE, 0) => self.save()?,
                 (PIN, 0) => self.toggle_pin()?,
                 (SESSION, 0) if self.view == View::Quick => {
-                    if self.busy.is_some() {
-                        return Err("回答还在生成，可先查看或取消。".into());
-                    }
+                    self.quick_copy_text(true)?;
                     self.copy_value()?;
                     show(self.h, false);
                 }
@@ -3809,10 +3838,13 @@ impl App {
         let first_done = started && cancelled && quick && self.pump_test_reply();
         let reply = first_done && self.conv.last == smoke::FIRST;
         let quick_text = reply && get(self.text).replace("\r\n", "\n") == smoke::FIRST;
+        let complete_copy = self.quick_copy_text(true) == Ok(smoke::FIRST)
+            && get(self.buttons[1]) == "复制全文" && get(self.buttons[4]) == "复制并收起"
+            && unsafe { IsWindowVisible(self.buttons[4]) != 0 };
         Self::record_smoke(format_args!(
             "AI fixture first: key={started} stale_cancelled={cancelled} quick={quick} completed={first_done} reply={reply} displayed={quick_text}"
         ));
-        if !quick_text {
+        if !quick_text || !complete_copy {
             let client = smoke::client_trace(&get(self.status));
             let server = worker.finish(false);
             Self::record_smoke(format_args!("AI fixture first diagnostics: client={}/{:?} server={}/{}/{:?}",
@@ -3850,8 +3882,17 @@ impl App {
         self.switch(View::Quick);
         let Ok((quick_id, _)) = self.begin(Job::Assistant, prompt.into(), false) else { return false; };
         self.bridge.send(Worker::Chunk(quick_id, partial.into()));
+        self.workers();
+        let generating = get(self.buttons[1]) == "回答生成中"
+            && self.event(Event::Command(COPY, 0)).is_err()
+            && self.event(Event::Command(SESSION, 0)).is_err()
+            && unsafe { IsWindowVisible(self.buttons[4]) == 0 };
         self.bridge.send(Worker::Done(quick_id, Err(fail.into())));
         self.workers();
+        let partial_copy = get(self.buttons[1]) == "复制已收到内容"
+            && self.quick_copy_text(false) == Ok(partial)
+            && self.event(Event::Command(SESSION, 0)).is_err()
+            && unsafe { IsWindowVisible(self.h) != 0 && IsWindowVisible(self.buttons[4]) == 0 };
         let partial_visible = get(self.text).contains(partial) && get(self.text).contains("未完成")
             && get(self.buttons[0]) == "编辑后重试" && self.conv.last == partial;
         let manual = self.event(Event::Command(DO, 0)).is_ok() && self.view == View::Answer
@@ -3868,6 +3909,12 @@ impl App {
         self.switch(View::Answer);
         let hidden_restored = visible_quota && get(self.edit) == "切页前发送的原文" && self.conv.last.is_empty()
             && get(self.text).contains("本次未生成正文");
+        self.switch(View::Quick);
+        let no_copy = get(self.buttons[1]) == "无正文可复制"
+            && unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(self.buttons[1]) == 0 }
+            && self.event(Event::Command(COPY, 0)).is_err()
+            && self.event(Event::Command(SESSION, 0)).is_err();
+        self.switch(View::Answer);
         let Ok((draft_id, _)) = self.begin(Job::Assistant, "不应覆盖新的输入".into(), false) else { return false; };
         self.conv.begin_answer();
         self.conv.draft.clear();
@@ -3876,7 +3923,8 @@ impl App {
         self.workers();
         let newer_kept = get(self.edit) == "更新的草稿" && self.conv.draft == "更新的草稿";
         Self::record_smoke(format_args!("AI recovery: partial_visible={partial_visible} manual_retry={manual} hidden_restored={hidden_restored} newer_draft_kept={newer_kept}"));
-        partial_visible && manual && hidden_restored && newer_kept
+        Self::record_smoke(format_args!("quick copy: generating_blocked={generating} partial_safe={partial_copy} empty_blocked={no_copy}"));
+        partial_visible && manual && hidden_restored && newer_kept && generating && partial_copy && no_copy
     }
     fn exercise_config_conflict(&mut self) -> bool {
         let root = std::env::temp_dir().join(format!("QingDock config fixture {}", std::process::id()));
