@@ -7,6 +7,7 @@ use crate::{
     host_clipboard::{self, LauncherClipboard},
     host_input::{HostInput, InputKind},
     image_thumbnail::Thumbnail,
+    launcher_history::{self, AppHistory, RegisteredId},
     keyboard_menu::{
         self, BoxRect, ImeProbe, ImeUiState, MenuWatchdogStep, PostMenuContext,
         SuppressedContextKeyup,
@@ -639,7 +640,9 @@ impl Action {
     fn same_target(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::App(a), Self::App(b)) => a == b,
-            (Self::Registered(a), Self::Registered(b)) => a.id == b.id && a.surface == b.surface,
+            (Self::Registered(a), Self::Registered(b)) => {
+                a.plugin == b.plugin && a.id == b.id && a.surface == b.surface
+            }
             (Self::PluginToggle(a), Self::PluginToggle(b)) => a == b,
             (Self::PluginIssues, Self::PluginIssues) => true,
             _ => false,
@@ -667,28 +670,6 @@ struct IndexedApp {
     label: String,
     path: PathBuf,
     search: SearchKey,
-}
-#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-struct AppHistory {
-    recent: Vec<PathBuf>,
-    launcher: Vec<PathBuf>,
-    panel: Vec<PathBuf>,
-}
-impl AppHistory {
-    fn touch(&mut self, p: &PathBuf) {
-        self.recent.retain(|x| x != p);
-        self.recent.insert(0, p.clone());
-        self.recent.truncate(24);
-    }
-    fn toggle(list: &mut Vec<PathBuf>, p: PathBuf) {
-        if let Some(i) = list.iter().position(|x| x == &p) {
-            list.remove(i);
-        } else {
-            list.insert(0, p);
-            list.truncate(24);
-        }
-    }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PickOrigin {
@@ -794,6 +775,7 @@ struct Active {
     cancel: Arc<AtomicBool>,
     input: String,
     stale: bool,
+    launcher_use: Option<RegisteredId>,
 }
 
 impl Active {
@@ -815,6 +797,7 @@ struct UrlLaunch {
     title: String,
     root: PathBuf,
     evidence: UrlSampleEvidence,
+    launcher_use: Option<RegisteredId>,
 }
 
 struct CheckedUrl {
@@ -879,6 +862,7 @@ struct App {
     tooltip: HWND,
     _tooltip_text: Vec<Vec<u16>>,
     app_history: AppHistory,
+    launcher_history_dirty: bool,
     buttons: [HWND; 6],
     view: View,
     settings_panel: Option<settings_ui::Panel>,
@@ -1345,10 +1329,9 @@ impl App {
         let app_history = if test {
             AppHistory::default()
         } else {
-            std::fs::read(dir.join("app-history.json"))
+            std::fs::File::open(dir.join("app-history.json"))
                 .ok()
-                .filter(|raw| raw.len() < 1024 * 1024)
-                .and_then(|raw| serde_json::from_slice(&raw).ok())
+                .and_then(AppHistory::read)
                 .unwrap_or_default()
         };
         let (tx, rx) = mpsc::channel();
@@ -1392,6 +1375,7 @@ impl App {
             tooltip,
             _tooltip_text: tooltip_text,
             app_history,
+            launcher_history_dirty: false,
             buttons,
             view: View::Home,
             settings_panel: None,
@@ -2378,6 +2362,7 @@ impl App {
     }
     fn rebuild_with_selection(&mut self, selection: RebuildSelection<'_>) {
         let mut rows: Vec<(i32, Item)> = vec![];
+        let mut rank_by_use = false;
         if self.view == View::Plugins {
             let issues = self.registry.errors.len();
             if issues > 0 {
@@ -2418,6 +2403,7 @@ impl App {
                 HostInput::text(query).ok()
             };
             let kind = payload.as_ref().map_or(InputKind::Text, HostInput::kind);
+            rank_by_use = launcher && !query.is_empty() && kind == InputKind::Text;
             let object = matches!(kind, InputKind::Image | InputKind::FileList);
             let matches = payload.as_ref().map(|data| self.registry.query_input(surface, data, only)).unwrap_or_default();
             for m in matches {
@@ -2476,7 +2462,21 @@ impl App {
                 }
             }
         }
-        rows.sort_by_key(|x| std::cmp::Reverse(x.0));
+        if rank_by_use {
+            let order = self.app_history.order();
+            rows.sort_by_cached_key(|(score, (_, action))| {
+                let rank = match action {
+                    Action::App(path) => order.app(path),
+                    Action::Registered(hit) => launcher_history::registered_key(hit)
+                        .and_then(|key| order.action(key)),
+                    _ => None,
+                };
+                launcher_history::sort_key(rank, *score)
+            });
+        } else {
+            rows.sort_by_key(|x| std::cmp::Reverse(x.0));
+        }
+        if self.view == View::Home { self.launcher_history_dirty = false; }
         let limit = match self.view {
             View::Plugins => 129, // 128 packages and a diagnostic row.
             View::Home if get(self.search).trim().is_empty() => 12,
@@ -2829,15 +2829,33 @@ impl App {
         let hit = send(self.list, LB_GETITEMRECT, index, &mut rect as *mut RECT as isize);
         (hit >= 0).then_some(rect)
     }
-    fn save_app_history(&mut self, history: AppHistory) -> Res<()> {
+    fn persist_app_history(&self, history: &AppHistory) -> Res<()> {
         if !self.test {
             let dir = self.config.parent().ok_or("配置目录不存在。")?;
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-            let json = serde_json::to_string(&history).map_err(|e| e.to_string())?;
-            native::save_json(dir, "app-history.json", &json)?;
+            native::save_json(dir, "app-history.json", &history.json()?)?;
         }
+        Ok(())
+    }
+    fn save_app_history(&mut self, history: AppHistory) -> Res<()> {
+        self.persist_app_history(&history)?;
         self.app_history = history;
         Ok(())
+    }
+    fn save_completed_use(&mut self) {
+        self.launcher_history_dirty = true;
+        if let Err(error) = self.persist_app_history(&self.app_history) {
+            self.status(&format!("操作已完成；最近使用未保存：{error}"));
+        }
+    }
+    fn registered_launcher_use(&self, hit: &plugins::Match) -> Option<RegisteredId> {
+        let (plugin, action) = launcher_history::registered_key(hit)?;
+        self.registry.supports_launcher_text(hit).then(|| (plugin.into(), action.into()))
+    }
+    fn complete_registered_use(&mut self, id: Option<RegisteredId>, succeeded: bool) {
+        if self.app_history.complete_action(id, succeeded) {
+            self.save_completed_use();
+        }
     }
     fn open_app(&mut self, path: PathBuf, admin: bool) -> Res<()> {
         if admin {
@@ -2845,11 +2863,8 @@ impl App {
         } else {
             native::open(path.as_os_str())?;
         }
-        let mut next = self.app_history.clone();
-        next.touch(&path);
-        if let Err(e) = self.save_app_history(next) {
-            self.status(&format!("应用已打开；最近使用未保存：{e}"));
-        }
+        self.app_history.touch(&path);
+        self.save_completed_use();
         self.hide_after_open();
         Ok(())
     }
@@ -3011,7 +3026,7 @@ impl App {
                 Some(Open) => return self.open_app(path, false),
                 Some(OpenLocation) => return context::open_location(&path),
                 Some(RunAdmin) => return self.open_app(path, true),
-                Some(RemoveRecent) => next.recent.retain(|p| p != &path),
+                Some(RemoveRecent) => next.forget_app(&path),
                 Some(ToggleLauncherPin) => AppHistory::toggle(&mut next.launcher, path),
                 Some(TogglePanelPin) => AppHistory::toggle(&mut next.panel, path),
                 None => {
@@ -3459,6 +3474,12 @@ impl App {
         // The primary entry opens the launcher, not a previously captured
         // selection. Settings and full conversation still recall their own page.
         if self.view == View::Pick { self.switch(View::Home); }
+        if self.view == View::Home && self.launcher_history_dirty {
+            // Refresh on the next summon without re-targeting an existing selection.
+            let previous = usize::try_from(self.selected_row()).ok()
+                .and_then(|row| self.items.get(row)).map(|(_, item)| item.clone());
+            self.rebuild_with_selection(RebuildSelection::Restore(previous.as_ref()));
+        }
         self.reveal();
         // Recheck installed apps only when a person uses the launcher after
         // the index is old. Keep the prior index visible while the worker runs.
@@ -3706,6 +3727,7 @@ impl App {
             cancel: stop.clone(),
             input,
             stale: false,
+            launcher_use: None,
         });
         if self.view == View::Pick {
             self.refresh_pick();
@@ -3715,6 +3737,14 @@ impl App {
         if self.view == View::Quick { self.update_quick_action(); }
         Ok((self.next, stop))
     }
+    fn begin_registered_process(&mut self, launcher_use: Option<RegisteredId>) -> Res<(u64, Arc<AtomicBool>)> {
+        let worker = self.begin(Job::Script, String::new(), None)?;
+        if let Some(active) = &mut self.busy {
+            active.launcher_use = launcher_use;
+        }
+        Ok(worker)
+    }
+
     fn ask(
         &mut self,
         kind: Job,
@@ -3897,6 +3927,7 @@ impl App {
             surface: matched.surface,
             input: matched.input.clone(),
             title: matched.title.clone(),
+            launcher_use: self.registered_launcher_use(matched),
             root: root.clone(),
             evidence,
         };
@@ -4024,7 +4055,7 @@ impl App {
             self.url_smoke_launches += 1;
         }
         let mut child = native::spawn_process(&launch.evidence.program, &[], None, true, &secret_vars)?;
-        let (id, stop) = match self.begin(Job::Script, String::new(), None) {
+        let (id, stop) = match self.begin_registered_process(launch.launcher_use) {
             Ok(job) => job,
             Err(error) => {
                 let _ = child.kill();
@@ -4079,6 +4110,7 @@ impl App {
             _ => false,
         };
         if opens_ui && !self.focus_for_pick_action() { return Ok(()); }
+        let launcher_use = self.registered_launcher_use(&m);
         let input = m.input;
         match m.run {
             Run::CopyObject(kind) => {
@@ -4114,8 +4146,10 @@ impl App {
                 if !self.log.is_empty() { self.switch(View::Log); }
             }
             Run::System => {
-                self.log = native::system();
+                let (report, succeeded) = native::system();
+                self.log = report;
                 self.switch(View::Log);
+                self.complete_registered_use(launcher_use, succeeded);
             }
             Run::OpenSettings => self.graphical_settings()?,
             Run::OpenConversation => self.switch(View::Answer),
@@ -4277,7 +4311,7 @@ impl App {
                     .iter()
                     .filter_map(|p| p.token_env.clone())
                     .collect::<Vec<_>>();
-                let (id, stop) = self.begin(Job::Script, String::new(), None)?;
+                let (id, stop) = self.begin_registered_process(launcher_use)?;
                 self.log = format!("正在运行「{}」……", m.title);
                 self.switch(View::Log);
                 let b = self.bridge.clone();
@@ -4413,6 +4447,7 @@ impl App {
                                 Job::Translation => {}
                             }
                             self.status("完成。");
+                            self.complete_registered_use(j.launcher_use, !j.cancel.load(Ordering::Relaxed));
                         }
                         Err(e) => {
                             if j.kind == Job::Assistant {
@@ -5557,6 +5592,99 @@ impl App {
         result
     }
 
+    fn exercise_launcher_recency(&mut self) -> bool {
+        let root = std::env::temp_dir().join(format!("QingDock-RecencySmoke-{}", std::process::id()));
+        if std::fs::create_dir(&root).is_err() { return false; }
+        let old_layout = self.settings.result_layout;
+        let old_history = std::mem::take(&mut self.app_history);
+        let old_registry = std::mem::replace(&mut self.registry, Registry::load(
+            &Settings { presets: vec![], shortcuts: vec![], ..Default::default() }, &root, &root,
+        ));
+        let old_apps = std::mem::take(&mut self.apps);
+        let old_search = get(self.search);
+        let weaker = root.join("weaker.lnk");
+        let exact = root.join("exact.lnk");
+        let unrelated = root.join("unrelated.lnk");
+        self.apps = [
+            ("sys", &exact), ("Fixture sys utility", &weaker), ("Unrelated fixture", &unrelated),
+        ].into_iter().map(|(label, path)| IndexedApp {
+            label: label.into(), path: path.clone(), search: SearchKey::new(label),
+        }).collect();
+
+        let observed = (|| -> Option<bool> {
+            let edit = |app: &mut App, query: &str| {
+                set(app.search, query);
+                app.dispatch_native_message(&MSG { hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } });
+            };
+            let enter = |app: &mut App| app.dispatch_native_message(&MSG {
+                hwnd: app.search, message: WM_KEYDOWN, wParam: VK_RETURN as usize,
+                ..unsafe { std::mem::zeroed() }
+            });
+            let is_system = |action: &Action| matches!(action, Action::Registered(hit) if matches!(hit.run, Run::System));
+
+            self.switch(View::Home);
+            self.reveal();
+            self.app_history.touch(&weaker);
+            self.app_history.touch(&unrelated);
+            edit(self, "");
+            let blank = self.items.len() == 2 && self.items.iter().all(|(_, item)| matches!(item, Action::App(_)));
+            edit(self, "sys");
+            let filtered = self.items.len() == 3
+                && matches!(self.items.first(), Some((_, Action::App(path))) if path == &weaker)
+                && self.items.get(1).is_some_and(|(_, item)| is_system(item))
+                && matches!(self.items.last(), Some((_, Action::App(path))) if path == &exact);
+            if filtered {
+                self.select_row(1);
+                enter(self);
+            }
+            let builtin = self.view == View::Log
+                && self.app_history.order().action(("", plugins::SYSTEM_RESOURCE)) == Some(0);
+            let ordered = [ResultLayout::List, ResultLayout::Grouped].into_iter().all(|layout| {
+                self.settings.result_layout = layout;
+                self.switch(View::Home);
+                self.reveal();
+                edit(self, "sys");
+                self.items.first().is_some_and(|(_, item)| is_system(item))
+                    && matches!(self.items.get(1), Some((_, Action::App(path))) if path == &weaker)
+            });
+
+            edit(self, "no matching fixture");
+            let before = self.app_history.json().ok()?;
+            enter(self);
+            let no_match = self.items.is_empty() && self.app_history.json().ok()? == before;
+
+            let completion = |app: &mut App, result: Res<String>, cancel: bool| -> Option<bool> {
+                let (id, _) = app.begin_registered_process(Some(("example.mru-fixture".into(), "run".into()))).ok()?;
+                if cancel {
+                    app.dispatch_native_message(&MSG {
+                        hwnd: app.h, message: WM_COMMAND, wParam: CANCEL as usize,
+                        ..unsafe { std::mem::zeroed() }
+                    });
+                }
+                app.bridge.tx.send(Worker::Done(id, result)).ok()?;
+                app.dispatch_native_message(&MSG {
+                    hwnd: app.h, message: WORK_MSG, ..unsafe { std::mem::zeroed() }
+                });
+                Some(app.busy.is_none() && app.app_history.json().ok()? == before)
+            };
+            let failure = completion(self, Err("synthetic process failure".into()), false)?;
+            let cancellation = completion(self, Ok("synthetic late result".into()), true)?;
+            Self::record_smoke(format_args!(
+                "launcher recency: blank_apps={blank} filtered={filtered} enter_recorded_system={builtin} both_layouts={ordered} no_match_unchanged={no_match} failed_unchanged={failure} canceled_unchanged={cancellation}"
+            ));
+            Some(blank && filtered && builtin && ordered && no_match && failure && cancellation)
+        })().unwrap_or(false);
+
+        self.apps = old_apps;
+        self.registry = old_registry;
+        self.app_history = old_history;
+        self.settings.result_layout = old_layout;
+        set(self.search, &old_search);
+        self.switch(View::Home);
+        let _ = std::fs::remove_dir_all(root);
+        observed
+    }
+
     fn exercise_settings_theme_broadcast(&mut self) -> bool {
         if self.graphical_settings().is_err() { return false; }
         let mut message: MSG = unsafe { std::mem::zeroed() };
@@ -6502,6 +6630,8 @@ impl App {
         self.select_row(row);
 
         let attempts = self.url_smoke_launches;
+        let action_key = ("example.url-inspect", "inspect");
+        let rank_before = self.app_history.order().action(action_key);
         let started = std::time::Instant::now();
         let initial_foreground = unsafe { GetForegroundWindow() };
         URL_SMOKE_DIALOG.with(|state| state.set(Some(UrlSmokeDialog {
@@ -6540,14 +6670,16 @@ impl App {
             self.url_smoke_launches == attempts + 1 && self.view == View::Log
                 && ["example.invalid", "/a", "x=1"].iter().all(|part| output.contains(part))
         };
+        let rank_after = self.app_history.order().action(action_key);
+        let history = if invalidate { rank_after == rank_before } else { rank_after == Some(0) };
         Self::record_smoke(format_args!(
-            "url modal: invalidate={invalidate} reply={reply} modal_foreground={modal_foreground} source_restored={} host_foreground={} launches={} outcome={outcome} elapsed_ms={}",
+            "url modal: invalidate={invalidate} reply={reply} modal_foreground={modal_foreground} source_restored={} host_foreground={} launches={} outcome={outcome} elapsed_ms={} launcher_history={history}",
             initial_foreground != self.h && end_foreground == initial_foreground,
             end_foreground == self.h,
             self.url_smoke_launches - attempts,
             started.elapsed().as_millis(),
         ));
-        reply && modal_foreground && outcome
+        reply && modal_foreground && outcome && history
     }
 
     fn exercise_url_focus_loss(&mut self, source: HWND, third: HWND) -> Option<bool> {
@@ -6564,7 +6696,7 @@ impl App {
             let launch = UrlLaunch {
                 surface: Surface::Selection, input: URL.into(), title: "URL fixture".into(),
                 evidence: app.url_sample_evidence(Surface::Selection, &root, URL).ok()?,
-                root: root.clone(),
+                root: root.clone(), launcher_use: None,
             };
             let mut consent = Consent::new(app.action_stamp(), CheckedUrl {
                 launch, seed: RandomState::new(), digest: 0,
@@ -6642,6 +6774,7 @@ impl App {
         let config = std::mem::replace(&mut self.config, root.join("config.json"));
         let exe = std::mem::replace(&mut self.exe, root.clone());
         let registry = std::mem::take(&mut self.registry);
+        let old_history = std::mem::take(&mut self.app_history);
         let auto_translate = self.settings.auto_translate;
         self.settings.auto_translate = true;
         // The hosted workflow builds this exact trusted fixture before its
@@ -6694,6 +6827,7 @@ impl App {
             self.capture_done(Ok(URL.into()));
             let panel = check(self, Surface::Selection) && self.pick_summary().contains("字符")
                 && self.queued_translation.is_none() && self.busy.is_none();
+            self.app_history.touch(Path::new("synthetic-recent-app.lnk"));
             let panel_launch = !hosted || self.exercise_url_selection_launch();
 
             // Invoke the existing management button with the sample enabled.
@@ -6720,6 +6854,7 @@ impl App {
         self.config = config;
         self.exe = exe;
         self.registry = registry;
+        self.app_history = old_history;
         self.switch(View::Home);
         let _ = std::fs::remove_dir_all(root);
         observed
@@ -8855,6 +8990,7 @@ impl App {
         let settings_theme = self.exercise_settings_theme_broadcast();
         let config_conflict = self.exercise_config_conflict();
         let sys_precedence = self.exercise_sys_shortcut_precedence();
+        let launcher_recency = self.exercise_launcher_recency();
         let ai = self.exercise_ai_workflow();
         let recovery = ai && self.exercise_failed_ai_navigation();
         let reading_position = self.exercise_output_reading_position();
@@ -8862,7 +8998,7 @@ impl App {
         let command = self.exercise_command_workflow().unwrap_or(false);
         Self::record_smoke(format_args!("legacy: ai={ai}, recovery={recovery}, transcript={transcript}, command={command}"));
         let reopen = Self::exercise_reopen_workflow();
-        navigation && launcher && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && first_outside_click && async_paste && panel_object_paste && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && ai && recovery && reading_position && transcript && command && reopen
+        navigation && launcher && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && first_outside_click && async_paste && panel_object_paste && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && launcher_recency && ai && recovery && reading_position && transcript && command && reopen
     }
 }
 impl Drop for App {

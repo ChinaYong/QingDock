@@ -21,6 +21,8 @@ mod credentials;
 #[cfg(any(windows, test))]
 mod search;
 #[cfg(any(windows, test))]
+mod launcher_history;
+#[cfg(any(windows, test))]
 mod conversation;
 #[cfg(any(windows, test))]
 mod core;

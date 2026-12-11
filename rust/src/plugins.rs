@@ -707,6 +707,16 @@ impl Registry {
     pub fn action_supports(&self, id: &str, surface: Surface) -> bool {
         self.entries.iter().any(|entry| entry.id == id && entry.rules_for(surface).next().is_some())
     }
+    #[cfg(any(windows, test))]
+    pub(crate) fn supports_launcher_text(&self, hit: &Match) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.id == hit.id && entry.plugin == hit.plugin
+                && entry.rules_for(Surface::Launcher).any(|rule| matches!(rule,
+                    Rule::Keyword(_) | Rule::Regex(..) | Rule::Url | Rule::Any | Rule::Input(InputKind::Text)
+                ))
+        })
+    }
+
     pub fn action_catalog(&self, plugin: &str) -> Vec<String> {
         self.entries.iter().filter(|entry| entry.plugin == plugin).take(64).filter_map(|entry| {
             let mut lines = vec![entry.title.clone()];
@@ -1157,6 +1167,30 @@ mod tests {
         let launcher = r.query_input(Surface::Launcher, &HostInput::None, false);
         assert!(!launcher.iter().any(|m| m.id.starts_with("core/panel/")));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_identified_registered_actions_can_share_launcher_usage() {
+        use crate::launcher_history::{registered_key, AppHistory};
+        let package = manifest(include_str!("../assets/sample/url-inspect/plugin.json")).unwrap();
+        let entry = entry(&package.actions[0], &package.id, Path::new("fixture")).unwrap();
+        let mut registry = Registry { entries: vec![entry], ..Default::default() };
+        let url = "https://example.invalid/a?private=fixture";
+        let launcher = registry.query(Surface::Launcher, url, false).pop().unwrap();
+        let panel = registry.query(Surface::Selection, url, false).pop().unwrap();
+        let key = registered_key(&panel).unwrap();
+        assert_eq!(Some(key), registered_key(&launcher));
+        assert!(registry.supports_launcher_text(&panel));
+        let mut history = AppHistory::default();
+        history.complete_action(Some((key.0.into(), key.1.into())), true);
+        let json = history.json().unwrap();
+        assert!(json.contains("example.url-inspect"));
+        assert!(!json.contains(url));
+        assert!(!json.contains(&panel.title));
+
+        registry.entries[0].surfaces = vec![Surface::Selection];
+        assert!(!registry.supports_launcher_text(&panel));
+        assert!(registry.query(Surface::Launcher, url, false).is_empty());
     }
 
     #[test]
