@@ -6647,12 +6647,13 @@ impl App {
             && unsafe { IsWindowVisible(self.text) == 0 };
         let row = self.items.iter().position(|(_, action)|
             matches!(action, Action::Registered(hit) if matches!(hit.run, Run::Translation)));
-        let completed = row.is_some_and(|row| {
+        let opened = row.is_some_and(|row| {
             self.select_row(row);
-            self.exercise_key(VK_RETURN, self.list, false)
-                && self.view == View::Log && self.pump_test_reply()
-                && get(self.text) == smoke::FIRST && self.export_text() == Some(smoke::FIRST)
+            self.exercise_key(VK_RETURN, self.list, false) && self.view == View::Log
         });
+        let completed = opened && self.pump_test_reply();
+        let displayed = completed && get(self.text).replace("\r\n", "\n") == smoke::FIRST;
+        let copy_source = completed && self.export_text() == Some(smoke::FIRST);
         let served = worker.finish(completed).state == "served";
 
         // Drive Cancel through the native button command and ensure any partial
@@ -6668,8 +6669,8 @@ impl App {
         self.switch(View::Home);
         self.settings = saved_settings;
         self.registry = saved_registry;
-        Self::record_smoke(format_args!("selection translation: before_action_idle={dormant} explicit_result={completed} loopback_served={served} cancellation={cancel}"));
-        dormant && completed && served && cancel
+        Self::record_smoke(format_args!("selection translation: before_action_idle={dormant} opened={opened} completed={completed} displayed={displayed} copy_source={copy_source} loopback_served={served} cancellation={cancel}"));
+        dormant && displayed && copy_source && served && cancel
     }
 
     fn exercise_url_launch(&mut self, invalidate: bool) -> bool {
