@@ -65,8 +65,8 @@
 
 ## 4. DPI、明暗/高对比与无障碍
 
-- **主题与高对比（沿用现有实现）**：沿用 [DESIGN.md](../DESIGN.md) 与 `rust/src/launcher_theme.rs` 的 Dark / Light / System 蓝灰语义色（正文与次级文本 ≥ 4.5:1，轮廓与焦点框 ≥ 3.0:1）；摘要标题使用主正文字色（`p.text`）以区分次级提示（`p.muted`），Windows 高对比模式下 `resolve_palette` 返回 `None`，完全回归系统画刷与 `DrawFocusRect`。
-- **紧凑布局与 DPI**：进程保持 `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` 与 `Microsoft YaHei UI`；面板宽 `336 DIP`、行高 `34 DIP`（上限 6 行可视，超长保留原生滚动），无匹配时折叠列表区，空状态栏时折叠底部空白（不再显示重复的「已读取选区。」），由纯 Rust `selection_panel::compute_layout` 统一驱动尺寸与控件坐标并通过 100%/125%/150%/200% 合成 DPI 几何单测；真实 Windows 缩放与高对比仍需实机验证。
+- **主题与高对比（沿用现有实现）**：沿用 [DESIGN.md](../DESIGN.md) 与 `rust/src/launcher_theme.rs` 的 Dark / Light / System 蓝灰语义色（正文与次级文本 ≥ 4.5:1，轮廓与焦点框 ≥ 3.0:1）；仅在 `View::Pick` 中对摘要标题启用主正文字色（`p.text`）与 `SS_CENTERIMAGE` 垂直居中，非超级面板视图保持原样式；Windows 高对比模式下 `resolve_palette` 返回 `None`，完全回归系统画刷与 `DrawFocusRect`。
+- **紧凑布局、限高降级与按住稳定**：进程保持 `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` 与 `Microsoft YaHei UI`；面板宽 `336 DIP`、行高 `34 DIP`（上限 6 行可视，超长保留原生滚动），无匹配时折叠列表区，空状态栏时折叠底部空白（不再显示重复的「已读取选区。」）。在受限客户区高度（如 150% DPI 225px）下，优先保证顶栏、可操作底栏与至少 1 个完整动作行（绝不渲染半行残片），必要时按序折叠次级译文区与状态栏；鼠标按住某动作行期间，同候选后台刷新与状态变化延迟到抬起/取消后在当前会话内补刷（真候选变化则立即取消按压以防误触发）。以上规则已通过 100%/125%/150%/200% 纯 Rust 合成 DPI 布局单测与托管 Windows 原生 smoke 校验；真实 Windows 缩放、高对比与物理鼠标侧键仍需实机验证。
 - **无障碍（UIA）**：保留原生 `ListBox` / `ListView` / `Button` / `Static` HWND 与真实文本；`Unavailable` 原因通过可读文本呈现而不靠纯颜色；`Ready` 摘要不向窗口标题或 UIA 树暴露敏感选区全文。
 
 ---

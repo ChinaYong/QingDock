@@ -645,6 +645,18 @@ impl Action {
             _ => false,
         }
     }
+
+    fn same_pick_candidate(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::App(a), Self::App(b)) => a == b,
+            (Self::Registered(a), Self::Registered(b)) => {
+                a.id == b.id && a.surface == b.surface && a.input_kind == b.input_kind && a.input == b.input
+            }
+            (Self::PluginToggle(a), Self::PluginToggle(b)) => a == b,
+            (Self::PluginIssues, Self::PluginIssues) => true,
+            _ => false,
+        }
+    }
 }
 enum RebuildSelection<'a> {
     First,
@@ -873,7 +885,7 @@ struct App {
     panel_reanchor: bool,
     panel_trigger_anchor: Option<(i32, i32)>,
     panel_anchor: Option<(i32, i32, bool)>,
-    pick_status_layout_pending: Cell<bool>,
+    pick_refresh_pending: Cell<Option<u64>>,
     panel_fallback_source: usize,
     panel_press_ticket: usize,
     panel_input_visible: bool,
@@ -1384,7 +1396,7 @@ impl App {
             panel_reanchor: false,
             panel_trigger_anchor: None,
             panel_anchor: None,
-            pick_status_layout_pending: Cell::new(false),
+            pick_refresh_pending: Cell::new(None),
             panel_fallback_source: 0,
             panel_press_ticket: 0,
             panel_input_visible: false,
@@ -1449,36 +1461,31 @@ impl App {
                 if self.pick_click.is_pressed() {
                     // Defer height changes while a row is held so WM_SIZE cannot
                     // shift coordinates or cancel the pending mouse release.
-                    self.pick_status_layout_pending.set(true);
+                    self.pick_refresh_pending.set(Some(self.pick_session));
                 } else {
-                    self.pick_status_layout_pending.set(false);
                     show(self.status, want);
                     if self.main_placement.is_some() {
                         self.resize_pick_popup_inplace();
                     }
                 }
-            } else if !self.pick_click.is_pressed() {
-                self.pick_status_layout_pending.set(false);
             }
         }
     }
 
-    fn flush_pending_pick_status_layout(&self) {
-        if self.view != View::Pick || self.pick_click.is_pressed()
-            || !self.pick_status_layout_pending.replace(false)
-        {
+    fn flush_pending_pick_refresh(&mut self) {
+        let Some(session) = self.pick_refresh_pending.get() else {
+            return;
+        };
+        if self.view != View::Pick || self.pick_session != session {
+            self.pick_refresh_pending.set(None);
             return;
         }
-        if unsafe { IsWindowVisible(self.h) } == 0 {
+        if self.pick_click.is_pressed() {
             return;
         }
-        let want = self.pick_has_status();
-        let was = unsafe { IsWindowVisible(self.status) != 0 };
-        if want != was {
-            show(self.status, want);
-            if self.main_placement.is_some() {
-                self.resize_pick_popup_inplace();
-            }
+        self.pick_refresh_pending.set(None);
+        if unsafe { IsWindowVisible(self.h) } != 0 {
+            self.refresh_pick();
         }
     }
 
@@ -1509,24 +1516,33 @@ impl App {
             GetClientRect(self.h, &mut r);
             let w = r.right - r.left;
             let h = r.bottom - r.top;
-            let layout = selection_panel::compute_layout(self.pick_layout_input(d), Some((w, h)));
+            let input = self.pick_layout_input(d);
+            let layout = selection_panel::compute_layout(input, Some((w, h)));
             let place = |hw, rect: LayoutRect| {
                 if rect.height > 0 {
                     MoveWindow(hw, rect.x, rect.y, rect.width, rect.height, 1);
                 }
             };
+            let place_optional = |hw, rect: LayoutRect, wanted: bool| {
+                if wanted && rect.height > 0 {
+                    show(hw, true);
+                    MoveWindow(hw, rect.x, rect.y, rect.width, rect.height, 1);
+                } else {
+                    show(hw, false);
+                }
+            };
             place(self.title, layout.title);
             place(self.more, layout.more);
-            place(self.edit, layout.edit);
-            place(self.text, layout.translation);
-            place(self.hint, layout.hint);
-            place(self.list, layout.list);
+            place_optional(self.edit, layout.edit, input.has_manual_edit);
+            place_optional(self.text, layout.translation, input.has_translation);
+            place_optional(self.hint, layout.hint, input.has_hint);
+            place_optional(self.list, layout.list, input.item_count > 0);
             place(self.nav[0], layout.back);
             place(self.nav[1], layout.manual);
             place(self.buttons[1], layout.copy);
             place(self.buttons[3], layout.cancel);
             place(self.buttons[5], layout.pin);
-            place(self.status, layout.status);
+            place_optional(self.status, layout.status, input.has_status);
             launcher_theme::search_frame(RECT { left: 0, top: 0, right: 0, bottom: 0 }, self.edit);
             launcher_theme::invalidate(self.h);
         }
@@ -1848,7 +1864,7 @@ impl App {
         self.stop_pick_watch();
         self.set_pick_passive(false);
         self.panel_anchor = None;
-        self.pick_status_layout_pending.set(false);
+        self.pick_refresh_pending.set(None);
         unsafe {
             SetWindowPos(self.h, HWND_NOTOPMOST, 0, 0, 0, 0,
                 SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
@@ -2031,9 +2047,16 @@ impl App {
 
     fn refresh_pick(&mut self) {
         self.sync_pick_paste_edit();
-        self.pick_status_layout_pending.set(false);
+        if self.view == View::Pick && self.pick_click.is_pressed() {
+            // Keep displayed controls and geometry stable while a row press is held;
+            // real candidate changes already invalidated pick_click before reaching here.
+            self.pick_refresh_pending.set(Some(self.pick_session));
+            return;
+        }
+        self.pick_refresh_pending.set(None);
         let view = self.pick_view();
         show(self.edit, view.show_manual_edit);
+        show(self.text, !self.translation.is_empty());
         show(self.nav[1], view.show_manual_button);
         show(self.list, view.show_list);
         show(self.hint, view.show_hint);
@@ -2342,7 +2365,6 @@ impl App {
             send(self.text, EM_LINESCROLL, 0, first_line - now);
         }
         if self.view == View::Pick {
-            show(self.text, !self.translation.is_empty());
             self.refresh_pick();
         }
     }
@@ -2350,9 +2372,6 @@ impl App {
         self.rebuild_with_selection(RebuildSelection::First);
     }
     fn rebuild_with_selection(&mut self, selection: RebuildSelection<'_>) {
-        if self.view == View::Pick || self.items_view == Some(View::Pick) {
-            self.invalidate_pick_click();
-        }
         let mut rows: Vec<(i32, Item)> = vec![];
         if self.view == View::Plugins {
             let issues = self.registry.errors.len();
@@ -2459,6 +2478,13 @@ impl App {
             _ => 80,
         };
         let next: Vec<Item> = rows.into_iter().take(limit).map(|x| x.1).collect();
+        let same_pick_items = self.view == View::Pick
+            && self.items_view == Some(View::Pick)
+            && self.items.len() == next.len()
+            && self.items.iter().zip(&next).all(|(a, b)| a.0 == b.0 && a.1.same_pick_candidate(&b.1));
+        if (self.view == View::Pick || self.items_view == Some(View::Pick)) && !same_pick_items {
+            self.invalidate_pick_click();
+        }
         let (selected, removed) = match selection {
             RebuildSelection::First => (Some(0), false),
             RebuildSelection::Restore(previous) => {
@@ -3378,6 +3404,7 @@ impl App {
         self.queued_translation = None;
         self.pick_session = self.pick_session.wrapping_add(1);
         self.pick_origin = None;
+        self.pick_refresh_pending.set(None);
     }
 
     fn dismiss(&mut self) {
@@ -4344,9 +4371,10 @@ impl App {
                     }
                     self.flush_output();
                     let j = self.busy.take().unwrap();
-                    show(self.buttons[3], false);
                     if self.view == View::Pick {
                         self.refresh_pick();
+                    } else {
+                        show(self.buttons[3], false);
                     }
                     if j.is_stale() {
                         if j.automatic.is_some() && self.view == View::Pick
@@ -5137,7 +5165,7 @@ impl App {
             }
         }
         if !self.quit {
-            self.flush_pending_pick_status_layout();
+            self.flush_pending_pick_refresh();
         }
     }
 
@@ -6048,9 +6076,9 @@ impl App {
         let stale_copy_isolated = stale_ignored_while_down
             && self.view == View::Log && get(self.text).contains("notes.txt");
 
-        // Same-session async ObjectCopied arriving between WM_LBUTTONDOWN and
-        // WM_LBUTTONUP must defer status height changes without relayout,
-        // focus change, or losing the release activation.
+        // Same-session async ObjectCopied followed by real same-candidate IndexReady
+        // and output refresh between WM_LBUTTONDOWN and WM_LBUTTONUP must keep
+        // displayed state/frame/foreground stable and still activate Row 0 once.
         self.capture_done_object(files.clone());
         self.pump_paste_test(100, |_| true);
         let current_session = self.pick_session;
@@ -6061,20 +6089,53 @@ impl App {
         let before_gen = self.pick_generation;
         self.send_pick_mouse_fixture(WM_LBUTTONDOWN, hit, 3800);
         self.bridge.send(Worker::ObjectCopied(Some(current_session), true, Ok(())));
+        self.bridge.send(Worker::IndexReady(self.index_gen, self.apps.clone()));
         self.workers();
+        self.update_output();
         self.dispatch_native_message(&drain_msg);
         let stable_while_down = self.view == View::Pick
             && rect_of(self.h) == before_frame
             && unsafe { GetForegroundWindow() == before_fg && IsWindowVisible(self.status) == 0 }
             && self.pick_generation == before_gen
             && self.pick_click.is_pressed()
-            && self.pick_status_layout_pending.get();
+            && self.pick_refresh_pending.get() == Some(current_session);
         self.send_pick_mouse_fixture(WM_LBUTTONUP, hit, 3810);
         let mid_press_activates_once = stable_while_down
-            && self.view == View::Log && get(self.text).contains("notes.txt");
+            && self.view == View::Log && get(self.text).contains("notes.txt")
+            && self.pick_refresh_pending.get().is_none();
 
-        // If the press is canceled instead of activating, the deferred status
-        // strip expands cleanly once the button is released.
+        // If a real IndexReady actually changes Pick candidates while a row is held,
+        // pick_click must be invalidated so releasing never fires a stale action.
+        let saved_apps = std::mem::take(&mut self.apps);
+        let saved_history = std::mem::take(&mut self.app_history);
+        let stale_path = PathBuf::from(r"C:\QingDock-fixture\stale-app.lnk");
+        self.apps.push(IndexedApp {
+            label: "即将移除的面板应用".into(),
+            path: stale_path.clone(),
+            search: SearchKey::new("即将移除的面板应用"),
+        });
+        AppHistory::toggle(&mut self.app_history.panel, stale_path.clone());
+        self.capture_done(Ok(String::new()));
+        self.pump_paste_test(100, |_| true);
+        let changed_candidate_cancels_press = if let Some(idx) = self.items.iter().position(|(_, a)| matches!(a, Action::App(p) if *p == stale_path)) {
+            if let Some(row) = self.row_bounds(idx) {
+                let target_hit = (row.left + 15, (row.top + row.bottom) / 2);
+                let down_gen = self.pick_generation;
+                self.send_pick_mouse_fixture(WM_LBUTTONDOWN, target_hit, 4200);
+                let armed = self.pick_click.is_pressed();
+                self.bridge.send(Worker::IndexReady(self.index_gen, vec![]));
+                self.workers();
+                self.dispatch_native_message(&drain_msg);
+                let canceled = armed && !self.pick_click.is_pressed() && self.pick_generation != down_gen;
+                self.send_pick_mouse_fixture(WM_LBUTTONUP, target_hit, 4210);
+                canceled && self.view == View::Pick
+            } else { false }
+        } else { false };
+        self.apps = saved_apps;
+        self.app_history = saved_history;
+
+        // If the press is canceled instead of activating, the deferred refresh
+        // flushes for the same session once the button is released.
         self.capture_done_object(files);
         self.pump_paste_test(100, |_| true);
         let current_session = self.pick_session;
@@ -6083,10 +6144,12 @@ impl App {
         let before_h = rect_of(self.h).map_or(0, |(_, t, _, b)| b - t);
         self.send_pick_mouse_fixture(WM_LBUTTONDOWN, hit, 4600);
         self.bridge.send(Worker::ObjectCopied(Some(current_session), false, Err("剪贴板被占用".into())));
+        self.bridge.send(Worker::IndexReady(self.index_gen, self.apps.clone()));
         self.workers();
         self.dispatch_native_message(&drain_msg);
         let deferred_while_down = rect_of(self.h).map_or(0, |(_, t, _, b)| b - t) == before_h
-            && unsafe { IsWindowVisible(self.status) == 0 };
+            && unsafe { IsWindowVisible(self.status) == 0 }
+            && self.pick_refresh_pending.get() == Some(current_session);
         self.send_pick_mouse_fixture(WM_MOUSEMOVE, (hit.0 + 70, hit.1), 4610);
         self.send_pick_mouse_fixture(WM_LBUTTONUP, (hit.0 + 70, hit.1), 4620);
         let after_h = rect_of(self.h).map_or(0, |(_, t, _, b)| b - t);
@@ -6094,13 +6157,14 @@ impl App {
             && self.view == View::Pick
             && get(self.status) == "剪贴板被占用"
             && unsafe { IsWindowVisible(self.status) != 0 }
-            && after_h > before_h;
+            && after_h > before_h
+            && self.pick_refresh_pending.get().is_none();
 
         self.switch(View::Home);
         Self::record_smoke(format_args!(
-            "mouse actions: drag_ignored={drag_ignored}, off_row_ignored={off_row_ignored}, single_click={single}, stale_copy_isolated={stale_copy_isolated}, mid_press_activates_once={mid_press_activates_once}, canceled_flushes={canceled_flushes}"
+            "mouse actions: drag_ignored={drag_ignored}, off_row_ignored={off_row_ignored}, single_click={single}, stale_copy_isolated={stale_copy_isolated}, mid_press_activates_once={mid_press_activates_once}, changed_candidate_cancels={changed_candidate_cancels_press}, canceled_flushes={canceled_flushes}"
         ));
-        drag_ignored && off_row_ignored && single && stale_copy_isolated && mid_press_activates_once && canceled_flushes
+        drag_ignored && off_row_ignored && single && stale_copy_isolated && mid_press_activates_once && changed_candidate_cancels_press && canceled_flushes
     }
 
     fn exercise_plugin_management(&mut self) -> bool {
@@ -6646,6 +6710,28 @@ impl App {
             }
             if long_list {
                 use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_END;
+                // Combine constrained client height and long-list final-row activation in
+                // one native fixture: populate secondary translation + status, clamp window
+                // height so normal 6 rows cannot fit, verify >=1 full row + operable footer,
+                // then scroll via VK_END and click the final row inside the constrained list.
+                self.translation = "示例译文第一行\n第二行".into();
+                self.status("受限高度状态提示");
+                self.update_output();
+                self.dispatch_native_message(&message);
+                let clamped_long_h = (155 * dpi / 96 + 2)
+                    .min(long_height.saturating_sub(40))
+                    .max(selection_panel::PANEL_MIN_HEIGHT_DIP * dpi / 96);
+                unsafe {
+                    SetWindowPos(self.h, null_mut(), 0, 0, width(self.h), clamped_long_h,
+                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE);
+                }
+                self.dispatch_native_message(&message);
+                self.layout();
+                let constrained_ok = height(self.h) < long_height
+                    && height(self.list) >= row_px
+                    && height(self.list) < 3 * row_px
+                    && unsafe { IsWindowVisible(self.list) != 0 && IsWindowVisible(self.text) == 0 }
+                    && panel_geometry_ok(self);
                 let last = self.items.len() - 1;
                 unsafe { SetFocus(self.list); }
                 let mut end_msg: MSG = unsafe { std::mem::zeroed() };
@@ -6653,16 +6739,26 @@ impl App {
                 end_msg.message = WM_KEYDOWN;
                 end_msg.wParam = VK_END as usize;
                 self.dispatch_native_message(&end_msg);
-                let scrolled = self.selected_row() == last as isize
+                let scrolled = constrained_ok
+                    && self.selected_row() == last as isize
                     && send(self.list, LB_GETTOPINDEX, 0, 0) > 0;
                 if scrolled {
+                    let mut list_client: RECT = unsafe { std::mem::zeroed() };
+                    let has_client = unsafe { GetClientRect(self.list, &mut list_client) != 0 };
                     if let Some(row_rect) = self.row_bounds(last) {
-                        let hit = (row_rect.left + 15, (row_rect.top + row_rect.bottom) / 2);
-                        self.send_pick_mouse_fixture(WM_LBUTTONDOWN, hit, 5200);
-                        self.send_pick_mouse_fixture(WM_LBUTTONUP, hit, 5210);
-                        long_list_last_executes = self.view == View::Settings && self.settings_panel.is_some();
+                        let in_client = has_client
+                            && row_rect.top >= list_client.top
+                            && row_rect.bottom <= list_client.bottom
+                            && row_rect.bottom - row_rect.top >= row_px;
+                        if in_client {
+                            let hit = (row_rect.left + 15, (row_rect.top + row_rect.bottom) / 2);
+                            self.send_pick_mouse_fixture(WM_LBUTTONDOWN, hit, 5200);
+                            self.send_pick_mouse_fixture(WM_LBUTTONUP, hit, 5210);
+                            long_list_last_executes = self.view == View::Settings && self.settings_panel.is_some();
+                        }
                     }
                 }
+                self.translation.clear();
             }
         }
         self.settings_panel = None;
@@ -6761,14 +6857,16 @@ impl App {
             let dest = std::path::Path::new(&path).with_file_name("QingDock-manual-input-fixture.bmp");
             let _ = launcher_theme::capture_fixture(self.h, &dest);
         }
-        // Native small-client check: with manual edit + translation + list + status
-        // simultaneously visible, clamping window height must compress scrollable
-        // sections and keep all operable footer buttons and status inside the popup.
+        // Native 150-DIP small-client check (same DIP ratio as 225px @ 150% DPI):
+        // with manual edit + translation + list + status active, clamping window height
+        // must collapse secondary translation/status before crushing list below 1 full row,
+        // keeping editor, >=1 full action row, and all operable footer buttons inside client.
         self.translation = "示例译文第一行\n第二行\n第三行".into();
         self.update_output();
         self.dispatch_native_message(&message);
         let full_h = height(self.h);
-        let cramped_h = (220 * dpi / 96)
+        let row_px = (selection_panel::PANEL_ROW_HEIGHT_DIP * dpi / 96).max(1);
+        let cramped_h = (150 * dpi / 96 + 2)
             .min(full_h.saturating_sub(40))
             .max(selection_panel::PANEL_MIN_HEIGHT_DIP * dpi / 96);
         unsafe {
@@ -6778,9 +6876,10 @@ impl App {
         self.dispatch_native_message(&message);
         self.layout();
         let small_client_ok = height(self.h) < full_h
+            && height(self.list) >= row_px
             && unsafe {
-                IsWindowVisible(self.edit) != 0 && IsWindowVisible(self.text) != 0
-                    && IsWindowVisible(self.list) != 0 && IsWindowVisible(self.status) != 0
+                IsWindowVisible(self.edit) != 0 && IsWindowVisible(self.list) != 0
+                    && IsWindowVisible(self.text) == 0 && IsWindowVisible(self.status) == 0
             }
             && panel_geometry_ok(self);
         self.translation.clear();
