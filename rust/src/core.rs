@@ -252,6 +252,16 @@ pub fn hotkey(s: &str) -> Option<(u32, u32)> {
     };
     Some((mods, code))
 }
+pub fn supported_shortcut(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|x| x.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "ps1" | "exe" | "cmd" | "bat"
+            )
+        })
+}
 pub fn split_command(s: &str) -> (&str, &str) {
     let s = s.trim_start();
     match s.find(char::is_whitespace) {

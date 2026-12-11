@@ -487,7 +487,7 @@ impl Registry {
             s.package(&m, None, true);
         }
         s.entries.push(Entry {
-            id: "core/sys".into(),
+            id: SYSTEM_RESOURCE.into(),
             plugin: String::new(),
             title: "系统资源速览".into(),
             surfaces: vec![Surface::Launcher, Surface::Selection],
@@ -842,10 +842,23 @@ impl Registry {
                 });
             }
         }
+        // A legacy sys shortcut overrides only the exact launcher command.
+        // Keep this ahead of pin scoring and keep filesystem validation in execution.
+        if surface == Surface::Launcher && head.eq_ignore_ascii_case("sys")
+            && result.iter().any(|m| match &m.run {
+                Run::Shortcut(shortcut) => shortcut.keyword.eq_ignore_ascii_case("sys")
+                    && !shortcut.name.trim().is_empty()
+                    && core::supported_shortcut(Path::new(&shortcut.path)),
+                _ => false,
+            })
+        {
+            result.retain(|m| m.id != SYSTEM_RESOURCE || !matches!(&m.run, Run::System));
+        }
         result.sort_by_key(|m| std::cmp::Reverse(m.score));
         result
     }
 }
+pub(crate) const SYSTEM_RESOURCE: &str = "core/sys";
 pub(crate) const URL_INSPECT: &str = "example.url-inspect/inspect";
 
 fn read_manifest(path: &Path) -> Res<Manifest> {
@@ -1143,6 +1156,79 @@ mod tests {
         assert!(!selected.iter().any(|m| empty.iter().any(|n| m.id == n.id)));
         let launcher = r.query_input(Surface::Launcher, &HostInput::None, false);
         assert!(!launcher.iter().any(|m| m.id.starts_with("core/panel/")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn configured_sys_only_overrides_the_exact_launcher_command() {
+        let (root, _) = fixture();
+        let mut settings = Settings::default();
+        let command: crate::core::Shortcut = serde_json::from_str(
+            r#"{"Name":"自定义资源查看","Keyword":"SYS","Path":"fixture.EXE","Confirm":true}"#,
+        ).unwrap();
+        settings.shortcuts.push(command.clone());
+        let mut registry = Registry::load(&settings, &root, &root);
+        let id = format!("{SHORTCUTS}/sys");
+        let has_core = |matches: &[Match]| matches.iter().any(|m| m.id == SYSTEM_RESOURCE);
+        let mut pins = Pins::default();
+        pins.toggle(Surface::Launcher, SYSTEM_RESOURCE);
+        let core = registry.query(Surface::Launcher, "系统资源速览", false).into_iter()
+            .find(|m| m.id == SYSTEM_RESOURCE).unwrap();
+        assert!(pins.adjust(&core) > core.score);
+        for (query, tail) in [("sys", ""), (" SYS   sample args ", "sample args")] {
+            let mut matches = registry.query(Surface::Launcher, query, false);
+            matches.sort_by_key(|m| std::cmp::Reverse(pins.adjust(m)));
+            assert!(!has_core(&matches));
+            assert_eq!(matches[0].id, id);
+            assert_eq!(matches[0].input, tail);
+            assert!(matches!(&matches[0].run, Run::Shortcut(s) if s.confirm));
+        }
+        assert!(has_core(&registry.query(Surface::Launcher, "sy", false)));
+        assert!(has_core(&registry.query(Surface::Launcher, "系统资源速览", false)));
+        assert!(has_core(&registry.query(Surface::Selection, "", false)));
+        assert!(!has_core(&registry.query(Surface::Selection, "sys 文本", false)));
+        assert!(registry.query(Surface::Selection, "sys 文本", false).iter().any(|m| m.id == id));
+        assert!(!registry.query(Surface::Selection, "", false).iter().any(|m| m.id == id));
+
+        let external = manifest(r#"{
+            "ApiVersion":1,"Id":"core","Name":"Collision fixture","Version":"1",
+            "Actions":[{"Id":"sys","Title":"External sys","Surfaces":["Launcher"],
+                "Match":[{"Kind":"Keyword","Value":"sys"}],
+                "Run":{"Kind":"Process","Path":"fixture.exe"}}]
+        }"#).unwrap();
+        registry.entries.push(entry(&external.actions[0], &external.id, &root).unwrap());
+        let matches = registry.query(Surface::Launcher, "sys", false);
+        assert!(!matches.iter().any(|m| matches!(m.run, Run::System)));
+        assert!(matches.iter().any(|m| m.id == SYSTEM_RESOURCE && m.plugin == external.id));
+
+        let state = root.join("plugins-enabled.json");
+        std::fs::write(&state, registry.toggled_json(SHORTCUTS).unwrap()).unwrap();
+        let disabled = Registry::load(&settings, &root, &root);
+        let matches = disabled.query(Surface::Launcher, "sys tail", false);
+        assert!(has_core(&matches));
+        assert!(!matches.iter().any(|m| m.id == id));
+        std::fs::remove_file(state).unwrap();
+
+        for invalid in [
+            crate::core::Shortcut { path: "fixture.txt".into(), ..command.clone() },
+            crate::core::Shortcut { name: " ".into(), ..command.clone() },
+            crate::core::Shortcut { keyword: "sys key".into(), ..command.clone() },
+        ] {
+            *settings.shortcuts.last_mut().unwrap() = invalid;
+            let registry = Registry::load(&settings, &root, &root);
+            assert!(has_core(&registry.query(Surface::Launcher, "sys", false)));
+        }
+
+        // A regex on a different shortcut must not gain the legacy override.
+        *settings.shortcuts.last_mut().unwrap() = serde_json::from_str(
+            r#"{"Name":"另一指令","Keyword":"other","Path":"fixture.exe","Match":[{"Kind":"Regex","Value":"^sys$","Surfaces":["Launcher"]}]}"#,
+        ).unwrap();
+        let registry = Registry::load(&settings, &root, &root);
+        let matches = registry.query(Surface::Launcher, "sys", false);
+        assert!(has_core(&matches));
+        assert!(matches.iter().any(|m| m.id == format!("{SHORTCUTS}/other")));
+        assert!(registry.query(Surface::Launcher, "other", false).iter()
+            .any(|m| m.id == format!("{SHORTCUTS}/other")));
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -2060,6 +2060,26 @@ impl Panel {
             && msg(field, EM_GETSEL, 0, 0) == ((3 << 16) | 3)
     }
 
+    pub(crate) fn stage_sys_shortcut_create_fixture(&self) {
+        let editor = &self.editor;
+        let commands = Mode::ALL.iter().position(|mode| *mode == Mode::Commands).unwrap();
+        msg(editor.rail, LB_SETCURSEL, commands, 0);
+        msg(editor.h, WM_COMMAND, CAT_RAIL as usize | (ON_SEL as usize) << 16, editor.rail as isize);
+        msg(editor.add, BM_CLICK, 0, 0);
+    }
+
+    pub(crate) fn stage_sys_shortcut_save_fixture(&self, path: &str) {
+        put(self.editor.texts[0], "CI 自定义系统速览");
+        put(self.editor.texts[1], "SyS");
+        put(self.editor.texts[2], path);
+        msg(self.editor.save, BM_CLICK, 0, 0);
+    }
+
+    pub(crate) fn sys_shortcut_invalid_path_fixture(&self) -> bool {
+        self.editor.mode == Mode::Commands
+            && get(self.editor.err) == "请选择 .ps1、.exe、.cmd 或 .bat 文件。"
+    }
+
     pub(crate) fn stage_config_save_fixture(&self) {
         put(self.editor.texts[5], "zh-TW");
         msg(self.editor.save, BM_CLICK, 0, 0);

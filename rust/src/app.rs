@@ -1010,25 +1010,26 @@ unsafe extern "system" fn answer_url_smoke_dialog(owner: HWND, _: u32, _: usize,
     });
 }
 
-const OBJECT_PASTE_SMOKE_TIMER: usize = 929;
+const OWNED_ACTION_SMOKE_TIMER: usize = 929;
 
 #[derive(Clone, Copy)]
-struct ObjectPasteSmokeDialog {
+struct OwnedActionSmokeDialog {
+    title: &'static str,
     choice: i32,
     invalidate: bool,
     replied: bool,
 }
 
 thread_local! {
-    static OBJECT_PASTE_SMOKE: Cell<Option<ObjectPasteSmokeDialog>> = const { Cell::new(None) };
+    static OWNED_ACTION_SMOKE: Cell<Option<OwnedActionSmokeDialog>> = const { Cell::new(None) };
 }
 
-unsafe extern "system" fn answer_object_paste_dialog(owner: HWND, _: u32, _: usize, _: u32) {
-    OBJECT_PASTE_SMOKE.with(|state| {
+unsafe extern "system" fn answer_owned_smoke_dialog(owner: HWND, _: u32, _: usize, _: u32) {
+    OWNED_ACTION_SMOKE.with(|state| {
         let Some(mut fixture) = state.get().filter(|f| !f.replied) else { return; };
         let dialog = GetWindow(owner, GW_ENABLEDPOPUP);
         if dialog.is_null() || dialog == owner || GetWindow(dialog, GW_OWNER) != owner
-            || get(dialog) != "example.panel-paste"
+            || get(dialog) != fixture.title
         {
             return;
         }
@@ -1038,7 +1039,7 @@ unsafe extern "system" fn answer_object_paste_dialog(owner: HWND, _: u32, _: usi
             SendMessageW(owner, WM_ACTIVATEAPP, 0, 0);
         }
         fixture.replied = PostMessageW(dialog, WM_COMMAND, fixture.choice as usize, button as isize) != 0;
-        if fixture.replied { KillTimer(owner, OBJECT_PASTE_SMOKE_TIMER); }
+        if fixture.replied { KillTimer(owner, OWNED_ACTION_SMOKE_TIMER); }
         state.set(Some(fixture));
     });
 }
@@ -5439,6 +5440,123 @@ impl App {
         let _ = std::fs::remove_dir_all(root);
         ok
     }
+    fn exercise_sys_shortcut_precedence(&mut self) -> bool {
+        if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+            || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        {
+            return true;
+        }
+
+        let root = std::env::temp_dir().join(format!("QingDock-SysFixture-{}", std::process::id()));
+        if std::fs::create_dir(&root).is_err() { return false; }
+        let config = std::mem::replace(&mut self.config, root.join("config.json"));
+        let exe = std::mem::replace(&mut self.exe, root.clone());
+        let revision = self.config_revision.take();
+        let settings = std::mem::take(&mut self.settings);
+        let registry = std::mem::take(&mut self.registry);
+        let pins = std::mem::take(&mut self.pins);
+        let hotkeys = std::mem::take(&mut self.hotkeys);
+
+        let result = (|| -> Option<bool> {
+            self.settings.launcher_hotkey = "Ctrl+Alt+Shift+F20".into();
+            self.settings.selection_hotkey = "Ctrl+Alt+Shift+F21".into();
+            self.settings.mouse_side_button = "Off".into();
+            self.settings.auto_translate = false;
+            let initial = serde_json::to_string(&self.settings).ok()?;
+            std::fs::write(&self.config, &initial).ok()?;
+            self.config_revision = Some(ConfigRevision::File(initial.clone()));
+            // Valid path and extension for the existing confirmation route,
+            // but these bytes cannot start an executable even on a regression.
+            std::fs::write(root.join("fixture.exe"), b"not a Windows executable").ok()?;
+            self.refresh_registry();
+
+            let jobs = self.next;
+            self.graphical_settings().ok()?;
+            self.settings_panel.as_ref()?.stage_sys_shortcut_create_fixture();
+            self.process_settings_outcome();
+            self.settings_panel.as_ref()?.stage_sys_shortcut_save_fixture("fixture.txt");
+            self.process_settings_outcome();
+            let invalid = self.settings_panel.as_ref()?.sys_shortcut_invalid_path_fixture()
+                && std::fs::read_to_string(&self.config).ok()? == initial;
+            self.settings_panel.as_ref()?.stage_sys_shortcut_save_fixture("fixture.exe");
+            self.process_settings_outcome();
+            let saved = self.view == View::Home && self.settings_panel.is_none()
+                && Settings::parse(&std::fs::read_to_string(&self.config).ok()?).ok()?.shortcuts.iter()
+                    .any(|s| s.keyword == "SyS" && s.path == "fixture.exe" && s.confirm);
+            if !saved { return Some(false); }
+
+            self.pins.toggle(Surface::Launcher, plugins::SYSTEM_RESOURCE);
+            self.reveal_launcher();
+            let mut wake: MSG = unsafe { std::mem::zeroed() };
+            wake.hwnd = self.h;
+            wake.message = WM_NULL;
+            set(self.search, "");
+            self.dispatch_native_message(&wake);
+            let empty_home = self.items.iter().all(|(_, a)| matches!(a, Action::App(_)));
+            set(self.search, "SYS tail");
+            self.dispatch_native_message(&wake);
+            let overridden = matches!(self.items.get(self.selected_row().max(0) as usize),
+                Some((_, Action::Registered(m))) if m.input == "tail"
+                    && matches!(&m.run, Run::Shortcut(s) if s.keyword == "SyS" && s.confirm))
+                && self.items.iter().all(|(_, a)| !matches!(a, Action::Registered(m) if m.id == plugins::SYSTEM_RESOURCE));
+            if !overridden || unsafe { GetForegroundWindow() != self.h || GetFocus() != self.search } {
+                return Some(false);
+            }
+
+            OWNED_ACTION_SMOKE.set(Some(OwnedActionSmokeDialog {
+                title: "确认执行", choice: IDCANCEL, invalidate: false, replied: false,
+            }));
+            let timer = unsafe { SetTimer(self.h, OWNED_ACTION_SMOKE_TIMER, 25, Some(answer_owned_smoke_dialog)) };
+            if timer != 0 {
+                let enter = MSG { hwnd: self.search, message: WM_KEYDOWN, wParam: VK_RETURN as usize,
+                    ..unsafe { std::mem::zeroed() } };
+                self.dispatch_native_message(&enter);
+                unsafe { KillTimer(self.h, OWNED_ACTION_SMOKE_TIMER); }
+            }
+            let canceled = OWNED_ACTION_SMOKE.take().is_some_and(|f| f.replied)
+                && self.view == View::Home && self.busy.is_none() && self.next == jobs;
+
+            self.capture_done(Ok(String::new()));
+            let panel_core = self.items.iter().any(|(_, a)|
+                matches!(a, Action::Registered(m) if m.id == plugins::SYSTEM_RESOURCE));
+            self.capture_done(Ok("synthetic selection".into()));
+            let panel_text_filtered = self.items.iter().all(|(_, a)|
+                !matches!(a, Action::Registered(m) if m.id == plugins::SYSTEM_RESOURCE));
+
+            self.switch(View::Plugins);
+            let row = self.items.iter().position(|(_, a)| matches!(a, Action::PluginToggle(id) if id == plugins::SHORTCUTS))?;
+            self.select_row(row);
+            send(self.buttons[0], BM_CLICK, 0, 0);
+            self.dispatch_native_message(&wake);
+            send(self.nav[0], BM_CLICK, 0, 0);
+            self.dispatch_native_message(&wake);
+            set(self.search, "sys tail");
+            self.dispatch_native_message(&wake);
+            let restored = self.view == View::Home && !self.registry.enabled(plugins::SHORTCUTS)
+                && matches!(self.items.first(), Some((_, Action::Registered(m))) if m.id == plugins::SYSTEM_RESOURCE);
+
+            Self::record_smoke(format_args!(
+                "sys precedence: invalid_path_kept_config={invalid} settings_saved={saved} empty_home_recent_only={empty_home} selected_shortcut_even_with_core_pinned={overridden} enter_confirm_canceled_without_job={canceled} empty_panel_core={panel_core} text_panel_filtered={panel_text_filtered} disabled_restored_core={restored}"
+            ));
+            Some(invalid && saved && empty_home && overridden && canceled && panel_core && panel_text_filtered && restored)
+        })().unwrap_or(false);
+
+        self.hotkeys.clear(self.h);
+        self.hotkeys = hotkeys;
+        self.settings_panel = None;
+        self.config = config;
+        self.exe = exe;
+        self.config_revision = revision;
+        self.settings = settings;
+        self.registry = registry;
+        self.pins = pins;
+        set(self.search, "");
+        self.switch(View::Home);
+        let _ = std::fs::remove_dir_all(root);
+        result
+    }
+
     fn exercise_settings_theme_broadcast(&mut self) -> bool {
         if self.graphical_settings().is_err() { return false; }
         let mut message: MSG = unsafe { std::mem::zeroed() };
@@ -7696,11 +7814,11 @@ impl App {
         }
 
         fn reply(app: &mut App, choice: i32, invalidate: bool) -> Option<bool> {
-            OBJECT_PASTE_SMOKE.set(Some(ObjectPasteSmokeDialog { choice, invalidate, replied: false }));
-            let timer = unsafe { SetTimer(app.h, OBJECT_PASTE_SMOKE_TIMER, 20, Some(answer_object_paste_dialog)) };
+            OWNED_ACTION_SMOKE.set(Some(OwnedActionSmokeDialog { title: "example.panel-paste", choice, invalidate, replied: false }));
+            let timer = unsafe { SetTimer(app.h, OWNED_ACTION_SMOKE_TIMER, 20, Some(answer_owned_smoke_dialog)) };
             let accepted = timer != 0 && app.activate().is_ok();
-            unsafe { KillTimer(app.h, OBJECT_PASTE_SMOKE_TIMER); }
-            let answered = OBJECT_PASTE_SMOKE.take().is_some_and(|fixture| fixture.replied);
+            unsafe { KillTimer(app.h, OWNED_ACTION_SMOKE_TIMER); }
+            let answered = OWNED_ACTION_SMOKE.take().is_some_and(|fixture| fixture.replied);
             answered.then_some(accepted)
         }
 
@@ -8736,6 +8854,7 @@ impl App {
         Self::record_smoke(format_args!("settings={settings}"));
         let settings_theme = self.exercise_settings_theme_broadcast();
         let config_conflict = self.exercise_config_conflict();
+        let sys_precedence = self.exercise_sys_shortcut_precedence();
         let ai = self.exercise_ai_workflow();
         let recovery = ai && self.exercise_failed_ai_navigation();
         let reading_position = self.exercise_output_reading_position();
@@ -8743,7 +8862,7 @@ impl App {
         let command = self.exercise_command_workflow().unwrap_or(false);
         Self::record_smoke(format_args!("legacy: ai={ai}, recovery={recovery}, transcript={transcript}, command={command}"));
         let reopen = Self::exercise_reopen_workflow();
-        navigation && launcher && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && first_outside_click && async_paste && panel_object_paste && object_copy && basics && search_name && settings && settings_theme && config_conflict && ai && recovery && reading_position && transcript && command && reopen
+        navigation && launcher && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && first_outside_click && async_paste && panel_object_paste && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && ai && recovery && reading_position && transcript && command && reopen
     }
 }
 impl Drop for App {
