@@ -16,7 +16,7 @@ use crate::{
     network,
     pick_click::{Gesture as PickClick, RowKey},
     plugins::{self, Pins, Registry, Run, Surface},
-    selection_panel::{self, PanelSnapshot, PanelView, PickFocus, PickKey},
+    selection_panel::{self, LayoutRect, PanelLayoutInput, PanelSnapshot, PanelView, PickFocus, PickKey},
     app_icons, context, launcher_theme, result_layout::{ResultLayout, Results, TileDirection}, settings_ui, smoke,
     search::{SearchKey, SearchQuery},
 };
@@ -102,6 +102,7 @@ const PANEL_MANUAL_PASTE_HINT: &str = "可输入文字，或按 Ctrl+V 粘贴图
 // Bound in-memory conversation growth without silently discarding a transcript.
 const MAX_TRANSCRIPT_BEFORE_SEND: usize = 500_000;
 const SS_NOPREFIX_CODE: u32 = 0x0080;
+const SS_CENTERIMAGE_CODE: u32 = 0x0200;
 const SEARCH: u16 = 100;
 const LIST: u16 = 101;
 const RESULTS: u16 = 104;
@@ -644,6 +645,18 @@ impl Action {
             _ => false,
         }
     }
+
+    fn same_pick_candidate(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::App(a), Self::App(b)) => a == b,
+            (Self::Registered(a), Self::Registered(b)) => {
+                a.id == b.id && a.surface == b.surface && a.input_kind == b.input_kind && a.input == b.input
+            }
+            (Self::PluginToggle(a), Self::PluginToggle(b)) => a == b,
+            (Self::PluginIssues, Self::PluginIssues) => true,
+            _ => false,
+        }
+    }
 }
 enum RebuildSelection<'a> {
     First,
@@ -751,7 +764,7 @@ struct PasteTarget {
 }
 enum Worker {
     LocalFileRevealed(Res<()>),
-    ObjectCopied(Option<u64>, Res<()>),
+    ObjectCopied(Option<u64>, bool, Res<()>),
     ClipboardPaste(Option<LauncherClipboard>),
     Selected(u64, Option<(i32, i32)>, Res<Option<String>>),
     SelectedObject(u64, Option<(i32, i32)>, Box<HostInput>, usize),
@@ -841,6 +854,7 @@ struct App {
     icons: app_icons::IconCache,
     scroll_fixture_icons: bool,
     items_view: Option<View>,
+    items_pick_session: Option<u64>,
     grouped_arrow_navigation: bool,
     suppress_context_keyup: Option<SuppressedContextKeyup>,
     pick_click: PickClick,
@@ -871,6 +885,8 @@ struct App {
     main_placement: Option<WINDOWPLACEMENT>,
     panel_reanchor: bool,
     panel_trigger_anchor: Option<(i32, i32)>,
+    panel_anchor: Option<(i32, i32, bool)>,
+    pick_refresh_pending: Cell<Option<u64>>,
     panel_fallback_source: usize,
     panel_press_ticket: usize,
     panel_input_visible: bool,
@@ -1350,6 +1366,7 @@ impl App {
             icons: app_icons::IconCache::new(h),
             scroll_fixture_icons: false,
             items_view: None,
+            items_pick_session: None,
             grouped_arrow_navigation: false,
             suppress_context_keyup: None,
             pick_click: PickClick::default(),
@@ -1380,6 +1397,8 @@ impl App {
             main_placement: None,
             panel_reanchor: false,
             panel_trigger_anchor: None,
+            panel_anchor: None,
+            pick_refresh_pending: Cell::new(None),
             panel_fallback_source: 0,
             panel_press_ticket: 0,
             panel_input_visible: false,
@@ -1437,6 +1456,130 @@ impl App {
     fn status(&self, s: &str) {
         self.panel_paste_notice.set(None);
         set(self.status, s);
+        if self.view == View::Pick {
+            let want = !s.trim().is_empty();
+            let was = unsafe { IsWindowVisible(self.status) != 0 };
+            if want != was {
+                if self.pick_click.is_pressed() {
+                    // Defer height changes while a row is held so WM_SIZE cannot
+                    // shift coordinates or cancel the pending mouse release.
+                    self.pick_refresh_pending.set(Some(self.pick_session));
+                } else {
+                    show(self.status, want);
+                    if self.main_placement.is_some() {
+                        self.resize_pick_popup_inplace();
+                    }
+                }
+            }
+        }
+    }
+
+    fn flush_pending_pick_refresh(&mut self) {
+        let Some(session) = self.pick_refresh_pending.get() else {
+            return;
+        };
+        if self.view != View::Pick || self.pick_session != session {
+            self.pick_refresh_pending.set(None);
+            return;
+        }
+        if self.pick_click.is_pressed() {
+            return;
+        }
+        self.pick_refresh_pending.set(None);
+        if unsafe { IsWindowVisible(self.h) } != 0 {
+            self.refresh_pick();
+        }
+    }
+
+    fn pick_has_status(&self) -> bool {
+        !get(self.status).trim().is_empty()
+    }
+
+    fn pick_layout_input(&self, dpi: u32) -> PanelLayoutInput {
+        let has_hint = self.items.is_empty()
+            || (self.selection_error.is_some()
+                && !self.panel_input_visible
+                && self.selection_object.kind() == InputKind::None
+                && self.selection_input.trim().is_empty());
+        PanelLayoutInput {
+            dpi,
+            item_count: self.items.len(),
+            has_manual_edit: self.panel_input_visible,
+            has_translation: !self.translation.is_empty(),
+            has_hint,
+            has_status: self.pick_has_status(),
+        }
+    }
+
+    fn layout_pick(&self) {
+        unsafe {
+            let d = GetDpiForWindow(self.h).max(96);
+            let mut r: RECT = std::mem::zeroed();
+            GetClientRect(self.h, &mut r);
+            let w = r.right - r.left;
+            let h = r.bottom - r.top;
+            let input = self.pick_layout_input(d);
+            let layout = selection_panel::compute_layout(input, Some((w, h)));
+            let place = |hw, rect: LayoutRect| {
+                if rect.height > 0 {
+                    MoveWindow(hw, rect.x, rect.y, rect.width, rect.height, 1);
+                }
+            };
+            let place_optional = |hw, rect: LayoutRect, wanted: bool| {
+                if wanted && rect.height > 0 {
+                    show(hw, true);
+                    MoveWindow(hw, rect.x, rect.y, rect.width, rect.height, 1);
+                } else {
+                    show(hw, false);
+                }
+            };
+            place(self.title, layout.title);
+            place(self.more, layout.more);
+            place_optional(self.edit, layout.edit, input.has_manual_edit);
+            place_optional(self.text, layout.translation, input.has_translation);
+            place_optional(self.hint, layout.hint, input.has_hint);
+            place_optional(self.list, layout.list, input.item_count > 0);
+            place(self.nav[0], layout.back);
+            place(self.nav[1], layout.manual);
+            place(self.buttons[1], layout.copy);
+            place(self.buttons[3], layout.cancel);
+            place(self.buttons[5], layout.pin);
+            place_optional(self.status, layout.status, input.has_status);
+            launcher_theme::search_frame(RECT { left: 0, top: 0, right: 0, bottom: 0 }, self.edit);
+            launcher_theme::invalidate(self.h);
+        }
+    }
+
+    fn resize_pick_popup_inplace(&self) {
+        if self.view != View::Pick || self.main_placement.is_none() {
+            return;
+        }
+        unsafe {
+            let mut current: RECT = std::mem::zeroed();
+            if GetWindowRect(self.h, &mut current) == 0 {
+                return;
+            }
+            let (ax, ay, cursor) = self.panel_anchor.unwrap_or((current.left, current.top, false));
+            let mut point = POINT { x: ax, y: ay };
+            let work = monitor_work(MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST));
+            if cursor {
+                point.x = point.x.saturating_add(12);
+                point.y = point.y.saturating_add(14);
+            }
+            let dpi = GetDpiForWindow(self.h).max(96);
+            let layout = selection_panel::compute_layout(self.pick_layout_input(dpi), None);
+            let wanted = RECT {
+                left: point.x,
+                top: point.y,
+                right: point.x.saturating_add(layout.window_width),
+                bottom: point.y.saturating_add(layout.window_height),
+            };
+            let (x, y, w, h) = fit_rect(wanted, work);
+            if (x, y, x + w, y + h) != (current.left, current.top, current.right, current.bottom) {
+                SetWindowPos(self.h, null_mut(), x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED);
+            }
+        }
+        self.layout_pick();
     }
 
     fn clear_panel_paste_notice(&self) {
@@ -1492,7 +1635,7 @@ impl App {
                     }
                     self.font = font;
                 }
-                let row = (34 * d / 96).max(1);
+                let row = (selection_panel::PANEL_ROW_HEIGHT_DIP as u32 * d / 96).max(1);
                 send(self.list, LB_SETITEMHEIGHT, 0, row as isize);
                 self.dpi = d;
             }
@@ -1507,41 +1650,7 @@ impl App {
                 MoveWindow(hw, gutter, px(y), width, px(hgt), 1);
             };
             if self.view == View::Pick {
-                let content = self.panel_input_visible;
-                let translated = !self.translation.is_empty();
-                let rows = self.items.len().clamp(1, 6) as i32;
-                let tools = px(70).min(width / 4);
-                MoveWindow(self.title, gutter, px(12), width - tools - px(6), px(28), 1);
-                MoveWindow(self.more, w - gutter - tools, px(7), tools, px(30), 1);
-                let mut top = 45;
-                if content {
-                    mv(self.edit, top, 39);
-                    top += 46;
-                }
-                if translated {
-                    mv(self.text, top, 61);
-                    top += 68;
-                }
-                mv(self.hint, top, 34);
-                if self.selection_error.is_some() && !self.items.is_empty() {
-                    top += 34;
-                }
-                let list_height = (h - px(top + 64)).max(1).min(px(rows * 34) + 1);
-                MoveWindow(self.list, gutter, px(top), width, list_height, 1);
-                let bar = (h - px(60)).max(px(top));
-                let back = px(83).min(width / 3);
-                let side = px(76).min(width / 4);
-                MoveWindow(self.nav[0], gutter, bar, back, px(27), 1);
-                MoveWindow(self.buttons[1], gutter + back + px(6), bar, side, px(27), 1);
-                let right = w - gutter - side;
-                let manual_left = gutter + back + px(6);
-                let manual_width = (right - manual_left - px(6)).clamp(1, px(84));
-                MoveWindow(self.nav[1], manual_left, bar, manual_width, px(27), 1);
-                MoveWindow(self.buttons[3], right, bar, side, px(27), 1);
-                MoveWindow(self.buttons[5], right, bar, side, px(27), 1);
-                MoveWindow(self.status, gutter, h - px(23), width, px(20), 1);
-                launcher_theme::search_frame(RECT { left: 0, top: 0, right: 0, bottom: 0 }, self.edit);
-                launcher_theme::invalidate(self.h);
+                self.layout_pick();
                 return;
             }
             if self.view == View::Home {
@@ -1756,6 +1865,9 @@ impl App {
     fn clear_pick_window_state(&mut self) {
         self.stop_pick_watch();
         self.set_pick_passive(false);
+        self.panel_anchor = None;
+        self.pick_refresh_pending.set(None);
+        self.invalidate_pick_click();
         unsafe {
             SetWindowPos(self.h, HWND_NOTOPMOST, 0, 0, 0, 0,
                 SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
@@ -1797,28 +1909,30 @@ impl App {
                 SetWindowLongW(self.h, GWL_STYLE, ((style & !WS_OVERLAPPEDWINDOW) | WS_POPUP | WS_BORDER) as i32);
             }
             let cursor = if reanchor {
-                if let Some((x, y)) = self.panel_trigger_anchor.take() {
+                let has_cursor = if let Some((x, y)) = self.panel_trigger_anchor.take() {
                     point = POINT { x, y };
                     true
                 } else {
                     GetCursorPos(&mut point) != 0
-                }
-            } else { false };
+                };
+                self.panel_anchor = Some((point.x, point.y, has_cursor));
+                has_cursor
+            } else if let Some((x, y, has_cursor)) = self.panel_anchor {
+                point = POINT { x, y };
+                has_cursor
+            } else {
+                false
+            };
             let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
             let work = monitor_work(monitor);
             if cursor {
                 point.x = point.x.saturating_add(12);
                 point.y = point.y.saturating_add(14);
             }
-            let dpi = GetDpiForWindow(self.h).max(96) as i32;
-            let width = 336 * dpi / 96;
-            let rows = self.items.len().clamp(1, 6) as i32;
-            let height = (111 + rows * 34
-                + if self.selection_error.is_some() && !self.items.is_empty() { 34 } else { 0 }
-                + if self.panel_input_visible { 46 } else { 0 }
-                + if self.translation.is_empty() { 0 } else { 68 }) * dpi / 96;
+            let dpi = GetDpiForWindow(self.h).max(96);
+            let layout = selection_panel::compute_layout(self.pick_layout_input(dpi), None);
             let wanted = RECT { left: point.x, top: point.y,
-                right: point.x.saturating_add(width), bottom: point.y.saturating_add(height) };
+                right: point.x.saturating_add(layout.window_width), bottom: point.y.saturating_add(layout.window_height) };
             let (x, y, w, h) = fit_rect(wanted, work);
             if entering || (x, y, x + w, y + h) != (current.left, current.top, current.right, current.bottom) {
                 SetWindowPos(self.h, null_mut(), x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED);
@@ -1920,6 +2034,7 @@ impl App {
         if !self.panel_input_visible {
             // Manual entry is a new explicit input, not a preview of
             // the captured payload. Do not put captured text in Edit.
+            self.invalidate_pick_click();
             set(self.edit, "");
             self.panel_input_visible = true;
             self.selection_error = None;
@@ -1936,14 +2051,23 @@ impl App {
 
     fn refresh_pick(&mut self) {
         self.sync_pick_paste_edit();
+        if self.view == View::Pick && self.pick_click.is_pressed() {
+            // Keep displayed controls and geometry stable while a row press is held;
+            // real candidate changes already invalidated pick_click before reaching here.
+            self.pick_refresh_pending.set(Some(self.pick_session));
+            return;
+        }
+        self.pick_refresh_pending.set(None);
         let view = self.pick_view();
         show(self.edit, view.show_manual_edit);
+        show(self.text, !self.translation.is_empty());
         show(self.nav[1], view.show_manual_button);
         show(self.list, view.show_list);
         show(self.hint, view.show_hint);
         show(self.buttons[1], view.show_copy_button);
         show(self.buttons[3], view.show_cancel_button);
         show(self.buttons[5], view.show_pin_button);
+        show(self.status, self.pick_has_status());
         set(self.hint, view.hint_text());
         set(self.title, &view.title);
         self.panel_size();
@@ -1985,6 +2109,10 @@ impl App {
             self.paste_target = None;
             self.invalidate_pick_click();
             if self.view == View::Pick { self.invalidate_pick_session(); }
+            if v == View::Pick {
+                self.panel_paste_notice.set(None);
+                set(self.status, "");
+            }
         }
         self.grouped_arrow_navigation = false;
         self.suppress_context_keyup = None;
@@ -2017,6 +2145,20 @@ impl App {
         if !matches!(view, View::Home | View::Pick) {
             launcher_theme::search_frame(RECT { left: 0, top: 0, right: 0, bottom: 0 }, self.search);
         }
+        launcher_theme::primary_static(if view == View::Pick { self.title } else { null_mut() });
+        unsafe {
+            for hw in [self.title, self.hint, self.status] {
+                let current = GetWindowLongW(hw, GWL_STYLE) as u32;
+                let requested = if view == View::Pick {
+                    current | SS_CENTERIMAGE_CODE
+                } else {
+                    current & !SS_CENTERIMAGE_CODE
+                };
+                if requested != current {
+                    SetWindowLongW(hw, GWL_STYLE, requested as i32);
+                }
+            }
+        }
         launcher_theme::enable(self.h, matches!(view, View::Home | View::Pick | View::Settings | View::Plugins), self.settings.ui_theme);
         set(self.more, match view { View::Home => "轻坞 ▾", View::Pick => "更多", _ => "更多  ⋯" });
         set(self.nav[0], if view == View::Plugins && self.settings_panel.is_some() { "‹ 返回设置" } else { "‹ 返回搜索" });
@@ -2033,7 +2175,7 @@ impl App {
         }
         let action_view = !matches!(view, View::Home | View::Settings);
         show(self.hint, view != View::Settings);
-        show(self.status, view != View::Settings);
+        show(self.status, view != View::Settings && (view != View::Pick || self.pick_has_status()));
         show(self.buttons[0], action_view);
         show(self.search, view == View::Home);
         show(self.edit, view == View::Answer || view == View::Pick && self.panel_input_visible);
@@ -2070,6 +2212,7 @@ impl App {
                 set(self.edit, &if self.panel_input_visible { lines(&self.selection_input) } else { String::new() });
                 set(self.text, &lines(&self.translation));
                 set(self.buttons[1], "复制");
+                set(self.buttons[5], "固定");
                 show(self.buttons[0], false);
                 show(self.buttons[2], false);
                 self.rebuild();
@@ -2226,7 +2369,6 @@ impl App {
             send(self.text, EM_LINESCROLL, 0, first_line - now);
         }
         if self.view == View::Pick {
-            show(self.text, !self.translation.is_empty());
             self.refresh_pick();
         }
     }
@@ -2234,9 +2376,6 @@ impl App {
         self.rebuild_with_selection(RebuildSelection::First);
     }
     fn rebuild_with_selection(&mut self, selection: RebuildSelection<'_>) {
-        if self.view == View::Pick || self.items_view == Some(View::Pick) {
-            self.invalidate_pick_click();
-        }
         let mut rows: Vec<(i32, Item)> = vec![];
         if self.view == View::Plugins {
             let issues = self.registry.errors.len();
@@ -2343,6 +2482,14 @@ impl App {
             _ => 80,
         };
         let next: Vec<Item> = rows.into_iter().take(limit).map(|x| x.1).collect();
+        let same_pick_items = self.view == View::Pick
+            && self.items_view == Some(View::Pick)
+            && self.items_pick_session == Some(self.pick_session)
+            && self.items.len() == next.len()
+            && self.items.iter().zip(&next).all(|(a, b)| a.0 == b.0 && a.1.same_pick_candidate(&b.1));
+        if (self.view == View::Pick || self.items_view == Some(View::Pick)) && !same_pick_items {
+            self.invalidate_pick_click();
+        }
         let (selected, removed) = match selection {
             RebuildSelection::First => (Some(0), false),
             RebuildSelection::Restore(previous) => {
@@ -2351,7 +2498,9 @@ impl App {
             }
         };
         // Preserve native scroll and selection when neither the labels nor targets changed.
-        let same_labels = self.items_view == Some(self.view) && self.items.len() == next.len()
+        let same_labels = self.items_view == Some(self.view)
+            && (self.view != View::Pick || self.items_pick_session == Some(self.pick_session))
+            && self.items.len() == next.len()
             && self.items.iter().zip(&next).all(|(a, b)| a.0 == b.0 && a.1.same_target(&b.1));
         // The highlighted row and the viewport can diverge after a mouse scroll.
         let anchor = if !same_labels && self.view == View::Home && self.items_view == Some(View::Home)
@@ -2367,6 +2516,7 @@ impl App {
             None
         };
         self.items_view = Some(self.view);
+        self.items_pick_session = (self.view == View::Pick).then_some(self.pick_session);
         self.items = next;
         if same_labels {
             if self.view == View::Home {
@@ -2567,6 +2717,9 @@ impl App {
             Some(LauncherClipboard::Object(input, _))
                 if matches!(input.kind(), InputKind::Image | InputKind::FileList) =>
             {
+                self.pick_session = self.pick_session.wrapping_add(1);
+                self.pick_refresh_pending.set(None);
+                self.invalidate_pick_click();
                 self.panel_input_visible = false;
                 self.selection_input.clear();
                 self.selection_error = None;
@@ -2969,6 +3122,7 @@ impl App {
     fn refresh_registry(&mut self) {
         self.catalog_revision = self.catalog_revision.wrapping_add(1);
         INPUT_EPOCH.with(InputEpoch::invalidate);
+        self.invalidate_pick_click();
         let user = self.config.parent().unwrap_or(&self.exe);
         self.registry = Registry::load(&self.settings, &self.exe, user);
         if !self.registry.errors.is_empty() {
@@ -3262,6 +3416,8 @@ impl App {
         self.queued_translation = None;
         self.pick_session = self.pick_session.wrapping_add(1);
         self.pick_origin = None;
+        self.pick_refresh_pending.set(None);
+        self.invalidate_pick_click();
     }
 
     fn dismiss(&mut self) {
@@ -3270,7 +3426,6 @@ impl App {
         self.discard_selection_read();
         self.finish_side_test(SIDE_TEST_CANCELED);
         self.paste_target = None;
-        self.invalidate_pick_click();
         self.invalidate_pick_session();
         self.grouped_arrow_navigation = false;
         self.suppress_context_keyup = None;
@@ -3466,10 +3621,11 @@ impl App {
         };
         self.selection_input = text;
         self.selection_error = error;
+        self.panel_paste_notice.set(None);
+        set(self.status, "");
         self.render();
         self.reveal();
         if passive && unsafe { IsWindowVisible(self.h) } == 0 { return; }
-        self.status(if self.selection_input.trim().is_empty() { "" } else { "已读取选区。" });
         self.queued_translation = INPUT_EPOCH.with(|epoch| epoch.automatic_translation(
             self.registry.enabled(plugins::ANYWHERE) && self.settings.auto_translate,
             &self.selection_input,
@@ -3487,6 +3643,7 @@ impl App {
             return;
         }
         INPUT_EPOCH.with(InputEpoch::invalidate);
+        self.invalidate_pick_click();
         self.selection_error = None;
         self.selection_input = v;
         self.selection_object = HostInput::None;
@@ -3928,12 +4085,13 @@ impl App {
                 let value = kind.text(object)?;
                 if self.object_copy_busy { return Err("上一次复制尚未完成。".into()); }
                 let sequence = host_clipboard::launcher_clipboard_sequence();
-                let return_session = (self.view == View::Pick && self.pick_origin.is_some()).then_some(self.pick_session);
+                let source_session = (self.view == View::Pick).then_some(self.pick_session);
+                let return_on_ok = self.view == View::Pick && self.pick_origin.is_some();
                 // Clipboard ownership changes can notify the previous owner;
                 // do not wait for that other application's window on the UI thread.
                 let bridge = self.bridge.clone();
                 thread::Builder::new().name("qingdock-copy-object".into()).spawn(move || {
-                    bridge.send(Worker::ObjectCopied(return_session, native::copy_if_unchanged(bridge.hwnd as HWND, &value, sequence)));
+                    bridge.send(Worker::ObjectCopied(source_session, return_on_ok, native::copy_if_unchanged(bridge.hwnd as HWND, &value, sequence)));
                 }).map_err(|_| "无法开始复制对象。")?;
                 self.object_copy_busy = true;
                 self.status("正在复制…");
@@ -4149,12 +4307,18 @@ impl App {
                         }
                     }
                 }
-                Worker::ObjectCopied(return_session, result) => {
+                Worker::ObjectCopied(source_session, return_on_ok, result) => {
                     self.object_copy_busy = false;
-                    if matches!(self.view, View::Home | View::Pick) {
+                    let matches_surface = match source_session {
+                        Some(session) => self.view == View::Pick && self.pick_session == session,
+                        None => self.view == View::Home,
+                    };
+                    if matches_surface {
                         match result {
-                            Ok(()) if return_session == Some(self.pick_session) && self.view == View::Pick
-                                && self.pick_origin.is_some() && unsafe { GetForegroundWindow() == self.h } =>
+                            Ok(()) if return_on_ok && self.view == View::Pick
+                                && !self.pick_click.is_pressed()
+                                && self.pick_origin.is_some()
+                                && unsafe { GetForegroundWindow() == self.h } =>
                             {
                                 self.status("已复制到剪贴板。");
                                 self.dismiss_and_return();
@@ -4220,9 +4384,10 @@ impl App {
                     }
                     self.flush_output();
                     let j = self.busy.take().unwrap();
-                    show(self.buttons[3], false);
                     if self.view == View::Pick {
                         self.refresh_pick();
+                    } else {
+                        show(self.buttons[3], false);
                     }
                     if j.is_stale() {
                         if j.automatic.is_some() && self.view == View::Pick
@@ -4535,6 +4700,7 @@ impl App {
                     height,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
+                if self.view == View::Pick { self.invalidate_pick_click(); }
                 self.layout();
             },
             Event::Work => self.workers(),
@@ -4893,7 +5059,7 @@ impl App {
         if raw >> 16 != 0 { return None; }
         let index = (raw & 0xffff) as usize;
         if index >= self.items.len() || !self.row_bounds(index).is_some_and(contains) { return None; }
-        Some(RowKey { generation: self.pick_generation, index })
+        Some(RowKey { session: self.pick_session, generation: self.pick_generation, index })
     }
 
     fn filter_pick_click(&mut self, message: &MSG) -> Option<RowKey> {
@@ -5005,12 +5171,16 @@ impl App {
             }
         }
         if let Some(row) = click {
-            if !self.quit && self.view == View::Pick && row.generation == self.pick_generation
+            if !self.quit && self.view == View::Pick
+                && row.session == self.pick_session && row.generation == self.pick_generation
                 && row.index < self.items.len() && unsafe { IsWindowVisible(self.h) != 0 }
             {
                 self.select_row(row.index);
                 if let Err(error) = self.activate() { self.status(&error); }
             }
+        }
+        if !self.quit {
+            self.flush_pending_pick_refresh();
         }
     }
 
@@ -5873,6 +6043,13 @@ impl App {
     fn exercise_panel_mouse_actions(&mut self) -> bool {
         let Ok(files) = HostInput::files(vec![PathBuf::from(r"C:\QingDock-fixture\notes.txt")])
             else { return false; };
+        let rect_of = |hw| unsafe {
+            let mut r: RECT = std::mem::zeroed();
+            (GetWindowRect(hw, &mut r) != 0).then_some((r.left, r.top, r.right, r.bottom))
+        };
+        let mut drain_msg: MSG = unsafe { std::mem::zeroed() };
+        drain_msg.hwnd = self.h;
+        drain_msg.message = WM_NULL;
         self.switch(View::Home);
         self.reveal();
         self.capture_done_object(files.clone());
@@ -5889,9 +6066,204 @@ impl App {
         self.send_pick_mouse_fixture(WM_LBUTTONDOWN, hit, 2300);
         self.send_pick_mouse_fixture(WM_LBUTTONUP, hit, 2310);
         let single = self.view == View::Log && get(self.text).contains("notes.txt");
+
+        // Stale ObjectCopied (both Ok and Err) from an earlier Pick session must
+        // never pollute status, trigger resize, or disturb a live row press.
+        self.capture_done_object(files.clone());
+        let stale_session = self.pick_session;
+        self.capture_done_object(files.clone());
+        self.pump_paste_test(100, |_| true);
+        let Some(first) = self.row_bounds(0) else { return false; };
+        let hit = (first.left + 15, (first.top + first.bottom) / 2);
+        let before_frame = rect_of(self.h);
+        self.send_pick_mouse_fixture(WM_LBUTTONDOWN, hit, 3000);
+        self.bridge.send(Worker::ObjectCopied(Some(stale_session), true, Ok(())));
+        self.bridge.send(Worker::ObjectCopied(Some(stale_session), false, Err("旧会话复制失败".into())));
+        self.workers();
+        self.dispatch_native_message(&drain_msg);
+        let stale_ignored_while_down = self.view == View::Pick
+            && self.pick_session != stale_session
+            && get(self.status).is_empty()
+            && unsafe { IsWindowVisible(self.status) == 0 }
+            && rect_of(self.h) == before_frame
+            && self.pick_click.is_pressed();
+        self.send_pick_mouse_fixture(WM_LBUTTONUP, hit, 3010);
+        let stale_copy_isolated = stale_ignored_while_down
+            && self.view == View::Log && get(self.text).contains("notes.txt");
+
+        // Same-session async ObjectCopied followed by real same-candidate IndexReady
+        // and output refresh between WM_LBUTTONDOWN and WM_LBUTTONUP must keep
+        // displayed state/frame/foreground stable and still activate Row 0 once.
+        let saved_apps_all = std::mem::take(&mut self.apps);
+        let bg_index = || vec![IndexedApp {
+            label: "后台索引应用".into(),
+            path: PathBuf::from(r"C:\QingDock-fixture\bg-index.lnk"),
+            search: SearchKey::new("后台索引应用"),
+        }];
+        self.capture_done_object(files.clone());
+        self.pump_paste_test(100, |_| true);
+        let current_session = self.pick_session;
+        let Some(first) = self.row_bounds(0) else { self.apps = saved_apps_all; return false; };
+        let hit = (first.left + 15, (first.top + first.bottom) / 2);
+        let before_frame = rect_of(self.h);
+        let before_fg = unsafe { GetForegroundWindow() };
+        let before_gen = self.pick_generation;
+        self.send_pick_mouse_fixture(WM_LBUTTONDOWN, hit, 3800);
+        self.bridge.send(Worker::ObjectCopied(Some(current_session), true, Ok(())));
+        self.bridge.send(Worker::IndexReady(self.index_gen, bg_index()));
+        self.workers();
+        self.update_output();
+        self.dispatch_native_message(&drain_msg);
+        let stable_while_down = self.view == View::Pick
+            && rect_of(self.h) == before_frame
+            && unsafe { GetForegroundWindow() == before_fg && IsWindowVisible(self.status) == 0 }
+            && self.pick_generation == before_gen
+            && self.pick_click.is_pressed()
+            && self.pick_refresh_pending.get() == Some(current_session);
+        self.send_pick_mouse_fixture(WM_LBUTTONUP, hit, 3810);
+        let mid_press_activates_once = stable_while_down
+            && self.view == View::Log && get(self.text).contains("notes.txt")
+            && self.pick_refresh_pending.get().is_none();
+
+        // If a real IndexReady actually changes Pick candidates while a row is held,
+        // pick_click must be invalidated so releasing never fires a stale action.
+        let saved_history = std::mem::take(&mut self.app_history);
+        self.apps.clear();
+        let stale_path = PathBuf::from(r"C:\QingDock-fixture\stale-app.lnk");
+        self.apps.push(IndexedApp {
+            label: "即将移除的面板应用".into(),
+            path: stale_path.clone(),
+            search: SearchKey::new("即将移除的面板应用"),
+        });
+        AppHistory::toggle(&mut self.app_history.panel, stale_path.clone());
+        self.capture_done(Ok(String::new()));
+        self.pump_paste_test(100, |_| true);
+        let changed_candidate_cancels_press = if let Some(idx) = self.items.iter().position(|(_, a)| matches!(a, Action::App(p) if *p == stale_path)) {
+            if let Some(row) = self.row_bounds(idx) {
+                let target_hit = (row.left + 15, (row.top + row.bottom) / 2);
+                let down_gen = self.pick_generation;
+                self.send_pick_mouse_fixture(WM_LBUTTONDOWN, target_hit, 4200);
+                let armed = self.pick_click.is_pressed();
+                self.bridge.send(Worker::IndexReady(self.index_gen, vec![]));
+                self.workers();
+                self.dispatch_native_message(&drain_msg);
+                let canceled = armed && !self.pick_click.is_pressed() && self.pick_generation != down_gen;
+                self.send_pick_mouse_fixture(WM_LBUTTONUP, target_hit, 4210);
+                canceled && self.view == View::Pick
+            } else { false }
+        } else { false };
+        self.app_history = saved_history;
+
+        // If the press is canceled instead of activating, the deferred refresh
+        // flushes for the same session once the button is released.
+        self.capture_done_object(files);
+        self.pump_paste_test(100, |_| true);
+        let current_session = self.pick_session;
+        let Some(first) = self.row_bounds(0) else { self.apps = saved_apps_all; return false; };
+        let hit = (first.left + 15, (first.top + first.bottom) / 2);
+        let before_h = rect_of(self.h).map_or(0, |(_, t, _, b)| b - t);
+        self.send_pick_mouse_fixture(WM_LBUTTONDOWN, hit, 4600);
+        self.bridge.send(Worker::ObjectCopied(Some(current_session), false, Err("剪贴板被占用".into())));
+        self.bridge.send(Worker::IndexReady(self.index_gen, bg_index()));
+        self.workers();
+        self.dispatch_native_message(&drain_msg);
+        let deferred_while_down = rect_of(self.h).map_or(0, |(_, t, _, b)| b - t) == before_h
+            && unsafe { IsWindowVisible(self.status) == 0 }
+            && self.pick_refresh_pending.get() == Some(current_session);
+        self.send_pick_mouse_fixture(WM_MOUSEMOVE, (hit.0 + 70, hit.1), 4610);
+        self.send_pick_mouse_fixture(WM_LBUTTONUP, (hit.0 + 70, hit.1), 4620);
+        let after_h = rect_of(self.h).map_or(0, |(_, t, _, b)| b - t);
+        let canceled_flushes = deferred_while_down
+            && self.view == View::Pick
+            && get(self.status) == "剪贴板被占用"
+            && unsafe { IsWindowVisible(self.status) != 0 }
+            && after_h > before_h
+            && self.pick_refresh_pending.get().is_none();
+
+        self.apps = saved_apps_all;
+
+        // Replacing Pick session A with distinct synthetic files B that produce
+        // identical menu rows/order before mouse-up must cancel the held press:
+        // old mouse-up causes zero action/consent/send with foreground & anchor
+        // preserved, and a fresh click executes B once and never A.
+        let Ok(files_a) = HostInput::files(vec![PathBuf::from(r"C:\QingDock-fixture\session-a.txt")])
+            else { return false; };
+        let Ok(files_b) = HostInput::files(vec![PathBuf::from(r"C:\QingDock-fixture\session-b.txt")])
+            else { return false; };
+        let anchor = unsafe { monitor_work(MonitorFromWindow(self.h, MONITOR_DEFAULTTONEAREST)) }
+            .map_or((120, 120), |w| (w.left + 120, w.top + 120));
+        self.log.clear();
+        let launches_before = self.url_smoke_launches;
+        self.finish_capture(Ok(None), files_a, Some(anchor), 0, None);
+        self.pump_paste_test(100, |_| true);
+        let items_a = self.items.clone();
+        let row0_is_files = items_a.first().is_some_and(|(_, a)| {
+            matches!(a, Action::Registered(m) if matches!(m.run, Run::ObjectDetails))
+        });
+        let Some(first) = self.row_bounds(0) else { return false; };
+        let hit = (first.left + 15, (first.top + first.bottom) / 2);
+        let session_a = self.pick_session;
+        let gen_a = self.pick_generation;
+        let frame_a = rect_of(self.h);
+        let fg_a = unsafe { GetForegroundWindow() };
+        let Some(origin_a) = PickOrigin::read(fg_a) else { return false; };
+        self.send_pick_mouse_fixture(WM_LBUTTONDOWN, hit, 5600);
+        let armed_a = self.pick_click.is_pressed();
+        let request_b = 9001u64;
+        self.selection_read = Some(SelectionRead {
+            request: request_b,
+            origin: origin_a,
+            passive: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        self.bridge.send(Worker::SelectedObject(request_b, Some(anchor), Box::new(files_b), 0));
+        self.workers();
+        self.dispatch_native_message(&drain_msg);
+        let same_rows = self.items.len() == items_a.len()
+            && self.items.iter().zip(&items_a).all(|(b, a)| b.0 == a.0 && b.1.same_pick_candidate(&a.1));
+        let replaced_canceled = row0_is_files
+            && armed_a
+            && same_rows
+            && self.pick_session != session_a
+            && self.pick_generation != gen_a
+            && !self.pick_click.is_pressed()
+            && self.pick_refresh_pending.get().is_none()
+            && self.panel_anchor == Some((anchor.0, anchor.1, true))
+            && rect_of(self.h) == frame_a
+            && unsafe { GetForegroundWindow() == fg_a };
+        self.send_pick_mouse_fixture(WM_LBUTTONUP, hit, 5610);
+        let stale_up_noop = replaced_canceled
+            && self.view == View::Pick
+            && self.log.is_empty()
+            && self.busy.is_none()
+            && self.url_consent.is_none()
+            && self.url_check.is_none()
+            && self.url_smoke_launches == launches_before
+            && !self.object_copy_busy
+            && !self.local_reveal_busy
+            && self.panel_anchor == Some((anchor.0, anchor.1, true))
+            && rect_of(self.h) == frame_a
+            && unsafe { GetForegroundWindow() == fg_a };
+        self.send_pick_mouse_fixture(WM_LBUTTONDOWN, hit, 5650);
+        self.send_pick_mouse_fixture(WM_LBUTTONUP, hit, 5660);
+        let log_text = get(self.text);
+        let session_replace_blocks_stale_up = stale_up_noop
+            && self.view == View::Log
+            && self.log == r"C:\QingDock-fixture\session-b.txt"
+            && log_text == r"C:\QingDock-fixture\session-b.txt"
+            && !log_text.contains("session-a.txt")
+            && self.busy.is_none()
+            && self.url_consent.is_none()
+            && self.url_check.is_none()
+            && self.url_smoke_launches == launches_before
+            && !self.object_copy_busy
+            && !self.local_reveal_busy;
+
         self.switch(View::Home);
-        Self::record_smoke(format_args!("mouse actions: drag_ignored={drag_ignored}, off_row_ignored={off_row_ignored}, single_click={single}"));
-        drag_ignored && off_row_ignored && single
+        Self::record_smoke(format_args!(
+            "mouse actions: drag_ignored={drag_ignored}, off_row_ignored={off_row_ignored}, single_click={single}, stale_copy_isolated={stale_copy_isolated}, mid_press_activates_once={mid_press_activates_once}, changed_candidate_cancels={changed_candidate_cancels_press}, canceled_flushes={canceled_flushes}, session_replace_blocks_stale_up={session_replace_blocks_stale_up}"
+        ));
+        drag_ignored && off_row_ignored && single && stale_copy_isolated && mid_press_activates_once && changed_candidate_cancels_press && canceled_flushes && session_replace_blocks_stale_up
     }
 
     fn exercise_plugin_management(&mut self) -> bool {
@@ -6244,6 +6616,80 @@ impl App {
             (GetWindowRect(h, &mut r) != 0).then_some((r.left, r.top, r.right, r.bottom))
         };
         let width = |h| frame(h).map_or(0, |(left, _, right, _)| right - left);
+        let height = |h| frame(h).map_or(0, |(_, top, _, bottom)| bottom - top);
+        let panel_geometry_ok = |app: &App| unsafe {
+            let rect_of = |hw: HWND| {
+                let mut r: RECT = std::mem::zeroed();
+                (GetWindowRect(hw, &mut r) != 0).then_some(r)
+            };
+            let inside = |outer: RECT, inner: RECT| {
+                inner.right > inner.left
+                    && inner.bottom > inner.top
+                    && inner.left >= outer.left
+                    && inner.right <= outer.right
+                    && inner.top >= outer.top
+                    && inner.bottom <= outer.bottom
+            };
+            let Some(window) = rect_of(app.h) else { return false; };
+            let (Some(title), Some(more)) = (rect_of(app.title), rect_of(app.more)) else { return false; };
+            if IsWindowVisible(app.title) == 0 || IsWindowVisible(app.more) == 0
+                || !inside(window, title) || !inside(window, more)
+                || title.right > more.left || title.top != more.top || title.bottom != more.bottom
+            {
+                return false;
+            }
+            let mut cursor = title.bottom;
+            for hw in [app.edit, app.text, app.hint, app.list] {
+                if IsWindowVisible(hw) != 0 {
+                    let Some(r) = rect_of(hw) else { return false; };
+                    if !inside(window, r) || cursor > r.top { return false; }
+                    cursor = r.bottom;
+                }
+            }
+            let Some(back) = rect_of(app.nav[0]) else { return false; };
+            if IsWindowVisible(app.nav[0]) == 0 || !inside(window, back) || cursor > back.top {
+                return false;
+            }
+            let mut manual_rect = None;
+            let mut copy_rect = None;
+            let mut right_rect = None;
+            for (hw, slot) in [
+                (app.nav[1], 0u8),
+                (app.buttons[1], 1),
+                (app.buttons[3], 2),
+                (app.buttons[5], 2),
+            ] {
+                if IsWindowVisible(hw) != 0 {
+                    let Some(r) = rect_of(hw) else { return false; };
+                    if !inside(window, r) || cursor > r.top || r.top != back.top { return false; }
+                    match slot {
+                        0 => manual_rect = Some(r),
+                        1 => copy_rect = Some(r),
+                        _ => right_rect = Some(r),
+                    }
+                }
+            }
+            if let Some(m) = manual_rect {
+                if back.right > m.left { return false; }
+                if let Some(r) = right_rect {
+                    if m.right > r.left { return false; }
+                }
+            }
+            if let Some(c) = copy_rect {
+                if back.right > c.left { return false; }
+                if let Some(r) = right_rect {
+                    if c.right > r.left { return false; }
+                }
+            }
+            if let Some(r) = right_rect {
+                if back.right > r.left { return false; }
+            }
+            if IsWindowVisible(app.status) != 0 {
+                let Some(st) = rect_of(app.status) else { return false; };
+                if !inside(window, st) || back.bottom > st.top { return false; }
+            }
+            true
+        };
         let original = frame(self.h);
         let original_monitor = unsafe { MonitorFromWindow(self.h, MONITOR_DEFAULTTONEAREST) };
         let main_width = width(self.h);
@@ -6253,17 +6699,20 @@ impl App {
         message.message = WM_NULL;
         self.capture_done(Ok("sample English selection".into()));
         self.dispatch_native_message(&message);
+        let text_height = height(self.h);
         let selected = get(self.title) == "已选中 24 个字符"
             && get(self.edit).is_empty() && self.selection_input == "sample English selection"
             && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::Translation)))
             && width(self.h) < main_width
-            && unsafe { IsWindowVisible(self.edit) == 0 && IsWindowVisible(self.nav[1]) == 0 };
+            && unsafe { IsWindowVisible(self.edit) == 0 && IsWindowVisible(self.nav[1]) == 0 && IsWindowVisible(self.status) == 0 }
+            && panel_geometry_ok(self);
         if let Some(path) = std::env::var_os("QINGDOCK_CI_CAPTURE") {
             let dest = std::path::Path::new(&path).with_file_name("QingDock-selection-fixture.bmp");
             let _ = launcher_theme::capture_fixture(self.h, &dest);
         }
         self.capture_done(Ok(String::new()));
         self.dispatch_native_message(&message);
+        let empty_height = height(self.h);
         let empty_back_visible = unsafe {
             let mut window: RECT = std::mem::zeroed();
             let mut back: RECT = std::mem::zeroed();
@@ -6273,15 +6722,149 @@ impl App {
         };
         let empty = get(self.title) == "快捷菜单"
             && self.selection_input.is_empty()
-            && unsafe { IsWindowVisible(self.edit) == 0 }
+            && unsafe { IsWindowVisible(self.edit) == 0 && IsWindowVisible(self.status) == 0 }
             && !self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::Translation)))
             && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::OpenConversation)))
             && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::OpenSettings)))
-            && unsafe { IsWindowVisible(self.list) != 0 } && width(self.h) < main_width;
+            && unsafe { IsWindowVisible(self.list) != 0 } && width(self.h) < main_width
+            && panel_geometry_ok(self);
         if let Some(path) = std::env::var_os("QINGDOCK_CI_CAPTURE") {
             let dest = std::path::Path::new(&path).with_file_name("QingDock-no-selection-fixture.bmp");
             let _ = launcher_theme::capture_fixture(self.h, &dest);
         }
+        let Ok(cjk_files) = HostInput::files(vec![PathBuf::from(r"C:\QingDock-fixture\长文件名示例-用于布局检查-2026.txt")])
+            else { return false; };
+        self.capture_done_object(cjk_files);
+        self.dispatch_native_message(&message);
+        let object_panel = get(self.title).starts_with("已选中文件：")
+            && !get(self.title).contains("QingDock-fixture")
+            && unsafe { IsWindowVisible(self.list) != 0 && IsWindowVisible(self.status) == 0 }
+            && panel_geometry_ok(self);
+        if let Some(path) = std::env::var_os("QINGDOCK_CI_CAPTURE") {
+            let dest = std::path::Path::new(&path).with_file_name("QingDock-panel-object-fixture.bmp");
+            let _ = launcher_theme::capture_fixture(self.h, &dest);
+        }
+        let saved_registry = std::mem::take(&mut self.registry);
+        self.capture_done(Ok("no matching action sample".into()));
+        self.dispatch_native_message(&message);
+        let no_match_height = height(self.h);
+        let no_match = self.items.is_empty()
+            && get(self.title) == "已选中 25 个字符"
+            && get(self.hint) == "没有匹配的动作。"
+            && unsafe { IsWindowVisible(self.list) == 0 && IsWindowVisible(self.hint) != 0 && IsWindowVisible(self.status) == 0 }
+            && no_match_height < text_height
+            && panel_geometry_ok(self);
+        if let Some(path) = std::env::var_os("QINGDOCK_CI_CAPTURE") {
+            let dest = std::path::Path::new(&path).with_file_name("QingDock-panel-nomatch-fixture.bmp");
+            let _ = launcher_theme::capture_fixture(self.h, &dest);
+        }
+        self.registry = saved_registry;
+        let saved_registry = std::mem::take(&mut self.registry);
+        let saved_pins = std::mem::take(&mut self.pins);
+        let long_root = std::env::temp_dir().join(format!("QingDock-LongPanel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&long_root);
+        let long_plugin_dir = long_root.join("plugins").join("long-panel");
+        let long_setup = std::fs::create_dir_all(&long_plugin_dir).is_ok()
+            && std::fs::write(long_root.join("plugins-enabled.json"), r#"{"example.long-panel":true}"#).is_ok()
+            && {
+                let actions: Vec<String> = (1..=7)
+                    .map(|idx| format!(
+                        r#"{{"Id":"a{idx}","Title":"轻坞长名称列表示例动作 {idx} · 滚动验证","Surfaces":["Selection"],"Match":[{{"Kind":"NoInput"}}],"Run":{{"Kind":"Window","Path":"bin/dummy.exe"}}}}"#
+                    ))
+                    .collect();
+                let manifest = format!(
+                    r#"{{"ApiVersion":1,"Id":"example.long-panel","Name":"长列表测试","Version":"1","Actions":[{}]}}"#,
+                    actions.join(",")
+                );
+                std::fs::write(long_plugin_dir.join("plugin.json"), manifest).is_ok()
+            };
+        let mut long_list = false;
+        let mut long_list_last_executes = false;
+        let dpi = unsafe { GetDpiForWindow(self.h).max(96) as i32 };
+        if long_setup {
+            self.registry = Registry::load(&self.settings, &long_root, &long_root);
+            for idx in 1..=7 {
+                self.pins.toggle(Surface::Selection, &format!("example.long-panel/a{idx}"));
+            }
+            self.capture_done(Ok(String::new()));
+            self.dispatch_native_message(&message);
+            let long_height = height(self.h);
+            let list_count = send(self.list, LB_GETCOUNT, 0, 0).max(0) as usize;
+            let row_px = (selection_panel::PANEL_ROW_HEIGHT_DIP * dpi / 96).max(1);
+            let max_list_h = selection_panel::PANEL_MAX_VISIBLE_ROWS as i32 * row_px + 4;
+            let last_is_settings = matches!(
+                self.items.last(),
+                Some((_, Action::Registered(m))) if matches!(m.run, Run::OpenSettings)
+            );
+            long_list = self.items.len() > selection_panel::PANEL_MAX_VISIBLE_ROWS
+                && list_count == self.items.len()
+                && long_height > empty_height
+                && height(self.list) <= max_list_h
+                && last_is_settings
+                && unsafe { IsWindowVisible(self.list) != 0 && IsWindowVisible(self.status) == 0 }
+                && panel_geometry_ok(self);
+            if let Some(path) = std::env::var_os("QINGDOCK_CI_CAPTURE") {
+                let dest = std::path::Path::new(&path).with_file_name("QingDock-panel-long-fixture.bmp");
+                let _ = launcher_theme::capture_fixture(self.h, &dest);
+            }
+            if long_list {
+                use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_END;
+                // Combine constrained client height and long-list final-row activation in
+                // one native fixture: populate secondary translation + status, clamp window
+                // height so normal 6 rows cannot fit, verify >=1 full row + operable footer,
+                // then scroll via VK_END and click the final row inside the constrained list.
+                self.translation = "示例译文第一行\n第二行".into();
+                self.status("受限高度状态提示");
+                self.update_output();
+                self.dispatch_native_message(&message);
+                let clamped_long_h = (155 * dpi / 96 + 2)
+                    .min(long_height.saturating_sub(40))
+                    .max(selection_panel::PANEL_MIN_HEIGHT_DIP * dpi / 96);
+                unsafe {
+                    SetWindowPos(self.h, null_mut(), 0, 0, width(self.h), clamped_long_h,
+                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE);
+                }
+                self.dispatch_native_message(&message);
+                self.layout();
+                let constrained_ok = height(self.h) < long_height
+                    && height(self.list) >= row_px
+                    && height(self.list) < 3 * row_px
+                    && unsafe { IsWindowVisible(self.list) != 0 && IsWindowVisible(self.text) == 0 }
+                    && panel_geometry_ok(self);
+                let last = self.items.len() - 1;
+                unsafe { SetFocus(self.list); }
+                let mut end_msg: MSG = unsafe { std::mem::zeroed() };
+                end_msg.hwnd = self.list;
+                end_msg.message = WM_KEYDOWN;
+                end_msg.wParam = VK_END as usize;
+                self.dispatch_native_message(&end_msg);
+                let scrolled = constrained_ok
+                    && self.selected_row() == last as isize
+                    && send(self.list, LB_GETTOPINDEX, 0, 0) > 0;
+                if scrolled {
+                    let mut list_client: RECT = unsafe { std::mem::zeroed() };
+                    let has_client = unsafe { GetClientRect(self.list, &mut list_client) != 0 };
+                    if let Some(row_rect) = self.row_bounds(last) {
+                        let in_client = has_client
+                            && row_rect.top >= list_client.top
+                            && row_rect.bottom <= list_client.bottom
+                            && row_rect.bottom - row_rect.top >= row_px;
+                        if in_client {
+                            let hit = (row_rect.left + 15, (row_rect.top + row_rect.bottom) / 2);
+                            self.send_pick_mouse_fixture(WM_LBUTTONDOWN, hit, 5200);
+                            self.send_pick_mouse_fixture(WM_LBUTTONUP, hit, 5210);
+                            long_list_last_executes = self.view == View::Settings && self.settings_panel.is_some();
+                        }
+                    }
+                }
+                self.translation.clear();
+            }
+        }
+        self.settings_panel = None;
+        self.registry = saved_registry;
+        self.pins = saved_pins;
+        let _ = std::fs::remove_dir_all(&long_root);
+        self.switch(View::Home);
         self.capture_done(Ok("汉".repeat(22_000)));
         let oversized_cjk_unavailable = get(self.title) == "未能读取选区"
             && get(self.hint) == "输入文本超出 64 KiB"
@@ -6297,12 +6880,18 @@ impl App {
             && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::OpenConversation)))
             && unsafe { IsWindowVisible(self.hint) != 0 && IsWindowVisible(self.nav[1]) != 0 };
         self.capture_done(Err("没有可读选区。可手动复制并粘贴。".into()));
+        self.dispatch_native_message(&message);
+        let unavail_no_status_h = height(self.h);
+        let unavail_collapsed = unsafe { IsWindowVisible(self.status) == 0 } && panel_geometry_ok(self);
         let error_survives_refresh = {
             self.status("无关状态更新");
             self.refresh_pick();
             get(self.title) == "未能读取选区"
                 && get(self.hint) == "没有可读选区"
-                && unsafe { IsWindowVisible(self.hint) != 0 }
+                && unsafe { IsWindowVisible(self.hint) != 0 && IsWindowVisible(self.status) != 0 }
+                && height(self.h) > unavail_no_status_h
+                && unavail_collapsed
+                && panel_geometry_ok(self)
         };
         let visible = unsafe {
             let mut window: RECT = std::mem::zeroed();
@@ -6360,21 +6949,54 @@ impl App {
         self.dispatch_native_message(&message);
         let manual_actions = self.selection_input == "sample typed text"
             && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::Translation)))
-            && self.queued_translation.is_none() && self.busy.is_none();
+            && self.queued_translation.is_none() && self.busy.is_none()
+            && unsafe { IsWindowVisible(self.status) != 0 }
+            && panel_geometry_ok(self);
         if let Some(path) = std::env::var_os("QINGDOCK_CI_CAPTURE") {
             let dest = std::path::Path::new(&path).with_file_name("QingDock-manual-input-fixture.bmp");
             let _ = launcher_theme::capture_fixture(self.h, &dest);
         }
+        // Native 150-DIP small-client check (same DIP ratio as 225px @ 150% DPI):
+        // with manual edit + translation + list + status active, clamping window height
+        // must collapse secondary translation/status before crushing list below 1 full row,
+        // keeping editor, >=1 full action row, and all operable footer buttons inside client.
+        self.translation = "示例译文第一行\n第二行\n第三行".into();
+        self.update_output();
+        self.dispatch_native_message(&message);
+        let full_h = height(self.h);
+        let row_px = (selection_panel::PANEL_ROW_HEIGHT_DIP * dpi / 96).max(1);
+        let cramped_h = (150 * dpi / 96 + 2)
+            .min(full_h.saturating_sub(40))
+            .max(selection_panel::PANEL_MIN_HEIGHT_DIP * dpi / 96);
+        unsafe {
+            SetWindowPos(self.h, null_mut(), 0, 0, width(self.h), cramped_h,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE);
+        }
+        self.dispatch_native_message(&message);
+        self.layout();
+        let small_client_ok = height(self.h) < full_h
+            && height(self.list) >= row_px
+            && unsafe {
+                IsWindowVisible(self.edit) != 0 && IsWindowVisible(self.list) != 0
+                    && IsWindowVisible(self.text) == 0 && IsWindowVisible(self.status) == 0
+            }
+            && panel_geometry_ok(self);
+        self.translation.clear();
         self.settings.auto_translate = false;
         self.switch(View::Home);
         self.dispatch_native_message(&message);
+        let non_pick_style_clean = unsafe {
+            GetWindowLongW(self.title, GWL_STYLE) as u32 & SS_CENTERIMAGE_CODE == 0
+                && GetWindowLongW(self.hint, GWL_STYLE) as u32 & SS_CENTERIMAGE_CODE == 0
+                && GetWindowLongW(self.status, GWL_STYLE) as u32 & SS_CENTERIMAGE_CODE == 0
+        };
         let restored = width(self.h) == main_width;
         let original_frame = original.is_some() && frame(self.h) == original;
         let original_display = !original_monitor.is_null()
             && unsafe { MonitorFromWindow(self.h, MONITOR_DEFAULTTONEAREST) } == original_monitor;
-        Self::record_smoke(format_args!("compact panel: selected={selected}, empty={empty}, empty_back_visible={empty_back_visible}, restored={restored}, original_frame={original_frame}, original_display={original_display}"));
+        Self::record_smoke(format_args!("compact panel: selected={selected}, empty={empty}, object={object_panel}, no_match={no_match}, long_list={long_list}, long_list_last_executes={long_list_last_executes}, small_client={small_client_ok}, non_pick_style_clean={non_pick_style_clean}, empty_back_visible={empty_back_visible}, restored={restored}, original_frame={original_frame}, original_display={original_display}"));
         Self::record_smoke(format_args!("manual panel input: visible={visible}, oversized_cjk={oversized_cjk_unavailable}, nul={nul_unavailable}, ctrl_i={keyboard_ctrl_i}, enter={keyboard_enter}, opens={manual_opens}, actions_without_auto_translation={manual_actions}"));
-        selected && empty && empty_back_visible && visible && oversized_cjk_unavailable && nul_unavailable && error_survives_refresh && keyboard_ctrl_i && keyboard_enter && manual_opens && manual_actions && restored && original_frame && original_display
+        selected && empty && object_panel && no_match && long_list && long_list_last_executes && small_client_ok && non_pick_style_clean && empty_back_visible && visible && oversized_cjk_unavailable && nul_unavailable && error_survives_refresh && keyboard_ctrl_i && keyboard_enter && manual_opens && manual_actions && restored && original_frame && original_display
     }
 
     fn pump_mouse_fixture(&mut self, timeout_ms: u32) -> bool {
@@ -6540,19 +7162,75 @@ impl App {
                         let landed_on_target = MonitorFromWindow(self.h, MONITOR_DEFAULTTONEAREST) == target;
                         // The source HWND is already on the trigger monitor.
                         // Its DPI is independent of the popup under test.
-                        let target_dpi = GetDpiForWindow(a).max(96) as i32;
-                        let expected_height = (111 + self.items.len().clamp(1, 6) as i32 * 34)
-                            * target_dpi / 96; // Summary only, no input editor or translation.
+                        let target_dpi = GetDpiForWindow(a).max(96);
+                        let expected = selection_panel::compute_layout(PanelLayoutInput {
+                            dpi: target_dpi,
+                            item_count: self.items.len(),
+                            has_manual_edit: false,
+                            has_translation: false,
+                            has_hint: self.items.is_empty(),
+                            has_status: false,
+                        }, None);
                         GetWindowRect(self.h, &mut frame) != 0 && source_on_target && landed_on_target
                             && monitor_work(target).is_some_and(|work| {
-                                let (x, w) = fit_axis(trigger.0 + 12, 336 * target_dpi / 96, work.left, work.right);
-                                let (y, h) = fit_axis(trigger.1 + 14, expected_height, work.top, work.bottom);
+                                let (x, w) = fit_axis(trigger.0 + 12, expected.window_width, work.left, work.right);
+                                let (y, h) = fit_axis(trigger.1 + 14, expected.window_height, work.top, work.bottom);
                                 let matches = (frame.left, frame.top, frame.right - frame.left, frame.bottom - frame.top)
                                     == (x, y, w, h);
                                 Self::record_smoke(format_args!("panel anchor geometry: target_dpi={target_dpi} expected=({x}, {y}, {w}, {h}) actual=({}, {}, {}, {}) matched={matches}",
                                     frame.left, frame.top, frame.right - frame.left, frame.bottom - frame.top));
                                 matches
                             })
+                    };
+                    let edge_anchored = usize::BITS != 64 || anchored && {
+                        let target = MonitorFromWindow(a, MONITOR_DEFAULTTONEAREST);
+                        let target_dpi = GetDpiForWindow(a).max(96);
+                        monitor_work(target).is_some_and(|work| {
+                            let edge_trigger = (work.right - 20, work.bottom - 20);
+                            self.dismiss();
+                            self.switch(View::Home);
+                            let opened = foreground(a, a_edit, true)
+                                && mouse::smoke_hold_at(self.h, a, Some(edge_trigger)).is_ok_and(|_hold| {
+                                    self.pump_mouse_fixture(2500) && self.selection_input == TEXT
+                                        && self.pick_is_passive() && GetForegroundWindow() == a
+                                });
+                            if !opened {
+                                return false;
+                            }
+                            let expected = selection_panel::compute_layout(PanelLayoutInput {
+                                dpi: target_dpi,
+                                item_count: self.items.len(),
+                                has_manual_edit: false,
+                                has_translation: false,
+                                has_hint: self.items.is_empty(),
+                                has_status: false,
+                            }, None);
+                            let (ex, ew) = fit_axis(edge_trigger.0 + 12, expected.window_width, work.left, work.right);
+                            let (ey, eh) = fit_axis(edge_trigger.1 + 14, expected.window_height, work.top, work.bottom);
+                            let mut frame: RECT = std::mem::zeroed();
+                            let landed_on_target = MonitorFromWindow(self.h, MONITOR_DEFAULTTONEAREST) == target;
+                            let clamped = ex < edge_trigger.0 + 12 && ey < edge_trigger.1 + 14
+                                && ex + ew <= work.right && ey + eh <= work.bottom;
+                            let base_ok = landed_on_target && clamped && GetWindowRect(self.h, &mut frame) != 0
+                                && (frame.left, frame.top, frame.right - frame.left, frame.bottom - frame.top) == (ex, ey, ew, eh);
+                            // Growing and collapsing status at the bottom-right edge must re-fit
+                            // from the original un-clamped trigger anchor instead of drifting.
+                            self.status("临时底部提示");
+                            let mut expanded: RECT = std::mem::zeroed();
+                            let expanded_ok = base_ok && GetWindowRect(self.h, &mut expanded) != 0
+                                && expanded.bottom <= work.bottom
+                                && expanded.top < ey
+                                && (expanded.bottom - expanded.top) > eh;
+                            self.status("");
+                            let mut restored_edge: RECT = std::mem::zeroed();
+                            let restored_ok = expanded_ok && GetWindowRect(self.h, &mut restored_edge) != 0
+                                && (restored_edge.left, restored_edge.top, restored_edge.right - restored_edge.left, restored_edge.bottom - restored_edge.top)
+                                    == (ex, ey, ew, eh);
+                            Self::record_smoke(format_args!(
+                                "panel bottom-right edge geometry: target_dpi={target_dpi} expected=({ex}, {ey}, {ew}, {eh}) base_ok={base_ok} expanded_ok={expanded_ok} restored_ok={restored_ok}"
+                            ));
+                            restored_ok
+                        })
                     };
                     let old_press = self.panel_press_ticket;
                     let outside = (edit_rect.left - 200, edit_rect.top - 200);
@@ -6659,10 +7337,10 @@ impl App {
                         "passive pick handoff: menu_restore_and_old_press_ignored={menu_restores} focus_denied_keeps_visible_status={denied_keeps_panel} menu_unrelated_drops_action={menu_drops_stale_action} open_hides_cleanly={hidden_after_launch}"
                     ));
                     Self::record_smoke(format_args!(
-                        "side-button native pump: sourceA={a_focused} sourceB={b_focused} selected={selected} at_trigger={anchored} empty={empty} stale_rejected={stale} escape_returns={dismiss_returns} main_reopens_home={launcher_home} no_focus_steal={no_steal} keyboard_focus={keyboard_focus} keyboard_returns={keyboard_returns} explicit_manual_focus={manual_focus} busy_safe_fallback={busy_safe_fallback}"
+                        "side-button native pump: sourceA={a_focused} sourceB={b_focused} selected={selected} at_trigger={anchored} edge_anchored={edge_anchored} empty={empty} stale_rejected={stale} escape_returns={dismiss_returns} main_reopens_home={launcher_home} no_focus_steal={no_steal} keyboard_focus={keyboard_focus} keyboard_returns={keyboard_returns} explicit_manual_focus={manual_focus} busy_safe_fallback={busy_safe_fallback}"
                     ));
                     DestroyWindow(b);
-                    selected && anchored && empty && stale && dismiss_returns && launcher_home && no_steal
+                    selected && anchored && edge_anchored && empty && stale && dismiss_returns && launcher_home && no_steal
                         && keyboard_returns && manual_focus && busy_safe_fallback && gesture_only
                         && late_text && late_files && outside_click && denied_keeps_panel
                         && menu_drops_stale_action && hidden_after_launch

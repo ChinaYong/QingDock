@@ -123,6 +123,9 @@ jobs:
             dist/QingDock-selection-fixture.bmp
             dist/QingDock-no-selection-fixture.bmp
             dist/QingDock-manual-input-fixture.bmp
+            dist/QingDock-panel-object-fixture.bmp
+            dist/QingDock-panel-nomatch-fixture.bmp
+            dist/QingDock-panel-long-fixture.bmp
             dist/QingDock-object-fixture.bmp
             dist/QingDock-plugins-fixture.bmp
             dist/QingDock-smoke.log

@@ -101,6 +101,7 @@ mod win {
         static ACTIVE: Cell<Option<Palette>> = const { Cell::new(None) };
         static BODY: RefCell<Option<Brushes>> = const { RefCell::new(None) };
         static SEARCH: Cell<(RECT, HWND)> = const { Cell::new((RECT { left: 0, top: 0, right: 0, bottom: 0 }, null_mut())) };
+        static PRIMARY_STATIC: Cell<HWND> = const { Cell::new(null_mut()) };
     }
     pub fn palette() -> Option<Palette> {
         ACTIVE.with(Cell::get)
@@ -169,6 +170,9 @@ mod win {
     pub fn search_frame(rect: RECT, edit: HWND) {
         SEARCH.with(|s| s.set((rect, edit)));
     }
+    pub fn primary_static(hwnd: HWND) {
+        PRIMARY_STATIC.with(|s| s.set(hwnd));
+    }
     pub fn invalidate(hwnd: HWND) {
         unsafe { RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN); }
     }
@@ -211,8 +215,10 @@ mod win {
                 }
                 return Some(1);
             }
-            let for_search = l as HWND == edit;
-            SetTextColor(dc, if for_search { p.text } else { p.muted });
+            let target = l as HWND;
+            let for_search = target == edit;
+            let primary_label = !for_search && target == PRIMARY_STATIC.with(Cell::get);
+            SetTextColor(dc, if for_search || primary_label { p.text } else { p.muted });
             SetBkColor(dc, if for_search { p.surface } else { p.background });
             Some(if for_search { surface as isize } else { base as isize })
         })
@@ -221,7 +227,8 @@ mod win {
     pub unsafe fn measure(hwnd: HWND, l: LPARAM, list: bool) {
         let item = &mut *(l as *mut MEASUREITEMSTRUCT);
         let dpi = GetDpiForWindow(hwnd).max(96);
-        item.itemHeight = (if list { 36 } else { 42 }) * dpi / 96;
+        let height = if list { crate::selection_panel::PANEL_ROW_HEIGHT_DIP as u32 } else { 42 };
+        item.itemHeight = height * dpi / 96;
     }
 
     pub unsafe fn draw(owner: HWND, item: &DRAWITEMSTRUCT, menu: bool) {

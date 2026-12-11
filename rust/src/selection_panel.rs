@@ -10,6 +10,67 @@ use crate::host_input::{HostInput, InputKind};
 
 pub(crate) const MAX_FILE_NAME_CHARS: usize = 20;
 pub(crate) const MAX_REASON_CHARS: usize = 22;
+pub(crate) const PANEL_WIDTH_DIP: i32 = 336;
+pub(crate) const PANEL_MIN_HEIGHT_DIP: i32 = 110;
+pub(crate) const PANEL_ROW_HEIGHT_DIP: i32 = 34;
+pub(crate) const PANEL_MAX_VISIBLE_ROWS: usize = 6;
+pub(crate) const PANEL_BORDER_PX: i32 = 1;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LayoutRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl LayoutRect {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn right(self) -> i32 {
+        self.x + self.width
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn bottom(self) -> i32 {
+        self.y + self.height
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PanelLayoutInput {
+    pub dpi: u32,
+    pub item_count: usize,
+    pub has_manual_edit: bool,
+    pub has_translation: bool,
+    pub has_hint: bool,
+    pub has_status: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PanelLayout {
+    pub window_width: i32,
+    pub window_height: i32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub client_width: i32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub client_height: i32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub row_height: i32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub visible_rows: usize,
+    pub title: LayoutRect,
+    pub more: LayoutRect,
+    pub edit: LayoutRect,
+    pub translation: LayoutRect,
+    pub hint: LayoutRect,
+    pub list: LayoutRect,
+    pub back: LayoutRect,
+    pub manual: LayoutRect,
+    pub copy: LayoutRect,
+    pub cancel: LayoutRect,
+    pub pin: LayoutRect,
+    pub status: LayoutRect,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PanelState {
@@ -263,6 +324,337 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
         short.push('…');
     }
     short
+}
+
+/// Compute a single source of truth for the compact Super Panel's outer window
+/// dimensions and child-control geometry across DPI scales.
+///
+/// The vertical order is strictly:
+/// 1. Summary header (`title` + `more`, vertically aligned)
+/// 2. Optional inline manual input (`edit`)
+/// 3. Optional translation output (`translation`)
+/// 4. Optional single-line reason / no-match hint (`hint`)
+/// 5. Action list (`list`, shrunk to `item_count.min(6)` rows; 0 when empty)
+/// 6. Secondary footer (`back`, `manual`/`copy`, `cancel`/`pin`)
+/// 7. Optional status strip (`status`, collapsed when empty)
+pub(crate) fn compute_layout(
+    input: PanelLayoutInput,
+    client_size: Option<(i32, i32)>,
+) -> PanelLayout {
+    let dpi = input.dpi.max(96) as i32;
+    let px = |dip: i32| dip * dpi / 96;
+
+    let preferred_client_w = px(PANEL_WIDTH_DIP);
+    let client_w = client_size.map_or(preferred_client_w, |(w, _)| w.max(1));
+    let gutter = px(12);
+    let gap = px(8);
+    let content_w = (client_w - gutter * 2).max(1);
+
+    let header_h = px(28);
+    let visible_rows = input.item_count.min(PANEL_MAX_VISIBLE_ROWS);
+    let row_height = px(PANEL_ROW_HEIGHT_DIP).max(1);
+
+    let pref_edit = if input.has_manual_edit { px(38) } else { 0 };
+    let pref_trans = if input.has_translation { px(60) } else { 0 };
+    let pref_hint = if input.has_hint { px(22) } else { 0 };
+    let pref_list = if visible_rows > 0 {
+        visible_rows as i32 * row_height + 2
+    } else {
+        0
+    };
+    let edit_min = px(24).min(pref_edit);
+    let trans_min = px(28).min(pref_trans);
+
+    let norm_top_pad = px(8);
+    let norm_header_gap = px(6);
+    let norm_sec_gap = px(6);
+    let norm_footer_gap = px(8);
+    let footer_h = px(28);
+    let norm_status_gap = px(6);
+    let full_status_h = px(20);
+    let norm_bottom_pad = if input.has_status { px(8) } else { px(10) };
+
+    let section_count = usize::from(pref_edit > 0)
+        + usize::from(pref_trans > 0)
+        + usize::from(pref_hint > 0)
+        + usize::from(pref_list > 0);
+    let pref_content_h = pref_edit
+        + pref_trans
+        + pref_hint
+        + pref_list
+        + section_count.saturating_sub(1) as i32 * norm_sec_gap;
+    let norm_footer_reserve = footer_h
+        + if input.has_status {
+            norm_status_gap + full_status_h + norm_bottom_pad
+        } else {
+            norm_bottom_pad
+        };
+    let preferred_client_h = (norm_top_pad
+        + header_h
+        + norm_header_gap
+        + pref_content_h
+        + norm_footer_gap
+        + norm_footer_reserve)
+        .max(px(PANEL_MIN_HEIGHT_DIP));
+    let client_h = client_size.map_or(preferred_client_h, |(_, h)| h.max(1));
+
+    struct Packed {
+        top_pad: i32,
+        header_gap: i32,
+        sec_gap: i32,
+        footer_gap: i32,
+        status_gap: i32,
+        bottom_pad: i32,
+        edit_h: i32,
+        trans_h: i32,
+        hint_h: i32,
+        list_h: i32,
+        status_h: i32,
+    }
+
+    let try_pack = |top_pad: i32,
+                    header_gap: i32,
+                    sec_gap: i32,
+                    footer_gap: i32,
+                    status_gap: i32,
+                    bottom_pad: i32,
+                    use_edit: bool,
+                    use_trans: bool,
+                    use_hint: bool,
+                    use_list: bool,
+                    use_status: bool|
+     -> Option<Packed> {
+        let use_edit = use_edit && input.has_manual_edit;
+        let use_trans = use_trans && input.has_translation;
+        let use_hint = use_hint && input.has_hint;
+        let use_list = use_list && visible_rows > 0;
+        let use_status = use_status && input.has_status;
+
+        let y_start = top_pad + header_h + header_gap;
+        let st_h = if use_status { full_status_h } else { 0 };
+        let footer_reserve = footer_h
+            + if use_status {
+                status_gap + st_h + bottom_pad
+            } else {
+                bottom_pad
+            };
+        let budget = client_h - y_start - footer_gap - footer_reserve;
+
+        let min_edit = if use_edit { edit_min } else { 0 };
+        let min_trans = if use_trans { trans_min } else { 0 };
+        let min_hint = if use_hint { pref_hint } else { 0 };
+        let min_list = if use_list { row_height } else { 0 };
+        let count = usize::from(use_edit)
+            + usize::from(use_trans)
+            + usize::from(use_hint)
+            + usize::from(use_list);
+        let gaps = count.saturating_sub(1) as i32 * sec_gap;
+        let min_total = min_edit + min_trans + min_hint + min_list + gaps;
+        if budget < min_total {
+            return None;
+        }
+
+        let mut extra = budget - min_total;
+        let mut list_h = min_list;
+        if use_list {
+            let add = extra.min(pref_list - min_list);
+            list_h += add;
+            extra -= add;
+        }
+        let mut edit_h = min_edit;
+        if use_edit {
+            let add = extra.min(pref_edit - min_edit);
+            edit_h += add;
+            extra -= add;
+        }
+        let mut trans_h = min_trans;
+        if use_trans {
+            let add = extra.min(pref_trans - min_trans);
+            trans_h += add;
+        }
+        Some(Packed {
+            top_pad,
+            header_gap,
+            sec_gap,
+            footer_gap,
+            status_gap,
+            bottom_pad,
+            edit_h,
+            trans_h,
+            hint_h: min_hint,
+            list_h,
+            status_h: st_h,
+        })
+    };
+
+    let c_pad = px(4);
+    let c_gap = px(4);
+    // Progressive degradation under constrained height:
+    // 1) Normal chrome, all sections (compressed down to >=1 full row)
+    // 2) Compact chrome, all sections
+    // 3) Compact chrome, collapse secondary translation preview
+    // 4) Compact chrome, collapse translation + status strip
+    // 5) Compact chrome, keep full action row + editor (collapse hint if items exist)
+    // 6) Extreme floor: never render a half-row sliver (< row_height); keep editor or clean footer
+    let packed = try_pack(
+        norm_top_pad,
+        norm_header_gap,
+        norm_sec_gap,
+        norm_footer_gap,
+        norm_status_gap,
+        norm_bottom_pad,
+        true,
+        true,
+        true,
+        true,
+        true,
+    )
+    .or_else(|| try_pack(c_pad, c_gap, c_gap, c_gap, c_gap, c_pad, true, true, true, true, true))
+    .or_else(|| try_pack(c_pad, c_gap, c_gap, c_gap, c_gap, c_pad, true, false, true, true, true))
+    .or_else(|| try_pack(c_pad, c_gap, c_gap, c_gap, c_gap, c_pad, true, false, true, true, false))
+    .or_else(|| try_pack(c_pad, c_gap, c_gap, c_gap, c_gap, c_pad, true, false, false, true, false))
+    .or_else(|| try_pack(c_pad, c_gap, c_gap, c_gap, c_gap, c_pad, true, false, false, false, false))
+    .unwrap_or(Packed {
+        top_pad: c_pad,
+        header_gap: c_gap,
+        sec_gap: c_gap,
+        footer_gap: c_gap,
+        status_gap: c_gap,
+        bottom_pad: c_pad,
+        edit_h: 0,
+        trans_h: 0,
+        hint_h: 0,
+        list_h: 0,
+        status_h: 0,
+    });
+
+    let more_w = px(58).min((content_w / 4).max(1));
+    let more_x = (client_w - gutter - more_w).max(gutter);
+    let title_w = (more_x - gap - gutter).max(1);
+    let title = LayoutRect {
+        x: gutter,
+        y: packed.top_pad,
+        width: title_w,
+        height: header_h,
+    };
+    let more = LayoutRect {
+        x: more_x,
+        y: packed.top_pad,
+        width: more_w,
+        height: header_h,
+    };
+
+    let y_start = packed.top_pad + header_h + packed.header_gap;
+    let mut y = y_start;
+    let mut placed_any = false;
+    let mut place_section = |h: i32| -> LayoutRect {
+        if h > 0 {
+            if placed_any {
+                y += packed.sec_gap;
+            }
+            let rect = LayoutRect {
+                x: gutter,
+                y,
+                width: content_w,
+                height: h,
+            };
+            y += h;
+            placed_any = true;
+            rect
+        } else {
+            LayoutRect {
+                x: gutter,
+                y,
+                width: content_w,
+                height: 0,
+            }
+        }
+    };
+
+    let edit = place_section(packed.edit_h);
+    let translation = place_section(packed.trans_h);
+    let hint = place_section(packed.hint_h);
+    let list = place_section(packed.list_h);
+    let content_bottom = y;
+
+    let footer_reserve = footer_h
+        + if packed.status_h > 0 {
+            packed.status_gap + packed.status_h + packed.bottom_pad
+        } else {
+            packed.bottom_pad
+        };
+    let footer_y = if client_h >= y_start + footer_reserve {
+        (client_h - footer_reserve).max(content_bottom + packed.footer_gap.min((client_h - footer_reserve - content_bottom).max(0)))
+    } else {
+        content_bottom + packed.footer_gap
+    };
+    let back_w = px(92).min((content_w / 3).max(1));
+    let side_w = px(60).min((content_w / 4).max(1));
+    let right_x = (client_w - gutter - side_w).max(gutter + back_w + gap);
+    let mid_left = gutter + back_w + gap;
+    let mid_avail = (right_x - gap - mid_left).max(1);
+    let manual_w = px(84).min(mid_avail);
+    let copy_w = px(60).min(mid_avail);
+
+    let back = LayoutRect {
+        x: gutter,
+        y: footer_y,
+        width: back_w,
+        height: footer_h,
+    };
+    let manual = LayoutRect {
+        x: mid_left,
+        y: footer_y,
+        width: manual_w,
+        height: footer_h,
+    };
+    let copy = LayoutRect {
+        x: mid_left,
+        y: footer_y,
+        width: copy_w,
+        height: footer_h,
+    };
+    let cancel = LayoutRect {
+        x: right_x,
+        y: footer_y,
+        width: side_w,
+        height: footer_h,
+    };
+    let pin = LayoutRect {
+        x: right_x,
+        y: footer_y,
+        width: side_w,
+        height: footer_h,
+    };
+
+    let status_y = footer_y + footer_h + packed.status_gap;
+    let status = LayoutRect {
+        x: gutter,
+        y: status_y,
+        width: content_w,
+        height: packed.status_h,
+    };
+
+    PanelLayout {
+        window_width: preferred_client_w + PANEL_BORDER_PX * 2,
+        window_height: preferred_client_h + PANEL_BORDER_PX * 2,
+        client_width: client_w,
+        client_height: client_h,
+        row_height,
+        visible_rows,
+        title,
+        more,
+        edit,
+        translation,
+        hint,
+        list,
+        back,
+        manual,
+        copy,
+        cancel,
+        pin,
+        status,
+    }
 }
 
 #[cfg(test)]
@@ -552,5 +944,263 @@ mod tests {
         }
 
         assert_eq!(validate_captured_text(Ok(Some(" \r\n\t ".to_owned()))), Ok(None));
+    }
+
+    fn assert_inside(outer_w: i32, outer_h: i32, rect: LayoutRect, label: &str) {
+        assert!(rect.width > 0, "{label}: width <= 0 ({rect:?})");
+        assert!(rect.height > 0, "{label}: height <= 0 ({rect:?})");
+        assert!(rect.x >= 0, "{label}: x < 0 ({rect:?})");
+        assert!(rect.y >= 0, "{label}: y < 0 ({rect:?})");
+        assert!(rect.right() <= outer_w, "{label}: right {} > {outer_w}", rect.right());
+        assert!(rect.bottom() <= outer_h, "{label}: bottom {} > {outer_h}", rect.bottom());
+    }
+
+    fn assert_valid_layout(
+        input: PanelLayoutInput,
+        layout: PanelLayout,
+        allow_collapse: bool,
+        label: &str,
+    ) {
+        let w = layout.client_width;
+        let h = layout.client_height;
+        assert_inside(w, h, layout.title, &format!("{label}.title"));
+        assert_inside(w, h, layout.more, &format!("{label}.more"));
+        assert_eq!(layout.title.y, layout.more.y, "{label}: header y misaligned");
+        assert_eq!(layout.title.height, layout.more.height, "{label}: header h misaligned");
+        assert!(layout.title.right() < layout.more.x, "{label}: title overlaps more");
+
+        let mut cursor_bottom = layout.title.bottom();
+        if input.has_manual_edit && (!allow_collapse || layout.edit.height > 0) {
+            assert_inside(w, h, layout.edit, &format!("{label}.edit"));
+            assert!(cursor_bottom <= layout.edit.y, "{label}: edit overlaps header");
+            cursor_bottom = layout.edit.bottom();
+        } else {
+            assert_eq!(layout.edit.height, 0, "{label}: hidden edit must collapse");
+        }
+        if input.has_translation && (!allow_collapse || layout.translation.height > 0) {
+            assert_inside(w, h, layout.translation, &format!("{label}.translation"));
+            assert!(cursor_bottom <= layout.translation.y, "{label}: translation overlaps previous");
+            cursor_bottom = layout.translation.bottom();
+        } else {
+            assert_eq!(layout.translation.height, 0, "{label}: hidden translation must collapse");
+        }
+        if input.has_hint && (!allow_collapse || layout.hint.height > 0) {
+            assert_inside(w, h, layout.hint, &format!("{label}.hint"));
+            assert!(cursor_bottom <= layout.hint.y, "{label}: hint overlaps previous");
+            cursor_bottom = layout.hint.bottom();
+        } else {
+            assert_eq!(layout.hint.height, 0, "{label}: hidden hint must collapse");
+        }
+        if input.item_count > 0 && (!allow_collapse || layout.list.height > 0) {
+            assert_inside(w, h, layout.list, &format!("{label}.list"));
+            assert!(cursor_bottom <= layout.list.y, "{label}: list overlaps previous");
+            assert!(
+                layout.list.height >= layout.row_height,
+                "{label}: visible list height {} must fit at least one full row {}",
+                layout.list.height,
+                layout.row_height
+            );
+            cursor_bottom = layout.list.bottom();
+        } else {
+            assert_eq!(layout.list.height, 0, "{label}: empty/collapsed list must be 0");
+        }
+
+        for (name, rect) in [
+            ("back", layout.back),
+            ("manual", layout.manual),
+            ("copy", layout.copy),
+            ("cancel", layout.cancel),
+            ("pin", layout.pin),
+        ] {
+            assert_inside(w, h, rect, &format!("{label}.{name}"));
+            assert!(cursor_bottom <= rect.y, "{label}: {name} overlaps content");
+        }
+        assert!(layout.back.right() < layout.manual.x, "{label}: back overlaps manual");
+        assert!(layout.back.right() < layout.copy.x, "{label}: back overlaps copy");
+        assert!(layout.manual.right() < layout.pin.x, "{label}: manual overlaps pin");
+        assert!(layout.copy.right() < layout.cancel.x, "{label}: copy overlaps cancel");
+        assert!(layout.copy.right() < layout.pin.x, "{label}: copy overlaps pin");
+
+        if input.has_status && (!allow_collapse || layout.status.height > 0) {
+            assert_inside(w, h, layout.status, &format!("{label}.status"));
+            assert!(layout.back.bottom() < layout.status.y, "{label}: status overlaps footer");
+        } else {
+            assert_eq!(layout.status.height, 0, "{label}: empty/collapsed status must be 0");
+        }
+    }
+
+    #[test]
+    fn compact_panel_layout_shrinks_by_content_and_avoids_overlap_across_dpis() {
+        for dpi in [96u32, 120, 144, 192] {
+            let min_track_w = 216 * dpi as i32 / 96;
+            let min_track_h = PANEL_MIN_HEIGHT_DIP * dpi as i32 / 96;
+
+            let no_match = PanelLayoutInput {
+                dpi,
+                item_count: 0,
+                has_manual_edit: false,
+                has_translation: false,
+                has_hint: true,
+                has_status: false,
+            };
+            let no_input_short = PanelLayoutInput {
+                dpi,
+                item_count: 3,
+                has_manual_edit: false,
+                has_translation: false,
+                has_hint: false,
+                has_status: false,
+            };
+            let ready_text = PanelLayoutInput {
+                dpi,
+                item_count: 4,
+                has_manual_edit: false,
+                has_translation: false,
+                has_hint: false,
+                has_status: false,
+            };
+            let unavailable = PanelLayoutInput {
+                dpi,
+                item_count: 3,
+                has_manual_edit: false,
+                has_translation: false,
+                has_hint: true,
+                has_status: false,
+            };
+            let manual_with_status = PanelLayoutInput {
+                dpi,
+                item_count: 4,
+                has_manual_edit: true,
+                has_translation: false,
+                has_hint: false,
+                has_status: true,
+            };
+            let long_six = PanelLayoutInput {
+                dpi,
+                item_count: 6,
+                has_manual_edit: false,
+                has_translation: false,
+                has_hint: false,
+                has_status: false,
+            };
+            let long_twelve = PanelLayoutInput {
+                dpi,
+                item_count: 12,
+                has_manual_edit: false,
+                has_translation: false,
+                has_hint: false,
+                has_status: false,
+            };
+            let with_translation = PanelLayoutInput {
+                dpi,
+                item_count: 4,
+                has_manual_edit: false,
+                has_translation: true,
+                has_hint: false,
+                has_status: true,
+            };
+
+            for (name, input) in [
+                ("no_match", no_match),
+                ("no_input_short", no_input_short),
+                ("ready_text", ready_text),
+                ("unavailable", unavailable),
+                ("manual_with_status", manual_with_status),
+                ("long_six", long_six),
+                ("long_twelve", long_twelve),
+                ("with_translation", with_translation),
+            ] {
+                let layout = compute_layout(input, None);
+                assert!(
+                    layout.window_width >= min_track_w && layout.window_height >= min_track_h,
+                    "dpi={dpi} {name}: window {}x{} below WM_GETMINMAXINFO floor {min_track_w}x{min_track_h}",
+                    layout.window_width,
+                    layout.window_height
+                );
+                assert_valid_layout(input, layout, false, &format!("dpi={dpi}:{name}"));
+
+                // Re-running with explicit GetClientRect dimensions must reproduce exact coordinates.
+                let from_client = compute_layout(input, Some((layout.client_width, layout.client_height)));
+                assert_eq!(layout, from_client, "dpi={dpi} {name}: preferred vs explicit client mismatch");
+            }
+
+            let l_nomatch = compute_layout(no_match, None);
+            let l_short = compute_layout(no_input_short, None);
+            let l_text = compute_layout(ready_text, None);
+            let l_unavail = compute_layout(unavailable, None);
+            let l_manual = compute_layout(manual_with_status, None);
+            let l_six = compute_layout(long_six, None);
+            let l_twelve = compute_layout(long_twelve, None);
+            let l_status = compute_layout(PanelLayoutInput { has_status: true, ..ready_text }, None);
+
+            // Shrink-to-content monotonicity and 6-row visible cap.
+            assert!(l_nomatch.window_height < l_short.window_height, "dpi={dpi}: no-match must be shorter than 3 rows");
+            assert!(l_short.window_height < l_text.window_height, "dpi={dpi}: 3 rows must be shorter than 4 rows");
+            assert!(l_short.window_height < l_unavail.window_height, "dpi={dpi}: unavailable reason adds space cleanly");
+            assert!(l_text.window_height < l_status.window_height, "dpi={dpi}: collapsed empty status saves vertical space");
+            assert!(l_text.window_height < l_manual.window_height, "dpi={dpi}: manual input expands for edit + status");
+            assert!(l_text.window_height < l_six.window_height, "dpi={dpi}: 6 rows taller than 4 rows");
+            assert_eq!(l_six.window_height, l_twelve.window_height, "dpi={dpi}: long list caps visible height at 6 rows");
+            assert_eq!(l_twelve.visible_rows, PANEL_MAX_VISIBLE_ROWS);
+
+            // Narrow minimum track width & slightly clamped height must still keep controls non-overlapping.
+            let narrow = compute_layout(unavailable, Some((min_track_w - 2, l_unavail.client_height - 2)));
+            assert_valid_layout(unavailable, narrow, true, &format!("dpi={dpi}:narrow_clamped"));
+        }
+    }
+
+    #[test]
+    fn clamped_height_keeps_full_action_row_or_clean_alternative_at_150_percent_and_all_dpis() {
+        // Explicit regression for 150% DPI, 225px client, manual + translation + 6 items + status:
+        // list must fit at least one full 51px row (never a 20px sliver) alongside edit and footer.
+        let exact_150 = PanelLayoutInput {
+            dpi: 144,
+            item_count: 6,
+            has_manual_edit: true,
+            has_translation: true,
+            has_hint: false,
+            has_status: true,
+        };
+        let l150 = compute_layout(exact_150, Some((PANEL_WIDTH_DIP * 144 / 96, 225)));
+        assert_valid_layout(exact_150, l150, true, "dpi=144:225px");
+        assert_eq!(l150.row_height, 51);
+        assert!(l150.list.height >= l150.row_height, "150% 225px list={} < row={}", l150.list.height, l150.row_height);
+        assert!(l150.edit.height >= 36, "150% 225px edit={}", l150.edit.height);
+        assert!(l150.back.bottom() <= 225);
+        assert_eq!(l150.translation.height, 0);
+        assert_eq!(l150.status.height, 0);
+
+        for dpi in [96u32, 120, 144, 192] {
+            let full = PanelLayoutInput {
+                dpi,
+                item_count: 6,
+                has_manual_edit: true,
+                has_translation: true,
+                has_hint: false,
+                has_status: true,
+            };
+            let pref = compute_layout(full, None);
+            for dip_h in [110i32, 130, 150, 180, 220, 260] {
+                let clamped_h = (dip_h * dpi as i32 / 96).min(pref.client_height - 1);
+                let layout = compute_layout(full, Some((pref.client_width, clamped_h)));
+                assert_valid_layout(full, layout, true, &format!("dpi={dpi}:clamped_{dip_h}dip"));
+                assert!(layout.back.bottom() <= clamped_h);
+                assert!(
+                    layout.list.height == 0 || layout.list.height >= layout.row_height,
+                    "dpi={dpi} {dip_h}dip: list must be either >= 1 full row or cleanly collapsed (got {} vs row {})",
+                    layout.list.height,
+                    layout.row_height
+                );
+                if dip_h >= 150 {
+                    assert!(
+                        layout.list.height >= layout.row_height && layout.edit.height > 0,
+                        "dpi={dpi} {dip_h}dip: must keep both editor and >=1 full action row"
+                    );
+                } else {
+                    // Below 150 DIP with manual edit active, footer + header + edit remain usable without sub-row slivers.
+                    assert!(layout.edit.height > 0 || layout.list.height == 0);
+                }
+            }
+        }
     }
 }
