@@ -210,6 +210,53 @@ mod tests {
         assert_eq!(history.order().action(("core", "sys")), Some(0));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_reopens_atomically_replaced_launcher_history() {
+        use std::{fs, time::SystemTime};
+
+        struct FixtureDir(PathBuf);
+        impl Drop for FixtureDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let nonce = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("QingDock-history-{}-{nonce}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let root = FixtureDir(path);
+        let name = "app-history.json";
+        let file = root.0.join(name);
+        let reopen = || AppHistory::read(fs::File::open(&file).unwrap()).unwrap();
+
+        let legacy = r#"{"recent":["旧应用.lnk"],"launcher":["launcher-pin.lnk"],"panel":["panel-pin.lnk"]}"#;
+        crate::native::save_json(&root.0, name, legacy).unwrap();
+        let app = Path::new("新应用.lnk");
+        {
+            let mut history = reopen();
+            assert_eq!(history.recent, [PathBuf::from("旧应用.lnk")]);
+            assert!(history.complete_action(Some(id("", SYSTEM_RESOURCE)), true));
+            history.touch(app);
+            assert!(history.complete_action(Some(id("example.fixture", "inspect")), true));
+            crate::native::save_json(&root.0, name, &history.json().unwrap()).unwrap();
+        }
+
+        // Drop the first state and open the replacement from disk, as startup does.
+        let history = reopen();
+        let order = history.order();
+        assert_eq!(order.action(("example.fixture", "inspect")), Some(0));
+        assert_eq!(order.app(app), Some(1));
+        assert_eq!(order.action(("", SYSTEM_RESOURCE)), Some(2));
+        assert!(order.app(Path::new("旧应用.lnk")).is_some_and(|rank| rank > 2));
+        assert_eq!(history.recent, [app.to_path_buf(), PathBuf::from("旧应用.lnk")]);
+        assert_eq!(history.launcher, [PathBuf::from("launcher-pin.lnk")]);
+        assert_eq!(history.panel, [PathBuf::from("panel-pin.lnk")]);
+        let mut files = fs::read_dir(&root.0).unwrap();
+        assert_eq!(files.next().unwrap().unwrap().file_name().as_os_str(), std::ffi::OsStr::new(name));
+        assert!(files.next().is_none(), "save left a staging file");
+    }
+
     #[test]
     fn only_successful_identified_actions_are_remembered_and_history_is_bounded() {
         let mut history = AppHistory::default();
