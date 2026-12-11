@@ -2071,15 +2071,31 @@ impl Panel {
         msg(editor.add, BM_CLICK, 0, 0);
     }
 
-    pub(crate) fn stage_shortcut_history_save_fixture(&self, row: usize, keyword: &str) {
+    pub(crate) fn select_shortcut_history_category_fixture(&self) {
         let editor = &self.editor;
         let commands = Mode::ALL.iter().position(|mode| *mode == Mode::Commands).unwrap();
         msg(editor.rail, LB_SETCURSEL, commands, 0);
         msg(editor.h, WM_COMMAND, CAT_RAIL as usize | (ON_SEL as usize) << 16, editor.rail as isize);
+    }
+
+    pub(crate) fn select_shortcut_history_row_fixture(&self, row: usize) -> bool {
+        let editor = &self.editor;
+        if editor.mode != Mode::Commands {
+            return false;
+        }
         msg(editor.list, LB_SETCURSEL, row, 0);
         msg(editor.h, WM_COMMAND, LIST as usize | (ON_SEL as usize) << 16, editor.list as isize);
+        true
+    }
+
+    pub(crate) fn stage_shortcut_history_save_fixture(&self, row: usize, keyword: &str) -> bool {
+        let editor = &self.editor;
+        if editor.mode != Mode::Commands || editor.index != Some(row) {
+            return false;
+        }
         put(editor.texts[1], keyword);
         msg(editor.save, BM_CLICK, 0, 0);
+        true
     }
 
     pub(crate) fn stage_sys_shortcut_save_fixture(&self, path: &str) {
