@@ -854,6 +854,7 @@ struct App {
     icons: app_icons::IconCache,
     scroll_fixture_icons: bool,
     items_view: Option<View>,
+    items_pick_session: Option<u64>,
     grouped_arrow_navigation: bool,
     suppress_context_keyup: Option<SuppressedContextKeyup>,
     pick_click: PickClick,
@@ -1365,6 +1366,7 @@ impl App {
             icons: app_icons::IconCache::new(h),
             scroll_fixture_icons: false,
             items_view: None,
+            items_pick_session: None,
             grouped_arrow_navigation: false,
             suppress_context_keyup: None,
             pick_click: PickClick::default(),
@@ -1865,6 +1867,7 @@ impl App {
         self.set_pick_passive(false);
         self.panel_anchor = None;
         self.pick_refresh_pending.set(None);
+        self.invalidate_pick_click();
         unsafe {
             SetWindowPos(self.h, HWND_NOTOPMOST, 0, 0, 0, 0,
                 SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
@@ -2031,6 +2034,7 @@ impl App {
         if !self.panel_input_visible {
             // Manual entry is a new explicit input, not a preview of
             // the captured payload. Do not put captured text in Edit.
+            self.invalidate_pick_click();
             set(self.edit, "");
             self.panel_input_visible = true;
             self.selection_error = None;
@@ -2480,6 +2484,7 @@ impl App {
         let next: Vec<Item> = rows.into_iter().take(limit).map(|x| x.1).collect();
         let same_pick_items = self.view == View::Pick
             && self.items_view == Some(View::Pick)
+            && self.items_pick_session == Some(self.pick_session)
             && self.items.len() == next.len()
             && self.items.iter().zip(&next).all(|(a, b)| a.0 == b.0 && a.1.same_pick_candidate(&b.1));
         if (self.view == View::Pick || self.items_view == Some(View::Pick)) && !same_pick_items {
@@ -2493,7 +2498,9 @@ impl App {
             }
         };
         // Preserve native scroll and selection when neither the labels nor targets changed.
-        let same_labels = self.items_view == Some(self.view) && self.items.len() == next.len()
+        let same_labels = self.items_view == Some(self.view)
+            && (self.view != View::Pick || self.items_pick_session == Some(self.pick_session))
+            && self.items.len() == next.len()
             && self.items.iter().zip(&next).all(|(a, b)| a.0 == b.0 && a.1.same_target(&b.1));
         // The highlighted row and the viewport can diverge after a mouse scroll.
         let anchor = if !same_labels && self.view == View::Home && self.items_view == Some(View::Home)
@@ -2509,6 +2516,7 @@ impl App {
             None
         };
         self.items_view = Some(self.view);
+        self.items_pick_session = (self.view == View::Pick).then_some(self.pick_session);
         self.items = next;
         if same_labels {
             if self.view == View::Home {
@@ -2709,6 +2717,9 @@ impl App {
             Some(LauncherClipboard::Object(input, _))
                 if matches!(input.kind(), InputKind::Image | InputKind::FileList) =>
             {
+                self.pick_session = self.pick_session.wrapping_add(1);
+                self.pick_refresh_pending.set(None);
+                self.invalidate_pick_click();
                 self.panel_input_visible = false;
                 self.selection_input.clear();
                 self.selection_error = None;
@@ -3111,6 +3122,7 @@ impl App {
     fn refresh_registry(&mut self) {
         self.catalog_revision = self.catalog_revision.wrapping_add(1);
         INPUT_EPOCH.with(InputEpoch::invalidate);
+        self.invalidate_pick_click();
         let user = self.config.parent().unwrap_or(&self.exe);
         self.registry = Registry::load(&self.settings, &self.exe, user);
         if !self.registry.errors.is_empty() {
@@ -3405,6 +3417,7 @@ impl App {
         self.pick_session = self.pick_session.wrapping_add(1);
         self.pick_origin = None;
         self.pick_refresh_pending.set(None);
+        self.invalidate_pick_click();
     }
 
     fn dismiss(&mut self) {
@@ -3413,7 +3426,6 @@ impl App {
         self.discard_selection_read();
         self.finish_side_test(SIDE_TEST_CANCELED);
         self.paste_target = None;
-        self.invalidate_pick_click();
         self.invalidate_pick_session();
         self.grouped_arrow_navigation = false;
         self.suppress_context_keyup = None;
@@ -3631,6 +3643,7 @@ impl App {
             return;
         }
         INPUT_EPOCH.with(InputEpoch::invalidate);
+        self.invalidate_pick_click();
         self.selection_error = None;
         self.selection_input = v;
         self.selection_object = HostInput::None;
@@ -4687,6 +4700,7 @@ impl App {
                     height,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
+                if self.view == View::Pick { self.invalidate_pick_click(); }
                 self.layout();
             },
             Event::Work => self.workers(),
@@ -5045,7 +5059,7 @@ impl App {
         if raw >> 16 != 0 { return None; }
         let index = (raw & 0xffff) as usize;
         if index >= self.items.len() || !self.row_bounds(index).is_some_and(contains) { return None; }
-        Some(RowKey { generation: self.pick_generation, index })
+        Some(RowKey { session: self.pick_session, generation: self.pick_generation, index })
     }
 
     fn filter_pick_click(&mut self, message: &MSG) -> Option<RowKey> {
@@ -5157,7 +5171,8 @@ impl App {
             }
         }
         if let Some(row) = click {
-            if !self.quit && self.view == View::Pick && row.generation == self.pick_generation
+            if !self.quit && self.view == View::Pick
+                && row.session == self.pick_session && row.generation == self.pick_generation
                 && row.index < self.items.len() && unsafe { IsWindowVisible(self.h) != 0 }
             {
                 self.select_row(row.index);
@@ -6167,11 +6182,88 @@ impl App {
 
         self.apps = saved_apps_all;
 
+        // Replacing Pick session A with distinct synthetic files B that produce
+        // identical menu rows/order before mouse-up must cancel the held press:
+        // old mouse-up causes zero action/consent/send with foreground & anchor
+        // preserved, and a fresh click executes B once and never A.
+        let Ok(files_a) = HostInput::files(vec![PathBuf::from(r"C:\QingDock-fixture\session-a.txt")])
+            else { return false; };
+        let Ok(files_b) = HostInput::files(vec![PathBuf::from(r"C:\QingDock-fixture\session-b.txt")])
+            else { return false; };
+        let anchor = unsafe { monitor_work(MonitorFromWindow(self.h, MONITOR_DEFAULTTONEAREST)) }
+            .map_or((120, 120), |w| (w.left + 120, w.top + 120));
+        self.log.clear();
+        let launches_before = self.url_smoke_launches;
+        self.finish_capture(Ok(None), files_a, Some(anchor), 0, None);
+        self.pump_paste_test(100, |_| true);
+        let items_a = self.items.clone();
+        let row0_is_files = items_a.first().is_some_and(|(_, a)| {
+            matches!(a, Action::Registered(m) if matches!(m.run, Run::ObjectDetails))
+        });
+        let Some(first) = self.row_bounds(0) else { return false; };
+        let hit = (first.left + 15, (first.top + first.bottom) / 2);
+        let session_a = self.pick_session;
+        let gen_a = self.pick_generation;
+        let frame_a = rect_of(self.h);
+        let fg_a = unsafe { GetForegroundWindow() };
+        let Some(origin_a) = PickOrigin::read(fg_a) else { return false; };
+        self.send_pick_mouse_fixture(WM_LBUTTONDOWN, hit, 5600);
+        let armed_a = self.pick_click.is_pressed();
+        let request_b = 9001u64;
+        self.selection_read = Some(SelectionRead {
+            request: request_b,
+            origin: origin_a,
+            passive: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        self.bridge.send(Worker::SelectedObject(request_b, Some(anchor), Box::new(files_b), 0));
+        self.workers();
+        self.dispatch_native_message(&drain_msg);
+        let same_rows = self.items.len() == items_a.len()
+            && self.items.iter().zip(&items_a).all(|(b, a)| b.0 == a.0 && b.1.same_pick_candidate(&a.1));
+        let replaced_canceled = row0_is_files
+            && armed_a
+            && same_rows
+            && self.pick_session != session_a
+            && self.pick_generation != gen_a
+            && !self.pick_click.is_pressed()
+            && self.pick_refresh_pending.get().is_none()
+            && self.panel_anchor == Some((anchor.0, anchor.1, true))
+            && rect_of(self.h) == frame_a
+            && unsafe { GetForegroundWindow() == fg_a };
+        self.send_pick_mouse_fixture(WM_LBUTTONUP, hit, 5610);
+        let stale_up_noop = replaced_canceled
+            && self.view == View::Pick
+            && self.log.is_empty()
+            && self.busy.is_none()
+            && self.url_consent.is_none()
+            && self.url_check.is_none()
+            && self.url_smoke_launches == launches_before
+            && !self.object_copy_busy
+            && !self.local_reveal_busy
+            && self.panel_anchor == Some((anchor.0, anchor.1, true))
+            && rect_of(self.h) == frame_a
+            && unsafe { GetForegroundWindow() == fg_a };
+        self.send_pick_mouse_fixture(WM_LBUTTONDOWN, hit, 5650);
+        self.send_pick_mouse_fixture(WM_LBUTTONUP, hit, 5660);
+        let log_text = get(self.text);
+        let session_replace_blocks_stale_up = stale_up_noop
+            && self.view == View::Log
+            && self.log == r"C:\QingDock-fixture\session-b.txt"
+            && log_text == r"C:\QingDock-fixture\session-b.txt"
+            && !log_text.contains("session-a.txt")
+            && self.busy.is_none()
+            && self.url_consent.is_none()
+            && self.url_check.is_none()
+            && self.url_smoke_launches == launches_before
+            && !self.object_copy_busy
+            && !self.local_reveal_busy;
+
         self.switch(View::Home);
         Self::record_smoke(format_args!(
-            "mouse actions: drag_ignored={drag_ignored}, off_row_ignored={off_row_ignored}, single_click={single}, stale_copy_isolated={stale_copy_isolated}, mid_press_activates_once={mid_press_activates_once}, changed_candidate_cancels={changed_candidate_cancels_press}, canceled_flushes={canceled_flushes}"
+            "mouse actions: drag_ignored={drag_ignored}, off_row_ignored={off_row_ignored}, single_click={single}, stale_copy_isolated={stale_copy_isolated}, mid_press_activates_once={mid_press_activates_once}, changed_candidate_cancels={changed_candidate_cancels_press}, canceled_flushes={canceled_flushes}, session_replace_blocks_stale_up={session_replace_blocks_stale_up}"
         ));
-        drag_ignored && off_row_ignored && single && stale_copy_isolated && mid_press_activates_once && changed_candidate_cancels_press && canceled_flushes
+        drag_ignored && off_row_ignored && single && stale_copy_isolated && mid_press_activates_once && changed_candidate_cancels_press && canceled_flushes && session_replace_blocks_stale_up
     }
 
     fn exercise_plugin_management(&mut self) -> bool {

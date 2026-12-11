@@ -8,6 +8,8 @@ type Offsets = (i32, i32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RowKey {
+    /// Changes whenever the Pick session itself is replaced or dismissed.
+    pub session: u64,
     /// Changes whenever this panel's rendered row identities are replaced.
     pub generation: u64,
     pub index: usize,
@@ -63,8 +65,8 @@ impl Gesture {
         double_click_max: Offsets,
     ) -> Option<RowKey> {
         let press = self.down.take()?;
-        // A click has to end on the very same row from the same rendered
-        // generation, even when the row index or label happens to be reused.
+        // A click has to end on the very same row from the same Pick session and
+        // rendered generation, even when the row index or label happens to be reused.
         if hit != Some(press.row)
             || !near(press.point, point, drag_max)
             || tick_ms.wrapping_sub(press.tick) > i32::MAX as u32
@@ -95,9 +97,10 @@ fn near(a: Point, b: Point, max: Offsets) -> bool {
 mod tests {
     use super::*;
 
-    const ROW: RowKey = RowKey { generation: 4, index: 2 };
-    const OTHER_ROW: RowKey = RowKey { generation: 4, index: 3 };
-    const REPLACED: RowKey = RowKey { generation: 5, index: 2 };
+    const ROW: RowKey = RowKey { session: 1, generation: 4, index: 2 };
+    const OTHER_ROW: RowKey = RowKey { session: 1, generation: 4, index: 3 };
+    const REPLACED: RowKey = RowKey { session: 1, generation: 5, index: 2 };
+    const NEXT_SESSION: RowKey = RowKey { session: 2, generation: 4, index: 2 };
     const A: Point = (-120, 41);
     const DRAG: Offsets = (4, 4);
     const DOUBLE: Offsets = (2, 2);
@@ -128,6 +131,17 @@ mod tests {
         }
         g.down(Some(ROW), A, 20);
         assert_eq!(up(&mut g, Some(REPLACED), A, 21), None);
+    }
+
+    #[test]
+    fn cross_session_release_never_activates_and_allows_fresh_click() {
+        let mut g = Gesture::default();
+        g.down(Some(ROW), A, 20);
+        assert_eq!(up(&mut g, Some(NEXT_SESSION), A, 30), None);
+        assert!(!g.is_pressed());
+        // The rejected release must not latch double-click suppression for a fresh click.
+        g.down(Some(NEXT_SESSION), A, 50);
+        assert_eq!(up(&mut g, Some(NEXT_SESSION), A, 60), Some(NEXT_SESSION));
     }
 
     #[test]
