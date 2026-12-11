@@ -15,7 +15,7 @@ use windows::{
                 CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IServiceProvider,
                 CLSCTX_ALL, COINIT_APARTMENTTHREADED,
             },
-            SystemServices::{SFGAO_FILESYSTEM, SFGAO_FOLDER},
+            SystemServices::{SFGAO_FILESYSTEM, SFGAO_FLAGS, SFGAO_FOLDER, SFGAO_STREAM},
             Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_I4},
         },
         UI::Shell::{
@@ -186,6 +186,21 @@ fn active_shell_view(root: HWND, focus: ViewFocus) -> Option<(IShellBrowser, ISh
     }
 }
 
+pub(crate) fn filesystem_kind(attributes: SFGAO_FLAGS) -> Option<ShellItemKind> {
+    if attributes & SFGAO_FILESYSTEM != SFGAO_FILESYSTEM {
+        return None;
+    }
+    // Browsable files such as ZIPs can advertise both FOLDER and STREAM.
+    // Retain their filesystem paths without assuming either kind.
+    let is_folder = attributes & SFGAO_FOLDER == SFGAO_FOLDER;
+    let is_stream = attributes & SFGAO_STREAM == SFGAO_STREAM;
+    Some(match (is_folder, is_stream) {
+        (true, true) => ShellItemKind::Unknown,
+        (true, false) => ShellItemKind::Folder,
+        (false, _) => ShellItemKind::File,
+    })
+}
+
 fn selection(view: &IShellView) -> Option<ExplorerFiles> {
     unsafe {
         let view = view.cast::<IFolderView2>().ok()?;
@@ -195,13 +210,8 @@ fn selection(view: &IShellView) -> Option<ExplorerFiles> {
         let mut batch_units = 0;
         let batch = shell_selection(count as usize, |n| {
             let item = items.GetItemAt(n as u32).ok()?;
-            let attributes = item.GetAttributes(SFGAO_FILESYSTEM | SFGAO_FOLDER).ok()?;
-            if attributes & SFGAO_FILESYSTEM != SFGAO_FILESYSTEM { return None; }
-            let kind = if attributes & SFGAO_FOLDER == SFGAO_FOLDER {
-                ShellItemKind::Folder
-            } else {
-                ShellItemKind::File
-            };
+            let attributes = item.GetAttributes(SFGAO_FILESYSTEM | SFGAO_FOLDER | SFGAO_STREAM).ok()?;
+            let kind = filesystem_kind(attributes)?;
             // Shell metadata only. These paths are never opened during capture.
             let display = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
             if display.is_null() { return None; }

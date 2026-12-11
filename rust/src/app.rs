@@ -1919,8 +1919,7 @@ impl App {
         selection_panel::build_view(&PanelSnapshot {
             text: &self.selection_input,
             object: &self.selection_object,
-            folders: (!self.selection_item_kinds.is_empty()).then(|| self.selection_item_kinds.iter()
-                .filter(|kind| **kind == ShellItemKind::Folder).count()),
+            file_kinds: &self.selection_item_kinds,
             error: self.selection_error.as_deref(),
             has_items: !self.items.is_empty(),
         })
@@ -2355,7 +2354,10 @@ impl App {
             let kind = payload.as_ref().map_or(InputKind::Text, HostInput::kind);
             rank_by_use = launcher && !query.is_empty() && kind == InputKind::Text;
             let object = matches!(kind, InputKind::Image | InputKind::FileList);
-            let matches = payload.as_ref().map(|data| self.registry.query_input(surface, data, only)).unwrap_or_default();
+            let matches = payload.as_ref().map(|data| {
+                if launcher { self.registry.query_input(surface, data, only) }
+                else { self.registry.query_pick(data, &self.selection_item_kinds) }
+            }).unwrap_or_default();
             for m in matches {
                 if launcher && kind == InputKind::None && !only {
                     continue;
@@ -4021,9 +4023,10 @@ impl App {
         };
         if opens_ui && !self.focus_for_pick_action() { return Ok(()); }
         let launcher_use = self.registered_launcher_use(&m);
-        // Freeze only the input needed by a local executable. The matched text
-        // and run definition are already owned by this activation.
-        let local_action = matches!(m.run, Run::Shortcut(_) | Run::External { .. } | Run::ExternalWindow { .. });
+        // Own the Pick input used by a local action before any consent or dispatch.
+        // The matched text and run definition are already owned by this activation.
+        let local_action = matches!(m.run,
+            Run::Shortcut(_) | Run::External { .. } | Run::ExternalWindow { .. } | Run::CopyObject(_));
         let frozen = if local_action && m.surface == Surface::Selection {
             self.pick_input()?
         } else if matches!(m.run, Run::External { .. }) {
@@ -4034,9 +4037,28 @@ impl App {
         let input = m.input.clone();
         match m.run.clone() {
             Run::CopyObject(kind) => {
-                let object = if self.view == View::Pick { &self.selection_object } else { &self.launcher_object };
-                let value = kind.text(object)?;
+                let from_pick = m.surface == Surface::Selection;
+                let (object, kinds) = if from_pick {
+                    (&frozen, self.selection_item_kinds.as_slice())
+                } else {
+                    (&self.launcher_object, &[][..])
+                };
+                let foreground = if kind == plugins::ObjectCopy::FileStems {
+                    let foreground = unsafe { GetForegroundWindow() } as usize;
+                    if !from_pick || has_pending_pick_change(&self.hotkeys)
+                        || !self.pick_action_is_current()
+                        || (foreground != self.h as usize && foreground != self.panel_fallback_source)
+                        || foreground == 0
+                    {
+                        return Err("选区已改变，没有复制旧内容。".into());
+                    }
+                    Some(foreground)
+                } else {
+                    None
+                };
+                let value = kind.text(object, kinds)?;
                 if self.object_copy_busy { return Err("上一次复制尚未完成。".into()); }
+                let current = foreground.map(|window| (window, INPUT_EPOCH.with(InputEpoch::guard)));
                 let sequence = host_clipboard::launcher_clipboard_sequence();
                 let source_session = (self.view == View::Pick).then_some(self.pick_session);
                 let return_on_ok = self.view == View::Pick && self.pick_origin.is_some();
@@ -4044,7 +4066,12 @@ impl App {
                 // do not wait for that other application's window on the UI thread.
                 let bridge = self.bridge.clone();
                 thread::Builder::new().name("qingdock-copy-object".into()).spawn(move || {
-                    bridge.send(Worker::ObjectCopied(source_session, return_on_ok, native::copy_if_unchanged(bridge.hwnd as HWND, &value, sequence)));
+                    let copied = native::copy_if_unchanged(bridge.hwnd as HWND, &value, sequence, || {
+                        current.as_ref().is_none_or(|(window, active)| {
+                            active() && (unsafe { GetForegroundWindow() }) as usize == *window
+                        })
+                    });
+                    bridge.send(Worker::ObjectCopied(source_session, return_on_ok, copied));
                 }).map_err(|_| "无法开始复制对象。")?;
                 self.object_copy_busy = true;
                 self.status("正在复制…");
@@ -6267,7 +6294,7 @@ impl App {
         self.capture_done_object(files);
         let panel_match = get(self.title) == "已选中文件：notes.txt"
             && !get(self.title).contains("QingDock-fixture")
-            && self.view == View::Pick && self.items.len() == 4
+            && self.view == View::Pick && self.items.len() == 5
             && matches!(&self.items[0].1, Action::Registered(m) if matches!(m.run, Run::ObjectDetails))
             && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::RevealLocalFile)));
         let folder = PathBuf::from(r"C:\QingDock-fixture\Folder");
@@ -8019,7 +8046,100 @@ impl App {
         };
         Self::record_smoke(format_args!("object copy: starts={starts}, completes={completes}, exact_path={pasted}"));
         self.switch(View::Home);
-        starts && completes && pasted
+        let stems = self.exercise_native_file_stems();
+        starts && completes && pasted && stems
+    }
+
+    // Hosted smoke only. Keep the real Win32 row hit and clipboard path while
+    // supplying deterministic Shell records associated with owned temp paths.
+    fn exercise_native_file_stems(&mut self) -> bool {
+        use windows::Win32::System::SystemServices::{SFGAO_FILESYSTEM, SFGAO_FLAGS, SFGAO_FOLDER, SFGAO_STREAM};
+        let root = std::env::temp_dir().join(format!("QingDock-StemSmoke-{}", std::process::id()));
+        if std::fs::create_dir(&root).is_err() { return false; }
+        let outcome = (|| {
+            let photo = root.join("photo.PNG");
+            let album = root.join("album.png");
+            let archive = root.join("archive.zip");
+            let second = root.join("第二张.PNG");
+            std::fs::create_dir(&album).ok()?;
+            for path in [&photo, &second] {
+                std::fs::write(path, []).ok()?;
+            }
+            let mut empty_zip = [0; 22];
+            empty_zip[..4].copy_from_slice(b"PK\x05\x06");
+            std::fs::write(&archive, empty_zip).ok()?;
+
+            let stem_row = |s: &Self| s.items.iter().position(|(_, action)|
+                matches!(action, Action::Registered(m) if m.id == plugins::COPY_FILE_STEMS));
+            let capture = |s: &mut Self, entries: &[(&Path, SFGAO_FLAGS)]| -> Option<()> {
+                let (input, kinds) = crate::host_input::shell_selection(entries.len(), |index| {
+                    let (path, flags) = entries[index];
+                    Some((path.to_path_buf(), crate::explorer_selection::filesystem_kind(flags)?))
+                }).ok()??;
+                s.finish_capture(Ok(None), input, None, kinds, None);
+                s.pump_paste_test(100, |_| true);
+                Some(())
+            };
+
+            let file = SFGAO_FILESYSTEM | SFGAO_STREAM;
+            let folder = SFGAO_FILESYSTEM | SFGAO_FOLDER;
+            let ambiguous = SFGAO_FILESYSTEM | SFGAO_FOLDER | SFGAO_STREAM;
+            let before = host_clipboard::launcher_clipboard_sequence();
+            capture(self, &[(&photo, file)])?;
+            let single = stem_row(self).is_some();
+            capture(self, &[(&album, folder)])?;
+            let folder_rejected = stem_row(self).is_none() && self.pick_summary().starts_with("已选中文件夹");
+            capture(self, &[(&archive, ambiguous)])?;
+            let zip_generic = stem_row(self).is_none() && self.pick_summary().starts_with("已选中项目")
+                && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m)
+                    if matches!(m.run, Run::CopyObject(plugins::ObjectCopy::FilePaths))))
+                && self.selection_object.as_files() == Some(std::slice::from_ref(&archive));
+            capture(self, &[(&photo, file), (&album, folder)])?;
+            let mixed_rejected = stem_row(self).is_none() && self.pick_summary().contains("1 个文件夹");
+
+            let batch = [(&second as &Path, file), (&photo as &Path, file)];
+            capture(self, &batch)?;
+            let row = self.row_bounds(stem_row(self)?)?;
+            let point = (row.left + 15, (row.top + row.bottom) / 2);
+            let candidate_pure = host_clipboard::launcher_clipboard_sequence() == before;
+            self.send_pick_mouse_fixture(WM_LBUTTONDOWN, point, 8000);
+            let pressed = self.pick_click.is_pressed();
+            capture(self, &[(&archive, ambiguous)])?;
+            self.send_pick_mouse_fixture(WM_LBUTTONUP, point, 8010);
+            let stale_click = pressed && !self.object_copy_busy
+                && host_clipboard::launcher_clipboard_sequence() == before;
+
+            // Revoke after the first authorization check and before the native
+            // clipboard commit. The former owner's value must survive.
+            let epoch = InputEpoch::default();
+            let is_current = epoch.guard();
+            let checks = Cell::new(0);
+            let denied = native::copy_if_unchanged(self.h, "stale fixture", before, || {
+                let was_current = is_current();
+                checks.set(checks.get() + 1);
+                epoch.invalidate();
+                was_current
+            }).is_err();
+            let stale_write = denied && checks.get() == 2 && host_clipboard::launcher_clipboard_sequence() == before;
+
+            capture(self, &batch)?;
+            let row = self.row_bounds(stem_row(self)?)?;
+            let point = (row.left + 15, (row.top + row.bottom) / 2);
+            self.send_pick_mouse_fixture(WM_LBUTTONDOWN, point, 9000);
+            self.send_pick_mouse_fixture(WM_LBUTTONUP, point, 9010);
+            let starts = self.object_copy_busy;
+            let completes = self.pump_paste_test(1500, |s| !s.object_copy_busy);
+            let exact_order = match host_clipboard::read_launcher_clipboard(host_clipboard::launcher_clipboard_sequence(), true) {
+                Some(LauncherClipboard::Text(units)) => units == "第二张\r\nphoto".encode_utf16().collect::<Vec<_>>(),
+                _ => false,
+            };
+            Self::record_smoke(format_args!("panel file stems: single={single}, folder_rejected={folder_rejected}, zip_generic={zip_generic}, mixed_rejected={mixed_rejected}, candidate_pure={candidate_pure}, stale_click={stale_click}, stale_write={stale_write}, starts={starts}, completes={completes}, exact_order={exact_order}"));
+            Some(single && folder_rejected && zip_generic && mixed_rejected && candidate_pure
+                && stale_click && stale_write && starts && completes && exact_order)
+        })();
+        self.switch(View::Home);
+        let _ = std::fs::remove_dir_all(root);
+        outcome.unwrap_or(false)
     }
 
     // Uses mouse input only on the isolated GitHub-hosted desktop (the caller

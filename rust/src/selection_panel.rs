@@ -1,6 +1,6 @@
 //! Summary and compact layout for the read-only Selection Panel.
 
-use crate::host_input::{HostInput, InputKind};
+use crate::host_input::{HostInput, InputKind, ShellItemKind};
 
 pub(crate) const MAX_FILE_NAME_CHARS: usize = 20;
 pub(crate) const MAX_REASON_CHARS: usize = 22;
@@ -89,7 +89,7 @@ impl PanelView {
 pub(crate) struct PanelSnapshot<'a> {
     pub text: &'a str,
     pub object: &'a HostInput,
-    pub folders: Option<usize>,
+    pub file_kinds: &'a [ShellItemKind],
     pub error: Option<&'a str>,
     pub has_items: bool,
 }
@@ -103,7 +103,7 @@ pub(crate) fn build_view(snapshot: &PanelSnapshot<'_>) -> PanelView {
     } else if has_object {
         (
             PanelState::Ready,
-            object_summary(snapshot.object, snapshot.folders),
+            object_summary(snapshot.object, snapshot.file_kinds),
             None,
         )
     } else if has_text {
@@ -171,13 +171,14 @@ pub(crate) fn compact_reason(raw: &str) -> String {
     truncate_chars(base, MAX_REASON_CHARS)
 }
 
-fn object_summary(object: &HostInput, folders: Option<usize>) -> String {
+fn object_summary(object: &HostInput, kinds: &[ShellItemKind]) -> String {
     if let Some(files) = object.as_files() {
         if let [path] = files {
-            let (verb, label) = match folders {
-                Some(1) => ("已选中", "文件夹"),
-                Some(_) => ("已选中", "文件"),
-                None => ("已接收", "项目"),
+            let (verb, label, fallback) = match kinds {
+                [ShellItemKind::Folder] => ("已选中", "文件夹", "已选中 1 个文件夹"),
+                [ShellItemKind::File] => ("已选中", "文件", "已选中 1 个文件"),
+                [ShellItemKind::Unknown] => ("已选中", "项目", "已选中 1 项"),
+                _ => ("已接收", "项目", "已接收 1 项"),
             };
             if let Some(name) = path.file_name() {
                 let short = truncate_chars(
@@ -188,17 +189,17 @@ fn object_summary(object: &HostInput, folders: Option<usize>) -> String {
                     return format!("{verb}{label}：{short}");
                 }
             }
-            return if folders.is_some() {
-                format!("{verb} 1 个{label}")
-            } else {
-                "已接收 1 项".to_owned()
-            };
+            return fallback.to_owned();
         }
+        if kinds.len() != files.len() {
+            return format!("已接收 {} 项", files.len());
+        }
+        let folders = kinds.iter().filter(|kind| **kind == ShellItemKind::Folder).count();
         return match folders {
-            Some(0) => format!("已选中 {} 个文件", files.len()),
-            Some(n) if n == files.len() => format!("已选中 {n} 个文件夹"),
-            Some(n) => format!("已选中 {} 项（{n} 个文件夹）", files.len()),
-            None => format!("已接收 {} 项", files.len()),
+            n if n == files.len() => format!("已选中 {n} 个文件夹"),
+            0 if kinds.iter().all(|kind| *kind == ShellItemKind::File) => format!("已选中 {} 个文件", files.len()),
+            0 => format!("已选中 {} 项", files.len()),
+            n => format!("已选中 {} 项（{n} 个文件夹）", files.len()),
         };
     }
     if let Some(image) = object.as_image() {
@@ -494,7 +495,7 @@ mod tests {
         PanelSnapshot {
             text: "",
             object: &HostInput::None,
-            folders: None,
+            file_kinds: &[],
             error: None,
             has_items: true,
         }
@@ -565,7 +566,7 @@ mod tests {
         let file = HostInput::files(vec![root.join("report-with-very-long-name-2026.txt")]).unwrap();
         let file_view = build_view(&PanelSnapshot {
             object: &file,
-            folders: Some(0),
+            file_kinds: &[ShellItemKind::File],
             ..snapshot()
         });
         assert_eq!(file_view.state, PanelState::Ready);
@@ -577,11 +578,20 @@ mod tests {
         let mixed = HostInput::files(vec![root.join("dir-a"), root.join("note.md")]).unwrap();
         let mixed_view = build_view(&PanelSnapshot {
             object: &mixed,
-            folders: Some(1),
+            file_kinds: &[ShellItemKind::Folder, ShellItemKind::File],
             ..snapshot()
         });
         assert_eq!(mixed_view.title, "已选中 2 项（1 个文件夹）");
         assert!(!mixed_view.title.contains("note.md"));
+
+        let unknown = build_view(&PanelSnapshot {
+            object: &file, file_kinds: &[ShellItemKind::Unknown], ..snapshot()
+        });
+        assert!(unknown.title.starts_with("已选中项目："));
+        let mixed_unknown = build_view(&PanelSnapshot {
+            object: &mixed, file_kinds: &[ShellItemKind::File, ShellItemKind::Unknown], ..snapshot()
+        });
+        assert_eq!(mixed_unknown.title, "已选中 2 项");
 
         let pasted = build_view(&PanelSnapshot { object: &mixed, ..snapshot() });
         assert_eq!(pasted.title, "已接收 2 项");

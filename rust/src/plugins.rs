@@ -1,4 +1,4 @@
-use crate::{core::{self, Preset, Res, Settings, Shortcut}, host_input::{HostInput, InputKind}};
+use crate::{core::{self, Preset, Res, Settings, Shortcut}, host_input::{file_stems, HostInput, InputKind, ShellItemKind}};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -147,15 +147,19 @@ pub enum Run {
 pub enum ObjectCopy {
     FilePaths,
     FileNames,
+    FileStems,
     ImageSize,
 }
 
 impl ObjectCopy {
-    pub fn text(self, input: &HostInput) -> Res<String> {
+    pub(crate) fn text(self, input: &HostInput, kinds: &[ShellItemKind]) -> Res<String> {
         match self {
             Self::ImageSize => input.as_image()
                 .map(|img| format!("{} × {}", img.width(), img.height()))
                 .ok_or_else(|| "当前不是图片。".into()),
+            Self::FileStems => file_stems(input, kinds)
+                .map(|lines| lines.collect::<Vec<_>>().join("\r\n"))
+                .ok_or_else(|| "只支持类型已确认且都带扩展名的文件。".into()),
             Self::FilePaths | Self::FileNames => {
                 let items = input.as_files().ok_or("当前不是文件选区。")?;
                 let lines = items.iter().map(|path| {
@@ -180,6 +184,7 @@ enum Rule {
     Any,
     Featured,
     Input(InputKind),
+    FileStems,
 }
 #[derive(Clone)]
 struct Entry {
@@ -525,6 +530,15 @@ impl Registry {
                 rules: vec![(Rule::Input(kind), None)], preview: None, run,
             });
         }
+        s.entries.push(Entry {
+            id: COPY_FILE_STEMS.into(),
+            plugin: String::new(),
+            title: "复制文件名（不含扩展名）".into(),
+            surfaces: vec![Surface::Selection],
+            rules: vec![(Rule::FileStems, None)],
+            preview: None,
+            run: Run::CopyObject(ObjectCopy::FileStems),
+        });
         if s.enabled(ANYWHERE) {
             s.entries.push(Entry {
                 id: "core/panel/translate".into(),
@@ -780,6 +794,7 @@ impl Registry {
                         Rule::Featured | Rule::Input(InputKind::None) => "无选区".into(),
                         Rule::Input(InputKind::Image) => "图片".into(),
                         Rule::Input(InputKind::FileList) => "文件".into(),
+                        Rule::FileStems => "带扩展名的文件".into(),
                     };
                     if !rules.contains(&label) { rules.push(label); }
                 }
@@ -816,6 +831,14 @@ impl Registry {
     }
 
     pub fn query_input(&self, surface: Surface, input: &HostInput, command_only: bool) -> Vec<Match> {
+        self.query_with_kinds(surface, input, command_only, &[])
+    }
+
+    pub(crate) fn query_pick(&self, input: &HostInput, kinds: &[ShellItemKind]) -> Vec<Match> {
+        self.query_with_kinds(Surface::Selection, input, false, kinds)
+    }
+
+    fn query_with_kinds(&self, surface: Surface, input: &HostInput, command_only: bool, kinds: &[ShellItemKind]) -> Vec<Match> {
         let kind = input.kind();
         let t = input.as_text().unwrap_or("").trim();
         let (head, tail) = core::split_command(t);
@@ -862,6 +885,7 @@ impl Registry {
                         t,
                     )),
                     Rule::Input(k) if *k == kind => Some((105, "")),
+                    Rule::FileStems if file_stems(input, kinds).is_some() => Some((104, "")),
                     Rule::Featured if kind == InputKind::None => {
                         Some((if command_only { 65 } else { 30 }, ""))
                     }
@@ -915,6 +939,7 @@ impl Registry {
         result
     }
 }
+pub(crate) const COPY_FILE_STEMS: &str = "core/object/copy-file-stems";
 pub(crate) const SYSTEM_RESOURCE: &str = "core/sys";
 pub(crate) const URL_INSPECT: &str = "example.url-inspect/inspect";
 
@@ -1175,11 +1200,11 @@ mod tests {
             [r"C:\work\notes.txt", r"D:\图像\猫.png"]
         } else { ["/work/notes.txt", "/图像/猫.png"] };
         let paths = HostInput::files(files.into_iter().map(PathBuf::from).collect()).unwrap();
-        assert_eq!(ObjectCopy::FilePaths.text(&paths).unwrap(), files.join("\r\n"));
-        assert_eq!(ObjectCopy::FileNames.text(&paths).unwrap(), "notes.txt\r\n猫.png");
-        assert_eq!(ObjectCopy::ImageSize.text(&image).unwrap(), "320 × 180");
-        assert!(ObjectCopy::ImageSize.text(&paths).is_err());
-        assert!(ObjectCopy::FilePaths.text(&image).is_err());
+        assert_eq!(ObjectCopy::FilePaths.text(&paths, &[]).unwrap(), files.join("\r\n"));
+        assert_eq!(ObjectCopy::FileNames.text(&paths, &[]).unwrap(), "notes.txt\r\n猫.png");
+        assert_eq!(ObjectCopy::ImageSize.text(&image, &[]).unwrap(), "320 × 180");
+        assert!(ObjectCopy::ImageSize.text(&paths, &[]).is_err());
+        assert!(ObjectCopy::FilePaths.text(&image, &[]).is_err());
         let root = std::env::temp_dir().join("QingDock-object-catalog-fixture");
         let r = Registry::load(&Settings::default(), &root, &root);
         for surface in [Surface::Launcher, Surface::Selection] {
@@ -1189,6 +1214,46 @@ mod tests {
                 .filter(|m| matches!(m.run, Run::CopyObject(ObjectCopy::FilePaths | ObjectCopy::FileNames))).count(), 2);
             assert!(!r.query(surface, "text", false).iter().any(|m| matches!(m.run, Run::CopyObject(_))));
         }
+    }
+
+    #[test]
+    fn pick_requires_a_complete_typed_batch_for_file_stems() {
+        use ShellItemKind::{File, Folder, Unknown};
+        let root = std::env::temp_dir().join("QingDock-stem-matching-fixture");
+        let mut registry = Registry::load(&Settings::default(), &root, &root);
+        registry.entries.push(Entry {
+            id: "fixture/whole-batch".into(),
+            plugin: "fixture".into(),
+            title: "原始路径".into(),
+            surfaces: vec![Surface::Selection],
+            rules: vec![(Rule::Input(InputKind::FileList), None)],
+            preview: None,
+            run: Run::ObjectDetails,
+        });
+        for (names, kinds, expected) in [
+            (&["photo.PNG"][..], &[File][..], Some("photo")),
+            (&["photo.PNG", "第二张.PNG"][..], &[File, File][..], Some("photo\r\n第二张")),
+            (&["archive.tar.gz"][..], &[File][..], Some("archive.tar")),
+            (&["album.png"][..], &[Folder][..], None),
+            (&["archive.zip"][..], &[Unknown][..], None),
+            (&["photo.PNG", "album.png"][..], &[File, Folder][..], None),
+            (&["photo.PNG", "archive.zip"][..], &[File, Unknown][..], None),
+            (&["photo.PNG", "readme"][..], &[File, File][..], None),
+            (&["name."][..], &[File][..], None),
+            (&[".gitignore"][..], &[File][..], None),
+            (&["photo.PNG"][..], &[][..], None),
+        ] {
+            let paths = names.iter().map(|name| root.join(name)).collect::<Vec<_>>();
+            let input = HostInput::files(paths.clone()).unwrap();
+            let hits = registry.query_pick(&input, kinds);
+            assert_eq!(hits.iter().filter(|m| m.id == COPY_FILE_STEMS).count(), usize::from(expected.is_some()));
+            assert_eq!(ObjectCopy::FileStems.text(&input, kinds).ok().as_deref(), expected);
+            assert!(hits.iter().any(|m| m.id == "fixture/whole-batch"));
+            assert!(hits.iter().any(|m| matches!(m.run, Run::CopyObject(ObjectCopy::FilePaths))));
+            assert_eq!(input.as_files(), Some(paths.as_slice()));
+            assert!(registry.query_input(Surface::Launcher, &input, false).iter().all(|m| m.id != COPY_FILE_STEMS));
+        }
+        assert!(registry.query_pick(&HostInput::None, &[]).iter().all(|m| m.id != COPY_FILE_STEMS));
     }
 
     #[test]

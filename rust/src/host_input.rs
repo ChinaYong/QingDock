@@ -8,7 +8,7 @@
 
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
-use std::{fmt, path::PathBuf};
+use std::{fmt, path::{Path, PathBuf}};
 
 /// Same byte ceiling as the legacy string matcher.
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;
@@ -39,15 +39,16 @@ impl InputKind {
 }
 
 /// The filesystem type reported by the active Shell view.
-#[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) enum ShellItemKind {
     File,
     Folder,
+    Unknown,
 }
 
-/// Only a zero-count Shell selection is empty. An unknown or unrepresentable
-/// item fails the whole batch before any path can become an action input.
+/// Only a zero-count Shell selection is empty. An item without a valid
+/// filesystem path fails the whole batch before it can become an action input.
 #[cfg(any(windows, test))]
 pub(crate) fn shell_selection(
     count: usize,
@@ -60,6 +61,30 @@ pub(crate) fn shell_selection(
         .ok_or(InputError::InvalidFilePath)?
         .into_iter().unzip();
     Ok(Some((HostInput::files(paths)?, kinds)))
+}
+
+/// Lexically validate the whole captured batch. Only its final extensions are
+/// removed. Incomplete type records, directories and ambiguous kinds fail closed.
+pub(crate) fn file_stems<'a>(
+    input: &'a HostInput,
+    kinds: &[ShellItemKind],
+) -> Option<impl Iterator<Item = &'a str>> {
+    fn stem(path: &Path) -> Option<&str> {
+        if path.extension()?.is_empty() {
+            return None;
+        }
+        let name = path.file_stem()?.to_str()?;
+        (!name.is_empty() && !name.contains(['\r', '\n'])).then_some(name)
+    }
+
+    let paths = input.as_files()?;
+    if paths.is_empty() || paths.len() != kinds.len()
+        || kinds.iter().any(|kind| *kind != ShellItemKind::File)
+        || paths.iter().any(|path| stem(path).is_none())
+    {
+        return None;
+    }
+    Some(paths.iter().filter_map(|path| stem(path)))
 }
 
 /// Intentionally not serializable. A plugin or network protocol should define

@@ -714,6 +714,10 @@ fn read_format(f: u32, limit: usize, trunc: bool) -> Res<Vec<u8>> {
     }
 }
 fn put_formats(data: &[(u32, Vec<u8>)]) -> Res<()> {
+    put_formats_if_current(data, || true)
+}
+
+fn put_formats_if_current(data: &[(u32, Vec<u8>)], is_current: impl FnOnce() -> bool) -> Res<()> {
     let mut handles: Vec<(u32, *mut c_void)> = vec![];
     let result = (|| unsafe {
         for (f, buf) in data {
@@ -728,6 +732,9 @@ fn put_formats(data: &[(u32, Vec<u8>)]) -> Res<()> {
             }
             std::ptr::copy_nonoverlapping(buf.as_ptr(), p.cast(), buf.len());
             GlobalUnlock(h);
+        }
+        if !is_current() {
+            return Err("选区已改变，没有复制旧内容。".into());
         }
         if EmptyClipboard() == 0 {
             return Err("无法清空剪贴板。".into());
@@ -755,13 +762,16 @@ pub fn copy(h: HWND, s: &str) -> Res<()> {
     put_formats(&[(13, b)])
 }
 /// Do not let a delayed write replace a more recent explicit clipboard action.
-pub fn copy_if_unchanged(h: HWND, s: &str, expected_sequence: u32) -> Res<()> {
+pub fn copy_if_unchanged(h: HWND, s: &str, expected_sequence: u32, is_current: impl Fn() -> bool) -> Res<()> {
+    if !is_current() {
+        return Err("选区已改变，没有复制旧内容。".into());
+    }
     let _c = clip(h)?;
     if expected_sequence == 0 || unsafe { GetClipboardSequenceNumber() } != expected_sequence {
         return Err("剪贴板已变化，没有覆盖新内容。".into());
     }
     let b = wide(s).into_iter().flat_map(u16::to_le_bytes).collect();
-    put_formats(&[(13, b)])
+    put_formats_if_current(&[(13, b)], is_current)
 }
 
 #[derive(PartialEq, Eq)]
@@ -1194,7 +1204,7 @@ fn selection_with_lease(
             return Ok(Some(text));
         }
     }
-    Err("没有复制到文本，".into())
+    Err("没有复制到文本。".into())
 }
 
 // This exercises real native copying only on a GitHub-hosted test desktop,

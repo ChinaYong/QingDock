@@ -23,7 +23,7 @@ L1 的非空文本查询先沿用现有匹配规则筛选，再把匹配的已�
 
 P1–P3 与 E2 的托管 Windows 验收使用自有源窗口、合成输入与本地测试插件。覆盖两种呼出、首次外点恰好一次、关闭后旧回包、取消确认、撤销插件与匹配输入载荷。真实 Explorer 多标签页和物理侧键需单独记录。
 
-扩展名路由的下一片验收须区分真实目录与 Shell 可浏览文件。ZIP 可同时带 `SFGAO_FOLDER` 与 `SFGAO_STREAM`，应在捕获线程用可核验的文件系统属性判定类型。验证 `photo.PNG`、真实目录 `album.png`、`archive.zip`、混选与两份 PNG。扩展名动作仅在整批项目均适用时出现，类型无法确认的项目只走通用 v1 路由。第一片使用通用 v1 文件匹配。[Microsoft Shell 属性](https://learn.microsoft.com/en-us/windows/win32/shell/sfgao#constants)
+内置「复制文件名（不含扩展名）」只用于整批已确认为文件且每项都有扩展名的选区。使用 `photo.PNG`、目录 `album.png`、`archive.zip`、文件加目录和两份 PNG，验证匹配阶段剪贴板无变化，点击才按原顺序逐行复制名称，选区更新后旧的鼠标释放及失效的写入均无效。带 `SFGAO_FOLDER` 和 `SFGAO_STREAM` 的 ZIP 等项目保留原路径、通用候选和中性摘要。托管夹具使用自有临时文件和目录、合成 Shell 属性及 Win32 行点击分发。真实 Explorer 上报的类型以及不同版本的 F2 编辑控件仍需实机验证。[Microsoft Shell 属性](https://learn.microsoft.com/en-us/windows/win32/shell/sfgao#constants)
 
 翻译验收使用合成文字和本机回环连接。首屏只显示摘要，选择「翻译」后在独立输出页读取和复制结果；取消保留已收到的文本。从「工具」分别重开翻译结果与快捷指令输出，两者各自保留标题和内容。快捷主页仍可粘贴文字、导入图片或拖入文件。
 
