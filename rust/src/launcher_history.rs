@@ -1,0 +1,233 @@
+use crate::{core::Res, plugins::{Match, Run, SYSTEM_RESOURCE}};
+use serde::{Deserialize, Serialize};
+use std::{
+    cmp::Reverse,
+    collections::HashMap,
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+const APP_LIMIT: usize = 24;
+const USE_LIMIT: usize = 64;
+const BYTE_LIMIT: usize = 1024 * 1024;
+
+pub(crate) type RegisteredId = (String, String);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum UsedTarget {
+    App(PathBuf),
+    Registered(RegisteredId),
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct AppHistory {
+    pub(crate) recent: Vec<PathBuf>,
+    pub(crate) launcher: Vec<PathBuf>,
+    pub(crate) panel: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    used: Vec<UsedTarget>,
+}
+
+// Use the manifest's package and action IDs. Configured commands and presets
+// only have a reusable keyword, so they cannot share this execution history.
+pub(crate) fn registered_key(hit: &Match) -> Option<(&str, &str)> {
+    match &hit.run {
+        Run::System => Some(("", SYSTEM_RESOURCE)),
+        Run::External { action, .. } => Some((&hit.plugin, action)),
+        _ => None,
+    }
+}
+
+pub(crate) struct Recency<'a> {
+    apps: HashMap<&'a Path, usize>,
+    actions: HashMap<(&'a str, &'a str), usize>,
+}
+
+impl Recency<'_> {
+    pub(crate) fn app(&self, path: &Path) -> Option<usize> {
+        self.apps.get(path).copied()
+    }
+
+    pub(crate) fn action(&self, key: (&str, &str)) -> Option<usize> {
+        self.actions.get(&key).copied()
+    }
+}
+
+// Call only after the existing match and eligibility checks. Stable sorting
+// keeps the original insertion order on equal scores among unused candidates.
+pub(crate) fn sort_key(rank: Option<usize>, score: i32) -> Reverse<(Option<Reverse<usize>>, i32)> {
+    Reverse((rank.map(Reverse), score))
+}
+
+impl AppHistory {
+    pub(crate) fn read(source: impl Read) -> Option<Self> {
+        let mut data = Vec::new();
+        source.take(BYTE_LIMIT as u64).read_to_end(&mut data).ok()?;
+        if data.len() == BYTE_LIMIT {
+            return None;
+        }
+        let mut history: Self = serde_json::from_slice(&data).ok()?;
+        for list in [&mut history.recent, &mut history.launcher, &mut history.panel] {
+            list.truncate(APP_LIMIT);
+        }
+        history.used.retain(|target| match target {
+            UsedTarget::App(path) => history.recent.contains(path),
+            UsedTarget::Registered((plugin, action)) => {
+                (plugin.is_empty() && action == SYSTEM_RESOURCE)
+                    || (!plugin.is_empty() && plugin.len() <= 80 && !action.is_empty() && action.len() <= 80)
+            }
+        });
+        history.used.truncate(USE_LIMIT);
+        Some(history)
+    }
+
+    pub(crate) fn json(&self) -> Res<String> {
+        let json = serde_json::to_string(self).map_err(|e| e.to_string())?;
+        if json.len() >= BYTE_LIMIT {
+            return Err("最近使用记录超出大小上限。".into());
+        }
+        Ok(json)
+    }
+
+    pub(crate) fn touch(&mut self, path: &Path) {
+        self.recent.retain(|old| old != path);
+        self.recent.insert(0, path.to_path_buf());
+        if self.recent.len() > APP_LIMIT {
+            if let Some(old) = self.recent.pop() {
+                self.used.retain(|target| !matches!(target, UsedTarget::App(path) if path == &old));
+            }
+        }
+        self.note_use(UsedTarget::App(path.to_path_buf()));
+    }
+
+    pub(crate) fn forget_app(&mut self, path: &Path) {
+        self.recent.retain(|old| old != path);
+        self.used.retain(|target| !matches!(target, UsedTarget::App(old) if old == path));
+    }
+
+    pub(crate) fn complete_action(&mut self, id: Option<RegisteredId>, succeeded: bool) -> bool {
+        let Some(id) = id.filter(|_| succeeded) else { return false; };
+        self.note_use(UsedTarget::Registered(id));
+        true
+    }
+
+    fn note_use(&mut self, target: UsedTarget) {
+        self.used.retain(|previous| previous != &target);
+        self.used.insert(0, target);
+        self.used.truncate(USE_LIMIT);
+    }
+
+    pub(crate) fn order(&self) -> Recency<'_> {
+        let mut apps: HashMap<&Path, usize> = HashMap::with_capacity(self.recent.len());
+        let mut actions = HashMap::new();
+        // Legacy app order is older than activity recorded with this format.
+        for (index, path) in self.recent.iter().enumerate().rev() {
+            apps.insert(path, self.used.len() + index);
+        }
+        for (index, target) in self.used.iter().enumerate().rev() {
+            match target {
+                UsedTarget::App(path) => { apps.insert(path, index); }
+                UsedTarget::Registered((plugin, action)) => {
+                    actions.insert((plugin.as_str(), action.as_str()), index);
+                }
+            }
+        }
+        Recency { apps, actions }
+    }
+
+    pub(crate) fn toggle(list: &mut Vec<PathBuf>, path: PathBuf) {
+        if let Some(i) = list.iter().position(|x| x == &path) {
+            list.remove(i);
+        } else {
+            list.insert(0, path);
+            list.truncate(APP_LIMIT);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{core::Settings, host_input::HostInput, plugins::{Registry, Surface}, search::SearchKey};
+
+    fn id(plugin: &str, action: &str) -> RegisteredId {
+        (plugin.into(), action.into())
+    }
+
+    #[test]
+    fn filter_then_order_apps_and_actions_in_one_sequence() {
+        let settings = Settings { presets: vec![], shortcuts: vec![], ..Default::default() };
+        let root = Path::new("never-index-launcher-history-fixture");
+        let registry = Registry::load(&settings, root, root);
+        let system = id("", SYSTEM_RESOURCE);
+        let mut history = AppHistory::default();
+        history.touch(Path::new("sys helper"));
+        history.complete_action(Some(system.clone()), true);
+        history.touch(Path::new("older install sys"));
+        history.touch(Path::new("unmatched"));
+
+        let input = HostInput::text("sys").unwrap();
+        let order = history.order();
+        let mut rows: Vec<_> = registry.query_input(Surface::Launcher, &input, false)
+            .into_iter().map(|hit| {
+                let rank = registered_key(&hit).and_then(|key| order.action(key));
+                (sort_key(rank, hit.score), hit.id)
+            }).collect();
+        for (label, pin) in [
+            ("sys", 0), ("sys helper", 0), ("older install sys", 0), ("unmatched", 0),
+            ("sys pinned", 4), ("sys first", 0), ("sys second", 0),
+        ] {
+            let score = SearchKey::new(label).rank("sys");
+            if score >= 0 {
+                rows.push((sort_key(order.app(Path::new(label)), score + pin), label.into()));
+            }
+        }
+        rows.sort_by_key(|row| row.0);
+        assert_eq!(rows.into_iter().map(|row| row.1).collect::<Vec<_>>(), [
+            "older install sys", SYSTEM_RESOURCE, "sys helper", "sys", "sys pinned", "sys first", "sys second",
+        ]);
+    }
+
+    #[test]
+    fn format_preserves_legacy_pins_and_app_order_across_reload() {
+        let mut history = AppHistory::read(br#"{"recent":["latest","older"],"launcher":["pinned"],"panel":["panel"]}"#.as_slice()).unwrap();
+        assert!(history.order().app(Path::new("latest")) < history.order().app(Path::new("older")));
+        history.complete_action(Some(id("core", "sys")), true);
+        history.touch(Path::new("latest"));
+        let mut history = AppHistory::read(history.json().unwrap().as_bytes()).unwrap();
+        assert_eq!(history.launcher, [PathBuf::from("pinned")]);
+        assert_eq!(history.panel, [PathBuf::from("panel")]);
+        let order = history.order();
+        assert_eq!(order.app(Path::new("latest")), Some(0));
+        assert_eq!(order.action(("core", "sys")), Some(1));
+        assert_eq!(order.action(("", SYSTEM_RESOURCE)), None);
+        assert!(order.app(Path::new("older")) > Some(1));
+        AppHistory::toggle(&mut history.panel, PathBuf::from("second-pin"));
+        assert_eq!(history.panel, [PathBuf::from("second-pin"), PathBuf::from("panel")]);
+        history.forget_app(Path::new("latest"));
+        assert_eq!(history.order().app(Path::new("latest")), None);
+        assert_eq!(history.order().action(("core", "sys")), Some(0));
+    }
+
+    #[test]
+    fn only_successful_identified_actions_are_remembered_and_history_is_bounded() {
+        let mut history = AppHistory::default();
+        let url = id("example.url-inspect", "inspect");
+        assert!(!history.complete_action(None, true)); // no identified completed action
+        assert!(!history.complete_action(Some(url.clone()), false)); // failed or canceled
+        assert!(history.used.is_empty());
+        assert!(history.complete_action(Some(url.clone()), true));
+        assert!(history.complete_action(Some(url), true));
+        assert_eq!(history.used.len(), 1);
+        for i in 0..USE_LIMIT {
+            history.complete_action(Some(id("fixture", &format!("action-{i}"))), true);
+            history.touch(Path::new(&format!("app-{i}")));
+        }
+        let history = AppHistory::read(history.json().unwrap().as_bytes()).unwrap();
+        assert_eq!(history.used.len(), USE_LIMIT);
+        assert_eq!(history.recent.len(), APP_LIMIT);
+        assert_eq!(history.order().action(("example.url-inspect", "inspect")), None);
+        assert_eq!(history.order().app(Path::new("app-0")), None);
+    }
+}
