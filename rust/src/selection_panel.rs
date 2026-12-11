@@ -127,6 +127,24 @@ pub(crate) struct PanelSnapshot<'a> {
     pub translating: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PanelDropMode {
+    #[default]
+    Off,
+    Ready,
+    Explorer(usize),
+}
+
+impl PanelDropMode {
+    pub(crate) fn is_armed(self) -> bool {
+        self != Self::Off
+    }
+
+    pub(crate) fn accepts_explorer(self, window: usize) -> bool {
+        window != 0 && (self == Self::Ready || self == Self::Explorer(window))
+    }
+}
+
 pub(crate) fn can_open_manual_input(
     manual_input_visible: bool,
     text: &str,
@@ -268,7 +286,7 @@ fn object_summary(object: &HostInput, folders: Option<usize>) -> String {
             let (verb, label) = match folders {
                 Some(1) => ("已选中", "文件夹"),
                 Some(_) => ("已选中", "文件"),
-                None => ("已粘贴", "项目"),
+                None => ("已接收", "项目"),
             };
             if let Some(name) = path.file_name() {
                 let short = truncate_chars(
@@ -282,14 +300,14 @@ fn object_summary(object: &HostInput, folders: Option<usize>) -> String {
             return if folders.is_some() {
                 format!("{verb} 1 个{label}")
             } else {
-                "已粘贴 1 项".to_owned()
+                "已接收 1 项".to_owned()
             };
         }
         return match folders {
             Some(0) => format!("已选中 {} 个文件", files.len()),
             Some(n) if n == files.len() => format!("已选中 {n} 个文件夹"),
             Some(n) => format!("已选中 {} 项（{n} 个文件夹）", files.len()),
-            None => format!("已粘贴 {} 项", files.len()),
+            None => format!("已接收 {} 项", files.len()),
         };
     }
     if let Some(image) = object.as_image() {
@@ -675,6 +693,17 @@ mod tests {
     }
 
     #[test]
+    fn file_drop_requires_opt_in_and_stays_with_the_first_explorer() {
+        assert!(!PanelDropMode::Off.is_armed());
+        assert!(!PanelDropMode::Off.accepts_explorer(10));
+        assert!(!PanelDropMode::Ready.accepts_explorer(0));
+        assert!(PanelDropMode::Ready.accepts_explorer(10));
+        let bound = PanelDropMode::Explorer(10);
+        assert!(bound.is_armed() && bound.accepts_explorer(10));
+        assert!(!bound.accepts_explorer(11));
+    }
+
+    #[test]
     fn distinguishes_no_input_shortcut_menu_from_unavailable_selection() {
         let no_input = build_view(&snapshot());
         assert_eq!(no_input.state, PanelState::NoInput);
@@ -764,9 +793,9 @@ mod tests {
         assert!(!mixed_view.title.contains("note.md"));
 
         let pasted = build_view(&PanelSnapshot { object: &mixed, ..snapshot() });
-        assert_eq!(pasted.title, "已粘贴 2 项");
+        assert_eq!(pasted.title, "已接收 2 项");
         let single_paste = build_view(&PanelSnapshot { object: &file, ..snapshot() });
-        assert!(single_paste.title.starts_with("已粘贴项目："));
+        assert!(single_paste.title.starts_with("已接收项目："));
         assert!(!single_paste.title.contains("private-secret-folder"));
 
         let image = HostInput::image(ImageMetadata::new(1920, 1080, ImageFormat::Png).unwrap());

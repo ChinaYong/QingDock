@@ -71,13 +71,13 @@ use windows_sys::Win32::{
             Ime::{ImmGetCandidateListCountW, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR},
             KeyboardAndMouse::{
                 GetAsyncKeyState, GetDoubleClickTime, GetFocus, GetKeyState, GetKeyboardState,
-                SetFocus, SetKeyboardState, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_APPS, VK_F10,
+                IsWindowEnabled, SetFocus, SetKeyboardState, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_APPS, VK_F10,
                 VK_F2, VK_INSERT, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
                 VK_SHIFT, VK_UP,
             },
         },
         Shell::{
-            DefSubclassProc, DragAcceptFiles, RemoveWindowSubclass, SetWindowSubclass, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+            DefSubclassProc, DragAcceptFiles, DragFinish, RemoveWindowSubclass, SetWindowSubclass, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
         },
         WindowsAndMessaging::*,
     },
@@ -99,7 +99,10 @@ const SIDE_TEST_TIMEOUT: &str = "未收到长按。请检查侧键、长按时�
 const SIDE_TEST_CANCELED: &str = "已取消侧键测试。";
 const OUTPUT_FRAME_MS: u32 = 33;
 const CLIPBOARD_READING: &str = "正在读取剪贴板…";
-const PANEL_MANUAL_PASTE_HINT: &str = "可输入文字，或按 Ctrl+V 粘贴图片、文件。不会自动翻译。";
+const PANEL_MANUAL_PASTE_HINT: &str = "Ctrl+V 粘贴 · 空白时可拖放 · 不自动翻译";
+const PANEL_DROP_READY: &str = "等待一次拖放 · 从资源管理器拖到输入框";
+const PANEL_DROP_DRAFT: &str = "已保留文字。清空输入框后再拖入文件。";
+const PANEL_DROP_INVALID: &str = "没有可接收的文件或文件夹。";
 // Bound in-memory conversation growth without silently discarding a transcript.
 const MAX_TRANSCRIPT_BEFORE_SEND: usize = 500_000;
 const SS_NOPREFIX_CODE: u32 = 0x0080;
@@ -124,6 +127,7 @@ const NAV_IMPORT: u16 = 129;
 const NAV_CLEAR_INPUT: u16 = 130;
 const NAV_THUMBNAIL: u16 = 131;
 const NAV_SIDE_TEST: u16 = 132;
+const NAV_PICK_DROP: u16 = 133;
 const DO: u16 = 120;
 const COPY: u16 = 121;
 const SAVE: u16 = 122;
@@ -154,6 +158,7 @@ enum Event {
     PickPress(usize, Option<(i32, i32)>),
     SideTestTick,
     Dropped(Option<HostInput>),
+    PanelDrop(PanelDropRequest, Option<HostInput>),
     LauncherPaste(u32),
     PanelPaste(PanelPasteRequest),
     AppContext(usize, isize),
@@ -265,7 +270,7 @@ fn has_pending_session_event_since(start: usize) -> bool {
                     | Event::Reopen
                     | Event::Hot(..)
                     | Event::MouseCapture(..)
-                    | Event::Dropped(_)
+                    | Event::Dropped(_) | Event::PanelDrop(..)
                     | Event::LauncherPaste(_) | Event::PanelPaste(_)
                     | Event::Command(SEARCH | EDIT, EN_CHANGE_CODE)
                     | Event::Command(
@@ -330,6 +335,7 @@ fn enqueue(e: Event) {
 }
 thread_local! {
     static INLINE_THUMBNAIL: RefCell<Option<Thumbnail>> = const { RefCell::new(None) };
+    static PICK_DROP_EDIT: Cell<Option<(usize, u64)>> = const { Cell::new(None) };
     static PICK_PASTE_EDIT: Cell<Option<(usize, bool)>> = const { Cell::new(None) };
     static PICK_EDIT_FOCUS_EPOCH: Cell<u64> = const { Cell::new(0) };
 }
@@ -350,6 +356,24 @@ unsafe extern "system" fn launcher_edit_proc(
 }
 fn panel_edit_has_focus(edit: HWND, owner: HWND) -> bool {
     unsafe { IsWindowVisible(edit) != 0 && GetFocus() == edit && GetForegroundWindow() == owner }
+}
+
+fn panel_drop_foreground(owner: HWND) -> Option<usize> {
+    let foreground = unsafe { GetForegroundWindow() };
+    (foreground == owner || crate::explorer_selection::is_file_explorer(foreground))
+        .then_some(foreground as usize)
+}
+
+fn queue_panel_drop(edit: HWND, owner: HWND, handle: usize) {
+    let target = PICK_DROP_EDIT.get().filter(|(window, _)| *window == edit as usize);
+    let visible = unsafe { IsWindowVisible(edit) != 0 && IsWindowEnabled(owner) != 0 };
+    if let (Some((_, session)), Some(foreground)) = (target.filter(|_| visible), panel_drop_foreground(owner)) {
+        let request = PanelDropRequest { session, foreground, input: INPUT_EPOCH.with(InputEpoch::current) };
+        enqueue(Event::PanelDrop(request, host_clipboard::take_panel_shell_drop(handle)));
+        unsafe { PostMessageW(owner, WM_NULL, 0, 0); }
+    } else if handle != 0 {
+        unsafe { DragFinish(handle as _); }
+    }
 }
 
 fn edit_selection(edit: HWND) -> (u32, u32) {
@@ -386,6 +410,10 @@ fn queue_panel_object_paste(edit: HWND, owner: HWND, repeated: bool) -> bool {
 unsafe extern "system" fn edit_ime_proc(
     hwnd: HWND, message: u32, w: WPARAM, l: LPARAM, _id: usize, parent: usize,
 ) -> LRESULT {
+    if message == WM_DROPFILES {
+        queue_panel_drop(hwnd, parent as HWND, w);
+        return 0;
+    }
     if let Some((_, manual)) = PICK_PASTE_EDIT.get().filter(|(edit, _)| *edit == hwnd as usize) {
         let owner = parent as HWND;
         match message {
@@ -485,7 +513,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             paint_thumbnail(&*(l as *const DRAWITEMSTRUCT));
             return 1;
         }
-        WM_DRAWITEM if l != 0 && (w == NAV_HOME as usize || w == NAV_INLINE_OPEN as usize || w == NAV_PICK_INPUT as usize
+        WM_DRAWITEM if l != 0 && (w == NAV_HOME as usize || w == NAV_INLINE_OPEN as usize || w == NAV_PICK_INPUT as usize || w == NAV_PICK_DROP as usize
             || (DO as usize..=PIN as usize).contains(&w)) =>
         {
             launcher_theme::draw_settings_button(hwnd, &*(l as *const DRAWITEMSTRUCT),
@@ -738,6 +766,12 @@ struct PanelPasteRequest {
     selection: (u32, u32),
 }
 
+struct PanelDropRequest {
+    session: u64,
+    input: u64,
+    foreground: usize,
+}
+
 struct PasteTarget {
     selection: (u32, u32),
     editor: Option<String>,
@@ -846,6 +880,7 @@ struct App {
     pick_origin: Option<PickOrigin>,
     text: HWND,
     nav: [HWND; 2],
+    panel_drop_button: HWND,
     more: HWND,
     preview_heading: HWND,
     preview_body: HWND,
@@ -874,6 +909,7 @@ struct App {
     panel_fallback_source: usize,
     panel_press_ticket: usize,
     panel_input_visible: bool,
+    panel_drop_mode: selection_panel::PanelDropMode,
     selection_input: String,
     selection_error: Option<String>,
     selection_folders: Option<usize>,
@@ -1266,6 +1302,7 @@ impl App {
         SetWindowSubclass(edit, Some(edit_ime_proc), 1, h as usize);
         let nav = [(NAV_HOME, "‹ 返回搜索"), (NAV_PICK_INPUT, "手动输入")]
         .map(|(id, name)| ctl(h, "Button", name, WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, id));
+        let panel_drop_button = ctl(h, "Button", "接收拖放", WS_TABSTOP | BS_OWNERDRAW as u32, 0, NAV_PICK_DROP);
         let more = ctl(h, "Button", "更多  ⋯", WS_TABSTOP | BS_OWNERDRAW as u32, 0, NAV_MORE);
         let preview_heading = ctl(h, "Static", "", 0, 0, 0);
         let preview_body = ctl(h, "Static", "", SS_NOPREFIX_CODE, 0, 0);
@@ -1360,6 +1397,7 @@ impl App {
             pick_origin: None,
             text,
             nav,
+            panel_drop_button,
             more,
             preview_heading,
             preview_body,
@@ -1388,6 +1426,7 @@ impl App {
             panel_fallback_source: 0,
             panel_press_ticket: 0,
             panel_input_visible: false,
+            panel_drop_mode: selection_panel::PanelDropMode::Off,
             selection_input: String::new(),
             selection_error: None,
             selection_folders: None,
@@ -1527,6 +1566,7 @@ impl App {
             place_optional(self.list, layout.list, input.item_count > 0);
             place(self.nav[0], layout.back);
             place(self.nav[1], layout.manual);
+            place(self.panel_drop_button, layout.manual);
             place(self.buttons[1], layout.copy);
             place(self.buttons[3], layout.cancel);
             place(self.buttons[5], layout.pin);
@@ -1589,7 +1629,7 @@ impl App {
         ]
         .into_iter()
         .chain(self.nav)
-        .chain([self.more, self.preview_heading, self.preview_body, self.preview_open, self.preview_thumbnail])
+        .chain([self.panel_drop_button, self.more, self.preview_heading, self.preview_body, self.preview_open, self.preview_thumbnail])
         .chain(self.buttons)
     }
     fn layout(&mut self) {
@@ -1837,8 +1877,16 @@ impl App {
             return;
         }
         unsafe {
+            let foreground = GetForegroundWindow();
+            // Explorer's mouse-down can begin a drag into the manual edit.
+            if self.panel_drop_mode == selection_panel::PanelDropMode::Explorer(foreground as usize)
+                && foreground as usize == self.panel_fallback_source
+                && crate::explorer_selection::is_file_explorer(foreground)
+            {
+                return;
+            }
             let mut bounds: RECT = std::mem::zeroed();
-            if IsWindowVisible(self.h) != 0 && GetForegroundWindow() != self.h
+            if IsWindowVisible(self.h) != 0 && foreground != self.h
                 && GetWindowRect(self.h, &mut bounds) != 0
                 && (x < bounds.left || x >= bounds.right || y < bounds.top || y >= bounds.bottom)
             {
@@ -1849,6 +1897,7 @@ impl App {
         }
     }
     fn clear_pick_window_state(&mut self) {
+        self.clear_panel_drop_mode();
         self.stop_pick_watch();
         self.set_pick_passive(false);
         self.panel_anchor = None;
@@ -2030,13 +2079,73 @@ impl App {
         unsafe { SetFocus(self.edit); }
         self.status(PANEL_MANUAL_PASTE_HINT);
     }
-    fn sync_pick_paste_edit(&self) {
-        PICK_PASTE_EDIT.set((self.view == View::Pick)
-            .then_some((self.edit as usize, self.panel_input_visible)));
+    fn set_panel_drop_edit(&self, target: Option<(usize, u64)>) {
+        let previous = PICK_DROP_EDIT.replace(target);
+        if previous.is_some() != target.is_some() {
+            unsafe { DragAcceptFiles(self.edit, i32::from(target.is_some())); }
+        }
+    }
+
+    fn clear_panel_drop_mode(&mut self) {
+        self.panel_drop_mode = selection_panel::PanelDropMode::Off;
+        self.set_panel_drop_edit(None);
+    }
+
+    fn cancel_panel_drop(&mut self, status: &str) {
+        self.clear_panel_drop_mode();
+        INPUT_EPOCH.with(InputEpoch::invalidate);
+        if unsafe { GetForegroundWindow() == self.h } {
+            self.stop_pick_watch();
+            self.status(status);
+            self.refresh_pick();
+        } else {
+            self.dismiss();
+        }
+    }
+
+    fn discard_queued_panel_drops(&self) {
+        unsafe {
+            let mut message: MSG = std::mem::zeroed();
+            // Only remove posted drops for this edit. A message left in the
+            // native queue must not acquire a new arm's session stamp.
+            while PeekMessageW(&mut message, self.edit, WM_DROPFILES, WM_DROPFILES, PM_REMOVE | PM_QS_POSTMESSAGE) != 0 {
+                if message.message == WM_QUIT {
+                    PostQuitMessage(message.wParam as i32);
+                    break;
+                }
+                if message.wParam != 0 { DragFinish(message.wParam as _); }
+            }
+        }
+    }
+
+    fn toggle_panel_drop(&mut self) {
+        if unsafe { GetForegroundWindow() != self.h || IsWindowEnabled(self.h) == 0 } {
+            return;
+        }
+        if self.panel_drop_mode.is_armed() {
+            self.cancel_panel_drop(PANEL_MANUAL_PASTE_HINT);
+        } else if unsafe { IsWindowVisible(self.edit) != 0 } && get(self.edit).is_empty() {
+            self.discard_queued_panel_drops();
+            INPUT_EPOCH.with(InputEpoch::invalidate);
+            self.panel_drop_mode = selection_panel::PanelDropMode::Ready;
+            self.status(PANEL_DROP_READY);
+            self.refresh_pick();
+        } else {
+            self.status(PANEL_DROP_DRAFT);
+        }
+    }
+
+    fn sync_pick_input(&self) {
+        let pick = self.view == View::Pick;
+        PICK_PASTE_EDIT.set(pick.then_some((self.edit as usize, self.panel_input_visible)));
+        let active = pick && self.panel_input_visible && self.panel_drop_mode.is_armed()
+            && !self.pick_is_passive()
+            && unsafe { IsWindowVisible(self.h) != 0 };
+        self.set_panel_drop_edit(active.then_some((self.edit as usize, self.pick_session)));
     }
 
     fn refresh_pick(&mut self) {
-        self.sync_pick_paste_edit();
+        self.sync_pick_input();
         if self.view == View::Pick && self.pick_click.is_pressed() {
             // Keep displayed controls and geometry stable while a row press is held;
             // real candidate changes already invalidated pick_click before reaching here.
@@ -2048,6 +2157,12 @@ impl App {
         show(self.edit, view.show_manual_edit);
         show(self.text, !self.translation.is_empty());
         show(self.nav[1], view.show_manual_button);
+        let show_drop_button = view.show_manual_edit && self.selection_input.is_empty();
+        if show_drop_button {
+            let label = if self.panel_drop_mode.is_armed() { "取消拖放" } else { "接收拖放" };
+            if get(self.panel_drop_button) != label { set(self.panel_drop_button, label); }
+        }
+        show(self.panel_drop_button, show_drop_button);
         show(self.list, view.show_list);
         show(self.hint, view.show_hint);
         show(self.buttons[1], view.show_copy_button);
@@ -2121,10 +2236,11 @@ impl App {
         }
     }
     fn render(&mut self) {
-        self.sync_pick_paste_edit();
+        self.sync_pick_input();
         let view = self.view;
         unsafe { DragAcceptFiles(self.h, i32::from(view == View::Home)); }
         if view != View::Pick {
+            show(self.panel_drop_button, false);
             self.restore_main_size();
         }
         self.sync_host_chrome(view);
@@ -2714,25 +2830,59 @@ impl App {
         }
     }
 
+    fn accept_panel_drop(&mut self, request: PanelDropRequest, input: Option<HostInput>) {
+        if self.view != View::Pick || !self.panel_input_visible || !self.panel_drop_mode.is_armed()
+            || PICK_DROP_EDIT.get() != Some((self.edit as usize, request.session))
+            || self.pick_session != request.session || INPUT_EPOCH.with(InputEpoch::current) != request.input
+            || panel_drop_foreground(self.h) != Some(request.foreground)
+            || (request.foreground != self.h as usize
+                && !self.panel_drop_mode.accepts_explorer(request.foreground))
+            || unsafe { IsWindowVisible(self.edit) == 0 || IsWindowEnabled(self.h) == 0 }
+        {
+            return;
+        }
+        let Some(input) = input else {
+            self.cancel_panel_drop(PANEL_DROP_INVALID);
+            return;
+        };
+        if !get(self.edit).is_empty() {
+            self.cancel_panel_drop(PANEL_DROP_DRAFT);
+            return;
+        }
+        self.paste_target = None;
+        // A drop supplies a fresh object, with no return target from selection capture.
+        self.pick_origin = None;
+        if request.foreground != self.h as usize && request.foreground != self.panel_fallback_source {
+            self.watch_unfocused_pick(request.foreground as HWND);
+        }
+        self.apply_panel_object(input);
+        self.status("已接收拖入的文件。请选择操作。");
+    }
+
+    fn apply_panel_object(&mut self, input: HostInput) {
+        self.clear_panel_drop_mode();
+        self.pick_session = self.pick_session.wrapping_add(1);
+        self.pick_refresh_pending.set(None);
+        self.invalidate_pick_click();
+        self.panel_input_visible = false;
+        self.selection_input.clear();
+        self.selection_error = None;
+        self.selection_object = input;
+        self.selection_folders = None;
+        self.queued_translation = None;
+        INPUT_EPOCH.with(InputEpoch::invalidate);
+        set(self.edit, "");
+        self.rebuild();
+        self.refresh_pick();
+        if unsafe { GetForegroundWindow() == self.h } { self.focus(); }
+    }
+
     fn finish_panel_paste(&mut self, result: Option<LauncherClipboard>) {
         match result {
             Some(LauncherClipboard::Object(input, _))
                 if matches!(input.kind(), InputKind::Image | InputKind::FileList) =>
             {
-                self.pick_session = self.pick_session.wrapping_add(1);
-                self.pick_refresh_pending.set(None);
-                self.invalidate_pick_click();
-                self.panel_input_visible = false;
-                self.selection_input.clear();
-                self.selection_error = None;
-                self.selection_object = input;
-                self.selection_folders = None;
-                self.queued_translation = None;
-                INPUT_EPOCH.with(InputEpoch::invalidate);
-                set(self.edit, "");
-                self.rebuild();
-                self.refresh_pick();
-                self.focus();
+                self.apply_panel_object(input);
                 self.status("已粘贴对象。请选择操作。");
             }
             Some(LauncherClipboard::Text(mut units)) if !units.is_empty() => {
@@ -3056,7 +3206,7 @@ impl App {
                     AppendMenuW(menu, MF_STRING, NAV_CLEAR_INPUT as usize, wide("清除输入对象").as_ptr());
                 }
             }
-            if app.view == View::Pick {
+            if app.view == View::Pick && !app.panel_input_visible {
                 AppendMenuW(menu, MF_STRING, NAV_PICK_INPUT as usize, wide("手动输入文字").as_ptr());
             }
             if matches!(app.view, View::Settings | View::Pick) {
@@ -3442,6 +3592,7 @@ impl App {
     }
 
     fn invalidate_pick_session(&mut self) {
+        self.clear_panel_drop_mode();
         INPUT_EPOCH.with(InputEpoch::invalidate);
         self.queued_translation = None;
         self.pick_session = self.pick_session.wrapping_add(1);
@@ -3524,10 +3675,26 @@ impl App {
         }
         unsafe {
             let foreground = GetForegroundWindow();
-            if self.view == View::Pick && self.panel_fallback_source != 0
-                && foreground as usize == self.panel_fallback_source { return; }
             if foreground.is_null() || foreground == self.h || IsWindowVisible(self.h) == 0 {
                 return;
+            }
+            if self.view == View::Pick {
+                if self.panel_drop_mode.is_armed() {
+                    if self.panel_drop_mode.accepts_explorer(foreground as usize)
+                        && crate::explorer_selection::is_file_explorer(foreground)
+                    {
+                        self.panel_drop_mode = selection_panel::PanelDropMode::Explorer(foreground as usize);
+                        if foreground as usize != self.panel_fallback_source {
+                            self.watch_unfocused_pick(foreground);
+                        }
+                    } else {
+                        self.dismiss();
+                    }
+                    return;
+                }
+                if self.panel_fallback_source != 0 && foreground as usize == self.panel_fallback_source {
+                    return;
+                }
             }
             let mut our_pid = 0;
             let mut other_pid = 0;
@@ -3682,6 +3849,13 @@ impl App {
         self.invalidate_pick_click();
         self.selection_error = None;
         self.selection_input = v;
+        if self.panel_drop_mode.is_armed() && !self.selection_input.is_empty() {
+            self.clear_panel_drop_mode();
+            if unsafe { GetForegroundWindow() == self.h } { self.stop_pick_watch(); }
+            self.status(PANEL_DROP_DRAFT);
+        } else if self.selection_input.is_empty() && get(self.status) == PANEL_DROP_DRAFT {
+            self.status(PANEL_MANUAL_PASTE_HINT);
+        }
         self.selection_object = HostInput::None;
         self.selection_folders = None;
         self.queued_translation = None;
@@ -4734,6 +4908,7 @@ impl App {
                 else { self.status("不支持该拖放，或一次选择的文件过多。"); }
             }
             Event::Dropped(_) => {},
+            Event::PanelDrop(request, input) => self.accept_panel_drop(request, input),
             Event::LauncherPaste(sequence) if self.view == View::Home => self.launch_paste(sequence, true),
             Event::LauncherPaste(_) => {},
             Event::PanelPaste(request) => self.launch_panel_paste(request),
@@ -4834,7 +5009,10 @@ impl App {
                     self.reveal();
                 }
                 (NAV_SELECTION, 0) if self.focus_for_pick_action() => self.capture_done(Ok(String::new())),
-                (NAV_PICK_INPUT, 0) if self.view == View::Pick => self.open_manual_input(),
+                (NAV_PICK_DROP, 0) if self.view == View::Pick && self.panel_input_visible => {
+                    self.toggle_panel_drop()
+                }
+                (NAV_PICK_INPUT, 0) if self.view == View::Pick && !self.panel_input_visible => self.open_manual_input(),
 
                 (NAV_ANSWER, 0) if self.focus_for_pick_action() => self.switch(View::Answer),
                 (NAV_LOG, 0) if self.focus_for_pick_action() => self.switch(View::Log),
@@ -5161,7 +5339,10 @@ impl App {
     // Dialog preprocessing is only for UI interaction, not internal wakeups.
     fn dispatch_native_message(&mut self, message: &MSG) {
         let click = self.filter_pick_click(message);
-        let private_selection = message.hwnd == self.h
+        // HDROP ownership belongs to the designated window procedure, including
+        // for an inactive manual edit that must release a stale handle.
+        let native_drop = message.message == WM_DROPFILES && (message.hwnd == self.h || message.hwnd == self.edit);
+        let private_selection = native_drop || message.hwnd == self.h
             && matches!(message.message, mouse::CAPTURE | mouse::RESTORE | mouse::PANEL_PRESS | WORK_MSG | REOPEN_MSG | URL_COMMIT_MSG);
         let is_key_trigger = message.message == WM_KEYDOWN
             || (message.message == WM_SYSKEYDOWN && message.wParam == VK_F10 as usize);
@@ -6461,35 +6642,46 @@ impl App {
 
         // Use the same posted message and ownership transfer as a shell drop.
         // These are Unicode paths only; no real file, clipboard or Explorer is needed.
-        fn dispatch_drop(app: &mut App, paths: &[&str]) -> bool {
-            let mut blob: Vec<u16> = vec![20, 0, 0, 0, 0, 0, 0, 0, 1, 0];
+        fn post_drop(target: HWND, paths: &[&str], malformed: bool) -> Option<usize> {
+            let offset = if malformed { 19 } else { 20 };
+            let mut blob: Vec<u16> = vec![offset, 0, 0, 0, 0, 0, 0, 0, 1, 0];
             for path in paths { blob.extend(path.encode_utf16().chain([0])); }
+            if paths.is_empty() { blob.push(0); }
             blob.push(0);
             unsafe {
                 let bytes = std::mem::size_of_val(blob.as_slice());
                 let drop = GlobalAlloc(GMEM_MOVEABLE, bytes);
-                if drop.is_null() { return false; }
+                if drop.is_null() { return None; }
                 let data = GlobalLock(drop).cast::<u16>();
                 if data.is_null() {
                     GlobalFree(drop);
-                    return false;
+                    return None;
                 }
                 std::ptr::copy_nonoverlapping(blob.as_ptr(), data, blob.len());
                 GlobalUnlock(drop);
-                if PostMessageW(app.h, WM_DROPFILES, drop as usize, 0) == 0 {
+                if PostMessageW(target, WM_DROPFILES, drop as usize, 0) == 0 {
                     DragFinish(drop);
-                    return false;
+                    return None;
                 }
-                let mut message: MSG = std::mem::zeroed();
-                if PeekMessageW(&mut message, app.h, WM_DROPFILES, WM_DROPFILES, PM_REMOVE) == 0
-                    || message.wParam != drop as usize
-                {
-                    return false;
-                }
-                app.dispatch_native_message(&message);
+                Some(drop as usize)
             }
+        }
+
+        fn drop_message(target: HWND, paths: &[&str], malformed: bool) -> Option<MSG> {
+            let handle = post_drop(target, paths, malformed)?;
+            let mut message: MSG = unsafe { std::mem::zeroed() };
+            (unsafe { PeekMessageW(&mut message, target, WM_DROPFILES, WM_DROPFILES, PM_REMOVE) } != 0
+                && message.wParam == handle).then_some(message)
+        }
+
+        fn dispatch_drop(app: &mut App, target: HWND, paths: &[&str], malformed: bool) -> bool {
+            let Some(message) = drop_message(target, paths, malformed) else { return false; };
+            app.dispatch_native_message(&message);
             true
         }
+
+        let owner = self.h;
+        let edit = self.edit;
 
         let one = r"C:\QingDock-fixture\验 收.txt";
         let two = r"C:\QingDock-fixture\第二份.txt";
@@ -6502,17 +6694,17 @@ impl App {
         self.reveal();
         set(self.search, "测试原有输入");
         self.rebuild();
-        let single = accepted(self) && dispatch_drop(self, &[one])
+        let single = accepted(self) && dispatch_drop(self, owner, &[one], false)
             && self.launcher_object.as_files().is_some_and(|f| f == [PathBuf::from(one)])
             && get(self.search).is_empty() && self.preview_shown
             && get(self.preview_body).contains("验 收.txt") && locate(self);
-        let multiple = dispatch_drop(self, &[one, two])
+        let multiple = dispatch_drop(self, owner, &[one, two], false)
             && self.launcher_object.as_files().is_some_and(|f| f == [PathBuf::from(one), PathBuf::from(two)])
             && self.preview_shown && get(self.preview_body).contains("第二份.txt") && !locate(self);
         let details = self.event(Event::Command(NAV_INLINE_OPEN, 0)).is_ok()
             && self.view == View::Log && get(self.text).contains(one) && get(self.text).contains(two);
         // A drop queued as the launcher switches pages must be consumed but ignored.
-        let ignored = !accepted(self) && dispatch_drop(self, &[two])
+        let ignored = !accepted(self) && dispatch_drop(self, owner, &[two], false)
             && self.view == View::Log && get(self.text).contains(one)
             && self.launcher_object.as_files().is_some_and(|f| f.len() == 2);
         self.switch(View::Home);
@@ -6520,7 +6712,176 @@ impl App {
             && self.view == View::Home && self.launcher_object.kind() == InputKind::None
             && !self.preview_shown;
         Self::record_smoke(format_args!("native file drop: single={single}, multiple={multiple}, details={details}, ignored={ignored}, clear={clear}"));
-        single && multiple && details && ignored && clear
+        let launcher = single && multiple && details && ignored && clear;
+
+        let drain = |app: &mut App| app.dispatch_native_message(&MSG {
+            hwnd: owner, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+        });
+        let edit_accepts = || unsafe {
+            GetWindowLongW(edit, GWL_EXSTYLE) as u32 & WS_EX_ACCEPTFILES != 0
+        };
+        let open_manual = |app: &mut App| {
+            app.capture_done(Ok(String::new()));
+            unsafe { SendMessageW(owner, WM_COMMAND, NAV_PICK_INPUT as usize, app.nav[1] as isize); }
+            drain(app);
+        };
+        self.capture_done(Ok(String::new()));
+        let inactive = !edit_accepts() && dispatch_drop(self, edit, &[one], false)
+            && self.selection_object.kind() == InputKind::None;
+        open_manual(self);
+        let manual = !edit_accepts() && !accepted(self) && self.panel_input_visible
+            && get(self.panel_drop_button) == "接收拖放" && unsafe { GetFocus() == edit }
+            && dispatch_drop(self, edit, &[one], false) && self.selection_object.kind() == InputKind::None;
+        let click_drop_button = |app: &mut App| {
+            send(app.panel_drop_button, BM_CLICK, 0, 0);
+            drain(app);
+        };
+        click_drop_button(self);
+        let opted_in = edit_accepts() && get(self.panel_drop_button) == "取消拖放" && get(self.status) == PANEL_DROP_READY;
+        click_drop_button(self);
+        let cancelled = !edit_accepts() && get(self.panel_drop_button) == "接收拖放"
+            && self.panel_input_visible && dispatch_drop(self, edit, &[one], false)
+            && self.selection_object.kind() == InputKind::None;
+
+        click_drop_button(self);
+        let empty = edit_accepts() && dispatch_drop(self, edit, &[], false)
+            && !edit_accepts() && get(self.status) == PANEL_DROP_INVALID;
+        click_drop_button(self);
+        let malformed = edit_accepts() && dispatch_drop(self, edit, &[one], true)
+            && !edit_accepts() && get(self.status) == PANEL_DROP_INVALID
+            && self.panel_input_visible && self.selection_object.kind() == InputKind::None;
+        click_drop_button(self);
+        let was_armed = edit_accepts();
+        set(edit, "保留这个草稿");
+        drain(self);
+        let draft = was_armed && !edit_accepts() && dispatch_drop(self, edit, &[one], false)
+            && get(edit) == "保留这个草稿" && get(self.status) == PANEL_DROP_DRAFT
+            && self.selection_object.kind() == InputKind::None;
+        set(edit, "");
+        drain(self);
+        let cue_restored = get(self.status) == PANEL_MANUAL_PASTE_HINT;
+
+        // Let the subclass capture the request before draining the app queue.
+        let queue_drop = || drop_message(edit, &[one], false).is_some_and(|message| unsafe {
+            DispatchMessageW(&message);
+            EVENTS.with(|events| matches!(events.borrow().back(), Some(Event::PanelDrop(..))))
+        });
+        click_drop_button(self);
+        let before_cancel = queue_drop();
+        let posted_before_cancel = post_drop(edit, &[one], false).is_some();
+        self.cancel_panel_drop(PANEL_MANUAL_PASTE_HINT);
+        self.toggle_panel_drop();
+        let mut native_message: MSG = unsafe { std::mem::zeroed() };
+        let discarded_native = unsafe {
+            PeekMessageW(&mut native_message, edit, WM_DROPFILES, WM_DROPFILES, PM_NOREMOVE) == 0
+        };
+        drain(self);
+        let cancelled_receipt = before_cancel && posted_before_cancel && discarded_native
+            && edit_accepts() && self.panel_input_visible && self.selection_object.kind() == InputKind::None;
+
+        let pending = queue_drop();
+        let old_session = self.pick_session;
+        self.dismiss();
+        drain(self);
+        let hidden = unsafe { IsWindowVisible(owner) == 0 } && !edit_accepts()
+            && self.selection_object.kind() == InputKind::None;
+        open_manual(self);
+        let next_session = self.pick_session != old_session;
+        click_drop_button(self);
+        let queued = queue_drop();
+        self.capture_done(Ok(String::new()));
+        self.open_manual_input();
+        self.toggle_panel_drop();
+        drain(self);
+        let stale = pending && queued && hidden && next_session && edit_accepts()
+            && get(edit).is_empty() && self.selection_object.kind() == InputKind::None;
+        let single_panel = dispatch_drop(self, edit, &[one], false)
+            && get(self.title) == "已接收项目：验 收.txt"
+            && self.selection_object.as_files().is_some_and(|files| files == [PathBuf::from(one)])
+            && !edit_accepts();
+        open_manual(self);
+
+        // Model File Explorer foreground with an owned native window. This
+        // exercises the focus transition and real HDROP routing without Explorer,
+        // global input injection, filesystem access, or clipboard data.
+        let fake_explorer = unsafe {
+            let class = wide("CabinetWClass");
+            let instance = GetModuleHandleW(null());
+            let window_class = WNDCLASSW {
+                lpfnWndProc: Some(DefWindowProcW), hInstance: instance,
+                lpszClassName: class.as_ptr(), ..std::mem::zeroed()
+            };
+            if RegisterClassW(&window_class) != 0 {
+                CreateWindowExW(WS_EX_TOOLWINDOW, class.as_ptr(), wide("QingDock drag source fixture").as_ptr(),
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE, 50, 50, 320, 160, null_mut(), null_mut(), instance, null())
+            } else {
+                null_mut()
+            }
+        };
+        let mut ordinary_outside = false;
+        let mut unrelated_dismissed = false;
+        let mut explorer_kept = false;
+        let mut foreground_stale = false;
+        let mut panel_object = false;
+        if !fake_explorer.is_null() {
+            unsafe { SetForegroundWindow(fake_explorer); }
+            // Exercise a first outside notification from the existing watcher.
+            // The unarmed text editor must close even when the foreground is Explorer.
+            self.watch_unfocused_pick(fake_explorer);
+            if unsafe { GetForegroundWindow() == fake_explorer } && !edit_accepts() {
+                self.dismiss_on_pick_press(self.panel_press_ticket, Some((i32::MIN, i32::MIN)));
+                ordinary_outside = unsafe { IsWindowVisible(owner) == 0 };
+            }
+
+            open_manual(self);
+            click_drop_button(self);
+            let other = unsafe {
+                CreateWindowExW(WS_EX_TOOLWINDOW, wide("Static").as_ptr(), wide("Unrelated fixture").as_ptr(),
+                    WS_OVERLAPPEDWINDOW, 50, 50, 320, 160, null_mut(), null_mut(), GetModuleHandleW(null()), null())
+            };
+            if !other.is_null() {
+                unsafe {
+                    ShowWindow(other, SW_SHOW);
+                    SetForegroundWindow(other);
+                    SendMessageW(owner, WM_ACTIVATEAPP, 0, 0);
+                }
+                drain(self);
+                unrelated_dismissed = !edit_accepts()
+                    && unsafe { GetForegroundWindow() == other && IsWindowVisible(owner) == 0 };
+                unsafe { DestroyWindow(other); }
+            }
+
+            open_manual(self);
+            click_drop_button(self);
+            let queued_before_switch = unsafe { GetForegroundWindow() == owner } && queue_drop();
+            unsafe {
+                SetForegroundWindow(fake_explorer);
+                SendMessageW(owner, WM_ACTIVATEAPP, 0, 0);
+            }
+            drain(self);
+            foreground_stale = queued_before_switch && self.panel_input_visible
+                && self.selection_object.kind() == InputKind::None;
+            self.dismiss_on_pick_press(self.panel_press_ticket, Some((i32::MIN, i32::MIN)));
+            explorer_kept = self.panel_fallback_source == fake_explorer as usize && edit_accepts()
+                && unsafe { GetForegroundWindow() == fake_explorer && IsWindowVisible(owner) != 0 };
+            let folder = r"C:\QingDock-fixture\合成文件夹";
+            let next = self.next;
+            panel_object = explorer_kept && dispatch_drop(self, edit, &[one, folder], false)
+                && self.selection_object.as_files().is_some_and(|files| files == [PathBuf::from(one), PathBuf::from(folder)])
+                && get(self.title) == "已接收 2 项" && !edit_accepts()
+                && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::ObjectDetails)))
+                && self.next == next && self.queued_translation.is_none()
+                && unsafe { GetForegroundWindow() == fake_explorer };
+            unsafe { DestroyWindow(fake_explorer); }
+        }
+        self.switch(View::Home);
+        self.reveal();
+        Self::record_smoke(format_args!(
+            "panel file drop: inactive={inactive} manual={manual} opted_in={opted_in} cancelled={cancelled} cancelled_receipt={cancelled_receipt} empty={empty} malformed={malformed} draft={draft} cue_restored={cue_restored} stale={stale} single_panel={single_panel} ordinary_outside={ordinary_outside} unrelated_dismissed={unrelated_dismissed} explorer_kept={explorer_kept} foreground_stale={foreground_stale} panel_object={panel_object}"
+        ));
+        launcher && inactive && manual && opted_in && cancelled && cancelled_receipt
+            && empty && malformed && draft && cue_restored && stale && single_panel
+            && ordinary_outside && unrelated_dismissed && explorer_kept && foreground_stale && panel_object
     }
     fn send_pick_mouse_fixture(&mut self, message: u32, point: (i32, i32), tick: u32) {
         let mut mouse: MSG = unsafe { std::mem::zeroed() };
@@ -7423,7 +7784,9 @@ impl App {
                 SetKeyboardState(saved.as_ptr());
             }
             armed && self.panel_input_visible && get(self.title) == "手动输入" && get(self.edit).is_empty()
-                && IsWindowVisible(self.edit) != 0 && IsWindowVisible(self.nav[1]) == 0 && GetFocus() == self.edit
+                && IsWindowVisible(self.edit) != 0 && IsWindowVisible(self.nav[1]) == 0
+                    && IsWindowVisible(self.panel_drop_button) != 0 && get(self.panel_drop_button) == "接收拖放"
+                    && !self.panel_drop_mode.is_armed() && GetFocus() == self.edit
         };
         self.capture_done(Err("没有可读选区。可手动复制并粘贴。".into()));
         let keyboard_enter = unsafe {
@@ -7437,13 +7800,17 @@ impl App {
                 self.dispatch_native_message(&key_msg);
             }
             focused && self.panel_input_visible && get(self.title) == "手动输入" && get(self.edit).is_empty()
-                && IsWindowVisible(self.edit) != 0 && IsWindowVisible(self.nav[1]) == 0 && GetFocus() == self.edit
+                && IsWindowVisible(self.edit) != 0 && IsWindowVisible(self.nav[1]) == 0
+                    && IsWindowVisible(self.panel_drop_button) != 0 && get(self.panel_drop_button) == "接收拖放"
+                    && !self.panel_drop_mode.is_armed() && GetFocus() == self.edit
         };
         self.capture_done(Err("没有可读选区。可手动复制并粘贴。".into()));
         send(self.nav[1], BM_CLICK, 0, 0);
         self.dispatch_native_message(&message);
         let manual_opens = self.panel_input_visible && get(self.edit).is_empty() && unsafe {
-            IsWindowVisible(self.edit) != 0 && IsWindowVisible(self.nav[1]) == 0 && GetFocus() == self.edit
+            IsWindowVisible(self.edit) != 0 && IsWindowVisible(self.nav[1]) == 0
+                    && IsWindowVisible(self.panel_drop_button) != 0 && get(self.panel_drop_button) == "接收拖放"
+                    && !self.panel_drop_mode.is_armed() && GetFocus() == self.edit
         };
         send(self.edit, EM_REPLACESEL, 1, wide("sample typed text").as_ptr() as isize);
         self.dispatch_native_message(&message);
@@ -8308,7 +8675,7 @@ impl App {
             let files_started = paste(self, &mut files);
             files.release();
             let files_ready = files_started && self.pump_paste_test(1500, |p| !p.paste_busy)
-                && get(self.title) == "已粘贴 2 项" && get(self.edit).is_empty()
+                && get(self.title) == "已接收 2 项" && get(self.edit).is_empty()
                 && files.finish();
             let files_received = probe(self, &report, json!({
                 "ApiVersion":1,"Action":"probe","Surface":"Selection","Text":"",

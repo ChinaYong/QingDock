@@ -61,7 +61,7 @@ struct ViewFocus {
     thread: u32,
 }
 
-fn is_file_explorer(hwnd: HWND) -> bool {
+pub(crate) fn is_file_explorer(hwnd: HWND) -> bool {
     let mut name = [0u16; 64];
     let len = unsafe { GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32) };
     len > 0
