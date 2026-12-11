@@ -3673,7 +3673,7 @@ impl App {
         }
     }
 
-    fn url_source_is_current(&self, surface: Surface) -> bool {
+    fn action_source_is_current(&self, surface: Surface) -> bool {
         // A relevant worker reply may already be in the channel with its native
         // wake still pending. The read remains registered until the outer pump
         // accepts or discards that reply.
@@ -3728,7 +3728,7 @@ impl App {
         if self.url_consent.is_some() || self.url_check.is_some() || self.user_job_active() {
             return Err("已有操作等待启动或正在运行。".into());
         }
-        if !self.url_source_is_current(matched.surface) {
+        if !self.action_source_is_current(matched.surface) {
             return Err("网址选择已失效，请从当前入口重新选择。".into());
         }
         let Run::External { root, path, args, .. } = &matched.run else {
@@ -3775,7 +3775,7 @@ impl App {
         }
         let Some(check) = self.url_check.take() else { return Ok(()); };
         if self.user_job_active() || check.stamp != self.action_stamp()
-            || !self.url_source_is_current(check.launch.surface)
+            || !self.action_source_is_current(check.launch.surface)
         {
             return Err("网址确认已失效，请重新选择。".into());
         }
@@ -3839,7 +3839,7 @@ impl App {
         let Some((_, mut consent)) = self.url_consent.take() else { return Ok(()); };
         let stamp = self.action_stamp();
         let checked = consent.take(stamp).ok_or("网址确认已失效，请重新选择。")?;
-        if self.user_job_active() || !self.url_source_is_current(checked.launch.surface) {
+        if self.user_job_active() || !self.action_source_is_current(checked.launch.surface) {
             return Err("网址确认已失效，请重新选择。".into());
         }
         self.check_url_on_worker(stamp, checked.launch, checked.seed, Some(checked.digest))
@@ -3864,7 +3864,7 @@ impl App {
 
         // The outer pump owns settings publication and launch. No dialog, nested
         // dispatch, or queued worker launch separates this check from spawning.
-        if stamp != self.action_stamp() || !self.url_source_is_current(launch.surface) {
+        if stamp != self.action_stamp() || !self.action_source_is_current(launch.surface) {
             return Err("网址确认已失效，请重新选择。".into());
         }
         if self.test {
@@ -3907,7 +3907,7 @@ impl App {
     ) -> Res<()> {
         let invalid = || "选区或动作已改变，请重新选择。".to_owned();
         if stamp != self.action_stamp() || session != self.pick_session || origin != self.pick_origin
-            || !self.url_source_is_current(Surface::Selection)
+            || !self.action_source_is_current(Surface::Selection)
             || unsafe { GetForegroundWindow() != self.h }
             || has_pending_pick_change(&self.hotkeys)
             || !self.registry.query_input(Surface::Selection, input, false).contains(hit)
@@ -3943,6 +3943,11 @@ impl App {
         Ok(true)
     }
 
+    fn pick_action_is_current(&self) -> bool {
+        self.items_pick_session == Some(self.pick_session)
+            && self.action_source_is_current(Surface::Selection)
+    }
+
     fn activate(&mut self) -> Res<()> {
         self.paste_target = None;
         if self.view == View::Quick {
@@ -3953,6 +3958,9 @@ impl App {
             return self.send_ai();
         }
         if !matches!(self.view, View::Home | View::Pick | View::Plugins) {
+            return Ok(());
+        }
+        if self.view == View::Pick && !self.pick_action_is_current() {
             return Ok(());
         }
         self.remember();
@@ -4348,6 +4356,9 @@ impl App {
         }
     }
     fn copy_value(&mut self) -> Res<()> {
+        if self.view == View::Pick && !self.pick_action_is_current() {
+            return Ok(());
+        }
         self.remember();
         let text = match self.view {
             View::Pick => &self.selection_input,
@@ -7177,6 +7188,13 @@ impl App {
                 && self.selection_object.kind() == InputKind::None && !self.paste_busy
                 && self.busy.is_none() && !self.items.is_empty()
         };
+        self.dismiss();
+        let stale_command_ignored = {
+            unsafe { SendMessageW(self.h, WM_COMMAND, DO as usize, 0); }
+            self.dispatch_native_message(&message);
+            self.view == View::Pick && self.busy.is_none()
+                && unsafe { IsWindowVisible(self.h) == 0 }
+        };
         self.switch(View::Home);
         self.dispatch_native_message(&message);
         let non_pick_style_clean = unsafe {
@@ -7190,11 +7208,11 @@ impl App {
             && unsafe { MonitorFromWindow(self.h, MONITOR_DEFAULTTONEAREST) } == original_monitor;
         Self::record_smoke(format_args!("compact panel: selected={selected}, empty={empty}, object={object_panel}, no_match={no_match}, long_list={long_list}, long_list_last_executes={long_list_last_executes}, non_pick_style_clean={non_pick_style_clean}, empty_back_visible={empty_back_visible}, restored={restored}, original_frame={original_frame}, original_display={original_display}"));
         Self::record_smoke(format_args!(
-            "selection-only states: oversized={oversized_cjk_unavailable} nul={nul_unavailable} unavailable={error_survives_refresh} retired_input={retired_input}"
+            "selection-only states: oversized={oversized_cjk_unavailable} nul={nul_unavailable} unavailable={error_survives_refresh} retired_input={retired_input} stale_command={stale_command_ignored}"
         ));
         selected && empty && object_panel && no_match && long_list && long_list_last_executes
             && non_pick_style_clean && empty_back_visible && oversized_cjk_unavailable
-            && nul_unavailable && error_survives_refresh && retired_input && restored && original_frame && original_display
+            && nul_unavailable && error_survives_refresh && retired_input && stale_command_ignored && restored && original_frame && original_display
     }
 
     fn pump_mouse_fixture(&mut self, timeout_ms: u32) -> bool {
@@ -7474,9 +7492,18 @@ impl App {
                     self.dismiss();
                     self.switch(View::Home);
                     let keyboard_focus = foreground(a, a_edit, true) && {
-                        self.capture();
-                        self.pump_mouse_fixture(2500) && !self.pick_is_passive()
-                            && self.selection_input == TEXT && GetForegroundWindow() == self.h
+                        // Post the registered Win32 binding to the real owner.
+                        // No keystrokes leave the owned fixture windows.
+                        let temporary = self.hotkeys.empty();
+                        if temporary {
+                            self.hotkeys.initial(self.h, [(0x4007, 0x86), (0x4007, 0x87)]);
+                        }
+                        let received = self.hotkeys.fixture_message(1).is_some_and(|(id, packed)|
+                            PostMessageW(self.h, WM_HOTKEY, id, packed) != 0
+                                && self.pump_mouse_fixture(2500) && !self.pick_is_passive()
+                                && self.selection_input == TEXT && GetForegroundWindow() == self.h);
+                        if temporary { self.hotkeys.clear(self.h); }
+                        received
                     };
                     let keyboard_returns = keyboard_focus && {
                         self.dismiss_and_return();
