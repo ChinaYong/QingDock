@@ -2118,7 +2118,7 @@ impl App {
         show(self.buttons[1], action_view);
         set(self.buttons[2], "保存");
         show(self.buttons[2], action_view);
-        show(self.buttons[3], self.can_cancel_in_view());
+        show(self.buttons[3], action_view && view != View::Pick && self.can_cancel_in_view());
         show(self.buttons[4], matches!(view, View::Answer | View::Quick));
         show(self.buttons[5], view == View::Pick);
         unsafe {
@@ -3558,11 +3558,8 @@ impl App {
         self.finish_capture(Ok(None), input, None, kinds, None);
     }
     fn can_cancel_in_view(&self) -> bool {
-        self.busy.as_ref().is_some_and(|job| match self.view {
-            View::Translation => job.kind == Job::Translation && !job.is_stale(),
-            View::Log => job.kind == Job::Script,
-            View::Home | View::Pick | View::Settings => false,
-            _ => job.kind != Job::Translation,
+        self.busy.as_ref().is_some_and(|job| {
+            !job.is_stale() && (job.kind == Job::Translation) == (self.view == View::Translation)
         })
     }
 
