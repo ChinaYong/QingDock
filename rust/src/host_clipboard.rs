@@ -171,7 +171,7 @@ fn png_crc(data: &[u8]) -> u32 {
 #[cfg(windows)]
 pub use win32::{
     launcher_clipboard_sequence, object_available_for_paste, read_launcher_clipboard,
-    read_panel_clipboard, take_shell_drop, LauncherClipboard,
+    read_panel_clipboard, take_panel_shell_drop, take_shell_drop, LauncherClipboard,
 };
 
 #[cfg(windows)]
@@ -192,6 +192,7 @@ mod win32 {
             },
             Memory::{GlobalLock, GlobalSize, GlobalUnlock},
         },
+        UI::Shell::{DragFinish, DragQueryFileW, HDROP},
     };
 
     const CF_BITMAP: u32 = 2;
@@ -220,22 +221,7 @@ mod win32 {
             read: impl FnOnce(&[u8]) -> Option<T>,
         ) -> Option<T> {
             let handle = unsafe { GetClipboardData(format) };
-            if handle.is_null() {
-                return None;
-            }
-            let size = unsafe { GlobalSize(handle) };
-            if size == 0 || (!allow_header_only && size > limit) {
-                return None;
-            }
-            let ptr = unsafe { GlobalLock(handle) };
-            if ptr.is_null() {
-                return None;
-            }
-            let _locked = GlobalMemoryLock(handle);
-            // The clipboard retains ownership. The slice never outlives the
-            // lock, its size is checked, and parsers return only owned metadata.
-            let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size.min(limit)) };
-            read(bytes)
+            with_global_bytes(handle, limit, allow_header_only, read)
         }
 
         fn first_dib_format(&self) -> Option<u32> {
@@ -265,6 +251,20 @@ mod win32 {
         fn drop(&mut self) {
             unsafe { GlobalUnlock(self.0) };
         }
+    }
+
+    fn with_global_bytes<T>(
+        handle: HGLOBAL, limit: usize, allow_header_only: bool,
+        read: impl FnOnce(&[u8]) -> Option<T>,
+    ) -> Option<T> {
+        if handle.is_null() { return None; }
+        let size = unsafe { GlobalSize(handle) };
+        if size == 0 || (!allow_header_only && size > limit) { return None; }
+        let ptr = unsafe { GlobalLock(handle) };
+        if ptr.is_null() { return None; }
+        let _locked = GlobalMemoryLock(handle);
+        let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size.min(limit)) };
+        read(bytes)
     }
 
     fn available(format: u32) -> bool {
@@ -299,17 +299,30 @@ mod win32 {
         }
     }
 
+    struct ShellDrop(HDROP);
+    impl Drop for ShellDrop {
+        fn drop(&mut self) { unsafe { DragFinish(self.0); } }
+    }
+
+    fn files_from_drop_bytes(bytes: &[u8]) -> Option<HostInput> {
+        let paths = decode_dropfiles(bytes, decode_ansi)?;
+        HostInput::files(paths.into_iter().map(PathBuf::from).collect()).ok()
+    }
+
+    /// Read the delivered HDROP directly with the same bounds as file-object paste.
+    pub fn take_panel_shell_drop(handle: usize) -> Option<HostInput> {
+        let handle = handle as HDROP;
+        if handle.is_null() { return None; }
+        let _drop = ShellDrop(handle);
+        with_global_bytes(handle, MAX_DROP_BYTES, false, files_from_drop_bytes)
+    }
+
     /// Consumes a shell drop handle, including on malformed input.
     pub fn take_shell_drop(handle: usize) -> Option<HostInput> {
         use std::os::windows::ffi::OsStringExt;
-        use windows_sys::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
         let handle = handle as HDROP;
         if handle.is_null() { return None; }
-        struct Finish(HDROP);
-        impl Drop for Finish {
-            fn drop(&mut self) { unsafe { DragFinish(self.0); } }
-        }
-        let _finish = Finish(handle);
+        let _drop = ShellDrop(handle);
         let count = unsafe { DragQueryFileW(handle, u32::MAX, null_mut(), 0) } as usize;
         if count == 0 || count > super::MAX_FILE_COUNT { return None; }
         let mut files = Vec::with_capacity(count);
@@ -391,10 +404,7 @@ mod win32 {
     ) -> Option<(HostInput, Option<Thumbnail>)> {
         const PREVIEW_SOURCE_LIMIT: usize = 32 * 1024 * 1024;
         if available(CF_HDROP) {
-            if let Some(input) = clipboard.with_data(CF_HDROP, MAX_DROP_BYTES, false, |bytes| {
-                let paths = decode_dropfiles(bytes, decode_ansi)?;
-                HostInput::files(paths.into_iter().map(PathBuf::from).collect()).ok()
-            }) {
+            if let Some(input) = clipboard.with_data(CF_HDROP, MAX_DROP_BYTES, false, files_from_drop_bytes) {
                 return Some((input, None));
             }
         }
@@ -517,6 +527,9 @@ mod tests {
 
     #[test]
     fn rejects_truncation_invalid_utf16_counts_and_bad_offsets() {
+        let mut empty = drop_header(true);
+        empty.extend([0, 0, 0, 0]);
+        assert!(decode_dropfiles(&empty, |_| None).is_none());
         let list = drop_wide(&[r"C:\fake"]);
         for bytes in 0..list.len() {
             assert!(decode_dropfiles(&list[..bytes], |_| None).is_none());
