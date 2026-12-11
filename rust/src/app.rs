@@ -6079,17 +6079,23 @@ impl App {
         // Same-session async ObjectCopied followed by real same-candidate IndexReady
         // and output refresh between WM_LBUTTONDOWN and WM_LBUTTONUP must keep
         // displayed state/frame/foreground stable and still activate Row 0 once.
+        let saved_apps_all = std::mem::take(&mut self.apps);
+        let bg_index = || vec![IndexedApp {
+            label: "后台索引应用".into(),
+            path: PathBuf::from(r"C:\QingDock-fixture\bg-index.lnk"),
+            search: SearchKey::new("后台索引应用"),
+        }];
         self.capture_done_object(files.clone());
         self.pump_paste_test(100, |_| true);
         let current_session = self.pick_session;
-        let Some(first) = self.row_bounds(0) else { return false; };
+        let Some(first) = self.row_bounds(0) else { self.apps = saved_apps_all; return false; };
         let hit = (first.left + 15, (first.top + first.bottom) / 2);
         let before_frame = rect_of(self.h);
         let before_fg = unsafe { GetForegroundWindow() };
         let before_gen = self.pick_generation;
         self.send_pick_mouse_fixture(WM_LBUTTONDOWN, hit, 3800);
         self.bridge.send(Worker::ObjectCopied(Some(current_session), true, Ok(())));
-        self.bridge.send(Worker::IndexReady(self.index_gen, self.apps.clone()));
+        self.bridge.send(Worker::IndexReady(self.index_gen, bg_index()));
         self.workers();
         self.update_output();
         self.dispatch_native_message(&drain_msg);
@@ -6106,8 +6112,8 @@ impl App {
 
         // If a real IndexReady actually changes Pick candidates while a row is held,
         // pick_click must be invalidated so releasing never fires a stale action.
-        let saved_apps = std::mem::take(&mut self.apps);
         let saved_history = std::mem::take(&mut self.app_history);
+        self.apps.clear();
         let stale_path = PathBuf::from(r"C:\QingDock-fixture\stale-app.lnk");
         self.apps.push(IndexedApp {
             label: "即将移除的面板应用".into(),
@@ -6131,7 +6137,6 @@ impl App {
                 canceled && self.view == View::Pick
             } else { false }
         } else { false };
-        self.apps = saved_apps;
         self.app_history = saved_history;
 
         // If the press is canceled instead of activating, the deferred refresh
@@ -6139,12 +6144,12 @@ impl App {
         self.capture_done_object(files);
         self.pump_paste_test(100, |_| true);
         let current_session = self.pick_session;
-        let Some(first) = self.row_bounds(0) else { return false; };
+        let Some(first) = self.row_bounds(0) else { self.apps = saved_apps_all; return false; };
         let hit = (first.left + 15, (first.top + first.bottom) / 2);
         let before_h = rect_of(self.h).map_or(0, |(_, t, _, b)| b - t);
         self.send_pick_mouse_fixture(WM_LBUTTONDOWN, hit, 4600);
         self.bridge.send(Worker::ObjectCopied(Some(current_session), false, Err("剪贴板被占用".into())));
-        self.bridge.send(Worker::IndexReady(self.index_gen, self.apps.clone()));
+        self.bridge.send(Worker::IndexReady(self.index_gen, bg_index()));
         self.workers();
         self.dispatch_native_message(&drain_msg);
         let deferred_while_down = rect_of(self.h).map_or(0, |(_, t, _, b)| b - t) == before_h
@@ -6159,6 +6164,8 @@ impl App {
             && unsafe { IsWindowVisible(self.status) != 0 }
             && after_h > before_h
             && self.pick_refresh_pending.get().is_none();
+
+        self.apps = saved_apps_all;
 
         self.switch(View::Home);
         Self::record_smoke(format_args!(
