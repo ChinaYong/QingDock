@@ -42,7 +42,7 @@ struct ActionDef {
     preview: Option<InlinePreview>,
     run: RunDef,
 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 pub struct RuleDef {
     kind: RuleKind,
@@ -53,7 +53,7 @@ pub struct RuleDef {
     #[serde(default)]
     surfaces: Option<Vec<Surface>>,
 }
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 enum RuleKind {
     Keyword,
     Regex,
@@ -117,7 +117,7 @@ enum RunDef {
         args: Vec<String>,
     },
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Run {
     System,
     OpenSettings,
@@ -143,7 +143,7 @@ pub enum Run {
         args: Vec<String>,
     },
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObjectCopy {
     FilePaths,
     FileNames,
@@ -217,7 +217,7 @@ pub struct Registry {
     pub errors: Vec<String>,
     state: BTreeMap<String, bool>,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Match {
     pub id: String,
     pub title: String,
@@ -707,6 +707,42 @@ impl Registry {
         }
         serde_json::to_string_pretty(&state).map_err(|e| e.to_string())
     }
+    #[cfg(windows)]
+    pub(crate) fn enabled_on_disk(user: &Path, id: &str, default: bool) -> Res<bool> {
+        let path = user.join("plugins-enabled.json");
+        let file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(default),
+            Err(error) => return Err(error.to_string()),
+        };
+        let mut data = Vec::new();
+        file.take(MANIFEST_MAX + 1).read_to_end(&mut data).map_err(|e| e.to_string())?;
+        if data.len() as u64 > MANIFEST_MAX { return Err("插件启停状态超出大小限制。".into()); }
+        let state: BTreeMap<String, bool> = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+        Ok(state.get(id).copied().unwrap_or(default))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn external_match_is_current(hit: &Match, input: &HostInput, user: &Path) -> Res<bool> {
+        let root = match &hit.run {
+            Run::External { root, .. } | Run::ExternalWindow { root, .. } => root,
+            _ => return Ok(false),
+        };
+        if !Self::enabled_on_disk(user, &hit.plugin, false)? { return Ok(false); }
+        let file = root.join("plugin.json");
+        if !file.symlink_metadata().is_ok_and(|meta| meta.file_type().is_file()) { return Ok(false); }
+        let package = read_manifest(&file)?;
+        if package.id != hit.plugin { return Ok(false); }
+        let mut ids = HashSet::new();
+        let mut entries = Vec::new();
+        for action in &package.actions {
+            if !ids.insert(&action.id) { return Ok(false); }
+            entries.push(entry(action, &package.id, root)?);
+        }
+        let registry = Self { entries, ..Self::default() };
+        Ok(registry.query_input(hit.surface, input, false).contains(hit))
+    }
+
     pub fn action_supports(&self, id: &str, surface: Surface) -> bool {
         self.entries.iter().any(|entry| entry.id == id && entry.rules_for(surface).next().is_some())
     }

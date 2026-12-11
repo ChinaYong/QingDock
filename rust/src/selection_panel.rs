@@ -1,10 +1,4 @@
-//! Pure view model and keyboard-entry rules for the compact Selection Panel.
-//!
-//! This module does not touch Win32 handles, focus hooks, network I/O, or plugin
-//! execution. It guarantees that the panel clearly distinguishes `NoInput`
-//! ("快捷菜单"), `Unavailable` ("未能读取选区" + compact persistent reason),
-//! `Ready` (summary-only title without body text or full paths), and explicit
-//! blank `ManualInput`.
+//! Summary and compact layout for the read-only Selection Panel.
 
 use crate::host_input::{HostInput, InputKind};
 
@@ -40,8 +34,6 @@ impl LayoutRect {
 pub(crate) struct PanelLayoutInput {
     pub dpi: u32,
     pub item_count: usize,
-    pub has_manual_edit: bool,
-    pub has_translation: bool,
     pub has_hint: bool,
     pub has_status: bool,
 }
@@ -60,14 +52,10 @@ pub(crate) struct PanelLayout {
     pub visible_rows: usize,
     pub title: LayoutRect,
     pub more: LayoutRect,
-    pub edit: LayoutRect,
-    pub translation: LayoutRect,
     pub hint: LayoutRect,
     pub list: LayoutRect,
     pub back: LayoutRect,
-    pub manual: LayoutRect,
     pub copy: LayoutRect,
-    pub cancel: LayoutRect,
     pub pin: LayoutRect,
     pub status: LayoutRect,
 }
@@ -77,22 +65,6 @@ pub(crate) enum PanelState {
     NoInput,
     Ready,
     Unavailable,
-    ManualInput,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PickFocus {
-    List,
-    ManualButton,
-    ManualEdit,
-    More,
-    Other,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PickKey {
-    Enter,
-    KeyI,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,12 +74,9 @@ pub(crate) struct PanelView {
     pub title: String,
     pub reason: Option<String>,
     pub empty_hint: &'static str,
-    pub show_manual_edit: bool,
-    pub show_manual_button: bool,
     pub show_copy_button: bool,
     pub show_list: bool,
     pub show_hint: bool,
-    pub show_cancel_button: bool,
     pub show_pin_button: bool,
 }
 
@@ -118,47 +87,19 @@ impl PanelView {
 }
 
 pub(crate) struct PanelSnapshot<'a> {
-    pub manual_input_visible: bool,
     pub text: &'a str,
     pub object: &'a HostInput,
     pub folders: Option<usize>,
     pub error: Option<&'a str>,
     pub has_items: bool,
-    pub translating: bool,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum PanelDropMode {
-    #[default]
-    Off,
-    Ready,
-    Explorer(usize),
-}
-
-impl PanelDropMode {
-    pub(crate) fn is_armed(self) -> bool {
-        self != Self::Off
-    }
-
-    pub(crate) fn accepts_explorer(self, window: usize) -> bool {
-        window != 0 && (self == Self::Ready || self == Self::Explorer(window))
-    }
-}
-
-pub(crate) fn can_open_manual_input(
-    manual_input_visible: bool,
-    text: &str,
-    object_kind: InputKind,
-) -> bool {
-    !manual_input_visible && object_kind == InputKind::None && text.trim().is_empty()
 }
 
 pub(crate) fn build_view(snapshot: &PanelSnapshot<'_>) -> PanelView {
     let has_text = !snapshot.text.trim().is_empty();
     let has_object = snapshot.object.kind() != InputKind::None;
 
-    let (state, title, reason) = if snapshot.manual_input_visible {
-        (PanelState::ManualInput, "手动输入".to_owned(), None)
+    let (state, title, reason) = if let Some(error) = snapshot.error {
+        (PanelState::Unavailable, "未能读取选区".to_owned(), Some(compact_reason(error)))
     } else if has_object {
         (
             PanelState::Ready,
@@ -171,79 +112,29 @@ pub(crate) fn build_view(snapshot: &PanelSnapshot<'_>) -> PanelView {
             format!("已选中 {} 个字符", snapshot.text.chars().count()),
             None,
         )
-    } else if let Some(error) = snapshot.error {
-        (
-            PanelState::Unavailable,
-            "未能读取选区".to_owned(),
-            Some(compact_reason(error)),
-        )
     } else {
         (PanelState::NoInput, "快捷菜单".to_owned(), None)
     };
 
-    let empty_hint = if has_text {
+    let empty_hint = if has_text || has_object {
         "没有匹配的动作。"
-    } else if snapshot.manual_input_visible {
-        "输入文字后显示匹配动作。"
     } else {
         "当前没有可用的快捷动作。"
     };
-
-    let show_manual_button = can_open_manual_input(
-        snapshot.manual_input_visible,
-        snapshot.text,
-        snapshot.object.kind(),
-    );
-    let show_hint = !snapshot.has_items || reason.is_some();
+    let available = state != PanelState::Unavailable;
 
     PanelView {
         state,
         title,
         reason,
         empty_hint,
-        show_manual_edit: snapshot.manual_input_visible,
-        show_manual_button,
-        show_copy_button: has_text,
-        show_list: snapshot.has_items,
-        show_hint,
-        show_cancel_button: snapshot.translating,
-        show_pin_button: snapshot.has_items && !snapshot.translating,
+        show_copy_button: available && has_text,
+        show_list: available && snapshot.has_items,
+        show_hint: !available || !snapshot.has_items,
+        show_pin_button: available && snapshot.has_items,
     }
 }
 
-pub(crate) fn initial_focus(view: &PanelView) -> PickFocus {
-    if view.show_manual_edit {
-        PickFocus::ManualEdit
-    } else if view.show_list {
-        PickFocus::List
-    } else if view.show_manual_button {
-        PickFocus::ManualButton
-    } else {
-        PickFocus::More
-    }
-}
-
-pub(crate) fn keyboard_opens_manual_input(
-    manual_button_available: bool,
-    focus: PickFocus,
-    key: PickKey,
-    ctrl: bool,
-    shift: bool,
-    alt: bool,
-    repeat: bool,
-) -> bool {
-    if repeat || !manual_button_available {
-        return false;
-    }
-    match key {
-        PickKey::Enter => focus == PickFocus::ManualButton && !ctrl && !shift && !alt,
-        PickKey::KeyI => ctrl && !shift && !alt && focus != PickFocus::ManualEdit,
-    }
-}
-
-/// Validate captured text once at the selection capture boundary so inputs
-/// exceeding the 64 KiB UTF-8 ceiling or containing NUL become an explicit
-/// `Unavailable` state instead of being silently dropped by the query layer.
 pub(crate) fn validate_captured_text(
     result: Result<Option<String>, String>,
 ) -> Result<Option<String>, String> {
@@ -349,12 +240,9 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 ///
 /// The vertical order is strictly:
 /// 1. Summary header (`title` + `more`, vertically aligned)
-/// 2. Optional inline manual input (`edit`)
-/// 3. Optional translation output (`translation`)
-/// 4. Optional single-line reason / no-match hint (`hint`)
-/// 5. Action list (`list`, shrunk to `item_count.min(6)` rows; 0 when empty)
-/// 6. Secondary footer (`back`, `manual`/`copy`, `cancel`/`pin`)
-/// 7. Optional status strip (`status`, collapsed when empty)
+/// 2. Optional reason or no-match hint
+/// 3. Action list (up to six visible rows)
+/// 4. Footer and optional status strip
 pub(crate) fn compute_layout(
     input: PanelLayoutInput,
     client_size: Option<(i32, i32)>,
@@ -372,16 +260,12 @@ pub(crate) fn compute_layout(
     let visible_rows = input.item_count.min(PANEL_MAX_VISIBLE_ROWS);
     let row_height = px(PANEL_ROW_HEIGHT_DIP).max(1);
 
-    let pref_edit = if input.has_manual_edit { px(38) } else { 0 };
-    let pref_trans = if input.has_translation { px(60) } else { 0 };
     let pref_hint = if input.has_hint { px(22) } else { 0 };
     let pref_list = if visible_rows > 0 {
         visible_rows as i32 * row_height + 2
     } else {
         0
     };
-    let edit_min = px(24).min(pref_edit);
-    let trans_min = px(28).min(pref_trans);
 
     let norm_top_pad = px(8);
     let norm_header_gap = px(6);
@@ -392,14 +276,8 @@ pub(crate) fn compute_layout(
     let full_status_h = px(20);
     let norm_bottom_pad = if input.has_status { px(8) } else { px(10) };
 
-    let section_count = usize::from(pref_edit > 0)
-        + usize::from(pref_trans > 0)
-        + usize::from(pref_hint > 0)
-        + usize::from(pref_list > 0);
-    let pref_content_h = pref_edit
-        + pref_trans
-        + pref_hint
-        + pref_list
+    let section_count = usize::from(pref_hint > 0) + usize::from(pref_list > 0);
+    let pref_content_h = pref_hint + pref_list
         + section_count.saturating_sub(1) as i32 * norm_sec_gap;
     let norm_footer_reserve = footer_h
         + if input.has_status {
@@ -423,8 +301,6 @@ pub(crate) fn compute_layout(
         footer_gap: i32,
         status_gap: i32,
         bottom_pad: i32,
-        edit_h: i32,
-        trans_h: i32,
         hint_h: i32,
         list_h: i32,
         status_h: i32,
@@ -436,14 +312,10 @@ pub(crate) fn compute_layout(
                     footer_gap: i32,
                     status_gap: i32,
                     bottom_pad: i32,
-                    use_edit: bool,
-                    use_trans: bool,
                     use_hint: bool,
                     use_list: bool,
                     use_status: bool|
      -> Option<Packed> {
-        let use_edit = use_edit && input.has_manual_edit;
-        let use_trans = use_trans && input.has_translation;
         let use_hint = use_hint && input.has_hint;
         let use_list = use_list && visible_rows > 0;
         let use_status = use_status && input.has_status;
@@ -458,38 +330,16 @@ pub(crate) fn compute_layout(
             };
         let budget = client_h - y_start - footer_gap - footer_reserve;
 
-        let min_edit = if use_edit { edit_min } else { 0 };
-        let min_trans = if use_trans { trans_min } else { 0 };
         let min_hint = if use_hint { pref_hint } else { 0 };
         let min_list = if use_list { row_height } else { 0 };
-        let count = usize::from(use_edit)
-            + usize::from(use_trans)
-            + usize::from(use_hint)
-            + usize::from(use_list);
+        let count = usize::from(use_hint) + usize::from(use_list);
         let gaps = count.saturating_sub(1) as i32 * sec_gap;
-        let min_total = min_edit + min_trans + min_hint + min_list + gaps;
+        let min_total = min_hint + min_list + gaps;
         if budget < min_total {
             return None;
         }
 
-        let mut extra = budget - min_total;
-        let mut list_h = min_list;
-        if use_list {
-            let add = extra.min(pref_list - min_list);
-            list_h += add;
-            extra -= add;
-        }
-        let mut edit_h = min_edit;
-        if use_edit {
-            let add = extra.min(pref_edit - min_edit);
-            edit_h += add;
-            extra -= add;
-        }
-        let mut trans_h = min_trans;
-        if use_trans {
-            let add = extra.min(pref_trans - min_trans);
-            trans_h += add;
-        }
+        let list_h = if use_list { (budget - min_hint - gaps).min(pref_list) } else { 0 };
         Some(Packed {
             top_pad,
             header_gap,
@@ -497,8 +347,6 @@ pub(crate) fn compute_layout(
             footer_gap,
             status_gap,
             bottom_pad,
-            edit_h,
-            trans_h,
             hint_h: min_hint,
             list_h,
             status_h: st_h,
@@ -507,31 +355,14 @@ pub(crate) fn compute_layout(
 
     let c_pad = px(4);
     let c_gap = px(4);
-    // Progressive degradation under constrained height:
-    // 1) Normal chrome, all sections (compressed down to >=1 full row)
-    // 2) Compact chrome, all sections
-    // 3) Compact chrome, collapse secondary translation preview
-    // 4) Compact chrome, collapse translation + status strip
-    // 5) Compact chrome, keep full action row + editor (collapse hint if items exist)
-    // 6) Extreme floor: never render a half-row sliver (< row_height); keep editor or clean footer
+    // Preserve the reason or a complete action row as space gets tight.
     let packed = try_pack(
-        norm_top_pad,
-        norm_header_gap,
-        norm_sec_gap,
-        norm_footer_gap,
-        norm_status_gap,
-        norm_bottom_pad,
-        true,
-        true,
-        true,
-        true,
-        true,
+        norm_top_pad, norm_header_gap, norm_sec_gap, norm_footer_gap,
+        norm_status_gap, norm_bottom_pad, true, true, true,
     )
-    .or_else(|| try_pack(c_pad, c_gap, c_gap, c_gap, c_gap, c_pad, true, true, true, true, true))
-    .or_else(|| try_pack(c_pad, c_gap, c_gap, c_gap, c_gap, c_pad, true, false, true, true, true))
-    .or_else(|| try_pack(c_pad, c_gap, c_gap, c_gap, c_gap, c_pad, true, false, true, true, false))
-    .or_else(|| try_pack(c_pad, c_gap, c_gap, c_gap, c_gap, c_pad, true, false, false, true, false))
-    .or_else(|| try_pack(c_pad, c_gap, c_gap, c_gap, c_gap, c_pad, true, false, false, false, false))
+    .or_else(|| try_pack(c_pad, c_gap, c_gap, c_gap, c_gap, c_pad, true, true, true))
+    .or_else(|| try_pack(c_pad, c_gap, c_gap, c_gap, c_gap, c_pad, true, true, false))
+    .or_else(|| try_pack(c_pad, c_gap, c_gap, c_gap, c_gap, c_pad, true, false, false))
     .unwrap_or(Packed {
         top_pad: c_pad,
         header_gap: c_gap,
@@ -539,8 +370,6 @@ pub(crate) fn compute_layout(
         footer_gap: c_gap,
         status_gap: c_gap,
         bottom_pad: c_pad,
-        edit_h: 0,
-        trans_h: 0,
         hint_h: 0,
         list_h: 0,
         status_h: 0,
@@ -589,8 +418,6 @@ pub(crate) fn compute_layout(
         }
     };
 
-    let edit = place_section(packed.edit_h);
-    let translation = place_section(packed.trans_h);
     let hint = place_section(packed.hint_h);
     let list = place_section(packed.list_h);
     let content_bottom = y;
@@ -611,7 +438,6 @@ pub(crate) fn compute_layout(
     let right_x = (client_w - gutter - side_w).max(gutter + back_w + gap);
     let mid_left = gutter + back_w + gap;
     let mid_avail = (right_x - gap - mid_left).max(1);
-    let manual_w = px(84).min(mid_avail);
     let copy_w = px(60).min(mid_avail);
 
     let back = LayoutRect {
@@ -620,22 +446,10 @@ pub(crate) fn compute_layout(
         width: back_w,
         height: footer_h,
     };
-    let manual = LayoutRect {
-        x: mid_left,
-        y: footer_y,
-        width: manual_w,
-        height: footer_h,
-    };
     let copy = LayoutRect {
         x: mid_left,
         y: footer_y,
         width: copy_w,
-        height: footer_h,
-    };
-    let cancel = LayoutRect {
-        x: right_x,
-        y: footer_y,
-        width: side_w,
         height: footer_h,
     };
     let pin = LayoutRect {
@@ -662,14 +476,10 @@ pub(crate) fn compute_layout(
         visible_rows,
         title,
         more,
-        edit,
-        translation,
         hint,
         list,
         back,
-        manual,
         copy,
-        cancel,
         pin,
         status,
     }
@@ -682,25 +492,12 @@ mod tests {
 
     fn snapshot<'a>() -> PanelSnapshot<'a> {
         PanelSnapshot {
-            manual_input_visible: false,
             text: "",
             object: &HostInput::None,
             folders: None,
             error: None,
             has_items: true,
-            translating: false,
         }
-    }
-
-    #[test]
-    fn file_drop_requires_opt_in_and_stays_with_the_first_explorer() {
-        assert!(!PanelDropMode::Off.is_armed());
-        assert!(!PanelDropMode::Off.accepts_explorer(10));
-        assert!(!PanelDropMode::Ready.accepts_explorer(0));
-        assert!(PanelDropMode::Ready.accepts_explorer(10));
-        let bound = PanelDropMode::Explorer(10);
-        assert!(bound.is_armed() && bound.accepts_explorer(10));
-        assert!(!bound.accepts_explorer(11));
     }
 
     #[test]
@@ -709,8 +506,6 @@ mod tests {
         assert_eq!(no_input.state, PanelState::NoInput);
         assert_eq!(no_input.title, "快捷菜单");
         assert_eq!(no_input.reason, None);
-        assert!(no_input.show_manual_button);
-        assert!(!no_input.show_manual_edit);
         assert!(!no_input.show_copy_button);
         assert!(!no_input.show_hint);
         assert!(no_input.show_list);
@@ -723,9 +518,8 @@ mod tests {
         assert_eq!(unavailable.title, "未能读取选区");
         assert_eq!(unavailable.reason.as_deref(), Some("没有可读选区"));
         assert_eq!(unavailable.hint_text(), "没有可读选区");
-        assert!(unavailable.show_manual_button);
         assert!(unavailable.show_hint);
-        assert!(unavailable.show_list);
+        assert!(!unavailable.show_list);
         assert_ne!(no_input.title, unavailable.title);
     }
 
@@ -758,7 +552,6 @@ mod tests {
         let secret_url = "https://example.invalid/private?token=secret-value-99";
         let text_view = build_view(&PanelSnapshot {
             text: secret_url,
-            error: Some("旧错误不应盖过已读到状态"),
             ..snapshot()
         });
         assert_eq!(text_view.state, PanelState::Ready);
@@ -766,7 +559,6 @@ mod tests {
         assert!(!text_view.title.contains("example.invalid"));
         assert!(!text_view.title.contains("secret-value-99"));
         assert_eq!(text_view.reason, None);
-        assert!(!text_view.show_manual_button);
         assert!(text_view.show_copy_button);
 
         let root = std::env::temp_dir().join("private-secret-folder");
@@ -780,7 +572,6 @@ mod tests {
         assert!(file_view.title.starts_with("已选中文件："));
         assert!(file_view.title.ends_with('…'));
         assert!(!file_view.title.contains("private-secret-folder"));
-        assert!(!file_view.show_manual_button);
         assert!(!file_view.show_copy_button);
 
         let mixed = HostInput::files(vec![root.join("dir-a"), root.join("note.md")]).unwrap();
@@ -804,7 +595,6 @@ mod tests {
             ..snapshot()
         });
         assert_eq!(image_view.title, "已选中图片 · 1920 × 1080");
-        assert!(!image_view.show_manual_button);
     }
 
     #[test]
@@ -815,128 +605,11 @@ mod tests {
         });
         assert_eq!(view.state, PanelState::NoInput);
         assert_eq!(view.title, "快捷菜单");
-        assert!(view.show_manual_button);
         assert!(!view.show_copy_button);
     }
 
     #[test]
-    fn manual_input_clears_unavailable_reason_and_focuses_blank_editor() {
-        let view = build_view(&PanelSnapshot {
-            manual_input_visible: true,
-            text: "",
-            error: Some("没有可读选区。可手动复制并粘贴。"),
-            has_items: false,
-            ..snapshot()
-        });
-        assert_eq!(view.state, PanelState::ManualInput);
-        assert_eq!(view.title, "手动输入");
-        assert_eq!(view.reason, None);
-        assert_eq!(view.hint_text(), "输入文字后显示匹配动作。");
-        assert!(view.show_manual_edit);
-        assert!(!view.show_manual_button);
-        assert_eq!(initial_focus(&view), PickFocus::ManualEdit);
-    }
-
-    #[test]
-    fn keyboard_can_enter_blank_manual_input_without_clobbering_ready_selection() {
-        assert!(can_open_manual_input(false, "", InputKind::None));
-        assert!(can_open_manual_input(false, " \t\n", InputKind::None));
-        assert!(!can_open_manual_input(true, "", InputKind::None));
-        assert!(!can_open_manual_input(false, "hello", InputKind::None));
-        assert!(!can_open_manual_input(false, "", InputKind::FileList));
-
-        let empty_unavailable = build_view(&PanelSnapshot {
-            error: Some("不读取密码字段。"),
-            has_items: false,
-            ..snapshot()
-        });
-        assert_eq!(initial_focus(&empty_unavailable), PickFocus::ManualButton);
-        assert!(keyboard_opens_manual_input(
-            empty_unavailable.show_manual_button,
-            PickFocus::ManualButton,
-            PickKey::Enter,
-            false,
-            false,
-            false,
-            false,
-        ));
-        assert!(!keyboard_opens_manual_input(
-            empty_unavailable.show_manual_button,
-            PickFocus::ManualButton,
-            PickKey::Enter,
-            false,
-            false,
-            false,
-            true,
-        ));
-        assert!(keyboard_opens_manual_input(
-            empty_unavailable.show_manual_button,
-            PickFocus::Other,
-            PickKey::KeyI,
-            true,
-            false,
-            false,
-            false,
-        ));
-        assert!(!keyboard_opens_manual_input(
-            empty_unavailable.show_manual_button,
-            PickFocus::ManualEdit,
-            PickKey::KeyI,
-            true,
-            false,
-            false,
-            false,
-        ));
-
-        let with_items = build_view(&snapshot());
-        assert_eq!(initial_focus(&with_items), PickFocus::List);
-        assert!(keyboard_opens_manual_input(
-            with_items.show_manual_button,
-            PickFocus::List,
-            PickKey::KeyI,
-            true,
-            false,
-            false,
-            false,
-        ));
-        assert!(!keyboard_opens_manual_input(
-            with_items.show_manual_button,
-            PickFocus::List,
-            PickKey::Enter,
-            false,
-            false,
-            false,
-            false,
-        ));
-        assert!(!keyboard_opens_manual_input(
-            with_items.show_manual_button,
-            PickFocus::List,
-            PickKey::KeyI,
-            true,
-            true,
-            false,
-            false,
-        ));
-
-        let ready_empty = build_view(&PanelSnapshot {
-            text: "https://example.invalid/a?x=1",
-            has_items: false,
-            ..snapshot()
-        });
-        assert_eq!(initial_focus(&ready_empty), PickFocus::More);
-        assert!(!keyboard_opens_manual_input(
-            ready_empty.show_manual_button,
-            PickFocus::List,
-            PickKey::KeyI,
-            true,
-            false,
-            false,
-            false,
-        ));
-    }
-
-    #[test]
-    fn captured_cjk_over_64kib_and_nul_map_to_unavailable_with_manual_recovery() {
+    fn captured_cjk_over_64kib_and_nul_map_to_unavailable() {
         let within_limit = "汉".repeat(21_845);
         assert_eq!(within_limit.len(), 65_535);
         assert_eq!(
@@ -955,8 +628,7 @@ mod tests {
         assert_eq!(cjk_view.state, PanelState::Unavailable);
         assert_eq!(cjk_view.title, "未能读取选区");
         assert_eq!(cjk_view.hint_text(), "输入文本超出 64 KiB");
-        assert!(cjk_view.show_manual_button);
-        assert!(cjk_view.show_list);
+        assert!(!cjk_view.show_list);
 
         for raw in ["abc\0def", " \0 "] {
             let nul_err = validate_captured_text(Ok(Some(raw.to_owned()))).unwrap_err();
@@ -968,8 +640,7 @@ mod tests {
             assert_eq!(nul_view.state, PanelState::Unavailable);
             assert_eq!(nul_view.title, "未能读取选区");
             assert_eq!(nul_view.hint_text(), "输入文本包含无效的空字符");
-            assert!(nul_view.show_manual_button);
-            assert!(nul_view.show_list);
+            assert!(!nul_view.show_list);
         }
 
         assert_eq!(validate_captured_text(Ok(Some(" \r\n\t ".to_owned()))), Ok(None));
@@ -999,20 +670,6 @@ mod tests {
         assert!(layout.title.right() < layout.more.x, "{label}: title overlaps more");
 
         let mut cursor_bottom = layout.title.bottom();
-        if input.has_manual_edit && (!allow_collapse || layout.edit.height > 0) {
-            assert_inside(w, h, layout.edit, &format!("{label}.edit"));
-            assert!(cursor_bottom <= layout.edit.y, "{label}: edit overlaps header");
-            cursor_bottom = layout.edit.bottom();
-        } else {
-            assert_eq!(layout.edit.height, 0, "{label}: hidden edit must collapse");
-        }
-        if input.has_translation && (!allow_collapse || layout.translation.height > 0) {
-            assert_inside(w, h, layout.translation, &format!("{label}.translation"));
-            assert!(cursor_bottom <= layout.translation.y, "{label}: translation overlaps previous");
-            cursor_bottom = layout.translation.bottom();
-        } else {
-            assert_eq!(layout.translation.height, 0, "{label}: hidden translation must collapse");
-        }
         if input.has_hint && (!allow_collapse || layout.hint.height > 0) {
             assert_inside(w, h, layout.hint, &format!("{label}.hint"));
             assert!(cursor_bottom <= layout.hint.y, "{label}: hint overlaps previous");
@@ -1036,18 +693,13 @@ mod tests {
 
         for (name, rect) in [
             ("back", layout.back),
-            ("manual", layout.manual),
             ("copy", layout.copy),
-            ("cancel", layout.cancel),
             ("pin", layout.pin),
         ] {
             assert_inside(w, h, rect, &format!("{label}.{name}"));
             assert!(cursor_bottom <= rect.y, "{label}: {name} overlaps content");
         }
-        assert!(layout.back.right() < layout.manual.x, "{label}: back overlaps manual");
         assert!(layout.back.right() < layout.copy.x, "{label}: back overlaps copy");
-        assert!(layout.manual.right() < layout.pin.x, "{label}: manual overlaps pin");
-        assert!(layout.copy.right() < layout.cancel.x, "{label}: copy overlaps cancel");
         assert!(layout.copy.right() < layout.pin.x, "{label}: copy overlaps pin");
 
         if input.has_status && (!allow_collapse || layout.status.height > 0) {
@@ -1067,77 +719,46 @@ mod tests {
             let no_match = PanelLayoutInput {
                 dpi,
                 item_count: 0,
-                has_manual_edit: false,
-                has_translation: false,
                 has_hint: true,
                 has_status: false,
             };
             let no_input_short = PanelLayoutInput {
                 dpi,
                 item_count: 3,
-                has_manual_edit: false,
-                has_translation: false,
                 has_hint: false,
                 has_status: false,
             };
             let ready_text = PanelLayoutInput {
                 dpi,
                 item_count: 4,
-                has_manual_edit: false,
-                has_translation: false,
                 has_hint: false,
                 has_status: false,
             };
             let unavailable = PanelLayoutInput {
                 dpi,
-                item_count: 3,
-                has_manual_edit: false,
-                has_translation: false,
+                item_count: 0,
                 has_hint: true,
                 has_status: false,
-            };
-            let manual_with_status = PanelLayoutInput {
-                dpi,
-                item_count: 4,
-                has_manual_edit: true,
-                has_translation: false,
-                has_hint: false,
-                has_status: true,
             };
             let long_six = PanelLayoutInput {
                 dpi,
                 item_count: 6,
-                has_manual_edit: false,
-                has_translation: false,
                 has_hint: false,
                 has_status: false,
             };
             let long_twelve = PanelLayoutInput {
                 dpi,
                 item_count: 12,
-                has_manual_edit: false,
-                has_translation: false,
                 has_hint: false,
                 has_status: false,
             };
-            let with_translation = PanelLayoutInput {
-                dpi,
-                item_count: 4,
-                has_manual_edit: false,
-                has_translation: true,
-                has_hint: false,
-                has_status: true,
-            };
-
             for (name, input) in [
                 ("no_match", no_match),
                 ("no_input_short", no_input_short),
                 ("ready_text", ready_text),
                 ("unavailable", unavailable),
-                ("manual_with_status", manual_with_status),
                 ("long_six", long_six),
                 ("long_twelve", long_twelve),
-                ("with_translation", with_translation),
             ] {
                 let layout = compute_layout(input, None);
                 assert!(
@@ -1157,7 +778,6 @@ mod tests {
             let l_short = compute_layout(no_input_short, None);
             let l_text = compute_layout(ready_text, None);
             let l_unavail = compute_layout(unavailable, None);
-            let l_manual = compute_layout(manual_with_status, None);
             let l_six = compute_layout(long_six, None);
             let l_twelve = compute_layout(long_twelve, None);
             let l_status = compute_layout(PanelLayoutInput { has_status: true, ..ready_text }, None);
@@ -1165,9 +785,8 @@ mod tests {
             // Shrink-to-content monotonicity and 6-row visible cap.
             assert!(l_nomatch.window_height < l_short.window_height, "dpi={dpi}: no-match must be shorter than 3 rows");
             assert!(l_short.window_height < l_text.window_height, "dpi={dpi}: 3 rows must be shorter than 4 rows");
-            assert!(l_short.window_height < l_unavail.window_height, "dpi={dpi}: unavailable reason adds space cleanly");
+            assert!(l_unavail.hint.height > 0 && l_unavail.list.height == 0);
             assert!(l_text.window_height < l_status.window_height, "dpi={dpi}: collapsed empty status saves vertical space");
-            assert!(l_text.window_height < l_manual.window_height, "dpi={dpi}: manual input expands for edit + status");
             assert!(l_text.window_height < l_six.window_height, "dpi={dpi}: 6 rows taller than 4 rows");
             assert_eq!(l_six.window_height, l_twelve.window_height, "dpi={dpi}: long list caps visible height at 6 rows");
             assert_eq!(l_twelve.visible_rows, PANEL_MAX_VISIBLE_ROWS);
@@ -1180,13 +799,10 @@ mod tests {
 
     #[test]
     fn clamped_height_keeps_full_action_row_or_clean_alternative_at_150_percent_and_all_dpis() {
-        // Explicit regression for 150% DPI, 225px client, manual + translation + 6 items + status:
-        // list must fit at least one full 51px row (never a 20px sliver) alongside edit and footer.
+        // Preserve a full 51px row at 150% on a constrained client.
         let exact_150 = PanelLayoutInput {
             dpi: 144,
             item_count: 6,
-            has_manual_edit: true,
-            has_translation: true,
             has_hint: false,
             has_status: true,
         };
@@ -1194,17 +810,12 @@ mod tests {
         assert_valid_layout(exact_150, l150, true, "dpi=144:225px");
         assert_eq!(l150.row_height, 51);
         assert!(l150.list.height >= l150.row_height, "150% 225px list={} < row={}", l150.list.height, l150.row_height);
-        assert!(l150.edit.height >= 36, "150% 225px edit={}", l150.edit.height);
         assert!(l150.back.bottom() <= 225);
-        assert_eq!(l150.translation.height, 0);
-        assert_eq!(l150.status.height, 0);
 
         for dpi in [96u32, 120, 144, 192] {
             let full = PanelLayoutInput {
                 dpi,
                 item_count: 6,
-                has_manual_edit: true,
-                has_translation: true,
                 has_hint: false,
                 has_status: true,
             };
@@ -1221,13 +832,8 @@ mod tests {
                     layout.row_height
                 );
                 if dip_h >= 150 {
-                    assert!(
-                        layout.list.height >= layout.row_height && layout.edit.height > 0,
-                        "dpi={dpi} {dip_h}dip: must keep both editor and >=1 full action row"
-                    );
-                } else {
-                    // Below 150 DIP with manual edit active, footer + header + edit remain usable without sub-row slivers.
-                    assert!(layout.edit.height > 0 || layout.list.height == 0);
+                    assert!(layout.list.height >= layout.row_height,
+                        "dpi={dpi} {dip_h}dip: must keep one full action row");
                 }
             }
         }

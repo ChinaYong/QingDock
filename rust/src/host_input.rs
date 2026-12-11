@@ -38,6 +38,30 @@ impl InputKind {
     }
 }
 
+/// The filesystem type reported by the active Shell view.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShellItemKind {
+    File,
+    Folder,
+}
+
+/// Only a zero-count Shell selection is empty. An unknown or unrepresentable
+/// item fails the whole batch before any path can become an action input.
+#[cfg(any(windows, test))]
+pub(crate) fn shell_selection(
+    count: usize,
+    item: impl FnMut(usize) -> Option<(PathBuf, ShellItemKind)>,
+) -> Result<Option<(HostInput, Vec<ShellItemKind>)>, InputError> {
+    if count == 0 { return Ok(None); }
+    if count > MAX_FILE_COUNT { return Err(InputError::TooManyFiles); }
+    let (paths, kinds): (Vec<_>, Vec<_>) = (0..count)
+        .map(item).collect::<Option<Vec<_>>>()
+        .ok_or(InputError::InvalidFilePath)?
+        .into_iter().unzip();
+    Ok(Some((HostInput::files(paths)?, kinds)))
+}
+
 /// Intentionally not serializable. A plugin or network protocol should define
 /// its own explicitly chosen, minimal fields rather than send a host input.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -397,6 +421,21 @@ mod tests {
         assert_eq!(HostInput::text(text + "A"), Err(InputError::TextTooLong));
         assert_eq!(HostInput::text("foo\0bar"), Err(InputError::TextContainsNul));
         assert_eq!(HostInput::text("行\n\t文").unwrap().as_text(), Some("行\n\t文"));
+    }
+
+    #[test]
+    fn shell_selection_keeps_types_and_requires_the_entire_batch() {
+        let entries = [
+            (path("目录.png"), ShellItemKind::Folder),
+            (path("图.PNG"), ShellItemKind::File),
+        ];
+        let (input, kinds) = shell_selection(2, |i| Some(entries[i].clone())).unwrap().unwrap();
+        assert_eq!(input.as_files().unwrap(), &[entries[0].0.clone(), entries[1].0.clone()]);
+        assert_eq!(kinds, [ShellItemKind::Folder, ShellItemKind::File]);
+        assert_eq!(shell_selection(0, |_| panic!("empty selection should not read items")), Ok(None));
+        assert!(shell_selection(1, |_| None).is_err());
+        assert!(shell_selection(2, |i| (i == 0).then(|| entries[0].clone())).is_err());
+        assert!(shell_selection(MAX_FILE_COUNT + 1, |_| panic!("oversized selection should not read items")).is_err());
     }
 
     #[test]

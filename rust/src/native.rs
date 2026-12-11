@@ -944,7 +944,7 @@ fn pid(hwnd: HWND) -> u32 {
     p
 }
 
-fn focused_window(source: HWND) -> HWND {
+pub(crate) fn focused_window(source: HWND) -> HWND {
     unsafe {
         let thread = GetWindowThreadProcessId(source, null_mut());
         let mut info: GUITHREADINFO = std::mem::zeroed();
@@ -1109,12 +1109,12 @@ fn selection_with_lease(
     }
     let no_selection = matches!(selected, Selection::Empty);
     let uia_busy = matches!(selected, Selection::Busy);
-    const BUSY: &str = "上次选区读取尚未结束。可手动复制并粘贴。";
+    const BUSY: &str = "上次选区读取尚未结束。";
     if !fallback {
         return if no_selection {
             Ok(None)
         } else {
-            Err(if uia_busy { BUSY } else { "没有可读选区。可手动复制并粘贴。" }.into())
+            Err(if uia_busy { BUSY } else { "没有可读选区。" }.into())
         };
     }
     // A busy UIA provider does not prevent checking an independently verifiable
@@ -1124,7 +1124,7 @@ fn selection_with_lease(
         EditEvidence::Empty => return Ok(None),
         EditEvidence::Unknown if no_selection => return Ok(None),
         EditEvidence::Unknown => {
-            return Err(if uia_busy { BUSY } else { "无法确认选区。未向原应用发送复制，请手动复制并粘贴。" }.into());
+            return Err(if uia_busy { BUSY } else { "无法确认选区。未向原应用发送复制。" }.into());
         }
         EditEvidence::Selected => {}
     }
@@ -1135,7 +1135,7 @@ fn selection_with_lease(
             let mut f = EnumClipboardFormats(0);
             while f != 0 {
                 if !matches!(f, 1 | 7 | 13 | 16) {
-                    return Err("剪贴板含非纯文本，未自动覆盖；请改用手动复制粘贴。".into());
+                    return Err("剪贴板含非纯文本，未自动覆盖。".into());
                 }
                 prev.push((f, read_format(f, 1_048_576, false)?));
                 f = EnumClipboardFormats(f);
@@ -1183,7 +1183,7 @@ fn selection_with_lease(
             return Ok(Some(text));
         }
     }
-    Err("没有复制到文本，可手动复制并粘贴。".into())
+    Err("没有复制到文本，".into())
 }
 
 // This exercises real native copying only on a GitHub-hosted test desktop,

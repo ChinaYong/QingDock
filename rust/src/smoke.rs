@@ -65,6 +65,10 @@ pub struct LoopbackProbe {
     worker: thread::JoinHandle<Result<(), Failure>>,
 }
 impl LoopbackProbe {
+    pub fn awaiting_first_request(&self) -> bool {
+        self.stage.load(Ordering::Relaxed) == 0
+    }
+
     pub fn finish(self, response_received: bool) -> ServerTrace {
         let end = Instant::now() + Duration::from_millis(250);
         while !self.worker.is_finished() && Instant::now() < end {
@@ -93,6 +97,14 @@ impl LoopbackProbe {
 }
 
 pub fn loopback() -> Res<(Provider, LoopbackProbe)> {
+    start_loopback(&[(QUESTION, FIRST), (CONTINUED, SECOND)])
+}
+
+pub fn translation_loopback() -> Res<(Provider, LoopbackProbe)> {
+    start_loopback(&[(QUESTION, FIRST)])
+}
+
+fn start_loopback(exchanges: &'static [(&'static str, &'static str)]) -> Res<(Provider, LoopbackProbe)> {
     let server = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     server.set_nonblocking(true).map_err(|e| e.to_string())?;
     let address = server.local_addr().map_err(|e| e.to_string())?;
@@ -104,13 +116,13 @@ pub fn loopback() -> Res<(Provider, LoopbackProbe)> {
     };
     let stage = Arc::new(AtomicU8::new(0));
     let worker_stage = stage.clone();
-    let worker = thread::spawn(move || serve(server, &worker_stage));
+    let worker = thread::spawn(move || serve_exchanges(server, &worker_stage, exchanges));
     Ok((provider, LoopbackProbe { stage, worker }))
 }
 
-fn serve(server: TcpListener, stage: &AtomicU8) -> Result<(), Failure> {
+fn serve_exchanges(server: TcpListener, stage: &AtomicU8, exchanges: &[(&str, &str)]) -> Result<(), Failure> {
     let end = Instant::now() + Duration::from_secs(9);
-    for (i, (ask, answer)) in [(QUESTION, FIRST), (CONTINUED, SECOND)].into_iter().enumerate() {
+    for (i, (ask, answer)) in exchanges.iter().copied().enumerate() {
         let offset = i as u8 * 3;
         stage.store(offset, Ordering::Relaxed);
         let mut socket = loop {
