@@ -31,6 +31,10 @@ impl Gesture {
         self.down = hit.map(|row| ButtonDown { row, point, tick: tick_ms });
     }
 
+    pub fn is_pressed(&self) -> bool {
+        self.down.is_some()
+    }
+
     /// Cancel the outstanding click, preserving the recent double-click latch
     /// even if activating the first click caused a panel refresh or dismissal.
     pub fn cancel(&mut self) {
@@ -105,9 +109,13 @@ mod tests {
     #[test]
     fn activates_a_real_row_once() {
         let mut g = Gesture::default();
+        assert!(!g.is_pressed());
         g.down(Some(ROW), A, 15);
+        assert!(g.is_pressed());
         g.moved((-121, 42), DRAG);
+        assert!(g.is_pressed());
         assert_eq!(up(&mut g, Some(ROW), (-121, 42), 45), Some(ROW));
+        assert!(!g.is_pressed());
         assert_eq!(up(&mut g, Some(ROW), A, 46), None);
     }
 

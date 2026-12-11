@@ -368,71 +368,27 @@ pub(crate) fn compute_layout(
         height: header_h,
     };
 
-    let mut y = top_pad + header_h + px(6);
-    let edit = if input.has_manual_edit {
-        let h = px(38);
-        let rect = LayoutRect {
-            x: gutter,
-            y,
-            width: content_w,
-            height: h,
-        };
-        y += h + px(6);
-        rect
-    } else {
-        LayoutRect {
-            x: gutter,
-            y,
-            width: content_w,
-            height: 0,
-        }
-    };
-
-    let translation = if input.has_translation {
-        let h = px(60);
-        let rect = LayoutRect {
-            x: gutter,
-            y,
-            width: content_w,
-            height: h,
-        };
-        y += h + px(6);
-        rect
-    } else {
-        LayoutRect {
-            x: gutter,
-            y,
-            width: content_w,
-            height: 0,
-        }
-    };
-
+    let y_start = top_pad + header_h + px(6);
     let visible_rows = input.item_count.min(PANEL_MAX_VISIBLE_ROWS);
-    let hint = if input.has_hint {
-        let h = px(22);
-        let rect = LayoutRect {
-            x: gutter,
-            y,
-            width: content_w,
-            height: h,
-        };
-        y += h + if visible_rows > 0 { px(6) } else { 0 };
-        rect
-    } else {
-        LayoutRect {
-            x: gutter,
-            y,
-            width: content_w,
-            height: 0,
-        }
-    };
-
     let row_height = px(PANEL_ROW_HEIGHT_DIP).max(1);
-    let preferred_list_h = if visible_rows > 0 {
+
+    let pref_edit = if input.has_manual_edit { px(38) } else { 0 };
+    let pref_trans = if input.has_translation { px(60) } else { 0 };
+    let pref_hint = if input.has_hint { px(22) } else { 0 };
+    let pref_list = if visible_rows > 0 {
         visible_rows as i32 * row_height + 2
     } else {
         0
     };
+
+    let section_count = usize::from(pref_edit > 0)
+        + usize::from(pref_trans > 0)
+        + usize::from(pref_hint > 0)
+        + usize::from(pref_list > 0);
+    let section_gaps = section_count.saturating_sub(1) as i32;
+    let mut sec_gap = px(6);
+    let pref_content_h = pref_edit + pref_trans + pref_hint + pref_list + section_gaps * sec_gap;
+
     let footer_gap = px(8);
     let footer_h = px(28);
     let status_gap = px(6);
@@ -443,26 +399,103 @@ pub(crate) fn compute_layout(
         } else {
             px(10)
         };
-    let preferred_client_h = (y + preferred_list_h + footer_gap + footer_reserve)
+    let preferred_client_h = (y_start + pref_content_h + footer_gap + footer_reserve)
         .max(px(PANEL_MIN_HEIGHT_DIP));
     let client_h = client_size.map_or(preferred_client_h, |(_, h)| h.max(1));
 
-    let list_h = if visible_rows > 0 {
-        let available = (client_h - y - footer_gap - footer_reserve)
-            .max(row_height.min((client_h - y).max(1)));
-        preferred_list_h.min(available)
-    } else {
-        0
-    };
-    let list = LayoutRect {
-        x: gutter,
-        y,
-        width: content_w,
-        height: list_h,
-    };
-    let content_bottom = y + list_h;
+    // Reserve header + operable footer (+ status) first, then compress
+    // scrollable sections (list, translation, manual edit) to fit the budget.
+    let footer_top_target = (client_h - footer_reserve).max(y_start);
+    let content_budget = (footer_top_target - y_start - footer_gap).max(0);
 
-    let footer_y = (client_h - footer_reserve).max(content_bottom + footer_gap);
+    let mut edit_h = pref_edit;
+    let mut trans_h = pref_trans;
+    let mut hint_h = pref_hint;
+    let mut list_h = pref_list;
+
+    if pref_content_h > content_budget {
+        let mut deficit = pref_content_h - content_budget;
+        let shave = |h: &mut i32, floor: i32, deficit: &mut i32| {
+            if *deficit > 0 && *h > floor {
+                let cut = (*deficit).min(*h - floor);
+                *h -= cut;
+                *deficit -= cut;
+            }
+        };
+        // First pass: shrink scrollable regions to comfortable scrollable floors.
+        if visible_rows > 0 {
+            shave(&mut list_h, row_height.min(pref_list), &mut deficit);
+        }
+        if input.has_translation {
+            shave(&mut trans_h, px(24).min(pref_trans), &mut deficit);
+        }
+        if input.has_manual_edit {
+            shave(&mut edit_h, px(24).min(pref_edit), &mut deficit);
+        }
+        // Second pass (severely cramped heights): keep footer inside client_h.
+        if deficit > 0 && section_gaps > 0 {
+            let max_gap_cut = section_gaps * sec_gap;
+            if deficit >= max_gap_cut {
+                deficit -= max_gap_cut;
+                sec_gap = 0;
+            } else {
+                let per_gap = (deficit + section_gaps - 1) / section_gaps;
+                let cut = per_gap.min(sec_gap);
+                sec_gap -= cut;
+                deficit = (deficit - cut * section_gaps).max(0);
+            }
+        }
+        if input.has_translation {
+            shave(&mut trans_h, 1, &mut deficit);
+        }
+        if visible_rows > 0 {
+            shave(&mut list_h, 1, &mut deficit);
+        }
+        if input.has_manual_edit {
+            shave(&mut edit_h, 1, &mut deficit);
+        }
+        if input.has_hint {
+            shave(&mut hint_h, 1, &mut deficit);
+        }
+    }
+
+    let mut y = y_start;
+    let mut placed_any = false;
+    let mut place_section = |h: i32| -> LayoutRect {
+        if h > 0 {
+            if placed_any {
+                y += sec_gap;
+            }
+            let rect = LayoutRect {
+                x: gutter,
+                y,
+                width: content_w,
+                height: h,
+            };
+            y += h;
+            placed_any = true;
+            rect
+        } else {
+            LayoutRect {
+                x: gutter,
+                y,
+                width: content_w,
+                height: 0,
+            }
+        }
+    };
+
+    let edit = place_section(edit_h);
+    let translation = place_section(trans_h);
+    let hint = place_section(hint_h);
+    let list = place_section(list_h);
+    let content_bottom = y;
+
+    let footer_y = if client_h >= y_start + footer_reserve {
+        (client_h - footer_reserve).max(content_bottom + footer_gap.min((client_h - footer_reserve - content_bottom).max(0)))
+    } else {
+        content_bottom + footer_gap
+    };
     let back_w = px(92).min((content_w / 3).max(1));
     let side_w = px(60).min((content_w / 4).max(1));
     let right_x = (client_w - gutter - side_w).max(gutter + back_w + gap);
@@ -842,28 +875,28 @@ mod tests {
         let mut cursor_bottom = layout.title.bottom();
         if input.has_manual_edit {
             assert_inside(w, h, layout.edit, &format!("{label}.edit"));
-            assert!(cursor_bottom < layout.edit.y, "{label}: edit overlaps header");
+            assert!(cursor_bottom <= layout.edit.y, "{label}: edit overlaps header");
             cursor_bottom = layout.edit.bottom();
         } else {
             assert_eq!(layout.edit.height, 0, "{label}: hidden edit must collapse");
         }
         if input.has_translation {
             assert_inside(w, h, layout.translation, &format!("{label}.translation"));
-            assert!(cursor_bottom < layout.translation.y, "{label}: translation overlaps previous");
+            assert!(cursor_bottom <= layout.translation.y, "{label}: translation overlaps previous");
             cursor_bottom = layout.translation.bottom();
         } else {
             assert_eq!(layout.translation.height, 0, "{label}: hidden translation must collapse");
         }
         if input.has_hint {
             assert_inside(w, h, layout.hint, &format!("{label}.hint"));
-            assert!(cursor_bottom < layout.hint.y, "{label}: hint overlaps previous");
+            assert!(cursor_bottom <= layout.hint.y, "{label}: hint overlaps previous");
             cursor_bottom = layout.hint.bottom();
         } else {
             assert_eq!(layout.hint.height, 0, "{label}: hidden hint must collapse");
         }
         if input.item_count > 0 {
             assert_inside(w, h, layout.list, &format!("{label}.list"));
-            assert!(cursor_bottom < layout.list.y, "{label}: list overlaps previous");
+            assert!(cursor_bottom <= layout.list.y, "{label}: list overlaps previous");
             cursor_bottom = layout.list.bottom();
         } else {
             assert_eq!(layout.list.height, 0, "{label}: empty list must collapse");
@@ -877,7 +910,7 @@ mod tests {
             ("pin", layout.pin),
         ] {
             assert_inside(w, h, rect, &format!("{label}.{name}"));
-            assert!(cursor_bottom < rect.y, "{label}: {name} overlaps content");
+            assert!(cursor_bottom <= rect.y, "{label}: {name} overlaps content");
         }
         assert!(layout.back.right() < layout.manual.x, "{label}: back overlaps manual");
         assert!(layout.back.right() < layout.copy.x, "{label}: back overlaps copy");
@@ -1010,6 +1043,32 @@ mod tests {
             // Narrow minimum track width & slightly clamped height must still keep controls non-overlapping.
             let narrow = compute_layout(unavailable, Some((min_track_w - 2, l_unavail.client_height - 2)));
             assert_valid_layout(unavailable, narrow, &format!("dpi={dpi}:narrow_clamped"));
+        }
+    }
+
+    #[test]
+    fn clamped_height_reserves_operable_footer_before_scrollable_regions_at_150_percent_and_all_dpis() {
+        for dpi in [96u32, 120, 144, 192] {
+            let full = PanelLayoutInput {
+                dpi,
+                item_count: 6,
+                has_manual_edit: true,
+                has_translation: true,
+                has_hint: false,
+                has_status: true,
+            };
+            let pref = compute_layout(full, None);
+            // Simulate short monitor work areas (e.g. 150% DPI cramped to 260..340px client height).
+            for dip_h in [180i32, 200, 220, 260] {
+                let clamped_h = (dip_h * dpi as i32 / 96).min(pref.client_height - 1);
+                let layout = compute_layout(full, Some((pref.client_width, clamped_h)));
+                assert_valid_layout(full, layout, &format!("dpi={dpi}:clamped_{dip_h}dip"));
+                // Footer and status must never be pushed outside client_height.
+                assert!(layout.back.bottom() <= clamped_h);
+                assert!(layout.status.bottom() <= clamped_h);
+                // Scrollable list compresses before pushing the operable footer out.
+                assert!(layout.list.height < pref.list.height);
+            }
         }
     }
 }
