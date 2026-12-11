@@ -1,4 +1,8 @@
-# 轻坞 QingDock · Rust 0.7.9
+# 轻坞 QingDock
+
+[**下载 Windows x64 便携预览版**](https://github.com/ChinaYong/QingDock/releases)
+
+在发布页展开 **Assets**，选择 `QingDock-win-x64.zip`。`Source code` 是源码包。
 
 原生 Windows 启动器、划词和 AI 工具箱。Rust + Win32，不使用 Tauri、WebView2、Electron 或 .NET。没有后台剪贴板监听、开机自启或自动上传日志。启动器和超级面板共用一套动作注册表，插件只在选中执行时运行。
 
