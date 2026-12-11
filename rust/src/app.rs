@@ -121,6 +121,7 @@ const NAV_IMPORT: u16 = 129;
 const NAV_CLEAR_INPUT: u16 = 130;
 const NAV_THUMBNAIL: u16 = 131;
 const NAV_SIDE_TEST: u16 = 132;
+const NAV_TRANSLATION: u16 = 134;
 const DO: u16 = 120;
 const COPY: u16 = 121;
 const SAVE: u16 = 122;
@@ -268,6 +269,7 @@ fn has_pending_session_event_since(start: usize) -> bool {
                         NAV_HOME
                             | NAV_ANSWER
                             | NAV_LOG
+                            | NAV_TRANSLATION
                             | NAV_PLUGINS
                             | NAV_SETTINGS
                             | NAV_RELOAD
@@ -284,7 +286,7 @@ fn has_pending_pick_change(hotkeys: &Hotkeys) -> bool {
         Event::Hot(id, combo) => hotkeys.action(*id, *combo).is_some(),
         Event::ForegroundLost | Event::Hide | Event::Shutdown | Event::Reopen
         | Event::Tray(_) | Event::MouseCapture(..) | Event::PickPress(..)
-        | Event::Command(NAV_HOME | NAV_ANSWER | NAV_LOG | NAV_SETTINGS | NAV_PLUGINS | NAV_RELOAD | EXIT, 0) => true,
+        | Event::Command(NAV_HOME | NAV_ANSWER | NAV_LOG | NAV_TRANSLATION | NAV_SETTINGS | NAV_PLUGINS | NAV_RELOAD | EXIT, 0) => true,
         _ => false,
     }))
 }
@@ -579,6 +581,7 @@ enum View {
     Answer,
     Quick,
     Log,
+    Translation,
     Plugins,
     Settings,
 }
@@ -593,6 +596,7 @@ impl View {
             Self::Answer => "AI 对话",
             Self::Quick => "AI 快速结果",
             Self::Log => "快捷指令输出",
+            Self::Translation => "翻译结果",
             Self::Plugins => "插件管理",
             Self::Settings => "设置",
         }
@@ -604,6 +608,12 @@ enum Job {
     Assistant,
     Script,
 }
+#[derive(Default)]
+struct TranslationOutput {
+    text: String,
+    status: String,
+}
+
 #[derive(Clone)]
 enum Action {
     App(PathBuf),
@@ -843,6 +853,7 @@ struct App {
     selection_error: Option<String>,
     selection_item_kinds: Vec<ShellItemKind>,
     log: String,
+    translation_output: TranslationOutput,
     conv: Conversation,
     recent: Recent,
     items: Vec<Item>,
@@ -1374,6 +1385,7 @@ impl App {
             selection_error: None,
             selection_item_kinds: Vec::new(),
             log: String::new(),
+            translation_output: TranslationOutput::default(),
             conv: Conversation::default(),
             recent: Recent::default(),
             items: vec![],
@@ -1674,7 +1686,7 @@ impl App {
             mv(self.hint, 54, 27);
             mv(self.search, 111, 32);
             mv(self.edit, 82, 82);
-            let top = if matches!(self.view, View::Log | View::Plugins | View::Quick) {
+            let top = if matches!(self.view, View::Log | View::Translation | View::Plugins | View::Quick) {
                 82
             } else {
                 172
@@ -2008,7 +2020,7 @@ impl App {
                 View::Pick if self.items.is_empty() => self.more,
                 View::Pick => self.list,
                 View::Answer => self.edit,
-                View::Log | View::Quick => self.text,
+                View::Log | View::Translation | View::Quick => self.text,
                 View::Plugins => self.list,
                 View::Settings => return,
             });
@@ -2024,6 +2036,7 @@ impl App {
         self.discard_selection_read();
         if v != View::Settings { self.finish_side_test(SIDE_TEST_CANCELED); }
         if self.view != v {
+            if self.view == View::Translation { set(self.status, ""); }
             INPUT_EPOCH.with(InputEpoch::invalidate);
             self.paste_target = None;
             self.invalidate_pick_click();
@@ -2100,18 +2113,18 @@ impl App {
         show(self.results.hwnd(), view == View::Home);
         show(
             self.text,
-            matches!(view, View::Log | View::Answer | View::Quick | View::Plugins),
+            matches!(view, View::Log | View::Translation | View::Answer | View::Quick | View::Plugins),
         );
         show(self.buttons[1], action_view);
         set(self.buttons[2], "保存");
         show(self.buttons[2], action_view);
-        show(self.buttons[3], action_view && view != View::Pick && self.busy.is_some());
+        show(self.buttons[3], self.can_cancel_in_view());
         show(self.buttons[4], matches!(view, View::Answer | View::Quick));
         show(self.buttons[5], view == View::Pick);
         unsafe {
             windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
                 self.buttons[0],
-                (view != View::Log) as i32,
+                (!matches!(view, View::Log | View::Translation)) as i32,
             );
             for button in [self.buttons[1], self.buttons[4]] {
                 windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(button, 1);
@@ -2164,10 +2177,15 @@ impl App {
                 self.update_quick_action();
             }
             View::Log => {
-                let translation = self.busy.as_ref().is_some_and(|job| job.kind == Job::Translation);
-                set(self.hint, if translation { "翻译结果 · 可滚动和复制" } else { "本地指令输出" });
+                set(self.hint, "本地指令输出");
                 set(self.text, &lines(&self.log));
                 set(self.buttons[1], "复制输出");
+            }
+            View::Translation => {
+                set(self.hint, "选区翻译 · 可滚动和复制");
+                set(self.text, &lines(&self.translation_output.text));
+                set(self.status, &self.translation_output.status);
+                set(self.buttons[1], "复制译文");
             }
             View::Plugins => {
                 set(
@@ -2262,6 +2280,7 @@ impl App {
                 &quick
             }
             View::Log => &self.log,
+            View::Translation => &self.translation_output.text,
             View::Home | View::Pick | View::Plugins | View::Settings => return,
         };
         let mut start = 0u32;
@@ -2926,6 +2945,9 @@ impl App {
                 for (id, name) in [(NAV_ANSWER, "AI 对话"), (NAV_LOG, "快捷指令输出")] {
                     AppendMenuW(tools, MF_STRING, id as usize, wide(name).as_ptr());
                 }
+                if app.view != View::Pick && !app.translation_output.status.is_empty() {
+                    AppendMenuW(tools, MF_STRING, NAV_TRANSLATION as usize, wide("翻译结果").as_ptr());
+                }
                 if AppendMenuW(menu, MF_POPUP, tools as usize, wide("工具").as_ptr()) == 0 {
                     DestroyMenu(tools);
                 }
@@ -3468,15 +3490,15 @@ impl App {
                 b.send(Worker::Selected(request, mouse_anchor, Err("选区来源已改变。".into())));
                 return;
             }
-            let selected = match crate::explorer_selection::capture(source as HWND) {
+            let selected = match crate::explorer_selection::capture(source as HWND, focused) {
                 ExplorerFiles::Files { input, kinds } =>
                     Worker::SelectedObject(request, mouse_anchor, Box::new(input), kinds),
                 ExplorerFiles::NoFiles => Worker::Selected(request, mouse_anchor, Ok(None)),
                 ExplorerFiles::Unavailable => Worker::Selected(
                     request, mouse_anchor, Err("无法确认资源管理器选区，请重新选择后呼出。".into()),
                 ),
-                ExplorerFiles::TextFocus => Worker::Selected(
-                    request, mouse_anchor, native::selection(source, b.hwnd, false, &cancel)
+                ExplorerFiles::TextFocus(window) => Worker::Selected(
+                    request, mouse_anchor, native::selection_at_focus(source, b.hwnd, window, &cancel)
                         .and_then(|text| text.filter(|text| !text.trim().is_empty()).map(Some)
                             .ok_or_else(|| "无法确认资源管理器选区。".into())),
                 ),
@@ -3509,7 +3531,8 @@ impl App {
                 j.cancel.store(true, Ordering::Relaxed);
                 j.stale = true;
             }
-            // Keep one worker at a time; old chunks do not belong in the new panel.
+            self.translation_output.status = "已取消翻译。".into();
+            // Late chunks still belong to the invalidated job.
         }
         self.remember();
         self.view = View::Pick;
@@ -3534,6 +3557,15 @@ impl App {
         let kinds = input.as_files().map_or_else(Vec::new, |files| vec![ShellItemKind::File; files.len()]);
         self.finish_capture(Ok(None), input, None, kinds, None);
     }
+    fn can_cancel_in_view(&self) -> bool {
+        self.busy.as_ref().is_some_and(|job| match self.view {
+            View::Translation => job.kind == Job::Translation && !job.is_stale(),
+            View::Log => job.kind == Job::Script,
+            View::Home | View::Pick | View::Settings => false,
+            _ => job.kind != Job::Translation,
+        })
+    }
+
     fn user_job_active(&self) -> bool {
         self.busy.as_ref().is_some_and(|job| job.automatic.is_none())
     }
@@ -3560,7 +3592,7 @@ impl App {
         if self.view == View::Pick {
             self.refresh_pick();
         } else {
-            show(self.buttons[3], true);
+            show(self.buttons[3], self.can_cancel_in_view());
         }
         if self.view == View::Quick { self.update_quick_action(); }
         Ok((self.next, stop))
@@ -3620,9 +3652,10 @@ impl App {
             Turn::new("system", &cfg.system_prompt),
             Turn::new("user", &input),
         ];
-        self.ask(Job::Translation, provider, input, turns, None)?;
-        self.log.clear();
-        self.switch(View::Log);
+        let status = format!("连接 {}……", provider.id);
+        self.ask(Job::Translation, provider, String::new(), turns, None)?;
+        self.translation_output = TranslationOutput { text: String::new(), status };
+        self.switch(View::Translation);
         self.refresh_output(true);
         Ok(())
     }
@@ -4271,8 +4304,8 @@ impl App {
                     };
                     match j.kind {
                         Job::Translation => {
-                            self.log.push_str(&s);
-                            if self.view == View::Log {
+                            self.translation_output.text.push_str(&s);
+                            if self.view == View::Translation {
                                 self.schedule_output();
                             }
                         }
@@ -4298,22 +4331,29 @@ impl App {
                         show(self.buttons[3], false);
                     }
                     if j.is_stale() { continue; }
+                    if j.kind == Job::Translation {
+                        self.translation_output.status = match v {
+                            Ok(text) => {
+                                self.translation_output.text = text;
+                                "完成。".into()
+                            }
+                            Err(error) => format!("翻译未完成：{error}"),
+                        };
+                        if self.view == View::Translation {
+                            self.update_output();
+                            self.status(&self.translation_output.status);
+                        }
+                        continue;
+                    }
                     match v {
                         Ok(s) => {
-                            match j.kind {
-                                Job::Assistant => self.conv.received(j.input, s),
-                                Job::Script => {
-                                    self.log = s;
-                                    if self.view == View::Log {
-                                        self.update_output();
-                                    }
-                                }
-                                Job::Translation => {
-                                    self.log = s;
-                                    if self.view == View::Log { self.update_output(); }
-                                }
+                            if j.kind == Job::Assistant {
+                                self.conv.received(j.input, s);
+                            } else {
+                                self.log = s;
+                                if self.view == View::Log { self.update_output(); }
                             }
-                            self.status("完成。");
+                            if self.view != View::Translation { self.status("完成。"); }
                             self.complete_registered_use(j.launcher_use, !j.cancel.load(Ordering::Relaxed));
                         }
                         Err(e) => {
@@ -4331,10 +4371,6 @@ impl App {
                                 if matches!(self.view, View::Answer | View::Quick) { self.update_output(); }
                             }
                             match j.kind {
-                                Job::Translation => {
-                                    if self.log.is_empty() { self.log = format!("翻译未完成：{e}"); }
-                                    if self.view == View::Log { self.update_output(); }
-                                }
                                 Job::Script => {
                                     self.log = e.clone();
                                     if self.view == View::Log {
@@ -4343,10 +4379,12 @@ impl App {
                                 }
                                 _ => {}
                             }
-                            if j.kind == Job::Script {
-                                self.status("指令未成功。详情见「输出」。");
-                            } else {
-                                self.status(&e);
+                            if self.view != View::Translation {
+                                if j.kind == Job::Script {
+                                    self.status("指令未成功。详情见「输出」。");
+                                } else {
+                                    self.status(&e);
+                                }
                             }
                         }
                     }
@@ -4365,6 +4403,7 @@ impl App {
             View::Answer => &self.conv.last,
             View::Quick => self.quick_copy_text(false)?,
             View::Log => &self.log,
+            View::Translation => &self.translation_output.text,
             View::Home | View::Plugins | View::Settings => "",
         };
         if text.trim().is_empty() {
@@ -4381,6 +4420,7 @@ impl App {
             View::Answer => Some(&self.conv.text),
             View::Quick => Some(&self.conv.last),
             View::Log => Some(&self.log),
+            View::Translation => Some(&self.translation_output.text),
             View::Home | View::Pick | View::Plugins | View::Settings => None,
         }
     }
@@ -4670,6 +4710,8 @@ impl App {
                 }
                 (NAV_ANSWER, 0) if self.focus_for_pick_action() => self.switch(View::Answer),
                 (NAV_LOG, 0) if self.focus_for_pick_action() => self.switch(View::Log),
+                (NAV_TRANSLATION, 0) if self.view != View::Pick
+                    && !self.translation_output.status.is_empty() => self.switch(View::Translation),
                 (NAV_PLUGINS, 0) if self.focus_for_pick_action() => self.switch(View::Plugins),
                 (NAV_SETTINGS, 0) if self.focus_for_pick_action() => self.graphical_settings()?,
                 (NAV_SIDE_TEST, 0) if self.focus_for_pick_action() => self.toggle_side_test()?,
@@ -4690,10 +4732,14 @@ impl App {
                     show(self.h, false);
                 }
                 (SESSION, 0) => self.sessions_menu()?,
-                (CANCEL, 0) => {
-                            if let Some(j) = &self.busy {
+                (CANCEL, 0) if self.can_cancel_in_view() => {
+                    if let Some(j) = &self.busy {
                         j.cancel.store(true, Ordering::Relaxed);
-                        self.status("正在取消；网络阻塞时会等到本次读取超时。");
+                        const NOTICE: &str = "正在取消；网络阻塞时会等到本次读取超时。";
+                        if j.kind == Job::Translation {
+                            self.translation_output.status = NOTICE.into();
+                        }
+                        self.status(NOTICE);
                     }
                 }
                 (EXIT, 0) => self.quit = true,
@@ -6631,12 +6677,38 @@ impl App {
         done
     }
     fn exercise_selection_translation(&mut self) -> bool {
+        fn click(app: &mut App, button: HWND) {
+            send(button, BM_CLICK, 0, 0);
+            let wake = MSG { hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } };
+            app.dispatch_native_message(&wake);
+        }
+
+        fn copies_reply(app: &mut App, expected: &str) -> bool {
+            if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+                || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+                || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+            {
+                return app.export_text() == Some(expected);
+            }
+            let old = host_clipboard::launcher_clipboard_sequence();
+            click(app, app.buttons[1]);
+            let current = host_clipboard::launcher_clipboard_sequence();
+            current != old && matches!(
+                host_clipboard::read_launcher_clipboard(current, true),
+                Some(LauncherClipboard::Text(units)) if units == lines(expected).encode_utf16().collect::<Vec<_>>()
+            )
+        }
+
+        const SCRIPT: &str = "先前的合成脚本输出";
+        const PARTIAL: &str = "已收到的片段";
         let saved_settings = self.settings.clone();
         let saved_registry = std::mem::take(&mut self.registry);
         let (provider, worker) = match smoke::translation_loopback() {
             Ok(fixture) => fixture,
             Err(_) => { self.registry = saved_registry; return false; }
         };
+        let saved_log = std::mem::replace(&mut self.log, SCRIPT.into());
+        let saved_output = std::mem::take(&mut self.translation_output);
         self.settings.translation_provider = provider.id.clone();
         self.settings.providers.push(provider);
         self.settings.auto_translate = true;
@@ -6649,28 +6721,61 @@ impl App {
             matches!(action, Action::Registered(hit) if matches!(hit.run, Run::Translation)));
         let opened = row.is_some_and(|row| {
             self.select_row(row);
-            self.exercise_key(VK_RETURN, self.list, false) && self.view == View::Log
+            self.exercise_key(VK_RETURN, self.list, false) && self.view == View::Translation
         });
         let completed = opened && self.pump_test_reply();
-        let displayed = completed && get(self.text).replace("\r\n", "\n") == smoke::FIRST;
-        let copy_source = completed && self.export_text() == Some(smoke::FIRST);
         let served = worker.finish(completed).state == "served";
+        let script_preserved = completed && self.event(Event::Command(NAV_LOG, 0)).is_ok()
+            && get(self.title) == "快捷指令输出" && get(self.text) == SCRIPT;
+        let completed_reopened = self.event(Event::Command(NAV_TRANSLATION, 0)).is_ok()
+            && self.view == View::Translation && get(self.title) == "翻译结果"
+            && get(self.text) == lines(smoke::FIRST) && !self.can_cancel_in_view();
+        let completed_copy = completed_reopened && copies_reply(self, smoke::FIRST);
 
-        // Drive Cancel through the native button command and ensure any partial
-        // output stays on the result page, never in the selection menu.
-        let cancel = self.begin(Job::Translation, String::new(), None).ok().is_some_and(|(id, stop)| {
-            self.switch(View::Log);
-            self.log = "已收到的片段".into();
-            let pressed = self.event(Event::Command(CANCEL, 0)).is_ok() && stop.load(Ordering::Relaxed);
+        // Use actual button dispatch for cancellation and a synthetic worker
+        // receipt, so timing never determines how much of the answer arrived.
+        let mut old_translation = None;
+        let cancelled = self.begin(Job::Translation, String::new(), None).ok().is_some_and(|(id, stop)| {
+            old_translation = Some(id);
+            self.translation_output = TranslationOutput { text: String::new(), status: "处理中".into() };
+            self.switch(View::Translation);
+            self.bridge.send(Worker::Chunk(id, PARTIAL.into()));
+            self.workers();
+            click(self, self.buttons[3]);
             self.bridge.send(Worker::Done(id, Err("已取消".into())));
             self.workers();
-            pressed && self.busy.is_none() && get(self.text) == "已收到的片段"
+            stop.load(Ordering::Relaxed) && self.busy.is_none()
+                && self.event(Event::Command(NAV_LOG, 0)).is_ok()
+                && get(self.text) == SCRIPT
+                && self.event(Event::Command(NAV_TRANSLATION, 0)).is_ok()
+                && get(self.title) == "翻译结果" && get(self.status).contains("已取消")
+                && get(self.text) == PARTIAL
+        });
+        let cancelled_copy = cancelled && copies_reply(self, PARTIAL);
+
+        // Deliver an old translation's late messages while a new script runs.
+        // Also complete that script while the retained translation is visible.
+        let isolated = old_translation.is_some_and(|old| {
+            if self.begin(Job::Script, String::new(), None).ok().is_none() { return false; }
+            let script_id = self.next;
+            self.bridge.send(Worker::Chunk(old, "过时译文".into()));
+            self.bridge.send(Worker::Done(old, Ok("过时译文".into())));
+            self.bridge.send(Worker::Done(script_id, Ok("新脚本输出".into())));
+            self.workers();
+            let remained = self.view == View::Translation && get(self.title) == "翻译结果"
+                && get(self.text) == PARTIAL && self.translation_output.status.contains("已取消");
+            remained && self.event(Event::Command(NAV_LOG, 0)).is_ok()
+                && get(self.title) == "快捷指令输出" && get(self.text) == "新脚本输出"
         });
         self.switch(View::Home);
+        self.log = saved_log;
+        self.translation_output = saved_output;
         self.settings = saved_settings;
         self.registry = saved_registry;
-        Self::record_smoke(format_args!("selection translation: before_action_idle={dormant} opened={opened} completed={completed} displayed={displayed} copy_source={copy_source} loopback_served={served} cancellation={cancel}"));
-        dormant && displayed && copy_source && served && cancel
+        Self::record_smoke(format_args!(
+            "selection translation: idle={dormant} opened={opened} completed={completed} loopback_served={served} script_preserved={script_preserved} completed_reopened={completed_reopened} completed_copy={completed_copy} cancelled={cancelled} cancelled_copy={cancelled_copy} separate_results={isolated}"
+        ));
+        dormant && completed && served && script_preserved && completed_copy && cancelled_copy && isolated
     }
 
     fn exercise_url_launch(&mut self, invalidate: bool) -> bool {

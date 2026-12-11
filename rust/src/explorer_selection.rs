@@ -42,7 +42,7 @@ pub enum ExplorerFiles {
     Files { input: HostInput, kinds: Vec<ShellItemKind> },
     NotExplorer,
     NoFiles,
-    TextFocus,
+    TextFocus(usize),
     /// An unverified view, changing focus, oversized selection, or Shell failure.
     Unavailable,
 }
@@ -221,19 +221,26 @@ fn selection(view: &IShellView) -> Option<ExplorerFiles> {
 
 /// Only reads file paths if the exact foreground Shell view can be verified.
 /// A non-Explorer window has no file-selection capability.
-pub fn capture(root: HWND) -> ExplorerFiles {
+pub fn capture(root: HWND, expected_focus: usize) -> ExplorerFiles {
     if !is_file_explorer(root) {
         return ExplorerFiles::NotExplorer;
     }
     let result = (|| {
         let focus = view_focus(root)?;
+        if focus.hwnd as usize != expected_focus { return None; }
+        // A list-view label editor can be a child of the file view. The
+        // focused HWND's edit class is stronger evidence than ancestry.
+        if crate::native::is_standard_text_edit(focus.hwnd)? {
+            return (view_focus(root) == Some(focus))
+                .then_some(ExplorerFiles::TextFocus(focus.hwnd as usize));
+        }
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok().ok()?;
         let _apartment = Apartment;
         let (browser, view, view_hwnd) = active_shell_view(root, focus)?;
         let selected = if owns_focus(view_hwnd, focus) {
             selection(&view)?
         } else {
-            ExplorerFiles::TextFocus
+            ExplorerFiles::TextFocus(focus.hwnd as usize)
         };
         if view_focus(root) != Some(focus)
             || !visible_view(root, view_hwnd, focus)
@@ -277,8 +284,54 @@ mod tests {
 
     #[test]
     fn invalid_window_has_no_explorer_selection() {
-        assert_eq!(capture(std::ptr::null_mut()), ExplorerFiles::NotExplorer);
+        assert_eq!(capture(std::ptr::null_mut(), 0), ExplorerFiles::NotExplorer);
         assert!(view_focus(std::ptr::null_mut()).is_none());
+    }
+
+    #[test]
+    fn native_list_label_edit_is_a_text_child() {
+        use crate::native::{is_standard_text_edit, wide};
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::UI::{
+            Controls::{InitCommonControlsEx, ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX,
+                LVIF_TEXT, LVITEMW, LVM_EDITLABELW, LVM_GETEDITCONTROL, LVM_INSERTITEMW, LVS_EDITLABELS, LVS_LIST},
+            Input::KeyboardAndMouse::{GetFocus, SetFocus},
+            WindowsAndMessaging::{CreateWindowExW, DestroyWindow, SendMessageW, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE},
+        };
+
+        unsafe {
+            let controls = INITCOMMONCONTROLSEX {
+                dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_LISTVIEW_CLASSES,
+            };
+            assert_ne!(InitCommonControlsEx(&controls), 0);
+            let parent = CreateWindowExW(0, wide("Static").as_ptr(), wide("Rename fixture").as_ptr(),
+                WS_OVERLAPPEDWINDOW, 0, 0, 240, 120, null_mut(), null_mut(), null_mut(), null());
+            assert!(!parent.is_null());
+            struct OwnedWindow(HWND);
+            impl Drop for OwnedWindow {
+                fn drop(&mut self) { unsafe { DestroyWindow(self.0); } }
+            }
+            let _parent = OwnedWindow(parent);
+            let list = CreateWindowExW(0, wide("SysListView32").as_ptr(), null(),
+                WS_CHILD | WS_VISIBLE | LVS_LIST | LVS_EDITLABELS, 0, 0, 220, 80,
+                parent, null_mut(), null_mut(), null());
+            assert!(!list.is_null());
+            let mut name = wide("synthetic.txt");
+            let row = LVITEMW { mask: LVIF_TEXT, pszText: name.as_mut_ptr(), ..std::mem::zeroed() };
+            assert_eq!(SendMessageW(list, LVM_INSERTITEMW, 0, &row as *const LVITEMW as isize), 0);
+            SetFocus(list);
+            assert_eq!(GetFocus(), list);
+            assert_eq!(is_standard_text_edit(list), Some(false));
+            let edit = SendMessageW(list, LVM_EDITLABELW, 0, 0) as HWND;
+            assert!(!edit.is_null());
+            assert_eq!(SendMessageW(list, LVM_GETEDITCONTROL, 0, 0) as HWND, edit);
+            assert_eq!(GetFocus(), edit);
+            assert_ne!(IsChild(list, edit), 0, "old ancestry predicate would route to files");
+            assert_eq!(is_standard_text_edit(edit), Some(true));
+            assert_eq!(is_standard_text_edit(null_mut()), None);
+            SendMessageW(list, LVM_EDITLABELW, usize::MAX, 0);
+        }
     }
 
     /// On an interactive Windows desktop, run this with a selected (unsaved
@@ -294,6 +347,7 @@ mod tests {
         );
         std::thread::sleep(std::time::Duration::from_secs(4));
         let target = unsafe { GetForegroundWindow() };
-        assert_eq!(capture(target), ExplorerFiles::Files { input: HostInput::files(vec![expected]).unwrap(), kinds: vec![ShellItemKind::File] });
+        let focused = crate::native::focused_window(target) as usize;
+        assert_eq!(capture(target, focused), ExplorerFiles::Files { input: HostInput::files(vec![expected]).unwrap(), kinds: vec![ShellItemKind::File] });
     }
 }

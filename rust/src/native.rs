@@ -965,25 +965,24 @@ fn same_capture_focus(source: HWND, focused: HWND) -> bool {
         && (focused.is_null() || focused_window(source) == focused)
 }
 
-fn standard_edit_password(hwnd: HWND) -> Option<bool> {
-    if hwnd.is_null() {
-        return None;
-    }
+/// Classify the exact focused HWND. A class read failure is different from
+/// a verified non-edit HWND.
+pub(crate) fn is_standard_text_edit(hwnd: HWND) -> Option<bool> {
+    if hwnd.is_null() { return None; }
     unsafe {
-        let mut buf = [0u16; 32];
+        let mut buf = [0u16; 64];
         let n = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-        if n == 0 {
-            return None;
-        }
+        if n == 0 || n as usize == buf.len() - 1 { return None; }
         let class = String::from_utf16_lossy(&buf[..n as usize]);
-        if !["Edit", "RichEdit20W", "RichEdit20A", "RichEdit50W"]
-            .iter()
-            .any(|name| class.eq_ignore_ascii_case(name))
-        {
-            return None;
-        }
-        Some(GetWindowLongPtrW(hwnd, GWL_STYLE) & ES_PASSWORD as isize != 0)
+        Some(["Edit", "RichEdit20W", "RichEdit20A", "RichEdit50W"]
+            .iter().any(|name| class.eq_ignore_ascii_case(name)))
     }
+}
+
+fn standard_edit_password(hwnd: HWND) -> Option<bool> {
+    is_standard_text_edit(hwnd)?.then(|| unsafe {
+        GetWindowLongPtrW(hwnd, GWL_STYLE) & ES_PASSWORD as isize != 0
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1074,13 +1073,23 @@ pub fn selection(
     fallback: bool,
     cancel: &AtomicBool,
 ) -> Res<Option<String>> {
-    selection_with_lease(source_id, owner_id, fallback, &UIA_BUSY, cancel)
+    selection_with_lease(source_id, owner_id, fallback, None, &UIA_BUSY, cancel)
+}
+
+pub(crate) fn selection_at_focus(
+    source_id: usize,
+    owner_id: usize,
+    focused: usize,
+    cancel: &AtomicBool,
+) -> Res<Option<String>> {
+    selection_with_lease(source_id, owner_id, false, Some(focused), &UIA_BUSY, cancel)
 }
 
 fn selection_with_lease(
     source_id: usize,
     owner_id: usize,
     fallback: bool,
+    expected_focus: Option<usize>,
     lease: &'static AtomicBool,
     cancel: &AtomicBool,
 ) -> Res<Option<String>> {
@@ -1091,7 +1100,9 @@ fn selection_with_lease(
         return Err("请先在别的窗口选中文字。".into());
     }
     let focused = focused_window(source);
-    if !same_capture_focus(source, focused) {
+    if expected_focus.is_some_and(|expected| expected == 0 || focused as usize != expected)
+        || !same_capture_focus(source, focused)
+    {
         return Err("前台窗口或输入位置已改变。".into());
     }
     if standard_edit_password(focused) == Some(true) {
@@ -1199,7 +1210,7 @@ pub fn smoke_busy_provider(source: HWND, edit: HWND, owner: HWND, fixture: &str)
     let value = wide("轻坞 CI 剪贴板 🦊").into_iter()
         .flat_map(u16::to_le_bytes).collect::<Vec<_>>();
     let cancel = AtomicBool::new(false);
-    let capture = |allowed| selection_with_lease(source as usize, owner as usize, allowed, &STALLED, &cancel);
+    let capture = |allowed| selection_with_lease(source as usize, owner as usize, allowed, None, &STALLED, &cancel);
     {
         let Ok(_c) = clip(owner) else { return (false, "fixture clipboard open failed".into()); };
         if put_formats(&[(13, value.clone())]).is_err() {
