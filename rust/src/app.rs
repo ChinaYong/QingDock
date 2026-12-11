@@ -6717,6 +6717,24 @@ impl App {
         let drain = |app: &mut App| app.dispatch_native_message(&MSG {
             hwnd: owner, message: WM_NULL, ..unsafe { std::mem::zeroed() }
         });
+        let pump_posted_wakes = |app: &mut App| unsafe {
+            // WM_NULL is zero, so PeekMessage's zero/zero range selects all
+            // messages for this fixture window and its children. The posted
+            // marker bounds the pass through the normal dispatcher.
+            const DROP_SMOKE_WAKE: usize = 0x51444452;
+            if PostMessageW(owner, WM_NULL, DROP_SMOKE_WAKE, 0) == 0 { return false; }
+            let mut wake: MSG = std::mem::zeroed();
+            while PeekMessageW(&mut wake, owner, 0, 0, PM_REMOVE) != 0 {
+                if wake.message == WM_QUIT {
+                    PostQuitMessage(wake.wParam as i32);
+                    return false;
+                }
+                let marker = wake.hwnd == owner && wake.message == WM_NULL && wake.wParam == DROP_SMOKE_WAKE;
+                app.dispatch_native_message(&wake);
+                if marker { return true; }
+            }
+            false
+        };
         let edit_accepts = || unsafe {
             GetWindowLongW(edit, GWL_EXSTYLE) as u32 & WS_EX_ACCEPTFILES != 0
         };
@@ -6750,23 +6768,38 @@ impl App {
         let malformed = edit_accepts() && dispatch_drop(self, edit, &[one], true)
             && !edit_accepts() && get(self.status) == PANEL_DROP_INVALID
             && self.panel_input_visible && self.selection_object.kind() == InputKind::None;
+        let replace_draft = |app: &mut App, text: &str| {
+            // WM_SETTEXT on a multiline Edit does not send EN_CHANGE.
+            // Replace the selection through the control, as with native editing.
+            unsafe { SetFocus(edit); }
+            send(edit, EM_SETSEL, 0, -1);
+            let before = EVENTS.with(|events| events.borrow().len());
+            send(edit, EM_REPLACESEL, 1, wide(text).as_ptr() as isize);
+            let notified = EVENTS.with(|events| {
+                events.borrow().iter().skip(before).any(|event| matches!(event, Event::Command(EDIT, EN_CHANGE_CODE)))
+            });
+            (notified, pump_posted_wakes(app))
+        };
         click_drop_button(self);
         let was_armed = edit_accepts();
-        set(edit, "保留这个草稿");
-        drain(self);
-        let draft = was_armed && !edit_accepts() && dispatch_drop(self, edit, &[one], false)
-            && get(edit) == "保留这个草稿" && get(self.status) == PANEL_DROP_DRAFT
-            && self.selection_object.kind() == InputKind::None;
-        set(edit, "");
-        drain(self);
-        let cue_restored = get(self.status) == PANEL_MANUAL_PASTE_HINT;
+        let (draft_notified, draft_wake) = replace_draft(self, "保留这个草稿");
+        let draft = was_armed && draft_notified && draft_wake && !edit_accepts()
+            && dispatch_drop(self, edit, &[one], false)
+            && get(edit) == "保留这个草稿" && self.selection_input == "保留这个草稿"
+            && get(self.status) == PANEL_DROP_DRAFT && self.selection_object.kind() == InputKind::None;
+        let (clear_notified, clear_wake) = replace_draft(self, "");
+        let cue_restored = clear_notified && clear_wake && get(edit).is_empty()
+            && self.selection_input.is_empty() && get(self.status) == PANEL_MANUAL_PASTE_HINT;
 
+        // Start the old-drop check with its own manual session and arm.
+        open_manual(self);
         // Let the subclass capture the request before draining the app queue.
         let queue_drop = || drop_message(edit, &[one], false).is_some_and(|message| unsafe {
             DispatchMessageW(&message);
             EVENTS.with(|events| matches!(events.borrow().back(), Some(Event::PanelDrop(..))))
         });
         click_drop_button(self);
+        let cancel_armed = edit_accepts();
         let before_cancel = queue_drop();
         let posted_before_cancel = post_drop(edit, &[one], false).is_some();
         self.cancel_panel_drop(PANEL_MANUAL_PASTE_HINT);
@@ -6775,9 +6808,17 @@ impl App {
         let discarded_native = unsafe {
             PeekMessageW(&mut native_message, edit, WM_DROPFILES, WM_DROPFILES, PM_NOREMOVE) == 0
         };
-        drain(self);
-        let cancelled_receipt = before_cancel && posted_before_cancel && discarded_native
-            && edit_accepts() && self.panel_input_visible && self.selection_object.kind() == InputKind::None;
+        let cancel_wake = pump_posted_wakes(self);
+        let rearmed = edit_accepts() && self.panel_input_visible;
+        let no_old_object = self.selection_object.kind() == InputKind::None;
+        let cancelled_receipt = cancel_armed && before_cancel && posted_before_cancel
+            && discarded_native && cancel_wake && rearmed && no_old_object;
+        Self::record_smoke(format_args!(
+            "panel file drop notifications: draft_change={draft_notified} draft_wake={draft_wake} clear_change={clear_notified} clear_wake={clear_wake}"
+        ));
+        Self::record_smoke(format_args!(
+            "panel file drop cancellation: armed={cancel_armed} app_queued={before_cancel} native_posted={posted_before_cancel} native_discarded={discarded_native} wake={cancel_wake} rearmed={rearmed} no_old_object={no_old_object}"
+        ));
 
         let pending = queue_drop();
         let old_session = self.pick_session;
