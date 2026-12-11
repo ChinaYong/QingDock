@@ -1006,6 +1006,7 @@ struct OwnedActionSmokeDialog {
 
 thread_local! {
     static OWNED_ACTION_SMOKE: Cell<Option<OwnedActionSmokeDialog>> = const { Cell::new(None) };
+    static SHORTCUT_HISTORY_SMOKE: Cell<bool> = const { Cell::new(false) };
 }
 
 unsafe extern "system" fn answer_owned_smoke_dialog(owner: HWND, _: u32, _: usize, _: u32) {
@@ -2850,9 +2851,13 @@ impl App {
     }
     fn registered_launcher_use(&self, hit: &plugins::Match) -> Option<RegisteredId> {
         let (plugin, action) = launcher_history::registered_key(hit)?;
-        self.registry.supports_launcher_text(hit).then(|| (plugin.into(), action.into()))
+        (plugin != plugins::SHORTCUTS && self.registry.supports_launcher_text(hit))
+            .then(|| (plugin.into(), action.into()))
     }
     fn complete_registered_use(&mut self, id: Option<RegisteredId>, succeeded: bool) {
+        let id = id.filter(|(plugin, action)| {
+            plugin != plugins::SHORTCUTS || self.registry.shortcut_history_eligible(action)
+        });
         if self.app_history.complete_action(id, succeeded) {
             self.save_completed_use();
         }
@@ -3141,6 +3146,14 @@ impl App {
         self.invalidate_pick_click();
         let user = self.config.parent().unwrap_or(&self.exe);
         self.registry = Registry::load(&self.settings, &self.exe, user);
+        if let Some(job) = &mut self.busy {
+            if job.launcher_use.as_ref().is_some_and(|(plugin, id)| {
+                plugin == plugins::SHORTCUTS && !self.registry.shortcut_history_eligible(id)
+            }) {
+                // Later refreshes cannot restore credit for this particular execution.
+                job.launcher_use = None;
+            }
+        }
         if !self.registry.errors.is_empty() {
             self.status(&format!(
                 "忽略了 {} 个插件配置问题；第一个：{}",
@@ -3381,7 +3394,8 @@ impl App {
 
     fn apply_graphical_settings(&mut self, edit: settings_ui::SettingsDraft) -> Res<()> {
         self.ensure_config_revision()?;
-        let draft = edit.settings;
+        let mut draft = edit.settings;
+        draft.repair_shortcut_history_ids(native::new_shortcut_history_id)?;
         let changes = edit.credentials;
         let parent = self.config.parent().ok_or("找不到配置目录。")?;
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -3737,8 +3751,8 @@ impl App {
         if self.view == View::Quick { self.update_quick_action(); }
         Ok((self.next, stop))
     }
-    fn begin_registered_process(&mut self, launcher_use: Option<RegisteredId>) -> Res<(u64, Arc<AtomicBool>)> {
-        let worker = self.begin(Job::Script, String::new(), None)?;
+    fn begin_registered_process(&mut self, input: String, launcher_use: Option<RegisteredId>) -> Res<(u64, Arc<AtomicBool>)> {
+        let worker = self.begin(Job::Script, input, None)?;
         if let Some(active) = &mut self.busy {
             active.launcher_use = launcher_use;
         }
@@ -4055,7 +4069,7 @@ impl App {
             self.url_smoke_launches += 1;
         }
         let mut child = native::spawn_process(&launch.evidence.program, &[], None, true, &secret_vars)?;
-        let (id, stop) = match self.begin_registered_process(launch.launcher_use) {
+        let (id, stop) = match self.begin_registered_process(String::new(), launch.launcher_use) {
             Ok(job) => job,
             Err(error) => {
                 let _ = child.kill();
@@ -4225,9 +4239,16 @@ impl App {
                 {
                     return Ok(());
                 }
-                let (id, stop) = self.begin(Job::Script, v.clone(), None)?;
+                let launcher_use = s.history_id.as_ref()
+                    .filter(|id| self.registry.shortcut_history_eligible(id))
+                    .map(|id| (plugins::SHORTCUTS.into(), id.clone()));
+                let (id, stop) = self.begin_registered_process(v.clone(), launcher_use)?;
                 self.log = "正在运行……".into();
                 self.switch(View::Log);
+                if self.test && SHORTCUT_HISTORY_SMOKE.get() {
+                    // The hosted fixture supplies the receipt for this real activation.
+                    return Ok(());
+                }
                 let b = self.bridge.clone();
                 thread::spawn(move || b.send(Worker::Done(id, native::script(&s, &p, &v, &stop))));
             }
@@ -4311,7 +4332,7 @@ impl App {
                     .iter()
                     .filter_map(|p| p.token_env.clone())
                     .collect::<Vec<_>>();
-                let (id, stop) = self.begin_registered_process(launcher_use)?;
+                let (id, stop) = self.begin_registered_process(String::new(), launcher_use)?;
                 self.log = format!("正在运行「{}」……", m.title);
                 self.switch(View::Log);
                 let b = self.bridge.clone();
@@ -5592,6 +5613,232 @@ impl App {
         result
     }
 
+    fn exercise_shortcut_history(&mut self) -> bool {
+        if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+            || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        {
+            return true;
+        }
+        if self.busy.is_some() {
+            Self::record_smoke(format_args!("shortcut history: fixture entered with an active job"));
+            return false;
+        }
+        let root = std::env::temp_dir().join(format!("QingDock-ShortcutHistory-{}", std::process::id()));
+        if std::fs::create_dir(&root).is_err() {
+            Self::record_smoke(format_args!("shortcut history: fixture directory creation failed"));
+            return false;
+        }
+        let config = std::mem::replace(&mut self.config, root.join("config.json"));
+        let exe = std::mem::replace(&mut self.exe, root.clone());
+        let revision = self.config_revision.take();
+        let settings = std::mem::take(&mut self.settings);
+        let registry = std::mem::take(&mut self.registry);
+        let history = std::mem::take(&mut self.app_history);
+        let apps = std::mem::take(&mut self.apps);
+        let hotkeys = std::mem::take(&mut self.hotkeys);
+        let fixture_app = root.join("fresh.lnk");
+        self.apps.push(IndexedApp {
+            label: "fresh".into(), path: fixture_app.clone(), search: SearchKey::new("fresh"),
+        });
+
+        let mut stage = "initialize";
+        let result = (|| -> Option<bool> {
+            const DUP: &str = "11111111111111111111111111111111";
+            const KEEP: &str = "22222222222222222222222222222222";
+            let initial = r#"{
+                "LauncherHotkey":"Ctrl+Alt+Shift+F20","SelectionHotkey":"Ctrl+Alt+Shift+F21",
+                "MouseSideButton":"Off","AutoTranslate":false,"Presets":[],
+                "Shortcuts":[
+                    {"Name":"Synthetic","Keyword":"fresh-old","Path":"fixture.exe"},
+                    {"Name":"Duplicate A","Keyword":"dup-a","Path":"fixture.exe","HistoryId":"11111111111111111111111111111111"},
+                    {"Name":"Duplicate B","Keyword":"dup-b","Path":"fixture.exe","HistoryId":"11111111111111111111111111111111"},
+                    {"Name":"Non-string","Keyword":"opaque","Path":"fixture.exe","HistoryId":false},
+                    {"Name":"Unique","Keyword":"unique","Path":"fixture.exe","HistoryId":"22222222222222222222222222222222"}
+                ]
+            }"#;
+            std::fs::write(&self.config, initial).ok()?;
+            // These bytes cannot be executed even if the receipt interception regresses.
+            std::fs::write(root.join("fixture.exe"), b"not an executable").ok()?;
+            let reload = |app: &mut App| -> Option<()> {
+                let revision = ConfigRevision::read(&app.config).ok()?;
+                app.settings = revision.settings().ok()?;
+                app.config_revision = Some(revision);
+                app.refresh_registry();
+                Some(())
+            };
+            let dispatch = |app: &mut App, message, w_param, hwnd| {
+                app.dispatch_native_message(&MSG { hwnd, message, wParam: w_param, ..unsafe { std::mem::zeroed() } });
+            };
+            let edit = |app: &mut App, text: &str| {
+                app.switch(View::Home);
+                app.reveal();
+                set(app.search, text);
+                dispatch(app, WM_NULL, 0, app.h);
+            };
+            let save = |app: &mut App, row, keyword: &str| -> Option<()> {
+                app.graphical_settings().ok()?;
+                app.settings_panel.as_ref()?.select_shortcut_history_category_fixture();
+                app.process_settings_outcome();
+                if !app.settings_panel.as_ref()?.select_shortcut_history_row_fixture(row) {
+                    Self::record_smoke(format_args!("shortcut history: settings category was not applied"));
+                    return None;
+                }
+                app.process_settings_outcome();
+                if !app.settings_panel.as_ref()?.stage_shortcut_history_save_fixture(row, keyword) {
+                    Self::record_smoke(format_args!("shortcut history: settings row was not applied"));
+                    return None;
+                }
+                app.process_settings_outcome();
+                let published = app.settings_panel.is_none() && app.view == View::Home;
+                let edited_row = app.settings.shortcuts.get(row).is_some_and(|shortcut| shortcut.keyword == keyword);
+                Self::record_smoke(format_args!("shortcut history: settings save row={row} published={published} edited_row={edited_row}"));
+                (published && edited_row).then_some(())
+            };
+            let start = |app: &mut App, keyword: &str, panel: bool, choice| -> Option<Option<u64>> {
+                if panel {
+                    app.capture_done(Ok("synthetic selection".into()));
+                } else {
+                    edit(app, keyword);
+                }
+                let row = app.items.iter().position(|(_, action)| {
+                    matches!(action, Action::Registered(hit) if matches!(&hit.run, Run::Shortcut(s) if s.keyword == keyword))
+                })?;
+                app.select_row(row);
+                let before = app.next;
+                OWNED_ACTION_SMOKE.set(Some(OwnedActionSmokeDialog { title: "确认执行", choice, invalidate: false, replied: false }));
+                let timer = unsafe { SetTimer(app.h, OWNED_ACTION_SMOKE_TIMER, 25, Some(answer_owned_smoke_dialog)) };
+                if timer == 0 {
+                    OWNED_ACTION_SMOKE.take();
+                    return None;
+                }
+                SHORTCUT_HISTORY_SMOKE.set(true);
+                if panel {
+                    dispatch(app, WM_COMMAND, DO as usize, app.h);
+                } else {
+                    dispatch(app, WM_KEYDOWN, VK_RETURN as usize, app.search);
+                }
+                SHORTCUT_HISTORY_SMOKE.set(false);
+                unsafe { KillTimer(app.h, OWNED_ACTION_SMOKE_TIMER); }
+                if !OWNED_ACTION_SMOKE.take()?.replied { return None; }
+                if choice == IDCANCEL {
+                    (before == app.next && app.busy.is_none()).then_some(None)
+                } else {
+                    app.busy.as_ref().filter(|job| job.id > before).map(|job| Some(job.id))
+                }
+            };
+            let receipt = |app: &mut App, id, result: Res<String>| -> Option<()> {
+                app.bridge.tx.send(Worker::Done(id, result)).ok()?;
+                dispatch(app, WORK_MSG, 0, app.h);
+                Some(())
+            };
+            reload(self)?;
+            edit(self, "fresh-old");
+            let untouched = std::fs::read_to_string(&self.config).ok()? == initial
+                && !self.registry.shortcut_history_eligible(DUP)
+                && self.registry.shortcut_history_eligible(KEEP)
+                && !root.join("app-history.json").exists();
+            stage = "cancel confirmation";
+            let canceled = start(self, "fresh-old", false, IDCANCEL)?.is_none();
+
+            stage = "save and reload first identity";
+            save(self, 0, "fresh-command")?;
+            reload(self)?;
+            let first = self.settings.shortcuts[0].history_id.clone()?;
+            let counts = self.settings.shortcut_history_id_counts();
+            let repaired = counts.len() == 5 && counts.get(KEEP) == Some(&1) && !counts.contains_key(DUP);
+            let key = (plugins::SHORTCUTS, first.as_str());
+            let before = self.app_history.json().ok()?;
+            stage = "launcher failure and wrong receipt";
+            let error = start(self, "fresh-command", false, IDOK)??;
+            receipt(self, error.wrapping_add(1), Ok("wrong job".into()))?;
+            let wrong_id = self.busy.as_ref().is_some_and(|job| job.id == error)
+                && self.app_history.json().ok()? == before;
+            receipt(self, error, Err("synthetic failure".into()))?;
+            let failed = self.app_history.json().ok()? == before;
+            stage = "launcher cancellation";
+            let stopped = start(self, "fresh-command", false, IDOK)??;
+            dispatch(self, WM_COMMAND, CANCEL as usize, self.h);
+            receipt(self, stopped, Ok("late after cancel".into()))?;
+            let stopped = self.app_history.json().ok()? == before;
+
+            stage = "disable and re-enable";
+            let disabled = start(self, "fresh-command", false, IDOK)??;
+            self.toggle_plugin(plugins::SHORTCUTS).ok()?;
+            self.toggle_plugin(plugins::SHORTCUTS).ok()?;
+            receipt(self, disabled, Ok("late after disable".into()))?;
+            let disabled = self.app_history.json().ok()? == before;
+
+            stage = "duplicate and restore";
+            let duplicated = start(self, "fresh-command", false, IDOK)??;
+            let original = self.settings.shortcuts[1].history_id.replace(first.clone());
+            self.refresh_registry();
+            self.settings.shortcuts[1].history_id = original;
+            self.refresh_registry();
+            receipt(self, duplicated, Ok("late after duplicate".into()))?;
+            let duplicated = self.app_history.json().ok()? == before;
+
+            stage = "panel activation";
+            let used = start(self, "fresh-command", true, IDOK)??;
+            stage = "save rename during job";
+            save(self, 0, "fresh-renamed")?;
+            reload(self)?;
+            self.settings.shortcuts.swap(0, 1);
+            self.refresh_registry();
+            receipt(self, used, Ok("synthetic success".into()))?;
+            let renamed = self.settings.shortcuts[1].history_id.as_deref() == Some(first.as_str())
+                && self.app_history.order().action(key) == Some(0);
+            let layouts = [ResultLayout::List, ResultLayout::Grouped].into_iter().all(|layout| {
+                self.settings.result_layout = layout;
+                edit(self, "fresh");
+                self.items.first().is_some_and(|(_, action)| {
+                    matches!(action, Action::Registered(hit) if hit.id == "qingdock.shortcuts/fresh-renamed")
+                })
+            });
+
+            stage = "activate and delete used shortcut";
+            let removed = start(self, "fresh-renamed", false, IDOK)??;
+            let mut replacement = self.settings.shortcuts.remove(1);
+            self.refresh_registry();
+            replacement.history_id = None;
+            self.settings.shortcuts.insert(1, replacement);
+            self.refresh_registry();
+            stage = "save replacement and apply late receipt";
+            save(self, 1, "fresh-renamed")?;
+            let second = self.settings.shortcuts[1].history_id.clone()?;
+            self.app_history.touch(&fixture_app);
+            let before_late = self.app_history.json().ok()?;
+            receipt(self, removed, Ok("late after replace".into()))?;
+            let no_carry = self.app_history.json().ok()? == before_late && first != second
+                && self.app_history.order().action((plugins::SHORTCUTS, &second)).is_none();
+
+            Self::record_smoke(format_args!(
+                "shortcut history: untouched={untouched} consent_canceled={canceled} repaired={repaired} wrong_id={wrong_id} failed={failed} canceled_job={stopped} disable_reenable={disabled} duplicate_restore={duplicated} panel_success_rename_reorder={renamed} layouts={layouts} recreated={no_carry}"
+            ));
+            Some(untouched && canceled && repaired && wrong_id && failed && stopped && disabled
+                && duplicated && renamed && layouts && no_carry)
+        })();
+        if result.is_none() {
+            Self::record_smoke(format_args!("shortcut history: fixture stopped at {stage}"));
+        }
+
+        self.busy = None;
+        self.hotkeys.clear(self.h);
+        self.hotkeys = hotkeys;
+        self.settings_panel = None;
+        self.config = config;
+        self.exe = exe;
+        self.config_revision = revision;
+        self.settings = settings;
+        self.registry = registry;
+        self.app_history = history;
+        self.apps = apps;
+        set(self.search, "");
+        self.switch(View::Home);
+        let _ = std::fs::remove_dir_all(root);
+        result.unwrap_or(false)
+    }
+
     fn exercise_launcher_recency(&mut self) -> bool {
         let root = std::env::temp_dir().join(format!("QingDock-RecencySmoke-{}", std::process::id()));
         if std::fs::create_dir(&root).is_err() { return false; }
@@ -5654,7 +5901,7 @@ impl App {
             let no_match = self.items.is_empty() && self.app_history.json().ok()? == before;
 
             let completion = |app: &mut App, result: Res<String>, cancel: bool| -> Option<bool> {
-                let (id, _) = app.begin_registered_process(Some(("example.mru-fixture".into(), "run".into()))).ok()?;
+                let (id, _) = app.begin_registered_process(String::new(), Some(("example.mru-fixture".into(), "run".into()))).ok()?;
                 if cancel {
                     app.dispatch_native_message(&MSG {
                         hwnd: app.h, message: WM_COMMAND, wParam: CANCEL as usize,
@@ -8990,6 +9237,7 @@ impl App {
         let settings_theme = self.exercise_settings_theme_broadcast();
         let config_conflict = self.exercise_config_conflict();
         let sys_precedence = self.exercise_sys_shortcut_precedence();
+        let shortcut_history = self.exercise_shortcut_history();
         let launcher_recency = self.exercise_launcher_recency();
         let ai = self.exercise_ai_workflow();
         let recovery = ai && self.exercise_failed_ai_navigation();
@@ -8998,7 +9246,7 @@ impl App {
         let command = self.exercise_command_workflow().unwrap_or(false);
         Self::record_smoke(format_args!("legacy: ai={ai}, recovery={recovery}, transcript={transcript}, command={command}"));
         let reopen = Self::exercise_reopen_workflow();
-        navigation && launcher && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && first_outside_click && async_paste && panel_object_paste && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && launcher_recency && ai && recovery && reading_position && transcript && command && reopen
+        navigation && launcher && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && first_outside_click && async_paste && panel_object_paste && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && command && reopen
     }
 }
 impl Drop for App {

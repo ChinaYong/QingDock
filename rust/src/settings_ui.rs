@@ -1358,6 +1358,7 @@ impl Editor {
                     url,
                 )?;
                 self.general.shortcuts[i] = Shortcut {
+                    history_id: self.general.shortcuts[i].history_id.clone(),
                     name,
                     keyword,
                     path,
@@ -1459,6 +1460,7 @@ impl Editor {
                         .chain(self.general.shortcuts.iter().map(|x| x.keyword.as_str())),
                 );
                 self.general.shortcuts.push(Shortcut {
+                    history_id: None,
                     name: "新指令".into(),
                     keyword: key,
                     path: String::new(),
@@ -1573,6 +1575,7 @@ impl Editor {
             .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "ps1" | "cmd" | "bat"));
         if is_text_script {
             let draft = Shortcut {
+                history_id: None,
                 name: String::new(),
                 keyword: String::new(),
                 path: path_text,
@@ -2066,6 +2069,33 @@ impl Panel {
         msg(editor.rail, LB_SETCURSEL, commands, 0);
         msg(editor.h, WM_COMMAND, CAT_RAIL as usize | (ON_SEL as usize) << 16, editor.rail as isize);
         msg(editor.add, BM_CLICK, 0, 0);
+    }
+
+    pub(crate) fn select_shortcut_history_category_fixture(&self) {
+        let editor = &self.editor;
+        let commands = Mode::ALL.iter().position(|mode| *mode == Mode::Commands).unwrap();
+        msg(editor.rail, LB_SETCURSEL, commands, 0);
+        msg(editor.h, WM_COMMAND, CAT_RAIL as usize | (ON_SEL as usize) << 16, editor.rail as isize);
+    }
+
+    pub(crate) fn select_shortcut_history_row_fixture(&self, row: usize) -> bool {
+        let editor = &self.editor;
+        if editor.mode != Mode::Commands {
+            return false;
+        }
+        msg(editor.list, LB_SETCURSEL, row, 0);
+        msg(editor.h, WM_COMMAND, LIST as usize | (ON_SEL as usize) << 16, editor.list as isize);
+        true
+    }
+
+    pub(crate) fn stage_shortcut_history_save_fixture(&self, row: usize, keyword: &str) -> bool {
+        let editor = &self.editor;
+        if editor.mode != Mode::Commands || editor.index != Some(row) {
+            return false;
+        }
+        put(editor.texts[1], keyword);
+        msg(editor.save, BM_CLICK, 0, 0);
+        true
     }
 
     pub(crate) fn stage_sys_shortcut_save_fixture(&self, path: &str) {

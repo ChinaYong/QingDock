@@ -29,12 +29,12 @@ pub(crate) struct AppHistory {
     used: Vec<UsedTarget>,
 }
 
-// Use the manifest's package and action IDs. Configured commands and presets
-// only have a reusable keyword, so they cannot share this execution history.
+// Manifest actions and shortcuts each have their own persistent identity.
 pub(crate) fn registered_key(hit: &Match) -> Option<(&str, &str)> {
     match &hit.run {
         Run::System => Some(("", SYSTEM_RESOURCE)),
         Run::External { action, .. } => Some((&hit.plugin, action)),
+        Run::Shortcut(shortcut) => shortcut.history_id.as_deref().map(|id| (crate::plugins::SHORTCUTS, id)),
         _ => None,
     }
 }
@@ -73,6 +73,9 @@ impl AppHistory {
         }
         history.used.retain(|target| match target {
             UsedTarget::App(path) => history.recent.contains(path),
+            UsedTarget::Registered((plugin, action)) if plugin == crate::plugins::SHORTCUTS => {
+                crate::core::valid_shortcut_history_id(action)
+            }
             UsedTarget::Registered((plugin, action)) => {
                 (plugin.is_empty() && action == SYSTEM_RESOURCE)
                     || (!plugin.is_empty() && plugin.len() <= 80 && !action.is_empty() && action.len() <= 80)
@@ -148,6 +151,22 @@ impl AppHistory {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn shortcut_history_reload_rejects_keyword_or_malformed_keys() {
+        let raw = br#"{"used":[
+            {"Registered":["qingdock.shortcuts","sys"]},
+            {"Registered":["qingdock.shortcuts","AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"]},
+            {"Registered":["qingdock.shortcuts","11111111111111111111111111111111"]},
+            {"Registered":["example.plugin","inspect"]}
+        ]}"#;
+        let history = AppHistory::read(raw.as_slice()).unwrap();
+        let order = history.order();
+        assert_eq!(order.action((crate::plugins::SHORTCUTS, "sys")), None);
+        assert_eq!(order.action((crate::plugins::SHORTCUTS, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")), None);
+        assert_eq!(order.action((crate::plugins::SHORTCUTS, "11111111111111111111111111111111")), Some(0));
+        assert_eq!(order.action(("example.plugin", "inspect")), Some(1));
+    }
     use super::*;
     use crate::{core::Settings, host_input::HostInput, plugins::{Registry, Surface}, search::SearchKey};
 

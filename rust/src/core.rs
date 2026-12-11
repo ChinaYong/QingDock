@@ -64,6 +64,8 @@ pub struct Preset {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Shortcut {
+    #[serde(default, deserialize_with = "read_shortcut_history_id", skip_serializing_if = "Option::is_none")]
+    pub history_id: Option<String>,
     pub name: String,
     pub keyword: String,
     pub path: String,
@@ -76,6 +78,15 @@ pub struct Shortcut {
     #[serde(default, rename = "Match")]
     pub matchers: Vec<crate::plugins::RuleDef>,
 }
+pub(crate) fn valid_shortcut_history_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn read_shortcut_history_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_str().filter(|id| valid_shortcut_history_id(id)).map(str::to_owned))
+}
+
 fn null_vec<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     Ok(Option::<Vec<String>>::deserialize(d)?.unwrap_or_default())
 }
@@ -150,6 +161,7 @@ impl Default for Settings {
                 },
             ],
             shortcuts: vec![Shortcut {
+                history_id: None,
                 name: "统计并回显输入".into(),
                 keyword: "echo".into(),
                 path: "@app/examples/read-selection.ps1".into(),
@@ -172,6 +184,37 @@ fn preset(n: &str, k: &str, p: &str) -> Preset {
     }
 }
 impl Settings {
+    pub(crate) fn shortcut_history_id_counts(&self) -> std::collections::HashMap<String, usize> {
+        let mut counts = std::collections::HashMap::new();
+        for id in self.shortcuts.iter().filter_map(|shortcut| shortcut.history_id.as_ref())
+            .filter(|id| valid_shortcut_history_id(id))
+        {
+            *counts.entry(id.clone()).or_default() += 1;
+        }
+        counts
+    }
+
+    pub(crate) fn repair_shortcut_history_ids(&mut self, mut generate: impl FnMut() -> Res<String>) -> Res<()> {
+        let counts = self.shortcut_history_id_counts();
+        // Reserve the original IDs, including duplicates, and every new ID allocated in this draft.
+        let mut used: std::collections::HashSet<_> = counts.keys().cloned().collect();
+        for shortcut in &mut self.shortcuts {
+            if shortcut.history_id.as_ref().and_then(|id| counts.get(id)) == Some(&1) {
+                continue;
+            }
+            let mut fresh = None;
+            for _ in 0..16 {
+                let id = generate()?;
+                if valid_shortcut_history_id(&id) && used.insert(id.clone()) {
+                    fresh = Some(id);
+                    break;
+                }
+            }
+            shortcut.history_id = Some(fresh.ok_or("无法生成唯一的快捷指令历史标识。")?);
+        }
+        Ok(())
+    }
+
     pub fn parse(s: &str) -> Res<Self> {
         let v: Self = serde_json::from_str(s.trim_start_matches('\u{feff}'))
             .map_err(|e| format!("配置无法读取：{e}"))?;
@@ -461,6 +504,30 @@ pub fn decode_reply(
 }
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn shortcut_history_repair_preserves_only_unique_explicit_ids() {
+        let mut settings = Settings::parse(r#"{"Shortcuts":[
+            {"Name":"Legacy","Keyword":"old","Path":"fixture.exe"},
+            {"Name":"Non-string","Keyword":"number","Path":"fixture.exe","HistoryId":3},
+            {"Name":"Malformed","Keyword":"bad","Path":"fixture.exe","HistoryId":"bad"},
+            {"Name":"Duplicate One","Keyword":"one","Path":"fixture.exe","HistoryId":"11111111111111111111111111111111"},
+            {"Name":"Duplicate Two","Keyword":"two","Path":"fixture.exe","HistoryId":"11111111111111111111111111111111"},
+            {"Name":"Unique","Keyword":"unique","Path":"fixture.exe","HistoryId":"22222222222222222222222222222222"}
+        ]}"#).unwrap();
+        assert!(settings.shortcuts[..3].iter().all(|shortcut| shortcut.history_id.is_none()));
+        let mut allocations = [1u128, 0x22222222222222222222222222222222, 10, 11, 12, 13, 0x11111111111111111111111111111111, 14].into_iter();
+        // Try collisions with both a preserved ID and a duplicated ID.
+        settings.repair_shortcut_history_ids(|| Ok(format!("{:032x}", allocations.next().unwrap()))).unwrap();
+        let counts = settings.shortcut_history_id_counts();
+        assert_eq!(counts.len(), 6);
+        assert_eq!(counts.get("22222222222222222222222222222222"), Some(&1));
+        assert!(!counts.contains_key("11111111111111111111111111111111"));
+        let saved = serde_json::to_string(&settings).unwrap();
+        let mut reopened = Settings::parse(&saved).unwrap();
+        reopened.repair_shortcut_history_ids(|| panic!("unique IDs must be reused")).unwrap();
+        assert_eq!(serde_json::to_string(&reopened).unwrap(), saved);
+    }
     use super::*;
     #[test]
     fn keys() {
