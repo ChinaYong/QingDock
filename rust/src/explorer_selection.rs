@@ -343,21 +343,8 @@ mod tests {
             SendMessageW(list, LVM_EDITLABELW, usize::MAX, 0);
         }
     }
-
-    /// On an interactive Windows desktop, run this with a selected (unsaved
-    /// text fields must not have focus) Explorer file and bring Explorer back
-    /// into the foreground during the delay. Use two Explorer tabs with
-    /// different files selected and repeat from each tab.
-    #[test]
-    #[ignore = "requires an interactive Explorer foreground and a user-selected file"]
-    fn foreground_explorer_selection_matches_exact_fixture() {
-        let expected = PathBuf::from(
-            std::env::var_os("QINGDOCK_EXPECT_EXPLORER_FILE")
-                .expect("set expected absolute path for this tab"),
-        );
-        std::thread::sleep(std::time::Duration::from_secs(4));
-        let target = unsafe { GetForegroundWindow() };
-        let focused = crate::native::focused_window(target) as usize;
-        assert_eq!(capture(target, focused), ExplorerFiles::Files { input: HostInput::files(vec![expected]).unwrap(), kinds: vec![ShellItemKind::File] });
-    }
 }
+
+#[cfg(test)]
+#[path = "explorer_acceptance.rs"]
+mod acceptance;
