@@ -135,16 +135,7 @@ pub fn system() -> String {
     };
     format!("{total}\n{ours}\n\n工作集是当前驻留页面，不是私有提交；打开本窗口也会改变读数。\n不包含浏览器或 Ollama。")
 }
-pub fn supported_shortcut(path: &Path) -> bool {
-    path.extension()
-        .and_then(|x| x.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "ps1" | "exe" | "cmd" | "bat"
-            )
-        })
-}
+pub use crate::core::supported_shortcut;
 pub fn script_path(s: &Shortcut, exe_dir: &Path, config_dir: &Path) -> Res<PathBuf> {
     let (root, value) = if let Some(v) = s
         .path
