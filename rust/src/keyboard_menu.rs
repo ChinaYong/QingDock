@@ -217,25 +217,56 @@ impl ImeProbe {
 pub enum MenuWatchdogStep {
     Wait,
     Act,
-    Timeout,
+    Timeout(MenuWatchdogTimeout),
 }
 
-/// Deadline expiration always wins—even when the popup menu is visible and a
-/// previous dismissal attempt failed (`acted == false`)—so the modal menu loop
-/// can never retry past the monotonic deadline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuWatchdogTimeout {
+    Popup,
+    Action,
+    Close,
+    Total,
+    UnexpectedPopup,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MenuWatchdogBudget {
+    pub popup_ms: u128,
+    pub after_popup_ms: u128,
+    pub total_ms: u128,
+}
+
+/// The observation clock starts with dispatch. The action and close budget
+/// starts only once the fixture observes the native popup.
 pub fn menu_watchdog_step(
-    expired: bool,
+    elapsed_ms: u128,
+    popup_ms: Option<u128>,
     menu_visible: bool,
     acted: bool,
     fail_on_menu: bool,
+    budget: MenuWatchdogBudget,
 ) -> MenuWatchdogStep {
-    if expired || (menu_visible && fail_on_menu) {
-        MenuWatchdogStep::Timeout
-    } else if menu_visible && !acted {
-        MenuWatchdogStep::Act
-    } else {
-        MenuWatchdogStep::Wait
+    use MenuWatchdogTimeout::*;
+    if fail_on_menu && menu_visible {
+        return MenuWatchdogStep::Timeout(UnexpectedPopup);
     }
+    if elapsed_ms >= budget.total_ms {
+        return MenuWatchdogStep::Timeout(Total);
+    }
+    let Some(seen_ms) = popup_ms else {
+        return if elapsed_ms >= budget.popup_ms {
+            MenuWatchdogStep::Timeout(Popup)
+        } else {
+            MenuWatchdogStep::Wait
+        };
+    };
+    if seen_ms >= budget.popup_ms {
+        return MenuWatchdogStep::Timeout(Popup);
+    }
+    if elapsed_ms.saturating_sub(seen_ms) >= budget.after_popup_ms {
+        return MenuWatchdogStep::Timeout(if acted { Close } else { Action });
+    }
+    if menu_visible && !acted { MenuWatchdogStep::Act } else { MenuWatchdogStep::Wait }
 }
 
 #[cfg(test)]
@@ -404,16 +435,27 @@ mod tests {
     }
 
     #[test]
-    fn menu_watchdog_deadline_overrides_failed_dismissal_retries() {
-        // Before deadline: act when menu visible and not yet acted.
-        assert_eq!(menu_watchdog_step(false, false, false, false), MenuWatchdogStep::Wait);
-        assert_eq!(menu_watchdog_step(false, true, false, false), MenuWatchdogStep::Act);
-        assert_eq!(menu_watchdog_step(false, true, true, false), MenuWatchdogStep::Wait);
-        // Deadline ALWAYS wins, even when menu is visible and acted stayed false.
-        assert_eq!(menu_watchdog_step(true, true, false, false), MenuWatchdogStep::Timeout);
-        assert_eq!(menu_watchdog_step(true, true, true, false), MenuWatchdogStep::Timeout);
-        assert_eq!(menu_watchdog_step(true, false, false, false), MenuWatchdogStep::Timeout);
-        // Negative-test mode fails immediately if an unexpected menu appears.
-        assert_eq!(menu_watchdog_step(false, true, false, true), MenuWatchdogStep::Timeout);
+    fn menu_watchdog_gives_a_cold_popup_its_full_escape_budget() {
+        use MenuWatchdogStep::*;
+        let budget = MenuWatchdogBudget { popup_ms: 1000, after_popup_ms: 400, total_ms: 1400 };
+        let step = |ms, popup, shown, acted| menu_watchdog_step(ms, popup, shown, acted, false, budget);
+        assert_eq!(step(400, None, false, false), Wait);
+        assert_eq!(step(595, Some(595), true, false), Act);
+        assert_eq!(step(994, Some(595), true, true), Wait);
+        assert_eq!(step(995, Some(595), true, true), Timeout(MenuWatchdogTimeout::Close));
+        assert_eq!(step(1000, None, false, false), Timeout(MenuWatchdogTimeout::Popup));
+        assert_eq!(step(1000, Some(1000), true, false), Timeout(MenuWatchdogTimeout::Popup));
+        assert_eq!(step(1400, Some(999), true, true), Timeout(MenuWatchdogTimeout::Total));
+    }
+
+    #[test]
+    fn menu_watchdog_times_out_failed_action_and_rejects_unexpected_popups() {
+        use MenuWatchdogStep::*;
+        let budget = MenuWatchdogBudget { popup_ms: 1000, after_popup_ms: 100, total_ms: 1100 };
+        assert_eq!(menu_watchdog_step(27, Some(27), true, false, false, budget), Act);
+        assert_eq!(menu_watchdog_step(127, Some(27), true, false, false, budget),
+            Timeout(MenuWatchdogTimeout::Action));
+        assert_eq!(menu_watchdog_step(27, Some(27), true, false, true, budget),
+            Timeout(MenuWatchdogTimeout::UnexpectedPopup));
     }
 }
