@@ -546,12 +546,15 @@ impl Registry {
             }
         }
         if s.enabled(SHORTCUTS) {
+            let counts = settings.shortcut_history_id_counts();
             for v in &settings.shortcuts {
+                let mut shortcut = v.clone();
+                shortcut.history_id = shortcut.history_id.filter(|id| counts.get(id) == Some(&1));
                 let mut item = builtin_entry(
                     SHORTCUTS,
                     v.name.clone(),
                     &v.keyword,
-                    Run::Shortcut(v.clone()),
+                    Run::Shortcut(shortcut),
                     true,
                 );
                 if v.matchers.iter().any(|r| {
@@ -717,6 +720,14 @@ impl Registry {
         })
     }
 
+    #[cfg(any(windows, test))]
+    pub(crate) fn shortcut_history_eligible(&self, id: &str) -> bool {
+        self.entries.iter().any(|entry| {
+            matches!(&entry.run, Run::Shortcut(shortcut) if shortcut.history_id.as_deref() == Some(id))
+                && entry.rules_for(Surface::Launcher).any(|rule| matches!(rule, Rule::Keyword(_)))
+        })
+    }
+
     pub fn action_catalog(&self, plugin: &str) -> Vec<String> {
         self.entries.iter().filter(|entry| entry.plugin == plugin).take(64).filter_map(|entry| {
             let mut lines = vec![entry.title.clone()];
@@ -877,6 +888,33 @@ fn read_manifest(path: &Path) -> Res<Manifest> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn ambiguous_shortcut_history_ids_do_not_remove_candidates() {
+        let settings = Settings::parse(r#"{"Shortcuts":[
+            {"Name":"One","Keyword":"one","Path":"fixture.exe","HistoryId":"11111111111111111111111111111111"},
+            {"Name":"Two","Keyword":"two","Path":"fixture.exe","HistoryId":"11111111111111111111111111111111"},
+            {"Name":"Three","Keyword":"three","Path":"fixture.exe","HistoryId":false},
+            {"Name":"Four","Keyword":"four","Path":"fixture.exe","HistoryId":"44444444444444444444444444444444"}
+        ]}"#).unwrap();
+        let dir = Path::new("synthetic-shortcut-history");
+        let catalog = Registry::load(&settings, dir, dir);
+        let key = |surface, query| {
+            let hit = catalog.query(surface, query, false).into_iter().find(|item| {
+                matches!(&item.run, Run::Shortcut(shortcut) if shortcut.keyword == query)
+            }).unwrap();
+            assert_eq!(hit.id, format!("{SHORTCUTS}/{query}"));
+            crate::launcher_history::registered_key(&hit).map(|(_, id)| id.to_owned())
+        };
+        for word in ["one", "two", "three"] {
+            assert_eq!(key(Surface::Launcher, word), None);
+        }
+        let id = "44444444444444444444444444444444";
+        assert!(catalog.shortcut_history_eligible(id));
+        assert_eq!(key(Surface::Launcher, "four").as_deref(), Some(id));
+        assert_eq!(key(Surface::Selection, "four").as_deref(), Some(id));
+        assert!(!catalog.shortcut_history_eligible("11111111111111111111111111111111"));
+    }
     use super::*;
     fn fixture() -> (PathBuf, Registry) {
         use std::sync::atomic::{AtomicUsize, Ordering};

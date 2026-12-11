@@ -284,6 +284,16 @@ pub fn script(s: &Shortcut, p: &Path, input: &str, stop: &AtomicBool) -> Res<Str
 pub fn save_plugin_state(root: &Path, value: &str) -> Res<()> {
     save_json(root, "plugins-enabled.json", value)
 }
+pub(crate) fn new_shortcut_history_id() -> Res<String> {
+    let mut guid = windows_sys::core::GUID::from_u128(0);
+    let result = unsafe { windows_sys::Win32::System::Com::CoCreateGuid(&mut guid) };
+    if result < 0 {
+        return Err("无法生成快捷指令历史标识。".into());
+    }
+    let suffix = u64::from_be_bytes(guid.data4);
+    Ok(format!("{:08x}{:04x}{:04x}{suffix:016x}", guid.data1, guid.data2, guid.data3))
+}
+
 pub fn save_json(root: &Path, name: &str, value: &str) -> Res<()> {
     use std::fs::OpenOptions;
     let stamp = std::time::SystemTime::now()
