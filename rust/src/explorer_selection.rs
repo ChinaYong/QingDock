@@ -1,8 +1,9 @@
 //! Read-only selection of filesystem items in the focused File Explorer view.
 //! Call on the selection worker, before activating QingDock.
 
+use crate::host_input::{shell_selection, HostInput, ShellItemKind};
 use std::{
-    ffi::OsString, mem::ManuallyDrop, os::windows::ffi::OsStringExt,
+    mem::ManuallyDrop,
     path::{Component, PathBuf, Prefix},
 };
 use windows::{
@@ -14,7 +15,7 @@ use windows::{
                 CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IServiceProvider,
                 CLSCTX_ALL, COINIT_APARTMENTTHREADED,
             },
-            SystemServices::{SFGAO_FILESYSTEM, SFGAO_FOLDER},
+            SystemServices::{SFGAO_FILESYSTEM, SFGAO_FLAGS, SFGAO_FOLDER, SFGAO_STREAM},
             Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_I4},
         },
         UI::Shell::{
@@ -33,15 +34,15 @@ use windows_sys::Win32::{
 };
 
 const MAX_SHELL_WINDOWS: i32 = 128;
-const MAX_SELECTED_ITEMS: u32 = 32;
 const MAX_PATH_UNITS: usize = 4096;
 const MAX_BATCH_UNITS: usize = 16_384;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ExplorerFiles {
-    Files { paths: Vec<PathBuf>, folders: usize },
+    Files { input: HostInput, kinds: Vec<ShellItemKind> },
     NotExplorer,
     NoFiles,
+    TextFocus(usize),
     /// An unverified view, changing focus, oversized selection, or Shell failure.
     Unavailable,
 }
@@ -103,8 +104,8 @@ fn view_focus(root: HWND) -> Option<ViewFocus> {
 }
 
 /// Never use the first registered window/tab as a fallback. Require the Shell's
-/// live view HWND to be visible under the recorded root and to own keyboard focus.
-fn owns_focus(root: HWND, view: HWND, focus: ViewFocus) -> bool {
+/// live view HWND to be visible under the recorded root.
+fn visible_view(root: HWND, view: HWND, focus: ViewFocus) -> bool {
     if view.is_null() || view == root {
         return false;
     }
@@ -114,8 +115,11 @@ fn owns_focus(root: HWND, view: HWND, focus: ViewFocus) -> bool {
         process == focus.process
             && GetAncestor(view, GA_ROOT) == root
             && IsWindowVisible(view) != 0
-            && (view == focus.hwnd || IsChild(view, focus.hwnd) != 0)
     }
+}
+
+fn owns_focus(view: HWND, focus: ViewFocus) -> bool {
+    view == focus.hwnd || unsafe { IsChild(view, focus.hwnd) != 0 }
 }
 
 fn index_variant(index: i32) -> VARIANT {
@@ -134,7 +138,7 @@ fn file_path(units: &[u16]) -> Option<PathBuf> {
     if units.is_empty() || units.len() > MAX_PATH_UNITS || units.contains(&0) {
         return None;
     }
-    let path = PathBuf::from(OsString::from_wide(units));
+    let path = PathBuf::from(String::from_utf16(units).ok()?);
     let normal_prefix = matches!(
         path.components().next(),
         Some(Component::Prefix(p)) if matches!(
@@ -152,7 +156,9 @@ fn active_shell_view(root: HWND, focus: ViewFocus) -> Option<(IShellBrowser, ISh
         if !(1..=MAX_SHELL_WINDOWS).contains(&count) {
             return None;
         }
-        let mut found = None;
+        let mut focused = None;
+        let mut other_visible = None;
+        let mut ambiguous = false;
         for n in 0..count {
             if view_focus(root) != Some(focus) {
                 return None;
@@ -168,15 +174,31 @@ fn active_shell_view(root: HWND, focus: ViewFocus) -> Option<(IShellBrowser, ISh
             let browser: IShellBrowser = provider.QueryService(&SID_STopLevelBrowser).ok()?;
             let view = browser.QueryActiveShellView().ok()?;
             let view_hwnd = view.GetWindow().ok()?.0 as HWND;
-            if owns_focus(root, view_hwnd, focus) {
-                if found.is_some() {
-                    return None;
-                }
-                found = Some((browser, view, view_hwnd));
+            if !visible_view(root, view_hwnd, focus) { continue; }
+            let candidate = (browser, view, view_hwnd);
+            if owns_focus(view_hwnd, focus) {
+                if focused.replace(candidate).is_some() { return None; }
+            } else if other_visible.replace(candidate).is_some() {
+                ambiguous = true;
             }
         }
-        found
+        focused.or_else(|| if ambiguous { None } else { other_visible })
     }
+}
+
+pub(crate) fn filesystem_kind(attributes: SFGAO_FLAGS) -> Option<ShellItemKind> {
+    if attributes & SFGAO_FILESYSTEM != SFGAO_FILESYSTEM {
+        return None;
+    }
+    // Browsable files such as ZIPs can advertise both FOLDER and STREAM.
+    // Retain their filesystem paths without assuming either kind.
+    let is_folder = attributes & SFGAO_FOLDER == SFGAO_FOLDER;
+    let is_stream = attributes & SFGAO_STREAM == SFGAO_STREAM;
+    Some(match (is_folder, is_stream) {
+        (true, true) => ShellItemKind::Unknown,
+        (true, false) => ShellItemKind::Folder,
+        (false, _) => ShellItemKind::File,
+    })
 }
 
 fn selection(view: &IShellView) -> Option<ExplorerFiles> {
@@ -185,54 +207,53 @@ fn selection(view: &IShellView) -> Option<ExplorerFiles> {
         // false: do not substitute the open folder when nothing is selected.
         let items = view.GetSelection(false).ok()?;
         let count = items.GetCount().ok()?;
-        if count > MAX_SELECTED_ITEMS {
-            return None;
-        }
-        let mut files = Vec::new();
-        let mut folders = 0;
         let mut batch_units = 0;
-        for n in 0..count {
-            let item = items.GetItemAt(n).ok()?;
-            let attributes = item.GetAttributes(SFGAO_FILESYSTEM | SFGAO_FOLDER).ok()?;
-            if attributes & SFGAO_FILESYSTEM != SFGAO_FILESYSTEM {
-                continue;
-            }
-            // Use the Shell's filesystem metadata. No path resolution, file IO,
-            // clipboard operations, folder descent, or keyboard synthesis.
+        let batch = shell_selection(count as usize, |n| {
+            let item = items.GetItemAt(n as u32).ok()?;
+            let attributes = item.GetAttributes(SFGAO_FILESYSTEM | SFGAO_FOLDER | SFGAO_STREAM).ok()?;
+            let kind = filesystem_kind(attributes)?;
+            // Shell metadata only. These paths are never opened during capture.
             let display = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-            if display.is_null() {
-                return None;
-            }
+            if display.is_null() { return None; }
             let display_utf16 = PCWSTR(display.0);
             let units = display_utf16.as_wide();
             batch_units += units.len();
             let path = (batch_units <= MAX_BATCH_UNITS).then(|| file_path(units)).flatten();
             CoTaskMemFree(Some(display.0.cast()));
-            let path = path?;
-            if !files.contains(&path) {
-                files.push(path);
-                folders += usize::from(attributes & SFGAO_FOLDER == SFGAO_FOLDER);
-            }
-        }
-        Some(if files.is_empty() { ExplorerFiles::NoFiles }
-            else { ExplorerFiles::Files { paths: files, folders } })
+            path.map(|path| (path, kind))
+        }).ok()?;
+        Some(match batch {
+            None => ExplorerFiles::NoFiles,
+            Some((input, kinds)) => ExplorerFiles::Files { input, kinds },
+        })
     }
 }
 
 /// Only reads file paths if the exact foreground Shell view can be verified.
 /// A non-Explorer window has no file-selection capability.
-pub fn capture(root: HWND) -> ExplorerFiles {
+pub fn capture(root: HWND, expected_focus: usize) -> ExplorerFiles {
     if !is_file_explorer(root) {
         return ExplorerFiles::NotExplorer;
     }
     let result = (|| {
         let focus = view_focus(root)?;
+        if focus.hwnd as usize != expected_focus { return None; }
+        // A list-view label editor can be a child of the file view. The
+        // focused HWND's edit class is stronger evidence than ancestry.
+        if crate::native::is_standard_text_edit(focus.hwnd)? {
+            return (view_focus(root) == Some(focus))
+                .then_some(ExplorerFiles::TextFocus(focus.hwnd as usize));
+        }
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok().ok()?;
         let _apartment = Apartment;
         let (browser, view, view_hwnd) = active_shell_view(root, focus)?;
-        let selected = selection(&view)?;
+        let selected = if owns_focus(view_hwnd, focus) {
+            selection(&view)?
+        } else {
+            ExplorerFiles::TextFocus(focus.hwnd as usize)
+        };
         if view_focus(root) != Some(focus)
-            || !owns_focus(root, view_hwnd, focus)
+            || !visible_view(root, view_hwnd, focus)
             || unsafe { browser.QueryActiveShellView().ok()?.GetWindow().ok()? }
                 != ComHwnd(view_hwnd)
             || view_focus(root) != Some(focus)
@@ -273,8 +294,54 @@ mod tests {
 
     #[test]
     fn invalid_window_has_no_explorer_selection() {
-        assert_eq!(capture(std::ptr::null_mut()), ExplorerFiles::NotExplorer);
+        assert_eq!(capture(std::ptr::null_mut(), 0), ExplorerFiles::NotExplorer);
         assert!(view_focus(std::ptr::null_mut()).is_none());
+    }
+
+    #[test]
+    fn native_list_label_edit_is_a_text_child() {
+        use crate::native::{is_standard_text_edit, wide};
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::UI::{
+            Controls::{InitCommonControlsEx, ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX,
+                LVIF_TEXT, LVITEMW, LVM_EDITLABELW, LVM_GETEDITCONTROL, LVM_INSERTITEMW, LVS_EDITLABELS, LVS_LIST},
+            Input::KeyboardAndMouse::{GetFocus, SetFocus},
+            WindowsAndMessaging::{CreateWindowExW, DestroyWindow, SendMessageW, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE},
+        };
+
+        unsafe {
+            let controls = INITCOMMONCONTROLSEX {
+                dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_LISTVIEW_CLASSES,
+            };
+            assert_ne!(InitCommonControlsEx(&controls), 0);
+            let parent = CreateWindowExW(0, wide("Static").as_ptr(), wide("Rename fixture").as_ptr(),
+                WS_OVERLAPPEDWINDOW, 0, 0, 240, 120, null_mut(), null_mut(), null_mut(), null());
+            assert!(!parent.is_null());
+            struct OwnedWindow(HWND);
+            impl Drop for OwnedWindow {
+                fn drop(&mut self) { unsafe { DestroyWindow(self.0); } }
+            }
+            let _parent = OwnedWindow(parent);
+            let list = CreateWindowExW(0, wide("SysListView32").as_ptr(), null(),
+                WS_CHILD | WS_VISIBLE | LVS_LIST | LVS_EDITLABELS, 0, 0, 220, 80,
+                parent, null_mut(), null_mut(), null());
+            assert!(!list.is_null());
+            let mut name = wide("synthetic.txt");
+            let row = LVITEMW { mask: LVIF_TEXT, pszText: name.as_mut_ptr(), ..std::mem::zeroed() };
+            assert_eq!(SendMessageW(list, LVM_INSERTITEMW, 0, &row as *const LVITEMW as isize), 0);
+            SetFocus(list);
+            assert_eq!(GetFocus(), list);
+            assert_eq!(is_standard_text_edit(list), Some(false));
+            let edit = SendMessageW(list, LVM_EDITLABELW, 0, 0) as HWND;
+            assert!(!edit.is_null());
+            assert_eq!(SendMessageW(list, LVM_GETEDITCONTROL, 0, 0) as HWND, edit);
+            assert_eq!(GetFocus(), edit);
+            assert_ne!(IsChild(list, edit), 0, "old ancestry predicate would route to files");
+            assert_eq!(is_standard_text_edit(edit), Some(true));
+            assert_eq!(is_standard_text_edit(null_mut()), None);
+            SendMessageW(list, LVM_EDITLABELW, usize::MAX, 0);
+        }
     }
 
     /// On an interactive Windows desktop, run this with a selected (unsaved
@@ -290,6 +357,7 @@ mod tests {
         );
         std::thread::sleep(std::time::Duration::from_secs(4));
         let target = unsafe { GetForegroundWindow() };
-        assert_eq!(capture(target), ExplorerFiles::Files { paths: vec![expected], folders: 0 });
+        let focused = crate::native::focused_window(target) as usize;
+        assert_eq!(capture(target, focused), ExplorerFiles::Files { input: HostInput::files(vec![expected]).unwrap(), kinds: vec![ShellItemKind::File] });
     }
 }

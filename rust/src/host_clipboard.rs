@@ -170,8 +170,7 @@ fn png_crc(data: &[u8]) -> u32 {
 
 #[cfg(windows)]
 pub use win32::{
-    launcher_clipboard_sequence, object_available_for_paste, read_launcher_clipboard,
-    read_panel_clipboard, take_panel_shell_drop, take_shell_drop, LauncherClipboard,
+    launcher_clipboard_sequence, read_launcher_clipboard, take_shell_drop, LauncherClipboard,
 };
 
 #[cfg(windows)]
@@ -309,14 +308,6 @@ mod win32 {
         HostInput::files(paths.into_iter().map(PathBuf::from).collect()).ok()
     }
 
-    /// Read the delivered HDROP directly with the same bounds as file-object paste.
-    pub fn take_panel_shell_drop(handle: usize) -> Option<HostInput> {
-        let handle = handle as HDROP;
-        if handle.is_null() { return None; }
-        let _drop = ShellDrop(handle);
-        with_global_bytes(handle, MAX_DROP_BYTES, false, files_from_drop_bytes)
-    }
-
     /// Consumes a shell drop handle, including on malformed input.
     pub fn take_shell_drop(handle: usize) -> Option<HostInput> {
         use std::os::windows::ffi::OsStringExt;
@@ -350,37 +341,18 @@ mod win32 {
         unsafe { GetClipboardSequenceNumber() }
     }
 
-    /// Called only for an explicit native paste in the focused panel edit.
-    /// Check formats without opening the clipboard or asking its owner for data.
-    pub fn object_available_for_paste() -> bool {
-        available(CF_HDROP) || available(CF_DIB) || available(CF_DIBV5)
-            || available(unsafe { RegisterClipboardFormatW(CF_PNG_NAME.as_ptr()) })
-    }
-
     /// Read once on a worker thread; a delayed clipboard owner may block.
     /// File and image descriptors take precedence over optional Unicode text.
     pub fn read_launcher_clipboard(
         expected_sequence: u32,
         include_text: bool,
     ) -> Option<LauncherClipboard> {
-        read_clipboard_paste(expected_sequence, include_text, true)
-    }
-
-    pub fn read_panel_clipboard(expected_sequence: u32) -> Option<LauncherClipboard> {
-        read_clipboard_paste(expected_sequence, true, false)
-    }
-
-    fn read_clipboard_paste(
-        expected_sequence: u32,
-        include_text: bool,
-        include_thumbnail: bool,
-    ) -> Option<LauncherClipboard> {
         with_current_clipboard(
             expected_sequence,
             launcher_clipboard_sequence,
             Clipboard::open,
             |clipboard| {
-                if let Some((input, thumbnail)) = clipboard_object(clipboard, include_thumbnail) {
+                if let Some((input, thumbnail)) = clipboard_object(clipboard) {
                     return Some(LauncherClipboard::Object(input, thumbnail));
                 }
                 // Short-circuit even checking text availability on object-only import.
@@ -400,7 +372,7 @@ mod win32 {
     }
 
     fn clipboard_object(
-        clipboard: &Clipboard, include_thumbnail: bool,
+        clipboard: &Clipboard,
     ) -> Option<(HostInput, Option<Thumbnail>)> {
         const PREVIEW_SOURCE_LIMIT: usize = 32 * 1024 * 1024;
         if available(CF_HDROP) {
@@ -415,7 +387,7 @@ mod win32 {
         } else { None }.or_else(|| clipboard.with_data(dib?, MAX_DIB_HEADER, true, dib_metadata))?;
         // The thumbnail is derived only on explicit paste from an offered DIB
         // that agrees with the descriptor. No image bytes leave this window.
-        let thumbnail = dib.filter(|_| include_thumbnail).and_then(|format| {
+        let thumbnail = dib.and_then(|format| {
             clipboard.with_data(format, PREVIEW_SOURCE_LIMIT, false, |bytes| {
                 Thumbnail::from_dib(bytes, Some((image.width(), image.height())))
             })

@@ -125,6 +125,11 @@ impl Hotkeys {
             })
         })
     }
+    pub(crate) fn fixture_message(&self, slot: usize) -> Option<(usize, isize)> {
+        let binding = self.held.get(slot).copied().flatten()?;
+        Some((binding.id as usize, ((binding.combo.1 << 16) | (binding.combo.0 & 0xf)) as isize))
+    }
+
     pub fn clear(&mut self, h: HWND) {
         Self::release(h, self.held.into_iter().flatten());
         self.held = [None; 2];

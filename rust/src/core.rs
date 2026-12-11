@@ -47,7 +47,7 @@ fn local(u: &Url) -> bool {
         None => false,
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct Preset {
     pub name: String,
@@ -61,7 +61,7 @@ pub struct Preset {
     #[serde(default)]
     pub quick_reply: bool,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct Shortcut {
     #[serde(default, deserialize_with = "read_shortcut_history_id", skip_serializing_if = "Option::is_none")]

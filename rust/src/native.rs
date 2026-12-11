@@ -714,6 +714,10 @@ fn read_format(f: u32, limit: usize, trunc: bool) -> Res<Vec<u8>> {
     }
 }
 fn put_formats(data: &[(u32, Vec<u8>)]) -> Res<()> {
+    put_formats_if_current(data, || true)
+}
+
+fn put_formats_if_current(data: &[(u32, Vec<u8>)], is_current: impl FnOnce() -> bool) -> Res<()> {
     let mut handles: Vec<(u32, *mut c_void)> = vec![];
     let result = (|| unsafe {
         for (f, buf) in data {
@@ -728,6 +732,9 @@ fn put_formats(data: &[(u32, Vec<u8>)]) -> Res<()> {
             }
             std::ptr::copy_nonoverlapping(buf.as_ptr(), p.cast(), buf.len());
             GlobalUnlock(h);
+        }
+        if !is_current() {
+            return Err("选区已改变，没有复制旧内容。".into());
         }
         if EmptyClipboard() == 0 {
             return Err("无法清空剪贴板。".into());
@@ -755,13 +762,16 @@ pub fn copy(h: HWND, s: &str) -> Res<()> {
     put_formats(&[(13, b)])
 }
 /// Do not let a delayed write replace a more recent explicit clipboard action.
-pub fn copy_if_unchanged(h: HWND, s: &str, expected_sequence: u32) -> Res<()> {
+pub fn copy_if_unchanged(h: HWND, s: &str, expected_sequence: u32, is_current: impl Fn() -> bool) -> Res<()> {
+    if !is_current() {
+        return Err("选区已改变，没有复制旧内容。".into());
+    }
     let _c = clip(h)?;
     if expected_sequence == 0 || unsafe { GetClipboardSequenceNumber() } != expected_sequence {
         return Err("剪贴板已变化，没有覆盖新内容。".into());
     }
     let b = wide(s).into_iter().flat_map(u16::to_le_bytes).collect();
-    put_formats(&[(13, b)])
+    put_formats_if_current(&[(13, b)], is_current)
 }
 
 #[derive(PartialEq, Eq)]
@@ -944,7 +954,7 @@ fn pid(hwnd: HWND) -> u32 {
     p
 }
 
-fn focused_window(source: HWND) -> HWND {
+pub(crate) fn focused_window(source: HWND) -> HWND {
     unsafe {
         let thread = GetWindowThreadProcessId(source, null_mut());
         let mut info: GUITHREADINFO = std::mem::zeroed();
@@ -965,25 +975,24 @@ fn same_capture_focus(source: HWND, focused: HWND) -> bool {
         && (focused.is_null() || focused_window(source) == focused)
 }
 
-fn standard_edit_password(hwnd: HWND) -> Option<bool> {
-    if hwnd.is_null() {
-        return None;
-    }
+/// Classify the exact focused HWND. A class read failure is different from
+/// a verified non-edit HWND.
+pub(crate) fn is_standard_text_edit(hwnd: HWND) -> Option<bool> {
+    if hwnd.is_null() { return None; }
     unsafe {
-        let mut buf = [0u16; 32];
+        let mut buf = [0u16; 64];
         let n = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-        if n == 0 {
-            return None;
-        }
+        if n == 0 || n as usize == buf.len() - 1 { return None; }
         let class = String::from_utf16_lossy(&buf[..n as usize]);
-        if !["Edit", "RichEdit20W", "RichEdit20A", "RichEdit50W"]
-            .iter()
-            .any(|name| class.eq_ignore_ascii_case(name))
-        {
-            return None;
-        }
-        Some(GetWindowLongPtrW(hwnd, GWL_STYLE) & ES_PASSWORD as isize != 0)
+        Some(["Edit", "RichEdit20W", "RichEdit20A", "RichEdit50W"]
+            .iter().any(|name| class.eq_ignore_ascii_case(name)))
     }
+}
+
+fn standard_edit_password(hwnd: HWND) -> Option<bool> {
+    is_standard_text_edit(hwnd)?.then(|| unsafe {
+        GetWindowLongPtrW(hwnd, GWL_STYLE) & ES_PASSWORD as isize != 0
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1074,13 +1083,23 @@ pub fn selection(
     fallback: bool,
     cancel: &AtomicBool,
 ) -> Res<Option<String>> {
-    selection_with_lease(source_id, owner_id, fallback, &UIA_BUSY, cancel)
+    selection_with_lease(source_id, owner_id, fallback, None, &UIA_BUSY, cancel)
+}
+
+pub(crate) fn selection_at_focus(
+    source_id: usize,
+    owner_id: usize,
+    focused: usize,
+    cancel: &AtomicBool,
+) -> Res<Option<String>> {
+    selection_with_lease(source_id, owner_id, false, Some(focused), &UIA_BUSY, cancel)
 }
 
 fn selection_with_lease(
     source_id: usize,
     owner_id: usize,
     fallback: bool,
+    expected_focus: Option<usize>,
     lease: &'static AtomicBool,
     cancel: &AtomicBool,
 ) -> Res<Option<String>> {
@@ -1091,7 +1110,9 @@ fn selection_with_lease(
         return Err("请先在别的窗口选中文字。".into());
     }
     let focused = focused_window(source);
-    if !same_capture_focus(source, focused) {
+    if expected_focus.is_some_and(|expected| expected == 0 || focused as usize != expected)
+        || !same_capture_focus(source, focused)
+    {
         return Err("前台窗口或输入位置已改变。".into());
     }
     if standard_edit_password(focused) == Some(true) {
@@ -1109,12 +1130,12 @@ fn selection_with_lease(
     }
     let no_selection = matches!(selected, Selection::Empty);
     let uia_busy = matches!(selected, Selection::Busy);
-    const BUSY: &str = "上次选区读取尚未结束。可手动复制并粘贴。";
+    const BUSY: &str = "上次选区读取尚未结束。";
     if !fallback {
         return if no_selection {
             Ok(None)
         } else {
-            Err(if uia_busy { BUSY } else { "没有可读选区。可手动复制并粘贴。" }.into())
+            Err(if uia_busy { BUSY } else { "没有可读选区。" }.into())
         };
     }
     // A busy UIA provider does not prevent checking an independently verifiable
@@ -1124,7 +1145,7 @@ fn selection_with_lease(
         EditEvidence::Empty => return Ok(None),
         EditEvidence::Unknown if no_selection => return Ok(None),
         EditEvidence::Unknown => {
-            return Err(if uia_busy { BUSY } else { "无法确认选区。未向原应用发送复制，请手动复制并粘贴。" }.into());
+            return Err(if uia_busy { BUSY } else { "无法确认选区。未向原应用发送复制。" }.into());
         }
         EditEvidence::Selected => {}
     }
@@ -1135,7 +1156,7 @@ fn selection_with_lease(
             let mut f = EnumClipboardFormats(0);
             while f != 0 {
                 if !matches!(f, 1 | 7 | 13 | 16) {
-                    return Err("剪贴板含非纯文本，未自动覆盖；请改用手动复制粘贴。".into());
+                    return Err("剪贴板含非纯文本，未自动覆盖。".into());
                 }
                 prev.push((f, read_format(f, 1_048_576, false)?));
                 f = EnumClipboardFormats(f);
@@ -1183,7 +1204,7 @@ fn selection_with_lease(
             return Ok(Some(text));
         }
     }
-    Err("没有复制到文本，可手动复制并粘贴。".into())
+    Err("没有复制到文本。".into())
 }
 
 // This exercises real native copying only on a GitHub-hosted test desktop,
@@ -1199,7 +1220,7 @@ pub fn smoke_busy_provider(source: HWND, edit: HWND, owner: HWND, fixture: &str)
     let value = wide("轻坞 CI 剪贴板 🦊").into_iter()
         .flat_map(u16::to_le_bytes).collect::<Vec<_>>();
     let cancel = AtomicBool::new(false);
-    let capture = |allowed| selection_with_lease(source as usize, owner as usize, allowed, &STALLED, &cancel);
+    let capture = |allowed| selection_with_lease(source as usize, owner as usize, allowed, None, &STALLED, &cancel);
     {
         let Ok(_c) = clip(owner) else { return (false, "fixture clipboard open failed".into()); };
         if put_formats(&[(13, value.clone())]).is_err() {

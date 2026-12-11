@@ -5,7 +5,7 @@ use crate::{
     geometry::fit_axis,
     hotkeys::Hotkeys,
     host_clipboard::{self, LauncherClipboard},
-    host_input::{HostInput, InputKind},
+    host_input::{HostInput, InputKind, ShellItemKind},
     image_thumbnail::Thumbnail,
     launcher_history::{self, AppHistory, RegisteredId},
     keyboard_menu::{
@@ -17,7 +17,7 @@ use crate::{
     network,
     pick_click::{Gesture as PickClick, RowKey},
     plugins::{self, Pins, Registry, Run, Surface},
-    selection_panel::{self, LayoutRect, PanelLayoutInput, PanelSnapshot, PanelView, PickFocus, PickKey},
+    selection_panel::{self, LayoutRect, PanelLayoutInput, PanelSnapshot, PanelView},
     app_icons, context, launcher_theme, result_layout::{ResultLayout, Results, TileDirection}, settings_ui, smoke,
     search::{SearchKey, SearchQuery},
 };
@@ -71,7 +71,7 @@ use windows_sys::Win32::{
             Ime::{ImmGetCandidateListCountW, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR},
             KeyboardAndMouse::{
                 GetAsyncKeyState, GetDoubleClickTime, GetFocus, GetKeyState, GetKeyboardState,
-                IsWindowEnabled, SetFocus, SetKeyboardState, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_APPS, VK_F10,
+                SetFocus, SetKeyboardState, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_APPS, VK_F10,
                 VK_F2, VK_INSERT, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
                 VK_SHIFT, VK_UP,
             },
@@ -99,10 +99,6 @@ const SIDE_TEST_TIMEOUT: &str = "未收到长按。请检查侧键、长按时�
 const SIDE_TEST_CANCELED: &str = "已取消侧键测试。";
 const OUTPUT_FRAME_MS: u32 = 33;
 const CLIPBOARD_READING: &str = "正在读取剪贴板…";
-const PANEL_MANUAL_PASTE_HINT: &str = "Ctrl+V 粘贴 · 空白时可拖放 · 不自动翻译";
-const PANEL_DROP_READY: &str = "等待一次拖放 · 从资源管理器拖到输入框";
-const PANEL_DROP_DRAFT: &str = "已保留文字。清空输入框后再拖入文件。";
-const PANEL_DROP_INVALID: &str = "没有可接收的文件或文件夹。";
 // Bound in-memory conversation growth without silently discarding a transcript.
 const MAX_TRANSCRIPT_BEFORE_SEND: usize = 500_000;
 const SS_NOPREFIX_CODE: u32 = 0x0080;
@@ -112,7 +108,6 @@ const LIST: u16 = 101;
 const RESULTS: u16 = 104;
 const EDIT: u16 = 102;
 const NAV_HOME: u16 = 110;
-const NAV_SELECTION: u16 = 111;
 const NAV_ANSWER: u16 = 112;
 const NAV_LOG: u16 = 113;
 const NAV_SETTINGS: u16 = 114;
@@ -121,13 +116,12 @@ const NAV_PLUGINS: u16 = 116;
 const NAV_CONFIG_FILE: u16 = 117;
 const NAV_MORE: u16 = 118;
 const NAV_OPEN_CURRENT: u16 = 119;
-const NAV_PICK_INPUT: u16 = 127;
 const NAV_INLINE_OPEN: u16 = 128;
 const NAV_IMPORT: u16 = 129;
 const NAV_CLEAR_INPUT: u16 = 130;
 const NAV_THUMBNAIL: u16 = 131;
 const NAV_SIDE_TEST: u16 = 132;
-const NAV_PICK_DROP: u16 = 133;
+const NAV_TRANSLATION: u16 = 134;
 const DO: u16 = 120;
 const COPY: u16 = 121;
 const SAVE: u16 = 122;
@@ -158,9 +152,7 @@ enum Event {
     PickPress(usize, Option<(i32, i32)>),
     SideTestTick,
     Dropped(Option<HostInput>),
-    PanelDrop(PanelDropRequest, Option<HostInput>),
     LauncherPaste(u32),
-    PanelPaste(PanelPasteRequest),
     AppContext(usize, isize),
     Tray(isize),
     Hot(usize, isize),
@@ -270,14 +262,14 @@ fn has_pending_session_event_since(start: usize) -> bool {
                     | Event::Reopen
                     | Event::Hot(..)
                     | Event::MouseCapture(..)
-                    | Event::Dropped(_) | Event::PanelDrop(..)
-                    | Event::LauncherPaste(_) | Event::PanelPaste(_)
+                    | Event::Dropped(_)
+                    | Event::LauncherPaste(_)
                     | Event::Command(SEARCH | EDIT, EN_CHANGE_CODE)
                     | Event::Command(
                         NAV_HOME
-                            | NAV_SELECTION
                             | NAV_ANSWER
                             | NAV_LOG
+                            | NAV_TRANSLATION
                             | NAV_PLUGINS
                             | NAV_SETTINGS
                             | NAV_RELOAD
@@ -287,6 +279,16 @@ fn has_pending_session_event_since(start: usize) -> bool {
             )
         })
     })
+}
+
+fn has_pending_pick_change(hotkeys: &Hotkeys) -> bool {
+    EVENTS.with(|events| events.borrow().iter().any(|event| match event {
+        Event::Hot(id, combo) => hotkeys.action(*id, *combo).is_some(),
+        Event::ForegroundLost | Event::Hide | Event::Shutdown | Event::Reopen
+        | Event::Tray(_) | Event::MouseCapture(..) | Event::PickPress(..)
+        | Event::Command(NAV_HOME | NAV_ANSWER | NAV_LOG | NAV_TRANSLATION | NAV_SETTINGS | NAV_PLUGINS | NAV_RELOAD | EXIT, 0) => true,
+        _ => false,
+    }))
 }
 
 #[derive(Clone, Copy)]
@@ -317,7 +319,7 @@ fn enqueue(e: Event) {
     if matches!(e, Event::ForegroundLost | Event::Hide | Event::Shutdown | Event::Reopen
         | Event::MouseCapture(..) | Event::Dropped(_) | Event::LauncherPaste(_)
         | Event::Command(SEARCH | EDIT, EN_CHANGE_CODE)
-        | Event::Command(NAV_HOME | NAV_SELECTION | NAV_PLUGINS | NAV_SETTINGS | NAV_RELOAD | EXIT, 0))
+        | Event::Command(NAV_HOME | NAV_PLUGINS | NAV_SETTINGS | NAV_RELOAD | EXIT, 0))
     {
         INPUT_EPOCH.with(InputEpoch::invalidate);
     }
@@ -335,9 +337,6 @@ fn enqueue(e: Event) {
 }
 thread_local! {
     static INLINE_THUMBNAIL: RefCell<Option<Thumbnail>> = const { RefCell::new(None) };
-    static PICK_DROP_EDIT: Cell<Option<(usize, u64)>> = const { Cell::new(None) };
-    static PICK_PASTE_EDIT: Cell<Option<(usize, bool)>> = const { Cell::new(None) };
-    static PICK_EDIT_FOCUS_EPOCH: Cell<u64> = const { Cell::new(0) };
 }
 // Context-menu Paste and any programmatic WM_PASTE use the same async path
 // as Ctrl+V and Shift+Insert. We do not send WM_PASTE again in the reply.
@@ -354,75 +353,20 @@ unsafe extern "system" fn launcher_edit_proc(
     }
     DefSubclassProc(hwnd, message, w, l)
 }
-fn panel_edit_has_focus(edit: HWND, owner: HWND) -> bool {
-    unsafe { IsWindowVisible(edit) != 0 && GetFocus() == edit && GetForegroundWindow() == owner }
-}
-
-fn panel_drop_foreground(owner: HWND) -> Option<usize> {
-    let foreground = unsafe { GetForegroundWindow() };
-    (foreground == owner || crate::explorer_selection::is_file_explorer(foreground))
-        .then_some(foreground as usize)
-}
-
-fn queue_panel_drop(edit: HWND, owner: HWND, handle: usize) {
-    let target = PICK_DROP_EDIT.get().filter(|(window, _)| *window == edit as usize);
-    let visible = unsafe { IsWindowVisible(edit) != 0 && IsWindowEnabled(owner) != 0 };
-    if let (Some((_, session)), Some(foreground)) = (target.filter(|_| visible), panel_drop_foreground(owner)) {
-        let request = PanelDropRequest { session, foreground, input: INPUT_EPOCH.with(InputEpoch::current) };
-        enqueue(Event::PanelDrop(request, host_clipboard::take_panel_shell_drop(handle)));
-        unsafe { PostMessageW(owner, WM_NULL, 0, 0); }
-    } else if handle != 0 {
-        unsafe { DragFinish(handle as _); }
-    }
-}
-
 fn edit_selection(edit: HWND) -> (u32, u32) {
     let (mut first, mut last) = (0u32, 0u32);
     send(edit, EM_GETSEL, (&mut first as *mut u32) as usize, (&mut last as *mut u32) as isize);
     (first, last)
 }
 
-fn queue_panel_object_paste(edit: HWND, owner: HWND, repeated: bool) -> bool {
-    if PICK_PASTE_EDIT.get() != Some((edit as usize, true))
-        || !panel_edit_has_focus(edit, owner)
-    {
-        return false;
-    }
-    let sequence = host_clipboard::launcher_clipboard_sequence();
-    if !host_clipboard::object_available_for_paste() { return false; }
-
-    if !repeated {
-        let input = INPUT_EPOCH.with(|epoch| {
-            epoch.invalidate();
-            epoch.current()
-        });
-        enqueue(Event::PanelPaste(PanelPasteRequest {
-            sequence,
-            input,
-            focus: PICK_EDIT_FOCUS_EPOCH.get(),
-            selection: edit_selection(edit),
-        }));
-        unsafe { PostMessageW(owner, WM_NULL, 0, 0); }
-    }
-    true
-}
-
 unsafe extern "system" fn edit_ime_proc(
-    hwnd: HWND, message: u32, w: WPARAM, l: LPARAM, _id: usize, parent: usize,
+    hwnd: HWND, message: u32, w: WPARAM, l: LPARAM, _id: usize, _parent: usize,
 ) -> LRESULT {
     if message == WM_DROPFILES {
-        queue_panel_drop(hwnd, parent as HWND, w);
+        if w != 0 { DragFinish(w as _); }
         return 0;
     }
-    if let Some((_, manual)) = PICK_PASTE_EDIT.get().filter(|(edit, _)| *edit == hwnd as usize) {
-        let owner = parent as HWND;
-        match message {
-            WM_KILLFOCUS => PICK_EDIT_FOCUS_EPOCH.set(PICK_EDIT_FOCUS_EPOCH.get().wrapping_add(1)),
-            WM_PASTE if !manual || !panel_edit_has_focus(hwnd, owner) => return 0,
-            WM_PASTE if queue_panel_object_paste(hwnd, owner, false) => return 0,
-            _ => {}
-        }
-    }
+    if message == WM_PASTE && IsWindowVisible(hwnd) == 0 { return 0; }
     if let Some(handled) = track_ime_subclass(hwnd, message, w, l) {
         return handled;
     }
@@ -513,7 +457,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             paint_thumbnail(&*(l as *const DRAWITEMSTRUCT));
             return 1;
         }
-        WM_DRAWITEM if l != 0 && (w == NAV_HOME as usize || w == NAV_INLINE_OPEN as usize || w == NAV_PICK_INPUT as usize || w == NAV_PICK_DROP as usize
+        WM_DRAWITEM if l != 0 && (w == NAV_HOME as usize || w == NAV_INLINE_OPEN as usize
             || (DO as usize..=PIN as usize).contains(&w)) =>
         {
             launcher_theme::draw_settings_button(hwnd, &*(l as *const DRAWITEMSTRUCT),
@@ -529,7 +473,12 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
                 .unwrap_or_else(|| DefWindowProcW(hwnd, msg, w, l));
         }
         WM_CONTEXTMENU => Event::AppContext(w, l),
-        WM_DROPFILES => Event::Dropped(crate::host_clipboard::take_shell_drop(w)),
+        WM_DROPFILES if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_ACCEPTFILES != 0 =>
+            Event::Dropped(host_clipboard::take_shell_drop(w)),
+        WM_DROPFILES => {
+            if w != 0 { DragFinish(w as _); }
+            return 0;
+        }
         WM_NOTIFY if w == RESULTS as usize && l != 0 => {
             let notice = &*(l as *const NMHDR);
             match notice.code {
@@ -632,6 +581,7 @@ enum View {
     Answer,
     Quick,
     Log,
+    Translation,
     Plugins,
     Settings,
 }
@@ -646,6 +596,7 @@ impl View {
             Self::Answer => "AI 对话",
             Self::Quick => "AI 快速结果",
             Self::Log => "快捷指令输出",
+            Self::Translation => "翻译结果",
             Self::Plugins => "插件管理",
             Self::Settings => "设置",
         }
@@ -657,6 +608,12 @@ enum Job {
     Assistant,
     Script,
 }
+#[derive(Default)]
+struct TranslationOutput {
+    text: String,
+    status: String,
+}
+
 #[derive(Clone)]
 enum Action {
     App(PathBuf),
@@ -754,35 +711,21 @@ const SETTINGS_RELOAD_DRAFT: &str = "设置页仍打开。先保存或取消本�
 struct SelectionRead {
     request: u64,
     origin: PickOrigin,
+    focused: usize,
     passive: bool,
     cancel: Arc<AtomicBool>,
-}
-
-#[derive(Clone, Copy)]
-struct PanelPasteRequest {
-    sequence: u32,
-    input: u64,
-    focus: u64,
-    selection: (u32, u32),
-}
-
-struct PanelDropRequest {
-    session: u64,
-    input: u64,
-    foreground: usize,
 }
 
 struct PasteTarget {
     selection: (u32, u32),
     editor: Option<String>,
-    panel: Option<PanelPasteRequest>,
 }
 enum Worker {
     LocalFileRevealed(Res<()>),
     ObjectCopied(Option<u64>, bool, Res<()>),
     ClipboardPaste(Option<LauncherClipboard>),
     Selected(u64, Option<(i32, i32)>, Res<Option<String>>),
-    SelectedObject(u64, Option<(i32, i32)>, Box<HostInput>, usize),
+    SelectedObject(u64, Option<(i32, i32)>, Box<HostInput>, Vec<ShellItemKind>),
     IndexReady(u64, Vec<IndexedApp>),
     Chunk(u64, String),
     Done(u64, Res<String>),
@@ -879,8 +822,7 @@ struct App {
     pick_session: u64,
     pick_origin: Option<PickOrigin>,
     text: HWND,
-    nav: [HWND; 2],
-    panel_drop_button: HWND,
+    nav: [HWND; 1],
     more: HWND,
     preview_heading: HWND,
     preview_body: HWND,
@@ -892,7 +834,6 @@ struct App {
     object_copy_busy: bool,
     local_reveal_busy: bool,
     paste_target: Option<PasteTarget>,
-    panel_paste_notice: Cell<Option<u64>>,
     selection_object: HostInput,
     tooltip: HWND,
     _tooltip_text: Vec<Vec<u16>>,
@@ -908,13 +849,11 @@ struct App {
     pick_refresh_pending: Cell<Option<u64>>,
     panel_fallback_source: usize,
     panel_press_ticket: usize,
-    panel_input_visible: bool,
-    panel_drop_mode: selection_panel::PanelDropMode,
     selection_input: String,
     selection_error: Option<String>,
-    selection_folders: Option<usize>,
-    translation: String,
+    selection_item_kinds: Vec<ShellItemKind>,
     log: String,
+    translation_output: TranslationOutput,
     conv: Conversation,
     recent: Recent,
     items: Vec<Item>,
@@ -942,7 +881,6 @@ struct App {
     busy: Option<Active>,
     next: u64,
     selection_read: Option<SelectionRead>,
-    queued_translation: Option<TranslationPermit>,
     output_pending: bool,
     quit: bool,
     test: bool,
@@ -1323,9 +1261,7 @@ impl App {
         SetWindowSubclass(search, Some(launcher_edit_proc), 1, h as usize);
         send(edit, EM_LIMITTEXT, core::MAX_TEXT, 0);
         SetWindowSubclass(edit, Some(edit_ime_proc), 1, h as usize);
-        let nav = [(NAV_HOME, "‹ 返回搜索"), (NAV_PICK_INPUT, "手动输入")]
-        .map(|(id, name)| ctl(h, "Button", name, WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, id));
-        let panel_drop_button = ctl(h, "Button", "接收拖放", WS_TABSTOP | BS_OWNERDRAW as u32, 0, NAV_PICK_DROP);
+        let nav = [ctl(h, "Button", "‹ 返回搜索", WS_TABSTOP | BS_OWNERDRAW as u32, 0, NAV_HOME)];
         let more = ctl(h, "Button", "更多  ⋯", WS_TABSTOP | BS_OWNERDRAW as u32, 0, NAV_MORE);
         let preview_heading = ctl(h, "Static", "", 0, 0, 0);
         let preview_body = ctl(h, "Static", "", SS_NOPREFIX_CODE, 0, 0);
@@ -1363,7 +1299,6 @@ impl App {
                 (list, "Enter 执行；右键查看可用操作"),
                 (results.hwnd(), "Enter 执行；右键查看可用操作"),
                 (buttons[5], "固定或取消固定当前动作"),
-                (nav[1], "没读到选区时，可手动输入或粘贴文字"),
             ] {
                 let mut text = wide(label);
                 let tool = TTTOOLINFOW {
@@ -1420,7 +1355,6 @@ impl App {
             pick_origin: None,
             text,
             nav,
-            panel_drop_button,
             more,
             preview_heading,
             preview_body,
@@ -1432,7 +1366,6 @@ impl App {
             object_copy_busy: false,
             local_reveal_busy: false,
             paste_target: None,
-            panel_paste_notice: Cell::new(None),
             selection_object: HostInput::None,
             tooltip,
             _tooltip_text: tooltip_text,
@@ -1448,13 +1381,11 @@ impl App {
             pick_refresh_pending: Cell::new(None),
             panel_fallback_source: 0,
             panel_press_ticket: 0,
-            panel_input_visible: false,
-            panel_drop_mode: selection_panel::PanelDropMode::Off,
             selection_input: String::new(),
             selection_error: None,
-            selection_folders: None,
-            translation: String::new(),
+            selection_item_kinds: Vec::new(),
             log: String::new(),
+            translation_output: TranslationOutput::default(),
             conv: Conversation::default(),
             recent: Recent::default(),
             items: vec![],
@@ -1485,7 +1416,6 @@ impl App {
             busy: None,
             next: 0,
             selection_read: None,
-            queued_translation: None,
             output_pending: false,
             quit: false,
             test,
@@ -1502,7 +1432,6 @@ impl App {
     }
 
     fn status(&self, s: &str) {
-        self.panel_paste_notice.set(None);
         set(self.status, s);
         if self.view == View::Pick {
             let want = !s.trim().is_empty();
@@ -1546,14 +1475,11 @@ impl App {
     fn pick_layout_input(&self, dpi: u32) -> PanelLayoutInput {
         let has_hint = self.items.is_empty()
             || (self.selection_error.is_some()
-                && !self.panel_input_visible
                 && self.selection_object.kind() == InputKind::None
                 && self.selection_input.trim().is_empty());
         PanelLayoutInput {
             dpi,
             item_count: self.items.len(),
-            has_manual_edit: self.panel_input_visible,
-            has_translation: !self.translation.is_empty(),
             has_hint,
             has_status: self.pick_has_status(),
         }
@@ -1583,15 +1509,10 @@ impl App {
             };
             place(self.title, layout.title);
             place(self.more, layout.more);
-            place_optional(self.edit, layout.edit, input.has_manual_edit);
-            place_optional(self.text, layout.translation, input.has_translation);
             place_optional(self.hint, layout.hint, input.has_hint);
             place_optional(self.list, layout.list, input.item_count > 0);
             place(self.nav[0], layout.back);
-            place(self.nav[1], layout.manual);
-            place(self.panel_drop_button, layout.manual);
             place(self.buttons[1], layout.copy);
-            place(self.buttons[3], layout.cancel);
             place(self.buttons[5], layout.pin);
             place_optional(self.status, layout.status, input.has_status);
             launcher_theme::search_frame(RECT { left: 0, top: 0, right: 0, bottom: 0 }, self.edit);
@@ -1631,14 +1552,6 @@ impl App {
         self.layout_pick();
     }
 
-    fn clear_panel_paste_notice(&self) {
-        if self.panel_paste_notice.take() == Some(self.pick_session)
-            && self.view == View::Pick && self.panel_input_visible
-            && unsafe { IsWindowVisible(self.h) } != 0
-        {
-            self.status(PANEL_MANUAL_PASTE_HINT);
-        }
-    }
     fn controls(&self) -> impl Iterator<Item = HWND> {
         [
             self.title,
@@ -1652,7 +1565,7 @@ impl App {
         ]
         .into_iter()
         .chain(self.nav)
-        .chain([self.panel_drop_button, self.more, self.preview_heading, self.preview_body, self.preview_open, self.preview_thumbnail])
+        .chain([self.more, self.preview_heading, self.preview_body, self.preview_open, self.preview_thumbnail])
         .chain(self.buttons)
     }
     fn layout(&mut self) {
@@ -1773,7 +1686,7 @@ impl App {
             mv(self.hint, 54, 27);
             mv(self.search, 111, 32);
             mv(self.edit, 82, 82);
-            let top = if matches!(self.view, View::Log | View::Plugins | View::Quick) {
+            let top = if matches!(self.view, View::Log | View::Translation | View::Plugins | View::Quick) {
                 82
             } else {
                 172
@@ -1901,13 +1814,6 @@ impl App {
         }
         unsafe {
             let foreground = GetForegroundWindow();
-            // Explorer's mouse-down can begin a drag into the manual edit.
-            if self.panel_drop_mode == selection_panel::PanelDropMode::Explorer(foreground as usize)
-                && foreground as usize == self.panel_fallback_source
-                && crate::explorer_selection::is_file_explorer(foreground)
-            {
-                return;
-            }
             let mut bounds: RECT = std::mem::zeroed();
             if IsWindowVisible(self.h) != 0 && foreground != self.h
                 && GetWindowRect(self.h, &mut bounds) != 0
@@ -1920,7 +1826,6 @@ impl App {
         }
     }
     fn clear_pick_window_state(&mut self) {
-        self.clear_panel_drop_mode();
         self.stop_pick_watch();
         self.set_pick_passive(false);
         self.panel_anchor = None;
@@ -2011,15 +1916,12 @@ impl App {
         }
     }
     fn pick_view(&self) -> PanelView {
-        let translating = self.busy.as_ref().is_some_and(|j| j.kind == Job::Translation && !j.is_stale());
         selection_panel::build_view(&PanelSnapshot {
-            manual_input_visible: self.panel_input_visible,
             text: &self.selection_input,
             object: &self.selection_object,
-            folders: self.selection_folders,
+            file_kinds: &self.selection_item_kinds,
             error: self.selection_error.as_deref(),
             has_items: !self.items.is_empty(),
-            translating,
         })
     }
     fn pick_summary(&self) -> String {
@@ -2087,88 +1989,7 @@ impl App {
         }
     }
 
-    fn open_manual_input(&mut self) {
-        if !self.focus_for_pick_action() { return; }
-        if !self.panel_input_visible {
-            // Manual entry is a new explicit input, not a preview of
-            // the captured payload. Do not put captured text in Edit.
-            self.invalidate_pick_click();
-            set(self.edit, "");
-            self.panel_input_visible = true;
-            self.selection_error = None;
-            self.edited_selection();
-            self.refresh_pick();
-        }
-        unsafe { SetFocus(self.edit); }
-        self.status(PANEL_MANUAL_PASTE_HINT);
-    }
-    fn set_panel_drop_edit(&self, target: Option<(usize, u64)>) {
-        let previous = PICK_DROP_EDIT.replace(target);
-        if previous.is_some() != target.is_some() {
-            unsafe { DragAcceptFiles(self.edit, i32::from(target.is_some())); }
-        }
-    }
-
-    fn clear_panel_drop_mode(&mut self) {
-        self.panel_drop_mode = selection_panel::PanelDropMode::Off;
-        self.set_panel_drop_edit(None);
-    }
-
-    fn cancel_panel_drop(&mut self, status: &str) {
-        self.clear_panel_drop_mode();
-        INPUT_EPOCH.with(InputEpoch::invalidate);
-        if unsafe { GetForegroundWindow() == self.h } {
-            self.stop_pick_watch();
-            self.status(status);
-            self.refresh_pick();
-        } else {
-            self.dismiss();
-        }
-    }
-
-    fn discard_queued_panel_drops(&self) {
-        unsafe {
-            let mut message: MSG = std::mem::zeroed();
-            // Only remove posted drops for this edit. A message left in the
-            // native queue must not acquire a new arm's session stamp.
-            while PeekMessageW(&mut message, self.edit, WM_DROPFILES, WM_DROPFILES, PM_REMOVE | PM_QS_POSTMESSAGE) != 0 {
-                if message.message == WM_QUIT {
-                    PostQuitMessage(message.wParam as i32);
-                    break;
-                }
-                if message.wParam != 0 { DragFinish(message.wParam as _); }
-            }
-        }
-    }
-
-    fn toggle_panel_drop(&mut self) {
-        if unsafe { GetForegroundWindow() != self.h || IsWindowEnabled(self.h) == 0 } {
-            return;
-        }
-        if self.panel_drop_mode.is_armed() {
-            self.cancel_panel_drop(PANEL_MANUAL_PASTE_HINT);
-        } else if unsafe { IsWindowVisible(self.edit) != 0 } && get(self.edit).is_empty() {
-            self.discard_queued_panel_drops();
-            INPUT_EPOCH.with(InputEpoch::invalidate);
-            self.panel_drop_mode = selection_panel::PanelDropMode::Ready;
-            self.status(PANEL_DROP_READY);
-            self.refresh_pick();
-        } else {
-            self.status(PANEL_DROP_DRAFT);
-        }
-    }
-
-    fn sync_pick_input(&self) {
-        let pick = self.view == View::Pick;
-        PICK_PASTE_EDIT.set(pick.then_some((self.edit as usize, self.panel_input_visible)));
-        let active = pick && self.panel_input_visible && self.panel_drop_mode.is_armed()
-            && !self.pick_is_passive()
-            && unsafe { IsWindowVisible(self.h) != 0 };
-        self.set_panel_drop_edit(active.then_some((self.edit as usize, self.pick_session)));
-    }
-
     fn refresh_pick(&mut self) {
-        self.sync_pick_input();
         if self.view == View::Pick && self.pick_click.is_pressed() {
             // Keep displayed controls and geometry stable while a row press is held;
             // real candidate changes already invalidated pick_click before reaching here.
@@ -2177,19 +1998,9 @@ impl App {
         }
         self.pick_refresh_pending.set(None);
         let view = self.pick_view();
-        show(self.edit, view.show_manual_edit);
-        show(self.text, !self.translation.is_empty());
-        show(self.nav[1], view.show_manual_button);
-        let show_drop_button = view.show_manual_edit && self.selection_input.is_empty();
-        if show_drop_button {
-            let label = if self.panel_drop_mode.is_armed() { "取消拖放" } else { "接收拖放" };
-            if get(self.panel_drop_button) != label { set(self.panel_drop_button, label); }
-        }
-        show(self.panel_drop_button, show_drop_button);
         show(self.list, view.show_list);
         show(self.hint, view.show_hint);
         show(self.buttons[1], view.show_copy_button);
-        show(self.buttons[3], view.show_cancel_button);
         show(self.buttons[5], view.show_pin_button);
         show(self.status, self.pick_has_status());
         set(self.hint, view.hint_text());
@@ -2205,14 +2016,10 @@ impl App {
         unsafe {
             SetFocus(match self.view {
                 View::Home => self.search,
-                View::Pick => match selection_panel::initial_focus(&self.pick_view()) {
-                    PickFocus::ManualEdit => self.edit,
-                    PickFocus::List => self.list,
-                    PickFocus::ManualButton => self.nav[1],
-                    PickFocus::More | PickFocus::Other => self.more,
-                },
+                View::Pick if self.items.is_empty() => self.more,
+                View::Pick => self.list,
                 View::Answer => self.edit,
-                View::Log | View::Quick => self.text,
+                View::Log | View::Translation | View::Quick => self.text,
                 View::Plugins => self.list,
                 View::Settings => return,
             });
@@ -2220,7 +2027,6 @@ impl App {
     }
     fn remember(&mut self) {
         match self.view {
-            View::Pick if self.panel_input_visible => self.selection_input = get(self.edit).replace("\r\n", "\n"),
             View::Answer => self.conv.draft = get(self.edit),
             _ => {}
         }
@@ -2229,13 +2035,13 @@ impl App {
         self.discard_selection_read();
         if v != View::Settings { self.finish_side_test(SIDE_TEST_CANCELED); }
         if self.view != v {
+            if self.view == View::Translation { set(self.status, ""); }
             INPUT_EPOCH.with(InputEpoch::invalidate);
             self.paste_target = None;
             self.invalidate_pick_click();
             if self.view == View::Pick { self.invalidate_pick_session(); }
             if v == View::Pick {
-                self.panel_paste_notice.set(None);
-                set(self.status, "");
+                        set(self.status, "");
             }
         }
         self.grouped_arrow_navigation = false;
@@ -2259,11 +2065,9 @@ impl App {
         }
     }
     fn render(&mut self) {
-        self.sync_pick_input();
         let view = self.view;
         unsafe { DragAcceptFiles(self.h, i32::from(view == View::Home)); }
         if view != View::Pick {
-            show(self.panel_drop_button, false);
             self.restore_main_size();
         }
         self.sync_host_chrome(view);
@@ -2303,24 +2107,23 @@ impl App {
         show(self.status, view != View::Settings && (view != View::Pick || self.pick_has_status()));
         show(self.buttons[0], action_view);
         show(self.search, view == View::Home);
-        show(self.edit, view == View::Answer || view == View::Pick && self.panel_input_visible);
+        show(self.edit, view == View::Answer);
         show(self.list, matches!(view, View::Pick | View::Plugins));
         show(self.results.hwnd(), view == View::Home);
         show(
             self.text,
-            matches!(view, View::Log | View::Answer | View::Quick | View::Plugins)
-                || view == View::Pick && !self.translation.is_empty(),
+            matches!(view, View::Log | View::Translation | View::Answer | View::Quick | View::Plugins),
         );
         show(self.buttons[1], action_view);
         set(self.buttons[2], "保存");
         show(self.buttons[2], action_view);
-        show(self.buttons[3], action_view && self.busy.is_some());
+        show(self.buttons[3], action_view && view != View::Pick && self.can_cancel_in_view());
         show(self.buttons[4], matches!(view, View::Answer | View::Quick));
         show(self.buttons[5], view == View::Pick);
         unsafe {
             windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
                 self.buttons[0],
-                (view != View::Log) as i32,
+                (!matches!(view, View::Log | View::Translation)) as i32,
             );
             for button in [self.buttons[1], self.buttons[4]] {
                 windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(button, 1);
@@ -2334,8 +2137,6 @@ impl App {
                 self.rebuild();
             }
             View::Pick => {
-                set(self.edit, &if self.panel_input_visible { lines(&self.selection_input) } else { String::new() });
-                set(self.text, &lines(&self.translation));
                 set(self.buttons[1], "复制");
                 set(self.buttons[5], "固定");
                 show(self.buttons[0], false);
@@ -2378,6 +2179,12 @@ impl App {
                 set(self.hint, "本地指令输出");
                 set(self.text, &lines(&self.log));
                 set(self.buttons[1], "复制输出");
+            }
+            View::Translation => {
+                set(self.hint, "选区翻译 · 可滚动和复制");
+                set(self.text, &lines(&self.translation_output.text));
+                set(self.status, &self.translation_output.status);
+                set(self.buttons[1], "复制译文");
             }
             View::Plugins => {
                 set(
@@ -2466,14 +2273,14 @@ impl App {
     fn refresh_output(&mut self, follow_new_request: bool) {
         let quick;
         let value: &str = match self.view {
-            View::Pick => &self.translation,
             View::Answer => &self.conv.text,
             View::Quick => {
                 quick = self.conv.quick_display();
                 &quick
             }
             View::Log => &self.log,
-            View::Home | View::Plugins | View::Settings => return,
+            View::Translation => &self.translation_output.text,
+            View::Home | View::Pick | View::Plugins | View::Settings => return,
         };
         let mut start = 0u32;
         let mut end = 0u32;
@@ -2535,7 +2342,9 @@ impl App {
                 Surface::Selection
             };
             let existing_object = if launcher { &self.launcher_object } else { &self.selection_object };
-            let payload = if existing_object.kind() != InputKind::None {
+            let payload = if !launcher && self.selection_error.is_some() {
+                None
+            } else if existing_object.kind() != InputKind::None {
                 Some(existing_object.clone())
             } else if query.is_empty() {
                 Some(HostInput::None)
@@ -2545,7 +2354,10 @@ impl App {
             let kind = payload.as_ref().map_or(InputKind::Text, HostInput::kind);
             rank_by_use = launcher && !query.is_empty() && kind == InputKind::Text;
             let object = matches!(kind, InputKind::Image | InputKind::FileList);
-            let matches = payload.as_ref().map(|data| self.registry.query_input(surface, data, only)).unwrap_or_default();
+            let matches = payload.as_ref().map(|data| {
+                if launcher { self.registry.query_input(surface, data, only) }
+                else { self.registry.query_pick(data, &self.selection_item_kinds) }
+            }).unwrap_or_default();
             for m in matches {
                 if launcher && kind == InputKind::None && !only {
                     continue;
@@ -2755,24 +2567,6 @@ impl App {
         self.launch_clipboard_paste(sequence, PasteTarget {
             selection: self.search_selection(),
             editor: include_text.then(|| get(self.search)),
-            panel: None,
-        });
-    }
-
-    fn panel_paste_current(&self, request: PanelPasteRequest) -> bool {
-        self.view == View::Pick && self.panel_input_visible
-            && INPUT_EPOCH.with(InputEpoch::current) == request.input
-            && PICK_EDIT_FOCUS_EPOCH.get() == request.focus
-            && panel_edit_has_focus(self.edit, self.h)
-            && edit_selection(self.edit) == request.selection
-    }
-
-    fn launch_panel_paste(&mut self, request: PanelPasteRequest) {
-        if !self.panel_paste_current(request) { return; }
-        self.launch_clipboard_paste(request.sequence, PasteTarget {
-            selection: request.selection,
-            editor: Some(get(self.edit)),
-            panel: Some(request),
         });
     }
 
@@ -2782,17 +2576,12 @@ impl App {
             self.status("剪贴板仍在读取；已取消上一次粘贴，请稍后重试。");
             return;
         }
-        let panel = target.panel.is_some();
         let include_text = target.editor.is_some();
         self.paste_target = Some(target);
         self.paste_busy = true;
         let bridge = self.bridge.clone();
         if thread::Builder::new().name("qingdock-clipboard-paste".into()).spawn(move || {
-            let result = if panel {
-                host_clipboard::read_panel_clipboard(sequence)
-            } else {
-                host_clipboard::read_launcher_clipboard(sequence, include_text)
-            };
+            let result = host_clipboard::read_launcher_clipboard(sequence, include_text);
             bridge.send(Worker::ClipboardPaste(result));
         }).is_err() {
             self.paste_busy = false;
@@ -2800,10 +2589,6 @@ impl App {
             self.status("无法开始读取剪贴板。");
         } else {
             self.status(CLIPBOARD_READING);
-            // Only the single in-flight panel read owns this status.
-            if panel {
-                self.panel_paste_notice.set(Some(self.pick_session));
-            }
         }
     }
 
@@ -2813,18 +2598,7 @@ impl App {
 
     fn finish_clipboard_paste(&mut self, result: Option<LauncherClipboard>) {
         self.paste_busy = false;
-        let Some(target) = self.paste_target.take() else {
-            self.clear_panel_paste_notice();
-            return;
-        };
-        if let Some(request) = target.panel {
-            if self.panel_paste_current(request) && target.editor.as_ref().is_some_and(|text| get(self.edit) == *text) {
-                self.finish_panel_paste(result);
-            } else {
-                self.clear_panel_paste_notice();
-            }
-            return;
-        }
+        let Some(target) = self.paste_target.take() else { return; };
         let foreground = unsafe { GetForegroundWindow() == self.h && IsWindowVisible(self.h) != 0 };
         if self.view != View::Home || !foreground { return; }
         if let Some(original) = &target.editor {
@@ -2850,70 +2624,6 @@ impl App {
             } else {
                 "剪贴板没有可用的图片或文件。"
             }),
-        }
-    }
-
-    fn accept_panel_drop(&mut self, request: PanelDropRequest, input: Option<HostInput>) {
-        if self.view != View::Pick || !self.panel_input_visible || !self.panel_drop_mode.is_armed()
-            || PICK_DROP_EDIT.get() != Some((self.edit as usize, request.session))
-            || self.pick_session != request.session || INPUT_EPOCH.with(InputEpoch::current) != request.input
-            || panel_drop_foreground(self.h) != Some(request.foreground)
-            || (request.foreground != self.h as usize
-                && !self.panel_drop_mode.accepts_explorer(request.foreground))
-            || unsafe { IsWindowVisible(self.edit) == 0 || IsWindowEnabled(self.h) == 0 }
-        {
-            return;
-        }
-        let Some(input) = input else {
-            self.cancel_panel_drop(PANEL_DROP_INVALID);
-            return;
-        };
-        if !get(self.edit).is_empty() {
-            self.cancel_panel_drop(PANEL_DROP_DRAFT);
-            return;
-        }
-        self.paste_target = None;
-        // A drop supplies a fresh object, with no return target from selection capture.
-        self.pick_origin = None;
-        if request.foreground != self.h as usize && request.foreground != self.panel_fallback_source {
-            self.watch_unfocused_pick(request.foreground as HWND);
-        }
-        self.apply_panel_object(input);
-        self.status("已接收拖入的文件。请选择操作。");
-    }
-
-    fn apply_panel_object(&mut self, input: HostInput) {
-        self.clear_panel_drop_mode();
-        self.pick_session = self.pick_session.wrapping_add(1);
-        self.pick_refresh_pending.set(None);
-        self.invalidate_pick_click();
-        self.panel_input_visible = false;
-        self.selection_input.clear();
-        self.selection_error = None;
-        self.selection_object = input;
-        self.selection_folders = None;
-        self.queued_translation = None;
-        INPUT_EPOCH.with(InputEpoch::invalidate);
-        set(self.edit, "");
-        self.rebuild();
-        self.refresh_pick();
-        if unsafe { GetForegroundWindow() == self.h } { self.focus(); }
-    }
-
-    fn finish_panel_paste(&mut self, result: Option<LauncherClipboard>) {
-        match result {
-            Some(LauncherClipboard::Object(input, _))
-                if matches!(input.kind(), InputKind::Image | InputKind::FileList) =>
-            {
-                self.apply_panel_object(input);
-                self.status("已粘贴对象。请选择操作。");
-            }
-            Some(LauncherClipboard::Text(mut units)) if !units.is_empty() => {
-                units.push(0);
-                send(self.edit, EM_REPLACESEL, 1, units.as_ptr() as isize);
-                self.status("已粘贴文本。");
-            }
-            _ => self.status("无法读取剪贴板，或内容已更改；请重试。"),
         }
     }
 
@@ -3229,16 +2939,16 @@ impl App {
                     AppendMenuW(menu, MF_STRING, NAV_CLEAR_INPUT as usize, wide("清除输入对象").as_ptr());
                 }
             }
-            if app.view == View::Pick && !app.panel_input_visible {
-                AppendMenuW(menu, MF_STRING, NAV_PICK_INPUT as usize, wide("手动输入文字").as_ptr());
-            }
             if matches!(app.view, View::Settings | View::Pick) {
                 AppendMenuW(menu, MF_STRING, NAV_PLUGINS as usize, wide("本地插件").as_ptr());
             }
             let tools = CreatePopupMenu();
             if !tools.is_null() {
-                for (id, name) in [(NAV_SELECTION, "超级面板"), (NAV_ANSWER, "AI 对话"), (NAV_LOG, "快捷指令输出")] {
+                for (id, name) in [(NAV_ANSWER, "AI 对话"), (NAV_LOG, "快捷指令输出")] {
                     AppendMenuW(tools, MF_STRING, id as usize, wide(name).as_ptr());
+                }
+                if app.view != View::Pick && !app.translation_output.status.is_empty() {
+                    AppendMenuW(tools, MF_STRING, NAV_TRANSLATION as usize, wide("翻译结果").as_ptr());
                 }
                 if AppendMenuW(menu, MF_POPUP, tools as usize, wide("工具").as_ptr()) == 0 {
                     DestroyMenu(tools);
@@ -3383,7 +3093,6 @@ impl App {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         native::save_plugin_state(parent, &self.registry.toggled_json(id)?)?;
         if !next && id == plugins::ANYWHERE {
-            self.queued_translation = None;
             if let Some(j) = &self.busy {
                 if matches!(j.kind, Job::Assistant | Job::Translation) {
                     j.cancel.store(true, Ordering::Relaxed);
@@ -3615,9 +3324,7 @@ impl App {
     }
 
     fn invalidate_pick_session(&mut self) {
-        self.clear_panel_drop_mode();
         INPUT_EPOCH.with(InputEpoch::invalidate);
-        self.queued_translation = None;
         self.pick_session = self.pick_session.wrapping_add(1);
         self.pick_origin = None;
         self.pick_refresh_pending.set(None);
@@ -3702,19 +3409,6 @@ impl App {
                 return;
             }
             if self.view == View::Pick {
-                if self.panel_drop_mode.is_armed() {
-                    if self.panel_drop_mode.accepts_explorer(foreground as usize)
-                        && crate::explorer_selection::is_file_explorer(foreground)
-                    {
-                        self.panel_drop_mode = selection_panel::PanelDropMode::Explorer(foreground as usize);
-                        if foreground as usize != self.panel_fallback_source {
-                            self.watch_unfocused_pick(foreground);
-                        }
-                    } else {
-                        self.dismiss();
-                    }
-                    return;
-                }
                 if self.panel_fallback_source != 0 && foreground as usize == self.panel_fallback_source {
                     return;
                 }
@@ -3767,10 +3461,19 @@ impl App {
         let pending = self.selection_read.take()?;
         (!pending.cancel.load(Ordering::Acquire)
             && unsafe { GetForegroundWindow() } as usize == pending.origin.window
-            && pending.origin.target().is_some()).then_some((pending.origin, pending.passive))
+            && pending.origin.target().is_some()
+            && native::focused_window(pending.origin.window as HWND) as usize == pending.focused).then_some((pending.origin, pending.passive))
     }
     fn capture_from(&mut self, source: usize, mouse_anchor: Option<(i32, i32)>, passive: bool) {
-        if self.selection_read.is_some() || source == 0 || unsafe { GetForegroundWindow() } as usize != source {
+        if source == 0 || source == self.h as usize || unsafe { GetForegroundWindow() } as usize != source {
+            return;
+        }
+        if self.view == View::Pick && unsafe { IsWindowVisible(self.h) } != 0 {
+            self.dismiss();
+        }
+        if self.selection_read.is_some() {
+            // The old request still owns the worker until it has unwound.
+            self.discard_selection_read();
             return;
         }
         let Some(origin) = PickOrigin::read(source as HWND) else { return; };
@@ -3779,25 +3482,27 @@ impl App {
             epoch.current()
         });
         let cancel = Arc::new(AtomicBool::new(false));
-        self.selection_read = Some(SelectionRead { request, origin, passive, cancel: cancel.clone() });
+        let focused = native::focused_window(source as HWND) as usize;
+        self.selection_read = Some(SelectionRead { request, origin, focused, passive, cancel: cancel.clone() });
         let b = self.bridge.clone();
         let fallback = self.settings.clipboard_fallback;
         if thread::Builder::new().name("qingdock-selection".into()).spawn(move || {
             use crate::explorer_selection::ExplorerFiles;
-            if cancel.load(Ordering::Acquire) {
-                b.send(Worker::Selected(request, mouse_anchor, Err("已取消读取选区。".into())));
+            if cancel.load(Ordering::Acquire) || native::focused_window(source as HWND) as usize != focused {
+                b.send(Worker::Selected(request, mouse_anchor, Err("选区来源已改变。".into())));
                 return;
             }
-            let selected = match crate::explorer_selection::capture(source as HWND) {
-                ExplorerFiles::Files { paths, folders } => {
-                    match HostInput::files(paths) {
-                        Ok(input) => Worker::SelectedObject(request, mouse_anchor, Box::new(input), folders),
-                        Err(_) => Worker::Selected(request, mouse_anchor, Err("无法接收这个文件选区。".into())),
-                    }
-                }
+            let selected = match crate::explorer_selection::capture(source as HWND, focused) {
+                ExplorerFiles::Files { input, kinds } =>
+                    Worker::SelectedObject(request, mouse_anchor, Box::new(input), kinds),
                 ExplorerFiles::NoFiles => Worker::Selected(request, mouse_anchor, Ok(None)),
                 ExplorerFiles::Unavailable => Worker::Selected(
-                    request, mouse_anchor, native::selection(source, b.hwnd, false, &cancel),
+                    request, mouse_anchor, Err("无法确认资源管理器选区，请重新选择后呼出。".into()),
+                ),
+                ExplorerFiles::TextFocus(window) => Worker::Selected(
+                    request, mouse_anchor, native::selection_at_focus(source, b.hwnd, window, &cancel)
+                        .and_then(|text| text.filter(|text| !text.trim().is_empty()).map(Some)
+                            .ok_or_else(|| "无法确认资源管理器选区。".into())),
                 ),
                 ExplorerFiles::NotExplorer => Worker::Selected(
                     request, mouse_anchor, native::selection(source, b.hwnd, fallback, &cancel),
@@ -3810,11 +3515,11 @@ impl App {
         }
     }
     fn capture_done(&mut self, result: Res<String>) {
-        self.finish_capture(result.map(|s| (!s.trim().is_empty()).then_some(s)), HostInput::None, None, 0, None);
+        self.finish_capture(result.map(|s| (!s.trim().is_empty()).then_some(s)), HostInput::None, None, Vec::new(), None);
     }
     fn finish_capture(
         &mut self, result: Res<Option<String>>, object: HostInput, anchor: Option<(i32, i32)>,
-        folders: usize, source: Option<(PickOrigin, bool)>,
+        kinds: Vec<ShellItemKind>, source: Option<(PickOrigin, bool)>,
     ) {
         self.invalidate_pick_session();
         self.paste_target = None;
@@ -3828,7 +3533,8 @@ impl App {
                 j.cancel.store(true, Ordering::Relaxed);
                 j.stale = true;
             }
-            // Keep one worker at a time; old chunks do not belong in the new panel.
+            self.translation_output.status = "已取消翻译。".into();
+            // Late chunks still belong to the invalidated job.
         }
         self.remember();
         self.view = View::Pick;
@@ -3837,77 +3543,28 @@ impl App {
         self.set_pick_passive(passive);
         self.panel_reanchor = true;
         self.panel_trigger_anchor = anchor;
-        self.panel_input_visible = false;
-        self.translation.clear();
         self.selection_object = object;
-        self.selection_folders = Some(folders);
+        self.selection_item_kinds = kinds;
         let (text, error) = match selection_panel::validate_captured_text(result) {
             Ok(text) => (text.unwrap_or_default(), None),
             Err(error) => (String::new(), Some(error)),
         };
         self.selection_input = text;
         self.selection_error = error;
-        self.panel_paste_notice.set(None);
         set(self.status, "");
         self.render();
         self.reveal();
-        if passive && unsafe { IsWindowVisible(self.h) } == 0 { return; }
-        self.queued_translation = INPUT_EPOCH.with(|epoch| epoch.automatic_translation(
-            self.registry.enabled(plugins::ANYWHERE) && self.settings.auto_translate,
-            &self.selection_input,
-            &self.settings.target_language,
-        ));
-        self.run_queued_translation();
     }
     fn capture_done_object(&mut self, input: HostInput) {
-        self.finish_capture(Ok(None), input, None, 0, None);
+        let kinds = input.as_files().map_or_else(Vec::new, |files| vec![ShellItemKind::File; files.len()]);
+        self.finish_capture(Ok(None), input, None, kinds, None);
     }
-    fn edited_selection(&mut self) {
-        if !self.panel_input_visible { return; }
-        let v = get(self.edit).replace("\r\n", "\n");
-        if v == self.selection_input && self.selection_object.kind() == InputKind::None {
-            return;
-        }
-        INPUT_EPOCH.with(InputEpoch::invalidate);
-        self.invalidate_pick_click();
-        self.selection_error = None;
-        self.selection_input = v;
-        if self.panel_drop_mode.is_armed() && !self.selection_input.is_empty() {
-            self.clear_panel_drop_mode();
-            if unsafe { GetForegroundWindow() == self.h } { self.stop_pick_watch(); }
-            self.status(PANEL_DROP_DRAFT);
-        } else if self.selection_input.is_empty() && get(self.status) == PANEL_DROP_DRAFT {
-            self.status(PANEL_MANUAL_PASTE_HINT);
-        }
-        self.selection_object = HostInput::None;
-        self.selection_folders = None;
-        self.queued_translation = None;
-        if let Some(j) = &mut self.busy {
-            if j.kind == Job::Translation {
-                j.stale = true;
-                j.cancel.store(true, Ordering::Relaxed);
-            }
-        }
-        self.translation.clear();
-        self.rebuild();
-        self.update_output();
-        if self.selection_input.trim().is_empty() && !self.panel_input_visible {
-            self.focus();
-        }
+    fn can_cancel_in_view(&self) -> bool {
+        self.busy.as_ref().is_some_and(|job| {
+            !job.is_stale() && (job.kind == Job::Translation) == (self.view == View::Translation)
+        })
     }
-    fn run_queued_translation(&mut self) {
-        if self.busy.is_some() {
-            return;
-        }
-        let Some(permit) = self.queued_translation.take() else { return; };
-        if self.view == View::Pick && permit.is_current()
-            && self.registry.enabled(plugins::ANYWHERE) && self.settings.auto_translate
-        {
-            if let Err(error) = self.translate(Some(permit)) {
-                self.status(&error);
-            }
-        }
-    }
+
     fn user_job_active(&self) -> bool {
         self.busy.as_ref().is_some_and(|job| job.automatic.is_none())
     }
@@ -3916,17 +3573,8 @@ impl App {
             return Err("已有操作执行中，可等待或取消。".into());
         }
         if automatic.is_none() {
-            self.queued_translation = None;
             if let Some(previous) = self.busy.take() {
-                // A deliberate action wins over automatic translation, which may still be
-                // blocked on its pending read. Its completion carries an obsolete job ID.
                 previous.cancel.store(true, Ordering::Relaxed);
-                if self.translation == "译文：\n" {
-                    self.translation.clear();
-                } else if !self.translation.is_empty() {
-                    self.translation.push_str("\n\n［自动翻译已中断］");
-                }
-                self.flush_output();
             }
         }
         self.next += 1;
@@ -3943,7 +3591,7 @@ impl App {
         if self.view == View::Pick {
             self.refresh_pick();
         } else {
-            show(self.buttons[3], true);
+            show(self.buttons[3], self.can_cancel_in_view());
         }
         if self.view == View::Quick { self.update_quick_action(); }
         Ok((self.next, stop))
@@ -3994,29 +3642,20 @@ impl App {
         });
         Ok(())
     }
-    fn translate(&mut self, auto: Option<TranslationPermit>) -> Res<()> {
-        self.remember();
-        let input = self.selection_input.trim().to_string();
-        if input.is_empty() {
-            return Err("没有选中的文本。".into());
-        }
+    fn translate_selection(&mut self, input: String) -> Res<()> {
+        if input.trim().is_empty() { return Err("没有选中的文本。".into()); }
         let cfg = self.settings.translation();
-        let p = self
-            .settings
-            .provider(cfg.provider.as_deref().unwrap_or(""))?;
-        p.endpoint()?;
-        if auto.is_some() && !p.is_local() && !self.settings.allow_remote_auto_translate {
-            return Err("可能需要翻译；远程自动发送未开启，可手动点翻译。".into());
-        }
+        let provider = self.settings.provider(cfg.provider.as_deref().unwrap_or(""))?;
+        provider.endpoint()?;
         let turns = vec![
             Turn::new("system", &cfg.system_prompt),
             Turn::new("user", &input),
         ];
-        self.ask(Job::Translation, p, input, turns, auto)?;
-        self.translation = "译文：\n".into();
-        if self.view == View::Pick {
-            self.refresh_output(true);
-        }
+        let status = format!("连接 {}……", provider.id);
+        self.ask(Job::Translation, provider, String::new(), turns, None)?;
+        self.translation_output = TranslationOutput { text: String::new(), status };
+        self.switch(View::Translation);
+        self.refresh_output(true);
         Ok(())
     }
     fn send_ai(&mut self) -> Res<()> {
@@ -4066,7 +3705,7 @@ impl App {
         }
     }
 
-    fn url_source_is_current(&self, surface: Surface) -> bool {
+    fn action_source_is_current(&self, surface: Surface) -> bool {
         // A relevant worker reply may already be in the channel with its native
         // wake still pending. The read remains registered until the outer pump
         // accepts or discards that reply.
@@ -4099,8 +3738,6 @@ impl App {
         let text = if surface == Surface::Launcher {
             let search = get(self.search);
             search.trim().trim_start_matches('>').trim_start().to_owned()
-        } else if self.panel_input_visible {
-            get(self.edit)
         } else {
             self.selection_input.clone()
         };
@@ -4123,7 +3760,7 @@ impl App {
         if self.url_consent.is_some() || self.url_check.is_some() || self.user_job_active() {
             return Err("已有操作等待启动或正在运行。".into());
         }
-        if !self.url_source_is_current(matched.surface) {
+        if !self.action_source_is_current(matched.surface) {
             return Err("网址选择已失效，请从当前入口重新选择。".into());
         }
         let Run::External { root, path, args, .. } = &matched.run else {
@@ -4170,7 +3807,7 @@ impl App {
         }
         let Some(check) = self.url_check.take() else { return Ok(()); };
         if self.user_job_active() || check.stamp != self.action_stamp()
-            || !self.url_source_is_current(check.launch.surface)
+            || !self.action_source_is_current(check.launch.surface)
         {
             return Err("网址确认已失效，请重新选择。".into());
         }
@@ -4234,7 +3871,7 @@ impl App {
         let Some((_, mut consent)) = self.url_consent.take() else { return Ok(()); };
         let stamp = self.action_stamp();
         let checked = consent.take(stamp).ok_or("网址确认已失效，请重新选择。")?;
-        if self.user_job_active() || !self.url_source_is_current(checked.launch.surface) {
+        if self.user_job_active() || !self.action_source_is_current(checked.launch.surface) {
             return Err("网址确认已失效，请重新选择。".into());
         }
         self.check_url_on_worker(stamp, checked.launch, checked.seed, Some(checked.digest))
@@ -4259,7 +3896,7 @@ impl App {
 
         // The outer pump owns settings publication and launch. No dialog, nested
         // dispatch, or queued worker launch separates this check from spawning.
-        if stamp != self.action_stamp() || !self.url_source_is_current(launch.surface) {
+        if stamp != self.action_stamp() || !self.action_source_is_current(launch.surface) {
             return Err("网址确认已失效，请重新选择。".into());
         }
         if self.test {
@@ -4283,6 +3920,66 @@ impl App {
         Ok(())
     }
 
+    fn pick_input(&self) -> Res<HostInput> {
+        if self.selection_error.is_some() {
+            return Err("选区不可用，请重新呼出。".into());
+        }
+        if self.selection_object.kind() != InputKind::None {
+            Ok(self.selection_object.clone())
+        } else if self.selection_input.is_empty() {
+            Ok(HostInput::None)
+        } else {
+            HostInput::text(&self.selection_input).map_err(|e| e.to_string())
+        }
+    }
+
+    fn verify_pick_launch(
+        &self, stamp: ActionStamp, session: u64, origin: Option<PickOrigin>,
+        hit: &plugins::Match, input: &HostInput,
+    ) -> Res<()> {
+        let invalid = || "选区或动作已改变，请重新选择。".to_owned();
+        if stamp != self.action_stamp() || session != self.pick_session || origin != self.pick_origin
+            || !self.action_source_is_current(Surface::Selection)
+            || unsafe { GetForegroundWindow() != self.h }
+            || has_pending_pick_change(&self.hotkeys)
+            || !self.registry.query_input(Surface::Selection, input, false).contains(hit)
+        {
+            return Err(invalid());
+        }
+        let user = self.config.parent().ok_or_else(invalid)?;
+        let valid = match &hit.run {
+            Run::Shortcut(_) => self.config_revision.as_ref() == Some(&ConfigRevision::read(&self.config)?)
+                && Registry::enabled_on_disk(user, plugins::SHORTCUTS, true)?,
+            Run::External { .. } | Run::ExternalWindow { .. } =>
+                Registry::external_match_is_current(hit, input, user)?,
+            _ => false,
+        };
+        if valid { Ok(()) } else { Err(invalid()) }
+    }
+
+    fn authorize_selection_action(
+        &self, hit: &plugins::Match, input: &HostInput, prompt: Option<(&str, &str, u32)>,
+    ) -> Res<bool> {
+        if hit.surface == Surface::Selection && has_pending_pick_change(&self.hotkeys) {
+            return Err("选区或动作已改变，请重新选择。".into());
+        }
+        let stamp = self.action_stamp();
+        let session = self.pick_session;
+        let origin = self.pick_origin;
+        if let Some((message, title, flags)) = prompt {
+            if dialog(self.h, message, title, flags) != IDOK { return Ok(false); }
+        }
+        if hit.surface == Surface::Selection {
+            self.verify_pick_launch(stamp, session, origin, hit, input)?;
+        }
+        Ok(true)
+    }
+
+    fn pick_action_is_current(&self) -> bool {
+        self.items_pick_session == Some(self.pick_session)
+            && self.action_source_is_current(Surface::Selection)
+    }
+
     fn activate(&mut self) -> Res<()> {
         self.paste_target = None;
         if self.view == View::Quick {
@@ -4293,6 +3990,9 @@ impl App {
             return self.send_ai();
         }
         if !matches!(self.view, View::Home | View::Pick | View::Plugins) {
+            return Ok(());
+        }
+        if self.view == View::Pick && !self.pick_action_is_current() {
             return Ok(());
         }
         self.remember();
@@ -4316,18 +4016,49 @@ impl App {
         }
         let opens_ui = match &m.run {
             Run::ObjectDetails | Run::System | Run::OpenSettings | Run::OpenConversation
-                | Run::Shortcut(_) | Run::ExternalWindow { .. } | Run::External { .. } => true,
+                | Run::Shortcut(_) | Run::ExternalWindow { .. } | Run::External { .. }
+                | Run::Translation => true,
             Run::Preset(cfg) => cfg.web_url.is_none(),
             _ => false,
         };
         if opens_ui && !self.focus_for_pick_action() { return Ok(()); }
         let launcher_use = self.registered_launcher_use(&m);
-        let input = m.input;
-        match m.run {
+        // Own the Pick input used by a local action before any consent or dispatch.
+        // The matched text and run definition are already owned by this activation.
+        let local_action = matches!(m.run,
+            Run::Shortcut(_) | Run::External { .. } | Run::ExternalWindow { .. } | Run::CopyObject(_));
+        let frozen = if local_action && m.surface == Surface::Selection {
+            self.pick_input()?
+        } else if matches!(m.run, Run::External { .. }) {
+            self.launcher_object.clone()
+        } else {
+            HostInput::None
+        };
+        let input = m.input.clone();
+        match m.run.clone() {
             Run::CopyObject(kind) => {
-                let object = if self.view == View::Pick { &self.selection_object } else { &self.launcher_object };
-                let value = kind.text(object)?;
+                let from_pick = m.surface == Surface::Selection;
+                let (object, kinds) = if from_pick {
+                    (&frozen, self.selection_item_kinds.as_slice())
+                } else {
+                    (&self.launcher_object, &[][..])
+                };
+                let foreground = if kind == plugins::ObjectCopy::FileStems {
+                    let foreground = unsafe { GetForegroundWindow() } as usize;
+                    if !from_pick || has_pending_pick_change(&self.hotkeys)
+                        || !self.pick_action_is_current()
+                        || (foreground != self.h as usize && foreground != self.panel_fallback_source)
+                        || foreground == 0
+                    {
+                        return Err("选区已改变，没有复制旧内容。".into());
+                    }
+                    Some(foreground)
+                } else {
+                    None
+                };
+                let value = kind.text(object, kinds)?;
                 if self.object_copy_busy { return Err("上一次复制尚未完成。".into()); }
+                let current = foreground.map(|window| (window, INPUT_EPOCH.with(InputEpoch::guard)));
                 let sequence = host_clipboard::launcher_clipboard_sequence();
                 let source_session = (self.view == View::Pick).then_some(self.pick_session);
                 let return_on_ok = self.view == View::Pick && self.pick_origin.is_some();
@@ -4335,7 +4066,12 @@ impl App {
                 // do not wait for that other application's window on the UI thread.
                 let bridge = self.bridge.clone();
                 thread::Builder::new().name("qingdock-copy-object".into()).spawn(move || {
-                    bridge.send(Worker::ObjectCopied(source_session, return_on_ok, native::copy_if_unchanged(bridge.hwnd as HWND, &value, sequence)));
+                    let copied = native::copy_if_unchanged(bridge.hwnd as HWND, &value, sequence, || {
+                        current.as_ref().is_none_or(|(window, active)| {
+                            active() && (unsafe { GetForegroundWindow() }) as usize == *window
+                        })
+                    });
+                    bridge.send(Worker::ObjectCopied(source_session, return_on_ok, copied));
                 }).map_err(|_| "无法开始复制对象。")?;
                 self.object_copy_busy = true;
                 self.status("正在复制…");
@@ -4364,7 +4100,7 @@ impl App {
             }
             Run::OpenSettings => self.graphical_settings()?,
             Run::OpenConversation => self.switch(View::Answer),
-            Run::Translation => self.translate(None)?,
+            Run::Translation => self.translate_selection(input)?,
             Run::Preset(cfg) => {
                 if let Some(url) = cfg.web_url.as_ref() {
                     let url = url::Url::parse(url).map_err(|_| "网页地址无效。")?;
@@ -4417,24 +4153,15 @@ impl App {
                     &self.exe,
                     self.config.parent().ok_or("配置目录不存在。")?,
                 )?;
-                if s.confirm
-                    && dialog(
-                        self.h,
-                        &format!(
-                            "执行本地指令「{}」？\n{}{}",
-                            s.name,
-                            p.display(),
-                            if s.use_input {
-                                "\n当前文本会作为输入传给该指令。"
-                            } else {
-                                ""
-                            }
-                        ),
-                        "确认执行",
-                        MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONQUESTION,
-                    ) != IDOK
+                let message = format!("执行本地指令「{}」？\n{}{}", s.name, p.display(),
+                    if s.use_input { "\n当前文本会作为输入传给该指令。" } else { "" });
+                let prompt = s.confirm.then_some((message.as_str(), "确认执行",
+                    MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONQUESTION));
+                if !self.authorize_selection_action(&m, &frozen, prompt)? { return Ok(()); }
+                if m.surface == Surface::Selection
+                    && native::script_path(&s, &self.exe, self.config.parent().ok_or("配置目录不存在。")?)? != p
                 {
-                    return Ok(());
+                    return Err("指令程序路径已变化，请重新确认。".into());
                 }
                 let launcher_use = s.history_id.as_ref()
                     .filter(|id| self.registry.shortcut_history_eligible(id))
@@ -4451,15 +4178,10 @@ impl App {
             }
             Run::ExternalWindow { plugin, root, path, args } => {
                 let program = native::plugin_window_program(&root, &path)?;
-                if dialog(
-                    self.h,
-                    &format!("打开插件窗口「{}」？\n{}\n\n程序以当前 Windows 用户权限运行，不会收到搜索或选区文本。",
-                        m.title, program.display()),
-                    &plugin,
-                    MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
-                ) != IDOK {
-                    return Ok(());
-                }
+                let message = format!("打开插件窗口「{}」？\n{}\n\n程序以当前 Windows 用户权限运行，不会收到搜索或选区文本。",
+                    m.title, program.display());
+                if !self.authorize_selection_action(&m, &frozen, Some((&message, &plugin,
+                    MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2)))? { return Ok(()); }
                 let checked = native::plugin_window_program(&root, &path)?;
                 if checked != program {
                     return Err("插件程序路径已变化，请重新确认。".into());
@@ -4481,26 +4203,16 @@ impl App {
                     return Err("已有操作在运行，请先等待或取消。".into());
                 }
                 let p = native::plugin_program(&root, &path)?;
-                let panel_object_stamp = (self.view == View::Pick && !self.pick_is_passive()
-                    && matches!(m.input_kind, InputKind::Image | InputKind::FileList))
-                    .then(|| self.action_stamp());
                 let consent = match m.input_kind {
                     InputKind::Image => "它只会收到图片尺寸和格式，不会收到像素或文件。",
                     InputKind::FileList => "它会收到选中文件的路径，程序可自行访问当前用户有权访问的文件。",
                     InputKind::Text => "它会收到匹配到的文本。",
                     InputKind::None => "它不会收到选区内容。",
                 };
-                if dialog(self.h, &format!("执行插件动作「{}」？
-{}
-
-{consent}
-程序以当前 Windows 用户权限运行。",m.title,p.display()),
-                    &plugin,MB_OKCANCEL|MB_ICONWARNING|MB_DEFBUTTON2)!=IDOK{return Ok(());}
-                if panel_object_stamp.is_some_and(|stamp| stamp != self.action_stamp()
-                    || unsafe { GetForegroundWindow() != self.h || IsWindowVisible(self.h) == 0 })
-                {
-                    return Err("对象或面板已改变，请重新选择。".into());
-                }
+                let message = format!("执行插件动作「{}」？\n{}\n\n{consent}\n程序以当前 Windows 用户权限运行。",
+                    m.title, p.display());
+                if !self.authorize_selection_action(&m, &frozen, Some((&message, &plugin,
+                    MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2)))? { return Ok(()); }
                 if native::plugin_program(&root, &path)? != p {
                     return Err("插件程序路径已变化，请重新确认。".into());
                 }
@@ -4510,7 +4222,7 @@ impl App {
                     surface: m.surface,
                     text: &input,
                 }).map_err(|e| e.to_string())?;
-                let typed = if self.view == View::Pick { &self.selection_object } else { &self.launcher_object };
+                let typed = &frozen;
                 if m.input_kind == InputKind::Image {
                     let img = typed.as_image().ok_or("原图片输入已改变。")?;
                     invocation["Input"] = serde_json::json!({
@@ -4584,12 +4296,12 @@ impl App {
                 Worker::ClipboardPaste(result) => self.finish_clipboard_paste(result),
                 Worker::Selected(request, anchor, result) => {
                     if let Some(source) = self.capture_origin_for_reply(request) {
-                        self.finish_capture(result, HostInput::None, anchor, 0, Some(source));
+                        self.finish_capture(result, HostInput::None, anchor, Vec::new(), Some(source));
                     }
                 }
-                Worker::SelectedObject(request, anchor, input, folders) => {
+                Worker::SelectedObject(request, anchor, input, kinds) => {
                     if let Some(source) = self.capture_origin_for_reply(request) {
-                        self.finish_capture(Ok(None), *input, anchor, folders, Some(source));
+                        self.finish_capture(Ok(None), *input, anchor, kinds, Some(source));
                     }
                 }
                 Worker::IndexReady(i, apps) if i == self.index_gen => {
@@ -4616,8 +4328,8 @@ impl App {
                     };
                     match j.kind {
                         Job::Translation => {
-                            self.translation.push_str(&s);
-                            if self.view == View::Pick {
+                            self.translation_output.text.push_str(&s);
+                            if self.view == View::Translation {
                                 self.schedule_output();
                             }
                         }
@@ -4642,29 +4354,30 @@ impl App {
                     } else {
                         show(self.buttons[3], false);
                     }
-                    if j.is_stale() {
-                        if j.automatic.is_some() && self.view == View::Pick
-                            && self.translation == "译文：\n"
-                        {
-                            self.translation.clear();
+                    if j.is_stale() { continue; }
+                    if j.kind == Job::Translation {
+                        self.translation_output.status = match v {
+                            Ok(text) => {
+                                self.translation_output.text = text;
+                                "完成。".into()
+                            }
+                            Err(error) => format!("翻译未完成：{error}"),
+                        };
+                        if self.view == View::Translation {
                             self.update_output();
+                            self.status(&self.translation_output.status);
                         }
-                        self.run_queued_translation();
                         continue;
                     }
                     match v {
                         Ok(s) => {
-                            match j.kind {
-                                Job::Assistant => self.conv.received(j.input, s),
-                                Job::Script => {
-                                    self.log = s;
-                                    if self.view == View::Log {
-                                        self.update_output();
-                                    }
-                                }
-                                Job::Translation => {}
+                            if j.kind == Job::Assistant {
+                                self.conv.received(j.input, s);
+                            } else {
+                                self.log = s;
+                                if self.view == View::Log { self.update_output(); }
                             }
-                            self.status("完成。");
+                            if self.view != View::Translation { self.status("完成。"); }
                             self.complete_registered_use(j.launcher_use, !j.cancel.load(Ordering::Relaxed));
                         }
                         Err(e) => {
@@ -4682,12 +4395,6 @@ impl App {
                                 if matches!(self.view, View::Answer | View::Quick) { self.update_output(); }
                             }
                             match j.kind {
-                                Job::Translation if self.translation == "译文：\n" => {
-                                    self.translation = format!("翻译未完成：{e}");
-                                    if self.view == View::Pick {
-                                        self.update_output();
-                                    }
-                                }
                                 Job::Script => {
                                     self.log = e.clone();
                                     if self.view == View::Log {
@@ -4696,34 +4403,31 @@ impl App {
                                 }
                                 _ => {}
                             }
-                            if j.kind == Job::Script {
-                                self.status("指令未成功。详情见「输出」。");
-                            } else {
-                                self.status(&e);
+                            if self.view != View::Translation {
+                                if j.kind == Job::Script {
+                                    self.status("指令未成功。详情见「输出」。");
+                                } else {
+                                    self.status(&e);
+                                }
                             }
                         }
                     }
                     if self.view == View::Quick { self.update_quick_action(); }
-                    self.run_queued_translation();
                 }
             }
         }
     }
     fn copy_value(&mut self) -> Res<()> {
+        if self.view == View::Pick && !self.pick_action_is_current() {
+            return Ok(());
+        }
         self.remember();
         let text = match self.view {
-            View::Pick => {
-                if self.translation.starts_with("译文：\n")
-                    && self.translation.len() > "译文：\n".len()
-                {
-                    &self.translation["译文：\n".len()..]
-                } else {
-                    &self.selection_input
-                }
-            }
+            View::Pick => &self.selection_input,
             View::Answer => &self.conv.last,
             View::Quick => self.quick_copy_text(false)?,
             View::Log => &self.log,
+            View::Translation => &self.translation_output.text,
             View::Home | View::Plugins | View::Settings => "",
         };
         if text.trim().is_empty() {
@@ -4737,11 +4441,11 @@ impl App {
     }
     fn export_text(&self) -> Option<&str> {
         match self.view {
-            View::Pick => Some(&self.translation),
             View::Answer => Some(&self.conv.text),
             View::Quick => Some(&self.conv.last),
             View::Log => Some(&self.log),
-            View::Home | View::Plugins | View::Settings => None,
+            View::Translation => Some(&self.translation_output.text),
+            View::Home | View::Pick | View::Plugins | View::Settings => None,
         }
     }
     fn save(&self) -> Res<()> {
@@ -4931,10 +4635,8 @@ impl App {
                 else { self.status("不支持该拖放，或一次选择的文件过多。"); }
             }
             Event::Dropped(_) => {},
-            Event::PanelDrop(request, input) => self.accept_panel_drop(request, input),
             Event::LauncherPaste(sequence) if self.view == View::Home => self.launch_paste(sequence, true),
             Event::LauncherPaste(_) => {},
-            Event::PanelPaste(request) => self.launch_panel_paste(request),
             Event::IconsReady => {
                 if self.icons.collect() { self.refresh_result_icons(true); }
             }
@@ -5006,7 +4708,6 @@ impl App {
                     if !get(self.search).is_empty() { self.clear_launcher_object(); }
                     self.rebuild();
                 },
-                (EDIT, EN_CHANGE_CODE) if self.view == View::Pick => self.edited_selection(),
                 (LIST, LBN_DBLCLK_CODE) if self.view == View::Pick => {}
                 (LIST, LBN_DBLCLK_CODE) | (DO, 0) => self.activate()?,
                 (LIST, 1) if self.view == View::Plugins => self.refresh_plugin_details(),
@@ -5031,14 +4732,10 @@ impl App {
                     self.switch(View::Home);
                     self.reveal();
                 }
-                (NAV_SELECTION, 0) if self.focus_for_pick_action() => self.capture_done(Ok(String::new())),
-                (NAV_PICK_DROP, 0) if self.view == View::Pick && self.panel_input_visible => {
-                    self.toggle_panel_drop()
-                }
-                (NAV_PICK_INPUT, 0) if self.view == View::Pick && !self.panel_input_visible => self.open_manual_input(),
-
                 (NAV_ANSWER, 0) if self.focus_for_pick_action() => self.switch(View::Answer),
                 (NAV_LOG, 0) if self.focus_for_pick_action() => self.switch(View::Log),
+                (NAV_TRANSLATION, 0) if self.view != View::Pick
+                    && !self.translation_output.status.is_empty() => self.switch(View::Translation),
                 (NAV_PLUGINS, 0) if self.focus_for_pick_action() => self.switch(View::Plugins),
                 (NAV_SETTINGS, 0) if self.focus_for_pick_action() => self.graphical_settings()?,
                 (NAV_SIDE_TEST, 0) if self.focus_for_pick_action() => self.toggle_side_test()?,
@@ -5059,11 +4756,14 @@ impl App {
                     show(self.h, false);
                 }
                 (SESSION, 0) => self.sessions_menu()?,
-                (CANCEL, 0) => {
-                    self.queued_translation = None;
+                (CANCEL, 0) if self.can_cancel_in_view() => {
                     if let Some(j) = &self.busy {
                         j.cancel.store(true, Ordering::Relaxed);
-                        self.status("正在取消；网络阻塞时会等到本次读取超时。");
+                        const NOTICE: &str = "正在取消；网络阻塞时会等到本次读取超时。";
+                        if j.kind == Job::Translation {
+                            self.translation_output.status = NOTICE.into();
+                        }
+                        self.status(NOTICE);
                     }
                 }
                 (EXIT, 0) => self.quit = true,
@@ -5119,15 +4819,6 @@ impl App {
                 if m.lParam & (1 << 30) == 0 {
                     self.launch_paste(host_clipboard::launcher_clipboard_sequence(), true);
                 }
-                return true;
-            }
-            // Keep text-only paste in the native edit, including its undo behavior.
-            if self.view == View::Pick && self.panel_input_visible && f == self.edit
-                && m.hwnd == self.edit && key == b'V' as u16 && !shift && !alt
-                && (ctrl || GetKeyState(VK_CONTROL as i32) < 0)
-                && queue_panel_object_paste(self.edit, self.h, m.lParam & (1 << 30) != 0)
-            {
-                self.grouped_arrow_navigation = false;
                 return true;
             }
             let direction = match key {
@@ -5236,53 +4927,11 @@ impl App {
                 self.select_row(i.clamp(0, self.items.len() as isize - 1) as usize);
                 return true;
             }
-            if self.view == View::Pick && m.lParam & (1 << 30) == 0 {
-                let pick_key = match key {
-                    VK_RETURN => Some(PickKey::Enter),
-                    k if k == b'I' as u16 => Some(PickKey::KeyI),
-                    _ => None,
-                };
-                if let Some(pick_key) = pick_key {
-                    let manual_available = selection_panel::can_open_manual_input(
-                        self.panel_input_visible,
-                        &self.selection_input,
-                        self.selection_object.kind(),
-                    );
-                    if manual_available {
-                        let focus = if f == self.edit {
-                            PickFocus::ManualEdit
-                        } else if f == self.list {
-                            PickFocus::List
-                        } else if f == self.nav[1] {
-                            PickFocus::ManualButton
-                        } else if f == self.more {
-                            PickFocus::More
-                        } else {
-                            PickFocus::Other
-                        };
-                        let pick_ctrl = ctrl || GetKeyState(VK_CONTROL as i32) < 0;
-                        let pick_shift = shift || GetKeyState(VK_SHIFT as i32) < 0;
-                        let pick_alt = alt || GetKeyState(VK_MENU as i32) < 0;
-                        if selection_panel::keyboard_opens_manual_input(
-                            manual_available,
-                            focus,
-                            pick_key,
-                            pick_ctrl,
-                            pick_shift,
-                            pick_alt,
-                            false,
-                        ) {
-                            self.open_manual_input();
-                            return true;
-                        }
-                    }
-                }
-            }
             if key == VK_RETURN
                 && ((self.view == View::Home && f == self.search)
                     || (self.view == View::Quick && f == self.text)
                     || f == self.active_results()
-                    || (matches!(self.view, View::Pick | View::Answer)
+                    || (self.view == View::Answer
                         && f == self.edit
                         && GetAsyncKeyState(VK_CONTROL as i32) < 0))
             {
@@ -5362,8 +5011,7 @@ impl App {
     // Dialog preprocessing is only for UI interaction, not internal wakeups.
     fn dispatch_native_message(&mut self, message: &MSG) {
         let click = self.filter_pick_click(message);
-        // HDROP ownership belongs to the designated window procedure, including
-        // for an inactive manual edit that must release a stale handle.
+        // Window procedures release a drop even when its target is inactive.
         let native_drop = message.message == WM_DROPFILES && (message.hwnd == self.h || message.hwnd == self.edit);
         let private_selection = native_drop || message.hwnd == self.h
             && matches!(message.message, mouse::CAPTURE | mouse::RESTORE | mouse::PANEL_PRESS | WORK_MSG | REOPEN_MSG | URL_COMMIT_MSG);
@@ -6230,6 +5878,8 @@ impl App {
             .map_err(|e| e.to_string())?;
             self.config = root.join("config.json");
             self.settings.shortcuts.push(command);
+            native::save_json(&root, "config.json", &serde_json::to_string(&self.settings).map_err(|e| e.to_string())?)?;
+            self.config_revision = Some(ConfigRevision::read(&self.config)?);
             self.registry = Registry::load(&self.settings, &root, &root);
             for (surface, selection, expected) in [
                 (
@@ -6644,14 +6294,14 @@ impl App {
         self.capture_done_object(files);
         let panel_match = get(self.title) == "已选中文件：notes.txt"
             && !get(self.title).contains("QingDock-fixture")
-            && self.view == View::Pick && self.items.len() == 4
+            && self.view == View::Pick && self.items.len() == 5
             && matches!(&self.items[0].1, Action::Registered(m) if matches!(m.run, Run::ObjectDetails))
             && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::RevealLocalFile)));
         let folder = PathBuf::from(r"C:\QingDock-fixture\Folder");
         let second = PathBuf::from(r"C:\QingDock-fixture\other.txt");
-        self.finish_capture(Ok(None), HostInput::files(vec![folder.clone()]).unwrap(), None, 1, None);
+        self.finish_capture(Ok(None), HostInput::files(vec![folder.clone()]).unwrap(), None, vec![ShellItemKind::Folder], None);
         let folder_label = get(self.title) == "已选中文件夹：Folder";
-        self.finish_capture(Ok(None), HostInput::files(vec![folder, second]).unwrap(), None, 1, None);
+        self.finish_capture(Ok(None), HostInput::files(vec![folder, second]).unwrap(), None, vec![ShellItemKind::Folder, ShellItemKind::File], None);
         let group_label = get(self.title) == "已选中 2 项（1 个文件夹）"
             && !get(self.title).contains("other.txt") && get(self.edit).is_empty();
         self.switch(View::Home);
@@ -6737,216 +6387,15 @@ impl App {
         Self::record_smoke(format_args!("native file drop: single={single}, multiple={multiple}, details={details}, ignored={ignored}, clear={clear}"));
         let launcher = single && multiple && details && ignored && clear;
 
-        let drain = |app: &mut App| app.dispatch_native_message(&MSG {
-            hwnd: owner, message: WM_NULL, ..unsafe { std::mem::zeroed() }
-        });
-        let pump_posted_wakes = |app: &mut App| unsafe {
-            // WM_NULL is zero, so PeekMessage's zero/zero range selects all
-            // messages for this fixture window and its children. The posted
-            // marker bounds the pass through the normal dispatcher.
-            const DROP_SMOKE_WAKE: usize = 0x51444452;
-            if PostMessageW(owner, WM_NULL, DROP_SMOKE_WAKE, 0) == 0 { return false; }
-            let mut wake: MSG = std::mem::zeroed();
-            while PeekMessageW(&mut wake, owner, 0, 0, PM_REMOVE) != 0 {
-                if wake.message == WM_QUIT {
-                    PostQuitMessage(wake.wParam as i32);
-                    return false;
-                }
-                let marker = wake.hwnd == owner && wake.message == WM_NULL && wake.wParam == DROP_SMOKE_WAKE;
-                app.dispatch_native_message(&wake);
-                if marker { return true; }
-            }
-            false
-        };
-        let edit_accepts = || unsafe {
-            GetWindowLongW(edit, GWL_EXSTYLE) as u32 & WS_EX_ACCEPTFILES != 0
-        };
-        let open_manual = |app: &mut App| {
-            app.capture_done(Ok(String::new()));
-            unsafe { SendMessageW(owner, WM_COMMAND, NAV_PICK_INPUT as usize, app.nav[1] as isize); }
-            drain(app);
-        };
         self.capture_done(Ok(String::new()));
-        let inactive = !edit_accepts() && dispatch_drop(self, edit, &[one], false)
-            && self.selection_object.kind() == InputKind::None;
-        open_manual(self);
-        let manual = !edit_accepts() && !accepted(self) && self.panel_input_visible
-            && get(self.panel_drop_button) == "接收拖放" && unsafe { GetFocus() == edit }
-            && dispatch_drop(self, edit, &[one], false) && self.selection_object.kind() == InputKind::None;
-        let click_drop_button = |app: &mut App| {
-            send(app.panel_drop_button, BM_CLICK, 0, 0);
-            drain(app);
-        };
-        click_drop_button(self);
-        let opted_in = edit_accepts() && get(self.panel_drop_button) == "取消拖放" && get(self.status) == PANEL_DROP_READY;
-        click_drop_button(self);
-        let cancelled = !edit_accepts() && get(self.panel_drop_button) == "接收拖放"
-            && self.panel_input_visible && dispatch_drop(self, edit, &[one], false)
-            && self.selection_object.kind() == InputKind::None;
-
-        click_drop_button(self);
-        let empty = edit_accepts() && dispatch_drop(self, edit, &[], false)
-            && !edit_accepts() && get(self.status) == PANEL_DROP_INVALID;
-        click_drop_button(self);
-        let malformed = edit_accepts() && dispatch_drop(self, edit, &[one], true)
-            && !edit_accepts() && get(self.status) == PANEL_DROP_INVALID
-            && self.panel_input_visible && self.selection_object.kind() == InputKind::None;
-        let replace_draft = |app: &mut App, text: &str| {
-            // WM_SETTEXT on a multiline Edit does not send EN_CHANGE.
-            // Replace the selection through the control, as with native editing.
-            unsafe { SetFocus(edit); }
-            send(edit, EM_SETSEL, 0, -1);
-            let before = EVENTS.with(|events| events.borrow().len());
-            send(edit, EM_REPLACESEL, 1, wide(text).as_ptr() as isize);
-            let notified = EVENTS.with(|events| {
-                events.borrow().iter().skip(before).any(|event| matches!(event, Event::Command(EDIT, EN_CHANGE_CODE)))
-            });
-            (notified, pump_posted_wakes(app))
-        };
-        click_drop_button(self);
-        let was_armed = edit_accepts();
-        let (draft_notified, draft_wake) = replace_draft(self, "保留这个草稿");
-        let draft = was_armed && draft_notified && draft_wake && !edit_accepts()
-            && dispatch_drop(self, edit, &[one], false)
-            && get(edit) == "保留这个草稿" && self.selection_input == "保留这个草稿"
-            && get(self.status) == PANEL_DROP_DRAFT && self.selection_object.kind() == InputKind::None;
-        let (clear_notified, clear_wake) = replace_draft(self, "");
-        let cue_restored = clear_notified && clear_wake && get(edit).is_empty()
-            && self.selection_input.is_empty() && get(self.status) == PANEL_MANUAL_PASTE_HINT;
-
-        // Start the old-drop check with its own manual session and arm.
-        open_manual(self);
-        // Let the subclass capture the request before draining the app queue.
-        let queue_drop = || drop_message(edit, &[one], false).is_some_and(|message| unsafe {
-            DispatchMessageW(&message);
-            EVENTS.with(|events| matches!(events.borrow().back(), Some(Event::PanelDrop(..))))
-        });
-        click_drop_button(self);
-        let cancel_armed = edit_accepts();
-        let before_cancel = queue_drop();
-        let posted_before_cancel = post_drop(edit, &[one], false).is_some();
-        self.cancel_panel_drop(PANEL_MANUAL_PASTE_HINT);
-        self.toggle_panel_drop();
-        let mut native_message: MSG = unsafe { std::mem::zeroed() };
-        let discarded_native = unsafe {
-            PeekMessageW(&mut native_message, edit, WM_DROPFILES, WM_DROPFILES, PM_NOREMOVE) == 0
-        };
-        let cancel_wake = pump_posted_wakes(self);
-        let rearmed = edit_accepts() && self.panel_input_visible;
-        let no_old_object = self.selection_object.kind() == InputKind::None;
-        let cancelled_receipt = cancel_armed && before_cancel && posted_before_cancel
-            && discarded_native && cancel_wake && rearmed && no_old_object;
-        Self::record_smoke(format_args!(
-            "panel file drop notifications: draft_change={draft_notified} draft_wake={draft_wake} clear_change={clear_notified} clear_wake={clear_wake}"
-        ));
-        Self::record_smoke(format_args!(
-            "panel file drop cancellation: armed={cancel_armed} app_queued={before_cancel} native_posted={posted_before_cancel} native_discarded={discarded_native} wake={cancel_wake} rearmed={rearmed} no_old_object={no_old_object}"
-        ));
-
-        let pending = queue_drop();
-        let old_session = self.pick_session;
-        self.dismiss();
-        drain(self);
-        let hidden = unsafe { IsWindowVisible(owner) == 0 } && !edit_accepts()
-            && self.selection_object.kind() == InputKind::None;
-        open_manual(self);
-        let next_session = self.pick_session != old_session;
-        click_drop_button(self);
-        let queued = queue_drop();
-        self.capture_done(Ok(String::new()));
-        self.open_manual_input();
-        self.toggle_panel_drop();
-        drain(self);
-        let stale = pending && queued && hidden && next_session && edit_accepts()
-            && get(edit).is_empty() && self.selection_object.kind() == InputKind::None;
-        let single_panel = dispatch_drop(self, edit, &[one], false)
-            && get(self.title) == "已接收项目：验 收.txt"
-            && self.selection_object.as_files().is_some_and(|files| files == [PathBuf::from(one)])
-            && !edit_accepts();
-        open_manual(self);
-
-        // Model File Explorer foreground with an owned native window. This
-        // exercises the focus transition and real HDROP routing without Explorer,
-        // global input injection, filesystem access, or clipboard data.
-        let fake_explorer = unsafe {
-            let class = wide("CabinetWClass");
-            let instance = GetModuleHandleW(null());
-            let window_class = WNDCLASSW {
-                lpfnWndProc: Some(DefWindowProcW), hInstance: instance,
-                lpszClassName: class.as_ptr(), ..std::mem::zeroed()
-            };
-            if RegisterClassW(&window_class) != 0 {
-                CreateWindowExW(WS_EX_TOOLWINDOW, class.as_ptr(), wide("QingDock drag source fixture").as_ptr(),
-                    WS_OVERLAPPEDWINDOW | WS_VISIBLE, 50, 50, 320, 160, null_mut(), null_mut(), instance, null())
-            } else {
-                null_mut()
-            }
-        };
-        let mut ordinary_outside = false;
-        let mut unrelated_dismissed = false;
-        let mut explorer_kept = false;
-        let mut foreground_stale = false;
-        let mut panel_object = false;
-        if !fake_explorer.is_null() {
-            unsafe { SetForegroundWindow(fake_explorer); }
-            // Exercise a first outside notification from the existing watcher.
-            // The unarmed text editor must close even when the foreground is Explorer.
-            self.watch_unfocused_pick(fake_explorer);
-            if unsafe { GetForegroundWindow() == fake_explorer } && !edit_accepts() {
-                self.dismiss_on_pick_press(self.panel_press_ticket, Some((i32::MIN, i32::MIN)));
-                ordinary_outside = unsafe { IsWindowVisible(owner) == 0 };
-            }
-
-            open_manual(self);
-            click_drop_button(self);
-            let other = unsafe {
-                CreateWindowExW(WS_EX_TOOLWINDOW, wide("Static").as_ptr(), wide("Unrelated fixture").as_ptr(),
-                    WS_OVERLAPPEDWINDOW, 50, 50, 320, 160, null_mut(), null_mut(), GetModuleHandleW(null()), null())
-            };
-            if !other.is_null() {
-                unsafe {
-                    ShowWindow(other, SW_SHOW);
-                    SetForegroundWindow(other);
-                    SendMessageW(owner, WM_ACTIVATEAPP, 0, 0);
-                }
-                drain(self);
-                unrelated_dismissed = !edit_accepts()
-                    && unsafe { GetForegroundWindow() == other && IsWindowVisible(owner) == 0 };
-                unsafe { DestroyWindow(other); }
-            }
-
-            open_manual(self);
-            click_drop_button(self);
-            let queued_before_switch = unsafe { GetForegroundWindow() == owner } && queue_drop();
-            unsafe {
-                SetForegroundWindow(fake_explorer);
-                SendMessageW(owner, WM_ACTIVATEAPP, 0, 0);
-            }
-            drain(self);
-            foreground_stale = queued_before_switch && self.panel_input_visible
-                && self.selection_object.kind() == InputKind::None;
-            self.dismiss_on_pick_press(self.panel_press_ticket, Some((i32::MIN, i32::MIN)));
-            explorer_kept = self.panel_fallback_source == fake_explorer as usize && edit_accepts()
-                && unsafe { GetForegroundWindow() == fake_explorer && IsWindowVisible(owner) != 0 };
-            let folder = r"C:\QingDock-fixture\合成文件夹";
-            let next = self.next;
-            panel_object = explorer_kept && dispatch_drop(self, edit, &[one, folder], false)
-                && self.selection_object.as_files().is_some_and(|files| files == [PathBuf::from(one), PathBuf::from(folder)])
-                && get(self.title) == "已接收 2 项" && !edit_accepts()
-                && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::ObjectDetails)))
-                && self.next == next && self.queued_translation.is_none()
-                && unsafe { GetForegroundWindow() == fake_explorer };
-            unsafe { DestroyWindow(fake_explorer); }
-        }
+        let pick_rejects = !accepted(self) && dispatch_drop(self, owner, &[one], false)
+            && dispatch_drop(self, edit, &[two], false)
+            && self.view == View::Pick && self.selection_object.kind() == InputKind::None;
         self.switch(View::Home);
-        self.reveal();
-        Self::record_smoke(format_args!(
-            "panel file drop: inactive={inactive} manual={manual} opted_in={opted_in} cancelled={cancelled} cancelled_receipt={cancelled_receipt} empty={empty} malformed={malformed} draft={draft} cue_restored={cue_restored} stale={stale} single_panel={single_panel} ordinary_outside={ordinary_outside} unrelated_dismissed={unrelated_dismissed} explorer_kept={explorer_kept} foreground_stale={foreground_stale} panel_object={panel_object}"
-        ));
-        launcher && inactive && manual && opted_in && cancelled && cancelled_receipt
-            && empty && malformed && draft && cue_restored && stale && single_panel
-            && ordinary_outside && unrelated_dismissed && explorer_kept && foreground_stale && panel_object
+        Self::record_smoke(format_args!("selection-only native drop: pick_rejects={pick_rejects}"));
+        launcher && pick_rejects
     }
+
     fn send_pick_mouse_fixture(&mut self, message: u32, point: (i32, i32), tick: u32) {
         let mut mouse: MSG = unsafe { std::mem::zeroed() };
         mouse.hwnd = self.list;
@@ -7112,7 +6561,7 @@ impl App {
             .map_or((120, 120), |w| (w.left + 120, w.top + 120));
         self.log.clear();
         let launches_before = self.url_smoke_launches;
-        self.finish_capture(Ok(None), files_a, Some(anchor), 0, None);
+        self.finish_capture(Ok(None), files_a, Some(anchor), vec![ShellItemKind::File], None);
         self.pump_paste_test(100, |_| true);
         let items_a = self.items.clone();
         let row0_is_files = items_a.first().is_some_and(|(_, a)| {
@@ -7130,11 +6579,11 @@ impl App {
         let request_b = 9001u64;
         self.selection_read = Some(SelectionRead {
             request: request_b,
-            origin: origin_a,
+            origin: origin_a, focused: native::focused_window(fg_a) as usize,
             passive: false,
             cancel: Arc::new(AtomicBool::new(false)),
         });
-        self.bridge.send(Worker::SelectedObject(request_b, Some(anchor), Box::new(files_b), 0));
+        self.bridge.send(Worker::SelectedObject(request_b, Some(anchor), Box::new(files_b), vec![ShellItemKind::File]));
         self.workers();
         self.dispatch_native_message(&drain_msg);
         let same_rows = self.items.len() == items_a.len()
@@ -7251,48 +6700,106 @@ impl App {
         let _ = std::fs::remove_dir_all(root);
         done
     }
-    fn exercise_translation_completion(&mut self) -> bool {
-        const TEXT: &str = "A synthetic English sentence for the test.";
-        let auto_translate = self.settings.auto_translate;
-        self.settings.auto_translate = false;
-        self.capture_done(Ok(TEXT.into()));
+    fn exercise_selection_translation(&mut self) -> bool {
+        fn click(app: &mut App, button: HWND) {
+            send(button, BM_CLICK, 0, 0);
+            let wake = MSG { hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } };
+            app.dispatch_native_message(&wake);
+        }
 
-        let mut wake: MSG = unsafe { std::mem::zeroed() };
-        wake.hwnd = self.h;
-        wake.message = WM_NULL;
-        self.dispatch_native_message(&wake);
-        let result = (|| -> Option<bool> {
-            let permit = || INPUT_EPOCH.with(|epoch| epoch.automatic_translation(true, TEXT, "zh-CN"));
-            let complete = |app: &mut Self, id, error: &str| {
-                app.bridge.send(Worker::Done(id, Err(error.into())));
-                unsafe { SendMessageW(app.h, WORK_MSG, 0, 0); }
-                app.dispatch_native_message(&wake);
-            };
-            let (old, _) = self.begin(Job::Translation, TEXT.into(), permit()).ok()?;
-            self.translation = "译文：\n".into();
-            unsafe { SendMessageW(self.h, WM_ACTIVATEAPP, 0, 0); }
-            complete(self, old, "本次发送已取消。");
-            let stale_silent = self.translation.is_empty() && self.busy.is_none();
+        fn copies_reply(app: &mut App, expected: &str) -> bool {
+            if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+                || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+                || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+            {
+                return app.export_text() == Some(expected);
+            }
+            let old = host_clipboard::launcher_clipboard_sequence();
+            click(app, app.buttons[1]);
+            let current = host_clipboard::launcher_clipboard_sequence();
+            current != old && matches!(
+                host_clipboard::read_launcher_clipboard(current, true),
+                Some(LauncherClipboard::Text(units)) if units == lines(expected).encode_utf16().collect::<Vec<_>>()
+            )
+        }
 
-            let (current, _) = self.begin(Job::Translation, TEXT.into(), permit()).ok()?;
-            self.translation = "译文：\n".into();
-            unsafe { SendMessageW(self.h, WM_HOTKEY, u16::MAX as usize, 0); }
-            complete(self, current, "合成模型错误。");
-            let genuine_visible = self.translation.contains("翻译未完成：合成模型错误。");
+        const SCRIPT: &str = "先前的合成脚本输出";
+        const PARTIAL: &str = "已收到的片段";
+        let saved_settings = self.settings.clone();
+        let saved_registry = std::mem::take(&mut self.registry);
+        let (provider, worker) = match smoke::translation_loopback() {
+            Ok(fixture) => fixture,
+            Err(_) => { self.registry = saved_registry; return false; }
+        };
+        let saved_log = std::mem::replace(&mut self.log, SCRIPT.into());
+        let saved_output = std::mem::take(&mut self.translation_output);
+        self.settings.translation_provider = provider.id.clone();
+        self.settings.providers.push(provider);
+        self.settings.auto_translate = true;
+        let root = std::env::temp_dir().join("QingDock-CI-Empty");
+        self.registry = Registry::load(&self.settings, &root, &root);
+        self.capture_done(Ok(smoke::QUESTION.into()));
+        let dormant = self.busy.is_none() && worker.awaiting_first_request()
+            && unsafe { IsWindowVisible(self.text) == 0 };
+        let row = self.items.iter().position(|(_, action)|
+            matches!(action, Action::Registered(hit) if matches!(hit.run, Run::Translation)));
+        let opened = row.is_some_and(|row| {
+            self.select_row(row);
+            self.exercise_key(VK_RETURN, self.list, false) && self.view == View::Translation
+        });
+        let completed = opened && self.pump_test_reply();
+        let served = worker.finish(completed).state == "served";
+        let script_preserved = completed && self.event(Event::Command(NAV_LOG, 0)).is_ok()
+            && get(self.title) == "快捷指令输出" && get(self.text) == SCRIPT;
+        let completed_reopened = self.event(Event::Command(NAV_TRANSLATION, 0)).is_ok()
+            && self.view == View::Translation && get(self.title) == "翻译结果"
+            && get(self.text) == lines(smoke::FIRST) && !self.can_cancel_in_view();
+        let completed_copy = completed_reopened && copies_reply(self, smoke::FIRST);
 
-            let (manual, stop) = self.begin(Job::Translation, TEXT.into(), None).ok()?;
-            self.translation = "译文：\n".into();
-            unsafe { SendMessageW(self.h, WM_COMMAND, CANCEL as usize, 0); }
-            complete(self, manual, "已取消；保留已收到的文本。");
-            let manual_visible = stop.load(Ordering::Relaxed) && self.translation.contains("翻译未完成：已取消");
-            Self::record_smoke(format_args!(
-                "translation completion: stale_silent={stale_silent} genuine_error_after_unbound_hotkey={genuine_visible} manual_cancel={manual_visible}"
-            ));
-            Some(stale_silent && genuine_visible && manual_visible)
-        })().unwrap_or(false);
-        self.settings.auto_translate = auto_translate;
+        // Use actual button dispatch for cancellation and a synthetic worker
+        // receipt, so timing never determines how much of the answer arrived.
+        let mut old_translation = None;
+        let cancelled = self.begin(Job::Translation, String::new(), None).ok().is_some_and(|(id, stop)| {
+            old_translation = Some(id);
+            self.translation_output = TranslationOutput { text: String::new(), status: "处理中".into() };
+            self.switch(View::Translation);
+            self.bridge.send(Worker::Chunk(id, PARTIAL.into()));
+            self.workers();
+            click(self, self.buttons[3]);
+            self.bridge.send(Worker::Done(id, Err("已取消".into())));
+            self.workers();
+            stop.load(Ordering::Relaxed) && self.busy.is_none()
+                && self.event(Event::Command(NAV_LOG, 0)).is_ok()
+                && get(self.text) == SCRIPT
+                && self.event(Event::Command(NAV_TRANSLATION, 0)).is_ok()
+                && get(self.title) == "翻译结果" && get(self.status).contains("已取消")
+                && get(self.text) == PARTIAL
+        });
+        let cancelled_copy = cancelled && copies_reply(self, PARTIAL);
+
+        // Deliver an old translation's late messages while a new script runs.
+        // Also complete that script while the retained translation is visible.
+        let isolated = old_translation.is_some_and(|old| {
+            if self.begin(Job::Script, String::new(), None).ok().is_none() { return false; }
+            let script_id = self.next;
+            self.bridge.send(Worker::Chunk(old, "过时译文".into()));
+            self.bridge.send(Worker::Done(old, Ok("过时译文".into())));
+            self.bridge.send(Worker::Done(script_id, Ok("新脚本输出".into())));
+            self.workers();
+            let remained = self.view == View::Translation && get(self.title) == "翻译结果"
+                && get(self.text) == PARTIAL && self.translation_output.status.contains("已取消");
+            remained && self.event(Event::Command(NAV_LOG, 0)).is_ok()
+                && get(self.title) == "快捷指令输出" && get(self.text) == "新脚本输出"
+        });
         self.switch(View::Home);
-        result
+        self.log = saved_log;
+        self.translation_output = saved_output;
+        self.settings = saved_settings;
+        self.registry = saved_registry;
+        Self::record_smoke(format_args!(
+            "selection translation: idle={dormant} opened={opened} completed={completed} loopback_served={served} script_preserved={script_preserved} completed_reopened={completed_reopened} completed_copy={completed_copy} cancelled={cancelled} cancelled_copy={cancelled_copy} separate_results={isolated}"
+        ));
+        dormant && completed && served && script_preserved && completed_copy && cancelled_copy && isolated
     }
 
     fn exercise_url_launch(&mut self, invalidate: bool) -> bool {
@@ -7498,7 +7005,7 @@ impl App {
             };
             self.capture_done(Ok(URL.into()));
             let panel = check(self, Surface::Selection) && self.pick_summary().contains("字符")
-                && self.queued_translation.is_none() && self.busy.is_none();
+                && self.busy.is_none();
             self.app_history.touch(Path::new("synthetic-recent-app.lnk"));
             let panel_launch = !hosted || self.exercise_url_selection_launch();
 
@@ -7575,11 +7082,9 @@ impl App {
             if IsWindowVisible(app.nav[0]) == 0 || !inside(window, back) || cursor > back.top {
                 return false;
             }
-            let mut manual_rect = None;
             let mut copy_rect = None;
             let mut right_rect = None;
             for (hw, slot) in [
-                (app.nav[1], 0u8),
                 (app.buttons[1], 1),
                 (app.buttons[3], 2),
                 (app.buttons[5], 2),
@@ -7588,16 +7093,9 @@ impl App {
                     let Some(r) = rect_of(hw) else { return false; };
                     if !inside(window, r) || cursor > r.top || r.top != back.top { return false; }
                     match slot {
-                        0 => manual_rect = Some(r),
                         1 => copy_rect = Some(r),
                         _ => right_rect = Some(r),
                     }
-                }
-            }
-            if let Some(m) = manual_rect {
-                if back.right > m.left { return false; }
-                if let Some(r) = right_rect {
-                    if m.right > r.left { return false; }
                 }
             }
             if let Some(c) = copy_rect {
@@ -7629,7 +7127,7 @@ impl App {
             && get(self.edit).is_empty() && self.selection_input == "sample English selection"
             && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::Translation)))
             && width(self.h) < main_width
-            && unsafe { IsWindowVisible(self.edit) == 0 && IsWindowVisible(self.nav[1]) == 0 && IsWindowVisible(self.status) == 0 }
+            && unsafe { IsWindowVisible(self.edit) == 0 && IsWindowVisible(self.status) == 0 }
             && panel_geometry_ok(self);
         if let Some(path) = std::env::var_os("QINGDOCK_CI_CAPTURE") {
             let dest = std::path::Path::new(&path).with_file_name("QingDock-selection-fixture.bmp");
@@ -7735,10 +7233,9 @@ impl App {
             if long_list {
                 use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_END;
                 // Combine constrained client height and long-list final-row activation in
-                // one native fixture: populate secondary translation + status, clamp window
+                // one native fixture: populate status, clamp window
                 // height so normal 6 rows cannot fit, verify >=1 full row + operable footer,
                 // then scroll via VK_END and click the final row inside the constrained list.
-                self.translation = "示例译文第一行\n第二行".into();
                 self.status("受限高度状态提示");
                 self.update_output();
                 self.dispatch_native_message(&message);
@@ -7782,8 +7279,7 @@ impl App {
                         }
                     }
                 }
-                self.translation.clear();
-            }
+                    }
         }
         self.settings_panel = None;
         self.registry = saved_registry;
@@ -7792,128 +7288,43 @@ impl App {
         self.switch(View::Home);
         self.capture_done(Ok("汉".repeat(22_000)));
         let oversized_cjk_unavailable = get(self.title) == "未能读取选区"
-            && get(self.hint) == "输入文本超出 64 KiB"
-            && self.selection_input.is_empty()
-            && self.queued_translation.is_none()
-            && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::OpenConversation)))
-            && unsafe { IsWindowVisible(self.hint) != 0 && IsWindowVisible(self.nav[1]) != 0 };
+            && get(self.hint) == "输入文本超出 64 KiB" && self.items.is_empty();
         self.capture_done(Ok("abc\0def".into()));
         let nul_unavailable = get(self.title) == "未能读取选区"
-            && get(self.hint) == "输入文本包含无效的空字符"
-            && self.selection_input.is_empty()
-            && self.queued_translation.is_none()
-            && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::OpenConversation)))
-            && unsafe { IsWindowVisible(self.hint) != 0 && IsWindowVisible(self.nav[1]) != 0 };
-        self.capture_done(Err("没有可读选区。可手动复制并粘贴。".into()));
-        self.dispatch_native_message(&message);
-        let unavail_no_status_h = height(self.h);
-        let unavail_collapsed = unsafe { IsWindowVisible(self.status) == 0 } && panel_geometry_ok(self);
-        let error_survives_refresh = {
-            self.status("无关状态更新");
-            self.refresh_pick();
-            get(self.title) == "未能读取选区"
-                && get(self.hint) == "没有可读选区"
-                && unsafe { IsWindowVisible(self.hint) != 0 && IsWindowVisible(self.status) != 0 }
-                && height(self.h) > unavail_no_status_h
-                && unavail_collapsed
-                && panel_geometry_ok(self)
-        };
-        let visible = unsafe {
-            let mut window: RECT = std::mem::zeroed();
-            let mut back: RECT = std::mem::zeroed();
-            let mut manual: RECT = std::mem::zeroed();
-            GetWindowRect(self.h, &mut window) != 0 && GetWindowRect(self.nav[0], &mut back) != 0
-                && GetWindowRect(self.nav[1], &mut manual) != 0
-                && IsWindowVisible(self.nav[1]) != 0 && manual.left >= back.right
-                && manual.right <= window.right && manual.top >= window.top && manual.bottom <= window.bottom
-        };
-        self.settings.auto_translate = true;
-        let keyboard_ctrl_i = unsafe {
-            SetFocus(self.list);
+            && get(self.hint) == "输入文本包含无效的空字符" && self.items.is_empty();
+        self.capture_done(Err("没有可读选区。".into()));
+        self.status("无关状态更新");
+        self.refresh_pick();
+        let error_survives_refresh = get(self.title) == "未能读取选区"
+            && get(self.hint) == "没有可读选区"
+            && self.items.is_empty() && panel_geometry_ok(self);
+        self.capture_done(Ok(String::new()));
+        let retired_input = unsafe {
             let mut saved = [0u8; 256];
-            let has_state = GetKeyboardState(saved.as_mut_ptr()) != 0;
-            let mut ctrl_down = saved;
-            ctrl_down[VK_CONTROL as usize] = 0x80;
-            ctrl_down[VK_SHIFT as usize] = 0;
-            ctrl_down[VK_MENU as usize] = 0;
-            let armed = has_state && GetFocus() == self.list && SetKeyboardState(ctrl_down.as_ptr()) != 0;
-            if armed {
-                let mut key_msg: MSG = std::mem::zeroed();
-                key_msg.hwnd = self.list;
-                key_msg.message = WM_KEYDOWN;
-                key_msg.wParam = b'I' as usize;
-                self.dispatch_native_message(&key_msg);
-            }
-            if has_state {
-                SetKeyboardState(saved.as_ptr());
-            }
-            armed && self.panel_input_visible && get(self.title) == "手动输入" && get(self.edit).is_empty()
-                && IsWindowVisible(self.edit) != 0 && IsWindowVisible(self.nav[1]) == 0
-                    && IsWindowVisible(self.panel_drop_button) != 0 && get(self.panel_drop_button) == "接收拖放"
-                    && !self.panel_drop_mode.is_armed() && GetFocus() == self.edit
+            if GetKeyboardState(saved.as_mut_ptr()) == 0 { return false; }
+            let mut ctrl = saved;
+            ctrl[VK_CONTROL as usize] = 0x80;
+            if SetKeyboardState(ctrl.as_ptr()) == 0 { return false; }
+            let key = MSG { hwnd: self.list, message: WM_KEYDOWN, wParam: b'I' as usize, ..std::mem::zeroed() };
+            self.dispatch_native_message(&key);
+            SetKeyboardState(saved.as_ptr());
+            // Retired native command IDs must remain inert, including queued messages.
+            SendMessageW(self.h, WM_COMMAND, 127, 0);
+            SendMessageW(self.h, WM_COMMAND, 133, 0);
+            SendMessageW(self.edit, WM_PASTE, 0, 0);
+            self.dispatch_native_message(&message);
+            IsWindowVisible(self.edit) == 0 && IsWindowVisible(self.text) == 0
+                && self.view == View::Pick && self.selection_input.is_empty()
+                && self.selection_object.kind() == InputKind::None && !self.paste_busy
+                && self.busy.is_none() && !self.items.is_empty()
         };
-        self.capture_done(Err("没有可读选区。可手动复制并粘贴。".into()));
-        let keyboard_enter = unsafe {
-            SetFocus(self.nav[1]);
-            let focused = GetFocus() == self.nav[1];
-            if focused {
-                let mut key_msg: MSG = std::mem::zeroed();
-                key_msg.hwnd = self.nav[1];
-                key_msg.message = WM_KEYDOWN;
-                key_msg.wParam = VK_RETURN as usize;
-                self.dispatch_native_message(&key_msg);
-            }
-            focused && self.panel_input_visible && get(self.title) == "手动输入" && get(self.edit).is_empty()
-                && IsWindowVisible(self.edit) != 0 && IsWindowVisible(self.nav[1]) == 0
-                    && IsWindowVisible(self.panel_drop_button) != 0 && get(self.panel_drop_button) == "接收拖放"
-                    && !self.panel_drop_mode.is_armed() && GetFocus() == self.edit
+        self.dismiss();
+        let stale_command_ignored = {
+            unsafe { SendMessageW(self.h, WM_COMMAND, DO as usize, 0); }
+            self.dispatch_native_message(&message);
+            self.view == View::Pick && self.busy.is_none()
+                && unsafe { IsWindowVisible(self.h) == 0 }
         };
-        self.capture_done(Err("没有可读选区。可手动复制并粘贴。".into()));
-        send(self.nav[1], BM_CLICK, 0, 0);
-        self.dispatch_native_message(&message);
-        let manual_opens = self.panel_input_visible && get(self.edit).is_empty() && unsafe {
-            IsWindowVisible(self.edit) != 0 && IsWindowVisible(self.nav[1]) == 0
-                    && IsWindowVisible(self.panel_drop_button) != 0 && get(self.panel_drop_button) == "接收拖放"
-                    && !self.panel_drop_mode.is_armed() && GetFocus() == self.edit
-        };
-        send(self.edit, EM_REPLACESEL, 1, wide("sample typed text").as_ptr() as isize);
-        self.dispatch_native_message(&message);
-        let manual_actions = self.selection_input == "sample typed text"
-            && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::Translation)))
-            && self.queued_translation.is_none() && self.busy.is_none()
-            && unsafe { IsWindowVisible(self.status) != 0 }
-            && panel_geometry_ok(self);
-        if let Some(path) = std::env::var_os("QINGDOCK_CI_CAPTURE") {
-            let dest = std::path::Path::new(&path).with_file_name("QingDock-manual-input-fixture.bmp");
-            let _ = launcher_theme::capture_fixture(self.h, &dest);
-        }
-        // Native 150-DIP small-client check (same DIP ratio as 225px @ 150% DPI):
-        // with manual edit + translation + list + status active, clamping window height
-        // must collapse secondary translation/status before crushing list below 1 full row,
-        // keeping editor, >=1 full action row, and all operable footer buttons inside client.
-        self.translation = "示例译文第一行\n第二行\n第三行".into();
-        self.update_output();
-        self.dispatch_native_message(&message);
-        let full_h = height(self.h);
-        let row_px = (selection_panel::PANEL_ROW_HEIGHT_DIP * dpi / 96).max(1);
-        let cramped_h = (150 * dpi / 96 + 2)
-            .min(full_h.saturating_sub(40))
-            .max(selection_panel::PANEL_MIN_HEIGHT_DIP * dpi / 96);
-        unsafe {
-            SetWindowPos(self.h, null_mut(), 0, 0, width(self.h), cramped_h,
-                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE);
-        }
-        self.dispatch_native_message(&message);
-        self.layout();
-        let small_client_ok = height(self.h) < full_h
-            && height(self.list) >= row_px
-            && unsafe {
-                IsWindowVisible(self.edit) != 0 && IsWindowVisible(self.list) != 0
-                    && IsWindowVisible(self.text) == 0 && IsWindowVisible(self.status) == 0
-            }
-            && panel_geometry_ok(self);
-        self.translation.clear();
-        self.settings.auto_translate = false;
         self.switch(View::Home);
         self.dispatch_native_message(&message);
         let non_pick_style_clean = unsafe {
@@ -7925,9 +7336,13 @@ impl App {
         let original_frame = original.is_some() && frame(self.h) == original;
         let original_display = !original_monitor.is_null()
             && unsafe { MonitorFromWindow(self.h, MONITOR_DEFAULTTONEAREST) } == original_monitor;
-        Self::record_smoke(format_args!("compact panel: selected={selected}, empty={empty}, object={object_panel}, no_match={no_match}, long_list={long_list}, long_list_last_executes={long_list_last_executes}, small_client={small_client_ok}, non_pick_style_clean={non_pick_style_clean}, empty_back_visible={empty_back_visible}, restored={restored}, original_frame={original_frame}, original_display={original_display}"));
-        Self::record_smoke(format_args!("manual panel input: visible={visible}, oversized_cjk={oversized_cjk_unavailable}, nul={nul_unavailable}, ctrl_i={keyboard_ctrl_i}, enter={keyboard_enter}, opens={manual_opens}, actions_without_auto_translation={manual_actions}"));
-        selected && empty && object_panel && no_match && long_list && long_list_last_executes && small_client_ok && non_pick_style_clean && empty_back_visible && visible && oversized_cjk_unavailable && nul_unavailable && error_survives_refresh && keyboard_ctrl_i && keyboard_enter && manual_opens && manual_actions && restored && original_frame && original_display
+        Self::record_smoke(format_args!("compact panel: selected={selected}, empty={empty}, object={object_panel}, no_match={no_match}, long_list={long_list}, long_list_last_executes={long_list_last_executes}, non_pick_style_clean={non_pick_style_clean}, empty_back_visible={empty_back_visible}, restored={restored}, original_frame={original_frame}, original_display={original_display}"));
+        Self::record_smoke(format_args!(
+            "selection-only states: oversized={oversized_cjk_unavailable} nul={nul_unavailable} unavailable={error_survives_refresh} retired_input={retired_input} stale_command={stale_command_ignored}"
+        ));
+        selected && empty && object_panel && no_match && long_list && long_list_last_executes
+            && non_pick_style_clean && empty_back_visible && oversized_cjk_unavailable
+            && nul_unavailable && error_survives_refresh && retired_input && stale_command_ignored && restored && original_frame && original_display
     }
 
     fn pump_mouse_fixture(&mut self, timeout_ms: u32) -> bool {
@@ -7974,7 +7389,7 @@ impl App {
             let ok = GetForegroundWindow() == source && mouse::smoke_hold(self.h, source).is_ok_and(|_hold| {
                 self.pump_paste_test(2500, |app| app.side_test_until.is_none())
                     && self.side_test_notice == Some(SIDE_TEST_RECEIVED)
-                    && self.view == View::Settings && self.selection_read.is_none() && self.queued_translation.is_none()
+                    && self.view == View::Settings && self.selection_read.is_none()
             });
             ok && GetForegroundWindow() == source && GetClipboardSequenceNumber() == before
         };
@@ -8097,8 +7512,6 @@ impl App {
                         let expected = selection_panel::compute_layout(PanelLayoutInput {
                             dpi: target_dpi,
                             item_count: self.items.len(),
-                            has_manual_edit: false,
-                            has_translation: false,
                             has_hint: self.items.is_empty(),
                             has_status: false,
                         }, None);
@@ -8131,8 +7544,6 @@ impl App {
                             let expected = selection_panel::compute_layout(PanelLayoutInput {
                                 dpi: target_dpi,
                                 item_count: self.items.len(),
-                                has_manual_edit: false,
-                                has_translation: false,
                                 has_hint: self.items.is_empty(),
                                 has_status: false,
                             }, None);
@@ -8211,9 +7622,18 @@ impl App {
                     self.dismiss();
                     self.switch(View::Home);
                     let keyboard_focus = foreground(a, a_edit, true) && {
-                        self.capture();
-                        self.pump_mouse_fixture(2500) && !self.pick_is_passive()
-                            && self.selection_input == TEXT && GetForegroundWindow() == self.h
+                        // Post the registered Win32 binding to the real owner.
+                        // No keystrokes leave the owned fixture windows.
+                        let temporary = self.hotkeys.empty();
+                        if temporary {
+                            self.hotkeys.initial(self.h, [(0x4007, 0x86), (0x4007, 0x87)]);
+                        }
+                        let received = self.hotkeys.fixture_message(1).is_some_and(|(id, packed)|
+                            PostMessageW(self.h, WM_HOTKEY, id, packed) != 0
+                                && self.pump_mouse_fixture(2500) && !self.pick_is_passive()
+                                && self.selection_input == TEXT && GetForegroundWindow() == self.h);
+                        if temporary { self.hotkeys.clear(self.h); }
+                        received
                     };
                     let keyboard_returns = keyboard_focus && {
                         self.dismiss_and_return();
@@ -8221,14 +7641,11 @@ impl App {
                     };
                     self.dismiss();
                     self.switch(View::Home);
-                    let manual_focus = foreground(b, b_edit, false)
-                        && mouse::smoke_hold(self.h, b).is_ok_and(|_hold| self.pump_mouse_fixture(2500))
-                        && self.pick_is_passive() && IsWindowVisible(self.nav[1]) != 0 && {
-                            send(self.h, WM_COMMAND, NAV_PICK_INPUT as usize, self.nav[1] as LPARAM);
-                            self.pump_paste_test(400, |app| app.panel_input_visible)
-                                && !self.pick_is_passive() && GetForegroundWindow() == self.h
-                                && GetFocus() == self.edit && get(self.edit).is_empty()
-                        };
+                    let empty_passive = foreground(b, b_edit, false) && mouse::smoke_hold(self.h, b).is_ok_and(|_hold| {
+                        self.pump_mouse_fixture(2500) && self.pick_is_passive()
+                            && self.selection_input.is_empty() && IsWindowVisible(self.edit) == 0
+                            && GetForegroundWindow() == b
+                    });
                     self.dismiss();
                     self.switch(View::Home);
                     let stale = foreground(a, a_edit, true) && mouse::smoke_hold(self.h, a).is_ok_and(|_hold| {
@@ -8238,7 +7655,7 @@ impl App {
                     let late = |app: &mut Self, object| {
                         if !foreground(a, a_edit, true) { return false; }
                         let Some(origin) = PickOrigin::read(a) else { return false; };
-                        app.selection_read = Some(SelectionRead { request: 1, origin, passive: true, cancel: Arc::new(AtomicBool::new(false)) });
+                        app.selection_read = Some(SelectionRead { request: 1, origin, focused: a_edit as usize, passive: true, cancel: Arc::new(AtomicBool::new(false)) });
                         app.launcher_hotkey();
                         let reopened = app.view == View::Home && IsWindowVisible(app.h) != 0
                             && app.selection_read.as_ref().is_some_and(|pending| pending.cancel.load(Ordering::Acquire));
@@ -8246,7 +7663,7 @@ impl App {
                         let before = app.selection_input.clone();
                         let reply = if object {
                             let Ok(input) = HostInput::files([PathBuf::from(r"C:\fixture\sample.txt")].into()) else { return false; };
-                            Worker::SelectedObject(1, None, Box::new(input), 0)
+                            Worker::SelectedObject(1, None, Box::new(input), vec![ShellItemKind::File])
                         } else {
                             Worker::Selected(1, None, Ok(Some(TEXT.into())))
                         };
@@ -8254,7 +7671,7 @@ impl App {
                         app.workers();
                         let ignored = app.view == View::Home && app.selection_read.is_none()
                             && app.selection_input == before && app.pick_origin.is_none()
-                            && app.queued_translation.is_none() && GetForegroundWindow() == a;
+                            && GetForegroundWindow() == a;
                         app.dismiss();
                         reopened && returned && ignored
                     };
@@ -8268,11 +7685,11 @@ impl App {
                         "passive pick handoff: menu_restore_and_old_press_ignored={menu_restores} focus_denied_keeps_visible_status={denied_keeps_panel} menu_unrelated_drops_action={menu_drops_stale_action} open_hides_cleanly={hidden_after_launch}"
                     ));
                     Self::record_smoke(format_args!(
-                        "side-button native pump: sourceA={a_focused} sourceB={b_focused} selected={selected} at_trigger={anchored} edge_anchored={edge_anchored} empty={empty} stale_rejected={stale} escape_returns={dismiss_returns} main_reopens_home={launcher_home} no_focus_steal={no_steal} keyboard_focus={keyboard_focus} keyboard_returns={keyboard_returns} explicit_manual_focus={manual_focus} busy_safe_fallback={busy_safe_fallback}"
+                        "side-button native pump: sourceA={a_focused} sourceB={b_focused} selected={selected} at_trigger={anchored} edge_anchored={edge_anchored} empty={empty} stale_rejected={stale} escape_returns={dismiss_returns} main_reopens_home={launcher_home} no_focus_steal={no_steal} keyboard_focus={keyboard_focus} keyboard_returns={keyboard_returns} empty_passive={empty_passive} busy_safe_fallback={busy_safe_fallback}"
                     ));
                     DestroyWindow(b);
                     selected && anchored && edge_anchored && empty && stale && dismiss_returns && launcher_home && no_steal
-                        && keyboard_returns && manual_focus && busy_safe_fallback && gesture_only
+                        && keyboard_returns && empty_passive && busy_safe_fallback && gesture_only
                         && late_text && late_files && outside_click && denied_keeps_panel
                         && menu_drops_stale_action && hidden_after_launch
                 } else {
@@ -8438,33 +7855,7 @@ impl App {
                 return Err("original click or dismissal missing");
             }
 
-            if !focus_source(self, false) { return Err("source edit did not regain focus with an empty selection"); }
-            let hold = mouse::smoke_hold_at(self.h, source, Some((bounds.right + 26, bounds.top)))?;
-            let visible = self.pump_mouse_fixture(2200);
-            drop(hold);
-            let manual = self.nav[1];
-            if !visible || !self.pick_is_passive() || !self.selection_input.is_empty()
-                || self.selection_error.is_some() || self.panel_input_visible
-                || request(source, WM_APP + 3, 0) != Some(1)
-                || unsafe { IsWindowVisible(manual) == 0 || GetWindowRect(manual, &mut bounds) == 0 }
-            {
-                return Err("empty passive panel or its manual input button unavailable");
-            }
-            let click = POINT { x: (bounds.left + bounds.right) / 2, y: (bounds.top + bounds.bottom) / 2 };
-            click_owned_button(source, manual, click)?;
-            let focused = self.pump_paste_test(700, |app| app.view == View::Pick && app.panel_input_visible
-                && unsafe { GetForegroundWindow() == app.h && GetFocus() == app.edit });
-            let blank = focused && get(self.edit).is_empty();
-            let promoted = !self.pick_is_passive() && self.panel_fallback_source == 0;
-            self.dismiss_and_return();
-            let closed_cleanly = self.pick_exit_is_clean();
-            let source_clicks_unchanged = request(source, WM_APP + 2, 0)
-                .is_some_and(|counts| counts as u16 == 1);
-            Self::record_smoke(format_args!(
-                "mouse in-panel click: cross_process=true source_no_selection=true manual_focused={focused} edit_blank={blank} watch_disarmed={promoted} exit_clean={closed_cleanly} outside_exit_clean={clean} source_clicks_unchanged={source_clicks_unchanged}"
-            ));
-            if blank && promoted && closed_cleanly && source_clicks_unchanged { Ok(()) }
-            else { Err("manual input focus, blank editor or passive cleanup missing") }
+            Ok(())
         })();
         if let Err(reason) = result {
             Self::record_smoke(format_args!("mouse outside-click: {reason}"));
@@ -8567,65 +7958,9 @@ impl App {
         responsive && asked_owner && escaped && rejected && first_clean && started && completed && replaced && undo && next_clean
     }
 
-    fn exercise_panel_object_paste(&mut self) -> bool {
-        use crate::slow_clipboard_fixture;
+    fn exercise_panel_execution(&mut self) -> bool {
+        if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none() { return true; }
         use serde_json::json;
-
-        if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
-            || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
-            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
-        {
-            return true;
-        }
-
-        fn manual(app: &mut App) {
-            app.capture_done(Ok(String::new()));
-            app.open_manual_input();
-        }
-
-        fn dib_fixture() -> Vec<u8> {
-            let mut image = vec![0; 40 + 5 * 4 * 4];
-            image[..4].copy_from_slice(&40u32.to_le_bytes());
-            image[4..8].copy_from_slice(&5i32.to_le_bytes());
-            image[8..12].copy_from_slice(&4i32.to_le_bytes());
-            image[12..14].copy_from_slice(&1u16.to_le_bytes());
-            image[14..16].copy_from_slice(&32u16.to_le_bytes());
-            image
-        }
-
-        fn ctrl_v(app: &mut App) -> bool {
-            unsafe {
-                let mut saved = [0u8; 256];
-                if GetKeyboardState(saved.as_mut_ptr()) == 0 { return false; }
-                let mut modified = saved;
-                modified[VK_CONTROL as usize] = 0x80;
-                modified[VK_SHIFT as usize] = 0;
-                modified[VK_MENU as usize] = 0;
-                if SetKeyboardState(modified.as_ptr()) == 0 { return false; }
-                let message = MSG { hwnd: app.edit, message: WM_KEYDOWN, wParam: b'V' as usize,
-                    ..std::mem::zeroed() };
-                app.dispatch_native_message(&message);
-                SetKeyboardState(saved.as_ptr()) != 0
-            }
-        }
-
-        fn files_fixture(paths: &[&str]) -> Vec<u8> {
-            let mut data = vec![0; 20];
-            data[..4].copy_from_slice(&20u32.to_le_bytes());
-            data[16..20].copy_from_slice(&1u32.to_le_bytes());
-            for path in paths {
-                data.extend(path.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
-            }
-            data.extend([0, 0]);
-            data
-        }
-
-        fn paste(app: &mut App, fixture: &mut slow_clipboard_fixture::Fixture) -> bool {
-            if !app.wait_paste_owner(fixture) { return false; }
-            send(app.edit, WM_PASTE, 0, 0);
-            app.pump_paste_test(800, |app| app.paste_busy)
-        }
-
         fn reply(app: &mut App, choice: i32, invalidate: bool) -> Option<bool> {
             OWNED_ACTION_SMOKE.set(Some(OwnedActionSmokeDialog { title: "example.panel-paste", choice, invalidate, replied: false }));
             let timer = unsafe { SetTimer(app.h, OWNED_ACTION_SMOKE_TIMER, 20, Some(answer_owned_smoke_dialog)) };
@@ -8635,178 +7970,59 @@ impl App {
             answered.then_some(accepted)
         }
 
-        fn probe(app: &mut App, report: &Path, expected: serde_json::Value) -> bool {
-            let Some(row) = app.items.iter().position(|(_, action)|
-                matches!(action, Action::Registered(m) if m.id == "example.panel-paste/probe"))
-            else { return false; };
-            app.select_row(row);
-            if report.exists() || reply(app, IDOK, false) != Some(true)
-                || !app.pump_paste_test(2200, |app| app.busy.is_none())
-            {
-                return false;
-            }
-            let received = std::fs::read(report).ok()
-                .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok());
-            let _ = std::fs::remove_file(report);
-            received == Some(expected)
-        }
-
-        let root = std::env::temp_dir().join(format!("QingDock-PanelPasteSmoke-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("QingDock-SelectionSmoke-{}", std::process::id()));
         if std::fs::create_dir(&root).is_err() { return false; }
         let config = std::mem::replace(&mut self.config, root.join("config.json"));
         let exe = std::mem::replace(&mut self.exe, root.clone());
         let registry = std::mem::take(&mut self.registry);
-        let auto_translate = self.settings.auto_translate;
-        self.settings.auto_translate = false;
-
         let result = (|| -> Option<bool> {
             let folder = root.join("plugins/panel-paste");
             std::fs::create_dir_all(&folder).ok()?;
             std::fs::copy(exe.join("examples/panel-input-probe.exe"), folder.join("probe.exe")).ok()?;
             std::fs::write(folder.join("plugin.json"), r#"{
-                "ApiVersion":1,"Id":"example.panel-paste","Name":"Clipboard fixture","Version":"1",
-                "Actions":[{"Id":"probe","Title":"Object probe","Surfaces":["Launcher","Selection"],
-                    "Match":[{"Kind":"Image"},{"Kind":"Files"}],"Run":{"Kind":"Process","Path":"probe.exe"}}]
+                "ApiVersion":1,"Id":"example.panel-paste","Name":"Selection fixture","Version":"1",
+                "Actions":[{"Id":"probe","Title":"Object probe","Surfaces":["Selection"],
+                    "Match":[{"Kind":"Files"}],"Run":{"Kind":"Process","Path":"probe.exe"}}]
             }"#).ok()?;
             native::save_plugin_state(&root, r#"{"example.panel-paste":true}"#).ok()?;
             self.refresh_registry();
             let report = folder.join("received.json");
-
-            manual(self);
-            let shortcut_shown = get(self.status).contains("Ctrl+V");
-            let mut text = slow_clipboard_fixture::start("文字 🦊").ok()??;
-            if !self.wait_paste_owner(&mut text) { return None; }
-            text.release();
-            set(self.edit, "a旧b");
-            send(self.edit, EM_SETSEL, 1, 2);
-            send(self.edit, WM_PASTE, 0, 0);
-            let replaced = get(self.edit) == "a文字 🦊b" && !self.paste_busy;
-            send(self.edit, WM_UNDO, 0, 0);
-            let text_kept_native = replaced && get(self.edit) == "a旧b" && text.finish();
-
-            let mut image = slow_clipboard_fixture::start_data(8, dib_fixture()).ok()??;
-            self.capture_done(Ok(String::new()));
-            if !self.wait_paste_owner(&mut image) { return None; }
-            send(self.edit, WM_PASTE, 0, 0);
-            self.pump_paste_test(25, |_| false);
-            let ordinary_panel_idle = !self.paste_busy && !image.requested()
-                && self.selection_object.kind() == InputKind::None;
-            self.open_manual_input();
-            let image_started = paste(self, &mut image);
-            image.release();
-            let image_ready = image_started && self.pump_paste_test(1500, |p| !p.paste_busy)
-                && get(self.title) == "已选中图片 · 5 × 4" && !self.panel_input_visible && image.finish();
-
-            let row = self.items.iter().position(|(_, action)|
-                matches!(action, Action::Registered(m) if m.id == "example.panel-paste/probe"))?;
-            self.select_row(row);
-            let cancelled = reply(self, IDCANCEL, false) == Some(true)
-                && self.busy.is_none() && !report.exists();
-            let stale_consent = reply(self, IDOK, true) == Some(false)
-                && self.busy.is_none() && !report.exists();
-            let image_received = probe(self, &report, json!({
-                "ApiVersion":1,"Action":"probe","Surface":"Selection","Text":"",
-                "Input":{"Kind":"Image","Width":5,"Height":4,"Format":"Dib"}
-            }));
-
-            // Exercise Ctrl+V separately from the native WM_PASTE DIB case.
-            let png_format = unsafe {
-                windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(wide("PNG").as_ptr())
+            let paths = [r"C:\QingDock-fixture\资料 一.txt", r"C:\QingDock-fixture\带点目录.png"];
+            let files = HostInput::files(paths.map(PathBuf::from).into()).ok()?;
+            let summon = |app: &mut Self| -> Option<()> {
+                app.finish_capture(Ok(None), files.clone(), None,
+                    vec![ShellItemKind::File, ShellItemKind::Folder], None);
+                let row = app.items.iter().position(|(_, action)|
+                    matches!(action, Action::Registered(hit) if hit.id == "example.panel-paste/probe"))?;
+                app.select_row(row);
+                let message = MSG { hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } };
+                app.dispatch_native_message(&message);
+                Some(())
             };
-            let png = vec![
-                0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
-                0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03,
-                0x08, 0x02, 0x00, 0x00, 0x00, 0x36, 0x88, 0x49, 0xd6, 0x00, 0x00, 0x00,
-                0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60, 0xc0, 0x02, 0x00,
-                0x00, 0x15, 0x00, 0x01, 0xaa, 0x65, 0x97, 0xc4, 0x00, 0x00, 0x00, 0x00,
-                0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
-            ];
-            manual(self);
-            let mut png_owner = slow_clipboard_fixture::start_data(png_format, png).ok()??;
-            if !self.wait_paste_owner(&mut png_owner) { return None; }
-            let png_started = ctrl_v(self) && self.paste_busy;
-            png_owner.release();
-            let png_ready = png_started && self.pump_paste_test(1500, |p| !p.paste_busy)
-                && get(self.title) == "已选中图片 · 2 × 3" && png_owner.finish();
-            let png_received = probe(self, &report, json!({
-                "ApiVersion":1,"Action":"probe","Surface":"Selection","Text":"",
-                "Input":{"Kind":"Image","Width":2,"Height":3,"Format":"Png"}
-            }));
-
-            let paths = [r"C:\QingDock-fixture\资料 一.txt", r"\\qingdock-fixture.invalid\share\图片目录"];
-            manual(self);
-            let mut files = slow_clipboard_fixture::start_data(15, files_fixture(&paths)).ok()??;
-            let files_started = paste(self, &mut files);
-            files.release();
-            let files_ready = files_started && self.pump_paste_test(1500, |p| !p.paste_busy)
-                && get(self.title) == "已接收 2 项" && get(self.edit).is_empty()
-                && files.finish();
-            let files_received = probe(self, &report, json!({
-                "ApiVersion":1,"Action":"probe","Surface":"Selection","Text":"",
-                "Input":{"Kind":"FileList","Paths":paths}
-            }));
-
-            let mut stale = [false; 6];
-            for (case, ignored) in stale.iter_mut().enumerate() {
-                manual(self);
-                set(self.edit, "原有输入");
-                send(self.edit, EM_SETSEL, 0, 0);
-                let mut fixture = slow_clipboard_fixture::start_data(8, dib_fixture()).ok()??;
-                let started = paste(self, &mut fixture) && get(self.status) == CLIPBOARD_READING;
-                let mut expected_input = "原有输入";
-                let mut expected_status = PANEL_MANUAL_PASTE_HINT;
-                match case {
-                    0 => {
-                        expected_input = "继续输入";
-                        set(self.edit, expected_input);
-                    }
-                    1 => {
-                        send(self.edit, EM_SETSEL, 1, 3);
-                        if edit_selection(self.edit) != (1, 3) { return None; }
-                    }
-                    2 => {
-                        unsafe { SetFocus(self.more); }
-                        if unsafe { GetFocus() } != self.more { return None; }
-                    }
-                    3 => {
-                        unsafe { SetFocus(self.more); SetFocus(self.edit); }
-                        if unsafe { GetFocus() } != self.edit { return None; }
-                    }
-                    4 => {
-                        send(self.edit, EM_SETSEL, 2, 2);
-                        expected_status = "较新的面板提示";
-                        self.status(expected_status);
-                    }
-                    _ => {
-                        self.dismiss();
-                        self.switch(View::Home);
-                        manual(self);
-                        expected_input = "";
-                        expected_status = "新会话提示";
-                        self.status(expected_status);
-                    }
-                }
-                fixture.release();
-                *ignored = started && self.pump_paste_test(1700, |p| !p.paste_busy)
-                    && self.panel_input_visible && self.selection_object.kind() == InputKind::None
-                    && get(self.edit) == expected_input && get(self.status) == expected_status
-                    && self.busy.is_none() && !report.exists() && fixture.finish();
-            }
-
-            Self::record_smoke(format_args!(
-                "panel object paste: shortcut={shortcut_shown} native_text_undo={text_kept_native} ordinary_idle={ordinary_panel_idle} image_ready={image_ready} image_stdin={image_received} png_ctrl_v={png_ready} png_stdin={png_received} files_ready={files_ready} files_stdin={files_received} cancel_no_launch={cancelled} stale_consent_no_launch={stale_consent} stale_edit_selection_focus_focus_return_notice_session={stale:?}"
-            ));
-            Some(shortcut_shown && text_kept_native && ordinary_panel_idle && image_ready && image_received
-                && png_ready && png_received && files_ready && files_received && cancelled && stale_consent && stale.iter().all(|ok| *ok))
-        })().unwrap_or(false);
-
-        self.settings.auto_translate = auto_translate;
+            summon(self)?;
+            let cancelled = reply(self, IDCANCEL, false) == Some(true) && self.busy.is_none() && !report.exists();
+            summon(self)?;
+            let stale = reply(self, IDOK, true) == Some(false) && self.busy.is_none() && !report.exists();
+            summon(self)?;
+            native::save_plugin_state(&root, "{}").ok()?;
+            let revoked = reply(self, IDOK, false) == Some(false) && self.busy.is_none() && !report.exists();
+            native::save_plugin_state(&root, r#"{"example.panel-paste":true}"#).ok()?;
+            summon(self)?;
+            let launched = reply(self, IDOK, false) == Some(true)
+                && self.pump_paste_test(2200, |app| app.busy.is_none());
+            let received = std::fs::read(report).ok()
+                .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok());
+            let payload = received == Some(json!({"ApiVersion":1,"Action":"probe","Surface":"Selection",
+                "Text":"","Input":{"Kind":"FileList","Paths":paths}}));
+            Self::record_smoke(format_args!("selection process consent: cancel={cancelled} stale={stale} revoked={revoked} launched={launched} payload={payload}"));
+            Some(cancelled && stale && revoked && launched && payload)
+        })();
         self.config = config;
         self.exe = exe;
         self.registry = registry;
         self.switch(View::Home);
         let _ = std::fs::remove_dir_all(root);
-        result
+        result.unwrap_or(false)
     }
 
     fn exercise_native_object_copy(&mut self) -> bool {
@@ -8830,7 +8046,100 @@ impl App {
         };
         Self::record_smoke(format_args!("object copy: starts={starts}, completes={completes}, exact_path={pasted}"));
         self.switch(View::Home);
-        starts && completes && pasted
+        let stems = self.exercise_native_file_stems();
+        starts && completes && pasted && stems
+    }
+
+    // Hosted smoke only. Keep the real Win32 row hit and clipboard path while
+    // supplying deterministic Shell records associated with owned temp paths.
+    fn exercise_native_file_stems(&mut self) -> bool {
+        use windows::Win32::System::SystemServices::{SFGAO_FILESYSTEM, SFGAO_FLAGS, SFGAO_FOLDER, SFGAO_STREAM};
+        let root = std::env::temp_dir().join(format!("QingDock-StemSmoke-{}", std::process::id()));
+        if std::fs::create_dir(&root).is_err() { return false; }
+        let outcome = (|| {
+            let photo = root.join("photo.PNG");
+            let album = root.join("album.png");
+            let archive = root.join("archive.zip");
+            let second = root.join("第二张.PNG");
+            std::fs::create_dir(&album).ok()?;
+            for path in [&photo, &second] {
+                std::fs::write(path, []).ok()?;
+            }
+            let mut empty_zip = [0; 22];
+            empty_zip[..4].copy_from_slice(b"PK\x05\x06");
+            std::fs::write(&archive, empty_zip).ok()?;
+
+            let stem_row = |s: &Self| s.items.iter().position(|(_, action)|
+                matches!(action, Action::Registered(m) if m.id == plugins::COPY_FILE_STEMS));
+            let capture = |s: &mut Self, entries: &[(&Path, SFGAO_FLAGS)]| -> Option<()> {
+                let (input, kinds) = crate::host_input::shell_selection(entries.len(), |index| {
+                    let (path, flags) = entries[index];
+                    Some((path.to_path_buf(), crate::explorer_selection::filesystem_kind(flags)?))
+                }).ok()??;
+                s.finish_capture(Ok(None), input, None, kinds, None);
+                s.pump_paste_test(100, |_| true);
+                Some(())
+            };
+
+            let file = SFGAO_FILESYSTEM | SFGAO_STREAM;
+            let folder = SFGAO_FILESYSTEM | SFGAO_FOLDER;
+            let ambiguous = SFGAO_FILESYSTEM | SFGAO_FOLDER | SFGAO_STREAM;
+            let before = host_clipboard::launcher_clipboard_sequence();
+            capture(self, &[(&photo, file)])?;
+            let single = stem_row(self).is_some();
+            capture(self, &[(&album, folder)])?;
+            let folder_rejected = stem_row(self).is_none() && self.pick_summary().starts_with("已选中文件夹");
+            capture(self, &[(&archive, ambiguous)])?;
+            let zip_generic = stem_row(self).is_none() && self.pick_summary().starts_with("已选中项目")
+                && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m)
+                    if matches!(m.run, Run::CopyObject(plugins::ObjectCopy::FilePaths))))
+                && self.selection_object.as_files() == Some(std::slice::from_ref(&archive));
+            capture(self, &[(&photo, file), (&album, folder)])?;
+            let mixed_rejected = stem_row(self).is_none() && self.pick_summary().contains("1 个文件夹");
+
+            let batch = [(&second as &Path, file), (&photo as &Path, file)];
+            capture(self, &batch)?;
+            let row = self.row_bounds(stem_row(self)?)?;
+            let point = (row.left + 15, (row.top + row.bottom) / 2);
+            let candidate_pure = host_clipboard::launcher_clipboard_sequence() == before;
+            self.send_pick_mouse_fixture(WM_LBUTTONDOWN, point, 8000);
+            let pressed = self.pick_click.is_pressed();
+            capture(self, &[(&archive, ambiguous)])?;
+            self.send_pick_mouse_fixture(WM_LBUTTONUP, point, 8010);
+            let stale_click = pressed && !self.object_copy_busy
+                && host_clipboard::launcher_clipboard_sequence() == before;
+
+            // Revoke after the first authorization check and before the native
+            // clipboard commit. The former owner's value must survive.
+            let epoch = InputEpoch::default();
+            let is_current = epoch.guard();
+            let checks = Cell::new(0);
+            let denied = native::copy_if_unchanged(self.h, "stale fixture", before, || {
+                let was_current = is_current();
+                checks.set(checks.get() + 1);
+                epoch.invalidate();
+                was_current
+            }).is_err();
+            let stale_write = denied && checks.get() == 2 && host_clipboard::launcher_clipboard_sequence() == before;
+
+            capture(self, &batch)?;
+            let row = self.row_bounds(stem_row(self)?)?;
+            let point = (row.left + 15, (row.top + row.bottom) / 2);
+            self.send_pick_mouse_fixture(WM_LBUTTONDOWN, point, 9000);
+            self.send_pick_mouse_fixture(WM_LBUTTONUP, point, 9010);
+            let starts = self.object_copy_busy;
+            let completes = self.pump_paste_test(1500, |s| !s.object_copy_busy);
+            let exact_order = match host_clipboard::read_launcher_clipboard(host_clipboard::launcher_clipboard_sequence(), true) {
+                Some(LauncherClipboard::Text(units)) => units == "第二张\r\nphoto".encode_utf16().collect::<Vec<_>>(),
+                _ => false,
+            };
+            Self::record_smoke(format_args!("panel file stems: single={single}, folder_rejected={folder_rejected}, zip_generic={zip_generic}, mixed_rejected={mixed_rejected}, candidate_pure={candidate_pure}, stale_click={stale_click}, stale_write={stale_write}, starts={starts}, completes={completes}, exact_order={exact_order}"));
+            Some(single && folder_rejected && zip_generic && mixed_rejected && candidate_pure
+                && stale_click && stale_write && starts && completes && exact_order)
+        })();
+        self.switch(View::Home);
+        let _ = std::fs::remove_dir_all(root);
+        outcome.unwrap_or(false)
     }
 
     // Uses mouse input only on the isolated GitHub-hosted desktop (the caller
@@ -9638,11 +8947,11 @@ impl App {
         let panel_click = self.exercise_panel_mouse_actions();
         let plugin_management = self.exercise_plugin_management();
         let url_candidates = self.exercise_url_candidates();
-        let translation_completion = self.exercise_translation_completion();
+        let translation_completion = self.exercise_selection_translation();
         let side_button = self.exercise_side_button_selection();
         let first_outside_click = self.exercise_cross_process_outside_click();
         let async_paste = self.exercise_delayed_launcher_paste();
-        let panel_object_paste = self.exercise_panel_object_paste();
+        let panel_execution = self.exercise_panel_execution();
         let object_copy = self.exercise_native_object_copy();
         set(self.search, "rw 测试");
         self.rebuild();
@@ -9655,8 +8964,6 @@ impl App {
         self.conv.last = "原答".into();
         self.settings.auto_translate = false;
         self.capture_done(Ok("sample English sentence".into()));
-        self.translation = "译文：\n之前的话".into();
-        self.update_output();
         let preserved =
             self.conv.text == "先前回答" && self.conv.last == "原答" && self.view == View::Pick;
         self.switch(View::Answer);
@@ -9689,7 +8996,7 @@ impl App {
         let command = self.exercise_command_workflow().unwrap_or(false);
         Self::record_smoke(format_args!("legacy: ai={ai}, recovery={recovery}, transcript={transcript}, command={command}"));
         let reopen = Self::exercise_reopen_workflow();
-        navigation && launcher && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && first_outside_click && async_paste && panel_object_paste && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && command && reopen
+        navigation && launcher && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && command && reopen
     }
 }
 impl Drop for App {

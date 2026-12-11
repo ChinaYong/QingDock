@@ -181,7 +181,6 @@ fn fields(m: Mode) -> &'static [Field] {
                     field("翻译连接 ID"),
                     field("翻译目标语言"),
                     check("划词失败时允许临时复制"),
-                    check("自动翻译（远程权限保持原设置）"),
                 ]
             }
         }
@@ -1195,7 +1194,6 @@ impl Editor {
                     self.general.target_language.clone(),
                 ]);
                 self.flag(6, self.general.clipboard_fallback);
-                self.flag(7, self.general.auto_translate);
             }
             (Mode::Agents, Some(i)) => {
                 let v = &self.general.presets[i];
@@ -1309,7 +1307,6 @@ impl Editor {
                 self.general.translation_provider = provider;
                 self.general.target_language = lang;
                 self.general.clipboard_fallback = self.checked(6);
-                self.general.auto_translate = self.checked(7);
             }
             (Mode::Agents, Some(i)) => {
                 let name = self.one(0);

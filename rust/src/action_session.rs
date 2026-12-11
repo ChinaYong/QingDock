@@ -45,6 +45,13 @@ impl InputEpoch {
         self.0.fetch_add(1, Ordering::AcqRel);
     }
 
+    #[cfg(any(windows, test))]
+    pub(crate) fn guard(&self) -> impl Fn() -> bool + Send + 'static {
+        let epoch = self.0.clone();
+        let expected = self.current();
+        move || epoch.load(Ordering::Acquire) == expected
+    }
+
     pub(crate) fn automatic_translation(&self, enabled: bool, text: &str, target: &str) -> Option<TranslationPermit> {
         (enabled && crate::core::translate_text(text, target))
             .then(|| TranslationPermit(self.0.clone(), self.current()))
@@ -77,6 +84,16 @@ mod tests {
 
     const AT_CLICK: ActionStamp = ActionStamp { input: 7, catalog: 2 };
     const URL: &str = "https://example.invalid/a?x=1";
+
+    #[test]
+    fn delayed_write_guard_does_not_revive_in_a_new_input() {
+        let epoch = InputEpoch::default();
+        let old = epoch.guard();
+        assert!(old());
+        epoch.invalidate();
+        let new = epoch.guard();
+        assert!(!old() && new());
+    }
 
     #[test]
     fn launch_requires_current_input_catalog_and_one_confirmation() {
