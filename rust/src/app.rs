@@ -6581,7 +6581,13 @@ impl App {
             Self::record_smoke(format_args!(
                 "v03 reflow stage: layout={layout:?} phase={phase} home={view_home} settings={view_settings} saved_layout={settings_layout:?} results_layout={results_layout:?} native_view={native_view} target={target_preserved} row={selected_row} input={input_preserved} range={range:?} range_preserved={range_preserved} input_focus={input_focus} host_foreground={host_foreground}"
             ));
-            view_home && settings_layout == layout && results_layout == layout
+            use windows_sys::Win32::UI::Controls::{LV_VIEW_DETAILS, LV_VIEW_ICON, LV_VIEW_TILE};
+            let native_layout = match layout {
+                ResultLayout::List => native_view == LV_VIEW_DETAILS as isize,
+                ResultLayout::Grouped => native_view == LV_VIEW_TILE as isize
+                    || native_view == LV_VIEW_ICON as isize,
+            };
+            view_home && settings_layout == layout && results_layout == layout && native_layout
                 && target_preserved && input_preserved && range_preserved && input_focus
         };
         self.result_reflow_opens = Some(Vec::new());
@@ -6599,19 +6605,29 @@ impl App {
             send(self.search, EM_SETSEL, 2, 6);
             let history = self.app_history.json().ok()?;
             let mut passed = true;
-            for layout in [ResultLayout::Grouped, ResultLayout::List] {
+            for (from, layout) in [
+                (ResultLayout::List, ResultLayout::Grouped),
+                (ResultLayout::Grouped, ResultLayout::List),
+            ] {
                 let row = self.selected_row() as usize;
-                report_phase(self, layout, "before_settings");
+                let started = report_phase(self, from, "before_settings");
                 self.graphical_settings().ok()?;
                 report_phase(self, layout, "settings_open");
-                self.settings_panel
-                    .as_ref()?
-                    .stage_result_layout_fixture(layout);
+                let category_requested = self.settings_panel.as_ref()?.select_appearance_category_fixture();
                 pump(self);
-                report_phase(self, layout, "after_save");
+                let staged = category_requested
+                    && self.settings_panel.as_ref()?.stage_result_layout_fixture(from, layout);
+                Self::record_smoke(format_args!(
+                    "v03 reflow settings: from={from:?} to={layout:?} category_requested={category_requested} layout_staged={staged}"
+                ));
+                if !staged {
+                    return Some(false);
+                }
+                pump(self);
+                let saved = report_phase(self, layout, "after_save");
                 resize(self, 650 * dpi / 96);
 
-                let preserved = report_phase(self, layout, "after_resize");
+                let preserved = report_phase(self, layout, "after_resize") && started && saved;
                 let bounds = self.results.visible_bounds(row)?;
                 let mut client = RECT::default();
                 unsafe {
