@@ -184,8 +184,45 @@ enum Rule {
     Any,
     Featured,
     Input(InputKind),
-    FileStems,
+    Files(FileRule),
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FileRule {
+    Any,
+    Stems,
+    #[cfg(test)]
+    Extensions(Vec<String>),
+}
+
+impl FileRule {
+    fn score(&self, input: &HostInput, kinds: &[ShellItemKind]) -> Option<i32> {
+        match self {
+            Self::Any => input.as_files().map(|_| 105),
+            Self::Stems => file_stems(input, kinds).map(|_| 104),
+            #[cfg(test)]
+            Self::Extensions(extensions) => {
+                let paths = input.as_files()?;
+                (!paths.is_empty() && paths.len() == kinds.len()
+                    && paths.iter().zip(kinds).all(|(path, kind)| {
+                        *kind == ShellItemKind::File
+                            && path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+                                extensions.iter().any(|allowed| ext.eq_ignore_ascii_case(allowed))
+                            })
+                    })).then_some(105)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn extensions(extensions: &[&str]) -> Self {
+        let mut extensions = extensions.iter().map(|ext| ext.to_ascii_lowercase()).collect::<Vec<_>>();
+        extensions.sort_unstable();
+        extensions.dedup();
+        Self::Extensions(extensions)
+    }
+}
+
 #[derive(Clone)]
 struct Entry {
     id: String,
@@ -231,6 +268,9 @@ pub struct Match {
     pub input: String,
     pub preview: Option<InlinePreview>,
     pub input_kind: InputKind,
+    // A matching score and unchanged launch target do not preserve consent
+    // when the file rule that produced the candidate has changed.
+    file_rule: Option<FileRule>,
     pub run: Run,
     pub surface: Surface,
 }
@@ -386,11 +426,11 @@ fn compile_rule(r: &RuleDef) -> Res<Rule> {
             if r.value.is_some() || r.capture.is_some() {
                 return Err("对象匹配不接受文本表达式或捕获组。".into());
             }
-            Rule::Input(match r.kind {
-                RuleKind::NoInput => InputKind::None,
-                RuleKind::Image => InputKind::Image,
-                _ => InputKind::FileList,
-            })
+            match r.kind {
+                RuleKind::NoInput => Rule::Input(InputKind::None),
+                RuleKind::Image => Rule::Input(InputKind::Image),
+                _ => Rule::Files(FileRule::Any),
+            }
         }
     };
 
@@ -527,7 +567,11 @@ impl Registry {
             s.entries.push(Entry {
                 id: id.into(), plugin: String::new(), title: title.into(),
                 surfaces: vec![Surface::Launcher, Surface::Selection],
-                rules: vec![(Rule::Input(kind), None)], preview: None, run,
+                rules: vec![(if kind == InputKind::FileList {
+                    Rule::Files(FileRule::Any)
+                } else {
+                    Rule::Input(kind)
+                }, None)], preview: None, run,
             });
         }
         s.entries.push(Entry {
@@ -535,7 +579,7 @@ impl Registry {
             plugin: String::new(),
             title: "复制文件名（不含扩展名）".into(),
             surfaces: vec![Surface::Selection],
-            rules: vec![(Rule::FileStems, None)],
+            rules: vec![(Rule::Files(FileRule::Stems), None)],
             preview: None,
             run: Run::CopyObject(ObjectCopy::FileStems),
         });
@@ -721,7 +765,7 @@ impl Registry {
         }
         serde_json::to_string_pretty(&state).map_err(|e| e.to_string())
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub(crate) fn enabled_on_disk(user: &Path, id: &str, default: bool) -> Res<bool> {
         let path = user.join("plugins-enabled.json");
         let file = match std::fs::File::open(&path) {
@@ -736,8 +780,10 @@ impl Registry {
         Ok(state.get(id).copied().unwrap_or(default))
     }
 
-    #[cfg(windows)]
-    pub(crate) fn external_match_is_current(hit: &Match, input: &HostInput, user: &Path) -> Res<bool> {
+    #[cfg(any(windows, test))]
+    pub(crate) fn external_match_is_current(
+        hit: &Match, input: &HostInput, kinds: &[ShellItemKind], user: &Path,
+    ) -> Res<bool> {
         let root = match &hit.run {
             Run::External { root, .. } | Run::ExternalWindow { root, .. } => root,
             _ => return Ok(false),
@@ -754,7 +800,7 @@ impl Registry {
             entries.push(entry(action, &package.id, root)?);
         }
         let registry = Self { entries, ..Self::default() };
-        Ok(registry.query_input(hit.surface, input, false).contains(hit))
+        Ok(registry.query_pick(input, kinds).contains(hit))
     }
 
     pub fn action_supports(&self, id: &str, surface: Surface) -> bool {
@@ -793,8 +839,10 @@ impl Registry {
                             "空输入（输入 > 查看）".into(),
                         Rule::Featured | Rule::Input(InputKind::None) => "无选区".into(),
                         Rule::Input(InputKind::Image) => "图片".into(),
-                        Rule::Input(InputKind::FileList) => "文件".into(),
-                        Rule::FileStems => "带扩展名的文件".into(),
+                        Rule::Input(InputKind::FileList) | Rule::Files(FileRule::Any) => "文件".into(),
+                        Rule::Files(FileRule::Stems) => "带扩展名的文件".into(),
+                        #[cfg(test)]
+                        Rule::Files(FileRule::Extensions(exts)) => exts.join(" / "),
                     };
                     if !rules.contains(&label) { rules.push(label); }
                 }
@@ -849,7 +897,7 @@ impl Registry {
             {
                 continue;
             }
-            let mut best: Option<(i32, &str)> = None;
+            let mut best: Option<(i32, &str, Option<&FileRule>)> = None;
             for r in a.rules_for(surface) {
                 let res = match r {
                     Rule::Keyword(k) if !head.is_empty() && head.eq_ignore_ascii_case(k) => {
@@ -885,19 +933,23 @@ impl Registry {
                         t,
                     )),
                     Rule::Input(k) if *k == kind => Some((105, "")),
-                    Rule::FileStems if file_stems(input, kinds).is_some() => Some((104, "")),
+                    Rule::Files(rule) => rule.score(input, kinds).map(|score| (score, "")),
                     Rule::Featured if kind == InputKind::None => {
                         Some((if command_only { 65 } else { 30 }, ""))
                     }
                     _ => None,
                 };
-                if let Some(hit) = res {
-                    if best.is_none_or(|x| x.0 < hit.0) {
-                        best = Some(hit);
+                if let Some((score, input)) = res {
+                    if best.is_none_or(|x| x.0 < score) {
+                        let file_rule = match r {
+                            Rule::Files(rule) => Some(rule),
+                            _ => None,
+                        };
+                        best = Some((score, input, file_rule));
                     }
                 }
             }
-            if let Some((score, input)) = best {
+            if let Some((score, input, file_rule)) = best {
                 if a.id == URL_INSPECT && crate::url_input::parse(input).is_none() {
                     continue;
                 }
@@ -918,6 +970,7 @@ impl Registry {
                     },
                     preview: a.preview.as_ref().and_then(|p| p.resolve(if input.is_empty() { t } else { input })),
                     input_kind: kind,
+                    file_rule: file_rule.cloned(),
                     run: a.run.clone(),
                     surface,
                 });
@@ -1226,7 +1279,7 @@ mod tests {
             plugin: "fixture".into(),
             title: "原始路径".into(),
             surfaces: vec![Surface::Selection],
-            rules: vec![(Rule::Input(InputKind::FileList), None)],
+            rules: vec![(Rule::Files(FileRule::Any), None)],
             preview: None,
             run: Run::ObjectDetails,
         });
@@ -1254,6 +1307,75 @@ mod tests {
             assert!(registry.query_input(Surface::Launcher, &input, false).iter().all(|m| m.id != COPY_FILE_STEMS));
         }
         assert!(registry.query_pick(&HostInput::None, &[]).iter().all(|m| m.id != COPY_FILE_STEMS));
+    }
+
+    #[test]
+    fn narrow_file_rules_check_the_batch_and_bind_the_actual_constraint() {
+        use ShellItemKind::{File, Folder, Unknown};
+        let (root, mut registry) = fixture();
+        let dir = root.join("plugins/files");
+        std::fs::create_dir(&dir).unwrap();
+        let manifest = r#"{
+            "ApiVersion":1,"Id":"fixture.files","Name":"Files fixture","Version":"1",
+            "Actions":[{"Id":"probe","Title":"Object probe","Surfaces":["Selection"],
+                "Match":[{"Kind":"Files"}],"Run":{"Kind":"Process","Path":"probe.exe"}}]
+        }"#;
+        let path = dir.join("plugin.json");
+        let state = root.join("plugins-enabled.json");
+        std::fs::write(&path, manifest).unwrap();
+        std::fs::write(&state, r#"{"fixture.files":true}"#).unwrap();
+        let parsed = read_manifest(&path).unwrap();
+        let generic = entry(&parsed.actions[0], &parsed.id, &dir).unwrap();
+        let mut narrow = generic.clone();
+        narrow.rules[0].0 = Rule::Files(FileRule::extensions(&["png"]));
+        registry.entries = vec![narrow];
+        let mut generic_registry = Registry { entries: vec![generic], ..Registry::default() };
+
+        for (names, kinds, expected) in [
+            (&["photo.PNG"][..], &[File][..], true),
+            (&["后张.png", "photo.PNG"][..], &[File, File][..], true),
+            (&["album.png"][..], &[Folder][..], false),
+            (&["photo.png"][..], &[Unknown][..], false),
+            (&["archive.zip"][..], &[Unknown][..], false),
+            (&["archive.zip"][..], &[File][..], false),
+            (&["photo.PNG"][..], &[][..], false),
+            (&["photo.PNG", "后张.png"][..], &[File][..], false),
+            (&["photo.PNG", "album.png"][..], &[File, Folder][..], false),
+            (&["photo.PNG", "photo.jpg"][..], &[File, File][..], false),
+        ] {
+            let paths = names.iter().map(|name| dir.join(name)).collect::<Vec<_>>();
+            let input = HostInput::files(paths.clone()).unwrap();
+            assert_eq!(registry.query_pick(&input, kinds).len(), usize::from(expected));
+            assert_eq!(generic_registry.query_pick(&input, kinds).len(), 1);
+            assert_eq!(input.as_files(), Some(paths.as_slice()));
+        }
+        let input = HostInput::files(vec![dir.join("photo.PNG")]).unwrap();
+        assert!(registry.query_pick(&HostInput::None, &[]).is_empty());
+        assert!(registry.query_input(Surface::Selection, &input, false).is_empty());
+        let original = registry.query_pick(&input, &[File]).pop().unwrap();
+        let generic = generic_registry.query_pick(&input, &[File]).pop().unwrap();
+
+        registry.entries[0].rules[0].0 = Rule::Files(FileRule::extensions(&["PNG", "png"]));
+        assert!(registry.query_pick(&input, &[File]).contains(&original));
+        registry.entries[0].rules[0].0 = Rule::Files(FileRule::extensions(&["jpg", "png"]));
+        let widened = registry.query_pick(&input, &[File]).pop().unwrap();
+        assert_eq!(original.score, widened.score);
+        assert_ne!(original, widened);
+        assert!(!generic_registry.query_pick(&input, &[File]).contains(&original));
+        assert!(Registry::external_match_is_current(&generic, &input, &[File], &root).unwrap());
+        // The actual on-disk V1 manifest matches at the same score, but cannot
+        // authorize a candidate that was selected under the test-only rule.
+        assert!(!Registry::external_match_is_current(&original, &input, &[File], &root).unwrap());
+        assert!(!Registry::external_match_is_current(&widened, &input, &[File], &root).unwrap());
+        generic_registry.entries[0].rules[0].0 = Rule::Files(FileRule::extensions(&["png"]));
+        assert!(!generic_registry.query_pick(&input, &[File]).contains(&generic));
+
+        std::fs::write(&path, manifest.replace(r#""Kind":"Files""#, r#""Kind":"Image""#)).unwrap();
+        assert!(!Registry::external_match_is_current(&generic, &input, &[File], &root).unwrap());
+        std::fs::write(&path, manifest).unwrap();
+        std::fs::write(&state, "{}").unwrap();
+        assert!(!Registry::external_match_is_current(&generic, &input, &[File], &root).unwrap());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

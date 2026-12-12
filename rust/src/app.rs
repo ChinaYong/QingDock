@@ -3555,9 +3555,9 @@ impl App {
         self.render();
         self.reveal();
     }
+    // Smoke fixtures without explicit Shell evidence use the generic file rules.
     fn capture_done_object(&mut self, input: HostInput) {
-        let kinds = input.as_files().map_or_else(Vec::new, |files| vec![ShellItemKind::File; files.len()]);
-        self.finish_capture(Ok(None), input, None, kinds, None);
+        self.finish_capture(Ok(None), input, None, Vec::new(), None);
     }
     fn can_cancel_in_view(&self) -> bool {
         self.busy.as_ref().is_some_and(|job| {
@@ -3935,15 +3935,14 @@ impl App {
 
     fn verify_pick_launch(
         &self, stamp: ActionStamp, session: u64, origin: Option<PickOrigin>,
-        hit: &plugins::Match, input: &HostInput,
+        hit: &plugins::Match, input: &HostInput, kinds: &[ShellItemKind],
     ) -> Res<()> {
         let invalid = || "选区或动作已改变，请重新选择。".to_owned();
-        if stamp != self.action_stamp() || session != self.pick_session || origin != self.pick_origin
-            || !self.action_source_is_current(Surface::Selection)
-            || unsafe { GetForegroundWindow() != self.h }
-            || has_pending_pick_change(&self.hotkeys)
-            || !self.registry.query_input(Surface::Selection, input, false).contains(hit)
-        {
+        let is_current = || stamp == self.action_stamp() && session == self.pick_session
+            && origin == self.pick_origin && self.action_source_is_current(Surface::Selection)
+            && unsafe { GetForegroundWindow() == self.h }
+            && !has_pending_pick_change(&self.hotkeys);
+        if !is_current() || !self.registry.query_pick(input, kinds).contains(hit) {
             return Err(invalid());
         }
         let user = self.config.parent().ok_or_else(invalid)?;
@@ -3951,14 +3950,15 @@ impl App {
             Run::Shortcut(_) => self.config_revision.as_ref() == Some(&ConfigRevision::read(&self.config)?)
                 && Registry::enabled_on_disk(user, plugins::SHORTCUTS, true)?,
             Run::External { .. } | Run::ExternalWindow { .. } =>
-                Registry::external_match_is_current(hit, input, user)?,
+                Registry::external_match_is_current(hit, input, kinds, user)?,
             _ => false,
         };
-        if valid { Ok(()) } else { Err(invalid()) }
+        if valid && is_current() { Ok(()) } else { Err(invalid()) }
     }
 
     fn authorize_selection_action(
-        &self, hit: &plugins::Match, input: &HostInput, prompt: Option<(&str, &str, u32)>,
+        &self, hit: &plugins::Match, input: &HostInput, kinds: &[ShellItemKind],
+        prompt: Option<(&str, &str, u32)>,
     ) -> Res<bool> {
         if hit.surface == Surface::Selection && has_pending_pick_change(&self.hotkeys) {
             return Err("选区或动作已改变，请重新选择。".into());
@@ -3970,7 +3970,7 @@ impl App {
             if dialog(self.h, message, title, flags) != IDOK { return Ok(false); }
         }
         if hit.surface == Surface::Selection {
-            self.verify_pick_launch(stamp, session, origin, hit, input)?;
+            self.verify_pick_launch(stamp, session, origin, hit, input, kinds)?;
         }
         Ok(true)
     }
@@ -4027,19 +4027,19 @@ impl App {
         // The matched text and run definition are already owned by this activation.
         let local_action = matches!(m.run,
             Run::Shortcut(_) | Run::External { .. } | Run::ExternalWindow { .. } | Run::CopyObject(_));
-        let frozen = if local_action && m.surface == Surface::Selection {
-            self.pick_input()?
+        let (frozen, kinds) = if local_action && m.surface == Surface::Selection {
+            (self.pick_input()?, self.selection_item_kinds.clone())
         } else if matches!(m.run, Run::External { .. }) {
-            self.launcher_object.clone()
+            (self.launcher_object.clone(), Vec::new())
         } else {
-            HostInput::None
+            (HostInput::None, Vec::new())
         };
         let input = m.input.clone();
         match m.run.clone() {
             Run::CopyObject(kind) => {
                 let from_pick = m.surface == Surface::Selection;
                 let (object, kinds) = if from_pick {
-                    (&frozen, self.selection_item_kinds.as_slice())
+                    (&frozen, kinds.as_slice())
                 } else {
                     (&self.launcher_object, &[][..])
                 };
@@ -4157,7 +4157,7 @@ impl App {
                     if s.use_input { "\n当前文本会作为输入传给该指令。" } else { "" });
                 let prompt = s.confirm.then_some((message.as_str(), "确认执行",
                     MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONQUESTION));
-                if !self.authorize_selection_action(&m, &frozen, prompt)? { return Ok(()); }
+                if !self.authorize_selection_action(&m, &frozen, &kinds, prompt)? { return Ok(()); }
                 if m.surface == Surface::Selection
                     && native::script_path(&s, &self.exe, self.config.parent().ok_or("配置目录不存在。")?)? != p
                 {
@@ -4180,7 +4180,7 @@ impl App {
                 let program = native::plugin_window_program(&root, &path)?;
                 let message = format!("打开插件窗口「{}」？\n{}\n\n程序以当前 Windows 用户权限运行，不会收到搜索或选区文本。",
                     m.title, program.display());
-                if !self.authorize_selection_action(&m, &frozen, Some((&message, &plugin,
+                if !self.authorize_selection_action(&m, &frozen, &kinds, Some((&message, &plugin,
                     MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2)))? { return Ok(()); }
                 let checked = native::plugin_window_program(&root, &path)?;
                 if checked != program {
@@ -4211,7 +4211,7 @@ impl App {
                 };
                 let message = format!("执行插件动作「{}」？\n{}\n\n{consent}\n程序以当前 Windows 用户权限运行。",
                     m.title, p.display());
-                if !self.authorize_selection_action(&m, &frozen, Some((&message, &plugin,
+                if !self.authorize_selection_action(&m, &frozen, &kinds, Some((&message, &plugin,
                     MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2)))? { return Ok(()); }
                 if native::plugin_program(&root, &path)? != p {
                     return Err("插件程序路径已变化，请重新确认。".into());
@@ -6291,7 +6291,7 @@ impl App {
             && self.launcher_object.kind() == InputKind::None
             && !self.preview_shown && INLINE_THUMBNAIL.with(|stored| stored.borrow().is_none());
         let Ok(files) = HostInput::files(vec![PathBuf::from(r"C:\QingDock-fixture\notes.txt")]) else { return false; };
-        self.capture_done_object(files);
+        self.finish_capture(Ok(None), files, None, vec![ShellItemKind::File], None);
         let panel_match = get(self.title) == "已选中文件：notes.txt"
             && !get(self.title).contains("QingDock-fixture")
             && self.view == View::Pick && self.items.len() == 5
@@ -7157,7 +7157,7 @@ impl App {
         }
         let Ok(cjk_files) = HostInput::files(vec![PathBuf::from(r"C:\QingDock-fixture\长文件名示例-用于布局检查-2026.txt")])
             else { return false; };
-        self.capture_done_object(cjk_files);
+        self.finish_capture(Ok(None), cjk_files, None, vec![ShellItemKind::File], None);
         self.dispatch_native_message(&message);
         let object_panel = get(self.title).starts_with("已选中文件：")
             && !get(self.title).contains("QingDock-fixture")
@@ -7964,10 +7964,16 @@ impl App {
         fn reply(app: &mut App, choice: i32, invalidate: bool) -> Option<bool> {
             OWNED_ACTION_SMOKE.set(Some(OwnedActionSmokeDialog { title: "example.panel-paste", choice, invalidate, replied: false }));
             let timer = unsafe { SetTimer(app.h, OWNED_ACTION_SMOKE_TIMER, 20, Some(answer_owned_smoke_dialog)) };
-            let accepted = timer != 0 && app.activate().is_ok();
-            unsafe { KillTimer(app.h, OWNED_ACTION_SMOKE_TIMER); }
+            if timer != 0 {
+                if let Some(row) = app.row_bounds(app.selected_row() as usize) {
+                    let point = (row.left + 15, (row.top + row.bottom) / 2);
+                    app.send_pick_mouse_fixture(WM_LBUTTONDOWN, point, 9400);
+                    app.send_pick_mouse_fixture(WM_LBUTTONUP, point, 9410);
+                }
+                unsafe { KillTimer(app.h, OWNED_ACTION_SMOKE_TIMER); }
+            }
             let answered = OWNED_ACTION_SMOKE.take().is_some_and(|fixture| fixture.replied);
-            answered.then_some(accepted)
+            answered.then_some(app.busy.is_some())
         }
 
         let root = std::env::temp_dir().join(format!("QingDock-SelectionSmoke-{}", std::process::id()));
@@ -7979,11 +7985,13 @@ impl App {
             let folder = root.join("plugins/panel-paste");
             std::fs::create_dir_all(&folder).ok()?;
             std::fs::copy(exe.join("examples/panel-input-probe.exe"), folder.join("probe.exe")).ok()?;
-            std::fs::write(folder.join("plugin.json"), r#"{
+            let manifest = r#"{
                 "ApiVersion":1,"Id":"example.panel-paste","Name":"Selection fixture","Version":"1",
                 "Actions":[{"Id":"probe","Title":"Object probe","Surfaces":["Selection"],
                     "Match":[{"Kind":"Files"}],"Run":{"Kind":"Process","Path":"probe.exe"}}]
-            }"#).ok()?;
+            }"#;
+            let manifest_path = folder.join("plugin.json");
+            std::fs::write(&manifest_path, manifest).ok()?;
             native::save_plugin_state(&root, r#"{"example.panel-paste":true}"#).ok()?;
             self.refresh_registry();
             let report = folder.join("received.json");
@@ -8000,7 +8008,7 @@ impl App {
                 Some(())
             };
             summon(self)?;
-            let cancelled = reply(self, IDCANCEL, false) == Some(true) && self.busy.is_none() && !report.exists();
+            let cancelled = reply(self, IDCANCEL, false) == Some(false) && self.busy.is_none() && !report.exists();
             summon(self)?;
             let stale = reply(self, IDOK, true) == Some(false) && self.busy.is_none() && !report.exists();
             summon(self)?;
@@ -8008,14 +8016,19 @@ impl App {
             let revoked = reply(self, IDOK, false) == Some(false) && self.busy.is_none() && !report.exists();
             native::save_plugin_state(&root, r#"{"example.panel-paste":true}"#).ok()?;
             summon(self)?;
+            // Leave the cached candidate in place and revoke only its on-disk rule.
+            std::fs::write(&manifest_path, manifest.replace(r#""Kind":"Files""#, r#""Kind":"Image""#)).ok()?;
+            let rule_changed = reply(self, IDOK, false) == Some(false) && self.busy.is_none() && !report.exists();
+            std::fs::write(&manifest_path, manifest).ok()?;
+            summon(self)?;
             let launched = reply(self, IDOK, false) == Some(true)
                 && self.pump_paste_test(2200, |app| app.busy.is_none());
             let received = std::fs::read(report).ok()
                 .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok());
             let payload = received == Some(json!({"ApiVersion":1,"Action":"probe","Surface":"Selection",
                 "Text":"","Input":{"Kind":"FileList","Paths":paths}}));
-            Self::record_smoke(format_args!("selection process consent: cancel={cancelled} stale={stale} revoked={revoked} launched={launched} payload={payload}"));
-            Some(cancelled && stale && revoked && launched && payload)
+            Self::record_smoke(format_args!("selection process consent: cancel={cancelled} stale={stale} revoked={revoked} rule_changed={rule_changed} launched={launched} payload={payload}"));
+            Some(cancelled && stale && revoked && rule_changed && launched && payload)
         })();
         self.config = config;
         self.exe = exe;
