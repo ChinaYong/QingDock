@@ -7961,14 +7961,14 @@ impl App {
     fn exercise_panel_execution(&mut self) -> bool {
         if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none() { return true; }
         use serde_json::json;
-        fn reply(app: &mut App, choice: i32, invalidate: bool) -> Option<bool> {
+        fn reply(app: &mut App, choice: i32, invalidate: bool, tick: u32) -> Option<bool> {
             OWNED_ACTION_SMOKE.set(Some(OwnedActionSmokeDialog { title: "example.panel-paste", choice, invalidate, replied: false }));
             let timer = unsafe { SetTimer(app.h, OWNED_ACTION_SMOKE_TIMER, 20, Some(answer_owned_smoke_dialog)) };
             if timer != 0 {
                 if let Some(row) = app.row_bounds(app.selected_row() as usize) {
                     let point = (row.left + 15, (row.top + row.bottom) / 2);
-                    app.send_pick_mouse_fixture(WM_LBUTTONDOWN, point, 9400);
-                    app.send_pick_mouse_fixture(WM_LBUTTONUP, point, 9410);
+                    app.send_pick_mouse_fixture(WM_LBUTTONDOWN, point, tick);
+                    app.send_pick_mouse_fixture(WM_LBUTTONUP, point, tick.wrapping_add(10));
                 }
                 unsafe { KillTimer(app.h, OWNED_ACTION_SMOKE_TIMER); }
             }
@@ -8007,21 +8007,29 @@ impl App {
                 app.dispatch_native_message(&message);
                 Some(())
             };
+            // Independent scenarios reuse a row coordinate. Space the fixture
+            // message timestamps beyond the desktop double-click interval.
+            let interval = unsafe { GetDoubleClickTime() }.saturating_add(20);
+            let mut tick: u32 = 9400;
+            let mut click = |app: &mut Self, choice, invalidate| {
+                tick = tick.wrapping_add(interval);
+                reply(app, choice, invalidate, tick)
+            };
             summon(self)?;
-            let cancelled = reply(self, IDCANCEL, false) == Some(false) && self.busy.is_none() && !report.exists();
+            let cancelled = click(self, IDCANCEL, false) == Some(false) && self.busy.is_none() && !report.exists();
             summon(self)?;
-            let stale = reply(self, IDOK, true) == Some(false) && self.busy.is_none() && !report.exists();
+            let stale = click(self, IDOK, true) == Some(false) && self.busy.is_none() && !report.exists();
             summon(self)?;
             native::save_plugin_state(&root, "{}").ok()?;
-            let revoked = reply(self, IDOK, false) == Some(false) && self.busy.is_none() && !report.exists();
+            let revoked = click(self, IDOK, false) == Some(false) && self.busy.is_none() && !report.exists();
             native::save_plugin_state(&root, r#"{"example.panel-paste":true}"#).ok()?;
             summon(self)?;
             // Leave the cached candidate in place and revoke only its on-disk rule.
             std::fs::write(&manifest_path, manifest.replace(r#""Kind":"Files""#, r#""Kind":"Image""#)).ok()?;
-            let rule_changed = reply(self, IDOK, false) == Some(false) && self.busy.is_none() && !report.exists();
+            let rule_changed = click(self, IDOK, false) == Some(false) && self.busy.is_none() && !report.exists();
             std::fs::write(&manifest_path, manifest).ok()?;
             summon(self)?;
-            let launched = reply(self, IDOK, false) == Some(true)
+            let launched = click(self, IDOK, false) == Some(true)
                 && self.pump_paste_test(2200, |app| app.busy.is_none());
             let received = std::fs::read(report).ok()
                 .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok());
