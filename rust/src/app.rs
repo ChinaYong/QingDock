@@ -48,6 +48,7 @@ use windows_sys::Win32::{
     },
     System::{
         LibraryLoader::GetModuleHandleW,
+        SystemServices::SS_CENTER,
         Threading::{
             CreateMutexW, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
             PROCESS_QUERY_LIMITED_INFORMATION,
@@ -61,7 +62,8 @@ use windows_sys::Win32::{
             },
             DRAWITEMSTRUCT, EM_GETFIRSTVISIBLELINE, EM_GETSEL, EM_LIMITTEXT, EM_LINESCROLL,
             EM_SCROLLCARET, EM_SETSEL, EM_REPLACESEL, INITCOMMONCONTROLSEX, ICC_WIN95_CLASSES, InitCommonControlsEx,
-            TTTOOLINFOW, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTS_ALWAYSTIP, NMHDR, NMITEMACTIVATE, NM_DBLCLK, NM_RCLICK, LVN_ENDSCROLL, LVN_ITEMCHANGED, NMLISTVIEW, LVIF_STATE, LVIS_SELECTED,
+            TTTOOLINFOW, TTF_IDISHWND, TTF_SUBCLASS, TTF_TRACK, TTF_TRANSPARENT, TTM_ACTIVATE,
+            TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE, TTM_TRACKPOSITION, TTS_ALWAYSTIP, NMHDR, NMITEMACTIVATE, NM_DBLCLK, NM_RCLICK, LVN_ENDSCROLL, LVN_ITEMCHANGED, NMLISTVIEW, LVIF_STATE, LVIS_SELECTED,
         },
         HiDpi::{
             GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -122,6 +124,9 @@ const NAV_CLEAR_INPUT: u16 = 130;
 const NAV_THUMBNAIL: u16 = 131;
 const NAV_SIDE_TEST: u16 = 132;
 const NAV_TRANSLATION: u16 = 134;
+const NAV_HOME_HELP: u16 = 135;
+const HOME_HELP_TITLE: &str = "快捷主页操作帮助";
+const HOME_HELP_TEXT: &str = "Tab 切换控件，方向键选择结果。\r\nEnter 打开，Ctrl+V 粘贴，右键更多操作。\r\n点击窗外收起。";
 const DO: u16 = 120;
 const COPY: u16 = 121;
 const SAVE: u16 = 122;
@@ -143,6 +148,7 @@ fn box_rect(r: RECT) -> BoxRect {
 
 enum Event {
     Layout,
+    HomeHelpMoved,
     ForegroundLost,
     Theme,
     IconsReady,
@@ -425,6 +431,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             return MA_NOACTIVATE as LRESULT;
         }
         WM_SIZE => Event::Layout,
+        WM_MOVE if GetDlgCtrlID(GetFocus()) == i32::from(NAV_HOME_HELP) => Event::HomeHelpMoved,
         WM_DPICHANGED if l != 0 => Event::Dpi(*(l as *const RECT)),
         WM_GETMINMAXINFO if l != 0 => {
             let v = &mut *(l as *mut MINMAXINFO);
@@ -455,6 +462,10 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         }
         WM_DRAWITEM if w == NAV_THUMBNAIL as usize && l != 0 => {
             paint_thumbnail(&*(l as *const DRAWITEMSTRUCT));
+            return 1;
+        }
+        WM_DRAWITEM if w == NAV_HOME_HELP as usize && l != 0 => {
+            launcher_theme::draw_help_button(hwnd, &*(l as *const DRAWITEMSTRUCT));
             return 1;
         }
         WM_DRAWITEM if l != 0 && (w == NAV_HOME as usize || w == NAV_INLINE_OPEN as usize
@@ -807,6 +818,7 @@ struct App {
     title: HWND,
     hint: HWND,
     status: HWND,
+    home_feedback: RefCell<String>,
     search: HWND,
     edit: HWND,
     list: HWND,
@@ -824,6 +836,10 @@ struct App {
     text: HWND,
     nav: [HWND; 1],
     more: HWND,
+    home_help: HWND,
+    home_empty: HWND,
+    home_help_tip: HWND,
+    home_help_visible: Cell<bool>,
     preview_heading: HWND,
     preview_body: HWND,
     preview_open: HWND,
@@ -1207,6 +1223,16 @@ unsafe extern "system" fn answer_menu_smoke(owner: HWND, _: u32, _: usize, _: u3
     });
 }
 
+fn home_help_tool(owner: HWND, button: HWND) -> TTTOOLINFOW {
+    TTTOOLINFOW {
+        cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+        uFlags: TTF_IDISHWND | TTF_TRACK | TTF_TRANSPARENT,
+        hwnd: owner,
+        uId: button as usize,
+        ..unsafe { std::mem::zeroed() }
+    }
+}
+
 impl App {
     unsafe fn new(h: HWND, test: bool, icon: *mut std::ffi::c_void) -> Option<Self> {
         let init = INITCOMMONCONTROLSEX {
@@ -1286,10 +1312,15 @@ impl App {
         ]
         .map(|(id, name)| ctl(h, "Button", name, WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, id));
         let results = Results::new(h, RESULTS);
+        // Append to the native Tab order after all existing controls.
+        let home_help_name = format!("{HOME_HELP_TITLE}。{}", HOME_HELP_TEXT.replace("\r\n", " "));
+        let home_help = ctl(h, "Button", &home_help_name,
+            WS_TABSTOP | (BS_OWNERDRAW | BS_NOTIFY) as u32, 0, NAV_HOME_HELP);
+        let home_empty = ctl(h, "Static", "", SS_CENTER | SS_NOPREFIX_CODE, 0, 0);
         if [title, hint, status, search_label, search, edit, list, text, results.hwnd(), preview_heading, preview_body, preview_open, preview_thumbnail]
             .into_iter()
             .chain(nav)
-            .chain([more])
+            .chain([more, home_help, home_empty])
             .chain(buttons)
             .any(|x| x.is_null())
         {
@@ -1305,6 +1336,7 @@ impl App {
             for (control, label) in [
                 (search, "搜索名称、缩写、全拼或双拼；PageUp / PageDown 翻页，Enter 打开"),
                 (more, "打开设置；右键打开轻坞菜单"),
+                (home_help, "方向键选择 · Enter 打开 · Ctrl+V 粘贴 · 右键更多 · 窗外收起"),
                 (list, "Enter 执行；右键查看可用操作"),
                 (results.hwnd(), "Enter 执行；右键查看可用操作"),
                 (buttons[5], "固定或取消固定到超级面板；F2 也可切换"),
@@ -1319,6 +1351,23 @@ impl App {
                     ..std::mem::zeroed()
                 };
                 send(tooltip, TTM_ADDTOOLW, 0, &tool as *const TTTOOLINFOW as isize);
+                tooltip_text.push(text);
+            }
+        }
+        // Keep the keyboard tracking tool separate from the existing hover tools.
+        let mut home_help_tip = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_NOACTIVATE, wide("tooltips_class32").as_ptr(), null(),
+            WS_POPUP | TTS_ALWAYSTIP as u32, CW_USEDEFAULT, CW_USEDEFAULT,
+            CW_USEDEFAULT, CW_USEDEFAULT, h, null_mut(), GetModuleHandleW(null()), null(),
+        );
+        if !home_help_tip.is_null() {
+            let mut text = wide(HOME_HELP_TEXT);
+            let mut tool = home_help_tool(h, home_help);
+            tool.lpszText = text.as_mut_ptr();
+            if send(home_help_tip, TTM_ADDTOOLW, 0, &tool as *const TTTOOLINFOW as isize) == 0 {
+                DestroyWindow(home_help_tip);
+                home_help_tip = null_mut();
+            } else {
                 tooltip_text.push(text);
             }
         }
@@ -1348,6 +1397,7 @@ impl App {
             title,
             hint,
             status,
+            home_feedback: RefCell::new(String::new()),
             search,
             edit,
             list,
@@ -1365,6 +1415,10 @@ impl App {
             text,
             nav,
             more,
+            home_help,
+            home_empty,
+            home_help_tip,
+            home_help_visible: Cell::new(false),
             preview_heading,
             preview_body,
             preview_open,
@@ -1441,6 +1495,11 @@ impl App {
     }
 
     fn status(&self, s: &str) {
+        if self.view == View::Home {
+            *self.home_feedback.borrow_mut() = s.into();
+            self.update_home_status();
+            return;
+        }
         set(self.status, s);
         if self.view == View::Pick {
             let want = !s.trim().is_empty();
@@ -1457,6 +1516,49 @@ impl App {
                     }
                 }
             }
+        }
+    }
+
+    fn update_home_status(&self) {
+        let feedback = self.home_feedback.borrow();
+        let warning = self.hotkey_registration_issue().or(self.mouse_registration_issue);
+        let text = match warning {
+            Some(warning) if feedback.trim().is_empty() || feedback.as_str() == warning => warning.into(),
+            Some(warning) => format!("{warning}  ·  {feedback}"),
+            None => feedback.trim().to_owned(),
+        };
+        set(self.status, &text);
+        // Keep the result viewport stable when an operation reports new feedback.
+        show(self.status, !text.is_empty());
+    }
+
+    fn position_home_help(&self) {
+        unsafe {
+            let mut rect: RECT = std::mem::zeroed();
+            if GetWindowRect(self.home_help, &mut rect) != 0 {
+                let x = rect.left + (rect.right - rect.left) / 2;
+                let point = x as u16 as u32 | ((rect.bottom as u16 as u32) << 16);
+                send(self.home_help_tip, TTM_TRACKPOSITION, 0, point as isize);
+            }
+        }
+    }
+
+    fn show_focused_home_help(&self, requested: bool) {
+        let visible = requested && self.view == View::Home && unsafe {
+            GetFocus() == self.home_help && GetForegroundWindow() == self.h
+                && IsWindowVisible(self.home_help) != 0
+        };
+        if self.home_help_tip.is_null() || self.home_help_visible.replace(visible) == visible {
+            return;
+        }
+        if visible {
+            send(self.tooltip, TTM_ACTIVATE, 0, 0);
+            self.position_home_help();
+        }
+        let tool = home_help_tool(self.h, self.home_help);
+        send(self.home_help_tip, TTM_TRACKACTIVATE, usize::from(visible), &tool as *const TTTOOLINFOW as isize);
+        if !visible {
+            send(self.tooltip, TTM_ACTIVATE, 1, 0);
         }
     }
 
@@ -1574,7 +1676,8 @@ impl App {
         ]
         .into_iter()
         .chain(self.nav)
-        .chain([self.more, self.preview_heading, self.preview_body, self.preview_open, self.preview_thumbnail])
+        .chain([self.more, self.home_help, self.home_empty, self.preview_heading, self.preview_body,
+            self.preview_open, self.preview_thumbnail])
         .chain(self.buttons)
     }
     fn layout(&mut self) {
@@ -1608,6 +1711,7 @@ impl App {
                 }
                 let row = (selection_panel::PANEL_ROW_HEIGHT_DIP as u32 * d / 96).max(1);
                 send(self.list, LB_SETITEMHEIGHT, 0, row as isize);
+                send(self.home_help_tip, TTM_SETMAXTIPWIDTH, 0, (320 * d / 96) as isize);
                 self.dpi = d;
             }
             let px = |a: i32| a * d as i32 / 96;
@@ -1629,11 +1733,17 @@ impl App {
                 let search_width = (width - more_width - px(18)).max(1);
                 MoveWindow(self.search, gutter + px(8), px(23), search_width, px(31), 1);
                 MoveWindow(self.more, gutter + width - more_width, px(15), more_width, px(41), 1);
-                MoveWindow(self.hint, gutter + px(2), px(70), width, px(22), 1);
+                let help_width = px(26).min(width);
+                MoveWindow(self.home_help, gutter + width - help_width, px(67), help_width, px(25), 1);
+                MoveWindow(self.hint, gutter + px(2), px(70),
+                    (width - help_width - px(8)).max(1), px(22), 1);
+                if self.home_help_visible.get() { self.position_home_help(); }
                 let results_hwnd = self.results.hwnd();
                 let results_top = px(96);
                 let preview_space = if self.preview_shown { px(116) } else { 0 };
                 let max_results_height = (h - px(128) - preview_space).max(1);
+                MoveWindow(self.home_empty, gutter, results_top + (max_results_height - px(22)).max(0) / 2,
+                    width, px(22), 1);
                 let mut current: RECT = std::mem::zeroed();
                 GetWindowRect(results_hwnd, &mut current);
                 let width_changed = current.right - current.left != width;
@@ -2105,7 +2215,12 @@ impl App {
         set(self.title, view.title());
         show(self.title, view != View::Home);
         show(self.more, true);
-        if view != View::Home { self.refresh_inline_preview(); }
+        if view != View::Home {
+            show(self.home_help, false);
+            show(self.home_empty, false);
+            self.show_focused_home_help(false);
+            self.refresh_inline_preview();
+        }
         for (i, h) in self.nav.into_iter().enumerate() {
             show(h, i == 0 && view != View::Home);
         }
@@ -2113,13 +2228,19 @@ impl App {
             show(panel.hwnd(), view == View::Settings);
         }
         let action_view = !matches!(view, View::Home | View::Settings);
-        show(self.hint, view != View::Settings);
-        show(self.status, view != View::Settings && (view != View::Pick || self.pick_has_status()));
+        if view != View::Home {
+            show(self.hint, view != View::Settings);
+        }
+        if view != View::Home {
+            show(self.status, view != View::Settings && (view != View::Pick || self.pick_has_status()));
+        }
         show(self.buttons[0], action_view);
         show(self.search, view == View::Home);
         show(self.edit, view == View::Answer);
         show(self.list, matches!(view, View::Pick | View::Plugins));
-        show(self.results.hwnd(), view == View::Home);
+        if view != View::Home {
+            show(self.results.hwnd(), false);
+        }
         show(
             self.text,
             matches!(view, View::Log | View::Translation | View::Answer | View::Quick | View::Plugins),
@@ -2141,8 +2262,7 @@ impl App {
         }
         match view {
             View::Home => {
-                self.status(self.hotkey_registration_issue().or(self.mouse_registration_issue)
-                    .unwrap_or("Enter 打开   ·   Ctrl+V 粘贴   ·   右键更多操作"));
+                self.update_home_status();
                 set(self.buttons[0], "打开 / 执行");
                 self.rebuild();
             }
@@ -2313,6 +2433,43 @@ impl App {
             self.refresh_pick();
         }
     }
+    fn update_home_results(&self, blank: bool, empty: bool) {
+        if empty {
+            self.show_focused_home_help(false);
+            let focused = unsafe { GetFocus() };
+            if (focused == self.home_help || focused == self.results.hwnd())
+                && unsafe { GetForegroundWindow() == self.h }
+            {
+                self.focus();
+            }
+            let label = if self.launcher_object.kind() != InputKind::None {
+                format!("没有匹配的动作 · {}", Self::object_label(&self.launcher_object))
+            } else if blank {
+                "还没有最近使用".into()
+            } else {
+                "没有匹配结果".into()
+            };
+            set(self.home_empty, &label);
+        } else {
+            let label = if self.launcher_object.kind() != InputKind::None {
+                Self::object_label(&self.launcher_object)
+            } else if blank {
+                "最近使用".into()
+            } else {
+                "匹配结果".into()
+            };
+            set(self.hint, &label);
+        }
+        for (control, visible) in [
+            (self.home_empty, empty), (self.hint, !empty),
+            (self.home_help, !empty), (self.results.hwnd(), !empty),
+        ] {
+            if (unsafe { GetWindowLongW(control, GWL_STYLE) } as u32 & WS_VISIBLE != 0) != visible {
+                show(control, visible);
+            }
+        }
+    }
+
     fn rebuild(&mut self) {
         self.rebuild_with_selection(RebuildSelection::First);
     }
@@ -2391,16 +2548,6 @@ impl App {
                     (label, Action::Registered(Box::new(m))),
                 ));
             }
-            if launcher {
-                let blank = input.trim().is_empty();
-                let label = if object {
-                    Self::object_label(&self.launcher_object)
-                } else if !blank { "匹配结果".into() }
-                    else if self.apps.iter().any(|a| self.app_history.recent.contains(&a.path)) {
-                        "最近使用".into()
-                    } else { "最近使用 · 打开的应用会显示在这里".into() };
-                set(self.hint, &label);
-            }
             if (!object && launcher && !only) || (!launcher && kind == InputKind::None) {
                 let existing = |paths: &[PathBuf], target: &PathBuf| paths.iter().position(|p| p == target);
                 let empty_dashboard = launcher && query.is_empty();
@@ -2438,12 +2585,16 @@ impl App {
             rows.sort_by_key(|x| std::cmp::Reverse(x.0));
         }
         if self.view == View::Home { self.launcher_history_dirty = false; }
+        let blank_home = self.view == View::Home && get(self.search).trim().is_empty();
         let limit = match self.view {
             View::Plugins => 129, // 128 packages and a diagnostic row.
-            View::Home if get(self.search).trim().is_empty() => 12,
+            View::Home if blank_home => 12,
             _ => 80,
         };
         let next: Vec<Item> = rows.into_iter().take(limit).map(|x| x.1).collect();
+        if self.view == View::Home {
+            self.update_home_results(blank_home, next.is_empty());
+        }
         let same_pick_items = self.view == View::Pick
             && self.items_view == Some(View::Pick)
             && self.items_pick_session == Some(self.pick_session)
@@ -3378,6 +3529,7 @@ impl App {
     }
 
     fn dismiss(&mut self) {
+        self.show_focused_home_help(false);
         self.url_consent = None;
         self.url_commit_ready = false;
         self.discard_selection_read();
@@ -3440,6 +3592,9 @@ impl App {
     }
 
     fn external_focus_changed(&mut self) {
+        if self.home_help_visible.get() && unsafe { GetForegroundWindow() != self.h } {
+            self.show_focused_home_help(false);
+        }
         self.suppress_context_keyup = None;
         if self.selection_read.as_ref().is_some_and(|read|
             unsafe { GetForegroundWindow() } as usize != read.origin.window)
@@ -4658,6 +4813,9 @@ impl App {
                 if self.view == View::Pick { self.invalidate_pick_click(); }
                 self.layout();
             },
+            Event::HomeHelpMoved => {
+                if self.home_help_visible.get() { self.position_home_help(); }
+            }
             Event::Theme => {
                 launcher_theme::enable(self.h, matches!(self.view, View::Home | View::Pick | View::Settings | View::Plugins), self.settings.ui_theme);
                 if let Some(panel) = &self.settings_panel { panel.refresh_theme(); }
@@ -4749,6 +4907,16 @@ impl App {
             Event::MouseReplay(button, target) => mouse::replay(button, target),
             Event::Hot(..) => {}
             Event::Command(id, code) => match (id, code) {
+                (NAV_HOME_HELP, code) if code as u32 == BN_SETFOCUS || code as u32 == BN_KILLFOCUS => {
+                    self.show_focused_home_help(true);
+                }
+                (NAV_HOME_HELP, 0) if self.view == View::Home => {
+                    if self.home_help_tip.is_null() {
+                        dialog(self.h, HOME_HELP_TEXT, HOME_HELP_TITLE, MB_OK | MB_ICONINFORMATION);
+                    } else {
+                        self.show_focused_home_help(true);
+                    }
+                }
                 (SEARCH, EN_CHANGE_CODE) if self.view == View::Home => {
                     if self.paste_target.take().is_some() { self.status("已取消旧粘贴，保留当前输入。"); }
                     if !get(self.search).is_empty() { self.clear_launcher_object(); }
@@ -4880,6 +5048,22 @@ impl App {
             let page = matches!(key, VK_PRIOR | VK_NEXT);
             let plain = !ctrl && !shift && !alt;
             let plain_arrow = direction.is_some() && plain;
+            if self.view == View::Home && f == self.home_help {
+                if key == VK_ESCAPE && plain {
+                    self.show_focused_home_help(false);
+                    self.focus();
+                    return true;
+                }
+                if key == VK_RETURN && plain {
+                    if m.lParam & (1 << 30) == 0 {
+                        send(self.home_help, BM_CLICK, 0, 0);
+                    }
+                    return true;
+                }
+                if plain && (direction.is_some() || page) {
+                    return true;
+                }
+            }
             if !grouped || !plain_arrow || f != self.search {
                 self.grouped_arrow_navigation = false;
             }
@@ -6161,6 +6345,112 @@ impl App {
         self.rebuild();
         passed
     }
+    fn exercise_home_help(&mut self) -> bool {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_TAB;
+        let fixture = |file: &str| IndexedApp {
+            label: "QingDockHelpFixture".into(),
+            path: PathBuf::from(file),
+            search: SearchKey::new("QingDockHelpFixture"),
+        };
+        let app_a = fixture(r"C:\Fixture\A\same-name.lnk");
+        let app_b = fixture(r"C:\Fixture\B\same-name.lnk");
+        let target = Action::App(app_b.path.clone());
+        let previous_apps = std::mem::replace(&mut self.apps, vec![app_a, app_b]);
+        let previous_registry = std::mem::take(&mut self.registry);
+        let previous_layout = self.settings.result_layout;
+        let previous_feedback = self.home_feedback.replace(String::new());
+        let previous_mouse_issue = self.mouse_registration_issue.take();
+        let previous_search = get(self.search);
+        let key = |app: &mut App, key: u16| {
+            app.dispatch_native_message(&MSG {
+                hwnd: unsafe { GetFocus() }, message: WM_KEYDOWN, wParam: key as usize,
+                ..unsafe { std::mem::zeroed() }
+            });
+        };
+        let visible = |hwnd| unsafe { IsWindowVisible(hwnd) != 0 };
+
+        self.switch(View::Home);
+        self.reveal();
+        set(self.search, "");
+        self.rebuild();
+        let recent_empty = get(self.home_empty) == "还没有最近使用" && visible(self.home_empty)
+            && !visible(self.hint) && !visible(self.home_help) && !visible(self.status);
+        set(self.search, "absent-qd-home-help");
+        self.rebuild();
+        // Exercise the same failed drop feedback without touching the shell or clipboard.
+        let drop_failed = self.event(Event::Dropped(None)).is_ok();
+        self.render();
+        let no_match = get(self.home_empty) == "没有匹配结果" && visible(self.home_empty)
+            && !visible(self.hint) && !visible(self.home_help)
+            && drop_failed && visible(self.status) && get(self.status).contains("不支持该拖放");
+        self.mouse_registration_issue = Some("侧键未启用。");
+        self.status("操作反馈");
+        let status = get(self.status);
+        let registration_visible = visible(self.status) && status.contains("侧键未启用。")
+            && status.contains("操作反馈");
+        self.mouse_registration_issue = None;
+        self.status("");
+
+        let both_layouts = [ResultLayout::List, ResultLayout::Grouped].into_iter().all(|layout| {
+            self.settings.result_layout = layout;
+            set(self.search, "QingDockHelpFixture");
+            self.render();
+            self.focus();
+            let Some(row) = self.items.iter().position(|(_, action)| target.same_target(action))
+                else { return false };
+            self.select_row(row);
+            send(self.search, EM_SETSEL, 3, 8);
+            let named = settings_ui::smoke_accessible_name(self.home_help, &get(self.home_help));
+            let Some((help, heading)) = (|| {
+                let mut help = RECT::default();
+                let mut heading = RECT::default();
+                unsafe {
+                    (GetWindowRect(self.home_help, &mut help) != 0
+                        && GetWindowRect(self.hint, &mut heading) != 0).then_some((help, heading))
+                }
+            })() else { return false };
+            let layout_ok = visible(self.home_help) && !visible(self.home_empty) && visible(self.more)
+                && help.left >= heading.right && help.top < heading.bottom && help.bottom > heading.top;
+            let initial_focus = unsafe { GetFocus() == self.search };
+            for _ in 0..4 {
+                if unsafe { GetFocus() } == self.home_help { break; }
+                key(self, VK_TAB);
+            }
+            let entered = unsafe { GetFocus() == self.home_help } && self.home_help_visible.get()
+                && visible(self.home_help_tip);
+            if !entered {
+                Self::record_smoke(format_args!("home help: layout={layout:?} input_focus={initial_focus} tab_popup=false"));
+                return false;
+            }
+            for arrow in [VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN] { key(self, arrow); }
+            let stayed = unsafe { GetFocus() == self.home_help } && self.selected_row() == row as isize;
+            key(self, VK_ESCAPE);
+            let (mut from, mut to) = (0u32, 0u32);
+            send(self.search, EM_GETSEL, (&mut from as *mut u32) as usize, (&mut to as *mut u32) as isize);
+            let returned = unsafe { GetFocus() == self.search } && visible(self.h) && (from, to) == (3, 8)
+                && !visible(self.home_help_tip) && get(self.search) == "QingDockHelpFixture"
+                && self.view == View::Home && self.selected_row() == row as isize
+                && self.items.get(row).is_some_and(|(_, action)| target.same_target(action));
+            Self::record_smoke(format_args!("home help: layout={layout:?} geometry={layout_ok} named={named} input_focus={initial_focus} tab_popup={entered} arrows_stay={stayed} escape_returns={returned}"));
+            layout_ok && named && initial_focus && stayed && returned
+        });
+        self.apps.retain(|app| !target.same_target(&Action::App(app.path.clone())));
+        self.rebuild_with_selection(RebuildSelection::Restore(Some(&target)));
+        let stale = self.items.len() == 1 && self.selected_row() == -1
+            && visible(self.status) && get(self.status).contains("原选中项已不在结果中");
+
+        self.apps = previous_apps;
+        self.registry = previous_registry;
+        self.settings.result_layout = previous_layout;
+        self.mouse_registration_issue = previous_mouse_issue;
+        set(self.search, &previous_search);
+        self.status(&previous_feedback);
+        self.render();
+        self.focus();
+        Self::record_smoke(format_args!("home help states: recent_empty={recent_empty} no_match_error={no_match} mouse_warning={registration_visible} stale={stale}"));
+        recent_empty && no_match && registration_visible && both_layouts && stale
+    }
+
     fn exercise_launcher(&mut self) -> bool {
         let code = PathBuf::from(r"C:\Fixture\Visual Studio Code.lnk");
         self.apps = ["Visual Studio Code".to_string(), "微信".into()]
@@ -9212,6 +9502,7 @@ impl App {
     fn smoke(&mut self) -> bool {
         let navigation = self.exercise_navigation();
         let launcher = self.exercise_launcher();
+        let home_help = self.exercise_home_help();
         let keyboard_app_menu = self.exercise_keyboard_app_menu();
         let action_pins = self.exercise_registered_pins();
         let index_selection = self.exercise_index_selection();
@@ -9271,7 +9562,7 @@ impl App {
         let command = self.exercise_command_workflow().unwrap_or(false);
         Self::record_smoke(format_args!("legacy: ai={ai}, recovery={recovery}, transcript={transcript}, command={command}"));
         let reopen = Self::exercise_reopen_workflow();
-        navigation && launcher && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && command && reopen
+        navigation && launcher && home_help && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && command && reopen
     }
 }
 impl Drop for App {
@@ -9285,6 +9576,7 @@ impl Drop for App {
             if let Some(j) = &self.busy {
                 j.cancel.store(true, Ordering::Relaxed);
             }
+            if !self.home_help_tip.is_null() { DestroyWindow(self.home_help_tip); }
             if !self.tooltip.is_null() { DestroyWindow(self.tooltip); }
             self.settings_panel = None;
             self.icons.shutdown();
