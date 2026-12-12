@@ -8292,6 +8292,117 @@ impl App {
         sent && followed && no_release_jump && selection_stable
     }
 
+    // Called only by the hosted scroll fixture after revealing Home normally.
+    fn exercise_edit_focused_wheel(&mut self, layout: ResultLayout) -> bool {
+        use windows_sys::Win32::UI::{
+            Controls::{EM_UNDO, LVM_GETITEMRECT, LVIR_BOUNDS},
+            Input::KeyboardAndMouse::{
+                SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+                KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_PACKET,
+            },
+        };
+
+        fn point(hwnd: HWND) -> Option<POINT> {
+            let mut rect: RECT = unsafe { std::mem::zeroed() };
+            if unsafe { GetClientRect(hwnd, &mut rect) } == 0 { return None; }
+            let mut point = POINT { x: rect.right / 2, y: rect.bottom / 2 };
+            (unsafe { ClientToScreen(hwnd, &mut point) } != 0).then_some(point)
+        }
+        fn offset(hwnd: HWND) -> Option<i32> {
+            let mut rect = RECT { left: LVIR_BOUNDS as i32, top: 0, right: 0, bottom: 0 };
+            (send(hwnd, LVM_GETITEMRECT, 0, &mut rect as *mut RECT as isize) != 0).then_some(rect.top)
+        }
+
+        let results = self.results.hwnd();
+        let edit = self.search;
+        let owner = self.h;
+        let owns_focus = || unsafe { GetForegroundWindow() == owner && GetFocus() == edit };
+        let mut cursor = POINT { x: 0, y: 0 };
+        let mut routing = 0u32;
+        let routing = (unsafe { SystemParametersInfoW(SPI_GETMOUSEWHEELROUTING, 0,
+            (&mut routing as *mut u32).cast(), 0) } != 0).then_some(routing);
+        if !owns_focus() || unsafe { GetCursorPos(&mut cursor) } == 0 {
+            Self::record_smoke(format_args!("edit-focused wheel: layout={layout:?} initial_focus=false routing={routing:?}"));
+            return false;
+        }
+
+        // Observe the original queued target and screen position before normal
+        // dispatch. Parent forwarding can otherwise obscure the OS target.
+        let tag = 0x5144_7010usize;
+        let inject = |app: &mut Self, inputs: &[INPUT], kind: u32| {
+            if !owns_focus() || unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32) } != inputs.len() as u32 { return None; }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(700);
+            loop {
+                let mut receipt = None;
+                let mut message: MSG = unsafe { std::mem::zeroed() };
+                while unsafe { PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                    if message.message == kind && unsafe { GetMessageExtraInfo() } as usize == tag
+                        && (kind != WM_KEYDOWN || message.wParam == VK_PACKET as usize)
+                    {
+                        receipt = Some((message.hwnd, message.pt));
+                    }
+                    app.dispatch_native_message(&message);
+                }
+                if receipt.is_some() { return receipt; }
+                if !owns_focus() || std::time::Instant::now() >= deadline { return None; }
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let wheel = |app: &mut Self, target, delta: i32| {
+            let expected = point(target)?;
+            if !owns_focus() || unsafe { SetCursorPos(expected.x, expected.y) } == 0
+                || unsafe { WindowFromPoint(expected) } != target { return None; }
+            let input = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT {
+                mouseData: delta as u32, dwFlags: MOUSEEVENTF_WHEEL, dwExtraInfo: tag,
+                ..unsafe { std::mem::zeroed() }
+            } } };
+            inject(app, &[input], WM_MOUSEWHEEL).filter(|(_, actual)|
+                actual.x == expected.x && actual.y == expected.y).map(|(hwnd, _)| hwnd)
+        };
+        self.select_row(0);
+        let selection = self.results.selected();
+        let origin = offset(results);
+        let outside = wheel(self, edit, -120);
+        let outside_unchanged = origin.is_some() && offset(results) == origin && owns_focus();
+        let over = wheel(self, results, -120);
+        let moved = matches!(origin.zip(offset(results)), Some((start, after)) if after < start) && owns_focus();
+        let reverse = wheel(self, results, 120);
+        let reversed = origin.is_some() && offset(results) == origin && owns_focus();
+        let selection_kept = self.results.selected() == selection;
+
+        let original = get(edit);
+        let end = original.encode_utf16().count();
+        send(edit, EM_SETSEL, end, end as isize);
+        let keys = [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP].map(|flags| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 { ki: KEYBDINPUT {
+                wScan: 'Z' as u16, dwFlags: flags, dwExtraInfo: tag, ..unsafe { std::mem::zeroed() }
+            } },
+        });
+        let typed = inject(self, &keys, WM_KEYDOWN).is_some_and(|(target, _)| target == edit)
+            && get(edit) == format!("{original}Z") && owns_focus();
+        let undone = typed && send(edit, EM_UNDO, 0, 0) != 0 && get(edit) == original && owns_focus();
+        self.pump_paste_test(100, |app| app.items.len() == 80);
+        if unsafe { GetForegroundWindow() } == owner {
+            unsafe { SetCursorPos(cursor.x, cursor.y); }
+        }
+
+        let target = |hwnd: Option<HWND>| match hwnd {
+            Some(h) if h == results => "results",
+            Some(h) if h == edit => "edit",
+            Some(h) if h == owner => "home",
+            Some(_) => "other",
+            None => "unobserved",
+        };
+        Self::record_smoke(format_args!(
+            "edit-focused wheel: layout={layout:?} routing={routing:?} outside={} outside_unchanged={outside_unchanged} over={} moved={moved} reverse={} reversed={reversed} selection_kept={selection_kept} typed={typed} undone={undone}",
+            target(outside), target(over), target(reverse)
+        ));
+        outside.is_some() && outside_unchanged && over.is_some() && moved
+            && reverse.is_some() && reversed && selection_kept && typed && undone
+    }
+
     fn exercise_scroll_response(&mut self) -> bool {
         use windows_sys::Win32::{
             Graphics::Gdi::{GetUpdateRect, UpdateWindow},
@@ -8349,6 +8460,7 @@ impl App {
             for layout in [ResultLayout::List, ResultLayout::Grouped] {
                 self.settings.result_layout = layout;
                 self.layout();
+                all &= self.exercise_edit_focused_wheel(layout);
                 let mut client: RECT = unsafe { std::mem::zeroed() };
                 unsafe { GetWindowRect(self.results.hwnd(), &mut client); }
                 let x = (client.left + client.right) / 2;
