@@ -7318,6 +7318,16 @@ impl App {
             (ok, client.1, preview_expected)
         };
 
+        // The initial object/draft setup can leave EN_CHANGE in EVENTS.
+        // Apply real rebuilds before the fixture substitutes its own rows.
+        let pending_edit = EVENTS.with(|events| events.borrow().iter()
+            .any(|event| matches!(event, Event::Command(SEARCH, EN_CHANGE_CODE))));
+        self.dispatch_native_message(&MSG {
+            hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+        });
+        Self::record_smoke(format_args!(
+            "object preview fixture: pending_edit={pending_edit} ready_rows={}", self.items.len()
+        ));
         let original_items = self.items.clone();
         let original_mode = self.settings.result_layout;
         let typed = self.launcher_object.kind();
