@@ -3127,13 +3127,12 @@ impl App {
         if self.view != View::Home || (!refresh && self.dpi == 0) {
             return;
         }
-        for (index, (_, action)) in self.items.iter().enumerate() {
-            if let Action::App(path) = action {
-                if let Some(icon) = self.icons.get(path) {
-                    self.results.update_icon(index, icon);
-                }
+        self.results.update_icons(self.items.iter().enumerate().filter_map(|(row, (_, action))| {
+            match action {
+                Action::App(path) => self.icons.get(path).map(|icon| (row, icon)),
+                _ => None,
             }
-        }
+        }));
     }
     fn active_results(&self) -> HWND {
         if self.view == View::Home { self.results.hwnd() } else { self.list }
@@ -7288,6 +7287,7 @@ impl App {
             .collect();
         self.switch(View::Home);
         let icon_recopy = self.results.exercise_icon_recopy();
+        let icon_redraw_batch = self.results.exercise_icon_redraw_batch();
         self.items_view = None;
         set(self.search, "");
         self.rebuild();
@@ -7365,8 +7365,8 @@ impl App {
         self.app_history = AppHistory::default();
         self.apps.clear();
         self.switch(View::Home);
-        Self::record_smoke(format_args!("launcher: icon_recopy={icon_recopy}, empty={no_recent}, ctrl+a={all_search}, rows={measured_rows}, recent={recent_only}, acronym={ranked}, pinyin={pinyin}, results={scrollable}, scroll_stable={stable}, top_before={before}, advanced={advanced}, tiles={tiles}, list_keys={list_keys}, grid_keys={grid_keys}, pin={pinned}"));
-        icon_recopy && no_recent && all_search && measured_rows && recent_only && ranked && pinyin && scrollable && stable && tiles && list_keys && grid_keys && pinned
+        Self::record_smoke(format_args!("launcher: icon_recopy={icon_recopy}, icon_redraw_batch={icon_redraw_batch}, empty={no_recent}, ctrl+a={all_search}, rows={measured_rows}, recent={recent_only}, acronym={ranked}, pinyin={pinyin}, results={scrollable}, scroll_stable={stable}, top_before={before}, advanced={advanced}, tiles={tiles}, list_keys={list_keys}, grid_keys={grid_keys}, pin={pinned}"));
+        icon_recopy && icon_redraw_batch && no_recent && all_search && measured_rows && recent_only && ranked && pinyin && scrollable && stable && tiles && list_keys && grid_keys && pinned
     }
     fn exercise_navigation(&mut self) -> bool {
         let warning = "侧键监听测试警告";
@@ -10069,16 +10069,23 @@ impl App {
     fn exercise_scroll_response(&mut self) -> bool {
         use windows_sys::Win32::{
             Graphics::Gdi::{GetUpdateRect, UpdateWindow},
-            UI::Shell::RemoveWindowSubclass,
+            UI::{Controls::LVM_REDRAWITEMS, Shell::RemoveWindowSubclass},
         };
         thread_local! {
             static PAINT_SAMPLES: RefCell<Option<Vec<u128>>> = const { RefCell::new(None) };
+            static ICON_REDRAWS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
         }
         // Observe the native list view itself, including paints inside scroll
         // dispatch and the subsequent icon-worker message pump.
         unsafe extern "system" fn measure_paint(
             hwnd: HWND, message: u32, w: WPARAM, l: LPARAM, _id: usize, _data: usize,
         ) -> LRESULT {
+            if message == LVM_REDRAWITEMS && l >= 0 && l as usize >= w {
+                ICON_REDRAWS.with(|counts| {
+                    let (calls, rows) = counts.get();
+                    counts.set((calls + 1, rows + (l as usize - w + 1)));
+                });
+            }
             if message != WM_PAINT || GetUpdateRect(hwnd, null_mut(), 0) == 0 {
                 return DefSubclassProc(hwnd, message, w, l);
             }
@@ -10152,6 +10159,7 @@ impl App {
                     };
                     if track_paint {
                         PAINT_SAMPLES.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+                        ICON_REDRAWS.with(|counts| counts.set((0, 0)));
                     }
                     let mut down = 0;
                     let mut up = 0;
@@ -10189,8 +10197,9 @@ impl App {
                         format!("{p50}/{p95}/{pmax}")
                     };
                     let cached_end = known_icons(self);
+                    let icon_redraw = track_paint.then(|| ICON_REDRAWS.with(Cell::get));
                     Self::record_smoke(format_args!(
-                        "native scroll: layout={layout:?} phase={phase} results=80 down={down} up={up} top_returned={} selection_stable={stable} cached_start={cached_start} cached_end={cached_end} dispatch_us={d50}/{d95}/{dmax} native_wm_paint_us={paint_us} paint_samples={}",
+                        "native scroll: layout={layout:?} phase={phase} results=80 down={down} up={up} top_returned={} selection_stable={stable} cached_start={cached_start} cached_end={cached_end} dispatch_us={d50}/{d95}/{dmax} native_wm_paint_us={paint_us} paint_samples={} icon_redraw_calls_rows={icon_redraw:?}",
                         last == origin, paint.len()
                     ));
                 }
