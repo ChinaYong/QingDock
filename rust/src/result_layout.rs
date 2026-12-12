@@ -346,7 +346,28 @@ mod native {
             unsafe { windows_sys::Win32::Graphics::Gdi::InvalidateRect(self.h, null(), 1); }
         }
 
-        pub fn update_icon(&self, i: usize, icon: HICON) -> bool {
+        // The caller supplies row order. Only consecutive changed rows share a
+        // redraw request. Gaps are excluded from the requested ranges.
+        pub fn update_icons(&self, icons: impl IntoIterator<Item = (usize, HICON)>) -> bool {
+            let mut range = None;
+            for (row, icon) in icons {
+                if !self.copy_icon(row, icon) { continue; }
+                if let Some((first, last)) = range {
+                    if row == last + 1 {
+                        range = Some((first, row));
+                        continue;
+                    }
+                    send(self.h, LVM_REDRAWITEMS, first, last as isize);
+                }
+                range = Some((row, row));
+            }
+            if let Some((first, last)) = range {
+                send(self.h, LVM_REDRAWITEMS, first, last as isize);
+            }
+            range.is_some()
+        }
+
+        fn copy_icon(&self, i: usize, icon: HICON) -> bool {
             if i >= self.count || icon.is_null() || self.images == 0 { return false; }
             let copied = &self.copied_icons[i];
             let old = copied.get();
@@ -361,7 +382,6 @@ mod native {
                 return false;
             }
             copied.set(Some(IconSlot { index, handle: icon as usize }));
-            send(self.h, LVM_REDRAWITEMS, i, i as isize);
             true
         }
 
@@ -375,14 +395,14 @@ mod native {
             let count = |app: &Self| unsafe { ImageList_GetImageCount(app.images) };
             self.reset(["Visual Studio Code"; 80], Some(0));
             let shared = count(self) == 1 && (0..80).all(|i| native_image(self, i) == Some(0));
-            let first = self.update_icon(0, icon) && count(self) == 2
+            let first = self.update_icons([(0, icon)]) && count(self) == 2
                 && native_image(self, 0) == Some(1) && native_image(self, 1) == Some(0);
-            let dedup = !self.update_icon(0, icon);
-            let replacement = self.update_icon(0, other_icon) && count(self) == 2
+            let dedup = !self.update_icons([(0, icon)]);
+            let replacement = self.update_icons([(0, other_icon)]) && count(self) == 2
                 && native_image(self, 0) == Some(1) && self.selected() == 0;
             self.reset(["Visual Studio Code"], Some(0));
             let reset = count(self) == 1 && native_image(self, 0) == Some(0)
-                && self.update_icon(0, other_icon) && count(self) == 2;
+                && self.update_icons([(0, other_icon)]) && count(self) == 2;
             // Force the same rebuild used on DPI change without changing
             // the runner's monitor settings.
             let mut client: RECT = unsafe { std::mem::zeroed() };
@@ -390,9 +410,68 @@ mod native {
             self.dpi = 0;
             self.layout(client.right, self.mode.get());
             let dpi_reset = count(self) == 1 && native_image(self, 0) == Some(0)
-                && self.selected() == 0 && self.update_icon(0, other_icon)
+                && self.selected() == 0 && self.update_icons([(0, other_icon)])
                 && native_image(self, 0) == Some(1);
             shared && first && dedup && replacement && reset && dpi_reset
+        }
+
+        pub fn exercise_icon_redraw_batch(&mut self) -> bool {
+            use std::cell::RefCell;
+            use windows_sys::Win32::{
+                Foundation::WPARAM,
+                UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+            };
+
+            thread_local! {
+                static REDRAW_RANGES: RefCell<Vec<(usize, isize)>> = const { RefCell::new(Vec::new()) };
+            }
+            unsafe extern "system" fn observe(
+                h: HWND, message: u32, w: WPARAM, l: LPARAM, _: usize, _: usize,
+            ) -> LRESULT {
+                if message == LVM_REDRAWITEMS {
+                    REDRAW_RANGES.with(|ranges| ranges.borrow_mut().push((w, l)));
+                }
+                DefSubclassProc(h, message, w, l)
+            }
+            let take_ranges = || REDRAW_RANGES.with(|ranges| std::mem::take(&mut *ranges.borrow_mut()));
+            let mut client: RECT = unsafe { std::mem::zeroed() };
+            let (one, two) = unsafe {
+                (LoadIconW(null_mut(), IDI_INFORMATION), LoadIconW(null_mut(), IDI_WARNING))
+            };
+            if one.is_null() || two.is_null() || unsafe { GetClientRect(self.h, &mut client) } == 0
+                || unsafe { SetWindowSubclass(self.h, Some(observe), 15, 0) } == 0
+            {
+                return false;
+            }
+            let mode = self.mode();
+            let mut passed = true;
+            for layout in [ResultLayout::List, ResultLayout::Grouped] {
+                self.layout(client.right, layout);
+                self.reset(["Icon fixture"; 80], Some(0));
+                take_ranges();
+                let initial = [(0, one), (1, two), (2, one), (4, two), (78, one), (79, two)];
+                let inserted = self.update_icons(initial);
+                let inserted_ranges = take_ranges();
+                let changed = [(0, one), (1, one), (2, two), (4, two), (78, one), (79, two)];
+                let replaced = self.update_icons(changed);
+                let replaced_ranges = take_ranges();
+                let unchanged = !self.update_icons(changed) && take_ranges().is_empty();
+                let installed = changed.iter().enumerate().all(|(slot, &(row, icon))| {
+                    let mut item = LVITEMW { mask: LVIF_IMAGE, iItem: row as i32,
+                        ..unsafe { std::mem::zeroed() } };
+                    send(self.h, LVM_GETITEMW, 0, &mut item as *mut _ as isize) != 0
+                        && item.iImage == slot as i32 + 1
+                        && self.copied_icons[row].get().is_some_and(|s| s.handle == icon as usize)
+                });
+                passed &= inserted && inserted_ranges == [(0, 2), (4, 4), (78, 79)]
+                    && replaced && replaced_ranges == [(1, 2)] && unchanged && installed
+                    && self.selected() == 0
+                    && unsafe { ImageList_GetImageCount(self.images) } == 7;
+            }
+            unsafe { RemoveWindowSubclass(self.h, Some(observe), 15); }
+            take_ranges();
+            self.layout(client.right, mode);
+            passed
         }
 
         pub fn selected(&self) -> isize {
