@@ -60,7 +60,7 @@ use windows_sys::Win32::{
                 GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
                 OPENFILENAMEW,
             },
-            DRAWITEMSTRUCT, EM_GETFIRSTVISIBLELINE, EM_GETSEL, EM_LIMITTEXT, EM_LINESCROLL,
+            DRAWITEMSTRUCT, EM_CANUNDO, EM_EMPTYUNDOBUFFER, EM_GETFIRSTVISIBLELINE, EM_GETSEL, EM_LIMITTEXT, EM_LINESCROLL,
             EM_SCROLLCARET, EM_SETSEL, EM_REPLACESEL, INITCOMMONCONTROLSEX, ICC_WIN95_CLASSES, InitCommonControlsEx,
             TTTOOLINFOW, TTF_IDISHWND, TTF_SUBCLASS, TTF_TRACK, TTF_TRANSPARENT, TTM_ACTIVATE,
             TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE, TTM_TRACKPOSITION, TTS_ALWAYSTIP,
@@ -2576,7 +2576,7 @@ impl App {
             self.refresh_pick();
         }
     }
-    fn update_home_results(&self, blank: bool, empty: bool) {
+    fn update_home_results(&self, blank: bool, empty: bool, filtered_out: bool) {
         if empty {
             self.show_focused_home_help(false);
             let focused = unsafe { GetFocus() };
@@ -2585,7 +2585,9 @@ impl App {
             {
                 self.focus();
             }
-            let label = if self.launcher_object.kind() != InputKind::None {
+            let label = if filtered_out {
+                "没有符合筛选条件的动作"
+            } else if self.launcher_object.kind() != InputKind::None {
                 "没有适用于此对象的动作"
             } else if blank {
                 "还没有最近使用"
@@ -2616,8 +2618,19 @@ impl App {
     fn rebuild(&mut self) {
         self.rebuild_with_selection(RebuildSelection::First);
     }
+    fn rebuild_home_edit(&mut self) {
+        if self.launcher_object.kind() == InputKind::None {
+            self.rebuild();
+            return;
+        }
+        let previous = self.items.get(self.selected_row() as usize).map(|(_, action)| action.clone());
+        self.rebuild_with_selection(RebuildSelection::Restore(previous.as_ref()));
+    }
+
     fn rebuild_with_selection(&mut self, selection: RebuildSelection<'_>) {
         let mut rows: Vec<(i32, Item)> = vec![];
+        let home_object = self.view == View::Home && self.launcher_object.kind() != InputKind::None;
+        let mut filtered_out = false;
         let mut rank_by_use = false;
         if self.view == View::Plugins {
             let issues = self.registry.errors.len();
@@ -2641,7 +2654,7 @@ impl App {
                 self.selection_input.clone()
             };
             let mut query = input.trim();
-            let only = launcher && query.starts_with('>');
+            let only = launcher && !home_object && query.starts_with('>');
             if only {
                 query = query.trim_start_matches('>').trim_start();
             }
@@ -2663,10 +2676,16 @@ impl App {
             let kind = payload.as_ref().map_or(InputKind::Text, HostInput::kind);
             rank_by_use = launcher && !query.is_empty() && kind == InputKind::Text;
             let object = matches!(kind, InputKind::Image | InputKind::FileList);
-            let matches = payload.as_ref().map(|data| {
+            let mut matches = payload.as_ref().map(|data| {
                 if launcher { self.registry.query_input(surface, data, only) }
                 else { self.registry.query_pick(data, &self.selection_item_kinds) }
             }).unwrap_or_default();
+            if home_object && !query.is_empty() {
+                let had_compatible = !matches.is_empty();
+                let filter = query.to_lowercase();
+                matches.retain(|hit| hit.title.to_lowercase().contains(&filter));
+                filtered_out = had_compatible && matches.is_empty();
+            }
             for m in matches {
                 if launcher && kind == InputKind::None && !only {
                     continue;
@@ -2728,15 +2747,15 @@ impl App {
             rows.sort_by_key(|x| std::cmp::Reverse(x.0));
         }
         if self.view == View::Home { self.launcher_history_dirty = false; }
-        let blank_home = self.view == View::Home && get(self.search).trim().is_empty();
+        let blank_home = self.view == View::Home && !home_object && get(self.search).trim().is_empty();
         let limit = match self.view {
             View::Plugins => 129, // 128 packages and a diagnostic row.
-            View::Home if blank_home => 12,
+            View::Home if blank_home || home_object => 12,
             _ => 80,
         };
         let next: Vec<Item> = rows.into_iter().take(limit).map(|x| x.1).collect();
         if self.view == View::Home {
-            self.update_home_results(blank_home, next.is_empty());
+            self.update_home_results(blank_home, next.is_empty(), filtered_out);
         }
         let same_pick_items = self.view == View::Pick
             && self.items_view == Some(View::Pick)
@@ -2935,11 +2954,9 @@ impl App {
             Some(LauncherClipboard::Text(mut units)) if target.editor.is_some() => {
                 if units.is_empty() { self.status("剪贴板文本为空。"); return; }
                 units.push(0);
-                let had_object = self.clear_launcher_object().is_some();
-                // Native edit semantics: replace the selection and make it undoable.
+                // Native edit semantics apply to both queries and object filters.
                 send(self.search, EM_REPLACESEL, 1, units.as_ptr() as isize);
-                self.rebuild();
-                if had_object { self.layout(); }
+                self.rebuild_home_edit();
                 self.status("已粘贴文本。");
             }
             _ => self.status(if target.editor.is_some() {
@@ -2962,9 +2979,10 @@ impl App {
             let mut text = get_units(self.search);
             text.push(0);
             self.launcher_draft = Some(LauncherDraft { text, selection: self.search_selection() });
-            set(self.search, "");
-            send(self.search, 0x1501, 1, wide("输入文字以开始新搜索").as_ptr() as isize);
+            send(self.search, 0x1501, 1, wide("筛选针对该对象的动作…").as_ptr() as isize);
         }
+        set(self.search, "");
+        send(self.search, EM_EMPTYUNDOBUFFER, 0, 0);
         let label = match input.as_files() {
             Some(paths) => format!("路径 · {} 项", paths.len()),
             None => Self::object_label(&input),
@@ -4441,7 +4459,9 @@ impl App {
         let current = || stamp == self.action_stamp()
             && self.action_source_is_current(Surface::Launcher)
             && self.paste_target.is_none() && !has_pending_session_event_since(0)
-            && input == &self.launcher_object;
+            && input == &self.launcher_object && self.items_view == Some(View::Home)
+            && self.items.iter().any(|(_, action)| matches!(action,
+                Action::Registered(candidate) if candidate.as_ref() == hit));
         if !current() || !self.registry.query_input(Surface::Launcher, input, false).contains(hit) {
             return Err(invalid());
         }
@@ -5212,9 +5232,7 @@ impl App {
                 }
                 (SEARCH, EN_CHANGE_CODE) if self.view == View::Home => {
                     if self.paste_target.take().is_some() { self.status("已取消旧粘贴，保留当前输入。"); }
-                    let cleared = !get(self.search).is_empty() && self.clear_launcher_object().is_some();
-                    self.rebuild();
-                    if cleared { self.layout(); }
+                    self.rebuild_home_edit();
                 },
                 (LIST, LBN_DBLCLK_CODE) if self.view == View::Pick => {}
                 (LIST, LBN_DBLCLK_CODE) | (DO, 0) => self.activate()?,
@@ -6673,6 +6691,9 @@ impl App {
         );
         let previous_hotkeys = std::mem::take(&mut self.hotkeys);
         let previous_apps = std::mem::take(&mut self.apps);
+        // This fixture supplies the app index, including while the clipboard pump runs.
+        let previous_index_gen = self.index_gen;
+        self.index_gen = self.index_gen.wrapping_add(1);
         let previous_history = std::mem::take(&mut self.app_history);
         let previous_registry = std::mem::take(&mut self.registry);
         let previous_pins = std::mem::take(&mut self.pins);
@@ -6684,10 +6705,12 @@ impl App {
             GetWindowRect(self.h, &mut window);
         }
         let dpi = unsafe { GetDpiForWindow(self.h) }.max(96) as i32;
+        const QUERY: &str = "原🦊始 查询 ";
+        const RANGE: (u32, u32) = (1, 3);
         let label = "QingDock 窄窗 Mixed 名称 Visual Studio Code · 开发工具名称".repeat(3);
         let fixture_app = |index| IndexedApp {
             label: label.clone(),
-            search: SearchKey::new("reflowfixture"),
+            search: SearchKey::new(QUERY.trim()),
             path: root.join(format!("target-{index:02}.lnk")),
         };
         let target_index = 8;
@@ -6749,9 +6772,9 @@ impl App {
             let native_view = app.results.native_view();
             let selected_row = app.results.selected();
             let target_preserved = chosen(app);
-            let input_preserved = get(app.search) == "reflowfixture";
+            let input_preserved = get(app.search) == QUERY;
             let range = app.search_selection();
-            let range_preserved = range == (2, 6);
+            let range_preserved = range == RANGE;
             let input_focus = unsafe { GetFocus() == app.search };
             let host_foreground = unsafe { GetForegroundWindow() == app.h };
             Self::record_smoke(format_args!(
@@ -6770,7 +6793,7 @@ impl App {
         let observed = (|| -> Option<bool> {
             self.switch(View::Home);
             self.reveal();
-            set(self.search, "reflowfixture");
+            set(self.search, QUERY);
             pump(self);
             resize(self, 810 * dpi / 96);
             let row = self
@@ -6778,7 +6801,7 @@ impl App {
                 .iter()
                 .position(|(_, action)| action.same_target(&target))?;
             self.select_row(row);
-            send(self.search, EM_SETSEL, 2, 6);
+            send(self.search, EM_SETSEL, RANGE.0 as usize, RANGE.1 as isize);
             let history = self.app_history.json().ok()?;
             let mut passed = true;
             for (from, layout) in [
@@ -6880,10 +6903,13 @@ impl App {
                     && fresh_exact && invalidated && no_stale_dispatch && stayed_unselected
                     && (layout == ResultLayout::List || reordered);
                 self.select_row(restored);
-                send(self.search, EM_SETSEL, 2, 6);
+                send(self.search, EM_SETSEL, RANGE.0 as usize, RANGE.1 as isize);
                 resize(self, 810 * dpi / 96);
             }
-            Some(passed && self.result_reflow_opens.as_ref()?.is_empty())
+            // Continue from the real Settings save with the same draft and native results.
+            let combined = passed && report_phase(self, ResultLayout::List, "before_object_paste")
+                && self.exercise_native_launcher_object_paste();
+            Some(combined && self.result_reflow_opens.as_ref()?.is_empty())
         })();
         self.result_reflow_opens = None;
         self.settings_panel = None;
@@ -6894,6 +6920,7 @@ impl App {
         self.config_revision = previous_revision;
         self.settings = previous_settings;
         self.apps = previous_apps;
+        self.index_gen = previous_index_gen;
         self.app_history = previous_history;
         self.registry = previous_registry;
         self.pins = previous_pins;
@@ -7338,7 +7365,7 @@ impl App {
             self.settings.result_layout = layout;
             for count in [0, 1, original_items.len()] {
                 self.items = original_items.iter().take(count).cloned().collect();
-                self.update_home_results(false, count == 0);
+                self.update_home_results(false, count == 0, false);
                 self.results.reset(self.items.iter().map(|(name, _)| name.as_str()),
                     (count != 0).then_some(0));
                 self.refresh_inline_preview();
@@ -7362,7 +7389,7 @@ impl App {
         }
         self.items = original_items;
         self.settings.result_layout = original_mode;
-        self.update_home_results(false, self.items.is_empty());
+        self.update_home_results(false, self.items.is_empty(), false);
         self.results.reset(self.items.iter().map(|(name, _)| name.as_str()), Some(0));
         self.refresh_inline_preview();
         resize(self, (original.right - original.left, original.bottom - original.top), false) && passed
@@ -7401,6 +7428,7 @@ impl App {
         self.apply_launcher_object(replacement, None);
         let file_chip = get(self.home_object_chip) == "路径 · 1 项"
             && unsafe { IsWindowVisible(self.home_object_clear) != 0 };
+        set(self.search, "清单");
         let key = |app: &mut Self, code: u16| {
             app.dispatch_native_message(&MSG {
                 hwnd: unsafe { GetFocus() }, message: WM_KEYDOWN, wParam: code as usize,
@@ -7412,8 +7440,11 @@ impl App {
             key(self, windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_TAB);
         }
         let keyboard_clear = unsafe { GetFocus() == self.home_object_clear };
+        let filtered_before_clear = get(self.search) == "清单"
+            && self.launcher_object.kind() == InputKind::FileList && self.selected_row() == 0
+            && matches!(self.items.as_slice(), [(_, Action::Registered(hit))] if hit.id == "core/object/files");
         if keyboard_clear { key(self, VK_RETURN); }
-        let clears = keyboard_clear && self.launcher_object.kind() == InputKind::None
+        let clears = keyboard_clear && filtered_before_clear && self.launcher_object.kind() == InputKind::None
             && get_units(self.search) == draft.encode_utf16().collect::<Vec<_>>()
             && self.search_selection() == (2, 4)
             && unsafe { GetFocus() == self.search && IsWindowVisible(self.home_object_chip) == 0
@@ -9094,12 +9125,13 @@ impl App {
             first_clean && next_clean
         ));
         responsive && asked_owner && escaped && rejected && first_clean && started && completed
-            && replaced && undo && next_clean && self.exercise_native_launcher_object_paste()
+            && replaced && undo && next_clean
     }
 
     fn exercise_native_launcher_object_paste(&mut self) -> bool {
         use crate::{host_input::ImageFormat, slow_clipboard_fixture};
         const CF_DIB: u32 = 8;
+        const CF_UNICODETEXT: u32 = 13;
         const CF_HDROP: u32 = 15;
 
         if !self.test || self.view != View::Home || self.busy.is_some()
@@ -9161,15 +9193,17 @@ impl App {
         }
         dropfiles.extend([0, 0]);
 
-        let saved_text = get(self.search);
-        let saved_range = self.search_selection();
-        let draft = "原🦊始 查询 ";
-        set(self.search, draft);
-        send(self.search, EM_SETSEL, 1, 3);
-        self.focus();
-        let previous_opens = self.result_reflow_opens.replace(Vec::new());
+        let draft = get_units(self.search);
+        let draft_range = self.search_selection();
+        let search_rows = self.items.clone();
+        let search_layout = self.results.mode();
         let previous_job = self.next;
-        let image = paste(self, CF_DIB, dib)
+        let previous_log = self.log.clone();
+        let search_ready = unsafe { GetFocus() == self.search && GetForegroundWindow() == self.h }
+            && !draft.is_empty() && draft_range.0 < draft_range.1 && !search_rows.is_empty()
+            && search_rows.iter().all(|(_, action)| matches!(action, Action::App(_)))
+            && self.result_reflow_opens.as_ref().is_some_and(Vec::is_empty);
+        let image = search_ready && paste(self, CF_DIB, dib)
             && self.launcher_object.as_image().is_some_and(|image| {
                 (image.width(), image.height(), image.format()) == (3, 2, ImageFormat::Dib)
             })
@@ -9177,28 +9211,58 @@ impl App {
                 (thumb.width, thumb.height) == (3, 2)
             }))
             && actions(self, InputKind::Image, &["core/object/image", "core/object/copy-size"]);
-        let files = image && paste(self, CF_HDROP, dropfiles)
+        let filtered = image && paste(self, CF_UNICODETEXT,
+            wide("复制").into_iter().flat_map(u16::to_le_bytes).collect())
+            && self.launcher_object.kind() == InputKind::Image && get(self.search) == "复制"
+            && self.selected_row() == -1 && actions(self, InputKind::Image, &["core/object/copy-size"]);
+        if filtered { send(self.search, WM_UNDO, 0, 0); }
+        let undo_filter = filtered && self.pump_paste_test(800, |app| app.items.len() == 2)
+            && get(self.search).is_empty() && self.launcher_object.kind() == InputKind::Image;
+        if undo_filter { set(self.search, "不会命中的夹具"); }
+        let no_filter_match = undo_filter && self.pump_paste_test(800, |app| app.items.is_empty())
+            && get(self.home_empty) == "没有符合筛选条件的动作"
+            && self.launcher_object.kind() == InputKind::Image;
+        Self::record_smoke(format_args!(
+            "object action filter: pasted={filtered} undo={undo_filter} no_match={no_filter_match}"
+        ));
+        let files = no_filter_match && paste(self, CF_HDROP, dropfiles)
+            && get(self.search).is_empty() && send(self.search, EM_CANUNDO, 0, 0) == 0
             && self.launcher_object.as_files() == Some(expected_paths.as_slice())
             && INLINE_THUMBNAIL.with(|stored| stored.borrow().is_none())
             && actions(self, InputKind::FileList, &[
                 "core/object/files", "core/object/copy-paths", "core/object/copy-names",
             ]);
-        let escape = files && unsafe { PostMessageW(self.search, WM_KEYDOWN, VK_ESCAPE as usize, 0) != 0 };
+        // Enter is allowed only for this built-in, which displays paths without opening them.
+        let details_selected = files && self.items.get(self.selected_row() as usize)
+            .is_some_and(|(_, action)| matches!(action, Action::Registered(hit)
+                if hit.id == "core/object/files" && matches!(hit.run, Run::ObjectDetails)));
+        let details = details_selected && unsafe {
+            GetFocus() == self.search && PostMessageW(self.search, WM_KEYDOWN, VK_RETURN as usize, 1) != 0
+        } && self.pump_paste_test(800, |app| app.view == View::Log)
+            && get(self.text).lines().eq(paths);
+        let returned = details && unsafe { PostMessageW(self.nav[0], BM_CLICK, 0, 0) != 0 }
+            && self.pump_paste_test(800, |app| app.view == View::Home)
+            && self.launcher_object.as_files() == Some(expected_paths.as_slice())
+            && self.results.mode() == search_layout && unsafe { GetFocus() == self.search };
+        let escape = returned && unsafe { PostMessageW(self.search, WM_KEYDOWN, VK_ESCAPE as usize, 0) != 0 };
         let restored = escape && self.pump_paste_test(800, |app| app.launcher_object.kind() == InputKind::None)
             && self.view == View::Home && unsafe { IsWindowVisible(self.h) != 0 && GetFocus() == self.search }
-            && get_units(self.search) == draft.encode_utf16().collect::<Vec<_>>() && self.search_selection() == (1, 3);
+            && get_units(self.search) == draft && self.search_selection() == draft_range;
+        let search_resumed = restored && self.results.mode() == search_layout
+            && self.settings.result_layout == search_layout && self.items.len() == search_rows.len()
+            && self.items.iter().zip(&search_rows).all(|((name, action), (old_name, old_action))| {
+                name == old_name && action.same_target(old_action)
+            });
         let no_launch = self.result_reflow_opens.as_ref().is_some_and(Vec::is_empty)
             && self.next == previous_job && self.busy.is_none()
             && !self.object_copy_busy && !self.local_reveal_busy;
-        self.result_reflow_opens = previous_opens;
+        if self.view != View::Home { self.switch(View::Home); }
         self.restore_launcher_draft();
-        set(self.search, &saved_text);
-        send(self.search, EM_SETSEL, saved_range.0 as usize, saved_range.1 as isize);
-        self.rebuild();
+        self.log = previous_log;
         Self::record_smoke(format_args!(
-            "async object paste: image={image} files={files} escaped={escape} restored={restored} no_launch={no_launch}"
+            "combined home: query={search_ready} image={image} filter={filtered} filter_undo={undo_filter} filter_no_match={no_filter_match} files={files} details_selected={details_selected} details={details} returned={returned} escaped={escape} restored={restored} search_resumed={search_resumed} no_launch={no_launch}"
         ));
-        image && files && restored && no_launch
+        search_ready && image && files && details && returned && restored && search_resumed && no_launch
     }
 
     fn exercise_panel_execution(&mut self) -> bool {
@@ -9308,6 +9372,18 @@ impl App {
         restore_fixture(self);
         let eligible = matches!(self.authorize_launcher_object_action(&hit, input, || true), Ok(true));
         let cancelled = matches!(self.authorize_launcher_object_action(&hit, input, || false), Ok(false));
+        let narrowed = self.authorize_launcher_object_action(&hit, input, || {
+            set(self.search, "不会命中的夹具");
+            true
+        }).is_err();
+        pump(self);
+        let asked_hidden = Cell::new(false);
+        let missing_target = self.items.is_empty() && &self.launcher_object == input
+            && self.authorize_launcher_object_action(&hit, input, || {
+                asked_hidden.set(true);
+                false
+            }).is_err() && !asked_hidden.get();
+        restore_fixture(self);
         let replaced = self.authorize_launcher_object_action(&hit, input, || {
             enqueue(Event::Dropped(Some(replacement.clone())));
             true
@@ -9342,6 +9418,12 @@ impl App {
             true
         };
         let clicked = click_details(self);
+        set(self.search, "不会命中的夹具");
+        pump(self);
+        let filtered_click = clicked && self.view == View::Home && self.items.is_empty()
+            && &self.launcher_object == input;
+        restore_fixture(self);
+        let clicked = click_details(self);
         self.apply_launcher_object(replacement.clone(), None);
         pump(self);
         let stale_click = clicked && self.view == View::Home && self.launcher_object == replacement;
@@ -9352,9 +9434,10 @@ impl App {
         self.restore_launcher_draft();
         pump(self);
         Self::record_smoke(format_args!(
-            "home object authorization: eligible={eligible} cancel={cancelled} replaced={replaced} cleared={cleared} disabled={disabled} stale_click={stale_click} fresh_click={fresh_click}"
+            "home object authorization: eligible={eligible} cancel={cancelled} narrowed={narrowed} hidden_rejected={missing_target} filtered_click={filtered_click} replaced={replaced} cleared={cleared} disabled={disabled} stale_click={stale_click} fresh_click={fresh_click}"
         ));
-        Some(eligible && cancelled && replaced && cleared && disabled && stale_click && fresh_click && self.busy.is_none())
+        Some(eligible && cancelled && narrowed && missing_target && filtered_click
+            && replaced && cleared && disabled && stale_click && fresh_click && self.busy.is_none())
     }
 
     fn exercise_native_object_copy(&mut self) -> bool {
