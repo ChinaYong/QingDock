@@ -435,7 +435,7 @@ pub(crate) fn compute_layout(
         content_bottom + packed.footer_gap
     };
     let back_w = px(92).min((content_w / 3).max(1));
-    let side_w = px(60).min((content_w / 4).max(1));
+    let side_w = px(76).min((content_w / 4).max(1));
     let right_x = (client_w - gutter - side_w).max(gutter + back_w + gap);
     let mid_left = gutter + back_w + gap;
     let mid_avail = (right_x - gap - mid_left).max(1);
