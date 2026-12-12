@@ -63,7 +63,8 @@ use windows_sys::Win32::{
             DRAWITEMSTRUCT, EM_CANUNDO, EM_EMPTYUNDOBUFFER, EM_GETFIRSTVISIBLELINE, EM_GETSEL, EM_LIMITTEXT, EM_LINESCROLL,
             EM_SCROLLCARET, EM_SETSEL, EM_REPLACESEL, INITCOMMONCONTROLSEX, ICC_WIN95_CLASSES, InitCommonControlsEx,
             TTTOOLINFOW, TTF_IDISHWND, TTF_SUBCLASS, TTF_TRACK, TTF_TRANSPARENT, TTM_ACTIVATE,
-            TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE, TTM_TRACKPOSITION, TTS_ALWAYSTIP,
+            TTM_ADDTOOLW, TTM_GETTEXTW, TTM_POP, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE,
+            TTM_TRACKPOSITION, TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP,
             NMHDR, NMITEMACTIVATE, NM_CUSTOMDRAW, NM_DBLCLK, NM_RCLICK, LVN_ENDSCROLL,
             LVN_GETINFOTIPW, LVN_ITEMCHANGED, NMLISTVIEW, NMLVCUSTOMDRAW, NMLVGETINFOTIPW,
             LVIF_STATE, LVIS_SELECTED, LVM_GETNEXTITEM, LVNI_SELECTED,
@@ -120,6 +121,8 @@ const NAV_RELOAD: u16 = 115;
 const NAV_PLUGINS: u16 = 116;
 const NAV_CONFIG_FILE: u16 = 117;
 const NAV_MORE: u16 = 118;
+const HOME_MORE_TOOLTIP: &str = "打开设置；右键打开轻坞菜单";
+const PICK_MORE_TOOLTIP: &str = "打开面板菜单；点击窗外收起";
 const NAV_OPEN_CURRENT: u16 = 119;
 const NAV_INLINE_OPEN: u16 = 128;
 const NAV_IMPORT: u16 = 129;
@@ -907,6 +910,7 @@ struct App {
     selection_object: HostInput,
     tooltip: HWND,
     _tooltip_text: Vec<Vec<u16>>,
+    more_tooltip_text: [Vec<u16>; 2],
     app_history: AppHistory,
     launcher_history_dirty: bool,
     buttons: [HWND; 6],
@@ -1282,6 +1286,17 @@ unsafe extern "system" fn answer_menu_smoke(owner: HWND, _: u32, _: usize, _: u3
     });
 }
 
+fn hover_tool(owner: HWND, control: HWND, text: *mut u16) -> TTTOOLINFOW {
+    TTTOOLINFOW {
+        cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+        uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+        hwnd: owner,
+        uId: control as usize,
+        lpszText: text,
+        ..unsafe { std::mem::zeroed() }
+    }
+}
+
 fn home_help_tool(owner: HWND, button: HWND) -> TTTOOLINFOW {
     TTTOOLINFOW {
         cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
@@ -1395,23 +1410,18 @@ impl App {
             CW_USEDEFAULT, CW_USEDEFAULT, h, null_mut(), GetModuleHandleW(null()), null(),
         );
         let mut tooltip_text = Vec::new();
+        let mut more_tooltip_text = [wide(HOME_MORE_TOOLTIP), wide(PICK_MORE_TOOLTIP)];
         if !tooltip.is_null() {
+            let tool = hover_tool(h, more, more_tooltip_text[0].as_mut_ptr());
+            send(tooltip, TTM_ADDTOOLW, 0, &tool as *const TTTOOLINFOW as isize);
             for (control, label) in [
                 (search, "搜索名称、缩写、全拼或双拼；PageUp / PageDown 翻页，Enter 打开"),
-                (more, "打开设置；右键打开轻坞菜单"),
                 (home_help, "方向键选择 · Enter 打开 · Ctrl+V 粘贴 · 右键更多 · 窗外收起"),
                 (list, "Enter 执行；右键查看可用操作"),
                 (buttons[5], "固定或取消固定到超级面板；F2 也可切换"),
             ] {
                 let mut text = wide(label);
-                let tool = TTTOOLINFOW {
-                    cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
-                    uFlags: TTF_IDISHWND | TTF_SUBCLASS,
-                    hwnd: h,
-                    uId: control as usize,
-                    lpszText: text.as_mut_ptr(),
-                    ..std::mem::zeroed()
-                };
+                let tool = hover_tool(h, control, text.as_mut_ptr());
                 send(tooltip, TTM_ADDTOOLW, 0, &tool as *const TTTOOLINFOW as isize);
                 tooltip_text.push(text);
             }
@@ -1497,6 +1507,7 @@ impl App {
             selection_object: HostInput::None,
             tooltip,
             _tooltip_text: tooltip_text,
+            more_tooltip_text,
             app_history,
             launcher_history_dirty: false,
             buttons,
@@ -1598,6 +1609,22 @@ impl App {
         show(self.status, !text.is_empty());
     }
 
+    fn update_more_control(&self, view: View) {
+        let caption = match view {
+            View::Home => "轻坞 ▾",
+            View::Pick => "菜单",
+            _ => "更多  ⋯",
+        };
+        if get(self.more) == caption { return; }
+        set(self.more, caption);
+        if !self.tooltip.is_null() {
+            let text = &self.more_tooltip_text[usize::from(view == View::Pick)];
+            let tool = hover_tool(self.h, self.more, text.as_ptr().cast_mut());
+            send(self.tooltip, TTM_POP, 0, 0);
+            send(self.tooltip, TTM_UPDATETIPTEXTW, 0, &tool as *const TTTOOLINFOW as isize);
+        }
+    }
+
     fn position_home_help(&self) {
         unsafe {
             let mut rect: RECT = std::mem::zeroed();
@@ -1658,6 +1685,7 @@ impl App {
             dpi,
             item_count: self.items.len(),
             has_hint,
+            has_copy: self.selection_error.is_none() && !self.selection_input.trim().is_empty(),
             has_status: self.pick_has_status(),
         }
     }
@@ -1688,7 +1716,6 @@ impl App {
             place(self.more, layout.more);
             place_optional(self.hint, layout.hint, input.has_hint);
             place_optional(self.list, layout.list, input.item_count > 0);
-            place(self.nav[0], layout.back);
             place(self.buttons[1], layout.copy);
             place(self.buttons[5], layout.pin);
             place_optional(self.status, layout.status, input.has_status);
@@ -2350,7 +2377,7 @@ impl App {
             }
         }
         launcher_theme::enable(self.h, matches!(view, View::Home | View::Pick | View::Settings | View::Plugins), self.settings.ui_theme);
-        set(self.more, match view { View::Home => "轻坞 ▾", View::Pick => "更多", _ => "更多  ⋯" });
+        self.update_more_control(view);
         set(self.nav[0], if view == View::Plugins && self.settings_panel.is_some() { "‹ 返回设置" } else { "‹ 返回搜索" });
         self.results.colors();
         set(self.title, view.title());
@@ -2365,7 +2392,7 @@ impl App {
             self.refresh_inline_preview();
         }
         for (i, h) in self.nav.into_iter().enumerate() {
-            show(h, i == 0 && view != View::Home);
+            show(h, i == 0 && !matches!(view, View::Home | View::Pick));
         }
         if let Some(panel) = &self.settings_panel {
             show(panel.hwnd(), view == View::Settings);
@@ -2410,7 +2437,7 @@ impl App {
                 self.rebuild();
             }
             View::Pick => {
-                set(self.buttons[1], "复制");
+                set(self.buttons[1], "复制选中文本");
                 show(self.buttons[0], false);
                 show(self.buttons[2], false);
                 self.rebuild();
@@ -8247,38 +8274,26 @@ impl App {
                     cursor = r.bottom;
                 }
             }
-            let Some(back) = rect_of(app.nav[0]) else { return false; };
-            if IsWindowVisible(app.nav[0]) == 0 || !inside(window, back) || cursor > back.top {
+            if IsWindowVisible(app.nav[0]) != 0 || IsWindowVisible(app.buttons[3]) != 0 {
                 return false;
             }
-            let mut copy_rect = None;
-            let mut right_rect = None;
-            for (hw, slot) in [
-                (app.buttons[1], 1),
-                (app.buttons[3], 2),
-                (app.buttons[5], 2),
-            ] {
-                if IsWindowVisible(hw) != 0 {
-                    let Some(r) = rect_of(hw) else { return false; };
-                    if !inside(window, r) || cursor > r.top || r.top != back.top { return false; }
-                    match slot {
-                        1 => copy_rect = Some(r),
-                        _ => right_rect = Some(r),
+            let mut footer = None;
+            for hwnd in [app.buttons[1], app.buttons[5]] {
+                if IsWindowVisible(hwnd) != 0 {
+                    let Some(button) = rect_of(hwnd) else { return false; };
+                    if !inside(window, button) || cursor > button.top
+                        || footer.is_some_and(|other: RECT| other.right > button.left || other.top != button.top)
+                    {
+                        return false;
                     }
+                    footer = Some(button);
                 }
-            }
-            if let Some(c) = copy_rect {
-                if back.right > c.left { return false; }
-                if let Some(r) = right_rect {
-                    if c.right > r.left { return false; }
-                }
-            }
-            if let Some(r) = right_rect {
-                if back.right > r.left { return false; }
             }
             if IsWindowVisible(app.status) != 0 {
                 let Some(st) = rect_of(app.status) else { return false; };
-                if !inside(window, st) || back.bottom > st.top { return false; }
+                if !inside(window, st) || footer.map_or(cursor, |button| button.bottom) > st.top {
+                    return false;
+                }
             }
             true
         };
@@ -8294,6 +8309,8 @@ impl App {
         let text_height = height(self.h);
         let selected = get(self.title) == "已选中 24 个字符"
             && get(self.edit).is_empty() && self.selection_input == "sample English selection"
+            && get(self.buttons[1]) == "复制选中文本"
+            && unsafe { IsWindowVisible(self.buttons[1]) != 0 }
             && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::Translation)))
             && width(self.h) < main_width
             && unsafe { IsWindowVisible(self.edit) == 0 && IsWindowVisible(self.status) == 0 }
@@ -8305,12 +8322,9 @@ impl App {
         self.capture_done(Ok(String::new()));
         self.dispatch_native_message(&message);
         let empty_height = height(self.h);
-        let empty_back_visible = unsafe {
-            let mut window: RECT = std::mem::zeroed();
-            let mut back: RECT = std::mem::zeroed();
-            GetWindowRect(self.h, &mut window) != 0 && GetWindowRect(self.nav[0], &mut back) != 0
-                && IsWindowVisible(self.nav[0]) != 0 && back.left >= window.left
-                && back.right <= window.right && back.top >= window.top && back.bottom <= window.bottom
+        let empty_pin_only = unsafe {
+            IsWindowVisible(self.nav[0]) == 0 && IsWindowVisible(self.buttons[1]) == 0
+                && IsWindowVisible(self.buttons[5]) != 0
         };
         let empty = get(self.title) == "快捷菜单"
             && self.selection_input.is_empty()
@@ -8343,7 +8357,11 @@ impl App {
         let no_match = self.items.is_empty()
             && get(self.title) == "已选中 25 个字符"
             && get(self.hint) == "没有匹配的动作。"
-            && unsafe { IsWindowVisible(self.list) == 0 && IsWindowVisible(self.hint) != 0 && IsWindowVisible(self.status) == 0 }
+            && unsafe {
+                IsWindowVisible(self.list) == 0 && IsWindowVisible(self.hint) != 0
+                    && IsWindowVisible(self.status) == 0 && IsWindowVisible(self.buttons[1]) != 0
+                    && IsWindowVisible(self.buttons[5]) == 0
+            }
             && no_match_height < text_height
             && panel_geometry_ok(self);
         if let Some(path) = std::env::var_os("QINGDOCK_CI_CAPTURE") {
@@ -8466,7 +8484,12 @@ impl App {
         self.refresh_pick();
         let error_survives_refresh = get(self.title) == "未能读取选区"
             && get(self.hint) == "没有可读选区"
-            && self.items.is_empty() && panel_geometry_ok(self);
+            && self.items.is_empty()
+            && unsafe {
+                IsWindowVisible(self.list) == 0 && IsWindowVisible(self.buttons[1]) == 0
+                    && IsWindowVisible(self.buttons[5]) == 0
+            }
+            && panel_geometry_ok(self);
         self.capture_done(Ok(String::new()));
         let retired_input = unsafe {
             let mut saved = [0u8; 256];
@@ -8505,12 +8528,12 @@ impl App {
         let original_frame = original.is_some() && frame(self.h) == original;
         let original_display = !original_monitor.is_null()
             && unsafe { MonitorFromWindow(self.h, MONITOR_DEFAULTTONEAREST) } == original_monitor;
-        Self::record_smoke(format_args!("compact panel: selected={selected}, empty={empty}, object={object_panel}, no_match={no_match}, long_list={long_list}, long_list_last_executes={long_list_last_executes}, non_pick_style_clean={non_pick_style_clean}, empty_back_visible={empty_back_visible}, restored={restored}, original_frame={original_frame}, original_display={original_display}"));
+        Self::record_smoke(format_args!("compact panel: selected={selected}, empty={empty}, object={object_panel}, no_match={no_match}, long_list={long_list}, long_list_last_executes={long_list_last_executes}, non_pick_style_clean={non_pick_style_clean}, empty_pin_only={empty_pin_only}, restored={restored}, original_frame={original_frame}, original_display={original_display}"));
         Self::record_smoke(format_args!(
             "selection-only states: oversized={oversized_cjk_unavailable} nul={nul_unavailable} unavailable={error_survives_refresh} retired_input={retired_input} stale_command={stale_command_ignored}"
         ));
         selected && empty && object_panel && no_match && long_list && long_list_last_executes
-            && non_pick_style_clean && empty_back_visible && oversized_cjk_unavailable
+            && non_pick_style_clean && empty_pin_only && oversized_cjk_unavailable
             && nul_unavailable && error_survives_refresh && retired_input && stale_command_ignored && restored && original_frame && original_display
     }
 
@@ -8647,6 +8670,13 @@ impl App {
         }
         let saved = self.settings.auto_translate;
         self.settings.auto_translate = false;
+        let tooltip_is = |app: &Self, expected: &str| {
+            let mut text = [0u16; 80];
+            let tool = hover_tool(app.h, app.more, text.as_mut_ptr());
+            send(app.tooltip, TTM_GETTEXTW, text.len(), &tool as *const TTTOOLINFOW as isize);
+            let end = text.iter().position(|&unit| unit == 0).unwrap_or(text.len());
+            text[..end].iter().copied().eq(expected.encode_utf16())
+        };
         let result = unsafe {
             if let Some((a, a_edit)) = fixture(TEXT) {
                 let result = if let Some((b, b_edit)) = fixture("No selected text in this window") {
@@ -8682,6 +8712,7 @@ impl App {
                             dpi: target_dpi,
                             item_count: self.items.len(),
                             has_hint: self.items.is_empty(),
+                            has_copy: true,
                             has_status: false,
                         }, None);
                         GetWindowRect(self.h, &mut frame) != 0 && source_on_target && landed_on_target
@@ -8714,6 +8745,7 @@ impl App {
                                 dpi: target_dpi,
                                 item_count: self.items.len(),
                                 has_hint: self.items.is_empty(),
+                                has_copy: true,
                                 has_status: false,
                             }, None);
                             let (ex, ew) = fit_axis(edge_trigger.0 + 12, expected.window_width, work.left, work.right);
@@ -8745,6 +8777,8 @@ impl App {
                     };
                     let old_press = self.panel_press_ticket;
                     let outside = (edit_rect.left - 200, edit_rect.top - 200);
+                    let pick_menu_tip = selected && get(self.more) == "菜单"
+                        && tooltip_is(self, PICK_MORE_TOOLTIP) && GetForegroundWindow() == a;
                     let menu_restores = selected && self.with_pick_menu(|app| {
                         let suspended = app.panel_fallback_source == 0
                             && !mouse::smoke_panel_press(app.h, outside)
@@ -8764,6 +8798,8 @@ impl App {
                     };
                     self.launcher_hotkey();
                     let launcher_home = self.view == View::Home && IsWindowVisible(self.h) != 0;
+                    let home_menu_tip = launcher_home && get(self.more) == "轻坞 ▾"
+                        && tooltip_is(self, HOME_MORE_TOOLTIP);
                     self.dismiss();
                     self.switch(View::Home);
                     let b_focused = foreground(b, b_edit, false);
@@ -8856,11 +8892,12 @@ impl App {
                     Self::record_smoke(format_args!(
                         "side-button native pump: sourceA={a_focused} sourceB={b_focused} selected={selected} at_trigger={anchored} edge_anchored={edge_anchored} empty={empty} stale_rejected={stale} escape_returns={dismiss_returns} main_reopens_home={launcher_home} no_focus_steal={no_steal} keyboard_focus={keyboard_focus} keyboard_returns={keyboard_returns} empty_passive={empty_passive} busy_safe_fallback={busy_safe_fallback}"
                     ));
+                    Self::record_smoke(format_args!("more menu help: passive_pick={pick_menu_tip} home_restored={home_menu_tip}"));
                     DestroyWindow(b);
                     selected && anchored && edge_anchored && empty && stale && dismiss_returns && launcher_home && no_steal
                         && keyboard_returns && empty_passive && busy_safe_fallback && gesture_only
                         && late_text && late_files && outside_click && denied_keeps_panel
-                        && menu_drops_stale_action && hidden_after_launch
+                        && menu_drops_stale_action && hidden_after_launch && pick_menu_tip && home_menu_tip
                 } else {
                     false
                 };

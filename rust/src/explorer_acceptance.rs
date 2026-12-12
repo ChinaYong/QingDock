@@ -1,6 +1,7 @@
 //! Opt-in Explorer contract probe for a disposable interactive Windows desktop.
 
 use super::*;
+use crate::{core::Settings, plugins::{Registry, COPY_FILE_STEMS}};
 use std::{
     fs,
     io::{self, Write},
@@ -50,6 +51,7 @@ fn prepare(step: &str) {
 
 fn expect_items(
     selected: ExplorerFiles, folder: &Path, expected: &[(&str, &[ShellItemKind])],
+    registry: &Registry,
 ) {
     let ExplorerFiles::Files { input, kinds } = selected else {
         panic!("expected file selection from the fixture view, got {selected:?}");
@@ -62,6 +64,15 @@ fn expect_items(
             .unwrap_or_else(|| panic!("missing fixture item {name}"));
         assert!(allowed.contains(&kinds[index]), "unexpected kind {:?} for {name}", kinds[index]);
     }
+    let hits = registry.query_pick(&input, &kinds);
+    assert!(hits.iter().any(|hit| hit.id == "core/object/copy-paths"));
+    // Every ordinary file in this fixture has an extension. ZIP is eligible
+    // only if Explorer confirmed File, rather than reporting overlapping flags.
+    assert_eq!(
+        hits.iter().any(|hit| hit.id == COPY_FILE_STEMS),
+        kinds.iter().all(|kind| *kind == ShellItemKind::File),
+        "candidate disagrees with the captured Explorer kinds",
+    );
 }
 
 #[test]
@@ -83,10 +94,12 @@ fn foreground_explorer_owned_fixture() {
     fs::create_dir(&b).unwrap();
     fs::create_dir(a.join("album.png")).unwrap();
     fs::write(a.join("photo.PNG"), b"owned fixture").unwrap();
+    fs::write(a.join("second.PNG"), b"owned fixture").unwrap();
     fs::write(b.join("other-tab.txt"), b"owned fixture").unwrap();
     let mut zip = [0; 22];
     zip[..4].copy_from_slice(b"PK\x05\x06");
     fs::write(a.join("archive.zip"), zip).unwrap();
+    let registry = Registry::load(&Settings::default(), &fixture.0, &fixture.0);
 
     println!("Use one Explorer window with these two tabs.\nA: {}\nB: {}", a.display(), b.display());
     println!("Use only these test folders. Cancel the F2 edit with Esc after the last observation.");
@@ -97,6 +110,8 @@ fn foreground_explorer_owned_fixture() {
         ("B file: select other-tab.txt in B and keep it selected.", &b, Some(&[("other-tab.txt", &[File])])),
         ("A empty: switch to A. Click the file pane background so it has focus and no items are selected.", &a, Some(&[])),
         ("A file: select only photo.PNG; leave B's selection alone.", &a, Some(&[("photo.PNG", &[File])])),
+        ("A files: Ctrl+click to select exactly photo.PNG and second.PNG.", &a,
+            Some(&[("photo.PNG", &[File]), ("second.PNG", &[File])])),
         ("A folder: select only album.png without opening it.", &a, Some(&[("album.png", &[Folder])])),
         ("A ZIP: select only archive.zip without opening it.", &a, Some(&[("archive.zip", &[File, Unknown])])),
         ("A mixed: Ctrl+click to select exactly photo.PNG and album.png.", &a,
@@ -118,7 +133,7 @@ fn foreground_explorer_owned_fixture() {
         let selected = capture(foreground, focus.hwnd as usize);
         match expected {
             Some([]) => assert_eq!(selected, ExplorerFiles::NoFiles, "{step}"),
-            Some(items) => expect_items(selected, folder, items),
+            Some(items) => expect_items(selected, folder, items, &registry),
             None => match selected {
                 ExplorerFiles::TextFocus(editor) => {
                     let cancel = AtomicBool::new(false);
