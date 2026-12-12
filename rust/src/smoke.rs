@@ -96,15 +96,15 @@ impl LoopbackProbe {
     }
 }
 
-pub fn loopback() -> Res<(Provider, LoopbackProbe)> {
-    start_loopback(&[(QUESTION, FIRST), (CONTINUED, SECOND)])
+pub fn loopback(question: &'static str, answer: &str) -> Res<(Provider, LoopbackProbe)> {
+    start_loopback(vec![(question, answer.into()), (CONTINUED, SECOND.into())])
 }
 
 pub fn translation_loopback() -> Res<(Provider, LoopbackProbe)> {
-    start_loopback(&[(QUESTION, FIRST)])
+    start_loopback(vec![(QUESTION, FIRST.into())])
 }
 
-fn start_loopback(exchanges: &'static [(&'static str, &'static str)]) -> Res<(Provider, LoopbackProbe)> {
+fn start_loopback(exchanges: Vec<(&'static str, String)>) -> Res<(Provider, LoopbackProbe)> {
     let server = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     server.set_nonblocking(true).map_err(|e| e.to_string())?;
     let address = server.local_addr().map_err(|e| e.to_string())?;
@@ -116,13 +116,13 @@ fn start_loopback(exchanges: &'static [(&'static str, &'static str)]) -> Res<(Pr
     };
     let stage = Arc::new(AtomicU8::new(0));
     let worker_stage = stage.clone();
-    let worker = thread::spawn(move || serve_exchanges(server, &worker_stage, exchanges));
+    let worker = thread::spawn(move || serve_exchanges(server, &worker_stage, &exchanges));
     Ok((provider, LoopbackProbe { stage, worker }))
 }
 
-fn serve_exchanges(server: TcpListener, stage: &AtomicU8, exchanges: &[(&str, &str)]) -> Result<(), Failure> {
+fn serve_exchanges(server: TcpListener, stage: &AtomicU8, exchanges: &[(&str, String)]) -> Result<(), Failure> {
     let end = Instant::now() + Duration::from_secs(9);
-    for (i, (ask, answer)) in exchanges.iter().copied().enumerate() {
+    for (i, &(ask, ref answer)) in exchanges.iter().enumerate() {
         let offset = i as u8 * 3;
         stage.store(offset, Ordering::Relaxed);
         let mut socket = loop {
@@ -177,12 +177,14 @@ fn serve_exchanges(server: TcpListener, stage: &AtomicU8, exchanges: &[(&str, &s
         if messages.last().and_then(|m| m["content"].as_str()) != Some(ask) {
             return Err(fail("prompt_mismatch"));
         }
-        if ask == CONTINUED
-            && !messages
-                .iter()
-                .any(|m| m["role"] == "assistant" && m["content"] == FIRST)
-        {
-            return Err(fail("history_mismatch"));
+        if let Some((previous_ask, previous_answer)) = i.checked_sub(1).and_then(|j| exchanges.get(j)) {
+            if !messages.windows(3).any(|turns| {
+                turns[0]["role"] == "user" && turns[0]["content"].as_str() == Some(*previous_ask)
+                    && turns[1]["role"] == "assistant" && turns[1]["content"].as_str() == Some(previous_answer.as_str())
+                    && turns[2]["role"] == "user" && turns[2]["content"].as_str() == Some(ask)
+            }) {
+                return Err(fail("history_mismatch"));
+            }
         }
         stage.store(offset + 2, Ordering::Relaxed);
         let data = serde_json::json!({"choices":[{"delta":{"content":answer}}]});
@@ -221,7 +223,7 @@ mod tests {
             let mut response = Vec::new();
             stream.read_to_end(&mut response).unwrap();
         }
-        let (provider, probe) = loopback().unwrap();
+        let (provider, probe) = loopback(QUESTION, FIRST).unwrap();
         let port = provider.endpoint().unwrap().port().unwrap();
         post(port, QUESTION);
         post(port, CONTINUED);

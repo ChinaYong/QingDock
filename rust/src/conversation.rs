@@ -1,13 +1,18 @@
 use crate::core::{Preset, Turn};
 use std::{borrow::Cow, collections::VecDeque};
 
+struct IncompleteAnswer {
+    notice: &'static str,
+    reason: String,
+}
+
 #[derive(Default)]
 pub struct Conversation {
     pub preset: Option<Preset>,
     pub draft: String,
     pub text: String,
     pub last: String,
-    last_incomplete: Option<&'static str>,
+    last_incomplete: Option<IncompleteAnswer>,
     history: Vec<Turn>,
 }
 impl Conversation {
@@ -35,23 +40,26 @@ impl Conversation {
         self.last.clear();
         self.last_incomplete = None;
     }
-    pub fn mark_incomplete(&mut self) {
+    pub fn mark_incomplete(&mut self, reason: String) {
         let notice = if self.last.trim().is_empty() {
             "［本次未生成正文］"
         } else {
             "［回答未完成，已保留收到的正文］"
         };
-        self.last_incomplete = Some(notice);
+        self.last_incomplete = Some(IncompleteAnswer { notice, reason });
         self.text.push_str("\n\n");
         self.text.push_str(notice);
     }
     pub fn incomplete(&self) -> bool {
         self.last_incomplete.is_some()
     }
+    pub fn incomplete_reason(&self) -> Option<&str> {
+        self.last_incomplete.as_ref().map(|answer| answer.reason.as_str())
+    }
     pub fn quick_display(&self) -> Cow<'_, str> {
-        match self.last_incomplete {
-            Some(notice) if self.last.trim().is_empty() => Cow::Borrowed(notice),
-            Some(notice) => Cow::Owned(format!("{}\n\n{notice}", self.last)),
+        match self.last_incomplete.as_ref() {
+            Some(answer) if self.last.trim().is_empty() => Cow::Borrowed(answer.notice),
+            Some(answer) => Cow::Owned(format!("{}\n\n{}", self.last, answer.notice)),
             None => Cow::Borrowed(&self.last),
         }
     }
@@ -126,8 +134,11 @@ mod incomplete_answer_tests {
         let mut conv = Conversation::default();
         conv.last = "部分正文".into();
         conv.text = "回答：\n部分正文".into();
-        conv.mark_incomplete();
+        conv.mark_incomplete("合成中断原因".into());
         assert!(conv.incomplete());
+        assert_eq!(conv.incomplete_reason(), Some("合成中断原因"));
+        assert!(!conv.text.contains("合成中断原因"));
+        assert!(!conv.quick_display().contains("合成中断原因"));
         assert!(conv.quick_display().contains("未完成"));
         assert!(conv.text.contains("未完成"));
         assert_eq!(conv.last, "部分正文");
@@ -135,7 +146,8 @@ mod incomplete_answer_tests {
         conv.begin_answer();
         assert!(!conv.incomplete());
         assert!(conv.quick_display().is_empty());
-        conv.mark_incomplete();
+        assert_eq!(conv.incomplete_reason(), None);
+        conv.mark_incomplete("已取消。".into());
         assert_eq!(conv.quick_display(), "［本次未生成正文］");
         assert!(conv.last.is_empty());
     }
