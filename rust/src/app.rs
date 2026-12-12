@@ -9938,14 +9938,30 @@ impl App {
             ));
             return false;
         };
-        let Some(origin) = content_top(h) else { return false; };
+        let Some(origin) = content_top(h) else {
+            Self::record_smoke(format_args!(
+                "native thumb drag: layout={layout:?} ragged_tail={ragged_tail} missing bounds for row 0"
+            ));
+            return false;
+        };
         let tail_plan = if ragged_tail {
-            let plan = (|| {
+            let plan = (|| -> Result<TailPlan, String> {
                 let count = self.results.count();
-                if count != 79 || self.results.native_view() != LV_VIEW_TILE as isize { return None; }
-                let tiles = (0..count).map(|row| bounds(h, row)).collect::<Option<Vec<_>>>()?;
+                if count != 79 || self.items.len() != 79 {
+                    return Err(format!(
+                        "expected 79 rows, catalog={} model={} native={count}",
+                        self.apps.len(), self.items.len()
+                    ));
+                }
+                let native_view = self.results.native_view();
+                if native_view != LV_VIEW_TILE as isize {
+                    return Err(format!("expected native tile view, got {native_view}"));
+                }
+                let tiles = (0..count).map(|row| {
+                    bounds(h, row).ok_or_else(|| format!("missing LVM_GETITEMRECT bounds for row {row}"))
+                }).collect::<Result<Vec<_>, _>>()?;
                 let last = count - 1;
-                let last_top = tiles.iter().map(|r| r.top).max()?;
+                let last_top = tiles.iter().fold(origin, |top, r| top.max(r.top));
                 let columns = tiles.iter().filter(|r| r.top == origin).count();
                 let band: Vec<_> = tiles.iter().filter(|r| r.top == last_top).collect();
                 let mut client = RECT::default();
@@ -9961,32 +9977,45 @@ impl App {
                     "native thumb tail setup: count={count} columns={columns} tail_items={} ragged={ragged} client_bottom={}",
                     band.len(), client.bottom,
                 ));
-                if !got_client || !ragged || last_top < client.bottom { return None; }
-                let info = scroll_info(h, SIF_RANGE | SIF_PAGE | SIF_POS)?;
-                let max = i32::try_from(i64::from(info.nMax) - i64::from(info.nPage.saturating_sub(1))).ok()?;
+                if !got_client { return Err("GetClientRect failed".into()); }
+                if !ragged { return Err("native bounds do not form a valid incomplete last row".into()); }
+                if last_top < client.bottom {
+                    return Err(format!("last row already intersects viewport, last_top={last_top}"));
+                }
+                let info = scroll_info(h, SIF_RANGE | SIF_PAGE | SIF_POS)
+                    .ok_or("GetScrollInfo failed")?;
+                let max = i32::try_from(i64::from(info.nMax) - i64::from(info.nPage.saturating_sub(1)))
+                    .map_err(|_| "effective scrollbar maximum is out of range")?;
                 let span = i64::from(max) - i64::from(info.nMin);
-                if span <= 0 || info.nPos != info.nMin { return None; }
+                if span <= 0 || info.nPos != info.nMin {
+                    return Err(format!("expected nonempty range starting at minimum, pos={} min={} max={max}",
+                        info.nPos, info.nMin));
+                }
                 // Size a short retreat using the measured thumb travel and range.
                 // Actual TRACKPOS samples below prove whether it crossed a step.
                 let quantum = ((i64::from(travel) + span - 1) / span) as i32;
                 let retreat = (2 * quantum).max(3);
-                if retreat + 2 > travel / 8 { return None; }
-                Some(TailPlan {
+                if retreat + 2 > travel / 8 {
+                    return Err(format!("not enough track travel for a short reversal, retreat={retreat}"));
+                }
+                Ok(TailPlan {
                     last, columns, tail_items: band.len(), client_bottom: client.bottom,
                     min: info.nMin, max, near_y: y + travel - retreat,
                     peak_y: (y + travel + 2).min(bar.rcScrollBar.bottom - 1),
                 })
             })();
-            if plan.is_none() {
-                Self::record_smoke(format_args!(
-                    "native thumb tail: setup failed native_view={} travel={travel}",
-                    self.results.native_view(),
-                ));
-                return false;
+            match plan {
+                Ok(plan) => Some(plan),
+                Err(reason) => {
+                    Self::record_smoke(format_args!("native thumb tail: setup failed travel={travel} reason={reason}"));
+                    return false;
+                }
             }
-            plan
         } else { None };
         if unsafe { SetWindowSubclass(h, Some(observe), 9, 0) } == 0 {
+            Self::record_smoke(format_args!(
+                "native thumb drag: layout={layout:?} ragged_tail={ragged_tail} observer install failed"
+            ));
             return false;
         }
         DRAG_TOPS.with(|slot| slot.borrow_mut().clear());
@@ -10414,12 +10443,14 @@ impl App {
                 all &= moved && page_down && page_up && scroll_selection && thumb
                     && down_key && jumped > 1 && up_key && round_trip && unchanged;
                 if layout == ResultLayout::Grouped {
-                    // 79 is coprime with each supported multi-column count (2–6).
-                    // Verify the actual last band before testing its scrollbar.
-                    self.apps.truncate(79);
+                    // Broad launcher actions would fill the gap left by the
+                    // removed app. Build the exact native geometry with apps only.
+                    let registry = std::mem::take(&mut self.registry);
+                    self.apps.truncate(79); // Coprime with the supported 2–6 columns.
                     self.rebuild();
                     self.select_row(0);
                     all &= self.exercise_scrollbar_drag(layout, true);
+                    self.registry = registry;
                 }
             }
             // Same installed path, distinct queries: a real row must retain
