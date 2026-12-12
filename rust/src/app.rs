@@ -73,7 +73,7 @@ use windows_sys::Win32::{
                 GetAsyncKeyState, GetDoubleClickTime, GetFocus, GetKeyState, GetKeyboardState,
                 SetFocus, SetKeyboardState, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_APPS, VK_F10,
                 VK_F2, VK_INSERT, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
-                VK_SHIFT, VK_UP,
+                VK_HOME, VK_SHIFT, VK_UP,
             },
         },
         Shell::{
@@ -1013,6 +1013,7 @@ enum MenuSmokeMode {
     SwitchForeground(usize),
     SelectLauncherPin,
     SelectPanelPin { invalidate: bool },
+    OpenTray,
     FailAction,
     WatchdogOnly,
 }
@@ -1053,6 +1054,8 @@ struct MenuSmokeTrace {
     popup: Option<(u128, usize)>,
     timeout: Option<MenuWatchdogTimeout>,
     escape: Option<(u128, usize, bool)>,
+    tray_menu: Option<usize>,
+    tray_selection: Option<u16>,
     end_menu: Option<bool>,
     cancel_posted: bool,
     cancel_received: bool,
@@ -1093,14 +1096,21 @@ unsafe extern "system" fn menu_smoke_owner_proc(
         if same_menu { SendMessageW(hwnd, WM_CANCELMODE, 0, 0); }
         return 0;
     }
-    if matches!(msg, WM_ENTERMENULOOP | WM_INITMENUPOPUP | WM_CANCELMODE) {
+    if matches!(msg, WM_ENTERMENULOOP | WM_INITMENUPOPUP | WM_MENUSELECT | WM_CANCELMODE) {
         MENU_SMOKE.with(|slot| {
             if let Some(mut fixture) = slot.get() {
                 let elapsed = fixture.started.elapsed().as_millis();
                 match msg {
                     WM_ENTERMENULOOP => { fixture.trace.menu_loop_entered.get_or_insert(elapsed); }
                     WM_INITMENUPOPUP => { fixture.trace.menu_initialized.get_or_insert(elapsed); }
-                    _ => fixture.trace.cancel_dispatched = Some(elapsed),
+                    WM_MENUSELECT if fixture.mode == MenuSmokeMode::OpenTray => {
+                        let flags = (w >> 16) as u32;
+                        let command = flags != 0xffff && flags & (MF_POPUP | MF_SEPARATOR | MF_SYSMENU) == 0;
+                        fixture.trace.tray_selection = (command && fixture.trace.tray_menu == Some(l as usize))
+                            .then_some(w as u16);
+                    }
+                    WM_CANCELMODE => fixture.trace.cancel_dispatched = Some(elapsed),
+                    _ => {}
                 }
                 slot.set(Some(fixture));
             }
@@ -1126,6 +1136,42 @@ unsafe fn count_thread_popup_menus() -> (usize, HWND) {
             }
             count += 1;
         }
+    }
+}
+
+// Verify the menu and target again before posting either navigation key.
+unsafe fn tray_open_key_target(owner: HWND, popup: HWND, trace: &MenuSmokeTrace) -> Option<HWND> {
+    let menu = trace.tray_menu? as HMENU;
+    let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..std::mem::zeroed() };
+    let mut popup_rect = RECT::default();
+    let mut item_rect = RECT::default();
+    if GetGUIThreadInfo(GetCurrentThreadId(), &mut info) == 0 || info.hwndMenuOwner != owner
+        || IsWindowVisible(owner) != 0
+        || GetMenuItemID(menu, 0) != u32::from(NAV_OPEN_CURRENT)
+        || GetWindowRect(popup, &mut popup_rect) == 0
+        || GetMenuItemRect(null_mut(), menu, 0, &mut item_rect) == 0
+        || item_rect.left < popup_rect.left || item_rect.top < popup_rect.top
+        || item_rect.right > popup_rect.right || item_rect.bottom > popup_rect.bottom
+        || item_rect.left >= item_rect.right || item_rect.top >= item_rect.bottom
+    {
+        return None;
+    }
+    let center = POINT {
+        x: item_rect.left + (item_rect.right - item_rect.left) / 2,
+        y: item_rect.top + (item_rect.bottom - item_rect.top) / 2,
+    };
+    if MenuItemFromPoint(null_mut(), menu, center) != 0 {
+        return None;
+    }
+    let focus = info.hwndFocus;
+    if focus == popup {
+        Some(popup)
+    } else if focus.is_null() || focus == owner {
+        Some(owner)
+    } else if IsChild(owner, focus) != 0 {
+        Some(focus)
+    } else {
+        None
     }
 }
 
@@ -1193,6 +1239,19 @@ unsafe extern "system" fn answer_menu_smoke(owner: HWND, _: u32, _: usize, _: u3
                     fixture.acted = PostMessageW(target, WM_KEYDOWN, VK_DOWN as usize, 0) != 0
                         && PostMessageW(target, WM_KEYDOWN, VK_DOWN as usize, 0) != 0
                         && PostMessageW(target, WM_KEYDOWN, VK_RETURN as usize, 0) != 0;
+                }
+                MenuSmokeMode::OpenTray => {
+                    if menu_count == 1 {
+                        if let Some(target) = tray_open_key_target(owner, menu, &fixture.trace) {
+                            if fixture.trace.tray_selection == Some(NAV_OPEN_CURRENT) {
+                                fixture.acted = PostMessageW(target, WM_KEYDOWN, VK_RETURN as usize, 0) != 0;
+                            } else if fixture.stage == 0
+                                && PostMessageW(target, WM_KEYDOWN, VK_HOME as usize, 0) != 0
+                            {
+                                fixture.stage = 1;
+                            }
+                        }
+                    }
                 }
                 MenuSmokeMode::FailAction => {
                     // Simulate a failing dismissal (acted stays false) so the monotonic
@@ -4703,7 +4762,15 @@ impl App {
             let mut p = POINT { x: 0, y: 0 };
             GetCursorPos(&mut p);
             SetForegroundWindow(self.h);
-            if self.test { observe_menu_track(None); }
+            if self.test {
+                observe_menu_track(None);
+                MENU_SMOKE.with(|slot| {
+                    if let Some(mut fixture) = slot.get().filter(|f| f.mode == MenuSmokeMode::OpenTray) {
+                        fixture.trace.tray_menu = Some(menu as usize);
+                        slot.set(Some(fixture));
+                    }
+                });
+            }
             let id = TrackPopupMenu(
                 menu,
                 TPM_RETURNCMD | TPM_RIGHTBUTTON,
@@ -4716,6 +4783,14 @@ impl App {
             if self.test { observe_menu_track(Some(id)); }
             DestroyMenu(menu);
             PostMessageW(self.h, WM_NULL, 0, 0);
+            // The native result is recorded even if the smoke rejects it. In
+            // this fixture no other command, including Exit, may execute.
+            if self.test && MENU_SMOKE.with(|slot| slot.get().is_some_and(|fixture|
+                fixture.mode == MenuSmokeMode::OpenTray
+                    && (!fixture.acted || id != i32::from(NAV_OPEN_CURRENT))))
+            {
+                return;
+            }
             if id != 0 {
                 enqueue(Event::Command(id as u16, 0));
             }
@@ -7895,19 +7970,51 @@ impl App {
             if unsafe { SetWindowSubclass(self.h, Some(menu_smoke_owner_proc), MENU_SMOKE_SUBCLASS, 0) } == 0 {
                 return Err("could not observe the native tray menu");
             }
-            let tray = run_with_menu_smoke(self, "settings-tray-recall", MenuSmokeMode::Escape, |app| {
+            let tray_callback = |app: &mut Self| {
                 if unsafe { PostMessageW(app.h, TRAY_MSG, TRAY_ID as usize, WM_RBUTTONUP as isize) } != 0 {
                     app.pump_paste_test(1600, |_| MENU_SMOKE.with(|slot| {
                         slot.get().is_some_and(|fixture| fixture.trace.track_returned.is_some())
                     }));
                 }
-            });
-            let removed = unsafe { RemoveWindowSubclass(self.h, Some(menu_smoke_owner_proc), MENU_SMOKE_SUBCLASS) } != 0;
-            if !removed || !tray.menu_seen || !tray.acted || tray.watchdog
-                || !matches!(tray.trace.track_returned, Some((_, 0))) || !preserved(self)
-            {
-                return Err("the tray right-click did not display and dismiss the native menu");
+            };
+            let tray_checks = (|| -> Result<(), &'static str> {
+                let tray = run_with_menu_smoke(self, "settings-tray-recall", MenuSmokeMode::Escape, tray_callback);
+                if !tray.menu_seen || !tray.acted || tray.watchdog
+                    || !matches!(tray.trace.track_returned, Some((_, 0))) || !preserved(self)
+                {
+                    return Err("the tray right-click did not display and dismiss the native menu");
+                }
+
+                // This experiment runs after the hosted capture and owned
+                // foreground fixture checks in the calling smoke case.
+                if !self.test {
+                    return Err("tray Open requires smoke test mode");
+                }
+                self.dismiss();
+                if !focus_source(self)
+                    || unsafe { GetForegroundWindow() != source || IsWindowVisible(self.h) != 0 }
+                {
+                    return Err("could not start tray Open with the host hidden behind the fixture");
+                }
+                let open = run_with_menu_smoke(self, "settings-tray-open", MenuSmokeMode::OpenTray, tray_callback);
+                let command = open.trace.track_returned.map(|(_, command)| command);
+                let restored = unsafe { GetForegroundWindow() == self.h && GetFocus() == field }
+                    && preserved(self);
+                Self::record_smoke(format_args!(
+                    "settings tray Open: native_command={command:?} expected_command={NAV_OPEN_CURRENT} verified_selection={} restored_form={restored}",
+                    open.acted
+                ));
+                if !open.menu_seen || !open.acted || open.watchdog
+                    || command != Some(i32::from(NAV_OPEN_CURRENT)) || !restored
+                {
+                    return Err("tray Open did not return the expected command and restore the model connection form");
+                }
+                Ok(())
+            })();
+            if unsafe { RemoveWindowSubclass(self.h, Some(menu_smoke_owner_proc), MENU_SMOKE_SUBCLASS) } == 0 {
+                return Err("could not remove the tray menu observer");
             }
+            tray_checks?;
 
             if !command(self.h, NAV_HOME) || !self.pump_paste_test(500, |app| app.view == View::Home)
                 || unsafe { IsWindowVisible(panel_hwnd) } != 0
