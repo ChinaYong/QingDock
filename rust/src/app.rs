@@ -1012,6 +1012,7 @@ enum MenuSmokeMode {
     Escape,
     SwitchForeground(usize),
     SelectLauncherPin,
+    SelectPanelPin { invalidate: bool },
     FailAction,
     WatchdogOnly,
 }
@@ -1185,6 +1186,14 @@ unsafe extern "system" fn answer_menu_smoke(owner: HWND, _: u32, _: usize, _: u3
                             PostMessageW(target, WM_KEYDOWN, VK_RETURN as usize, 0) != 0;
                     }
                 }
+                MenuSmokeMode::SelectPanelPin { invalidate } => {
+                    let target = GetFocus();
+                    let target = if target.is_null() { owner } else { target };
+                    if invalidate { enqueue(Event::Hide); }
+                    fixture.acted = PostMessageW(target, WM_KEYDOWN, VK_DOWN as usize, 0) != 0
+                        && PostMessageW(target, WM_KEYDOWN, VK_DOWN as usize, 0) != 0
+                        && PostMessageW(target, WM_KEYDOWN, VK_RETURN as usize, 0) != 0;
+                }
                 MenuSmokeMode::FailAction => {
                     // Simulate a failing dismissal (acted stays false) so the monotonic
                     // post-popup budget must still terminate TrackPopupMenu via EndMenu().
@@ -1298,7 +1307,7 @@ impl App {
                 (more, "打开设置；右键打开轻坞菜单"),
                 (list, "Enter 执行；右键查看可用操作"),
                 (results.hwnd(), "Enter 执行；右键查看可用操作"),
-                (buttons[5], "固定或取消固定当前动作"),
+                (buttons[5], "固定或取消固定到超级面板；F2 也可切换"),
             ] {
                 let mut text = wide(label);
                 let tool = TTTOOLINFOW {
@@ -2002,6 +2011,7 @@ impl App {
         show(self.hint, view.show_hint);
         show(self.buttons[1], view.show_copy_button);
         show(self.buttons[5], view.show_pin_button);
+        self.refresh_pick_pin();
         show(self.status, self.pick_has_status());
         set(self.hint, view.hint_text());
         set(self.title, &view.title);
@@ -2138,7 +2148,6 @@ impl App {
             }
             View::Pick => {
                 set(self.buttons[1], "复制");
-                set(self.buttons[5], "固定");
                 show(self.buttons[0], false);
                 show(self.buttons[2], false);
                 self.rebuild();
@@ -2505,6 +2514,7 @@ impl App {
             send(self.list, LB_ADDSTRING, 0, wide(s).as_ptr() as isize);
         }
         send(self.list, LB_SETCURSEL, selected.filter(|&index| index < self.items.len()).unwrap_or(usize::MAX), 0);
+        if self.view == View::Pick { self.refresh_pick_pin(); }
         send(self.list, WM_SETREDRAW, 1, 0);
         unsafe {
             windows_sys::Win32::Graphics::Gdi::InvalidateRect(self.list, null(), 1);
@@ -2705,7 +2715,27 @@ impl App {
     }
     fn select_row(&self, index: usize) {
         if self.view == View::Home { self.results.select(index, true); }
-        else { send(self.list, LB_SETCURSEL, index, 0); }
+        else {
+            send(self.list, LB_SETCURSEL, index, 0);
+            if self.view == View::Pick { self.refresh_pick_pin(); }
+        }
+    }
+    fn refresh_pick_pin(&self) {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
+        let pinned = match self.items.get(self.selected_row() as usize) {
+            Some((_, Action::Registered(hit))) if hit.surface == Surface::Selection
+                && self.registry.action_supports(&hit.id, Surface::Selection) =>
+                Some(self.pins.pinned(Surface::Selection, &hit.id)),
+            _ => None,
+        };
+        let button = self.buttons[5];
+        let caption = if pinned == Some(true) { "取消固定" } else { "固定" };
+        if get(button) != caption { set(button, caption); }
+        unsafe {
+            if (IsWindowEnabled(button) != 0) != pinned.is_some() {
+                EnableWindow(button, i32::from(pinned.is_some()));
+            }
+        }
     }
     fn row_bounds(&self, index: usize) -> Option<RECT> {
         if self.view == View::Home { return self.results.bounds(index); }
@@ -2891,7 +2921,18 @@ impl App {
                     if targets.launcher.is_none() && targets.panel.is_none() {
                         return Ok(());
                     }
-                    if let Some(surface) = self.with_pick_menu(|app| context::show_pins(app.h, pos, targets)) {
+                    let pick = self.view == View::Pick;
+                    if pick && !self.pick_pin_is_current() { return Ok(()); }
+                    let stamp = self.action_stamp();
+                    let session = self.pick_session;
+                    let observe = self.test.then_some(observe_menu_track as fn(Option<i32>));
+                    // Recheck before the intentional foreground return to the source.
+                    if let Some(surface) = self.with_pick_menu(|app| {
+                        context::show_pins(app.h, pos, targets, observe).filter(|_| {
+                            !pick || (stamp == app.action_stamp() && session == app.pick_session
+                                && app.pick_pin_is_current())
+                        })
+                    }) {
                         self.change_action_pin(&id, surface)?;
                         self.restore_home_search_after_menu(home_before, false);
                     } else {
@@ -2977,7 +3018,12 @@ impl App {
         });
         if let Some(command) = command { enqueue(Event::Command(command, 0)); }
     }
+    fn pick_pin_is_current(&self) -> bool {
+        self.pick_action_is_current() && !has_pending_pick_change(&self.hotkeys)
+    }
+
     fn toggle_pin(&mut self) -> Res<()> {
+        if self.view == View::Pick && !self.pick_pin_is_current() { return Ok(()); }
         if !matches!(self.view, View::Home | View::Pick) {
             return Ok(());
         }
@@ -4711,6 +4757,7 @@ impl App {
                 (LIST, LBN_DBLCLK_CODE) if self.view == View::Pick => {}
                 (LIST, LBN_DBLCLK_CODE) | (DO, 0) => self.activate()?,
                 (LIST, 1) if self.view == View::Plugins => self.refresh_plugin_details(),
+                (LIST, 1) if self.view == View::Pick => self.refresh_pick_pin(),
                 (RESULTS, LBN_DBLCLK_CODE) if self.view == View::Home => self.activate()?,
                 (NAV_MORE, 0) if self.view == View::Home => self.graphical_settings()?,
                 (NAV_MORE, 0) => self.launcher_menu(),
@@ -9078,6 +9125,52 @@ impl App {
             !ime_ctx_search.menu_seen && !ime_ctx_search.watchdog,
         ));
 
+        let saved_pins = std::mem::take(&mut self.pins);
+        let panel_pin_ok = (|| -> Option<bool> {
+            self.capture_done(Ok(String::new()));
+            drain_pending_events(self);
+            let id = plugins::SYSTEM_RESOURCE;
+            let row_of = |app: &Self, id: &str| app.items.iter().position(|(_, action)|
+                matches!(action, Action::Registered(hit) if hit.id == id));
+            let right_click = |app: &mut Self| {
+                if let Some(row) = row_of(app, id).and_then(|i| app.row_bounds(i)) {
+                    let point = (row.left + 12, (row.top + row.bottom) / 2);
+                    app.send_pick_mouse_fixture(WM_RBUTTONDOWN, point, 9600);
+                    app.send_pick_mouse_fixture(WM_RBUTTONUP, point, 9610);
+                }
+            };
+            let other_id = "core/panel/settings";
+            self.select_row(row_of(self, other_id)?);
+            let cancelled = run_with_menu_smoke(self, "panel-pin-cancel", MenuSmokeMode::Escape, right_click);
+            let cancel_ok = cancelled.menu_seen && !cancelled.watchdog
+                && !self.pins.pinned(Surface::Selection, id)
+                && get(self.buttons[5]) == "固定";
+            self.select_row(row_of(self, other_id)?);
+            let chosen = run_with_menu_smoke(self, "panel-pin",
+                MenuSmokeMode::SelectPanelPin { invalidate: false }, right_click);
+            let pinned = chosen.menu_seen && !chosen.watchdog
+                && chosen.trace.track_returned.is_some_and(|(_, command)| command == 2)
+                && self.pins.pinned(Surface::Selection, id)
+                && !self.pins.pinned(Surface::Launcher, id)
+                && !self.pins.pinned(Surface::Selection, other_id)
+                && get(self.buttons[5]) == "取消固定";
+            let list = self.list;
+            dispatch_key(self, list, WM_KEYDOWN, VK_F2);
+            let keyboard = !self.pins.pinned(Surface::Selection, id)
+                && get(self.buttons[5]) == "固定";
+            let no_run = self.view == View::Pick && self.busy.is_none();
+            let stale = run_with_menu_smoke(self, "panel-pin-stale",
+                MenuSmokeMode::SelectPanelPin { invalidate: true }, right_click);
+            let stale_rejected = stale.menu_seen && !stale.watchdog
+                && stale.trace.track_returned.is_some_and(|(_, command)| command == 2)
+                && !self.pins.pinned(Surface::Selection, id) && self.busy.is_none();
+            Self::record_smoke(format_args!(
+                "panel action pin: cancel={cancel_ok} right_click_only_target={pinned} f2_unpins={keyboard} stale_rejected={stale_rejected} no_execution={no_run}"
+            ));
+            Some(cancel_ok && pinned && keyboard && stale_rejected && no_run)
+        })().unwrap_or(false);
+        self.pins = saved_pins;
+
         self.settings.result_layout = old_mode;
         self.app_history = old_history;
         self.apps = old_apps;
@@ -9090,7 +9183,7 @@ impl App {
         let observer_removed = unsafe {
             RemoveWindowSubclass(self.h, Some(menu_smoke_owner_proc), MENU_SMOKE_SUBCLASS) != 0
         };
-        layouts_ok && mouse_ok && pin_ok && fg_loss_ok && ime_ok && observer_removed
+        layouts_ok && mouse_ok && pin_ok && panel_pin_ok && fg_loss_ok && ime_ok && observer_removed
     }
 
     fn smoke(&mut self) -> bool {

@@ -136,14 +136,18 @@ fn pin_target(command: i32, state: PinMenu) -> Option<crate::plugins::Surface> {
     }
 }
 
-pub fn show_pins(owner: HWND, at: POINT, state: PinMenu) -> Option<crate::plugins::Surface> {
+pub fn show_pins(
+    owner: HWND, at: POINT, state: PinMenu, observe_track: Option<fn(Option<i32>)>,
+) -> Option<crate::plugins::Surface> {
     unsafe {
         let menu = build_pin_menu(state);
         if menu.is_null() { return None; }
+        if let Some(observe) = observe_track { observe(None); }
         let command = TrackPopupMenu(
             menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
             at.x, at.y, 0, owner, null(),
         );
+        if let Some(observe) = observe_track { observe(Some(command)); }
         DestroyMenu(menu);
         PostMessageW(owner, WM_NULL, 0, 0);
         pin_target(command, state)
