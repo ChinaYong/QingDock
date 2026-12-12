@@ -2680,11 +2680,11 @@ impl App {
             } else {
                 self.selection_input.clone()
             };
-            let mut query = input.trim();
-            let only = launcher && !home_object && query.starts_with('>');
-            if only {
-                query = query.trim_start_matches('>').trim_start();
-            }
+            let (query, only) = if launcher && !home_object {
+                plugins::launcher_text_query(&input)
+            } else {
+                (input.trim(), false)
+            };
             let surface = if launcher {
                 Surface::Launcher
             } else {
@@ -4685,8 +4685,14 @@ impl App {
                     &self.exe,
                     self.config.parent().ok_or("配置目录不存在。")?,
                 )?;
-                let message = format!("执行本地指令「{}」？\n{}{}", s.name, p.display(),
-                    if s.use_input { "\n当前文本会作为输入传给该指令。" } else { "" });
+                let input_notice = if !s.use_input {
+                    "不会传入搜索或选中文字。"
+                } else if v.is_empty() {
+                    "本次匹配未提取到文字，QINGDOCK_INPUT 为空。"
+                } else {
+                    "匹配文字将通过 QINGDOCK_INPUT 传给指令。"
+                };
+                let message = format!("执行本地指令「{}」？\n{}\n\n{input_notice}", s.name, p.display());
                 let prompt = s.confirm.then_some((message.as_str(), "确认执行",
                     MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONQUESTION));
                 if !self.authorize_local_action(&m, &frozen, &kinds, prompt)? { return Ok(()); }
@@ -5944,22 +5950,33 @@ impl App {
             self.config_revision = Some(ConfigRevision::File(initial.clone()));
             // Valid path and extension for the existing confirmation route,
             // but these bytes cannot start an executable even on a regression.
-            std::fs::write(root.join("fixture.exe"), b"not a Windows executable").ok()?;
+            let command_path = root.join("fixture script.exe");
+            std::fs::write(&command_path, b"not a Windows executable").ok()?;
             self.refresh_registry();
 
             let jobs = self.next;
             self.graphical_settings().ok()?;
             self.settings_panel.as_ref()?.stage_sys_shortcut_create_fixture();
             self.process_settings_outcome();
+            let default_consent = self.settings_panel.as_ref()?.sys_shortcut_default_consent_fixture();
+            if !default_consent {
+                Self::record_smoke(format_args!("shortcut setup: input opt-in or confirmation default is wrong"));
+                return Some(false);
+            }
+            let draft_match_preview = self.settings_panel.as_mut()?.exercise_shortcut_match_preview();
+            Self::record_smoke(format_args!("shortcut draft match preview={draft_match_preview}"));
+            if !draft_match_preview { return Some(false); }
             self.settings_panel.as_ref()?.stage_sys_shortcut_save_fixture("fixture.txt");
             self.process_settings_outcome();
             let invalid = self.settings_panel.as_ref()?.sys_shortcut_invalid_path_fixture()
                 && std::fs::read_to_string(&self.config).ok()? == initial;
-            self.settings_panel.as_ref()?.stage_sys_shortcut_save_fixture("fixture.exe");
+            self.settings_panel.as_ref()?.configure_sys_shortcut_input_fixture();
+            self.settings_panel.as_ref()?.stage_sys_shortcut_save_fixture(&format!("\"{}\"", command_path.display()));
             self.process_settings_outcome();
             let saved = self.view == View::Home && self.settings_panel.is_none()
                 && Settings::parse(&std::fs::read_to_string(&self.config).ok()?).ok()?.shortcuts.iter()
-                    .any(|s| s.keyword == "SyS" && s.path == "fixture.exe" && s.confirm);
+                    .any(|s| s.keyword == "SyS" && Path::new(&s.path) == command_path.as_path()
+                        && s.use_input && s.confirm);
             if !saved { return Some(false); }
 
             self.pins.toggle(Surface::Launcher, plugins::SYSTEM_RESOURCE);
@@ -5970,6 +5987,16 @@ impl App {
             set(self.search, "");
             self.dispatch_native_message(&wake);
             let empty_home = self.items.iter().all(|(_, a)| matches!(a, Action::App(_)));
+            let has_input = |app: &Self, expected| app.items.iter().any(|(_, action)| {
+                matches!(action, Action::Registered(hit) if hit.input == expected
+                    && matches!(&hit.run, Run::Shortcut(s) if s.keyword == "SyS" && s.use_input))
+            });
+            let cases = [("票据：中文 样例", "中文 样例"), ("https://example.invalid/fixture", "https://example.invalid/fixture")];
+            let home_rules = cases.iter().all(|&(query, expected)| {
+                set(self.search, query);
+                self.dispatch_native_message(&wake);
+                has_input(self, expected)
+            });
             set(self.search, "SYS tail");
             self.dispatch_native_message(&wake);
             let overridden = matches!(self.items.get(self.selected_row().max(0) as usize),
@@ -5998,7 +6025,12 @@ impl App {
                 matches!(a, Action::Registered(m) if m.id == plugins::SYSTEM_RESOURCE));
             self.capture_done(Ok("synthetic selection".into()));
             let panel_text_filtered = self.items.iter().all(|(_, a)|
-                !matches!(a, Action::Registered(m) if m.id == plugins::SYSTEM_RESOURCE));
+                !matches!(a, Action::Registered(m) if m.id == plugins::SYSTEM_RESOURCE
+                    || matches!(&m.run, Run::Shortcut(s) if s.keyword == "SyS")));
+            let panel_rules = cases.iter().all(|&(query, expected)| {
+                self.capture_done(Ok(query.into()));
+                has_input(self, expected) && unsafe { IsWindowVisible(self.edit) == 0 }
+            });
 
             self.switch(View::Plugins);
             let row = self.items.iter().position(|(_, a)| matches!(a, Action::PluginToggle(id) if id == plugins::SHORTCUTS))?;
@@ -6015,7 +6047,10 @@ impl App {
             Self::record_smoke(format_args!(
                 "sys precedence: invalid_path_kept_config={invalid} settings_saved={saved} empty_home_recent_only={empty_home} selected_shortcut_even_with_core_pinned={overridden} enter_confirm_canceled_without_job={canceled} empty_panel_core={panel_core} text_panel_filtered={panel_text_filtered} disabled_restored_core={restored}"
             ));
-            Some(invalid && saved && empty_home && overridden && canceled && panel_core && panel_text_filtered && restored)
+            Self::record_smoke(format_args!(
+                "shortcut setup: default_consent={default_consent} quoted_path_saved={saved} home_rules={home_rules} panel_rules={panel_rules}"
+            ));
+            Some(invalid && saved && empty_home && overridden && canceled && panel_core && panel_text_filtered && restored && home_rules && panel_rules)
         })().unwrap_or(false);
 
         self.hotkeys.clear(self.h);
