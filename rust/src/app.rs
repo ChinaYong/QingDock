@@ -1784,8 +1784,11 @@ impl App {
                     });
                 let keep_selected_visible = reflow
                     && selected.is_some_and(|row| self.results.visible_bounds(row).is_some());
-                // Tiles must be measured at the new width after a resize or DPI change.
-                if width_changed {
+                // Measure a new mode in the available viewport, even if the
+                // old mode was already compact at this same width.
+                if width_changed || (reflow && self.preview_shown
+                    && current.bottom - current.top < max_results_height)
+                {
                     MoveWindow(results_hwnd, gutter, results_top, width, max_results_height, 0);
                 }
                 if self.results.layout(width, self.settings.result_layout) {
@@ -1798,20 +1801,23 @@ impl App {
                         false,
                     );
                 }
-                let results_height = if self.preview_shown {
-                    self.results.short_content_bottom()
-                        .map(|bottom| bottom.saturating_add(px(8)).min(max_results_height))
-                        .unwrap_or(max_results_height)
-                } else {
-                    max_results_height
-                };
+                let content_bottom = self.preview_shown
+                    .then(|| self.results.short_content_bottom())
+                    .flatten();
+                let results_height = content_bottom
+                    .map(|bottom| bottom.saturating_add(px(8)).min(max_results_height))
+                    .unwrap_or(max_results_height);
                 MoveWindow(results_hwnd, gutter, results_top, width, results_height, 1);
-                if let Some((row, top)) = anchor {
-                    self.results.restore_viewport(row, top);
-                }
-                if keep_selected_visible {
-                    if let Some(row) = selected {
-                        self.results.reveal_row(row);
+                // A compact view already shows the whole set. The old pixel
+                // offset can move the new tiles after measuring the preview.
+                if !content_bottom.is_some_and(|bottom| bottom <= results_height) {
+                    if let Some((row, top)) = anchor {
+                        self.results.restore_viewport(row, top);
+                    }
+                    if keep_selected_visible {
+                        if let Some(row) = selected {
+                            self.results.reveal_row(row);
+                        }
                     }
                 }
                 if self.preview_shown {
@@ -6554,6 +6560,30 @@ impl App {
             }
             pump(app);
         };
+        let chosen = |app: &Self| {
+            app.items
+                .get(app.results.selected() as usize)
+                .is_some_and(|(_, action)| action.same_target(&target))
+        };
+        let report_phase = |app: &Self, layout: ResultLayout, phase: &str| {
+            let view_home = app.view == View::Home;
+            let view_settings = app.view == View::Settings;
+            let settings_layout = app.settings.result_layout;
+            let results_layout = app.results.mode();
+            let native_view = app.results.native_view();
+            let selected_row = app.results.selected();
+            let target_preserved = chosen(app);
+            let input_preserved = get(app.search) == "reflowfixture";
+            let range = app.search_selection();
+            let range_preserved = range == (2, 6);
+            let input_focus = unsafe { GetFocus() == app.search };
+            let host_foreground = unsafe { GetForegroundWindow() == app.h };
+            Self::record_smoke(format_args!(
+                "v03 reflow stage: layout={layout:?} phase={phase} home={view_home} settings={view_settings} saved_layout={settings_layout:?} results_layout={results_layout:?} native_view={native_view} target={target_preserved} row={selected_row} input={input_preserved} range={range:?} range_preserved={range_preserved} input_focus={input_focus} host_foreground={host_foreground}"
+            ));
+            view_home && settings_layout == layout && results_layout == layout
+                && target_preserved && input_preserved && range_preserved && input_focus
+        };
         self.result_reflow_opens = Some(Vec::new());
         let observed = (|| -> Option<bool> {
             self.switch(View::Home);
@@ -6571,24 +6601,17 @@ impl App {
             let mut passed = true;
             for layout in [ResultLayout::Grouped, ResultLayout::List] {
                 let row = self.selected_row() as usize;
+                report_phase(self, layout, "before_settings");
                 self.graphical_settings().ok()?;
+                report_phase(self, layout, "settings_open");
                 self.settings_panel
                     .as_ref()?
                     .stage_result_layout_fixture(layout);
                 pump(self);
+                report_phase(self, layout, "after_save");
                 resize(self, 650 * dpi / 96);
 
-                let chosen = |app: &Self| {
-                    app.items
-                        .get(app.selected_row() as usize)
-                        .is_some_and(|(_, action)| action.same_target(&target))
-                };
-                let preserved = self.view == View::Home
-                    && self.settings.result_layout == layout
-                    && chosen(self)
-                    && get(self.search) == "reflowfixture"
-                    && self.search_selection() == (2, 6)
-                    && unsafe { GetFocus() == self.search };
+                let preserved = report_phase(self, layout, "after_resize");
                 let bounds = self.results.visible_bounds(row)?;
                 let mut client = RECT::default();
                 unsafe {
@@ -6623,6 +6646,18 @@ impl App {
                     let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
                     String::from_utf16_lossy(&buffer[..len]) == label
                 };
+                if self.items.len() != 24 || !self.items.iter().all(|(name, action)| {
+                    name == &label && matches!(action, Action::App(_))
+                }) {
+                    return None;
+                }
+                // Exercise Enter before the arrow helper can refocus the edit
+                // or change the selected row.
+                if self.view == View::Home && unsafe { GetFocus() == self.search } {
+                    press_enter(self);
+                }
+                let fresh_exact = std::mem::take(self.result_reflow_opens.as_mut()?)
+                    == [(target_path.clone(), false)];
                 let navigation = self.exercise_key(VK_DOWN, self.search, false)
                     && !chosen(self)
                     && self.exercise_key(VK_UP, self.search, false)
@@ -6632,14 +6667,6 @@ impl App {
                     && self.result_reflow_opens.as_ref()?.is_empty()
                     && self.busy.is_none()
                     && self.app_history.json().ok()? == history;
-                if self.items.len() != 24 || !self.items.iter().all(|(name, action)| {
-                    name == &label && matches!(action, Action::App(_))
-                }) {
-                    return None;
-                }
-                press_enter(self);
-                let fresh_exact = std::mem::take(self.result_reflow_opens.as_mut()?)
-                    == [(target_path.clone(), false)];
 
                 let remaining = (0..24).filter(|&i| i != target_index).map(fixture_app).collect();
                 replace_index(self, remaining)?;
@@ -6935,18 +6962,28 @@ impl App {
         embedded && hidden && recalled && tray && back && resume && auto && persistent_mouse_notice
     }
     fn exercise_short_preview_layout(&mut self) -> bool {
-        let compact = |app: &App| unsafe {
+        let compact = |app: &App, layout: ResultLayout| unsafe {
             let mut results: RECT = std::mem::zeroed();
             let mut preview: RECT = std::mem::zeroed();
             let dpi = GetDpiForWindow(app.h).max(96) as i32;
             let px = |n: i32| n * dpi / 96;
-            if GetWindowRect(app.results.hwnd(), &mut results) == 0
-                || GetWindowRect(app.preview_heading, &mut preview) == 0
-            { return false; }
-            let Some(bottom) = app.results.short_content_bottom() else { return false; };
-            let gap = preview.top - results.top - bottom;
-            bottom > 0 && results.bottom - results.top >= bottom
-                && (0..=px(26)).contains(&gap) && app.results.selected() == 0
+            let window_bounds = GetWindowRect(app.results.hwnd(), &mut results) != 0
+                && GetWindowRect(app.preview_heading, &mut preview) != 0;
+            let height = results.bottom - results.top;
+            let bottom = app.results.short_content_bottom();
+            let gap = bottom.map(|bottom| preview.top - results.top - bottom);
+            let count = app.results.count();
+            let first = app.results.first_visible();
+            let first_bounds = app.results.bounds(0).map(|r| (r.top, r.bottom));
+            let selected = app.results.selected();
+            let native_view = app.results.native_view();
+            Self::record_smoke(format_args!(
+                "short preview geometry: layout={layout:?} bounds={window_bounds} native_view={native_view} count={count} first={first} first_bounds={first_bounds:?} content_bottom={bottom:?} height={height} gap={gap:?} selected={selected}"
+            ));
+            window_bounds
+                && bottom.is_some_and(|bottom| bottom > 0 && height >= bottom)
+                && gap.is_some_and(|gap| (0..=px(26)).contains(&gap))
+                && selected == 0
         };
         let mode = self.settings.result_layout;
         let get_bounds = |app: &App| unsafe {
@@ -6957,10 +6994,10 @@ impl App {
         let before = get_bounds(self);
         self.settings.result_layout = ResultLayout::List;
         self.layout();
-        let list = compact(self);
+        let list = compact(self, ResultLayout::List);
         self.settings.result_layout = ResultLayout::Grouped;
         self.layout();
-        let grouped = compact(self);
+        let grouped = compact(self, ResultLayout::Grouped);
         self.settings.result_layout = mode;
         self.layout();
         let stable = before == get_bounds(self);
