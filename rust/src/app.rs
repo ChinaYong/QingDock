@@ -8321,6 +8321,21 @@ impl App {
         let mut routing = 0u32;
         let routing = (unsafe { SystemParametersInfoW(SPI_GETMOUSEWHEELROUTING, 0,
             (&mut routing as *mut u32).cast(), 0) } != 0).then_some(routing);
+        match routing {
+            Some(MOUSEWHEEL_ROUTING_MOUSE_POS) => {}
+            Some(mode) => {
+                Self::record_smoke(format_args!(
+                    "edit-focused wheel: layout={layout:?} skipped: routing={mode} is not pointer-position routing"
+                ));
+                return true;
+            }
+            None => {
+                Self::record_smoke(format_args!(
+                    "edit-focused wheel: layout={layout:?} skipped: SPI_GETMOUSEWHEELROUTING failed"
+                ));
+                return true;
+            }
+        }
         if !owns_focus() || unsafe { GetCursorPos(&mut cursor) } == 0 {
             Self::record_smoke(format_args!("edit-focused wheel: layout={layout:?} initial_focus=false routing={routing:?}"));
             return false;
@@ -8410,8 +8425,8 @@ impl App {
             "edit-focused wheel: layout={layout:?} routing={routing:?} outside={} outside_unchanged={outside_unchanged} over={} moved={moved} reverse={} reversed={reversed} selection_kept={selection_kept} typed={typed} can_undo={can_undo} undo_text={undo_text} undo_focus={undo_focus} undone={undone}",
             target(outside), target(over), target(reverse)
         ));
-        outside.is_some() && outside_unchanged && over.is_some() && moved
-            && reverse.is_some() && reversed && selection_kept && typed && undone
+        outside == Some(edit) && outside_unchanged && over == Some(results) && moved
+            && reverse == Some(results) && reversed && selection_kept && typed && undone
     }
 
     fn exercise_scroll_response(&mut self) -> bool {
