@@ -9930,9 +9930,13 @@ impl App {
     }
 
     // Called only by the hosted scroll fixture after revealing Home normally.
-    fn exercise_edit_focused_wheel(&mut self, layout: ResultLayout) -> bool {
+    fn exercise_edit_focused_wheel(&mut self, layout: ResultLayout, paint_ab: bool) -> bool {
+        use windows_sys::Win32::Graphics::Gdi::{GetUpdateRect, InvalidateRect};
         use windows_sys::Win32::UI::{
-            Controls::{EM_CANUNDO, EM_EMPTYUNDOBUFFER, EM_UNDO, LVM_GETITEMRECT, LVIR_BOUNDS},
+            Controls::{
+                CDRF_DODEFAULT, EM_CANUNDO, EM_EMPTYUNDOBUFFER, EM_UNDO, LVM_GETITEMRECT,
+                LVM_GETVIEW, LVIR_BOUNDS, LV_VIEW_TILE,
+            },
             Input::KeyboardAndMouse::{
                 SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
                 KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_PACKET,
@@ -9981,6 +9985,8 @@ impl App {
         // Observe the original queued target and screen position before normal
         // dispatch. Parent forwarding can otherwise obscure the OS target.
         let tag = 0x5144_7010usize;
+        let measure = paint_ab && layout == ResultLayout::Grouped;
+        let last_wheel = Cell::new(None);
         let inject = |app: &mut Self, inputs: &[INPUT], kind: u32| {
             if !owns_focus() || unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(),
                 std::mem::size_of::<INPUT>() as i32) } != inputs.len() as u32 { return None; }
@@ -9992,6 +9998,10 @@ impl App {
                     if message.message == kind && unsafe { GetMessageExtraInfo() } as usize == tag
                         && (kind != WM_KEYDOWN || message.wParam == VK_PACKET as usize)
                     {
+                        if measure && kind == WM_MOUSEWHEEL {
+                            let delta = (message.wParam >> 16) as i16;
+                            last_wheel.set(Some((delta, std::time::Instant::now())));
+                        }
                         receipt = Some((message.hwnd, message.pt));
                     }
                     app.dispatch_native_message(&message);
@@ -10022,6 +10032,141 @@ impl App {
         let reverse = wheel(self, results, 120);
         let reversed = origin.is_some() && offset(results) == origin && owns_focus();
         let selection_kept = self.results.selected() == selection;
+
+        let paint_ab_ok = if measure {
+            if send(results, LVM_GETVIEW, 0, 0) != LV_VIEW_TILE as isize {
+                Self::record_smoke(format_args!("scroll paint A/B: skipped: native tile view unavailable"));
+                true
+            } else {
+                struct Probe {
+                    original: i32,
+                    sent: std::time::Instant,
+                    paint: Option<(i32, u128, u128)>,
+                }
+                thread_local! {
+                    static PAINT_AB: RefCell<Option<Probe>> = const { RefCell::new(None) };
+                    static DEFAULT_DRAWS: Cell<usize> = const { Cell::new(0) };
+                }
+                unsafe extern "system" fn observe_paint(
+                    h: HWND, message: u32, w: WPARAM, l: LPARAM, _: usize, _: usize,
+                ) -> LRESULT {
+                    let pending = message == WM_PAINT && GetUpdateRect(h, null_mut(), 0) != 0
+                        && PAINT_AB.with(|p| p.borrow().as_ref().is_some_and(|p| p.paint.is_none()));
+                    if !pending {
+                        return DefSubclassProc(h, message, w, l);
+                    }
+                    let start = std::time::Instant::now();
+                    let result = DefSubclassProc(h, message, w, l);
+                    let end = std::time::Instant::now();
+                    if let Some(position) = offset(h) {
+                        PAINT_AB.with(|state| {
+                            if let Some(probe) = state.borrow_mut().as_mut() {
+                                if position != probe.original && probe.paint.is_none() {
+                                    probe.paint = Some((
+                                        position,
+                                        end.duration_since(probe.sent).as_micros(),
+                                        end.duration_since(start).as_micros(),
+                                    ));
+                                }
+                            }
+                        });
+                    }
+                    result
+                }
+                unsafe extern "system" fn native_draw(
+                    h: HWND, message: u32, w: WPARAM, l: LPARAM, _: usize, child: usize,
+                ) -> LRESULT {
+                    if message == WM_NOTIFY && l != 0 {
+                        let note = &*(l as *const NMHDR);
+                        if note.hwndFrom as usize == child && note.code == NM_CUSTOMDRAW {
+                            DEFAULT_DRAWS.with(|count| count.set(count.get() + 1));
+                            return CDRF_DODEFAULT as LRESULT;
+                        }
+                    }
+                    DefSubclassProc(h, message, w, l)
+                }
+
+                const PROBE_SUBCLASS: usize = 14;
+                let observer = unsafe {
+                    SetWindowSubclass(results, Some(observe_paint), PROBE_SUBCLASS, 0)
+                } != 0;
+                let measured = observer && (|| {
+                    let mut geometry = None;
+                    let mut valid = true;
+                    for custom in [true, false, true] {
+                        let bypass = !custom && unsafe {
+                            SetWindowSubclass(owner, Some(native_draw), PROBE_SUBCLASS, results as usize)
+                        } != 0;
+                        if !custom && !bypass {
+                            Self::record_smoke(format_args!("scroll paint A/B: native draw subclass failed"));
+                            return false;
+                        }
+                        // Let queued paints settle before recording a wheel receipt.
+                        unsafe { InvalidateRect(results, null(), 0); }
+                        self.pump_paste_test(40, |_| false);
+                        DEFAULT_DRAWS.with(|count| count.set(0));
+                        let mut samples = Vec::new();
+                        let mut offsets = Vec::new();
+                        for delta in [-120, 120, -120, 120, -120, 120] {
+                            let Some(before) = offset(results) else { break; };
+                            last_wheel.set(None);
+                            let sent = std::time::Instant::now();
+                            PAINT_AB.with(|state| {
+                                *state.borrow_mut() = Some(Probe { original: before, sent, paint: None });
+                            });
+                            let target_ok = wheel(self, results, delta) == Some(results);
+                            let receipt = last_wheel.take().map(|(seen, at)| {
+                                (seen, at.duration_since(sent).as_micros())
+                            });
+                            let received = target_ok && receipt.is_some_and(|(seen, _)| seen as i32 == delta);
+                            let after = offset(results);
+                            if received && after.is_some_and(|y| y != before) {
+                                self.pump_paste_test(200, |_| {
+                                    PAINT_AB.with(|p| p.borrow().as_ref().is_some_and(|p| p.paint.is_some()))
+                                });
+                            }
+                            let paint = PAINT_AB.with(|p| p.borrow_mut().take().and_then(|probe| probe.paint))
+                                .filter(|(y, done, _)| {
+                                    Some(*y) == after && receipt.is_some_and(|(_, queued)| *done >= queued)
+                                });
+                            offsets.push((before, after));
+                            samples.push((delta, target_ok, receipt, before, after, paint));
+                            if !received || !owns_focus() {
+                                valid = false;
+                                break;
+                            }
+                        }
+                        if bypass {
+                            unsafe { RemoveWindowSubclass(owner, Some(native_draw), PROBE_SUBCLASS); }
+                        }
+                        let default_draws = DEFAULT_DRAWS.with(Cell::get);
+                        let same_geometry = geometry.as_ref().is_none_or(|first| first == &offsets);
+                        let reverses = offsets.chunks_exact(2).all(|pair| {
+                            pair[0].1.is_some_and(|y| y < pair[0].0)
+                                && Some(pair[1].0) == pair[0].1 && pair[1].1 == Some(pair[0].0)
+                        });
+                        Self::record_smoke(format_args!(
+                            "scroll paint A/B: layout={layout:?} catalog={} results={} custom={custom} default_draws={default_draws} icon_requests=disabled same_geometry={same_geometry} reverses={reverses} samples_delta_target_receipt_delta_us_before_after_paint_offset_elapsed_us_cost_us={samples:?}",
+                            self.apps.len(), self.results.count(),
+                        ));
+                        valid &= offsets.len() == 6 && reverses && same_geometry
+                            && self.results.selected() == selection
+                            && if custom { default_draws == 0 } else { default_draws > 0 };
+                        if !valid { break; }
+                        if geometry.is_none() { geometry = Some(offsets); }
+                    }
+                    valid
+                })();
+                if observer {
+                    unsafe { RemoveWindowSubclass(results, Some(observe_paint), PROBE_SUBCLASS); }
+                } else {
+                    Self::record_smoke(format_args!("scroll paint A/B: paint observer subclass failed"));
+                }
+                measured
+            }
+        } else {
+            true
+        };
 
         let original = get(edit);
         let end = original.encode_utf16().count();
@@ -10063,7 +10208,7 @@ impl App {
             target(outside), target(over), target(reverse)
         ));
         outside == Some(edit) && outside_unchanged && over == Some(results) && moved
-            && reverse == Some(results) && reversed && selection_kept && typed && undone
+            && reverse == Some(results) && reversed && selection_kept && typed && undone && paint_ab_ok
     }
 
     fn exercise_scroll_response(&mut self) -> bool {
@@ -10107,11 +10252,17 @@ impl App {
         let root = std::env::temp_dir().join(format!("QingDock-scroll-fixtures-{}", std::process::id()));
         if std::fs::create_dir(&root).is_err() { return false; }
         let old_mode = self.settings.result_layout;
+        // This diagnostic branch runs the A/B inside the guarded hosted smoke.
+        let paint_ab = std::env::var_os("QINGDOCK_SCROLL_PAINT_AB").as_deref() != Some(OsStr::new("0"));
         let checked = (|| {
-            let paths = app_icons::create_scroll_fixture(&root, 80)?;
+            let paths = app_icons::create_scroll_fixture(&root, if paint_ab { 513 } else { 80 })?;
             let known_icons = |app: &Self| paths.iter().filter(|p| app.icons.get(p).is_some()).count();
             self.apps = paths.iter().enumerate().map(|(i, path)| {
-                let label = format!("ScrollFixture {i:02}");
+                let label = if paint_ab {
+                    format!("ScrollFixture {i:03}")
+                } else {
+                    format!("ScrollFixture {i:02}")
+                };
                 IndexedApp { search: SearchKey::new(&label), label, path: path.clone() }
             }).collect();
             self.switch(View::Home);
@@ -10123,7 +10274,12 @@ impl App {
             for layout in [ResultLayout::List, ResultLayout::Grouped] {
                 self.settings.result_layout = layout;
                 self.layout();
-                all &= self.exercise_edit_focused_wheel(layout);
+                if paint_ab && layout == ResultLayout::Grouped {
+                    // Compare the two renderers with the same empty icon cache.
+                    self.icons = app_icons::IconCache::for_fixture(self.h, &root);
+                    self.rebuild();
+                }
+                all &= self.exercise_edit_focused_wheel(layout, paint_ab);
                 let mut client: RECT = unsafe { std::mem::zeroed() };
                 unsafe { GetWindowRect(self.results.hwnd(), &mut client); }
                 let x = (client.left + client.right) / 2;
