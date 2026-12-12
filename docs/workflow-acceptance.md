@@ -25,6 +25,8 @@ P1–P3 与 E2 的托管 Windows 验收使用自有源窗口、合成输入与�
 
 内置「复制文件名（不含扩展名）」只用于整批已确认为文件且每项都有扩展名的选区。使用 `photo.PNG`、目录 `album.png`、`archive.zip`、文件加目录和两份 PNG，验证匹配阶段剪贴板无变化，点击才按原顺序逐行复制名称，选区更新后旧的鼠标释放及失效的写入均无效。带 `SFGAO_FOLDER` 和 `SFGAO_STREAM` 的 ZIP 等项目保留原路径、通用候选和中性摘要。托管夹具使用自有临时文件和目录、合成 Shell 属性及 Win32 行点击分发。真实 Explorer 上报的类型以及不同版本的 F2 编辑控件仍需实机验证。[Microsoft Shell 属性](https://learn.microsoft.com/en-us/windows/win32/shell/sfgao#constants)
 
+面板确认后的内存和磁盘清单复核共用候选匹配，并使用本次冻结的有序路径与 Shell 类型。已匹配的文件条件属于授权身份。验收应覆盖取消、选区过期、插件停用和磁盘规则变化时零次启动，确认后的通用文件插件恰好收到一次原顺序的 v1 路径。PNG 条件只用于 Rust 测试验证类型与扩展名匹配，公开清单没有新增字段。
+
 ### P3 真实 Explorer 交互验收
 
 仅在获准的可丢弃 Windows 11 交互桌面运行。使用同一 Explorer 窗口的两个标签、正常权限的 PowerShell，以及仓库的锁定依赖：
