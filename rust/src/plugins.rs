@@ -515,7 +515,66 @@ fn builtin_entry(plugin: &str, title: String, keyword: &str, run: Run, featured:
     }
 }
 
+fn shortcut_entry(v: &Shortcut, history_id: Option<String>, errors: &mut Vec<String>) -> Entry {
+    let mut shortcut = v.clone();
+    shortcut.history_id = history_id;
+    let mut item = builtin_entry(
+        SHORTCUTS,
+        v.name.clone(),
+        &v.keyword,
+        Run::Shortcut(shortcut),
+        true,
+    );
+    if v.matchers.iter().any(|r| {
+        r.surfaces
+            .as_ref()
+            .is_none_or(|x| x.contains(&Surface::Selection))
+    }) {
+        item.rules.retain(|(r, _)| !matches!(r, Rule::Any));
+    }
+    for rule in v.matchers.iter().take(12) {
+        if matches!(rule.kind, RuleKind::NoInput | RuleKind::Image | RuleKind::Files) {
+            errors.push(format!("快捷指令 {}：对象规则只可用于插件清单。", v.name));
+            continue;
+        }
+        match compile_rule(rule) {
+            Ok(r) => item.rules.push((r, rule.surfaces.clone())),
+            Err(e) => errors.push(format!("快捷指令 {}：{e}", v.name)),
+        }
+    }
+    item
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn launcher_text_query(raw: &str) -> (&str, bool) {
+    let query = raw.trim();
+    let command_only = query.starts_with('>');
+    let text = if command_only { query.trim_start_matches('>').trim_start() } else { query };
+    (text, command_only)
+}
+
 impl Registry {
+    #[cfg(any(windows, test))]
+    pub(crate) fn preview_shortcut(shortcut: &Shortcut, sample: &str) -> Res<[Option<String>; 2]> {
+        if sample.trim().is_empty() {
+            return Err("请填写样本文字。".into());
+        }
+        let mut errors = Vec::new();
+        let entry = shortcut_entry(shortcut, None, &mut errors);
+        if let Some(error) = errors.into_iter().next() {
+            return Err(error);
+        }
+        let registry = Self { entries: vec![entry], ..Self::default() };
+        let (query, command_only) = launcher_text_query(sample);
+        let text = |value: &str| HostInput::text(value).map_err(|error| error.to_string());
+        let home = if query.is_empty() { HostInput::None } else { text(query)? };
+        let selection = text(sample.trim())?;
+        Ok([
+            registry.query_input(Surface::Launcher, &home, command_only).pop().map(|hit| hit.input),
+            registry.query_pick(&selection, &[]).pop().map(|hit| hit.input),
+        ])
+    }
+
     pub fn load(settings: &Settings, app_dir: &Path, user_dir: &Path) -> Self {
         let mut s = Self::default();
         let state = user_dir.join("plugins-enabled.json");
@@ -606,33 +665,8 @@ impl Registry {
         if s.enabled(SHORTCUTS) {
             let counts = settings.shortcut_history_id_counts();
             for v in &settings.shortcuts {
-                let mut shortcut = v.clone();
-                shortcut.history_id = shortcut.history_id.filter(|id| counts.get(id) == Some(&1));
-                let mut item = builtin_entry(
-                    SHORTCUTS,
-                    v.name.clone(),
-                    &v.keyword,
-                    Run::Shortcut(shortcut),
-                    true,
-                );
-                if v.matchers.iter().any(|r| {
-                    r.surfaces
-                        .as_ref()
-                        .is_none_or(|x| x.contains(&Surface::Selection))
-                }) {
-                    item.rules.retain(|(r, _)| !matches!(r, Rule::Any));
-                }
-                for rule in v.matchers.iter().take(12) {
-                    if matches!(rule.kind, RuleKind::NoInput | RuleKind::Image | RuleKind::Files) {
-                        s.errors.push(format!("快捷指令 {}：对象规则只可用于插件清单。", v.name));
-                        continue;
-                    }
-                    match compile_rule(rule) {
-                        Ok(r) => item.rules.push((r, rule.surfaces.clone())),
-                        Err(e) => s.errors.push(format!("快捷指令 {}：{e}", v.name)),
-                    }
-                }
-                s.entries.push(item);
+                let history_id = v.history_id.clone().filter(|id| counts.get(id) == Some(&1));
+                s.entries.push(shortcut_entry(v, history_id, &mut s.errors));
             }
         }
         let mut roots = vec![user_dir.join("plugins"), app_dir.join("bundled-plugins")];
@@ -1030,6 +1064,19 @@ mod tests {
         assert!(!catalog.shortcut_history_eligible("11111111111111111111111111111111"));
     }
     use super::*;
+
+    #[test]
+    fn draft_preview_uses_runtime_url_priority() {
+        let shortcut: Shortcut = serde_json::from_str(r#"{
+            "Name":"Fixture","Keyword":"sample","Path":"",
+            "Match":[{"Kind":"Regex","Value":"^https://example[.]invalid/(.+)$","Capture":1},
+                     {"Kind":"Url"}]
+        }"#).unwrap();
+        let url = "https://example.invalid/fixture";
+        assert_eq!(Registry::preview_shortcut(&shortcut, url).unwrap(),
+            [Some(url.to_owned()), Some(url.to_owned())]);
+    }
+
     fn fixture() -> (PathBuf, Registry) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static ID: AtomicUsize = AtomicUsize::new(0);

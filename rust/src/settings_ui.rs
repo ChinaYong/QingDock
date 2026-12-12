@@ -39,7 +39,7 @@ use windows_sys::Win32::{
         },
         HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::{
-            EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, SetFocus, VK_CONTROL, VK_ESCAPE, VK_LWIN,
+            EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, SetFocus, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_RETURN,
             VK_MENU, VK_RWIN, VK_SHIFT,
         },
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
@@ -57,6 +57,11 @@ const BROWSE: u16 = 106;
 const SCRIPT_EDITOR: u16 = 107;
 const PASSWORD: u16 = 108;
 const CAT_RAIL: u16 = 109;
+const MATCH_TOGGLE: u16 = 110;
+const MATCH_CHECK: u16 = 111;
+const MATCH_SAMPLE: u16 = 112;
+const MATCH_SAMPLE_LIMIT: usize = 512;
+const MATCH_EXTRA_HEIGHT: i32 = 112;
 const CHECK_SUBCLASS: usize = 1;
 const RAIL_AT: i32 = 640;
 const EDGE: i32 = 16;
@@ -133,7 +138,7 @@ impl Mode {
                 "「关键字 + 文字」会运行该预设。网页地址有值时，打开官网并复制文字，不直接发送。"
             }
             Self::Commands => {
-                "现有文件，不提权。参数一行一个；匹配项可识别纯网址或正则，不把文本拼进代码。"
+                "主页：关键字加文字。也可直接匹配正则或网址。"
             }
             Self::Providers => "密钥保存在当前 Windows 用户的凭据管理器。接口地址变更后请重新填写密钥。",
             Self::Appearance => "全拼和首字母始终可用。保存后无须手动重载。",
@@ -206,7 +211,7 @@ fn fields(m: Mode) -> &'static [Field] {
                     field("附加正则（选填）"),
                     field("传入捕获组编号（选填）"),
                     check("匹配纯网址"),
-                    check("把匹配文字交给脚本"),
+                    check("传入 QINGDOCK_INPUT"),
                     check("执行前弹确认"),
                 ]
             }
@@ -481,7 +486,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
             );
             return 1;
         }
-        WM_DRAWITEM if l != 0 && matches!(w as u16, ADD | REMOVE | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR) => {
+        WM_DRAWITEM if l != 0 && matches!(w as u16, ADD | REMOVE | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK) => {
             launcher_theme::draw_settings_button(
                 h, &*(l as *const DRAWITEMSTRUCT), chrome_palette(h), w == SAVE as usize,
             );
@@ -586,6 +591,12 @@ struct Editor {
     cancel: HWND,
     browse: HWND,
     script_editor: HWND,
+    match_toggle: HWND,
+    match_label: HWND,
+    match_sample: HWND,
+    match_check: HWND,
+    match_result: HWND,
+    match_open: bool,
     password: HWND,
     credentials: Changes,
     original_targets: BTreeSet<String>,
@@ -743,6 +754,12 @@ impl Editor {
         });
         let appearance_labels = appearance_fields.map(|(label, _)| label);
         let appearance = appearance_fields.map(|(_, combo)| combo);
+        let match_toggle = win(h, "Button", "测试匹配…", WS_TABSTOP | BS_OWNERDRAW as u32, 0, MATCH_TOGGLE);
+        let match_label = win(h, "Static", "样本文字（仅检查规则）", SS_NOPREFIX, 0, 0);
+        let match_sample = win(h, "Edit", "", WS_TABSTOP | ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, MATCH_SAMPLE);
+        msg(match_sample, EM_LIMITTEXT, MATCH_SAMPLE_LIMIT, 0);
+        let match_check = win(h, "Button", "检查", WS_TABSTOP | BS_OWNERDRAW as u32, 0, MATCH_CHECK);
+        let match_result = win(h, "Static", "", SS_NOPREFIX, 0, 0);
         let err = win(h, "Static", "", WS_VISIBLE, 0, 0);
         let save = win(h, "Button", "保存", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, SAVE);
         let cancel = win(h, "Button", "取消", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, CANCEL);
@@ -755,6 +772,7 @@ impl Editor {
             .chain(checks)
             .chain(appearance)
             .chain(appearance_labels)
+            .chain([match_toggle, match_label, match_sample, match_check, match_result])
             .any(|v| v.is_null())
         {
             DestroyWindow(h);
@@ -785,6 +803,12 @@ impl Editor {
             cancel,
             browse,
             script_editor,
+            match_toggle,
+            match_label,
+            match_sample,
+            match_check,
+            match_result,
+            match_open: false,
             password,
             credentials: Changes::default(),
             original_targets: current
@@ -880,7 +904,10 @@ impl Editor {
             let px = |x: i32| x * dpi / 96;
             let mut client: RECT = std::mem::zeroed();
             GetClientRect(self.h, &mut client);
-            let height = px(MIN_FORM_HEIGHT).max(client.bottom);
+            let match_available = self.mode == Mode::Commands && self.index.is_some();
+            let match_open = match_available && self.match_open;
+            let extra = if match_open { MATCH_EXTRA_HEIGHT } else { 0 };
+            let height = px(MIN_FORM_HEIGHT + extra).max(client.bottom);
             let previous = scroll_info(self.h, SIF_POS).nPos;
             let scroll = SCROLLINFO {
                 cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
@@ -901,7 +928,7 @@ impl Editor {
             // Adding the vertical bar can change the available client width.
             GetClientRect(self.h, &mut client);
             let w = client.right * 96 / dpi;
-            let h = (client.bottom * 96 / dpi).max(MIN_FORM_HEIGHT);
+            let h = (client.bottom * 96 / dpi - extra).max(MIN_FORM_HEIGHT);
             let rail_mode = w >= RAIL_AT;
             let old_navigation = self.category();
             self.rail_mode = rail_mode;
@@ -944,6 +971,11 @@ impl Editor {
                     self.cancel,
                     self.browse,
                     self.script_editor,
+                    self.match_toggle,
+                    self.match_label,
+                    self.match_sample,
+                    self.match_check,
+                    self.match_result,
                     self.password,
                     self.password_label,
                 ]
@@ -994,9 +1026,25 @@ impl Editor {
             rect(self.remove, content + add_width + 6, action_y, add_width, 28);
             rect(self.empty, left, form_top + 4, w - left - EDGE, 46);
             rect(self.err, content, err_y, w - content - EDGE, if compact { 24 } else { 36 });
-            rect(self.build_label, EDGE, h - 40, w - 184 - EDGE, 28);
-            rect(self.save, w - 176, h - 40, 76, 28);
-            rect(self.cancel, w - 92, h - 40, 76, 28);
+            let footer = h + extra - 40;
+            let build_right = if match_available && !match_open { w - 292 } else { w - 184 };
+            rect(self.build_label, EDGE, footer, build_right - EDGE, 28);
+            rect(self.save, w - 176, footer, 76, 28);
+            rect(self.cancel, w - 92, footer, 76, 28);
+            show(self.match_toggle, match_available);
+            for field in [self.match_label, self.match_sample, self.match_check, self.match_result] {
+                show(field, match_open);
+            }
+            if match_open {
+                let top = h - 36;
+                rect(self.match_toggle, w - 112, top, 96, 23);
+                rect(self.match_label, EDGE, top + 3, w - 136, 20);
+                rect(self.match_sample, EDGE, top + 27, w - 108, 24);
+                rect(self.match_check, w - 84, top + 27, 68, 24);
+                rect(self.match_result, EDGE, top + 55, w - EDGE * 2, 47);
+            } else if match_available {
+                rect(self.match_toggle, w - 282, footer, 98, 28);
+            }
             let nav_focused = GetFocus() == old_navigation;
             show(self.cat, !rail_mode);
             show(self.rail, rail_mode);
@@ -1116,6 +1164,7 @@ impl Editor {
         }
     }
     fn fill(&mut self) {
+        self.clear_match_preview();
         put(self.password, "");
         msg(self.password, EM_EMPTYUNDOBUFFER, 0, 0);
         self.flag(REMOVE_PASSWORD_FIELD, false);
@@ -1269,6 +1318,68 @@ impl Editor {
     fn one(&self, i: usize) -> String {
         self.val(i).trim().to_owned()
     }
+    fn read_shortcut(&self, index: usize, require_path: bool) -> Res<Shortcut> {
+        let name = self.one(0);
+        let keyword = self.one(1);
+        valid_keyword(&name, &keyword)?;
+        let path = self.one(2);
+        let path = unquote_windows_path(&path);
+        if require_path && (path.is_empty() || !extension_ok(path)) {
+            return Err("请选择 .ps1、.exe、.cmd 或 .bat 文件。".into());
+        }
+        let current = &self.general.shortcuts[index];
+        Ok(Shortcut {
+            history_id: current.history_id.clone(),
+            name,
+            keyword,
+            path: path.to_owned(),
+            args: self.val(3).lines().map(str::to_owned).collect(),
+            use_input: self.checked(7),
+            confirm: self.checked(8),
+            matchers: merge_simple(&current.matchers, &self.one(4), &self.one(5), self.checked(6))?,
+        })
+    }
+
+    fn clear_match_preview(&mut self) {
+        self.match_open = false;
+        put(self.match_toggle, "测试匹配…");
+        put(self.match_sample, "");
+        msg(self.match_sample, EM_EMPTYUNDOBUFFER, 0, 0);
+        put(self.match_result, "");
+    }
+
+    fn toggle_match_preview(&mut self) {
+        if self.mode != Mode::Commands || self.index.is_none() { return; }
+        if self.match_open {
+            self.clear_match_preview();
+        } else {
+            self.match_open = true;
+            put(self.match_toggle, "收起测试");
+            put(self.match_result, "输入样本后点「检查」。");
+        }
+        self.layout();
+        if self.match_open {
+            unsafe { SetFocus(self.match_sample); }
+        }
+    }
+
+    fn check_match_preview(&self) {
+        let Some(index) = self.index.filter(|_| self.mode == Mode::Commands && self.match_open) else { return; };
+        let sample = get(self.match_sample);
+        let preview = (|| -> Res<String> {
+            if sample.encode_utf16().count() > MATCH_SAMPLE_LIMIT {
+                return Err("样本文字过长。".into());
+            }
+            let shortcut = self.read_shortcut(index, false)?;
+            let [home, panel] = crate::plugins::Registry::preview_shortcut(&shortcut, &sample)?;
+            Ok(format!("主页：{}\r\n面板：{}",
+                describe_shortcut_match(home, shortcut.use_input),
+                describe_shortcut_match(panel, shortcut.use_input)))
+        })();
+        let shown = preview.unwrap_or_else(|error| compact_match_text(&error, 72));
+        put(self.match_result, &shown);
+    }
+
     fn capture(&mut self) -> Res<()> {
         match (self.mode, self.index) {
             (Mode::Appearance, _) => {
@@ -1336,41 +1447,12 @@ impl Editor {
                 };
             }
             (Mode::Commands, Some(i)) => {
-                let name = self.one(0);
-                let keyword = self.one(1);
-                valid_keyword(&name, &keyword)?;
-                let path = self.one(2);
-                if path.is_empty() || !extension_ok(&path) {
-                    return Err("请选择 .ps1、.exe、.cmd 或 .bat 文件。".into());
-                }
-                let used = self.checked(7);
-                let must_confirm = self.checked(8);
-                let url = self.checked(6);
-                let regex = self.one(4);
-                let args = self.val(3).lines().map(str::to_owned).collect::<Vec<_>>();
-                let rules = merge_simple(
-                    &self.general.shortcuts[i].matchers,
-                    &regex,
-                    &self.one(5),
-                    url,
-                )?;
-                self.general.shortcuts[i] = Shortcut {
-                    history_id: self.general.shortcuts[i].history_id.clone(),
-                    name,
-                    keyword,
-                    path,
-                    args,
-                    use_input: used,
-                    confirm: must_confirm,
-                    matchers: rules,
-                };
+                self.general.shortcuts[i] = self.read_shortcut(i, true)?;
             }
             (Mode::LocalLaunch, Some(i)) => {
                 let name = self.one(0);
                 let path = self.one(1);
-                // Explorer's "Copy as path" can include a pair of outer quotes.
-                let path = path.strip_prefix('"').and_then(|p| p.strip_suffix('"')).unwrap_or(&path);
-                let entry = LocalLaunchEntry::new(name, PathBuf::from(path))
+                let entry = LocalLaunchEntry::new(name, PathBuf::from(unquote_windows_path(&path)))
                     .map_err(|error| error.to_string())?;
                 let mut next = self.general.local_launch.as_slice().to_vec();
                 if let Some(old) = next.get_mut(i) {
@@ -1462,7 +1544,7 @@ impl Editor {
                     keyword: key,
                     path: String::new(),
                     args: vec![],
-                    use_input: true,
+                    use_input: false,
                     confirm: true,
                     matchers: vec![],
                 });
@@ -1565,7 +1647,8 @@ impl Editor {
             return Ok(());
         }
         let path_text = self.one(2);
-        let initial_path = Path::new(&path_text);
+        let path_text = unquote_windows_path(&path_text);
+        let initial_path = Path::new(path_text);
         let is_text_script = initial_path
             .extension()
             .and_then(|v| v.to_str())
@@ -1575,7 +1658,7 @@ impl Editor {
                 history_id: None,
                 name: String::new(),
                 keyword: String::new(),
-                path: path_text,
+                path: path_text.to_owned(),
                 args: vec![],
                 use_input: true,
                 confirm: true,
@@ -1600,10 +1683,9 @@ impl Editor {
             self.texts[2],
             &relative_if_in_config(&path, &self.config_dir).to_string_lossy(),
         );
-        self.flag(7, true);
         put(
             self.err,
-            "已创建本地脚本。编辑并保存内容，再在这里点「保存」；不会自动执行。",
+            "已新建脚本。请编辑后保存；传入文字需勾选。",
         );
         self.open_as_text(&path)
     }
@@ -1682,6 +1764,12 @@ impl Editor {
             Event::Command(REMOVE, 0) => self.remove_item()?,
             Event::Command(BROWSE, 0) => self.browse(),
             Event::Command(SCRIPT_EDITOR, 0) => self.author_script()?,
+            Event::Command(MATCH_TOGGLE, 0) => self.toggle_match_preview(),
+            Event::Command(MATCH_CHECK, 0) => self.check_match_preview(),
+            Event::Command(MATCH_SAMPLE | 200 | 201 | 204 | 205, 0x0300)
+            | Event::Command(226 | 227, 0) if self.match_open => {
+                put(self.match_result, "样本或规则已变更，点「检查」。");
+            }
             Event::Command(SAVE, 0) => {
                 self.capture()?;
                 let json = serde_json::to_string(&self.general).map_err(|e| e.to_string())?;
@@ -1746,6 +1834,27 @@ fn relative_if_in_config(path: &Path, dir: &Path) -> PathBuf {
     }
     path.to_owned()
 }
+// Explorer's "Copy as path" can add one pair of double quotes.
+fn unquote_windows_path(path: &str) -> &str {
+    path.strip_prefix('"').and_then(|p| p.strip_suffix('"')).unwrap_or(path)
+}
+
+fn compact_match_text(text: &str, limit: usize) -> String {
+    let mut chars = text.chars().map(|c| if c.is_control() { ' ' } else { c });
+    let mut shown: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() { shown.push('…'); }
+    shown
+}
+
+fn describe_shortcut_match(input: Option<String>, opt_in: bool) -> String {
+    match input {
+        None => "未匹配".into(),
+        Some(_) if !opt_in => "匹配，未勾选传入".into(),
+        Some(input) if input.is_empty() => "匹配，传入空值".into(),
+        Some(input) => format!("匹配，传入「{}」", compact_match_text(&input, 20)),
+    }
+}
+
 fn valid_keyword(name: &str, key: &str) -> Res<()> {
     if name.is_empty() || key.is_empty() || key.chars().any(|c| c.is_whitespace() || c == '>') {
         Err("请填写名称和不含空格的关键字。".into())
@@ -2018,6 +2127,15 @@ impl Panel {
             return false;
         }
         let e = &self.editor;
+        if e.match_open && focus == e.match_sample && message.hwnd == e.match_sample
+            && message.message == WM_KEYDOWN && message.wParam == VK_RETURN as usize
+        {
+            if composing(e.match_sample) { return false; }
+            if message.lParam & (1 << 30) == 0 {
+                msg(e.match_check, BM_CLICK, 0, 0);
+            }
+            return true;
+        }
         if message.message == WM_KEYDOWN
             && message.wParam == VK_ESCAPE as usize
             && ![e.cat].into_iter().chain(e.appearance)
@@ -2028,7 +2146,7 @@ impl Panel {
             return true;
         }
         let is_editor = e.texts.contains(&message.hwnd)
-            || e.paragraphs.contains(&message.hwnd) || message.hwnd == e.password;
+            || e.paragraphs.contains(&message.hwnd) || message.hwnd == e.password || message.hwnd == e.match_sample;
         if is_editor && select_all_edit(message, message.hwnd) {
             return true;
         }
@@ -2093,6 +2211,67 @@ impl Panel {
         put(editor.texts[1], keyword);
         msg(editor.save, BM_CLICK, 0, 0);
         true
+    }
+
+    pub(crate) fn exercise_shortcut_match_preview(&mut self) -> bool {
+        let editor = &self.editor;
+        let before = (get(editor.texts[2]), editor.checked(8), editor.general.shortcuts.clone());
+        let path = editor.texts[2];
+        let regex = editor.texts[4];
+        let capture = editor.texts[5];
+        let keyword = get(editor.texts[1]);
+        let toggle = editor.match_toggle;
+        let sample = editor.match_sample;
+        let check = editor.match_check;
+        let output = editor.match_result;
+        let opt_in = editor.checks[7];
+        msg(toggle, BM_CLICK, 0, 0);
+        let opened = self.take_outcome().is_none() && self.editor.match_open
+            && unsafe { GetFocus() == sample && IsWindowVisible(sample) != 0 };
+        let run = |panel: &mut Self, value: &str, rules: &str, via_enter| {
+            put(regex, rules);
+            put(capture, "1");
+            put(sample, value);
+            if via_enter {
+                unsafe { SetFocus(sample); }
+                let enter = MSG { hwnd: sample, message: WM_KEYDOWN, wParam: VK_RETURN as usize,
+                    ..unsafe { std::mem::zeroed() } };
+                if !panel.preprocess(&enter) { return None; }
+            } else {
+                msg(check, BM_CLICK, 0, 0);
+            }
+            panel.take_outcome().is_none().then(|| get(output))
+        };
+        let off = run(self, "票据：中文 样例", "^票据：(.+)$", false).as_deref()
+            == Some("主页：匹配，未勾选传入\n面板：匹配，未勾选传入");
+        msg(opt_in, BM_CLICK, 0, 0);
+        let on = run(self, "票据：中文 样例", "^票据：(.+)$", true).as_deref()
+            == Some("主页：匹配，传入「中文 样例」\n面板：匹配，传入「中文 样例」");
+        let distinct = run(self, &format!("> {keyword} 示例"), "^票据：(.+)$", false).as_deref()
+            == Some("主页：匹配，传入「示例」\n面板：未匹配");
+        let invalid = run(self, "样本", "[", false).is_some_and(|text| text.contains("正则无效"));
+        let empty = run(self, "", "^票据：(.+)$", false).as_deref() == Some("请填写样本文字。");
+        msg(toggle, BM_CLICK, 0, 0);
+        let closed = self.take_outcome().is_none() && get(sample).is_empty() && !self.editor.match_open;
+        put(regex, "");
+        put(capture, "");
+        self.editor.flag(7, false);
+        opened && off && on && distinct && invalid && empty && closed
+            && (get(path), self.editor.checked(8), self.editor.general.shortcuts.clone()) == before
+    }
+
+    pub(crate) fn sys_shortcut_default_consent_fixture(&self) -> bool {
+        let editor = &self.editor;
+        editor.mode == Mode::Commands && editor.index.is_some()
+            && !editor.checked(7) && editor.checked(8)
+    }
+
+    pub(crate) fn configure_sys_shortcut_input_fixture(&self) {
+        let editor = &self.editor;
+        put(editor.texts[4], r"^票据：(.+)$");
+        put(editor.texts[5], "1");
+        msg(editor.checks[6], BM_CLICK, 0, 0);
+        msg(editor.checks[7], BM_CLICK, 0, 0);
     }
 
     pub(crate) fn stage_sys_shortcut_save_fixture(&self, path: &str) {
@@ -2451,6 +2630,16 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn copied_shortcut_path_preserves_spaces_and_unicode() {
+        let quoted = r#""C:\示例 目录\本地 指令.ps1""#;
+        let plain = r"C:\示例 目录\本地 指令.ps1";
+        assert_eq!(unquote_windows_path(quoted), plain);
+        assert_eq!(unquote_windows_path(plain), plain);
+        assert!(extension_ok(unquote_windows_path(quoted)));
+        assert_eq!(unquote_windows_path(r#""C:\one.ps1"#), r#""C:\one.ps1"#);
+    }
+
     #[test]
     fn template_is_created_as_text_without_overwriting_existing_files() {
         let dir =
