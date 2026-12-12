@@ -266,12 +266,12 @@ impl PipeOutput {
         remaining < budget
     }
 
-    fn render(self) -> String {
+    fn render(self, report_open_pipe: bool) -> String {
         let mut text = decode_console(&self.bytes);
         if self.truncated { text.push_str("\n［超出显示上限］"); }
         if self.read_error {
             text.push_str("\n［部分输出无法读取］");
-        } else if !self.finished {
+        } else if report_open_pipe && !self.finished {
             text.push_str("\n［输出通道尚未关闭；仅显示指令退出时已收到的内容］");
         }
         text
@@ -623,12 +623,23 @@ pub(crate) fn spawn_process(
         .map_err(|e| format!("无法启动指令：{e}"))
 }
 
-pub(crate) fn collect_process(mut child: Child, stdin: Option<Vec<u8>>, stop: &AtomicBool) -> Res<String> {
-    const CANCELLED: &str = "指令已取消或超时。其另行启动的进程不一定退出。";
+const PROCESS_CANCELLED: &str = "指令已取消。其另行启动的进程不一定退出。";
+const PROCESS_TIMED_OUT: &str = "指令执行超时。其另行启动的进程不一定退出。";
+
+pub(crate) fn collect_process(child: Child, stdin: Option<Vec<u8>>, stop: &AtomicBool) -> Res<String> {
+    collect_process_with_deadline(child, stdin, stop, |elapsed| elapsed > Duration::from_secs(60))
+}
+
+fn collect_process_with_deadline(
+    mut child: Child,
+    stdin: Option<Vec<u8>>,
+    stop: &AtomicBool,
+    mut timed_out: impl FnMut(Duration) -> bool,
+) -> Res<String> {
     if stop.load(Ordering::Acquire) {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(CANCELLED.into());
+        return Err(PROCESS_CANCELLED.into());
     }
     if let (Some(mut pipe), Some(data)) = (child.stdin.take(), stdin) {
         thread::spawn(move || {
@@ -638,12 +649,20 @@ pub(crate) fn collect_process(mut child: Child, stdin: Option<Vec<u8>>, stop: &A
     let mut out = child.stdout.take().unwrap();
     let mut err = child.stderr.take().unwrap();
     let (mut captured_out, mut captured_err) = (PipeOutput::default(), PipeOutput::default());
-    let start = Instant::now();
-    let status = loop {
-        if stop.load(Ordering::Relaxed) || start.elapsed() > Duration::from_secs(60) {
+    let started = Instant::now();
+    let outcome = loop {
+        let reason = if stop.load(Ordering::Relaxed) {
+            Some(PROCESS_CANCELLED)
+        } else if timed_out(started.elapsed()) {
+            Some(PROCESS_TIMED_OUT)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(CANCELLED.into());
+            // Only report what we already read. Descendants may still own a writer.
+            break Err(reason);
         }
         let stdout_progress = captured_out.poll(&mut out);
         let stderr_progress = captured_err.poll(&mut err);
@@ -654,16 +673,21 @@ pub(crate) fn collect_process(mut child: Child, stdin: Option<Vec<u8>>, stop: &A
                 captured_out.poll(&mut out);
                 captured_err.poll(&mut err);
             }
-            break status;
+            break Ok(status);
         }
         if !stdout_progress && !stderr_progress { thread::sleep(Duration::from_millis(15)); }
     };
-    let mut stdout = captured_out.render();
-    let stderr = captured_err.render();
+    let mut stdout = captured_out.render(outcome.is_ok());
+    let stderr = captured_err.render(outcome.is_ok());
     if !stderr.is_empty() {
         stdout.push_str("\n[stderr]\n");
         stdout.push_str(&stderr);
     }
+    let status = match outcome {
+        Ok(status) => status,
+        Err(reason) if stdout.is_empty() => return Err(reason.into()),
+        Err(reason) => return Err(format!("{reason}\n\n［未完成的输出］\n{stdout}")),
+    };
     let report = format!(
         "退出码：{}\n\n{}",
         status
@@ -1334,6 +1358,81 @@ mod plugin_process_tests {
             }
             DestroyWindow(h);
         }
+    }
+
+    #[test]
+    fn interrupted_process_keeps_captured_streams_as_an_error() {
+        let root = std::env::temp_dir().join(format!(
+            "QingDock process output {}", new_shortcut_history_id().unwrap()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let script = root.join("report.cmd");
+        let ready = root.join("ready");
+        for (cancel, with_output) in [(true, true), (false, true), (false, false)] {
+            let output = if with_output { "echo first line\r\necho warning line 1>&2\r\n" } else { "" };
+            std::fs::write(
+                &script,
+                format!("@echo off\r\n{output}type nul > ready\r\nset /p hold=\r\n"),
+            )
+            .unwrap();
+            let mut child = spawn_process(&script, &[], None, true, &[]).unwrap();
+            // Leave the writer open so the owned script cannot exit before collection.
+            let _keep_stdin_open = child.stdin.take().unwrap();
+            let start = Instant::now();
+            while !ready.exists() {
+                if start.elapsed() >= Duration::from_secs(5) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("synthetic script did not report ready");
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            let stop = AtomicBool::new(false);
+            let mut polled = false;
+            let error = collect_process_with_deadline(child, None, &stop, |_| {
+                if cancel {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                // Read one already-ready batch before interrupting the collector.
+                std::mem::replace(&mut polled, true)
+            }).unwrap_err();
+            let reason = if cancel { PROCESS_CANCELLED } else { PROCESS_TIMED_OUT };
+            if with_output {
+                assert!(error.starts_with(&format!("{reason}\n\n［未完成的输出］\nfirst line")));
+                assert!(error.contains("[stderr]\nwarning line"));
+                assert!(!error.contains("输出通道尚未关闭"));
+            } else {
+                assert_eq!(error, reason);
+            }
+            std::fs::remove_file(&ready).unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn completed_process_keeps_exit_status_and_output_limit() {
+        let root = std::env::temp_dir().join(format!(
+            "QingDock process output {}", new_shortcut_history_id().unwrap()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let script = root.join("report.cmd");
+        let stop = AtomicBool::new(false);
+        std::fs::write(&script, b"@echo off\r\necho success\r\nexit /b 0\r\n").unwrap();
+        let ok = execute(&script, &[], None, None, &[], &stop).unwrap();
+        assert!(ok.starts_with("退出码：0\n\nsuccess"));
+        let line = "x".repeat(320);
+        std::fs::write(
+            &script,
+            format!("@echo off\r\nfor /l %%i in (1,1,500) do echo {line}\r\necho warning line 1>&2\r\nexit /b 7\r\n"),
+        )
+        .unwrap();
+        let error = execute(&script, &[], None, None, &[], &stop).unwrap_err();
+        assert!(error.starts_with("退出码：7\n\n"));
+        assert!(error.contains("［超出显示上限］"));
+        assert!(error.contains("[stderr]\nwarning line"));
+        assert!(!error.contains("［未完成的输出］"));
+        assert!(error.len() < 151_000);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
