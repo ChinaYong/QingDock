@@ -35,6 +35,7 @@ pub(crate) struct PanelLayoutInput {
     pub dpi: u32,
     pub item_count: usize,
     pub has_hint: bool,
+    pub has_copy: bool,
     pub has_status: bool,
 }
 
@@ -54,7 +55,6 @@ pub(crate) struct PanelLayout {
     pub more: LayoutRect,
     pub hint: LayoutRect,
     pub list: LayoutRect,
-    pub back: LayoutRect,
     pub copy: LayoutRect,
     pub pin: LayoutRect,
     pub status: LayoutRect,
@@ -243,7 +243,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 /// 1. Summary header (`title` + `more`, vertically aligned)
 /// 2. Optional reason or no-match hint
 /// 3. Action list (up to six visible rows)
-/// 4. Footer and optional status strip
+/// 4. Optional copy and pin buttons, then operation status
 pub(crate) fn compute_layout(
     input: PanelLayoutInput,
     client_size: Option<(i32, i32)>,
@@ -271,9 +271,9 @@ pub(crate) fn compute_layout(
     let norm_top_pad = px(8);
     let norm_header_gap = px(6);
     let norm_sec_gap = px(6);
-    let norm_footer_gap = px(8);
-    let footer_h = px(28);
-    let norm_status_gap = px(6);
+    let footer_h = if input.has_copy || visible_rows > 0 { px(28) } else { 0 };
+    let norm_footer_gap = if footer_h > 0 || input.has_status { px(8) } else { 0 };
+    let norm_status_gap = if footer_h > 0 { px(6) } else { 0 };
     let full_status_h = px(20);
     let norm_bottom_pad = if input.has_status { px(8) } else { px(10) };
 
@@ -434,30 +434,19 @@ pub(crate) fn compute_layout(
     } else {
         content_bottom + packed.footer_gap
     };
-    let back_w = px(92).min((content_w / 3).max(1));
-    let side_w = px(76).min((content_w / 4).max(1));
-    let right_x = (client_w - gutter - side_w).max(gutter + back_w + gap);
-    let mid_left = gutter + back_w + gap;
-    let mid_avail = (right_x - gap - mid_left).max(1);
-    let copy_w = px(60).min(mid_avail);
-
-    let back = LayoutRect {
+    let pin_w = px(76).min((content_w / 4).max(1));
+    let copy_avail = if visible_rows > 0 { (content_w - pin_w - gap).max(1) } else { content_w };
+    let copy = LayoutRect {
         x: gutter,
         y: footer_y,
-        width: back_w,
-        height: footer_h,
-    };
-    let copy = LayoutRect {
-        x: mid_left,
-        y: footer_y,
-        width: copy_w,
-        height: footer_h,
+        width: px(116).min(copy_avail),
+        height: if input.has_copy { footer_h } else { 0 },
     };
     let pin = LayoutRect {
-        x: right_x,
+        x: gutter + content_w - pin_w,
         y: footer_y,
-        width: side_w,
-        height: footer_h,
+        width: pin_w,
+        height: if visible_rows > 0 { footer_h } else { 0 },
     };
 
     let status_y = footer_y + footer_h + packed.status_gap;
@@ -479,7 +468,6 @@ pub(crate) fn compute_layout(
         more,
         hint,
         list,
-        back,
         copy,
         pin,
         status,
@@ -701,20 +689,26 @@ mod tests {
             assert_eq!(layout.list.height, 0, "{label}: empty/collapsed list must be 0");
         }
 
-        for (name, rect) in [
-            ("back", layout.back),
-            ("copy", layout.copy),
-            ("pin", layout.pin),
+        let mut last_bottom = cursor_bottom;
+        for (name, rect, show) in [
+            ("copy", layout.copy, input.has_copy),
+            ("pin", layout.pin, input.item_count > 0),
         ] {
-            assert_inside(w, h, rect, &format!("{label}.{name}"));
-            assert!(cursor_bottom <= rect.y, "{label}: {name} overlaps content");
+            if show {
+                assert_inside(w, h, rect, &format!("{label}.{name}"));
+                assert!(cursor_bottom <= rect.y, "{label}: {name} overlaps content");
+                last_bottom = last_bottom.max(rect.bottom());
+            } else {
+                assert_eq!(rect.height, 0, "{label}: hidden {name} reserves space");
+            }
         }
-        assert!(layout.back.right() < layout.copy.x, "{label}: back overlaps copy");
-        assert!(layout.copy.right() < layout.pin.x, "{label}: copy overlaps pin");
+        if layout.copy.height > 0 && layout.pin.height > 0 {
+            assert!(layout.copy.right() < layout.pin.x, "{label}: copy overlaps pin");
+        }
 
         if input.has_status && (!allow_collapse || layout.status.height > 0) {
             assert_inside(w, h, layout.status, &format!("{label}.status"));
-            assert!(layout.back.bottom() < layout.status.y, "{label}: status overlaps footer");
+            assert!(last_bottom <= layout.status.y, "{label}: status overlaps content");
         } else {
             assert_eq!(layout.status.height, 0, "{label}: empty/collapsed status must be 0");
         }
@@ -730,36 +724,42 @@ mod tests {
                 dpi,
                 item_count: 0,
                 has_hint: true,
+                has_copy: false,
                 has_status: false,
             };
             let no_input_short = PanelLayoutInput {
                 dpi,
                 item_count: 3,
                 has_hint: false,
+                has_copy: false,
                 has_status: false,
             };
             let ready_text = PanelLayoutInput {
                 dpi,
                 item_count: 4,
                 has_hint: false,
+                has_copy: true,
                 has_status: false,
             };
             let unavailable = PanelLayoutInput {
                 dpi,
                 item_count: 0,
                 has_hint: true,
+                has_copy: false,
                 has_status: false,
             };
             let long_six = PanelLayoutInput {
                 dpi,
                 item_count: 6,
                 has_hint: false,
+                has_copy: false,
                 has_status: false,
             };
             let long_twelve = PanelLayoutInput {
                 dpi,
                 item_count: 12,
                 has_hint: false,
+                has_copy: false,
                 has_status: false,
             };
             for (name, input) in [
@@ -791,6 +791,8 @@ mod tests {
             let l_six = compute_layout(long_six, None);
             let l_twelve = compute_layout(long_twelve, None);
             let l_status = compute_layout(PanelLayoutInput { has_status: true, ..ready_text }, None);
+            let text_no_match = PanelLayoutInput { has_copy: true, ..no_match };
+            assert_valid_layout(text_no_match, compute_layout(text_no_match, None), false, "text without matches");
 
             // Shrink-to-content monotonicity and 6-row visible cap.
             assert!(l_nomatch.window_height < l_short.window_height, "dpi={dpi}: no-match must be shorter than 3 rows");
@@ -814,19 +816,21 @@ mod tests {
             dpi: 144,
             item_count: 6,
             has_hint: false,
+            has_copy: false,
             has_status: true,
         };
         let l150 = compute_layout(exact_150, Some((PANEL_WIDTH_DIP * 144 / 96, 225)));
         assert_valid_layout(exact_150, l150, true, "dpi=144:225px");
         assert_eq!(l150.row_height, 51);
         assert!(l150.list.height >= l150.row_height, "150% 225px list={} < row={}", l150.list.height, l150.row_height);
-        assert!(l150.back.bottom() <= 225);
+        assert!(l150.pin.bottom() <= 225);
 
         for dpi in [96u32, 120, 144, 192] {
             let full = PanelLayoutInput {
                 dpi,
                 item_count: 6,
                 has_hint: false,
+                has_copy: false,
                 has_status: true,
             };
             let pref = compute_layout(full, None);
@@ -834,7 +838,7 @@ mod tests {
                 let clamped_h = (dip_h * dpi as i32 / 96).min(pref.client_height - 1);
                 let layout = compute_layout(full, Some((pref.client_width, clamped_h)));
                 assert_valid_layout(full, layout, true, &format!("dpi={dpi}:clamped_{dip_h}dip"));
-                assert!(layout.back.bottom() <= clamped_h);
+                assert!(layout.pin.bottom() <= clamped_h);
                 assert!(
                     layout.list.height == 0 || layout.list.height >= layout.row_height,
                     "dpi={dpi} {dip_h}dip: list must be either >= 1 full row or cleanly collapsed (got {} vs row {})",
