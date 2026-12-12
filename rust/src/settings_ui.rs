@@ -2107,6 +2107,42 @@ impl Panel {
             && get(self.editor.err) == "请选择 .ps1、.exe、.cmd 或 .bat 文件。"
     }
 
+    pub(crate) fn select_appearance_category_fixture(&self) -> bool {
+        let editor = &self.editor;
+        let category = editor.category();
+        let row = Mode::ALL.iter().position(|m| *m == Mode::Appearance).unwrap();
+        let (id, select, selected) = if editor.rail_mode {
+            (CAT_RAIL, LB_SETCURSEL, LB_GETCURSEL)
+        } else {
+            (CAT, CB_SETCURSEL, CB_GETCURSEL)
+        };
+        if unsafe { IsWindowVisible(category) } == 0 {
+            return false;
+        }
+        msg(category, select, row, 0);
+        if msg(category, selected, 0, 0) != row as isize {
+            return false;
+        }
+        msg(editor.h, WM_COMMAND, id as usize | (ON_SEL as usize) << 16, category as isize);
+        true
+    }
+
+    pub(crate) fn stage_result_layout_fixture(&self, from: ResultLayout, to: ResultLayout) -> bool {
+        let editor = &self.editor;
+        let control = editor.appearance[1];
+        if from == to || editor.mode != Mode::Appearance || unsafe { IsWindowVisible(control) } == 0
+            || current_choice(control, &LAYOUT_CHOICES).ok() != Some(from)
+        {
+            return false;
+        }
+        select_choice(control, &LAYOUT_CHOICES, &to);
+        if current_choice(control, &LAYOUT_CHOICES).ok() != Some(to) {
+            return false;
+        }
+        msg(editor.save, BM_CLICK, 0, 0);
+        true
+    }
+
     pub(crate) fn stage_config_save_fixture(&self) {
         put(self.editor.texts[5], "zh-TW");
         msg(self.editor.save, BM_CLICK, 0, 0);

@@ -19,10 +19,15 @@ the distinct blue-gray QingDock palette and the native Rust shell, without a web
 - Microsoft YaHei UI, 15 logical px for main text; 16 px gutters, 4 px spacing base,
   12 px search radius and 10 px command radius. Common Controls owns result selection,
   focus visuals and the vertical scrollbar; the app does not paint a replacement thumb.
-- Results use native report rows with 28 px application icons or compact 152 × 56 px tiles.
-  The two layouts share the same ranking, keyboard, right-click, and activation rules.
-  At narrower widths there are fewer columns, rather than smaller labels. When needed,
-  the full name remains available to the native control and its accessibility provider.
+- Results use native report rows with 26 DIP icons or 84 DIP grouped cards with
+  36 DIP icons above the names. Grouped reserves room for the native scrollbar,
+  uses up to six columns, and reduces the column count when space is tight.
+  Both layouts retain the full native item name for label tips and accessibility.
+  The result action and its ranking are shared across layouts.
+- Change the result layout through 轻坞 → 设置 → 常规 → 结果布局, then save.
+  When opening settings from Home, switching the layout preserves the selected
+  target while it still matches, even with identical display names. A removed
+  target remains unselected. Resizing never runs an action.
 - Blank search shows only applications opened from QingDock; blank history has a clear
   empty state. Pending results share one generic app image slot, preserving layout
   without copying placeholders per row. A ready icon switches only its own row;

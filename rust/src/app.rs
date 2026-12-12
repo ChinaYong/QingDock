@@ -63,7 +63,10 @@ use windows_sys::Win32::{
             DRAWITEMSTRUCT, EM_GETFIRSTVISIBLELINE, EM_GETSEL, EM_LIMITTEXT, EM_LINESCROLL,
             EM_SCROLLCARET, EM_SETSEL, EM_REPLACESEL, INITCOMMONCONTROLSEX, ICC_WIN95_CLASSES, InitCommonControlsEx,
             TTTOOLINFOW, TTF_IDISHWND, TTF_SUBCLASS, TTF_TRACK, TTF_TRANSPARENT, TTM_ACTIVATE,
-            TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE, TTM_TRACKPOSITION, TTS_ALWAYSTIP, NMHDR, NMITEMACTIVATE, NM_DBLCLK, NM_RCLICK, LVN_ENDSCROLL, LVN_ITEMCHANGED, NMLISTVIEW, LVIF_STATE, LVIS_SELECTED,
+            TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE, TTM_TRACKPOSITION, TTS_ALWAYSTIP,
+            NMHDR, NMITEMACTIVATE, NM_CUSTOMDRAW, NM_DBLCLK, NM_RCLICK, LVN_ENDSCROLL,
+            LVN_GETINFOTIPW, LVN_ITEMCHANGED, NMLISTVIEW, NMLVCUSTOMDRAW, NMLVGETINFOTIPW,
+            LVIF_STATE, LVIS_SELECTED,
         },
         HiDpi::{
             GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -492,7 +495,19 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         }
         WM_NOTIFY if w == RESULTS as usize && l != 0 => {
             let notice = &*(l as *const NMHDR);
+            if matches!(notice.code, NM_CUSTOMDRAW | LVN_GETINFOTIPW)
+                && (notice.idFrom != RESULTS as usize || notice.hwndFrom.is_null())
+            {
+                return DefWindowProcW(hwnd, msg, w, l);
+            }
             match notice.code {
+                NM_CUSTOMDRAW => {
+                    return crate::result_layout::draw_results(&*(l as *const NMLVCUSTOMDRAW))
+                }
+                LVN_GETINFOTIPW => {
+                    crate::result_layout::label_tip(&*(l as *const NMLVGETINFOTIPW));
+                    return 0;
+                }
                 NM_DBLCLK if (*(l as *const NMITEMACTIVATE)).iItem >= 0 => {
                     Event::Command(RESULTS, LBN_DBLCLK_CODE)
                 }
@@ -660,6 +675,12 @@ impl Action {
 enum RebuildSelection<'a> {
     First,
     Restore(Option<&'a Action>),
+}
+
+struct HomeLayoutSnapshot {
+    selected: Option<Action>,
+    selected_visible: bool,
+    viewport: Option<(Action, i32)>,
 }
 type Item = (String, Action);
 struct IndexedApp {
@@ -900,6 +921,7 @@ struct App {
     output_pending: bool,
     quit: bool,
     test: bool,
+    result_reflow_opens: Option<Vec<(PathBuf, bool)>>,
 }
 
 unsafe fn ctl(parent: HWND, tag: &str, label: &str, style: u32, ex: u32, id: u16) -> HWND {
@@ -1338,7 +1360,6 @@ impl App {
                 (more, "打开设置；右键打开轻坞菜单"),
                 (home_help, "方向键选择 · Enter 打开 · Ctrl+V 粘贴 · 右键更多 · 窗外收起"),
                 (list, "Enter 执行；右键查看可用操作"),
-                (results.hwnd(), "Enter 执行；右键查看可用操作"),
                 (buttons[5], "固定或取消固定到超级面板；F2 也可切换"),
             ] {
                 let mut text = wide(label);
@@ -1482,6 +1503,7 @@ impl App {
             output_pending: false,
             quit: false,
             test,
+            result_reflow_opens: None,
         };
         if !test {
             s.reload(false);
@@ -1683,7 +1705,8 @@ impl App {
     fn layout(&mut self) {
         unsafe {
             let d = GetDpiForWindow(self.h).max(96);
-            if d != self.dpi {
+            let dpi_changed = d != self.dpi;
+            if dpi_changed {
                 let font = CreateFontW(
                     -(15 * d as i32 / 96),
                     0,
@@ -1747,25 +1770,56 @@ impl App {
                 let mut current: RECT = std::mem::zeroed();
                 GetWindowRect(results_hwnd, &mut current);
                 let width_changed = current.right - current.left != width;
-                // Tiles must be measured at the new width after a resize or DPI change.
-                if width_changed {
+                let mode = self.settings.result_layout;
+                let reflow = dpi_changed
+                    || self.results.mode() != mode
+                    || (mode == ResultLayout::Grouped && width_changed);
+                let selected = usize::try_from(self.results.selected()).ok();
+                let anchor = reflow
+                    .then(|| self.results.first_visible())
+                    .and_then(|row| {
+                        self.results
+                            .visible_bounds(row)
+                            .map(|bounds| (row, bounds.top))
+                    });
+                let keep_selected_visible = reflow
+                    && selected.is_some_and(|row| self.results.visible_bounds(row).is_some());
+                // Measure a new mode in the available viewport, even if the
+                // old mode was already compact at this same width.
+                if width_changed || (reflow && self.preview_shown
+                    && current.bottom - current.top < max_results_height)
+                {
                     MoveWindow(results_hwnd, gutter, results_top, width, max_results_height, 0);
                 }
-                let selected = self.results.selected();
                 if self.results.layout(width, self.settings.result_layout) {
-                    // Common Controls retains old item positions on a populated view
-                    // switch. Reinsert once after tile geometry is set; never on wheel.
-                    self.results.reset(self.items.iter().map(|(label, _)| label.as_str()),
-                        usize::try_from(selected).ok());
+                    // The native view can retain old positions when its column
+                    // count or mode changes. Reinsert the same ranked candidates,
+                    // then restore the viewport after positioning.
+                    self.results.reset_with_reveal(
+                        self.items.iter().map(|(label, _)| label.as_str()),
+                        selected,
+                        false,
+                    );
                 }
-                let results_height = if self.preview_shown {
-                    self.results.short_content_bottom()
-                        .map(|bottom| bottom.saturating_add(px(8)).min(max_results_height))
-                        .unwrap_or(max_results_height)
-                } else {
-                    max_results_height
-                };
+                let content_bottom = self.preview_shown
+                    .then(|| self.results.short_content_bottom())
+                    .flatten();
+                let results_height = content_bottom
+                    .map(|bottom| bottom.saturating_add(px(8)).min(max_results_height))
+                    .unwrap_or(max_results_height);
                 MoveWindow(results_hwnd, gutter, results_top, width, results_height, 1);
+                // A compact view already shows the whole set. The old pixel
+                // offset can move the new tiles after measuring the preview.
+                if !content_bottom.is_some_and(|bottom| bottom <= results_height) {
+                    if let Some((row, top)) = anchor {
+                        self.results.restore_viewport(row, top);
+                    }
+                    if keep_selected_visible {
+                        if let Some(row) = selected {
+                            self.results.reveal_row(row);
+                        }
+                    }
+                }
                 if self.preview_shown {
                     let top = results_top + results_height + px(7);
                     MoveWindow(self.preview_heading, gutter + px(2), top + px(6), width - px(108), px(23), 1);
@@ -1778,6 +1832,9 @@ impl App {
                         MoveWindow(self.preview_thumbnail, gutter + width - thumbnail + px(4), top + px(33),
                             thumbnail - px(4), px(77), 1);
                     }
+                }
+                if reflow {
+                    self.request_visible_icons();
                 }
                 self.refresh_result_icons(false);
                 MoveWindow(self.status, gutter + px(2), h - px(28), width, px(22), 1);
@@ -2927,6 +2984,13 @@ impl App {
         }
     }
     fn open_app(&mut self, path: PathBuf, admin: bool) -> Res<()> {
+        if self.test {
+            if let Some(opens) = &mut self.result_reflow_opens {
+                // Capture the exact dispatch before shell, MRU, or window effects.
+                opens.push((path, admin));
+                return Ok(());
+            }
+        }
         if admin {
             context::run_admin(&path)?;
         } else {
@@ -3471,6 +3535,50 @@ impl App {
         else { Err(SETTINGS_FILE_CONFLICT.into()) }
     }
 
+    fn home_layout_snapshot(&self) -> Option<HomeLayoutSnapshot> {
+        if self.items_view != Some(View::Home) {
+            return None;
+        }
+        let selected = usize::try_from(self.results.selected()).ok();
+        let top = self.results.first_visible();
+        Some(HomeLayoutSnapshot {
+            selected: selected
+                .and_then(|row| self.items.get(row))
+                .map(|(_, action)| action.clone()),
+            selected_visible: selected
+                .is_some_and(|row| self.results.visible_bounds(row).is_some()),
+            viewport: self
+                .results
+                .visible_bounds(top)
+                .zip(self.items.get(top))
+                .map(|(rect, (_, action))| (action.clone(), rect.top)),
+        })
+    }
+
+    fn restore_home_layout(&mut self, snapshot: HomeLayoutSnapshot) -> bool {
+        let find = |target: &Action| {
+            self.items
+                .iter()
+                .position(|(_, action)| target.same_target(action))
+        };
+        if let Some((row, top)) = snapshot
+            .viewport
+            .as_ref()
+            .and_then(|(action, top)| find(action).map(|i| (i, *top)))
+        {
+            self.results.restore_viewport(row, top);
+        }
+        let row = snapshot.selected.as_ref().and_then(find);
+        if let Some(row) = row {
+            self.results.select(row, snapshot.selected_visible);
+        } else {
+            self.results.clear_selection();
+        }
+        self.refresh_inline_preview();
+        self.request_visible_icons();
+        snapshot.selected.is_some() && row.is_none()
+    }
+
     fn apply_graphical_settings(&mut self, edit: settings_ui::SettingsDraft) -> Res<()> {
         self.ensure_config_revision()?;
         let mut draft = edit.settings;
@@ -3492,13 +3600,21 @@ impl App {
         })?;
         self.config_revision = Some(ConfigRevision::File(data));
         let refresh_apps = self.settings.local_launch != draft.local_launch;
+        let layout_snapshot = (self.settings.result_layout != draft.result_layout)
+            .then(|| self.home_layout_snapshot())
+            .flatten();
         self.settings = draft;
         self.finish_side_test(SIDE_TEST_CANCELED);
         self.side_test_notice = None;
         self.settings_panel = None;
         self.switch(View::Home);
         self.refresh_configuration(false, refresh_apps);
-        self.status(self.mouse_registration_issue.unwrap_or("配置已保存。"));
+        let removed = layout_snapshot.is_some_and(|snapshot| self.restore_home_layout(snapshot));
+        self.status(if removed {
+            "配置已保存。原选中项已不在结果中，请重新选择。"
+        } else {
+            self.mouse_registration_issue.unwrap_or("配置已保存。")
+        });
         Ok(())
     }
 
@@ -5997,10 +6113,16 @@ impl App {
                 self.switch(View::Home);
                 self.reveal();
                 edit(self, "sys");
-                self.items.first().is_some_and(|(_, item)| is_system(item))
-                    && matches!(self.items.get(1), Some((_, Action::App(path))) if path == &weaker)
+                let ranked = self.items.first().is_some_and(|(_, item)| is_system(item))
+                    && matches!(self.items.get(1), Some((_, Action::App(path))) if path == &weaker);
+                if !ranked { return false; }
+                self.select_row(0);
+                enter(self);
+                self.view == View::Log
+                    && self.app_history.order().action(("", plugins::SYSTEM_RESOURCE)) == Some(0)
             });
 
+            self.switch(View::Home);
             edit(self, "no matching fixture");
             let before = self.app_history.json().ok()?;
             enter(self);
@@ -6345,6 +6467,269 @@ impl App {
         self.rebuild();
         passed
     }
+    fn exercise_v03_result_reflow(&mut self) -> bool {
+        // Uses ordinary settings save and window geometry on the owned hosted window.
+        if !self.test
+            || std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+            || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        {
+            return true;
+        }
+        let root =
+            std::env::temp_dir().join(format!("QingDock-result-reflow-{}", std::process::id()));
+        if std::fs::create_dir(&root).is_err() {
+            return false;
+        }
+        let previous_config = std::mem::replace(&mut self.config, root.join("config.json"));
+        let previous_exe = std::mem::replace(&mut self.exe, root.clone());
+        let previous_revision = self.config_revision.replace(ConfigRevision::Missing);
+        let previous_settings = std::mem::replace(
+            &mut self.settings,
+            Settings {
+                mouse_side_button: "Off".into(),
+                launcher_hotkey: "Ctrl+Alt+F7".into(),
+                selection_hotkey: "Ctrl+Alt+F8".into(),
+                presets: vec![],
+                shortcuts: vec![],
+                ..Settings::default()
+            },
+        );
+        let previous_hotkeys = std::mem::take(&mut self.hotkeys);
+        let previous_apps = std::mem::take(&mut self.apps);
+        let previous_history = std::mem::take(&mut self.app_history);
+        let previous_registry = std::mem::take(&mut self.registry);
+        let previous_pins = std::mem::take(&mut self.pins);
+        let previous_feedback = self.home_feedback.replace(String::new());
+        let previous_mouse = self.mouse_registration_issue.take();
+        let previous_search = get(self.search);
+        let mut window = RECT::default();
+        unsafe {
+            GetWindowRect(self.h, &mut window);
+        }
+        let dpi = unsafe { GetDpiForWindow(self.h) }.max(96) as i32;
+        let label = "QingDock 窄窗 Mixed 名称 Visual Studio Code · 开发工具名称".repeat(3);
+        let fixture_app = |index| IndexedApp {
+            label: label.clone(),
+            search: SearchKey::new("reflowfixture"),
+            path: root.join(format!("target-{index:02}.lnk")),
+        };
+        let target_index = 8;
+        let target_path = fixture_app(target_index).path;
+        let target = Action::App(target_path.clone());
+        self.apps = (0..24).map(fixture_app).collect();
+        let replace_index = |app: &mut Self, apps| {
+            app.bridge
+                .tx
+                .send(Worker::IndexReady(app.index_gen, apps))
+                .ok()?;
+            app.dispatch_native_message(&MSG {
+                hwnd: app.h,
+                message: WORK_MSG,
+                ..unsafe { std::mem::zeroed() }
+            });
+            Some(())
+        };
+        let press_enter = |app: &mut Self| {
+            app.dispatch_native_message(&MSG {
+                hwnd: app.search,
+                message: WM_KEYDOWN,
+                wParam: VK_RETURN as usize,
+                lParam: 1,
+                ..unsafe { std::mem::zeroed() }
+            });
+        };
+        let pump = |app: &mut Self| {
+            app.dispatch_native_message(&MSG {
+                hwnd: app.h,
+                message: WM_NULL,
+                ..unsafe { std::mem::zeroed() }
+            })
+        };
+        let resize = |app: &mut Self, width| {
+            unsafe {
+                SetWindowPos(
+                    app.h,
+                    null_mut(),
+                    0,
+                    0,
+                    width,
+                    window.bottom - window.top,
+                    SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+            }
+            pump(app);
+        };
+        let chosen = |app: &Self| {
+            app.items
+                .get(app.results.selected() as usize)
+                .is_some_and(|(_, action)| action.same_target(&target))
+        };
+        let report_phase = |app: &Self, layout: ResultLayout, phase: &str| {
+            let view_home = app.view == View::Home;
+            let view_settings = app.view == View::Settings;
+            let settings_layout = app.settings.result_layout;
+            let results_layout = app.results.mode();
+            let native_view = app.results.native_view();
+            let selected_row = app.results.selected();
+            let target_preserved = chosen(app);
+            let input_preserved = get(app.search) == "reflowfixture";
+            let range = app.search_selection();
+            let range_preserved = range == (2, 6);
+            let input_focus = unsafe { GetFocus() == app.search };
+            let host_foreground = unsafe { GetForegroundWindow() == app.h };
+            Self::record_smoke(format_args!(
+                "v03 reflow stage: layout={layout:?} phase={phase} home={view_home} settings={view_settings} saved_layout={settings_layout:?} results_layout={results_layout:?} native_view={native_view} target={target_preserved} row={selected_row} input={input_preserved} range={range:?} range_preserved={range_preserved} input_focus={input_focus} host_foreground={host_foreground}"
+            ));
+            use windows_sys::Win32::UI::Controls::{LV_VIEW_DETAILS, LV_VIEW_ICON, LV_VIEW_TILE};
+            let native_layout = match layout {
+                ResultLayout::List => native_view == LV_VIEW_DETAILS as isize,
+                ResultLayout::Grouped => native_view == LV_VIEW_TILE as isize
+                    || native_view == LV_VIEW_ICON as isize,
+            };
+            view_home && settings_layout == layout && results_layout == layout && native_layout
+                && target_preserved && input_preserved && range_preserved && input_focus
+        };
+        self.result_reflow_opens = Some(Vec::new());
+        let observed = (|| -> Option<bool> {
+            self.switch(View::Home);
+            self.reveal();
+            set(self.search, "reflowfixture");
+            pump(self);
+            resize(self, 810 * dpi / 96);
+            let row = self
+                .items
+                .iter()
+                .position(|(_, action)| action.same_target(&target))?;
+            self.select_row(row);
+            send(self.search, EM_SETSEL, 2, 6);
+            let history = self.app_history.json().ok()?;
+            let mut passed = true;
+            for (from, layout) in [
+                (ResultLayout::List, ResultLayout::Grouped),
+                (ResultLayout::Grouped, ResultLayout::List),
+            ] {
+                let row = self.selected_row() as usize;
+                let started = report_phase(self, from, "before_settings");
+                self.graphical_settings().ok()?;
+                report_phase(self, layout, "settings_open");
+                let category_requested = self.settings_panel.as_ref()?.select_appearance_category_fixture();
+                pump(self);
+                let staged = category_requested
+                    && self.settings_panel.as_ref()?.stage_result_layout_fixture(from, layout);
+                Self::record_smoke(format_args!(
+                    "v03 reflow settings: from={from:?} to={layout:?} category_requested={category_requested} layout_staged={staged}"
+                ));
+                if !staged {
+                    return Some(false);
+                }
+                pump(self);
+                let saved = report_phase(self, layout, "after_save");
+                resize(self, 650 * dpi / 96);
+
+                let preserved = report_phase(self, layout, "after_resize") && started && saved;
+                let bounds = self.results.visible_bounds(row)?;
+                let mut client = RECT::default();
+                unsafe {
+                    GetClientRect(self.results.hwnd(), &mut client);
+                }
+                let point = POINT {
+                    x: (bounds.left + bounds.right) / 2,
+                    y: (bounds.top + bounds.bottom) / 2,
+                };
+                let within_bounds = bounds.left >= 0
+                    && bounds.right <= client.right
+                    && self.results.hit(point) == Some(row);
+                let full_name = {
+                    let mut buffer = [0u16; 512];
+                    let info = NMLVGETINFOTIPW {
+                        hdr: NMHDR {
+                            hwndFrom: self.results.hwnd(),
+                            idFrom: RESULTS as usize,
+                            code: LVN_GETINFOTIPW,
+                        },
+                        iItem: row as i32,
+                        pszText: buffer.as_mut_ptr(),
+                        cchTextMax: buffer.len() as i32,
+                        ..unsafe { std::mem::zeroed() }
+                    };
+                    send(
+                        self.h,
+                        WM_NOTIFY,
+                        RESULTS as usize,
+                        &info as *const NMLVGETINFOTIPW as isize,
+                    );
+                    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+                    String::from_utf16_lossy(&buffer[..len]) == label
+                };
+                if self.items.len() != 24 || !self.items.iter().all(|(name, action)| {
+                    name == &label && matches!(action, Action::App(_))
+                }) {
+                    return None;
+                }
+                // Exercise Enter before the arrow helper can refocus the edit
+                // or change the selected row.
+                if self.view == View::Home && unsafe { GetFocus() == self.search } {
+                    press_enter(self);
+                }
+                let fresh_exact = std::mem::take(self.result_reflow_opens.as_mut()?)
+                    == [(target_path.clone(), false)];
+                let navigation = self.exercise_key(VK_DOWN, self.search, false)
+                    && !chosen(self)
+                    && self.exercise_key(VK_UP, self.search, false)
+                    && chosen(self);
+                let held_enter = self.exercise_key(VK_RETURN, self.search, true);
+                let quiet = held_enter
+                    && self.result_reflow_opens.as_ref()?.is_empty()
+                    && self.busy.is_none()
+                    && self.app_history.json().ok()? == history;
+
+                let remaining = (0..24).filter(|&i| i != target_index).map(fixture_app).collect();
+                replace_index(self, remaining)?;
+                let invalidated = self.view == View::Home
+                    && unsafe { GetFocus() == self.search }
+                    && self.selected_row() == -1
+                    && self.items.len() == 23
+                    && get(self.status).contains("原选中项已不在结果中");
+                press_enter(self);
+                let no_stale_dispatch = self.result_reflow_opens.as_ref()?.is_empty()
+                    && self.busy.is_none() && self.app_history.json().ok()? == history;
+                // Restore the same labels in reverse index order for the next save.
+                replace_index(self, (0..24).rev().map(fixture_app).collect())?;
+                let restored = self.items.iter().position(|(_, action)| action.same_target(&target))?;
+                let stayed_unselected = self.selected_row() == -1;
+                let reordered = restored != row;
+                Self::record_smoke(format_args!("v03 result reflow: layout={layout:?} identity_focus_range={preserved} geometry_hit={within_bounds} full_name={full_name} arrows={navigation} no_launch={quiet} fresh_enter_exact={fresh_exact} invalidated={invalidated} stale_enter_zero={no_stale_dispatch} restored_unselected={stayed_unselected} reordered={reordered}"));
+                passed &= preserved && within_bounds && full_name && navigation && quiet
+                    && fresh_exact && invalidated && no_stale_dispatch && stayed_unselected
+                    && (layout == ResultLayout::List || reordered);
+                self.select_row(restored);
+                send(self.search, EM_SETSEL, 2, 6);
+                resize(self, 810 * dpi / 96);
+            }
+            Some(passed && self.result_reflow_opens.as_ref()?.is_empty())
+        })();
+        self.result_reflow_opens = None;
+        self.settings_panel = None;
+        self.hotkeys.clear(self.h);
+        self.hotkeys = previous_hotkeys;
+        self.config = previous_config;
+        self.exe = previous_exe;
+        self.config_revision = previous_revision;
+        self.settings = previous_settings;
+        self.apps = previous_apps;
+        self.app_history = previous_history;
+        self.registry = previous_registry;
+        self.pins = previous_pins;
+        self.mouse_registration_issue = previous_mouse;
+        set(self.search, &previous_search);
+        self.switch(View::Home);
+        self.status(&previous_feedback);
+        resize(self, window.right - window.left);
+        let _ = std::fs::remove_dir_all(root);
+        observed.unwrap_or(false)
+    }
+
     fn exercise_home_help(&mut self) -> bool {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_TAB;
         let fixture = |file: &str| IndexedApp {
@@ -6593,18 +6978,28 @@ impl App {
         embedded && hidden && recalled && tray && back && resume && auto && persistent_mouse_notice
     }
     fn exercise_short_preview_layout(&mut self) -> bool {
-        let compact = |app: &App| unsafe {
+        let compact = |app: &App, layout: ResultLayout| unsafe {
             let mut results: RECT = std::mem::zeroed();
             let mut preview: RECT = std::mem::zeroed();
             let dpi = GetDpiForWindow(app.h).max(96) as i32;
             let px = |n: i32| n * dpi / 96;
-            if GetWindowRect(app.results.hwnd(), &mut results) == 0
-                || GetWindowRect(app.preview_heading, &mut preview) == 0
-            { return false; }
-            let Some(bottom) = app.results.short_content_bottom() else { return false; };
-            let gap = preview.top - results.top - bottom;
-            bottom > 0 && results.bottom - results.top >= bottom
-                && (0..=px(26)).contains(&gap) && app.results.selected() == 0
+            let window_bounds = GetWindowRect(app.results.hwnd(), &mut results) != 0
+                && GetWindowRect(app.preview_heading, &mut preview) != 0;
+            let height = results.bottom - results.top;
+            let bottom = app.results.short_content_bottom();
+            let gap = bottom.map(|bottom| preview.top - results.top - bottom);
+            let count = app.results.count();
+            let first = app.results.first_visible();
+            let first_bounds = app.results.bounds(0).map(|r| (r.top, r.bottom));
+            let selected = app.results.selected();
+            let native_view = app.results.native_view();
+            Self::record_smoke(format_args!(
+                "short preview geometry: layout={layout:?} bounds={window_bounds} native_view={native_view} count={count} first={first} first_bounds={first_bounds:?} content_bottom={bottom:?} height={height} gap={gap:?} selected={selected}"
+            ));
+            window_bounds
+                && bottom.is_some_and(|bottom| bottom > 0 && height >= bottom)
+                && gap.is_some_and(|gap| (0..=px(26)).contains(&gap))
+                && selected == 0
         };
         let mode = self.settings.result_layout;
         let get_bounds = |app: &App| unsafe {
@@ -6615,10 +7010,10 @@ impl App {
         let before = get_bounds(self);
         self.settings.result_layout = ResultLayout::List;
         self.layout();
-        let list = compact(self);
+        let list = compact(self, ResultLayout::List);
         self.settings.result_layout = ResultLayout::Grouped;
         self.layout();
-        let grouped = compact(self);
+        let grouped = compact(self, ResultLayout::Grouped);
         self.settings.result_layout = mode;
         self.layout();
         let stable = before == get_bounds(self);
@@ -9503,6 +9898,7 @@ impl App {
         let navigation = self.exercise_navigation();
         let launcher = self.exercise_launcher();
         let home_help = self.exercise_home_help();
+        let result_reflow = self.exercise_v03_result_reflow();
         let keyboard_app_menu = self.exercise_keyboard_app_menu();
         let action_pins = self.exercise_registered_pins();
         let index_selection = self.exercise_index_selection();
@@ -9562,7 +9958,7 @@ impl App {
         let command = self.exercise_command_workflow().unwrap_or(false);
         Self::record_smoke(format_args!("legacy: ai={ai}, recovery={recovery}, transcript={transcript}, command={command}"));
         let reopen = Self::exercise_reopen_workflow();
-        navigation && launcher && home_help && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && command && reopen
+        navigation && launcher && home_help && result_reflow && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && command && reopen
     }
 }
 impl Drop for App {
