@@ -66,7 +66,7 @@ use windows_sys::Win32::{
             TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE, TTM_TRACKPOSITION, TTS_ALWAYSTIP,
             NMHDR, NMITEMACTIVATE, NM_CUSTOMDRAW, NM_DBLCLK, NM_RCLICK, LVN_ENDSCROLL,
             LVN_GETINFOTIPW, LVN_ITEMCHANGED, NMLISTVIEW, NMLVCUSTOMDRAW, NMLVGETINFOTIPW,
-            LVIF_STATE, LVIS_SELECTED,
+            LVIF_STATE, LVIS_SELECTED, LVM_GETNEXTITEM, LVNI_SELECTED,
         },
         HiDpi::{
             GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -129,6 +129,8 @@ const NAV_SIDE_TEST: u16 = 132;
 const NAV_TRANSLATION: u16 = 134;
 const NAV_HOME_HELP: u16 = 135;
 const HOME_HELP_TITLE: &str = "快捷主页操作帮助";
+const HOME_OBJECT_READY: &str = "已接收对象；按 Esc 或选择「清除对象」可恢复搜索。";
+const HOME_SEARCH_CUE: &str = "搜索应用、拼音或输入快捷指令";
 const HOME_HELP_TEXT: &str = "Tab 切换控件，方向键选择结果。\r\nEnter 打开，Ctrl+V 粘贴，右键更多操作。\r\n点击窗外收起。";
 const DO: u16 = 120;
 const COPY: u16 = 121;
@@ -157,6 +159,7 @@ enum Event {
     IconsReady,
     ResultsScrolled,
     PreviewChange,
+    HomeResultInvoke { row: usize, input: u64, rows: u64 },
     PickVisibilityTick,
     PickPress(usize, Option<(i32, i32)>),
     SideTestTick,
@@ -180,6 +183,15 @@ enum Event {
 thread_local! {static TASKBAR_CREATED:Cell<u32>=const{Cell::new(0)};}
 thread_local! {static EVENTS:RefCell<VecDeque<Event>>=const{RefCell::new(VecDeque::new())};}
 thread_local! {static INPUT_EPOCH: InputEpoch = InputEpoch::default();}
+thread_local! {static HOME_RESULT_ROWS: Cell<u64> = const { Cell::new(0) };}
+
+fn home_result_invoke(row: usize) -> Event {
+    Event::HomeResultInvoke {
+        row,
+        input: INPUT_EPOCH.with(InputEpoch::current),
+        rows: HOME_RESULT_ROWS.with(Cell::get),
+    }
+}
 thread_local! {static IME_STATES: RefCell<Vec<(usize, ImeUiState)>> = const { RefCell::new(Vec::new()) };}
 
 fn ime_state_for(hwnd: HWND) -> ImeUiState {
@@ -282,6 +294,9 @@ fn has_pending_session_event_since(start: usize) -> bool {
                             | NAV_PLUGINS
                             | NAV_SETTINGS
                             | NAV_RELOAD
+                            | NAV_MORE
+                            | NAV_CLEAR_INPUT
+                            | NAV_IMPORT
                             | EXIT,
                         0
                     )
@@ -328,7 +343,8 @@ fn enqueue(e: Event) {
     if matches!(e, Event::ForegroundLost | Event::Hide | Event::Shutdown | Event::Reopen
         | Event::MouseCapture(..) | Event::Dropped(_) | Event::LauncherPaste(_)
         | Event::Command(SEARCH | EDIT, EN_CHANGE_CODE)
-        | Event::Command(NAV_HOME | NAV_PLUGINS | NAV_SETTINGS | NAV_RELOAD | EXIT, 0))
+        | Event::Command(NAV_HOME | NAV_PLUGINS | NAV_SETTINGS | NAV_RELOAD
+            | NAV_MORE | NAV_CLEAR_INPUT | NAV_IMPORT | EXIT, 0))
     {
         INPUT_EPOCH.with(InputEpoch::invalidate);
     }
@@ -472,7 +488,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             return 1;
         }
         WM_DRAWITEM if l != 0 && (w == NAV_HOME as usize || w == NAV_INLINE_OPEN as usize
-            || (DO as usize..=PIN as usize).contains(&w)) =>
+            || w == NAV_CLEAR_INPUT as usize || (DO as usize..=PIN as usize).contains(&w)) =>
         {
             launcher_theme::draw_settings_button(hwnd, &*(l as *const DRAWITEMSTRUCT),
                 launcher_theme::palette(), w == DO as usize);
@@ -508,8 +524,10 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
                     crate::result_layout::label_tip(&*(l as *const NMLVGETINFOTIPW));
                     return 0;
                 }
-                NM_DBLCLK if (*(l as *const NMITEMACTIVATE)).iItem >= 0 => {
-                    Event::Command(RESULTS, LBN_DBLCLK_CODE)
+                NM_DBLCLK if notice.hwndFrom == GetDlgItem(hwnd, RESULTS as i32)
+                    && (*(l as *const NMITEMACTIVATE)).iItem >= 0 =>
+                {
+                    home_result_invoke((*(l as *const NMITEMACTIVATE)).iItem as usize)
                 }
                 LVN_ENDSCROLL => Event::ResultsScrolled,
                 LVN_ITEMCHANGED => {
@@ -533,6 +551,13 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             return DefWindowProcW(hwnd, msg, w, l);
         }
         app_icons::ICONS_READY => Event::IconsReady,
+        WM_COMMAND if w == NAV_INLINE_OPEN as usize => {
+            if l == 0 || l as HWND != GetDlgItem(hwnd, NAV_INLINE_OPEN as i32) { return 0; }
+            let row = send(GetDlgItem(hwnd, RESULTS as i32), LVM_GETNEXTITEM, usize::MAX,
+                LVNI_SELECTED as isize);
+            let Ok(row) = usize::try_from(row) else { return 0; };
+            home_result_invoke(row)
+        }
         WM_COMMAND => Event::Command(w as u16, (w >> 16) as u16),
         WM_ENABLE => {
             URL_MODAL_FOCUS.with(|state| {
@@ -748,6 +773,11 @@ struct SelectionRead {
     cancel: Arc<AtomicBool>,
 }
 
+struct LauncherDraft {
+    text: Vec<u16>,
+    selection: (u32, u32),
+}
+
 struct PasteTarget {
     selection: (u32, u32),
     editor: Option<String>,
@@ -859,6 +889,8 @@ struct App {
     more: HWND,
     home_help: HWND,
     home_empty: HWND,
+    home_object_chip: HWND,
+    home_object_clear: HWND,
     home_help_tip: HWND,
     home_help_visible: Cell<bool>,
     preview_heading: HWND,
@@ -867,6 +899,7 @@ struct App {
     preview_thumbnail: HWND,
     preview_shown: bool,
     launcher_object: HostInput,
+    launcher_draft: Option<LauncherDraft>,
     paste_busy: bool,
     object_copy_busy: bool,
     local_reveal_busy: bool,
@@ -945,13 +978,17 @@ fn set(h: HWND, s: &str) {
         SetWindowTextW(h, wide(s).as_ptr());
     }
 }
-fn get(h: HWND) -> String {
+fn get_units(h: HWND) -> Vec<u16> {
     unsafe {
         let n = GetWindowTextLengthW(h).clamp(0, 350_000);
         let mut b = vec![0u16; n as usize + 1];
         let read = GetWindowTextW(h, b.as_mut_ptr(), n + 1);
-        String::from_utf16_lossy(&b[..read.max(0) as usize])
+        b.truncate(read.max(0) as usize);
+        b
     }
+}
+fn get(h: HWND) -> String {
+    String::from_utf16_lossy(&get_units(h))
 }
 fn send(h: HWND, m: u32, w: usize, l: isize) -> isize {
     unsafe { SendMessageW(h, m, w, l) }
@@ -1312,7 +1349,7 @@ impl App {
             search,
             0x1501,
             1,
-            wide("搜索应用、拼音或输入快捷指令").as_ptr() as isize,
+            wide(HOME_SEARCH_CUE).as_ptr() as isize,
         );
         send(search, EM_LIMITTEXT, core::MAX_TEXT, 0);
         SetWindowSubclass(search, Some(launcher_edit_proc), 1, h as usize);
@@ -1339,10 +1376,14 @@ impl App {
         let home_help = ctl(h, "Button", &home_help_name,
             WS_TABSTOP | (BS_OWNERDRAW | BS_NOTIFY) as u32, 0, NAV_HOME_HELP);
         let home_empty = ctl(h, "Static", "", SS_CENTER | SS_NOPREFIX_CODE, 0, 0);
+        let home_object_chip = ctl(h, "Static", "", SS_NOPREFIX_CODE | SS_CENTERIMAGE_CODE
+            | windows_sys::Win32::System::SystemServices::SS_ENDELLIPSIS, 0, 0);
+        let home_object_clear = ctl(h, "Button", "清除对象", WS_TABSTOP | BS_OWNERDRAW as u32,
+            0, NAV_CLEAR_INPUT);
         if [title, hint, status, search_label, search, edit, list, text, results.hwnd(), preview_heading, preview_body, preview_open, preview_thumbnail]
             .into_iter()
             .chain(nav)
-            .chain([more, home_help, home_empty])
+            .chain([more, home_help, home_empty, home_object_chip, home_object_clear])
             .chain(buttons)
             .any(|x| x.is_null())
         {
@@ -1438,6 +1479,8 @@ impl App {
             more,
             home_help,
             home_empty,
+            home_object_chip,
+            home_object_clear,
             home_help_tip,
             home_help_visible: Cell::new(false),
             preview_heading,
@@ -1446,6 +1489,7 @@ impl App {
             preview_thumbnail,
             preview_shown: false,
             launcher_object: HostInput::None,
+            launcher_draft: None,
             paste_busy: false,
             object_copy_busy: false,
             local_reveal_busy: false,
@@ -1698,8 +1742,9 @@ impl App {
         ]
         .into_iter()
         .chain(self.nav)
-        .chain([self.more, self.home_help, self.home_empty, self.preview_heading, self.preview_body,
-            self.preview_open, self.preview_thumbnail])
+        .chain([self.more, self.home_help, self.home_empty, self.home_object_chip,
+            self.home_object_clear, self.preview_heading, self.preview_body, self.preview_open,
+            self.preview_thumbnail])
         .chain(self.buttons)
     }
     fn layout(&mut self) {
@@ -1754,7 +1799,24 @@ impl App {
             if self.view == View::Home {
                 let more_width = px(80).min(width / 3);
                 let search_width = (width - more_width - px(18)).max(1);
-                MoveWindow(self.search, gutter + px(8), px(23), search_width, px(31), 1);
+                let object = self.launcher_draft.is_some();
+                let start = gutter + px(8);
+                let mut summary_width = 0;
+                if object {
+                    let gap = px(6).min(search_width / 12);
+                    let chip = px(160).min(search_width / 3);
+                    let clear = px(76).min(search_width / 3);
+                    MoveWindow(self.home_object_chip, start, px(23), chip, px(31), 1);
+                    MoveWindow(self.home_object_clear, start + chip + gap, px(23), clear, px(31), 1);
+                    summary_width = chip + clear + 2 * gap;
+                }
+                for control in [self.home_object_chip, self.home_object_clear] {
+                    if (GetWindowLongW(control, GWL_STYLE) as u32 & WS_VISIBLE != 0) != object {
+                        show(control, object);
+                    }
+                }
+                MoveWindow(self.search, start + summary_width, px(23),
+                    search_width - summary_width, px(31), 1);
                 MoveWindow(self.more, gutter + width - more_width, px(15), more_width, px(41), 1);
                 let help_width = px(26).min(width);
                 MoveWindow(self.home_help, gutter + width - help_width, px(67), help_width, px(25), 1);
@@ -1763,10 +1825,9 @@ impl App {
                 if self.home_help_visible.get() { self.position_home_help(); }
                 let results_hwnd = self.results.hwnd();
                 let results_top = px(96);
-                let preview_space = if self.preview_shown { px(116) } else { 0 };
-                let max_results_height = (h - px(128) - preview_space).max(1);
-                MoveWindow(self.home_empty, gutter, results_top + (max_results_height - px(22)).max(0) / 2,
-                    width, px(22), 1);
+                let available = (h - px(128)).max(1);
+                let with_preview = (available - px(116)).max(1);
+                let measurement_height = if object || !self.preview_shown { available } else { with_preview };
                 let mut current: RECT = std::mem::zeroed();
                 GetWindowRect(results_hwnd, &mut current);
                 let width_changed = current.right - current.left != width;
@@ -1787,9 +1848,9 @@ impl App {
                 // Measure a new mode in the available viewport, even if the
                 // old mode was already compact at this same width.
                 if width_changed || (reflow && self.preview_shown
-                    && current.bottom - current.top < max_results_height)
+                    && current.bottom - current.top < measurement_height)
                 {
-                    MoveWindow(results_hwnd, gutter, results_top, width, max_results_height, 0);
+                    MoveWindow(results_hwnd, gutter, results_top, width, measurement_height, 0);
                 }
                 if self.results.layout(width, self.settings.result_layout) {
                     // The native view can retain old positions when its column
@@ -1801,9 +1862,22 @@ impl App {
                         false,
                     );
                 }
-                let content_bottom = self.preview_shown
-                    .then(|| self.results.short_content_bottom())
-                    .flatten();
+                // Reserve two native row heights for a scrollable object list so
+                // a partially visible row cannot consume the whole viewport.
+                let row_reserve = if object && self.results.count() != 0 {
+                    let minimum = px(if mode == ResultLayout::List { 27 } else { 84 });
+                    let row_height = self.results.bounds(0)
+                        .map_or(minimum, |bounds| (bounds.bottom - bounds.top).max(minimum));
+                    let rows = if self.results.count() == 1 { 1 } else { 2 };
+                    row_height * rows + px(8)
+                } else {
+                    0
+                };
+                let show_preview = self.preview_shown && with_preview >= row_reserve;
+                let max_results_height = if show_preview { with_preview } else { available };
+                MoveWindow(self.home_empty, gutter, results_top + (max_results_height - px(22)).max(0) / 2,
+                    width, px(22), 1);
+                let content_bottom = show_preview.then(|| self.results.short_content_bottom()).flatten();
                 let results_height = content_bottom
                     .map(|bottom| bottom.saturating_add(px(8)).min(max_results_height))
                     .unwrap_or(max_results_height);
@@ -1820,12 +1894,21 @@ impl App {
                         }
                     }
                 }
-                if self.preview_shown {
+                if object && !show_preview && results_height < row_reserve
+                    && (reflow || current.bottom - current.top != results_height)
+                {
+                    // The work area can force us below two rows even with the
+                    // preview hidden. Align a visible row without selecting it.
+                    let row = selected.filter(|&row| self.results.visible_bounds(row).is_some())
+                        .unwrap_or_else(|| self.results.first_visible());
+                    self.results.reveal_row(row);
+                }
+                let has_thumbnail = show_preview && self.launcher_object.as_image().is_some()
+                    && INLINE_THUMBNAIL.with(|thumb| thumb.borrow().is_some());
+                if show_preview {
                     let top = results_top + results_height + px(7);
                     MoveWindow(self.preview_heading, gutter + px(2), top + px(6), width - px(108), px(23), 1);
                     MoveWindow(self.preview_open, gutter + width - px(98), top, px(98), px(29), 1);
-                    let has_thumbnail = self.launcher_object.as_image().is_some()
-                        && INLINE_THUMBNAIL.with(|thumb| thumb.borrow().is_some());
                     let thumbnail = if has_thumbnail { px(132) } else { 0 };
                     MoveWindow(self.preview_body, gutter + px(2), top + px(37), (width - px(4) - thumbnail).max(1), px(72), 1);
                     if has_thumbnail {
@@ -1833,6 +1916,7 @@ impl App {
                             thumbnail - px(4), px(77), 1);
                     }
                 }
+                self.show_inline_preview(show_preview, has_thumbnail);
                 if reflow {
                     self.request_visible_icons();
                 }
@@ -2275,6 +2359,8 @@ impl App {
         if view != View::Home {
             show(self.home_help, false);
             show(self.home_empty, false);
+            show(self.home_object_chip, false);
+            show(self.home_object_clear, false);
             self.show_focused_home_help(false);
             self.refresh_inline_preview();
         }
@@ -2500,13 +2586,13 @@ impl App {
                 self.focus();
             }
             let label = if self.launcher_object.kind() != InputKind::None {
-                format!("没有匹配的动作 · {}", Self::object_label(&self.launcher_object))
+                "没有适用于此对象的动作"
             } else if blank {
-                "还没有最近使用".into()
+                "还没有最近使用"
             } else {
-                "没有匹配结果".into()
+                "没有匹配结果"
             };
-            set(self.home_empty, &label);
+            set(self.home_empty, label);
         } else {
             let label = if self.launcher_object.kind() != InputKind::None {
                 Self::object_label(&self.launcher_object)
@@ -2685,6 +2771,10 @@ impl App {
         } else {
             None
         };
+        if self.view == View::Home && !same_labels {
+            // A native notification refers to the row mapping at delivery.
+            HOME_RESULT_ROWS.with(|rows| rows.set(rows.get().wrapping_add(1)));
+        }
         self.items_view = Some(self.view);
         self.items_pick_session = (self.view == View::Pick).then_some(self.pick_session);
         self.items = next;
@@ -2775,12 +2865,26 @@ impl App {
             if get(self.preview_body) != body { set(self.preview_body, &body); }
             if get(self.preview_open) != button { set(self.preview_open, button); }
         }
-        for control in [self.preview_heading, self.preview_body, self.preview_open] { show(control, self.preview_shown); }
-        let has_thumbnail = self.preview_shown && self.launcher_object.as_image().is_some()
-            && INLINE_THUMBNAIL.with(|thumb| thumb.borrow().is_some());
-        show(self.preview_thumbnail, has_thumbnail);
-        if resized && self.view == View::Home { self.layout(); }
+        if self.view != View::Home { self.show_inline_preview(false, false); }
+        else if resized { self.layout(); }
     }
+
+    fn show_inline_preview(&self, visible: bool, thumbnail: bool) {
+        if !visible && self.view == View::Home
+            && unsafe { GetForegroundWindow() == self.h && GetFocus() == self.preview_open }
+        {
+            self.focus();
+        }
+        for (control, shown) in [
+            (self.preview_heading, visible), (self.preview_body, visible),
+            (self.preview_open, visible), (self.preview_thumbnail, thumbnail),
+        ] {
+            if (unsafe { GetWindowLongW(control, GWL_STYLE) } as u32 & WS_VISIBLE != 0) != shown {
+                show(control, shown);
+            }
+        }
+    }
+
     fn launch_paste(&mut self, sequence: u32, include_text: bool) {
         self.launch_clipboard_paste(sequence, PasteTarget {
             selection: self.search_selection(),
@@ -2831,10 +2935,11 @@ impl App {
             Some(LauncherClipboard::Text(mut units)) if target.editor.is_some() => {
                 if units.is_empty() { self.status("剪贴板文本为空。"); return; }
                 units.push(0);
-                self.clear_launcher_object();
+                let had_object = self.clear_launcher_object().is_some();
                 // Native edit semantics: replace the selection and make it undoable.
                 send(self.search, EM_REPLACESEL, 1, units.as_ptr() as isize);
                 self.rebuild();
+                if had_object { self.layout(); }
                 self.status("已粘贴文本。");
             }
             _ => self.status(if target.editor.is_some() {
@@ -2851,17 +2956,45 @@ impl App {
     fn apply_launcher_object(&mut self, input: HostInput, thumbnail: Option<Thumbnail>) {
         self.paste_target = None;
         if !matches!(input.kind(), InputKind::Image | InputKind::FileList) { return; }
-        set(self.search, "");
+        INPUT_EPOCH.with(InputEpoch::invalidate);
+        // Replacing an object keeps the original edit rather than the now-empty field.
+        if self.launcher_draft.is_none() {
+            let mut text = get_units(self.search);
+            text.push(0);
+            self.launcher_draft = Some(LauncherDraft { text, selection: self.search_selection() });
+            set(self.search, "");
+            send(self.search, 0x1501, 1, wide("输入文字以开始新搜索").as_ptr() as isize);
+        }
+        let label = match input.as_files() {
+            Some(paths) => format!("路径 · {} 项", paths.len()),
+            None => Self::object_label(&input),
+        };
+        set(self.home_object_chip, &label);
         INLINE_THUMBNAIL.with(|stored| *stored.borrow_mut() = thumbnail);
         self.launcher_object = input;
         self.rebuild();
         self.layout();
-        self.status("已接收对象；输入新文字或按 Esc 清除。");
+        self.status(HOME_OBJECT_READY);
     }
-    fn clear_launcher_object(&mut self) {
+    fn clear_launcher_object(&mut self) -> Option<LauncherDraft> {
+        let draft = self.launcher_draft.take()?;
+        INPUT_EPOCH.with(InputEpoch::invalidate);
         self.paste_target = None;
         self.launcher_object = HostInput::None;
         INLINE_THUMBNAIL.with(|stored| *stored.borrow_mut() = None);
+        send(self.search, 0x1501, 1, wide(HOME_SEARCH_CUE).as_ptr() as isize);
+        let owns_feedback = self.home_feedback.borrow().as_str() == HOME_OBJECT_READY;
+        if owns_feedback { self.status(""); }
+        Some(draft)
+    }
+    fn restore_launcher_draft(&mut self) {
+        let Some(draft) = self.clear_launcher_object() else { return; };
+        self.focus();
+        unsafe { SetWindowTextW(self.search, draft.text.as_ptr()); }
+        let (from, to) = draft.selection;
+        send(self.search, EM_SETSEL, from as usize, to as isize);
+        self.rebuild();
+        self.layout();
     }
     fn refresh_plugin_details(&self) {
         let Ok(index) = usize::try_from(self.selected_row()) else {
@@ -4273,10 +4406,18 @@ impl App {
         if valid && is_current() { Ok(()) } else { Err(invalid()) }
     }
 
-    fn authorize_selection_action(
+    fn authorize_local_action(
         &self, hit: &plugins::Match, input: &HostInput, kinds: &[ShellItemKind],
         prompt: Option<(&str, &str, u32)>,
     ) -> Res<bool> {
+        if hit.surface == Surface::Launcher
+            && matches!(hit.input_kind, InputKind::Image | InputKind::FileList)
+            && matches!(hit.run, Run::External { .. } | Run::ExternalWindow { .. })
+        {
+            return self.authorize_launcher_object_action(hit, input, || {
+                prompt.is_some_and(|(message, title, flags)| dialog(self.h, message, title, flags) == IDOK)
+            });
+        }
         if hit.surface == Surface::Selection && has_pending_pick_change(&self.hotkeys) {
             return Err("选区或动作已改变，请重新选择。".into());
         }
@@ -4292,12 +4433,37 @@ impl App {
         Ok(true)
     }
 
+    fn authorize_launcher_object_action(
+        &self, hit: &plugins::Match, input: &HostInput, confirm: impl FnOnce() -> bool,
+    ) -> Res<bool> {
+        let invalid = || "输入对象或动作已改变，请重新选择。".to_owned();
+        let stamp = self.action_stamp();
+        let current = || stamp == self.action_stamp()
+            && self.action_source_is_current(Surface::Launcher)
+            && self.paste_target.is_none() && !has_pending_session_event_since(0)
+            && input == &self.launcher_object;
+        if !current() || !self.registry.query_input(Surface::Launcher, input, false).contains(hit) {
+            return Err(invalid());
+        }
+        if !confirm() { return Ok(false); }
+        let user = self.config.parent().ok_or_else(invalid)?;
+        if !current() || !Registry::external_match_is_current(hit, input, &[], user)? || !current() {
+            return Err(invalid());
+        }
+        Ok(true)
+    }
+
     fn pick_action_is_current(&self) -> bool {
         self.items_pick_session == Some(self.pick_session)
             && self.action_source_is_current(Surface::Selection)
     }
 
     fn activate(&mut self) -> Res<()> {
+        if self.view == View::Home && self.launcher_object.kind() != InputKind::None
+            && (self.paste_target.is_some() || has_pending_session_event_since(0))
+        {
+            return Err("输入对象正在改变，请重新选择。".into());
+        }
         self.paste_target = None;
         if self.view == View::Quick {
             self.switch(View::Answer);
@@ -4346,7 +4512,7 @@ impl App {
             Run::Shortcut(_) | Run::External { .. } | Run::ExternalWindow { .. } | Run::CopyObject(_));
         let (frozen, kinds) = if local_action && m.surface == Surface::Selection {
             (self.pick_input()?, self.selection_item_kinds.clone())
-        } else if matches!(m.run, Run::External { .. }) {
+        } else if matches!(m.run, Run::External { .. } | Run::ExternalWindow { .. }) {
             (self.launcher_object.clone(), Vec::new())
         } else {
             (HostInput::None, Vec::new())
@@ -4370,6 +4536,8 @@ impl App {
                         return Err("选区已改变，没有复制旧内容。".into());
                     }
                     Some(foreground)
+                } else if m.surface == Surface::Launcher {
+                    Some(self.h as usize)
                 } else {
                     None
                 };
@@ -4474,7 +4642,7 @@ impl App {
                     if s.use_input { "\n当前文本会作为输入传给该指令。" } else { "" });
                 let prompt = s.confirm.then_some((message.as_str(), "确认执行",
                     MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONQUESTION));
-                if !self.authorize_selection_action(&m, &frozen, &kinds, prompt)? { return Ok(()); }
+                if !self.authorize_local_action(&m, &frozen, &kinds, prompt)? { return Ok(()); }
                 if m.surface == Surface::Selection
                     && native::script_path(&s, &self.exe, self.config.parent().ok_or("配置目录不存在。")?)? != p
                 {
@@ -4497,7 +4665,7 @@ impl App {
                 let program = native::plugin_window_program(&root, &path)?;
                 let message = format!("打开插件窗口「{}」？\n{}\n\n程序以当前 Windows 用户权限运行，不会收到搜索或选区文本。",
                     m.title, program.display());
-                if !self.authorize_selection_action(&m, &frozen, &kinds, Some((&message, &plugin,
+                if !self.authorize_local_action(&m, &frozen, &kinds, Some((&message, &plugin,
                     MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2)))? { return Ok(()); }
                 let checked = native::plugin_window_program(&root, &path)?;
                 if checked != program {
@@ -4528,7 +4696,7 @@ impl App {
                 };
                 let message = format!("执行插件动作「{}」？\n{}\n\n{consent}\n程序以当前 Windows 用户权限运行。",
                     m.title, p.display());
-                if !self.authorize_selection_action(&m, &frozen, &kinds, Some((&message, &plugin,
+                if !self.authorize_local_action(&m, &frozen, &kinds, Some((&message, &plugin,
                     MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2)))? { return Ok(()); }
                 if native::plugin_program(&root, &path)? != p {
                     return Err("插件程序路径已变化，请重新确认。".into());
@@ -4943,6 +5111,15 @@ impl App {
             Event::ResultsScrolled => self.request_visible_icons(),
             Event::PreviewChange if self.view == View::Home => self.refresh_inline_preview(),
             Event::PreviewChange => {},
+            Event::HomeResultInvoke { row, input, rows } => {
+                if self.view == View::Home && self.items_view == Some(View::Home)
+                    && self.selected_row() == row as isize
+                    && INPUT_EPOCH.with(InputEpoch::current) == input
+                    && HOME_RESULT_ROWS.with(Cell::get) == rows
+                {
+                    self.activate()?;
+                }
+            }
             Event::PickVisibilityTick => self.check_pick_visibility(),
             Event::PickPress(ticket, point) => self.dismiss_on_pick_press(ticket, point),
             Event::SideTestTick => {
@@ -5035,26 +5212,21 @@ impl App {
                 }
                 (SEARCH, EN_CHANGE_CODE) if self.view == View::Home => {
                     if self.paste_target.take().is_some() { self.status("已取消旧粘贴，保留当前输入。"); }
-                    if !get(self.search).is_empty() { self.clear_launcher_object(); }
+                    let cleared = !get(self.search).is_empty() && self.clear_launcher_object().is_some();
                     self.rebuild();
+                    if cleared { self.layout(); }
                 },
                 (LIST, LBN_DBLCLK_CODE) if self.view == View::Pick => {}
                 (LIST, LBN_DBLCLK_CODE) | (DO, 0) => self.activate()?,
                 (LIST, 1) if self.view == View::Plugins => self.refresh_plugin_details(),
                 (LIST, 1) if self.view == View::Pick => self.refresh_pick_pin(),
-                (RESULTS, LBN_DBLCLK_CODE) if self.view == View::Home => self.activate()?,
                 (NAV_MORE, 0) if self.view == View::Home => self.graphical_settings()?,
                 (NAV_MORE, 0) => self.launcher_menu(),
-                (NAV_INLINE_OPEN, 0) if self.view == View::Home => self.activate()?,
+                (NAV_INLINE_OPEN, 0) if self.test && self.view == View::Home => self.activate()?,
                 (NAV_IMPORT, 0) if self.view == View::Home => {
                     self.launch_paste(host_clipboard::launcher_clipboard_sequence(), false);
                 }
-                (NAV_CLEAR_INPUT, 0) if self.view == View::Home => {
-                    self.clear_launcher_object();
-                    set(self.search, "");
-                    self.rebuild();
-                    self.focus();
-                },
+                (NAV_CLEAR_INPUT, 0) if self.view == View::Home => self.restore_launcher_draft(),
                 (NAV_OPEN_CURRENT, 0) => self.reveal_launcher(),
                 (NAV_HOME, 0) if self.view == View::Plugins && self.settings_panel.is_some() => {
                     self.graphical_settings()?;
@@ -5188,11 +5360,15 @@ impl App {
             {
                 return true;
             }
+            if self.view == View::Home && f == self.home_object_clear && key == VK_RETURN && plain {
+                if m.lParam & (1 << 30) == 0 {
+                    send(self.home_object_clear, BM_CLICK, 0, 0);
+                }
+                return true;
+            }
             if key == VK_ESCAPE {
-                if self.view == View::Home && self.launcher_object.kind() != InputKind::None {
-                    self.clear_launcher_object();
-                    self.rebuild();
-                    self.focus();
+                if self.view == View::Home && self.launcher_draft.is_some() {
+                    self.restore_launcher_draft();
                     return true;
                 }
                 if self.view == View::Settings { self.switch(View::Home); }
@@ -7020,10 +7196,185 @@ impl App {
         Self::record_smoke(format_args!("short preview layout: list={list}, grouped={grouped}, stable_window={stable}"));
         list && grouped && stable
     }
+
+    fn exercise_object_preview_room(&mut self) -> bool {
+        use windows_sys::Win32::UI::{
+            Controls::{LV_VIEW_DETAILS, LV_VIEW_ICON, LV_VIEW_TILE},
+            Input::KeyboardAndMouse::IsWindowEnabled,
+        };
+
+        let rect = |hwnd| {
+            let mut bounds = RECT::default();
+            (unsafe { GetWindowRect(hwnd, &mut bounds) } != 0).then_some(bounds)
+        };
+        let Some(original) = rect(self.h) else { return false; };
+        if !self.test { return false; }
+        let dpi = unsafe { GetDpiForWindow(self.h) }.max(96) as i32;
+        let px = |dip| dip * dpi / 96;
+        let mut limits: MINMAXINFO = unsafe { std::mem::zeroed() };
+        send(self.h, WM_GETMINMAXINFO, 0, &mut limits as *mut MINMAXINFO as isize);
+        let minimum_size = (limits.ptMinTrackSize.x, limits.ptMinTrackSize.y);
+        let compact_size = (minimum_size.0, px(260));
+        if minimum_size.0 <= 0 || minimum_size.1 <= compact_size.1 {
+            Self::record_smoke(format_args!(
+                "object preview room: minimum={minimum_size:?} cannot exercise compact={compact_size:?}"
+            ));
+            return false;
+        }
+        let resize = |app: &mut Self, (width, height), constrained| {
+            // Only the owned smoke window skips track-size negotiation. The
+            // production WM_GETMINMAXINFO handler is used for normal resizes.
+            let flags = SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER
+                | if constrained { SWP_NOSENDCHANGING } else { 0 };
+            let moved = unsafe { SetWindowPos(app.h, null_mut(), 0, 0, width, height, flags) != 0 };
+            app.dispatch_native_message(&MSG { hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } });
+            moved
+        };
+        let visible = |control| unsafe { IsWindowVisible(control) != 0 };
+        let edges = |r: RECT| (r.left, r.top, r.right, r.bottom);
+        let inside = |inner: RECT, outer: RECT| {
+            inner.left >= outer.left && inner.top >= outer.top
+                && inner.right <= outer.right && inner.bottom <= outer.bottom
+                && inner.right > inner.left && inner.bottom > inner.top
+        };
+        let check = |app: &Self, layout, count, phase: &str, requested, moved| {
+            let mut window: WINDOWINFO = unsafe { std::mem::zeroed() };
+            window.cbSize = std::mem::size_of::<WINDOWINFO>() as u32;
+            let measured = unsafe { GetWindowInfo(app.h, &mut window) } != 0;
+            let outer = (window.rcWindow.right - window.rcWindow.left,
+                window.rcWindow.bottom - window.rcWindow.top);
+            let client = (window.rcClient.right - window.rcClient.left,
+                window.rcClient.bottom - window.rcClient.top);
+            let mut results_client = RECT::default();
+            let results_measured = unsafe { GetClientRect(app.results.hwnd(), &mut results_client) } != 0;
+            let row = app.results.bounds(0);
+            let row_fits = results_measured && row.is_some_and(|r| inside(r, results_client));
+            let row_hit = row.and_then(|r| app.results.hit(POINT {
+                x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2,
+            }));
+            let selected = app.results.selected();
+            let native_mode = app.results.native_view();
+            let native_mode_ok = match layout {
+                ResultLayout::List => native_mode == LV_VIEW_DETAILS as isize,
+                ResultLayout::Grouped => native_mode == LV_VIEW_TILE as isize
+                    || native_mode == LV_VIEW_ICON as isize,
+            };
+            let mode_ok = app.view == View::Home && app.settings.result_layout == layout
+                && app.results.mode() == layout && native_mode_ok;
+            let has_actions = count != 0;
+            let min_row = px(if layout == ResultLayout::List { 27 } else { 84 });
+            let row_height = row.map_or(min_row, |r| (r.bottom - r.top).max(min_row));
+            let rows = if count == 1 { 1 } else { 2 };
+            let reserved_rows = row_height * rows;
+            let preview_expected = has_actions
+                && (client.1 - px(128) - px(116)).max(1) >= reserved_rows + px(8);
+            let thumbnail_expected = preview_expected && app.launcher_object.as_image().is_some()
+                && INLINE_THUMBNAIL.with(|stored| stored.borrow().is_some());
+            let thumbnail_visible = visible(app.preview_thumbnail);
+            let preview_visible = (visible(app.preview_heading), visible(app.preview_body), visible(app.preview_open));
+            let preview_bounds = (rect(app.preview_heading), rect(app.preview_body), rect(app.preview_open));
+            let preview_fits = !preview_expected || [preview_bounds.0, preview_bounds.1, preview_bounds.2]
+                .into_iter().all(|bounds| bounds.is_some_and(|r| inside(r, window.rcClient)));
+            let result_bounds = rect(app.results.hwnd());
+            let results_visible = visible(app.results.hwnd());
+            let results_fit = result_bounds.is_some_and(|r| inside(r, window.rcClient));
+            let empty_visible = visible(app.home_empty);
+            let empty_label = get(app.home_empty) == "没有适用于此对象的动作";
+            let results_ok = app.results.count() == count && if has_actions {
+                results_visible && results_fit && !empty_visible && selected == 0 && row_fits && row_hit == Some(0)
+            } else {
+                !results_visible && empty_visible && empty_label && selected < 0
+            };
+            let search = rect(app.search);
+            let clear = rect(app.home_object_clear);
+            let search_visible = visible(app.search);
+            let clear_visible = visible(app.home_object_clear);
+            let clear_enabled = unsafe { IsWindowEnabled(app.home_object_clear) } != 0;
+            let controls_fit = search.zip(clear).is_some_and(|(edit, button)| {
+                inside(edit, window.rcClient) && inside(button, window.rcClient) && button.right <= edit.left
+            });
+            let input_focus = unsafe { GetFocus() == app.search };
+            let foreground = unsafe { GetForegroundWindow() == app.h };
+            let typed = app.launcher_object.kind();
+            let results = result_bounds.map(edges);
+            let recorded_row = row.map(edges);
+            let heading = preview_bounds.0.map(edges);
+            let body = preview_bounds.1.map(edges);
+            let open = preview_bounds.2.map(edges);
+            let thumbnail = rect(app.preview_thumbnail).map(edges);
+            let search_bounds = search.map(edges);
+            let clear_bounds = clear.map(edges);
+            let geometry = edges(results_client);
+            let native_count = app.results.count();
+            let has_preview = app.preview_shown;
+            Self::record_smoke(format_args!(
+                "object preview room: kind={typed:?} layout={layout:?} phase={phase} count={count} native_count={native_count} moved={moved} measured={measured} requested={requested:?} outer={outer:?} client={client:?} results={results:?} results_client={geometry:?} results_measured={results_measured} results_visible={results_visible} results_fit={results_fit} row={recorded_row:?} row_fits={row_fits} row_hit={row_hit:?} selected={selected} native_mode={native_mode} mode_ok={mode_ok} search={search_bounds:?} search_visible={search_visible} clear={clear_bounds:?} clear_visible={clear_visible} clear_enabled={clear_enabled} controls_fit={controls_fit} input_focus={input_focus} foreground={foreground} empty_visible={empty_visible} empty_label={empty_label} has_preview={has_preview} preview_expected={preview_expected} preview_visible={preview_visible:?} preview_fits={preview_fits} heading={heading:?} body={body:?} open={open:?} thumbnail_expected={thumbnail_expected} thumbnail_visible={thumbnail_visible} thumbnail={thumbnail:?}"
+            ));
+            let ok = moved && measured && outer == requested && mode_ok && results_ok
+                && search_visible && clear_visible && clear_enabled && controls_fit && input_focus && foreground
+                && has_preview == has_actions && preview_fits
+                && thumbnail_visible == thumbnail_expected
+                && preview_visible == (preview_expected, preview_expected, preview_expected);
+            (ok, client.1, preview_expected)
+        };
+
+        // The initial object/draft setup can leave EN_CHANGE in EVENTS.
+        // Apply real rebuilds before the fixture substitutes its own rows.
+        let pending_edit = EVENTS.with(|events| events.borrow().iter()
+            .any(|event| matches!(event, Event::Command(SEARCH, EN_CHANGE_CODE))));
+        self.dispatch_native_message(&MSG {
+            hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+        });
+        Self::record_smoke(format_args!(
+            "object preview fixture: pending_edit={pending_edit} ready_rows={}", self.items.len()
+        ));
+        let original_items = self.items.clone();
+        let original_mode = self.settings.result_layout;
+        let typed = self.launcher_object.kind();
+        let mut passed = original_items.len() > 1 && original_items.iter().all(|(_, action)| {
+            matches!(action, Action::Registered(hit) if hit.input_kind == typed)
+        });
+        for layout in [ResultLayout::List, ResultLayout::Grouped] {
+            self.settings.result_layout = layout;
+            for count in [0, 1, original_items.len()] {
+                self.items = original_items.iter().take(count).cloned().collect();
+                self.update_home_results(false, count == 0);
+                self.results.reset(self.items.iter().map(|(name, _)| name.as_str()),
+                    (count != 0).then_some(0));
+                self.refresh_inline_preview();
+                // Replacing fixture rows can require layout even at the same size.
+                enqueue(Event::Layout);
+                let moved = resize(self, minimum_size, false);
+                let (minimum, full_client, _) = check(self, layout, count, "minimum", minimum_size, moved);
+                let moved = resize(self, compact_size, true);
+                let (narrowed, compact_client, preview_expected) =
+                    check(self, layout, count, "constrained", compact_size, moved);
+                let shrank = compact_client > 0 && compact_client < full_client;
+                let compact = narrowed && shrank && !preview_expected;
+                let moved = resize(self, minimum_size, false);
+                let (restored, restored_client, _) = check(self, layout, count, "restored", minimum_size, moved);
+                let restored = restored && restored_client == full_client;
+                Self::record_smoke(format_args!(
+                    "object preview room verdict: kind={typed:?} layout={layout:?} count={count} minimum={minimum} shrank={shrank} compact={compact} restored={restored}"
+                ));
+                passed &= minimum && compact && restored;
+            }
+        }
+        self.items = original_items;
+        self.settings.result_layout = original_mode;
+        self.update_home_results(false, self.items.is_empty());
+        self.results.reset(self.items.iter().map(|(name, _)| name.as_str()), Some(0));
+        self.refresh_inline_preview();
+        resize(self, (original.right - original.left, original.bottom - original.top), false) && passed
+    }
+
     fn exercise_typed_input(&mut self) -> bool {
         use crate::host_input::{ImageFormat, ImageMetadata};
         self.switch(View::Home);
         self.reveal();
+        let draft = "查询🦊 夹具 ";
+        set(self.search, draft);
+        send(self.search, EM_SETSEL, 2, 4);
         let Some(metadata) = ImageMetadata::new(320, 180, ImageFormat::Png).ok() else { return false; };
         self.apply_launcher_object(HostInput::image(metadata), Some(Thumbnail {
             width: 32,
@@ -7039,12 +7390,38 @@ impl App {
             let _ = launcher_theme::capture_fixture(self.h, &dest);
         }
         let compact = self.exercise_short_preview_layout();
+        let room = self.exercise_object_preview_room();
+        let image_chip = get(self.home_object_chip) == "图片 · 320 × 180"
+            && unsafe { IsWindowVisible(self.home_object_chip) != 0 };
         let opens = self.event(Event::Command(NAV_INLINE_OPEN, 0)).is_ok()
             && self.view == View::Log && get(self.text).contains("320");
         self.switch(View::Home);
-        let clears = self.event(Event::Command(NAV_CLEAR_INPUT, 0)).is_ok()
-            && self.launcher_object.kind() == InputKind::None
+        let Ok(replacement) = HostInput::files(vec![PathBuf::from(r"C:\QingDock-fixture\目录")])
+            else { return false; };
+        self.apply_launcher_object(replacement, None);
+        let file_chip = get(self.home_object_chip) == "路径 · 1 项"
+            && unsafe { IsWindowVisible(self.home_object_clear) != 0 };
+        let key = |app: &mut Self, code: u16| {
+            app.dispatch_native_message(&MSG {
+                hwnd: unsafe { GetFocus() }, message: WM_KEYDOWN, wParam: code as usize,
+                ..unsafe { std::mem::zeroed() }
+            });
+        };
+        for _ in 0..6 {
+            if unsafe { GetFocus() == self.home_object_clear } { break; }
+            key(self, windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_TAB);
+        }
+        let keyboard_clear = unsafe { GetFocus() == self.home_object_clear };
+        if keyboard_clear { key(self, VK_RETURN); }
+        let clears = keyboard_clear && self.launcher_object.kind() == InputKind::None
+            && get_units(self.search) == draft.encode_utf16().collect::<Vec<_>>()
+            && self.search_selection() == (2, 4)
+            && unsafe { GetFocus() == self.search && IsWindowVisible(self.home_object_chip) == 0
+                && IsWindowVisible(self.home_object_clear) == 0 }
             && !self.preview_shown && INLINE_THUMBNAIL.with(|stored| stored.borrow().is_none());
+        self.restore_launcher_draft();
+        set(self.search, "");
+        self.rebuild();
         let Ok(files) = HostInput::files(vec![PathBuf::from(r"C:\QingDock-fixture\notes.txt")]) else { return false; };
         self.finish_capture(Ok(None), files, None, vec![ShellItemKind::File], None);
         let panel_match = get(self.title) == "已选中文件：notes.txt"
@@ -7060,8 +7437,9 @@ impl App {
         let group_label = get(self.title) == "已选中 2 项（1 个文件夹）"
             && !get(self.title).contains("other.txt") && get(self.edit).is_empty();
         self.switch(View::Home);
-        Self::record_smoke(format_args!("typed input: image={image_match}, inline={preview}, opens={opens}, clears={clears}, files={panel_match}, folder_summary={folder_label}, mixed_summary={group_label}"));
-        image_match && preview && compact && opens && clears && panel_match && folder_label && group_label
+        Self::record_smoke(format_args!("typed input: image={image_match}, inline={preview}, image_chip={image_chip}, opens={opens}, file_chip={file_chip}, keyboard_clear={keyboard_clear}, clears={clears}, files={panel_match}, folder_summary={folder_label}, mixed_summary={group_label}"));
+        image_match && preview && compact && room && image_chip && opens && file_chip && clears
+            && panel_match && folder_label && group_label
     }
     fn exercise_native_file_drop(&mut self) -> bool {
         use windows_sys::Win32::Foundation::GlobalFree;
@@ -7121,6 +7499,7 @@ impl App {
         self.switch(View::Home);
         self.reveal();
         set(self.search, "测试原有输入");
+        send(self.search, EM_SETSEL, 2, 4);
         self.rebuild();
         let single = accepted(self) && dispatch_drop(self, owner, &[one], false)
             && self.launcher_object.as_files().is_some_and(|f| f == [PathBuf::from(one)])
@@ -7129,6 +7508,7 @@ impl App {
         let multiple = dispatch_drop(self, owner, &[one, two], false)
             && self.launcher_object.as_files().is_some_and(|f| f == [PathBuf::from(one), PathBuf::from(two)])
             && self.preview_shown && get(self.preview_body).contains("第二份.txt") && !locate(self);
+        let room = self.exercise_object_preview_room();
         let details = self.event(Event::Command(NAV_INLINE_OPEN, 0)).is_ok()
             && self.view == View::Log && get(self.text).contains(one) && get(self.text).contains(two);
         // A drop queued as the launcher switches pages must be consumed but ignored.
@@ -7138,9 +7518,12 @@ impl App {
         self.switch(View::Home);
         let clear = self.exercise_key(VK_ESCAPE, self.search, false)
             && self.view == View::Home && self.launcher_object.kind() == InputKind::None
+            && get(self.search) == "测试原有输入" && self.search_selection() == (2, 4)
             && !self.preview_shown;
+        set(self.search, "");
+        self.rebuild();
         Self::record_smoke(format_args!("native file drop: single={single}, multiple={multiple}, details={details}, ignored={ignored}, clear={clear}"));
-        let launcher = single && multiple && details && ignored && clear;
+        let launcher = single && multiple && room && details && ignored && clear;
 
         self.capture_done(Ok(String::new()));
         let pick_rejects = !accepted(self) && dispatch_drop(self, owner, &[one], false)
@@ -8710,7 +9093,112 @@ impl App {
             "async paste: busy={responsive} owner={asked_owner} esc={escaped} stale_rejected={rejected} started={started} completed={completed} replaced={replaced} undo={undo} cleanup={}",
             first_clean && next_clean
         ));
-        responsive && asked_owner && escaped && rejected && first_clean && started && completed && replaced && undo && next_clean
+        responsive && asked_owner && escaped && rejected && first_clean && started && completed
+            && replaced && undo && next_clean && self.exercise_native_launcher_object_paste()
+    }
+
+    fn exercise_native_launcher_object_paste(&mut self) -> bool {
+        use crate::{host_input::ImageFormat, slow_clipboard_fixture};
+        const CF_DIB: u32 = 8;
+        const CF_HDROP: u32 = 15;
+
+        if !self.test || self.view != View::Home || self.busy.is_some()
+            || self.launcher_object.kind() != InputKind::None
+        {
+            return false;
+        }
+        let paste = |app: &mut Self, format, bytes| {
+            // start_data gates clipboard writes and keeps the existing delayed
+            // rendering protocol and owner-only cleanup.
+            let mut fixture = match slow_clipboard_fixture::start_data(format, bytes) {
+                Ok(Some(fixture)) => fixture,
+                result => {
+                    Self::record_smoke(format_args!(
+                        "object paste fixture: format={format} owner_start_error={}",
+                        result.err().unwrap_or("not on hosted CI")
+                    ));
+                    return false;
+                }
+            };
+            let posted = app.wait_paste_owner(&mut fixture) && fixture.owns_clipboard()
+                && unsafe { PostMessageW(app.search, WM_PASTE, 0, 0) != 0 };
+            let started = posted && app.pump_paste_test(800, |app| app.paste_busy);
+            fixture.release();
+            let completed = started && app.pump_paste_test(2200, |app| !app.paste_busy);
+            let rendered = fixture.requested();
+            let still_owned = fixture.owns_clipboard();
+            let cleaned = fixture.finish();
+            Self::record_smoke(format_args!(
+                "object paste receipt: format={format} posted={posted} started={started} completed={completed} rendered={rendered} owned={still_owned} cleanup={cleaned}"
+            ));
+            posted && started && completed && rendered && still_owned && cleaned
+        };
+        let actions = |app: &Self, kind: InputKind, ids: &[&str]| {
+            app.items.len() == ids.len() && ids.iter().all(|id| {
+                app.items.iter().any(|(_, action)| matches!(action, Action::Registered(hit)
+                    if hit.id.as_str() == *id && hit.input_kind == kind
+                        && hit.surface == Surface::Launcher && hit.input.is_empty()))
+            })
+        };
+
+        // Packed 3×2 BI_RGB, one plane, 24-bit pixels padded to 12 bytes per row.
+        let mut dib = vec![0; 64];
+        dib[..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&3i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&2i32.to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&24u16.to_le_bytes());
+        dib[20..24].copy_from_slice(&24u32.to_le_bytes());
+        dib[40..].fill(0x55);
+
+        let paths = [r"C:\QingDock-fixture\资料 一.txt", r"C:\QingDock-fixture\带点目录.png"];
+        let expected_paths = paths.map(PathBuf::from);
+        let mut dropfiles = vec![0; 20];
+        dropfiles[..4].copy_from_slice(&20u32.to_le_bytes()); // pFiles
+        dropfiles[16..20].copy_from_slice(&1u32.to_le_bytes()); // fWide
+        for path in paths {
+            dropfiles.extend(path.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+        }
+        dropfiles.extend([0, 0]);
+
+        let saved_text = get(self.search);
+        let saved_range = self.search_selection();
+        let draft = "原🦊始 查询 ";
+        set(self.search, draft);
+        send(self.search, EM_SETSEL, 1, 3);
+        self.focus();
+        let previous_opens = self.result_reflow_opens.replace(Vec::new());
+        let previous_job = self.next;
+        let image = paste(self, CF_DIB, dib)
+            && self.launcher_object.as_image().is_some_and(|image| {
+                (image.width(), image.height(), image.format()) == (3, 2, ImageFormat::Dib)
+            })
+            && INLINE_THUMBNAIL.with(|stored| stored.borrow().as_ref().is_some_and(|thumb| {
+                (thumb.width, thumb.height) == (3, 2)
+            }))
+            && actions(self, InputKind::Image, &["core/object/image", "core/object/copy-size"]);
+        let files = image && paste(self, CF_HDROP, dropfiles)
+            && self.launcher_object.as_files() == Some(expected_paths.as_slice())
+            && INLINE_THUMBNAIL.with(|stored| stored.borrow().is_none())
+            && actions(self, InputKind::FileList, &[
+                "core/object/files", "core/object/copy-paths", "core/object/copy-names",
+            ]);
+        let escape = files && unsafe { PostMessageW(self.search, WM_KEYDOWN, VK_ESCAPE as usize, 0) != 0 };
+        let restored = escape && self.pump_paste_test(800, |app| app.launcher_object.kind() == InputKind::None)
+            && self.view == View::Home && unsafe { IsWindowVisible(self.h) != 0 && GetFocus() == self.search }
+            && get_units(self.search) == draft.encode_utf16().collect::<Vec<_>>() && self.search_selection() == (1, 3);
+        let no_launch = self.result_reflow_opens.as_ref().is_some_and(Vec::is_empty)
+            && self.next == previous_job && self.busy.is_none()
+            && !self.object_copy_busy && !self.local_reveal_busy;
+        self.result_reflow_opens = previous_opens;
+        self.restore_launcher_draft();
+        set(self.search, &saved_text);
+        send(self.search, EM_SETSEL, saved_range.0 as usize, saved_range.1 as isize);
+        self.rebuild();
+        Self::record_smoke(format_args!(
+            "async object paste: image={image} files={files} escaped={escape} restored={restored} no_launch={no_launch}"
+        ));
+        image && files && restored && no_launch
     }
 
     fn exercise_panel_execution(&mut self) -> bool {
@@ -8742,7 +9230,7 @@ impl App {
             std::fs::copy(exe.join("examples/panel-input-probe.exe"), folder.join("probe.exe")).ok()?;
             let manifest = r#"{
                 "ApiVersion":1,"Id":"example.panel-paste","Name":"Selection fixture","Version":"1",
-                "Actions":[{"Id":"probe","Title":"Object probe","Surfaces":["Selection"],
+                "Actions":[{"Id":"probe","Title":"Object probe","Surfaces":["Launcher","Selection"],
                     "Match":[{"Kind":"Files"}],"Run":{"Kind":"Process","Path":"probe.exe"}}]
             }"#;
             let manifest_path = folder.join("plugin.json");
@@ -8791,7 +9279,8 @@ impl App {
             let payload = received == Some(json!({"ApiVersion":1,"Action":"probe","Surface":"Selection",
                 "Text":"","Input":{"Kind":"FileList","Paths":paths}}));
             Self::record_smoke(format_args!("selection process consent: cancel={cancelled} stale={stale} revoked={revoked} rule_changed={rule_changed} launched={launched} payload={payload}"));
-            Some(cancelled && stale && revoked && rule_changed && launched && payload)
+            let home = self.exercise_launcher_object_consent(&root, &files).unwrap_or(false);
+            Some(cancelled && stale && revoked && rule_changed && launched && payload && home)
         })();
         self.config = config;
         self.exe = exe;
@@ -8799,6 +9288,73 @@ impl App {
         self.switch(View::Home);
         let _ = std::fs::remove_dir_all(root);
         result.unwrap_or(false)
+    }
+
+    // The Home checks use the real authorization boundary and a fake modal result.
+    // The only action dispatched below is the built-in read-only details view.
+    fn exercise_launcher_object_consent(&mut self, root: &Path, input: &HostInput) -> Option<bool> {
+        let replacement = HostInput::files(vec![root.join("另一项.txt")]).ok()?;
+        let hit = self.registry.query_input(Surface::Launcher, input, false).into_iter()
+            .find(|hit| hit.id == "example.panel-paste/probe")?;
+        self.switch(View::Home);
+        self.reveal();
+        let pump = |app: &mut Self| {
+            app.dispatch_native_message(&MSG { hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } });
+        };
+        let restore_fixture = |app: &mut Self| {
+            app.apply_launcher_object(input.clone(), None);
+            pump(app);
+        };
+        restore_fixture(self);
+        let eligible = matches!(self.authorize_launcher_object_action(&hit, input, || true), Ok(true));
+        let cancelled = matches!(self.authorize_launcher_object_action(&hit, input, || false), Ok(false));
+        let replaced = self.authorize_launcher_object_action(&hit, input, || {
+            enqueue(Event::Dropped(Some(replacement.clone())));
+            true
+        }).is_err();
+        pump(self);
+        let replaced = replaced && self.launcher_object == replacement;
+        restore_fixture(self);
+        let cleared = self.authorize_launcher_object_action(&hit, input, || {
+            enqueue(Event::Command(NAV_CLEAR_INPUT, 0));
+            true
+        }).is_err();
+        pump(self);
+        let cleared = cleared && self.launcher_object.kind() == InputKind::None;
+        restore_fixture(self);
+        let wrote_state = Cell::new(false);
+        let disabled = self.authorize_launcher_object_action(&hit, input, || {
+            wrote_state.set(native::save_plugin_state(root, "{}").is_ok());
+            wrote_state.get()
+        }).is_err() && wrote_state.get();
+
+        let click_details = |app: &mut Self| {
+            let Some(row) = app.items.iter().position(|(_, action)|
+                matches!(action, Action::Registered(hit) if matches!(hit.run, Run::ObjectDetails))
+            ) else { return false; };
+            app.select_row(row);
+            let notice = NMITEMACTIVATE {
+                hdr: NMHDR { hwndFrom: app.results.hwnd(), idFrom: RESULTS as usize, code: NM_DBLCLK },
+                iItem: row as i32,
+                ..unsafe { std::mem::zeroed() }
+            };
+            send(app.h, WM_NOTIFY, RESULTS as usize, &notice as *const NMITEMACTIVATE as isize);
+            true
+        };
+        let clicked = click_details(self);
+        self.apply_launcher_object(replacement.clone(), None);
+        pump(self);
+        let stale_click = clicked && self.view == View::Home && self.launcher_object == replacement;
+        let clicked = stale_click && click_details(self);
+        pump(self);
+        let fresh_click = clicked && self.view == View::Log && self.log.contains("另一项.txt");
+        self.switch(View::Home);
+        self.restore_launcher_draft();
+        pump(self);
+        Self::record_smoke(format_args!(
+            "home object authorization: eligible={eligible} cancel={cancelled} replaced={replaced} cleared={cleared} disabled={disabled} stale_click={stale_click} fresh_click={fresh_click}"
+        ));
+        Some(eligible && cancelled && replaced && cleared && disabled && stale_click && fresh_click && self.busy.is_none())
     }
 
     fn exercise_native_object_copy(&mut self) -> bool {
