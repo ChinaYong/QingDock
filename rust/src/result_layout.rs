@@ -578,6 +578,8 @@ mod native {
             return;
         }
         let label = std::slice::from_raw_parts_mut(tip.pszText, tip.cchTextMax as usize);
+        // The notification owns this buffer. Never retain it or show text from a previous item.
+        label[0] = 0;
         item_text(tip.hdr.hwndFrom, tip.iItem as usize, label);
     }
 
@@ -592,8 +594,9 @@ mod native {
         match item.dwDrawStage {
             CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW as LRESULT,
             CDDS_ITEMPREPAINT if send(hwnd, LVM_GETVIEW, 0, 0) == LV_VIEW_TILE as isize => {
-                if let Some(rect) = item_bounds(hwnd, row) {
-                    draw_grouped_item(hwnd, row, item.hdc, rect, palette, selected(hwnd, row));
+                if item_bounds(hwnd, row).is_some_and(|rect| {
+                    draw_grouped_item(hwnd, row, item.hdc, rect, palette, selected(hwnd, row))
+                }) {
                     CDRF_SKIPDEFAULT as LRESULT
                 } else {
                     CDRF_DODEFAULT as LRESULT
@@ -633,16 +636,22 @@ mod native {
         rect: RECT,
         palette: Option<launcher_theme::Palette>,
         selected: bool,
-    ) {
-        let saved = SaveDC(dc);
-        if saved == 0 {
-            return;
-        }
-        IntersectClipRect(dc, rect.left, rect.top, rect.right, rect.bottom);
+    ) -> bool {
         let dpi = GetDpiForWindow(hwnd);
         let px = |n| result_px(n, dpi);
         let mut card = rect;
         InflateRect(&mut card, -px(3), -px(3));
+        if card.left >= card.right || card.top >= card.bottom {
+            return false;
+        }
+        let saved = SaveDC(dc);
+        if saved == 0 {
+            return false;
+        }
+        if IntersectClipRect(dc, rect.left, rect.top, rect.right, rect.bottom) == 0 {
+            RestoreDC(dc, saved);
+            return false;
+        }
         let (background, foreground, outline) = if let Some(p) = palette {
             (
                 if selected { p.selection } else { p.background },
@@ -668,10 +677,6 @@ mod native {
         if selected {
             SetDCBrushColor(dc, outline);
             FrameRect(dc, &card, GetStockObject(DC_BRUSH) as HBRUSH);
-            if windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() == hwnd {
-                InflateRect(&mut card, -1, -1);
-                DrawFocusRect(dc, &card);
-            }
         }
         let images = send(hwnd, LVM_GETIMAGELIST, LVSIL_NORMAL as usize, 0) as HIMAGELIST;
         let mut icon = LVITEMW {
@@ -719,7 +724,12 @@ mod native {
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
         }
+        if selected && windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() == hwnd {
+            InflateRect(&mut card, -1, -1);
+            DrawFocusRect(dc, &card);
+        }
         RestoreDC(dc, saved);
+        true
     }
 
     impl Drop for Results {

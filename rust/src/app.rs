@@ -495,6 +495,11 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         }
         WM_NOTIFY if w == RESULTS as usize && l != 0 => {
             let notice = &*(l as *const NMHDR);
+            if matches!(notice.code, NM_CUSTOMDRAW | LVN_GETINFOTIPW)
+                && (notice.idFrom != RESULTS as usize || notice.hwndFrom.is_null())
+            {
+                return DefWindowProcW(hwnd, msg, w, l);
+            }
             match notice.code {
                 NM_CUSTOMDRAW => {
                     return crate::result_layout::draw_results(&*(l as *const NMLVCUSTOMDRAW))
@@ -916,6 +921,7 @@ struct App {
     output_pending: bool,
     quit: bool,
     test: bool,
+    result_reflow_opens: Option<Vec<(PathBuf, bool)>>,
 }
 
 unsafe fn ctl(parent: HWND, tag: &str, label: &str, style: u32, ex: u32, id: u16) -> HWND {
@@ -1497,6 +1503,7 @@ impl App {
             output_pending: false,
             quit: false,
             test,
+            result_reflow_opens: None,
         };
         if !test {
             s.reload(false);
@@ -2971,6 +2978,13 @@ impl App {
         }
     }
     fn open_app(&mut self, path: PathBuf, admin: bool) -> Res<()> {
+        if self.test {
+            if let Some(opens) = &mut self.result_reflow_opens {
+                // Capture the exact dispatch before shell, MRU, or window effects.
+                opens.push((path, admin));
+                return Ok(());
+            }
+        }
         if admin {
             context::run_admin(&path)?;
         } else {
@@ -6449,7 +6463,8 @@ impl App {
     }
     fn exercise_v03_result_reflow(&mut self) -> bool {
         // Uses ordinary settings save and window geometry on the owned hosted window.
-        if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+        if !self.test
+            || std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
             || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
             || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
         {
@@ -6488,14 +6503,36 @@ impl App {
         }
         let dpi = unsafe { GetDpiForWindow(self.h) }.max(96) as i32;
         let label = "QingDock 窄窗 Mixed 名称 Visual Studio Code · 开发工具名称".repeat(3);
-        for index in 0..24 {
-            self.apps.push(IndexedApp {
-                label: label.clone(),
-                search: SearchKey::new("reflowfixture"),
-                path: root.join(format!("target-{index:02}.lnk")),
+        let fixture_app = |index| IndexedApp {
+            label: label.clone(),
+            search: SearchKey::new("reflowfixture"),
+            path: root.join(format!("target-{index:02}.lnk")),
+        };
+        let target_index = 8;
+        let target_path = fixture_app(target_index).path;
+        let target = Action::App(target_path.clone());
+        self.apps = (0..24).map(fixture_app).collect();
+        let replace_index = |app: &mut Self, apps| {
+            app.bridge
+                .tx
+                .send(Worker::IndexReady(app.index_gen, apps))
+                .ok()?;
+            app.dispatch_native_message(&MSG {
+                hwnd: app.h,
+                message: WORK_MSG,
+                ..unsafe { std::mem::zeroed() }
             });
-        }
-        let target = Action::App(self.apps[8].path.clone());
+            Some(())
+        };
+        let press_enter = |app: &mut Self| {
+            app.dispatch_native_message(&MSG {
+                hwnd: app.search,
+                message: WM_KEYDOWN,
+                wParam: VK_RETURN as usize,
+                lParam: 1,
+                ..unsafe { std::mem::zeroed() }
+            });
+        };
         let pump = |app: &mut Self| {
             app.dispatch_native_message(&MSG {
                 hwnd: app.h,
@@ -6517,6 +6554,7 @@ impl App {
             }
             pump(app);
         };
+        self.result_reflow_opens = Some(Vec::new());
         let observed = (|| -> Option<bool> {
             self.switch(View::Home);
             self.reveal();
@@ -6532,6 +6570,7 @@ impl App {
             let history = self.app_history.json().ok()?;
             let mut passed = true;
             for layout in [ResultLayout::Grouped, ResultLayout::List] {
+                let row = self.selected_row() as usize;
                 self.graphical_settings().ok()?;
                 self.settings_panel
                     .as_ref()?
@@ -6589,14 +6628,45 @@ impl App {
                     && self.exercise_key(VK_UP, self.search, false)
                     && chosen(self);
                 let held_enter = self.exercise_key(VK_RETURN, self.search, true);
-                let quiet =
-                    held_enter && self.busy.is_none() && self.app_history.json().ok()? == history;
-                Self::record_smoke(format_args!("v03 result reflow: layout={layout:?} identity_focus_range={preserved} geometry_hit={within_bounds} full_name={full_name} arrows={navigation} no_launch={quiet}"));
-                passed &= preserved && within_bounds && full_name && navigation && quiet;
+                let quiet = held_enter
+                    && self.result_reflow_opens.as_ref()?.is_empty()
+                    && self.busy.is_none()
+                    && self.app_history.json().ok()? == history;
+                if self.items.len() != 24 || !self.items.iter().all(|(name, action)| {
+                    name == &label && matches!(action, Action::App(_))
+                }) {
+                    return None;
+                }
+                press_enter(self);
+                let fresh_exact = std::mem::take(self.result_reflow_opens.as_mut()?)
+                    == [(target_path.clone(), false)];
+
+                let remaining = (0..24).filter(|&i| i != target_index).map(fixture_app).collect();
+                replace_index(self, remaining)?;
+                let invalidated = self.view == View::Home
+                    && unsafe { GetFocus() == self.search }
+                    && self.selected_row() == -1
+                    && self.items.len() == 23
+                    && get(self.status).contains("原选中项已不在结果中");
+                press_enter(self);
+                let no_stale_dispatch = self.result_reflow_opens.as_ref()?.is_empty()
+                    && self.busy.is_none() && self.app_history.json().ok()? == history;
+                // Restore the same labels in reverse index order for the next save.
+                replace_index(self, (0..24).rev().map(fixture_app).collect())?;
+                let restored = self.items.iter().position(|(_, action)| action.same_target(&target))?;
+                let stayed_unselected = self.selected_row() == -1;
+                let reordered = restored != row;
+                Self::record_smoke(format_args!("v03 result reflow: layout={layout:?} identity_focus_range={preserved} geometry_hit={within_bounds} full_name={full_name} arrows={navigation} no_launch={quiet} fresh_enter_exact={fresh_exact} invalidated={invalidated} stale_enter_zero={no_stale_dispatch} restored_unselected={stayed_unselected} reordered={reordered}"));
+                passed &= preserved && within_bounds && full_name && navigation && quiet
+                    && fresh_exact && invalidated && no_stale_dispatch && stayed_unselected
+                    && (layout == ResultLayout::List || reordered);
+                self.select_row(restored);
+                send(self.search, EM_SETSEL, 2, 6);
                 resize(self, 810 * dpi / 96);
             }
-            Some(passed)
+            Some(passed && self.result_reflow_opens.as_ref()?.is_empty())
         })();
+        self.result_reflow_opens = None;
         self.settings_panel = None;
         self.hotkeys.clear(self.h);
         self.hotkeys = previous_hotkeys;
