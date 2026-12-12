@@ -5661,6 +5661,29 @@ impl App {
             receipt(self, stopped, Ok("late after cancel".into()))?;
             let stopped = self.app_history.json().ok()? == before;
 
+            stage = "interrupted output and reopen";
+            let mut interrupted_output = true;
+            for (cancel, report) in [
+                (false, "指令执行超时。\n\n［未完成的输出］\nsynthetic timeout"),
+                (true, "指令已取消。\n\n［未完成的输出］\nsynthetic cancellation"),
+            ] {
+                let id = start(self, "fresh-command", false, IDOK)??;
+                if cancel {
+                    dispatch(self, WM_COMMAND, CANCEL as usize, self.h);
+                    interrupted_output &= self.busy.as_ref().is_some_and(|job| job.cancel.load(Ordering::Relaxed));
+                    dispatch(self, WM_CLOSE, 0, self.h);
+                    interrupted_output &= unsafe { IsWindowVisible(self.h) == 0 };
+                }
+                receipt(self, id, Err(report.into()))?;
+                edit(self, "fresh-command");
+                dispatch(self, WM_COMMAND, NAV_LOG as usize, self.h);
+                interrupted_output &= self.view == View::Log
+                    && self.export_text() == Some(report)
+                    && get(self.text) == lines(report)
+                    && self.app_history.json().ok()? == before
+                    && !root.join("app-history.json").exists();
+            }
+
             stage = "disable and re-enable";
             let disabled = start(self, "fresh-command", false, IDOK)??;
             self.toggle_plugin(plugins::SHORTCUTS).ok()?;
@@ -5712,9 +5735,9 @@ impl App {
                 && self.app_history.order().action((plugins::SHORTCUTS, &second)).is_none();
 
             Self::record_smoke(format_args!(
-                "shortcut history: untouched={untouched} consent_canceled={canceled} repaired={repaired} wrong_id={wrong_id} failed={failed} canceled_job={stopped} disable_reenable={disabled} duplicate_restore={duplicated} panel_success_rename_reorder={renamed} layouts={layouts} recreated={no_carry}"
+                "shortcut history: untouched={untouched} consent_canceled={canceled} repaired={repaired} wrong_id={wrong_id} failed={failed} canceled_job={stopped} interrupted_output={interrupted_output} disable_reenable={disabled} duplicate_restore={duplicated} panel_success_rename_reorder={renamed} layouts={layouts} recreated={no_carry}"
             ));
-            Some(untouched && canceled && repaired && wrong_id && failed && stopped && disabled
+            Some(untouched && canceled && repaired && wrong_id && failed && stopped && interrupted_output && disabled
                 && duplicated && renamed && layouts && no_carry)
         })();
         if result.is_none() {
