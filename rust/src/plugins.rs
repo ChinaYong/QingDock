@@ -800,7 +800,7 @@ impl Registry {
             entries.push(entry(action, &package.id, root)?);
         }
         let registry = Self { entries, ..Self::default() };
-        Ok(registry.query_pick(input, kinds).contains(hit))
+        Ok(registry.query_with_kinds(hit.surface, input, false, kinds).contains(hit))
     }
 
     pub fn action_supports(&self, id: &str, surface: Surface) -> bool {
@@ -1317,7 +1317,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let manifest = r#"{
             "ApiVersion":1,"Id":"fixture.files","Name":"Files fixture","Version":"1",
-            "Actions":[{"Id":"probe","Title":"Object probe","Surfaces":["Selection"],
+            "Actions":[{"Id":"probe","Title":"Object probe","Surfaces":["Launcher","Selection"],
                 "Match":[{"Kind":"Files"}],"Run":{"Kind":"Process","Path":"probe.exe"}}]
         }"#;
         let path = dir.join("plugin.json");
@@ -1363,6 +1363,8 @@ mod tests {
         assert_ne!(original, widened);
         assert!(!generic_registry.query_pick(&input, &[File]).contains(&original));
         assert!(Registry::external_match_is_current(&generic, &input, &[File], &root).unwrap());
+        let home = generic_registry.query_input(Surface::Launcher, &input, false).pop().unwrap();
+        assert!(Registry::external_match_is_current(&home, &input, &[], &root).unwrap());
         // The actual on-disk V1 manifest matches at the same score, but cannot
         // authorize a candidate that was selected under the test-only rule.
         assert!(!Registry::external_match_is_current(&original, &input, &[File], &root).unwrap());
@@ -1375,6 +1377,7 @@ mod tests {
         std::fs::write(&path, manifest).unwrap();
         std::fs::write(&state, "{}").unwrap();
         assert!(!Registry::external_match_is_current(&generic, &input, &[File], &root).unwrap());
+        assert!(!Registry::external_match_is_current(&home, &input, &[], &root).unwrap());
         std::fs::remove_dir_all(root).unwrap();
     }
 

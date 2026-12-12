@@ -61,7 +61,11 @@ impl Fixture {
         }
     }
 
-    /// True once Windows actually asked this owner to render the Unicode format.
+    pub fn owns_clipboard(&self) -> bool {
+        self.owner.is_some_and(|owner| unsafe { GetClipboardOwner() == owner as HWND })
+    }
+
+    /// True once Windows actually asked this owner to render the fixture format.
     pub fn requested(&mut self) -> bool {
         self.saw_request |= self.asked.try_recv().is_ok();
         self.saw_request
