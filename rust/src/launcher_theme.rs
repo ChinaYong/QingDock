@@ -308,6 +308,16 @@ mod win {
     pub unsafe fn draw_settings_button(
         owner: HWND, item: &DRAWITEMSTRUCT, p: Option<Palette>, primary: bool,
     ) {
+        draw_button(owner, item, p, primary, None);
+    }
+
+    pub unsafe fn draw_help_button(owner: HWND, item: &DRAWITEMSTRUCT) {
+        draw_button(owner, item, palette(), false, Some(b'?' as u16));
+    }
+
+    unsafe fn draw_button(
+        owner: HWND, item: &DRAWITEMSTRUCT, p: Option<Palette>, primary: bool, glyph: Option<u16>,
+    ) {
         let dc = item.hDC;
         let saved = SaveDC(dc);
         if saved == 0 { return; }
@@ -335,7 +345,12 @@ mod win {
         let f = SendMessageW(item.hwndItem, WM_GETFONT, 0, 0);
         if f != 0 { SelectObject(dc, f as _); }
         let mut text = [0u16; 64];
-        let n = GetWindowTextW(item.hwndItem, text.as_mut_ptr(), text.len() as i32);
+        let n = if let Some(glyph) = glyph {
+            text[0] = glyph;
+            1
+        } else {
+            GetWindowTextW(item.hwndItem, text.as_mut_ptr(), text.len() as i32)
+        };
         let mut label = rc;
         InflateRect(&mut label, -px(4), 0);
         SetTextColor(dc, text_color);
