@@ -2060,6 +2060,19 @@ impl Panel {
             && msg(field, EM_GETSEL, 0, 0) == ((3 << 16) | 3)
     }
 
+    pub(crate) fn stage_provider_recall_fixture(&self) {
+        let editor = &self.editor;
+        let providers = Mode::ALL.iter().position(|mode| *mode == Mode::Providers).unwrap();
+        msg(editor.rail, LB_SETCURSEL, providers, 0);
+        msg(editor.h, WM_COMMAND, CAT_RAIL as usize | (ON_SEL as usize) << 16, editor.rail as isize);
+        msg(editor.add, BM_CLICK, 0, 0);
+    }
+
+    pub(crate) fn provider_recall_field_fixture(&self) -> Option<HWND> {
+        let editor = &self.editor;
+        (editor.mode == Mode::Providers && editor.index.is_some()).then_some(editor.texts[2])
+    }
+
     pub(crate) fn stage_sys_shortcut_create_fixture(&self) {
         let editor = &self.editor;
         let commands = Mode::ALL.iter().position(|mode| *mode == Mode::Commands).unwrap();
