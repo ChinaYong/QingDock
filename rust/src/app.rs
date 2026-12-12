@@ -7198,42 +7198,132 @@ impl App {
     }
 
     fn exercise_object_preview_room(&mut self) -> bool {
-        let mut original = RECT::default();
-        if unsafe { GetWindowRect(self.h, &mut original) } == 0 { return false; }
+        use windows_sys::Win32::UI::{
+            Controls::{LV_VIEW_DETAILS, LV_VIEW_ICON, LV_VIEW_TILE},
+            Input::KeyboardAndMouse::IsWindowEnabled,
+        };
+
+        let rect = |hwnd| {
+            let mut bounds = RECT::default();
+            (unsafe { GetWindowRect(hwnd, &mut bounds) } != 0).then_some(bounds)
+        };
+        let Some(original) = rect(self.h) else { return false; };
+        if !self.test { return false; }
         let dpi = unsafe { GetDpiForWindow(self.h) }.max(96) as i32;
-        let resize = |app: &mut Self, width, height| {
-            let moved = unsafe {
-                SetWindowPos(app.h, null_mut(), 0, 0, width, height,
-                    SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER) != 0
-            };
+        let px = |dip| dip * dpi / 96;
+        let mut limits: MINMAXINFO = unsafe { std::mem::zeroed() };
+        send(self.h, WM_GETMINMAXINFO, 0, &mut limits as *mut MINMAXINFO as isize);
+        let minimum_size = (limits.ptMinTrackSize.x, limits.ptMinTrackSize.y);
+        let compact_size = (minimum_size.0, px(260));
+        if minimum_size.0 <= 0 || minimum_size.1 <= compact_size.1 {
+            Self::record_smoke(format_args!(
+                "object preview room: minimum={minimum_size:?} cannot exercise compact={compact_size:?}"
+            ));
+            return false;
+        }
+        let resize = |app: &mut Self, (width, height), constrained| {
+            // Only the owned smoke window skips track-size negotiation. The
+            // production WM_GETMINMAXINFO handler is used for normal resizes.
+            let flags = SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER
+                | if constrained { SWP_NOSENDCHANGING } else { 0 };
+            let moved = unsafe { SetWindowPos(app.h, null_mut(), 0, 0, width, height, flags) != 0 };
             app.dispatch_native_message(&MSG { hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } });
             moved
         };
-        let reachable = |app: &Self| {
-            let mut client = RECT::default();
-            if unsafe { GetClientRect(app.results.hwnd(), &mut client) } == 0 { return false; }
-            app.results.bounds(0).is_some_and(|r| {
-                r.left >= 0 && r.top >= 0 && r.right <= client.right && r.bottom <= client.bottom
-                    && r.right > r.left && r.bottom > r.top
-                    && app.results.hit(POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 }) == Some(0)
-            })
+        let visible = |control| unsafe { IsWindowVisible(control) != 0 };
+        let edges = |r: RECT| (r.left, r.top, r.right, r.bottom);
+        let inside = |inner: RECT, outer: RECT| {
+            inner.left >= outer.left && inner.top >= outer.top
+                && inner.right <= outer.right && inner.bottom <= outer.bottom
+                && inner.right > inner.left && inner.bottom > inner.top
         };
+        let check = |app: &Self, layout, count, phase: &str, requested, moved| {
+            let mut window: WINDOWINFO = unsafe { std::mem::zeroed() };
+            window.cbSize = std::mem::size_of::<WINDOWINFO>() as u32;
+            let measured = unsafe { GetWindowInfo(app.h, &mut window) } != 0;
+            let outer = (window.rcWindow.right - window.rcWindow.left,
+                window.rcWindow.bottom - window.rcWindow.top);
+            let client = (window.rcClient.right - window.rcClient.left,
+                window.rcClient.bottom - window.rcClient.top);
+            let mut results_client = RECT::default();
+            let results_measured = unsafe { GetClientRect(app.results.hwnd(), &mut results_client) } != 0;
+            let row = app.results.bounds(0);
+            let row_fits = results_measured && row.is_some_and(|r| inside(r, results_client));
+            let row_hit = row.and_then(|r| app.results.hit(POINT {
+                x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2,
+            }));
+            let selected = app.results.selected();
+            let native_mode = app.results.native_view();
+            let native_mode_ok = match layout {
+                ResultLayout::List => native_mode == LV_VIEW_DETAILS as isize,
+                ResultLayout::Grouped => native_mode == LV_VIEW_TILE as isize
+                    || native_mode == LV_VIEW_ICON as isize,
+            };
+            let mode_ok = app.view == View::Home && app.settings.result_layout == layout
+                && app.results.mode() == layout && native_mode_ok;
+            let has_actions = count != 0;
+            let min_row = px(if layout == ResultLayout::List { 27 } else { 84 });
+            let row_height = row.map_or(min_row, |r| (r.bottom - r.top).max(min_row));
+            let rows = if count == 1 { 1 } else { 2 };
+            let reserved_rows = row_height * rows;
+            let preview_expected = has_actions
+                && (client.1 - px(128) - px(116)).max(1) >= reserved_rows + px(8);
+            let thumbnail_expected = preview_expected && app.launcher_object.as_image().is_some()
+                && INLINE_THUMBNAIL.with(|stored| stored.borrow().is_some());
+            let thumbnail_visible = visible(app.preview_thumbnail);
+            let preview_visible = (visible(app.preview_heading), visible(app.preview_body), visible(app.preview_open));
+            let preview_bounds = (rect(app.preview_heading), rect(app.preview_body), rect(app.preview_open));
+            let preview_fits = !preview_expected || [preview_bounds.0, preview_bounds.1, preview_bounds.2]
+                .into_iter().all(|bounds| bounds.is_some_and(|r| inside(r, window.rcClient)));
+            let result_bounds = rect(app.results.hwnd());
+            let results_visible = visible(app.results.hwnd());
+            let results_fit = result_bounds.is_some_and(|r| inside(r, window.rcClient));
+            let empty_visible = visible(app.home_empty);
+            let empty_label = get(app.home_empty) == "没有适用于此对象的动作";
+            let results_ok = app.results.count() == count && if has_actions {
+                results_visible && results_fit && !empty_visible && selected == 0 && row_fits && row_hit == Some(0)
+            } else {
+                !results_visible && empty_visible && empty_label && selected < 0
+            };
+            let search = rect(app.search);
+            let clear = rect(app.home_object_clear);
+            let search_visible = visible(app.search);
+            let clear_visible = visible(app.home_object_clear);
+            let clear_enabled = unsafe { IsWindowEnabled(app.home_object_clear) } != 0;
+            let controls_fit = search.zip(clear).is_some_and(|(edit, button)| {
+                inside(edit, window.rcClient) && inside(button, window.rcClient) && button.right <= edit.left
+            });
+            let input_focus = unsafe { GetFocus() == app.search };
+            let foreground = unsafe { GetForegroundWindow() == app.h };
+            let typed = app.launcher_object.kind();
+            let results = result_bounds.map(edges);
+            let recorded_row = row.map(edges);
+            let heading = preview_bounds.0.map(edges);
+            let body = preview_bounds.1.map(edges);
+            let open = preview_bounds.2.map(edges);
+            let thumbnail = rect(app.preview_thumbnail).map(edges);
+            let search_bounds = search.map(edges);
+            let clear_bounds = clear.map(edges);
+            let geometry = edges(results_client);
+            let native_count = app.results.count();
+            let has_preview = app.preview_shown;
+            Self::record_smoke(format_args!(
+                "object preview room: kind={typed:?} layout={layout:?} phase={phase} count={count} native_count={native_count} moved={moved} measured={measured} requested={requested:?} outer={outer:?} client={client:?} results={results:?} results_client={geometry:?} results_measured={results_measured} results_visible={results_visible} results_fit={results_fit} row={recorded_row:?} row_fits={row_fits} row_hit={row_hit:?} selected={selected} native_mode={native_mode} mode_ok={mode_ok} search={search_bounds:?} search_visible={search_visible} clear={clear_bounds:?} clear_visible={clear_visible} clear_enabled={clear_enabled} controls_fit={controls_fit} input_focus={input_focus} foreground={foreground} empty_visible={empty_visible} empty_label={empty_label} has_preview={has_preview} preview_expected={preview_expected} preview_visible={preview_visible:?} preview_fits={preview_fits} heading={heading:?} body={body:?} open={open:?} thumbnail_expected={thumbnail_expected} thumbnail_visible={thumbnail_visible} thumbnail={thumbnail:?}"
+            ));
+            let ok = moved && measured && outer == requested && mode_ok && results_ok
+                && search_visible && clear_visible && clear_enabled && controls_fit && input_focus && foreground
+                && has_preview == has_actions && preview_fits
+                && thumbnail_visible == thumbnail_expected
+                && preview_visible == (preview_expected, preview_expected, preview_expected);
+            (ok, client.1, preview_expected)
+        };
+
         let original_items = self.items.clone();
         let original_mode = self.settings.result_layout;
         let typed = self.launcher_object.kind();
         let mut passed = original_items.len() > 1 && original_items.iter().all(|(_, action)| {
             matches!(action, Action::Registered(hit) if hit.input_kind == typed)
         });
-        let visible = |control| unsafe { IsWindowVisible(control) != 0 };
-        let controls_fit = |app: &Self| unsafe {
-            let mut clear = RECT::default();
-            let mut edit = RECT::default();
-            GetWindowRect(app.home_object_clear, &mut clear) != 0
-                && GetWindowRect(app.search, &mut edit) != 0
-                && visible(app.home_object_clear) && visible(app.search)
-                && clear.right <= edit.left && GetFocus() == app.search
-        };
-        let width = 650 * dpi / 96;
         for layout in [ResultLayout::List, ResultLayout::Grouped] {
             self.settings.result_layout = layout;
             for count in [0, 1, original_items.len()] {
@@ -7242,21 +7332,20 @@ impl App {
                 self.results.reset(self.items.iter().map(|(name, _)| name.as_str()),
                     (count != 0).then_some(0));
                 self.refresh_inline_preview();
-                let minimum = resize(self, width, 460 * dpi / 96)
-                    && (count == 0 || reachable(self) && visible(self.preview_heading));
-                let narrowed = resize(self, width, 260 * dpi / 96);
-                let geometry = if count == 0 {
-                    visible(self.home_empty) && !visible(self.results.hwnd())
-                        && get(self.home_empty) == "没有适用于此对象的动作" && self.results.selected() < 0
-                } else {
-                    self.preview_shown && reachable(self) && self.results.selected() == 0
-                };
-                let compact = narrowed && controls_fit(self) && geometry
-                    && !visible(self.preview_heading) && !visible(self.preview_open);
-                let restored = resize(self, width, 460 * dpi / 96)
-                    && (count == 0 || reachable(self) && visible(self.preview_heading));
+                // Replacing fixture rows can require layout even at the same size.
+                enqueue(Event::Layout);
+                let moved = resize(self, minimum_size, false);
+                let (minimum, full_client, _) = check(self, layout, count, "minimum", minimum_size, moved);
+                let moved = resize(self, compact_size, true);
+                let (narrowed, compact_client, preview_expected) =
+                    check(self, layout, count, "constrained", compact_size, moved);
+                let shrank = compact_client > 0 && compact_client < full_client;
+                let compact = narrowed && shrank && !preview_expected;
+                let moved = resize(self, minimum_size, false);
+                let (restored, restored_client, _) = check(self, layout, count, "restored", minimum_size, moved);
+                let restored = restored && restored_client == full_client;
                 Self::record_smoke(format_args!(
-                    "object preview room: kind={typed:?} layout={layout:?} count={count} minimum={minimum} compact={compact} restored={restored}"
+                    "object preview room verdict: kind={typed:?} layout={layout:?} count={count} minimum={minimum} shrank={shrank} compact={compact} restored={restored}"
                 ));
                 passed &= minimum && compact && restored;
             }
@@ -7266,7 +7355,7 @@ impl App {
         self.update_home_results(false, self.items.is_empty());
         self.results.reset(self.items.iter().map(|(name, _)| name.as_str()), Some(0));
         self.refresh_inline_preview();
-        resize(self, original.right - original.left, original.bottom - original.top) && passed
+        resize(self, (original.right - original.left, original.bottom - original.top), false) && passed
     }
 
     fn exercise_typed_input(&mut self) -> bool {
