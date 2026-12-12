@@ -671,6 +671,12 @@ enum RebuildSelection<'a> {
     First,
     Restore(Option<&'a Action>),
 }
+
+struct HomeLayoutSnapshot {
+    selected: Option<Action>,
+    selected_visible: bool,
+    viewport: Option<(Action, i32)>,
+}
 type Item = (String, Action);
 struct IndexedApp {
     label: String,
@@ -3509,6 +3515,50 @@ impl App {
         else { Err(SETTINGS_FILE_CONFLICT.into()) }
     }
 
+    fn home_layout_snapshot(&self) -> Option<HomeLayoutSnapshot> {
+        if self.items_view != Some(View::Home) {
+            return None;
+        }
+        let selected = usize::try_from(self.results.selected()).ok();
+        let top = self.results.first_visible();
+        Some(HomeLayoutSnapshot {
+            selected: selected
+                .and_then(|row| self.items.get(row))
+                .map(|(_, action)| action.clone()),
+            selected_visible: selected
+                .is_some_and(|row| self.results.visible_bounds(row).is_some()),
+            viewport: self
+                .results
+                .visible_bounds(top)
+                .zip(self.items.get(top))
+                .map(|(rect, (_, action))| (action.clone(), rect.top)),
+        })
+    }
+
+    fn restore_home_layout(&mut self, snapshot: HomeLayoutSnapshot) -> bool {
+        let find = |target: &Action| {
+            self.items
+                .iter()
+                .position(|(_, action)| target.same_target(action))
+        };
+        if let Some((row, top)) = snapshot
+            .viewport
+            .as_ref()
+            .and_then(|(action, top)| find(action).map(|i| (i, *top)))
+        {
+            self.results.restore_viewport(row, top);
+        }
+        let row = snapshot.selected.as_ref().and_then(find);
+        if let Some(row) = row {
+            self.results.select(row, snapshot.selected_visible);
+        } else {
+            self.results.clear_selection();
+        }
+        self.refresh_inline_preview();
+        self.request_visible_icons();
+        snapshot.selected.is_some() && row.is_none()
+    }
+
     fn apply_graphical_settings(&mut self, edit: settings_ui::SettingsDraft) -> Res<()> {
         self.ensure_config_revision()?;
         let mut draft = edit.settings;
@@ -3530,13 +3580,21 @@ impl App {
         })?;
         self.config_revision = Some(ConfigRevision::File(data));
         let refresh_apps = self.settings.local_launch != draft.local_launch;
+        let layout_snapshot = (self.settings.result_layout != draft.result_layout)
+            .then(|| self.home_layout_snapshot())
+            .flatten();
         self.settings = draft;
         self.finish_side_test(SIDE_TEST_CANCELED);
         self.side_test_notice = None;
         self.settings_panel = None;
         self.switch(View::Home);
         self.refresh_configuration(false, refresh_apps);
-        self.status(self.mouse_registration_issue.unwrap_or("配置已保存。"));
+        let removed = layout_snapshot.is_some_and(|snapshot| self.restore_home_layout(snapshot));
+        self.status(if removed {
+            "配置已保存。原选中项已不在结果中，请重新选择。"
+        } else {
+            self.mouse_registration_issue.unwrap_or("配置已保存。")
+        });
         Ok(())
     }
 
@@ -6035,10 +6093,16 @@ impl App {
                 self.switch(View::Home);
                 self.reveal();
                 edit(self, "sys");
-                self.items.first().is_some_and(|(_, item)| is_system(item))
-                    && matches!(self.items.get(1), Some((_, Action::App(path))) if path == &weaker)
+                let ranked = self.items.first().is_some_and(|(_, item)| is_system(item))
+                    && matches!(self.items.get(1), Some((_, Action::App(path))) if path == &weaker);
+                if !ranked { return false; }
+                self.select_row(0);
+                enter(self);
+                self.view == View::Log
+                    && self.app_history.order().action(("", plugins::SYSTEM_RESOURCE)) == Some(0)
             });
 
+            self.switch(View::Home);
             edit(self, "no matching fixture");
             let before = self.app_history.json().ok()?;
             enter(self);
@@ -6383,6 +6447,176 @@ impl App {
         self.rebuild();
         passed
     }
+    fn exercise_v03_result_reflow(&mut self) -> bool {
+        // Uses ordinary settings save and window geometry on the owned hosted window.
+        if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+            || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        {
+            return true;
+        }
+        let root =
+            std::env::temp_dir().join(format!("QingDock-result-reflow-{}", std::process::id()));
+        if std::fs::create_dir(&root).is_err() {
+            return false;
+        }
+        let previous_config = std::mem::replace(&mut self.config, root.join("config.json"));
+        let previous_exe = std::mem::replace(&mut self.exe, root.clone());
+        let previous_revision = self.config_revision.replace(ConfigRevision::Missing);
+        let previous_settings = std::mem::replace(
+            &mut self.settings,
+            Settings {
+                mouse_side_button: "Off".into(),
+                launcher_hotkey: "Ctrl+Alt+F7".into(),
+                selection_hotkey: "Ctrl+Alt+F8".into(),
+                presets: vec![],
+                shortcuts: vec![],
+                ..Settings::default()
+            },
+        );
+        let previous_hotkeys = std::mem::take(&mut self.hotkeys);
+        let previous_apps = std::mem::take(&mut self.apps);
+        let previous_history = std::mem::take(&mut self.app_history);
+        let previous_registry = std::mem::take(&mut self.registry);
+        let previous_pins = std::mem::take(&mut self.pins);
+        let previous_feedback = self.home_feedback.replace(String::new());
+        let previous_mouse = self.mouse_registration_issue.take();
+        let previous_search = get(self.search);
+        let mut window = RECT::default();
+        unsafe {
+            GetWindowRect(self.h, &mut window);
+        }
+        let dpi = unsafe { GetDpiForWindow(self.h) }.max(96) as i32;
+        let label = "QingDock 窄窗 Mixed 名称 Visual Studio Code · 开发工具名称".repeat(3);
+        for index in 0..24 {
+            self.apps.push(IndexedApp {
+                label: label.clone(),
+                search: SearchKey::new("reflowfixture"),
+                path: root.join(format!("target-{index:02}.lnk")),
+            });
+        }
+        let target = Action::App(self.apps[8].path.clone());
+        let pump = |app: &mut Self| {
+            app.dispatch_native_message(&MSG {
+                hwnd: app.h,
+                message: WM_NULL,
+                ..unsafe { std::mem::zeroed() }
+            })
+        };
+        let resize = |app: &mut Self, width| {
+            unsafe {
+                SetWindowPos(
+                    app.h,
+                    null_mut(),
+                    0,
+                    0,
+                    width,
+                    window.bottom - window.top,
+                    SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+            }
+            pump(app);
+        };
+        let observed = (|| -> Option<bool> {
+            self.switch(View::Home);
+            self.reveal();
+            set(self.search, "reflowfixture");
+            pump(self);
+            resize(self, 810 * dpi / 96);
+            let row = self
+                .items
+                .iter()
+                .position(|(_, action)| action.same_target(&target))?;
+            self.select_row(row);
+            send(self.search, EM_SETSEL, 2, 6);
+            let history = self.app_history.json().ok()?;
+            let mut passed = true;
+            for layout in [ResultLayout::Grouped, ResultLayout::List] {
+                self.graphical_settings().ok()?;
+                self.settings_panel
+                    .as_ref()?
+                    .stage_result_layout_fixture(layout);
+                pump(self);
+                resize(self, 650 * dpi / 96);
+
+                let chosen = |app: &Self| {
+                    app.items
+                        .get(app.selected_row() as usize)
+                        .is_some_and(|(_, action)| action.same_target(&target))
+                };
+                let preserved = self.view == View::Home
+                    && self.settings.result_layout == layout
+                    && chosen(self)
+                    && get(self.search) == "reflowfixture"
+                    && self.search_selection() == (2, 6)
+                    && unsafe { GetFocus() == self.search };
+                let bounds = self.results.visible_bounds(row)?;
+                let mut client = RECT::default();
+                unsafe {
+                    GetClientRect(self.results.hwnd(), &mut client);
+                }
+                let point = POINT {
+                    x: (bounds.left + bounds.right) / 2,
+                    y: (bounds.top + bounds.bottom) / 2,
+                };
+                let within_bounds = bounds.left >= 0
+                    && bounds.right <= client.right
+                    && self.results.hit(point) == Some(row);
+                let full_name = {
+                    let mut buffer = [0u16; 512];
+                    let info = NMLVGETINFOTIPW {
+                        hdr: NMHDR {
+                            hwndFrom: self.results.hwnd(),
+                            idFrom: RESULTS as usize,
+                            code: LVN_GETINFOTIPW,
+                        },
+                        iItem: row as i32,
+                        pszText: buffer.as_mut_ptr(),
+                        cchTextMax: buffer.len() as i32,
+                        ..unsafe { std::mem::zeroed() }
+                    };
+                    send(
+                        self.h,
+                        WM_NOTIFY,
+                        RESULTS as usize,
+                        &info as *const NMLVGETINFOTIPW as isize,
+                    );
+                    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+                    String::from_utf16_lossy(&buffer[..len]) == label
+                };
+                let navigation = self.exercise_key(VK_DOWN, self.search, false)
+                    && !chosen(self)
+                    && self.exercise_key(VK_UP, self.search, false)
+                    && chosen(self);
+                let held_enter = self.exercise_key(VK_RETURN, self.search, true);
+                let quiet =
+                    held_enter && self.busy.is_none() && self.app_history.json().ok()? == history;
+                Self::record_smoke(format_args!("v03 result reflow: layout={layout:?} identity_focus_range={preserved} geometry_hit={within_bounds} full_name={full_name} arrows={navigation} no_launch={quiet}"));
+                passed &= preserved && within_bounds && full_name && navigation && quiet;
+                resize(self, 810 * dpi / 96);
+            }
+            Some(passed)
+        })();
+        self.settings_panel = None;
+        self.hotkeys.clear(self.h);
+        self.hotkeys = previous_hotkeys;
+        self.config = previous_config;
+        self.exe = previous_exe;
+        self.config_revision = previous_revision;
+        self.settings = previous_settings;
+        self.apps = previous_apps;
+        self.app_history = previous_history;
+        self.registry = previous_registry;
+        self.pins = previous_pins;
+        self.mouse_registration_issue = previous_mouse;
+        set(self.search, &previous_search);
+        self.switch(View::Home);
+        self.status(&previous_feedback);
+        resize(self, window.right - window.left);
+        let _ = std::fs::remove_dir_all(root);
+        observed.unwrap_or(false)
+    }
+
     fn exercise_home_help(&mut self) -> bool {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_TAB;
         let fixture = |file: &str| IndexedApp {
@@ -9541,6 +9775,7 @@ impl App {
         let navigation = self.exercise_navigation();
         let launcher = self.exercise_launcher();
         let home_help = self.exercise_home_help();
+        let result_reflow = self.exercise_v03_result_reflow();
         let keyboard_app_menu = self.exercise_keyboard_app_menu();
         let action_pins = self.exercise_registered_pins();
         let index_selection = self.exercise_index_selection();
@@ -9600,7 +9835,7 @@ impl App {
         let command = self.exercise_command_workflow().unwrap_or(false);
         Self::record_smoke(format_args!("legacy: ai={ai}, recovery={recovery}, transcript={transcript}, command={command}"));
         let reopen = Self::exercise_reopen_workflow();
-        navigation && launcher && home_help && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && command && reopen
+        navigation && launcher && home_help && result_reflow && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && command && reopen
     }
 }
 impl Drop for App {

@@ -2107,6 +2107,11 @@ impl Panel {
             && get(self.editor.err) == "请选择 .ps1、.exe、.cmd 或 .bat 文件。"
     }
 
+    pub(crate) fn stage_result_layout_fixture(&self, layout: ResultLayout) {
+        select_choice(self.editor.appearance[1], &LAYOUT_CHOICES, &layout);
+        msg(self.editor.save, BM_CLICK, 0, 0);
+    }
+
     pub(crate) fn stage_config_save_fixture(&self) {
         put(self.editor.texts[5], "zh-TW");
         msg(self.editor.save, BM_CLICK, 0, 0);
