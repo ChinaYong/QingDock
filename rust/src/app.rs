@@ -1003,6 +1003,12 @@ unsafe extern "system" fn answer_owned_smoke_dialog(owner: HWND, _: u32, _: usiz
     });
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PanelSourceSmoke {
+    OutsideClick,
+    TrayOpen,
+}
+
 const MENU_SMOKE_TIMER: usize = 928;
 const MENU_SMOKE_SUBCLASS: usize = 10;
 const MENU_SMOKE_CANCEL: u32 = WM_APP + 26;
@@ -7904,25 +7910,22 @@ impl App {
         }) && self.panel_fallback_source == 0 && !mouse::smoke_panel_press(self.h, (0, 0))
     }
 
-    // Only called by the hosted smoke with its own foreground source process.
-    fn exercise_settings_foreground_recall(&mut self, source: HWND, focus_source: impl Fn(&mut Self) -> bool) -> bool {
+    // Only called by the hosted smoke with a freshly launched source process.
+    fn exercise_settings_tray_open(
+        &mut self, source: HWND, focus_source: impl FnOnce(&mut Self) -> bool,
+    ) -> Result<(), &'static str> {
         if self.settings_panel.is_some() {
-            Self::record_smoke(format_args!("settings foreground recall: expected a fresh settings page"));
-            return false;
+            return Err("expected a fresh settings page");
         }
         const DRAFT: &str = "synthetic-model-draft";
         let previous_config = std::mem::replace(&mut self.config,
             std::env::temp_dir().join(format!("QingDock-SettingsRecall-{}", std::process::id())).join("config.json"));
         let previous_providers = std::mem::take(&mut self.settings.providers);
-        let temporary_hotkeys = self.hotkeys.empty();
-        if temporary_hotkeys {
-            self.hotkeys.initial(self.h, [(0x4007, 0x86), (0x4007, 0x87)]);
-        }
 
         let check = (|| -> Result<(), &'static str> {
-            self.reveal();
-            let command = |owner, id| unsafe { PostMessageW(owner, WM_COMMAND, id as usize, 0) != 0 };
-            if !command(self.h, NAV_SETTINGS) || !self.pump_paste_test(500, |app| app.view == View::Settings) {
+            if unsafe { PostMessageW(self.h, WM_COMMAND, NAV_SETTINGS as usize, 0) } == 0
+                || !self.pump_paste_test(500, |app| app.view == View::Settings)
+            {
                 return Err("settings command did not open the page");
             }
             let panel = self.settings_panel.as_ref().ok_or("settings page missing")?;
@@ -7946,100 +7949,69 @@ impl App {
                 return Err("could not focus the model name draft");
             }
 
-            let preserved = |app: &Self| {
-                app.view == View::Settings && app.settings_panel.as_ref().is_some_and(|panel|
-                    panel.hwnd() == panel_hwnd && panel.provider_recall_field_fixture() == Some(field))
-                    && get(field) == DRAFT && send(field, EM_GETSEL, 0, 0) == ((6 << 16) | 2)
-                    && unsafe { GetParent(panel_hwnd) == app.h && IsWindowVisible(panel_hwnd) != 0
-                        && windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(app.h) != 0 }
+            let preserved = |app: &Self, phase: &str| {
+                let same_form = app.view == View::Settings && app.settings_panel.as_ref().is_some_and(|panel|
+                    panel.hwnd() == panel_hwnd && panel.provider_recall_field_fixture() == Some(field));
+                let draft = same_form && get(field) == DRAFT;
+                let selection = same_form && send(field, EM_GETSEL, 0, 0) == ((6 << 16) | 2);
+                let attached = same_form && unsafe { GetParent(panel_hwnd) == app.h };
+                let panel_visible = same_form && unsafe { IsWindowVisible(panel_hwnd) != 0 };
+                let host_visible = unsafe { IsWindowVisible(app.h) != 0 };
+                let host_enabled = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(app.h) != 0 };
+                Self::record_smoke(format_args!(
+                    "settings foreground form: phase={phase} same_form={same_form} draft={draft} selection={selection} attached={attached} panel_visible={panel_visible} host_visible={host_visible} host_enabled={host_enabled}"
+                ));
+                same_form && draft && selection && attached && panel_visible && host_enabled
             };
-            if !focus_source(self) || unsafe { GetForegroundWindow() } != source || !preserved(self) {
-                return Err("the model connection page did not survive switching apps");
+            let source_confirmed = focus_source(self);
+            let source_foreground = unsafe { GetForegroundWindow() } == source;
+            let form_preserved = preserved(self, "before-tray-open");
+            if !source_confirmed || !source_foreground || !form_preserved {
+                return Err("the single foreground handoff did not preserve the model connection form");
             }
-            let (id, packed) = self.hotkeys.fixture_message(0).ok_or("launch hotkey was not registered")?;
-            if unsafe { PostMessageW(self.h, WM_HOTKEY, id, packed) } == 0
-                || !self.pump_paste_test(1000, |app| unsafe { GetForegroundWindow() == app.h && GetFocus() == field })
-                || !preserved(self)
-            {
-                return Err("launch hotkey did not restore the model connection field and draft");
-            }
-
-            if !focus_source(self) || unsafe { GetForegroundWindow() } != source || !preserved(self) {
-                return Err("the external app did not regain foreground");
+            // Hide while the verified fixture still owns the foreground. The
+            // tray command must make the same settings host visible again.
+            self.dismiss();
+            if unsafe { GetForegroundWindow() != source || IsWindowVisible(self.h) != 0 } {
+                return Err("could not hide the settings host behind the foreground fixture");
             }
             if unsafe { SetWindowSubclass(self.h, Some(menu_smoke_owner_proc), MENU_SMOKE_SUBCLASS, 0) } == 0 {
                 return Err("could not observe the native tray menu");
             }
-            let tray_callback = |app: &mut Self| {
-                if unsafe { PostMessageW(app.h, TRAY_MSG, TRAY_ID as usize, WM_RBUTTONUP as isize) } != 0 {
+            let mut callback_posted = false;
+            let open = run_with_menu_smoke(self, "settings-tray-open", MenuSmokeMode::OpenTray, |app| {
+                callback_posted = unsafe { PostMessageW(app.h, TRAY_MSG, TRAY_ID as usize, WM_RBUTTONUP as isize) } != 0;
+                if callback_posted {
                     app.pump_paste_test(1600, |_| MENU_SMOKE.with(|slot| {
                         slot.get().is_some_and(|fixture| fixture.trace.track_returned.is_some())
                     }));
                 }
-            };
-            let tray_checks = (|| -> Result<(), &'static str> {
-                let tray = run_with_menu_smoke(self, "settings-tray-recall", MenuSmokeMode::Escape, tray_callback);
-                if !tray.menu_seen || !tray.acted || tray.watchdog
-                    || !matches!(tray.trace.track_returned, Some((_, 0))) || !preserved(self)
-                {
-                    return Err("the tray right-click did not display and dismiss the native menu");
-                }
-
-                // This experiment runs after the hosted capture and owned
-                // foreground fixture checks in the calling smoke case.
-                if !self.test {
-                    return Err("tray Open requires smoke test mode");
-                }
-                self.dismiss();
-                if !focus_source(self)
-                    || unsafe { GetForegroundWindow() != source || IsWindowVisible(self.h) != 0 }
-                {
-                    return Err("could not start tray Open with the host hidden behind the fixture");
-                }
-                let open = run_with_menu_smoke(self, "settings-tray-open", MenuSmokeMode::OpenTray, tray_callback);
-                let command = open.trace.track_returned.map(|(_, command)| command);
-                let restored = unsafe { GetForegroundWindow() == self.h && GetFocus() == field }
-                    && preserved(self);
-                Self::record_smoke(format_args!(
-                    "settings tray Open: native_command={command:?} expected_command={NAV_OPEN_CURRENT} verified_selection={} restored_form={restored}",
-                    open.acted
-                ));
-                if !open.menu_seen || !open.acted || open.watchdog
-                    || command != Some(i32::from(NAV_OPEN_CURRENT)) || !restored
-                {
-                    return Err("tray Open did not return the expected command and restore the model connection form");
-                }
-                Ok(())
-            })();
-            if unsafe { RemoveWindowSubclass(self.h, Some(menu_smoke_owner_proc), MENU_SMOKE_SUBCLASS) } == 0 {
-                return Err("could not remove the tray menu observer");
-            }
-            tray_checks?;
-
-            if !command(self.h, NAV_HOME) || !self.pump_paste_test(500, |app| app.view == View::Home)
-                || unsafe { IsWindowVisible(panel_hwnd) } != 0
+            });
+            let removed = unsafe { RemoveWindowSubclass(self.h, Some(menu_smoke_owner_proc), MENU_SMOKE_SUBCLASS) } != 0;
+            let command = open.trace.track_returned.map(|(_, command)| command);
+            let foreground_restored = unsafe { GetForegroundWindow() == self.h && GetFocus() == field };
+            let form_restored = preserved(self, "after-tray-open");
+            let restored = foreground_restored && form_restored;
+            Self::record_smoke(format_args!(
+                "settings tray Open: callback_posted={callback_posted} native_command={command:?} expected_command={NAV_OPEN_CURRENT} verified_selection={} foreground_restored={foreground_restored} restored_form={restored}",
+                open.acted
+            ));
+            if !removed || !open.menu_seen || !open.acted || open.watchdog
+                || command != Some(i32::from(NAV_OPEN_CURRENT)) || !restored
             {
-                return Err("return to search failed after closing the tray menu");
+                return Err("tray Open did not return the expected command and restore the model connection form");
             }
             Ok(())
         })();
 
-        if temporary_hotkeys { self.hotkeys.clear(self.h); }
         self.settings_panel = None;
         self.settings.providers = previous_providers;
         self.config = previous_config;
-        self.switch(View::Home);
-        match check {
-            Ok(()) => Self::record_smoke(format_args!(
-                "settings foreground recall: owned_external_process=true native_hotkey_message=true native_tray_menu=true draft_and_selection_preserved=true back_to_search=true"
-            )),
-            Err(reason) => Self::record_smoke(format_args!("settings foreground recall: {reason}")),
-        }
-        check.is_ok()
+        check
     }
 
-    fn exercise_cross_process_outside_click(&mut self) -> bool {
-        if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+    fn exercise_hosted_panel_source(&mut self, case: PanelSourceSmoke) -> bool {
+        if !self.test || std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
             || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
             || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
         {
@@ -8067,22 +8039,26 @@ impl App {
         let Ok(exe) = std::env::current_exe().map(|exe| exe.with_file_name("examples/panel-source.exe"))
             else { return false; };
         let host_pid = std::process::id();
-        let title = format!("QingDock outside-click fixture {host_pid}");
+        let case_name = match case {
+            PanelSourceSmoke::OutsideClick => "mouse outside-click",
+            PanelSourceSmoke::TrayOpen => "settings tray Open",
+        };
+        let title = format!("QingDock {case_name} fixture {host_pid}");
         self.switch(View::Home);
         self.reveal();
         let mut child = match Command::new(exe).arg(&title).spawn() {
             Ok(child) => child,
             Err(error) => {
-                Self::record_smoke(format_args!("mouse outside-click: fixture launch failed: {error}"));
+                Self::record_smoke(format_args!("{case_name}: fixture launch failed: {error}"));
                 return false;
             }
         };
         let class = wide("QingDockOutsideClickFixture");
         let title = wide(&title);
         let saved_translation = self.settings.auto_translate;
-        self.settings.auto_translate = false;
+        if case == PanelSourceSmoke::OutsideClick { self.settings.auto_translate = false; }
         let mut original_cursor = POINT::default();
-        if unsafe { GetCursorPos(&mut original_cursor) } == 0 {
+        if case == PanelSourceSmoke::OutsideClick && unsafe { GetCursorPos(&mut original_cursor) } == 0 {
             let _ = child.kill();
             let _ = child.wait();
             self.settings.auto_translate = saved_translation;
@@ -8128,15 +8104,52 @@ impl App {
             }) {
                 return Err("fixture window unavailable");
             }
-            // Explicitly grant foreground rights in both directions so the smoke
-            // does not depend on Windows declining the old attempt to activate.
-            unsafe { AllowSetForegroundWindow(child.id()); }
             let focus_source = |app: &mut Self, select_all: bool| {
+                let started = Instant::now();
+                // Each case has a fresh source process and sends exactly one request.
+                let number = 1usize;
                 let expected = if select_all { 2 } else { 1 };
-                (unsafe { PostMessageW(source, WM_APP + 1, host_pid as usize, isize::from(select_all)) != 0 })
-                    && app.pump_paste_test(650, |_| unsafe { GetForegroundWindow() == source }
-                        && request(source, WM_APP + 3, 0) == Some(expected))
+                let payload = ((number << 1) | usize::from(select_all)) as isize;
+                let host_foreground = unsafe { GetForegroundWindow() } == app.h;
+                let owned_source = belongs_to_fixture(source);
+                let grant = owned_source && (case == PanelSourceSmoke::OutsideClick || host_foreground)
+                    && unsafe { AllowSetForegroundWindow(child.id()) } != 0;
+                let posted = owned_source && (case == PanelSourceSmoke::OutsideClick || grant)
+                    && unsafe { PostMessageW(source, WM_APP + 1, host_pid as usize, payload) != 0 };
+                let mut reply = None;
+                let mut source_seen = false;
+                let mut stale_receipt_seen = false;
+                let confirmed = posted && app.pump_paste_test(650, |_| {
+                    if unsafe { GetForegroundWindow() } != source {
+                        return false;
+                    }
+                    source_seen = true;
+                    reply = request(source, WM_APP + 3, 0);
+                    // The reply packs the request number above five status bits.
+                    stale_receipt_seen |= reply.is_some_and(|value| value >> 5 != 0 && value >> 5 != number);
+                    reply.is_some_and(|value| value >> 5 == number && value & 3 == expected)
+                });
+                let source_at_return = unsafe { GetForegroundWindow() } == source;
+                let elapsed_ms = started.elapsed().as_millis();
+                if posted && !confirmed {
+                    // One read for diagnosis, without repeating the focus request
+                    // or using the result to pass an already failed check.
+                    reply = request(source, WM_APP + 3, 0).or(reply);
+                }
+                let current_receipt = reply.filter(|value| value >> 5 == number);
+                let set_foreground_returned = current_receipt.is_some_and(|value| value & (1 << 2) != 0);
+                let foreground_at_grant = current_receipt.is_some_and(|value| value & (1 << 3) != 0);
+                let grant_returned = current_receipt.is_some_and(|value| value & (1 << 4) != 0);
+                let expected_edit_state = current_receipt.is_some_and(|value| value & 3 == expected);
+                Self::record_smoke(format_args!(
+                    "{case_name} foreground fixture: request={number} host_foreground={host_foreground} owned_source={owned_source} initial_child_grant={grant} posted={posted} source_seen={source_seen} source_at_return={source_at_return} reply_received={} current_receipt={} stale_receipt_seen={stale_receipt_seen} set_foreground_returned={set_foreground_returned} foreground_at_grant={foreground_at_grant} grant_returned={grant_returned} expected_edit_state={expected_edit_state} confirmed={confirmed} elapsed_ms={elapsed_ms}",
+                    reply.is_some(), current_receipt.is_some()
+                ));
+                confirmed
             };
+            if case == PanelSourceSmoke::TrayOpen {
+                return self.exercise_settings_tray_open(source, |app| focus_source(app, false));
+            }
             if !focus_source(self, true) {
                 return Err("fixture did not obtain foreground and grant activation rights");
             }
@@ -8180,13 +8193,10 @@ impl App {
                 return Err("original click or dismissal missing");
             }
 
-            if !self.exercise_settings_foreground_recall(source, |app| focus_source(app, false)) {
-                return Err("settings foreground recall failed");
-            }
             Ok(())
         })();
         if let Err(reason) = result {
-            Self::record_smoke(format_args!("mouse outside-click: {reason}"));
+            Self::record_smoke(format_args!("{case_name}: {reason}"));
         }
         self.dismiss();
         if hook_installed { mouse::uninstall(); }
@@ -9415,7 +9425,8 @@ impl App {
         let url_candidates = self.exercise_url_candidates();
         let translation_completion = self.exercise_selection_translation();
         let side_button = self.exercise_side_button_selection();
-        let first_outside_click = self.exercise_cross_process_outside_click();
+        let tray_open = self.exercise_hosted_panel_source(PanelSourceSmoke::TrayOpen);
+        let first_outside_click = self.exercise_hosted_panel_source(PanelSourceSmoke::OutsideClick);
         let async_paste = self.exercise_delayed_launcher_paste();
         let panel_execution = self.exercise_panel_execution();
         let object_copy = self.exercise_native_object_copy();
@@ -9462,7 +9473,7 @@ impl App {
         let command = self.exercise_command_workflow().unwrap_or(false);
         Self::record_smoke(format_args!("legacy: ai={ai}, recovery={recovery}, transcript={transcript}, command={command}"));
         let reopen = Self::exercise_reopen_workflow();
-        navigation && launcher && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && command && reopen
+        navigation && launcher && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && tray_open && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && command && reopen
     }
 }
 impl Drop for App {

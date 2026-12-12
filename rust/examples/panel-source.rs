@@ -17,7 +17,7 @@ fn main() {
     thread_local! {
         static CLICKS: Cell<u16> = const { Cell::new(0) };
         static DEACTIVATIONS: Cell<u16> = const { Cell::new(0) };
-        static FOCUS_GRANTED: Cell<bool> = const { Cell::new(false) };
+        static FOCUS_RECEIPT: Cell<usize> = const { Cell::new(0) };
     }
 
     fn wide(text: &str) -> Vec<u16> {
@@ -34,11 +34,19 @@ fn main() {
                 return 0;
             }
             n if n == WM_APP + 1 => {
-                SetForegroundWindow(h);
+                // LPARAM carries the request number above the select-all bit.
+                let number = (l as usize) >> 1;
+                let foreground_returned = SetForegroundWindow(h) != 0;
                 let edit = GetDlgItem(h, EDIT);
                 SetFocus(edit);
-                SendMessageW(edit, EM_SETSEL, 0, if l == 0 { 0 } else { -1 });
-                FOCUS_GRANTED.set(GetForegroundWindow() == h && AllowSetForegroundWindow(w as u32) != 0);
+                SendMessageW(edit, EM_SETSEL, 0, if l & 1 == 0 { 0 } else { -1 });
+                let foreground_at_grant = GetForegroundWindow() == h;
+                let granted = foreground_at_grant && AllowSetForegroundWindow(w as u32) != 0;
+                // Low bits 0–1 remain available for the live edit-state reply.
+                FOCUS_RECEIPT.set((number << 5)
+                    | (usize::from(foreground_returned) << 2)
+                    | (usize::from(foreground_at_grant) << 3)
+                    | (usize::from(granted) << 4));
                 return 0;
             }
             n if n == WM_APP + 2 => {
@@ -46,10 +54,12 @@ fn main() {
             }
             n if n == WM_APP + 3 => {
                 let edit = GetDlgItem(h, EDIT);
-                if !FOCUS_GRANTED.get() || GetForegroundWindow() != h || GetFocus() != edit {
-                    return 0;
+                let receipt = FOCUS_RECEIPT.get();
+                if receipt & (1 << 4) == 0 || GetForegroundWindow() != h || GetFocus() != edit {
+                    return receipt as LRESULT;
                 }
-                return if SendMessageW(edit, EM_GETSEL, 0, 0) == 0 { 1 } else { 2 };
+                let live_state = if SendMessageW(edit, EM_GETSEL, 0, 0) == 0 { 1 } else { 2 };
+                return (receipt | live_state) as LRESULT;
             }
             WM_TIMER => {
                 DestroyWindow(h);
