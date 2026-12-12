@@ -97,14 +97,47 @@ fn icon_priority(visible: &[usize], count: usize) -> Vec<usize> {
         .collect()
 }
 
+fn report_width(width: i32, scrollbar: i32, dpi: u32) -> i32 {
+    (width - scrollbar - result_px(4, dpi)).max(1)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GroupedSize {
+    columns: i32,
+    width: i32,
+    height: i32,
+}
+
+fn grouped_size(width: i32, scrollbar: i32, dpi: u32) -> GroupedSize {
+    let available = report_width(width, scrollbar, dpi);
+    let columns = (available / result_px(100, dpi)).clamp(1, 6);
+    GroupedSize {
+        columns,
+        width: (available / columns - result_px(2, dpi)).max(1),
+        height: result_px(84, dpi),
+    }
+}
+
+fn result_px(dip: i32, dpi: u32) -> i32 {
+    dip * dpi.max(96) as i32 / 96
+}
+
 #[cfg(windows)]
 mod native {
-    use super::{icon_priority, page_row, page_tile, tile_neighbor, ResultLayout, TileDirection, TileRect};
+    use super::{
+        grouped_size, icon_priority, page_row, page_tile, report_width, result_px, tile_neighbor,
+        GroupedSize, ResultLayout, TileDirection, TileRect,
+    };
     use crate::{launcher_theme, native::wide};
     use std::{cell::Cell, ptr::{null, null_mut}};
     use windows_sys::Win32::{
-        Foundation::{HWND, POINT, RECT, SIZE},
-        UI::{Controls::*, HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
+        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE},
+        Graphics::Gdi::*,
+        UI::{
+            Controls::*,
+            HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
+            WindowsAndMessaging::*,
+        },
     };
 
     #[derive(Clone, Copy)]
@@ -118,6 +151,8 @@ mod native {
         images: HIMAGELIST,
         mode: Cell<ResultLayout>,
         dpi: u32,
+        icon_side: i32,
+        tile_size: Option<GroupedSize>,
         count: usize,
         placeholder: i32,
         copied_icons: Vec<Cell<Option<IconSlot>>>,
@@ -139,23 +174,40 @@ mod native {
                 null(),
             );
             if !h.is_null() {
-                send(h, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT) as isize);
+                send(
+                    h,
+                    LVM_SETEXTENDEDLISTVIEWSTYLE,
+                    0,
+                    (LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT | LVS_EX_INFOTIP) as isize,
+                );
                 let mut column: LVCOLUMNW = std::mem::zeroed();
                 column.mask = LVCF_WIDTH;
                 column.cx = 120;
                 send(h, LVM_INSERTCOLUMNW, 0, &column as *const _ as isize);
             }
-            Self { h, images: 0, mode: Cell::new(ResultLayout::List), dpi: 0, count: 0, placeholder: I_IMAGENONE, copied_icons: Vec::new() }
+            Self {
+                h,
+                images: 0,
+                mode: Cell::new(ResultLayout::List),
+                dpi: 0,
+                icon_side: 0,
+                tile_size: None,
+                count: 0,
+                placeholder: I_IMAGENONE,
+                copied_icons: Vec::new(),
+            }
         }
 
         pub fn hwnd(&self) -> HWND { self.h }
 
+        pub fn mode(&self) -> ResultLayout { self.mode.get() }
+
         pub fn layout(&mut self, width: i32, mode: ResultLayout) -> bool {
             let dpi = unsafe { GetDpiForWindow(self.h).max(96) };
-            let px = |n: i32| n * dpi as i32 / 96;
+            let px = |n: i32| result_px(n, dpi);
             let mode_changed = self.mode.get() != mode;
-            if dpi != self.dpi {
-                let side = px(28);
+            let side = px(if mode == ResultLayout::List { 26 } else { 36 });
+            if dpi != self.dpi || side != self.icon_side {
                 let images = unsafe { ImageList_Create(side, side, ILC_COLOR32 | ILC_MASK, 0, 16) };
                 if images != 0 {
                     send(self.h, LVM_SETIMAGELIST, LVSIL_SMALL as usize, images as isize);
@@ -163,6 +215,7 @@ mod native {
                     if self.images != 0 { unsafe { ImageList_Destroy(self.images); } }
                     self.images = images;
                     self.dpi = dpi;
+                    self.icon_side = side;
                     self.placeholder = self.make_placeholder();
                     for (index, copied) in self.copied_icons.iter().enumerate() {
                         copied.set(None);
@@ -180,8 +233,7 @@ mod native {
                         let s = GetWindowLongW(self.h, GWL_STYLE);
                         SetWindowLongW(self.h, GWL_STYLE, (s & !(LVS_TYPEMASK as i32)) | LVS_ICON as i32);
                     }
-                    let spacing = ((px(64) as u32) << 16) | px(152) as u32;
-                    send(self.h, LVM_SETICONSPACING, 0, spacing as isize);
+                    // Spacing is configured below for both native grouped views.
                 } else if installed != 1 && mode == ResultLayout::List {
                     unsafe {
                         let s = GetWindowLongW(self.h, GWL_STYLE);
@@ -189,21 +241,39 @@ mod native {
                     }
                 }
             }
+            let scrollbar = unsafe { GetSystemMetricsForDpi(SM_CXVSCROLL, dpi) }.max(0);
+            let mut rebuild_rows = mode_changed;
             if mode == ResultLayout::Grouped {
-                let tile = LVTILEVIEWINFO {
-                    cbSize: std::mem::size_of::<LVTILEVIEWINFO>() as u32,
-                    dwMask: LVTVIM_TILESIZE,
-                    dwFlags: LVTVIF_FIXEDSIZE,
-                    sizeTile: SIZE { cx: px(152).min((width - px(8)).max(1)), cy: px(56) },
-                    ..unsafe { std::mem::zeroed() }
-                };
-                send(self.h, LVM_SETTILEVIEWINFO, 0, &tile as *const _ as isize);
+                let size = grouped_size(width, scrollbar, dpi);
+                if mode_changed || self.tile_size != Some(size) {
+                    rebuild_rows |= self.tile_size.is_some_and(|old| old.columns != size.columns);
+                    let GroupedSize { width, height, .. } = size;
+                    let tile = LVTILEVIEWINFO {
+                        cbSize: std::mem::size_of::<LVTILEVIEWINFO>() as u32,
+                        dwMask: LVTVIM_TILESIZE,
+                        dwFlags: LVTVIF_FIXEDSIZE,
+                        sizeTile: SIZE {
+                            cx: width,
+                            cy: height,
+                        },
+                        ..unsafe { std::mem::zeroed() }
+                    };
+                    send(self.h, LVM_SETTILEVIEWINFO, 0, &tile as *const _ as isize);
+                    if self.native_view() != LV_VIEW_TILE as isize {
+                        let spacing = (height.min(u16::MAX as i32) as u32) << 16
+                            | width.min(u16::MAX as i32) as u32;
+                        send(self.h, LVM_SETICONSPACING, 0, spacing as isize);
+                    }
+                    self.tile_size = Some(size);
+                }
             } else {
-                // Reserve the native scrollbar gutter; adding/removing the thumb does not
-                // change the column width or introduce a horizontal scroll range.
-                send(self.h, LVM_SETCOLUMNWIDTH, 0, (width - px(24)).max(1) as isize);
+                // Keep the column inside the client area when the vertical thumb appears.
+                let width = report_width(width, scrollbar, dpi) as isize;
+                if send(self.h, LVM_GETCOLUMNWIDTH, 0, 0) != width {
+                    send(self.h, LVM_SETCOLUMNWIDTH, 0, width);
+                }
             }
-            mode_changed
+            rebuild_rows
         }
 
         pub fn colors(&self) {
@@ -329,7 +399,7 @@ mod native {
             send(self.h, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize)
         }
 
-        fn clear_selection(&self) {
+        pub fn clear_selection(&self) {
             let row = LVITEMW { stateMask: LVIS_SELECTED | LVIS_FOCUSED, ..unsafe { std::mem::zeroed() } };
             send(self.h, LVM_SETITEMSTATE, usize::MAX, &row as *const _ as isize);
         }
@@ -404,8 +474,7 @@ mod native {
         }
 
         pub fn bounds(&self, i: usize) -> Option<RECT> {
-            let mut r = RECT { left: LVIR_BOUNDS as i32, top: 0, right: 0, bottom: 0 };
-            (send(self.h, LVM_GETITEMRECT, i, &mut r as *mut RECT as isize) != 0).then_some(r)
+            item_bounds(self.h, i)
         }
 
         /// The bottom of a short, unscrolled set of native rows or tiles.
@@ -482,6 +551,177 @@ mod native {
         pub fn native_view(&self) -> isize { send(self.h, LVM_GETVIEW, 0, 0) }
     }
 
+    fn item_bounds(hwnd: HWND, row: usize) -> Option<RECT> {
+        let mut rect = RECT {
+            left: LVIR_BOUNDS as i32,
+            ..RECT::default()
+        };
+        (send(hwnd, LVM_GETITEMRECT, row, &mut rect as *mut RECT as LPARAM) != 0).then_some(rect)
+    }
+
+    unsafe fn item_text(hwnd: HWND, row: usize, label: &mut [u16]) -> i32 {
+        let item = LVITEMW {
+            pszText: label.as_mut_ptr(),
+            cchTextMax: label.len() as i32,
+            ..std::mem::zeroed()
+        };
+        send(
+            hwnd,
+            LVM_GETITEMTEXTW,
+            row,
+            &item as *const LVITEMW as LPARAM,
+        ) as i32
+    }
+
+    pub unsafe fn label_tip(tip: &NMLVGETINFOTIPW) {
+        if tip.iItem < 0 || tip.pszText.is_null() || tip.cchTextMax <= 0 {
+            return;
+        }
+        let label = std::slice::from_raw_parts_mut(tip.pszText, tip.cchTextMax as usize);
+        item_text(tip.hdr.hwndFrom, tip.iItem as usize, label);
+    }
+
+    pub unsafe fn draw_results(draw: &NMLVCUSTOMDRAW) -> LRESULT {
+        let item = &draw.nmcd;
+        let hwnd = item.hdr.hwndFrom;
+        let row = item.dwItemSpec;
+        let selected = |hwnd, row| {
+            send(hwnd, LVM_GETITEMSTATE, row, LVIS_SELECTED as isize) & LVIS_SELECTED as isize != 0
+        };
+        let palette = launcher_theme::palette();
+        match item.dwDrawStage {
+            CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW as LRESULT,
+            CDDS_ITEMPREPAINT if send(hwnd, LVM_GETVIEW, 0, 0) == LV_VIEW_TILE as isize => {
+                if let Some(rect) = item_bounds(hwnd, row) {
+                    draw_grouped_item(hwnd, row, item.hdc, rect, palette, selected(hwnd, row));
+                    CDRF_SKIPDEFAULT as LRESULT
+                } else {
+                    CDRF_DODEFAULT as LRESULT
+                }
+            }
+            CDDS_ITEMPREPAINT if palette.is_some() && selected(hwnd, row) => {
+                CDRF_NOTIFYPOSTPAINT as LRESULT
+            }
+            CDDS_ITEMPOSTPAINT => {
+                if let Some((p, rect)) = palette.zip(item_bounds(hwnd, row)) {
+                    let mid = (rect.top + rect.bottom) / 2;
+                    let px = |n| result_px(n, GetDpiForWindow(hwnd));
+                    let rail = RECT {
+                        left: rect.left,
+                        right: rect.left + px(2),
+                        top: mid - px(8),
+                        bottom: mid + px(8),
+                    };
+                    let saved = SaveDC(item.hdc);
+                    if saved != 0 {
+                        launcher_theme::fill(item.hdc, &rail, p.accent);
+                        RestoreDC(item.hdc, saved);
+                    }
+                }
+                CDRF_DODEFAULT as LRESULT
+            }
+            _ => CDRF_DODEFAULT as LRESULT,
+        }
+    }
+
+    // Common Controls owns each tile's bounds, selection, hit testing and scroll.
+    // Draw only the visible cell, with its icon above an ellipsized native label.
+    unsafe fn draw_grouped_item(
+        hwnd: HWND,
+        row: usize,
+        dc: HDC,
+        rect: RECT,
+        palette: Option<launcher_theme::Palette>,
+        selected: bool,
+    ) {
+        let saved = SaveDC(dc);
+        if saved == 0 {
+            return;
+        }
+        IntersectClipRect(dc, rect.left, rect.top, rect.right, rect.bottom);
+        let dpi = GetDpiForWindow(hwnd);
+        let px = |n| result_px(n, dpi);
+        let mut card = rect;
+        InflateRect(&mut card, -px(3), -px(3));
+        let (background, foreground, outline) = if let Some(p) = palette {
+            (
+                if selected { p.selection } else { p.background },
+                p.text,
+                p.accent,
+            )
+        } else {
+            (
+                GetSysColor(if selected {
+                    COLOR_HIGHLIGHT
+                } else {
+                    COLOR_WINDOW
+                }),
+                GetSysColor(if selected {
+                    COLOR_HIGHLIGHTTEXT
+                } else {
+                    COLOR_WINDOWTEXT
+                }),
+                GetSysColor(COLOR_HIGHLIGHTTEXT),
+            )
+        };
+        launcher_theme::fill(dc, &card, background);
+        if selected {
+            SetDCBrushColor(dc, outline);
+            FrameRect(dc, &card, GetStockObject(DC_BRUSH) as HBRUSH);
+            if windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() == hwnd {
+                InflateRect(&mut card, -1, -1);
+                DrawFocusRect(dc, &card);
+            }
+        }
+        let images = send(hwnd, LVM_GETIMAGELIST, LVSIL_NORMAL as usize, 0) as HIMAGELIST;
+        let mut icon = LVITEMW {
+            mask: LVIF_IMAGE,
+            iItem: row as i32,
+            ..std::mem::zeroed()
+        };
+        let mut icon_width = 0;
+        let mut icon_height = 0;
+        if images != 0
+            && ImageList_GetIconSize(images, &mut icon_width, &mut icon_height) != 0
+            && send(hwnd, LVM_GETITEMW, 0, &mut icon as *mut LVITEMW as LPARAM) != 0
+            && icon.iImage >= 0
+        {
+            let x = rect.left + (rect.right - rect.left - icon_width) / 2;
+            ImageList_Draw(
+                images,
+                icon.iImage,
+                dc,
+                x,
+                rect.top + px(12),
+                ILD_TRANSPARENT,
+            );
+        }
+        let mut label = [0u16; 1024];
+        let length = item_text(hwnd, row, &mut label);
+        let font = send(hwnd, WM_GETFONT, 0, 0);
+        if font != 0 {
+            SelectObject(dc, font as _);
+        }
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, foreground);
+        let mut text = RECT {
+            left: card.left + px(3),
+            right: card.right - px(3),
+            top: rect.top + px(12) + icon_height + px(5),
+            bottom: card.bottom - px(4),
+        };
+        if length > 0 && text.right > text.left && text.bottom > text.top {
+            DrawTextW(
+                dc,
+                label.as_ptr(),
+                length,
+                &mut text,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+        }
+        RestoreDC(dc, saved);
+    }
+
     impl Drop for Results {
         fn drop(&mut self) {
             if self.images != 0 {
@@ -492,14 +732,37 @@ mod native {
 }
 
 #[cfg(windows)]
-pub use native::Results;
+pub use native::{draw_results, label_tip, Results};
 
 #[cfg(test)]
 mod tests {
-    use super::{icon_priority, page_row, page_tile, tile_neighbor, TileDirection::*, TileRect};
+    use super::{
+        grouped_size, icon_priority, page_row, page_tile, report_width, result_px, tile_neighbor,
+        TileDirection::*, TileRect,
+    };
 
     fn tile(x: i32, y: i32) -> TileRect {
         TileRect { left: x, top: y, right: x + 140, bottom: y + 50 }
+    }
+
+    #[test]
+    fn widths_keep_native_scrollbar_clear_at_minimum_and_prototype_sizes() {
+        for dpi in [96, 120, 144, 192] {
+            let px = |dip| result_px(dip, dpi);
+            let scrollbar = px(17);
+            for (client, columns) in [(618, 5), (632, 6), (900, 6)] {
+                let width = px(client);
+                let content = report_width(width, scrollbar, dpi);
+                let layout = grouped_size(width, scrollbar, dpi);
+                let (cell, height) = (layout.width, layout.height);
+                assert_eq!(layout.columns, columns);
+                assert!(content + scrollbar < width);
+                assert!(columns * cell <= content && (columns + 1) * cell > width);
+                assert!(cell >= px(96));
+                assert!(height - px(12 + 36 + 5 + 7) >= px(20));
+            }
+            assert_eq!(grouped_size(1, scrollbar, dpi).width, 1);
+        }
     }
 
     #[test]

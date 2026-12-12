@@ -63,7 +63,10 @@ use windows_sys::Win32::{
             DRAWITEMSTRUCT, EM_GETFIRSTVISIBLELINE, EM_GETSEL, EM_LIMITTEXT, EM_LINESCROLL,
             EM_SCROLLCARET, EM_SETSEL, EM_REPLACESEL, INITCOMMONCONTROLSEX, ICC_WIN95_CLASSES, InitCommonControlsEx,
             TTTOOLINFOW, TTF_IDISHWND, TTF_SUBCLASS, TTF_TRACK, TTF_TRANSPARENT, TTM_ACTIVATE,
-            TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE, TTM_TRACKPOSITION, TTS_ALWAYSTIP, NMHDR, NMITEMACTIVATE, NM_DBLCLK, NM_RCLICK, LVN_ENDSCROLL, LVN_ITEMCHANGED, NMLISTVIEW, LVIF_STATE, LVIS_SELECTED,
+            TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE, TTM_TRACKPOSITION, TTS_ALWAYSTIP,
+            NMHDR, NMITEMACTIVATE, NM_CUSTOMDRAW, NM_DBLCLK, NM_RCLICK, LVN_ENDSCROLL,
+            LVN_GETINFOTIPW, LVN_ITEMCHANGED, NMLISTVIEW, NMLVCUSTOMDRAW, NMLVGETINFOTIPW,
+            LVIF_STATE, LVIS_SELECTED,
         },
         HiDpi::{
             GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -493,6 +496,13 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         WM_NOTIFY if w == RESULTS as usize && l != 0 => {
             let notice = &*(l as *const NMHDR);
             match notice.code {
+                NM_CUSTOMDRAW => {
+                    return crate::result_layout::draw_results(&*(l as *const NMLVCUSTOMDRAW))
+                }
+                LVN_GETINFOTIPW => {
+                    crate::result_layout::label_tip(&*(l as *const NMLVGETINFOTIPW));
+                    return 0;
+                }
                 NM_DBLCLK if (*(l as *const NMITEMACTIVATE)).iItem >= 0 => {
                     Event::Command(RESULTS, LBN_DBLCLK_CODE)
                 }
@@ -1338,7 +1348,6 @@ impl App {
                 (more, "打开设置；右键打开轻坞菜单"),
                 (home_help, "方向键选择 · Enter 打开 · Ctrl+V 粘贴 · 右键更多 · 窗外收起"),
                 (list, "Enter 执行；右键查看可用操作"),
-                (results.hwnd(), "Enter 执行；右键查看可用操作"),
                 (buttons[5], "固定或取消固定到超级面板；F2 也可切换"),
             ] {
                 let mut text = wide(label);
@@ -1683,7 +1692,8 @@ impl App {
     fn layout(&mut self) {
         unsafe {
             let d = GetDpiForWindow(self.h).max(96);
-            if d != self.dpi {
+            let dpi_changed = d != self.dpi;
+            if dpi_changed {
                 let font = CreateFontW(
                     -(15 * d as i32 / 96),
                     0,
@@ -1747,16 +1757,33 @@ impl App {
                 let mut current: RECT = std::mem::zeroed();
                 GetWindowRect(results_hwnd, &mut current);
                 let width_changed = current.right - current.left != width;
+                let mode = self.settings.result_layout;
+                let reflow = dpi_changed
+                    || self.results.mode() != mode
+                    || (mode == ResultLayout::Grouped && width_changed);
+                let selected = usize::try_from(self.results.selected()).ok();
+                let anchor = reflow
+                    .then(|| self.results.first_visible())
+                    .and_then(|row| {
+                        self.results
+                            .visible_bounds(row)
+                            .map(|bounds| (row, bounds.top))
+                    });
+                let keep_selected_visible = reflow
+                    && selected.is_some_and(|row| self.results.visible_bounds(row).is_some());
                 // Tiles must be measured at the new width after a resize or DPI change.
                 if width_changed {
                     MoveWindow(results_hwnd, gutter, results_top, width, max_results_height, 0);
                 }
-                let selected = self.results.selected();
                 if self.results.layout(width, self.settings.result_layout) {
-                    // Common Controls retains old item positions on a populated view
-                    // switch. Reinsert once after tile geometry is set; never on wheel.
-                    self.results.reset(self.items.iter().map(|(label, _)| label.as_str()),
-                        usize::try_from(selected).ok());
+                    // The native view can retain old positions when its column
+                    // count or mode changes. Reinsert the same ranked candidates,
+                    // then restore the viewport after positioning.
+                    self.results.reset_with_reveal(
+                        self.items.iter().map(|(label, _)| label.as_str()),
+                        selected,
+                        false,
+                    );
                 }
                 let results_height = if self.preview_shown {
                     self.results.short_content_bottom()
@@ -1766,6 +1793,14 @@ impl App {
                     max_results_height
                 };
                 MoveWindow(results_hwnd, gutter, results_top, width, results_height, 1);
+                if let Some((row, top)) = anchor {
+                    self.results.restore_viewport(row, top);
+                }
+                if keep_selected_visible {
+                    if let Some(row) = selected {
+                        self.results.reveal_row(row);
+                    }
+                }
                 if self.preview_shown {
                     let top = results_top + results_height + px(7);
                     MoveWindow(self.preview_heading, gutter + px(2), top + px(6), width - px(108), px(23), 1);
@@ -1778,6 +1813,9 @@ impl App {
                         MoveWindow(self.preview_thumbnail, gutter + width - thumbnail + px(4), top + px(33),
                             thumbnail - px(4), px(77), 1);
                     }
+                }
+                if reflow {
+                    self.request_visible_icons();
                 }
                 self.refresh_result_icons(false);
                 MoveWindow(self.status, gutter + px(2), h - px(28), width, px(22), 1);
