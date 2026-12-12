@@ -8295,7 +8295,7 @@ impl App {
     // Called only by the hosted scroll fixture after revealing Home normally.
     fn exercise_edit_focused_wheel(&mut self, layout: ResultLayout) -> bool {
         use windows_sys::Win32::UI::{
-            Controls::{EM_UNDO, LVM_GETITEMRECT, LVIR_BOUNDS},
+            Controls::{EM_CANUNDO, EM_EMPTYUNDOBUFFER, EM_UNDO, LVM_GETITEMRECT, LVIR_BOUNDS},
             Input::KeyboardAndMouse::{
                 SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
                 KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_PACKET,
@@ -8374,6 +8374,9 @@ impl App {
         let original = get(edit);
         let end = original.encode_utf16().count();
         send(edit, EM_SETSEL, end, end as isize);
+        // List and Grouped reuse the same native edit. Give each synthetic
+        // draft its own undo history without touching keyboard focus.
+        send(edit, EM_EMPTYUNDOBUFFER, 0, 0);
         let keys = [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP].map(|flags| INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 { ki: KEYBDINPUT {
@@ -8382,8 +8385,16 @@ impl App {
         });
         let typed = inject(self, &keys, WM_KEYDOWN).is_some_and(|(target, _)| target == edit)
             && get(edit) == format!("{original}Z") && owns_focus();
-        let undone = typed && send(edit, EM_UNDO, 0, 0) != 0 && get(edit) == original && owns_focus();
-        self.pump_paste_test(100, |app| app.items.len() == 80);
+        let can_undo = typed && send(edit, EM_CANUNDO, 0, 0) != 0;
+        let undo_text = can_undo && send(edit, EM_UNDO, 0, 0) != 0 && get(edit) == original;
+        let undo_focus = owns_focus();
+        let undone = undo_text && undo_focus && self.pump_paste_test(100, |app| app.items.len() == 80);
+        if !undone && get(edit) != original {
+            // Clean up the fixture even on failure so the existing scrollbar
+            // acceptance still runs against its independent 80-item setup.
+            set(edit, &original);
+            self.pump_paste_test(100, |app| app.items.len() == 80);
+        }
         if unsafe { GetForegroundWindow() } == owner {
             unsafe { SetCursorPos(cursor.x, cursor.y); }
         }
@@ -8396,7 +8407,7 @@ impl App {
             None => "unobserved",
         };
         Self::record_smoke(format_args!(
-            "edit-focused wheel: layout={layout:?} routing={routing:?} outside={} outside_unchanged={outside_unchanged} over={} moved={moved} reverse={} reversed={reversed} selection_kept={selection_kept} typed={typed} undone={undone}",
+            "edit-focused wheel: layout={layout:?} routing={routing:?} outside={} outside_unchanged={outside_unchanged} over={} moved={moved} reverse={} reversed={reversed} selection_kept={selection_kept} typed={typed} can_undo={can_undo} undo_text={undo_text} undo_focus={undo_focus} undone={undone}",
             target(outside), target(over), target(reverse)
         ));
         outside.is_some() && outside_unchanged && over.is_some() && moved
