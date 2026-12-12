@@ -2457,7 +2457,7 @@ impl App {
                 set(self.edit, &lines(&self.conv.draft));
                 set(self.text, &lines(&self.conv.text));
                 set(self.buttons[0], "发送 / 追问");
-                set(self.buttons[1], "复制最近回答");
+                self.update_answer_copy_action();
                 set(self.buttons[4], "会话");
             }
             View::Quick => {
@@ -2499,6 +2499,11 @@ impl App {
             }
             View::Settings => {}
         }
+        if matches!(view, View::Quick | View::Answer)
+            && !self.busy.as_ref().is_some_and(|job| job.kind == Job::Assistant)
+        {
+            set(self.status, self.conv.incomplete_reason().unwrap_or(""));
+        }
         self.layout();
     }
     // Coalesce streaming chunks. Replacing the Win32 edit buffer for every token
@@ -2524,6 +2529,31 @@ impl App {
             self.update_output();
         }
     }
+    fn output_first_char(&self) -> Option<usize> {
+        use windows_sys::Win32::UI::Controls::EM_LINEINDEX;
+        let first = send(self.text, EM_GETFIRSTVISIBLELINE, 0, 0);
+        usize::try_from(send(self.text, EM_LINEINDEX, first as usize, 0)).ok()
+    }
+
+    fn expand_quick_answer(&mut self) {
+        use windows_sys::Win32::UI::Controls::EM_LINEFROMCHAR;
+        // Quick is the tail of the transcript. Map the visible UTF-16 offset
+        // through the same CRLF conversion used by the native edit control.
+        let quick = self.conv.quick_display();
+        let anchor = self.output_first_char().and_then(|offset| {
+            self.conv.text.strip_suffix(quick.as_ref())
+                .map(|prefix| lines(prefix).encode_utf16().count() + offset)
+        });
+        self.switch(View::Answer);
+        if let Some(anchor) = anchor {
+            let target = send(self.text, EM_LINEFROMCHAR, anchor, 0);
+            let current = send(self.text, EM_GETFIRSTVISIBLELINE, 0, 0);
+            if target >= 0 && target != current {
+                send(self.text, EM_LINESCROLL, 0, target - current);
+            }
+        }
+    }
+
     fn quick_copy_text(&self, dismiss: bool) -> Result<&str, &'static str> {
         if self.busy.is_some() {
             return Err("回答还在生成，可先阅读或复制选中的文字。");
@@ -2536,6 +2566,19 @@ impl App {
         }
         Ok(&self.conv.last)
     }
+    fn update_answer_copy_action(&self) {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+        let (label, enabled) = if !self.conv.incomplete() {
+            ("复制最近回答", true)
+        } else if self.conv.last.trim().is_empty() {
+            ("无正文可复制", false)
+        } else {
+            ("复制部分", true)
+        };
+        set(self.buttons[1], label);
+        unsafe { EnableWindow(self.buttons[1], i32::from(enabled)); }
+    }
+
     fn update_quick_action(&self) {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
         set(self.buttons[0], if self.conv.incomplete() { "编辑后重试" } else { "完整对话" });
@@ -4188,6 +4231,7 @@ impl App {
         ));
         self.conv.begin_answer();
         if self.view == View::Quick { self.update_quick_action(); }
+        if self.view == View::Answer { self.update_answer_copy_action(); }
         self.conv.draft.clear();
         set(self.edit, "");
         self.refresh_output(true);
@@ -4513,7 +4557,7 @@ impl App {
         }
         self.paste_target = None;
         if self.view == View::Quick {
-            self.switch(View::Answer);
+            self.expand_quick_answer();
             return Ok(());
         }
         if self.view == View::Answer {
@@ -4907,6 +4951,17 @@ impl App {
                         }
                         continue;
                     }
+                    // Cancel can arrive after the worker queued Done but before
+                    // this UI dispatch accepts it. Keep only the received chunks.
+                    let v = if j.kind == Job::Assistant && j.cancel.load(Ordering::Relaxed) {
+                        Err(if self.conv.last.trim().is_empty() {
+                            "已取消，未收到回答正文。".into()
+                        } else {
+                            "已取消，已保留收到的正文。".into()
+                        })
+                    } else {
+                        v
+                    };
                     match v {
                         Ok(s) => {
                             if j.kind == Job::Assistant {
@@ -4920,7 +4975,7 @@ impl App {
                         }
                         Err(e) => {
                             if j.kind == Job::Assistant {
-                                self.conv.mark_incomplete();
+                                self.conv.mark_incomplete(e.clone());
                                 // On the conversation page the live editor owns its draft.
                                 // When elsewhere, switching away already saved the text.
                                 if self.view == View::Answer { self.remember(); }
@@ -4951,6 +5006,9 @@ impl App {
                         }
                     }
                     if self.view == View::Quick { self.update_quick_action(); }
+                    if self.view == View::Answer && j.kind == Job::Assistant {
+                        self.update_answer_copy_action();
+                    }
                 }
             }
         }
@@ -4972,9 +5030,16 @@ impl App {
             return Err("没有内容可复制。".into());
         }
         native::copy(self.h, &lines(text))?;
-        self.status(if self.view == View::Quick && self.conv.incomplete() {
-            "已复制收到的部分；回答未完成。"
-        } else { "已复制。" });
+        let reason = if matches!(self.view, View::Quick | View::Answer) {
+            self.conv.incomplete_reason()
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            self.status(&format!("已复制收到的部分。{reason}"));
+        } else {
+            self.status("已复制。");
+        }
         Ok(())
     }
     fn export_text(&self) -> Option<&str> {
@@ -5286,6 +5351,7 @@ impl App {
                     self.switch(View::Home);
                     self.reveal();
                 }
+                (NAV_ANSWER, 0) if self.view == View::Quick => self.expand_quick_answer(),
                 (NAV_ANSWER, 0) if self.focus_for_pick_action() => self.switch(View::Answer),
                 (NAV_LOG, 0) if self.focus_for_pick_action() => self.switch(View::Log),
                 (NAV_TRANSLATION, 0) if self.view != View::Pick
@@ -5757,7 +5823,24 @@ impl App {
         ok
     }
     fn exercise_ai_workflow(&mut self) -> bool {
-        let Ok((provider, worker)) = smoke::loopback() else {
+        let root = std::env::temp_dir().join(format!("QingDock-QuickAnswer-{}", std::process::id()));
+        if std::fs::create_dir(&root).is_err() { return false; }
+        let config = std::mem::replace(&mut self.config, root.join("config.json"));
+        let ok = self.exercise_quick_answer(Surface::Launcher, &root)
+            && self.exercise_quick_answer(Surface::Selection, &root);
+        self.config = config;
+        let _ = std::fs::remove_dir_all(root);
+        ok
+    }
+
+    fn exercise_quick_answer(&mut self, surface: Surface, root: &Path) -> bool {
+        let question = match surface {
+            Surface::Launcher => smoke::QUESTION,
+            Surface::Selection => "这是从原窗口选中的合成文字。",
+        };
+        let mut answer: String = (0..96).map(|i| format!("回复第 {i:02} 行 🦊\n")).collect();
+        answer.push_str("最后一行要能检查。");
+        let Ok((provider, worker)) = smoke::loopback(question, &answer) else {
             Self::record_smoke(format_args!("AI fixture: loopback_bind=false"));
             return false;
         };
@@ -5770,17 +5853,30 @@ impl App {
             .unwrap();
         preset.provider = Some(provider.id.clone());
         preset.quick_reply = true;
+        self.settings.providers.retain(|p| p.id != provider.id);
         self.settings.providers.push(provider);
         self.settings.presets.retain(|p| p.keyword != "rw");
-        self.settings.presets.push(preset);
-        let root = std::env::temp_dir().join("QingDock-CI-Empty");
-        self.registry = Registry::load(&self.settings, &root, &root);
-        self.conv = Conversation::default();
+        self.settings.presets.push(preset.clone());
+        self.registry = Registry::load(&self.settings, root, root);
+        self.conv.clear_for(preset);
+        self.conv.text = (0..70).map(|i| format!("旧对话第 {i:02} 行 🦊\n")).collect();
         self.recent = Recent::default();
         self.switch(View::Home);
         self.reveal();
         set(self.search, &format!("rw {}", smoke::QUESTION));
         self.rebuild();
+        let target = if surface == Surface::Selection {
+            self.capture_done(Ok(question.into()));
+            self.list
+        } else {
+            self.search
+        };
+        let row = self.items.iter().position(|(_, action)| {
+            matches!(action, Action::Registered(hit)
+                if hit.surface == surface && matches!(&hit.run, Run::Preset(p) if p.keyword == "rw"))
+        });
+        let Some(row) = row else { return false; };
+        self.select_row(row);
         let permit = INPUT_EPOCH.with(|epoch|
             epoch.automatic_translation(true, "A synthetic stale translation.", "zh-CN"));
         let Some(permit) = permit else { return false; };
@@ -5792,17 +5888,17 @@ impl App {
             .send(Worker::Chunk(legacy_id, "陈旧译文".into()));
         self.bridge
             .send(Worker::Done(legacy_id, Ok("过时工作".into())));
-        let started = self.exercise_key(VK_RETURN, self.search, false);
+        let started = self.exercise_key(VK_RETURN, target, false);
         let cancelled = legacy_stop.load(Ordering::Relaxed);
         let quick = self.view == View::Quick;
         let first_done = started && cancelled && quick && self.pump_test_reply();
-        let reply = first_done && self.conv.last == smoke::FIRST;
-        let quick_text = reply && get(self.text).replace("\r\n", "\n") == smoke::FIRST;
-        let complete_copy = self.quick_copy_text(true) == Ok(smoke::FIRST)
+        let reply = first_done && self.conv.last == answer;
+        let quick_text = reply && get(self.text) == lines(&answer);
+        let complete_copy = self.quick_copy_text(true) == Ok(answer.as_str())
             && get(self.buttons[1]) == "复制全文" && get(self.buttons[4]) == "复制并收起"
             && unsafe { IsWindowVisible(self.buttons[4]) != 0 };
         Self::record_smoke(format_args!(
-            "AI fixture first: key={started} stale_cancelled={cancelled} quick={quick} completed={first_done} reply={reply} displayed={quick_text}"
+            "AI fixture first: surface={surface:?} key={started} stale_cancelled={cancelled} quick={quick} completed={first_done} reply={reply} displayed={quick_text}"
         ));
         if !quick_text || !complete_copy {
             let client = smoke::client_trace(&get(self.status));
@@ -5811,18 +5907,49 @@ impl App {
                 client.stage, client.os_error, server.stage, server.state, server.os_error));
             return false;
         }
-        // Opening the full conversation is local; the fixture expects a new
-        // request only when we deliberately send the follow-up.
+        // Write and read the synthetic reply only on the isolated hosted clipboard.
+        let clipboard_copy = if std::env::var_os("QINGDOCK_CI_CAPTURE").is_some()
+            && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+            && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted")
+        {
+            let before = host_clipboard::launcher_clipboard_sequence();
+            send(self.buttons[1], BM_CLICK, 0, 0);
+            self.dispatch_native_message(&MSG { hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } });
+            let current = host_clipboard::launcher_clipboard_sequence();
+            Some(current != before && matches!(host_clipboard::read_launcher_clipboard(current, true),
+                Some(LauncherClipboard::Text(units)) if units == lines(&answer).encode_utf16().collect::<Vec<_>>()))
+        } else {
+            None
+        };
+        let visible_line = |app: &Self| -> Option<String> {
+            let units = get_units(app.text);
+            let line = units.get(app.output_first_char()?..)?
+                .split(|u| *u == 13 || *u == 10).next()?;
+            Some(String::from_utf16_lossy(line))
+        };
+        let end = unsafe { GetWindowTextLengthW(self.text) }.max(0) as usize;
+        send(self.text, EM_SETSEL, end, end as isize);
+        send(self.text, EM_SCROLLCARET, 0, 0);
+        let tail = self.output_at_bottom();
+        let first = send(self.text, EM_GETFIRSTVISIBLELINE, 0, 0);
+        send(self.text, EM_LINESCROLL, 0, 16 - first);
+        let reading = visible_line(self).as_deref() == Some("回复第 16 行 🦊");
+
+        let requests = self.next;
         let repeated = self.exercise_key(VK_RETURN, self.text, true) && self.view == View::Quick;
         let opened = repeated && self.exercise_key(VK_RETURN, self.text, false) && self.view == View::Answer;
-        let full = opened && get(self.text).contains("最后一行要能检查。");
-        Self::record_smoke(format_args!("AI fixture expanded: repeat_ignored={repeated} opened={opened} full={full}"));
-        if !full { return false; }
+        let same_position = opened && visible_line(self).as_deref() == Some("回复第 16 行 🦊");
+        let full = opened && get(self.text).ends_with(lines(&answer).as_str())
+            && self.next == requests && self.busy.is_none() && unsafe { GetFocus() == self.edit };
+        Self::record_smoke(format_args!(
+            "AI fixture expanded: surface={surface:?} clipboard={clipboard_copy:?} tail={tail} reading={reading} repeat_ignored={repeated} opened={opened} same_position={same_position} full={full}"
+        ));
+        if !(clipboard_copy.unwrap_or(true) && tail && reading && same_position && full) { return false; }
         set(self.edit, smoke::CONTINUED);
         let sent = self.send_ai();
         let follow_up = sent.is_ok();
         let finished = follow_up && self.pump_test_reply();
-        let continued = finished && self.conv.last == smoke::SECOND;
+        let continued = finished && self.conv.last == smoke::SECOND && self.next == requests + 1;
         let status = sent.err().unwrap_or_else(|| get(self.status));
         let client = smoke::client_trace(&status);
         let server = worker.finish(continued);
@@ -5839,25 +5966,65 @@ impl App {
         let prompt = "合成测试提问";
         let partial = "已收到的部分正文";
         let fail = "合成中断";
+        let prior_question = "上一次已完成的提问";
+        let prior_answer = "上一次已完成的回答";
+        self.conv.received(prior_question.into(), prior_answer.into());
+        self.conv.text = format!("输入：{prior_question}\n回答：{prior_answer}\n\n输入：{prompt}\n回答：\n");
+        self.conv.last = prior_answer.into();
         self.switch(View::Quick);
-        let Ok((quick_id, _)) = self.begin(Job::Assistant, prompt.into(), None) else { return false; };
-        self.bridge.send(Worker::Chunk(quick_id, partial.into()));
-        self.workers();
+        let Ok((quick_id, stop)) = self.begin(Job::Assistant, prompt.into(), None) else { return false; };
+        self.conv.begin_answer();
+        self.refresh_output(true);
+        let hwnd = self.h;
+        let wake = |message| MSG { hwnd, message, ..unsafe { std::mem::zeroed() } };
+        if self.bridge.tx.send(Worker::Chunk(quick_id, partial.into())).is_err() { return false; }
+        self.dispatch_native_message(&wake(WORK_MSG));
         let generating = get(self.buttons[1]) == "回答生成中"
             && self.event(Event::Command(COPY, 0)).is_err()
             && self.event(Event::Command(SESSION, 0)).is_err()
             && unsafe { IsWindowVisible(self.buttons[4]) == 0 };
-        self.bridge.send(Worker::Done(quick_id, Err(fail.into())));
-        self.workers();
+        // Queue a successful receipt, then deliver the user's cancel command
+        // before delivering the worker wake to the actual message dispatcher.
+        if self.bridge.tx.send(Worker::Done(quick_id, Ok(partial.into()))).is_err() { return false; }
+        send(self.buttons[3], BM_CLICK, 0, 0);
+        self.dispatch_native_message(&wake(WM_NULL));
+        let cancel_seen = stop.load(Ordering::Relaxed) && get(self.status).contains("正在取消");
+        self.dispatch_native_message(&wake(WORK_MSG));
+        let cancelled = cancel_seen && self.conv.incomplete() && get(self.status).contains("已取消");
         let partial_copy = get(self.buttons[1]) == "复制已收到内容"
             && self.quick_copy_text(false) == Ok(partial)
             && self.event(Event::Command(SESSION, 0)).is_err()
             && unsafe { IsWindowVisible(self.h) != 0 && IsWindowVisible(self.buttons[4]) == 0 };
         let partial_visible = get(self.text).contains(partial) && get(self.text).contains("未完成")
             && get(self.buttons[0]) == "编辑后重试" && self.conv.last == partial;
-        let manual = self.event(Event::Command(DO, 0)).is_ok() && self.view == View::Answer
-            && get(self.edit) == prompt && self.busy.is_none() && get(self.text).contains("未完成")
-            && !self.conv.request("新问题").iter().any(|turn| turn.content == prompt || turn.content == partial);
+        let clipboard_copy = if cancelled && partial_copy && std::env::var_os("QINGDOCK_CI_CAPTURE").is_some()
+            && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+            && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted")
+        {
+            let before = host_clipboard::launcher_clipboard_sequence();
+            send(self.buttons[1], BM_CLICK, 0, 0);
+            self.dispatch_native_message(&wake(WM_NULL));
+            let current = host_clipboard::launcher_clipboard_sequence();
+            Some(current != before && get(self.status).contains("已复制收到的部分")
+                && get(self.status).contains("已取消")
+                && matches!(host_clipboard::read_launcher_clipboard(current, true),
+                    Some(LauncherClipboard::Text(units)) if units == partial.encode_utf16().collect::<Vec<_>>()))
+        } else {
+            None
+        };
+        self.switch(View::Home);
+        self.status("另一个页面的提示。");
+        self.switch(View::Quick);
+        let reopened_reason = get(self.status).contains("已取消") && get(self.text).contains(partial);
+        let manual = self.exercise_key(VK_RETURN, self.text, false) && self.view == View::Answer
+            && get(self.edit) == prompt && self.busy.is_none() && self.next == quick_id
+            && unsafe { GetFocus() == self.edit }
+            && get(self.text).contains("未完成") && get(self.status).contains("已取消")
+            && get(self.buttons[1]) == "复制部分";
+        let retry = self.conv.request("新问题");
+        let history = retry.iter().any(|turn| turn.role == "assistant" && turn.content == prior_answer)
+            && retry.last().is_some_and(|turn| turn.role == "user" && turn.content == "新问题")
+            && !retry.iter().any(|turn| turn.content == prompt || turn.content == partial);
         let Ok((hidden_id, _)) = self.begin(Job::Assistant, "切页前发送的原文".into(), None) else { return false; };
         self.conv.begin_answer();
         self.conv.draft.clear();
@@ -5868,7 +6035,9 @@ impl App {
         let visible_quota = get(self.status).contains("用量限制") && self.busy.is_none();
         self.switch(View::Answer);
         let hidden_restored = visible_quota && get(self.edit) == "切页前发送的原文" && self.conv.last.is_empty()
-            && get(self.text).contains("本次未生成正文");
+            && get(self.text).contains("本次未生成正文") && get(self.status).contains("用量限制")
+            && get(self.buttons[1]) == "无正文可复制"
+            && unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(self.buttons[1]) == 0 };
         self.switch(View::Quick);
         let no_copy = get(self.buttons[1]) == "无正文可复制"
             && unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(self.buttons[1]) == 0 }
@@ -5882,9 +6051,11 @@ impl App {
         self.bridge.send(Worker::Done(draft_id, Err(fail.into())));
         self.workers();
         let newer_kept = get(self.edit) == "更新的草稿" && self.conv.draft == "更新的草稿";
-        Self::record_smoke(format_args!("AI recovery: partial_visible={partial_visible} manual_retry={manual} hidden_restored={hidden_restored} newer_draft_kept={newer_kept}"));
+        Self::record_smoke(format_args!("AI recovery: queued_success_cancelled={cancelled} partial_visible={partial_visible} clipboard={clipboard_copy:?} reopened_reason={reopened_reason} manual_retry={manual} history={history} hidden_restored={hidden_restored} newer_draft_kept={newer_kept}"));
         Self::record_smoke(format_args!("quick copy: generating_blocked={generating} partial_safe={partial_copy} empty_blocked={no_copy}"));
-        partial_visible && manual && hidden_restored && newer_kept && generating && partial_copy && no_copy
+        cancelled && partial_visible && reopened_reason && manual && history
+            && hidden_restored && newer_kept && generating && partial_copy && no_copy
+            && clipboard_copy.unwrap_or(true)
     }
     fn exercise_config_conflict(&mut self) -> bool {
         let root = std::env::temp_dir().join(format!("QingDock config fixture {}", std::process::id()));
