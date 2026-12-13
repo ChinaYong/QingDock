@@ -4,7 +4,8 @@ use crate::host_input::{HostInput, InputKind, ShellItemKind};
 
 pub(crate) const MAX_FILE_NAME_CHARS: usize = 20;
 pub(crate) const MAX_REASON_CHARS: usize = 22;
-pub(crate) const PANEL_WIDTH_DIP: i32 = 336;
+// Both v03 themes use a 304 DIP frame, including its border.
+pub(crate) const PANEL_OUTER_WIDTH_DIP: i32 = 304;
 pub(crate) const PANEL_MIN_HEIGHT_DIP: i32 = 110;
 pub(crate) const PANEL_ROW_HEIGHT_DIP: i32 = 34;
 pub(crate) const PANEL_MAX_VISIBLE_ROWS: usize = 6;
@@ -256,7 +257,8 @@ pub(crate) fn compute_layout(
     let dpi = input.dpi.max(96) as i32;
     let px = |dip: i32| dip * dpi / 96;
 
-    let preferred_client_w = px(PANEL_WIDTH_DIP);
+    let preferred_window_w = px(PANEL_OUTER_WIDTH_DIP);
+    let preferred_client_w = preferred_window_w - PANEL_BORDER_PX * 2;
     let client_w = client_size.map_or(preferred_client_w, |(w, _)| w.max(1));
     let gutter = px(12);
     let gap = px(8);
@@ -439,7 +441,10 @@ pub(crate) fn compute_layout(
     } else {
         content_bottom + packed.footer_gap
     };
-    let pin_w = px(76).min((content_w / 4).max(1));
+    // Keep the normal pin target at the compact width. If the monitor
+    // clamps the client, share only space the copy target can spare.
+    let copy_reserve = if input.has_copy { px(116) + gap } else { 0 };
+    let pin_w = px(76).min((content_w - copy_reserve).max(content_w / 4).max(1));
     let copy_avail = if visible_rows > 0 { (content_w - pin_w - gap).max(1) } else { content_w };
     let copy = LayoutRect {
         x: gutter,
@@ -463,7 +468,7 @@ pub(crate) fn compute_layout(
     };
 
     PanelLayout {
-        window_width: preferred_client_w + PANEL_BORDER_PX * 2,
+        window_width: preferred_window_w,
         window_height: preferred_client_h + PANEL_BORDER_PX * 2,
         client_width: client_w,
         client_height: client_h,
@@ -787,6 +792,14 @@ mod tests {
                     layout.window_height
                 );
                 assert_valid_layout(input, layout, false, &format!("dpi={dpi}:{name}"));
+                assert_eq!(layout.window_width, 304 * dpi as i32 / 96);
+                assert_eq!(layout.more.width, 58 * dpi as i32 / 96);
+                if input.item_count > 0 {
+                    assert_eq!(layout.pin.width, 76 * dpi as i32 / 96);
+                }
+                if input.has_copy {
+                    assert_eq!(layout.copy.width, 116 * dpi as i32 / 96);
+                }
 
                 // Re-running with explicit GetClientRect dimensions must reproduce exact coordinates.
                 let from_client = compute_layout(input, Some((layout.client_width, layout.client_height)));
@@ -815,6 +828,10 @@ mod tests {
             // Narrow minimum track width & slightly clamped height must still keep controls non-overlapping.
             let narrow = compute_layout(unavailable, Some((min_track_w - 2, l_unavail.client_height - 2)));
             assert_valid_layout(unavailable, narrow, true, &format!("dpi={dpi}:narrow_clamped"));
+            let narrow_actions = compute_layout(ready_text, Some((min_track_w - 2, l_text.client_height)));
+            assert_valid_layout(ready_text, narrow_actions, false, "narrow copy and pin");
+            assert_eq!(narrow_actions.copy.width, l_text.copy.width);
+            assert!(narrow_actions.pin.width >= 64 * dpi as i32 / 96);
         }
     }
 
@@ -828,7 +845,7 @@ mod tests {
             has_copy: false,
             has_status: true,
         };
-        let l150 = compute_layout(exact_150, Some((PANEL_WIDTH_DIP * 144 / 96, 225)));
+        let l150 = compute_layout(exact_150, Some((PANEL_OUTER_WIDTH_DIP * 144 / 96 - PANEL_BORDER_PX * 2, 225)));
         assert_valid_layout(exact_150, l150, true, "dpi=144:225px");
         assert_eq!(l150.row_height, 51);
         assert!(l150.list.height >= l150.row_height, "150% 225px list={} < row={}", l150.list.height, l150.row_height);

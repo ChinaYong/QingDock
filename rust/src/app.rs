@@ -9618,8 +9618,50 @@ impl App {
         let mut message: MSG = unsafe { std::mem::zeroed() };
         message.hwnd = self.h;
         message.message = WM_NULL;
-        self.capture_done(Ok("sample English selection".into()));
-        self.dispatch_native_message(&message);
+        // The panel has its own vertical list. Verify its native bounds and
+        // first action after entering from either launcher result layout.
+        let saved_layout = self.settings.result_layout;
+        let mut first_rows: Option<Vec<Item>> = None;
+        let mut compact_width = true;
+        for layout in [ResultLayout::List, ResultLayout::Grouped] {
+            self.settings.result_layout = layout;
+            self.switch(View::Home);
+            let home_layout = self.results.mode() == layout;
+            self.capture_done(Ok("sample English selection".into()));
+            self.dispatch_native_message(&message);
+
+            let dpi = unsafe { GetDpiForWindow(self.h).max(96) } as i32;
+            let monitor = unsafe { MonitorFromWindow(self.h, MONITOR_DEFAULTTONEAREST) };
+            let compact_frame = unsafe { monitor_work(monitor) }
+                .is_some_and(|work| width(self.h) == (304 * dpi / 96).min(work.right - work.left));
+            let first_hit = self.row_bounds(0).is_some_and(|row| {
+                let x = (row.left + row.right) / 2;
+                let y = (row.top + row.bottom) / 2;
+                let hit = MSG {
+                    hwnd: self.list,
+                    message: WM_LBUTTONDOWN,
+                    lParam: ((y as u16 as isize) << 16) | x as u16 as isize,
+                    ..unsafe { std::mem::zeroed() }
+                };
+                row.bottom - row.top >= selection_panel::PANEL_ROW_HEIGHT_DIP * dpi / 96
+                    && self.pick_hit(&hit).is_some_and(|key| key.index == 0)
+            });
+            let same_actions = first_rows.as_ref().is_none_or(|rows| {
+                self.items.len() == rows.len()
+                    && self.items.iter().zip(rows).all(|((title, action), (prior_title, prior_action))| {
+                        title == prior_title && action.same_target(prior_action)
+                    })
+            });
+            if first_rows.is_none() {
+                first_rows = Some(self.items.clone());
+            }
+            let geometry = panel_geometry_ok(self);
+            Self::record_smoke(format_args!(
+                "compact panel width: launcher_layout={layout:?} home_layout={home_layout} compact_frame={compact_frame} first_hit={first_hit} same_actions={same_actions} geometry={geometry}"
+            ));
+            compact_width &= home_layout && compact_frame && first_hit && same_actions && geometry;
+        }
+        self.settings.result_layout = saved_layout;
         let text_height = height(self.h);
         let selected = get(self.title) == "已选中 24 个字符"
             && get(self.edit).is_empty() && self.selection_input == "sample English selection"
@@ -9874,7 +9916,7 @@ impl App {
         Self::record_smoke(format_args!(
             "selection-only states: oversized={oversized_cjk_unavailable} nul={nul_unavailable} unavailable={error_survives_refresh} min_size_reason={min_size_reason} retired_input={retired_input} stale_command={stale_command_ignored}"
         ));
-        selected && empty && object_panel && no_match && long_list && long_list_last_executes
+        compact_width && selected && empty && object_panel && no_match && long_list && long_list_last_executes
             && non_pick_style_clean && empty_pin_only && oversized_cjk_unavailable
             && nul_unavailable && error_survives_refresh && min_size_reason && retired_input
             && stale_command_ignored && restored && original_frame && original_display
