@@ -79,7 +79,7 @@ use windows_sys::Win32::{
                 GetAsyncKeyState, GetDoubleClickTime, GetFocus, GetKeyState, GetKeyboardState,
                 SetFocus, SetKeyboardState, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_APPS, VK_F10,
                 VK_F2, VK_INSERT, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
-                VK_SHIFT, VK_UP,
+                VK_SHIFT, VK_TAB, VK_UP,
             },
         },
         Shell::{
@@ -2612,7 +2612,7 @@ impl App {
                     self.hint,
                     "只启用信任的插件。放入插件包或修改清单后，点「刷新插件」。",
                 );
-                self.status("↑↓ 浏览插件   ·   Enter 切换启用状态   ·   Tab 前往插件设置");
+                self.status("↑↓ 浏览插件   ·   Enter 切换启用状态   ·   Tab 切换控件");
                 set(self.buttons[0], "切换状态");
                 set(self.buttons[1], "打开插件目录");
                 set(self.buttons[2], "刷新插件");
@@ -5851,6 +5851,19 @@ impl App {
                 }
                 return true;
             }
+            if self.view == View::Plugins && key == VK_TAB && f == m.hwnd && GetParent(f) == self.h
+                && GetKeyState(VK_CONTROL as i32) >= 0 && GetKeyState(VK_MENU as i32) >= 0
+            {
+                // The catalog includes a read-only multiline Edit. Traverse
+                // native tab stops without asking each child to consume Tab.
+                let previous = i32::from(GetKeyState(VK_SHIFT as i32) < 0);
+                let next = GetNextDlgTabItem(self.h, f, previous);
+                if !next.is_null() && next != f {
+                    send(self.h, WM_CHANGEUISTATE, (UIS_CLEAR | (UISF_HIDEFOCUS << 16)) as usize, 0);
+                    SetFocus(next);
+                    return true;
+                }
+            }
             if self.view == View::Plugins && f == self.plugin_settings_button && key == VK_RETURN && plain {
                 if m.lParam & (1 << 30) == 0 {
                     if let Err(e) = self.open_builtin_settings() { self.status(&e); }
@@ -8764,8 +8777,29 @@ impl App {
         (self.view == View::Settings && self.builtin_settings_area() == Some(area)).then_some(())
     }
 
+    fn plugin_catalog_tab_fixture(&mut self, backwards: bool) -> bool {
+        unsafe {
+            let focus = GetFocus();
+            let mut saved = [0u8; 256];
+            if !self.test || self.view != View::Plugins || GetParent(focus) != self.h
+                || GetKeyboardState(saved.as_mut_ptr()) == 0
+            {
+                return false;
+            }
+            let mut state = saved;
+            state[VK_SHIFT as usize] = if backwards { 0x80 } else { 0 };
+            state[VK_CONTROL as usize] = 0;
+            state[VK_MENU as usize] = 0;
+            if SetKeyboardState(state.as_ptr()) == 0 { return false; }
+            self.dispatch_native_message(&MSG {
+                hwnd: focus, message: WM_KEYDOWN, wParam: VK_TAB as usize, lParam: 1,
+                ..std::mem::zeroed()
+            });
+            SetKeyboardState(saved.as_ptr()) != 0
+        }
+    }
+
     fn exercise_builtin_settings_navigation(&mut self) -> Option<bool> {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_TAB;
         let key = |app: &mut Self, vk: u16| {
             app.dispatch_native_message(&MSG { hwnd: unsafe { GetFocus() },
                 message: WM_KEYDOWN, wParam: vk as usize, ..unsafe { std::mem::zeroed() } });
@@ -8784,16 +8818,25 @@ impl App {
             let list_focus = unsafe { GetFocus() == app.list };
             let button_visible = unsafe { IsWindowVisible(app.plugin_settings_button) != 0 };
             let mut tabs = 0;
+            let mut before_button = app.list;
             for _ in 0..8 {
                 if unsafe { GetFocus() } == app.plugin_settings_button { break; }
-                key(app, VK_TAB);
+                before_button = unsafe { GetFocus() };
+                if !app.plugin_catalog_tab_fixture(false) { break; }
                 tabs += 1;
             }
             let button_focus = unsafe { GetFocus() == app.plugin_settings_button };
+            let reverse = button_focus && before_button != app.plugin_settings_button
+                && app.plugin_catalog_tab_fixture(true) && unsafe { GetFocus() == before_button };
+            let forward_again = reverse && app.plugin_catalog_tab_fixture(false)
+                && unsafe { GetFocus() == app.plugin_settings_button };
+            let row_kept = app.selected_row() == row as isize;
             Self::record_smoke(format_args!(
-                "builtin settings: area={area:?} phase=tab list_focus={list_focus} visible={button_visible} button_focus={button_focus} tabs={tabs}"
+                "builtin settings: area={area:?} phase=tab list_focus={list_focus} visible={button_visible} button_focus={button_focus} tabs={tabs} reverse={reverse} forward_again={forward_again} row_kept={row_kept}"
             ));
-            if !list_focus || !button_visible || !button_focus { return None; }
+            if !list_focus || !button_visible || !button_focus || !reverse || !forward_again || !row_kept {
+                return None;
+            }
             key(app, VK_RETURN);
             let opened = app.view == View::Settings && app.builtin_settings_area() == Some(area);
             Self::record_smoke(format_args!("builtin settings: area={area:?} phase=enter opened={opened}"));
@@ -8961,10 +9004,19 @@ impl App {
                 && text.contains("主页和超级面板均不显示此插件的动作")
                 && !text.contains("触发条件")
                 && unsafe { GetFocus() } == focus;
+            unsafe { SetFocus(self.buttons[2]); }
+            let hidden = unsafe { IsWindowVisible(self.plugin_settings_button) == 0
+                && GetFocus() == self.buttons[2] };
+            let forward_skips_hidden = hidden && self.plugin_catalog_tab_fixture(false)
+                && unsafe { GetFocus() == self.list };
+            let reverse_skips_hidden = forward_skips_hidden && self.plugin_catalog_tab_fixture(true)
+                && unsafe { GetFocus() == self.buttons[2] };
+            let hidden_skipped = reverse_skips_hidden && self.selected_row() == row as isize;
+            unsafe { SetFocus(focus); }
             let isolated = self.settings.target_language == old_lang && self.index_gen == index_gen
                 && !root.join("plugins-enabled.json").exists();
-            Self::record_smoke(format_args!("plugin rescan: selected_kept={stays} diagnostic={detail} repaired_and_disabled={repaired} disabled_details={disabled} settings_untouched={isolated}"));
-            Some(stays && detail && repaired && disabled && isolated)
+            Self::record_smoke(format_args!("plugin rescan: selected_kept={stays} diagnostic={detail} repaired_and_disabled={repaired} disabled_details={disabled} settings_untouched={isolated} hidden_skipped={hidden_skipped}"));
+            Some(stays && detail && repaired && disabled && isolated && hidden_skipped)
         })().unwrap_or(false);
         self.config = config;
         self.exe = exe;
