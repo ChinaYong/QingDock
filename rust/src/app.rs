@@ -11500,6 +11500,7 @@ impl App {
             && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted");
 
         // Foreground loss while a real Win32 menu is open must never steal foreground back.
+        let mut draining_click_at = None;
         self.select_row(0);
         let other = unsafe {
             let hwnd = CreateWindowExW(
@@ -11566,18 +11567,26 @@ impl App {
                 let mut receipt = (0, 0, 0, false);
                 let menu_target = recalled && (|| -> Option<bool> {
                     self.select_row(0);
-                    let (_, Action::App(expected)) = self.items.get(1)? else { return None; };
+                    // Keep this real gesture away from the later List row-1 test.
+                    let row = 3;
+                    let (_, Action::App(expected)) = self.items.get(row)? else { return None; };
                     let expected = expected.clone();
-                    let rect = self.results.visible_bounds(1)?;
+                    let rect = self.results.visible_bounds(row)?;
                     let point = POINT { x: (rect.left + rect.right) / 2, y: (rect.top + rect.bottom) / 2 };
-                    if self.results.hit(point) != Some(1) { return None; }
+                    let mut screen = point;
+                    if self.results.hit(point) != Some(row)
+                        || unsafe { ClientToScreen(self.results.hwnd(), &mut screen) } == 0
+                    {
+                        return None;
+                    }
                     let menu = run_with_menu_smoke(self, "mouse_while_read_drains", MenuSmokeMode::Escape,
                         |app| { receipt = right_click(app, point); });
+                    if receipt.0 != 0 { draining_click_at = Some(screen); }
                     Some(receipt == (2, 1, 1, true) && menu.menu_seen && menu.acted && !menu.watchdog
                         && menu.trace.track_calls == 1
                         && menu.trace.track_returned.is_some_and(|(_, command)| command == 0)
-                        && self.selected_row() == 1
-                        && matches!(self.items.get(1), Some((_, Action::App(path))) if path == &expected))
+                        && self.selected_row() == row as isize
+                        && matches!(self.items.get(row), Some((_, Action::App(path))) if path == &expected))
                 })().unwrap_or(false);
                 let held_after_menu = held(self);
                 let menu_focus = unsafe { GetFocus() };
@@ -11730,6 +11739,26 @@ impl App {
                     {
                         Self::record_smoke(format_args!("home native right-click: layout={layout:?} missing row or blank geometry"));
                         return None;
+                    }
+                    if let Some(previous) = draining_click_at.filter(|_| layout == ResultLayout::List) {
+                        use windows_sys::Win32::UI::HiDpi::GetSystemMetricsForDpi;
+                        let hwnd = self.results.hwnd();
+                        let mut screen = row;
+                        if unsafe { ClientToScreen(hwnd, &mut screen) } == 0 { return None; }
+                        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+                        let (width, height) = unsafe {
+                            (GetSystemMetricsForDpi(SM_CXDOUBLECLK, dpi),
+                             GetSystemMetricsForDpi(SM_CYDOUBLECLK, dpi))
+                        };
+                        let dx = screen.x.abs_diff(previous.x);
+                        let dy = screen.y.abs_diff(previous.y);
+                        // Require more than the whole rectangle along either axis.
+                        let isolated = width > 0 && height > 0
+                            && (dx > width as u32 || dy > height as u32);
+                        Self::record_smoke(format_args!(
+                            "home native right-click isolation: dx={dx} dy={dy} double_click_size=({width},{height}) isolated={isolated}"
+                        ));
+                        if !isolated { return Some(false); }
                     }
                     for (name, point, on_row) in [("row", row, true), ("blank", blank, false)] {
                         self.select_row(0);
