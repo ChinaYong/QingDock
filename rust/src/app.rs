@@ -10833,7 +10833,12 @@ impl App {
             send(edit, EM_SETSEL, 0, if all { -1 } else { 0 });
             GetForegroundWindow() == window && GetFocus() == edit
         }
-        unsafe fn settings_handoff(app: &mut App, a: (HWND, HWND), b: (HWND, HWND)) -> bool {
+        unsafe fn settings_handoff(
+            app: &mut App, a: (HWND, HWND), b: (HWND, HWND), busy_safe_fallback: bool,
+        ) -> bool {
+            use windows_sys::Win32::System::DataExchange::{
+                CloseClipboard, CountClipboardFormats, GetClipboardOwner, OpenClipboard,
+            };
             const QUERY: &str = "rw 🦊组合";
             const RANGE: (u32, u32) = (3, 5);
             const DRAFT: &str = "插件独立临时草稿 🐾";
@@ -10862,7 +10867,9 @@ impl App {
             let old_query = get(app.search);
             let old_range = app.search_selection();
             let old_jobs = app.next;
-            let fallback = std::mem::replace(&mut app.settings.clipboard_fallback, false);
+            let hosted = std::env::var_os("QINGDOCK_CI_CAPTURE").is_some()
+                && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+                && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted");
             let mut phase = "home seed";
             let verdict = (|| -> Option<bool> {
                 app.reveal_launcher();
@@ -10924,36 +10931,116 @@ impl App {
                 let draft_parked = |app: &App| app.plugin_settings_drafts[0].as_ref()
                     .is_some_and(|parked| parked.hwnd() == editor && IsWindowVisible(editor) == 0
                         && get(field) == DRAFT && edit_selection(field) == (1, 4));
-                let captured = |app: &App, source, text: &str, previous| app.pick_session != previous
-                    && app.pick_origin.and_then(PickOrigin::target) == Some(source) && app.pick_action_is_current()
-                    && app.selection_input == text && app.selection_error.is_none()
-                    && get(app.title) == format!("已选中 {} 个字符", text.chars().count())
-                    && IsWindowVisible(app.search) == 0 && IsWindowVisible(app.edit) == 0
-                    && IsWindowVisible(app.buttons[1]) != 0 && draft_parked(app);
+                let parked_before_capture = draft_parked(app);
+                if !hosted {
+                    let no_execution = app.next == old_jobs && app.busy.is_none();
+                    App::record_smoke(format_args!(
+                        "settings -> selection: hosted capture skipped home={home} parked={parked_before_capture} no_execution={no_execution}"
+                    ));
+                    return Some(home && parked_before_capture && no_execution);
+                }
+                // The earlier busy-provider test establishes this empty, owned
+                // clipboard. Do not clear, seed or read an unexpected clipboard.
+                let clipboard_safe = |owner| {
+                    if OpenClipboard(owner) == 0 { return false; }
+                    let safe = GetClipboardOwner() == owner && CountClipboardFormats() == 0;
+                    CloseClipboard() != 0 && safe
+                };
+                let fallback = app.settings.clipboard_fallback;
+                let initial_clipboard = busy_safe_fallback && clipboard_safe(app.h);
+                if !home || !parked_before_capture || !fallback || !initial_clipboard {
+                    App::record_smoke(format_args!(
+                        "settings -> selection: prerequisites home={home} parked={parked_before_capture} fallback={fallback} clipboard_owned_empty={initial_clipboard}"
+                    ));
+                    return Some(false);
+                }
+                let ready = |window, edit| GetParent(edit) == window
+                    && GetWindowThreadProcessId(window, null_mut()) == GetCurrentThreadId()
+                    && native::is_standard_text_edit(edit) == Some(true)
+                    && foreground(window, edit, true);
+                let pump = |app: &mut App, source: (HWND, HWND), trigger: (u32, usize, Option<isize>),
+                            passive: bool| {
+                    let mut gesture = false;
+                    let mut read_started = false;
+                    let completed = app.pump_mouse_fixture_until(2500, |app, msg| {
+                        if msg.hwnd == app.h && msg.message == trigger.0 && msg.wParam == trigger.1
+                            && trigger.2.is_none_or(|packed| msg.lParam == packed)
+                        {
+                            gesture = true;
+                            read_started |= app.selection_read.as_ref().is_some_and(|read| {
+                                read.origin.window == source.0 as usize && read.focused == source.1 as usize
+                                    && read.passive == passive && !read.cancel.load(Ordering::Acquire)
+                            });
+                        }
+                        read_started
+                    });
+                    (gesture, read_started, completed)
+                };
+                let capture_result = |app: &App, source: (HWND, HWND), text: &str, previous,
+                                      passive: bool, (gesture, read_started, completed)| {
+                    let origin = app.pick_session != previous
+                        && app.pick_origin.and_then(PickOrigin::target) == Some(source.0)
+                        && app.pick_action_is_current();
+                    let focus = if passive {
+                        GetForegroundWindow() == source.0 && GetFocus() == source.1
+                    } else {
+                        GetForegroundWindow() == app.h && GetFocus() == app.active_results()
+                    };
+                    let policy = app.pick_is_passive() == passive && IsWindowVisible(app.search) == 0
+                        && IsWindowVisible(app.edit) == 0;
+                    let text_ok = app.selection_input == text && app.selection_error.is_none()
+                        && get(app.title) == format!("已选中 {} 个字符", text.chars().count())
+                        && IsWindowVisible(app.buttons[1]) != 0;
+                    let parked = draft_parked(app);
+                    let clipboard_restored = completed && clipboard_safe(app.h);
+                    let error_kind = match app.selection_error.as_deref() {
+                        None => "none",
+                        Some("没有可读选区。") => "unreadable",
+                        Some("上次选区读取尚未结束。") => "busy",
+                        Some("剪贴板含非纯文本，未自动覆盖。") => "clipboard_formats",
+                        Some("剪贴板由另一个进程写入，没有读取或恢复。") => "other_writer",
+                        Some("没有复制到文本。") => "no_copy",
+                        Some(_) => "other",
+                    };
+                    App::record_smoke(format_args!(
+                        "settings -> selection capture: passive={passive} gesture={gesture} read_started={read_started} completed={completed} focus={focus} origin={origin} policy={policy} text={text_ok} parked={parked} clipboard_restored={clipboard_restored} error_kind={error_kind}"
+                    ));
+                    gesture && read_started && completed && focus && origin && policy && text_ok
+                        && parked && clipboard_restored
+                };
                 let passive_session = app.pick_session;
-                let passive = home && foreground(a.0, a.1, true)
-                    && mouse::smoke_hold(app.h, a.0).is_ok_and(|_hold| app.pump_mouse_fixture(2500))
-                    && captured(app, a.0, &a_text, passive_session) && app.pick_is_passive()
-                    && GetForegroundWindow() == a.0 && GetFocus() == a.1;
+                let passive_ready = ready(a.0, a.1) && clipboard_safe(app.h);
+                let mouse = passive_ready.then(|| mouse::smoke_hold(app.h, a.0).ok()).flatten();
+                let mouse_armed = mouse.is_some();
+                let passive_receipt = mouse.map_or((false, false, false), |_hold| {
+                    pump(app, a, (mouse::CAPTURE, a.0 as usize, None), true)
+                });
+                let passive = capture_result(app, a, &a_text, passive_session, true, passive_receipt);
                 app.dismiss();
 
                 let active_session = app.pick_session;
-                let active = passive && foreground(b.0, b.1, true) && {
+                let active_ready = app.selection_read.is_none() && clipboard_safe(app.h) && ready(b.0, b.1);
+                let mut hotkey_posted = false;
+                let mut active_receipt = (false, false, false);
+                if active_ready {
                     let temporary = app.hotkeys.empty();
                     if temporary { app.hotkeys.initial(app.h, [(0x4007, 0x86), (0x4007, 0x87)]); }
-                    let received = app.hotkeys.fixture_message(1).is_some_and(|(id, packed)|
-                        PostMessageW(app.h, WM_HOTKEY, id, packed) != 0 && app.pump_mouse_fixture(2500));
+                    if let Some((id, packed)) = app.hotkeys.fixture_message(1) {
+                        hotkey_posted = PostMessageW(app.h, WM_HOTKEY, id, packed) != 0;
+                        if hotkey_posted {
+                            active_receipt = pump(app, b, (WM_HOTKEY, id, Some(packed)), false);
+                        }
+                    }
                     if temporary { app.hotkeys.clear(app.h); }
-                    received && captured(app, b.0, &b_text, active_session) && !app.pick_is_passive()
-                        && GetForegroundWindow() == app.h && GetFocus() == app.active_results()
-                };
+                }
+                let active = capture_result(app, b, &b_text, active_session, false, active_receipt);
                 if active { key(app, VK_ESCAPE); }
                 let returned = active && app.pick_exit_is_clean() && GetForegroundWindow() == b.0
                     && GetFocus() == b.1 && app.pick_origin.is_none() && draft_parked(app);
                 let no_execution = app.next == old_jobs && app.busy.is_none();
                 let query_kept = home_input(app);
                 App::record_smoke(format_args!(
-                    "settings -> selection: home={home} passive={passive} active={active} source_restored={returned} query_kept={query_kept} no_execution={no_execution}"
+                    "settings -> selection: home={home} passive_ready={passive_ready} mouse_armed={mouse_armed} passive={passive} active_ready={active_ready} hotkey_posted={hotkey_posted} active={active} source_restored={returned} query_kept={query_kept} no_execution={no_execution}"
                 ));
                 Some(home && passive && active && returned && query_kept && no_execution)
             })();
@@ -10964,7 +11051,6 @@ impl App {
             app.settings_panel = None;
             app.plugin_settings_drafts[0] = None;
             app.settings_home_layout = None;
-            app.settings.clipboard_fallback = fallback;
             app.dismiss();
             app.switch(View::Home);
             set(app.search, &old_query);
@@ -11312,7 +11398,7 @@ impl App {
                         visible && self.pick_exit_is_clean()
                     });
                     Self::record_smoke(format_args!("selection start failure (synthetic): visible_passive_unavailable={start_failure}"));
-                    let settings_handoff = settings_handoff(self, (a, a_edit), (b, b_edit));
+                    let settings_handoff = settings_handoff(self, (a, a_edit), (b, b_edit), busy_safe_fallback);
                     let outside_click = foreground(a, a_edit, true) && self.exercise_unfocused_pick_dismissal(a);
                     Self::record_smoke(format_args!(
                         "late selection after returning to search: text={late_text} files={late_files}"
