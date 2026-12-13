@@ -115,6 +115,62 @@ pub struct Settings {
     pub presets: Vec<Preset>,
     pub shortcuts: Vec<Shortcut>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettingsArea {
+    Host,
+    Anywhere,
+    Shortcuts,
+}
+
+impl SettingsArea {
+    /// Overlay only the fields owned by this visible editor.
+    pub(crate) fn merge(self, current: &Settings, draft: &Settings) -> Settings {
+        if self == Self::Host {
+            let mut next = draft.clone();
+            next.providers.clone_from(&current.providers);
+            next.presets.clone_from(&current.presets);
+            next.shortcuts.clone_from(&current.shortcuts);
+            return next;
+        }
+        let mut next = current.clone();
+        match self {
+            Self::Anywhere => {
+                next.providers.clone_from(&draft.providers);
+                next.presets.clone_from(&draft.presets);
+            }
+            Self::Shortcuts => next.shortcuts.clone_from(&draft.shortcuts),
+            Self::Host => unreachable!(),
+        }
+        next
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn settings_areas_keep_sibling_and_host_fields() {
+    let current = Settings::default();
+    let mut draft = current.clone();
+    draft.target_language = "host-draft".into();
+    draft.providers[0].model = "fixture-model".into();
+    draft.presets[0].name = "fixture-preset".into();
+    draft.shortcuts.clear();
+    let host = SettingsArea::Host.merge(&current, &draft);
+    let anywhere = SettingsArea::Anywhere.merge(&current, &draft);
+    let shortcuts = SettingsArea::Shortcuts.merge(&current, &draft);
+    assert_eq!(host.target_language, draft.target_language);
+    assert_eq!(host.providers[0].model, current.providers[0].model);
+    assert_eq!(host.presets[0].name, current.presets[0].name);
+    assert_eq!(host.shortcuts.len(), current.shortcuts.len());
+    assert_eq!(anywhere.target_language, current.target_language);
+    assert_eq!(anywhere.providers[0].model, draft.providers[0].model);
+    assert_eq!(anywhere.presets[0].name, draft.presets[0].name);
+    assert_eq!(anywhere.shortcuts.len(), current.shortcuts.len());
+    assert_eq!(shortcuts.target_language, current.target_language);
+    assert_eq!(shortcuts.providers[0].model, current.providers[0].model);
+    assert_eq!(shortcuts.presets[0].name, current.presets[0].name);
+    assert_eq!(shortcuts.shortcuts.len(), draft.shortcuts.len());
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {

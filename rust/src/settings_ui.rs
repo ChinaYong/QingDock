@@ -1,5 +1,5 @@
 use crate::{
-    core::{self, Preset, Provider, Res, Settings, Shortcut},
+    core::{self, Preset, Provider, Res, Settings, SettingsArea, Shortcut},
     credentials::{self, Changes},
     launcher_theme::{self, Palette, ThemeChoice},
     local_launch::{LocalLaunchEntries, LocalLaunchEntry, MAX_LOCAL_ENTRIES},
@@ -9,7 +9,7 @@ use crate::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::Write,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
@@ -102,21 +102,20 @@ enum Mode {
     LocalLaunch,
 }
 impl Mode {
-    const ALL: [Mode; 6] = [
-        Self::General,
-        Self::Agents,
-        Self::Commands,
-        Self::Providers,
-        Self::Appearance,
-        Self::LocalLaunch,
-    ];
+    fn for_area(area: SettingsArea) -> &'static [Mode] {
+        match area {
+            SettingsArea::Host => &[Self::General, Self::Appearance, Self::LocalLaunch],
+            SettingsArea::Anywhere => &[Self::Agents, Self::Providers],
+            SettingsArea::Shortcuts => &[Self::Commands],
+        }
+    }
     fn has_items(self) -> bool {
         matches!(self, Self::Agents | Self::Commands | Self::Providers | Self::LocalLaunch)
     }
     fn label(self) -> &'static str {
         match self {
             Self::General => "快捷键与翻译",
-            Self::Agents => "AI Anywhere · 预设",
+            Self::Agents => "预设",
             Self::Commands => "快捷指令",
             Self::Providers => "模型连接",
             Self::Appearance => "外观与搜索",
@@ -250,7 +249,6 @@ enum Event {
     Resize,
 }
 struct Chrome {
-    window: HWND,
     hint: HWND,
     empty: HWND,
     error: HWND,
@@ -267,13 +265,12 @@ impl Drop for Chrome {
     }
 }
 thread_local! {
-    static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
-    // The launcher has at most one Settings panel.
-    static CHROME: RefCell<Option<Chrome>> = const { RefCell::new(None) };
+    static EVENTS: RefCell<BTreeMap<usize, Vec<Event>>> = const { RefCell::new(BTreeMap::new()) };
+    static CHROME: RefCell<BTreeMap<usize, Chrome>> = const { RefCell::new(BTreeMap::new()) };
 }
 fn chrome_palette(h: HWND) -> Option<Palette> {
     CHROME.with(|state| {
-        state.borrow().as_ref().filter(|c| c.window == h).map(|c| c.palette)
+        state.borrow().get(&(h as usize)).map(|c| c.palette)
     })
 }
 // Keep the system checkbox's input, name, selection state and accessibility
@@ -363,7 +360,7 @@ unsafe fn paint(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
     let dc = w as HDC;
     CHROME.with(|state| {
         let state = state.borrow();
-        let theme = state.as_ref().filter(|c| c.window == h)?;
+        let theme = state.get(&(h as usize))?;
         if m == WM_ERASEBKGND {
             let mut rect: RECT = std::mem::zeroed();
             GetClientRect(h, &mut rect);
@@ -505,7 +502,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
         WM_SIZE => Event::Resize,
         _ => return DefWindowProcW(h, m, w, l),
     };
-    EVENTS.with(|e| e.borrow_mut().push(event));
+    EVENTS.with(|e| e.borrow_mut().entry(h as usize).or_default().push(event));
     0
 }
 fn win(h: HWND, tag: &str, title: &str, style: u32, ex: u32, id: u16) -> HWND {
@@ -613,6 +610,7 @@ struct Editor {
     appearance: [HWND; 3],
     appearance_labels: [HWND; 3],
     general: Settings,
+    area: SettingsArea,
     mode: Mode,
     index: Option<usize>,
     local_new: bool,
@@ -624,11 +622,8 @@ impl Drop for Editor {
         unsafe {
             // Keep paint brushes alive until Win32 destroys all child HWNDs.
             DestroyWindow(self.h);
-            CHROME.with(|c| {
-                if c.borrow().as_ref().is_some_and(|p| p.window == self.h) {
-                    *c.borrow_mut() = None;
-                }
-            });
+            CHROME.with(|c| c.borrow_mut().remove(&(self.h as usize)));
+            EVENTS.with(|e| e.borrow_mut().remove(&(self.h as usize)));
             if !self.font.is_null() { DeleteObject(self.font); }
             if !self.title_font.is_null() { DeleteObject(self.title_font); }
         }
@@ -640,6 +635,7 @@ impl Editor {
         current: &Settings,
         config_dir: &Path,
         exe_dir: &Path,
+        area: SettingsArea,
     ) -> Res<Self> {
         let class = wide("QingDockPreferences");
         let instance = GetModuleHandleW(null());
@@ -816,11 +812,11 @@ impl Editor {
             match_open: false,
             password,
             credentials: Changes::default(),
-            original_targets: current
-                .providers
-                .iter()
-                .filter_map(|p| credentials::target(config_dir, p).ok())
-                .collect(),
+            original_targets: if area == SettingsArea::Anywhere {
+                current.providers.iter().filter_map(|p| credentials::target(config_dir, p).ok()).collect()
+            } else {
+                BTreeSet::new()
+            },
             config_dir: config_dir.into(),
             exe_dir: exe_dir.into(),
             labels,
@@ -832,18 +828,20 @@ impl Editor {
             appearance,
             appearance_labels,
             general: current.clone(),
-            mode: Mode::General,
+            area,
+            mode: Mode::for_area(area)[0],
             index: None,
             local_new: false,
             accept: false,
             done: false,
         };
-        for m in Mode::ALL {
+        for m in Mode::for_area(area) {
             let label = wide(m.label());
             msg(cat, CB_ADDSTRING, 0, label.as_ptr() as isize);
             msg(rail, LB_ADDSTRING, 0, label.as_ptr() as isize);
         }
         editor.select_category(0);
+        show(editor.plugins, area == SettingsArea::Host);
         fn add_choices<T>(h: HWND, choices: &[(T, &str)]) {
             for &(_, label) in choices {
                 msg(h, CB_ADDSTRING, 0, wide(label).as_ptr() as isize);
@@ -884,13 +882,13 @@ impl Editor {
     fn use_chrome(&self, next: Option<Palette>) {
         let changed = CHROME.with(|state| {
             let mut state = state.borrow_mut();
-            if state.as_ref().filter(|p| p.window == self.h).map(|p| p.palette) == next {
+            if state.get(&(self.h as usize)).map(|p| p.palette) == next {
                 return false;
             }
-            *state = next.and_then(|palette| {
+            let chrome = next.and_then(|palette| {
                 let c = unsafe {
                     Chrome {
-                        window: self.h, hint: self.hint,
+                        hint: self.hint,
                         empty: self.empty, error: self.err, palette,
                         background: CreateSolidBrush(palette.background),
                         inset: CreateSolidBrush(palette.surface),
@@ -898,6 +896,10 @@ impl Editor {
                 };
                 (!c.background.is_null() && !c.inset.is_null()).then_some(c)
             });
+            state.remove(&(self.h as usize));
+            if let Some(chrome) = chrome {
+                state.insert(self.h as usize, chrome);
+            }
             true
         });
         if changed { launcher_theme::invalidate(self.h); }
@@ -1021,9 +1023,9 @@ impl Editor {
             let rect = |hw: HWND, x: i32, y: i32, ww: i32, hh: i32| {
                 MoveWindow(hw, px(x), px(y) - offset, px(ww.max(1)), px(hh.max(1)), 1)
             };
-            let plugins_x = w - EDGE - 96;
+            let plugins_x = w - EDGE - if self.area == SettingsArea::Host { 96 } else { 0 };
             rect(self.cat, EDGE, 12, plugins_x - EDGE - 8, 200);
-            rect(self.rail, EDGE, 12, RAIL_WIDTH, NAV_ROW_HEIGHT * Mode::ALL.len() as i32 + 2);
+            rect(self.rail, EDGE, 12, RAIL_WIDTH, NAV_ROW_HEIGHT * Mode::for_area(self.area).len() as i32 + 2);
             msg(self.rail, LB_SETITEMHEIGHT, 0, px(NAV_ROW_HEIGHT) as isize);
             rect(self.heading, content, 12, plugins_x - content - 8, 26);
             rect(self.plugins, plugins_x, 12, 96, 26);
@@ -1745,10 +1747,11 @@ impl Editor {
                 } else {
                     msg(self.rail, LB_GETCURSEL, 0, 0)
                 };
-                let Some(new) = Mode::ALL.get(index as usize).copied() else { return Ok(()); };
+                let modes = Mode::for_area(self.area);
+                let Some(new) = modes.get(index as usize).copied() else { return Ok(()); };
                 if new != self.mode {
                     if let Err(error) = self.capture() {
-                        self.select_category(Mode::ALL.iter().position(|m| *m == self.mode).unwrap());
+                        self.select_category(modes.iter().position(|m| *m == self.mode).unwrap());
                         return Err(error);
                     }
                     self.select_category(index as usize);
@@ -1785,21 +1788,20 @@ impl Editor {
                 self.capture()?;
                 let json = serde_json::to_string(&self.general).map_err(|e| e.to_string())?;
                 self.general = Settings::parse(&json)?;
-                for a in &self.general.presets {
-                    if a.web_url.is_none() {
-                        let id = a.provider.as_deref().unwrap_or("");
-                        if self.general.provider(id).is_err() {
-                            return Err(format!("预设「{}」的模型连接不存在：{}", a.name, id));
+                if self.area == SettingsArea::Anywhere {
+                    for a in &self.general.presets {
+                        if a.web_url.is_none() {
+                            let id = a.provider.as_deref().unwrap_or("");
+                            if self.general.provider(id).is_err() {
+                                return Err(format!("预设「{}」的模型连接不存在：{}", a.name, id));
+                            }
                         }
                     }
+                    let current_targets = self.general.providers.iter()
+                        .filter_map(|p| credentials::target(&self.config_dir, p).ok())
+                        .collect();
+                    self.credentials.reconcile(&self.original_targets, &current_targets);
                 }
-                let current_targets = self
-                    .general
-                    .providers
-                    .iter()
-                    .filter_map(|p| credentials::target(&self.config_dir, p).ok())
-                    .collect();
-                self.credentials.reconcile(&self.original_targets, &current_targets);
                 self.done = true;
                 self.accept = true;
             }
@@ -2069,13 +2071,19 @@ pub struct Panel {
 pub enum Outcome {
     Cancel,
     OpenPlugins,
+    Back,
     Save(SettingsDraft),
 }
 
 impl Panel {
     pub fn open(parent: HWND, current: &Settings, config_dir: &Path, exe_dir: &Path) -> Res<Self> {
-        EVENTS.with(|v| v.borrow_mut().clear());
-        let editor = unsafe { Editor::create(parent, current, config_dir, exe_dir) }?;
+        Self::open_area(parent, current, config_dir, exe_dir, SettingsArea::Host)
+    }
+
+    pub(crate) fn open_area(
+        parent: HWND, current: &Settings, config_dir: &Path, exe_dir: &Path, area: SettingsArea,
+    ) -> Res<Self> {
+        let editor = unsafe { Editor::create(parent, current, config_dir, exe_dir, area) }?;
         let mut panel = Self {
             last_focus: Cell::new(editor.category()),
             revealed_focus: null_mut(),
@@ -2089,6 +2097,20 @@ impl Panel {
 
     pub fn hwnd(&self) -> HWND {
         self.editor.h
+    }
+
+    pub(crate) fn area(&self) -> SettingsArea {
+        self.editor.area
+    }
+
+    pub(crate) fn resume(&mut self, current: &Settings) {
+        self.editor.general = self.area().merge(current, &self.editor.general);
+        self.editor.applied_theme = current.ui_theme;
+    }
+
+    pub(crate) fn park(&self) {
+        show(self.hwnd(), false);
+        EVENTS.with(|events| events.borrow_mut().remove(&(self.hwnd() as usize)));
     }
 
     /// Coordinates and sizes are parent-client pixels (already DPI scaled).
@@ -2156,13 +2178,21 @@ impl Panel {
             }
             return true;
         }
+        if message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE as usize {
+            // A narrow plugin page uses the native category drop-down.
+            if e.area != SettingsArea::Host && msg(e.cat, CB_GETDROPPEDSTATE, 0, 0) != 0 {
+                return false;
+            }
+        }
         if message.message == WM_KEYDOWN
             && message.wParam == VK_ESCAPE as usize
             && ![e.cat].into_iter().chain(e.appearance)
                 .any(|h| msg(h, CB_GETDROPPEDSTATE, 0, 0) != 0)
             && !composing(message.hwnd)
         {
-            EVENTS.with(|v| v.borrow_mut().push(Event::Close));
+            if message.lParam & (1 << 30) == 0 {
+                EVENTS.with(|v| v.borrow_mut().entry(self.hwnd() as usize).or_default().push(Event::Close));
+            }
             return true;
         }
         let is_editor = e.texts.contains(&message.hwnd)
@@ -2200,17 +2230,18 @@ impl Panel {
 
     pub(crate) fn stage_sys_shortcut_create_fixture(&self) {
         let editor = &self.editor;
-        let commands = Mode::ALL.iter().position(|mode| *mode == Mode::Commands).unwrap();
-        msg(editor.rail, LB_SETCURSEL, commands, 0);
-        msg(editor.h, WM_COMMAND, CAT_RAIL as usize | (ON_SEL as usize) << 16, editor.rail as isize);
-        msg(editor.add, BM_CLICK, 0, 0);
+        if editor.mode == Mode::Commands {
+            msg(editor.add, BM_CLICK, 0, 0);
+        }
     }
 
-    pub(crate) fn select_shortcut_history_category_fixture(&self) {
+    pub(crate) fn save_preset_history_fixture(&self) -> bool {
         let editor = &self.editor;
-        let commands = Mode::ALL.iter().position(|mode| *mode == Mode::Commands).unwrap();
-        msg(editor.rail, LB_SETCURSEL, commands, 0);
-        msg(editor.h, WM_COMMAND, CAT_RAIL as usize | (ON_SEL as usize) << 16, editor.rail as isize);
+        if editor.area != SettingsArea::Anywhere || editor.mode != Mode::Agents || editor.index.is_none() {
+            return false;
+        }
+        msg(editor.save, BM_CLICK, 0, 0);
+        true
     }
 
     pub(crate) fn select_shortcut_history_row_fixture(&self, row: usize) -> bool {
@@ -2309,7 +2340,9 @@ impl Panel {
     pub(crate) fn select_appearance_category_fixture(&self) -> bool {
         let editor = &self.editor;
         let category = editor.category();
-        let row = Mode::ALL.iter().position(|m| *m == Mode::Appearance).unwrap();
+        let Some(row) = Mode::for_area(editor.area).iter().position(|m| *m == Mode::Appearance) else {
+            return false;
+        };
         let (id, select, selected) = if editor.rail_mode {
             (CAT_RAIL, LB_SETCURSEL, LB_GETCURSEL)
         } else {
@@ -2339,6 +2372,33 @@ impl Panel {
     pub(crate) fn plugin_navigation_draft(&self, draft: ResultLayout) -> bool {
         self.editor.mode == Mode::Appearance
             && current_choice(self.editor.appearance[1], &LAYOUT_CHOICES).ok() == Some(draft)
+    }
+
+    pub(crate) fn builtin_fixture_field(&self, area: SettingsArea) -> Option<HWND> {
+        let e = &self.editor;
+        let categories: &[&str] = match area {
+            SettingsArea::Anywhere => &["预设", "模型连接"],
+            SettingsArea::Shortcuts => &["快捷指令"],
+            SettingsArea::Host => return None,
+        };
+        let category = e.category();
+        let (count, get_text) = if e.rail_mode { (LB_GETCOUNT, LB_GETTEXT) }
+            else { (CB_GETCOUNT, CB_GETLBTEXT) };
+        let labels_match = msg(category, count, 0, 0) == categories.len() as isize
+            && categories.iter().enumerate().all(|(i, expected)| {
+                let mut label = [0u16; 64];
+                let n = msg(category, get_text, i, label.as_mut_ptr() as isize);
+                usize::try_from(n).ok().and_then(|len| label.get(..len))
+                    .is_some_and(|text| String::from_utf16_lossy(text) == *expected)
+            });
+        (e.area == area && labels_match && unsafe {
+            IsWindowVisible(category) != 0 && IsWindowVisible(e.plugins) == 0
+                && IsWindowVisible(e.texts[0]) != 0
+        }).then_some(e.texts[0])
+    }
+
+    pub(crate) fn cancel_builtin_fixture(&self) {
+        msg(self.editor.cancel, BM_CLICK, 0, 0);
     }
 
     pub(crate) fn stage_result_layout_fixture(&self, from: ResultLayout, to: ResultLayout) -> bool {
@@ -2372,12 +2432,15 @@ impl Panel {
 
     pub fn take_outcome(&mut self) -> Option<Outcome> {
         let editor = &mut self.editor;
-        let events = EVENTS.with(|v| std::mem::take(&mut *v.borrow_mut()));
+        let events = EVENTS.with(|v| v.borrow_mut().remove(&(editor.h as usize)).unwrap_or_default());
         for event in events {
             if editor.done {
                 break;
             }
-            if matches!(event, Event::Command(OPEN_PLUGINS, 0))
+            if editor.area != SettingsArea::Host && matches!(event, Event::Close) {
+                return Some(Outcome::Back);
+            }
+            if editor.area == SettingsArea::Host && matches!(event, Event::Command(OPEN_PLUGINS, 0))
                 && unsafe { IsWindowVisible(editor.plugins) } != 0
             {
                 // Keep the live editor intact, including fields not captured yet.
@@ -2474,11 +2537,14 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
     }
     ui.flag(6, old_clipboard);
     ui.flag(7, old_translation);
+    panel.park();
+    let Ok(mut commands) = Panel::open_area(parent, current, Path::new("."), Path::new("."), SettingsArea::Shortcuts) else {
+        return false;
+    };
+    commands.set_bounds(0, 0, 490 * dpi / 96, 361 * dpi / 96);
+    let ui = &commands.editor;
+    if ui.mode != Mode::Commands || ui.index.is_none() { return false; }
     unsafe {
-        msg(ui.cat, CB_SETCURSEL, 2, 0);
-        if ui.event(Event::Command(CAT, ON_SEL)).is_err() || ui.index.is_none() {
-            return false;
-        }
         let mut script: RECT = std::mem::zeroed();
         let mut save: RECT = std::mem::zeroed();
         let mut error_row: RECT = std::mem::zeroed();
@@ -2499,11 +2565,11 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
     }
     // Emulate a short work area without altering the runner's monitor settings.
     // This tests real positioning/focus. It does not set a different monitor DPI.
-    panel.set_bounds(0, 0, 490 * dpi / 96, 260 * dpi / 96);
-    let h = panel.hwnd();
-    let field = panel.editor.checks[8];
-    let save = panel.editor.save;
-    let top = panel.editor.cat;
+    commands.set_bounds(0, 0, 490 * dpi / 96, 260 * dpi / 96);
+    let h = commands.hwnd();
+    let field = commands.editor.checks[8];
+    let save = commands.editor.save;
+    let top = commands.editor.cat;
     let short_layout = unsafe {
         let info = scroll_info(h, SIF_ALL);
         let view = info.nPage as i32;
@@ -2520,25 +2586,32 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
             && settings_child_rect(h, top).is_some_and(|r| r.top >= 0 && r.bottom <= view);
         SetFocus(field);
         let focused = GetFocus() == field;
-        let _ = panel.take_outcome();
+        let _ = commands.take_outcome();
         let revealed = settings_child_rect(h, field).is_some_and(|r| r.top >= 0 && r.bottom <= view);
         SetFocus(top);
-        let _ = panel.take_outcome();
+        let _ = commands.take_outcome();
         init && wheel && bottom && returns && focused && revealed
     };
-    panel.set_bounds(0, 0, 490 * dpi / 96, 361 * dpi / 96);
-    let ui = &mut panel.editor;
+    commands.set_bounds(0, 0, 490 * dpi / 96, 361 * dpi / 96);
     let normal_layout = unsafe {
         GetWindowLongW(h, GWL_STYLE) as u32 & WS_VSCROLL == 0 && scroll_info(h, SIF_ALL).nPos == 0
     };
     if !short_layout || !normal_layout { return false; }
-    msg(ui.cat, CB_SETCURSEL, 1, 0);
-    if ui.event(Event::Command(CAT, ON_SEL)).is_err() {
+    commands.set_bounds(0, 0, 760 * dpi / 96, 420 * dpi / 96);
+    let ui = &commands.editor;
+    let wide_form = ui.mode == Mode::Commands && ui.category() == ui.rail
+        && msg(ui.cat, CB_GETCURSEL, 0, 0) == 0 && unsafe {
+            GetWindowLongW(ui.texts[2], GWL_STYLE) & ES_MULTILINE as i32 == 0
+                && GetWindowLongW(ui.text_at(3), GWL_STYLE) & ES_MULTILINE as i32 != 0
+        };
+    drop(commands);
+
+    let Ok(mut anywhere) = Panel::open_area(parent, current, Path::new("."), Path::new("."), SettingsArea::Anywhere) else {
         return false;
-    }
-    if ui.mode != Mode::Agents || ui.index != Some(0) {
-        return false;
-    }
+    };
+    anywhere.set_bounds(0, 0, 490 * dpi / 96, 361 * dpi / 96);
+    let ui = &mut anywhere.editor;
+    if ui.mode != Mode::Agents || ui.index != Some(0) { return false; }
     put(ui.texts[0], "CI 预设");
     put(ui.text_at(4), "CI 只读测试提示词");
     if !exercise_select_all(ui.texts[0]) || !exercise_select_all(ui.text_at(4))
@@ -2547,7 +2620,7 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
     {
         return false;
     }
-    msg(ui.cat, CB_SETCURSEL, 3, 0);
+    msg(ui.cat, CB_SETCURSEL, 1, 0);
     if ui.event(Event::Command(CAT, ON_SEL)).is_err()
         || ui.mode != Mode::Providers
         || ui.index != Some(0)
@@ -2565,7 +2638,21 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
     {
         return false;
     }
-    msg(ui.cat, CB_SETCURSEL, 4, 0);
+    if ui.event(Event::Command(SAVE, 0)).is_err() { return false; }
+    let Ok(target) = credentials::target(&ui.config_dir, &ui.general.providers[0]) else {
+        return false;
+    };
+    let form_ok = ui.accept
+        && ui.general.presets[0].name == "CI 预设"
+        && ui.general.presets[0].system_prompt == "CI 只读测试提示词"
+        && ui.credentials.lookup(&target) == Some(Some("ci-test-key-not-a-real-secret"))
+        && serde_json::to_string(&ui.general)
+            .is_ok_and(|json| !json.contains("ci-test-key-not-a-real-secret"));
+    let anywhere_saved = matches!(anywhere.take_outcome(), Some(Outcome::Save(_)));
+    drop(anywhere);
+    panel.set_bounds(0, 0, 490 * dpi / 96, 361 * dpi / 96);
+    let ui = &mut panel.editor;
+    msg(ui.cat, CB_SETCURSEL, 1, 0);
     if ui.event(Event::Command(CAT, ON_SEL)).is_err() || ui.mode != Mode::Appearance {
         return false;
     }
@@ -2589,33 +2676,16 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
                 && settings.result_layout == ResultLayout::List
                 && settings.double_pinyin == ShuangpinScheme::Microsoft
         });
-    let Ok(target) = credentials::target(&ui.config_dir, &ui.general.providers[0]) else {
-        return false;
-    };
-    let form_ok = ui.accept
-        && saved_appearance
-        && ui.general.presets[0].name == "CI 预设"
-        && ui.general.presets[0].system_prompt == "CI 只读测试提示词"
-        && ui.credentials.lookup(&target) == Some(Some("ci-test-key-not-a-real-secret"))
-        && serde_json::to_string(&ui.general)
-            .is_ok_and(|json| !json.contains("ci-test-key-not-a-real-secret"));
     let saved = matches!(panel.take_outcome(), Some(Outcome::Save(_)));
     panel.set_bounds(0, 0, 760 * dpi / 96, 420 * dpi / 96);
     let ui = &mut panel.editor;
     let wide_navigation = ui.rail_mode && ui.category() == ui.rail
-        && msg(ui.rail, LB_GETCOUNT, 0, 0) == Mode::ALL.len() as isize
-        && msg(ui.rail, LB_GETCURSEL, 0, 0) == 4
+        && msg(ui.rail, LB_GETCOUNT, 0, 0) == Mode::for_area(SettingsArea::Host).len() as isize
+        && msg(ui.rail, LB_GETCURSEL, 0, 0) == 1
         && get(ui.heading) == "外观与搜索";
-    msg(ui.rail, LB_SETCURSEL, 2, 0);
-    let wide_form = ui.event(Event::Command(CAT_RAIL, ON_SEL)).is_ok() && ui.mode == Mode::Commands
-        && msg(ui.cat, CB_GETCURSEL, 0, 0) == 2
-        && unsafe {
-            GetWindowLongW(ui.texts[2], GWL_STYLE) & ES_MULTILINE as i32 == 0
-                && GetWindowLongW(ui.text_at(3), GWL_STYLE) & ES_MULTILINE as i32 != 0
-        };
     let original_local = ui.general.local_launch.clone();
     let n = original_local.len();
-    msg(ui.rail, LB_SETCURSEL, 5, 0);
+    msg(ui.rail, LB_SETCURSEL, 2, 0);
     if ui.event(Event::Command(CAT_RAIL, ON_SEL)).is_err()
         || ui.mode != Mode::LocalLaunch
         || ui.event(Event::Command(ADD, 0)).is_err()
@@ -2677,7 +2747,7 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
         hwnd: canceled.hwnd(), message: WM_KEYDOWN, wParam: VK_ESCAPE as usize,
         ..unsafe { std::mem::zeroed() }
     };
-    form_ok && saved && wide_navigation && wide_form && local_saved
+    form_ok && anywhere_saved && saved_appearance && saved && wide_navigation && wide_form && local_saved
         && canceled.preprocess(&escape)
         && matches!(canceled.take_outcome(), Some(Outcome::Cancel))
 }

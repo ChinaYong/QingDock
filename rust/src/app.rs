@@ -1,7 +1,7 @@
 use crate::{
     action_session::{ActionStamp, Consent, InputEpoch, TranslationPermit},
     conversation::{Conversation, Recent},
-    core::{self, Provider, Res, Settings, Turn},
+    core::{self, Provider, Res, Settings, SettingsArea, Turn},
     geometry::fit_axis,
     hotkeys::Hotkeys,
     host_clipboard::{self, LauncherClipboard},
@@ -134,6 +134,7 @@ const NAV_THUMBNAIL: u16 = 131;
 const NAV_SIDE_TEST: u16 = 132;
 const NAV_TRANSLATION: u16 = 134;
 const NAV_HOME_HELP: u16 = 135;
+const NAV_PLUGIN_SETTINGS: u16 = 136;
 const HOME_HELP_TITLE: &str = "快捷主页操作帮助";
 const HOME_OBJECT_READY: &str = "已接收对象；按 Esc 或选择「清除对象」可恢复搜索。";
 const HOME_SEARCH_CUE: &str = "搜索应用、拼音或输入快捷指令";
@@ -942,6 +943,9 @@ struct App {
     buttons: [HWND; 6],
     view: View,
     settings_panel: Option<settings_ui::Panel>,
+    parked_host_settings: Option<settings_ui::Panel>,
+    plugin_settings_drafts: [Option<settings_ui::Panel>; 2],
+    plugin_settings_button: HWND,
     main_placement: Option<WINDOWPLACEMENT>,
     panel_reanchor: bool,
     panel_trigger_anchor: Option<(i32, i32)>,
@@ -1460,6 +1464,8 @@ impl App {
             (PIN, "固定 / 取消"),
         ]
         .map(|(id, name)| ctl(h, "Button", name, WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, id));
+        let plugin_settings_button = ctl(h, "Button", "插件设置", WS_TABSTOP | BS_OWNERDRAW as u32,
+            0, NAV_PLUGIN_SETTINGS);
         let results = Results::new(h, RESULTS);
         // Append to the native Tab order after all existing controls.
         let home_help_name = format!("{HOME_HELP_TITLE}。{}", HOME_HELP_TEXT.replace("\r\n", " "));
@@ -1473,7 +1479,7 @@ impl App {
         if [title, hint, status, search_label, search, edit, list, text, results.hwnd(), preview_heading, preview_body, preview_open, preview_thumbnail]
             .into_iter()
             .chain(nav)
-            .chain([more, home_help, home_empty, home_object_chip, home_object_clear])
+            .chain([more, home_help, home_empty, home_object_chip, home_object_clear, plugin_settings_button])
             .chain(buttons)
             .any(|x| x.is_null())
         {
@@ -1590,6 +1596,9 @@ impl App {
             buttons,
             view: View::Home,
             settings_panel: None,
+            parked_host_settings: None,
+            plugin_settings_drafts: [None, None],
+            plugin_settings_button,
             main_placement: None,
             panel_reanchor: false,
             panel_trigger_anchor: None,
@@ -1848,7 +1857,7 @@ impl App {
         .chain(self.nav)
         .chain([self.more, self.home_help, self.home_empty, self.home_object_chip,
             self.home_object_clear, self.preview_heading, self.preview_body, self.preview_open,
-            self.preview_thumbnail])
+            self.preview_thumbnail, self.plugin_settings_button])
         .chain(self.buttons)
     }
     fn layout(&mut self) {
@@ -2066,6 +2075,10 @@ impl App {
                 MoveWindow(self.text, gutter, px(top), width, main, 1);
             }
             let step = (width / self.buttons.len() as i32).min(px(115));
+            if self.view == View::Plugins {
+                MoveWindow(self.plugin_settings_button, gutter + step * 3, h - px(60),
+                    (step * 2 - px(7)).max(1), px(30), 1);
+            }
             for (i, hw) in self.buttons.iter().enumerate() {
                 MoveWindow(
                     *hw,
@@ -2417,6 +2430,9 @@ impl App {
         }
     }
     fn switch(&mut self, v: View) {
+        if self.view == View::Settings && v != View::Settings && self.builtin_settings_area().is_some() {
+            self.detach_builtin_settings(true);
+        }
         self.discard_selection_read();
         if v != View::Settings { self.finish_side_test(SIDE_TEST_CANCELED); }
         if self.view != v {
@@ -2475,11 +2491,20 @@ impl App {
         }
         launcher_theme::enable(self.h, matches!(view, View::Home | View::Pick | View::Settings | View::Plugins), self.settings.ui_theme);
         self.update_more_control(view);
-        set(self.nav[0], if view == View::Plugins && self.settings_panel.is_some() { "‹ 返回设置" } else { "‹ 返回搜索" });
+        let builtin = self.builtin_settings_area().filter(|_| view == View::Settings);
+        let back_label = if builtin.is_some() { "‹ 返回插件" }
+            else if view == View::Plugins && self.settings_panel.is_some() { "‹ 返回设置" }
+            else { "‹ 返回搜索" };
+        set(self.nav[0], back_label);
         self.results.colors();
-        set(self.title, view.title());
+        set(self.title, match builtin {
+            Some(SettingsArea::Anywhere) => "AI Anywhere 设置",
+            Some(SettingsArea::Shortcuts) => "快捷指令设置",
+            _ => view.title(),
+        });
         show(self.title, view != View::Home);
-        show(self.more, view != View::Pick || self.pick_retry_focus.is_none());
+        show(self.more, builtin.is_none() && (view != View::Pick || self.pick_retry_focus.is_none()));
+        show(self.plugin_settings_button, false);
         if view != View::Home {
             show(self.home_help, false);
             show(self.home_empty, false);
@@ -2587,7 +2612,7 @@ impl App {
                     self.hint,
                     "只启用信任的插件。放入插件包或修改清单后，点「刷新插件」。",
                 );
-                self.status("↑↓ 浏览插件   ·   Enter 切换启用状态");
+                self.status("↑↓ 浏览插件   ·   Enter 切换启用状态   ·   Tab 前往插件设置");
                 set(self.buttons[0], "切换状态");
                 set(self.buttons[1], "打开插件目录");
                 set(self.buttons[2], "刷新插件");
@@ -3184,6 +3209,7 @@ impl App {
         self.layout();
     }
     fn refresh_plugin_details(&self) {
+        show(self.plugin_settings_button, false);
         let Ok(index) = usize::try_from(self.selected_row()) else {
             set(self.text, "没有本地插件。");
             return;
@@ -3201,6 +3227,17 @@ impl App {
         let Action::PluginToggle(id) = action else { return; };
         enable(true);
         let Some(package) = self.registry.packages.iter().find(|p| p.id == *id) else { return; };
+        if package.root.is_none() {
+            let caption = match id.as_str() {
+                plugins::ANYWHERE => Some("AI Anywhere 设置"),
+                plugins::SHORTCUTS => Some("快捷指令设置"),
+                _ => None,
+            };
+            if let Some(caption) = caption {
+                set(self.plugin_settings_button, caption);
+                show(self.plugin_settings_button, true);
+            }
+        }
         let state = if package.problem.is_some() { "启用失败" } else if package.enabled { "已启用" } else { "已停用" };
         set(self.buttons[0], if package.enabled { "停用" } else { "启用" });
         let details = if let Some(problem) = &package.problem {
@@ -3734,6 +3771,10 @@ impl App {
                 self.status(SETTINGS_RELOAD_DRAFT);
                 return;
             }
+            if self.plugin_settings_drafts.iter().any(Option::is_some) {
+                self.status("插件设置仍有编辑页。请回到该插件保存或取消，再重新读取配置。");
+                return;
+            }
         }
         if self.test { return; }
         let draft = ConfigRevision::read(&self.config).and_then(|revision|
@@ -3865,9 +3906,77 @@ impl App {
         if let (Some(panel), Some(notice)) = (&self.settings_panel, self.side_test_notice) {
             panel.show_error(notice);
         }
+        if let Some(panel) = &mut self.settings_panel {
+            panel.resume(&self.settings);
+        }
         self.switch(View::Settings);
         self.reveal();
         Ok(())
+    }
+
+    fn builtin_settings_area(&self) -> Option<SettingsArea> {
+        self.settings_panel.as_ref().map(settings_ui::Panel::area)
+            .filter(|area| *area != SettingsArea::Host)
+    }
+
+    fn builtin_settings_identity(area: SettingsArea) -> (usize, &'static str) {
+        match area {
+            SettingsArea::Anywhere => (0, plugins::ANYWHERE),
+            SettingsArea::Shortcuts => (1, plugins::SHORTCUTS),
+            SettingsArea::Host => unreachable!("host settings do not belong to a plugin"),
+        }
+    }
+
+    fn open_builtin_settings(&mut self) -> Res<()> {
+        if self.view != View::Plugins || unsafe { IsWindowVisible(self.plugin_settings_button) } == 0 {
+            return Ok(());
+        }
+        let Some((_, Action::PluginToggle(id))) = self.items.get(self.selected_row() as usize) else {
+            return Ok(());
+        };
+        let area = match id.as_str() {
+            plugins::ANYWHERE => SettingsArea::Anywhere,
+            plugins::SHORTCUTS => SettingsArea::Shortcuts,
+            _ => return Ok(()),
+        };
+        if !self.registry.packages.iter().any(|package| package.id == *id && package.root.is_none()) {
+            return Ok(());
+        }
+        let (index, _) = Self::builtin_settings_identity(area);
+        let mut editor = match self.plugin_settings_drafts[index].take() {
+            Some(editor) => editor,
+            None => settings_ui::Panel::open_area(self.h, &self.settings,
+                self.config.parent().unwrap_or(&self.exe), &self.exe, area)?,
+        };
+        editor.resume(&self.settings);
+        self.parked_host_settings = self.settings_panel.replace(editor);
+        self.switch(View::Settings);
+        Ok(())
+    }
+
+    fn detach_builtin_settings(&mut self, keep_draft: bool) -> Option<SettingsArea> {
+        let area = self.builtin_settings_area()?;
+        let (index, _) = Self::builtin_settings_identity(area);
+        let editor = self.settings_panel.take()?;
+        editor.park();
+        if keep_draft { self.plugin_settings_drafts[index] = Some(editor); }
+        self.settings_panel = self.parked_host_settings.take();
+        Some(area)
+    }
+
+    fn return_to_plugins(&mut self, keep_draft: bool) {
+        let Some(area) = self.detach_builtin_settings(keep_draft) else { return; };
+        let (_, id) = Self::builtin_settings_identity(area);
+        self.switch(View::Plugins);
+        if let Some(row) = self.items.iter().position(|(_, action)| {
+            matches!(action, Action::PluginToggle(found) if found == id)
+        }) {
+            self.select_row(row);
+            self.refresh_plugin_details();
+            if unsafe { IsWindowVisible(self.plugin_settings_button) } != 0 {
+                unsafe { SetFocus(self.plugin_settings_button); }
+            }
+        }
     }
 
     fn ensure_config_revision(&self) -> Res<()> {
@@ -3922,10 +4031,7 @@ impl App {
 
     fn apply_graphical_settings(&mut self, edit: settings_ui::SettingsDraft) -> Res<()> {
         self.ensure_config_revision()?;
-        let mut draft = edit.settings;
-        draft.repair_shortcut_history_ids(native::new_shortcut_history_id)?;
-        draft.repair_preset_history_ids(native::new_shortcut_history_id)?;
-        let changes = edit.credentials;
+        let draft = SettingsArea::Host.merge(&self.settings, &edit.settings);
         let parent = self.config.parent().ok_or("找不到配置目录。")?;
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         let data = serde_json::to_string_pretty(&draft).map_err(|e| e.to_string())?;
@@ -3933,12 +4039,10 @@ impl App {
         let config = &self.config;
         let previous = &self.config_revision;
         self.hotkeys.replace(self.h, Hotkeys::desired(&draft)?, || {
-            changes.commit_with(|| {
-                if previous.as_ref() != Some(&ConfigRevision::read(config)?) {
-                    return Err(SETTINGS_FILE_CONFLICT.into());
-                }
-                native::save_json(parent, "config.json", &data)
-            })
+            if previous.as_ref() != Some(&ConfigRevision::read(config)?) {
+                return Err(SETTINGS_FILE_CONFLICT.into());
+            }
+            native::save_json(parent, "config.json", &data)
         })?;
         self.config_revision = Some(ConfigRevision::File(data));
         let refresh_apps = self.settings.local_launch != draft.local_launch;
@@ -3960,9 +4064,42 @@ impl App {
         Ok(())
     }
 
+    fn apply_builtin_settings(&mut self, area: SettingsArea, edit: settings_ui::SettingsDraft) -> Res<()> {
+        self.ensure_config_revision()?;
+        let mut draft = area.merge(&self.settings, &edit.settings);
+        match area {
+            SettingsArea::Anywhere => draft.repair_preset_history_ids(native::new_shortcut_history_id)?,
+            SettingsArea::Shortcuts => draft.repair_shortcut_history_ids(native::new_shortcut_history_id)?,
+            SettingsArea::Host => return Err("请从插件管理打开此设置。".into()),
+        }
+        let data = serde_json::to_string_pretty(&draft).map_err(|e| e.to_string())?;
+        Settings::parse(&data)?;
+        if data.len() as u64 > ConfigRevision::MAX_BYTES { return Err("配置超过 2 MiB。".into()); }
+        let parent = self.config.parent().ok_or("找不到配置目录。")?;
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let persist = || {
+            self.ensure_config_revision()?;
+            native::save_json(parent, "config.json", &data)
+        };
+        if area == SettingsArea::Anywhere {
+            edit.credentials.commit_with(persist)?;
+        } else {
+            persist()?;
+        }
+        self.config_revision = Some(ConfigRevision::File(data));
+        self.settings = draft;
+        self.refresh_registry();
+        self.return_to_plugins(false);
+        Ok(())
+    }
+
     fn process_settings_outcome(&mut self) {
+        if self.view != View::Settings { return; }
+        let area = self.builtin_settings_area();
         let result = self.settings_panel.as_mut().and_then(|p| p.take_outcome());
         match result {
+            Some(settings_ui::Outcome::Back) => self.return_to_plugins(true),
+            Some(settings_ui::Outcome::Cancel) if area.is_some() => self.return_to_plugins(false),
             Some(settings_ui::Outcome::Cancel) => {
                 self.finish_side_test(SIDE_TEST_CANCELED);
                 self.side_test_notice = None;
@@ -3975,7 +4112,11 @@ impl App {
                 }
             }
             Some(settings_ui::Outcome::Save(edit)) => {
-                if let Err(error) = self.apply_graphical_settings(edit) {
+                let saved = match area {
+                    Some(area) => self.apply_builtin_settings(area, edit),
+                    None => self.apply_graphical_settings(edit),
+                };
+                if let Err(error) = saved {
                     if let Some(p) = &mut self.settings_panel { p.show_error(&error); }
                 }
             }
@@ -5534,6 +5675,10 @@ impl App {
                 }
                 (NAV_CLEAR_INPUT, 0) if self.view == View::Home => self.restore_launcher_draft(),
                 (NAV_OPEN_CURRENT, 0) => self.reveal_launcher(),
+                (NAV_PLUGIN_SETTINGS, 0) => self.open_builtin_settings()?,
+                (NAV_HOME, 0) if self.view == View::Settings && self.builtin_settings_area().is_some() => {
+                    self.return_to_plugins(true);
+                }
                 (NAV_HOME, 0) if self.view == View::Plugins && self.settings_panel.is_some() => {
                     self.graphical_settings()?;
                 }
@@ -5706,7 +5851,19 @@ impl App {
                 }
                 return true;
             }
+            if self.view == View::Plugins && f == self.plugin_settings_button && key == VK_RETURN && plain {
+                if m.lParam & (1 << 30) == 0 {
+                    if let Err(e) = self.open_builtin_settings() { self.status(&e); }
+                }
+                return true;
+            }
             if key == VK_ESCAPE {
+                if self.view == View::Plugins {
+                    if m.lParam & (1 << 30) == 0 {
+                        if let Err(e) = self.event(Event::Command(NAV_HOME, 0)) { self.status(&e); }
+                    }
+                    return true;
+                }
                 if self.view == View::Home && self.launcher_draft.is_some() {
                     self.restore_launcher_draft();
                     return true;
@@ -5916,6 +6073,12 @@ impl App {
         };
         let consumed = if private_selection {
             false
+        } else if self.view == View::Settings && self.builtin_settings_area().is_some()
+            && message.hwnd == self.nav[0] && message.message == WM_KEYDOWN
+            && matches!(message.wParam as u16, VK_ESCAPE | VK_RETURN)
+        {
+            if message.lParam & (1 << 30) == 0 { self.return_to_plugins(true); }
+            true
         } else if let Some(panel) = self.settings_panel.as_mut().filter(|_| self.view == View::Settings) {
             panel.preprocess(message)
         } else if ime_active {
@@ -6454,7 +6617,7 @@ impl App {
             self.refresh_registry();
 
             let jobs = self.next;
-            self.graphical_settings().ok()?;
+            self.open_builtin_settings_fixture(SettingsArea::Shortcuts)?;
             self.settings_panel.as_ref()?.stage_sys_shortcut_create_fixture();
             self.process_settings_outcome();
             let default_consent = self.settings_panel.as_ref()?.sys_shortcut_default_consent_fixture();
@@ -6472,11 +6635,12 @@ impl App {
             self.settings_panel.as_ref()?.configure_sys_shortcut_input_fixture();
             self.settings_panel.as_ref()?.stage_sys_shortcut_save_fixture(&format!("\"{}\"", command_path.display()));
             self.process_settings_outcome();
-            let saved = self.view == View::Home && self.settings_panel.is_none()
+            let saved = self.view == View::Plugins && self.builtin_settings_area().is_none()
                 && Settings::parse(&std::fs::read_to_string(&self.config).ok()?).ok()?.shortcuts.iter()
                     .any(|s| s.keyword == "SyS" && Path::new(&s.path) == command_path.as_path()
                         && s.use_input && s.confirm);
             if !saved { return Some(false); }
+            self.switch(View::Home);
 
             self.pins.toggle(Surface::Launcher, plugins::SYSTEM_RESOURCE);
             self.reveal_launcher();
@@ -6634,9 +6798,7 @@ impl App {
                 dispatch(app, WM_NULL, 0, app.h);
             };
             let save = |app: &mut App, row, keyword: &str| -> Option<()> {
-                app.graphical_settings().ok()?;
-                app.settings_panel.as_ref()?.select_shortcut_history_category_fixture();
-                app.process_settings_outcome();
+                app.open_builtin_settings_fixture(SettingsArea::Shortcuts)?;
                 if !app.settings_panel.as_ref()?.select_shortcut_history_row_fixture(row) {
                     Self::record_smoke(format_args!("shortcut history: settings category was not applied"));
                     return None;
@@ -6647,7 +6809,7 @@ impl App {
                     return None;
                 }
                 app.process_settings_outcome();
-                let published = app.settings_panel.is_none() && app.view == View::Home;
+                let published = app.builtin_settings_area().is_none() && app.view == View::Plugins;
                 let edited_row = app.settings.shortcuts.get(row).is_some_and(|shortcut| shortcut.keyword == keyword);
                 Self::record_smoke(format_args!("shortcut history: settings save row={row} published={published} edited_row={edited_row}"));
                 (published && edited_row).then_some(())
@@ -6738,9 +6900,18 @@ impl App {
             stage = "save and reload first identity";
             save(self, 0, "fresh-command")?;
             reload(self)?;
+            let untouched_by_shortcut_save = self.settings.presets[0].history_id.is_none();
+            self.open_builtin_settings_fixture(SettingsArea::Anywhere)?;
+            if !self.settings_panel.as_ref()?.save_preset_history_fixture() {
+                return None;
+            }
+            self.process_settings_outcome();
+            let saved_anywhere = self.builtin_settings_area().is_none() && self.view == View::Plugins;
+            reload(self)?;
             let first_preset = self.settings.presets[0].history_id.clone()?;
             let preset_key = (launcher_history::PRESET_HISTORY, first_preset.as_str());
-            let save_only = core::valid_shortcut_history_id(&first_preset)
+            let save_only = untouched_by_shortcut_save && saved_anywhere
+                && core::valid_shortcut_history_id(&first_preset)
                 && self.app_history.json().ok()? == before_save
                 && self.app_history.order().action(preset_key).is_none();
             stage = "first completed API preset reply after save";
@@ -8566,6 +8737,86 @@ impl App {
         drag_ignored && off_row_ignored && single && stale_copy_isolated && mid_press_activates_once && changed_candidate_cancels_press && canceled_flushes && session_replace_blocks_stale_up
     }
 
+    fn open_builtin_settings_fixture(&mut self, area: SettingsArea) -> Option<()> {
+        let (_, id) = Self::builtin_settings_identity(area);
+        self.switch(View::Plugins);
+        self.reveal();
+        let row = self.items.iter().position(|(_, action)| {
+            matches!(action, Action::PluginToggle(found) if found == id)
+        })?;
+        self.select_row(row);
+        self.refresh_plugin_details();
+        if unsafe { IsWindowVisible(self.plugin_settings_button) } == 0 { return None; }
+        send(self.plugin_settings_button, BM_CLICK, 0, 0);
+        self.dispatch_native_message(&MSG { hwnd: self.h, message: WM_NULL,
+            ..unsafe { std::mem::zeroed() } });
+        (self.view == View::Settings && self.builtin_settings_area() == Some(area)).then_some(())
+    }
+
+    fn exercise_builtin_settings_navigation(&mut self) -> Option<bool> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_TAB;
+        let key = |app: &mut Self, vk: u16| {
+            app.dispatch_native_message(&MSG { hwnd: unsafe { GetFocus() },
+                message: WM_KEYDOWN, wParam: vk as usize, ..unsafe { std::mem::zeroed() } });
+        };
+        let pick = |app: &mut Self, area: SettingsArea| {
+            let (_, id) = Self::builtin_settings_identity(area);
+            let row = app.items.iter().position(|(_, action)| {
+                matches!(action, Action::PluginToggle(found) if found == id)
+            })?;
+            app.select_row(row);
+            app.refresh_plugin_details();
+            unsafe { SetFocus(app.list); }
+            for _ in 0..8 {
+                if unsafe { GetFocus() } == app.plugin_settings_button { break; }
+                key(app, VK_TAB);
+            }
+            if unsafe { GetFocus() } != app.plugin_settings_button { return None; }
+            key(app, VK_RETURN);
+            (app.view == View::Settings && app.builtin_settings_area() == Some(area)).then_some(())
+        };
+        let returned = |app: &Self, area: SettingsArea| {
+            let (_, id) = Self::builtin_settings_identity(area);
+            app.view == View::Plugins && unsafe { GetFocus() == app.plugin_settings_button }
+                && matches!(app.items.get(app.selected_row() as usize),
+                    Some((_, Action::PluginToggle(found))) if found == id)
+        };
+        let before = self.next;
+        let mut editors = Vec::new();
+        for (area, value) in [(SettingsArea::Anywhere, "预设临时文本"), (SettingsArea::Shortcuts, "指令临时文本")] {
+            pick(self, area)?;
+            let panel = self.settings_panel.as_ref()?;
+            let field = panel.builtin_fixture_field(area)?;
+            set(field, value);
+            unsafe { SetFocus(field); }
+            send(field, EM_SETSEL, 1, 3);
+            editors.push((area, value, panel.hwnd(), field));
+            key(self, VK_ESCAPE);
+            if !returned(self, area) { return Some(false); }
+        }
+        let mut drafts_kept = true;
+        for (area, value, window, field) in editors {
+            // Activate the currently visible catalog control on the exact item.
+            pick(self, area)?;
+            let editor = self.settings_panel.as_ref()?;
+            drafts_kept &= window == editor.hwnd() && get(field) == value
+                && unsafe { GetFocus() == field } && edit_selection(field) == (1, 3);
+            send(self.nav[0], BM_CLICK, 0, 0);
+            self.dispatch_native_message(&MSG { hwnd: self.h, message: WM_NULL,
+                ..unsafe { std::mem::zeroed() } });
+            if !returned(self, area) { return Some(false); }
+        }
+        pick(self, SettingsArea::Shortcuts)?;
+        self.settings_panel.as_ref()?.cancel_builtin_fixture();
+        self.process_settings_outcome();
+        let canceled = returned(self, SettingsArea::Shortcuts) && self.plugin_settings_drafts[1].is_none();
+        let no_execution = self.next == before && self.busy.is_none();
+        Self::record_smoke(format_args!(
+            "builtin settings: scoped=true keyboard=true exact_return=true drafts_kept={drafts_kept} canceled={canceled} no_execution={no_execution}"
+        ));
+        Some(drafts_kept && canceled && no_execution)
+    }
+
     fn exercise_plugin_management(&mut self) -> bool {
         self.switch(View::Home);
         self.reveal();
@@ -8607,6 +8858,9 @@ impl App {
         }
         let button = get(self.buttons[2]) == "刷新插件" && unsafe { IsWindowVisible(self.buttons[2]) != 0 };
         let rescan = opened && button && self.exercise_plugin_rescan();
+        let builtin_navigation = rescan && self.exercise_builtin_settings_navigation() == Some(true);
+        if self.builtin_settings_area().is_some() { self.return_to_plugins(false); }
+        self.plugin_settings_drafts = [None, None];
         if opened {
             send(self.nav[0], BM_CLICK, 0, 0);
             wake(self);
@@ -8620,7 +8874,8 @@ impl App {
         Self::record_smoke(format_args!(
             "plugin catalog: tab_to_plugins={tab_to_plugins}, opened={opened}, details_focus={details_focus}, triggers={lists_actions}, rescan={rescan}, return_settings={returns}, draft_kept={draft_kept}, focus_restored={focus_restored}"
         ));
-        tab_to_plugins && opened && details_focus && lists_actions && rescan && returns && draft_kept && focus_restored
+        tab_to_plugins && opened && details_focus && lists_actions && rescan && builtin_navigation
+            && returns && draft_kept && focus_restored
     }
 
     fn exercise_plugin_rescan(&mut self) -> bool {
