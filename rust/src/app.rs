@@ -1164,9 +1164,41 @@ struct MenuSmokeTrace {
     cancel_drained: bool,
 }
 
+#[derive(Clone, Copy)]
+struct RightClickReceipt {
+    tag: usize,
+    target: HWND,
+    point: POINT,
+    downs: usize,
+    ups: usize,
+    matched: bool,
+}
+
 thread_local! {
     static MENU_SMOKE: Cell<Option<MenuSmoke>> = const { Cell::new(None) };
     static MENU_SMOKE_TICKET: Cell<usize> = const { Cell::new(0) };
+    static MENU_SMOKE_RIGHT: Cell<Option<RightClickReceipt>> = const { Cell::new(None) };
+}
+
+// Observe removal from this UI thread's queue, including native modal pumps.
+unsafe extern "system" fn observe_menu_right_click(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && matches!(w as u32, WM_RBUTTONDOWN | WM_RBUTTONUP) && l != 0 {
+        let mouse = &*(l as *const MOUSEHOOKSTRUCT);
+        MENU_SMOKE_RIGHT.with(|slot| {
+            let Some(mut receipt) = slot.get().filter(|r| r.tag == mouse.dwExtraInfo) else { return; };
+            receipt.matched &= receipt.target == mouse.hwnd
+                && (receipt.point.x, receipt.point.y) == (mouse.pt.x, mouse.pt.y);
+            if w as u32 == WM_RBUTTONDOWN {
+                receipt.matched &= receipt.ups == 0;
+                receipt.downs += 1;
+            } else {
+                receipt.matched &= receipt.downs == 1;
+                receipt.ups += 1;
+            }
+            slot.set(Some(receipt));
+        });
+    }
+    CallNextHookEx(null_mut(), code, w, l)
 }
 
 fn observe_menu_track(result: Option<i32>) {
@@ -1250,6 +1282,14 @@ unsafe extern "system" fn answer_menu_smoke(owner: HWND, _: u32, _: usize, _: u3
             if GetWindowRect(menu, &mut rect) != 0 {
                 fixture.menu_rect = [rect.left, rect.top, rect.right, rect.bottom];
             }
+        }
+        // The hosted mouse probe has a separate input deadline. Do not spend
+        // the popup budget while no popup is active, including after Escape.
+        if MENU_SMOKE_RIGHT.with(|slot| slot.get().is_some()) && !menu_visible
+            && fixture.trace.track_calls == fixture.trace.track_returns
+        {
+            state.set(Some(fixture));
+            return;
         }
         let fail_on_menu = fixture.mode == MenuSmokeMode::WatchdogOnly;
         match keyboard_menu::menu_watchdog_step(
@@ -10415,7 +10455,17 @@ impl App {
             } || !owns_point(screen) {
                 return (0, 0, 0, false);
             }
+            let hook = unsafe {
+                SetWindowsHookExW(WH_MOUSE, Some(observe_menu_right_click), null_mut(), GetCurrentThreadId())
+            };
+            if hook.is_null() {
+                App::record_smoke(format_args!("home native right-click: thread mouse observer install failed"));
+                return (0, 0, 0, false);
+            }
             let tag = 0x5144_7200usize ^ MENU_SMOKE_TICKET.with(Cell::get);
+            MENU_SMOKE_RIGHT.set(Some(RightClickReceipt {
+                tag, target, point: screen, downs: 0, ups: 0, matched: true,
+            }));
             let packets = [MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP].map(|flags| INPUT {
                 r#type: INPUT_MOUSE,
                 Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: flags, dwExtraInfo: tag, ..MOUSEINPUT::default() } },
@@ -10429,29 +10479,26 @@ impl App {
             if sent == 1 {
                 unsafe { SendInput(1, &packets[1], std::mem::size_of::<INPUT>() as i32); }
             }
-            let mut downs = 0;
-            let mut ups = 0;
-            let mut matched = true;
+            let mut quit = false;
             let until = std::time::Instant::now() + std::time::Duration::from_millis(1000);
-            while sent != 0 {
+            while sent != 0 && !quit {
                 let mut msg: MSG = unsafe { std::mem::zeroed() };
                 while unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) } != 0 {
                     if msg.message == WM_QUIT {
                         unsafe { PostQuitMessage(msg.wParam as i32); }
-                        matched = false;
+                        quit = true;
                         break;
-                    }
-                    if matches!(msg.message, WM_RBUTTONDOWN | WM_RBUTTONUP)
-                        && unsafe { GetMessageExtraInfo() } as usize == tag
-                    {
-                        matched &= msg.hwnd == target && (msg.pt.x, msg.pt.y) == (screen.x, screen.y);
-                        if msg.message == WM_RBUTTONDOWN { downs += 1; } else { ups += 1; }
                     }
                     app.dispatch_native_message(&msg);
                 }
-                if ups != 0 || !matched || std::time::Instant::now() >= until { break; }
+                // Finish draining retained messages, including a second
+                // context request, before ending popup observation.
+                let finished = MENU_SMOKE_RIGHT.with(|slot| slot.get().is_some_and(|r| r.ups != 0));
+                if finished || quit || std::time::Instant::now() >= until { break; }
                 thread::sleep(std::time::Duration::from_millis(5));
             }
+            let removed = unsafe { UnhookWindowsHookEx(hook) } != 0;
+            let receipt = MENU_SMOKE_RIGHT.take();
             let released = unsafe { GetAsyncKeyState(VK_RBUTTON as i32) >= 0 };
             unsafe {
                 if sent != 0 && !released {
@@ -10459,7 +10506,9 @@ impl App {
                 }
                 if GetForegroundWindow() == app.h { SetCursorPos(previous.x, previous.y); }
             }
-            (sent, downs, ups, matched && released)
+            receipt.map_or((sent, 0, 0, false), |r| {
+                (sent, r.downs, r.ups, r.matched && released && removed && !quit)
+            })
         }
 
         fn dispatch_key(app: &mut App, hwnd: HWND, message: u32, key: u16) {
