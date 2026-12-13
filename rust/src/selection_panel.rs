@@ -254,10 +254,18 @@ pub(crate) fn compute_layout(
     input: PanelLayoutInput,
     client_size: Option<(i32, i32)>,
 ) -> PanelLayout {
+    compute_pick_layout(input, client_size, None)
+}
+
+pub(crate) fn compute_pick_layout(
+    input: PanelLayoutInput,
+    client_size: Option<(i32, i32)>,
+    grid: Option<&GridPlan>,
+) -> PanelLayout {
     let dpi = input.dpi.max(96) as i32;
     let px = |dip: i32| dip * dpi / 96;
 
-    let preferred_window_w = px(PANEL_OUTER_WIDTH_DIP);
+    let preferred_window_w = grid.map_or(px(PANEL_OUTER_WIDTH_DIP), |plan| plan.window_width.1);
     let preferred_client_w = preferred_window_w - PANEL_BORDER_PX * 2;
     let client_w = client_size.map_or(preferred_client_w, |(w, _)| w.max(1));
     let gutter = px(12);
@@ -269,7 +277,9 @@ pub(crate) fn compute_layout(
     let row_height = px(PANEL_ROW_HEIGHT_DIP).max(1);
 
     let pref_hint = if input.has_hint { px(22) } else { 0 };
-    let pref_list = if visible_rows > 0 {
+    let pref_list = if let Some(plan) = grid {
+        input.item_count.div_ceil(GRID_COLUMNS) as i32 * plan.slot.1
+    } else if visible_rows > 0 {
         visible_rows as i32 * row_height + 2
     } else {
         0
@@ -293,13 +303,16 @@ pub(crate) fn compute_layout(
         } else {
             norm_bottom_pad
         };
-    let preferred_client_h = (norm_top_pad
+    let mut preferred_client_h = (norm_top_pad
         + header_h
         + norm_header_gap
         + pref_content_h
         + norm_footer_gap
         + norm_footer_reserve)
         .max(px(PANEL_MIN_HEIGHT_DIP));
+    if let Some(plan) = grid {
+        preferred_client_h = preferred_client_h.max(plan.min_window_height - PANEL_BORDER_PX * 2);
+    }
     let client_h = client_size.map_or(preferred_client_h, |(_, h)| h.max(1));
 
     struct Packed {
@@ -339,7 +352,7 @@ pub(crate) fn compute_layout(
         let budget = client_h - y_start - footer_gap - footer_reserve;
 
         let min_hint = if use_hint { pref_hint } else { 0 };
-        let min_list = if use_list { row_height } else { 0 };
+        let min_list = if !use_list { 0 } else if grid.is_some() { pref_list } else { row_height };
         let count = usize::from(use_hint) + usize::from(use_list);
         let gaps = count.saturating_sub(1) as i32 * sec_gap;
         let min_total = min_hint + min_list + gaps;
@@ -498,7 +511,7 @@ pub(crate) enum GridFallback {
     TooShort,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GridPlan {
     pub window_width: (i32, i32),
     pub min_window_height: i32,
@@ -839,6 +852,29 @@ mod tests {
                 assert_eq!(plan_grid(input, PanelState::Ready, (min, height - 1), line),
                     Err(GridFallback::TooShort));
             }
+        }
+    }
+
+    #[test]
+    fn grid_uses_two_whole_rows_without_obscuring_footer() {
+        for dpi in [96, 120, 144, 192] {
+            let input = PanelLayoutInput {
+                dpi,
+                item_count: 5,
+                has_hint: false,
+                has_copy: true,
+                has_status: true,
+            };
+            let line = 18 * dpi as i32 / 96;
+            let plan = plan_grid(input, PanelState::Ready, (1800, 1400), line).unwrap();
+            let grid = compute_pick_layout(input, None, Some(&plan));
+            assert_eq!(grid.window_width, plan.window_width.1);
+            assert!(grid.list.width >= 4 * plan.slot.0);
+            assert_eq!(grid.list.height, 2 * plan.slot.1);
+            assert_valid_layout(input, grid, false, "grid footer");
+            assert!(grid.pin.bottom() < grid.status.y);
+            let list = compute_layout(input, None);
+            assert_eq!(list.window_width, PANEL_OUTER_WIDTH_DIP * dpi as i32 / 96);
         }
     }
 

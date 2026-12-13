@@ -135,6 +135,7 @@ const NAV_SIDE_TEST: u16 = 132;
 const NAV_TRANSLATION: u16 = 134;
 const NAV_HOME_HELP: u16 = 135;
 const NAV_PLUGIN_SETTINGS: u16 = 136;
+const NAV_PICK_GRID: u16 = 137;
 const HOME_HELP_TITLE: &str = "快捷主页操作帮助";
 const HOME_OBJECT_READY: &str = "已接收对象；按 Esc 或选择「清除对象」可恢复搜索。";
 const HOME_SEARCH_CUE: &str = "搜索应用、拼音或输入快捷指令";
@@ -168,6 +169,7 @@ enum Event {
     PreviewChange,
     HomeResultInvoke { row: usize, input: u64, rows: u64 },
     PickVisibilityTick,
+    PickLayoutRefresh,
     PickPress(usize, Option<(i32, i32)>),
     SideTestTick,
     Dropped(Option<HostInput>),
@@ -890,6 +892,49 @@ struct HomeMenuSnapshot {
     selected_row: isize,
 }
 
+struct PickGrid {
+    window: HWND,
+    images: windows_sys::Win32::UI::Controls::HIMAGELIST,
+    dpi: u32,
+    plan: selection_panel::GridPlan,
+    width: i32,
+    height: i32,
+}
+
+impl Drop for PickGrid {
+    fn drop(&mut self) {
+        unsafe {
+            DestroyWindow(self.window);
+            if self.images != 0 {
+                windows_sys::Win32::UI::Controls::ImageList_Destroy(self.images);
+            }
+        }
+    }
+}
+
+impl PickGrid {
+    fn bounds(&self, index: usize) -> Option<RECT> {
+        use windows_sys::Win32::UI::Controls::{LVIR_BOUNDS, LVM_GETITEMRECT};
+        let mut rect = RECT { left: LVIR_BOUNDS as i32, ..unsafe { std::mem::zeroed() } };
+        (send(self.window, LVM_GETITEMRECT, index, &mut rect as *mut RECT as isize) != 0).then_some(rect)
+    }
+
+    fn select(&self, row: usize) {
+        use windows_sys::Win32::UI::Controls::{LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_SETITEMSTATE};
+        let flags = LVIS_FOCUSED | LVIS_SELECTED;
+        let mut item = LVITEMW { stateMask: flags, ..unsafe { std::mem::zeroed() } };
+        send(self.window, LVM_SETITEMSTATE, usize::MAX, &item as *const _ as isize);
+        item.state = flags;
+        send(self.window, LVM_SETITEMSTATE, row, &item as *const _ as isize);
+    }
+
+    fn selected(&self, row: usize) -> bool {
+        use windows_sys::Win32::UI::Controls::{LVIS_FOCUSED, LVIS_SELECTED, LVM_GETITEMSTATE};
+        let flags = LVIS_FOCUSED | LVIS_SELECTED;
+        send(self.window, LVM_GETITEMSTATE, row, flags as isize) == flags as isize
+    }
+}
+
 struct App {
     h: HWND,
     font: *mut std::ffi::c_void,
@@ -911,6 +956,9 @@ struct App {
     home_keyboard_choice: Option<(u64, u64, isize, String)>,
     suppress_context_keyup: Option<SuppressedContextKeyup>,
     pick_click: PickClick,
+    pick_context_click: PickClick,
+    pick_grid_preferred: bool,
+    pick_grid: Option<PickGrid>,
     pick_generation: u64,
     pick_session: u64,
     pick_origin: Option<PickOrigin>,
@@ -1009,6 +1057,24 @@ unsafe fn ctl(parent: HWND, tag: &str, label: &str, style: u32, ex: u32, id: u16
         null_mut(),
     )
 }
+fn pick_grid_control_message(message: u32) -> bool {
+    matches!(message, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK
+        | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_RBUTTONDBLCLK | WM_MOUSEMOVE
+        | WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_CONTEXTMENU | WM_CHAR)
+}
+
+unsafe extern "system" fn pick_grid_proc(
+    window: HWND, message: u32, w: WPARAM, l: LPARAM, _: usize, _: usize,
+) -> LRESULT {
+    // Suppress native selection, marquees and menu requests even in a nested pump.
+    // The host owns the stamped press and release path.
+    if pick_grid_control_message(message) || matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+        0
+    } else {
+        DefSubclassProc(window, message, w, l)
+    }
+}
+
 fn set(h: HWND, s: &str) {
     unsafe {
         SetWindowTextW(h, wide(s).as_ptr());
@@ -1124,6 +1190,7 @@ enum MenuSmokeMode {
     SwitchForeground(usize),
     SelectLauncherPin,
     SelectPanelPin { invalidate: bool },
+    SelectPickGrid,
     FailAction,
     WatchdogOnly,
 }
@@ -1354,6 +1421,12 @@ unsafe extern "system" fn answer_menu_smoke(owner: HWND, _: u32, _: usize, _: u3
                         && PostMessageW(target, WM_KEYDOWN, VK_DOWN as usize, 0) != 0
                         && PostMessageW(target, WM_KEYDOWN, VK_RETURN as usize, 0) != 0;
                 }
+                MenuSmokeMode::SelectPickGrid => {
+                    let target = GetFocus();
+                    let target = if target.is_null() { owner } else { target };
+                    fixture.acted = PostMessageW(target, WM_KEYDOWN, VK_DOWN as usize, 0) != 0
+                        && PostMessageW(target, WM_KEYDOWN, VK_RETURN as usize, 0) != 0;
+                }
                 MenuSmokeMode::FailAction => {
                     // Simulate a failing dismissal (acted stays false) so the monotonic
                     // post-popup budget must still terminate TrackPopupMenu via EndMenu().
@@ -1565,6 +1638,9 @@ impl App {
             home_keyboard_choice: None,
             suppress_context_keyup: None,
             pick_click: PickClick::default(),
+            pick_context_click: PickClick::default(),
+            pick_grid_preferred: false,
+            pick_grid: None,
             pick_generation: 0,
             pick_session: 0,
             pick_origin: None,
@@ -1671,13 +1747,15 @@ impl App {
             let want = !s.trim().is_empty();
             let was = unsafe { IsWindowVisible(self.status) != 0 };
             if want != was {
-                if self.pick_click.is_pressed() {
+                if self.pick_click.is_pressed() || self.pick_context_click.is_pressed() {
                     // Defer height changes while a row is held so WM_SIZE cannot
                     // shift coordinates or cancel the pending mouse release.
                     self.pick_refresh_pending.set(Some(self.pick_session));
                 } else {
                     show(self.status, want);
-                    if self.main_placement.is_some() {
+                    if self.pick_grid.is_some() {
+                        enqueue(Event::PickLayoutRefresh);
+                    } else if self.main_placement.is_some() {
                         self.resize_pick_popup_inplace();
                     }
                 }
@@ -1752,7 +1830,7 @@ impl App {
             self.pick_refresh_pending.set(None);
             return;
         }
-        if self.pick_click.is_pressed() {
+        if self.pick_click.is_pressed() || self.pick_context_click.is_pressed() {
             return;
         }
         self.pick_refresh_pending.set(None);
@@ -1767,6 +1845,7 @@ impl App {
 
     fn pick_layout_input(&self, dpi: u32) -> PanelLayoutInput {
         let has_hint = self.items.is_empty()
+            || self.pick_grid_fallback()
             || (self.selection_error.is_some()
                 && self.selection_object.kind() == InputKind::None
                 && self.selection_input.trim().is_empty());
@@ -1779,7 +1858,7 @@ impl App {
         }
     }
 
-    fn layout_pick(&self) {
+    fn layout_pick(&self) -> bool {
         unsafe {
             let d = GetDpiForWindow(self.h).max(96);
             let mut r: RECT = std::mem::zeroed();
@@ -1787,7 +1866,7 @@ impl App {
             let w = r.right - r.left;
             let h = r.bottom - r.top;
             let input = self.pick_layout_input(d);
-            let layout = selection_panel::compute_layout(input, Some((w, h)));
+            let layout = selection_panel::compute_pick_layout(input, Some((w, h)), self.pick_grid.as_ref().map(|grid| &grid.plan));
             let place = |hw, rect: LayoutRect| {
                 if rect.height > 0 {
                     MoveWindow(hw, rect.x, rect.y, rect.width, rect.height, 1);
@@ -1804,13 +1883,22 @@ impl App {
             place(self.title, layout.title);
             place(self.more, layout.more);
             place_optional(self.hint, layout.hint, input.has_hint);
-            place_optional(self.list, layout.list, input.item_count > 0);
+            if let Some(grid) = &self.pick_grid {
+                if MoveWindow(grid.window, layout.list.x, layout.list.y, grid.width, grid.height, 0) == 0 {
+                    return false;
+                }
+                show(grid.window, true);
+                show(self.list, false);
+            } else {
+                place_optional(self.list, layout.list, input.item_count > 0);
+            }
             place(self.buttons[1], layout.copy);
             place(self.buttons[5], layout.pin);
             place_optional(self.status, layout.status, input.has_status);
             launcher_theme::search_frame(RECT { left: 0, top: 0, right: 0, bottom: 0 }, self.edit);
             launcher_theme::invalidate(self.h);
         }
+        true
     }
 
     fn resize_pick_popup_inplace(&self) {
@@ -1868,6 +1956,7 @@ impl App {
             let d = GetDpiForWindow(self.h).max(96);
             let dpi_changed = d != self.dpi;
             if dpi_changed {
+                self.clear_pick_grid();
                 let font = CreateFontW(
                     -(15 * d as i32 / 96),
                     0,
@@ -1909,7 +1998,27 @@ impl App {
                 MoveWindow(hw, gutter, px(y), width, px(hgt), 1);
             };
             if self.view == View::Pick {
-                self.layout_pick();
+                if let Some(grid) = &self.pick_grid {
+                    let input = self.pick_layout_input(d);
+                    let layout = selection_panel::compute_pick_layout(input, Some((w, h)), Some(&grid.plan));
+                    if grid.dpi != d || layout.list.width < grid.width || layout.list.height < grid.height
+                        || (input.has_status && layout.status.height == 0)
+                        || !self.pick_grid_on_work_area(grid)
+                    {
+                        self.clear_pick_grid();
+                        self.set_pick_hint();
+                        self.panel_size();
+                    }
+                } else if dpi_changed && self.pick_grid_fallback() {
+                    self.set_pick_hint();
+                    self.panel_size();
+                }
+                if !self.layout_pick() {
+                    self.clear_pick_grid();
+                    self.set_pick_hint();
+                    self.panel_size();
+                    self.layout_pick();
+                }
                 return;
             }
             if self.view == View::Home {
@@ -2220,6 +2329,7 @@ impl App {
         }
     }
     fn clear_pick_window_state(&mut self) {
+        self.clear_pick_grid();
         self.pick_retry_focus = None;
         self.stop_pick_watch();
         self.set_pick_passive(false);
@@ -2293,7 +2403,7 @@ impl App {
                 point.y = point.y.saturating_add(14);
             }
             let dpi = GetDpiForWindow(self.h).max(96);
-            let layout = selection_panel::compute_layout(self.pick_layout_input(dpi), None);
+            let layout = selection_panel::compute_pick_layout(self.pick_layout_input(dpi), None, self.pick_grid.as_ref().map(|grid| &grid.plan));
             let wanted = RECT { left: point.x, top: point.y,
                 right: point.x.saturating_add(layout.window_width), bottom: point.y.saturating_add(layout.window_height) };
             let (x, y, w, h) = fit_rect(wanted, work);
@@ -2389,27 +2499,125 @@ impl App {
         }
     }
 
+    fn pick_grid_fallback(&self) -> bool {
+        self.pick_grid_preferred && self.pick_grid.is_none() && !self.items.is_empty()
+            && self.selection_error.is_none()
+    }
+
+    fn set_pick_hint(&self) {
+        let view = self.pick_view();
+        if self.pick_grid_fallback() {
+            set(self.hint, "当前无法完整显示四列，已显示列表。");
+            show(self.hint, true);
+        } else {
+            set(self.hint, view.hint_text());
+            show(self.hint, view.show_hint);
+        }
+    }
+
+    fn color_pick_grid(&self, window: HWND) {
+        use windows_sys::Win32::{Graphics::Gdi::{GetSysColor, COLOR_WINDOWTEXT}, UI::Controls::{
+            LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
+        }};
+        let (bg, fg) = launcher_theme::palette()
+            .map(|p| (p.background, p.text))
+            .unwrap_or_else(|| unsafe { (GetSysColor(COLOR_WINDOW), GetSysColor(COLOR_WINDOWTEXT)) });
+        send(window, LVM_SETBKCOLOR, 0, bg as isize);
+        send(window, LVM_SETTEXTBKCOLOR, 0, bg as isize);
+        send(window, LVM_SETTEXTCOLOR, 0, fg as isize);
+    }
+
+    fn clear_pick_grid(&mut self) {
+        if let Some(grid) = self.pick_grid.take() {
+            // Transfer only focus already inside an active panel.
+            if unsafe { GetFocus() } == grid.window && self.view == View::Pick && !self.pick_is_passive()
+                && unsafe { GetForegroundWindow() } == self.h
+            {
+                show(self.list, !self.items.is_empty());
+                self.focus();
+            }
+            self.invalidate_pick_click();
+        }
+    }
+
+    fn pick_grid_on_work_area(&self, grid: &PickGrid) -> bool {
+        unsafe {
+            let mut frame: RECT = std::mem::zeroed();
+            if GetWindowRect(self.h, &mut frame) == 0 {
+                return false;
+            }
+            monitor_work(MonitorFromRect(&frame, MONITOR_DEFAULTTONEAREST)).is_some_and(|work| {
+                frame.left >= work.left && frame.right <= work.right && frame.top >= work.top
+                    && frame.bottom <= work.bottom && frame.right - frame.left >= grid.plan.window_width.0
+            })
+        }
+    }
+
+    fn prepare_pick_grid(&mut self) {
+        if !self.pick_grid_preferred {
+            self.clear_pick_grid();
+            return;
+        }
+        if self.pick_grid.is_some() || self.items.is_empty() || self.selection_error.is_some() {
+            return;
+        }
+        let Ok(index) = usize::try_from(self.selected_row()) else { return; };
+        if index >= self.items.len() { return; }
+        let (dpi, font, line) = self.pick_grid_metrics();
+        let monitor = unsafe {
+            let at = if self.panel_reanchor {
+                self.panel_trigger_anchor.or_else(|| {
+                    let mut p: POINT = std::mem::zeroed();
+                    (GetCursorPos(&mut p) != 0).then_some((p.x, p.y))
+                })
+            } else {
+                self.panel_anchor.map(|(x, y, _)| (x, y))
+            };
+            at.map_or_else(|| MonitorFromWindow(self.h, MONITOR_DEFAULTTONEAREST),
+                |(x, y)| MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST))
+        };
+        let Some(work) = (unsafe { monitor_work(monitor) }) else { return; };
+        let view = self.pick_view();
+        let input = PanelLayoutInput { has_hint: view.show_hint, ..self.pick_layout_input(dpi) };
+        let Ok(plan) = selection_panel::plan_grid(
+            input, view.state, (work.right - work.left, work.bottom - work.top), line,
+        ) else { return; };
+        let labels: Vec<_> = self.items.iter().map(|(title, _)| title.as_str()).collect();
+        let Ok(grid) = self.create_pick_grid(plan, dpi, font, &labels) else { return; };
+        grid.select(index);
+        if !grid.selected(index) { return; }
+        self.invalidate_pick_click();
+        self.pick_grid = Some(grid);
+    }
+
     fn refresh_pick(&mut self) {
-        if self.view == View::Pick && self.pick_click.is_pressed() {
+        if self.view == View::Pick && (self.pick_click.is_pressed() || self.pick_context_click.is_pressed()) {
             // Keep displayed controls and geometry stable while a row press is held;
             // real candidate changes already invalidated pick_click before reaching here.
             self.pick_refresh_pending.set(Some(self.pick_session));
             return;
         }
         self.pick_refresh_pending.set(None);
+        let list_focused = unsafe { GetFocus() } == self.list;
+        self.prepare_pick_grid();
         let view = self.pick_view();
-        show(self.list, view.show_list);
-        show(self.hint, view.show_hint);
+        show(self.list, view.show_list && self.pick_grid.is_none());
+        self.set_pick_hint();
         show(self.buttons[1], view.show_copy_button);
         show(self.buttons[5], view.show_pin_button);
         self.refresh_pick_pin();
         show(self.status, self.pick_has_status());
-        set(self.hint, view.hint_text());
         set(self.title, &view.title);
         self.panel_size();
         self.layout();
+        if list_focused && self.pick_grid.is_some() {
+            self.focus();
+        }
     }
     fn focus(&self) {
+        if self.pick_grid.is_some() && (self.pick_is_passive() || unsafe { GetForegroundWindow() } != self.h) {
+            return;
+        }
         if self.view == View::Settings {
             if let Some(panel) = &self.settings_panel { panel.focus(); }
             return;
@@ -2418,7 +2626,7 @@ impl App {
             SetFocus(match self.view {
                 View::Home => self.search,
                 View::Pick if self.items.is_empty() => self.more,
-                View::Pick => self.list,
+                View::Pick => self.active_results(),
                 View::Answer => self.edit,
                 View::Log | View::Translation | View::Quick => self.text,
                 View::Plugins => self.list,
@@ -2960,6 +3168,7 @@ impl App {
             && self.items.len() == next.len()
             && self.items.iter().zip(&next).all(|(a, b)| a.0 == b.0 && a.1.same_pick_candidate(&b.1));
         if (self.view == View::Pick || self.items_view == Some(View::Pick)) && !same_pick_items {
+            self.clear_pick_grid();
             self.invalidate_pick_click();
         }
         let (selected, removed) = match selection {
@@ -3282,7 +3491,8 @@ impl App {
         }));
     }
     fn active_results(&self) -> HWND {
-        if self.view == View::Home { self.results.hwnd() } else { self.list }
+        if self.view == View::Home { self.results.hwnd() }
+        else { self.pick_grid.as_ref().map_or(self.list, |grid| grid.window) }
     }
     fn selected_row(&self) -> isize {
         if self.view == View::Home { self.results.selected() }
@@ -3292,6 +3502,7 @@ impl App {
         if self.view == View::Home { self.results.select(index, true); }
         else {
             send(self.list, LB_SETCURSEL, index, 0);
+            if let Some(grid) = &self.pick_grid { grid.select(index); }
             if self.view == View::Pick { self.refresh_pick_pin(); }
         }
     }
@@ -3314,6 +3525,7 @@ impl App {
     }
     fn row_bounds(&self, index: usize) -> Option<RECT> {
         if self.view == View::Home { return self.results.bounds(index); }
+        if let Some(grid) = &self.pick_grid { return grid.bounds(index); }
         let mut rect: RECT = unsafe { std::mem::zeroed() };
         let hit = send(self.list, LB_GETITEMRECT, index, &mut rect as *mut RECT as isize);
         (hit >= 0).then_some(rect)
@@ -3392,6 +3604,8 @@ impl App {
             if self.view == View::Home {
                 self.results.reveal_row(index);
                 self.request_visible_icons();
+            } else if self.pick_grid.is_some() {
+                return None;
             } else {
                 let top = send(self.list, LB_GETTOPINDEX, 0, 0).max(0) as usize;
                 let row_height = send(self.list, LB_GETITEMHEIGHT, 0, 0).max(1) as i32;
@@ -3488,7 +3702,7 @@ impl App {
             } else {
                 let mut client = pos;
                 ScreenToClient(window, &mut client);
-                if self.view != View::Pick { return Ok(()); }
+                if self.view != View::Pick || self.pick_grid.is_some() { return Ok(()); }
                 let point = (client.x as u16 as isize) | ((client.y as u16 as isize) << 16);
                 let hit = send(window, LB_ITEMFROMPOINT, 0, point);
                 if (hit >> 16) != 0 { return Ok(()) }
@@ -3502,6 +3716,13 @@ impl App {
             let home_before = is_keyboard
                 .then(|| self.capture_home_menu_snapshot(selected))
                 .flatten();
+            let grid_stamp = self.pick_grid.as_ref().map(|_| (self.pick_generation, self.action_stamp()));
+            let same_grid = |app: &Self| grid_stamp.is_none_or(|(generation, stamp)| {
+                app.pick_generation == generation && app.action_stamp() == stamp && app.pick_pin_is_current()
+            });
+            if !same_grid(self) || self.pick_grid.as_ref().is_some_and(|grid| !grid.selected(selected)) {
+                return Ok(());
+            }
             let path = match action {
                 Action::Registered(m) => {
                     let id = m.id.clone();
@@ -3519,8 +3740,8 @@ impl App {
                     // Recheck before the intentional foreground return to the source.
                     if let Some(surface) = self.with_pick_menu(|app| {
                         context::show_pins(app.h, pos, targets, observe).filter(|_| {
-                            !pick || (stamp == app.action_stamp() && session == app.pick_session
-                                && app.pick_pin_is_current())
+                            same_grid(app) && (!pick || (stamp == app.action_stamp() && session == app.pick_session
+                                && app.pick_pin_is_current()))
                         })
                     }) {
                         self.change_action_pin(&id, surface)?;
@@ -3541,7 +3762,7 @@ impl App {
             };
             use context::MenuAction::*;
             let observe = self.test.then_some(observe_menu_track as fn(Option<i32>));
-            match self.with_pick_menu(|app| context::show(app.h, pos, state, observe)) {
+            match self.with_pick_menu(|app| context::show(app.h, pos, state, observe).filter(|_| same_grid(app))) {
                 Some(Open) => return self.open_app(path, false),
                 Some(OpenLocation) => return context::open_location(&path),
                 Some(RunAdmin) => return self.open_app(path, true),
@@ -3555,14 +3776,21 @@ impl App {
             }
             self.save_app_history(next)?;
             self.rebuild();
+            if grid_stamp.is_some() && self.view == View::Pick { self.refresh_pick(); }
             self.restore_home_search_after_menu(home_before, false);
         }
         Ok(())
     }
     fn launcher_menu(&mut self) {
+        let stamp = self.action_stamp();
+        let session = self.pick_session;
         let command = self.with_pick_menu(|app| unsafe {
             let menu = CreatePopupMenu();
             if menu.is_null() { return None; }
+            if app.view == View::Pick && app.pick_retry_focus.is_none() {
+                let name = if app.pick_grid_preferred { "改用列表" } else { "改用四列聚合" };
+                AppendMenuW(menu, MF_STRING, NAV_PICK_GRID as usize, wide(name).as_ptr());
+            }
             AppendMenuW(menu, MF_STRING, NAV_HOME as usize, wide("返回搜索").as_ptr());
             if app.view == View::Home {
                 AppendMenuW(menu, MF_STRING, NAV_IMPORT as usize, wide("粘贴图片或文件").as_ptr());
@@ -3602,13 +3830,26 @@ impl App {
             AppendMenuW(menu, MF_STRING, NAV_SETTINGS as usize, wide("设置").as_ptr());
             let mut rect: RECT = std::mem::zeroed();
             GetWindowRect(app.more, &mut rect);
+            if app.test { observe_menu_track(None); }
             let command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_RIGHTALIGN,
                 rect.right, rect.bottom, 0, app.h, null());
+            if app.test { observe_menu_track(Some(command)); }
             DestroyMenu(menu);
             PostMessageW(app.h, WM_NULL, 0, 0);
-            (command != 0).then_some(command as u16)
+            (command != 0 && (command != i32::from(NAV_PICK_GRID)
+                || (session == app.pick_session && stamp == app.action_stamp() && app.pick_pin_is_current())))
+                .then_some(command as u16)
         });
-        if let Some(command) = command { enqueue(Event::Command(command, 0)); }
+        match command {
+            Some(NAV_PICK_GRID) if self.pick_pin_is_current() => {
+                self.pick_grid_preferred = !self.pick_grid_preferred;
+                self.invalidate_pick_click();
+                self.refresh_pick();
+                if unsafe { GetForegroundWindow() } == self.h { self.focus(); }
+            }
+            Some(command) if command != NAV_PICK_GRID => enqueue(Event::Command(command, 0)),
+            _ => {}
+        }
     }
     fn pick_pin_is_current(&self) -> bool {
         self.pick_action_is_current() && !has_pending_pick_change(&self.hotkeys)
@@ -3642,6 +3883,7 @@ impl App {
             native::save_json(dir, "pinned-actions.json", &json)?;
         }
         self.pins = next;
+        let grid = self.pick_grid.is_some();
         self.rebuild();
         if let Some(i) = self
             .items
@@ -3650,6 +3892,7 @@ impl App {
         {
             self.select_row(i);
         }
+        if grid && self.view == View::Pick { self.refresh_pick(); }
         let name = if surface == Surface::Launcher { "搜索框" } else { "超级面板" };
         self.status(&if pinned {
             format!("已固定到{name}；只有条件匹配时才出现。")
@@ -4173,6 +4416,7 @@ impl App {
     fn invalidate_pick_session(&mut self) {
         INPUT_EPOCH.with(InputEpoch::invalidate);
         self.pick_session = self.pick_session.wrapping_add(1);
+        self.clear_pick_grid();
         self.pick_origin = None;
         self.pick_retry_focus = None;
         self.pick_refresh_pending.set(None);
@@ -4929,7 +5173,12 @@ impl App {
         if !matches!(self.view, View::Home | View::Pick | View::Plugins) {
             return Ok(());
         }
-        if self.view == View::Pick && !self.pick_action_is_current() {
+        if self.view == View::Pick && (!self.pick_action_is_current()
+            || self.pick_grid.as_ref().is_some_and(|grid| {
+                has_pending_pick_change(&self.hotkeys)
+                    || usize::try_from(self.selected_row()).ok().is_none_or(|row| !grid.selected(row))
+            }))
+        {
             return Ok(());
         }
         self.remember();
@@ -5578,6 +5827,7 @@ impl App {
         launcher_theme::enable(self.h, matches!(self.view, View::Home | View::Pick | View::Settings | View::Plugins), self.settings.ui_theme);
         if let Some(panel) = &self.settings_panel { panel.refresh_theme(); }
         self.results.colors();
+        if let Some(grid) = &self.pick_grid { self.color_pick_grid(grid.window); }
         // Even if both palettes remain in system mode, the actual
         // contrast colors can have changed. Repaint the child controls.
         launcher_theme::invalidate(self.h);
@@ -5606,6 +5856,8 @@ impl App {
                 }
             }
             Event::PickVisibilityTick => self.check_pick_visibility(),
+            Event::PickLayoutRefresh if self.view == View::Pick => self.refresh_pick(),
+            Event::PickLayoutRefresh => {}
             Event::PickPress(ticket, point) => self.dismiss_on_pick_press(ticket, point),
             Event::SideTestTick => {
                 if self.side_test_until.is_some_and(|until| std::time::Instant::now() >= until) {
@@ -5869,6 +6121,17 @@ impl App {
             let page = matches!(key, VK_PRIOR | VK_NEXT);
             let plain = !ctrl && !shift && !alt;
             let plain_arrow = direction.is_some() && plain;
+            if let Some(grid) = &self.pick_grid {
+                if self.pick_is_passive() || GetForegroundWindow() != self.h {
+                    return false;
+                }
+                if f == grid.window && plain {
+                    if let Some(direction) = direction {
+                        self.move_pick_grid(direction);
+                        return true;
+                    }
+                }
+            }
             if self.view == View::Home && f == self.home_help {
                 if key == VK_ESCAPE && plain {
                     self.show_focused_home_help(false);
@@ -6042,21 +6305,47 @@ impl App {
     fn invalidate_pick_click(&mut self) {
         self.pick_generation = self.pick_generation.wrapping_add(1);
         self.pick_click.cancel();
+        self.pick_context_click.cancel();
+    }
+
+    fn move_pick_grid(&self, direction: TileDirection) {
+        let Ok(row) = usize::try_from(self.selected_row()) else { return; };
+        let cols = selection_panel::GRID_COLUMNS;
+        let count = self.items.len();
+        if row >= count { return; }
+        let next = match direction {
+            TileDirection::Left if row % cols > 0 => row - 1,
+            TileDirection::Right if row % cols + 1 < cols && row + 1 < count => row + 1,
+            TileDirection::Up if row >= cols => row - cols,
+            TileDirection::Down if (row / cols + 1) * cols < count => (row + cols).min(count - 1),
+            _ => return,
+        };
+        self.select_row(next);
+    }
+
+    fn grid_owns_pointer(&self, message: &MSG) -> bool {
+        self.pick_grid.as_ref().is_some_and(|grid| grid.window == message.hwnd)
+            && pick_grid_control_message(message.message)
     }
 
     fn pick_hit(&self, message: &MSG) -> Option<RowKey> {
-        if self.view != View::Pick || message.hwnd != self.list { return None; }
+        let window = self.active_results();
+        if self.view != View::Pick || message.hwnd != window { return None; }
         let x = message.lParam as u16 as i16 as i32;
         let y = (message.lParam >> 16) as u16 as i16 as i32;
         let contains = |r: RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
         let client = unsafe {
             let mut r: RECT = std::mem::zeroed();
-            (GetClientRect(self.list, &mut r) != 0).then_some(r)
+            (GetClientRect(window, &mut r) != 0).then_some(r)
         }?;
         if !contains(client) { return None; }
-        let raw = send(self.list, LB_ITEMFROMPOINT, 0, message.lParam) as u32;
-        if raw >> 16 != 0 { return None; }
-        let index = (raw & 0xffff) as usize;
+        let index = if self.pick_grid.is_some() {
+            crate::result_layout::hit_item(window, POINT { x, y })?
+        } else {
+            let raw = send(window, LB_ITEMFROMPOINT, 0, message.lParam) as u32;
+            if raw >> 16 != 0 { return None; }
+            (raw & 0xffff) as usize
+        };
         if index >= self.items.len() || !self.row_bounds(index).is_some_and(contains) { return None; }
         Some(RowKey { session: self.pick_session, generation: self.pick_generation, index })
     }
@@ -6064,7 +6353,7 @@ impl App {
     fn filter_pick_click(&mut self, message: &MSG) -> Option<RowKey> {
         if self.view != View::Pick { return None; }
         let point = (message.pt.x, message.pt.y);
-        if message.hwnd != self.list {
+        if message.hwnd != self.active_results() {
             // Ignore internal events, but never activate after releasing outside
             // the list even if a native control did not capture the pointer.
             if matches!(message.message, WM_LBUTTONUP | WM_LBUTTONDOWN | WM_KEYDOWN | WM_MOUSEWHEEL) {
@@ -6099,10 +6388,35 @@ impl App {
         None
     }
 
+    fn filter_grid_context_click(&mut self, message: &MSG) -> Option<RowKey> {
+        if !self.grid_owns_pointer(message) {
+            if matches!(message.message, WM_RBUTTONDOWN | WM_RBUTTONUP | WM_CANCELMODE | WM_CAPTURECHANGED | WM_KEYDOWN) {
+                self.pick_context_click.cancel();
+            }
+            return None;
+        }
+        let at = (message.pt.x, message.pt.y);
+        let drag = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
+        match message.message {
+            WM_RBUTTONDOWN => {
+                let hit = self.pick_hit(message);
+                self.pick_context_click.down(hit, at, message.time);
+            }
+            WM_RBUTTONUP => {
+                let hit = self.pick_hit(message);
+                return self.pick_context_click.up(hit, at, message.time, drag, 0, (0, 0));
+            }
+            WM_MOUSEMOVE => self.pick_context_click.moved(at, drag),
+            _ => self.pick_context_click.cancel(),
+        }
+        None
+    }
+
     // The production and native smoke paths share this exact message routing.
     // Dialog preprocessing is only for UI interaction, not internal wakeups.
     fn dispatch_native_message(&mut self, message: &MSG) {
         let click = self.filter_pick_click(message);
+        let context_click = self.filter_grid_context_click(message);
         // Window procedures release a drop even when its target is inactive.
         let native_drop = message.message == WM_DROPFILES && (message.hwnd == self.h || message.hwnd == self.edit);
         let private_selection = native_drop || message.hwnd == self.h
@@ -6139,6 +6453,8 @@ impl App {
             && matches!(message.wParam as u16, VK_ESCAPE | VK_RETURN)
         {
             if message.lParam & (1 << 30) == 0 { self.return_to_plugins(true); }
+            true
+        } else if self.grid_owns_pointer(message) {
             true
         } else if let Some(panel) = self.settings_panel.as_mut().filter(|_| self.view == View::Settings) {
             panel.preprocess(message)
@@ -6184,6 +6500,15 @@ impl App {
             {
                 self.select_row(row.index);
                 if let Err(error) = self.activate() { self.status(&error); }
+            }
+        }
+        if let Some(row) = context_click {
+            if !self.quit && self.pick_grid.is_some() && self.pick_pin_is_current()
+                && row.session == self.pick_session && row.generation == self.pick_generation
+            {
+                if let Err(error) = self.app_context(self.active_results(), 0, Some((row.index, message.pt))) {
+                    self.status(&error);
+                }
             }
         }
         if !self.quit {
@@ -8647,12 +8972,12 @@ impl App {
 
     fn send_pick_mouse_fixture(&mut self, message: u32, point: (i32, i32), tick: u32) {
         let mut mouse: MSG = unsafe { std::mem::zeroed() };
-        mouse.hwnd = self.list;
+        mouse.hwnd = self.pick_grid.as_ref().map_or(self.list, |grid| grid.window);
         mouse.message = message;
         mouse.lParam = (((point.1 as u16 as u32) << 16) | point.0 as u16 as u32) as i32 as isize;
         mouse.time = tick;
         mouse.pt = POINT { x: point.0, y: point.1 };
-        unsafe { ClientToScreen(self.list, &mut mouse.pt); }
+        unsafe { ClientToScreen(mouse.hwnd, &mut mouse.pt); }
         self.dispatch_native_message(&mouse);
     }
 
@@ -9549,19 +9874,11 @@ impl App {
         observed
     }
 
-    fn probe_pick_grid_control(
-        &self, plan: &selection_panel::GridPlan, dpi: u32, font: usize, count: usize,
-    ) -> Res<()> {
+    fn create_pick_grid(
+        &self, plan: selection_panel::GridPlan, dpi: u32, font: usize, labels: &[&str],
+    ) -> Res<PickGrid> {
         use windows_sys::Win32::UI::Controls::*;
-        struct Fixture { window: HWND, images: HIMAGELIST }
-        impl Drop for Fixture {
-            fn drop(&mut self) {
-                unsafe {
-                    DestroyWindow(self.window);
-                    if self.images != 0 { ImageList_Destroy(self.images); }
-                }
-            }
-        }
+        let count = labels.len();
         let px = |dip: i32| dip * dpi.max(96) as i32 / 96;
         let columns = selection_panel::GRID_COLUMNS;
         let (step_x, step_y) = plan.slot;
@@ -9569,18 +9886,21 @@ impl App {
         let height = count.div_ceil(columns) as i32 * step_y;
         let icon_side = px(32);
         unsafe {
-            let window = ctl(self.h, "SysListView32", "面板网格夹具",
-                (LVS_ICON | LVS_SINGLESEL | LVS_NOSCROLL | LVS_SHAREIMAGELISTS) as u32, 0, 0);
+            let window = ctl(self.h, "SysListView32", "超级面板操作",
+                WS_TABSTOP | (LVS_ICON | LVS_SINGLESEL | LVS_NOSCROLL | LVS_SHAREIMAGELISTS | LVS_SHOWSELALWAYS) as u32, 0, 0);
             if window.is_null() { return Err("create".into()); }
-            let mut fixture = Fixture { window, images: 0 };
-            fixture.images = ImageList_Create(icon_side, icon_side, ILC_COLOR32 | ILC_MASK, 1, 1);
-            if fixture.images == 0 { return Err("image list".into()); }
+            let mut grid = PickGrid { window, images: 0, dpi, plan, width, height };
+            if SetWindowSubclass(window, Some(pick_grid_proc), 1, 0) == 0 {
+                return Err("subclass".into());
+            }
+            grid.images = ImageList_Create(icon_side, icon_side, ILC_COLOR32 | ILC_MASK, 1, 1);
+            if grid.images == 0 { return Err("image list".into()); }
             let icon = LoadIconW(null_mut(), IDI_APPLICATION);
-            if icon.is_null() || ImageList_ReplaceIcon(fixture.images, -1, icon) != 0 {
+            if icon.is_null() || ImageList_ReplaceIcon(grid.images, -1, icon) != 0 {
                 return Err("fixture icon".into());
             }
             send(window, WM_SETFONT, font, 0);
-            send(window, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, fixture.images as isize);
+            send(window, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, grid.images as isize);
             send(window, LVM_SETICONSPACING, 0,
                 ((step_y as u16 as isize) << 16) | step_x as u16 as isize);
             if MoveWindow(window, 0, 0, width, height, 0) == 0
@@ -9588,9 +9908,8 @@ impl App {
             {
                 return Err("native view or size".into());
             }
-            let label = |row| format!("复制选中对象完整名称 {row}");
-            for row in 0..count {
-                let mut name = wide(&label(row));
+            for (row, label) in labels.iter().enumerate() {
+                let mut name = wide(label);
                 let item = LVITEMW { mask: LVIF_IMAGE | LVIF_TEXT, iItem: row as i32,
                     iImage: 0, pszText: name.as_mut_ptr(), ..std::mem::zeroed() };
                 if send(window, LVM_INSERTITEMW, 0, &item as *const _ as isize) != row as isize {
@@ -9635,8 +9954,8 @@ impl App {
                 {
                     return Err(format!("native hit row={row} at=({}, {})", center.x, center.y));
                 }
-                let expected = wide(&label(row));
-                let mut name = [0u16; 64];
+                let expected = wide(labels[row]);
+                let mut name = vec![0u16; expected.len() + 1];
                 let needed = expected.len() - 1;
                 let item = LVITEMW { pszText: name.as_mut_ptr(), cchTextMax: name.len() as i32,
                     ..std::mem::zeroed() };
@@ -9653,17 +9972,17 @@ impl App {
                     return Err(format!("blank slot row={row}"));
                 }
             }
-            Ok(())
+            self.color_pick_grid(grid.window);
+            Ok(grid)
         }
     }
 
-    fn exercise_pick_grid_native(&self) -> bool {
+    fn pick_grid_metrics(&self) -> (u32, usize, i32) {
         use windows_sys::Win32::{Foundation::SIZE, Graphics::Gdi::{
             GetDC, GetTextExtentPoint32W, ReleaseDC, SelectObject,
         }};
-        let (dpi, work, font, font_line) = unsafe {
-            let dpi = GetDpiForWindow(self.h);
-            let work = monitor_work(MonitorFromWindow(self.h, MONITOR_DEFAULTTONEAREST));
+        unsafe {
+            let dpi = GetDpiForWindow(self.h).max(96);
             let font = send(self.list, WM_GETFONT, 0, 0) as usize;
             let dc = GetDC(self.list);
             let mut line = 0;
@@ -9681,8 +10000,13 @@ impl App {
                 }
                 ReleaseDC(self.list, dc);
             }
-            (dpi, work, font, line)
-        };
+            (dpi, font, line)
+        }
+    }
+
+    fn exercise_pick_grid_native(&self) -> bool {
+        let (dpi, font, font_line) = self.pick_grid_metrics();
+        let work = unsafe { monitor_work(MonitorFromWindow(self.h, MONITOR_DEFAULTTONEAREST)) };
         let Some(work) = work else {
             Self::record_smoke(format_args!("panel grid native: work area unavailable"));
             return false;
@@ -9694,7 +10018,11 @@ impl App {
             let input = PanelLayoutInput { item_count: count, ..self.pick_layout_input(dpi) };
             let plan = selection_panel::plan_grid(input, self.pick_view().state, work_area, font_line);
             let result = match &plan {
-                Ok(plan) => self.probe_pick_grid_control(plan, dpi, font, count),
+                Ok(plan) => {
+                    let names: Vec<_> = (0..count).map(|row| format!("复制选中对象完整名称 {row}")).collect();
+                    let labels: Vec<_> = names.iter().map(String::as_str).collect();
+                    self.create_pick_grid(*plan, dpi, font, &labels).map(drop)
+                },
                 Err(reason) => Err(format!("preflight {reason:?}")),
             };
             let focus_kept = unsafe { (GetForegroundWindow(), GetFocus()) } == focus_before;
@@ -12448,6 +12776,118 @@ impl App {
         })().unwrap_or(false);
         self.pins = saved_pins;
 
+        let grid_inputs_ok = {
+            let registry = std::mem::take(&mut self.registry);
+            let apps = std::mem::take(&mut self.apps);
+            let history = std::mem::take(&mut self.app_history);
+            let prior_opens = self.result_reflow_opens.replace(Vec::new());
+            let preference = self.pick_grid_preferred;
+            self.pick_grid_preferred = false;
+            let checked = (|| -> Option<bool> {
+                use windows_sys::Win32::UI::Controls::{LVIR_ICON, LVM_GETITEMRECT};
+                for row in 0..9 {
+                    let path = PathBuf::from(format!(r"C:\QingDock-fixture\grid-{row}.lnk"));
+                    self.apps.push(IndexedApp { label: "同名动作".into(), search: SearchKey::new("同名动作"), path });
+                }
+                self.app_history.panel = self.apps.iter().take(5).map(|app| app.path.clone()).collect();
+                self.capture_done(Ok(String::new()));
+                drain_pending_events(self);
+                let list_default = self.pick_grid.is_none() && unsafe { IsWindowVisible(self.list) != 0 };
+                let menu = run_with_menu_smoke(self, "pick-grid-more", MenuSmokeMode::SelectPickGrid, |app| {
+                    let button = app.more;
+                    unsafe { SetFocus(button); }
+                    let msg = MSG { hwnd: app.h, message: WM_CONTEXTMENU, wParam: button as usize,
+                        lParam: -1, ..unsafe { std::mem::zeroed() } };
+                    app.dispatch_native_message(&msg);
+                });
+                let opted = menu.menu_seen && !menu.watchdog
+                    && menu.trace.track_returned.is_some_and(|(_, id)| id == i32::from(NAV_PICK_GRID))
+                    && self.pick_grid_preferred && self.pick_grid.is_some()
+                    && unsafe { IsWindowVisible(self.list) == 0 && GetFocus() == self.active_results() };
+                let point = |app: &Self, row| {
+                    let grid = app.pick_grid.as_ref()?;
+                    let mut r = RECT { left: LVIR_ICON as i32, ..unsafe { std::mem::zeroed() } };
+                    (send(grid.window, LVM_GETITEMRECT, row, &mut r as *mut RECT as isize) != 0)
+                        .then_some(((r.left + r.right) / 2, (r.top + r.bottom) / 2))
+                };
+                if !list_default || !opted {
+                    Self::record_smoke(format_args!(
+                        "pick grid inputs: default={list_default} opted={opted} menu={:?}",
+                        menu.trace.track_returned
+                    ));
+                    return Some(false);
+                }
+                let first = point(self, 0)?;
+                let last = point(self, 4)?;
+                let second = point(self, 1)?;
+                let step = self.pick_grid.as_ref()?.plan.slot.0;
+                let blank = (last.0 + step, last.1);
+                let before = self.selected_row();
+                self.send_pick_mouse_fixture(WM_LBUTTONDOWN, blank, 100);
+                self.send_pick_mouse_fixture(WM_LBUTTONUP, blank, 110);
+                self.send_pick_mouse_fixture(WM_LBUTTONDOWN, first, 1000);
+                self.send_pick_mouse_fixture(WM_LBUTTONUP, second, 1010);
+                let untouched = self.selected_row() == before && self.result_reflow_opens.as_ref()?.is_empty();
+                self.send_pick_mouse_fixture(WM_LBUTTONDOWN, last, 2000);
+                self.send_pick_mouse_fixture(WM_LBUTTONUP, last, 2010);
+                let click_target = std::mem::take(self.result_reflow_opens.as_mut()?)
+                    == [(self.app_history.panel[4].clone(), false)];
+                let menu = run_with_menu_smoke(self, "pick-grid-row-menu", MenuSmokeMode::Escape, |app| {
+                    app.send_pick_mouse_fixture(WM_RBUTTONDOWN, second, 2500);
+                    app.send_pick_mouse_fixture(WM_RBUTTONUP, second, 2510);
+                });
+                let menu_target = menu.menu_seen && !menu.watchdog && menu.trace.track_calls == 1
+                    && self.selected_row() == 1 && self.result_reflow_opens.as_ref()?.is_empty();
+
+                self.send_pick_mouse_fixture(WM_LBUTTONDOWN, last, 3000);
+                let generation = self.pick_generation;
+                self.app_history.panel.reverse();
+                self.rebuild();
+                self.refresh_pick();
+                drain_pending_events(self);
+                self.send_pick_mouse_fixture(WM_LBUTTONUP, point(self, 4)?, 3010);
+                let stale = self.pick_generation != generation && self.result_reflow_opens.as_ref()?.is_empty();
+
+                let grid = self.active_results();
+                self.select_row(0);
+                dispatch_key(self, grid, WM_KEYDOWN, VK_RIGHT);
+                let right = self.selected_row() == 1;
+                dispatch_key(self, grid, WM_KEYDOWN, VK_DOWN);
+                let arrows = right && self.selected_row() == 4;
+                dispatch_key(self, grid, WM_KEYDOWN, VK_RETURN);
+                let enter_target = std::mem::take(self.result_reflow_opens.as_mut()?)
+                    == [(self.app_history.panel[4].clone(), false)];
+
+                self.app_history.panel = self.apps.iter().map(|app| app.path.clone()).collect();
+                self.rebuild();
+                self.refresh_pick();
+                drain_pending_events(self);
+                let fallback = self.pick_grid_preferred && self.pick_grid.is_none() && self.items.len() == 9
+                    && unsafe { IsWindowVisible(self.list) != 0 };
+                self.app_history.panel.truncate(5);
+                self.rebuild();
+                self.refresh_pick();
+                drain_pending_events(self);
+                let recovered = self.pick_grid.is_some() && self.items.len() == 5;
+                let grid = self.active_results();
+                dispatch_key(self, grid, WM_KEYDOWN, VK_ESCAPE);
+                let escape = unsafe { IsWindowVisible(self.h) == 0 } && self.pick_grid_preferred;
+                Self::record_smoke(format_args!(
+                    "pick grid inputs: default={list_default} opted={opted} blank_mismatch={untouched} click={click_target} menu_target={menu_target} stale={stale} arrows={arrows} enter={enter_target} fallback={fallback} recovered={recovered} escape={escape}"
+                ));
+                Some(list_default && opted && untouched && click_target && menu_target && stale && arrows && enter_target
+                    && fallback && recovered && escape)
+            })().unwrap_or(false);
+            self.pick_grid_preferred = preference;
+            self.switch(View::Home);
+            self.registry = registry;
+            self.apps = apps;
+            self.app_history = history;
+            self.result_reflow_opens = prior_opens;
+            self.rebuild();
+            checked
+        };
+
         let native_mouse_ok = if hosted {
             let registry = std::mem::take(&mut self.registry);
             let prior_opens = self.result_reflow_opens.replace(Vec::new());
@@ -12633,7 +13073,7 @@ impl App {
         let observer_removed = unsafe {
             RemoveWindowSubclass(self.h, Some(menu_smoke_owner_proc), MENU_SMOKE_SUBCLASS) != 0
         };
-        layouts_ok && mouse_ok && native_mouse_ok && pin_ok && panel_pin_ok && fg_loss_ok && ime_ok && observer_removed
+        layouts_ok && mouse_ok && native_mouse_ok && pin_ok && panel_pin_ok && grid_inputs_ok && fg_loss_ok && ime_ok && observer_removed
     }
 
     fn smoke(&mut self) -> bool {
@@ -12717,6 +13157,7 @@ impl Drop for App {
             if !self.home_help_tip.is_null() { DestroyWindow(self.home_help_tip); }
             if !self.tooltip.is_null() { DestroyWindow(self.tooltip); }
             self.settings_panel = None;
+            self.pick_grid = None;
             self.icons.shutdown();
             DestroyWindow(self.h);
             if !self.font.is_null() {
