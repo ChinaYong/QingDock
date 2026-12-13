@@ -105,6 +105,9 @@ const SIDE_TEST_TIMEOUT: &str = "未收到长按。请检查侧键、长按时�
 const SIDE_TEST_CANCELED: &str = "已取消侧键测试。";
 const OUTPUT_FRAME_MS: u32 = 33;
 const CLIPBOARD_READING: &str = "正在读取剪贴板…";
+const SELECTION_START_FAILED: &str = "读取未启动，请重试。";
+const SELECTION_RETRY_LATER: &str = "上次读取未完成，稍后重试。";
+const EXPLORER_SELECTION_UNAVAILABLE: &str = "文件选区不明，重选后呼出。";
 // Bound in-memory conversation growth without silently discarding a transcript.
 const MAX_TRANSCRIPT_BEFORE_SEND: usize = 500_000;
 const SS_NOPREFIX_CODE: u32 = 0x0080;
@@ -887,6 +890,7 @@ struct App {
     pick_generation: u64,
     pick_session: u64,
     pick_origin: Option<PickOrigin>,
+    pick_retry_focus: Option<usize>,
     text: HWND,
     nav: [HWND; 1],
     more: HWND,
@@ -1484,6 +1488,7 @@ impl App {
             pick_generation: 0,
             pick_session: 0,
             pick_origin: None,
+            pick_retry_focus: None,
             text,
             nav,
             more,
@@ -2054,18 +2059,29 @@ impl App {
         }
     }
 
+    fn pick_retry_source_changed(&self, foreground: HWND) -> bool {
+        self.pick_retry_focus.is_some_and(|focused| {
+            !self.pick_is_passive() || self.pick_origin.and_then(PickOrigin::target) != Some(foreground)
+                || native::focused_window(foreground) as usize != focused
+        })
+    }
+
     fn reveal_pick(&mut self) {
         unsafe {
             let source = GetForegroundWindow();
             let passive = self.pick_is_passive();
-            if passive && self.pick_origin.and_then(PickOrigin::target) != Some(source) {
+            if self.pick_retry_source_changed(source)
+                || (passive && self.pick_origin.and_then(PickOrigin::target) != Some(source))
+            {
                 self.dismiss();
                 return;
             }
             let shown = SetWindowPos(self.h, HWND_TOPMOST, 0, 0, 0, 0,
                 SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
             if passive {
-                if shown != 0 && GetForegroundWindow() == source {
+                if shown != 0 && GetForegroundWindow() == source
+                    && !self.pick_retry_source_changed(source)
+                {
                     self.watch_unfocused_pick(source);
                 } else {
                     self.dismiss();
@@ -2085,7 +2101,10 @@ impl App {
         self.panel_fallback_source = source as usize;
         self.panel_press_ticket = self.panel_press_ticket.wrapping_add(1).max(1);
         mouse::watch_panel_press(self.panel_press_ticket);
-        unsafe { SetTimer(self.h, PICK_VISIBILITY_TIMER, 100, None); }
+        let timer = unsafe { SetTimer(self.h, PICK_VISIBILITY_TIMER, 100, None) };
+        if timer == 0 && self.pick_retry_focus.is_some() {
+            self.dismiss();
+        }
     }
     fn stop_pick_watch(&mut self) {
         self.panel_fallback_source = 0;
@@ -2113,6 +2132,7 @@ impl App {
         }
     }
     fn clear_pick_window_state(&mut self) {
+        self.pick_retry_focus = None;
         self.stop_pick_watch();
         self.set_pick_passive(false);
         self.panel_anchor = None;
@@ -2128,7 +2148,12 @@ impl App {
             self.clear_pick_window_state();
             return;
         }
-        let current = unsafe { GetForegroundWindow() } as usize;
+        let foreground = unsafe { GetForegroundWindow() };
+        if self.pick_retry_source_changed(foreground) {
+            self.dismiss();
+            return;
+        }
+        let current = foreground as usize;
         if current == self.h as usize {
             self.stop_pick_watch();
         } else if current != 0 && current != self.panel_fallback_source {
@@ -2220,7 +2245,7 @@ impl App {
 
     fn focus_pick_if_current(&mut self, request: impl FnOnce(HWND)) -> bool {
         if self.view != View::Pick { return true; }
-        if unsafe { IsWindowVisible(self.h) } == 0 { return false; }
+        if self.pick_retry_focus.is_some() || unsafe { IsWindowVisible(self.h) } == 0 { return false; }
         if !self.pick_is_passive() { return true; }
 
         let Some(source) = self.pick_origin.and_then(PickOrigin::target) else {
@@ -2382,7 +2407,7 @@ impl App {
         self.results.colors();
         set(self.title, view.title());
         show(self.title, view != View::Home);
-        show(self.more, true);
+        show(self.more, view != View::Pick || self.pick_retry_focus.is_none());
         if view != View::Home {
             show(self.home_help, false);
             show(self.home_empty, false);
@@ -3860,6 +3885,7 @@ impl App {
         INPUT_EPOCH.with(InputEpoch::invalidate);
         self.pick_session = self.pick_session.wrapping_add(1);
         self.pick_origin = None;
+        self.pick_retry_focus = None;
         self.pick_refresh_pending.set(None);
         self.invalidate_pick_click();
     }
@@ -3942,6 +3968,10 @@ impl App {
         }
         unsafe {
             let foreground = GetForegroundWindow();
+            if self.pick_retry_source_changed(foreground) {
+                self.dismiss();
+                return;
+            }
             if foreground.is_null() || foreground == self.h || IsWindowVisible(self.h) == 0 {
                 return;
             }
@@ -4001,6 +4031,15 @@ impl App {
             && pending.origin.target().is_some()
             && native::focused_window(pending.origin.window as HWND) as usize == pending.focused).then_some((pending.origin, pending.passive))
     }
+    fn report_capture_start_failure(&mut self, request: u64, anchor: Option<(i32, i32)>) {
+        let Some(source) = self.capture_origin_for_reply(request) else { return; };
+        self.invalidate_pick_session();
+        self.paste_target = None;
+        self.present_pick_capture(
+            Err(SELECTION_START_FAILED.into()), HostInput::None, anchor, Vec::new(), Some(source),
+        );
+    }
+
     fn capture_from(&mut self, source: usize, mouse_anchor: Option<(i32, i32)>, passive: bool) {
         if source == 0 || source == self.h as usize || unsafe { GetForegroundWindow() } as usize != source {
             return;
@@ -4008,9 +4047,20 @@ impl App {
         if self.view == View::Pick && unsafe { IsWindowVisible(self.h) } != 0 {
             self.dismiss();
         }
-        if self.selection_read.is_some() {
+        if let Some(pending) = &self.selection_read {
+            let (origin, focused) = (pending.origin, pending.focused);
             // The old request still owns the worker until it has unwound.
             self.discard_selection_read();
+            if origin.window == source && origin.target() == Some(source as HWND) && focused != 0
+                && native::focused_window(source as HWND) as usize == focused
+            {
+                self.invalidate_pick_session();
+                self.paste_target = None;
+                self.pick_retry_focus = Some(focused);
+                self.present_pick_capture(
+                    Err(SELECTION_RETRY_LATER.into()), HostInput::None, mouse_anchor, Vec::new(), Some((origin, true)),
+                );
+            }
             return;
         }
         let Some(origin) = PickOrigin::read(source as HWND) else { return; };
@@ -4034,12 +4084,12 @@ impl App {
                     Worker::SelectedObject(request, mouse_anchor, Box::new(input), kinds),
                 ExplorerFiles::NoFiles => Worker::Selected(request, mouse_anchor, Ok(None)),
                 ExplorerFiles::Unavailable => Worker::Selected(
-                    request, mouse_anchor, Err("无法确认资源管理器选区，请重新选择后呼出。".into()),
+                    request, mouse_anchor, Err(EXPLORER_SELECTION_UNAVAILABLE.into()),
                 ),
                 ExplorerFiles::TextFocus(window) => Worker::Selected(
                     request, mouse_anchor, native::selection_at_focus(source, b.hwnd, window, &cancel)
                         .and_then(|text| text.filter(|text| !text.trim().is_empty()).map(Some)
-                            .ok_or_else(|| "无法确认资源管理器选区。".into())),
+                            .ok_or_else(|| "无法确认选区。".into())),
                 ),
                 ExplorerFiles::NotExplorer => Worker::Selected(
                     request, mouse_anchor, native::selection(source, b.hwnd, fallback, &cancel),
@@ -4047,8 +4097,7 @@ impl App {
             };
             b.send(selected);
         }).is_err() {
-            self.selection_read = None;
-            self.status("无法开始读取选区。");
+            self.report_capture_start_failure(request, mouse_anchor);
         }
     }
     fn capture_done(&mut self, result: Res<String>) {
@@ -4073,11 +4122,22 @@ impl App {
             self.translation_output.status = "已取消翻译。".into();
             // Late chunks still belong to the invalidated job.
         }
+        self.present_pick_capture(result, object, anchor, kinds, source);
+    }
+
+    fn present_pick_capture(
+        &mut self, result: Res<Option<String>>, object: HostInput, anchor: Option<(i32, i32)>,
+        kinds: Vec<ShellItemKind>, source: Option<(PickOrigin, bool)>,
+    ) {
         self.remember();
         self.view = View::Pick;
         self.pick_origin = source.map(|(origin, _)| origin).filter(|origin| origin.window != self.h as usize);
         let passive = self.pick_origin.is_some() && source.is_some_and(|(_, passive)| passive);
         self.set_pick_passive(passive);
+        if self.pick_retry_focus.is_some() && self.pick_retry_source_changed(unsafe { GetForegroundWindow() }) {
+            self.dismiss();
+            return;
+        }
         self.panel_reanchor = true;
         self.panel_trigger_anchor = anchor;
         self.selection_object = object;
@@ -8689,13 +8749,41 @@ impl App {
         self.status("无关状态更新");
         self.refresh_pick();
         let error_survives_refresh = get(self.title) == "未能读取选区"
-            && get(self.hint) == "没有可读选区"
+            && get(self.hint) == "没有可读选区，重选后呼出"
             && self.items.is_empty()
             && unsafe {
                 IsWindowVisible(self.list) == 0 && IsWindowVisible(self.buttons[1]) == 0
                     && IsWindowVisible(self.buttons[5]) == 0
             }
             && panel_geometry_ok(self);
+        self.capture_done(Err(EXPLORER_SELECTION_UNAVAILABLE.into()));
+        let min_size_reason = unsafe {
+            use windows_sys::Win32::{Foundation::SIZE, Graphics::Gdi::{
+                GetDC, GetTextExtentPoint32W, ReleaseDC, SelectObject,
+            }};
+            let mut limits: MINMAXINFO = std::mem::zeroed();
+            send(self.h, WM_GETMINMAXINFO, 0, &mut limits as *mut MINMAXINFO as isize);
+            let size = limits.ptMinTrackSize;
+            let resized = SetWindowPos(self.h, null_mut(), 0, 0, size.x, size.y,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE) != 0;
+            self.dispatch_native_message(&message);
+            let hint = get(self.hint);
+            let font = send(self.hint, WM_GETFONT, 0, 0);
+            let dc = GetDC(self.hint);
+            let fits = if !dc.is_null() {
+                let old = SelectObject(dc, font as _);
+                let mut extent: SIZE = std::mem::zeroed();
+                let utf16 = wide(&hint);
+                let measured = GetTextExtentPoint32W(dc, utf16.as_ptr(), (utf16.len() - 1) as i32, &mut extent) != 0;
+                if !old.is_null() { SelectObject(dc, old); }
+                ReleaseDC(self.hint, dc);
+                font != 0 && !old.is_null() && measured && extent.cx <= width(self.hint) && extent.cy <= height(self.hint)
+            } else { false };
+            resized && width(self.h) == size.x && height(self.h) == size.y
+                && hint == "文件选区不明，重选后呼出" && get(self.title) == "未能读取选区"
+                && IsWindowVisible(self.hint) != 0 && IsWindowVisible(self.list) == 0
+                && self.items.is_empty() && fits && panel_geometry_ok(self)
+        };
         self.capture_done(Ok(String::new()));
         let retired_input = unsafe {
             let mut saved = [0u8; 256];
@@ -8736,11 +8824,12 @@ impl App {
             && unsafe { MonitorFromWindow(self.h, MONITOR_DEFAULTTONEAREST) } == original_monitor;
         Self::record_smoke(format_args!("compact panel: selected={selected}, empty={empty}, object={object_panel}, no_match={no_match}, long_list={long_list}, long_list_last_executes={long_list_last_executes}, non_pick_style_clean={non_pick_style_clean}, empty_pin_only={empty_pin_only}, restored={restored}, original_frame={original_frame}, original_display={original_display}"));
         Self::record_smoke(format_args!(
-            "selection-only states: oversized={oversized_cjk_unavailable} nul={nul_unavailable} unavailable={error_survives_refresh} retired_input={retired_input} stale_command={stale_command_ignored}"
+            "selection-only states: oversized={oversized_cjk_unavailable} nul={nul_unavailable} unavailable={error_survives_refresh} min_size_reason={min_size_reason} retired_input={retired_input} stale_command={stale_command_ignored}"
         ));
         selected && empty && object_panel && no_match && long_list && long_list_last_executes
             && non_pick_style_clean && empty_pin_only && oversized_cjk_unavailable
-            && nul_unavailable && error_survives_refresh && retired_input && stale_command_ignored && restored && original_frame && original_display
+            && nul_unavailable && error_survives_refresh && min_size_reason && retired_input
+            && stale_command_ignored && restored && original_frame && original_display
     }
 
     fn pump_mouse_fixture(&mut self, timeout_ms: u32) -> bool {
@@ -8901,10 +8990,88 @@ impl App {
                     // The side-key point is outside the text control. It is
                     // only the display anchor; the focused Edit owns input.
                     let trigger = (edit_rect.left + 31, edit_rect.bottom + 27);
-                    let selected = a_focused && mouse::smoke_hold_at(self.h, a, Some(trigger)).is_ok_and(|_hold| {
-                        self.pump_mouse_fixture(2500) && self.selection_input == TEXT
-                            && self.pick_is_passive() && GetForegroundWindow() == a
-                    });
+                    let retry_repeat = |app: &mut Self, source: HWND| {
+                        PostMessageW(app.h, mouse::CAPTURE, source as usize, 0) != 0
+                            && app.pump_paste_test(500, |app| app.selection_read.as_ref()
+                                .is_some_and(|read| read.cancel.load(Ordering::Acquire)))
+                    };
+                    let mut seeded = None;
+                    let mut hold = |app: &mut Self| -> Option<u64> {
+                        if app.selection_read.is_some() || !foreground(a, a_edit, true) { return None; }
+                        let origin = PickOrigin::read(a)?;
+                        let request = INPUT_EPOCH.with(|epoch| { epoch.invalidate(); epoch.current() });
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        app.selection_read = Some(SelectionRead {
+                            request, origin, focused: a_edit as usize, passive: true, cancel,
+                        });
+                        seeded = Some(request);
+                        Some(request)
+                    };
+                    let only_notice = |app: &Self| {
+                        app.view == View::Pick && app.pick_is_passive() && GetForegroundWindow() == a
+                            && GetFocus() == a_edit && IsWindowVisible(app.h) != 0
+                            && IsWindowVisible(app.hint) != 0 && IsWindowVisible(app.more) == 0
+                            && get(app.title) == "未能读取选区"
+                            && get(app.hint) == "上次读取未完成，稍后重试"
+                            && app.selection_input.is_empty() && app.selection_object.kind() == InputKind::None
+                            && app.items.is_empty() && [app.list, app.buttons[1], app.buttons[5]]
+                                .into_iter().all(|control| IsWindowVisible(control) == 0)
+                    };
+                    let fallback = std::mem::replace(&mut self.settings.clipboard_fallback, false);
+                    let retry_notice = (|| -> Option<bool> {
+                        let request = hold(self)?;
+                        let held = |app: &Self| app.selection_read.as_ref().is_some_and(|read|
+                            read.request == request && read.cancel.load(Ordering::Acquire));
+                        let different_source = foreground(b, b_edit, false) && retry_repeat(self, b)
+                            && GetForegroundWindow() == b && GetFocus() == b_edit && held(self)
+                            && self.pick_exit_is_clean();
+                        let repeat = |app: &mut Self| foreground(a, a_edit, true)
+                            && retry_repeat(app, a) && held(app) && only_notice(app);
+                        let no_activate = repeat(self);
+                        SetFocus(a);
+                        let child_hides = native::focused_window(a) == a
+                            && GetForegroundWindow() == a
+                            && self.pump_paste_test(500, App::pick_exit_is_clean) && held(self);
+                        let source_hides = repeat(self) && foreground(b, b_edit, false)
+                            && self.pump_paste_test(500, App::pick_exit_is_clean) && held(self);
+                        let outside_hides = repeat(self) && {
+                            let mut rect = RECT::default();
+                            GetWindowRect(self.h, &mut rect) != 0
+                                && mouse::smoke_panel_press(self.h, (rect.left - 1, rect.top - 1))
+                                && self.pump_paste_test(500, App::pick_exit_is_clean) && held(self)
+                        };
+                        self.bridge.send(Worker::Selected(request, None, Ok(Some(TEXT.into()))));
+                        let stale_success = self.pump_paste_test(500, |app| app.selection_read.is_none())
+                            && self.pick_exit_is_clean();
+                        let request = hold(self)?;
+                        let shown_again = retry_repeat(self, a) && only_notice(self);
+                        self.bridge.send(Worker::Selected(request, None, Err("合成旧错误".into())));
+                        let stale_error = self.pump_paste_test(500, |app| app.selection_read.is_none())
+                            && only_notice(self);
+                        Self::record_smoke(format_args!(
+                            "panel repeat read: different_source={different_source} no_activate={no_activate} child_hides={child_hides} source_hides={source_hides} outside_hides={outside_hides} stale_success={stale_success} stale_error={stale_error}"
+                        ));
+                        Some(different_source && no_activate && child_hides && source_hides
+                            && outside_hides && stale_success && shown_again && stale_error)
+                    })().unwrap_or(false);
+                    if !retry_notice {
+                        self.dismiss();
+                        if let Some(request) = seeded.filter(|request| self.selection_read.as_ref()
+                            .is_some_and(|read| read.request == *request))
+                        {
+                            self.bridge.send(Worker::Selected(request, None, Err("清理合成读取".into())));
+                            self.workers();
+                        }
+                    }
+                    self.settings.clipboard_fallback = fallback;
+                    // Reuse the normal side-key fixture as the fresh invocation after drain.
+                    let selected = a_focused && foreground(a, a_edit, true)
+                        && mouse::smoke_hold_at(self.h, a, Some(trigger)).is_ok_and(|_hold| {
+                            self.pump_mouse_fixture(2500) && self.selection_input == TEXT
+                                && self.pick_is_passive() && GetForegroundWindow() == a
+                                && self.pick_retry_focus.is_none()
+                        });
+                    Self::record_smoke(format_args!("panel repeat read fresh capture: passed={}", retry_notice && selected));
                     let anchored = usize::BITS != 64 || have_geometry && selected && {
                         let mut frame: RECT = std::mem::zeroed();
                         let anchor = POINT { x: trigger.0, y: trigger.1 };
@@ -9088,6 +9255,23 @@ impl App {
                     };
                     let late_text = late(self, false);
                     let late_files = late(self, true);
+                    let start_failure = foreground(a, a_edit, true) && PickOrigin::read(a).is_some_and(|origin| {
+                        let request = INPUT_EPOCH.with(InputEpoch::current);
+                        self.selection_read = Some(SelectionRead {
+                            request, origin, focused: a_edit as usize, passive: true,
+                            cancel: Arc::new(AtomicBool::new(false)),
+                        });
+                        self.report_capture_start_failure(request, Some(trigger));
+                        let visible = self.view == View::Pick && self.pick_is_passive()
+                            && IsWindowVisible(self.h) != 0 && IsWindowVisible(self.hint) != 0
+                            && GetForegroundWindow() == a && GetFocus() == a_edit
+                            && get(self.title) == "未能读取选区" && get(self.hint) == "读取未启动，请重试"
+                            && self.items.is_empty() && IsWindowVisible(self.list) == 0
+                            && self.selection_read.is_none() && self.busy.is_none();
+                        self.dismiss();
+                        visible && self.pick_exit_is_clean()
+                    });
+                    Self::record_smoke(format_args!("selection start failure (synthetic): visible_passive_unavailable={start_failure}"));
                     let outside_click = foreground(a, a_edit, true) && self.exercise_unfocused_pick_dismissal(a);
                     Self::record_smoke(format_args!(
                         "late selection after returning to search: text={late_text} files={late_files}"
@@ -9102,7 +9286,7 @@ impl App {
                     DestroyWindow(b);
                     selected && anchored && edge_anchored && empty && stale && dismiss_returns && launcher_home && no_steal
                         && keyboard_returns && empty_passive && busy_safe_fallback && gesture_only
-                        && late_text && late_files && outside_click && denied_keeps_panel
+                        && retry_notice && late_text && late_files && start_failure && outside_click && denied_keeps_panel
                         && menu_drops_stale_action && hidden_after_launch && pick_menu_tip && home_menu_tip
                 } else {
                     false
