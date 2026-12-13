@@ -467,6 +467,19 @@ mod native {
                     && replaced && replaced_ranges == [(1, 2)] && unchanged && installed
                     && self.selected() == 0
                     && unsafe { ImageList_GetImageCount(self.images) } == 7;
+                if layout == ResultLayout::Grouped {
+                    let appearance = |row| {
+                        item_attributes(self.h, row, LVIF_STATE | LVIF_IMAGE)
+                            .map(|item| (item.state & LVIS_SELECTED != 0, item.iImage))
+                    };
+                    passed &= appearance(0) == Some((true, 1))
+                        && appearance(1) == Some((false, 2))
+                        && appearance(3) == Some((false, self.placeholder));
+                    self.select(1, false);
+                    passed &= appearance(0) == Some((false, 1))
+                        && appearance(1) == Some((true, 2));
+                    self.select(0, false);
+                }
             }
             unsafe { RemoveWindowSubclass(self.h, Some(observe), 15); }
             take_ranges();
@@ -662,26 +675,37 @@ mod native {
         item_text(tip.hdr.hwndFrom, tip.iItem as usize, label);
     }
 
+    fn item_attributes(hwnd: HWND, row: usize, mask: u32) -> Option<LVITEMW> {
+        let mut item = LVITEMW {
+            mask,
+            stateMask: LVIS_SELECTED,
+            iItem: row as i32,
+            ..unsafe { std::mem::zeroed() }
+        };
+        (send(hwnd, LVM_GETITEMW, 0, &mut item as *mut LVITEMW as LPARAM) != 0).then_some(item)
+    }
+
+    fn item_selected(hwnd: HWND, row: usize) -> bool {
+        send(hwnd, LVM_GETITEMSTATE, row, LVIS_SELECTED as isize) & LVIS_SELECTED as isize != 0
+    }
+
     pub unsafe fn draw_results(draw: &NMLVCUSTOMDRAW) -> LRESULT {
         let item = &draw.nmcd;
         let hwnd = item.hdr.hwndFrom;
         let row = item.dwItemSpec;
-        let selected = |hwnd, row| {
-            send(hwnd, LVM_GETITEMSTATE, row, LVIS_SELECTED as isize) & LVIS_SELECTED as isize != 0
-        };
         let palette = launcher_theme::palette();
         match item.dwDrawStage {
             CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW as LRESULT,
             CDDS_ITEMPREPAINT if send(hwnd, LVM_GETVIEW, 0, 0) == LV_VIEW_TILE as isize => {
                 if item_bounds(hwnd, row).is_some_and(|rect| {
-                    draw_grouped_item(hwnd, row, item.hdc, rect, palette, selected(hwnd, row))
+                    draw_grouped_item(hwnd, row, item.hdc, rect, palette)
                 }) {
                     CDRF_SKIPDEFAULT as LRESULT
                 } else {
                     CDRF_DODEFAULT as LRESULT
                 }
             }
-            CDDS_ITEMPREPAINT if palette.is_some() && selected(hwnd, row) => {
+            CDDS_ITEMPREPAINT if palette.is_some() && item_selected(hwnd, row) => {
                 CDRF_NOTIFYPOSTPAINT as LRESULT
             }
             CDDS_ITEMPOSTPAINT => {
@@ -714,7 +738,6 @@ mod native {
         dc: HDC,
         rect: RECT,
         palette: Option<launcher_theme::Palette>,
-        selected: bool,
     ) -> bool {
         let dpi = GetDpiForWindow(hwnd);
         let px = |n| result_px(n, dpi);
@@ -731,6 +754,12 @@ mod native {
             RestoreDC(dc, saved);
             return false;
         }
+        // Selection and image slots come from the same native item lookup.
+        let appearance = item_attributes(hwnd, row, LVIF_STATE | LVIF_IMAGE);
+        let selected = appearance.as_ref().map_or_else(
+            || item_selected(hwnd, row),
+            |item| item.state & LVIS_SELECTED != 0,
+        );
         let (background, foreground, outline) = if let Some(p) = palette {
             (
                 if selected { p.selection } else { p.background },
@@ -758,27 +787,17 @@ mod native {
             FrameRect(dc, &card, GetStockObject(DC_BRUSH) as HBRUSH);
         }
         let images = send(hwnd, LVM_GETIMAGELIST, LVSIL_NORMAL as usize, 0) as HIMAGELIST;
-        let mut icon = LVITEMW {
-            mask: LVIF_IMAGE,
-            iItem: row as i32,
-            ..std::mem::zeroed()
-        };
         let mut icon_width = 0;
         let mut icon_height = 0;
-        if images != 0
-            && ImageList_GetIconSize(images, &mut icon_width, &mut icon_height) != 0
-            && send(hwnd, LVM_GETITEMW, 0, &mut icon as *mut LVITEMW as LPARAM) != 0
-            && icon.iImage >= 0
-        {
-            let x = rect.left + (rect.right - rect.left - icon_width) / 2;
-            ImageList_Draw(
-                images,
-                icon.iImage,
-                dc,
-                x,
-                rect.top + px(12),
-                ILD_TRANSPARENT,
-            );
+        if images != 0 && ImageList_GetIconSize(images, &mut icon_width, &mut icon_height) != 0 {
+            if let Some(item) = appearance.or_else(|| item_attributes(hwnd, row, LVIF_IMAGE))
+                .filter(|item| item.iImage >= 0)
+            {
+                let x = rect.left + (rect.right - rect.left - icon_width) / 2;
+                ImageList_Draw(
+                    images, item.iImage, dc, x, rect.top + px(12), ILD_TRANSPARENT,
+                );
+            }
         }
         let mut label = [0u16; 1024];
         let length = item_text(hwnd, row, &mut label);
