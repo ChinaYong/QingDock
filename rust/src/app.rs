@@ -136,9 +136,10 @@ const NAV_TRANSLATION: u16 = 134;
 const NAV_HOME_HELP: u16 = 135;
 const NAV_PLUGIN_SETTINGS: u16 = 136;
 const NAV_PICK_GRID: u16 = 137;
+const NAV_CLEAR_SEARCH: u16 = 138;
 const HOME_HELP_TITLE: &str = "快捷主页操作帮助";
 const HOME_OBJECT_READY: &str = "已接收对象；按 Esc 或选择「清除对象」可恢复搜索。";
-const HOME_SEARCH_CUE: &str = "搜索应用、拼音或输入快捷指令";
+const HOME_SEARCH_CUE: &str = "输入名称、拼音或指令，也可粘贴图片 / 文件";
 const HOME_HELP_TEXT: &str = "Tab 切换控件，方向键选择结果。\r\nEnter 打开，Ctrl+V 粘贴，右键更多操作。\r\n点击窗外收起。";
 const DO: u16 = 120;
 const COPY: u16 = 121;
@@ -502,8 +503,9 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             paint_thumbnail(&*(l as *const DRAWITEMSTRUCT));
             return 1;
         }
-        WM_DRAWITEM if w == NAV_HOME_HELP as usize && l != 0 => {
-            launcher_theme::draw_help_button(hwnd, &*(l as *const DRAWITEMSTRUCT));
+        WM_DRAWITEM if (w == NAV_HOME_HELP as usize || w == NAV_CLEAR_SEARCH as usize) && l != 0 => {
+            let glyph = if w == NAV_HOME_HELP as usize { '?' } else { '×' };
+            launcher_theme::draw_glyph_button(hwnd, &*(l as *const DRAWITEMSTRUCT), glyph as u16);
             return 1;
         }
         WM_DRAWITEM if l != 0 && (w == NAV_HOME as usize || w == NAV_INLINE_OPEN as usize
@@ -588,6 +590,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             let Ok(row) = usize::try_from(row) else { return 0; };
             home_result_invoke(row)
         }
+        WM_COMMAND if w == NAV_CLEAR_SEARCH as usize && l as HWND != GetDlgItem(hwnd, NAV_CLEAR_SEARCH as i32) => return 0,
         WM_COMMAND => Event::Command(w as u16, (w >> 16) as u16),
         WM_ENABLE => {
             URL_MODAL_FOCUS.with(|state| {
@@ -970,6 +973,7 @@ struct App {
     home_empty: HWND,
     home_object_chip: HWND,
     home_object_clear: HWND,
+    home_search_clear: HWND,
     home_help_tip: HWND,
     home_help_visible: Cell<bool>,
     preview_heading: HWND,
@@ -1551,10 +1555,12 @@ impl App {
             | windows_sys::Win32::System::SystemServices::SS_ENDELLIPSIS, 0, 0);
         let home_object_clear = ctl(h, "Button", "清除对象", WS_TABSTOP | BS_OWNERDRAW as u32,
             0, NAV_CLEAR_INPUT);
+        let home_search_clear = ctl(h, "Button", "清空搜索", WS_TABSTOP | BS_OWNERDRAW as u32,
+            0, NAV_CLEAR_SEARCH);
         if [title, hint, status, search_label, search, edit, list, text, results.hwnd(), preview_heading, preview_body, preview_open, preview_thumbnail]
             .into_iter()
             .chain(nav)
-            .chain([more, home_help, home_empty, home_object_chip, home_object_clear, plugin_settings_button])
+            .chain([more, home_help, home_empty, home_object_chip, home_object_clear, home_search_clear, plugin_settings_button])
             .chain(buttons)
             .any(|x| x.is_null())
         {
@@ -1652,6 +1658,7 @@ impl App {
             home_empty,
             home_object_chip,
             home_object_clear,
+            home_search_clear,
             home_help_tip,
             home_help_visible: Cell::new(false),
             preview_heading,
@@ -1947,7 +1954,7 @@ impl App {
         .into_iter()
         .chain(self.nav)
         .chain([self.more, self.home_help, self.home_empty, self.home_object_chip,
-            self.home_object_clear, self.preview_heading, self.preview_body, self.preview_open,
+            self.home_object_clear, self.home_search_clear, self.preview_heading, self.preview_body, self.preview_open,
             self.preview_thumbnail, self.plugin_settings_button])
         .chain(self.buttons)
     }
@@ -2040,8 +2047,14 @@ impl App {
                         show(control, object);
                     }
                 }
-                MoveWindow(self.search, start + summary_width, px(23),
-                    search_width - summary_width, px(31), 1);
+                let available = (search_width - summary_width).max(1);
+                let (edit_width, clear_width) = launcher_theme::search_clear_widths(available, d);
+                MoveWindow(self.search, start + summary_width, px(23), edit_width, px(31), 1);
+                MoveWindow(self.home_search_clear, start + search_width - clear_width, px(23),
+                    clear_width, px(31), 1);
+                windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
+                    self.home_search_clear, i32::from(clear_width > 0));
+                self.update_home_search_clear();
                 MoveWindow(self.more, gutter + width - more_width, px(15), more_width, px(41), 1);
                 let help_width = px(26).min(width);
                 MoveWindow(self.home_help, gutter + width - help_width, px(67), help_width, px(25), 1);
@@ -2721,6 +2734,7 @@ impl App {
             show(self.home_empty, false);
             show(self.home_object_chip, false);
             show(self.home_object_clear, false);
+            show(self.home_search_clear, false);
             self.show_focused_home_help(false);
             self.refresh_inline_preview();
         }
@@ -2979,7 +2993,35 @@ impl App {
             self.refresh_pick();
         }
     }
+    fn update_home_search_clear(&self) {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+        unsafe {
+            let visible = self.view == View::Home && GetWindowTextLengthW(self.search) > 0
+                && IsWindowEnabled(self.home_search_clear) != 0;
+            if !visible && GetFocus() == self.home_search_clear && GetForegroundWindow() == self.h {
+                self.focus();
+            }
+            if (GetWindowLongW(self.home_search_clear, GWL_STYLE) as u32 & WS_VISIBLE != 0) != visible {
+                show(self.home_search_clear, visible);
+            }
+        }
+    }
+
+    fn clear_home_search(&self) {
+        if self.view != View::Home || unsafe {
+            GetForegroundWindow() != self.h || IsWindowVisible(self.home_search_clear) == 0
+        } || self.ime_blocks_focus(self.search) {
+            return;
+        }
+        // The native edit owns undo and emits the usual input notification.
+        // In object mode this edits only the filter, never the saved draft.
+        self.focus();
+        send(self.search, EM_SETSEL, 0, -1);
+        send(self.search, EM_REPLACESEL, 1, wide("").as_ptr() as isize);
+    }
+
     fn update_home_results(&self, blank: bool, empty: bool, filtered_out: bool) {
+        self.update_home_search_clear();
         if empty {
             self.show_focused_home_help(false);
             let focused = unsafe { GetFocus() };
@@ -2999,14 +3041,13 @@ impl App {
             };
             set(self.home_empty, label);
         } else {
-            let label = if self.launcher_object.kind() != InputKind::None {
-                Self::object_label(&self.launcher_object)
-            } else if blank {
-                "最近使用".into()
-            } else {
-                "匹配结果".into()
+            let label = match self.launcher_object.kind() {
+                InputKind::Image => "图片动作",
+                InputKind::FileList => "文件动作",
+                _ if blank => "最近使用",
+                _ => "匹配结果",
             };
-            set(self.hint, &label);
+            set(self.hint, label);
         }
         for (control, visible) in [
             (self.home_empty, empty), (self.hint, !empty),
@@ -3386,6 +3427,7 @@ impl App {
             text.push(0);
             self.launcher_draft = Some(LauncherDraft { text, selection: self.search_selection() });
             send(self.search, 0x1501, 1, wide("筛选针对该对象的动作…").as_ptr() as isize);
+            set(self.home_search_clear, "清空筛选");
         }
         set(self.search, "");
         send(self.search, EM_EMPTYUNDOBUFFER, 0, 0);
@@ -3407,6 +3449,7 @@ impl App {
         self.launcher_object = HostInput::None;
         INLINE_THUMBNAIL.with(|stored| *stored.borrow_mut() = None);
         send(self.search, 0x1501, 1, wide(HOME_SEARCH_CUE).as_ptr() as isize);
+        set(self.home_search_clear, "清空搜索");
         let owns_feedback = self.home_feedback.borrow().as_str() == HOME_OBJECT_READY;
         if owns_feedback { self.status(""); }
         Some(draft)
@@ -5974,6 +6017,7 @@ impl App {
                     self.launch_paste(host_clipboard::launcher_clipboard_sequence(), false);
                 }
                 (NAV_CLEAR_INPUT, 0) if self.view == View::Home => self.restore_launcher_draft(),
+                (NAV_CLEAR_SEARCH, 0) => self.clear_home_search(),
                 (NAV_OPEN_CURRENT, 0) => self.reveal_launcher(),
                 (NAV_PLUGIN_SETTINGS, 0) => self.open_builtin_settings()?,
                 (NAV_HOME, 0) if self.view == View::Settings && self.builtin_settings_area().is_some() => {
@@ -6156,9 +6200,11 @@ impl App {
             {
                 return true;
             }
-            if self.view == View::Home && f == self.home_object_clear && key == VK_RETURN && plain {
+            if self.view == View::Home && (f == self.home_object_clear || f == self.home_search_clear)
+                && key == VK_RETURN && plain
+            {
                 if m.lParam & (1 << 30) == 0 {
-                    send(self.home_object_clear, BM_CLICK, 0, 0);
+                    send(f, BM_CLICK, 0, 0);
                 }
                 return true;
             }
@@ -8337,6 +8383,92 @@ impl App {
         observed.unwrap_or(false)
     }
 
+    fn exercise_home_search_clear(&mut self) -> bool {
+        use launcher_theme::ThemeChoice;
+        let apps = std::mem::take(&mut self.apps);
+        let registry = std::mem::take(&mut self.registry);
+        let history = std::mem::take(&mut self.app_history);
+        let opens = self.result_reflow_opens.replace(Vec::new());
+        let (layout, theme) = (self.settings.result_layout, self.settings.ui_theme);
+        let query = get(self.search);
+        self.switch(View::Home);
+        self.reveal();
+        let recent = PathBuf::from(r"C:\Fixture\HomeClearRecent.lnk");
+        for (label, path) in [
+            ("HomeClearRecent", recent.clone()),
+            ("HomeClearNeverOpened", PathBuf::from(r"C:\Fixture\HomeClearNeverOpened.lnk")),
+        ] {
+            self.apps.push(IndexedApp { label: label.into(), search: SearchKey::new(label), path });
+        }
+        self.app_history.touch(&recent);
+        let rect = |window| unsafe {
+            let mut r: RECT = std::mem::zeroed();
+            (GetWindowRect(window, &mut r) != 0).then_some((r.left, r.top, r.right, r.bottom))
+        };
+        let visible = |window| unsafe { IsWindowVisible(window) != 0 };
+        let key = |app: &mut Self, key: u16| {
+            app.dispatch_native_message(&MSG {
+                hwnd: unsafe { GetFocus() }, message: WM_KEYDOWN, wParam: key as usize,
+                ..unsafe { std::mem::zeroed() }
+            });
+        };
+        let mut ok = true;
+        for (mode, appearance) in [(ResultLayout::List, ThemeChoice::Light), (ResultLayout::Grouped, ThemeChoice::Dark)] {
+            self.settings.result_layout = mode;
+            self.settings.ui_theme = appearance;
+            set(self.search, "HomeClear");
+            self.render();
+            self.focus();
+            let edit = rect(self.search);
+            let geometry = edit.zip(rect(self.home_search_clear)).zip(rect(self.more))
+                .is_some_and(|((edit, clear), settings)| {
+                    edit.2 < clear.0 && clear.2 <= settings.0 && clear.1 == edit.1
+                        && clear.3 == edit.3 && clear.2 > clear.0
+                });
+            let named = visible(self.home_search_clear)
+                && settings_ui::smoke_accessible_name(self.home_search_clear, "清空搜索");
+            let native_matches = self.items.len() == 2;
+            for _ in 0..8 {
+                if unsafe { GetFocus() } == self.home_search_clear { break; }
+                key(self, VK_TAB);
+            }
+            let keyboard = unsafe { GetFocus() } == self.home_search_clear;
+            if mode == ResultLayout::List {
+                if keyboard { key(self, VK_RETURN); }
+            } else {
+                send(self.home_search_clear, BM_CLICK, 0, 0);
+                self.dispatch_native_message(&MSG {
+                    hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+                });
+            }
+            let cleared = get(self.search).is_empty() && !visible(self.home_search_clear)
+                && rect(self.search) == edit && unsafe { GetFocus() == self.search }
+                && matches!(self.items.as_slice(), [(_, Action::App(path))] if *path == recent);
+            send(self.search, WM_UNDO, 0, 0);
+            self.dispatch_native_message(&MSG {
+                hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+            });
+            let undo = get(self.search) == "HomeClear" && visible(self.home_search_clear)
+                && self.items.len() == 2 && rect(self.search) == edit;
+            Self::record_smoke(format_args!(
+                "home search clear: layout={mode:?} theme={appearance:?} geometry={geometry} named={named} matches={native_matches} tab={keyboard} recent_only={cleared} undo={undo}"
+            ));
+            ok &= geometry && named && native_matches && keyboard && cleared && undo;
+        }
+        self.apps = apps;
+        self.registry = registry;
+        self.app_history = history;
+        self.settings.result_layout = layout;
+        self.settings.ui_theme = theme;
+        let no_launch = self.result_reflow_opens.as_ref().is_some_and(Vec::is_empty);
+        self.result_reflow_opens = opens;
+        set(self.search, &query);
+        self.render();
+        self.focus();
+        Self::record_smoke(format_args!("home search clear: no_launch={no_launch}"));
+        ok && no_launch
+    }
+
     fn exercise_home_help(&mut self) -> bool {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_TAB;
         let fixture = |file: &str| IndexedApp {
@@ -8813,7 +8945,7 @@ impl App {
             height: 18,
             pixels: (0..32 * 18).flat_map(|i| if i / 32 < 9 { [235, 133, 84, 255] } else { [142, 188, 51, 255] }).collect(),
         }));
-        let image_match = self.items.len() == 2 && matches!(&self.items[0].1,
+        let image_match = get(self.hint) == "图片动作" && self.items.len() == 2 && matches!(&self.items[0].1,
             Action::Registered(m) if matches!(m.run, Run::ObjectDetails));
         let preview = self.preview_shown && get(self.preview_heading).contains("320")
             && get(self.preview_body).contains("像素") && unsafe { IsWindowVisible(self.preview_thumbnail) != 0 };
@@ -8831,8 +8963,24 @@ impl App {
         let Ok(replacement) = HostInput::files(vec![PathBuf::from(r"C:\QingDock-fixture\目录")])
             else { return false; };
         self.apply_launcher_object(replacement, None);
-        let file_chip = get(self.home_object_chip) == "路径 · 1 项"
+        let file_chip = get(self.home_object_chip) == "路径 · 1 项" && get(self.hint) == "文件动作"
             && unsafe { IsWindowVisible(self.home_object_clear) != 0 };
+        let eligible = self.items.len();
+        set(self.search, "qd-unmatched-filter");
+        self.dispatch_native_message(&MSG {
+            hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+        });
+        let filter_button = get(self.home_search_clear) == "清空筛选" && self.items.is_empty()
+            && unsafe { IsWindowVisible(self.home_search_clear) != 0 };
+        send(self.home_search_clear, BM_CLICK, 0, 0);
+        self.dispatch_native_message(&MSG {
+            hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+        });
+        let filter_reset = filter_button && get(self.search).is_empty()
+            && self.launcher_object.kind() == InputKind::FileList
+            && self.items.len() == eligible && eligible > 0
+            && unsafe { IsWindowVisible(self.home_object_clear) != 0 && IsWindowVisible(self.home_search_clear) == 0 };
+        Self::record_smoke(format_args!("home object filter: clear_only_filter={filter_reset}"));
         set(self.search, "清单");
         let key = |app: &mut Self, code: u16| {
             app.dispatch_native_message(&MSG {
@@ -8849,7 +8997,7 @@ impl App {
             && self.launcher_object.kind() == InputKind::FileList && self.selected_row() == 0
             && matches!(self.items.as_slice(), [(_, Action::Registered(hit))] if hit.id == "core/object/files");
         if keyboard_clear { key(self, VK_RETURN); }
-        let clears = keyboard_clear && filtered_before_clear && self.launcher_object.kind() == InputKind::None
+        let clears = filter_reset && keyboard_clear && filtered_before_clear && self.launcher_object.kind() == InputKind::None
             && get_units(self.search) == draft.encode_utf16().collect::<Vec<_>>()
             && self.search_selection() == (2, 4)
             && unsafe { GetFocus() == self.search && IsWindowVisible(self.home_object_chip) == 0
@@ -13080,6 +13228,7 @@ impl App {
         let navigation = self.exercise_navigation();
         let launcher = self.exercise_launcher();
         let home_help = self.exercise_home_help();
+        let home_clear = self.exercise_home_search_clear();
         let result_reflow = self.exercise_v03_result_reflow();
         let keyboard_app_menu = self.exercise_keyboard_app_menu();
         let action_pins = self.exercise_registered_pins();
@@ -13140,7 +13289,7 @@ impl App {
         let command = self.exercise_command_workflow().unwrap_or(false);
         Self::record_smoke(format_args!("legacy: ai={ai}, recovery={recovery}, transcript={transcript}, command={command}"));
         let reopen = Self::exercise_reopen_workflow();
-        navigation && launcher && home_help && result_reflow && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && command && reopen
+        navigation && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && command && reopen
     }
 }
 impl Drop for App {
