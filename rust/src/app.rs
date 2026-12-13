@@ -8833,6 +8833,10 @@ impl App {
     }
 
     fn pump_mouse_fixture(&mut self, timeout_ms: u32) -> bool {
+        self.pump_mouse_fixture_until(timeout_ms, |_, _| true)
+    }
+
+    fn pump_mouse_fixture_until(&mut self, timeout_ms: u32, mut ready: impl FnMut(&Self, &MSG) -> bool) -> bool {
         const DEADLINE: usize = 902;
         unsafe {
             let timer = SetTimer(self.h, DEADLINE, timeout_ms, None);
@@ -8848,7 +8852,9 @@ impl App {
                 }
                 // No manually calling capture_done and no hotkey to unblock it.
                 self.dispatch_native_message(&message);
-                if self.view == View::Pick && self.selection_read.is_none() && IsWindowVisible(self.h) != 0 {
+                if ready(self, &message) && self.view == View::Pick && self.selection_read.is_none()
+                    && self.pick_retry_focus.is_none() && IsWindowVisible(self.h) != 0
+                {
                     break true;
                 }
             };
@@ -9064,14 +9070,45 @@ impl App {
                         }
                     }
                     self.settings.clipboard_fallback = fallback;
-                    // Reuse the normal side-key fixture as the fresh invocation after drain.
-                    let selected = a_focused && foreground(a, a_edit, true)
-                        && mouse::smoke_hold_at(self.h, a, Some(trigger)).is_ok_and(|_hold| {
-                            self.pump_mouse_fixture(2500) && self.selection_input == TEXT
-                                && self.pick_is_passive() && GetForegroundWindow() == a
-                                && self.pick_retry_focus.is_none()
-                        });
-                    Self::record_smoke(format_args!("panel repeat read fresh capture: passed={}", retry_notice && selected));
+                    // The old notice is still visible after drain. A fresh result
+                    // must be preceded by the hold timer's capture and a new read.
+                    let drained = self.selection_read.is_none();
+                    let notice_before = self.pick_retry_focus.is_some() && IsWindowVisible(self.h) != 0;
+                    let source_ready = a_focused && foreground(a, a_edit, true);
+                    let (mut from, mut to) = (0u32, 0u32);
+                    if source_ready {
+                        send(a_edit, EM_GETSEL, (&mut from as *mut u32) as usize, (&mut to as *mut u32) as isize);
+                    }
+                    let range_ok = source_ready && from == 0 && to == TEXT.encode_utf16().count() as u32;
+                    let hold = if drained && range_ok {
+                        mouse::smoke_hold_at(self.h, a, Some(trigger)).ok()
+                    } else { None };
+                    let armed = hold.is_some();
+                    let mut capture_message = false;
+                    let mut read_started = false;
+                    let completed = hold.is_some_and(|_hold| {
+                        self.pump_mouse_fixture_until(2500, |app, message| {
+                            if message.hwnd == app.h && message.message == mouse::CAPTURE
+                                && message.wParam == a as usize
+                            {
+                                capture_message = true;
+                                read_started |= app.selection_read.as_ref().is_some_and(|read| {
+                                    read.origin.window == a as usize && read.focused == a_edit as usize
+                                        && read.passive && !read.cancel.load(Ordering::Acquire)
+                                });
+                            }
+                            read_started
+                        })
+                    });
+                    let result_ok = self.selection_error.is_none() && self.selection_input == TEXT;
+                    let source_kept = self.pick_is_passive() && GetForegroundWindow() == a && GetFocus() == a_edit
+                        && self.pick_origin.and_then(PickOrigin::target) == Some(a);
+                    let selected = drained && range_ok && armed && capture_message && read_started
+                        && completed && result_ok && source_kept;
+                    Self::record_smoke(format_args!(
+                        "panel repeat read fresh capture: notice_before={notice_before} drained={drained} source_ready={source_ready} range_ok={range_ok} armed={armed} capture_message={capture_message} read_started={read_started} completed={completed} result_ok={result_ok} source_kept={source_kept} passed={}",
+                        retry_notice && notice_before && selected
+                    ));
                     let anchored = usize::BITS != 64 || have_geometry && selected && {
                         let mut frame: RECT = std::mem::zeroed();
                         let anchor = POINT { x: trigger.0, y: trigger.1 };
@@ -9286,7 +9323,7 @@ impl App {
                     DestroyWindow(b);
                     selected && anchored && edge_anchored && empty && stale && dismiss_returns && launcher_home && no_steal
                         && keyboard_returns && empty_passive && busy_safe_fallback && gesture_only
-                        && retry_notice && late_text && late_files && start_failure && outside_click && denied_keeps_panel
+                        && retry_notice && notice_before && late_text && late_files && start_failure && outside_click && denied_keeps_panel
                         && menu_drops_stale_action && hidden_after_launch && pick_menu_tip && home_menu_tip
                 } else {
                     false
