@@ -2374,12 +2374,12 @@ impl Panel {
             && current_choice(self.editor.appearance[1], &LAYOUT_CHOICES).ok() == Some(draft)
     }
 
-    pub(crate) fn builtin_fixture_field(&self, area: SettingsArea) -> Option<HWND> {
+    pub(crate) fn builtin_fixture_field(&self, area: SettingsArea) -> Result<HWND, &'static str> {
         let e = &self.editor;
         let categories: &[&str] = match area {
             SettingsArea::Anywhere => &["预设", "模型连接"],
             SettingsArea::Shortcuts => &["快捷指令"],
-            SettingsArea::Host => return None,
+            SettingsArea::Host => return Err("host_area"),
         };
         let category = e.category();
         let (count, get_text) = if e.rail_mode { (LB_GETCOUNT, LB_GETTEXT) }
@@ -2391,10 +2391,12 @@ impl Panel {
                 usize::try_from(n).ok().and_then(|len| label.get(..len))
                     .is_some_and(|text| String::from_utf16_lossy(text) == *expected)
             });
-        (e.area == area && labels_match && unsafe {
-            IsWindowVisible(category) != 0 && IsWindowVisible(e.plugins) == 0
-                && IsWindowVisible(e.texts[0]) != 0
-        }).then_some(e.texts[0])
+        if e.area != area { return Err("wrong_area"); }
+        if !labels_match { return Err("category_labels"); }
+        if unsafe { IsWindowVisible(category) == 0 } { return Err("category_hidden"); }
+        if unsafe { IsWindowVisible(e.plugins) != 0 } { return Err("host_control_visible"); }
+        if unsafe { IsWindowVisible(e.texts[0]) == 0 } { return Err("draft_field_hidden"); }
+        Ok(e.texts[0])
     }
 
     pub(crate) fn cancel_builtin_fixture(&self) {

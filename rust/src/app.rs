@@ -6814,6 +6814,14 @@ impl App {
                 Self::record_smoke(format_args!("shortcut history: settings save row={row} published={published} edited_row={edited_row}"));
                 (published && edited_row).then_some(())
             };
+            let save_anywhere = |app: &mut App| -> Option<()> {
+                app.open_builtin_settings_fixture(SettingsArea::Anywhere)?;
+                if !app.settings_panel.as_ref()?.save_preset_history_fixture() {
+                    return None;
+                }
+                app.process_settings_outcome();
+                (app.builtin_settings_area().is_none() && app.view == View::Plugins).then_some(())
+            };
             let start = |app: &mut App, keyword: &str, panel: bool, choice| -> Option<Option<u64>> {
                 if panel {
                     app.capture_done(Ok("synthetic selection".into()));
@@ -6901,17 +6909,12 @@ impl App {
             save(self, 0, "fresh-command")?;
             reload(self)?;
             let untouched_by_shortcut_save = self.settings.presets[0].history_id.is_none();
-            self.open_builtin_settings_fixture(SettingsArea::Anywhere)?;
-            if !self.settings_panel.as_ref()?.save_preset_history_fixture() {
-                return None;
-            }
-            self.process_settings_outcome();
-            let saved_anywhere = self.builtin_settings_area().is_none() && self.view == View::Plugins;
+            stage = "first scoped Anywhere save";
+            save_anywhere(self)?;
             reload(self)?;
             let first_preset = self.settings.presets[0].history_id.clone()?;
             let preset_key = (launcher_history::PRESET_HISTORY, first_preset.as_str());
-            let save_only = untouched_by_shortcut_save && saved_anywhere
-                && core::valid_shortcut_history_id(&first_preset)
+            let save_only = untouched_by_shortcut_save && core::valid_shortcut_history_id(&first_preset)
                 && self.app_history.json().ok()? == before_save
                 && self.app_history.order().action(preset_key).is_none();
             stage = "first completed API preset reply after save";
@@ -7011,19 +7014,27 @@ impl App {
             let mut replacement_preset = self.settings.presets.remove(0);
             replacement_preset.history_id = None; // Same fields, as a newly created row.
             self.settings.presets.push(replacement_preset);
-            stage = "save replacement and apply late receipt";
+            stage = "save replacement shortcut";
             save(self, 1, "fresh-renamed")?;
             reload(self)?;
-            let second_preset = self.settings.presets[0].history_id.as_deref()?;
-            let preset_isolated = second_preset != first_preset.as_str()
-                && self.app_history.order().action(preset_key).is_some()
-                && self.app_history.order().action((launcher_history::PRESET_HISTORY, second_preset)).is_none();
             let second = self.settings.shortcuts[1].history_id.clone()?;
+            let unassigned_after_shortcut_save = self.settings.presets[0].history_id.is_none();
+            stage = "apply late shortcut receipt";
             self.app_history.touch(&fixture_app);
             let before_late = self.app_history.json().ok()?;
             receipt(self, removed, Ok("late after replace".into()))?;
             let no_carry = self.app_history.json().ok()? == before_late && first != second
                 && self.app_history.order().action((plugins::SHORTCUTS, &second)).is_none();
+
+            stage = "save replacement preset in Anywhere";
+            save_anywhere(self)?;
+            reload(self)?;
+            let second_preset = self.settings.presets[0].history_id.as_deref()?;
+            let preset_isolated = unassigned_after_shortcut_save && second_preset != first_preset.as_str()
+                && self.settings.shortcuts[1].history_id.as_deref() == Some(second.as_str())
+                && self.app_history.json().ok()? == before_late
+                && self.app_history.order().action(preset_key).is_some()
+                && self.app_history.order().action((launcher_history::PRESET_HISTORY, second_preset)).is_none();
 
             Self::record_smoke(format_args!(
                 "shortcut history: untouched={untouched} consent_canceled={canceled} repaired={repaired} wrong_id={wrong_id} failed={failed} canceled_job={stopped} interrupted_output={interrupted_output} disable_reenable={disabled} duplicate_restore={duplicated} panel_success_rename_reorder={renamed} layouts={layouts} recreated={no_carry}"
@@ -8761,55 +8772,85 @@ impl App {
         };
         let pick = |app: &mut Self, area: SettingsArea| {
             let (_, id) = Self::builtin_settings_identity(area);
-            let row = app.items.iter().position(|(_, action)| {
+            let Some(row) = app.items.iter().position(|(_, action)| {
                 matches!(action, Action::PluginToggle(found) if found == id)
-            })?;
+            }) else {
+                Self::record_smoke(format_args!("builtin settings: area={area:?} phase=select row=false"));
+                return None;
+            };
             app.select_row(row);
             app.refresh_plugin_details();
             unsafe { SetFocus(app.list); }
+            let list_focus = unsafe { GetFocus() == app.list };
+            let button_visible = unsafe { IsWindowVisible(app.plugin_settings_button) != 0 };
+            let mut tabs = 0;
             for _ in 0..8 {
                 if unsafe { GetFocus() } == app.plugin_settings_button { break; }
                 key(app, VK_TAB);
+                tabs += 1;
             }
-            if unsafe { GetFocus() } != app.plugin_settings_button { return None; }
+            let button_focus = unsafe { GetFocus() == app.plugin_settings_button };
+            Self::record_smoke(format_args!(
+                "builtin settings: area={area:?} phase=tab list_focus={list_focus} visible={button_visible} button_focus={button_focus} tabs={tabs}"
+            ));
+            if !list_focus || !button_visible || !button_focus { return None; }
             key(app, VK_RETURN);
-            (app.view == View::Settings && app.builtin_settings_area() == Some(area)).then_some(())
+            let opened = app.view == View::Settings && app.builtin_settings_area() == Some(area);
+            Self::record_smoke(format_args!("builtin settings: area={area:?} phase=enter opened={opened}"));
+            opened.then_some(())
         };
-        let returned = |app: &Self, area: SettingsArea| {
+        let returned = |app: &Self, area: SettingsArea, via: &str| {
             let (_, id) = Self::builtin_settings_identity(area);
-            app.view == View::Plugins && unsafe { GetFocus() == app.plugin_settings_button }
-                && matches!(app.items.get(app.selected_row() as usize),
-                    Some((_, Action::PluginToggle(found))) if found == id)
+            let catalog = app.view == View::Plugins;
+            let button_focus = unsafe { GetFocus() == app.plugin_settings_button };
+            let exact_item = matches!(app.items.get(app.selected_row() as usize),
+                Some((_, Action::PluginToggle(found))) if found == id);
+            Self::record_smoke(format_args!(
+                "builtin settings: area={area:?} phase={via} catalog={catalog} focus={button_focus} exact_item={exact_item}"
+            ));
+            catalog && button_focus && exact_item
         };
         let before = self.next;
         let mut editors = Vec::new();
         for (area, value) in [(SettingsArea::Anywhere, "预设临时文本"), (SettingsArea::Shortcuts, "指令临时文本")] {
             pick(self, area)?;
             let panel = self.settings_panel.as_ref()?;
-            let field = panel.builtin_fixture_field(area)?;
+            let field = match panel.builtin_fixture_field(area) {
+                Ok(field) => field,
+                Err(reason) => {
+                    Self::record_smoke(format_args!("builtin settings: area={area:?} phase=form reason={reason}"));
+                    return None;
+                }
+            };
             set(field, value);
             unsafe { SetFocus(field); }
             send(field, EM_SETSEL, 1, 3);
             editors.push((area, value, panel.hwnd(), field));
             key(self, VK_ESCAPE);
-            if !returned(self, area) { return Some(false); }
+            if !returned(self, area, "escape") { return Some(false); }
         }
         let mut drafts_kept = true;
         for (area, value, window, field) in editors {
             // Activate the currently visible catalog control on the exact item.
             pick(self, area)?;
             let editor = self.settings_panel.as_ref()?;
-            drafts_kept &= window == editor.hwnd() && get(field) == value
-                && unsafe { GetFocus() == field } && edit_selection(field) == (1, 3);
+            let same_editor = window == editor.hwnd();
+            let text_kept = same_editor && get(field) == value;
+            let field_focus = same_editor && unsafe { GetFocus() == field };
+            let range_kept = same_editor && edit_selection(field) == (1, 3);
+            Self::record_smoke(format_args!(
+                "builtin settings: area={area:?} phase=resume same_editor={same_editor} text_kept={text_kept} field_focus={field_focus} range_kept={range_kept}"
+            ));
+            drafts_kept &= text_kept && field_focus && range_kept;
             send(self.nav[0], BM_CLICK, 0, 0);
             self.dispatch_native_message(&MSG { hwnd: self.h, message: WM_NULL,
                 ..unsafe { std::mem::zeroed() } });
-            if !returned(self, area) { return Some(false); }
+            if !returned(self, area, "header_back") { return Some(false); }
         }
         pick(self, SettingsArea::Shortcuts)?;
         self.settings_panel.as_ref()?.cancel_builtin_fixture();
         self.process_settings_outcome();
-        let canceled = returned(self, SettingsArea::Shortcuts) && self.plugin_settings_drafts[1].is_none();
+        let canceled = returned(self, SettingsArea::Shortcuts, "cancel") && self.plugin_settings_drafts[1].is_none();
         let no_execution = self.next == before && self.busy.is_none();
         Self::record_smoke(format_args!(
             "builtin settings: scoped=true keyboard=true exact_return=true drafts_kept={drafts_kept} canceled={canceled} no_execution={no_execution}"
@@ -8872,7 +8913,7 @@ impl App {
         self.settings_panel = None;
         self.switch(View::Home);
         Self::record_smoke(format_args!(
-            "plugin catalog: tab_to_plugins={tab_to_plugins}, opened={opened}, details_focus={details_focus}, triggers={lists_actions}, rescan={rescan}, return_settings={returns}, draft_kept={draft_kept}, focus_restored={focus_restored}"
+            "plugin catalog: tab_to_plugins={tab_to_plugins}, opened={opened}, details_focus={details_focus}, triggers={lists_actions}, rescan={rescan}, builtin_navigation={builtin_navigation}, return_settings={returns}, draft_kept={draft_kept}, focus_restored={focus_restored}"
         ));
         tab_to_plugins && opened && details_focus && lists_actions && rescan && builtin_navigation
             && returns && draft_kept && focus_restored
