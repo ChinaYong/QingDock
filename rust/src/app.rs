@@ -10071,6 +10071,7 @@ impl App {
 
     // Called only after the existing exclusive hosted-Windows smoke gate.
     fn exercise_wheel_burst(&mut self, layout: ResultLayout, root: &Path, paths: &[PathBuf]) -> bool {
+        use wheel_burst_smoke::Schedule;
         use windows_sys::Win32::UI::Controls::LVM_SCROLL;
         let read_setting = |key| {
             let mut value = 0u32;
@@ -10091,7 +10092,17 @@ impl App {
         let mut origin = None;
         let mut bounds = None;
         let mut all = true;
-        for (index, phase) in ["placeholder", "cold", "settled_start"].into_iter().enumerate() {
+        let mut calibration = None;
+        for (index, phase) in ["placeholder", "cold", "settled_start", "cadence"].into_iter().enumerate() {
+            let schedule = if phase == "cadence" {
+                let Some(step_px) = calibration else {
+                    Self::record_smoke(format_args!(
+                        "wheel cadence layout={layout:?}: not exercised without a valid calibration"
+                    ));
+                    break;
+                };
+                Schedule::Sustained { step_px }
+            } else { Schedule::Short };
             if self.items.len() != paths.len() || paths.len() != 80
                 || unsafe { GetForegroundWindow() != owner || GetFocus() != edit }
             { self.scroll_fixture_icons = false; return false; }
@@ -10111,7 +10122,7 @@ impl App {
                 origin = start;
                 bounds = current_bounds;
             }
-            self.scroll_fixture_icons = index != 0;
+            self.scroll_fixture_icons = index == 1 || index == 2;
             let seed_ready = if index == 2 {
                 let wanted: Vec<_> = self.results.icon_rows().into_iter().filter_map(|i| {
                     match &self.items.get(i)?.1 { Action::App(path) => Some(path.clone()), _ => None }
@@ -10124,7 +10135,7 @@ impl App {
             let cached = |app: &Self| paths.iter().filter(|p| app.icons.get(p).is_some()).count();
             let before = cached(self);
             let temperature = match index {
-                0 => "placeholder",
+                0 | 3 => "placeholder",
                 1 => "cold",
                 _ if before == paths.len() => "warm",
                 _ => "settled_partial_not_warm",
@@ -10136,21 +10147,36 @@ impl App {
             let selection = self.results.selected();
             let stamps = || (INPUT_EPOCH.with(InputEpoch::current), HOME_RESULT_ROWS.with(Cell::get));
             let stamp = stamps();
-            let tag = 0x5144_8000 + 16 * (index + 3 * usize::from(layout == ResultLayout::Grouped));
+            let tag = 0x5144_8000 + 64 * (index + 4 * usize::from(layout == ResultLayout::Grouped));
             let same_setup = positioned && current_bounds.is_some() && current_bounds == bounds
                 && start.is_some() && start == origin && self.results.count() == paths.len();
             let measured = if same_setup && (index == 2 || before == 0) {
-                wheel_burst_smoke::run(owner, edit, results, paths.len() - 1, tag, |msg| {
+                wheel_burst_smoke::run(owner, edit, results, paths.len() - 1, tag, schedule, |msg| {
                     self.dispatch_native_message(msg);
                 })
             } else { Err("phase geometry, row count or cache mismatch") };
             let stable = self.results.selected() == selection && stamps() == stamp
                 && self.items.len() == paths.len() && get(edit) == "ScrollFixture";
+            let valid = measured.as_ref().map(|sample| sample.valid).map_err(|&error| error);
+            let end = wheel_burst_smoke::anchor(results);
+            let cache_end = cached(self);
             Self::record_smoke(format_args!(
-                "wheel burst end: layout={layout:?} phase={phase} same_setup={same_setup} measured={measured:?} stable={stable} cached_end={} end={:?}",
-                cached(self), wheel_burst_smoke::anchor(results),
+                "wheel burst end: layout={layout:?} phase={phase} same_setup={same_setup} measured={valid:?} stable={stable} cached_end={cache_end} end={end:?}",
             ));
-            all &= measured == Ok(true) && stable;
+            if index == 0 && valid == Ok(true) && stable && start == end {
+                calibration = measured.ok().and_then(|sample| sample.largest_step);
+            }
+            if phase == "cadence" {
+                let focused = unsafe { GetForegroundWindow() == owner && GetFocus() == edit };
+                let eligible = valid == Ok(true) && stable && focused && start == end && cache_end == 0;
+                Self::record_smoke(format_args!(
+                    "wheel cadence layout={layout:?}: eligible={eligible} returned={} focused={focused} placeholder={}",
+                    start == end, cache_end == 0,
+                ));
+                all &= stable && focused;
+            } else {
+                all &= valid == Ok(true) && stable;
+            }
         }
         self.scroll_fixture_icons = false;
         all
