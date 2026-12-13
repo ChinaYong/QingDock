@@ -7089,10 +7089,11 @@ impl App {
             let history = self.app_history.json().ok()?;
             use launcher_theme::ThemeChoice;
             use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F4;
-            let initial = "{\"UiTheme\":\"Dark\",\"UnrelatedFixture\":{\"Keep\":true}}\n";
+            let initial = "{\"UiTheme\":\"Dark\",\"DoublePinyin\":\"Off\",\"UnrelatedFixture\":{\"Keep\":true}}\n";
             std::fs::write(&self.config, initial).ok()?;
             self.config_revision = Some(ConfigRevision::File(initial.into()));
             self.settings.ui_theme = ThemeChoice::Dark;
+            self.settings.double_pinyin = crate::search::ShuangpinScheme::Off;
             self.graphical_settings().ok()?;
             let category = self.settings_panel.as_ref()?.select_appearance_category_fixture();
             pump(self);
