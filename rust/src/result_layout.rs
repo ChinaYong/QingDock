@@ -755,7 +755,12 @@ mod native {
             return false;
         }
         // Selection and image slots come from the same native item lookup.
-        let appearance = item_attributes(hwnd, row, LVIF_STATE | LVIF_IMAGE);
+        use crate::app::wheel_burst_smoke::{self, TileQueries};
+        let arm = wheel_burst_smoke::tile_queries(hwnd);
+        let combined = arm != Some(TileQueries::Separate);
+        let appearance = combined.then(|| item_attributes(hwnd, row, LVIF_STATE | LVIF_IMAGE))
+            .flatten();
+        let state_only = appearance.is_none();
         let selected = appearance.as_ref().map_or_else(
             || item_selected(hwnd, row),
             |item| item.state & LVIS_SELECTED != 0,
@@ -789,14 +794,19 @@ mod native {
         let images = send(hwnd, LVM_GETIMAGELIST, LVSIL_NORMAL as usize, 0) as HIMAGELIST;
         let mut icon_width = 0;
         let mut icon_height = 0;
+        let mut image_only = false;
+        let mut placeholder_drawn = false;
         if images != 0 && ImageList_GetIconSize(images, &mut icon_width, &mut icon_height) != 0 {
-            if let Some(item) = appearance.or_else(|| item_attributes(hwnd, row, LVIF_IMAGE))
-                .filter(|item| item.iImage >= 0)
+            if let Some(item) = appearance.or_else(|| {
+                image_only = true;
+                item_attributes(hwnd, row, LVIF_IMAGE)
+            }).filter(|item| item.iImage >= 0)
             {
                 let x = rect.left + (rect.right - rect.left - icon_width) / 2;
-                ImageList_Draw(
+                let drawn = ImageList_Draw(
                     images, item.iImage, dc, x, rect.top + px(12), ILD_TRANSPARENT,
                 );
+                placeholder_drawn = drawn != 0 && item.iImage == 0;
             }
         }
         let mut label = [0u16; 1024];
@@ -827,6 +837,9 @@ mod native {
             DrawFocusRect(dc, &card);
         }
         RestoreDC(dc, saved);
+        if arm.is_some() {
+            wheel_burst_smoke::record_tile_queries(combined, state_only, image_only, placeholder_drawn);
+        }
         true
     }
 
