@@ -1,3 +1,6 @@
+#[path = "wheel_burst_smoke.rs"]
+mod wheel_burst_smoke;
+
 use crate::{
     action_session::{ActionStamp, Consent, InputEpoch, TranslationPermit},
     conversation::{Conversation, Recent},
@@ -10066,6 +10069,93 @@ impl App {
             && reverse == Some(results) && reversed && selection_kept && typed && undone
     }
 
+    // Called only after the existing exclusive hosted-Windows smoke gate.
+    fn exercise_wheel_burst(&mut self, layout: ResultLayout, root: &Path, paths: &[PathBuf]) -> bool {
+        use windows_sys::Win32::UI::Controls::LVM_SCROLL;
+        let read_setting = |key| {
+            let mut value = 0u32;
+            (unsafe { SystemParametersInfoW(key, 0, (&mut value as *mut u32).cast(), 0) } != 0)
+                .then_some(value)
+        };
+        let routing = read_setting(SPI_GETMOUSEWHEELROUTING);
+        let lines = read_setting(SPI_GETWHEELSCROLLLINES);
+        if routing != Some(MOUSEWHEEL_ROUTING_MOUSE_POS) || lines != Some(3) {
+            Self::record_smoke(format_args!(
+                "wheel burst layout={layout:?}: not exercised routing={routing:?} lines={lines:?}"
+            ));
+            return true;
+        }
+        let results = self.results.hwnd();
+        let owner = self.h;
+        let edit = self.search;
+        let mut origin = None;
+        let mut bounds = None;
+        let mut all = true;
+        for (index, phase) in ["placeholder", "cold", "settled_start"].into_iter().enumerate() {
+            if self.items.len() != paths.len() || paths.len() != 80
+                || unsafe { GetForegroundWindow() != owner || GetFocus() != edit }
+            { self.scroll_fixture_icons = false; return false; }
+            self.scroll_fixture_icons = false;
+            self.icons = app_icons::IconCache::for_fixture(owner, root);
+            self.results.reset(self.items.iter().map(|(label, _)| label.as_str()), Some(0));
+            // Native setup only. A small displacement leaves headroom for
+            // both halves without starting on the upper boundary.
+            let positioned = send(results, LVM_SCROLL, 0, 128) != 0;
+            // Drain setup notifications naturally with icon requests off.
+            self.pump_paste_test(80, |_| false);
+            let start = wheel_burst_smoke::anchor(results);
+            let mut rect: RECT = unsafe { std::mem::zeroed() };
+            let current_bounds = (unsafe { GetWindowRect(results, &mut rect) } != 0)
+                .then_some((rect.left, rect.top, rect.right, rect.bottom));
+            if index == 0 {
+                origin = start;
+                bounds = current_bounds;
+            }
+            self.scroll_fixture_icons = index != 0;
+            let seed_ready = if index == 2 {
+                let wanted: Vec<_> = self.results.icon_rows().into_iter().filter_map(|i| {
+                    match &self.items.get(i)?.1 { Action::App(path) => Some(path.clone()), _ => None }
+                }).collect();
+                self.request_visible_icons();
+                Some(!wanted.is_empty() && self.pump_paste_test(1500, |app| {
+                    wanted.iter().all(|path| app.icons.get(path).is_some())
+                }))
+            } else { None };
+            let cached = |app: &Self| paths.iter().filter(|p| app.icons.get(p).is_some()).count();
+            let before = cached(self);
+            let temperature = match index {
+                0 => "placeholder",
+                1 => "cold",
+                _ if before == paths.len() => "warm",
+                _ => "settled_partial_not_warm",
+            };
+            Self::record_smoke(format_args!(
+                "wheel burst layout={layout:?} phase={phase} cache={temperature} cached={before}/{} seed_ready={seed_ready:?} lines={lines:?} start={start:?}",
+                paths.len()
+            ));
+            let selection = self.results.selected();
+            let stamps = || (INPUT_EPOCH.with(InputEpoch::current), HOME_RESULT_ROWS.with(Cell::get));
+            let stamp = stamps();
+            let tag = 0x5144_8000 + 16 * (index + 3 * usize::from(layout == ResultLayout::Grouped));
+            let same_setup = positioned && current_bounds.is_some() && current_bounds == bounds
+                && start.is_some() && start == origin && self.results.count() == paths.len();
+            let measured = if same_setup && (index == 2 || before == 0) {
+                wheel_burst_smoke::run(owner, edit, results, paths.len() - 1, tag, |msg| {
+                    self.dispatch_native_message(msg);
+                })
+            } else { Err("phase geometry, row count or cache mismatch") };
+            let stable = self.results.selected() == selection && stamps() == stamp
+                && self.items.len() == paths.len() && get(edit) == "ScrollFixture";
+            Self::record_smoke(format_args!(
+                "wheel burst end: layout={layout:?} phase={phase} same_setup={same_setup} measured={measured:?} stable={stable} cached_end={} end={:?}",
+                cached(self), wheel_burst_smoke::anchor(results),
+            ));
+            all &= measured == Ok(true) && stable;
+        }
+        self.scroll_fixture_icons = false;
+        all
+    }
+
     fn exercise_scroll_response(&mut self) -> bool {
         use windows_sys::Win32::{
             Graphics::Gdi::{GetUpdateRect, UpdateWindow},
@@ -10240,6 +10330,7 @@ impl App {
                 ));
                 all &= moved && page_down && page_up && scroll_selection && thumb
                     && down_key && jumped > 1 && up_key && round_trip && unchanged;
+                all &= self.exercise_wheel_burst(layout, &root, &paths);
             }
             // Same installed path, distinct queries: a real row must retain
             // the settled icon rather than momentarily reverting to default.
