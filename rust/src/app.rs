@@ -4420,7 +4420,11 @@ impl App {
         // A relevant worker reply may already be in the channel with its native
         // wake still pending. The read remains registered until the outer pump
         // accepts or discards that reply.
-        if self.quit || self.selection_read.is_some() || unsafe { IsWindowVisible(self.h) } == 0 {
+        self.selection_read.is_none() && self.action_window_is_current(surface)
+    }
+
+    fn action_window_is_current(&self, surface: Surface) -> bool {
+        if self.quit || unsafe { IsWindowVisible(self.h) } == 0 {
             return false;
         }
         let foreground = unsafe { GetForegroundWindow() };
@@ -5433,7 +5437,11 @@ impl App {
             Event::AppContext(window, _) if window == self.more as usize => self.launcher_menu(),
             Event::AppContext(window, coordinates) => self.app_context(window as HWND, coordinates, None)?,
             Event::HomePointerMenu { window, row, at, input, rows } => {
-                if self.action_source_is_current(Surface::Launcher)
+                // A canceled selection read still owns its worker slot, but
+                // its reply cannot present a panel over a fresh Home menu.
+                let capturing = self.selection_read.as_ref()
+                    .is_some_and(|read| !read.cancel.load(Ordering::Acquire));
+                if !capturing && self.action_window_is_current(Surface::Launcher)
                     && INPUT_EPOCH.with(InputEpoch::current) == input
                     && HOME_RESULT_ROWS.with(Cell::get) == rows
                 {
@@ -11487,6 +11495,10 @@ impl App {
         self.app_history = AppHistory::default();
         self.rebuild();
 
+        let hosted = self.test && std::env::var_os("QINGDOCK_CI_CAPTURE").is_some()
+            && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+            && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted");
+
         // Foreground loss while a real Win32 menu is open must never steal foreground back.
         self.select_row(0);
         let other = unsafe {
@@ -11527,8 +11539,75 @@ impl App {
                 "keyboard app menu foreground loss (real_win32_menu): menu_seen={} watchdog={} no_steal_fg={ok}",
                 fg_loss.menu_seen, fg_loss.watchdog
             ));
+            let draining_read_ok = !hosted || (ok && (|| -> Option<bool> {
+                if self.selection_read.is_some() || self.view != View::Home { return None; }
+                unsafe { SetFocus(other); }
+                let origin = PickOrigin::read(other)?;
+                let focused = native::focused_window(other);
+                if focused.is_null() || unsafe { GetForegroundWindow() } != other { return None; }
+                // Hold a synthetic capture at its real worker boundary. The
+                // reply is sent explicitly after the menu, with no UIA or clipboard work.
+                let request = INPUT_EPOCH.with(|epoch| {
+                    epoch.invalidate();
+                    epoch.current()
+                });
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.selection_read = Some(SelectionRead {
+                    request, origin, focused: focused as usize, passive: true, cancel,
+                });
+                let held = |app: &Self| app.selection_read.as_ref().is_some_and(|read|
+                    read.request == request && read.cancel.load(Ordering::Acquire));
+                send(self.h, REOPEN_MSG, 0, 0);
+                drain_pending_events(self);
+                let recalled = held(self) && self.action_window_is_current(Surface::Launcher)
+                    && !self.action_source_is_current(Surface::Launcher)
+                    && unsafe { GetFocus() == self.search };
+                let prior_opens = self.result_reflow_opens.replace(Vec::new());
+                let mut receipt = (0, 0, 0, false);
+                let menu_target = recalled && (|| -> Option<bool> {
+                    self.select_row(0);
+                    let (_, Action::App(expected)) = self.items.get(1)? else { return None; };
+                    let expected = expected.clone();
+                    let rect = self.results.visible_bounds(1)?;
+                    let point = POINT { x: (rect.left + rect.right) / 2, y: (rect.top + rect.bottom) / 2 };
+                    if self.results.hit(point) != Some(1) { return None; }
+                    let menu = run_with_menu_smoke(self, "mouse_while_read_drains", MenuSmokeMode::Escape,
+                        |app| { receipt = right_click(app, point); });
+                    Some(receipt == (2, 1, 1, true) && menu.menu_seen && menu.acted && !menu.watchdog
+                        && menu.trace.track_calls == 1
+                        && menu.trace.track_returned.is_some_and(|(_, command)| command == 0)
+                        && self.selected_row() == 1
+                        && matches!(self.items.get(1), Some((_, Action::App(path))) if path == &expected))
+                })().unwrap_or(false);
+                let held_after_menu = held(self);
+                let menu_focus = unsafe { GetFocus() };
+                let session = self.pick_session;
+                let reply = self.bridge.tx.send(Worker::Selected(request, None,
+                    Ok(Some("synthetic late selection".into())))).is_ok();
+                if reply {
+                    send(self.h, WORK_MSG, 0, 0);
+                    drain_pending_events(self);
+                }
+                let drained = self.selection_read.is_none();
+                let home_kept = self.action_window_is_current(Surface::Launcher)
+                    && self.pick_session == session && !menu_focus.is_null()
+                    && unsafe {
+                        GetAncestor(menu_focus, GA_ROOT) == self.h && GetFocus() == menu_focus
+                            && count_thread_popup_menus().0 == 0
+                    };
+                let no_open = self.result_reflow_opens.as_ref().is_some_and(Vec::is_empty);
+                self.result_reflow_opens = prior_opens;
+                // Only the held fixture slot can be left over on error.
+                if self.selection_read.as_ref().is_some_and(|read| read.request == request) {
+                    self.selection_read = None;
+                }
+                Self::record_smoke(format_args!(
+                    "home right-click while selection drains: recalled={recalled} receipt={receipt:?} menu_target={menu_target} held_after_menu={held_after_menu} late_reply={reply} drained={drained} home_kept={home_kept} no_open={no_open}"
+                ));
+                Some(recalled && menu_target && held_after_menu && reply && drained && home_kept && no_open)
+            })().unwrap_or(false));
             unsafe { DestroyWindow(other); }
-            ok
+            ok && draining_read_ok
         };
 
         // Synthetic WM_IME_NOTIFY candidate window with empty composition string
@@ -11623,9 +11702,6 @@ impl App {
         })().unwrap_or(false);
         self.pins = saved_pins;
 
-        let hosted = self.test && std::env::var_os("QINGDOCK_CI_CAPTURE").is_some()
-            && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
-            && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted");
         let native_mouse_ok = if hosted {
             let registry = std::mem::take(&mut self.registry);
             let prior_opens = self.result_reflow_opens.replace(Vec::new());
