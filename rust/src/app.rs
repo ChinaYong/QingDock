@@ -793,7 +793,7 @@ enum Worker {
     SelectedObject(u64, Option<(i32, i32)>, Box<HostInput>, Vec<ShellItemKind>),
     IndexReady(u64, Vec<IndexedApp>),
     Chunk(u64, String),
-    Done(u64, Res<String>),
+    Done(u64, Res<String>, bool), // final flag: qualifying assistant completion
     UrlFingerprint(u64, Res<u64>),
 }
 #[derive(Clone)]
@@ -882,6 +882,7 @@ struct App {
     items_view: Option<View>,
     items_pick_session: Option<u64>,
     grouped_arrow_navigation: bool,
+    home_keyboard_choice: Option<(u64, u64, isize, String)>,
     suppress_context_keyup: Option<SuppressedContextKeyup>,
     pick_click: PickClick,
     pick_generation: u64,
@@ -1479,6 +1480,7 @@ impl App {
             items_view: None,
             items_pick_session: None,
             grouped_arrow_navigation: false,
+            home_keyboard_choice: None,
             suppress_context_keyup: None,
             pick_click: PickClick::default(),
             pick_generation: 0,
@@ -2804,10 +2806,12 @@ impl App {
         }
         if rank_by_use {
             let order = self.app_history.order();
+            let preset_ids = self.settings.eligible_preset_history_ids();
             rows.sort_by_cached_key(|(score, (_, action))| {
                 let rank = match action {
                     Action::App(path) => order.app(path),
                     Action::Registered(hit) => launcher_history::registered_key(hit)
+                        .filter(|(group, id)| *group != launcher_history::PRESET_HISTORY || preset_ids.contains(id))
                         .and_then(|key| order.action(key)),
                     _ => None,
                 };
@@ -3190,14 +3194,22 @@ impl App {
             self.status(&format!("操作已完成；最近使用未保存：{error}"));
         }
     }
+    fn preset_history_eligible(&self, id: &str) -> bool {
+        self.registry.enabled(plugins::ANYWHERE) && self.settings.eligible_preset_history_ids().contains(id)
+    }
     fn registered_launcher_use(&self, hit: &plugins::Match) -> Option<RegisteredId> {
         let (plugin, action) = launcher_history::registered_key(hit)?;
-        (plugin != plugins::SHORTCUTS && self.registry.supports_launcher_text(hit))
+        (plugin != plugins::SHORTCUTS
+            && (plugin != launcher_history::PRESET_HISTORY
+                || (hit.input_kind == InputKind::Text && self.preset_history_eligible(action)))
+            && self.registry.supports_launcher_text(hit))
             .then(|| (plugin.into(), action.into()))
     }
     fn complete_registered_use(&mut self, id: Option<RegisteredId>, succeeded: bool) {
-        let id = id.filter(|(plugin, action)| {
-            plugin != plugins::SHORTCUTS || self.registry.shortcut_history_eligible(action)
+        let id = id.filter(|(plugin, action)| match plugin.as_str() {
+            plugins::SHORTCUTS => self.registry.shortcut_history_eligible(action),
+            launcher_history::PRESET_HISTORY => self.preset_history_eligible(action),
+            _ => true,
         });
         if self.app_history.complete_action(id, succeeded) {
             self.save_completed_use();
@@ -3510,10 +3522,14 @@ impl App {
         self.invalidate_pick_click();
         let user = self.config.parent().unwrap_or(&self.exe);
         self.registry = Registry::load(&self.settings, &self.exe, user);
-        if let Some(job) = &mut self.busy {
-            if job.launcher_use.as_ref().is_some_and(|(plugin, id)| {
-                plugin == plugins::SHORTCUTS && !self.registry.shortcut_history_eligible(id)
-            }) {
+        let invalid_credit = self.busy.as_ref().and_then(|job| job.launcher_use.as_ref())
+            .is_some_and(|(plugin, id)| match plugin.as_str() {
+                plugins::SHORTCUTS => !self.registry.shortcut_history_eligible(id),
+                launcher_history::PRESET_HISTORY => !self.preset_history_eligible(id),
+                _ => false,
+            });
+        if invalid_credit {
+            if let Some(job) = &mut self.busy {
                 // Later refreshes cannot restore credit for this particular execution.
                 job.launcher_use = None;
             }
@@ -3803,6 +3819,7 @@ impl App {
         self.ensure_config_revision()?;
         let mut draft = edit.settings;
         draft.repair_shortcut_history_ids(native::new_shortcut_history_id)?;
+        draft.repair_preset_history_ids(native::new_shortcut_history_id)?;
         let changes = edit.credentials;
         let parent = self.config.parent().ok_or("找不到配置目录。")?;
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -4170,12 +4187,16 @@ impl App {
             if !pending.is_empty() {
                 b.send(Worker::Chunk(id, pending));
             }
+            let mut complete = false;
             let result = if stop.load(Ordering::Relaxed) {
                 Err("已取消；保留已收到的文本。".into())
             } else {
-                result
+                result.map(|reply| {
+                    complete = kind == Job::Assistant && reply.complete_for_history;
+                    reply.text
+                })
             };
-            b.send(Worker::Done(id, result));
+            b.send(Worker::Done(id, result, complete));
         });
         Ok(())
     }
@@ -4196,6 +4217,10 @@ impl App {
         Ok(())
     }
     fn send_ai(&mut self) -> Res<()> {
+        self.send_ai_with_credit(None)
+    }
+
+    fn send_ai_with_credit(&mut self, launcher_use: Option<RegisteredId>) -> Res<()> {
         if !self.registry.enabled(plugins::ANYWHERE) {
             return Err("请先启用 AI Anywhere 插件。".into());
         }
@@ -4220,6 +4245,9 @@ impl App {
         p.endpoint()?;
         let messages = self.conv.request(&input);
         self.ask(Job::Assistant, p, input.clone(), messages, None)?;
+        if let Some(active) = &mut self.busy {
+            active.launcher_use = launcher_use;
+        }
         self.conv.text.push_str(&format!(
             "{}输入：{input}\n\n回答：\n",
             if self.conv.text.is_empty() {
@@ -4453,7 +4481,7 @@ impl App {
         self.switch(View::Log);
         let bridge = self.bridge.clone();
         thread::spawn(move || {
-            bridge.send(Worker::Done(id, native::collect_process(child, Some(payload), &stop)));
+            bridge.send(Worker::Done(id, native::collect_process(child, Some(payload), &stop), false));
         });
         Ok(())
     }
@@ -4708,7 +4736,7 @@ impl App {
                     }
                     self.switch(if quick { View::Quick } else { View::Answer });
                     if send_now {
-                        if let Err(e) = self.send_ai() {
+                        if let Err(e) = self.send_ai_with_credit(launcher_use) {
                             // If the request never started, don't present a previous answer as the new quick result.
                             if quick {
                                 self.switch(View::Answer);
@@ -4755,7 +4783,7 @@ impl App {
                     return Ok(());
                 }
                 let b = self.bridge.clone();
-                thread::spawn(move || b.send(Worker::Done(id, native::script(&s, &p, &v, &stop))));
+                thread::spawn(move || b.send(Worker::Done(id, native::script(&s, &p, &v, &stop), false)));
             }
             Run::ExternalWindow { plugin, root, path, args } => {
                 let program = native::plugin_window_program(&root, &path)?;
@@ -4830,6 +4858,7 @@ impl App {
                     b.send(Worker::Done(
                         id,
                         native::execute(&p, &args, None, Some(payload), &secret_vars, &stop),
+                        false,
                     ))
                 });
             }
@@ -4924,7 +4953,7 @@ impl App {
                         _ => {}
                     }
                 }
-                Worker::Done(id, v) => {
+                Worker::Done(id, v, complete_answer) => {
                     if self.busy.as_ref().is_none_or(|j| j.id != id) {
                         continue;
                     }
@@ -4970,7 +4999,8 @@ impl App {
                                 if self.view == View::Log { self.update_output(); }
                             }
                             if self.view != View::Translation { self.status("完成。"); }
-                            self.complete_registered_use(j.launcher_use, !j.cancel.load(Ordering::Relaxed));
+                            self.complete_registered_use(j.launcher_use, !j.cancel.load(Ordering::Relaxed)
+                                && (j.kind != Job::Assistant || complete_answer));
                         }
                         Err(e) => {
                             if j.kind == Job::Assistant {
@@ -5391,6 +5421,39 @@ impl App {
         }
         Ok(())
     }
+    fn note_home_keyboard_choice(&mut self, before: isize) {
+        let row = self.results.selected();
+        if row == before { return; }
+        self.home_keyboard_choice = None;
+        let Some((_, Action::Registered(hit))) = self.items.get(row as usize) else { return; };
+        let Run::Preset(preset) = &hit.run else { return; };
+        if let Some(id) = &preset.history_id {
+            self.home_keyboard_choice = Some((
+                INPUT_EPOCH.with(InputEpoch::current), HOME_RESULT_ROWS.with(Cell::get), row, id.clone(),
+            ));
+        }
+    }
+
+    fn needs_explicit_preset_choice(&self) -> bool {
+        let row = self.results.selected();
+        let Some((_, Action::Registered(hit))) = self.items.get(row as usize) else { return false; };
+        let Run::Preset(preset) = &hit.run else { return false; };
+        let Some(id) = preset.history_id.as_deref() else { return false; };
+        if preset.web_url.is_some() || hit.input.trim().is_empty() || !self.preset_history_eligible(id)
+            || self.app_history.order().action((launcher_history::PRESET_HISTORY, id)).is_none()
+        {
+            return false;
+        }
+        let query = get(self.search);
+        let (query, _) = plugins::launcher_text_query(&query);
+        let (head, _) = core::split_command(query);
+        let chosen = self.home_keyboard_choice.as_ref().is_some_and(|(input, rows, chosen, choice_id)| {
+            *input == INPUT_EPOCH.with(InputEpoch::current) && *rows == HOME_RESULT_ROWS.with(Cell::get)
+                && *chosen == row && choice_id == id
+        });
+        !head.eq_ignore_ascii_case(&preset.keyword) && !chosen
+    }
+
     fn shortcut(&mut self, m: &MSG) -> bool {
         self.shortcut_after_ime(m, true)
     }
@@ -5521,8 +5584,10 @@ impl App {
             if page && plain && self.view == View::Home && !self.items.is_empty()
                 && (f == self.search || f == self.results.hwnd())
             {
+                let before = self.results.selected();
                 if self.results.move_page(key == VK_NEXT) {
                     self.request_visible_icons();
+                    self.note_home_keyboard_choice(before);
                 }
                 self.grouped_arrow_navigation = grouped && f == self.search;
                 return true;
@@ -5536,9 +5601,11 @@ impl App {
                     (&mut end as *mut u32) as isize);
                 // At a collapsed caret on the right edge, Right can leave the
                 // search field logically without taking actual focus away.
+                let before = self.results.selected();
                 if start == end && end == GetWindowTextLengthW(self.search).max(0) as u32
                     && self.results.move_tile(TileDirection::Right)
                 {
+                    self.note_home_keyboard_choice(before);
                     self.grouped_arrow_navigation = true;
                     self.request_visible_icons();
                     return true;
@@ -5552,8 +5619,10 @@ impl App {
                 // IME, or text shortcuts work without an extra click or Tab.
                 self.grouped_arrow_navigation = f == self.search;
                 if let Some(direction) = direction {
+                    let before = self.results.selected();
                     if self.results.move_tile(direction) {
                         self.request_visible_icons();
+                        self.note_home_keyboard_choice(before);
                     }
                 }
                 return true;
@@ -5562,8 +5631,9 @@ impl App {
                 && vertical && !self.items.is_empty()
             {
                 let step = if key == VK_DOWN { 1 } else { -1 };
-                let i = self.selected_row() + step;
-                self.select_row(i.clamp(0, self.items.len() as isize - 1) as usize);
+                let before = self.selected_row();
+                self.select_row((before + step).clamp(0, self.items.len() as isize - 1) as usize);
+                if plain_arrow { self.note_home_keyboard_choice(before); }
                 return true;
             }
             if key == VK_RETURN
@@ -5576,6 +5646,10 @@ impl App {
             {
                 // A held key must not reopen a quick result or launch another action.
                 if m.lParam & (1 << 30) == 0 {
+                    if self.view == View::Home && f == self.search && self.needs_explicit_preset_choice() {
+                        self.status("按 Tab 移到结果，再按 Enter。也可点击或输入预设关键字。");
+                        return true;
+                    }
                     if let Err(e) = self.activate() {
                         self.status(&e);
                     }
@@ -5825,8 +5899,13 @@ impl App {
         let root = std::env::temp_dir().join(format!("QingDock-QuickAnswer-{}", std::process::id()));
         if std::fs::create_dir(&root).is_err() { return false; }
         let config = std::mem::replace(&mut self.config, root.join("config.json"));
-        let ok = self.exercise_quick_answer(Surface::Launcher, &root)
-            && self.exercise_quick_answer(Surface::Selection, &root);
+        let history = self.app_history.clone();
+        let ok = [Surface::Launcher, Surface::Selection].into_iter().all(|surface| {
+            self.app_history = history.clone();
+            self.exercise_quick_answer(surface, &root)
+        });
+        self.app_history = history;
+        self.launcher_history_dirty = true;
         self.config = config;
         let _ = std::fs::remove_dir_all(root);
         ok
@@ -5850,6 +5929,8 @@ impl App {
             .find(|p| p.keyword == "rw")
             .cloned()
             .unwrap();
+        let history_id = "e".repeat(32);
+        preset.history_id = Some(history_id.clone());
         preset.provider = Some(provider.id.clone());
         preset.quick_reply = true;
         self.settings.providers.retain(|p| p.id != provider.id);
@@ -5886,20 +5967,21 @@ impl App {
         self.bridge
             .send(Worker::Chunk(legacy_id, "陈旧译文".into()));
         self.bridge
-            .send(Worker::Done(legacy_id, Ok("过时工作".into())));
+            .send(Worker::Done(legacy_id, Ok("过时工作".into()), false));
         let started = self.exercise_key(VK_RETURN, target, false);
         let cancelled = legacy_stop.load(Ordering::Relaxed);
         let quick = self.view == View::Quick;
         let first_done = started && cancelled && quick && self.pump_test_reply();
+        let credited = self.app_history.order().action((launcher_history::PRESET_HISTORY, &history_id)) == Some(0);
         let reply = first_done && self.conv.last == answer;
         let quick_text = reply && get(self.text) == lines(&answer);
         let complete_copy = self.quick_copy_text(true) == Ok(answer.as_str())
             && get(self.buttons[1]) == "复制全文" && get(self.buttons[4]) == "复制并收起"
             && unsafe { IsWindowVisible(self.buttons[4]) != 0 };
         Self::record_smoke(format_args!(
-            "AI fixture first: surface={surface:?} key={started} stale_cancelled={cancelled} quick={quick} completed={first_done} reply={reply} displayed={quick_text}"
+            "AI fixture first: surface={surface:?} key={started} stale_cancelled={cancelled} quick={quick} completed={first_done} reply={reply} displayed={quick_text} preset_mru={credited}"
         ));
-        if !quick_text || !complete_copy {
+        if !quick_text || !complete_copy || !credited {
             let client = smoke::client_trace(&get(self.status));
             let server = worker.finish(false);
             Self::record_smoke(format_args!("AI fixture first diagnostics: client={}/{:?} server={}/{}/{:?}",
@@ -5944,6 +6026,8 @@ impl App {
             "AI fixture expanded: surface={surface:?} clipboard={clipboard_copy:?} tail={tail} reading={reading} repeat_ignored={repeated} opened={opened} same_position={same_position} full={full}"
         ));
         if !(clipboard_copy.unwrap_or(true) && tail && reading && same_position && full) { return false; }
+        self.app_history.complete_action(Some((String::new(), plugins::SYSTEM_RESOURCE.into())), true);
+        let history_before_followup = self.app_history.json();
         set(self.edit, smoke::CONTINUED);
         let sent = self.send_ai();
         let follow_up = sent.is_ok();
@@ -5957,14 +6041,81 @@ impl App {
             "AI fixture follow-up: sent={follow_up} completed={finished} reply={continued} fixture_history={verified_history} client={}/{:?} server={}/{}/{:?} visible_bytes={}",
             client.stage, client.os_error, server.stage, server.state, server.os_error, self.conv.last.len()
         ));
-        continued && verified_history
+        let no_followup_credit = self.app_history.json() == history_before_followup;
+        let keyboard_choice = surface != Surface::Launcher
+            || (continued && verified_history && self.exercise_preset_history_tab(root, &history_id));
+        Self::record_smoke(format_args!("AI preset history: surface={surface:?} first={credited} followup_unchanged={no_followup_credit} keyboard_choice={keyboard_choice}"));
+        continued && verified_history && no_followup_credit && keyboard_choice
+    }
+    fn exercise_preset_history_tab(&mut self, root: &Path, history_id: &str) -> bool {
+        use windows_sys::Win32::UI::{
+            Controls::{LV_VIEW_DETAILS, LV_VIEW_ICON, LV_VIEW_TILE},
+            Input::KeyboardAndMouse::VK_TAB,
+        };
+        const QUERY: &str = "QingDockPresetMruFixture";
+        let Some(preset) = self.conv.preset.clone() else { return false; };
+        let Ok((blocker, _)) = self.begin(Job::Script, String::new(), None) else { return false; };
+        // Keep a worker-less job pending so Enter can reach the actual preset
+        // branch without issuing a third request or looking up credentials.
+        let presets = std::mem::replace(&mut self.settings.presets, vec![preset]);
+        let registry = std::mem::replace(&mut self.registry, Registry::load(&self.settings, root, root));
+        let layout = self.settings.result_layout;
+        self.switch(View::Home);
+        self.reveal();
+        let key = |app: &mut Self, key: u16| {
+            app.dispatch_native_message(&MSG {
+                hwnd: unsafe { GetFocus() }, message: WM_KEYDOWN, wParam: key as usize,
+                ..unsafe { std::mem::zeroed() }
+            });
+        };
+        let ok = [ResultLayout::List, ResultLayout::Grouped].map(|layout| {
+            self.settings.result_layout = layout;
+            set(self.search, QUERY);
+            self.render();
+            self.focus();
+            send(self.search, EM_SETSEL, 2, 6);
+            let exact = |app: &Self| app.selected_row() == 0
+                && matches!(app.items.as_slice(), [(_, Action::Registered(hit))]
+                    if launcher_history::registered_key(hit) == Some((launcher_history::PRESET_HISTORY, history_id)));
+            let guarded = |app: &Self| app.next == blocker && app.busy.as_ref().is_some_and(|job| job.id == blocker);
+            let native = self.results.native_view();
+            let native_ok = match layout {
+                ResultLayout::List => native == LV_VIEW_DETAILS as isize,
+                ResultLayout::Grouped => native == LV_VIEW_TILE as isize || native == LV_VIEW_ICON as isize,
+            };
+            if !exact(self) || !guarded(self) || !native_ok || self.results.mode() != layout
+                || unsafe { GetFocus() != self.search }
+            {
+                Self::record_smoke(format_args!("AI preset keyboard: layout={layout:?} setup=false native_view={native} rows={}", self.items.len()));
+                return false;
+            }
+            key(self, VK_RETURN);
+            let implicit_blocked = self.view == View::Home && guarded(self)
+                && get(self.status).contains("按 Tab");
+            for _ in 0..8 {
+                if unsafe { GetFocus() } == self.results.hwnd() { break; }
+                key(self, VK_TAB);
+            }
+            let tab_to_result = unsafe { GetFocus() } == self.results.hwnd() && exact(self);
+            let draft_kept = get(self.search) == QUERY && self.search_selection() == (2, 6);
+            if tab_to_result && guarded(self) { key(self, VK_RETURN); }
+            let dispatch_checked = self.view == View::Home && guarded(self)
+                && get(self.status).contains("已有操作在运行");
+            Self::record_smoke(format_args!("AI preset keyboard: layout={layout:?} implicit_blocked={implicit_blocked} tab_to_result={tab_to_result} draft_kept={draft_kept} dispatch_checked={dispatch_checked}"));
+            implicit_blocked && tab_to_result && draft_kept && dispatch_checked
+        }).into_iter().all(|passed| passed);
+        self.busy = None;
+        self.settings.result_layout = layout;
+        self.settings.presets = presets;
+        self.registry = registry;
+        self.switch(View::Answer);
+        ok
     }
     fn exercise_failed_ai_navigation(&mut self) -> bool {
         let Some(preset) = self.conv.preset.clone() else { return false; };
         self.conv.clear_for(preset);
         let prompt = "合成测试提问";
         let partial = "已收到的部分正文";
-        let fail = "合成中断";
         let prior_question = "上一次已完成的提问";
         let prior_answer = "上一次已完成的回答";
         self.conv.received(prior_question.into(), prior_answer.into());
@@ -5972,6 +6123,10 @@ impl App {
         self.conv.last = prior_answer.into();
         self.switch(View::Quick);
         let Ok((quick_id, stop)) = self.begin(Job::Assistant, prompt.into(), None) else { return false; };
+        let history_before_cancel = self.app_history.json();
+        let Some(credit) = self.conv.preset.as_ref().and_then(|p| p.history_id.clone()) else { return false; };
+        let credit = (launcher_history::PRESET_HISTORY.into(), credit);
+        self.busy.as_mut().unwrap().launcher_use = Some(credit.clone());
         self.conv.begin_answer();
         self.refresh_output(true);
         let hwnd = self.h;
@@ -5984,12 +6139,13 @@ impl App {
             && unsafe { IsWindowVisible(self.buttons[4]) == 0 };
         // Queue a successful receipt, then deliver the user's cancel command
         // before delivering the worker wake to the actual message dispatcher.
-        if self.bridge.tx.send(Worker::Done(quick_id, Ok(partial.into()))).is_err() { return false; }
+        if self.bridge.tx.send(Worker::Done(quick_id, Ok(partial.into()), true)).is_err() { return false; }
         send(self.buttons[3], BM_CLICK, 0, 0);
         self.dispatch_native_message(&wake(WM_NULL));
         let cancel_seen = stop.load(Ordering::Relaxed) && get(self.status).contains("正在取消");
         self.dispatch_native_message(&wake(WORK_MSG));
-        let cancelled = cancel_seen && self.conv.incomplete() && get(self.status).contains("已取消");
+        let cancelled = cancel_seen && self.conv.incomplete() && get(self.status).contains("已取消")
+            && self.app_history.json() == history_before_cancel;
         let partial_copy = get(self.buttons[1]) == "复制已收到内容"
             && self.quick_copy_text(false) == Ok(partial)
             && self.event(Event::Command(SESSION, 0)).is_err()
@@ -6029,9 +6185,15 @@ impl App {
         self.conv.draft.clear();
         set(self.edit, "");
         self.switch(View::Home);
-        self.bridge.send(Worker::Done(hidden_id, Err(network::http_failure(429, Some(17)))));
+        self.busy.as_mut().unwrap().launcher_use = Some(credit.clone());
+        self.bridge.send(Worker::Done(quick_id, Ok("旧回执".into()), true));
         self.workers();
-        let visible_quota = get(self.status).contains("用量限制") && self.busy.is_none();
+        let late_ignored = self.busy.as_ref().is_some_and(|job| job.id == hidden_id)
+            && self.app_history.json() == history_before_cancel;
+        self.bridge.send(Worker::Done(hidden_id, Err(network::http_failure(429, Some(17))), false));
+        self.workers();
+        let visible_quota = get(self.status).contains("用量限制") && self.busy.is_none()
+            && self.app_history.json() == history_before_cancel;
         self.switch(View::Answer);
         let hidden_restored = visible_quota && get(self.edit) == "切页前发送的原文" && self.conv.last.is_empty()
             && get(self.text).contains("本次未生成正文") && get(self.status).contains("用量限制")
@@ -6047,13 +6209,19 @@ impl App {
         self.conv.begin_answer();
         self.conv.draft.clear();
         set(self.edit, "更新的草稿");
-        self.bridge.send(Worker::Done(draft_id, Err(fail.into())));
+        self.busy.as_mut().unwrap().launcher_use = Some(credit);
+        let wire = br#"{"choices":[{"message":{"content":"partial"},"finish_reason":"length"}]}"#;
+        let result = core::decode_reply_with_completion(&wire[..], false, |_| Ok(())).map(|reply| reply.text);
+        self.bridge.send(Worker::Done(draft_id, result, false));
         self.workers();
         let newer_kept = get(self.edit) == "更新的草稿" && self.conv.draft == "更新的草稿";
+        let truncated_uncredited = self.conv.incomplete() && get(self.status).contains("输出上限")
+            && self.app_history.json() == history_before_cancel;
+        Self::record_smoke(format_args!("AI preset rejected receipts: late_ignored={late_ignored} failed_uncredited={visible_quota} truncated_uncredited={truncated_uncredited}"));
         Self::record_smoke(format_args!("AI recovery: queued_success_cancelled={cancelled} partial_visible={partial_visible} clipboard={clipboard_copy:?} reopened_reason={reopened_reason} manual_retry={manual} history={history} hidden_restored={hidden_restored} newer_draft_kept={newer_kept}"));
         Self::record_smoke(format_args!("quick copy: generating_blocked={generating} partial_safe={partial_copy} empty_blocked={no_copy}"));
         cancelled && partial_visible && reopened_reason && manual && history
-            && hidden_restored && newer_kept && generating && partial_copy && no_copy
+            && late_ignored && truncated_uncredited && hidden_restored && newer_kept && generating && partial_copy && no_copy
             && clipboard_copy.unwrap_or(true)
     }
     fn exercise_config_conflict(&mut self) -> bool {
@@ -6260,6 +6428,7 @@ impl App {
         let settings = std::mem::take(&mut self.settings);
         let registry = std::mem::take(&mut self.registry);
         let history = std::mem::take(&mut self.app_history);
+        let conversation = std::mem::take(&mut self.conv);
         let apps = std::mem::take(&mut self.apps);
         let hotkeys = std::mem::take(&mut self.hotkeys);
         let fixture_app = root.join("fresh.lnk");
@@ -6273,7 +6442,9 @@ impl App {
             const KEEP: &str = "22222222222222222222222222222222";
             let initial = r#"{
                 "LauncherHotkey":"Ctrl+Alt+Shift+F20","SelectionHotkey":"Ctrl+Alt+Shift+F21",
-                "MouseSideButton":"Off","AutoTranslate":false,"Presets":[],
+                "MouseSideButton":"Off","AutoTranslate":false,
+                "Providers":[{"Id":"local","Url":"http://127.0.0.1:1/v1/chat/completions","Model":"fixture"}],
+                "Presets":[{"Name":"Legacy fixture preset","Keyword":"legacy-ai","Provider":"local"}],
                 "Shortcuts":[
                     {"Name":"Synthetic","Keyword":"fresh-old","Path":"fixture.exe"},
                     {"Name":"Duplicate A","Keyword":"dup-a","Path":"fixture.exe","HistoryId":"11111111111111111111111111111111"},
@@ -6353,9 +6524,39 @@ impl App {
                 }
             };
             let receipt = |app: &mut App, id, result: Res<String>| -> Option<()> {
-                app.bridge.tx.send(Worker::Done(id, result)).ok()?;
+                app.bridge.tx.send(Worker::Done(id, result, false)).ok()?;
                 dispatch(app, WORK_MSG, 0, app.h);
                 Some(())
+            };
+            let preset_receipt = |app: &mut App| -> Option<Option<RegisteredId>> {
+                edit(app, "legacy-ai fixture input");
+                let row = app.items.iter().position(|(_, action)|
+                    matches!(action, Action::Registered(hit)
+                        if hit.id == "qingdock.anywhere/legacy-ai" && hit.input == "fixture input"
+                            && matches!(&hit.run, Run::Preset(preset) if preset.web_url.is_none())))?;
+                let (_, Action::Registered(hit)) = &app.items[row] else { return None; };
+                let credit = app.registered_launcher_use(hit);
+                let input = hit.input.clone();
+                app.select_row(row);
+                // Enter reaches the real API preset branch; a worker-less job
+                // blocks transport. Deliver a completed reply for that job.
+                let (id, _) = app.begin(Job::Assistant, input, None).ok()?;
+                dispatch(app, WM_KEYDOWN, VK_RETURN as usize, app.search);
+                if app.next != id || app.view != View::Home
+                    || !get(app.status).contains("已有操作在运行") { return None; }
+                let job = app.busy.as_mut().filter(|job| job.id == id)?;
+                job.launcher_use = credit.clone();
+                let previous = app.conv.request("fixture follow-up").len();
+                let wire = br#"{"choices":[{"message":{"content":"fixture answer"},"finish_reason":"stop"}]}"#;
+                let answer = core::decode_reply_with_completion(&wire[..], false, |_| Ok(())).ok()?;
+                if !answer.complete_for_history { return None; }
+                app.bridge.tx.send(Worker::Done(id, Ok(answer.text), answer.complete_for_history)).ok()?;
+                dispatch(app, WORK_MSG, 0, app.h);
+                let transcript = app.conv.request("fixture follow-up");
+                let completed = transcript.len() == previous + 2
+                    && transcript.iter().rev().nth(1).is_some_and(|turn|
+                        turn.role == "assistant" && turn.content == "fixture answer");
+                (app.busy.is_none() && completed).then_some(credit)
             };
             reload(self)?;
             edit(self, "fresh-old");
@@ -6366,9 +6567,24 @@ impl App {
             stage = "cancel confirmation";
             let canceled = start(self, "fresh-old", false, IDCANCEL)?.is_none();
 
+            stage = "legacy API preset";
+            let before_save = self.app_history.json().ok()?;
+            let legacy_uncredited = preset_receipt(self)?.is_none()
+                && self.settings.presets[0].history_id.is_none()
+                && self.app_history.json().ok()? == before_save
+                && std::fs::read_to_string(&self.config).ok()? == initial;
+
             stage = "save and reload first identity";
             save(self, 0, "fresh-command")?;
             reload(self)?;
+            let first_preset = self.settings.presets[0].history_id.clone()?;
+            let preset_key = (launcher_history::PRESET_HISTORY, first_preset.as_str());
+            let save_only = core::valid_shortcut_history_id(&first_preset)
+                && self.app_history.json().ok()? == before_save
+                && self.app_history.order().action(preset_key).is_none();
+            stage = "first completed API preset reply after save";
+            let credited_preset = preset_receipt(self)?.as_ref().map(|(plugin, id)| (plugin.as_str(), id.as_str()))
+                == Some(preset_key) && self.app_history.order().action(preset_key) == Some(0);
             let first = self.settings.shortcuts[0].history_id.clone()?;
             let counts = self.settings.shortcut_history_id_counts();
             let repaired = counts.len() == 5 && counts.get(KEEP) == Some(&1) && !counts.contains_key(DUP);
@@ -6409,6 +6625,15 @@ impl App {
                     && self.app_history.json().ok()? == before
                     && !root.join("app-history.json").exists();
             }
+
+            stage = "reopen preset config and history";
+            let saved_history = self.app_history.json().ok()?;
+            native::save_json(&root, "app-history.json", &saved_history).ok()?;
+            self.app_history = AppHistory::read(std::fs::File::open(root.join("app-history.json")).ok()?)?;
+            reload(self)?;
+            let preset_reopened = self.settings.presets[0].history_id.as_deref() == Some(preset_key.1)
+                && self.app_history.order().action(preset_key) == Some(0)
+                && self.app_history.json().ok()? == saved_history;
 
             stage = "disable and re-enable";
             let disabled = start(self, "fresh-command", false, IDOK)??;
@@ -6451,8 +6676,16 @@ impl App {
             replacement.history_id = None;
             self.settings.shortcuts.insert(1, replacement);
             self.refresh_registry();
+            let mut replacement_preset = self.settings.presets.remove(0);
+            replacement_preset.history_id = None; // Same fields, as a newly created row.
+            self.settings.presets.push(replacement_preset);
             stage = "save replacement and apply late receipt";
             save(self, 1, "fresh-renamed")?;
+            reload(self)?;
+            let second_preset = self.settings.presets[0].history_id.as_deref()?;
+            let preset_isolated = second_preset != first_preset.as_str()
+                && self.app_history.order().action(preset_key).is_some()
+                && self.app_history.order().action((launcher_history::PRESET_HISTORY, second_preset)).is_none();
             let second = self.settings.shortcuts[1].history_id.clone()?;
             self.app_history.touch(&fixture_app);
             let before_late = self.app_history.json().ok()?;
@@ -6463,8 +6696,12 @@ impl App {
             Self::record_smoke(format_args!(
                 "shortcut history: untouched={untouched} consent_canceled={canceled} repaired={repaired} wrong_id={wrong_id} failed={failed} canceled_job={stopped} interrupted_output={interrupted_output} disable_reenable={disabled} duplicate_restore={duplicated} panel_success_rename_reorder={renamed} layouts={layouts} recreated={no_carry}"
             ));
+            Self::record_smoke(format_args!(
+                "legacy API preset history: legacy_uncredited={legacy_uncredited} save_only={save_only} credited_reply={credited_preset} reopened={preset_reopened} recreated={preset_isolated}"
+            ));
             Some(untouched && canceled && repaired && wrong_id && failed && stopped && interrupted_output && disabled
-                && duplicated && renamed && layouts && no_carry)
+                && duplicated && renamed && layouts && no_carry
+                && legacy_uncredited && save_only && credited_preset && preset_reopened && preset_isolated)
         })();
         if result.is_none() {
             Self::record_smoke(format_args!("shortcut history: fixture stopped at {stage}"));
@@ -6480,6 +6717,7 @@ impl App {
         self.settings = settings;
         self.registry = registry;
         self.app_history = history;
+        self.conv = conversation;
         self.apps = apps;
         set(self.search, "");
         self.switch(View::Home);
@@ -6562,7 +6800,7 @@ impl App {
                         ..unsafe { std::mem::zeroed() }
                     });
                 }
-                app.bridge.tx.send(Worker::Done(id, result)).ok()?;
+                app.bridge.tx.send(Worker::Done(id, result, false)).ok()?;
                 app.dispatch_native_message(&MSG {
                     hwnd: app.h, message: WORK_MSG, ..unsafe { std::mem::zeroed() }
                 });
@@ -6575,6 +6813,8 @@ impl App {
             ));
             Some(blank && filtered && builtin && ordered && no_match && failure && cancellation)
         })().unwrap_or(false);
+        let cross_kind = self.exercise_v1_launcher_recency(&root);
+        if cross_kind.is_none() { Self::record_smoke(format_args!("launcher recency v1 matrix: setup_or_receipt_failed")); }
 
         self.apps = old_apps;
         self.registry = old_registry;
@@ -6583,7 +6823,137 @@ impl App {
         set(self.search, &old_search);
         self.switch(View::Home);
         let _ = std::fs::remove_dir_all(root);
-        observed
+        observed && cross_kind == Some(true)
+    }
+
+    fn exercise_v1_launcher_recency(&mut self, root: &Path) -> Option<bool> {
+        if !self.test || self.busy.is_some() { return None; }
+        const QUERY: &str = "mrureceiptcase";
+        const OTHER: &str = "otherreceiptcase";
+        const PLUGIN: &str = "example.recency-matrix";
+        const USED: &str = "example.recency-matrix/used";
+        const SIBLING: &str = "example.recency-matrix/sibling";
+        const UNUSED: &str = "example.recency-matrix/unused";
+        const CONTROL: &str = "example.recency-matrix/control";
+        const SHORTCUT: &str = "qingdock.shortcuts/mrushortcut";
+        const PRESET: &str = "qingdock.anywhere/mrupreset";
+        const APP: &str = "@app";
+        let folder = root.join("plugins/recency-matrix");
+        std::fs::create_dir_all(&folder).ok()?;
+        let action = |id, query| serde_json::json!({
+            "Id":id, "Title":"Synthetic v1 candidate", "Surfaces":["Launcher"],
+            "Match":[{"Kind":"Regex", "Value":format!("^{query}$")}],
+            "Run":{"Kind":"Process", "Path":"not-executed.exe"}
+        });
+        let manifest = serde_json::json!({
+            "ApiVersion":1, "Id":PLUGIN, "Name":"Recency matrix", "Version":"1",
+            "Actions":[action("sibling", QUERY), action("used", QUERY),
+                       action("unused", QUERY), action("control", OTHER)]
+        });
+        std::fs::write(folder.join("plugin.json"), manifest.to_string()).ok()?;
+        native::save_plugin_state(root, &serde_json::json!({(PLUGIN): true}).to_string()).ok()?;
+        let fixture = Settings::parse(r#"{
+            "Presets":[{"Name":"Fixture preset","Keyword":"mrupreset","Provider":"local",
+                       "HistoryId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],
+            "Shortcuts":[{"Name":"Fixture shortcut","Keyword":"mrushortcut","Path":"not-executed.cmd",
+                          "HistoryId":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                          "Match":[{"Kind":"Regex","Value":"^mrureceiptcase$"}]}]
+        }"#).ok()?;
+        // The caller restores the original app index, registry, and history.
+        let settings = std::mem::replace(&mut self.settings, fixture);
+        let conversation = std::mem::take(&mut self.conv);
+        let path = root.join("ranked-app.lnk");
+        self.apps = vec![IndexedApp {
+            label: QUERY.into(), path: path.clone(), search: SearchKey::new(QUERY),
+        }];
+        self.app_history = AppHistory::default();
+        self.registry = Registry::load(&self.settings, root, root);
+        let result = (|| -> Option<bool> {
+            let dispatch = |app: &mut App, message| app.dispatch_native_message(&MSG {
+                hwnd: app.h, message, ..unsafe { std::mem::zeroed() }
+            });
+            let rows = |app: &mut App, query| -> Option<Vec<String>> {
+                set(app.search, query);
+                dispatch(app, WM_NULL);
+                app.items.iter().map(|(_, item)| match item {
+                    Action::App(item_path) if item_path == &path => Some(APP.into()),
+                    Action::Registered(hit) => Some(hit.id.clone()),
+                    _ => None,
+                }).collect()
+            };
+            // Bind each synthetic receipt to a real search candidate and use
+            // the production worker dispatcher. Do not start any executables.
+            let receipt = |app: &mut App, row: &str, success: bool| -> Option<()> {
+                let (_, Action::Registered(hit)) = app.items.iter().find(|(_, item)|
+                    matches!(item, Action::Registered(hit) if hit.id == row))? else { return None; };
+                let assistant = matches!(&hit.run, Run::Preset(_));
+                let credit = if matches!(&hit.run, Run::Shortcut(_)) {
+                    let (plugin, id) = launcher_history::registered_key(hit)?;
+                    app.registry.shortcut_history_eligible(id).then(|| (plugin.into(), id.into()))?
+                } else {
+                    app.registered_launcher_use(hit)?
+                };
+                let id = if assistant {
+                    let (id, _) = app.begin(Job::Assistant, hit.input.clone(), None).ok()?;
+                    app.busy.as_mut()?.launcher_use = Some(credit);
+                    id
+                } else {
+                    app.begin_registered_process(String::new(), Some(credit)).ok()?.0
+                };
+                let reply = if success { Ok("synthetic receipt".into()) } else { Err("synthetic failure".into()) };
+                app.bridge.tx.send(Worker::Done(id, reply, assistant && success)).ok()?;
+                dispatch(app, WORK_MSG);
+                app.busy.is_none().then_some(())
+            };
+
+            self.switch(View::Home);
+            let before = self.app_history.json().ok()?;
+            let next = self.next;
+            let baseline = rows(self, QUERY)?;
+            let discovered = baseline.len() == 6
+                && [USED, SIBLING, UNUSED, SHORTCUT, PRESET, APP].into_iter()
+                    .all(|id| baseline.iter().any(|row| row == id))
+                && baseline.iter().position(|row| row == SIBLING) < baseline.iter().position(|row| row == USED);
+            let search_only = self.next == next && self.busy.is_none() && self.app_history.json().ok()? == before;
+            let untouched = baseline.iter().map(String::as_str)
+                .filter(|id| matches!(*id, SIBLING | UNUSED)).collect::<Vec<_>>();
+
+            receipt(self, USED, true)?;
+            self.app_history.touch(&path); // Simulated successful OS launch receipt.
+            receipt(self, SHORTCUT, true)?;
+            receipt(self, PRESET, true)?;
+            let before_failure = self.app_history.json().ok()?;
+            receipt(self, SIBLING, false)?;
+            let failed_unchanged = self.app_history.json().ok()? == before_failure;
+            rows(self, OTHER)?;
+            receipt(self, CONTROL, true)?;
+            let saved = self.app_history.json().ok()?;
+            let ranked = rows(self, QUERY)?;
+            let expected: Vec<_> = [PRESET, SHORTCUT, APP, USED].into_iter().chain(untouched).collect();
+            let actual_order = ranked == expected && self.app_history.order().action((PLUGIN, "control")) == Some(0)
+                && self.app_history.order().action((PLUGIN, "used")) == Some(4)
+                && self.app_history.order().action((PLUGIN, "sibling")).is_none()
+                && self.app_history.order().action((PLUGIN, "unused")).is_none();
+
+            native::save_json(root, "app-history.json", &saved).ok()?;
+            self.app_history = AppHistory::read(std::fs::File::open(root.join("app-history.json")).ok()?)?;
+            rows(self, OTHER)?;
+            let reloaded = rows(self, QUERY)? == expected && self.app_history.json().ok()? == saved;
+
+            native::save_plugin_state(root, "{}").ok()?;
+            self.registry = Registry::load(&self.settings, root, root);
+            rows(self, OTHER)?;
+            let disabled = !self.registry.enabled(PLUGIN) && rows(self, QUERY)? == [PRESET, SHORTCUT, APP]
+                && self.app_history.json().ok()? == saved;
+            Self::record_smoke(format_args!(
+                "launcher recency v1 matrix: synthetic_receipts=true discovered={discovered} search_only={search_only} actual_order={actual_order} failed_unchanged={failed_unchanged} reloaded={reloaded} disabled={disabled}"
+            ));
+            Some(discovered && search_only && actual_order && failed_unchanged && reloaded && disabled)
+        })();
+        self.busy = None;
+        self.settings = settings;
+        self.conv = conversation;
+        result
     }
 
     fn exercise_settings_theme_broadcast(&mut self) -> bool {
@@ -8168,7 +8538,7 @@ impl App {
             self.bridge.send(Worker::Chunk(id, PARTIAL.into()));
             self.workers();
             click(self, self.buttons[3]);
-            self.bridge.send(Worker::Done(id, Err("已取消".into())));
+            self.bridge.send(Worker::Done(id, Err("已取消".into()), false));
             self.workers();
             stop.load(Ordering::Relaxed) && self.busy.is_none()
                 && self.event(Event::Command(NAV_LOG, 0)).is_ok()
@@ -8185,8 +8555,8 @@ impl App {
             if self.begin(Job::Script, String::new(), None).ok().is_none() { return false; }
             let script_id = self.next;
             self.bridge.send(Worker::Chunk(old, "过时译文".into()));
-            self.bridge.send(Worker::Done(old, Ok("过时译文".into())));
-            self.bridge.send(Worker::Done(script_id, Ok("新脚本输出".into())));
+            self.bridge.send(Worker::Done(old, Ok("过时译文".into()), false));
+            self.bridge.send(Worker::Done(script_id, Ok("新脚本输出".into()), false));
             self.workers();
             let remained = self.view == View::Translation && get(self.title) == "翻译结果"
                 && get(self.text) == PARTIAL && self.translation_output.status.contains("已取消");

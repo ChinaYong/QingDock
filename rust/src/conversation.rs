@@ -158,6 +158,7 @@ mod tests {
     use super::*;
     fn profile(key: &str) -> Preset {
         Preset {
+            history_id: None,
             name: key.into(),
             keyword: key.into(),
             provider: Some("local".into()),
@@ -176,7 +177,9 @@ mod tests {
         r.select(&mut c, profile("ask"));
         assert_eq!(c.request("第二问").len(), 2);
         c.received("别的问".into(), "答复 B".into());
-        r.select(&mut c, profile("RW"));
+        let mut saved = profile("RW");
+        saved.history_id = Some("a".repeat(32));
+        r.select(&mut c, saved);
         assert_eq!(c.draft, "改我的文字");
         assert_eq!(
             c.request("再问")

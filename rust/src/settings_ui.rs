@@ -1438,6 +1438,8 @@ impl Editor {
                     return Err("请填写模型连接 ID，或填写 HTTPS 网页地址。".into());
                 }
                 self.general.presets[i] = Preset {
+                    history_id: self.general.presets[i].history_id.clone()
+                        .filter(|_| self.general.presets[i].web_url.is_none()),
                     name,
                     keyword,
                     provider,
@@ -1520,6 +1522,7 @@ impl Editor {
                 );
                 let provider = self.general.providers.first().map(|p| p.id.clone());
                 self.general.presets.push(Preset {
+                    history_id: None,
                     name: "新预设".into(),
                     keyword: key,
                     system_prompt: String::new(),

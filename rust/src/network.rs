@@ -95,7 +95,7 @@ pub fn ask_scoped(
     cancel: &AtomicBool,
     auto: Option<&TranslationPermit>,
     on_delta: impl FnMut(&str) -> Res<()>,
-) -> Res<String> {
+) -> Res<core::Reply> {
     let saved_key = credentials::read(&credentials::target(scope, provider)?)?;
     ask_inner(provider, saved_key, turns, cancel, auto, on_delta)
 }
@@ -119,7 +119,7 @@ fn ask_inner(
     cancel: &AtomicBool,
     auto: Option<&TranslationPermit>,
     on_delta: impl FnMut(&str) -> Res<()>,
-) -> Res<String> {
+) -> Res<core::Reply> {
     let url = provider.endpoint()?;
     let host = match url.host().unwrap() {
         url::Host::Ipv6(ip) => ip.to_string(),
@@ -256,7 +256,7 @@ fn ask_inner(
             && String::from_utf16_lossy(&content_type[..(size / 2) as usize])
                 .to_ascii_lowercase()
                 .contains("text/event-stream");
-        core::decode_reply(BufReader::new(Response(&req, cancel)), sse, on_delta)
+        core::decode_reply_with_completion(BufReader::new(Response(&req, cancel)), sse, on_delta)
     }
 }
 
@@ -360,7 +360,7 @@ mod tests {
         let listener = thread.join().unwrap();
         assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
             "a single user request must not open a second connection");
-        (answer, visible)
+        (answer.map(|reply| reply.text), visible)
     }
 
     #[test]
