@@ -169,6 +169,7 @@ enum Event {
     Dropped(Option<HostInput>),
     LauncherPaste(u32),
     AppContext(usize, isize),
+    HomePointerMenu { window: usize, row: usize, at: POINT, input: u64, rows: u64 },
     Tray(isize),
     Hot(usize, isize),
     TaskbarCreated,
@@ -194,6 +195,15 @@ fn home_result_invoke(row: usize) -> Event {
         input: INPUT_EPOCH.with(InputEpoch::current),
         rows: HOME_RESULT_ROWS.with(Cell::get),
     }
+}
+fn queue_home_pointer_menu(window: HWND, mut at: POINT) {
+    let Some(row) = crate::result_layout::hit_item(window, at) else { return; };
+    if unsafe { ClientToScreen(window, &mut at) } == 0 { return; }
+    enqueue(Event::HomePointerMenu {
+        window: window as usize, row, at,
+        input: INPUT_EPOCH.with(InputEpoch::current),
+        rows: HOME_RESULT_ROWS.with(Cell::get),
+    });
 }
 thread_local! {static IME_STATES: RefCell<Vec<(usize, ImeUiState)>> = const { RefCell::new(Vec::new()) };}
 
@@ -505,6 +515,13 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             return launcher_theme::color(hwnd, msg, w, l)
                 .unwrap_or_else(|| DefWindowProcW(hwnd, msg, w, l));
         }
+        WM_CONTEXTMENU if w != 0 && w as HWND == GetDlgItem(hwnd, RESULTS as i32) && l != -1 => {
+            let mut point = POINT { x: i32::from(l as i16), y: i32::from((l >> 16) as i16) };
+            if ScreenToClient(w as HWND, &mut point) != 0 {
+                queue_home_pointer_menu(w as HWND, point);
+            }
+            return 0;
+        }
         WM_CONTEXTMENU => Event::AppContext(w, l),
         WM_DROPFILES if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_ACCEPTFILES != 0 =>
             Event::Dropped(host_clipboard::take_shell_drop(w)),
@@ -542,7 +559,11 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
                     Event::PreviewChange
                 },
                 NM_RCLICK => {
-                    enqueue(Event::AppContext(notice.hwndFrom as usize, GetMessagePos() as i32 as isize));
+                    if notice.idFrom == RESULTS as usize
+                        && notice.hwndFrom == GetDlgItem(hwnd, RESULTS as i32)
+                    {
+                        queue_home_pointer_menu(notice.hwndFrom, (*(l as *const NMITEMACTIVATE)).ptAction);
+                    }
                     return 1;
                 }
                 _ => return DefWindowProcW(hwnd, msg, w, l),
@@ -1124,6 +1145,10 @@ struct MenuSmoke {
 struct MenuSmokeTrace {
     // (elapsed ms, message, key, destination, expected owner, actual foreground, actual focus)
     key: Option<(u128, u32, usize, usize, usize, usize, usize)>,
+    track_calls: usize,
+    track_returns: usize,
+    peak_popups: usize,
+    escape_posts: usize,
     track_entered: Option<u128>,
     track_returned: Option<(u128, i32)>,
     menu_loop_entered: Option<u128>,
@@ -1149,9 +1174,12 @@ fn observe_menu_track(result: Option<i32>) {
         let Some(mut fixture) = slot.get() else { return; };
         let elapsed = fixture.started.elapsed().as_millis();
         if let Some(command) = result {
+            fixture.trace.track_returns += 1;
             fixture.trace.track_returned = Some((elapsed, command));
         } else {
+            fixture.trace.track_calls += 1;
             fixture.trace.track_entered = Some(elapsed);
+            fixture.trace.track_returned = None;
         }
         slot.set(Some(fixture));
     });
@@ -1213,6 +1241,7 @@ unsafe extern "system" fn answer_menu_smoke(owner: HWND, _: u32, _: usize, _: u3
         let Some(mut fixture) = state.get() else { return; };
         fixture.trace.first_tick.get_or_insert_with(|| fixture.started.elapsed().as_millis());
         let (menu_count, menu) = count_thread_popup_menus();
+        fixture.trace.peak_popups = fixture.trace.peak_popups.max(menu_count);
         let menu_visible = menu_count > 0;
         if menu_visible && !fixture.menu_seen {
             fixture.menu_seen = true;
@@ -1244,6 +1273,7 @@ unsafe extern "system" fn answer_menu_smoke(owner: HWND, _: u32, _: usize, _: u3
                     let target = GetFocus();
                     let target = if target.is_null() { owner } else { target };
                     fixture.acted = PostMessageW(target, WM_KEYDOWN, VK_ESCAPE as usize, 0) != 0;
+                    fixture.trace.escape_posts += usize::from(fixture.acted);
                     fixture.trace.escape = Some((fixture.started.elapsed().as_millis(), target as usize, fixture.acted));
                 }
                 MenuSmokeMode::SwitchForeground(other) => {
@@ -3297,17 +3327,22 @@ impl App {
             }
         }
     }
-    fn app_context(&mut self, window: HWND, coordinates: isize) -> Res<()> {
+    fn app_context(&mut self, window: HWND, coordinates: isize, home_hit: Option<(usize, POINT)>) -> Res<()> {
         if window != self.active_results() || !matches!(self.view, View::Home | View::Pick) {
             return Ok(());
         }
-        let is_keyboard = coordinates == -1;
+        let is_keyboard = home_hit.is_none() && coordinates == -1;
         unsafe {
             let mut pos = POINT {
                 x: (coordinates as u16 as i16) as i32,
                 y: ((coordinates >> 16) as u16 as i16) as i32,
             };
-            let selected = if is_keyboard {
+            let selected = if let Some((row, at)) = home_hit {
+                if row >= self.items.len() { return Ok(()); }
+                pos = at;
+                self.select_row(row);
+                row
+            } else if is_keyboard {
                 let idx = self.selected_row();
                 if idx < 0 || (idx as usize) >= self.items.len() { return Ok(()) }
                 let idx = idx as usize;
@@ -3328,18 +3363,13 @@ impl App {
             } else {
                 let mut client = pos;
                 ScreenToClient(window, &mut client);
-                let idx = if self.view == View::Home {
-                    let Some(idx) = self.results.hit(client) else { return Ok(()) };
-                    idx
-                } else {
-                    let point = (client.x as u16 as isize) | ((client.y as u16 as isize) << 16);
-                    let hit = send(window, LB_ITEMFROMPOINT, 0, point);
-                    if (hit >> 16) != 0 { return Ok(()) }
-                    let idx = hit as u16 as usize;
-                    let Some(rect) = self.row_bounds(idx) else { return Ok(()) };
-                    if client.y < rect.top || client.y >= rect.bottom { return Ok(()) }
-                    idx
-                };
+                if self.view != View::Pick { return Ok(()); }
+                let point = (client.x as u16 as isize) | ((client.y as u16 as isize) << 16);
+                let hit = send(window, LB_ITEMFROMPOINT, 0, point);
+                if (hit >> 16) != 0 { return Ok(()) }
+                let idx = hit as u16 as usize;
+                let Some(rect) = self.row_bounds(idx) else { return Ok(()) };
+                if client.y < rect.top || client.y >= rect.bottom { return Ok(()) }
                 self.select_row(idx);
                 idx
             };
@@ -5256,7 +5286,15 @@ impl App {
             }
             Event::AppContext(_, -1) if self.ime_blocks_focus(unsafe { GetFocus() }) => {}
             Event::AppContext(window, _) if window == self.more as usize => self.launcher_menu(),
-            Event::AppContext(window, coordinates) => self.app_context(window as HWND, coordinates)?,
+            Event::AppContext(window, coordinates) => self.app_context(window as HWND, coordinates, None)?,
+            Event::HomePointerMenu { window, row, at, input, rows } => {
+                if self.action_source_is_current(Surface::Launcher)
+                    && INPUT_EPOCH.with(InputEpoch::current) == input
+                    && HOME_RESULT_ROWS.with(Cell::get) == rows
+                {
+                    self.app_context(window as HWND, 0, Some((row, at)))?;
+                }
+            }
             Event::Dpi(r) => unsafe {
                 let work = (IsZoomed(self.h) == 0)
                     .then(|| monitor_work(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST)))
@@ -5503,7 +5541,7 @@ impl App {
                     view_tag: self.view as u8,
                 });
                 if m.lParam & (1 << 30) == 0 {
-                    if let Err(e) = self.app_context(self.active_results(), -1) {
+                    if let Err(e) = self.app_context(self.active_results(), -1, None) {
                         self.status(&e);
                     }
                 }
@@ -10357,6 +10395,73 @@ impl App {
             fixture
         }
 
+        // Only called inside the hosted branch below with its menu watchdog armed.
+        fn right_click(app: &mut App, point: POINT) -> (u32, usize, usize, bool) {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_RIGHTDOWN,
+                MOUSEEVENTF_RIGHTUP, MOUSEINPUT, VK_LBUTTON, VK_RBUTTON,
+            };
+            let target = app.results.hwnd();
+            let mut previous = POINT::default();
+            let mut screen = point;
+            let owns_point = |point| unsafe {
+                GetForegroundWindow() == app.h && WindowFromPoint(point) == target
+            };
+            if unsafe {
+                GetSystemMetrics(SM_SWAPBUTTON) != 0 || GetAsyncKeyState(VK_LBUTTON as i32) < 0
+                    || GetAsyncKeyState(VK_RBUTTON as i32) < 0 || count_thread_popup_menus().0 != 0
+                    || GetCursorPos(&mut previous) == 0
+                    || ClientToScreen(target, &mut screen) == 0
+            } || !owns_point(screen) {
+                return (0, 0, 0, false);
+            }
+            let tag = 0x5144_7200usize ^ MENU_SMOKE_TICKET.with(Cell::get);
+            let packets = [MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP].map(|flags| INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: flags, dwExtraInfo: tag, ..MOUSEINPUT::default() } },
+            });
+            let mut current = POINT::default();
+            let sent = if unsafe {
+                SetCursorPos(screen.x, screen.y) != 0 && GetCursorPos(&mut current) != 0
+            } && (current.x, current.y) == (screen.x, screen.y) && owns_point(screen) {
+                unsafe { SendInput(2, packets.as_ptr(), std::mem::size_of::<INPUT>() as i32) }
+            } else { 0 };
+            if sent == 1 {
+                unsafe { SendInput(1, &packets[1], std::mem::size_of::<INPUT>() as i32); }
+            }
+            let mut downs = 0;
+            let mut ups = 0;
+            let mut matched = true;
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(1000);
+            while sent != 0 {
+                let mut msg: MSG = unsafe { std::mem::zeroed() };
+                while unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                    if msg.message == WM_QUIT {
+                        unsafe { PostQuitMessage(msg.wParam as i32); }
+                        matched = false;
+                        break;
+                    }
+                    if matches!(msg.message, WM_RBUTTONDOWN | WM_RBUTTONUP)
+                        && unsafe { GetMessageExtraInfo() } as usize == tag
+                    {
+                        matched &= msg.hwnd == target && (msg.pt.x, msg.pt.y) == (screen.x, screen.y);
+                        if msg.message == WM_RBUTTONDOWN { downs += 1; } else { ups += 1; }
+                    }
+                    app.dispatch_native_message(&msg);
+                }
+                if ups != 0 || !matched || std::time::Instant::now() >= until { break; }
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let released = unsafe { GetAsyncKeyState(VK_RBUTTON as i32) >= 0 };
+            unsafe {
+                if sent != 0 && !released {
+                    SendInput(1, &packets[1], std::mem::size_of::<INPUT>() as i32);
+                }
+                if GetForegroundWindow() == app.h { SetCursorPos(previous.x, previous.y); }
+            }
+            (sent, downs, ups, matched && released)
+        }
+
         fn dispatch_key(app: &mut App, hwnd: HWND, message: u32, key: u16) {
             MENU_SMOKE.with(|slot| {
                 if let Some(mut fixture) = slot.get() {
@@ -10566,40 +10671,88 @@ impl App {
             && !next_release.menu_seen && !next_release.watchdog
             && first_escape_only_menu && second_escape_hides;
 
-        // Mouse right-click cancel must NOT move focus to search or rewrite search selection.
-        self.settings.result_layout = ResultLayout::List;
-        self.reveal();
-        self.layout();
-        self.select_row(0);
-        send(self.search, EM_SETSEL, 2, 6);
-        unsafe { SetFocus(self.results.hwnd()); }
-        let mouse_ok = if let Some(row0) = self.row_bounds(0) {
-            let mut pt = POINT {
-                x: (row0.left + row0.right) / 2,
-                y: (row0.top + row0.bottom) / 2,
-            };
-            unsafe { ClientToScreen(self.results.hwnd(), &mut pt); }
-            let coords = (((pt.y as u16 as u32) << 16) | (pt.x as u16 as u32)) as i32 as isize;
-            let mouse_res = run_with_menu_smoke(self, "mouse_res", MenuSmokeMode::Escape, |app| {
-                let mut msg: MSG = unsafe { std::mem::zeroed() };
-                msg.hwnd = app.h;
-                msg.message = WM_CONTEXTMENU;
-                msg.wParam = app.results.hwnd() as usize;
-                msg.lParam = coords;
-                app.dispatch_native_message(&msg);
+        // Use the native notification payload for the click and the real popup
+        // loop for Escape. Hit row 1 while row 0 is selected in both layouts.
+        let mut mouse_ok = true;
+        for layout in [ResultLayout::List, ResultLayout::Grouped] {
+            self.settings.result_layout = layout;
+            self.reveal();
+            self.layout();
+            self.select_row(0);
+            send(self.search, EM_SETSEL, 2, 6);
+            let results = self.results.hwnd();
+            unsafe { SetFocus(results); }
+            let target = self.items.get(1).and_then(|(_, action)| match action {
+                Action::App(path) => Some(path.clone()), _ => None,
             });
-            let focus_kept = unsafe { GetFocus() == self.results.hwnd() };
+            let pt = self.results.visible_bounds(1).map(|rect| POINT {
+                x: (rect.left + rect.right) / 2, y: (rect.top + rect.bottom) / 2,
+            });
+            let (Some(expected), Some(point)) = (target, pt) else { mouse_ok = false; break; };
+            if self.results.hit(point) != Some(1) { mouse_ok = false; break; }
+            let notify = |app: &App| {
+                let mut note = NMITEMACTIVATE {
+                    hdr: NMHDR { hwndFrom: results, idFrom: RESULTS as usize, code: NM_RCLICK },
+                    iItem: -1, ptAction: point, ..unsafe { std::mem::zeroed() }
+                };
+                send(app.h, WM_NOTIFY, RESULTS as usize, &mut note as *mut _ as isize);
+            };
+            let mouse = run_with_menu_smoke(self, "mouse_hit", MenuSmokeMode::Escape, |app| {
+                notify(app);
+                drain_pending_events(app);
+            });
+            let selected = |app: &Self, path: &Path| {
+                matches!(app.items.get(app.selected_row() as usize), Some((_, Action::App(p))) if p == path)
+            };
+            let target_kept = selected(self, &expected);
+            let focus_kept = unsafe { GetFocus() == results };
             let sel_kept = self.search_selection() == (2, 6);
             let open_fg = unsafe { IsWindowVisible(self.h) != 0 && GetForegroundWindow() == self.h };
-            let ok = mouse_res.menu_seen && !mouse_res.watchdog && focus_kept && sel_kept && open_fg;
             Self::record_smoke(format_args!(
-                "keyboard app menu mouse non-regression (real_win32_menu): menu_seen={} watchdog={} focus_kept={focus_kept} sel_kept={sel_kept} open_fg={open_fg}",
-                mouse_res.menu_seen, mouse_res.watchdog
+                "keyboard app menu mouse non-regression (real_win32_menu): layout={layout:?} menu_seen={} watchdog={} target_kept={target_kept} focus_kept={focus_kept} sel_kept={sel_kept} open_fg={open_fg}",
+                mouse.menu_seen, mouse.watchdog
             ));
-            ok
-        } else {
-            false
-        };
+            mouse_ok &= mouse.menu_seen && mouse.acted && !mouse.watchdog && target_kept
+                && focus_kept && sel_kept && open_fg;
+
+            if layout == ResultLayout::Grouped {
+                // Queue the fallback native context message at the original
+                // coordinates, then replace its row with a same-label app
+                // before the host drains the request.
+                let Some(slot) = self.apps.iter().position(|app| app.path == expected) else {
+                    mouse_ok = false;
+                    break;
+                };
+                let mut screen = point;
+                if unsafe { ClientToScreen(results, &mut screen) } == 0 { mouse_ok = false; break; }
+                let coords = (((screen.y as u16 as u32) << 16) | screen.x as u16 as u32) as i32 as isize;
+                send(self.h, WM_CONTEXTMENU, results as usize, coords);
+                let replacement = PathBuf::from(r"C:\Fixture\menu-replacement.lnk");
+                self.apps[slot].path = replacement.clone();
+                self.rebuild();
+                let replaced_at_hit = self.results.hit(point) == Some(1)
+                    && matches!(self.items.get(1), Some((_, Action::App(p))) if p == &replacement);
+                self.select_row(0);
+                let stale = run_with_menu_smoke(self, "mouse_stale", MenuSmokeMode::WatchdogOnly, |app| {
+                    drain_pending_events(app);
+                });
+                let stale_ignored = !stale.menu_seen && !stale.watchdog && self.selected_row() == 0;
+                let reopened = run_with_menu_smoke(self, "mouse_fresh", MenuSmokeMode::Escape, |app| {
+                    send(app.h, WM_CONTEXTMENU, results as usize, coords);
+                    drain_pending_events(app);
+                });
+                let fresh_target = reopened.menu_seen && reopened.acted && !reopened.watchdog
+                    && selected(self, &replacement);
+                Self::record_smoke(format_args!(
+                    "home mouse context replacement: replaced_at_hit={replaced_at_hit} stale_ignored={stale_ignored} fresh_target={fresh_target}"
+                ));
+                mouse_ok &= replaced_at_hit && stale_ignored && fresh_target;
+                self.apps[slot].path = expected;
+                self.rebuild();
+            }
+        }
+        self.settings.result_layout = ResultLayout::List;
+        self.layout();
 
         // Real native menu pin action toggles ONLY the selected target path when two
         // synthetic apps start with different launcher pin states.
@@ -10770,6 +10923,84 @@ impl App {
         })().unwrap_or(false);
         self.pins = saved_pins;
 
+        let hosted = self.test && std::env::var_os("QINGDOCK_CI_CAPTURE").is_some()
+            && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+            && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted");
+        let native_mouse_ok = if hosted {
+            let registry = std::mem::take(&mut self.registry);
+            let prior_opens = self.result_reflow_opens.replace(Vec::new());
+            self.apps.truncate(2);
+            self.switch(View::Home);
+            self.reveal();
+            set(self.search, "MenuFixture");
+            drain_pending_events(self);
+            let checked = (|| -> Option<bool> {
+                let mut ok = true;
+                for layout in [ResultLayout::List, ResultLayout::Grouped] {
+                    self.settings.result_layout = layout;
+                    self.layout();
+                    if self.results.count() != 2 || self.items.len() != 2 { return None; }
+                    let Action::App(target) = &self.items[1].1 else { return None; };
+                    let target = target.clone();
+                    let first = self.results.visible_bounds(0)?;
+                    let second = self.results.visible_bounds(1)?;
+                    let row = POINT { x: (second.left + second.right) / 2, y: (second.top + second.bottom) / 2 };
+                    let mut client = RECT::default();
+                    if unsafe { GetClientRect(self.results.hwnd(), &mut client) } == 0 { return None; }
+                    let content_end = first.bottom.max(second.bottom);
+                    let blank = POINT { x: client.right / 2, y: (content_end + client.bottom) / 2 };
+                    if blank.y <= content_end || blank.y >= client.bottom
+                        || self.results.hit(row) != Some(1) || self.results.hit(blank).is_some()
+                    {
+                        Self::record_smoke(format_args!("home native right-click: layout={layout:?} missing row or blank geometry"));
+                        return None;
+                    }
+                    for (name, point, on_row) in [("row", row, true), ("blank", blank, false)] {
+                        self.select_row(0);
+                        unsafe { SetFocus(self.search); }
+                        send(self.search, EM_SETSEL, 2, 6);
+                        let before = (get(self.search), self.search_selection());
+                        if self.selected_row() != 0 || before.0 != "MenuFixture" || before.1 != (2, 6)
+                            || unsafe { GetFocus() != self.search }
+                        {
+                            return None;
+                        }
+                        let mut receipt = (0, 0, 0, false);
+                        let mode = if on_row { MenuSmokeMode::Escape } else { MenuSmokeMode::WatchdogOnly };
+                        let menu = run_with_menu_smoke(self, name, mode, |app| {
+                            receipt = right_click(app, point);
+                        });
+                        let trace = menu.trace;
+                        let observed = (trace.track_calls, trace.track_returns, trace.peak_popups, trace.escape_posts);
+                        let closed = unsafe {
+                            count_thread_popup_menus().0 == 0 && GetForegroundWindow() == self.h
+                                && IsWindowVisible(self.h) != 0
+                        } && self.view == View::Home;
+                        let popup_ok = if on_row {
+                            menu.menu_seen && observed == (1, 1, 1, 1)
+                                && trace.track_returned.is_some_and(|(_, command)| command == 0)
+                        } else { !menu.menu_seen && observed == (0, 0, 0, 0) };
+                        let target_ok = !on_row || (self.selected_row() == 1
+                            && matches!(self.items.get(1), Some((_, Action::App(path))) if path == &target));
+                        let draft_kept = (get(self.search), self.search_selection()) == before;
+                        Self::record_smoke(format_args!(
+                            "home native right-click: layout={layout:?} point={name} sent_down_up_owned={receipt:?} calls_returns_peak_escapes={observed:?} closed={closed} target_ok={target_ok} draft_kept={draft_kept} watchdog={}",
+                            menu.watchdog,
+                        ));
+                        // Never count silence as success when delivery was not observed.
+                        if receipt != (2, 1, 1, true) { return Some(false); }
+                        ok &= popup_ok && !menu.watchdog && closed && target_ok && draft_kept;
+                    }
+                }
+                Some(ok)
+            })().unwrap_or(false);
+            let no_open = self.result_reflow_opens.as_ref().is_some_and(Vec::is_empty);
+            Self::record_smoke(format_args!("home native right-click: verified={checked} no_open={no_open}"));
+            self.result_reflow_opens = prior_opens;
+            self.registry = registry;
+            checked && no_open
+        } else { true };
+
         self.settings.result_layout = old_mode;
         self.app_history = old_history;
         self.apps = old_apps;
@@ -10782,7 +11013,7 @@ impl App {
         let observer_removed = unsafe {
             RemoveWindowSubclass(self.h, Some(menu_smoke_owner_proc), MENU_SMOKE_SUBCLASS) != 0
         };
-        layouts_ok && mouse_ok && pin_ok && panel_pin_ok && fg_loss_ok && ime_ok && observer_removed
+        layouts_ok && mouse_ok && native_mouse_ok && pin_ok && panel_pin_ok && fg_loss_ok && ime_ok && observer_removed
     }
 
     fn smoke(&mut self) -> bool {
