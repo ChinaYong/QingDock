@@ -168,7 +168,12 @@ pub(crate) fn compact_reason(raw: &str) -> String {
         .unwrap_or(first)
         .trim();
     let base = if trimmed.is_empty() { &cleaned } else { trimmed };
-    truncate_chars(base, MAX_REASON_CHARS)
+    let compact = match base {
+        "没有可读选区" => "没有可读选区，重选后呼出",
+        "无法确认选区" => "选区未确认，重选后呼出",
+        _ => base,
+    };
+    truncate_chars(compact, MAX_REASON_CHARS)
 }
 
 fn object_summary(object: &HostInput, kinds: &[ShellItemKind]) -> String {
@@ -505,8 +510,8 @@ mod tests {
         });
         assert_eq!(unavailable.state, PanelState::Unavailable);
         assert_eq!(unavailable.title, "未能读取选区");
-        assert_eq!(unavailable.reason.as_deref(), Some("没有可读选区"));
-        assert_eq!(unavailable.hint_text(), "没有可读选区");
+        assert_eq!(unavailable.reason.as_deref(), Some("没有可读选区，重选后呼出"));
+        assert_eq!(unavailable.hint_text(), "没有可读选区，重选后呼出");
         assert!(unavailable.show_hint);
         assert!(!unavailable.show_list);
         assert_ne!(no_input.title, unavailable.title);
@@ -516,9 +521,10 @@ mod tests {
     fn unavailable_reasons_stay_compact_single_line_and_bounded() {
         for (raw, expected) in [
             ("不读取密码字段。", "不读取密码字段"),
-            ("没有可读选区。可手动复制并粘贴。", "没有可读选区"),
+            ("没有可读选区。可手动复制并粘贴。", "没有可读选区，重选后呼出"),
+            ("文件选区不明，重选后呼出。", "文件选区不明，重选后呼出"),
             ("上次选区读取尚未结束。可手动复制并粘贴。", "上次选区读取尚未结束"),
-            ("无法确认选区。未向原应用发送复制，请手动复制并粘贴。", "无法确认选区"),
+            ("无法确认选区。未向原应用发送复制，请手动复制并粘贴。", "选区未确认，重选后呼出"),
             ("剪贴板含非纯文本，未自动覆盖；请改用手动复制粘贴。", "剪贴板含非纯文本，未自动覆盖"),
             ("没有复制到文本，可手动复制并粘贴。", "没有复制到文本"),
             (" \r\n\t\0 ", "未能读取当前选区"),
@@ -555,6 +561,7 @@ mod tests {
         let file_view = build_view(&PanelSnapshot {
             object: &file,
             file_kinds: &[ShellItemKind::File],
+            has_items: false,
             ..snapshot()
         });
         assert_eq!(file_view.state, PanelState::Ready);
@@ -562,6 +569,8 @@ mod tests {
         assert!(file_view.title.ends_with('…'));
         assert!(!file_view.title.contains("private-secret-folder"));
         assert!(!file_view.show_copy_button);
+        assert!(!file_view.show_list && file_view.show_hint);
+        assert_eq!(file_view.hint_text(), "没有匹配的动作。");
 
         let mixed = HostInput::files(vec![root.join("dir-a"), root.join("note.md")]).unwrap();
         let mixed_view = build_view(&PanelSnapshot {

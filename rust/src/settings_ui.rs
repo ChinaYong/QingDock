@@ -60,6 +60,7 @@ const CAT_RAIL: u16 = 109;
 const MATCH_TOGGLE: u16 = 110;
 const MATCH_CHECK: u16 = 111;
 const MATCH_SAMPLE: u16 = 112;
+const OPEN_PLUGINS: u16 = 113;
 const MATCH_SAMPLE_LIMIT: usize = 512;
 const MATCH_EXTRA_HEIGHT: i32 = 112;
 const CHECK_SUBCLASS: usize = 1;
@@ -486,7 +487,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
             );
             return 1;
         }
-        WM_DRAWITEM if l != 0 && matches!(w as u16, ADD | REMOVE | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK) => {
+        WM_DRAWITEM if l != 0 && matches!(w as u16, ADD | REMOVE | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK | OPEN_PLUGINS) => {
             launcher_theme::draw_settings_button(
                 h, &*(l as *const DRAWITEMSTRUCT), chrome_palette(h), w == SAVE as usize,
             );
@@ -579,6 +580,7 @@ struct Editor {
     cat: HWND,
     rail: HWND,
     rail_mode: bool,
+    plugins: HWND,
     heading: HWND,
     empty: HWND,
     list: HWND,
@@ -684,6 +686,8 @@ impl Editor {
             WS_TABSTOP | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS) as u32,
             0, CAT_RAIL,
         );
+        let plugins = win(h, "Button", "插件管理",
+            WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, OPEN_PLUGINS);
         let heading = win(h, "Static", "", 0, 0, 0);
         let empty = win(h, "Static", "", 0, 0, 0);
         let list = win(
@@ -763,7 +767,7 @@ impl Editor {
         let err = win(h, "Static", "", WS_VISIBLE, 0, 0);
         let save = win(h, "Button", "保存", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, SAVE);
         let cancel = win(h, "Button", "取消", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, CANCEL);
-        if [cat, rail, heading, empty, list, hint, err, add, remove, save, cancel, browse, script_editor, password, password_label]
+        if [cat, rail, plugins, heading, empty, list, hint, err, add, remove, save, cancel, browse, script_editor, password, password_label]
             .into_iter()
             .chain(labels)
             .chain(texts)
@@ -791,6 +795,7 @@ impl Editor {
             cat,
             rail,
             rail_mode: false,
+            plugins,
             heading,
             empty,
             list,
@@ -960,6 +965,7 @@ impl Editor {
                 for h in [
                     self.cat,
                     self.rail,
+                    self.plugins,
                     self.empty,
                     self.list,
                     self.hint,
@@ -1015,10 +1021,12 @@ impl Editor {
             let rect = |hw: HWND, x: i32, y: i32, ww: i32, hh: i32| {
                 MoveWindow(hw, px(x), px(y) - offset, px(ww.max(1)), px(hh.max(1)), 1)
             };
-            rect(self.cat, EDGE, 12, w - EDGE * 2, 200);
+            let plugins_x = w - EDGE - 96;
+            rect(self.cat, EDGE, 12, plugins_x - EDGE - 8, 200);
             rect(self.rail, EDGE, 12, RAIL_WIDTH, NAV_ROW_HEIGHT * Mode::ALL.len() as i32 + 2);
             msg(self.rail, LB_SETITEMHEIGHT, 0, px(NAV_ROW_HEIGHT) as isize);
-            rect(self.heading, content, 12, w - content - EDGE, 26);
+            rect(self.heading, content, 12, plugins_x - content - 8, 26);
+            rect(self.plugins, plugins_x, 12, 96, 26);
             rect(self.hint, content, 42, w - content - EDGE, if short { 22 } else { 32 });
             rect(self.list, content, form_top, collection, action_y - form_top - 8);
             let add_width = ((collection - 6) / 2).max(28);
@@ -1438,6 +1446,8 @@ impl Editor {
                     return Err("请填写模型连接 ID，或填写 HTTPS 网页地址。".into());
                 }
                 self.general.presets[i] = Preset {
+                    history_id: self.general.presets[i].history_id.clone()
+                        .filter(|_| self.general.presets[i].web_url.is_none()),
                     name,
                     keyword,
                     provider,
@@ -1520,6 +1530,7 @@ impl Editor {
                 );
                 let provider = self.general.providers.first().map(|p| p.id.clone());
                 self.general.presets.push(Preset {
+                    history_id: None,
                     name: "新预设".into(),
                     keyword: key,
                     system_prompt: String::new(),
@@ -2057,6 +2068,7 @@ pub struct Panel {
 
 pub enum Outcome {
     Cancel,
+    OpenPlugins,
     Save(SettingsDraft),
 }
 
@@ -2127,6 +2139,14 @@ impl Panel {
             return false;
         }
         let e = &self.editor;
+        if focus == e.plugins && message.hwnd == e.plugins
+            && message.message == WM_KEYDOWN && message.wParam == VK_RETURN as usize
+        {
+            if message.lParam & (1 << 30) == 0 {
+                msg(e.plugins, BM_CLICK, 0, 0);
+            }
+            return true;
+        }
         if e.match_open && focus == e.match_sample && message.hwnd == e.match_sample
             && message.message == WM_KEYDOWN && message.wParam == VK_RETURN as usize
         {
@@ -2306,6 +2326,21 @@ impl Panel {
         true
     }
 
+    pub(crate) fn stage_plugin_navigation_fixture(&self, draft: ResultLayout) -> Option<(HWND, HWND)> {
+        let editor = &self.editor;
+        if editor.mode != Mode::Appearance { return None; }
+        select_choice(editor.appearance[1], &LAYOUT_CHOICES, &draft);
+        let category = editor.category();
+        unsafe { SetFocus(category); }
+        (self.plugin_navigation_draft(draft) && unsafe { GetFocus() == category })
+            .then_some((category, editor.plugins))
+    }
+
+    pub(crate) fn plugin_navigation_draft(&self, draft: ResultLayout) -> bool {
+        self.editor.mode == Mode::Appearance
+            && current_choice(self.editor.appearance[1], &LAYOUT_CHOICES).ok() == Some(draft)
+    }
+
     pub(crate) fn stage_result_layout_fixture(&self, from: ResultLayout, to: ResultLayout) -> bool {
         let editor = &self.editor;
         let control = editor.appearance[1];
@@ -2341,6 +2376,13 @@ impl Panel {
         for event in events {
             if editor.done {
                 break;
+            }
+            if matches!(event, Event::Command(OPEN_PLUGINS, 0))
+                && unsafe { IsWindowVisible(editor.plugins) } != 0
+            {
+                // Keep the live editor intact, including fields not captured yet.
+                self.last_focus.set(editor.plugins);
+                return Some(Outcome::OpenPlugins);
             }
             if let Err(error) = editor.event(event) {
                 put(editor.err, &error);
@@ -2407,11 +2449,24 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
     // Keep the earlier standalone 510x400 window's compact client footprint.
     panel.set_bounds(0, 0, 490 * dpi / 96, 361 * dpi / 96);
     let ui = &mut panel.editor;
+    let compact_plugins = unsafe {
+        let mut client = RECT::default();
+        GetClientRect(ui.h, &mut client) != 0
+            && GetWindowLongW(ui.plugins, GWL_STYLE) as u32 & (WS_VISIBLE | WS_TABSTOP)
+                == (WS_VISIBLE | WS_TABSTOP)
+            && get(ui.plugins) == "插件管理"
+            && settings_child_rect(ui.h, ui.cat).zip(settings_child_rect(ui.h, ui.plugins))
+                .is_some_and(|(cat, button)| {
+                    cat.right < button.left && button.right <= client.right
+                        && button.top >= 0 && button.bottom <= client.bottom
+                        && button.right - button.left >= 80 * dpi / 96
+                })
+    };
     let old_clipboard = ui.checked(6);
     let old_translation = ui.checked(7);
     ui.flag(6, false);
     ui.flag(7, true);
-    if !ui.custom_checks || ui.checked(6) || !ui.checked(7)
+    if !compact_plugins || !ui.custom_checks || ui.checked(6) || !ui.checked(7)
         || !smoke_accessible_name(ui.texts[0], "启动器快捷键")
         || !smoke_accessible_name(ui.texts[1], "划词快捷键")
     {

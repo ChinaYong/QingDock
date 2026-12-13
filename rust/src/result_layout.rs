@@ -569,9 +569,7 @@ mod native {
         }
 
         pub fn hit(&self, p: POINT) -> Option<usize> {
-            let mut hit = LVHITTESTINFO { pt: p, ..unsafe { std::mem::zeroed() } };
-            let i = send(self.h, LVM_HITTEST, 0, &mut hit as *mut _ as isize);
-            (i >= 0).then_some(i as usize)
+            hit_item(self.h, p)
         }
 
         pub fn icon_rows(&self) -> Vec<usize> {
@@ -628,6 +626,12 @@ mod native {
         pub fn reveal_row(&self, i: usize) { send(self.h, LVM_ENSUREVISIBLE, i, 0); }
         pub fn count(&self) -> usize { self.count }
         pub fn native_view(&self) -> isize { send(self.h, LVM_GETVIEW, 0, 0) }
+    }
+
+    pub fn hit_item(hwnd: HWND, point: POINT) -> Option<usize> {
+        let mut hit = LVHITTESTINFO { pt: point, ..unsafe { std::mem::zeroed() } };
+        let row = send(hwnd, LVM_HITTEST, 0, &mut hit as *mut _ as isize);
+        usize::try_from(row).ok()
     }
 
     fn item_bounds(hwnd: HWND, row: usize) -> Option<RECT> {
@@ -821,7 +825,7 @@ mod native {
 }
 
 #[cfg(windows)]
-pub use native::{draw_results, label_tip, Results};
+pub use native::{draw_results, hit_item, label_tip, Results};
 
 #[cfg(test)]
 mod tests {

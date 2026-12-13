@@ -105,6 +105,9 @@ const SIDE_TEST_TIMEOUT: &str = "未收到长按。请检查侧键、长按时�
 const SIDE_TEST_CANCELED: &str = "已取消侧键测试。";
 const OUTPUT_FRAME_MS: u32 = 33;
 const CLIPBOARD_READING: &str = "正在读取剪贴板…";
+const SELECTION_START_FAILED: &str = "读取未启动，请重试。";
+const SELECTION_RETRY_LATER: &str = "上次读取未完成，稍后重试。";
+const EXPLORER_SELECTION_UNAVAILABLE: &str = "文件选区不明，重选后呼出。";
 // Bound in-memory conversation growth without silently discarding a transcript.
 const MAX_TRANSCRIPT_BEFORE_SEND: usize = 500_000;
 const SS_NOPREFIX_CODE: u32 = 0x0080;
@@ -169,6 +172,7 @@ enum Event {
     Dropped(Option<HostInput>),
     LauncherPaste(u32),
     AppContext(usize, isize),
+    HomePointerMenu { window: usize, row: usize, at: POINT, input: u64, rows: u64 },
     Tray(isize),
     Hot(usize, isize),
     TaskbarCreated,
@@ -194,6 +198,15 @@ fn home_result_invoke(row: usize) -> Event {
         input: INPUT_EPOCH.with(InputEpoch::current),
         rows: HOME_RESULT_ROWS.with(Cell::get),
     }
+}
+fn queue_home_pointer_menu(window: HWND, mut at: POINT) {
+    let Some(row) = crate::result_layout::hit_item(window, at) else { return; };
+    if unsafe { ClientToScreen(window, &mut at) } == 0 { return; }
+    enqueue(Event::HomePointerMenu {
+        window: window as usize, row, at,
+        input: INPUT_EPOCH.with(InputEpoch::current),
+        rows: HOME_RESULT_ROWS.with(Cell::get),
+    });
 }
 thread_local! {static IME_STATES: RefCell<Vec<(usize, ImeUiState)>> = const { RefCell::new(Vec::new()) };}
 
@@ -505,6 +518,13 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             return launcher_theme::color(hwnd, msg, w, l)
                 .unwrap_or_else(|| DefWindowProcW(hwnd, msg, w, l));
         }
+        WM_CONTEXTMENU if w != 0 && w as HWND == GetDlgItem(hwnd, RESULTS as i32) && l != -1 => {
+            let mut point = POINT { x: i32::from(l as i16), y: i32::from((l >> 16) as i16) };
+            if ScreenToClient(w as HWND, &mut point) != 0 {
+                queue_home_pointer_menu(w as HWND, point);
+            }
+            return 0;
+        }
         WM_CONTEXTMENU => Event::AppContext(w, l),
         WM_DROPFILES if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_ACCEPTFILES != 0 =>
             Event::Dropped(host_clipboard::take_shell_drop(w)),
@@ -542,7 +562,11 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
                     Event::PreviewChange
                 },
                 NM_RCLICK => {
-                    enqueue(Event::AppContext(notice.hwndFrom as usize, GetMessagePos() as i32 as isize));
+                    if notice.idFrom == RESULTS as usize
+                        && notice.hwndFrom == GetDlgItem(hwnd, RESULTS as i32)
+                    {
+                        queue_home_pointer_menu(notice.hwndFrom, (*(l as *const NMITEMACTIVATE)).ptAction);
+                    }
                     return 1;
                 }
                 _ => return DefWindowProcW(hwnd, msg, w, l),
@@ -793,7 +817,7 @@ enum Worker {
     SelectedObject(u64, Option<(i32, i32)>, Box<HostInput>, Vec<ShellItemKind>),
     IndexReady(u64, Vec<IndexedApp>),
     Chunk(u64, String),
-    Done(u64, Res<String>),
+    Done(u64, Res<String>, bool), // final flag: qualifying assistant completion
     UrlFingerprint(u64, Res<u64>),
 }
 #[derive(Clone)]
@@ -882,11 +906,13 @@ struct App {
     items_view: Option<View>,
     items_pick_session: Option<u64>,
     grouped_arrow_navigation: bool,
+    home_keyboard_choice: Option<(u64, u64, isize, String)>,
     suppress_context_keyup: Option<SuppressedContextKeyup>,
     pick_click: PickClick,
     pick_generation: u64,
     pick_session: u64,
     pick_origin: Option<PickOrigin>,
+    pick_retry_focus: Option<usize>,
     text: HWND,
     nav: [HWND; 1],
     more: HWND,
@@ -1124,6 +1150,10 @@ struct MenuSmoke {
 struct MenuSmokeTrace {
     // (elapsed ms, message, key, destination, expected owner, actual foreground, actual focus)
     key: Option<(u128, u32, usize, usize, usize, usize, usize)>,
+    track_calls: usize,
+    track_returns: usize,
+    peak_popups: usize,
+    escape_posts: usize,
     track_entered: Option<u128>,
     track_returned: Option<(u128, i32)>,
     menu_loop_entered: Option<u128>,
@@ -1139,9 +1169,41 @@ struct MenuSmokeTrace {
     cancel_drained: bool,
 }
 
+#[derive(Clone, Copy)]
+struct RightClickReceipt {
+    tag: usize,
+    target: HWND,
+    point: POINT,
+    downs: usize,
+    ups: usize,
+    matched: bool,
+}
+
 thread_local! {
     static MENU_SMOKE: Cell<Option<MenuSmoke>> = const { Cell::new(None) };
     static MENU_SMOKE_TICKET: Cell<usize> = const { Cell::new(0) };
+    static MENU_SMOKE_RIGHT: Cell<Option<RightClickReceipt>> = const { Cell::new(None) };
+}
+
+// Observe removal from this UI thread's queue, including native modal pumps.
+unsafe extern "system" fn observe_menu_right_click(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && matches!(w as u32, WM_RBUTTONDOWN | WM_RBUTTONUP) && l != 0 {
+        let mouse = &*(l as *const MOUSEHOOKSTRUCT);
+        MENU_SMOKE_RIGHT.with(|slot| {
+            let Some(mut receipt) = slot.get().filter(|r| r.tag == mouse.dwExtraInfo) else { return; };
+            receipt.matched &= receipt.target == mouse.hwnd
+                && (receipt.point.x, receipt.point.y) == (mouse.pt.x, mouse.pt.y);
+            if w as u32 == WM_RBUTTONDOWN {
+                receipt.matched &= receipt.ups == 0;
+                receipt.downs += 1;
+            } else {
+                receipt.matched &= receipt.downs == 1;
+                receipt.ups += 1;
+            }
+            slot.set(Some(receipt));
+        });
+    }
+    CallNextHookEx(null_mut(), code, w, l)
 }
 
 fn observe_menu_track(result: Option<i32>) {
@@ -1149,9 +1211,12 @@ fn observe_menu_track(result: Option<i32>) {
         let Some(mut fixture) = slot.get() else { return; };
         let elapsed = fixture.started.elapsed().as_millis();
         if let Some(command) = result {
+            fixture.trace.track_returns += 1;
             fixture.trace.track_returned = Some((elapsed, command));
         } else {
+            fixture.trace.track_calls += 1;
             fixture.trace.track_entered = Some(elapsed);
+            fixture.trace.track_returned = None;
         }
         slot.set(Some(fixture));
     });
@@ -1213,6 +1278,7 @@ unsafe extern "system" fn answer_menu_smoke(owner: HWND, _: u32, _: usize, _: u3
         let Some(mut fixture) = state.get() else { return; };
         fixture.trace.first_tick.get_or_insert_with(|| fixture.started.elapsed().as_millis());
         let (menu_count, menu) = count_thread_popup_menus();
+        fixture.trace.peak_popups = fixture.trace.peak_popups.max(menu_count);
         let menu_visible = menu_count > 0;
         if menu_visible && !fixture.menu_seen {
             fixture.menu_seen = true;
@@ -1221,6 +1287,14 @@ unsafe extern "system" fn answer_menu_smoke(owner: HWND, _: u32, _: usize, _: u3
             if GetWindowRect(menu, &mut rect) != 0 {
                 fixture.menu_rect = [rect.left, rect.top, rect.right, rect.bottom];
             }
+        }
+        // The hosted mouse probe has a separate input deadline. Do not spend
+        // the popup budget while no popup is active, including after Escape.
+        if MENU_SMOKE_RIGHT.with(|slot| slot.get().is_some()) && !menu_visible
+            && fixture.trace.track_calls == fixture.trace.track_returns
+        {
+            state.set(Some(fixture));
+            return;
         }
         let fail_on_menu = fixture.mode == MenuSmokeMode::WatchdogOnly;
         match keyboard_menu::menu_watchdog_step(
@@ -1244,6 +1318,7 @@ unsafe extern "system" fn answer_menu_smoke(owner: HWND, _: u32, _: usize, _: u3
                     let target = GetFocus();
                     let target = if target.is_null() { owner } else { target };
                     fixture.acted = PostMessageW(target, WM_KEYDOWN, VK_ESCAPE as usize, 0) != 0;
+                    fixture.trace.escape_posts += usize::from(fixture.acted);
                     fixture.trace.escape = Some((fixture.started.elapsed().as_millis(), target as usize, fixture.acted));
                 }
                 MenuSmokeMode::SwitchForeground(other) => {
@@ -1479,11 +1554,13 @@ impl App {
             items_view: None,
             items_pick_session: None,
             grouped_arrow_navigation: false,
+            home_keyboard_choice: None,
             suppress_context_keyup: None,
             pick_click: PickClick::default(),
             pick_generation: 0,
             pick_session: 0,
             pick_origin: None,
+            pick_retry_focus: None,
             text,
             nav,
             more,
@@ -2054,18 +2131,29 @@ impl App {
         }
     }
 
+    fn pick_retry_source_changed(&self, foreground: HWND) -> bool {
+        self.pick_retry_focus.is_some_and(|focused| {
+            !self.pick_is_passive() || self.pick_origin.and_then(PickOrigin::target) != Some(foreground)
+                || native::focused_window(foreground) as usize != focused
+        })
+    }
+
     fn reveal_pick(&mut self) {
         unsafe {
             let source = GetForegroundWindow();
             let passive = self.pick_is_passive();
-            if passive && self.pick_origin.and_then(PickOrigin::target) != Some(source) {
+            if self.pick_retry_source_changed(source)
+                || (passive && self.pick_origin.and_then(PickOrigin::target) != Some(source))
+            {
                 self.dismiss();
                 return;
             }
             let shown = SetWindowPos(self.h, HWND_TOPMOST, 0, 0, 0, 0,
                 SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
             if passive {
-                if shown != 0 && GetForegroundWindow() == source {
+                if shown != 0 && GetForegroundWindow() == source
+                    && !self.pick_retry_source_changed(source)
+                {
                     self.watch_unfocused_pick(source);
                 } else {
                     self.dismiss();
@@ -2085,7 +2173,10 @@ impl App {
         self.panel_fallback_source = source as usize;
         self.panel_press_ticket = self.panel_press_ticket.wrapping_add(1).max(1);
         mouse::watch_panel_press(self.panel_press_ticket);
-        unsafe { SetTimer(self.h, PICK_VISIBILITY_TIMER, 100, None); }
+        let timer = unsafe { SetTimer(self.h, PICK_VISIBILITY_TIMER, 100, None) };
+        if timer == 0 && self.pick_retry_focus.is_some() {
+            self.dismiss();
+        }
     }
     fn stop_pick_watch(&mut self) {
         self.panel_fallback_source = 0;
@@ -2113,6 +2204,7 @@ impl App {
         }
     }
     fn clear_pick_window_state(&mut self) {
+        self.pick_retry_focus = None;
         self.stop_pick_watch();
         self.set_pick_passive(false);
         self.panel_anchor = None;
@@ -2128,7 +2220,12 @@ impl App {
             self.clear_pick_window_state();
             return;
         }
-        let current = unsafe { GetForegroundWindow() } as usize;
+        let foreground = unsafe { GetForegroundWindow() };
+        if self.pick_retry_source_changed(foreground) {
+            self.dismiss();
+            return;
+        }
+        let current = foreground as usize;
         if current == self.h as usize {
             self.stop_pick_watch();
         } else if current != 0 && current != self.panel_fallback_source {
@@ -2220,7 +2317,7 @@ impl App {
 
     fn focus_pick_if_current(&mut self, request: impl FnOnce(HWND)) -> bool {
         if self.view != View::Pick { return true; }
-        if unsafe { IsWindowVisible(self.h) } == 0 { return false; }
+        if self.pick_retry_focus.is_some() || unsafe { IsWindowVisible(self.h) } == 0 { return false; }
         if !self.pick_is_passive() { return true; }
 
         let Some(source) = self.pick_origin.and_then(PickOrigin::target) else {
@@ -2382,7 +2479,7 @@ impl App {
         self.results.colors();
         set(self.title, view.title());
         show(self.title, view != View::Home);
-        show(self.more, true);
+        show(self.more, view != View::Pick || self.pick_retry_focus.is_none());
         if view != View::Home {
             show(self.home_help, false);
             show(self.home_empty, false);
@@ -2804,10 +2901,12 @@ impl App {
         }
         if rank_by_use {
             let order = self.app_history.order();
+            let preset_ids = self.settings.eligible_preset_history_ids();
             rows.sort_by_cached_key(|(score, (_, action))| {
                 let rank = match action {
                     Action::App(path) => order.app(path),
                     Action::Registered(hit) => launcher_history::registered_key(hit)
+                        .filter(|(group, id)| *group != launcher_history::PRESET_HISTORY || preset_ids.contains(id))
                         .and_then(|key| order.action(key)),
                     _ => None,
                 };
@@ -3102,13 +3201,21 @@ impl App {
         let Action::PluginToggle(id) = action else { return; };
         enable(true);
         let Some(package) = self.registry.packages.iter().find(|p| p.id == *id) else { return; };
-        let catalog = self.registry.action_catalog(id);
         let state = if package.problem.is_some() { "启用失败" } else if package.enabled { "已启用" } else { "已停用" };
         set(self.buttons[0], if package.enabled { "停用" } else { "启用" });
-        let actions = if catalog.is_empty() {
-            package.problem.as_deref().unwrap_or(if package.enabled { "没有已注册的动作。" } else { "插件停用；启用后可查看已注册的动作。" }).to_string()
-        } else { catalog.join("\n\n") };
-        let body = format!("{}  ·  {}  ·  {state}\n{}\n\n触发条件\n{actions}", package.name, package.version, package.description);
+        let details = if let Some(problem) = &package.problem {
+            format!("主页和超级面板均不显示此插件的动作。\n{problem}")
+        } else if !package.enabled {
+            "主页和超级面板均不显示此插件的动作。".into()
+        } else {
+            let catalog = self.registry.action_catalog(id);
+            if catalog.is_empty() {
+                "没有已注册的动作。".into()
+            } else {
+                format!("触发条件（符合其一才进入候选）\n{}", catalog.join("\n\n"))
+            }
+        };
+        let body = format!("{}  ·  {}  ·  {state}\n{}\n\n{details}", package.name, package.version, package.description);
         set(self.text, &lines(&body));
     }
     fn request_visible_icons(&mut self) {
@@ -3190,14 +3297,22 @@ impl App {
             self.status(&format!("操作已完成；最近使用未保存：{error}"));
         }
     }
+    fn preset_history_eligible(&self, id: &str) -> bool {
+        self.registry.enabled(plugins::ANYWHERE) && self.settings.eligible_preset_history_ids().contains(id)
+    }
     fn registered_launcher_use(&self, hit: &plugins::Match) -> Option<RegisteredId> {
         let (plugin, action) = launcher_history::registered_key(hit)?;
-        (plugin != plugins::SHORTCUTS && self.registry.supports_launcher_text(hit))
+        (plugin != plugins::SHORTCUTS
+            && (plugin != launcher_history::PRESET_HISTORY
+                || (hit.input_kind == InputKind::Text && self.preset_history_eligible(action)))
+            && self.registry.supports_launcher_text(hit))
             .then(|| (plugin.into(), action.into()))
     }
     fn complete_registered_use(&mut self, id: Option<RegisteredId>, succeeded: bool) {
-        let id = id.filter(|(plugin, action)| {
-            plugin != plugins::SHORTCUTS || self.registry.shortcut_history_eligible(action)
+        let id = id.filter(|(plugin, action)| match plugin.as_str() {
+            plugins::SHORTCUTS => self.registry.shortcut_history_eligible(action),
+            launcher_history::PRESET_HISTORY => self.preset_history_eligible(action),
+            _ => true,
         });
         if self.app_history.complete_action(id, succeeded) {
             self.save_completed_use();
@@ -3297,17 +3412,22 @@ impl App {
             }
         }
     }
-    fn app_context(&mut self, window: HWND, coordinates: isize) -> Res<()> {
+    fn app_context(&mut self, window: HWND, coordinates: isize, home_hit: Option<(usize, POINT)>) -> Res<()> {
         if window != self.active_results() || !matches!(self.view, View::Home | View::Pick) {
             return Ok(());
         }
-        let is_keyboard = coordinates == -1;
+        let is_keyboard = home_hit.is_none() && coordinates == -1;
         unsafe {
             let mut pos = POINT {
                 x: (coordinates as u16 as i16) as i32,
                 y: ((coordinates >> 16) as u16 as i16) as i32,
             };
-            let selected = if is_keyboard {
+            let selected = if let Some((row, at)) = home_hit {
+                if row >= self.items.len() { return Ok(()); }
+                pos = at;
+                self.select_row(row);
+                row
+            } else if is_keyboard {
                 let idx = self.selected_row();
                 if idx < 0 || (idx as usize) >= self.items.len() { return Ok(()) }
                 let idx = idx as usize;
@@ -3328,18 +3448,13 @@ impl App {
             } else {
                 let mut client = pos;
                 ScreenToClient(window, &mut client);
-                let idx = if self.view == View::Home {
-                    let Some(idx) = self.results.hit(client) else { return Ok(()) };
-                    idx
-                } else {
-                    let point = (client.x as u16 as isize) | ((client.y as u16 as isize) << 16);
-                    let hit = send(window, LB_ITEMFROMPOINT, 0, point);
-                    if (hit >> 16) != 0 { return Ok(()) }
-                    let idx = hit as u16 as usize;
-                    let Some(rect) = self.row_bounds(idx) else { return Ok(()) };
-                    if client.y < rect.top || client.y >= rect.bottom { return Ok(()) }
-                    idx
-                };
+                if self.view != View::Pick { return Ok(()); }
+                let point = (client.x as u16 as isize) | ((client.y as u16 as isize) << 16);
+                let hit = send(window, LB_ITEMFROMPOINT, 0, point);
+                if (hit >> 16) != 0 { return Ok(()) }
+                let idx = hit as u16 as usize;
+                let Some(rect) = self.row_bounds(idx) else { return Ok(()) };
+                if client.y < rect.top || client.y >= rect.bottom { return Ok(()) }
                 self.select_row(idx);
                 idx
             };
@@ -3415,7 +3530,7 @@ impl App {
                     AppendMenuW(menu, MF_STRING, NAV_CLEAR_INPUT as usize, wide("清除输入对象").as_ptr());
                 }
             }
-            if matches!(app.view, View::Settings | View::Pick) {
+            if app.view == View::Pick {
                 AppendMenuW(menu, MF_STRING, NAV_PLUGINS as usize, wide("本地插件").as_ptr());
             }
             let tools = CreatePopupMenu();
@@ -3435,7 +3550,9 @@ impl App {
                 let side_test = if app.side_test_until.is_some() { "取消侧键测试" } else { "测试侧键长按" };
                 AppendMenuW(management, MF_STRING, NAV_SIDE_TEST as usize, wide(side_test).as_ptr());
                 for (id, name) in [(NAV_PLUGINS, "插件管理"), (NAV_CONFIG_FILE, "编辑 config.json"), (NAV_RELOAD, "重新读取配置文件")] {
-                    AppendMenuW(management, MF_STRING, id as usize, wide(name).as_ptr());
+                    if id != NAV_PLUGINS || app.view != View::Settings {
+                        AppendMenuW(management, MF_STRING, id as usize, wide(name).as_ptr());
+                    }
                 }
                 if AppendMenuW(menu, MF_POPUP, management as usize, wide("高级").as_ptr()) == 0 {
                     DestroyMenu(management);
@@ -3510,10 +3627,14 @@ impl App {
         self.invalidate_pick_click();
         let user = self.config.parent().unwrap_or(&self.exe);
         self.registry = Registry::load(&self.settings, &self.exe, user);
-        if let Some(job) = &mut self.busy {
-            if job.launcher_use.as_ref().is_some_and(|(plugin, id)| {
-                plugin == plugins::SHORTCUTS && !self.registry.shortcut_history_eligible(id)
-            }) {
+        let invalid_credit = self.busy.as_ref().and_then(|job| job.launcher_use.as_ref())
+            .is_some_and(|(plugin, id)| match plugin.as_str() {
+                plugins::SHORTCUTS => !self.registry.shortcut_history_eligible(id),
+                launcher_history::PRESET_HISTORY => !self.preset_history_eligible(id),
+                _ => false,
+            });
+        if invalid_credit {
+            if let Some(job) = &mut self.busy {
                 // Later refreshes cannot restore credit for this particular execution.
                 job.launcher_use = None;
             }
@@ -3803,6 +3924,7 @@ impl App {
         self.ensure_config_revision()?;
         let mut draft = edit.settings;
         draft.repair_shortcut_history_ids(native::new_shortcut_history_id)?;
+        draft.repair_preset_history_ids(native::new_shortcut_history_id)?;
         let changes = edit.credentials;
         let parent = self.config.parent().ok_or("找不到配置目录。")?;
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -3847,6 +3969,11 @@ impl App {
                 self.settings_panel = None;
                 self.switch(View::Home);
             }
+            Some(settings_ui::Outcome::OpenPlugins) => {
+                if self.view == View::Settings {
+                    self.switch(View::Plugins);
+                }
+            }
             Some(settings_ui::Outcome::Save(edit)) => {
                 if let Err(error) = self.apply_graphical_settings(edit) {
                     if let Some(p) = &mut self.settings_panel { p.show_error(&error); }
@@ -3860,6 +3987,7 @@ impl App {
         INPUT_EPOCH.with(InputEpoch::invalidate);
         self.pick_session = self.pick_session.wrapping_add(1);
         self.pick_origin = None;
+        self.pick_retry_focus = None;
         self.pick_refresh_pending.set(None);
         self.invalidate_pick_click();
     }
@@ -3942,6 +4070,10 @@ impl App {
         }
         unsafe {
             let foreground = GetForegroundWindow();
+            if self.pick_retry_source_changed(foreground) {
+                self.dismiss();
+                return;
+            }
             if foreground.is_null() || foreground == self.h || IsWindowVisible(self.h) == 0 {
                 return;
             }
@@ -4001,6 +4133,15 @@ impl App {
             && pending.origin.target().is_some()
             && native::focused_window(pending.origin.window as HWND) as usize == pending.focused).then_some((pending.origin, pending.passive))
     }
+    fn report_capture_start_failure(&mut self, request: u64, anchor: Option<(i32, i32)>) {
+        let Some(source) = self.capture_origin_for_reply(request) else { return; };
+        self.invalidate_pick_session();
+        self.paste_target = None;
+        self.present_pick_capture(
+            Err(SELECTION_START_FAILED.into()), HostInput::None, anchor, Vec::new(), Some(source),
+        );
+    }
+
     fn capture_from(&mut self, source: usize, mouse_anchor: Option<(i32, i32)>, passive: bool) {
         if source == 0 || source == self.h as usize || unsafe { GetForegroundWindow() } as usize != source {
             return;
@@ -4008,9 +4149,20 @@ impl App {
         if self.view == View::Pick && unsafe { IsWindowVisible(self.h) } != 0 {
             self.dismiss();
         }
-        if self.selection_read.is_some() {
+        if let Some(pending) = &self.selection_read {
+            let (origin, focused) = (pending.origin, pending.focused);
             // The old request still owns the worker until it has unwound.
             self.discard_selection_read();
+            if origin.window == source && origin.target() == Some(source as HWND) && focused != 0
+                && native::focused_window(source as HWND) as usize == focused
+            {
+                self.invalidate_pick_session();
+                self.paste_target = None;
+                self.pick_retry_focus = Some(focused);
+                self.present_pick_capture(
+                    Err(SELECTION_RETRY_LATER.into()), HostInput::None, mouse_anchor, Vec::new(), Some((origin, true)),
+                );
+            }
             return;
         }
         let Some(origin) = PickOrigin::read(source as HWND) else { return; };
@@ -4034,12 +4186,12 @@ impl App {
                     Worker::SelectedObject(request, mouse_anchor, Box::new(input), kinds),
                 ExplorerFiles::NoFiles => Worker::Selected(request, mouse_anchor, Ok(None)),
                 ExplorerFiles::Unavailable => Worker::Selected(
-                    request, mouse_anchor, Err("无法确认资源管理器选区，请重新选择后呼出。".into()),
+                    request, mouse_anchor, Err(EXPLORER_SELECTION_UNAVAILABLE.into()),
                 ),
                 ExplorerFiles::TextFocus(window) => Worker::Selected(
                     request, mouse_anchor, native::selection_at_focus(source, b.hwnd, window, &cancel)
                         .and_then(|text| text.filter(|text| !text.trim().is_empty()).map(Some)
-                            .ok_or_else(|| "无法确认资源管理器选区。".into())),
+                            .ok_or_else(|| "无法确认选区。".into())),
                 ),
                 ExplorerFiles::NotExplorer => Worker::Selected(
                     request, mouse_anchor, native::selection(source, b.hwnd, fallback, &cancel),
@@ -4047,8 +4199,7 @@ impl App {
             };
             b.send(selected);
         }).is_err() {
-            self.selection_read = None;
-            self.status("无法开始读取选区。");
+            self.report_capture_start_failure(request, mouse_anchor);
         }
     }
     fn capture_done(&mut self, result: Res<String>) {
@@ -4073,11 +4224,22 @@ impl App {
             self.translation_output.status = "已取消翻译。".into();
             // Late chunks still belong to the invalidated job.
         }
+        self.present_pick_capture(result, object, anchor, kinds, source);
+    }
+
+    fn present_pick_capture(
+        &mut self, result: Res<Option<String>>, object: HostInput, anchor: Option<(i32, i32)>,
+        kinds: Vec<ShellItemKind>, source: Option<(PickOrigin, bool)>,
+    ) {
         self.remember();
         self.view = View::Pick;
         self.pick_origin = source.map(|(origin, _)| origin).filter(|origin| origin.window != self.h as usize);
         let passive = self.pick_origin.is_some() && source.is_some_and(|(_, passive)| passive);
         self.set_pick_passive(passive);
+        if self.pick_retry_focus.is_some() && self.pick_retry_source_changed(unsafe { GetForegroundWindow() }) {
+            self.dismiss();
+            return;
+        }
         self.panel_reanchor = true;
         self.panel_trigger_anchor = anchor;
         self.selection_object = object;
@@ -4170,12 +4332,16 @@ impl App {
             if !pending.is_empty() {
                 b.send(Worker::Chunk(id, pending));
             }
+            let mut complete = false;
             let result = if stop.load(Ordering::Relaxed) {
                 Err("已取消；保留已收到的文本。".into())
             } else {
-                result
+                result.map(|reply| {
+                    complete = kind == Job::Assistant && reply.complete_for_history;
+                    reply.text
+                })
             };
-            b.send(Worker::Done(id, result));
+            b.send(Worker::Done(id, result, complete));
         });
         Ok(())
     }
@@ -4196,6 +4362,10 @@ impl App {
         Ok(())
     }
     fn send_ai(&mut self) -> Res<()> {
+        self.send_ai_with_credit(None)
+    }
+
+    fn send_ai_with_credit(&mut self, launcher_use: Option<RegisteredId>) -> Res<()> {
         if !self.registry.enabled(plugins::ANYWHERE) {
             return Err("请先启用 AI Anywhere 插件。".into());
         }
@@ -4220,6 +4390,9 @@ impl App {
         p.endpoint()?;
         let messages = self.conv.request(&input);
         self.ask(Job::Assistant, p, input.clone(), messages, None)?;
+        if let Some(active) = &mut self.busy {
+            active.launcher_use = launcher_use;
+        }
         self.conv.text.push_str(&format!(
             "{}输入：{input}\n\n回答：\n",
             if self.conv.text.is_empty() {
@@ -4453,7 +4626,7 @@ impl App {
         self.switch(View::Log);
         let bridge = self.bridge.clone();
         thread::spawn(move || {
-            bridge.send(Worker::Done(id, native::collect_process(child, Some(payload), &stop)));
+            bridge.send(Worker::Done(id, native::collect_process(child, Some(payload), &stop), false));
         });
         Ok(())
     }
@@ -4708,7 +4881,7 @@ impl App {
                     }
                     self.switch(if quick { View::Quick } else { View::Answer });
                     if send_now {
-                        if let Err(e) = self.send_ai() {
+                        if let Err(e) = self.send_ai_with_credit(launcher_use) {
                             // If the request never started, don't present a previous answer as the new quick result.
                             if quick {
                                 self.switch(View::Answer);
@@ -4755,7 +4928,7 @@ impl App {
                     return Ok(());
                 }
                 let b = self.bridge.clone();
-                thread::spawn(move || b.send(Worker::Done(id, native::script(&s, &p, &v, &stop))));
+                thread::spawn(move || b.send(Worker::Done(id, native::script(&s, &p, &v, &stop), false)));
             }
             Run::ExternalWindow { plugin, root, path, args } => {
                 let program = native::plugin_window_program(&root, &path)?;
@@ -4830,6 +5003,7 @@ impl App {
                     b.send(Worker::Done(
                         id,
                         native::execute(&p, &args, None, Some(payload), &secret_vars, &stop),
+                        false,
                     ))
                 });
             }
@@ -4924,7 +5098,7 @@ impl App {
                         _ => {}
                     }
                 }
-                Worker::Done(id, v) => {
+                Worker::Done(id, v, complete_answer) => {
                     if self.busy.as_ref().is_none_or(|j| j.id != id) {
                         continue;
                     }
@@ -4970,7 +5144,8 @@ impl App {
                                 if self.view == View::Log { self.update_output(); }
                             }
                             if self.view != View::Translation { self.status("完成。"); }
-                            self.complete_registered_use(j.launcher_use, !j.cancel.load(Ordering::Relaxed));
+                            self.complete_registered_use(j.launcher_use, !j.cancel.load(Ordering::Relaxed)
+                                && (j.kind != Job::Assistant || complete_answer));
                         }
                         Err(e) => {
                             if j.kind == Job::Assistant {
@@ -5256,7 +5431,15 @@ impl App {
             }
             Event::AppContext(_, -1) if self.ime_blocks_focus(unsafe { GetFocus() }) => {}
             Event::AppContext(window, _) if window == self.more as usize => self.launcher_menu(),
-            Event::AppContext(window, coordinates) => self.app_context(window as HWND, coordinates)?,
+            Event::AppContext(window, coordinates) => self.app_context(window as HWND, coordinates, None)?,
+            Event::HomePointerMenu { window, row, at, input, rows } => {
+                if self.action_source_is_current(Surface::Launcher)
+                    && INPUT_EPOCH.with(InputEpoch::current) == input
+                    && HOME_RESULT_ROWS.with(Cell::get) == rows
+                {
+                    self.app_context(window as HWND, 0, Some((row, at)))?;
+                }
+            }
             Event::Dpi(r) => unsafe {
                 let work = (IsZoomed(self.h) == 0)
                     .then(|| monitor_work(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST)))
@@ -5391,6 +5574,39 @@ impl App {
         }
         Ok(())
     }
+    fn note_home_keyboard_choice(&mut self, before: isize) {
+        let row = self.results.selected();
+        if row == before { return; }
+        self.home_keyboard_choice = None;
+        let Some((_, Action::Registered(hit))) = self.items.get(row as usize) else { return; };
+        let Run::Preset(preset) = &hit.run else { return; };
+        if let Some(id) = &preset.history_id {
+            self.home_keyboard_choice = Some((
+                INPUT_EPOCH.with(InputEpoch::current), HOME_RESULT_ROWS.with(Cell::get), row, id.clone(),
+            ));
+        }
+    }
+
+    fn needs_explicit_preset_choice(&self) -> bool {
+        let row = self.results.selected();
+        let Some((_, Action::Registered(hit))) = self.items.get(row as usize) else { return false; };
+        let Run::Preset(preset) = &hit.run else { return false; };
+        let Some(id) = preset.history_id.as_deref() else { return false; };
+        if preset.web_url.is_some() || hit.input.trim().is_empty() || !self.preset_history_eligible(id)
+            || self.app_history.order().action((launcher_history::PRESET_HISTORY, id)).is_none()
+        {
+            return false;
+        }
+        let query = get(self.search);
+        let (query, _) = plugins::launcher_text_query(&query);
+        let (head, _) = core::split_command(query);
+        let chosen = self.home_keyboard_choice.as_ref().is_some_and(|(input, rows, chosen, choice_id)| {
+            *input == INPUT_EPOCH.with(InputEpoch::current) && *rows == HOME_RESULT_ROWS.with(Cell::get)
+                && *chosen == row && choice_id == id
+        });
+        !head.eq_ignore_ascii_case(&preset.keyword) && !chosen
+    }
+
     fn shortcut(&mut self, m: &MSG) -> bool {
         self.shortcut_after_ime(m, true)
     }
@@ -5503,7 +5719,7 @@ impl App {
                     view_tag: self.view as u8,
                 });
                 if m.lParam & (1 << 30) == 0 {
-                    if let Err(e) = self.app_context(self.active_results(), -1) {
+                    if let Err(e) = self.app_context(self.active_results(), -1, None) {
                         self.status(&e);
                     }
                 }
@@ -5521,8 +5737,10 @@ impl App {
             if page && plain && self.view == View::Home && !self.items.is_empty()
                 && (f == self.search || f == self.results.hwnd())
             {
+                let before = self.results.selected();
                 if self.results.move_page(key == VK_NEXT) {
                     self.request_visible_icons();
+                    self.note_home_keyboard_choice(before);
                 }
                 self.grouped_arrow_navigation = grouped && f == self.search;
                 return true;
@@ -5536,9 +5754,11 @@ impl App {
                     (&mut end as *mut u32) as isize);
                 // At a collapsed caret on the right edge, Right can leave the
                 // search field logically without taking actual focus away.
+                let before = self.results.selected();
                 if start == end && end == GetWindowTextLengthW(self.search).max(0) as u32
                     && self.results.move_tile(TileDirection::Right)
                 {
+                    self.note_home_keyboard_choice(before);
                     self.grouped_arrow_navigation = true;
                     self.request_visible_icons();
                     return true;
@@ -5552,8 +5772,10 @@ impl App {
                 // IME, or text shortcuts work without an extra click or Tab.
                 self.grouped_arrow_navigation = f == self.search;
                 if let Some(direction) = direction {
+                    let before = self.results.selected();
                     if self.results.move_tile(direction) {
                         self.request_visible_icons();
+                        self.note_home_keyboard_choice(before);
                     }
                 }
                 return true;
@@ -5562,8 +5784,9 @@ impl App {
                 && vertical && !self.items.is_empty()
             {
                 let step = if key == VK_DOWN { 1 } else { -1 };
-                let i = self.selected_row() + step;
-                self.select_row(i.clamp(0, self.items.len() as isize - 1) as usize);
+                let before = self.selected_row();
+                self.select_row((before + step).clamp(0, self.items.len() as isize - 1) as usize);
+                if plain_arrow { self.note_home_keyboard_choice(before); }
                 return true;
             }
             if key == VK_RETURN
@@ -5576,6 +5799,10 @@ impl App {
             {
                 // A held key must not reopen a quick result or launch another action.
                 if m.lParam & (1 << 30) == 0 {
+                    if self.view == View::Home && f == self.search && self.needs_explicit_preset_choice() {
+                        self.status("按 Tab 移到结果，再按 Enter。也可点击或输入预设关键字。");
+                        return true;
+                    }
                     if let Err(e) = self.activate() {
                         self.status(&e);
                     }
@@ -5825,8 +6052,13 @@ impl App {
         let root = std::env::temp_dir().join(format!("QingDock-QuickAnswer-{}", std::process::id()));
         if std::fs::create_dir(&root).is_err() { return false; }
         let config = std::mem::replace(&mut self.config, root.join("config.json"));
-        let ok = self.exercise_quick_answer(Surface::Launcher, &root)
-            && self.exercise_quick_answer(Surface::Selection, &root);
+        let history = self.app_history.clone();
+        let ok = [Surface::Launcher, Surface::Selection].into_iter().all(|surface| {
+            self.app_history = history.clone();
+            self.exercise_quick_answer(surface, &root)
+        });
+        self.app_history = history;
+        self.launcher_history_dirty = true;
         self.config = config;
         let _ = std::fs::remove_dir_all(root);
         ok
@@ -5850,6 +6082,8 @@ impl App {
             .find(|p| p.keyword == "rw")
             .cloned()
             .unwrap();
+        let history_id = "e".repeat(32);
+        preset.history_id = Some(history_id.clone());
         preset.provider = Some(provider.id.clone());
         preset.quick_reply = true;
         self.settings.providers.retain(|p| p.id != provider.id);
@@ -5886,20 +6120,21 @@ impl App {
         self.bridge
             .send(Worker::Chunk(legacy_id, "陈旧译文".into()));
         self.bridge
-            .send(Worker::Done(legacy_id, Ok("过时工作".into())));
+            .send(Worker::Done(legacy_id, Ok("过时工作".into()), false));
         let started = self.exercise_key(VK_RETURN, target, false);
         let cancelled = legacy_stop.load(Ordering::Relaxed);
         let quick = self.view == View::Quick;
         let first_done = started && cancelled && quick && self.pump_test_reply();
+        let credited = self.app_history.order().action((launcher_history::PRESET_HISTORY, &history_id)) == Some(0);
         let reply = first_done && self.conv.last == answer;
         let quick_text = reply && get(self.text) == lines(&answer);
         let complete_copy = self.quick_copy_text(true) == Ok(answer.as_str())
             && get(self.buttons[1]) == "复制全文" && get(self.buttons[4]) == "复制并收起"
             && unsafe { IsWindowVisible(self.buttons[4]) != 0 };
         Self::record_smoke(format_args!(
-            "AI fixture first: surface={surface:?} key={started} stale_cancelled={cancelled} quick={quick} completed={first_done} reply={reply} displayed={quick_text}"
+            "AI fixture first: surface={surface:?} key={started} stale_cancelled={cancelled} quick={quick} completed={first_done} reply={reply} displayed={quick_text} preset_mru={credited}"
         ));
-        if !quick_text || !complete_copy {
+        if !quick_text || !complete_copy || !credited {
             let client = smoke::client_trace(&get(self.status));
             let server = worker.finish(false);
             Self::record_smoke(format_args!("AI fixture first diagnostics: client={}/{:?} server={}/{}/{:?}",
@@ -5944,6 +6179,8 @@ impl App {
             "AI fixture expanded: surface={surface:?} clipboard={clipboard_copy:?} tail={tail} reading={reading} repeat_ignored={repeated} opened={opened} same_position={same_position} full={full}"
         ));
         if !(clipboard_copy.unwrap_or(true) && tail && reading && same_position && full) { return false; }
+        self.app_history.complete_action(Some((String::new(), plugins::SYSTEM_RESOURCE.into())), true);
+        let history_before_followup = self.app_history.json();
         set(self.edit, smoke::CONTINUED);
         let sent = self.send_ai();
         let follow_up = sent.is_ok();
@@ -5957,14 +6194,81 @@ impl App {
             "AI fixture follow-up: sent={follow_up} completed={finished} reply={continued} fixture_history={verified_history} client={}/{:?} server={}/{}/{:?} visible_bytes={}",
             client.stage, client.os_error, server.stage, server.state, server.os_error, self.conv.last.len()
         ));
-        continued && verified_history
+        let no_followup_credit = self.app_history.json() == history_before_followup;
+        let keyboard_choice = surface != Surface::Launcher
+            || (continued && verified_history && self.exercise_preset_history_tab(root, &history_id));
+        Self::record_smoke(format_args!("AI preset history: surface={surface:?} first={credited} followup_unchanged={no_followup_credit} keyboard_choice={keyboard_choice}"));
+        continued && verified_history && no_followup_credit && keyboard_choice
+    }
+    fn exercise_preset_history_tab(&mut self, root: &Path, history_id: &str) -> bool {
+        use windows_sys::Win32::UI::{
+            Controls::{LV_VIEW_DETAILS, LV_VIEW_ICON, LV_VIEW_TILE},
+            Input::KeyboardAndMouse::VK_TAB,
+        };
+        const QUERY: &str = "QingDockPresetMruFixture";
+        let Some(preset) = self.conv.preset.clone() else { return false; };
+        let Ok((blocker, _)) = self.begin(Job::Script, String::new(), None) else { return false; };
+        // Keep a worker-less job pending so Enter can reach the actual preset
+        // branch without issuing a third request or looking up credentials.
+        let presets = std::mem::replace(&mut self.settings.presets, vec![preset]);
+        let registry = std::mem::replace(&mut self.registry, Registry::load(&self.settings, root, root));
+        let layout = self.settings.result_layout;
+        self.switch(View::Home);
+        self.reveal();
+        let key = |app: &mut Self, key: u16| {
+            app.dispatch_native_message(&MSG {
+                hwnd: unsafe { GetFocus() }, message: WM_KEYDOWN, wParam: key as usize,
+                ..unsafe { std::mem::zeroed() }
+            });
+        };
+        let ok = [ResultLayout::List, ResultLayout::Grouped].map(|layout| {
+            self.settings.result_layout = layout;
+            set(self.search, QUERY);
+            self.render();
+            self.focus();
+            send(self.search, EM_SETSEL, 2, 6);
+            let exact = |app: &Self| app.selected_row() == 0
+                && matches!(app.items.as_slice(), [(_, Action::Registered(hit))]
+                    if launcher_history::registered_key(hit) == Some((launcher_history::PRESET_HISTORY, history_id)));
+            let guarded = |app: &Self| app.next == blocker && app.busy.as_ref().is_some_and(|job| job.id == blocker);
+            let native = self.results.native_view();
+            let native_ok = match layout {
+                ResultLayout::List => native == LV_VIEW_DETAILS as isize,
+                ResultLayout::Grouped => native == LV_VIEW_TILE as isize || native == LV_VIEW_ICON as isize,
+            };
+            if !exact(self) || !guarded(self) || !native_ok || self.results.mode() != layout
+                || unsafe { GetFocus() != self.search }
+            {
+                Self::record_smoke(format_args!("AI preset keyboard: layout={layout:?} setup=false native_view={native} rows={}", self.items.len()));
+                return false;
+            }
+            key(self, VK_RETURN);
+            let implicit_blocked = self.view == View::Home && guarded(self)
+                && get(self.status).contains("按 Tab");
+            for _ in 0..8 {
+                if unsafe { GetFocus() } == self.results.hwnd() { break; }
+                key(self, VK_TAB);
+            }
+            let tab_to_result = unsafe { GetFocus() } == self.results.hwnd() && exact(self);
+            let draft_kept = get(self.search) == QUERY && self.search_selection() == (2, 6);
+            if tab_to_result && guarded(self) { key(self, VK_RETURN); }
+            let dispatch_checked = self.view == View::Home && guarded(self)
+                && get(self.status).contains("已有操作在运行");
+            Self::record_smoke(format_args!("AI preset keyboard: layout={layout:?} implicit_blocked={implicit_blocked} tab_to_result={tab_to_result} draft_kept={draft_kept} dispatch_checked={dispatch_checked}"));
+            implicit_blocked && tab_to_result && draft_kept && dispatch_checked
+        }).into_iter().all(|passed| passed);
+        self.busy = None;
+        self.settings.result_layout = layout;
+        self.settings.presets = presets;
+        self.registry = registry;
+        self.switch(View::Answer);
+        ok
     }
     fn exercise_failed_ai_navigation(&mut self) -> bool {
         let Some(preset) = self.conv.preset.clone() else { return false; };
         self.conv.clear_for(preset);
         let prompt = "合成测试提问";
         let partial = "已收到的部分正文";
-        let fail = "合成中断";
         let prior_question = "上一次已完成的提问";
         let prior_answer = "上一次已完成的回答";
         self.conv.received(prior_question.into(), prior_answer.into());
@@ -5972,6 +6276,10 @@ impl App {
         self.conv.last = prior_answer.into();
         self.switch(View::Quick);
         let Ok((quick_id, stop)) = self.begin(Job::Assistant, prompt.into(), None) else { return false; };
+        let history_before_cancel = self.app_history.json();
+        let Some(credit) = self.conv.preset.as_ref().and_then(|p| p.history_id.clone()) else { return false; };
+        let credit = (launcher_history::PRESET_HISTORY.into(), credit);
+        self.busy.as_mut().unwrap().launcher_use = Some(credit.clone());
         self.conv.begin_answer();
         self.refresh_output(true);
         let hwnd = self.h;
@@ -5984,12 +6292,13 @@ impl App {
             && unsafe { IsWindowVisible(self.buttons[4]) == 0 };
         // Queue a successful receipt, then deliver the user's cancel command
         // before delivering the worker wake to the actual message dispatcher.
-        if self.bridge.tx.send(Worker::Done(quick_id, Ok(partial.into()))).is_err() { return false; }
+        if self.bridge.tx.send(Worker::Done(quick_id, Ok(partial.into()), true)).is_err() { return false; }
         send(self.buttons[3], BM_CLICK, 0, 0);
         self.dispatch_native_message(&wake(WM_NULL));
         let cancel_seen = stop.load(Ordering::Relaxed) && get(self.status).contains("正在取消");
         self.dispatch_native_message(&wake(WORK_MSG));
-        let cancelled = cancel_seen && self.conv.incomplete() && get(self.status).contains("已取消");
+        let cancelled = cancel_seen && self.conv.incomplete() && get(self.status).contains("已取消")
+            && self.app_history.json() == history_before_cancel;
         let partial_copy = get(self.buttons[1]) == "复制已收到内容"
             && self.quick_copy_text(false) == Ok(partial)
             && self.event(Event::Command(SESSION, 0)).is_err()
@@ -6029,9 +6338,15 @@ impl App {
         self.conv.draft.clear();
         set(self.edit, "");
         self.switch(View::Home);
-        self.bridge.send(Worker::Done(hidden_id, Err(network::http_failure(429, Some(17)))));
+        self.busy.as_mut().unwrap().launcher_use = Some(credit.clone());
+        self.bridge.send(Worker::Done(quick_id, Ok("旧回执".into()), true));
         self.workers();
-        let visible_quota = get(self.status).contains("用量限制") && self.busy.is_none();
+        let late_ignored = self.busy.as_ref().is_some_and(|job| job.id == hidden_id)
+            && self.app_history.json() == history_before_cancel;
+        self.bridge.send(Worker::Done(hidden_id, Err(network::http_failure(429, Some(17))), false));
+        self.workers();
+        let visible_quota = get(self.status).contains("用量限制") && self.busy.is_none()
+            && self.app_history.json() == history_before_cancel;
         self.switch(View::Answer);
         let hidden_restored = visible_quota && get(self.edit) == "切页前发送的原文" && self.conv.last.is_empty()
             && get(self.text).contains("本次未生成正文") && get(self.status).contains("用量限制")
@@ -6047,13 +6362,19 @@ impl App {
         self.conv.begin_answer();
         self.conv.draft.clear();
         set(self.edit, "更新的草稿");
-        self.bridge.send(Worker::Done(draft_id, Err(fail.into())));
+        self.busy.as_mut().unwrap().launcher_use = Some(credit);
+        let wire = br#"{"choices":[{"message":{"content":"partial"},"finish_reason":"length"}]}"#;
+        let result = core::decode_reply_with_completion(&wire[..], false, |_| Ok(())).map(|reply| reply.text);
+        self.bridge.send(Worker::Done(draft_id, result, false));
         self.workers();
         let newer_kept = get(self.edit) == "更新的草稿" && self.conv.draft == "更新的草稿";
+        let truncated_uncredited = self.conv.incomplete() && get(self.status).contains("输出上限")
+            && self.app_history.json() == history_before_cancel;
+        Self::record_smoke(format_args!("AI preset rejected receipts: late_ignored={late_ignored} failed_uncredited={visible_quota} truncated_uncredited={truncated_uncredited}"));
         Self::record_smoke(format_args!("AI recovery: queued_success_cancelled={cancelled} partial_visible={partial_visible} clipboard={clipboard_copy:?} reopened_reason={reopened_reason} manual_retry={manual} history={history} hidden_restored={hidden_restored} newer_draft_kept={newer_kept}"));
         Self::record_smoke(format_args!("quick copy: generating_blocked={generating} partial_safe={partial_copy} empty_blocked={no_copy}"));
         cancelled && partial_visible && reopened_reason && manual && history
-            && hidden_restored && newer_kept && generating && partial_copy && no_copy
+            && late_ignored && truncated_uncredited && hidden_restored && newer_kept && generating && partial_copy && no_copy
             && clipboard_copy.unwrap_or(true)
     }
     fn exercise_config_conflict(&mut self) -> bool {
@@ -6260,6 +6581,7 @@ impl App {
         let settings = std::mem::take(&mut self.settings);
         let registry = std::mem::take(&mut self.registry);
         let history = std::mem::take(&mut self.app_history);
+        let conversation = std::mem::take(&mut self.conv);
         let apps = std::mem::take(&mut self.apps);
         let hotkeys = std::mem::take(&mut self.hotkeys);
         let fixture_app = root.join("fresh.lnk");
@@ -6273,7 +6595,9 @@ impl App {
             const KEEP: &str = "22222222222222222222222222222222";
             let initial = r#"{
                 "LauncherHotkey":"Ctrl+Alt+Shift+F20","SelectionHotkey":"Ctrl+Alt+Shift+F21",
-                "MouseSideButton":"Off","AutoTranslate":false,"Presets":[],
+                "MouseSideButton":"Off","AutoTranslate":false,
+                "Providers":[{"Id":"local","Url":"http://127.0.0.1:1/v1/chat/completions","Model":"fixture"}],
+                "Presets":[{"Name":"Legacy fixture preset","Keyword":"legacy-ai","Provider":"local"}],
                 "Shortcuts":[
                     {"Name":"Synthetic","Keyword":"fresh-old","Path":"fixture.exe"},
                     {"Name":"Duplicate A","Keyword":"dup-a","Path":"fixture.exe","HistoryId":"11111111111111111111111111111111"},
@@ -6353,9 +6677,39 @@ impl App {
                 }
             };
             let receipt = |app: &mut App, id, result: Res<String>| -> Option<()> {
-                app.bridge.tx.send(Worker::Done(id, result)).ok()?;
+                app.bridge.tx.send(Worker::Done(id, result, false)).ok()?;
                 dispatch(app, WORK_MSG, 0, app.h);
                 Some(())
+            };
+            let preset_receipt = |app: &mut App| -> Option<Option<RegisteredId>> {
+                edit(app, "legacy-ai fixture input");
+                let row = app.items.iter().position(|(_, action)|
+                    matches!(action, Action::Registered(hit)
+                        if hit.id == "qingdock.anywhere/legacy-ai" && hit.input == "fixture input"
+                            && matches!(&hit.run, Run::Preset(preset) if preset.web_url.is_none())))?;
+                let (_, Action::Registered(hit)) = &app.items[row] else { return None; };
+                let credit = app.registered_launcher_use(hit);
+                let input = hit.input.clone();
+                app.select_row(row);
+                // Enter reaches the real API preset branch; a worker-less job
+                // blocks transport. Deliver a completed reply for that job.
+                let (id, _) = app.begin(Job::Assistant, input, None).ok()?;
+                dispatch(app, WM_KEYDOWN, VK_RETURN as usize, app.search);
+                if app.next != id || app.view != View::Home
+                    || !get(app.status).contains("已有操作在运行") { return None; }
+                let job = app.busy.as_mut().filter(|job| job.id == id)?;
+                job.launcher_use = credit.clone();
+                let previous = app.conv.request("fixture follow-up").len();
+                let wire = br#"{"choices":[{"message":{"content":"fixture answer"},"finish_reason":"stop"}]}"#;
+                let answer = core::decode_reply_with_completion(&wire[..], false, |_| Ok(())).ok()?;
+                if !answer.complete_for_history { return None; }
+                app.bridge.tx.send(Worker::Done(id, Ok(answer.text), answer.complete_for_history)).ok()?;
+                dispatch(app, WORK_MSG, 0, app.h);
+                let transcript = app.conv.request("fixture follow-up");
+                let completed = transcript.len() == previous + 2
+                    && transcript.iter().rev().nth(1).is_some_and(|turn|
+                        turn.role == "assistant" && turn.content == "fixture answer");
+                (app.busy.is_none() && completed).then_some(credit)
             };
             reload(self)?;
             edit(self, "fresh-old");
@@ -6366,9 +6720,24 @@ impl App {
             stage = "cancel confirmation";
             let canceled = start(self, "fresh-old", false, IDCANCEL)?.is_none();
 
+            stage = "legacy API preset";
+            let before_save = self.app_history.json().ok()?;
+            let legacy_uncredited = preset_receipt(self)?.is_none()
+                && self.settings.presets[0].history_id.is_none()
+                && self.app_history.json().ok()? == before_save
+                && std::fs::read_to_string(&self.config).ok()? == initial;
+
             stage = "save and reload first identity";
             save(self, 0, "fresh-command")?;
             reload(self)?;
+            let first_preset = self.settings.presets[0].history_id.clone()?;
+            let preset_key = (launcher_history::PRESET_HISTORY, first_preset.as_str());
+            let save_only = core::valid_shortcut_history_id(&first_preset)
+                && self.app_history.json().ok()? == before_save
+                && self.app_history.order().action(preset_key).is_none();
+            stage = "first completed API preset reply after save";
+            let credited_preset = preset_receipt(self)?.as_ref().map(|(plugin, id)| (plugin.as_str(), id.as_str()))
+                == Some(preset_key) && self.app_history.order().action(preset_key) == Some(0);
             let first = self.settings.shortcuts[0].history_id.clone()?;
             let counts = self.settings.shortcut_history_id_counts();
             let repaired = counts.len() == 5 && counts.get(KEEP) == Some(&1) && !counts.contains_key(DUP);
@@ -6409,6 +6778,15 @@ impl App {
                     && self.app_history.json().ok()? == before
                     && !root.join("app-history.json").exists();
             }
+
+            stage = "reopen preset config and history";
+            let saved_history = self.app_history.json().ok()?;
+            native::save_json(&root, "app-history.json", &saved_history).ok()?;
+            self.app_history = AppHistory::read(std::fs::File::open(root.join("app-history.json")).ok()?)?;
+            reload(self)?;
+            let preset_reopened = self.settings.presets[0].history_id.as_deref() == Some(preset_key.1)
+                && self.app_history.order().action(preset_key) == Some(0)
+                && self.app_history.json().ok()? == saved_history;
 
             stage = "disable and re-enable";
             let disabled = start(self, "fresh-command", false, IDOK)??;
@@ -6451,8 +6829,16 @@ impl App {
             replacement.history_id = None;
             self.settings.shortcuts.insert(1, replacement);
             self.refresh_registry();
+            let mut replacement_preset = self.settings.presets.remove(0);
+            replacement_preset.history_id = None; // Same fields, as a newly created row.
+            self.settings.presets.push(replacement_preset);
             stage = "save replacement and apply late receipt";
             save(self, 1, "fresh-renamed")?;
+            reload(self)?;
+            let second_preset = self.settings.presets[0].history_id.as_deref()?;
+            let preset_isolated = second_preset != first_preset.as_str()
+                && self.app_history.order().action(preset_key).is_some()
+                && self.app_history.order().action((launcher_history::PRESET_HISTORY, second_preset)).is_none();
             let second = self.settings.shortcuts[1].history_id.clone()?;
             self.app_history.touch(&fixture_app);
             let before_late = self.app_history.json().ok()?;
@@ -6463,8 +6849,12 @@ impl App {
             Self::record_smoke(format_args!(
                 "shortcut history: untouched={untouched} consent_canceled={canceled} repaired={repaired} wrong_id={wrong_id} failed={failed} canceled_job={stopped} interrupted_output={interrupted_output} disable_reenable={disabled} duplicate_restore={duplicated} panel_success_rename_reorder={renamed} layouts={layouts} recreated={no_carry}"
             ));
+            Self::record_smoke(format_args!(
+                "legacy API preset history: legacy_uncredited={legacy_uncredited} save_only={save_only} credited_reply={credited_preset} reopened={preset_reopened} recreated={preset_isolated}"
+            ));
             Some(untouched && canceled && repaired && wrong_id && failed && stopped && interrupted_output && disabled
-                && duplicated && renamed && layouts && no_carry)
+                && duplicated && renamed && layouts && no_carry
+                && legacy_uncredited && save_only && credited_preset && preset_reopened && preset_isolated)
         })();
         if result.is_none() {
             Self::record_smoke(format_args!("shortcut history: fixture stopped at {stage}"));
@@ -6480,6 +6870,7 @@ impl App {
         self.settings = settings;
         self.registry = registry;
         self.app_history = history;
+        self.conv = conversation;
         self.apps = apps;
         set(self.search, "");
         self.switch(View::Home);
@@ -6562,7 +6953,7 @@ impl App {
                         ..unsafe { std::mem::zeroed() }
                     });
                 }
-                app.bridge.tx.send(Worker::Done(id, result)).ok()?;
+                app.bridge.tx.send(Worker::Done(id, result, false)).ok()?;
                 app.dispatch_native_message(&MSG {
                     hwnd: app.h, message: WORK_MSG, ..unsafe { std::mem::zeroed() }
                 });
@@ -6575,6 +6966,8 @@ impl App {
             ));
             Some(blank && filtered && builtin && ordered && no_match && failure && cancellation)
         })().unwrap_or(false);
+        let cross_kind = self.exercise_v1_launcher_recency(&root);
+        if cross_kind.is_none() { Self::record_smoke(format_args!("launcher recency v1 matrix: setup_or_receipt_failed")); }
 
         self.apps = old_apps;
         self.registry = old_registry;
@@ -6583,7 +6976,137 @@ impl App {
         set(self.search, &old_search);
         self.switch(View::Home);
         let _ = std::fs::remove_dir_all(root);
-        observed
+        observed && cross_kind == Some(true)
+    }
+
+    fn exercise_v1_launcher_recency(&mut self, root: &Path) -> Option<bool> {
+        if !self.test || self.busy.is_some() { return None; }
+        const QUERY: &str = "mrureceiptcase";
+        const OTHER: &str = "otherreceiptcase";
+        const PLUGIN: &str = "example.recency-matrix";
+        const USED: &str = "example.recency-matrix/used";
+        const SIBLING: &str = "example.recency-matrix/sibling";
+        const UNUSED: &str = "example.recency-matrix/unused";
+        const CONTROL: &str = "example.recency-matrix/control";
+        const SHORTCUT: &str = "qingdock.shortcuts/mrushortcut";
+        const PRESET: &str = "qingdock.anywhere/mrupreset";
+        const APP: &str = "@app";
+        let folder = root.join("plugins/recency-matrix");
+        std::fs::create_dir_all(&folder).ok()?;
+        let action = |id, query| serde_json::json!({
+            "Id":id, "Title":"Synthetic v1 candidate", "Surfaces":["Launcher"],
+            "Match":[{"Kind":"Regex", "Value":format!("^{query}$")}],
+            "Run":{"Kind":"Process", "Path":"not-executed.exe"}
+        });
+        let manifest = serde_json::json!({
+            "ApiVersion":1, "Id":PLUGIN, "Name":"Recency matrix", "Version":"1",
+            "Actions":[action("sibling", QUERY), action("used", QUERY),
+                       action("unused", QUERY), action("control", OTHER)]
+        });
+        std::fs::write(folder.join("plugin.json"), manifest.to_string()).ok()?;
+        native::save_plugin_state(root, &serde_json::json!({(PLUGIN): true}).to_string()).ok()?;
+        let fixture = Settings::parse(r#"{
+            "Presets":[{"Name":"Fixture preset","Keyword":"mrupreset","Provider":"local",
+                       "HistoryId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],
+            "Shortcuts":[{"Name":"Fixture shortcut","Keyword":"mrushortcut","Path":"not-executed.cmd",
+                          "HistoryId":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                          "Match":[{"Kind":"Regex","Value":"^mrureceiptcase$"}]}]
+        }"#).ok()?;
+        // The caller restores the original app index, registry, and history.
+        let settings = std::mem::replace(&mut self.settings, fixture);
+        let conversation = std::mem::take(&mut self.conv);
+        let path = root.join("ranked-app.lnk");
+        self.apps = vec![IndexedApp {
+            label: QUERY.into(), path: path.clone(), search: SearchKey::new(QUERY),
+        }];
+        self.app_history = AppHistory::default();
+        self.registry = Registry::load(&self.settings, root, root);
+        let result = (|| -> Option<bool> {
+            let dispatch = |app: &mut App, message| app.dispatch_native_message(&MSG {
+                hwnd: app.h, message, ..unsafe { std::mem::zeroed() }
+            });
+            let rows = |app: &mut App, query| -> Option<Vec<String>> {
+                set(app.search, query);
+                dispatch(app, WM_NULL);
+                app.items.iter().map(|(_, item)| match item {
+                    Action::App(item_path) if item_path == &path => Some(APP.into()),
+                    Action::Registered(hit) => Some(hit.id.clone()),
+                    _ => None,
+                }).collect()
+            };
+            // Bind each synthetic receipt to a real search candidate and use
+            // the production worker dispatcher. Do not start any executables.
+            let receipt = |app: &mut App, row: &str, success: bool| -> Option<()> {
+                let (_, Action::Registered(hit)) = app.items.iter().find(|(_, item)|
+                    matches!(item, Action::Registered(hit) if hit.id == row))? else { return None; };
+                let assistant = matches!(&hit.run, Run::Preset(_));
+                let credit = if matches!(&hit.run, Run::Shortcut(_)) {
+                    let (plugin, id) = launcher_history::registered_key(hit)?;
+                    app.registry.shortcut_history_eligible(id).then(|| (plugin.into(), id.into()))?
+                } else {
+                    app.registered_launcher_use(hit)?
+                };
+                let id = if assistant {
+                    let (id, _) = app.begin(Job::Assistant, hit.input.clone(), None).ok()?;
+                    app.busy.as_mut()?.launcher_use = Some(credit);
+                    id
+                } else {
+                    app.begin_registered_process(String::new(), Some(credit)).ok()?.0
+                };
+                let reply = if success { Ok("synthetic receipt".into()) } else { Err("synthetic failure".into()) };
+                app.bridge.tx.send(Worker::Done(id, reply, assistant && success)).ok()?;
+                dispatch(app, WORK_MSG);
+                app.busy.is_none().then_some(())
+            };
+
+            self.switch(View::Home);
+            let before = self.app_history.json().ok()?;
+            let next = self.next;
+            let baseline = rows(self, QUERY)?;
+            let discovered = baseline.len() == 6
+                && [USED, SIBLING, UNUSED, SHORTCUT, PRESET, APP].into_iter()
+                    .all(|id| baseline.iter().any(|row| row == id))
+                && baseline.iter().position(|row| row == SIBLING) < baseline.iter().position(|row| row == USED);
+            let search_only = self.next == next && self.busy.is_none() && self.app_history.json().ok()? == before;
+            let untouched = baseline.iter().map(String::as_str)
+                .filter(|id| matches!(*id, SIBLING | UNUSED)).collect::<Vec<_>>();
+
+            receipt(self, USED, true)?;
+            self.app_history.touch(&path); // Simulated successful OS launch receipt.
+            receipt(self, SHORTCUT, true)?;
+            receipt(self, PRESET, true)?;
+            let before_failure = self.app_history.json().ok()?;
+            receipt(self, SIBLING, false)?;
+            let failed_unchanged = self.app_history.json().ok()? == before_failure;
+            rows(self, OTHER)?;
+            receipt(self, CONTROL, true)?;
+            let saved = self.app_history.json().ok()?;
+            let ranked = rows(self, QUERY)?;
+            let expected: Vec<_> = [PRESET, SHORTCUT, APP, USED].into_iter().chain(untouched).collect();
+            let actual_order = ranked == expected && self.app_history.order().action((PLUGIN, "control")) == Some(0)
+                && self.app_history.order().action((PLUGIN, "used")) == Some(4)
+                && self.app_history.order().action((PLUGIN, "sibling")).is_none()
+                && self.app_history.order().action((PLUGIN, "unused")).is_none();
+
+            native::save_json(root, "app-history.json", &saved).ok()?;
+            self.app_history = AppHistory::read(std::fs::File::open(root.join("app-history.json")).ok()?)?;
+            rows(self, OTHER)?;
+            let reloaded = rows(self, QUERY)? == expected && self.app_history.json().ok()? == saved;
+
+            native::save_plugin_state(root, "{}").ok()?;
+            self.registry = Registry::load(&self.settings, root, root);
+            rows(self, OTHER)?;
+            let disabled = !self.registry.enabled(PLUGIN) && rows(self, QUERY)? == [PRESET, SHORTCUT, APP]
+                && self.app_history.json().ok()? == saved;
+            Self::record_smoke(format_args!(
+                "launcher recency v1 matrix: synthetic_receipts=true discovered={discovered} search_only={search_only} actual_order={actual_order} failed_unchanged={failed_unchanged} reloaded={reloaded} disabled={disabled}"
+            ));
+            Some(discovered && search_only && actual_order && failed_unchanged && reloaded && disabled)
+        })();
+        self.busy = None;
+        self.settings = settings;
+        self.conv = conversation;
+        result
     }
 
     fn exercise_settings_theme_broadcast(&mut self) -> bool {
@@ -8039,23 +8562,57 @@ impl App {
         self.switch(View::Home);
         self.reveal();
         if self.graphical_settings().is_err() { return false; }
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_TAB;
+        let key = |app: &mut Self, target, key: u16| {
+            app.dispatch_native_message(&MSG { hwnd: target, message: WM_KEYDOWN,
+                wParam: key as usize, ..unsafe { std::mem::zeroed() } });
+        };
+        let wake = |app: &mut Self| {
+            app.dispatch_native_message(&MSG { hwnd: app.h, message: WM_NULL,
+                ..unsafe { std::mem::zeroed() } });
+        };
+        let saved = self.settings.result_layout;
+        let draft = if saved == ResultLayout::List { ResultLayout::Grouped } else { ResultLayout::List };
         let prior = self.settings_panel.as_ref().map(|p| p.hwnd());
-        if self.event(Event::Command(NAV_PLUGINS, 0)).is_err() { return false; }
+        let staged = self.settings_panel.as_ref().is_some_and(|p| p.select_appearance_category_fixture());
+        wake(self);
+        let controls = self.settings_panel.as_ref().filter(|_| staged)
+            .and_then(|p| p.stage_plugin_navigation_fixture(draft));
+        let mut tab_to_plugins = false;
+        if let Some((category, button)) = controls {
+            key(self, category, VK_TAB);
+            tab_to_plugins = unsafe { GetFocus() == button && IsWindowVisible(button) != 0 }
+                && get(button) == "插件管理";
+            if tab_to_plugins { key(self, button, VK_RETURN); }
+        }
+        let opened = self.view == View::Plugins && unsafe { GetFocus() == self.list };
+        if opened { key(self, self.list, VK_TAB); }
+        let details_focus = opened && unsafe { GetFocus() == self.text }
+            && unsafe { GetWindowLongW(self.text, GWL_STYLE) as u32 } & ES_READONLY as u32 != 0;
         let text = get(self.text);
         let lists_actions = self.view == View::Plugins && text.contains("触发条件")
-            && text.contains("键盘搜索") && text.contains("超级面板");
-        if let Some(path) = std::env::var_os("QINGDOCK_CI_CAPTURE") {
+            && text.contains("主页：不提供") && text.contains("超级面板：选中文字")
+            && text.contains("主页：关键字 rw");
+        if let Some(path) = std::env::var_os("QINGDOCK_CI_CAPTURE").filter(|_| opened) {
             let dest = std::path::Path::new(&path).with_file_name("QingDock-plugins-fixture.bmp");
             let _ = launcher_theme::capture_fixture(self.h, &dest);
         }
         let button = get(self.buttons[2]) == "刷新插件" && unsafe { IsWindowVisible(self.buttons[2]) != 0 };
-        let rescan = button && self.exercise_plugin_rescan();
-        let returns = self.event(Event::Command(NAV_HOME, 0)).is_ok()
-            && self.view == View::Settings && self.settings_panel.as_ref().map(|p| p.hwnd()) == prior;
+        let rescan = opened && button && self.exercise_plugin_rescan();
+        if opened {
+            send(self.nav[0], BM_CLICK, 0, 0);
+            wake(self);
+        }
+        let returns = self.view == View::Settings && self.settings_panel.as_ref().map(|p| p.hwnd()) == prior;
+        let draft_kept = returns && self.settings.result_layout == saved
+            && self.settings_panel.as_ref().is_some_and(|p| p.plugin_navigation_draft(draft));
+        let focus_restored = returns && controls.is_some_and(|(_, button)| unsafe { GetFocus() == button });
         self.settings_panel = None;
         self.switch(View::Home);
-        Self::record_smoke(format_args!("plugin catalog: triggers={lists_actions}, rescan={rescan}, return_settings={returns}"));
-        lists_actions && rescan && returns
+        Self::record_smoke(format_args!(
+            "plugin catalog: tab_to_plugins={tab_to_plugins}, opened={opened}, details_focus={details_focus}, triggers={lists_actions}, rescan={rescan}, return_settings={returns}, draft_kept={draft_kept}, focus_restored={focus_restored}"
+        ));
+        tab_to_plugins && opened && details_focus && lists_actions && rescan && returns && draft_kept && focus_restored
     }
 
     fn exercise_plugin_rescan(&mut self) -> bool {
@@ -8089,10 +8646,21 @@ impl App {
             let repaired = self.registry.errors.is_empty()
                 && self.registry.packages.iter().any(|p| p.id == "example.url-inspect" && !p.enabled)
                 && !self.items.iter().any(|(_, a)| matches!(a, Action::PluginIssues));
+            let row = self.items.iter().position(|(_, action)| {
+                matches!(action, Action::PluginToggle(id) if id == "example.url-inspect")
+            })?;
+            let focus = unsafe { GetFocus() };
+            self.select_row(row);
+            self.event(Event::Command(LIST, 1)).ok()?;
+            let text = get(self.text);
+            let disabled = text.contains("已停用")
+                && text.contains("主页和超级面板均不显示此插件的动作")
+                && !text.contains("触发条件")
+                && unsafe { GetFocus() } == focus;
             let isolated = self.settings.target_language == old_lang && self.index_gen == index_gen
                 && !root.join("plugins-enabled.json").exists();
-            Self::record_smoke(format_args!("plugin rescan: selected_kept={stays} diagnostic={detail} repaired_and_disabled={repaired} settings_untouched={isolated}"));
-            Some(stays && detail && repaired && isolated)
+            Self::record_smoke(format_args!("plugin rescan: selected_kept={stays} diagnostic={detail} repaired_and_disabled={repaired} disabled_details={disabled} settings_untouched={isolated}"));
+            Some(stays && detail && repaired && disabled && isolated)
         })().unwrap_or(false);
         self.config = config;
         self.exe = exe;
@@ -8168,7 +8736,7 @@ impl App {
             self.bridge.send(Worker::Chunk(id, PARTIAL.into()));
             self.workers();
             click(self, self.buttons[3]);
-            self.bridge.send(Worker::Done(id, Err("已取消".into())));
+            self.bridge.send(Worker::Done(id, Err("已取消".into()), false));
             self.workers();
             stop.load(Ordering::Relaxed) && self.busy.is_none()
                 && self.event(Event::Command(NAV_LOG, 0)).is_ok()
@@ -8185,8 +8753,8 @@ impl App {
             if self.begin(Job::Script, String::new(), None).ok().is_none() { return false; }
             let script_id = self.next;
             self.bridge.send(Worker::Chunk(old, "过时译文".into()));
-            self.bridge.send(Worker::Done(old, Ok("过时译文".into())));
-            self.bridge.send(Worker::Done(script_id, Ok("新脚本输出".into())));
+            self.bridge.send(Worker::Done(old, Ok("过时译文".into()), false));
+            self.bridge.send(Worker::Done(script_id, Ok("新脚本输出".into()), false));
             self.workers();
             let remained = self.view == View::Translation && get(self.title) == "翻译结果"
                 && get(self.text) == PARTIAL && self.translation_output.status.contains("已取消");
@@ -8689,13 +9257,41 @@ impl App {
         self.status("无关状态更新");
         self.refresh_pick();
         let error_survives_refresh = get(self.title) == "未能读取选区"
-            && get(self.hint) == "没有可读选区"
+            && get(self.hint) == "没有可读选区，重选后呼出"
             && self.items.is_empty()
             && unsafe {
                 IsWindowVisible(self.list) == 0 && IsWindowVisible(self.buttons[1]) == 0
                     && IsWindowVisible(self.buttons[5]) == 0
             }
             && panel_geometry_ok(self);
+        self.capture_done(Err(EXPLORER_SELECTION_UNAVAILABLE.into()));
+        let min_size_reason = unsafe {
+            use windows_sys::Win32::{Foundation::SIZE, Graphics::Gdi::{
+                GetDC, GetTextExtentPoint32W, ReleaseDC, SelectObject,
+            }};
+            let mut limits: MINMAXINFO = std::mem::zeroed();
+            send(self.h, WM_GETMINMAXINFO, 0, &mut limits as *mut MINMAXINFO as isize);
+            let size = limits.ptMinTrackSize;
+            let resized = SetWindowPos(self.h, null_mut(), 0, 0, size.x, size.y,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE) != 0;
+            self.dispatch_native_message(&message);
+            let hint = get(self.hint);
+            let font = send(self.hint, WM_GETFONT, 0, 0);
+            let dc = GetDC(self.hint);
+            let fits = if !dc.is_null() {
+                let old = SelectObject(dc, font as _);
+                let mut extent: SIZE = std::mem::zeroed();
+                let utf16 = wide(&hint);
+                let measured = GetTextExtentPoint32W(dc, utf16.as_ptr(), (utf16.len() - 1) as i32, &mut extent) != 0;
+                if !old.is_null() { SelectObject(dc, old); }
+                ReleaseDC(self.hint, dc);
+                font != 0 && !old.is_null() && measured && extent.cx <= width(self.hint) && extent.cy <= height(self.hint)
+            } else { false };
+            resized && width(self.h) == size.x && height(self.h) == size.y
+                && hint == "文件选区不明，重选后呼出" && get(self.title) == "未能读取选区"
+                && IsWindowVisible(self.hint) != 0 && IsWindowVisible(self.list) == 0
+                && self.items.is_empty() && fits && panel_geometry_ok(self)
+        };
         self.capture_done(Ok(String::new()));
         let retired_input = unsafe {
             let mut saved = [0u8; 256];
@@ -8736,14 +9332,19 @@ impl App {
             && unsafe { MonitorFromWindow(self.h, MONITOR_DEFAULTTONEAREST) } == original_monitor;
         Self::record_smoke(format_args!("compact panel: selected={selected}, empty={empty}, object={object_panel}, no_match={no_match}, long_list={long_list}, long_list_last_executes={long_list_last_executes}, non_pick_style_clean={non_pick_style_clean}, empty_pin_only={empty_pin_only}, restored={restored}, original_frame={original_frame}, original_display={original_display}"));
         Self::record_smoke(format_args!(
-            "selection-only states: oversized={oversized_cjk_unavailable} nul={nul_unavailable} unavailable={error_survives_refresh} retired_input={retired_input} stale_command={stale_command_ignored}"
+            "selection-only states: oversized={oversized_cjk_unavailable} nul={nul_unavailable} unavailable={error_survives_refresh} min_size_reason={min_size_reason} retired_input={retired_input} stale_command={stale_command_ignored}"
         ));
         selected && empty && object_panel && no_match && long_list && long_list_last_executes
             && non_pick_style_clean && empty_pin_only && oversized_cjk_unavailable
-            && nul_unavailable && error_survives_refresh && retired_input && stale_command_ignored && restored && original_frame && original_display
+            && nul_unavailable && error_survives_refresh && min_size_reason && retired_input
+            && stale_command_ignored && restored && original_frame && original_display
     }
 
     fn pump_mouse_fixture(&mut self, timeout_ms: u32) -> bool {
+        self.pump_mouse_fixture_until(timeout_ms, |_, _| true)
+    }
+
+    fn pump_mouse_fixture_until(&mut self, timeout_ms: u32, mut ready: impl FnMut(&Self, &MSG) -> bool) -> bool {
         const DEADLINE: usize = 902;
         unsafe {
             let timer = SetTimer(self.h, DEADLINE, timeout_ms, None);
@@ -8759,7 +9360,9 @@ impl App {
                 }
                 // No manually calling capture_done and no hotkey to unblock it.
                 self.dispatch_native_message(&message);
-                if self.view == View::Pick && self.selection_read.is_none() && IsWindowVisible(self.h) != 0 {
+                if ready(self, &message) && self.view == View::Pick && self.selection_read.is_none()
+                    && self.pick_retry_focus.is_none() && IsWindowVisible(self.h) != 0
+                {
                     break true;
                 }
             };
@@ -8901,10 +9504,119 @@ impl App {
                     // The side-key point is outside the text control. It is
                     // only the display anchor; the focused Edit owns input.
                     let trigger = (edit_rect.left + 31, edit_rect.bottom + 27);
-                    let selected = a_focused && mouse::smoke_hold_at(self.h, a, Some(trigger)).is_ok_and(|_hold| {
-                        self.pump_mouse_fixture(2500) && self.selection_input == TEXT
-                            && self.pick_is_passive() && GetForegroundWindow() == a
+                    let retry_repeat = |app: &mut Self, source: HWND| {
+                        PostMessageW(app.h, mouse::CAPTURE, source as usize, 0) != 0
+                            && app.pump_paste_test(500, |app| app.selection_read.as_ref()
+                                .is_some_and(|read| read.cancel.load(Ordering::Acquire)))
+                    };
+                    let mut seeded = None;
+                    let mut hold = |app: &mut Self| -> Option<u64> {
+                        if app.selection_read.is_some() || !foreground(a, a_edit, true) { return None; }
+                        let origin = PickOrigin::read(a)?;
+                        let request = INPUT_EPOCH.with(|epoch| { epoch.invalidate(); epoch.current() });
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        app.selection_read = Some(SelectionRead {
+                            request, origin, focused: a_edit as usize, passive: true, cancel,
+                        });
+                        seeded = Some(request);
+                        Some(request)
+                    };
+                    let only_notice = |app: &Self| {
+                        app.view == View::Pick && app.pick_is_passive() && GetForegroundWindow() == a
+                            && GetFocus() == a_edit && IsWindowVisible(app.h) != 0
+                            && IsWindowVisible(app.hint) != 0 && IsWindowVisible(app.more) == 0
+                            && get(app.title) == "未能读取选区"
+                            && get(app.hint) == "上次读取未完成，稍后重试"
+                            && app.selection_input.is_empty() && app.selection_object.kind() == InputKind::None
+                            && app.items.is_empty() && [app.list, app.buttons[1], app.buttons[5]]
+                                .into_iter().all(|control| IsWindowVisible(control) == 0)
+                    };
+                    let fallback = std::mem::replace(&mut self.settings.clipboard_fallback, false);
+                    let retry_notice = (|| -> Option<bool> {
+                        let request = hold(self)?;
+                        let held = |app: &Self| app.selection_read.as_ref().is_some_and(|read|
+                            read.request == request && read.cancel.load(Ordering::Acquire));
+                        let different_source = foreground(b, b_edit, false) && retry_repeat(self, b)
+                            && GetForegroundWindow() == b && GetFocus() == b_edit && held(self)
+                            && self.pick_exit_is_clean();
+                        let repeat = |app: &mut Self| foreground(a, a_edit, true)
+                            && retry_repeat(app, a) && held(app) && only_notice(app);
+                        let no_activate = repeat(self);
+                        SetFocus(a);
+                        let child_hides = native::focused_window(a) == a
+                            && GetForegroundWindow() == a
+                            && self.pump_paste_test(500, App::pick_exit_is_clean) && held(self);
+                        let source_hides = repeat(self) && foreground(b, b_edit, false)
+                            && self.pump_paste_test(500, App::pick_exit_is_clean) && held(self);
+                        let outside_hides = repeat(self) && {
+                            let mut rect = RECT::default();
+                            GetWindowRect(self.h, &mut rect) != 0
+                                && mouse::smoke_panel_press(self.h, (rect.left - 1, rect.top - 1))
+                                && self.pump_paste_test(500, App::pick_exit_is_clean) && held(self)
+                        };
+                        self.bridge.send(Worker::Selected(request, None, Ok(Some(TEXT.into()))));
+                        let stale_success = self.pump_paste_test(500, |app| app.selection_read.is_none())
+                            && self.pick_exit_is_clean();
+                        let request = hold(self)?;
+                        let shown_again = retry_repeat(self, a) && only_notice(self);
+                        self.bridge.send(Worker::Selected(request, None, Err("合成旧错误".into())));
+                        let stale_error = self.pump_paste_test(500, |app| app.selection_read.is_none())
+                            && only_notice(self);
+                        Self::record_smoke(format_args!(
+                            "panel repeat read: different_source={different_source} no_activate={no_activate} child_hides={child_hides} source_hides={source_hides} outside_hides={outside_hides} stale_success={stale_success} stale_error={stale_error}"
+                        ));
+                        Some(different_source && no_activate && child_hides && source_hides
+                            && outside_hides && stale_success && shown_again && stale_error)
+                    })().unwrap_or(false);
+                    if !retry_notice {
+                        self.dismiss();
+                        if let Some(request) = seeded.filter(|request| self.selection_read.as_ref()
+                            .is_some_and(|read| read.request == *request))
+                        {
+                            self.bridge.send(Worker::Selected(request, None, Err("清理合成读取".into())));
+                            self.workers();
+                        }
+                    }
+                    self.settings.clipboard_fallback = fallback;
+                    // The old notice is still visible after drain. A fresh result
+                    // must be preceded by the hold timer's capture and a new read.
+                    let drained = self.selection_read.is_none();
+                    let notice_before = self.pick_retry_focus.is_some() && IsWindowVisible(self.h) != 0;
+                    let source_ready = a_focused && foreground(a, a_edit, true);
+                    let (mut from, mut to) = (0u32, 0u32);
+                    if source_ready {
+                        send(a_edit, EM_GETSEL, (&mut from as *mut u32) as usize, (&mut to as *mut u32) as isize);
+                    }
+                    let range_ok = source_ready && from == 0 && to == TEXT.encode_utf16().count() as u32;
+                    let hold = if drained && range_ok {
+                        mouse::smoke_hold_at(self.h, a, Some(trigger)).ok()
+                    } else { None };
+                    let armed = hold.is_some();
+                    let mut capture_message = false;
+                    let mut read_started = false;
+                    let completed = hold.is_some_and(|_hold| {
+                        self.pump_mouse_fixture_until(2500, |app, message| {
+                            if message.hwnd == app.h && message.message == mouse::CAPTURE
+                                && message.wParam == a as usize
+                            {
+                                capture_message = true;
+                                read_started |= app.selection_read.as_ref().is_some_and(|read| {
+                                    read.origin.window == a as usize && read.focused == a_edit as usize
+                                        && read.passive && !read.cancel.load(Ordering::Acquire)
+                                });
+                            }
+                            read_started
+                        })
                     });
+                    let result_ok = self.selection_error.is_none() && self.selection_input == TEXT;
+                    let source_kept = self.pick_is_passive() && GetForegroundWindow() == a && GetFocus() == a_edit
+                        && self.pick_origin.and_then(PickOrigin::target) == Some(a);
+                    let selected = drained && range_ok && armed && capture_message && read_started
+                        && completed && result_ok && source_kept;
+                    Self::record_smoke(format_args!(
+                        "panel repeat read fresh capture: notice_before={notice_before} drained={drained} source_ready={source_ready} range_ok={range_ok} armed={armed} capture_message={capture_message} read_started={read_started} completed={completed} result_ok={result_ok} source_kept={source_kept} passed={}",
+                        retry_notice && notice_before && selected
+                    ));
                     let anchored = usize::BITS != 64 || have_geometry && selected && {
                         let mut frame: RECT = std::mem::zeroed();
                         let anchor = POINT { x: trigger.0, y: trigger.1 };
@@ -9088,6 +9800,23 @@ impl App {
                     };
                     let late_text = late(self, false);
                     let late_files = late(self, true);
+                    let start_failure = foreground(a, a_edit, true) && PickOrigin::read(a).is_some_and(|origin| {
+                        let request = INPUT_EPOCH.with(InputEpoch::current);
+                        self.selection_read = Some(SelectionRead {
+                            request, origin, focused: a_edit as usize, passive: true,
+                            cancel: Arc::new(AtomicBool::new(false)),
+                        });
+                        self.report_capture_start_failure(request, Some(trigger));
+                        let visible = self.view == View::Pick && self.pick_is_passive()
+                            && IsWindowVisible(self.h) != 0 && IsWindowVisible(self.hint) != 0
+                            && GetForegroundWindow() == a && GetFocus() == a_edit
+                            && get(self.title) == "未能读取选区" && get(self.hint) == "读取未启动，请重试"
+                            && self.items.is_empty() && IsWindowVisible(self.list) == 0
+                            && self.selection_read.is_none() && self.busy.is_none();
+                        self.dismiss();
+                        visible && self.pick_exit_is_clean()
+                    });
+                    Self::record_smoke(format_args!("selection start failure (synthetic): visible_passive_unavailable={start_failure}"));
                     let outside_click = foreground(a, a_edit, true) && self.exercise_unfocused_pick_dismissal(a);
                     Self::record_smoke(format_args!(
                         "late selection after returning to search: text={late_text} files={late_files}"
@@ -9102,7 +9831,7 @@ impl App {
                     DestroyWindow(b);
                     selected && anchored && edge_anchored && empty && stale && dismiss_returns && launcher_home && no_steal
                         && keyboard_returns && empty_passive && busy_safe_fallback && gesture_only
-                        && late_text && late_files && outside_click && denied_keeps_panel
+                        && retry_notice && notice_before && late_text && late_files && start_failure && outside_click && denied_keeps_panel
                         && menu_drops_stale_action && hidden_after_launch && pick_menu_tip && home_menu_tip
                 } else {
                     false
@@ -10357,6 +11086,82 @@ impl App {
             fixture
         }
 
+        // Only called inside the hosted branch below with its menu watchdog armed.
+        fn right_click(app: &mut App, point: POINT) -> (u32, usize, usize, bool) {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_RIGHTDOWN,
+                MOUSEEVENTF_RIGHTUP, MOUSEINPUT, VK_LBUTTON, VK_RBUTTON,
+            };
+            let target = app.results.hwnd();
+            let mut previous = POINT::default();
+            let mut screen = point;
+            let owns_point = |point| unsafe {
+                GetForegroundWindow() == app.h && WindowFromPoint(point) == target
+            };
+            if unsafe {
+                GetSystemMetrics(SM_SWAPBUTTON) != 0 || GetAsyncKeyState(VK_LBUTTON as i32) < 0
+                    || GetAsyncKeyState(VK_RBUTTON as i32) < 0 || count_thread_popup_menus().0 != 0
+                    || GetCursorPos(&mut previous) == 0
+                    || ClientToScreen(target, &mut screen) == 0
+            } || !owns_point(screen) {
+                return (0, 0, 0, false);
+            }
+            let hook = unsafe {
+                SetWindowsHookExW(WH_MOUSE, Some(observe_menu_right_click), null_mut(), GetCurrentThreadId())
+            };
+            if hook.is_null() {
+                App::record_smoke(format_args!("home native right-click: thread mouse observer install failed"));
+                return (0, 0, 0, false);
+            }
+            let tag = 0x5144_7200usize ^ MENU_SMOKE_TICKET.with(Cell::get);
+            MENU_SMOKE_RIGHT.set(Some(RightClickReceipt {
+                tag, target, point: screen, downs: 0, ups: 0, matched: true,
+            }));
+            let packets = [MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP].map(|flags| INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: flags, dwExtraInfo: tag, ..MOUSEINPUT::default() } },
+            });
+            let mut current = POINT::default();
+            let sent = if unsafe {
+                SetCursorPos(screen.x, screen.y) != 0 && GetCursorPos(&mut current) != 0
+            } && (current.x, current.y) == (screen.x, screen.y) && owns_point(screen) {
+                unsafe { SendInput(2, packets.as_ptr(), std::mem::size_of::<INPUT>() as i32) }
+            } else { 0 };
+            if sent == 1 {
+                unsafe { SendInput(1, &packets[1], std::mem::size_of::<INPUT>() as i32); }
+            }
+            let mut quit = false;
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(1000);
+            while sent != 0 && !quit {
+                let mut msg: MSG = unsafe { std::mem::zeroed() };
+                while unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                    if msg.message == WM_QUIT {
+                        unsafe { PostQuitMessage(msg.wParam as i32); }
+                        quit = true;
+                        break;
+                    }
+                    app.dispatch_native_message(&msg);
+                }
+                // Finish draining retained messages, including a second
+                // context request, before ending popup observation.
+                let finished = MENU_SMOKE_RIGHT.with(|slot| slot.get().is_some_and(|r| r.ups != 0));
+                if finished || quit || std::time::Instant::now() >= until { break; }
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let removed = unsafe { UnhookWindowsHookEx(hook) } != 0;
+            let receipt = MENU_SMOKE_RIGHT.take();
+            let released = unsafe { GetAsyncKeyState(VK_RBUTTON as i32) >= 0 };
+            unsafe {
+                if sent != 0 && !released {
+                    SendInput(1, &packets[1], std::mem::size_of::<INPUT>() as i32);
+                }
+                if GetForegroundWindow() == app.h { SetCursorPos(previous.x, previous.y); }
+            }
+            receipt.map_or((sent, 0, 0, false), |r| {
+                (sent, r.downs, r.ups, r.matched && released && removed && !quit)
+            })
+        }
+
         fn dispatch_key(app: &mut App, hwnd: HWND, message: u32, key: u16) {
             MENU_SMOKE.with(|slot| {
                 if let Some(mut fixture) = slot.get() {
@@ -10566,40 +11371,88 @@ impl App {
             && !next_release.menu_seen && !next_release.watchdog
             && first_escape_only_menu && second_escape_hides;
 
-        // Mouse right-click cancel must NOT move focus to search or rewrite search selection.
-        self.settings.result_layout = ResultLayout::List;
-        self.reveal();
-        self.layout();
-        self.select_row(0);
-        send(self.search, EM_SETSEL, 2, 6);
-        unsafe { SetFocus(self.results.hwnd()); }
-        let mouse_ok = if let Some(row0) = self.row_bounds(0) {
-            let mut pt = POINT {
-                x: (row0.left + row0.right) / 2,
-                y: (row0.top + row0.bottom) / 2,
-            };
-            unsafe { ClientToScreen(self.results.hwnd(), &mut pt); }
-            let coords = (((pt.y as u16 as u32) << 16) | (pt.x as u16 as u32)) as i32 as isize;
-            let mouse_res = run_with_menu_smoke(self, "mouse_res", MenuSmokeMode::Escape, |app| {
-                let mut msg: MSG = unsafe { std::mem::zeroed() };
-                msg.hwnd = app.h;
-                msg.message = WM_CONTEXTMENU;
-                msg.wParam = app.results.hwnd() as usize;
-                msg.lParam = coords;
-                app.dispatch_native_message(&msg);
+        // Use the native notification payload for the click and the real popup
+        // loop for Escape. Hit row 1 while row 0 is selected in both layouts.
+        let mut mouse_ok = true;
+        for layout in [ResultLayout::List, ResultLayout::Grouped] {
+            self.settings.result_layout = layout;
+            self.reveal();
+            self.layout();
+            self.select_row(0);
+            send(self.search, EM_SETSEL, 2, 6);
+            let results = self.results.hwnd();
+            unsafe { SetFocus(results); }
+            let target = self.items.get(1).and_then(|(_, action)| match action {
+                Action::App(path) => Some(path.clone()), _ => None,
             });
-            let focus_kept = unsafe { GetFocus() == self.results.hwnd() };
+            let pt = self.results.visible_bounds(1).map(|rect| POINT {
+                x: (rect.left + rect.right) / 2, y: (rect.top + rect.bottom) / 2,
+            });
+            let (Some(expected), Some(point)) = (target, pt) else { mouse_ok = false; break; };
+            if self.results.hit(point) != Some(1) { mouse_ok = false; break; }
+            let notify = |app: &App| {
+                let mut note = NMITEMACTIVATE {
+                    hdr: NMHDR { hwndFrom: results, idFrom: RESULTS as usize, code: NM_RCLICK },
+                    iItem: -1, ptAction: point, ..unsafe { std::mem::zeroed() }
+                };
+                send(app.h, WM_NOTIFY, RESULTS as usize, &mut note as *mut _ as isize);
+            };
+            let mouse = run_with_menu_smoke(self, "mouse_hit", MenuSmokeMode::Escape, |app| {
+                notify(app);
+                drain_pending_events(app);
+            });
+            let selected = |app: &Self, path: &Path| {
+                matches!(app.items.get(app.selected_row() as usize), Some((_, Action::App(p))) if p == path)
+            };
+            let target_kept = selected(self, &expected);
+            let focus_kept = unsafe { GetFocus() == results };
             let sel_kept = self.search_selection() == (2, 6);
             let open_fg = unsafe { IsWindowVisible(self.h) != 0 && GetForegroundWindow() == self.h };
-            let ok = mouse_res.menu_seen && !mouse_res.watchdog && focus_kept && sel_kept && open_fg;
             Self::record_smoke(format_args!(
-                "keyboard app menu mouse non-regression (real_win32_menu): menu_seen={} watchdog={} focus_kept={focus_kept} sel_kept={sel_kept} open_fg={open_fg}",
-                mouse_res.menu_seen, mouse_res.watchdog
+                "keyboard app menu mouse non-regression (real_win32_menu): layout={layout:?} menu_seen={} watchdog={} target_kept={target_kept} focus_kept={focus_kept} sel_kept={sel_kept} open_fg={open_fg}",
+                mouse.menu_seen, mouse.watchdog
             ));
-            ok
-        } else {
-            false
-        };
+            mouse_ok &= mouse.menu_seen && mouse.acted && !mouse.watchdog && target_kept
+                && focus_kept && sel_kept && open_fg;
+
+            if layout == ResultLayout::Grouped {
+                // Queue the fallback native context message at the original
+                // coordinates, then replace its row with a same-label app
+                // before the host drains the request.
+                let Some(slot) = self.apps.iter().position(|app| app.path == expected) else {
+                    mouse_ok = false;
+                    break;
+                };
+                let mut screen = point;
+                if unsafe { ClientToScreen(results, &mut screen) } == 0 { mouse_ok = false; break; }
+                let coords = (((screen.y as u16 as u32) << 16) | screen.x as u16 as u32) as i32 as isize;
+                send(self.h, WM_CONTEXTMENU, results as usize, coords);
+                let replacement = PathBuf::from(r"C:\Fixture\menu-replacement.lnk");
+                self.apps[slot].path = replacement.clone();
+                self.rebuild();
+                let replaced_at_hit = self.results.hit(point) == Some(1)
+                    && matches!(self.items.get(1), Some((_, Action::App(p))) if p == &replacement);
+                self.select_row(0);
+                let stale = run_with_menu_smoke(self, "mouse_stale", MenuSmokeMode::WatchdogOnly, |app| {
+                    drain_pending_events(app);
+                });
+                let stale_ignored = !stale.menu_seen && !stale.watchdog && self.selected_row() == 0;
+                let reopened = run_with_menu_smoke(self, "mouse_fresh", MenuSmokeMode::Escape, |app| {
+                    send(app.h, WM_CONTEXTMENU, results as usize, coords);
+                    drain_pending_events(app);
+                });
+                let fresh_target = reopened.menu_seen && reopened.acted && !reopened.watchdog
+                    && selected(self, &replacement);
+                Self::record_smoke(format_args!(
+                    "home mouse context replacement: replaced_at_hit={replaced_at_hit} stale_ignored={stale_ignored} fresh_target={fresh_target}"
+                ));
+                mouse_ok &= replaced_at_hit && stale_ignored && fresh_target;
+                self.apps[slot].path = expected;
+                self.rebuild();
+            }
+        }
+        self.settings.result_layout = ResultLayout::List;
+        self.layout();
 
         // Real native menu pin action toggles ONLY the selected target path when two
         // synthetic apps start with different launcher pin states.
@@ -10770,6 +11623,162 @@ impl App {
         })().unwrap_or(false);
         self.pins = saved_pins;
 
+        let hosted = self.test && std::env::var_os("QINGDOCK_CI_CAPTURE").is_some()
+            && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+            && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted");
+        let native_mouse_ok = if hosted {
+            let registry = std::mem::take(&mut self.registry);
+            let prior_opens = self.result_reflow_opens.replace(Vec::new());
+            self.apps.truncate(2);
+            self.switch(View::Home);
+            self.reveal();
+            set(self.search, "MenuFixture");
+            drain_pending_events(self);
+            let checked = (|| -> Option<bool> {
+                let mut ok = true;
+                for layout in [ResultLayout::List, ResultLayout::Grouped] {
+                    self.settings.result_layout = layout;
+                    self.layout();
+                    if self.results.count() != 2 || self.items.len() != 2 { return None; }
+                    let Action::App(target) = &self.items[1].1 else { return None; };
+                    let target = target.clone();
+                    let first = self.results.visible_bounds(0)?;
+                    let second = self.results.visible_bounds(1)?;
+                    let row = POINT { x: (second.left + second.right) / 2, y: (second.top + second.bottom) / 2 };
+                    let mut client = RECT::default();
+                    if unsafe { GetClientRect(self.results.hwnd(), &mut client) } == 0 { return None; }
+                    let content_end = first.bottom.max(second.bottom);
+                    let blank = POINT { x: client.right / 2, y: (content_end + client.bottom) / 2 };
+                    if blank.y <= content_end || blank.y >= client.bottom
+                        || self.results.hit(row) != Some(1) || self.results.hit(blank).is_some()
+                    {
+                        Self::record_smoke(format_args!("home native right-click: layout={layout:?} missing row or blank geometry"));
+                        return None;
+                    }
+                    for (name, point, on_row) in [("row", row, true), ("blank", blank, false)] {
+                        self.select_row(0);
+                        unsafe { SetFocus(self.search); }
+                        send(self.search, EM_SETSEL, 2, 6);
+                        let before = (get(self.search), self.search_selection());
+                        if self.selected_row() != 0 || before.0 != "MenuFixture" || before.1 != (2, 6)
+                            || unsafe { GetFocus() != self.search }
+                        {
+                            return None;
+                        }
+                        let mut receipt = (0, 0, 0, false);
+                        let mode = if on_row { MenuSmokeMode::Escape } else { MenuSmokeMode::WatchdogOnly };
+                        let menu = run_with_menu_smoke(self, name, mode, |app| {
+                            receipt = right_click(app, point);
+                        });
+                        let trace = menu.trace;
+                        let observed = (trace.track_calls, trace.track_returns, trace.peak_popups, trace.escape_posts);
+                        let closed = unsafe {
+                            count_thread_popup_menus().0 == 0 && GetForegroundWindow() == self.h
+                                && IsWindowVisible(self.h) != 0
+                        } && self.view == View::Home;
+                        let popup_ok = if on_row {
+                            menu.menu_seen && observed == (1, 1, 1, 1)
+                                && trace.track_returned.is_some_and(|(_, command)| command == 0)
+                        } else { !menu.menu_seen && observed == (0, 0, 0, 0) };
+                        let target_ok = !on_row || (self.selected_row() == 1
+                            && matches!(self.items.get(1), Some((_, Action::App(path))) if path == &target));
+                        let draft_kept = (get(self.search), self.search_selection()) == before;
+                        Self::record_smoke(format_args!(
+                            "home native right-click: layout={layout:?} point={name} sent_down_up_owned={receipt:?} calls_returns_peak_escapes={observed:?} closed={closed} target_ok={target_ok} draft_kept={draft_kept} watchdog={}",
+                            menu.watchdog,
+                        ));
+                        // Never count silence as success when delivery was not observed.
+                        if receipt != (2, 1, 1, true) { return Some(false); }
+                        ok &= popup_ok && !menu.watchdog && closed && target_ok && draft_kept;
+                    }
+                }
+
+                // Same display label and query, different paths. A synthetic
+                // successful app receipt makes the old row 1 the new row 0.
+                for app in &mut self.apps {
+                    app.label = "MenuFixture".into();
+                    app.search = SearchKey::new(&app.label);
+                }
+                let first = self.apps.first()?.path.clone();
+                let recent = self.apps.get(1)?.path.clone();
+                let ordered = |app: &Self, left: &Path, right: &Path| {
+                    matches!(app.items.as_slice(), [(a, Action::App(p)), (b, Action::App(q))]
+                        if a == b && p.as_path() == left && q.as_path() == right)
+                };
+                for layout in [ResultLayout::List, ResultLayout::Grouped] {
+                    self.app_history = AppHistory::default();
+                    self.settings.result_layout = layout;
+                    self.rebuild();
+                    self.layout();
+                    self.focus();
+                    self.select_row(1);
+                    send(self.search, EM_SETSEL, 2, 6);
+                    drain_pending_events(self);
+                    let results = self.results.hwnd();
+                    let rect = self.results.visible_bounds(1)?;
+                    let point = POINT { x: (rect.left + rect.right) / 2, y: (rect.top + rect.bottom) / 2 };
+                    if !ordered(self, &first, &recent) || self.selected_row() != 1
+                        || self.results.hit(point) != Some(1)
+                        || unsafe { GetForegroundWindow() != self.h || GetFocus() != self.search }
+                    {
+                        Self::record_smoke(format_args!("home right-click recency: layout={layout:?} setup=false"));
+                        return Some(false);
+                    }
+                    let notify = |app: &Self| {
+                        let mut note = NMITEMACTIVATE {
+                            hdr: NMHDR { hwndFrom: results, idFrom: RESULTS as usize, code: NM_RCLICK },
+                            iItem: -1, ptAction: point, ..unsafe { std::mem::zeroed() }
+                        };
+                        send(app.h, WM_NOTIFY, RESULTS as usize, &mut note as *mut _ as isize);
+                    };
+                    self.app_history.touch(&recent);
+                    self.save_completed_use();
+                    // Both native callbacks enqueue only. The ordinary App
+                    // dispatcher runs the recall and MRU rebuild before the click.
+                    send(self.h, REOPEN_MSG, 0, 0);
+                    let input = INPUT_EPOCH.with(InputEpoch::current);
+                    let rows = HOME_RESULT_ROWS.with(Cell::get);
+                    notify(self);
+                    let queued = EVENTS.with(|queue| {
+                        let queue = queue.borrow();
+                        let recall = queue.iter().position(|event| matches!(event, Event::Reopen));
+                        let pointer = queue.iter().position(|event| matches!(event,
+                            Event::HomePointerMenu { window, row: 1, input: i, rows: r, .. }
+                                if *window == results as usize && *i == input && *r == rows));
+                        recall.zip(pointer).is_some_and(|(recall, pointer)| recall < pointer)
+                    });
+                    let stale = run_with_menu_smoke(self, "mouse_mru_stale", MenuSmokeMode::WatchdogOnly,
+                        drain_pending_events);
+                    let reranked = ordered(self, &recent, &first) && self.results.hit(point) == Some(1)
+                        && self.selected_row() == 0 && HOME_RESULT_ROWS.with(Cell::get) != rows
+                        && self.action_source_is_current(Surface::Launcher)
+                        && INPUT_EPOCH.with(InputEpoch::current) == input;
+                    let stale_blocked = !stale.menu_seen && !stale.watchdog && stale.trace.track_calls == 0;
+                    let fresh_target = queued && reranked && stale_blocked && {
+                        let fresh = run_with_menu_smoke(self, "mouse_mru_fresh",
+                            MenuSmokeMode::SelectLauncherPin, |app| {
+                                notify(app);
+                                drain_pending_events(app);
+                            });
+                        fresh.menu_seen && fresh.acted && !fresh.watchdog && fresh.trace.track_calls == 1
+                            && fresh.trace.track_returned.is_some_and(|(_, command)| command == 3)
+                            && self.app_history.launcher.as_slice() == std::slice::from_ref(&first)
+                    };
+                    let draft_kept = get(self.search) == "MenuFixture" && self.search_selection() == (2, 6);
+                    Self::record_smoke(format_args!(
+                        "home right-click recency: layout={layout:?} queued={queued} reranked={reranked} stale_blocked={stale_blocked} fresh_pin_target={fresh_target} draft_kept={draft_kept}"
+                    ));
+                    ok &= queued && reranked && stale_blocked && fresh_target && draft_kept;
+                }
+                Some(ok)
+            })().unwrap_or(false);
+            let no_open = self.result_reflow_opens.as_ref().is_some_and(Vec::is_empty);
+            Self::record_smoke(format_args!("home native right-click: verified={checked} no_open={no_open}"));
+            self.result_reflow_opens = prior_opens;
+            self.registry = registry;
+            checked && no_open
+        } else { true };
+
         self.settings.result_layout = old_mode;
         self.app_history = old_history;
         self.apps = old_apps;
@@ -10782,7 +11791,7 @@ impl App {
         let observer_removed = unsafe {
             RemoveWindowSubclass(self.h, Some(menu_smoke_owner_proc), MENU_SMOKE_SUBCLASS) != 0
         };
-        layouts_ok && mouse_ok && pin_ok && panel_pin_ok && fg_loss_ok && ime_ok && observer_removed
+        layouts_ok && mouse_ok && native_mouse_ok && pin_ok && panel_pin_ok && fg_loss_ok && ime_ok && observer_removed
     }
 
     fn smoke(&mut self) -> bool {

@@ -234,6 +234,10 @@ struct Entry {
     run: Run,
 }
 impl Entry {
+    fn needs_url_payload(&self) -> bool {
+        self.id == URL_INSPECT
+    }
+
     fn rules_for(&self, surface: Surface) -> impl Iterator<Item = &Rule> {
         self.rules.iter().filter_map(move |(rule, only)| {
             (self.surfaces.contains(&surface) && only.as_ref().is_none_or(|set| set.contains(&surface)))
@@ -859,30 +863,48 @@ impl Registry {
     }
 
     pub fn action_catalog(&self, plugin: &str) -> Vec<String> {
-        self.entries.iter().filter(|entry| entry.plugin == plugin).take(64).filter_map(|entry| {
+        // These are deliberate empty-context entry points, not the blank Home
+        // dashboard. Ask the actual matcher, including its payload guards.
+        let browse = self.query_input(Surface::Launcher, &HostInput::None, true);
+        let no_selection = self.query_pick(&HostInput::None, &[]);
+        self.entries.iter().filter(|entry| entry.plugin == plugin).take(64).map(|entry| {
             let mut lines = vec![entry.title.clone()];
-            for (surface, caption) in [(Surface::Launcher, "键盘搜索"), (Surface::Selection, "超级面板")] {
+            for (surface, caption, empty_hits, empty_label) in [
+                (Surface::Launcher, "主页", &browse, "输入 > 浏览"),
+                (Surface::Selection, "超级面板", &no_selection, "无选区"),
+            ] {
                 let mut rules = Vec::new();
                 for rule in entry.rules_for(surface) {
+                    // Object and input-kind rules return an empty payload.
+                    if entry.needs_url_payload() && matches!(rule, Rule::Input(_) | Rule::Files(_)) {
+                        continue;
+                    }
                     let label = match rule {
+                        Rule::Keyword(word) if entry.needs_url_payload() => format!("关键字 {word} 加网址"),
                         Rule::Keyword(word) => format!("关键字 {word}"),
-                        Rule::Regex(_, _) => "正则文本".into(),
-                        Rule::Url => "网页地址".into(),
-                        Rule::Any | Rule::Input(InputKind::Text) => "文本".into(),
-                        Rule::Featured | Rule::Input(InputKind::None) if surface == Surface::Launcher =>
-                            "空输入（输入 > 查看）".into(),
-                        Rule::Featured | Rule::Input(InputKind::None) => "无选区".into(),
+                        Rule::Regex(_, _) if entry.needs_url_payload() => "正则提取有效网址".into(),
+                        Rule::Regex(_, _) => "符合正则的文字".into(),
+                        Rule::Url => "有效网页地址".into(),
+                        Rule::Any if entry.needs_url_payload() => "有效网页地址".into(),
+                        Rule::Any | Rule::Input(InputKind::Text) => if surface == Surface::Launcher {
+                            "输入文字".into()
+                        } else { "选中文字".into() },
+                        Rule::Featured | Rule::Input(InputKind::None) => continue,
                         Rule::Input(InputKind::Image) => "图片".into(),
-                        Rule::Input(InputKind::FileList) | Rule::Files(FileRule::Any) => "文件".into(),
+                        Rule::Input(InputKind::FileList) | Rule::Files(FileRule::Any) => "文件或文件夹".into(),
                         Rule::Files(FileRule::Stems) => "带扩展名的文件".into(),
                         #[cfg(test)]
                         Rule::Files(FileRule::Extensions(exts)) => exts.join(" / "),
                     };
                     if !rules.contains(&label) { rules.push(label); }
                 }
-                if !rules.is_empty() { lines.push(format!("{caption}：{}", rules.join(" / "))); }
+                if empty_hits.iter().any(|hit| hit.id == entry.id && hit.run == entry.run) {
+                    rules.push(empty_label.into());
+                }
+                let conditions = if rules.is_empty() { "不提供".into() } else { rules.join(" / ") };
+                lines.push(format!("{caption}：{conditions}"));
             }
-            (lines.len() > 1).then(|| lines.join("\n"))
+            lines.join("\n")
         }).collect()
     }
     pub fn enabled(&self, id: &str) -> bool {
@@ -984,7 +1006,7 @@ impl Registry {
                 }
             }
             if let Some((score, input, file_rule)) = best {
-                if a.id == URL_INSPECT && crate::url_input::parse(input).is_none() {
+                if a.needs_url_payload() && crate::url_input::parse(input).is_none() {
                     continue;
                 }
                 result.push(Match {
@@ -1273,23 +1295,54 @@ mod tests {
 
     #[test]
     fn catalog_uses_same_surface_filters_as_matching() {
-        let (_root, r) = fixture();
-        let rows = r.action_catalog(ANYWHERE);
+        let (root, default) = fixture();
+        let rows = default.action_catalog(ANYWHERE);
         let description = rows.iter().find(|s| s.starts_with("润色\n")).unwrap();
-        assert!(description.lines().any(|s| s.starts_with("键盘搜索：关键字 rw") && s.contains("空输入")));
-        assert_eq!(description.lines().find(|s| s.starts_with("超级面板")), Some("超级面板：文本"));
+        assert!(description.lines().any(|s| s.starts_with("主页：关键字 rw") && s.contains("输入 >")));
+        assert!(description.contains("超级面板：选中文字"));
         let mut custom = Registry::default();
-        custom.entries.push(Entry {
-            id: "fixture/action".into(), plugin: "fixture".into(), title: "选图".into(),
-            surfaces: vec![Surface::Launcher, Surface::Selection],
-            rules: vec![(Rule::Input(InputKind::Image), Some(vec![Surface::Selection]))],
-            preview: None, run: Run::ObjectDetails,
-        });
-        assert_eq!(custom.action_catalog("fixture"), ["选图\n超级面板：图片"]);
-        let payload = HostInput::image(crate::host_input::ImageMetadata::new(32, 16, crate::host_input::ImageFormat::Dib).unwrap());
-        assert!(custom.query_input(Surface::Launcher, &payload, false).is_empty());
-        assert_eq!(custom.query_input(Surface::Selection, &payload, false).len(), 1);
-        std::fs::remove_dir_all(_root).unwrap();
+        let mut add = |id: &str, placements: Vec<Surface>, rule: Rule, scope: Option<Vec<Surface>>| {
+            custom.entries.push(Entry {
+                id: format!("fixture/{id}"), plugin: "fixture".into(), title: id.into(),
+                surfaces: placements, rules: vec![(rule, scope)], preview: None, run: Run::ObjectDetails,
+            });
+        };
+        let home = Surface::Launcher;
+        let pick = Surface::Selection;
+        add("主页动作", vec![home], Rule::Any, None);
+        add("面板动作", vec![home, pick], Rule::Any, Some(vec![pick]));
+        add("双入口动作", vec![home, pick], Rule::Input(InputKind::None), None);
+        add("无入口动作", vec![home], Rule::Any, Some(vec![pick]));
+        add("选图", vec![home, pick], Rule::Input(InputKind::Image), Some(vec![pick]));
+        assert_eq!(custom.action_catalog("fixture"), [
+            "主页动作\n主页：输入文字\n超级面板：不提供",
+            "面板动作\n主页：不提供\n超级面板：选中文字",
+            "双入口动作\n主页：输入 > 浏览\n超级面板：无选区",
+            "无入口动作\n主页：不提供\n超级面板：不提供",
+            "选图\n主页：不提供\n超级面板：图片",
+        ]);
+        let sample = HostInput::text("fixture text").unwrap();
+        assert_eq!(custom.query_input(home, &sample, false).into_iter().map(|hit| hit.title).collect::<Vec<_>>(), ["主页动作"]);
+        assert_eq!(custom.query_pick(&sample, &[]).into_iter().map(|hit| hit.title).collect::<Vec<_>>(), ["面板动作"]);
+        assert_eq!(custom.query_input(home, &HostInput::None, true)[0].title, "双入口动作");
+        assert_eq!(custom.query_pick(&HostInput::None, &[])[0].title, "双入口动作");
+        let image = HostInput::image(crate::host_input::ImageMetadata::new(32, 16, crate::host_input::ImageFormat::Dib).unwrap());
+        assert!(custom.query_input(home, &image, false).is_empty());
+        assert_eq!(custom.query_pick(&image, &[])[0].title, "选图");
+
+        let sample_id = "example.url-inspect";
+        let url = HostInput::text("https://example.invalid/a").unwrap();
+        assert!(!default.enabled(sample_id) && default.action_catalog(sample_id).is_empty());
+        assert!(!default.query_pick(&url, &[]).iter().any(|hit| hit.plugin == sample_id));
+        std::fs::write(root.join("plugins-enabled.json"), r#"{"example.url-inspect":true}"#).unwrap();
+        let enabled = Registry::load(&Settings::default(), &root, &root);
+        assert!(enabled.action_catalog(sample_id)[0].contains("关键字 url 加网址"));
+        let keyword_only = HostInput::text("url").unwrap();
+        assert!(!enabled.query_input(home, &keyword_only, false).iter().any(|hit| hit.plugin == sample_id));
+        assert!([home, pick].into_iter().all(|surface|
+            enabled.query_input(surface, &url, false).iter().any(|hit| hit.plugin == sample_id)
+        ));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

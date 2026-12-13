@@ -50,6 +50,8 @@ fn local(u: &Url) -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct Preset {
+    #[serde(default, deserialize_with = "read_shortcut_history_id", skip_serializing_if = "Option::is_none")]
+    pub history_id: Option<String>,
     pub name: String,
     pub keyword: String,
     #[serde(default)]
@@ -144,6 +146,7 @@ impl Default for Settings {
                     "用简体中文先回答要点，再补充必要细节。",
                 ),
                 Preset {
+                    history_id: None,
                     name: "在 ChatGPT 网页继续".into(),
                     keyword: "gpt".into(),
                     system_prompt: String::new(),
@@ -152,6 +155,7 @@ impl Default for Settings {
                     quick_reply: false,
                 },
                 Preset {
+                    history_id: None,
                     name: "在 Gemini 网页继续".into(),
                     keyword: "gemini".into(),
                     system_prompt: String::new(),
@@ -175,6 +179,7 @@ impl Default for Settings {
 }
 fn preset(n: &str, k: &str, p: &str) -> Preset {
     Preset {
+        history_id: None,
         name: n.into(),
         keyword: k.into(),
         system_prompt: p.into(),
@@ -211,6 +216,52 @@ impl Settings {
                 }
             }
             shortcut.history_id = Some(fresh.ok_or("无法生成唯一的快捷指令历史标识。")?);
+        }
+        Ok(())
+    }
+
+    #[cfg(any(windows, test))]
+    fn preset_history_id_counts(&self) -> std::collections::HashMap<String, usize> {
+        let mut counts = std::collections::HashMap::new();
+        for id in self.presets.iter().filter_map(|preset| preset.history_id.as_ref())
+            .filter(|id| valid_shortcut_history_id(id))
+        {
+            *counts.entry(id.clone()).or_default() += 1;
+        }
+        counts
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn eligible_preset_history_ids(&self) -> std::collections::HashSet<&str> {
+        let counts = self.preset_history_id_counts();
+        self.presets.iter().filter_map(|preset| {
+            let id = preset.history_id.as_deref()?;
+            let provider = preset.provider.as_deref().unwrap_or("");
+            (preset.web_url.is_none() && counts.get(id) == Some(&1)
+                && self.providers.iter().any(|p| p.id.eq_ignore_ascii_case(provider)))
+                .then_some(id)
+        }).collect()
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn repair_preset_history_ids(&mut self, mut generate: impl FnMut() -> Res<String>) -> Res<()> {
+        let counts = self.preset_history_id_counts();
+        // Include browser and duplicate IDs so this save cannot transfer a claim.
+        let mut reserved: std::collections::HashSet<_> = counts.keys().cloned().collect();
+        for preset in &mut self.presets {
+            if preset.web_url.is_some() {
+                preset.history_id = None;
+            } else if preset.history_id.as_ref().and_then(|id| counts.get(id)) != Some(&1) {
+                let mut fresh = None;
+                for _ in 0..16 {
+                    let id = generate()?;
+                    if valid_shortcut_history_id(&id) && reserved.insert(id.clone()) {
+                        fresh = Some(id);
+                        break;
+                    }
+                }
+                preset.history_id = Some(fresh.ok_or("无法生成唯一的预设历史标识。")?);
+            }
         }
         Ok(())
     }
@@ -253,6 +304,7 @@ impl Settings {
     }
     pub fn translation(&self) -> Preset {
         Preset {
+            history_id: None,
             name: "译文".into(),
             keyword: "translate".into(),
             system_prompt: format!(
@@ -416,11 +468,23 @@ fn check_reply_finish(reason: Option<&str>, has_text: bool) -> Res<()> {
     }
 }
 
+pub struct Reply {
+    pub text: String,
+    pub complete_for_history: bool,
+}
+
+#[cfg(test)]
 pub fn decode_reply(
+    r: impl BufRead, streaming: bool, delta: impl FnMut(&str) -> Res<()>,
+) -> Res<String> {
+    decode_reply_with_completion(r, streaming, delta).map(|reply| reply.text)
+}
+
+pub fn decode_reply_with_completion(
     mut r: impl BufRead,
     streaming: bool,
     mut delta: impl FnMut(&str) -> Res<()>,
-) -> Res<String> {
+) -> Res<Reply> {
     let mut out = String::new();
     let mut has_text = false;
     let mut add = |s: &str| -> Res<()> {
@@ -433,6 +497,8 @@ pub fn decode_reply(
         delta(s)
     };
     let mut finish = None;
+    let mut positive = false;
+    let mut adverse = false;
     if streaming {
         let mut line = vec![];
         let mut done = false;
@@ -443,6 +509,7 @@ pub fn decode_reply(
                 continue;
             };
             if chunk == "[DONE]" {
+                positive = true;
                 done = true;
                 break;
             }
@@ -459,7 +526,12 @@ pub fn decode_reply(
             if let Some(s) = v.pointer("/choices/0/delta/content").and_then(Value::as_str) {
                 add(s)?;
             }
-            if let Some(reason) = v.pointer("/choices/0/finish_reason").and_then(Value::as_str) {
+            let terminal = v.pointer("/choices/0/finish_reason").filter(|reason| !reason.is_null());
+            if let Some(reason) = terminal {
+                positive |= reason.as_str() == Some("stop");
+                adverse |= reason.as_str() != Some("stop");
+            }
+            if let Some(reason) = terminal.and_then(Value::as_str) {
                 // Retain adverse terminal metadata when the provider sends
                 // trailing usage or an additional terminal chunk.
                 if !matches!(finish.as_deref(), Some("length" | "error" | "content_filter"))
@@ -494,16 +566,72 @@ pub fn decode_reply(
             add(s)?;
         }
         finish = v.pointer("/choices/0/finish_reason").and_then(Value::as_str).map(str::to_owned);
+        positive = finish.as_deref() == Some("stop");
     }
     check_reply_finish(finish.as_deref(), has_text)?;
     if has_text {
-        Ok(out)
+        Ok(Reply { text: out, complete_for_history: positive && !adverse })
     } else {
         Err("模型没有返回可显示的文本。".into())
     }
 }
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn preset_history_repairs_ids_on_save_and_reserves_browser_duplicates() {
+        let mut settings = Settings::parse(r#"{"Presets":[
+            {"Name":"old","Keyword":"old","HistoryId":42},
+            {"Name":"api","Keyword":"api","HistoryId":"11111111111111111111111111111111"},
+            {"Name":"web","Keyword":"web","WebUrl":"https://example.invalid","HistoryId":"11111111111111111111111111111111"},
+            {"Name":"edit","Keyword":"edit","HistoryId":"22222222222222222222222222222222"}
+        ]}"#).unwrap();
+        assert_eq!(settings.presets[0].history_id, None);
+        assert!(settings.eligible_preset_history_ids().is_empty());
+        assert_eq!(settings.preset_history_id_counts().get(&"1".repeat(32)), Some(&2));
+        let mut ids = [1, 3, 4].into_iter();
+        settings.repair_preset_history_ids(|| Ok(ids.next().unwrap().to_string().repeat(32))).unwrap();
+        assert_eq!(settings.presets.iter().map(|p| p.history_id.clone()).collect::<Vec<_>>(),
+            [Some("3".repeat(32)), Some("4".repeat(32)), None, Some("2".repeat(32))]);
+        settings.presets.swap(0, 3);
+        settings.presets[0].name = "renamed".into();
+        settings.presets[0].keyword = "new".into();
+        settings.repair_preset_history_ids(|| panic!("valid IDs are kept")).unwrap();
+        assert_eq!(settings.presets[0].history_id, Some("2".repeat(32)));
+        settings.presets[0].provider = Some("local".into());
+        assert!(settings.eligible_preset_history_ids().contains("2".repeat(32).as_str()));
+        settings.presets[0].provider = Some("missing".into());
+        assert!(!settings.eligible_preset_history_ids().contains("2".repeat(32).as_str()));
+        let mut created = settings.presets.remove(0);
+        created.history_id = None; // New row, even if the user types the same name and keyword.
+        settings.presets.push(created);
+        settings.repair_preset_history_ids(|| Ok("5".repeat(32))).unwrap();
+        assert_eq!(settings.presets.last().unwrap().history_id, Some("5".repeat(32)));
+    }
+
+    #[test]
+    fn reply_credit_requires_positive_terminal_without_adverse_reason() {
+        const TEXT: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"合成正文\"}}]}\n\n";
+        const STOP: &str = "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n";
+        const UNKNOWN: &str = "data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\n\n";
+        const DONE: &str = "data: [DONE]\n\n";
+        for (tail, expected) in [(STOP, true), (DONE, true), (UNKNOWN, false)] {
+            let wire = [TEXT, tail].concat();
+            let reply = decode_reply_with_completion(wire.as_bytes(), true, |_| Ok(())).unwrap();
+            assert_eq!(reply.text, "合成正文");
+            assert_eq!(reply.complete_for_history, expected);
+        }
+        let wire = [TEXT, UNKNOWN, STOP, DONE].concat();
+        assert!(!decode_reply_with_completion(wire.as_bytes(), true, |_| Ok(())).unwrap().complete_for_history);
+        for wire in [TEXT, DONE] {
+            assert!(decode_reply_with_completion(wire.as_bytes(), true, |_| Ok(())).is_err());
+        }
+        for (reason, expected) in [("null", false), ("\"stop\"", true)] {
+            let wire = format!(r#"{{"choices":[{{"message":{{"content":"text"}},"finish_reason":{reason}}}]}}"#);
+            assert_eq!(decode_reply_with_completion(wire.as_bytes(), false, |_| Ok(())).unwrap()
+                .complete_for_history, expected);
+        }
+    }
 
     #[test]
     fn shortcut_history_repair_preserves_only_unique_explicit_ids() {

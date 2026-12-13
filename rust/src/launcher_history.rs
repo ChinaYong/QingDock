@@ -12,6 +12,7 @@ const USE_LIMIT: usize = 64;
 const BYTE_LIMIT: usize = 1024 * 1024;
 
 pub(crate) type RegisteredId = (String, String);
+pub(crate) const PRESET_HISTORY: &str = "qingdock.anywhere.history";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum UsedTarget {
@@ -35,6 +36,8 @@ pub(crate) fn registered_key(hit: &Match) -> Option<(&str, &str)> {
         Run::System => Some(("", SYSTEM_RESOURCE)),
         Run::External { action, .. } => Some((&hit.plugin, action)),
         Run::Shortcut(shortcut) => shortcut.history_id.as_deref().map(|id| (crate::plugins::SHORTCUTS, id)),
+        Run::Preset(preset) if preset.web_url.is_none() =>
+            preset.history_id.as_deref().map(|id| (PRESET_HISTORY, id)),
         _ => None,
     }
 }
@@ -73,7 +76,7 @@ impl AppHistory {
         }
         history.used.retain(|target| match target {
             UsedTarget::App(path) => history.recent.contains(path),
-            UsedTarget::Registered((plugin, action)) if plugin == crate::plugins::SHORTCUTS => {
+            UsedTarget::Registered((plugin, action)) if plugin == crate::plugins::SHORTCUTS || plugin == PRESET_HISTORY => {
                 crate::core::valid_shortcut_history_id(action)
             }
             UsedTarget::Registered((plugin, action)) => {
