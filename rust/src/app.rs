@@ -6979,7 +6979,12 @@ impl App {
         let previous_index_gen = self.index_gen;
         self.index_gen = self.index_gen.wrapping_add(1);
         let previous_history = std::mem::take(&mut self.app_history);
-        let previous_registry = std::mem::take(&mut self.registry);
+        // Live appearance commits leave the registry alone. Load the bundled
+        // object actions explicitly from the owned fixture's empty directory.
+        let previous_registry = std::mem::replace(
+            &mut self.registry,
+            Registry::load(&self.settings, &root, &root),
+        );
         let previous_pins = std::mem::take(&mut self.pins);
         let previous_feedback = self.home_feedback.replace(String::new());
         let previous_mouse = self.mouse_registration_issue.take();
@@ -9566,14 +9571,19 @@ impl App {
             && !draft.is_empty() && draft_range.0 < draft_range.1 && !search_rows.is_empty()
             && search_rows.iter().all(|(_, action)| matches!(action, Action::App(_)))
             && self.result_reflow_opens.as_ref().is_some_and(Vec::is_empty);
-        let image = search_ready && paste(self, CF_DIB, dib)
-            && self.launcher_object.as_image().is_some_and(|image| {
-                (image.width(), image.height(), image.format()) == (3, 2, ImageFormat::Dib)
-            })
-            && INLINE_THUMBNAIL.with(|stored| stored.borrow().as_ref().is_some_and(|thumb| {
-                (thumb.width, thumb.height) == (3, 2)
-            }))
-            && actions(self, InputKind::Image, &["core/object/image", "core/object/copy-size"]);
+        let image_received = search_ready && paste(self, CF_DIB, dib);
+        let image_metadata = self.launcher_object.as_image().is_some_and(|image| {
+            (image.width(), image.height(), image.format()) == (3, 2, ImageFormat::Dib)
+        });
+        let image_thumbnail = INLINE_THUMBNAIL.with(|stored| {
+            stored.borrow().as_ref().is_some_and(|thumb| (thumb.width, thumb.height) == (3, 2))
+        });
+        let image_actions = actions(self, InputKind::Image, &["core/object/image", "core/object/copy-size"]);
+        let image = image_received && image_metadata && image_thumbnail && image_actions;
+        let image_rows = self.items.len();
+        Self::record_smoke(format_args!(
+            "combined home image: received={image_received} metadata={image_metadata} thumbnail={image_thumbnail} actions={image_actions} rows={image_rows}"
+        ));
         let filtered = image && paste(self, CF_UNICODETEXT,
             wide("复制").into_iter().flat_map(u16::to_le_bytes).collect())
             && self.launcher_object.kind() == InputKind::Image && get(self.search) == "复制"
