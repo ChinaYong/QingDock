@@ -295,6 +295,12 @@ pub(crate) fn new_shortcut_history_id() -> Res<String> {
 }
 
 pub fn save_json(root: &Path, name: &str, value: &str) -> Res<()> {
+    save_json_checked(root, name, value, || Ok(()))
+}
+
+pub(crate) fn save_json_checked(
+    root: &Path, name: &str, value: &str, verify: impl FnOnce() -> Res<()>,
+) -> Res<()> {
     use std::fs::OpenOptions;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -317,9 +323,9 @@ pub fn save_json(root: &Path, name: &str, value: &str) -> Res<()> {
             return Err(e.to_string());
         }
     }
-    if let Err(e) = std::fs::rename(&stage, &final_path) {
+    if let Err(error) = verify().and_then(|()| std::fs::rename(&stage, &final_path).map_err(|e| e.to_string())) {
         let _ = std::fs::remove_file(&stage);
-        return Err(e.to_string());
+        return Err(error);
     }
     Ok(())
 }
