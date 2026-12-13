@@ -3013,11 +3013,11 @@ impl App {
         } || self.ime_blocks_focus(self.search) {
             return;
         }
-        // The native edit owns undo and emits the usual input notification.
-        // In object mode this edits only the filter, never the saved draft.
+        // Use the native undoable deletion operation. In object mode this
+        // changes only the filter; the saved draft stays in the host.
         self.focus();
         send(self.search, EM_SETSEL, 0, -1);
-        send(self.search, EM_REPLACESEL, 1, wide("").as_ptr() as isize);
+        send(self.search, WM_CLEAR, 0, 0);
     }
 
     fn update_home_results(&self, blank: bool, empty: bool, filtered_out: bool) {
@@ -8385,6 +8385,7 @@ impl App {
 
     fn exercise_home_search_clear(&mut self) -> bool {
         use launcher_theme::ThemeChoice;
+        use windows_sys::Win32::UI::Controls::EM_UNDO;
         let apps = std::mem::take(&mut self.apps);
         let registry = std::mem::take(&mut self.registry);
         let history = std::mem::take(&mut self.app_history);
@@ -8444,16 +8445,24 @@ impl App {
             let cleared = get(self.search).is_empty() && !visible(self.home_search_clear)
                 && rect(self.search) == edit && unsafe { GetFocus() == self.search }
                 && matches!(self.items.as_slice(), [(_, Action::App(path))] if *path == recent);
-            send(self.search, WM_UNDO, 0, 0);
+            let can_undo = send(self.search, EM_CANUNDO, 0, 0) != 0;
+            let undo_message = if mode == ResultLayout::List { EM_UNDO } else { WM_UNDO };
+            let undo_returned = send(self.search, undo_message, 0, 0) != 0;
+            let undo_text = get(self.search) == "HomeClear";
+            let undo_notified = EVENTS.with(|queue| queue.borrow().iter().any(|event| {
+                matches!(event, Event::Command(SEARCH, EN_CHANGE_CODE))
+            }));
             self.dispatch_native_message(&MSG {
                 hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
             });
-            let undo = get(self.search) == "HomeClear" && visible(self.home_search_clear)
-                && self.items.len() == 2 && rect(self.search) == edit;
+            let undo_rendered = get(self.search) == "HomeClear" && visible(self.home_search_clear)
+                && self.items.len() == 2 && rect(self.search) == edit
+                && unsafe { GetFocus() == self.search };
             Self::record_smoke(format_args!(
-                "home search clear: layout={mode:?} theme={appearance:?} geometry={geometry} named={named} matches={native_matches} tab={keyboard} recent_only={cleared} undo={undo}"
+                "home search clear: layout={mode:?} theme={appearance:?} geometry={geometry} named={named} matches={native_matches} tab={keyboard} recent_only={cleared} can_undo={can_undo} undo_message={undo_message:#x} undo_returned={undo_returned} undo_text={undo_text} undo_notified={undo_notified} undo_rendered={undo_rendered}"
             ));
-            ok &= geometry && named && native_matches && keyboard && cleared && undo;
+            ok &= geometry && named && native_matches && keyboard && cleared
+                && can_undo && undo_returned && undo_text && undo_notified && undo_rendered;
         }
         self.apps = apps;
         self.registry = registry;
@@ -8980,7 +8989,17 @@ impl App {
             && self.launcher_object.kind() == InputKind::FileList
             && self.items.len() == eligible && eligible > 0
             && unsafe { IsWindowVisible(self.home_object_clear) != 0 && IsWindowVisible(self.home_search_clear) == 0 };
-        Self::record_smoke(format_args!("home object filter: clear_only_filter={filter_reset}"));
+        let no_auto_selection = self.selected_row() == -1;
+        // The no-match exercise intentionally loses selection. Start the
+        // existing draft-restoration exercise from its original details row.
+        let details_row = self.items.iter().position(|(_, action)| {
+            matches!(action, Action::Registered(hit) if hit.id == "core/object/files")
+        });
+        if let Some(row) = details_row { self.select_row(row); }
+        Self::record_smoke(format_args!(
+            "home object filter: clear_only_filter={filter_reset} no_auto_selection={no_auto_selection} details_seeded={}",
+            details_row.is_some()
+        ));
         set(self.search, "清单");
         let key = |app: &mut Self, code: u16| {
             app.dispatch_native_message(&MSG {
@@ -8997,12 +9016,18 @@ impl App {
             && self.launcher_object.kind() == InputKind::FileList && self.selected_row() == 0
             && matches!(self.items.as_slice(), [(_, Action::Registered(hit))] if hit.id == "core/object/files");
         if keyboard_clear { key(self, VK_RETURN); }
-        let clears = filter_reset && keyboard_clear && filtered_before_clear && self.launcher_object.kind() == InputKind::None
-            && get_units(self.search) == draft.encode_utf16().collect::<Vec<_>>()
-            && self.search_selection() == (2, 4)
-            && unsafe { GetFocus() == self.search && IsWindowVisible(self.home_object_chip) == 0
-                && IsWindowVisible(self.home_object_clear) == 0 }
-            && !self.preview_shown && INLINE_THUMBNAIL.with(|stored| stored.borrow().is_none());
+        let object_cleared = self.launcher_object.kind() == InputKind::None;
+        let draft_text = get_units(self.search) == draft.encode_utf16().collect::<Vec<_>>();
+        let draft_selection = self.search_selection() == (2, 4);
+        let controls_restored = unsafe { GetFocus() == self.search && IsWindowVisible(self.home_object_chip) == 0
+            && IsWindowVisible(self.home_object_clear) == 0 };
+        let preview_cleared = !self.preview_shown && INLINE_THUMBNAIL.with(|stored| stored.borrow().is_none());
+        let clears = filter_reset && no_auto_selection && details_row.is_some()
+            && keyboard_clear && filtered_before_clear && object_cleared && draft_text
+            && draft_selection && controls_restored && preview_cleared;
+        Self::record_smoke(format_args!(
+            "home object draft: filtered_selection={filtered_before_clear} object_cleared={object_cleared} draft_text={draft_text} draft_selection={draft_selection} controls_restored={controls_restored} preview_cleared={preview_cleared}"
+        ));
         self.restore_launcher_draft();
         set(self.search, "");
         self.rebuild();
@@ -12343,11 +12368,25 @@ impl App {
                 Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: flags, dwExtraInfo: tag, ..MOUSEINPUT::default() } },
             });
             let mut current = POINT::default();
-            let sent = if unsafe {
-                SetCursorPos(screen.x, screen.y) != 0 && GetCursorPos(&mut current) != 0
-            } && (current.x, current.y) == (screen.x, screen.y) && owns_point(screen) {
-                unsafe { SendInput(2, packets.as_ptr(), std::mem::size_of::<INPUT>() as i32) }
-            } else { 0 };
+            let moved = unsafe { SetCursorPos(screen.x, screen.y) != 0 };
+            let read = moved && unsafe { GetCursorPos(&mut current) != 0 };
+            let reached = read && (current.x, current.y) == (screen.x, screen.y);
+            let owned = reached && owns_point(screen);
+            let (sent, error) = if owned {
+                unsafe {
+                    let sent = SendInput(2, packets.as_ptr(), std::mem::size_of::<INPUT>() as i32);
+                    (sent, if sent == 0 { Some(GetLastError()) } else { None })
+                }
+            } else { (0, None) };
+            if sent == 0 {
+                let mut clip = RECT::default();
+                let in_clip = (unsafe { GetClipCursor(&mut clip) } != 0).then(|| {
+                    screen.x >= clip.left && screen.x < clip.right && screen.y >= clip.top && screen.y < clip.bottom
+                });
+                App::record_smoke(format_args!(
+                    "home native right-click delivery: cursor_moved={moved} cursor_read={read} reached={reached} owned={owned} in_clip={in_clip:?} send_error={error:?}"
+                ));
+            }
             if sent == 1 {
                 unsafe { SendInput(1, &packets[1], std::mem::size_of::<INPUT>() as i32); }
             }
@@ -13228,7 +13267,6 @@ impl App {
         let navigation = self.exercise_navigation();
         let launcher = self.exercise_launcher();
         let home_help = self.exercise_home_help();
-        let home_clear = self.exercise_home_search_clear();
         let result_reflow = self.exercise_v03_result_reflow();
         let keyboard_app_menu = self.exercise_keyboard_app_menu();
         let action_pins = self.exercise_registered_pins();
@@ -13289,6 +13327,9 @@ impl App {
         let command = self.exercise_command_workflow().unwrap_or(false);
         Self::record_smoke(format_args!("legacy: ai={ai}, recovery={recovery}, transcript={transcript}, command={command}"));
         let reopen = Self::exercise_reopen_workflow();
+        // Keep the search clear fixture's own theme, rows and input changes
+        // separate from the preceding native pointer scenarios.
+        let home_clear = self.exercise_home_search_clear();
         navigation && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && command && reopen
     }
 }
