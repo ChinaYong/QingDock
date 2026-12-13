@@ -983,6 +983,7 @@ struct App {
     preview_shown: bool,
     launcher_object: HostInput,
     launcher_draft: Option<LauncherDraft>,
+    home_clear_undo: Option<(u64, LauncherDraft)>,
     paste_busy: bool,
     object_copy_busy: bool,
     local_reveal_busy: bool,
@@ -1668,6 +1669,7 @@ impl App {
             preview_shown: false,
             launcher_object: HostInput::None,
             launcher_draft: None,
+            home_clear_undo: None,
             paste_busy: false,
             object_copy_busy: false,
             local_reveal_busy: false,
@@ -2730,6 +2732,7 @@ impl App {
         show(self.more, builtin.is_none() && (view != View::Pick || self.pick_retry_focus.is_none()));
         show(self.plugin_settings_button, false);
         if view != View::Home {
+            self.home_clear_undo = None;
             show(self.home_help, false);
             show(self.home_empty, false);
             show(self.home_object_chip, false);
@@ -3007,17 +3010,58 @@ impl App {
         }
     }
 
-    fn clear_home_search(&self) {
+    fn clear_home_search(&mut self) {
         if self.view != View::Home || unsafe {
             GetForegroundWindow() != self.h || IsWindowVisible(self.home_search_clear) == 0
         } || self.ime_blocks_focus(self.search) {
             return;
         }
-        // Use the native undoable deletion operation. In object mode this
-        // changes only the filter; the saved draft stays in the host.
+        let mut text = get_units(self.search);
+        if text.is_empty() { return; }
+        let selection = self.search_selection();
+        text.push(0);
+        let edit_before = self.test.then(|| self.home_edit_undo_state());
         self.focus();
         send(self.search, EM_SETSEL, 0, -1);
         send(self.search, WM_CLEAR, 0, 0);
+        // EN_CHANGE is sent during the native edit call. Bind the exact
+        // UTF-16 text and range to the resulting input epoch.
+        self.home_clear_undo = (unsafe { GetWindowTextLengthW(self.search) } == 0)
+            .then(|| (INPUT_EPOCH.with(InputEpoch::current), LauncherDraft { text, selection }));
+        if let Some(before) = edit_before {
+            let after = self.home_edit_undo_state();
+            Self::record_smoke(format_args!("home search clear synchronous edit: before={before:?} after={after:?} saved={}",
+                self.home_clear_undo.is_some()));
+        }
+    }
+
+    fn home_edit_undo_state(&self) -> (i32, bool, bool) {
+        let mut parent = 0;
+        unsafe {
+            (
+                GetWindowLongW(self.search, GWL_STYLE),
+                windows_sys::Win32::UI::Shell::GetWindowSubclass(
+                    self.search, Some(launcher_edit_proc), 1, &mut parent,
+                ) != 0,
+                send(self.search, EM_CANUNDO, 0, 0) != 0,
+            )
+        }
+    }
+
+    fn undo_home_search_clear(&mut self) -> bool {
+        let Some((epoch, draft)) = self.home_clear_undo.take() else { return false; };
+        if INPUT_EPOCH.with(InputEpoch::current) != epoch || self.view != View::Home
+            || unsafe { GetForegroundWindow() != self.h || GetWindowTextLengthW(self.search) != 0 }
+            || self.ime_blocks_focus(self.search)
+        {
+            return false;
+        }
+        if unsafe { SetWindowTextW(self.search, draft.text.as_ptr()) } == 0 {
+            return false;
+        }
+        let (from, to) = draft.selection;
+        send(self.search, EM_SETSEL, from as usize, to as isize);
+        true
     }
 
     fn update_home_results(&self, blank: bool, empty: bool, filtered_out: bool) {
@@ -3420,6 +3464,7 @@ impl App {
     fn apply_launcher_object(&mut self, input: HostInput, thumbnail: Option<Thumbnail>) {
         self.paste_target = None;
         if !matches!(input.kind(), InputKind::Image | InputKind::FileList) { return; }
+        self.home_clear_undo = None;
         INPUT_EPOCH.with(InputEpoch::invalidate);
         // Replacing an object keeps the original edit rather than the now-empty field.
         if self.launcher_draft.is_none() {
@@ -3444,6 +3489,7 @@ impl App {
     }
     fn clear_launcher_object(&mut self) -> Option<LauncherDraft> {
         let draft = self.launcher_draft.take()?;
+        self.home_clear_undo = None;
         INPUT_EPOCH.with(InputEpoch::invalidate);
         self.paste_target = None;
         self.launcher_object = HostInput::None;
@@ -4467,6 +4513,7 @@ impl App {
     }
 
     fn dismiss(&mut self) {
+        self.home_clear_undo = None;
         self.show_focused_home_help(false);
         self.url_consent = None;
         self.url_commit_ready = false;
@@ -4482,6 +4529,7 @@ impl App {
     }
 
     fn hide_after_open(&mut self) {
+        self.home_clear_undo = None;
         if self.view == View::Pick {
             self.dismiss();
         } else {
@@ -5877,6 +5925,9 @@ impl App {
     }
 
     fn event(&mut self, e: Event) -> Res<()> {
+        if self.home_clear_undo.as_ref().is_some_and(|(epoch, _)| *epoch != INPUT_EPOCH.with(InputEpoch::current)) {
+            self.home_clear_undo = None;
+        }
         match e {
             Event::Layout => {
                 if self.view == View::Pick { self.invalidate_pick_click(); }
@@ -6143,6 +6194,13 @@ impl App {
             {
                 self.grouped_arrow_navigation = false;
                 return false;
+            }
+            if m.message == WM_KEYDOWN && m.hwnd == self.search && f == self.search
+                && key == b'Z' as u16 && m.lParam & (1 << 30) == 0
+                && GetKeyState(VK_CONTROL as i32) < 0 && GetKeyState(VK_SHIFT as i32) >= 0
+                && GetKeyState(VK_MENU as i32) >= 0 && self.undo_home_search_clear()
+            {
+                return true;
             }
             let paste = (ctrl && !shift && key == b'V' as u16)
                 || (!ctrl && shift && key == VK_INSERT);
@@ -6461,6 +6519,9 @@ impl App {
     // The production and native smoke paths share this exact message routing.
     // Dialog preprocessing is only for UI interaction, not internal wakeups.
     fn dispatch_native_message(&mut self, message: &MSG) {
+        if message.hwnd == self.search && matches!(message.message, WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION) {
+            self.home_clear_undo = None;
+        }
         let click = self.filter_pick_click(message);
         let context_click = self.filter_grid_context_click(message);
         // Window procedures release a drop even when its target is inactive.
@@ -8385,7 +8446,6 @@ impl App {
 
     fn exercise_home_search_clear(&mut self) -> bool {
         use launcher_theme::ThemeChoice;
-        use windows_sys::Win32::UI::Controls::EM_UNDO;
         let apps = std::mem::take(&mut self.apps);
         let registry = std::mem::take(&mut self.registry);
         let history = std::mem::take(&mut self.app_history);
@@ -8395,9 +8455,11 @@ impl App {
         self.switch(View::Home);
         self.reveal();
         let recent = PathBuf::from(r"C:\Fixture\HomeClearRecent.lnk");
+        let typed = "HomeClear🦊";
+        let selection = (9, 11);
         for (label, path) in [
-            ("HomeClearRecent", recent.clone()),
-            ("HomeClearNeverOpened", PathBuf::from(r"C:\Fixture\HomeClearNeverOpened.lnk")),
+            ("HomeClear🦊Recent", recent.clone()),
+            ("HomeClear🦊NeverOpened", PathBuf::from(r"C:\Fixture\HomeClearNeverOpened.lnk")),
         ] {
             self.apps.push(IndexedApp { label: label.into(), search: SearchKey::new(label), path });
         }
@@ -8413,13 +8475,32 @@ impl App {
                 ..unsafe { std::mem::zeroed() }
             });
         };
+        let drain = |app: &mut Self| app.dispatch_native_message(&MSG {
+            hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+        });
+        let click_clear = |app: &mut Self| {
+            send(app.home_search_clear, BM_CLICK, 0, 0);
+            drain(app);
+        };
+        let ctrl_z = |app: &mut Self| unsafe {
+            let mut saved = [0; 256];
+            if GetFocus() != app.search || GetKeyboardState(saved.as_mut_ptr()) == 0 { return false; }
+            let mut state = saved;
+            state[VK_CONTROL as usize] = 0x80;
+            state[VK_SHIFT as usize] = 0;
+            state[VK_MENU as usize] = 0;
+            if SetKeyboardState(state.as_ptr()) == 0 { return false; }
+            key(app, b'Z' as u16);
+            SetKeyboardState(saved.as_ptr()) != 0
+        };
         let mut ok = true;
         for (mode, appearance) in [(ResultLayout::List, ThemeChoice::Light), (ResultLayout::Grouped, ThemeChoice::Dark)] {
             self.settings.result_layout = mode;
             self.settings.ui_theme = appearance;
-            set(self.search, "HomeClear");
+            set(self.search, typed);
             self.render();
             self.focus();
+            send(self.search, EM_SETSEL, selection.0 as usize, selection.1 as isize);
             let edit = rect(self.search);
             let geometry = edit.zip(rect(self.home_search_clear)).zip(rect(self.more))
                 .is_some_and(|((edit, clear), settings)| {
@@ -8437,33 +8518,67 @@ impl App {
             if mode == ResultLayout::List {
                 if keyboard { key(self, VK_RETURN); }
             } else {
-                send(self.home_search_clear, BM_CLICK, 0, 0);
-                self.dispatch_native_message(&MSG {
-                    hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
-                });
+                click_clear(self);
             }
             let cleared = get(self.search).is_empty() && !visible(self.home_search_clear)
                 && rect(self.search) == edit && unsafe { GetFocus() == self.search }
                 && matches!(self.items.as_slice(), [(_, Action::App(path))] if *path == recent);
-            let can_undo = send(self.search, EM_CANUNDO, 0, 0) != 0;
-            let undo_message = if mode == ResultLayout::List { EM_UNDO } else { WM_UNDO };
-            let undo_returned = send(self.search, undo_message, 0, 0) != 0;
-            let undo_text = get(self.search) == "HomeClear";
-            let undo_notified = EVENTS.with(|queue| queue.borrow().iter().any(|event| {
-                matches!(event, Event::Command(SEARCH, EN_CHANGE_CODE))
-            }));
-            self.dispatch_native_message(&MSG {
-                hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
-            });
-            let undo_rendered = get(self.search) == "HomeClear" && visible(self.home_search_clear)
-                && self.items.len() == 2 && rect(self.search) == edit
-                && unsafe { GetFocus() == self.search };
+            let native_after_render = self.home_edit_undo_state();
+            let undo_key = ctrl_z(self);
+            let undo_text = get_units(self.search) == typed.encode_utf16().collect::<Vec<_>>();
+            let undo_selection = self.search_selection() == selection;
+            let undo_rendered = visible(self.home_search_clear) && self.items.len() == 2
+                && rect(self.search) == edit && unsafe { GetFocus() == self.search };
+            let one_shot = self.home_clear_undo.is_none();
             Self::record_smoke(format_args!(
-                "home search clear: layout={mode:?} theme={appearance:?} geometry={geometry} named={named} matches={native_matches} tab={keyboard} recent_only={cleared} can_undo={can_undo} undo_message={undo_message:#x} undo_returned={undo_returned} undo_text={undo_text} undo_notified={undo_notified} undo_rendered={undo_rendered}"
+                "home search clear: layout={mode:?} theme={appearance:?} geometry={geometry} named={named} matches={native_matches} tab={keyboard} recent_only={cleared} native_after_render={native_after_render:?} undo_key={undo_key} undo_text={undo_text} undo_selection={undo_selection} undo_rendered={undo_rendered} one_shot={one_shot}"
             ));
             ok &= geometry && named && native_matches && keyboard && cleared
-                && can_undo && undo_returned && undo_text && undo_notified && undo_rendered;
+                && undo_key && undo_text && undo_selection && undo_rendered && one_shot;
         }
+        set(self.search, typed);
+        drain(self);
+        click_clear(self);
+        let input_armed = self.home_clear_undo.is_some();
+        set(self.search, "另一项输入");
+        set(self.search, "");
+        drain(self);
+        let input_expired = input_armed && self.home_clear_undo.is_none()
+            && ctrl_z(self) && get(self.search).is_empty();
+
+        set(self.search, typed);
+        drain(self);
+        click_clear(self);
+        let view_armed = self.home_clear_undo.is_some();
+        self.switch(View::Log);
+        self.switch(View::Home);
+        // Isolate the host record from any platform-native undo entry.
+        send(self.search, EM_EMPTYUNDOBUFFER, 0, 0);
+        let view_expired = view_armed && self.home_clear_undo.is_none()
+            && ctrl_z(self) && get(self.search).is_empty();
+
+        let a = HostInput::files(vec![PathBuf::from(r"C:\Fixture\ClearFilterA")]).unwrap();
+        let b = HostInput::files(vec![PathBuf::from(r"C:\Fixture\ClearFilterB")]).unwrap();
+        self.set_launcher_object(a.clone());
+        set(self.search, typed);
+        drain(self);
+        send(self.search, EM_SETSEL, selection.0 as usize, selection.1 as isize);
+        click_clear(self);
+        let filter_undo = self.launcher_object == a && ctrl_z(self)
+            && get_units(self.search) == typed.encode_utf16().collect::<Vec<_>>()
+            && self.search_selection() == selection;
+        click_clear(self);
+        let object_armed = self.home_clear_undo.is_some();
+        self.set_launcher_object(b.clone());
+        drain(self);
+        let object_expired = object_armed && self.home_clear_undo.is_none()
+            && ctrl_z(self) && get(self.search).is_empty() && self.launcher_object == b;
+        self.restore_launcher_draft();
+        Self::record_smoke(format_args!(
+            "home clear undo scope: input_expired={input_expired} view_expired={view_expired} filter_undo={filter_undo} object_expired={object_expired}"
+        ));
+        ok &= input_expired && view_expired && filter_undo && object_expired;
+
         self.apps = apps;
         self.registry = registry;
         self.app_history = history;
