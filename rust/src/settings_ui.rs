@@ -1,5 +1,5 @@
 use crate::{
-    core::{self, Preset, Provider, Res, Settings, SettingsArea, Shortcut},
+    core::{self, AppearanceChange, Preset, Provider, Res, Settings, SettingsArea, Shortcut},
     credentials::{self, Changes},
     launcher_theme::{self, Palette, ThemeChoice},
     local_launch::{LocalLaunchEntries, LocalLaunchEntry, MAX_LOCAL_ENTRIES},
@@ -9,7 +9,7 @@ use crate::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io::Write,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
@@ -61,6 +61,8 @@ const MATCH_TOGGLE: u16 = 110;
 const MATCH_CHECK: u16 = 111;
 const MATCH_SAMPLE: u16 = 112;
 const OPEN_PLUGINS: u16 = 113;
+const LIVE_THEME: u16 = 240;
+const LIVE_LAYOUT: u16 = 241;
 const MATCH_SAMPLE_LIMIT: usize = 512;
 const MATCH_EXTRA_HEIGHT: i32 = 112;
 const CHECK_SUBCLASS: usize = 1;
@@ -265,7 +267,7 @@ impl Drop for Chrome {
     }
 }
 thread_local! {
-    static EVENTS: RefCell<BTreeMap<usize, Vec<Event>>> = const { RefCell::new(BTreeMap::new()) };
+    static EVENTS: RefCell<BTreeMap<usize, VecDeque<Event>>> = const { RefCell::new(BTreeMap::new()) };
     static CHROME: RefCell<BTreeMap<usize, Chrome>> = const { RefCell::new(BTreeMap::new()) };
 }
 fn chrome_palette(h: HWND) -> Option<Palette> {
@@ -497,12 +499,14 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
         _ => {}
     }
     let event = match m {
+        WM_COMMAND if matches!(w as u16, LIVE_THEME | LIVE_LAYOUT)
+            && (l == 0 || GetDlgItem(h, i32::from(w as u16)) != l as HWND) => return 0,
         WM_COMMAND => Event::Command(w as u16, (w >> 16) as u16),
         WM_CLOSE => Event::Close,
         WM_SIZE => Event::Resize,
         _ => return DefWindowProcW(h, m, w, l),
     };
-    EVENTS.with(|e| e.borrow_mut().entry(h as usize).or_default().push(event));
+    EVENTS.with(|e| e.borrow_mut().entry(h as usize).or_default().push_back(event));
     0
 }
 fn win(h: HWND, tag: &str, title: &str, style: u32, ex: u32, id: u16) -> HWND {
@@ -748,7 +752,7 @@ impl Editor {
                 "",
                 WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
                 0,
-                240 + i as u16,
+                LIVE_THEME + i as u16,
             );
             (label, combo)
         });
@@ -1393,8 +1397,6 @@ impl Editor {
     fn capture(&mut self) -> Res<()> {
         match (self.mode, self.index) {
             (Mode::Appearance, _) => {
-                self.general.ui_theme = current_choice(self.appearance[0], &THEME_CHOICES)?;
-                self.general.result_layout = current_choice(self.appearance[1], &LAYOUT_CHOICES)?;
                 self.general.double_pinyin = current_choice(self.appearance[2], &SHUANGPIN_CHOICES)?;
             }
             (Mode::General, _) => {
@@ -2066,9 +2068,11 @@ pub struct Panel {
     editor: Editor,
     last_focus: Cell<HWND>,
     revealed_focus: HWND,
+    appearance_drop: [Option<bool>; 2],
 }
 
 pub enum Outcome {
+    Appearance(AppearanceChange),
     Cancel,
     OpenPlugins,
     Back,
@@ -2087,6 +2091,7 @@ impl Panel {
         let mut panel = Self {
             last_focus: Cell::new(editor.category()),
             revealed_focus: null_mut(),
+            appearance_drop: [None; 2],
             editor,
         };
         let mut bounds: RECT = unsafe { std::mem::zeroed() };
@@ -2178,20 +2183,21 @@ impl Panel {
             }
             return true;
         }
+        if message.message == WM_KEYDOWN
+            && matches!(message.wParam as u16, VK_ESCAPE | VK_RETURN)
+            && [e.cat].into_iter().chain(e.appearance)
+                .any(|h| msg(h, CB_GETDROPPEDSTATE, 0, 0) != 0)
+        {
+            // Let the native drop-down accept or cancel the selection.
+            return false;
+        }
         if message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE as usize {
-            // A narrow plugin page uses the native category drop-down.
-            if e.area != SettingsArea::Host && msg(e.cat, CB_GETDROPPEDSTATE, 0, 0) != 0 {
+            if composing(message.hwnd) {
                 return false;
             }
-        }
-        if message.message == WM_KEYDOWN
-            && message.wParam == VK_ESCAPE as usize
-            && ![e.cat].into_iter().chain(e.appearance)
-                .any(|h| msg(h, CB_GETDROPPEDSTATE, 0, 0) != 0)
-            && !composing(message.hwnd)
-        {
             if message.lParam & (1 << 30) == 0 {
-                EVENTS.with(|v| v.borrow_mut().entry(self.hwnd() as usize).or_default().push(Event::Close));
+                EVENTS.with(|v| v.borrow_mut().entry(self.hwnd() as usize)
+                    .or_default().push_back(Event::Close));
             }
             return true;
         }
@@ -2369,6 +2375,15 @@ impl Panel {
             .then_some((category, editor.plugins))
     }
 
+    pub(crate) fn open_plugins_fixture(&self) -> bool {
+        let button = self.editor.plugins;
+        if self.editor.area != SettingsArea::Host || unsafe { IsWindowVisible(button) } == 0 {
+            return false;
+        }
+        msg(button, BM_CLICK, 0, 0);
+        true
+    }
+
     pub(crate) fn plugin_navigation_draft(&self, draft: ResultLayout) -> bool {
         self.editor.mode == Mode::Appearance
             && current_choice(self.editor.appearance[1], &LAYOUT_CHOICES).ok() == Some(draft)
@@ -2415,8 +2430,32 @@ impl Panel {
         if current_choice(control, &LAYOUT_CHOICES).ok() != Some(to) {
             return false;
         }
-        msg(editor.save, BM_CLICK, 0, 0);
+        msg(editor.h, WM_COMMAND, LIVE_LAYOUT as usize | ((CBN_SELCHANGE as usize) << 16), control as isize);
         true
+    }
+
+    pub(crate) fn focus_appearance_theme_fixture(&self) -> Option<HWND> {
+        let editor = &self.editor;
+        let theme = editor.appearance[0];
+        if editor.mode != Mode::Appearance || unsafe { IsWindowVisible(theme) } == 0 {
+            return None;
+        }
+        select_choice(editor.appearance[2], &SHUANGPIN_CHOICES, &ShuangpinScheme::Xiaohe);
+        unsafe { SetFocus(theme); }
+        (unsafe { GetFocus() } == theme).then_some(theme)
+    }
+
+    pub(crate) fn appearance_theme_fixture(
+        &self, theme: ThemeChoice, dropped: bool, error: &str,
+    ) -> bool {
+        let editor = &self.editor;
+        let control = editor.appearance[0];
+        editor.mode == Mode::Appearance
+            && current_choice(control, &THEME_CHOICES).ok() == Some(theme)
+            && (msg(control, CB_GETDROPPEDSTATE, 0, 0) != 0) == dropped
+            && current_choice(editor.appearance[2], &SHUANGPIN_CHOICES).ok() == Some(ShuangpinScheme::Xiaohe)
+            && (dropped || unsafe { GetFocus() } == control)
+            && get(editor.err) == error
     }
 
     pub(crate) fn stage_config_save_fixture(&self) {
@@ -2432,27 +2471,79 @@ impl Panel {
         put(self.editor.err, error);
     }
 
-    pub fn take_outcome(&mut self) -> Option<Outcome> {
-        let editor = &mut self.editor;
-        let events = EVENTS.with(|v| v.borrow_mut().remove(&(editor.h as usize)).unwrap_or_default());
-        for event in events {
-            if editor.done {
-                break;
+    pub(crate) fn set_appearance(&mut self, value: AppearanceChange) {
+        value.apply(&mut self.editor.general);
+        match value {
+            AppearanceChange::Theme(theme) => {
+                self.editor.applied_theme = theme;
+                select_choice(self.editor.appearance[0], &THEME_CHOICES, &theme);
             }
-            if editor.area != SettingsArea::Host && matches!(event, Event::Close) {
-                return Some(Outcome::Back);
-            }
-            if editor.area == SettingsArea::Host && matches!(event, Event::Command(OPEN_PLUGINS, 0))
-                && unsafe { IsWindowVisible(editor.plugins) } != 0
-            {
-                // Keep the live editor intact, including fields not captured yet.
-                self.last_focus.set(editor.plugins);
-                return Some(Outcome::OpenPlugins);
-            }
-            if let Err(error) = editor.event(event) {
-                put(editor.err, &error);
+            AppearanceChange::Layout(layout) => {
+                select_choice(self.editor.appearance[1], &LAYOUT_CHOICES, &layout);
             }
         }
+    }
+
+    fn appearance_notification(&mut self, id: u16, code: u16) -> Option<AppearanceChange> {
+        let slot = usize::from(id - LIVE_THEME);
+        let control = self.editor.appearance[slot];
+        let state = &mut self.appearance_drop[slot];
+        let apply = match u32::from(code) {
+            CBN_DROPDOWN => { *state = Some(false); false }
+            CBN_SELENDOK if state.is_some() => { *state = Some(true); false }
+            CBN_SELENDCANCEL if state.is_some() => { *state = Some(false); false }
+            CBN_CLOSEUP => match state.take() {
+                Some(true) => true,
+                Some(false) => {
+                    if id == LIVE_THEME {
+                        select_choice(control, &THEME_CHOICES, &self.editor.general.ui_theme);
+                    } else {
+                        select_choice(control, &LAYOUT_CHOICES, &self.editor.general.result_layout);
+                    }
+                    false
+                }
+                None => false,
+            },
+            CBN_SELCHANGE => state.is_none() && msg(control, CB_GETDROPPEDSTATE, 0, 0) == 0,
+            _ => false,
+        };
+        if !apply || self.editor.mode != Mode::Appearance { return None; }
+        if id == LIVE_THEME {
+            current_choice(control, &THEME_CHOICES).ok().map(AppearanceChange::Theme)
+        } else {
+            current_choice(control, &LAYOUT_CHOICES).ok().map(AppearanceChange::Layout)
+        }
+    }
+
+    pub fn take_outcome(&mut self) -> Option<Outcome> {
+        let owner = self.hwnd() as usize;
+        while !self.editor.done {
+            let event = EVENTS.with(|v| v.borrow_mut().get_mut(&owner).and_then(VecDeque::pop_front));
+            let Some(event) = event else { break; };
+            if let Event::Command(id @ (LIVE_THEME | LIVE_LAYOUT), code) = event {
+                if self.editor.area == SettingsArea::Host {
+                    if let Some(change) = self.appearance_notification(id, code) {
+                        return Some(Outcome::Appearance(change));
+                    }
+                }
+                continue;
+            }
+            if self.editor.area != SettingsArea::Host && matches!(event, Event::Close) {
+                return Some(Outcome::Back);
+            }
+            if self.editor.area == SettingsArea::Host && matches!(event, Event::Command(OPEN_PLUGINS, 0))
+                && unsafe { IsWindowVisible(self.editor.plugins) } != 0
+            {
+                // Keep the live editor intact, including fields not captured yet.
+                self.last_focus.set(self.editor.plugins);
+                EVENTS.with(|v| v.borrow_mut().remove(&owner));
+                return Some(Outcome::OpenPlugins);
+            }
+            if let Err(error) = self.editor.event(event) {
+                put(self.editor.err, &error);
+            }
+        }
+        let editor = &mut self.editor;
         let focus = unsafe { GetFocus() };
         if focus != self.revealed_focus {
             self.revealed_focus = focus;
@@ -2674,8 +2765,8 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
         .ok()
         .and_then(|json| Settings::parse(&json).ok())
         .is_some_and(|settings| {
-            settings.ui_theme == ThemeChoice::Light
-                && settings.result_layout == ResultLayout::List
+            settings.ui_theme == current.ui_theme
+                && settings.result_layout == current.result_layout
                 && settings.double_pinyin == ShuangpinScheme::Microsoft
         });
     let saved = matches!(panel.take_outcome(), Some(Outcome::Save(_)));

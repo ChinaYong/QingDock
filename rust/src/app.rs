@@ -1,7 +1,7 @@
 use crate::{
     action_session::{ActionStamp, Consent, InputEpoch, TranslationPermit},
     conversation::{Conversation, Recent},
-    core::{self, Provider, Res, Settings, SettingsArea, Turn},
+    core::{self, AppearanceChange, Provider, Res, Settings, SettingsArea, Turn},
     geometry::fit_axis,
     hotkeys::Hotkeys,
     host_clipboard::{self, LauncherClipboard},
@@ -731,6 +731,7 @@ enum RebuildSelection<'a> {
 }
 
 struct HomeLayoutSnapshot {
+    search_range: (u32, u32),
     selected: Option<Action>,
     selected_visible: bool,
     viewport: Option<(Action, i32)>,
@@ -943,6 +944,7 @@ struct App {
     buttons: [HWND; 6],
     view: View,
     settings_panel: Option<settings_ui::Panel>,
+    settings_home_layout: Option<HomeLayoutSnapshot>,
     parked_host_settings: Option<settings_ui::Panel>,
     plugin_settings_drafts: [Option<settings_ui::Panel>; 2],
     plugin_settings_button: HWND,
@@ -1596,6 +1598,7 @@ impl App {
             buttons,
             view: View::Home,
             settings_panel: None,
+            settings_home_layout: None,
             parked_host_settings: None,
             plugin_settings_drafts: [None, None],
             plugin_settings_button,
@@ -3889,6 +3892,11 @@ impl App {
 
     fn graphical_settings(&mut self) -> Res<()> {
         if self.settings_panel.is_none() {
+            self.settings_home_layout = if self.view == View::Home {
+                self.home_layout_snapshot()
+            } else {
+                None
+            };
             let panel = settings_ui::Panel::open(
                 self.h,
                 &self.settings,
@@ -3992,6 +4000,7 @@ impl App {
         let selected = usize::try_from(self.results.selected()).ok();
         let top = self.results.first_visible();
         Some(HomeLayoutSnapshot {
+            search_range: self.search_selection(),
             selected: selected
                 .and_then(|row| self.items.get(row))
                 .map(|(_, action)| action.clone()),
@@ -4024,6 +4033,7 @@ impl App {
         } else {
             self.results.clear_selection();
         }
+        send(self.search, EM_SETSEL, snapshot.search_range.0 as usize, snapshot.search_range.1 as isize);
         self.refresh_inline_preview();
         self.request_visible_icons();
         snapshot.selected.is_some() && row.is_none()
@@ -4049,6 +4059,7 @@ impl App {
         let layout_snapshot = (self.settings.result_layout != draft.result_layout)
             .then(|| self.home_layout_snapshot())
             .flatten();
+        self.settings_home_layout = None;
         self.settings = draft;
         self.finish_side_test(SIDE_TEST_CANCELED);
         self.side_test_notice = None;
@@ -4093,34 +4104,69 @@ impl App {
         Ok(())
     }
 
+    fn apply_appearance(&mut self, change: AppearanceChange) -> Res<()> {
+        if !change.changes(&self.settings) { return Ok(()); }
+        self.ensure_config_revision()?;
+        let baseline = self.config_revision.as_ref().ok_or(SETTINGS_FILE_CONFLICT)?;
+        let raw = match baseline {
+            ConfigRevision::Missing => "{}",
+            ConfigRevision::File(raw) => raw,
+        };
+        let data = change.update_json(raw)?;
+        if data.len() as u64 > ConfigRevision::MAX_BYTES { return Err("配置超过 2 MiB。".into()); }
+        let parent = self.config.parent().ok_or("找不到配置目录。")?;
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        native::save_json_checked(parent, "config.json", &data, || self.ensure_config_revision())?;
+        self.config_revision = Some(ConfigRevision::File(data));
+        change.apply(&mut self.settings);
+        Ok(())
+    }
+
     fn process_settings_outcome(&mut self) {
-        if self.view != View::Settings { return; }
-        let area = self.builtin_settings_area();
-        let result = self.settings_panel.as_mut().and_then(|p| p.take_outcome());
-        match result {
-            Some(settings_ui::Outcome::Back) => self.return_to_plugins(true),
-            Some(settings_ui::Outcome::Cancel) if area.is_some() => self.return_to_plugins(false),
-            Some(settings_ui::Outcome::Cancel) => {
-                self.finish_side_test(SIDE_TEST_CANCELED);
-                self.side_test_notice = None;
-                self.settings_panel = None;
-                self.switch(View::Home);
-            }
-            Some(settings_ui::Outcome::OpenPlugins) => {
-                if self.view == View::Settings {
-                    self.switch(View::Plugins);
+        while self.view == View::Settings {
+            let area = self.builtin_settings_area();
+            let Some(result) = self.settings_panel.as_mut().and_then(|p| p.take_outcome()) else {
+                break;
+            };
+            match result {
+                settings_ui::Outcome::Appearance(change) if area.is_none() => {
+                    let changed = change.changes(&self.settings);
+                    let outcome = self.apply_appearance(change);
+                    if let Some(panel) = &mut self.settings_panel {
+                        panel.set_appearance(change.current(&self.settings));
+                        if let Err(error) = &outcome {
+                            panel.show_error(error);
+                        }
+                    }
+                    if changed && outcome.is_ok() && matches!(change, AppearanceChange::Theme(_)) {
+                        self.refresh_theme();
+                    }
+                }
+                settings_ui::Outcome::Appearance(_) => {}
+                settings_ui::Outcome::Back => self.return_to_plugins(true),
+                settings_ui::Outcome::Cancel if area.is_some() => self.return_to_plugins(false),
+                settings_ui::Outcome::Cancel => {
+                    self.finish_side_test(SIDE_TEST_CANCELED);
+                    self.side_test_notice = None;
+                    self.settings_panel = None;
+                    self.switch(View::Home);
+                    if let Some(snapshot) = self.settings_home_layout.take() {
+                        if self.restore_home_layout(snapshot) {
+                            self.status("原选中项已不在结果中，请重新选择。");
+                        }
+                    }
+                }
+                settings_ui::Outcome::OpenPlugins => self.switch(View::Plugins),
+                settings_ui::Outcome::Save(edit) => {
+                    let saved = match area {
+                        Some(area) => self.apply_builtin_settings(area, edit),
+                        None => self.apply_graphical_settings(edit),
+                    };
+                    if let Err(error) = saved {
+                        if let Some(panel) = &mut self.settings_panel { panel.show_error(&error); }
+                    }
                 }
             }
-            Some(settings_ui::Outcome::Save(edit)) => {
-                let saved = match area {
-                    Some(area) => self.apply_builtin_settings(area, edit),
-                    None => self.apply_graphical_settings(edit),
-                };
-                if let Err(error) = saved {
-                    if let Some(p) = &mut self.settings_panel { p.show_error(&error); }
-                }
-            }
-            None => {}
         }
     }
 
@@ -5528,6 +5574,15 @@ impl App {
             }
         }
     }
+    fn refresh_theme(&self) {
+        launcher_theme::enable(self.h, matches!(self.view, View::Home | View::Pick | View::Settings | View::Plugins), self.settings.ui_theme);
+        if let Some(panel) = &self.settings_panel { panel.refresh_theme(); }
+        self.results.colors();
+        // Even if both palettes remain in system mode, the actual
+        // contrast colors can have changed. Repaint the child controls.
+        launcher_theme::invalidate(self.h);
+    }
+
     fn event(&mut self, e: Event) -> Res<()> {
         match e {
             Event::Layout => {
@@ -5537,14 +5592,7 @@ impl App {
             Event::HomeHelpMoved => {
                 if self.home_help_visible.get() { self.position_home_help(); }
             }
-            Event::Theme => {
-                launcher_theme::enable(self.h, matches!(self.view, View::Home | View::Pick | View::Settings | View::Plugins), self.settings.ui_theme);
-                if let Some(panel) = &self.settings_panel { panel.refresh_theme(); }
-                self.results.colors();
-                // Even if both palettes remain in system mode, the actual
-                // contrast colors can have changed. Repaint the child controls.
-                launcher_theme::invalidate(self.h);
-            }
+            Event::Theme => self.refresh_theme(),
             Event::ResultsScrolled => self.request_visible_icons(),
             Event::PreviewChange if self.view == View::Home => self.refresh_inline_preview(),
             Event::PreviewChange => {},
@@ -7620,7 +7668,7 @@ impl App {
         passed
     }
     fn exercise_v03_result_reflow(&mut self) -> bool {
-        // Uses ordinary settings save and window geometry on the owned hosted window.
+        // Uses live settings and window geometry on the owned hosted window.
         if !self.test
             || std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
             || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
@@ -7653,7 +7701,12 @@ impl App {
         let previous_index_gen = self.index_gen;
         self.index_gen = self.index_gen.wrapping_add(1);
         let previous_history = std::mem::take(&mut self.app_history);
-        let previous_registry = std::mem::take(&mut self.registry);
+        // Live appearance commits leave the registry alone. Load the bundled
+        // object actions explicitly from the owned fixture's empty directory.
+        let previous_registry = std::mem::replace(
+            &mut self.registry,
+            Registry::load(&self.settings, &root, &root),
+        );
         let previous_pins = std::mem::take(&mut self.pins);
         let previous_feedback = self.home_feedback.replace(String::new());
         let previous_mouse = self.mouse_registration_issue.take();
@@ -7761,7 +7814,66 @@ impl App {
             self.select_row(row);
             send(self.search, EM_SETSEL, RANGE.0 as usize, RANGE.1 as isize);
             let history = self.app_history.json().ok()?;
-            let mut passed = true;
+            use launcher_theme::ThemeChoice;
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F4;
+            let initial = "{\"UiTheme\":\"Dark\",\"DoublePinyin\":\"Off\",\"UnrelatedFixture\":{\"Keep\":true}}\n";
+            std::fs::write(&self.config, initial).ok()?;
+            self.config_revision = Some(ConfigRevision::File(initial.into()));
+            self.settings.ui_theme = ThemeChoice::Dark;
+            self.settings.double_pinyin = crate::search::ShuangpinScheme::Off;
+            self.graphical_settings().ok()?;
+            let category = self.settings_panel.as_ref()?.select_appearance_category_fixture();
+            pump(self);
+            let panel_hwnd = self.settings_panel.as_ref()?.hwnd();
+            let theme_combo = self.settings_panel.as_ref()?.focus_appearance_theme_fixture()?;
+            let key = |app: &mut Self, vk: u16| {
+                app.dispatch_native_message(&MSG {
+                    hwnd: unsafe { GetFocus() },
+                    message: WM_KEYDOWN,
+                    wParam: vk as usize,
+                    lParam: 1,
+                    ..unsafe { std::mem::zeroed() }
+                });
+            };
+            let panel_state = |app: &Self, theme, dropped, error: &str| {
+                app.view == View::Settings && app.settings_panel.as_ref().is_some_and(|panel| {
+                    panel.hwnd() == panel_hwnd && panel.appearance_theme_fixture(theme, dropped, error)
+                })
+            };
+            let disk_is = |app: &Self, expected: &str| {
+                std::fs::read_to_string(&app.config).is_ok_and(|data| data == expected)
+            };
+            key(self, VK_F4);
+            key(self, VK_DOWN);
+            let highlighted = category && panel_state(self, ThemeChoice::Light, true, "")
+                && self.settings.ui_theme == ThemeChoice::Dark && disk_is(self, initial);
+            key(self, VK_ESCAPE);
+            let canceled = panel_state(self, ThemeChoice::Dark, false, "")
+                && self.settings.ui_theme == ThemeChoice::Dark && disk_is(self, initial);
+
+            key(self, VK_F4);
+            key(self, VK_DOWN);
+            key(self, VK_RETURN);
+            let saved_theme = initial.replacen("\"Dark\"", "\"Light\"", 1);
+            let theme_committed = panel_state(self, ThemeChoice::Light, false, "")
+                && self.settings.ui_theme == ThemeChoice::Light && disk_is(self, &saved_theme)
+                && self.settings.double_pinyin == crate::search::ShuangpinScheme::Off;
+
+            // An external edit of the owned fixture invalidates this settings revision.
+            let external = format!(" {saved_theme}");
+            std::fs::write(&self.config, &external).ok()?;
+            if unsafe { GetFocus() } == theme_combo {
+                key(self, VK_UP);
+            }
+            let conflict = panel_state(self, ThemeChoice::Light, false, SETTINGS_FILE_CONFLICT)
+                && self.settings.ui_theme == ThemeChoice::Light && disk_is(self, &external);
+            std::fs::write(&self.config, &saved_theme).ok()?;
+            key(self, VK_ESCAPE);
+            let home_restored = report_phase(self, ResultLayout::List, "after_theme_escape");
+            Self::record_smoke(format_args!(
+                "live appearance: highlighted={highlighted} canceled={canceled} accepted={theme_committed} conflict={conflict} home_restored={home_restored}"
+            ));
+            let mut passed = highlighted && canceled && theme_committed && conflict && home_restored;
             for (from, layout) in [
                 (ResultLayout::List, ResultLayout::Grouped),
                 (ResultLayout::Grouped, ResultLayout::List),
@@ -7781,7 +7893,15 @@ impl App {
                     return Some(false);
                 }
                 pump(self);
-                let saved = report_phase(self, layout, "after_save");
+                let committed_in_panel = self.view == View::Settings && self.settings.result_layout == layout
+                    && ConfigRevision::read(&self.config).and_then(|revision| revision.settings())
+                        .is_ok_and(|settings| settings.result_layout == layout);
+                let focus = unsafe { GetFocus() };
+                self.dispatch_native_message(&MSG {
+                    hwnd: focus, message: WM_KEYDOWN, wParam: VK_ESCAPE as usize,
+                    ..unsafe { std::mem::zeroed() }
+                });
+                let saved = report_phase(self, layout, "after_live_commit_and_escape") && committed_in_panel;
                 resize(self, 650 * dpi / 96);
 
                 let preserved = report_phase(self, layout, "after_resize") && started && saved;
@@ -7851,7 +7971,7 @@ impl App {
                 press_enter(self);
                 let no_stale_dispatch = self.result_reflow_opens.as_ref()?.is_empty()
                     && self.busy.is_none() && self.app_history.json().ok()? == history;
-                // Restore the same labels in reverse index order for the next save.
+                // Restore the same labels in reverse index order for the next layout change.
                 replace_index(self, (0..24).rev().map(fixture_app).collect())?;
                 let restored = self.items.iter().position(|(_, action)| action.same_target(&target))?;
                 let stayed_unselected = self.selected_row() == -1;
@@ -7864,13 +7984,14 @@ impl App {
                 send(self.search, EM_SETSEL, RANGE.0 as usize, RANGE.1 as isize);
                 resize(self, 810 * dpi / 96);
             }
-            // Continue from the real Settings save with the same draft and native results.
+            // Continue from the live Settings commit with the same draft and native results.
             let combined = passed && report_phase(self, ResultLayout::List, "before_object_paste")
                 && self.exercise_native_launcher_object_paste();
             Some(combined && self.result_reflow_opens.as_ref()?.is_empty())
         })();
         self.result_reflow_opens = None;
         self.settings_panel = None;
+        self.settings_home_layout = None;
         self.hotkeys.clear(self.h);
         self.hotkeys = previous_hotkeys;
         self.config = previous_config;
@@ -8800,9 +8921,51 @@ impl App {
     }
 
     fn exercise_builtin_settings_navigation(&mut self) -> Option<bool> {
+        use launcher_theme::ThemeChoice;
+        if !self.test { return None; }
+        let original_theme = self.settings.ui_theme;
+        let (theme, arrow) = match original_theme {
+            ThemeChoice::Dark => (ThemeChoice::Light, VK_DOWN),
+            ThemeChoice::Light => (ThemeChoice::Dark, VK_UP),
+            ThemeChoice::System => (ThemeChoice::Light, VK_UP),
+        };
+        let config = |theme| {
+            let theme = serde_json::to_string(&theme).ok()?;
+            Some(format!("{{ \"UiTheme\": {theme}, \"Presets\": [], \"Shortcuts\": [], \"UnknownFixture\": true }}\n"))
+        };
+        let initial = config(original_theme)?;
+        let expected = config(theme)?;
+        let root = std::env::temp_dir().join(format!("QingDock-ParkedSettings-{}", std::process::id()));
+        std::fs::create_dir(&root).ok()?;
+        let previous_config = std::mem::replace(&mut self.config, root.join("config.json"));
+        let previous_revision = self.config_revision.replace(ConfigRevision::File(initial.clone()));
+        let result = std::fs::write(&self.config, initial).ok()
+            .and_then(|()| self.exercise_builtin_settings_navigation_in_fixture(theme, arrow, &expected));
+
+        if self.builtin_settings_area().is_some() { self.return_to_plugins(false); }
+        self.plugin_settings_drafts = [None, None];
+        self.config = previous_config;
+        self.config_revision = previous_revision;
+        self.settings.ui_theme = original_theme;
+        if let Some(panel) = &mut self.settings_panel {
+            panel.set_appearance(AppearanceChange::Theme(original_theme));
+        }
+        self.refresh_theme();
+        let _ = std::fs::remove_dir_all(root);
+        result
+    }
+
+    fn exercise_builtin_settings_navigation_in_fixture(
+        &mut self, theme: launcher_theme::ThemeChoice, arrow: u16, expected_config: &str,
+    ) -> Option<bool> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F4;
         let key = |app: &mut Self, vk: u16| {
             app.dispatch_native_message(&MSG { hwnd: unsafe { GetFocus() },
-                message: WM_KEYDOWN, wParam: vk as usize, ..unsafe { std::mem::zeroed() } });
+                message: WM_KEYDOWN, wParam: vk as usize, lParam: 1, ..unsafe { std::mem::zeroed() } });
+        };
+        let wake = |app: &mut Self| {
+            app.dispatch_native_message(&MSG { hwnd: app.h, message: WM_NULL,
+                ..unsafe { std::mem::zeroed() } });
         };
         let pick = |app: &mut Self, area: SettingsArea| {
             let (_, id) = Self::builtin_settings_identity(area);
@@ -8872,6 +9035,28 @@ impl App {
             key(self, VK_ESCAPE);
             if !returned(self, area, "escape") { return Some(false); }
         }
+        // Both plugin editors are parked. Use the normal catalog back and
+        // host entry controls, then confirm an actual native theme drop-down.
+        let parked = self.plugin_settings_drafts.iter().all(Option::is_some);
+        let catalog_revision = self.catalog_revision;
+        send(self.nav[0], BM_CLICK, 0, 0);
+        wake(self);
+        let host = self.view == View::Settings && self.builtin_settings_area().is_none();
+        if host && self.settings_panel.as_ref()?.focus_appearance_theme_fixture().is_some() {
+            key(self, VK_F4);
+            key(self, arrow);
+            key(self, VK_RETURN);
+        }
+        let theme_committed = host && self.view == View::Settings && self.settings.ui_theme == theme;
+        let unchanged_catalog = self.catalog_revision == catalog_revision;
+        let appearance_only = std::fs::read_to_string(&self.config).is_ok_and(|raw| raw == expected_config);
+        let open_catalog = self.settings_panel.as_ref()?.open_plugins_fixture();
+        wake(self);
+        let catalog_return = open_catalog && self.view == View::Plugins;
+        Self::record_smoke(format_args!(
+            "parked plugin appearance: parked={parked} committed={theme_committed} appearance_only={appearance_only} unchanged_catalog={unchanged_catalog} catalog_return={catalog_return}"
+        ));
+        if !catalog_return { return Some(false); }
         let mut drafts_kept = true;
         for (area, value, window, field) in editors {
             // Activate the currently visible catalog control on the exact item.
@@ -8898,7 +9083,8 @@ impl App {
         Self::record_smoke(format_args!(
             "builtin settings: scoped=true keyboard=true exact_return=true drafts_kept={drafts_kept} canceled={canceled} no_execution={no_execution}"
         ));
-        Some(drafts_kept && canceled && no_execution)
+        Some(parked && theme_committed && appearance_only && unchanged_catalog
+            && drafts_kept && canceled && no_execution)
     }
 
     fn exercise_plugin_management(&mut self) -> bool {
@@ -8943,8 +9129,6 @@ impl App {
         let button = get(self.buttons[2]) == "刷新插件" && unsafe { IsWindowVisible(self.buttons[2]) != 0 };
         let rescan = opened && button && self.exercise_plugin_rescan();
         let builtin_navigation = rescan && self.exercise_builtin_settings_navigation() == Some(true);
-        if self.builtin_settings_area().is_some() { self.return_to_plugins(false); }
-        self.plugin_settings_drafts = [None, None];
         if opened {
             send(self.nav[0], BM_CLICK, 0, 0);
             wake(self);
@@ -10531,14 +10715,19 @@ impl App {
             && !draft.is_empty() && draft_range.0 < draft_range.1 && !search_rows.is_empty()
             && search_rows.iter().all(|(_, action)| matches!(action, Action::App(_)))
             && self.result_reflow_opens.as_ref().is_some_and(Vec::is_empty);
-        let image = search_ready && paste(self, CF_DIB, dib)
-            && self.launcher_object.as_image().is_some_and(|image| {
-                (image.width(), image.height(), image.format()) == (3, 2, ImageFormat::Dib)
-            })
-            && INLINE_THUMBNAIL.with(|stored| stored.borrow().as_ref().is_some_and(|thumb| {
-                (thumb.width, thumb.height) == (3, 2)
-            }))
-            && actions(self, InputKind::Image, &["core/object/image", "core/object/copy-size"]);
+        let image_received = search_ready && paste(self, CF_DIB, dib);
+        let image_metadata = self.launcher_object.as_image().is_some_and(|image| {
+            (image.width(), image.height(), image.format()) == (3, 2, ImageFormat::Dib)
+        });
+        let image_thumbnail = INLINE_THUMBNAIL.with(|stored| {
+            stored.borrow().as_ref().is_some_and(|thumb| (thumb.width, thumb.height) == (3, 2))
+        });
+        let image_actions = actions(self, InputKind::Image, &["core/object/image", "core/object/copy-size"]);
+        let image = image_received && image_metadata && image_thumbnail && image_actions;
+        let image_rows = self.items.len();
+        Self::record_smoke(format_args!(
+            "combined home image: received={image_received} metadata={image_metadata} thumbnail={image_thumbnail} actions={image_actions} rows={image_rows}"
+        ));
         let filtered = image && paste(self, CF_UNICODETEXT,
             wide("复制").into_iter().flat_map(u16::to_le_bytes).collect())
             && self.launcher_object.kind() == InputKind::Image && get(self.search) == "复制"

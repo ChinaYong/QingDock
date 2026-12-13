@@ -171,6 +171,78 @@ fn settings_areas_keep_sibling_and_host_fields() {
     assert_eq!(shortcuts.shortcuts.len(), draft.shortcuts.len());
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum AppearanceChange {
+    Theme(crate::launcher_theme::ThemeChoice),
+    Layout(crate::result_layout::ResultLayout),
+}
+
+impl AppearanceChange {
+    pub(crate) fn current(self, settings: &Settings) -> Self {
+        match self {
+            Self::Theme(_) => Self::Theme(settings.ui_theme),
+            Self::Layout(_) => Self::Layout(settings.result_layout),
+        }
+    }
+
+    pub(crate) fn changes(self, settings: &Settings) -> bool {
+        match self {
+            Self::Theme(value) => value != settings.ui_theme,
+            Self::Layout(value) => value != settings.result_layout,
+        }
+    }
+
+    pub(crate) fn apply(self, settings: &mut Settings) {
+        match self {
+            Self::Theme(value) => settings.ui_theme = value,
+            Self::Layout(value) => settings.result_layout = value,
+        }
+    }
+
+    pub(crate) fn update_json(self, raw: &str) -> Res<String> {
+        use serde_json::value::RawValue;
+        let (key, value) = match self {
+            Self::Theme(value) => ("UiTheme", serde_json::to_string(&value)),
+            Self::Layout(value) => ("ResultLayout", serde_json::to_string(&value)),
+        };
+        let value = value.map_err(|e| e.to_string())?;
+        let json = raw.trim_start_matches('\u{feff}');
+        if !json.trim_start().starts_with('{') {
+            return Err("配置必须为 JSON 对象。".into());
+        }
+        let fields: std::collections::BTreeMap<String, &RawValue> =
+            serde_json::from_str(json).map_err(|e| format!("配置无法读取：{e}"))?;
+        let mut result = raw.to_owned();
+        if let Some(old) = fields.get(key) {
+            // Borrowed RawValue points into the original input. Preserve every
+            // other member verbatim, including unknown or legacy fields.
+            let old = old.get();
+            let start = old.as_ptr() as usize - raw.as_ptr() as usize;
+            result.replace_range(start..start + old.len(), &value);
+        } else {
+            let end = raw.trim_end().len().checked_sub(1).filter(|&i| raw.as_bytes()[i] == b'}')
+                .ok_or("配置必须为 JSON 对象。")?;
+            let separator = if fields.is_empty() { "" } else { "," };
+            result.insert_str(end, &format!("{separator}\"{key}\":{value}"));
+        }
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn appearance_patch_preserves_unrelated_bytes() {
+    use crate::{launcher_theme::ThemeChoice, result_layout::ResultLayout};
+    let raw = "\u{feff}{ \"UiTheme\" : \"Dark\", \"Extra\": 1e10000, \"Shortcuts\": [{\"Name\":\"旧\"}] }\n";
+    let patched = AppearanceChange::Theme(ThemeChoice::Light).update_json(raw).unwrap();
+    assert_eq!(patched, raw.replacen("\"Dark\"", "\"Light\"", 1));
+    assert_eq!(
+        AppearanceChange::Layout(ResultLayout::Grouped).update_json("{}").unwrap(),
+        "{\"ResultLayout\":\"Grouped\"}"
+    );
+    assert!(AppearanceChange::Layout(ResultLayout::List).update_json("[]").is_err());
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
