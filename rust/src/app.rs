@@ -10833,6 +10833,145 @@ impl App {
             send(edit, EM_SETSEL, 0, if all { -1 } else { 0 });
             GetForegroundWindow() == window && GetFocus() == edit
         }
+        unsafe fn settings_handoff(app: &mut App, a: (HWND, HWND), b: (HWND, HWND)) -> bool {
+            const QUERY: &str = "rw 🦊组合";
+            const RANGE: (u32, u32) = (3, 5);
+            const DRAFT: &str = "插件独立临时草稿 🐾";
+
+            if !app.test || app.settings_panel.is_some() || app.parked_host_settings.is_some()
+                || app.plugin_settings_drafts[0].is_some() || app.selection_read.is_some()
+                || app.busy.is_some()
+            {
+                App::record_smoke(format_args!("settings -> selection: idle_fixture=false"));
+                return false;
+            }
+            let dispatch = |app: &mut App, target, message, key| app.dispatch_native_message(&MSG {
+                hwnd: target, message, wParam: key, lParam: 1, ..std::mem::zeroed()
+            });
+            let wake = |app: &mut App| {
+                let owner = app.h;
+                dispatch(app, owner, WM_NULL, 0);
+            };
+            let key = |app: &mut App, vk: u16| dispatch(app, GetFocus(), WM_KEYDOWN, vk as usize);
+            let a_text = get(a.1);
+            let b_text = get(b.1);
+            if a_text.is_empty() || b_text.is_empty() || a_text == b_text {
+                App::record_smoke(format_args!("settings -> selection: distinct_sources=false"));
+                return false;
+            }
+            let old_query = get(app.search);
+            let old_range = app.search_selection();
+            let old_jobs = app.next;
+            let fallback = std::mem::replace(&mut app.settings.clipboard_fallback, false);
+            let mut phase = "home seed";
+            let verdict = (|| -> Option<bool> {
+                app.reveal_launcher();
+                if app.view != View::Home || GetForegroundWindow() != app.h
+                    || GetFocus() != app.search || app.launcher_object.kind() != InputKind::None
+                {
+                    return None;
+                }
+                set(app.search, QUERY);
+                wake(app);
+                let row = app.items.iter().position(|(_, action)| matches!(action,
+                    Action::Registered(hit) if matches!(hit.run, Run::Preset(_)) && hit.input == "🦊组合"))?;
+                app.select_row(row);
+                let target = app.items[row].1.clone();
+                send(app.search, EM_SETSEL, RANGE.0 as usize, RANGE.1 as isize);
+
+                phase = "home settings and catalog";
+                send(app.more, BM_CLICK, 0, 0);
+                wake(app);
+                if app.view != View::Settings || !app.settings_panel.as_ref()?.open_plugins_fixture() {
+                    return None;
+                }
+                wake(app);
+                if app.view != View::Plugins { return None; }
+                let row = app.items.iter().position(|(_, action)| matches!(action,
+                    Action::PluginToggle(id) if id == plugins::ANYWHERE))?;
+                app.select_row(row);
+                app.refresh_plugin_details();
+
+                phase = "Anywhere editor";
+                if IsWindowVisible(app.plugin_settings_button) == 0 { return None; }
+                SetFocus(app.plugin_settings_button);
+                if GetFocus() != app.plugin_settings_button { return None; }
+                key(app, VK_RETURN);
+                let panel = app.settings_panel.as_ref()?;
+                let field = panel.builtin_fixture_field(SettingsArea::Anywhere).ok()?;
+                let editor = panel.hwnd();
+                set(field, DRAFT);
+                SetFocus(field);
+                if GetFocus() != field { return None; }
+                send(field, EM_SETSEL, 1, 4);
+
+                phase = "Escape through catalog and host";
+                key(app, VK_ESCAPE);
+                if app.view != View::Plugins || GetFocus() != app.plugin_settings_button
+                    || !matches!(app.items.get(app.selected_row() as usize),
+                        Some((_, Action::PluginToggle(id))) if id == plugins::ANYWHERE)
+                {
+                    return None;
+                }
+                key(app, VK_ESCAPE);
+                if app.view != View::Settings || app.builtin_settings_area().is_some() { return None; }
+                key(app, VK_ESCAPE);
+                let home_input = |app: &App| get(app.search) == QUERY && app.search_selection() == RANGE;
+                let home = app.view == View::Home && GetForegroundWindow() == app.h && GetFocus() == app.search
+                    && home_input(app) && app.items.get(app.selected_row() as usize)
+                        .is_some_and(|(_, action)| action.same_target(&target));
+
+                let draft_parked = |app: &App| app.plugin_settings_drafts[0].as_ref()
+                    .is_some_and(|parked| parked.hwnd() == editor && IsWindowVisible(editor) == 0
+                        && get(field) == DRAFT && edit_selection(field) == (1, 4));
+                let captured = |app: &App, source, text: &str, previous| app.pick_session != previous
+                    && app.pick_origin.and_then(PickOrigin::target) == Some(source) && app.pick_action_is_current()
+                    && app.selection_input == text && app.selection_error.is_none()
+                    && get(app.title) == format!("已选中 {} 个字符", text.chars().count())
+                    && IsWindowVisible(app.search) == 0 && IsWindowVisible(app.edit) == 0
+                    && IsWindowVisible(app.buttons[1]) != 0 && draft_parked(app);
+                let passive_session = app.pick_session;
+                let passive = home && foreground(a.0, a.1, true)
+                    && mouse::smoke_hold(app.h, a.0).is_ok_and(|_hold| app.pump_mouse_fixture(2500))
+                    && captured(app, a.0, &a_text, passive_session) && app.pick_is_passive()
+                    && GetForegroundWindow() == a.0 && GetFocus() == a.1;
+                app.dismiss();
+
+                let active_session = app.pick_session;
+                let active = passive && foreground(b.0, b.1, true) && {
+                    let temporary = app.hotkeys.empty();
+                    if temporary { app.hotkeys.initial(app.h, [(0x4007, 0x86), (0x4007, 0x87)]); }
+                    let received = app.hotkeys.fixture_message(1).is_some_and(|(id, packed)|
+                        PostMessageW(app.h, WM_HOTKEY, id, packed) != 0 && app.pump_mouse_fixture(2500));
+                    if temporary { app.hotkeys.clear(app.h); }
+                    received && captured(app, b.0, &b_text, active_session) && !app.pick_is_passive()
+                        && GetForegroundWindow() == app.h && GetFocus() == app.active_results()
+                };
+                if active { key(app, VK_ESCAPE); }
+                let returned = active && app.pick_exit_is_clean() && GetForegroundWindow() == b.0
+                    && GetFocus() == b.1 && app.pick_origin.is_none() && draft_parked(app);
+                let no_execution = app.next == old_jobs && app.busy.is_none();
+                let query_kept = home_input(app);
+                App::record_smoke(format_args!(
+                    "settings -> selection: home={home} passive={passive} active={active} source_restored={returned} query_kept={query_kept} no_execution={no_execution}"
+                ));
+                Some(home && passive && active && returned && query_kept && no_execution)
+            })();
+            if verdict.is_none() {
+                App::record_smoke(format_args!("settings -> selection: stopped at {phase}"));
+            }
+            if app.builtin_settings_area().is_some() { app.detach_builtin_settings(false); }
+            app.settings_panel = None;
+            app.plugin_settings_drafts[0] = None;
+            app.settings_home_layout = None;
+            app.settings.clipboard_fallback = fallback;
+            app.dismiss();
+            app.switch(View::Home);
+            set(app.search, &old_query);
+            send(app.search, EM_SETSEL, old_range.0 as usize, old_range.1 as isize);
+            wake(app);
+            verdict == Some(true)
+        }
         let saved = self.settings.auto_translate;
         self.settings.auto_translate = false;
         let tooltip_is = |app: &Self, expected: &str| {
@@ -11173,6 +11312,7 @@ impl App {
                         visible && self.pick_exit_is_clean()
                     });
                     Self::record_smoke(format_args!("selection start failure (synthetic): visible_passive_unavailable={start_failure}"));
+                    let settings_handoff = settings_handoff(self, (a, a_edit), (b, b_edit));
                     let outside_click = foreground(a, a_edit, true) && self.exercise_unfocused_pick_dismissal(a);
                     Self::record_smoke(format_args!(
                         "late selection after returning to search: text={late_text} files={late_files}"
@@ -11188,7 +11328,7 @@ impl App {
                     selected && anchored && edge_anchored && empty && stale && dismiss_returns && launcher_home && no_steal
                         && keyboard_returns && empty_passive && busy_safe_fallback && gesture_only
                         && retry_notice && notice_before && late_text && late_files && start_failure && outside_click && denied_keeps_panel
-                        && menu_drops_stale_action && hidden_after_launch && pick_menu_tip && home_menu_tip
+                        && menu_drops_stale_action && hidden_after_launch && pick_menu_tip && home_menu_tip && settings_handoff
                 } else {
                     false
                 };
