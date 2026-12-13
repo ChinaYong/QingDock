@@ -9818,6 +9818,7 @@ impl App {
             tail_items: usize,
             client_bottom: i32,
             min: i32,
+            start: i32,
             max: i32,
             near_y: i32,
             peak_y: i32,
@@ -9851,6 +9852,12 @@ impl App {
             let mut info = SCROLLINFO { cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
                 fMask: mask, ..unsafe { std::mem::zeroed() } };
             (unsafe { GetScrollInfo(h, SB_VERT, &mut info) } != 0).then_some(info)
+        }
+        fn capture_owner(thread: u32) -> Option<usize> {
+            let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..unsafe { std::mem::zeroed() } };
+            (thread != 0 && unsafe { GetGUIThreadInfo(thread, &mut info) } != 0)
+                .then_some(info.hwndCapture as usize)
         }
         unsafe extern "system" fn observe(
             h: HWND, msg: u32, w: WPARAM, l: LPARAM, _id: usize, _data: usize,
@@ -9904,6 +9911,14 @@ impl App {
             return false;
         }
         self.pump_paste_test(150, |_| false);
+        if ragged_tail {
+            // Reset the native content before sampling. Real pointer input
+            // below, not this setup message, drives every track sample.
+            self.dispatch_native_message(&MSG {
+                hwnd: h, message: WM_VSCROLL, wParam: SB_TOP as usize,
+                ..unsafe { std::mem::zeroed() }
+            });
+        }
         let mut bar = SCROLLBARINFO { cbSize: std::mem::size_of::<SCROLLBARINFO>() as u32,
             ..unsafe { std::mem::zeroed() } };
         let available = unsafe {
@@ -9978,6 +9993,12 @@ impl App {
                     band.len(), client.bottom,
                 ));
                 if !got_client { return Err("GetClientRect failed".into()); }
+                if self.results.first_visible() != 0 || tiles[0].top < client.top
+                    || tiles[0].bottom <= tiles[0].top || tiles[0].bottom > client.bottom
+                {
+                    return Err(format!("SB_TOP did not expose the full first tile, tile={}..{} client={}..{}",
+                        tiles[0].top, tiles[0].bottom, client.top, client.bottom));
+                }
                 if !ragged { return Err("native bounds do not form a valid incomplete last row".into()); }
                 if last_top < client.bottom {
                     return Err(format!("last row already intersects viewport, last_top={last_top}"));
@@ -9986,21 +10007,24 @@ impl App {
                     .ok_or("GetScrollInfo failed")?;
                 let max = i32::try_from(i64::from(info.nMax) - i64::from(info.nPage.saturating_sub(1)))
                     .map_err(|_| "effective scrollbar maximum is out of range")?;
-                let span = i64::from(max) - i64::from(info.nMin);
-                if span <= 0 || info.nPos != info.nMin {
-                    return Err(format!("expected nonempty range starting at minimum, pos={} min={} max={max}",
-                        info.nPos, info.nMin));
+                let remaining = i64::from(max) - i64::from(info.nPos);
+                if info.nPos < info.nMin || remaining <= 0 {
+                    return Err(format!("invalid starting position, pos={} min={} max={max}", info.nPos, info.nMin));
                 }
-                // Size a short retreat using the measured thumb travel and range.
-                // Actual TRACKPOS samples below prove whether it crossed a step.
-                let quantum = ((i64::from(travel) + span - 1) / span) as i32;
+                // Tile view can report a nonzero nPos with its first tile at the
+                // top. Use the observed position and remaining thumb travel.
+                Self::record_smoke(format_args!(
+                    "native thumb tail start: first={}..{} tail_top={last_top} pos={} min={} max={max} remaining_px={travel}",
+                    tiles[0].top, tiles[0].bottom, info.nPos, info.nMin,
+                ));
+                let quantum = ((i64::from(travel) + remaining - 1) / remaining) as i32;
                 let retreat = (2 * quantum).max(3);
                 if retreat + 2 > travel / 8 {
                     return Err(format!("not enough track travel for a short reversal, retreat={retreat}"));
                 }
                 Ok(TailPlan {
                     last, columns, tail_items: band.len(), client_bottom: client.bottom,
-                    min: info.nMin, max, near_y: y + travel - retreat,
+                    min: info.nMin, start: info.nPos, max, near_y: y + travel - retreat,
                     peak_y: (y + travel + 2).min(bar.rcScrollBar.bottom - 1),
                 })
             })();
@@ -10027,22 +10051,35 @@ impl App {
         let focus_before = unsafe { GetFocus() };
         let parent = self.h as usize;
         let target = h as usize;
+        let target_thread = unsafe { GetWindowThreadProcessId(h, null_mut()) };
         let worker = thread::spawn(move || {
             let pause = || thread::sleep(Duration::from_millis(100));
             let own_foreground = || unsafe { GetForegroundWindow() == parent as HWND };
             let mut tracks = Vec::new();
             if !own_foreground() || unsafe { SetCursorPos(x, y) == 0 }
-                || (ragged_tail && unsafe { WindowFromPoint(POINT { x, y }) as usize } != target)
+                || (ragged_tail && (capture_owner(target_thread) != Some(0)
+                    || unsafe { WindowFromPoint(POINT { x, y }) as usize } != target
+                    || unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } < 0))
                 || !mouse_button(MOUSEEVENTF_LEFTDOWN)
             {
-                return (false, tracks);
+                return (false, false, tracks);
             }
             if let Some((plan, rx)) = tail_plan.zip(receipt) {
-                // Wait for the actual grab and for one matching native track
-                // notification per move before issuing the next move or up.
+                // A stationary grab need not send SB_THUMBTRACK. Wait for
+                // native capture before moving, within the existing deadline.
                 let deadline = Instant::now() + Duration::from_millis(1400);
-                for (step, y) in [y, plan.near_y, plan.peak_y, plan.near_y].into_iter().enumerate() {
-                    if !own_foreground() || (step != 0 && unsafe { SetCursorPos(x, y) == 0 }) { break; }
+                let owns_grab = || capture_owner(target_thread) == Some(target);
+                let grabbed = loop {
+                    if !own_foreground() || Instant::now() >= deadline { break false; }
+                    if owns_grab() { break true; }
+                    thread::sleep(Duration::from_millis(5));
+                };
+                for (step, y) in [plan.near_y, plan.peak_y, plan.near_y].into_iter().enumerate() {
+                    if !grabbed || !own_foreground() || !owns_grab()
+                        || Instant::now() >= deadline || unsafe { SetCursorPos(x, y) == 0 }
+                    {
+                        break;
+                    }
                     loop {
                         let left = deadline.saturating_duration_since(Instant::now());
                         if left.is_zero() { break; }
@@ -10058,7 +10095,7 @@ impl App {
                 if !released {
                     unsafe { PostMessageW(target as HWND, WM_CANCELMODE, 0, 0); }
                 }
-                return (released && tracks.len() == 4, tracks);
+                return (released && tracks.len() == 3, grabbed, tracks);
             }
             pause();
             let mut moved = true;
@@ -10069,10 +10106,10 @@ impl App {
                 }
                 pause();
             }
-            (mouse_button(MOUSEEVENTF_LEFTUP) && moved, tracks)
+            (mouse_button(MOUSEEVENTF_LEFTUP) && moved, false, tracks)
         });
         self.pump_paste_test(2000, |_| worker.is_finished());
-        let (sent, tracks) = worker.join().unwrap_or_default();
+        let (sent, grabbed, tracks) = worker.join().unwrap_or_default();
         if tail_plan.is_none() { self.pump_paste_test(80, |_| false); }
         TAIL_TRACK.with(|probe| *probe.borrow_mut() = None);
         unsafe {
@@ -10087,23 +10124,24 @@ impl App {
             let focus = unsafe { GetFocus() };
             let focus_owned = unsafe { GetForegroundWindow() == self.h }
                 && (focus == focus_before || focus == h) && (focus_before == self.search || focus_before == h);
-            let release_seen = unsafe { GetAsyncKeyState(VK_LBUTTON as i32) >= 0 };
+            let release_seen = (unsafe { GetAsyncKeyState(VK_LBUTTON as i32) >= 0 })
+                && capture_owner(target_thread).is_some_and(|owner| owner != target);
             let selection_stable = self.results.selected() == 0;
             Self::record_smoke(format_args!(
-                "native thumb tail samples: sent={sent} columns={} tail_items={} retreat_px={} range={}..={} tracks={tracks:?} observed_anchors={samples:?} committed={committed:?} anchor_after={anchor_after:?} last_after={last_after:?}",
-                plan.columns, plan.tail_items, plan.peak_y - plan.near_y, plan.min, plan.max,
+                "native thumb tail samples: sent={sent} grabbed={grabbed} columns={} tail_items={} retreat_px={} range={}..={} start={} tracks={tracks:?} observed_anchors={samples:?} committed={committed:?} anchor_after={anchor_after:?} last_after={last_after:?}",
+                plan.columns, plan.tail_items, plan.peak_y - plan.near_y, plan.min, plan.max, plan.start,
             ));
-            let [grab, near, peak, reverse] = tracks.as_slice() else {
+            let [near, peak, reverse] = tracks.as_slice() else {
                 Self::record_smoke(format_args!("native thumb tail: missing paired track samples"));
                 return false;
             };
-            let crossed = grab.pos == plan.min && grab.anchor == origin && peak.pos == plan.max
-                && near.pos < peak.pos && reverse.pos < peak.pos;
+            let crossed = plan.start < near.pos && near.pos < peak.pos && peak.pos == plan.max
+                && reverse.pos < peak.pos;
             let same_position = reverse.pos == near.pos;
             let span = i64::from(plan.max) - i64::from(plan.min);
             let near_end = i64::from(near.pos) >= i64::from(plan.max) - span / 4;
             let exposed = peak.last_band.0 >= 0 && peak.last_band.1 <= plan.client_bottom;
-            let forward = near.anchor >= peak.anchor;
+            let forward = near.anchor < origin && near.anchor >= peak.anchor;
             let reversed = reverse.anchor >= peak.anchor;
             let same_view = reverse.anchor == near.anchor && reverse.last_band == near.last_band;
             let held_motion = near.anchor != peak.anchor;
@@ -10115,8 +10153,8 @@ impl App {
             // A track-position step need not move the content. The outward
             // leg establishes whether this particular step moved it, and
             // the return must recover the same native geometry either way.
-            return sent && crossed && same_position && near_end && exposed && forward && reversed
-                && same_view && no_release_jump && focus_owned && selection_stable && release_seen;
+            return sent && grabbed && crossed && same_position && near_end && exposed && forward
+                && reversed && same_view && no_release_jump && focus_owned && selection_stable && release_seen;
         }
         // Only THUMBTRACK notices are recorded. A move away from the origin
         // and a reversal prove live tracking even if Windows coalesces an
