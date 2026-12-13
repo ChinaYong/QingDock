@@ -56,6 +56,106 @@ thread_local! {
     static TRACE: RefCell<Option<Trace>> = const { RefCell::new(None) };
 }
 
+type Position = (i32, i32);
+type IconRows = [Option<(Position, Vec<usize>)>; DELTAS.len()];
+
+#[derive(Default)]
+pub(super) struct IconAudit {
+    replay: Option<IconRows>,
+    rows: IconRows,
+    positions: [Option<Position>; DELTAS.len()],
+    pub(super) scans: usize,
+    pub(super) replays: usize,
+    row_us: [Option<u128>; DELTAS.len()],
+    submit_us: [Option<u128>; DELTAS.len()],
+    queue_us: [Option<u128>; DELTAS.len()],
+    dispatch_us: [Option<u128>; DELTAS.len()],
+    after_motion_paint_us: [Option<u128>; DELTAS.len()],
+}
+
+thread_local! {
+    static ICON_AUDIT: RefCell<Option<IconAudit>> = const { RefCell::new(None) };
+}
+
+impl IconAudit {
+    pub(super) fn run<T>(source: Option<&Self>, exercise: impl FnOnce() -> T) -> (T, Self) {
+        ICON_AUDIT.set(Some(Self {
+            replay: source.map(|audit| audit.rows.clone()),
+            ..Self::default()
+        }));
+        let result = exercise();
+        (result, ICON_AUDIT.with(|slot| slot.borrow_mut().take().unwrap()))
+    }
+
+    pub(super) fn same_requests(&self, reference: &Self) -> bool {
+        self.positions.iter().all(Option::is_some)
+            && self.positions == reference.positions
+            && self.rows == reference.rows
+            && reference.scans > 0
+            && self.scans + self.replays == reference.scans
+    }
+
+    pub(super) fn report(&self) {
+        super::App::record_smoke(format_args!(
+            "wheel icon A/B requests: scans={} replays={} plan_us={:?} submit_us={:?}",
+            self.scans, self.replays, self.row_us, self.submit_us,
+        ));
+        super::App::record_smoke(format_args!(
+            "wheel icon A/B latency: queue_us={:?} dispatch_us={:?} after_motion_paint_us={:?}",
+            self.queue_us, self.dispatch_us, self.after_motion_paint_us,
+        ));
+    }
+}
+
+// Intercept only an icon request made in a measured scroll dispatch. Both arms
+// use the unchanged request pipeline, with the same ordered row indices.
+// The position key is valid only for the frozen smoke layout.
+pub(super) fn icon_request(live: impl FnOnce() -> Vec<usize>, submit: impl FnOnce(&[usize])) {
+    if !ICON_AUDIT.with(|slot| slot.borrow().is_some()) {
+        submit(&live());
+        return;
+    }
+    let started = Instant::now();
+    let frame = TRACE.with(|slot| {
+        let trace = slot.borrow();
+        let trace = trace.as_ref()?;
+        let packet = trace.active?;
+        let (_, before, after) = trace.packet[packet].position?;
+        Some((packet, (before, after)))
+    });
+    let Some((packet, position, replay)) = frame.and_then(|(packet, position)| {
+        ICON_AUDIT.with(|slot| {
+            let mut audit = slot.borrow_mut();
+            let audit = audit.as_mut()?;
+            let replay = audit.replay.as_mut().and_then(|rows| {
+                let entry = &mut rows[packet];
+                if entry.as_ref().is_some_and(|(expected, _)| *expected == position) {
+                    entry.take().map(|(_, rows)| rows)
+                } else { None }
+            });
+            Some((packet, position, replay))
+        })
+    }) else {
+        submit(&live());
+        return;
+    };
+
+    let hit = replay.is_some();
+    let rows = replay.unwrap_or_else(live);
+    let submitting = Instant::now();
+    submit(&rows);
+    let done = Instant::now();
+    ICON_AUDIT.with(|slot| {
+        if let Some(audit) = slot.borrow_mut().as_mut() {
+            audit.scans += usize::from(!hit);
+            audit.replays += usize::from(hit);
+            audit.rows[packet] = Some((position, rows));
+            audit.row_us[packet] = Some((submitting - started).as_micros());
+            audit.submit_us[packet] = Some((done - submitting).as_micros());
+        }
+    });
+}
+
 fn row(h: HWND, i: usize) -> Option<RECT> {
     let mut rect = RECT { left: LVIR_BOUNDS as i32, ..RECT::default() };
     (unsafe { SendMessageW(h, LVM_GETITEMRECT, i, &mut rect as *mut RECT as LPARAM) } != 0)
@@ -241,6 +341,7 @@ pub(crate) fn run(
     let mut invalid = 0;
     let mut other_wheel = 0;
     let mut dispatch_time = Span::default();
+    let mut dispatch_us = [None; DELTAS.len()];
     let mut replies_during_receipts = Span::default();
     let mut replies_after_receipts = Span::default();
     let mut focus_kept = unsafe { GetForegroundWindow() == owner && GetFocus() == edit };
@@ -278,7 +379,10 @@ pub(crate) fn run(
         });
         dispatch(&msg);
         let done = Instant::now();
-        if paired.is_some() { dispatch_time.add(at, done); }
+        if let Some(i) = paired {
+            dispatch_time.add(at, done);
+            dispatch_us[i] = Some((done - at).as_micros());
+        }
         if msg.hwnd == owner && msg.message == crate::app_icons::ICONS_READY {
             if received < DELTAS.len() {
                 replies_during_receipts.add(at, done);
@@ -292,6 +396,18 @@ pub(crate) fn run(
     let sent = producer.join().unwrap_or_default();
     cleanup();
     let trace = TRACE.with(|slot| slot.borrow_mut().take()).ok_or("no trace")?;
+    ICON_AUDIT.with(|slot| {
+        if let Some(audit) = slot.borrow_mut().as_mut() {
+            audit.positions = trace.packet.map(|packet| packet.position.map(|(_, a, b)| (a, b)));
+            audit.dispatch_us = dispatch_us;
+            for (i, packet) in trace.packet.iter().enumerate() {
+                audit.queue_us[i] = sent.get(i).copied().zip(packet.arrival)
+                    .map(|(sent, received)| received.saturating_duration_since(sent).as_micros());
+                audit.after_motion_paint_us[i] = packet.position.zip(packet.queued_paint)
+                    .map(|((motion, _, _), (paint, _))| paint.saturating_duration_since(motion).as_micros());
+            }
+        }
+    });
     let mut queue = Span::default();
     let mut native = Span::default();
     let mut motion = Span::default();

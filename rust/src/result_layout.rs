@@ -385,6 +385,15 @@ mod native {
             true
         }
 
+        pub fn smoke_icon_installed(&self, row: usize, icon: HICON) -> bool {
+            let Some(slot) = self.copied_icons.get(row).and_then(Cell::get) else { return false; };
+            let mut item = LVITEMW { mask: LVIF_IMAGE, iItem: row as i32,
+                ..unsafe { std::mem::zeroed() } };
+            slot.handle == icon as usize
+                && send(self.h, LVM_GETITEMW, 0, &mut item as *mut _ as isize) != 0
+                && item.iImage == slot.index
+        }
+
         pub fn exercise_icon_recopy(&mut self) -> bool {
             let icon = unsafe { LoadIconW(null_mut(), IDI_INFORMATION) };
             let other_icon = unsafe { LoadIconW(null_mut(), IDI_WARNING) };

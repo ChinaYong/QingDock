@@ -3114,17 +3114,27 @@ impl App {
         let body = format!("{}  ·  {}  ·  {state}\n{}\n\n触发条件\n{actions}", package.name, package.version, package.description);
         set(self.text, &lines(&body));
     }
-    fn request_visible_icons(&mut self) {
+    fn request_visible_icons(&mut self) { self.request_icons(false); }
+
+    fn request_icons(&mut self, from_scroll: bool) {
         if self.test && !self.scroll_fixture_icons || self.view != View::Home || unsafe { IsWindowVisible(self.h) == 0 } {
             return;
         }
-        let order = self.results.icon_rows();
-        self.icons.request(order.into_iter().filter_map(|index| {
-            match self.items.get(index) {
-                Some((_, Action::App(path))) => Some(path.as_path()),
-                _ => None,
-            }
-        }));
+        let (results, items, icons) = (&self.results, &self.items, &mut self.icons);
+        let live = || results.icon_rows();
+        let mut submit = |order: &[usize]| {
+            icons.request(order.iter().filter_map(|&index| {
+                match items.get(index) {
+                    Some((_, Action::App(path))) => Some(path.as_path()),
+                    _ => None,
+                }
+            }));
+        };
+        if from_scroll && self.test {
+            wheel_burst_smoke::icon_request(live, submit);
+        } else {
+            submit(&live());
+        }
     }
     fn refresh_result_icons(&self, refresh: bool) {
         if self.view != View::Home || (!refresh && self.dpi == 0) {
@@ -5228,7 +5238,7 @@ impl App {
                 // contrast colors can have changed. Repaint the child controls.
                 launcher_theme::invalidate(self.h);
             }
-            Event::ResultsScrolled => self.request_visible_icons(),
+            Event::ResultsScrolled => self.request_icons(true),
             Event::PreviewChange if self.view == View::Home => self.refresh_inline_preview(),
             Event::PreviewChange => {},
             Event::HomeResultInvoke { row, input, rows } => {
@@ -10071,7 +10081,7 @@ impl App {
 
     // Called only after the existing exclusive hosted-Windows smoke gate.
     fn exercise_wheel_burst(&mut self, layout: ResultLayout, root: &Path, paths: &[PathBuf]) -> bool {
-        use windows_sys::Win32::UI::Controls::LVM_SCROLL;
+        use windows_sys::Win32::UI::Controls::{LV_VIEW_TILE, LVM_GETVIEW, LVM_SCROLL};
         let read_setting = |key| {
             let mut value = 0u32;
             (unsafe { SystemParametersInfoW(key, 0, (&mut value as *mut u32).cast(), 0) } != 0)
@@ -10091,7 +10101,17 @@ impl App {
         let mut origin = None;
         let mut bounds = None;
         let mut all = true;
-        for (index, phase) in ["placeholder", "cold", "settled_start"].into_iter().enumerate() {
+        let tile_ab = layout == ResultLayout::Grouped
+            && send(results, LVM_GETVIEW, 0, 0) == LV_VIEW_TILE as isize;
+        if layout == ResultLayout::Grouped && !tile_ab {
+            Self::record_smoke(format_args!("wheel icon A/B: not exercised in native icon fallback"));
+        }
+        let phases: &[&str] = if tile_ab {
+            &["placeholder", "cold", "settled_start", "geometry_replay", "geometry_baseline_repeat"]
+        } else { &["placeholder", "cold", "settled_start"] };
+        let mut reference: Option<(wheel_burst_smoke::IconAudit, Option<Vec<bool>>)> = None;
+        let mut replay_comparable = false;
+        for (index, &phase) in phases.iter().enumerate() {
             if self.items.len() != paths.len() || paths.len() != 80
                 || unsafe { GetForegroundWindow() != owner || GetFocus() != edit }
             { self.scroll_fixture_icons = false; return false; }
@@ -10112,7 +10132,7 @@ impl App {
                 bounds = current_bounds;
             }
             self.scroll_fixture_icons = index != 0;
-            let seed_ready = if index == 2 {
+            let seed_ready = if index >= 2 {
                 let wanted: Vec<_> = self.results.icon_rows().into_iter().filter_map(|i| {
                     match &self.items.get(i)?.1 { Action::App(path) => Some(path.clone()), _ => None }
                 }).collect();
@@ -10136,14 +10156,29 @@ impl App {
             let selection = self.results.selected();
             let stamps = || (INPUT_EPOCH.with(InputEpoch::current), HOME_RESULT_ROWS.with(Cell::get));
             let stamp = stamps();
-            let tag = 0x5144_8000 + 16 * (index + 3 * usize::from(layout == ResultLayout::Grouped));
+            let tag = 0x5144_8000 + 16 * (index + 8 * usize::from(layout == ResultLayout::Grouped));
             let same_setup = positioned && current_bounds.is_some() && current_bounds == bounds
                 && start.is_some() && start == origin && self.results.count() == paths.len();
-            let measured = if same_setup && (index == 2 || before == 0) {
-                wheel_burst_smoke::run(owner, edit, results, paths.len() - 1, tag, |msg| {
-                    self.dispatch_native_message(msg);
-                })
-            } else { Err("phase geometry, row count or cache mismatch") };
+            let seed = (tile_ab && index >= 2 && seed_ready == Some(true)).then(|| {
+                paths.iter().map(|path| self.icons.get(path).is_some()).collect::<Vec<_>>()
+            });
+            let exercise = || {
+                if same_setup && (index >= 2 || before == 0) {
+                    wheel_burst_smoke::run(owner, edit, results, paths.len() - 1, tag, |msg| {
+                        self.dispatch_native_message(msg);
+                    })
+                } else { Err("phase geometry, row count or cache mismatch") }
+            };
+            let (measured, audit) = if tile_ab && index >= 2 {
+                let source = reference.as_ref().and_then(|(audit, seeded)| {
+                    (index == 3 && seed.is_some() && *seeded == seed).then_some(audit)
+                });
+                let (measured, audit) = wheel_burst_smoke::IconAudit::run(source, exercise);
+                (measured, Some(audit))
+            } else {
+                let mut exercise = exercise;
+                (exercise(), None)
+            };
             let stable = self.results.selected() == selection && stamps() == stamp
                 && self.items.len() == paths.len() && get(edit) == "ScrollFixture";
             Self::record_smoke(format_args!(
@@ -10151,6 +10186,43 @@ impl App {
                 cached(self), wheel_burst_smoke::anchor(results),
             ));
             all &= measured == Ok(true) && stable;
+            if let Some(audit) = audit {
+                let native_tile = send(results, LVM_GETVIEW, 0, 0) == LV_VIEW_TILE as isize;
+                let visible: Vec<_> = (0..paths.len())
+                    .filter(|&row| self.results.visible_bounds(row).is_some()).collect();
+                let ready = !visible.is_empty() && self.pump_paste_test(1500, |app| {
+                    visible.iter().all(|&row| match app.items.get(row) {
+                        Some((_, Action::App(path))) => app.icons.get(path)
+                            .is_some_and(|icon| app.results.smoke_icon_installed(row, icon)),
+                        _ => false,
+                    })
+                });
+                let settled = ready && self.results.selected() == selection && stamps() == stamp
+                    && unsafe { GetForegroundWindow() == owner && GetFocus() == edit };
+                let usable = native_tile && measured == Ok(true) && stable && settled
+                    && seed_ready == Some(true);
+                audit.report();
+                if let Some((original, seeded)) = &reference {
+                    let same = audit.same_requests(original);
+                    let used = if index == 3 {
+                        audit.replays > 0 && audit.scans == 0
+                    } else { audit.replays == 0 };
+                    let same_seed = seed.is_some() && *seeded == seed;
+                    let comparable = usable && same_seed && same && used;
+                    if index == 3 { replay_comparable = comparable; }
+                    Self::record_smoke(format_args!(
+                        "wheel icon A/B: phase={phase} native_tile={native_tile} visible={} icons_installed={ready} settled={settled} same_positions_and_rows={same} same_seed={same_seed} comparable={comparable} paired_aba={}",
+                        visible.len(), index == 4 && comparable && replay_comparable,
+                    ));
+                } else {
+                    Self::record_smoke(format_args!(
+                        "wheel icon A/B: phase={phase} native_tile={native_tile} visible={} icons_installed={ready} reference_usable={usable}",
+                        visible.len(),
+                    ));
+                    reference = Some((audit, seed.filter(|_| usable)));
+                }
+                all &= settled;
+            }
         }
         self.scroll_fixture_icons = false;
         all
