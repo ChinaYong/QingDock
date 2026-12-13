@@ -484,6 +484,76 @@ pub(crate) fn compute_layout(
     }
 }
 
+pub(crate) const GRID_COLUMNS: usize = 4;
+const GRID_MAX_ROWS: usize = 2;
+const GRID_MAX_WINDOW_DIP: i32 = 336;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GridFallback {
+    SelectionUnavailable,
+    NoActions,
+    TooManyActions,
+    FontUnmeasured,
+    TooNarrow,
+    TooShort,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct GridPlan {
+    pub window_width: (i32, i32),
+    pub min_window_height: i32,
+    pub slot: (i32, i32),
+    pub min_card: (i32, i32),
+}
+
+/// Budget only. A native control must still prove that all item rectangles fit
+/// without scrollbars. Measurements and the work area are in device pixels.
+pub(crate) fn plan_grid(
+    input: PanelLayoutInput,
+    state: PanelState,
+    work_area: (i32, i32),
+    font_line_px: i32,
+) -> Result<GridPlan, GridFallback> {
+    if state == PanelState::Unavailable {
+        return Err(GridFallback::SelectionUnavailable);
+    }
+    if input.item_count == 0 {
+        return Err(GridFallback::NoActions);
+    }
+    if input.item_count > GRID_COLUMNS * GRID_MAX_ROWS {
+        return Err(GridFallback::TooManyActions);
+    }
+    if font_line_px <= 0 {
+        return Err(GridFallback::FontUnmeasured);
+    }
+
+    let dpi = input.dpi.clamp(96, u32::from(u16::MAX));
+    let px = |dip: i32| dip * dpi as i32 / 96;
+    let slot_width = px(72);
+    let min_width = GRID_COLUMNS as i32 * slot_width + 2 * (px(12) + PANEL_BORDER_PX);
+    let max_width = px(GRID_MAX_WINDOW_DIP).min(work_area.0);
+    if min_width > max_width {
+        return Err(GridFallback::TooNarrow);
+    }
+
+    let rows = input.item_count.div_ceil(GRID_COLUMNS);
+    let card_height = i64::from(px(66)).max(i64::from(px(42)) + 2 * i64::from(font_line_px));
+    let slot_height = card_height + i64::from(px(6));
+    let list_layout = compute_layout(PanelLayoutInput { dpi, ..input }, None);
+    let chrome_height = i64::from(list_layout.window_height - list_layout.list.height);
+    let min_height = chrome_height + rows as i64 * slot_height;
+    if min_height > i64::from(work_area.1) {
+        return Err(GridFallback::TooShort);
+    }
+
+    Ok(GridPlan {
+        window_width: (min_width, max_width),
+        min_window_height: min_height as i32,
+        slot: (slot_width, slot_height as i32),
+        min_card: (px(64), card_height as i32),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -726,6 +796,70 @@ mod tests {
         } else {
             assert_eq!(layout.status.height, 0, "{label}: empty/collapsed status must be 0");
         }
+    }
+
+    #[test]
+    fn grid_budget_keeps_all_actions_and_reserves_four_full_slots() {
+        for dpi in [96, 120, 144, 192] {
+            let px = |dip: i32| dip * dpi as i32 / 96;
+            for count in 0..=9 {
+                let input = PanelLayoutInput {
+                    dpi,
+                    item_count: count,
+                    has_hint: count == 0,
+                    has_copy: true,
+                    has_status: true,
+                };
+                let line = px(18);
+                let plan = match count {
+                    0 => {
+                        assert_eq!(plan_grid(input, PanelState::Ready, (1600, 1200), line),
+                            Err(GridFallback::NoActions));
+                        continue;
+                    }
+                    9 => {
+                        assert_eq!(plan_grid(input, PanelState::Ready, (1600, 1200), line),
+                            Err(GridFallback::TooManyActions));
+                        continue;
+                    }
+                    _ => plan_grid(input, PanelState::Ready, (1600, 1200), line).unwrap(),
+                };
+                let (min, max) = plan.window_width;
+                let height = plan.min_window_height;
+                let original = compute_layout(input, None);
+                assert_eq!(original.window_width, px(304));
+                assert_eq!(min, 4 * px(72) + 2 * (px(12) + PANEL_BORDER_PX));
+                assert_eq!(max, px(336));
+                assert_eq!(plan.min_card, (px(64), px(42) + line * 2));
+                assert_eq!(height, original.window_height - original.list.height
+                    + count.div_ceil(4) as i32 * plan.slot.1);
+                assert!(plan_grid(input, PanelState::NoInput, (min, height), line).is_ok());
+                assert_eq!(plan_grid(input, PanelState::Ready, (min - 1, height), line),
+                    Err(GridFallback::TooNarrow));
+                assert_eq!(plan_grid(input, PanelState::Ready, (min, height - 1), line),
+                    Err(GridFallback::TooShort));
+            }
+        }
+    }
+
+    #[test]
+    fn grid_budget_requires_a_readable_state_and_measured_label_room() {
+        let input = PanelLayoutInput {
+            dpi: 96,
+            item_count: 5,
+            has_hint: false,
+            has_copy: false,
+            has_status: false,
+        };
+        assert_eq!(plan_grid(input, PanelState::Unavailable, (336, 500), 16),
+            Err(GridFallback::SelectionUnavailable));
+        assert_eq!(plan_grid(input, PanelState::NoInput, (336, 500), 0),
+            Err(GridFallback::FontUnmeasured));
+        let compact = plan_grid(input, PanelState::Ready, (336, 500), 16).unwrap();
+        let large = plan_grid(input, PanelState::Ready, (336, 500), 24).unwrap();
+        assert_eq!(large.min_window_height - compact.min_window_height, 32);
+        assert_eq!(plan_grid(input, PanelState::Ready, (336, compact.min_window_height), 24),
+            Err(GridFallback::TooShort));
     }
 
     #[test]

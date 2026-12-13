@@ -9549,6 +9549,163 @@ impl App {
         observed
     }
 
+    fn probe_pick_grid_control(
+        &self, plan: &selection_panel::GridPlan, dpi: u32, font: usize, count: usize,
+    ) -> Res<()> {
+        use windows_sys::Win32::UI::Controls::*;
+        struct Fixture { window: HWND, images: HIMAGELIST }
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                unsafe {
+                    DestroyWindow(self.window);
+                    if self.images != 0 { ImageList_Destroy(self.images); }
+                }
+            }
+        }
+        let px = |dip: i32| dip * dpi.max(96) as i32 / 96;
+        let columns = selection_panel::GRID_COLUMNS;
+        let (step_x, step_y) = plan.slot;
+        let width = plan.window_width.1 - 2 * (px(12) + selection_panel::PANEL_BORDER_PX);
+        let height = count.div_ceil(columns) as i32 * step_y;
+        let icon_side = px(32);
+        unsafe {
+            let window = ctl(self.h, "SysListView32", "面板网格夹具",
+                (LVS_ICON | LVS_SINGLESEL | LVS_NOSCROLL | LVS_SHAREIMAGELISTS) as u32, 0, 0);
+            if window.is_null() { return Err("create".into()); }
+            let mut fixture = Fixture { window, images: 0 };
+            fixture.images = ImageList_Create(icon_side, icon_side, ILC_COLOR32 | ILC_MASK, 1, 1);
+            if fixture.images == 0 { return Err("image list".into()); }
+            let icon = LoadIconW(null_mut(), IDI_APPLICATION);
+            if icon.is_null() || ImageList_ReplaceIcon(fixture.images, -1, icon) != 0 {
+                return Err("fixture icon".into());
+            }
+            send(window, WM_SETFONT, font, 0);
+            send(window, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, fixture.images as isize);
+            send(window, LVM_SETICONSPACING, 0,
+                ((step_y as u16 as isize) << 16) | step_x as u16 as isize);
+            if MoveWindow(window, 0, 0, width, height, 0) == 0
+                || send(window, LVM_GETVIEW, 0, 0) != LV_VIEW_ICON as isize
+            {
+                return Err("native view or size".into());
+            }
+            let label = |row| format!("复制选中对象完整名称 {row}");
+            for row in 0..count {
+                let mut name = wide(&label(row));
+                let item = LVITEMW { mask: LVIF_IMAGE | LVIF_TEXT, iItem: row as i32,
+                    iImage: 0, pszText: name.as_mut_ptr(), ..std::mem::zeroed() };
+                if send(window, LVM_INSERTITEMW, 0, &item as *const _ as isize) != row as isize {
+                    return Err(format!("insert row={row}"));
+                }
+            }
+            let slot = |row: usize| ((row % columns) as i32 * step_x, (row / columns) as i32 * step_y);
+            for row in 0..count {
+                let (x, y) = slot(row);
+                let icon_at = POINT { x: x + (step_x - icon_side) / 2, y: y + px(4) };
+                send(window, LVM_SETITEMPOSITION32, row, &icon_at as *const _ as isize);
+            }
+            let mut client: RECT = std::mem::zeroed();
+            if send(window, LVM_GETITEMCOUNT, 0, 0) != count as isize
+                || GetClientRect(window, &mut client) == 0
+                || client.right - client.left != width || client.bottom - client.top != height
+                || GetWindowLongW(window, GWL_STYLE) as u32 & (WS_HSCROLL | WS_VSCROLL) != 0
+                || IsWindowVisible(window) != 0
+            {
+                return Err("native count, client, scrollbars or visibility".into());
+            }
+            for row in 0..count {
+                let (x, y) = slot(row);
+                let mut bounds = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
+                let mut image_bounds = RECT { left: LVIR_ICON as i32, ..std::mem::zeroed() };
+                if send(window, LVM_GETITEMRECT, row, &mut bounds as *mut _ as isize) == 0
+                    || send(window, LVM_GETITEMRECT, row, &mut image_bounds as *mut _ as isize) == 0
+                {
+                    return Err(format!("missing native rectangles row={row}"));
+                }
+                if bounds.left < x || bounds.top < y || bounds.right > x + step_x
+                    || bounds.bottom > y + step_y || bounds.right <= bounds.left
+                    || bounds.bottom <= bounds.top
+                {
+                    return Err(format!("bounds row={row} rect={:?} slot={:?}",
+                        (bounds.left, bounds.top, bounds.right, bounds.bottom), (x, y, step_x, step_y)));
+                }
+                let center = POINT { x: (image_bounds.left + image_bounds.right) / 2,
+                    y: (image_bounds.top + image_bounds.bottom) / 2 };
+                if center.x < bounds.left || center.x >= bounds.right || center.y < bounds.top
+                    || center.y >= bounds.bottom || crate::result_layout::hit_item(window, center) != Some(row)
+                {
+                    return Err(format!("native hit row={row} at=({}, {})", center.x, center.y));
+                }
+                let expected = wide(&label(row));
+                let mut name = [0u16; 64];
+                let needed = expected.len() - 1;
+                let item = LVITEMW { pszText: name.as_mut_ptr(), cchTextMax: name.len() as i32,
+                    ..std::mem::zeroed() };
+                if send(window, LVM_GETITEMTEXTW, row, &item as *const _ as isize) != needed as isize
+                    || name[..needed] != expected[..needed]
+                {
+                    return Err(format!("stored label row={row}"));
+                }
+            }
+            for row in count..count.div_ceil(columns) * columns {
+                let (x, y) = slot(row);
+                let at = POINT { x: x + step_x / 2, y: y + px(4) + icon_side / 2 };
+                if crate::result_layout::hit_item(window, at).is_some() {
+                    return Err(format!("blank slot row={row}"));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn exercise_pick_grid_native(&self) -> bool {
+        use windows_sys::Win32::{Foundation::SIZE, Graphics::Gdi::{
+            GetDC, GetTextExtentPoint32W, ReleaseDC, SelectObject,
+        }};
+        let (dpi, work, font, font_line) = unsafe {
+            let dpi = GetDpiForWindow(self.h);
+            let work = monitor_work(MonitorFromWindow(self.h, MONITOR_DEFAULTTONEAREST));
+            let font = send(self.list, WM_GETFONT, 0, 0) as usize;
+            let dc = GetDC(self.list);
+            let mut line = 0;
+            if !dc.is_null() {
+                if font != 0 {
+                    let previous = SelectObject(dc, font as _);
+                    if !previous.is_null() {
+                        let sample = wide("动作名称 QingDock");
+                        let mut size: SIZE = std::mem::zeroed();
+                        if GetTextExtentPoint32W(dc, sample.as_ptr(), (sample.len() - 1) as i32, &mut size) != 0 {
+                            line = size.cy;
+                        }
+                        SelectObject(dc, previous);
+                    }
+                }
+                ReleaseDC(self.list, dc);
+            }
+            (dpi, work, font, line)
+        };
+        let Some(work) = work else {
+            Self::record_smoke(format_args!("panel grid native: work area unavailable"));
+            return false;
+        };
+        let work_area = (work.right - work.left, work.bottom - work.top);
+        let focus_before = unsafe { (GetForegroundWindow(), GetFocus()) };
+        let mut ok = true;
+        for count in [1, 5, 8] {
+            let input = PanelLayoutInput { item_count: count, ..self.pick_layout_input(dpi) };
+            let plan = selection_panel::plan_grid(input, self.pick_view().state, work_area, font_line);
+            let result = match &plan {
+                Ok(plan) => self.probe_pick_grid_control(plan, dpi, font, count),
+                Err(reason) => Err(format!("preflight {reason:?}")),
+            };
+            let focus_kept = unsafe { (GetForegroundWindow(), GetFocus()) } == focus_before;
+            Self::record_smoke(format_args!(
+                "panel grid native: count={count} dpi={dpi} font_line={font_line} plan={plan:?} result={result:?} focus_kept={focus_kept}"
+            ));
+            ok &= result.is_ok() && focus_kept;
+        }
+        ok
+    }
+
     fn exercise_pick(&mut self) -> bool {
         self.settings.auto_translate = false;
         self.switch(View::Home);
@@ -9662,6 +9819,7 @@ impl App {
             compact_width &= home_layout && compact_frame && first_hit && same_actions && geometry;
         }
         self.settings.result_layout = saved_layout;
+        let grid_probe = self.exercise_pick_grid_native();
         let text_height = height(self.h);
         let selected = get(self.title) == "已选中 24 个字符"
             && get(self.edit).is_empty() && self.selection_input == "sample English selection"
@@ -9916,7 +10074,7 @@ impl App {
         Self::record_smoke(format_args!(
             "selection-only states: oversized={oversized_cjk_unavailable} nul={nul_unavailable} unavailable={error_survives_refresh} min_size_reason={min_size_reason} retired_input={retired_input} stale_command={stale_command_ignored}"
         ));
-        compact_width && selected && empty && object_panel && no_match && long_list && long_list_last_executes
+        grid_probe && compact_width && selected && empty && object_panel && no_match && long_list && long_list_last_executes
             && non_pick_style_clean && empty_pin_only && oversized_cjk_unavailable
             && nul_unavailable && error_survives_refresh && min_size_reason && retired_input
             && stale_command_ignored && restored && original_frame && original_display
