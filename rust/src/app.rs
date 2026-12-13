@@ -3102,13 +3102,21 @@ impl App {
         let Action::PluginToggle(id) = action else { return; };
         enable(true);
         let Some(package) = self.registry.packages.iter().find(|p| p.id == *id) else { return; };
-        let catalog = self.registry.action_catalog(id);
         let state = if package.problem.is_some() { "启用失败" } else if package.enabled { "已启用" } else { "已停用" };
         set(self.buttons[0], if package.enabled { "停用" } else { "启用" });
-        let actions = if catalog.is_empty() {
-            package.problem.as_deref().unwrap_or(if package.enabled { "没有已注册的动作。" } else { "插件停用；启用后可查看已注册的动作。" }).to_string()
-        } else { catalog.join("\n\n") };
-        let body = format!("{}  ·  {}  ·  {state}\n{}\n\n触发条件\n{actions}", package.name, package.version, package.description);
+        let details = if let Some(problem) = &package.problem {
+            format!("主页和超级面板均不显示此插件的动作。\n{problem}")
+        } else if !package.enabled {
+            "主页和超级面板均不显示此插件的动作。".into()
+        } else {
+            let catalog = self.registry.action_catalog(id);
+            if catalog.is_empty() {
+                "没有已注册的动作。".into()
+            } else {
+                format!("触发条件（符合其一才进入候选）\n{}", catalog.join("\n\n"))
+            }
+        };
+        let body = format!("{}  ·  {}  ·  {state}\n{}\n\n{details}", package.name, package.version, package.description);
         set(self.text, &lines(&body));
     }
     fn request_visible_icons(&mut self) {
@@ -3415,7 +3423,7 @@ impl App {
                     AppendMenuW(menu, MF_STRING, NAV_CLEAR_INPUT as usize, wide("清除输入对象").as_ptr());
                 }
             }
-            if matches!(app.view, View::Settings | View::Pick) {
+            if app.view == View::Pick {
                 AppendMenuW(menu, MF_STRING, NAV_PLUGINS as usize, wide("本地插件").as_ptr());
             }
             let tools = CreatePopupMenu();
@@ -3435,7 +3443,9 @@ impl App {
                 let side_test = if app.side_test_until.is_some() { "取消侧键测试" } else { "测试侧键长按" };
                 AppendMenuW(management, MF_STRING, NAV_SIDE_TEST as usize, wide(side_test).as_ptr());
                 for (id, name) in [(NAV_PLUGINS, "插件管理"), (NAV_CONFIG_FILE, "编辑 config.json"), (NAV_RELOAD, "重新读取配置文件")] {
-                    AppendMenuW(management, MF_STRING, id as usize, wide(name).as_ptr());
+                    if id != NAV_PLUGINS || app.view != View::Settings {
+                        AppendMenuW(management, MF_STRING, id as usize, wide(name).as_ptr());
+                    }
                 }
                 if AppendMenuW(menu, MF_POPUP, management as usize, wide("高级").as_ptr()) == 0 {
                     DestroyMenu(management);
@@ -3846,6 +3856,11 @@ impl App {
                 self.side_test_notice = None;
                 self.settings_panel = None;
                 self.switch(View::Home);
+            }
+            Some(settings_ui::Outcome::OpenPlugins) => {
+                if self.view == View::Settings {
+                    self.switch(View::Plugins);
+                }
             }
             Some(settings_ui::Outcome::Save(edit)) => {
                 if let Err(error) = self.apply_graphical_settings(edit) {
@@ -8039,23 +8054,57 @@ impl App {
         self.switch(View::Home);
         self.reveal();
         if self.graphical_settings().is_err() { return false; }
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_TAB;
+        let key = |app: &mut Self, target, key: u16| {
+            app.dispatch_native_message(&MSG { hwnd: target, message: WM_KEYDOWN,
+                wParam: key as usize, ..unsafe { std::mem::zeroed() } });
+        };
+        let wake = |app: &mut Self| {
+            app.dispatch_native_message(&MSG { hwnd: app.h, message: WM_NULL,
+                ..unsafe { std::mem::zeroed() } });
+        };
+        let saved = self.settings.result_layout;
+        let draft = if saved == ResultLayout::List { ResultLayout::Grouped } else { ResultLayout::List };
         let prior = self.settings_panel.as_ref().map(|p| p.hwnd());
-        if self.event(Event::Command(NAV_PLUGINS, 0)).is_err() { return false; }
+        let staged = self.settings_panel.as_ref().is_some_and(|p| p.select_appearance_category_fixture());
+        wake(self);
+        let controls = self.settings_panel.as_ref().filter(|_| staged)
+            .and_then(|p| p.stage_plugin_navigation_fixture(draft));
+        let mut tab_to_plugins = false;
+        if let Some((category, button)) = controls {
+            key(self, category, VK_TAB);
+            tab_to_plugins = unsafe { GetFocus() == button && IsWindowVisible(button) != 0 }
+                && get(button) == "插件管理";
+            if tab_to_plugins { key(self, button, VK_RETURN); }
+        }
+        let opened = self.view == View::Plugins && unsafe { GetFocus() == self.list };
+        if opened { key(self, self.list, VK_TAB); }
+        let details_focus = opened && unsafe { GetFocus() == self.text }
+            && unsafe { GetWindowLongW(self.text, GWL_STYLE) as u32 } & ES_READONLY as u32 != 0;
         let text = get(self.text);
         let lists_actions = self.view == View::Plugins && text.contains("触发条件")
-            && text.contains("键盘搜索") && text.contains("超级面板");
-        if let Some(path) = std::env::var_os("QINGDOCK_CI_CAPTURE") {
+            && text.contains("主页：不提供") && text.contains("超级面板：选中文字")
+            && text.contains("主页：关键字 rw");
+        if let Some(path) = std::env::var_os("QINGDOCK_CI_CAPTURE").filter(|_| opened) {
             let dest = std::path::Path::new(&path).with_file_name("QingDock-plugins-fixture.bmp");
             let _ = launcher_theme::capture_fixture(self.h, &dest);
         }
         let button = get(self.buttons[2]) == "刷新插件" && unsafe { IsWindowVisible(self.buttons[2]) != 0 };
-        let rescan = button && self.exercise_plugin_rescan();
-        let returns = self.event(Event::Command(NAV_HOME, 0)).is_ok()
-            && self.view == View::Settings && self.settings_panel.as_ref().map(|p| p.hwnd()) == prior;
+        let rescan = opened && button && self.exercise_plugin_rescan();
+        if opened {
+            send(self.nav[0], BM_CLICK, 0, 0);
+            wake(self);
+        }
+        let returns = self.view == View::Settings && self.settings_panel.as_ref().map(|p| p.hwnd()) == prior;
+        let draft_kept = returns && self.settings.result_layout == saved
+            && self.settings_panel.as_ref().is_some_and(|p| p.plugin_navigation_draft(draft));
+        let focus_restored = returns && controls.is_some_and(|(_, button)| unsafe { GetFocus() == button });
         self.settings_panel = None;
         self.switch(View::Home);
-        Self::record_smoke(format_args!("plugin catalog: triggers={lists_actions}, rescan={rescan}, return_settings={returns}"));
-        lists_actions && rescan && returns
+        Self::record_smoke(format_args!(
+            "plugin catalog: tab_to_plugins={tab_to_plugins}, opened={opened}, details_focus={details_focus}, triggers={lists_actions}, rescan={rescan}, return_settings={returns}, draft_kept={draft_kept}, focus_restored={focus_restored}"
+        ));
+        tab_to_plugins && opened && details_focus && lists_actions && rescan && returns && draft_kept && focus_restored
     }
 
     fn exercise_plugin_rescan(&mut self) -> bool {
@@ -8089,10 +8138,21 @@ impl App {
             let repaired = self.registry.errors.is_empty()
                 && self.registry.packages.iter().any(|p| p.id == "example.url-inspect" && !p.enabled)
                 && !self.items.iter().any(|(_, a)| matches!(a, Action::PluginIssues));
+            let row = self.items.iter().position(|(_, action)| {
+                matches!(action, Action::PluginToggle(id) if id == "example.url-inspect")
+            })?;
+            let focus = unsafe { GetFocus() };
+            self.select_row(row);
+            self.event(Event::Command(LIST, 1)).ok()?;
+            let text = get(self.text);
+            let disabled = text.contains("已停用")
+                && text.contains("主页和超级面板均不显示此插件的动作")
+                && !text.contains("触发条件")
+                && unsafe { GetFocus() } == focus;
             let isolated = self.settings.target_language == old_lang && self.index_gen == index_gen
                 && !root.join("plugins-enabled.json").exists();
-            Self::record_smoke(format_args!("plugin rescan: selected_kept={stays} diagnostic={detail} repaired_and_disabled={repaired} settings_untouched={isolated}"));
-            Some(stays && detail && repaired && isolated)
+            Self::record_smoke(format_args!("plugin rescan: selected_kept={stays} diagnostic={detail} repaired_and_disabled={repaired} disabled_details={disabled} settings_untouched={isolated}"));
+            Some(stays && detail && repaired && disabled && isolated)
         })().unwrap_or(false);
         self.config = config;
         self.exe = exe;
