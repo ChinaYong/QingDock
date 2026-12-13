@@ -10811,19 +10811,50 @@ impl App {
                 WS_OVERLAPPEDWINDOW, 100, 100, 380, 140,
                 null_mut(), null_mut(), instance, null(),
             );
+            fixture_edit(window, text)
+        }
+        unsafe fn fixture_edit(window: HWND, text: &str) -> Option<(HWND, HWND)> {
             if window.is_null() {
                 return None;
             }
             let edit = CreateWindowExW(
                 WS_EX_CLIENTEDGE, wide("Edit").as_ptr(), wide(text).as_ptr(),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32,
-                12, 12, 316, 37, window, 1usize as HMENU, instance, null(),
+                12, 12, 316, 37, window, 1usize as HMENU, GetModuleHandleW(null()), null(),
             );
             if edit.is_null() {
                 DestroyWindow(window);
                 return None;
             }
             Some((window, edit))
+        }
+        unsafe fn focus_dialog(text: &str) -> Option<(HWND, HWND)> {
+            // Use the native dialog manager's WM_ACTIVATE handling to save and
+            // restore the child focus. The fixture never assigns focus on return.
+            #[repr(C, align(4))]
+            struct Template {
+                header: DLGTEMPLATE,
+                menu_class_title: [u16; 3],
+            }
+            unsafe extern "system" fn dialog_proc(_: HWND, _: u32, _: WPARAM, _: LPARAM) -> isize {
+                0
+            }
+            let template = Template {
+                header: DLGTEMPLATE {
+                    style: WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                    dwExtendedStyle: WS_EX_TOOLWINDOW,
+                    cdit: 0,
+                    x: 64,
+                    y: 64,
+                    cx: 240,
+                    cy: 85,
+                },
+                menu_class_title: [0; 3],
+            };
+            let window = CreateDialogIndirectParamW(
+                GetModuleHandleW(null()), &template.header, null_mut(), Some(dialog_proc), 0,
+            );
+            fixture_edit(window, text)
         }
         unsafe fn foreground(window: HWND, edit: HWND, all: bool) -> bool {
             ShowWindow(window, SW_SHOW);
@@ -10834,7 +10865,7 @@ impl App {
             GetForegroundWindow() == window && GetFocus() == edit
         }
         unsafe fn settings_handoff(
-            app: &mut App, a: (HWND, HWND), b: (HWND, HWND), busy_safe_fallback: bool,
+            app: &mut App, a: (HWND, HWND), busy_safe_fallback: bool,
         ) -> bool {
             use windows_sys::Win32::System::DataExchange::{
                 CloseClipboard, CountClipboardFormats, GetClipboardOwner, OpenClipboard,
@@ -10842,6 +10873,7 @@ impl App {
             const QUERY: &str = "rw 🦊组合";
             const RANGE: (u32, u32) = (3, 5);
             const DRAFT: &str = "插件独立临时草稿 🐾";
+            const ACTIVE_TEXT: &str = "QingDock second source 🐾";
 
             if !app.test || app.settings_panel.is_some() || app.parked_host_settings.is_some()
                 || app.plugin_settings_drafts[0].is_some() || app.selection_read.is_some()
@@ -10859,8 +10891,7 @@ impl App {
             };
             let key = |app: &mut App, vk: u16| dispatch(app, GetFocus(), WM_KEYDOWN, vk as usize);
             let a_text = get(a.1);
-            let b_text = get(b.1);
-            if a_text.is_empty() || b_text.is_empty() || a_text == b_text {
+            if a_text.is_empty() || a_text == ACTIVE_TEXT {
                 App::record_smoke(format_args!("settings -> selection: distinct_sources=false"));
                 return false;
             }
@@ -11018,6 +11049,8 @@ impl App {
                 let passive = capture_result(app, a, &a_text, passive_session, true, passive_receipt);
                 app.dismiss();
 
+                phase = "modeless source creation";
+                let b = focus_dialog(ACTIVE_TEXT)?;
                 let active_session = app.pick_session;
                 let active_ready = app.selection_read.is_none() && clipboard_safe(app.h) && ready(b.0, b.1);
                 let mut hotkey_posted = false;
@@ -11033,15 +11066,39 @@ impl App {
                     }
                     if temporary { app.hotkeys.clear(app.h); }
                 }
-                let active = capture_result(app, b, &b_text, active_session, false, active_receipt);
-                if active { key(app, VK_ESCAPE); }
-                let returned = active && app.pick_exit_is_clean() && GetForegroundWindow() == b.0
-                    && GetFocus() == b.1 && app.pick_origin.is_none() && draft_parked(app);
+                let active = capture_result(app, b, ACTIVE_TEXT, active_session, false, active_receipt);
+                let escape_session = app.pick_session;
+                let escape_focus = GetFocus();
+                let escape_ready = active && app.view == View::Pick && GetForegroundWindow() == app.h
+                    && escape_focus == app.active_results() && IsChild(app.h, escape_focus) != 0
+                    && !app.ime_blocks_focus(escape_focus);
+                let escape_posted = escape_ready
+                    && PostMessageW(escape_focus, WM_KEYDOWN, VK_ESCAPE as usize, 1) != 0;
+                let settled = escape_posted && app.pump_paste_test(500, |app| {
+                    IsWindowVisible(app.h) == 0 && app.pick_session != escape_session
+                        && app.pick_origin.is_none() && GetForegroundWindow() == b.0
+                        && native::focused_window(b.0) == b.1
+                });
+                let hidden = IsWindowVisible(app.h) == 0;
+                let panel_clean = app.pick_exit_is_clean();
+                let origin_cleared = app.pick_session != escape_session && app.pick_origin.is_none();
+                let source_foreground = GetForegroundWindow() == b.0;
+                let source_edit_focus = native::focused_window(b.0) == b.1 && GetFocus() == b.1;
+                let source_root_focus = GetFocus() == b.0;
+                let parked_after_escape = draft_parked(app);
+                App::record_smoke(format_args!(
+                    "settings -> selection escape: ready={escape_ready} posted={escape_posted} settled={settled} hidden={hidden} panel_clean={panel_clean} origin_cleared={origin_cleared} source_foreground={source_foreground} source_edit_focus={source_edit_focus} source_root_focus={source_root_focus} parked={parked_after_escape}"
+                ));
+                let returned = settled && hidden && panel_clean && origin_cleared
+                    && source_foreground && source_edit_focus && parked_after_escape;
                 let no_execution = app.next == old_jobs && app.busy.is_none();
                 let query_kept = home_input(app);
                 App::record_smoke(format_args!(
                     "settings -> selection: home={home} passive_ready={passive_ready} mouse_armed={mouse_armed} passive={passive} active_ready={active_ready} hotkey_posted={hotkey_posted} active={active} source_restored={returned} query_kept={query_kept} no_execution={no_execution}"
                 ));
+                // Tear down only after observing the actual Escape result.
+                app.dismiss();
+                DestroyWindow(b.0);
                 Some(home && passive && active && returned && query_kept && no_execution)
             })();
             if verdict.is_none() {
@@ -11398,7 +11455,7 @@ impl App {
                         visible && self.pick_exit_is_clean()
                     });
                     Self::record_smoke(format_args!("selection start failure (synthetic): visible_passive_unavailable={start_failure}"));
-                    let settings_handoff = settings_handoff(self, (a, a_edit), (b, b_edit), busy_safe_fallback);
+                    let settings_handoff = settings_handoff(self, (a, a_edit), busy_safe_fallback);
                     let outside_click = foreground(a, a_edit, true) && self.exercise_unfocused_pick_dismissal(a);
                     Self::record_smoke(format_args!(
                         "late selection after returning to search: text={late_text} files={late_files}"
