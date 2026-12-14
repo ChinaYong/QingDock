@@ -1021,6 +1021,7 @@ struct App {
     plugin_import_button: HWND,
     plugin_import_open: bool,
     plugin_import_fixture: Option<Option<PathBuf>>,
+    plugin_import_native_target: Option<plugin_import::SmokePickerTarget>,
     plugin_settings_button: HWND,
     plugin_visibility_buttons: [HWND; 2],
     main_placement: Option<WINDOWPLACEMENT>,
@@ -1209,21 +1210,48 @@ unsafe extern "system" fn answer_owned_smoke_dialog(owner: HWND, _: u32, _: usiz
 
 const PLUGIN_IMPORT_DIALOG_SMOKE_TIMER: usize = 930;
 
-#[derive(Clone, Copy)]
+enum PluginImportDialogAction {
+    Cancel,
+    Confirm(plugin_import::SmokePickerTarget),
+}
+
 struct PluginImportDialogSmoke {
     deadline: std::time::Instant,
     first_seen: Option<std::time::Instant>,
+    action: PluginImportDialogAction,
     seen: bool,
     owned: bool,
     same_thread: bool,
     title_matched: bool,
-    cancel_button: bool,
+    foreground: bool,
+    target_matched: bool,
+    action_button: bool,
     replied: bool,
     timed_out: bool,
 }
 
+impl PluginImportDialogSmoke {
+    fn new(deadline: std::time::Instant, action: PluginImportDialogAction) -> Self {
+        Self {
+            deadline,
+            first_seen: None,
+            action,
+            seen: false,
+            owned: false,
+            same_thread: false,
+            title_matched: false,
+            foreground: false,
+            target_matched: false,
+            action_button: false,
+            replied: false,
+            timed_out: false,
+        }
+    }
+}
+
 thread_local! {
-    static PLUGIN_IMPORT_DIALOG_SMOKE: Cell<Option<PluginImportDialogSmoke>> = const { Cell::new(None) };
+    static PLUGIN_IMPORT_DIALOG_SMOKE: RefCell<Option<PluginImportDialogSmoke>> =
+        const { RefCell::new(None) };
 }
 
 unsafe extern "system" fn drive_plugin_import_dialog(owner: HWND, _: u32, _: usize, _: u32) {
@@ -1233,7 +1261,8 @@ unsafe extern "system" fn drive_plugin_import_dialog(owner: HWND, _: u32, _: usi
     };
 
     PLUGIN_IMPORT_DIALOG_SMOKE.with(|state| {
-        let Some(mut fixture) = state.get() else {
+        let mut guard = state.borrow_mut();
+        let Some(fixture) = guard.as_mut() else {
             KillTimer(owner, PLUGIN_IMPORT_DIALOG_SMOKE_TIMER);
             return;
         };
@@ -1260,7 +1289,6 @@ unsafe extern "system" fn drive_plugin_import_dialog(owner: HWND, _: u32, _: usi
                 let _ = PostMessageW(dialog, WM_CLOSE, 0, 0);
             }
             KillTimer(owner, PLUGIN_IMPORT_DIALOG_SMOKE_TIMER);
-            state.set(Some(fixture));
             return;
         }
         if fixture.replied {
@@ -1278,14 +1306,33 @@ unsafe extern "system" fn drive_plugin_import_dialog(owner: HWND, _: u32, _: usi
         fixture.title_matched = true;
         let first_seen = *fixture.first_seen.get_or_insert_with(std::time::Instant::now);
 
-        let cancel = GetDlgItem(dialog, IDCANCEL);
-        if !cancel.is_null() && IsWindowVisible(cancel) != 0 && IsWindowEnabled(cancel) != 0 {
-            fixture.cancel_button = true;
-            fixture.replied = PostMessageW(dialog, WM_COMMAND, IDCANCEL as usize, cancel as isize) != 0;
-        } else if first_seen.elapsed() >= std::time::Duration::from_millis(300) {
-            fixture.replied = PostMessageW(dialog, WM_CLOSE, 0, 0) != 0;
+        match &fixture.action {
+            PluginImportDialogAction::Cancel => {
+                let cancel = GetDlgItem(dialog, IDCANCEL);
+                if !cancel.is_null() && IsWindowVisible(cancel) != 0 && IsWindowEnabled(cancel) != 0 {
+                    fixture.action_button = true;
+                    fixture.replied = PostMessageW(dialog, WM_COMMAND, IDCANCEL as usize, cancel as isize) != 0;
+                } else if first_seen.elapsed() >= std::time::Duration::from_millis(300) {
+                    fixture.replied = PostMessageW(dialog, WM_CLOSE, 0, 0) != 0;
+                }
+            }
+            PluginImportDialogAction::Confirm(target) => {
+                // Never confirm if focus moved away or COM current folder/selection does not match target.
+                fixture.foreground = GetForegroundWindow() == dialog;
+                if !fixture.foreground {
+                    return;
+                }
+                fixture.target_matched = plugin_import::smoke_dialog_matches_target(target);
+                if !fixture.target_matched {
+                    return;
+                }
+                let ok = GetDlgItem(dialog, IDOK);
+                if !ok.is_null() && IsWindowVisible(ok) != 0 && IsWindowEnabled(ok) != 0 {
+                    fixture.action_button = true;
+                    fixture.replied = PostMessageW(dialog, WM_COMMAND, IDOK as usize, ok as isize) != 0;
+                }
+            }
         }
-        state.set(Some(fixture));
     });
 }
 
@@ -1800,6 +1847,7 @@ impl App {
             plugin_import_button,
             plugin_import_open: false,
             plugin_import_fixture: None,
+            plugin_import_native_target: None,
             plugin_settings_button,
             plugin_visibility_buttons,
             main_placement: None,
@@ -4298,6 +4346,8 @@ impl App {
         let picked = if self.test {
             if let Some(fixture) = self.plugin_import_fixture.take() {
                 Ok(fixture)
+            } else if let Some(target) = self.plugin_import_native_target.take() {
+                plugin_import::pick_plugin_folder_for_smoke(self.h, &target)
             } else {
                 plugin_import::pick_plugin_folder(self.h)
             }
@@ -11005,6 +11055,7 @@ impl App {
             && !root.join(plugin_import::STAGING_DIR_NAME).exists();
 
         let native_dialog_cancel = self.exercise_plugin_import_native_dialog(root);
+        let native_dialog_confirm = self.exercise_plugin_import_native_confirm(root);
 
         // 2. Valid local plugin folder via keyboard Enter: installed, selected, default disabled, no exec.
         let incoming = root.join("incoming");
@@ -11091,19 +11142,16 @@ impl App {
 
         let no_exec = self.next == before_jobs && self.busy.is_none();
         Self::record_smoke(format_args!(
-            "plugin import: button={button_ready} geometry={geometry} canceled={canceled} native_dialog_cancel={native_dialog_cancel} imported_disabled={imported_ok} dup_folder={dup_folder_blocked} dup_id={dup_id_blocked} missing_manifest={missing_manifest_blocked} archive={archive_blocked} no_exec={no_exec}"
+            "plugin import: button={button_ready} geometry={geometry} canceled={canceled} native_dialog_cancel={native_dialog_cancel} native_dialog_confirm={native_dialog_confirm} imported_disabled={imported_ok} dup_folder={dup_folder_blocked} dup_id={dup_id_blocked} missing_manifest={missing_manifest_blocked} archive={archive_blocked} no_exec={no_exec}"
         ));
-        Some(button_ready && geometry && canceled && native_dialog_cancel && imported_ok
-            && dup_folder_blocked && dup_id_blocked && missing_manifest_blocked
+        Some(button_ready && geometry && canceled && native_dialog_cancel && native_dialog_confirm
+            && imported_ok && dup_folder_blocked && dup_id_blocked && missing_manifest_blocked
             && archive_blocked && no_exec)
     }
 
-    /// Exercise the real unmodified `IFileOpenDialog` via clicking `导入插件`
+    /// Exercise the real unmodified `IFileOpenDialog` Cancel path via clicking `导入插件`
     /// with a monotonic 3 s watchdog timer, interacting only with the verified
     /// owned `#32770` modal dialog in this process/thread (zero global input).
-    /// Intentionally verifies reliable Cancel only: confirming a path inside
-    /// `IFileOpenDialog` without runtime hooks or private Shell child IDs risks
-    /// accepting the OS default profile directory before async navigation settles.
     fn exercise_plugin_import_native_dialog(&mut self, root: &Path) -> bool {
         let snapshot_names = |dir: &Path| -> Vec<std::ffi::OsString> {
             let mut names: Vec<_> = std::fs::read_dir(dir)
@@ -11120,6 +11168,7 @@ impl App {
             return false;
         }
         self.plugin_import_fixture = None;
+        self.plugin_import_native_target = None;
         let before_rev = self.catalog_revision;
         let before_jobs = self.next;
         let plugins_dir = root.join("plugins");
@@ -11128,17 +11177,10 @@ impl App {
         let focus_before = unsafe { GetFocus() == self.plugin_import_button };
         let started = std::time::Instant::now();
         PLUGIN_IMPORT_DIALOG_SMOKE.with(|state| {
-            state.set(Some(PluginImportDialogSmoke {
-                deadline: started + std::time::Duration::from_secs(3),
-                first_seen: None,
-                seen: false,
-                owned: false,
-                same_thread: false,
-                title_matched: false,
-                cancel_button: false,
-                replied: false,
-                timed_out: false,
-            }));
+            *state.borrow_mut() = Some(PluginImportDialogSmoke::new(
+                started + std::time::Duration::from_secs(3),
+                PluginImportDialogAction::Cancel,
+            ));
         });
         let armed = unsafe {
             SetTimer(
@@ -11157,8 +11199,8 @@ impl App {
             });
         }
         unsafe { KillTimer(self.h, PLUGIN_IMPORT_DIALOG_SMOKE_TIMER); }
-        let fixture = PLUGIN_IMPORT_DIALOG_SMOKE.with(Cell::take);
-        let dialog_ok = fixture.is_some_and(|f| {
+        let fixture = PLUGIN_IMPORT_DIALOG_SMOKE.with(|state| state.borrow_mut().take());
+        let dialog_ok = fixture.as_ref().is_some_and(|f| {
             f.seen && f.owned && f.same_thread && f.title_matched && f.replied && !f.timed_out
         });
         let status_ok = get(self.status).contains("已取消");
@@ -11170,15 +11212,168 @@ impl App {
             && snapshot_names(&plugins_dir) == before_plugins
             && !root.join(plugin_import::STAGING_DIR_NAME).exists()
             && !root.join("plugins-enabled.json").exists();
-        let (seen, owned, same_thread, title_matched, cancel_button, replied, timed_out) =
+        let (seen, owned, same_thread, title_matched, action_button, replied, timed_out) =
             fixture.map_or((false, false, false, false, false, false, false), |f| {
-                (f.seen, f.owned, f.same_thread, f.title_matched, f.cancel_button, f.replied, f.timed_out)
+                (f.seen, f.owned, f.same_thread, f.title_matched, f.action_button, f.replied, f.timed_out)
             });
         Self::record_smoke(format_args!(
-            "plugin import native dialog: armed={armed} focus_before={focus_before} seen={seen} owned={owned} same_thread={same_thread} title={title_matched} cancel_button={cancel_button} replied={replied} timed_out={timed_out} status={status_ok} focus_restored={focus_restored} guard_reset={guard_reset} no_side_effects={no_side_effects} elapsed_ms={}",
+            "plugin import native dialog: mode=cancel armed={armed} focus_before={focus_before} seen={seen} owned={owned} same_thread={same_thread} title={title_matched} cancel_button={action_button} replied={replied} timed_out={timed_out} status={status_ok} focus_restored={focus_restored} guard_reset={guard_reset} no_side_effects={no_side_effects} elapsed_ms={}",
             started.elapsed().as_millis()
         ));
         armed && focus_before && dialog_ok && status_ok && focus_restored && guard_reset && no_side_effects
+    }
+
+    /// Exercise the real native `IFileOpenDialog` Confirm path using a smoke-only
+    /// public COM `SetFolder` to a disposable synthetic package, verifying live COM
+    /// `GetFolder`/`GetCurrentSelection`, foreground ownership, and post-`Show`
+    /// `GetResult` identity before allowing import (zero global input, never reads
+    /// user directories).
+    fn exercise_plugin_import_native_confirm(&mut self, root: &Path) -> bool {
+        const PLUGIN_ID: &str = "example.smoke-native-dialog";
+        const FOLDER_NAME: &str = "smoke-native-dialog-pkg";
+        if !self.test || self.view != View::Plugins || self.plugin_import_open {
+            return false;
+        }
+        let incoming = root.join("incoming-native");
+        let src_dir = incoming.join(FOLDER_NAME);
+        let manifest = format!(
+            r#"{{
+  "ApiVersion": 1,
+  "Id": "{PLUGIN_ID}",
+  "Name": "原生弹窗导入测试",
+  "Version": "1.0.0",
+  "Description": "Disposable native IFileOpenDialog smoke package.",
+  "Actions": [
+    {{
+      "Id": "check",
+      "Title": "原生确认动作",
+      "Surfaces": ["Launcher", "Selection"],
+      "Match": [{{"Kind": "Keyword", "Value": "nativedlg", "Surfaces": ["Launcher"]}}, {{"Kind": "Url"}}],
+      "Run": {{"Kind": "Process", "Path": "tool.ps1"}}
+    }}
+  ]
+}}"#
+        );
+        if std::fs::create_dir_all(&src_dir).is_err()
+            || std::fs::write(src_dir.join("plugin.json"), manifest).is_err()
+            || std::fs::write(
+                src_dir.join("tool.ps1"),
+                "Set-Content 'NEVER_RUN_NATIVE.txt' 'bad'\n",
+            )
+            .is_err()
+        {
+            let _ = std::fs::remove_dir_all(&incoming);
+            return false;
+        }
+        let target = plugin_import::SmokePickerTarget {
+            dir: src_dir.clone(),
+            expected_plugin_id: PLUGIN_ID.into(),
+        };
+        let before_jobs = self.next;
+        self.plugin_import_fixture = None;
+        self.plugin_import_native_target = Some(target.clone());
+        unsafe { SetFocus(self.plugin_import_button); }
+        let focus_before = unsafe { GetFocus() == self.plugin_import_button };
+        let started = std::time::Instant::now();
+        PLUGIN_IMPORT_DIALOG_SMOKE.with(|state| {
+            *state.borrow_mut() = Some(PluginImportDialogSmoke::new(
+                started + std::time::Duration::from_secs(3),
+                PluginImportDialogAction::Confirm(target),
+            ));
+        });
+        let armed = unsafe {
+            SetTimer(
+                self.h,
+                PLUGIN_IMPORT_DIALOG_SMOKE_TIMER,
+                25,
+                Some(drive_plugin_import_dialog),
+            ) != 0
+        };
+        if armed && focus_before {
+            send(self.plugin_import_button, BM_CLICK, 0, 0);
+            self.dispatch_native_message(&MSG {
+                hwnd: self.h,
+                message: WM_NULL,
+                ..unsafe { std::mem::zeroed() }
+            });
+        }
+        unsafe { KillTimer(self.h, PLUGIN_IMPORT_DIALOG_SMOKE_TIMER); }
+        self.plugin_import_native_target = None;
+        let fixture = PLUGIN_IMPORT_DIALOG_SMOKE.with(|state| state.borrow_mut().take());
+        let dialog_ok = fixture.as_ref().is_some_and(|f| {
+            f.seen
+                && f.owned
+                && f.same_thread
+                && f.title_matched
+                && f.foreground
+                && f.target_matched
+                && f.action_button
+                && f.replied
+                && !f.timed_out
+        });
+        let installed_dir = root.join("plugins").join(FOLDER_NAME);
+        let url = HostInput::text("https://example.invalid/native-dialog").ok();
+        let installed_ok = installed_dir.join("plugin.json").is_file()
+            && installed_dir.join("tool.ps1").is_file()
+            && !root.join(plugin_import::STAGING_DIR_NAME).exists()
+            && !root.join("plugins-enabled.json").exists();
+        let disabled_ok = self
+            .registry
+            .packages
+            .iter()
+            .any(|p| p.id == PLUGIN_ID && !p.enabled)
+            && matches!(
+                self.items.get(self.selected_row() as usize),
+                Some((_, Action::PluginToggle(id))) if id == PLUGIN_ID
+            )
+            && url.as_ref().is_some_and(|u| {
+                self.registry
+                    .query_input(Surface::Launcher, u, false)
+                    .iter()
+                    .all(|h| h.plugin != PLUGIN_ID)
+                    && self
+                        .registry
+                        .query_pick(u, &[])
+                        .iter()
+                        .all(|h| h.plugin != PLUGIN_ID)
+            });
+        let no_exec = self.next == before_jobs
+            && self.busy.is_none()
+            && !installed_dir.join("NEVER_RUN_NATIVE.txt").exists()
+            && !src_dir.join("NEVER_RUN_NATIVE.txt").exists();
+        let status_ok = get(self.status).contains("已导入插件") && get(self.status).contains("默认已停用");
+        let focus_restored = unsafe { GetFocus() == self.plugin_import_button };
+        let guard_reset = !self.plugin_import_open;
+        let (seen, owned, same_thread, title_matched, foreground, target_matched, action_button, replied, timed_out) =
+            fixture.map_or((false, false, false, false, false, false, false, false, false), |f| {
+                (
+                    f.seen,
+                    f.owned,
+                    f.same_thread,
+                    f.title_matched,
+                    f.foreground,
+                    f.target_matched,
+                    f.action_button,
+                    f.replied,
+                    f.timed_out,
+                )
+            });
+        Self::record_smoke(format_args!(
+            "plugin import native dialog: mode=confirm armed={armed} focus_before={focus_before} seen={seen} owned={owned} same_thread={same_thread} title={title_matched} foreground={foreground} com_target={target_matched} ok_button={action_button} replied={replied} timed_out={timed_out} installed={installed_ok} disabled={disabled_ok} no_exec={no_exec} status={status_ok} focus_restored={focus_restored} guard_reset={guard_reset} elapsed_ms={}",
+            started.elapsed().as_millis()
+        ));
+        let _ = std::fs::remove_dir_all(&installed_dir);
+        let _ = std::fs::remove_dir_all(&incoming);
+        self.rescan_plugins();
+        armed
+            && focus_before
+            && dialog_ok
+            && installed_ok
+            && disabled_ok
+            && no_exec
+            && status_ok
+            && focus_restored
+            && guard_reset
     }
     fn exercise_plugin_visibility(&mut self, root: &Path) -> Option<bool> {
         const SAMPLE: &str = "example.url-inspect";

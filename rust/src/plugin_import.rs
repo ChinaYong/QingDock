@@ -979,22 +979,173 @@ where
 pub(crate) const PICKER_TITLE: &str = "选择本地插件包文件夹（需直接包含 plugin.json）";
 
 #[cfg(windows)]
+#[derive(Clone, Debug)]
+pub(crate) struct SmokePickerTarget {
+    pub dir: PathBuf,
+    pub expected_plugin_id: String,
+}
+
+#[cfg(windows)]
+thread_local! {
+    static SMOKE_ACTIVE_DIALOG: std::cell::RefCell<Option<windows::Win32::UI::Shell::IFileOpenDialog>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(windows)]
+unsafe fn shell_item_path(item: &windows::Win32::UI::Shell::IShellItem) -> Res<PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows::{
+        core::PCWSTR,
+        Win32::{System::Com::CoTaskMemFree, UI::Shell::SIGDN_FILESYSPATH},
+    };
+
+    let display = item
+        .GetDisplayName(SIGDN_FILESYSPATH)
+        .map_err(|_| "无法读取所选文件夹路径（仅支持本地文件系统文件夹）。".to_string())?;
+    if display.is_null() {
+        return Err("无法读取所选文件夹路径。".into());
+    }
+    let path = OsString::from_wide(PCWSTR(display.0).as_wide());
+    CoTaskMemFree(Some(display.0.cast()));
+    Ok(PathBuf::from(path))
+}
+
+#[cfg(any(windows, test))]
+fn verify_smoke_target_identity(
+    candidate: &Path,
+    expected_info: &HandleInfo,
+    expected_folder_name: &std::ffi::OsStr,
+    expected_plugin_id: &str,
+) -> bool {
+    if candidate.file_name() != Some(expected_folder_name) {
+        return false;
+    }
+    let Ok(info) = sys::inspect_existing_dir(candidate) else {
+        return false;
+    };
+    if info.id != expected_info.id || !same_path_key(&info.final_path, &expected_info.final_path) {
+        return false;
+    }
+    let Ok(raw) = read_bounded_utf8_checked(
+        &candidate.join("plugin.json"),
+        MANIFEST_MAX_BYTES,
+        Some(expected_info.id.volume),
+        Some(&expected_info.final_path),
+    ) else {
+        return false;
+    };
+    extract_manifest_id_for_conflict(&raw).as_deref() == Some(expected_plugin_id)
+}
+
+#[cfg(windows)]
+pub(crate) fn smoke_dialog_matches_target(target: &SmokePickerTarget) -> bool {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows::{core::PCWSTR, Win32::System::Com::CoTaskMemFree};
+
+    let Some(expected_name) = target.dir.file_name() else {
+        return false;
+    };
+    let Ok(expected_info) = sys::inspect_existing_dir(&target.dir) else {
+        return false;
+    };
+    if !verify_smoke_target_identity(
+        &target.dir,
+        &expected_info,
+        expected_name,
+        &target.expected_plugin_id,
+    ) {
+        return false;
+    }
+    SMOKE_ACTIVE_DIALOG.with(|slot| {
+        let borrow = slot.borrow();
+        let Some(dialog) = borrow.as_ref() else {
+            return false;
+        };
+        unsafe {
+            let Ok(folder) = dialog.GetFolder() else {
+                return false;
+            };
+            let Ok(folder_path) = shell_item_path(&folder) else {
+                return false;
+            };
+            if !verify_smoke_target_identity(
+                &folder_path,
+                &expected_info,
+                expected_name,
+                &target.expected_plugin_id,
+            ) {
+                return false;
+            }
+            // In FOS_PICKFOLDERS, if a child/override item is selected in the view,
+            // GetCurrentSelection() returns it and must still equal our exact synthetic target.
+            if let Ok(selection) = dialog.GetCurrentSelection() {
+                let Ok(sel_path) = shell_item_path(&selection) else {
+                    return false;
+                };
+                if !verify_smoke_target_identity(
+                    &sel_path,
+                    &expected_info,
+                    expected_name,
+                    &target.expected_plugin_id,
+                ) {
+                    return false;
+                }
+            }
+            // Also verify the dialog's public COM filename buffer does not override our target.
+            if let Ok(raw_name) = dialog.GetFileName() {
+                if !raw_name.is_null() {
+                    let typed = OsString::from_wide(PCWSTR(raw_name.0).as_wide());
+                    CoTaskMemFree(Some(raw_name.0.cast()));
+                    if !typed.is_empty()
+                        && typed.as_os_str() != expected_name
+                        && !verify_smoke_target_identity(
+                            Path::new(&typed),
+                            &expected_info,
+                            expected_name,
+                            &target.expected_plugin_id,
+                        )
+                    {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+    })
+}
+
+#[cfg(windows)]
 pub(crate) fn pick_plugin_folder(
     owner: windows_sys::Win32::Foundation::HWND,
 ) -> Res<Option<PathBuf>> {
+    pick_plugin_folder_inner(owner, None)
+}
+
+#[cfg(windows)]
+pub(crate) fn pick_plugin_folder_for_smoke(
+    owner: windows_sys::Win32::Foundation::HWND,
+    target: &SmokePickerTarget,
+) -> Res<Option<PathBuf>> {
+    pick_plugin_folder_inner(owner, Some(target))
+}
+
+#[cfg(windows)]
+fn pick_plugin_folder_inner(
+    owner: windows_sys::Win32::Foundation::HWND,
+    smoke_target: Option<&SmokePickerTarget>,
+) -> Res<Option<PathBuf>> {
     use crate::native::wide;
-    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
     use windows::{
         core::{HRESULT, PCWSTR},
         Win32::{
             Foundation::HWND as ComHwnd,
             System::Com::{
-                CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
-                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+                CoCreateInstance, CoInitializeEx, CoUninitialize, IBindCtx, CLSCTX_INPROC_SERVER,
+                COINIT_APARTMENTTHREADED,
             },
             UI::Shell::{
-                FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
-                FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+                FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
+                FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
             },
         },
     };
@@ -1007,6 +1158,28 @@ pub(crate) fn pick_plugin_folder(
             unsafe { CoUninitialize() };
         }
     }
+
+    struct SmokeDialogSlot;
+    impl Drop for SmokeDialogSlot {
+        fn drop(&mut self) {
+            SMOKE_ACTIVE_DIALOG.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    let smoke_expected = if let Some(target) = smoke_target {
+        let name = target
+            .dir
+            .file_name()
+            .ok_or_else(|| "测试合成插件目录缺少名称。".to_string())?
+            .to_os_string();
+        let info = sys::inspect_existing_dir(&target.dir)?;
+        if !verify_smoke_target_identity(&target.dir, &info, &name, &target.expected_plugin_id) {
+            return Err("测试合成插件目录校验失败，已拒绝打开选择窗。".into());
+        }
+        Some((info, name, target.expected_plugin_id.as_str()))
+    } else {
+        None
+    };
 
     unsafe {
         let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -1033,7 +1206,31 @@ pub(crate) fn pick_plugin_folder(
         let title = wide(PICKER_TITLE);
         let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
 
-        match dialog.Show((!owner.is_null()).then_some(ComHwnd(owner))) {
+        let _smoke_slot = if let Some((expected_info, expected_name, expected_id)) =
+            smoke_expected.as_ref()
+        {
+            let target_wide = wide(&expected_info.final_path);
+            let target_item: IShellItem =
+                SHCreateItemFromParsingName(PCWSTR(target_wide.as_ptr()), None::<&IBindCtx>)
+                    .map_err(|_| "无法为测试插件目录创建 Shell 项目。".to_string())?;
+            let item_path = shell_item_path(&target_item)?;
+            if !verify_smoke_target_identity(&item_path, expected_info, expected_name, expected_id)
+            {
+                return Err("SetFolder 目标与测试合成插件目录不一致，已取消打开。".into());
+            }
+            dialog
+                .SetFolder(&target_item)
+                .map_err(|_| "无法将文件夹选择器定位到测试插件目录。".to_string())?;
+            SMOKE_ACTIVE_DIALOG.with(|slot| *slot.borrow_mut() = Some(dialog.clone()));
+            Some(SmokeDialogSlot)
+        } else {
+            None
+        };
+
+        let show_res = dialog.Show((!owner.is_null()).then_some(ComHwnd(owner)));
+        drop(_smoke_slot);
+
+        match show_res {
             Ok(()) => {}
             Err(err) if err.code() == ERROR_CANCELLED_HR => return Ok(None),
             Err(_) => return Err("文件夹选择对话框未能正常完成。".into()),
@@ -1042,15 +1239,13 @@ pub(crate) fn pick_plugin_folder(
         let item = dialog
             .GetResult()
             .map_err(|_| "无法获取所选文件夹。".to_string())?;
-        let display = item
-            .GetDisplayName(SIGDN_FILESYSPATH)
-            .map_err(|_| "无法读取所选文件夹路径（仅支持本地文件系统文件夹）。".to_string())?;
-        if display.is_null() {
-            return Err("无法读取所选文件夹路径。".into());
+        let path = shell_item_path(&item)?;
+        if let Some((expected_info, expected_name, expected_id)) = smoke_expected.as_ref() {
+            if !verify_smoke_target_identity(&path, expected_info, expected_name, expected_id) {
+                return Err("文件夹选择结果与测试合成目录不一致，已阻止进入导入。".into());
+            }
         }
-        let path = OsString::from_wide(PCWSTR(display.0).as_wide());
-        CoTaskMemFree(Some(display.0.cast()));
-        Ok(Some(PathBuf::from(path)))
+        Ok(Some(path))
     }
 }
 
@@ -2483,5 +2678,56 @@ mod tests {
         assert!(!user.join(STAGING_DIR_NAME).exists());
         drop(_exclusive_lock);
         assert_eq!(std::fs::read(&locked_zone_path).unwrap(), motw_bytes);
+    }
+
+    #[test]
+    fn smoke_target_identity_rejects_wrong_dir_or_manifest() {
+        let tmp = TempRoot::new("smoke-target-identity");
+        let pkg = write_sample_pkg(tmp.path(), "smoke-native-pkg", "example.smoke-id", "测试包");
+        let sibling_same_id = write_sample_pkg(
+            &tmp.path().join("other"),
+            "smoke-native-pkg",
+            "example.smoke-id",
+            "同名异路径",
+        );
+        let wrong_name = write_sample_pkg(
+            tmp.path(),
+            "other-folder",
+            "example.smoke-id",
+            "异名目录",
+        );
+        let expected_info = sys::inspect_existing_dir(&pkg).unwrap();
+        let expected_name = pkg.file_name().unwrap();
+
+        assert!(verify_smoke_target_identity(
+            &pkg,
+            &expected_info,
+            expected_name,
+            "example.smoke-id"
+        ));
+        assert!(!verify_smoke_target_identity(
+            &pkg,
+            &expected_info,
+            expected_name,
+            "example.different-id"
+        ));
+        assert!(!verify_smoke_target_identity(
+            &sibling_same_id,
+            &expected_info,
+            expected_name,
+            "example.smoke-id"
+        ));
+        assert!(!verify_smoke_target_identity(
+            &wrong_name,
+            &expected_info,
+            expected_name,
+            "example.smoke-id"
+        ));
+        assert!(!verify_smoke_target_identity(
+            tmp.path(),
+            &expected_info,
+            expected_name,
+            "example.smoke-id"
+        ));
     }
 }
