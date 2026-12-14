@@ -175,7 +175,7 @@ fn hosted_same_frame_capture() {
     );
     let arg = |key| std::env::var(key).unwrap_or_else(|_| panic!("missing fixture field {key}"));
     let phase = arg("QINGDOCK_EXPLORER_PHASE");
-    assert!(matches!(phase.as_str(), "locate" | "outside" | "selected" | "empty"), "fixture phase");
+    assert!(matches!(phase.as_str(), "locate" | "outside_locate" | "outside" | "selected" | "empty"), "fixture phase");
     let tab = arg("QINGDOCK_EXPLORER_TAB");
     assert!(matches!(tab.as_str(), "a" | "b"), "fixture tab");
     let marker = arg("QINGDOCK_EXPLORER_MARKER");
@@ -214,15 +214,27 @@ fn hosted_same_frame_capture() {
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok().expect("fixture STA");
     let _apartment = Apartment;
     let focus = owned_focus().expect("fixture focus changed before capture");
-    let view = owned_view(root, focus, &folder).expect("exact active fixture view not verified");
+    let outside_probe = matches!(phase.as_str(), "outside_locate" | "outside");
+    let view = if outside_probe {
+        // The driver separately checks active tab B and its exact selection.
+        // The production Shell correlator is allowed to refuse outside focus.
+        assert_eq!(tab, "b", "fixture pinned tab");
+        arg("QINGDOCK_EXPLORER_VIEW_HWND").parse::<usize>().ok()
+            .filter(|&hwnd| hwnd != 0).expect("fixture pinned view handle") as HWND
+    } else {
+        owned_view(root, focus, &folder).expect("exact active fixture view not verified")
+    };
+    let pinned_stable = || view_focus(root) == Some(focus) && visible_view(root, view, focus);
+    assert!(!outside_probe || pinned_stable(), "fixture pinned view or focus changed");
     let in_view = owns_focus(view, focus);
-    if phase == "locate" {
+    if phase == "locate" || phase == "outside_locate" {
         // Driver consumes this handle privately to scope UI Automation.
         println!("\nowned_view_hwnd={} focus_in_view={in_view}", view as usize);
         return;
     }
     println!("\ncapture_probe phase={phase} focus_in_view={in_view}");
     assert_eq!(in_view, phase != "outside", "fixture focus condition not established");
+    assert!(!outside_probe || pinned_stable(), "fixture pinned view or focus changed");
 
     let captured = capture(root, focus.hwnd as usize);
     let (kind, exact) = match (&captured, phase.as_str()) {
@@ -231,12 +243,16 @@ fn hosted_same_frame_capture() {
             && kinds.as_slice() == [ShellItemKind::File]),
         (ExplorerFiles::NoFiles, phase) => ("empty", phase == "empty"),
         (ExplorerFiles::TextFocus(hwnd), phase) => ("text_route", phase == "outside" && *hwnd == focus.hwnd as usize),
-        (ExplorerFiles::Unavailable, _) => ("unavailable", false),
+        (ExplorerFiles::Unavailable, phase) => ("unavailable", phase == "outside"),
         (ExplorerFiles::NotExplorer, _) => ("not_explorer", false),
     };
-    let stable = owned_view(root, focus, &folder) == Some(view);
+    let stable = if outside_probe { pinned_stable() } else { owned_view(root, focus, &folder) == Some(view) };
     assert!(stable, "fixture active view or focus changed after capture");
     let stale_closed = matches!(capture(root, 0), ExplorerFiles::Unavailable);
     println!("capture_probe phase={phase} result={kind} exact={exact} stable={stable} stale_closed={stale_closed}");
     assert!(exact && stale_closed, "product capture differed from verified fixture expectation");
+    if phase == "selected" && tab == "b" {
+        // Only the driver consumes the verified positive view handle.
+        println!("captured_view_hwnd={}", view as usize);
+    }
 }

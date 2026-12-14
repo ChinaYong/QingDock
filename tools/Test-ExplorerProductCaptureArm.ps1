@@ -525,7 +525,8 @@ public static class ExplorerPreflight {
   }
 
 
-  function Invoke-ProductCapture($registration, [string]$id, [string]$expected, [string]$tab, [string]$phase) {
+  function Invoke-ProductCapture($registration, [string]$id, [string]$expected, [string]$tab, [string]$phase,
+      [IntPtr]$pinnedView = [IntPtr]::Zero) {
     $null = Wait-ActiveView $registration $id $expected
     Assert-OwnedFrame
     $result = Invoke-CaptureBinary @('--ignored', '--exact', $testName, '--nocapture') @{
@@ -535,10 +536,19 @@ public static class ExplorerPreflight {
       QINGDOCK_EXPLORER_MARKER = $marker
       QINGDOCK_EXPLORER_HWND = [string]$firstFrame.ToInt64()
       QINGDOCK_EXPLORER_PID = [string]$explorerPid
+      QINGDOCK_EXPLORER_VIEW_HWND = [string]$pinnedView.ToInt64()
     }
     foreach ($line in ($result.Stdout -split '\r?\n')) {
       if ($line -cmatch '^capture_probe phase=(outside|selected) (focus_in_view=(true|false)|result=(files|empty|text_route|unavailable|not_explorer) exact=(true|false) stable=(true|false) stale_closed=(true|false))$') {
         Write-Host $line
+      }
+    }
+    if ($phase -eq 'outside') {
+      try {
+        Check-Selection $registration $id $expected 1 $false
+      } catch {
+        Write-Host 'outside_fixture=unmet reason=selection_after_capture'
+        throw
       }
     }
     if ($result.Exit -ne 0 -or $result.Stdout -cnotmatch '(?m)^test result: ok\. 1 passed; 0 failed;') {
@@ -546,14 +556,19 @@ public static class ExplorerPreflight {
       foreach ($known in @('fixture foreground', 'fixture canonical folder',
           'fixture folder differs from its canonical local path', 'fixture metadata',
           'fixture focus changed before capture', 'exact active fixture view not verified',
-          'fixture focus condition not established', 'fixture active view or focus changed after capture',
+          'fixture pinned tab', 'fixture pinned view handle', 'fixture pinned view or focus changed',
+          'fixture focus condition not established',
+          'fixture active view or focus changed after capture',
           'product capture differed from verified fixture expectation')) {
         if ($result.Stderr.Contains($known)) { $reason = $known; break }
+      }
+      if ($phase -eq 'outside' -and $reason.StartsWith('fixture ')) {
+        Write-Host 'outside_fixture=unmet reason=native_capture_precondition'
       }
       Stop-Probe $reason
     }
     $null = Wait-ActiveView $registration $id $expected
-    if ($phase -eq 'locate') {
+    if ($phase -in @('locate', 'outside_locate')) {
       $rows = [regex]::Matches($result.Stdout, '(?m)^owned_view_hwnd=([1-9][0-9]*) focus_in_view=(true|false)\r?$')
       if ($rows.Count -ne 1) { Stop-Probe 'owned_view_receipt' }
       return [pscustomobject]@{
@@ -561,11 +576,16 @@ public static class ExplorerPreflight {
         InView = $rows[0].Groups[2].Value -ceq 'true'
       }
     }
-    $kind = if ($phase -eq 'outside') { 'text_route' } else { 'files' }
+    $kind = if ($phase -eq 'outside') { '(text_route|unavailable)' } else { 'files' }
     $expectedLine = '(?m)^capture_probe phase=' + $phase + ' result=' + $kind +
       ' exact=true stable=true stale_closed=true\r?$'
     if ([regex]::Matches($result.Stdout, $expectedLine).Count -ne 1) { Stop-Probe 'capture_result_receipt' }
     Write-Host "product_capture phase=$phase tab=$tab accepted=true"
+    if ($phase -eq 'selected' -and $tab -eq 'b') {
+      $rows = [regex]::Matches($result.Stdout, '(?m)^captured_view_hwnd=([1-9][0-9]*)\r?$')
+      if ($rows.Count -ne 1) { Stop-Probe 'captured_view_receipt' }
+      return [IntPtr]::new([long]$rows[0].Groups[1].Value)
+    }
   }
 
   function Focus-OwnedFileView($registration, [string]$id, [string]$expected, [string]$tab, $location) {
@@ -705,15 +725,15 @@ public static class ExplorerPreflight {
   if (-not $locationB.InView) { Focus-OwnedFileView $bEntry $bTab $folderB 'b' $locationB }
   $stage = 'b_capture_selected'
   Check-Selection $bEntry $bTab $folderB 1 $false
-  Invoke-ProductCapture $bEntry $bTab $folderB 'b' 'selected'
+  $bCapturedView = Invoke-ProductCapture $bEntry $bTab $folderB 'b' 'selected'
 
   $stage = 'b_outside_focus_setup'
   try {
-    $outside = Invoke-ProductCapture $bEntry $bTab $folderB 'b' 'locate'
+    $outside = Invoke-ProductCapture $bEntry $bTab $folderB 'b' 'outside_locate' $bCapturedView
     Write-Host "native_focus_before_outside_setup tab=b focus_in_view=$($outside.InView)"
     if ($outside.InView) {
       Focus-OwnedActiveTab $bTab
-      $refocused = Invoke-ProductCapture $bEntry $bTab $folderB 'b' 'locate'
+      $refocused = Invoke-ProductCapture $bEntry $bTab $folderB 'b' 'outside_locate' $bCapturedView
       Write-Host "native_focus_after_tab_focus tab=b focus_in_view=$($refocused.InView)"
       if ($refocused.Hwnd -ne $outside.Hwnd -or $refocused.InView) {
         Stop-Probe 'outside_focus_precondition_absent'
@@ -725,8 +745,8 @@ public static class ExplorerPreflight {
     throw
   }
   $stage = 'b_capture_outside'
-  Invoke-ProductCapture $bEntry $bTab $folderB 'b' 'outside'
-  Write-Host 'outcome=owned_same_frame_product_capture_verified outside_text_route=true selected_tabs=2 product_empty=not_exercised'
+  Invoke-ProductCapture $bEntry $bTab $folderB 'b' 'outside' $bCapturedView
+  Write-Host 'outcome=owned_same_frame_product_capture_verified outside_safe=true selected_tabs=2 product_empty=not_exercised'
 }
 catch {
   $chain = @()
