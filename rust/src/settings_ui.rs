@@ -61,6 +61,8 @@ const MATCH_TOGGLE: u16 = 110;
 const MATCH_CHECK: u16 = 111;
 const MATCH_SAMPLE: u16 = 112;
 const OPEN_PLUGINS: u16 = 113;
+const PRESET_PROVIDER: u16 = 114;
+const PRESET_PROVIDER_FIELD: usize = 2;
 const LIVE_THEME: u16 = 240;
 const LIVE_LAYOUT: u16 = 241;
 const LIVE_DOUBLE_PINYIN: u16 = 242;
@@ -138,12 +140,12 @@ impl Mode {
         match self {
             Self::General => "临时复制可能被剪贴板历史或同步工具记录。",
             Self::Agents => {
-                "「关键字 + 文字」会运行该预设。网页地址有值时，打开官网并复制文字，不直接发送。"
+                "从「模型连接」选择已配置的连接。填写 HTTPS 网页时只打开网页并复制文字。"
             }
             Self::Commands => {
                 "主页：关键字加文字。也可直接匹配正则或网址。"
             }
-            Self::Providers => "密钥保存在当前 Windows 用户的凭据管理器。接口地址变更后请重新填写密钥。",
+            Self::Providers => "填完整推理 URL，含 /chat/completions。更换地址后请重填 API 密钥。",
             Self::Appearance => "选择后立即保存。双拼仅用于应用名搜索，不影响 Windows 输入法。",
             Self::LocalLaunch => "把程序、文件或文件夹加入搜索，保存后生效。",
         }
@@ -197,7 +199,7 @@ fn fields(m: Mode) -> &'static [Field] {
                 &[
                     field("名称"),
                     field("关键字"),
-                    field("模型连接 ID"),
+                    field("模型连接"),
                     field("官方网页 HTTPS 地址"),
                     large("系统提示词", 103),
                     check("优先显示快速结果（完整可滚动）"),
@@ -234,9 +236,9 @@ fn fields(m: Mode) -> &'static [Field] {
         Mode::Providers => {
             const {
                 &[
-                    field("模型连接 ID"),
-                    field("接口 URL"),
-                    field("模型名"),
+                    field("连接 ID（自定义）"),
+                    field("完整推理 URL"),
+                    field("模型名（服务商）"),
                     field("API 密钥"),
                     field("密钥环境变量（可选）"),
                     check("移除已保存密钥（保存后生效）"),
@@ -500,7 +502,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
         _ => {}
     }
     let event = match m {
-        WM_COMMAND if matches!(w as u16, CAT | LIVE_THEME | LIVE_LAYOUT | LIVE_DOUBLE_PINYIN)
+        WM_COMMAND if matches!(w as u16, CAT | PRESET_PROVIDER | LIVE_THEME | LIVE_LAYOUT | LIVE_DOUBLE_PINYIN)
             && (l == 0 || GetDlgItem(h, i32::from(w as u16)) != l as HWND) => return 0,
         WM_COMMAND => Event::Command(w as u16, (w >> 16) as u16),
         WM_CLOSE => Event::Close,
@@ -612,6 +614,11 @@ struct Editor {
     paragraphs: [HWND; 2],
     paragraph_labels: [HWND; 2],
     password_label: HWND,
+    provider_picker: HWND,
+    provider_label: HWND,
+    provider_choices: Vec<Option<String>>,
+    provider_index: usize,
+    provider_drop: Option<bool>,
     checks: [HWND; FIELD_COUNT],
     appearance: [HWND; 3],
     appearance_labels: [HWND; 3],
@@ -713,6 +720,8 @@ impl Editor {
         let mut script_editor = null_mut();
         // Keep each native label just before its edit control so its accessible
         // Name describes the field, not another row's label or its value.
+        let mut provider_picker = null_mut();
+        let mut provider_label = null_mut();
         let rows: [(HWND, HWND, HWND); FIELD_COUNT] = std::array::from_fn(|i| {
             let label = win(h, "Static", "", 0, 0, 0);
             let edit = win(h, "Edit", "", WS_TABSTOP | ES_AUTOHSCROLL as u32,
@@ -733,6 +742,11 @@ impl Editor {
                 paragraphs[j] = win(h, "Edit", "",
                     WS_TABSTOP | WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
                     WS_EX_CLIENTEDGE, 260 + j as u16);
+            }
+            if i == PRESET_PROVIDER_FIELD {
+                provider_label = win(h, "Static", "", 0, 0, 0);
+                provider_picker = win(h, "ComboBox", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+                    0, PRESET_PROVIDER);
             }
             if i == 2 {
                 browse = win(h, "Button", "浏览…", WS_TABSTOP | BS_OWNERDRAW as u32, 0, BROWSE);
@@ -769,7 +783,8 @@ impl Editor {
         let err = win(h, "Static", "", WS_VISIBLE, 0, 0);
         let save = win(h, "Button", "保存", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, SAVE);
         let cancel = win(h, "Button", "取消", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, CANCEL);
-        if [cat, rail, plugins, heading, empty, list, hint, err, add, remove, save, cancel, browse, script_editor, password, password_label]
+        if [cat, rail, plugins, heading, empty, list, hint, err, add, remove, save, cancel, browse, script_editor, password, password_label,
+            provider_picker, provider_label]
             .into_iter()
             .chain(labels)
             .chain(texts)
@@ -831,6 +846,11 @@ impl Editor {
             paragraphs,
             paragraph_labels,
             password_label,
+            provider_picker,
+            provider_label,
+            provider_choices: Vec::new(),
+            provider_index: 0,
+            provider_drop: None,
             checks,
             appearance,
             appearance_labels,
@@ -1001,6 +1021,8 @@ impl Editor {
                     self.match_result,
                     self.password,
                     self.password_label,
+                    self.provider_picker,
+                    self.provider_label,
                 ]
                 .into_iter()
                 .chain(self.labels)
@@ -1101,12 +1123,15 @@ impl Editor {
             }
             for i in 0..FIELD_COUNT {
                 let is_password = m == Mode::Providers && i == PASSWORD_FIELD;
+                let is_provider = m == Mode::Agents && i == PRESET_PROVIDER_FIELD;
                 let f = fields(m)
                     .get(i)
                     .filter(|_| !m.has_items() || self.index.is_some());
                 let paragraph = self.paragraph(i);
                 let active_label = if m == Mode::Appearance && i < self.appearance_labels.len() {
                     self.appearance_labels[i]
+                } else if is_provider {
+                    self.provider_label
                 } else if is_password {
                     self.password_label
                 } else if let Some(j) = paragraph {
@@ -1114,8 +1139,12 @@ impl Editor {
                 } else {
                     self.labels[i]
                 };
-                let standard_edit = m != Mode::Appearance && !is_password && paragraph.is_none()
-                    && f.is_some_and(|f| !f.check);
+                if i == PRESET_PROVIDER_FIELD {
+                    show(self.provider_label, is_provider && f.is_some());
+                    show(self.provider_picker, is_provider && f.is_some());
+                }
+                let standard_edit = m != Mode::Appearance && !is_password && !is_provider
+                    && paragraph.is_none() && f.is_some_and(|f| !f.check);
                 show(self.labels[i], standard_edit);
                 show(self.texts[i], standard_edit);
                 show(self.checks[i], f.is_some_and(|f| f.check));
@@ -1156,6 +1185,8 @@ impl Editor {
                         rect(
                             if m == Mode::Appearance {
                                 self.appearance[i]
+                            } else if is_provider {
+                                self.provider_picker
                             } else if is_password {
                                 self.password
                             } else {
@@ -1164,7 +1195,7 @@ impl Editor {
                             left + tag,
                             y,
                             w - left - tag - reserved,
-                            if m == Mode::Appearance { 176 } else { row_height },
+                            if m == Mode::Appearance || is_provider { 176 } else { row_height },
                         );
                         if script {
                             if !inline_script {
@@ -1241,8 +1272,13 @@ impl Editor {
         } else {
             ["", ""]
         };
+        let cues = if self.mode == Mode::Providers {
+            ["例如：my-connection", "例如：https://example.com/v1/chat/completions", "例如：qwen2.5:3b"]
+        } else {
+            [cues[0], cues[1], ""]
+        };
         for (i, cue) in cues.into_iter().enumerate() {
-            msg(self.texts[i], 0x1501, 0, wide(cue).as_ptr() as isize);
+            msg(self.texts[i], 0x1501, usize::from(self.mode == Mode::Providers), wide(cue).as_ptr() as isize);
         }
         match (self.mode, self.index) {
             (Mode::LocalLaunch, Some(i)) => {
@@ -1273,11 +1309,12 @@ impl Editor {
                 self.values(&[
                     v.name.clone(),
                     v.keyword.clone(),
-                    v.provider.clone().unwrap_or_default(),
+                    String::new(),
                     v.web_url.clone().unwrap_or_default(),
                     v.system_prompt.clone(),
                 ]);
                 self.flag(5, v.quick_reply);
+                self.fill_provider_picker(v.provider.clone());
             }
             (Mode::Commands, Some(i)) => {
                 let v = &self.general.shortcuts[i];
@@ -1320,6 +1357,58 @@ impl Editor {
         }
         self.layout();
     }
+    fn fill_provider_picker(&mut self, previous: Option<String>) {
+        self.provider_drop = None;
+        self.provider_index = 0;
+        self.provider_choices.clear();
+        msg(self.provider_picker, CB_RESETCONTENT, 0, 0);
+        msg(self.provider_picker, CB_ADDSTRING, 0, wide("不使用模型连接").as_ptr() as isize);
+        self.provider_choices.push(None);
+        for provider in &self.general.providers {
+            let matches = previous.as_ref().is_some_and(|id| provider.id.eq_ignore_ascii_case(id));
+            if matches { self.provider_index = self.provider_choices.len(); }
+            msg(self.provider_picker, CB_ADDSTRING, 0, wide(&provider.id).as_ptr() as isize);
+            self.provider_choices.push(if matches { previous.clone() } else { Some(provider.id.clone()) });
+        }
+        if let Some(id) = previous.filter(|_| self.provider_index == 0) {
+            let label = format!("找不到连接：{}", compact_match_text(&id, 80));
+            self.provider_index = self.provider_choices.len();
+            msg(self.provider_picker, CB_ADDSTRING, 0, wide(&label).as_ptr() as isize);
+            self.provider_choices.push(Some(id));
+        }
+        if msg(self.provider_picker, CB_GETCOUNT, 0, 0) != self.provider_choices.len() as isize {
+            // An incomplete native list cannot be paired safely with the draft IDs.
+            msg(self.provider_picker, CB_RESETCONTENT, 0, 0);
+            self.provider_choices.clear();
+            put(self.err, "模型连接列表无法加载，请重新打开预设。");
+            return;
+        }
+        msg(self.provider_picker, CB_SETCURSEL, self.provider_index, 0);
+    }
+
+    fn provider_notification(&mut self, code: u16) {
+        let apply = match u32::from(code) {
+            CBN_DROPDOWN => { self.provider_drop = Some(false); false }
+            CBN_SELENDOK if self.provider_drop.is_some() => { self.provider_drop = Some(true); false }
+            CBN_SELENDCANCEL if self.provider_drop.is_some() => { self.provider_drop = Some(false); false }
+            CBN_CLOSEUP => match self.provider_drop.take() {
+                Some(true) => true,
+                Some(false) => {
+                    msg(self.provider_picker, CB_SETCURSEL, self.provider_index, 0);
+                    false
+                }
+                None => false,
+            },
+            CBN_SELCHANGE => self.provider_drop.is_none()
+                && msg(self.provider_picker, CB_GETDROPPEDSTATE, 0, 0) == 0,
+            _ => false,
+        };
+        if apply {
+            let index = msg(self.provider_picker, CB_GETCURSEL, 0, 0) as usize;
+            if index < self.provider_choices.len() { self.provider_index = index; }
+        }
+    }
+
     fn values(&self, v: &[String]) {
         for (i, s) in v.iter().enumerate() {
             put(self.text_at(i), &s.replace('\n', "\r\n"));
@@ -1443,7 +1532,8 @@ impl Editor {
                 let keyword = self.one(1);
                 valid_keyword(&name, &keyword)?;
                 let web = norm(self.one(3));
-                let provider = norm(self.one(2));
+                let provider = self.provider_choices.get(self.provider_index).cloned()
+                    .ok_or("请重新选择模型连接。")?;
                 if let Some(w) = &web {
                     let u = url::Url::parse(w).map_err(|_| "网页地址无效。")?;
                     if u.scheme() != "https"
@@ -1453,8 +1543,6 @@ impl Editor {
                     {
                         return Err("只接受不带账号密码的 HTTPS 地址。".into());
                     }
-                } else if provider.is_none() {
-                    return Err("请填写模型连接 ID，或填写 HTTPS 网页地址。".into());
                 }
                 self.general.presets[i] = Preset {
                     history_id: self.general.presets[i].history_id.clone()
@@ -1499,6 +1587,18 @@ impl Editor {
                 if v.id.is_empty() {
                     return Err("连接 ID 不能为空。".into());
                 }
+                if self.general.providers.iter().enumerate()
+                    .any(|(row, p)| row != i && p.id.to_lowercase() == v.id.to_lowercase())
+                {
+                    return Err("模型连接 ID 已被使用，请换一个。".into());
+                }
+                let previous = &self.general.providers[i].id;
+                if !previous.eq_ignore_ascii_case(&v.id)
+                    && self.general.presets.iter().any(|preset| preset.provider.as_ref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(&v.id)))
+                {
+                    return Err("这个 ID 仍被预设引用。请使用其他 ID，再在预设中选择连接。".into());
+                }
                 v.endpoint()?;
                 if v.token_env
                     .as_ref()
@@ -1539,13 +1639,12 @@ impl Editor {
                         .map(|x| x.keyword.as_str())
                         .chain(self.general.shortcuts.iter().map(|x| x.keyword.as_str())),
                 );
-                let provider = self.general.providers.first().map(|p| p.id.clone());
                 self.general.presets.push(Preset {
                     history_id: None,
                     name: "新预设".into(),
                     keyword: key,
                     system_prompt: String::new(),
-                    provider,
+                    provider: None,
                     web_url: None,
                     quick_reply: false,
                 });
@@ -1584,7 +1683,8 @@ impl Editor {
             Mode::Providers => {
                 let key = unique(
                     "model",
-                    self.general.providers.iter().map(|v| v.id.as_str()),
+                    self.general.providers.iter().map(|v| v.id.as_str())
+                        .chain(self.general.presets.iter().filter_map(|p| p.provider.as_deref())),
                 );
                 self.general.providers.push(Provider {
                     id: key,
@@ -1809,6 +1909,9 @@ impl Editor {
                     self.fill();
                 }
             }
+            Event::Command(PRESET_PROVIDER, code) if self.mode == Mode::Agents => {
+                self.provider_notification(code);
+            }
             Event::Command(ADD, 0) => self.add_item()?,
             Event::Command(REMOVE, 0) => self.remove_item()?,
             Event::Command(BROWSE, 0) => self.browse(),
@@ -1826,9 +1929,11 @@ impl Editor {
                 if self.area == SettingsArea::Anywhere {
                     for a in &self.general.presets {
                         if a.web_url.is_none() {
-                            let id = a.provider.as_deref().unwrap_or("");
+                            let Some(id) = a.provider.as_deref() else {
+                                return Err(format!("请为预设「{}」选择模型连接，或填写 HTTPS 网页地址。", a.name));
+                            };
                             if self.general.provider(id).is_err() {
-                                return Err(format!("预设「{}」的模型连接不存在：{}", a.name, id));
+                                return Err(format!("预设「{}」的模型连接「{id}」不存在，请重新选择。", a.name));
                             }
                         }
                     }
@@ -2218,7 +2323,7 @@ impl Panel {
         }
         if message.message == WM_KEYDOWN
             && matches!(message.wParam as u16, VK_ESCAPE | VK_RETURN)
-            && [e.cat].into_iter().chain(e.appearance)
+            && [e.cat, e.provider_picker].into_iter().chain(e.appearance)
                 .any(|h| msg(h, CB_GETDROPPEDSTATE, 0, 0) != 0)
         {
             // Let the native drop-down accept or cancel the selection.
@@ -2272,6 +2377,82 @@ impl Panel {
         if editor.mode == Mode::Commands {
             msg(editor.add, BM_CLICK, 0, 0);
         }
+    }
+
+    pub(crate) fn stage_connection_picker_fixture(&mut self) -> Result<(), &'static str> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_F4};
+
+        let category = |panel: &mut Self, mode: Mode| {
+            let editor = &panel.editor;
+            let Some(row) = Mode::for_area(editor.area).iter().position(|m| *m == mode) else {
+                return false;
+            };
+            let (id, select) = if editor.rail_mode { (CAT_RAIL, LB_SETCURSEL) } else { (CAT, CB_SETCURSEL) };
+            let control = editor.category();
+            msg(control, select, row, 0);
+            msg(editor.h, WM_COMMAND, id as usize | (ON_SEL as usize) << 16, control as isize);
+            panel.take_outcome().is_none()
+        };
+        if self.editor.area != SettingsArea::Anywhere || self.editor.mode != Mode::Agents {
+            return Err("preset form");
+        }
+        let combo = self.editor.provider_picker;
+        if !smoke_accessible_name(combo, "模型连接") || unsafe {
+            GetNextDlgTabItem(self.hwnd(), self.editor.texts[1], 0) != combo
+                || GetNextDlgTabItem(self.hwnd(), combo, 0) != self.editor.texts[3]
+        } {
+            return Err("connection label or tab order");
+        }
+        if !category(self, Mode::Providers) || self.editor.mode != Mode::Providers {
+            return Err("open model connections");
+        }
+        msg(self.editor.add, BM_CLICK, 0, 0);
+        if self.take_outcome().is_some() || self.editor.general.providers.len() != 2 {
+            return Err("add connection");
+        }
+        put(self.editor.texts[0], "LOCAL");
+        if !category(self, Mode::Agents) || self.editor.mode != Mode::Providers
+            || !get(self.editor.err).contains("模型连接 ID 已被使用")
+        {
+            return Err("duplicate ID");
+        }
+        put(self.editor.texts[0], "picker-fixture");
+        put(self.editor.texts[1], "http://127.0.0.1:1/custom/v1/chat/completions");
+        put(self.editor.texts[2], "fixture/exact-model");
+        if !category(self, Mode::Agents) || self.editor.mode != Mode::Agents
+            || msg(combo, CB_GETCOUNT, 0, 0) != 3 || self.editor.provider_index != 1
+        {
+            return Err("show staged connection");
+        }
+        let key = |panel: &mut Self, vk| {
+            let message = MSG { hwnd: combo, message: WM_KEYDOWN, wParam: vk as usize, lParam: 1,
+                ..unsafe { std::mem::zeroed() } };
+            if !panel.preprocess(&message) {
+                unsafe { TranslateMessage(&message); DispatchMessageW(&message); }
+            }
+            panel.take_outcome().is_none()
+        };
+        unsafe { SetFocus(combo); }
+        if unsafe { GetFocus() } != combo || !key(self, VK_F4)
+            || msg(combo, CB_GETDROPPEDSTATE, 0, 0) == 0 || !key(self, VK_DOWN)
+            || self.editor.provider_index != 1 || !key(self, VK_ESCAPE)
+            || msg(combo, CB_GETDROPPEDSTATE, 0, 0) != 0 || msg(combo, CB_GETCURSEL, 0, 0) != 1
+        {
+            return Err("cancel temporary connection choice");
+        }
+        if !key(self, VK_DOWN) || !self.provider_picker_fixture_is("picker-fixture")
+            || unsafe { GetFocus() } != combo
+        {
+            return Err("select staged connection");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn provider_picker_fixture_is(&self, expected: &str) -> bool {
+        let editor = &self.editor;
+        editor.mode == Mode::Agents
+            && msg(editor.provider_picker, CB_GETCURSEL, 0, 0) == editor.provider_index as isize
+            && editor.provider_choices.get(editor.provider_index).and_then(Option::as_deref) == Some(expected)
     }
 
     pub(crate) fn save_preset_history_fixture(&self) -> bool {
@@ -2952,6 +3133,26 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
             .is_ok_and(|json| !json.contains("ci-test-key-not-a-real-secret"));
     let anywhere_saved = matches!(anywhere.take_outcome(), Some(Outcome::Save(_)));
     drop(anywhere);
+    let mut legacy = Settings::default();
+    legacy.providers.clear();
+    legacy.presets.truncate(1);
+    legacy.presets[0].provider = Some("old-missing-id".into());
+    let Ok(mut offline) = Panel::open_area(parent, &legacy, Path::new("."), Path::new("."), SettingsArea::Anywhere) else {
+        return false;
+    };
+    let missing_kept = offline.provider_picker_fixture_is("old-missing-id")
+        && offline.editor.event(Event::Command(SAVE, 0)).is_err()
+        && offline.editor.general.presets[0].provider.as_deref() == Some("old-missing-id");
+    put(offline.editor.texts[3], "https://example.invalid/");
+    let combo = offline.editor.provider_picker;
+    msg(combo, CB_SETCURSEL, 0, 0);
+    msg(offline.hwnd(), WM_COMMAND, PRESET_PROVIDER as usize | (CBN_SELCHANGE as usize) << 16,
+        combo as isize);
+    msg(offline.editor.save, BM_CLICK, 0, 0);
+    let web_only = matches!(offline.take_outcome(), Some(Outcome::Save(draft))
+        if draft.settings.providers.is_empty() && draft.settings.presets[0].provider.is_none()
+            && draft.settings.presets[0].web_url.as_deref() == Some("https://example.invalid/"));
+    drop(offline);
     panel.set_bounds(0, 0, 490 * dpi / 96, 361 * dpi / 96);
     let ui = &mut panel.editor;
     msg(ui.cat, CB_SETCURSEL, 1, 0);
@@ -3054,7 +3255,8 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
         hwnd: canceled.hwnd(), message: WM_KEYDOWN, wParam: VK_ESCAPE as usize,
         ..unsafe { std::mem::zeroed() }
     };
-    form_ok && anywhere_saved && saved_appearance && saved && wide_navigation && wide_form && local_saved
+    form_ok && anywhere_saved && missing_kept && web_only
+        && saved_appearance && saved && wide_navigation && wide_form && local_saved
         && canceled.preprocess(&escape)
         && matches!(canceled.take_outcome(), Some(Outcome::Cancel))
 }

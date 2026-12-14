@@ -7502,8 +7502,13 @@ impl App {
                 Self::record_smoke(format_args!("shortcut history: settings save row={row} published={published} edited_row={edited_row}"));
                 (published && edited_row).then_some(())
             };
-            let save_anywhere = |app: &mut App| -> Option<()> {
+            let save_anywhere = |app: &mut App, bind_connection| -> Option<()> {
                 app.open_builtin_settings_fixture(SettingsArea::Anywhere)?;
+                if bind_connection {
+                    let staged = app.settings_panel.as_mut()?.stage_connection_picker_fixture();
+                    Self::record_smoke(format_args!("Anywhere provider picker: staged={staged:?}"));
+                    staged.ok()?;
+                }
                 if !app.settings_panel.as_ref()?.save_preset_history_fixture() {
                     return None;
                 }
@@ -7598,11 +7603,21 @@ impl App {
             reload(self)?;
             let untouched_by_shortcut_save = self.settings.presets[0].history_id.is_none();
             stage = "first scoped Anywhere save";
-            save_anywhere(self)?;
+            save_anywhere(self, true)?;
             reload(self)?;
+            let bound = self.settings.presets[0].provider.as_deref() == Some("picker-fixture")
+                && self.settings.provider("picker-fixture").is_ok_and(|provider| {
+                    provider.url == "http://127.0.0.1:1/custom/v1/chat/completions"
+                        && provider.model == "fixture/exact-model"
+                });
+            self.open_builtin_settings_fixture(SettingsArea::Anywhere)?;
+            let picker_reopened = self.settings_panel.as_ref()?.provider_picker_fixture_is("picker-fixture");
+            self.return_to_plugins(false);
+            Self::record_smoke(format_args!("Anywhere provider picker: disk_binding={bound} reopened={picker_reopened}"));
             let first_preset = self.settings.presets[0].history_id.clone()?;
             let preset_key = (launcher_history::PRESET_HISTORY, first_preset.as_str());
-            let save_only = untouched_by_shortcut_save && core::valid_shortcut_history_id(&first_preset)
+            let save_only = bound && picker_reopened && untouched_by_shortcut_save
+                && core::valid_shortcut_history_id(&first_preset)
                 && self.app_history.json().ok()? == before_save
                 && self.app_history.order().action(preset_key).is_none();
             stage = "first completed API preset reply after save";
@@ -7715,7 +7730,7 @@ impl App {
                 && self.app_history.order().action((plugins::SHORTCUTS, &second)).is_none();
 
             stage = "save replacement preset in Anywhere";
-            save_anywhere(self)?;
+            save_anywhere(self, false)?;
             reload(self)?;
             let second_preset = self.settings.presets[0].history_id.as_deref()?;
             let preset_isolated = unassigned_after_shortcut_save && second_preset != first_preset.as_str()
