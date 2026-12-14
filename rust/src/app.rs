@@ -8438,15 +8438,18 @@ impl App {
                 press_enter(self);
                 let no_stale_dispatch = self.result_reflow_opens.as_ref()?.is_empty()
                     && self.busy.is_none() && self.app_history.json().ok()? == history;
-                // Restore the same labels in reverse index order for the next layout change.
-                replace_index(self, (0..24).rev().map(fixture_app).collect())?;
+                // Each leg restores the opposite index order from its own start.
+                let restored_index = match layout {
+                    ResultLayout::Grouped => (0..24).rev().map(fixture_app).collect(),
+                    ResultLayout::List => (0..24).map(fixture_app).collect(),
+                };
+                replace_index(self, restored_index)?;
                 let restored = self.items.iter().position(|(_, action)| action.same_target(&target))?;
                 let stayed_unselected = self.selected_row() == -1;
                 let reordered = restored != row;
-                Self::record_smoke(format_args!("v03 result reflow: layout={layout:?} identity_focus_range={preserved} geometry_hit={within_bounds} full_name={full_name} arrows={navigation} no_launch={quiet} fresh_enter_exact={fresh_exact} invalidated={invalidated} stale_enter_zero={no_stale_dispatch} restored_unselected={stayed_unselected} reordered={reordered}"));
+                Self::record_smoke(format_args!("v03 result reflow: layout={layout:?} identity_focus_range={preserved} geometry_hit={within_bounds} full_name={full_name} arrows={navigation} no_launch={quiet} fresh_enter_exact={fresh_exact} invalidated={invalidated} stale_enter_zero={no_stale_dispatch} restored_unselected={stayed_unselected} reordered={reordered} old_row={row} restored_row={restored}"));
                 passed &= preserved && within_bounds && full_name && navigation && quiet
-                    && fresh_exact && invalidated && no_stale_dispatch && stayed_unselected
-                    && (layout == ResultLayout::List || reordered);
+                    && fresh_exact && invalidated && no_stale_dispatch && stayed_unselected && reordered;
                 self.select_row(restored);
                 send(self.search, EM_SETSEL, RANGE.0 as usize, RANGE.1 as isize);
                 resize(self, 810 * dpi / 96);
@@ -8455,7 +8458,7 @@ impl App {
             let combined = passed && report_phase(self, ResultLayout::List, "before_object_paste")
                 && self.exercise_native_launcher_object_paste();
             if !combined { return Some(false); }
-            use windows_sys::Win32::UI::Controls::{LVITEMW, LVM_GETITEMTEXTW};
+            use windows_sys::Win32::UI::Controls::{LVITEMW, LVM_GETITEMTEXTW, LV_VIEW_DETAILS, LV_VIEW_TILE};
             let mut hit_paint = true;
             self.apps = vec![
                 IndexedApp { label: "Visual Studio Code".into(),
@@ -8469,6 +8472,9 @@ impl App {
                 self.settings.ui_theme = theme;
                 self.refresh_theme();
                 resize(self, 980 * dpi / 96);
+                // The second leg uses the same width, so native WM_SIZE may
+                // not apply the new result layout. Run the normal layout path.
+                self.layout();
                 self.focus();
                 set(self.search, "vsc");
                 pump(self);
@@ -8479,9 +8485,21 @@ impl App {
                     let len = send(self.results.hwnd(), LVM_GETITEMTEXTW, 0, &mut item as *mut LVITEMW as isize);
                     label[..len.max(0) as usize].iter().copied().eq("Visual Studio Code".encode_utf16())
                 };
-                let native_focus = self.results.mode() == layout && self.selected_row() == 0
-                    && unsafe { GetFocus() == self.search };
+                let focus_before_paint = unsafe { GetFocus() };
+                let row_before_paint = self.selected_row();
                 let visible_spans = self.results.smoke_painted_marks();
+                let results_layout = self.results.mode();
+                let native_view = self.results.native_view();
+                let native_layout = results_layout == layout && match layout {
+                    ResultLayout::List => native_view == LV_VIEW_DETAILS as isize,
+                    ResultLayout::Grouped => native_view == LV_VIEW_TILE as isize,
+                };
+                let selected_row = self.selected_row();
+                let input_focus = unsafe { GetFocus() == self.search };
+                let paint_kept_focus_and_row = unsafe { GetFocus() == focus_before_paint }
+                    && selected_row == row_before_paint;
+                let native_focus = native_layout && selected_row == 0 && input_focus
+                    && paint_kept_focus_and_row;
                 set(self.search, "studio");
                 pump(self);
                 let same_row_repaint = self.items.len() == 1 && self.items[0].0 == "Visual Studio Code"
@@ -8491,7 +8509,7 @@ impl App {
                 let alias_plain = self.items.len() == 1 && self.items[0].0 == "记事本"
                     && self.results.smoke_painted_marks() == 0;
                 Self::record_smoke(format_args!(
-                    "result title marks: layout={layout:?} theme={theme:?} visible_spans={visible_spans} native_focus={native_focus} full_native_label={full_native_label} same_row_repaint={same_row_repaint} alias_plain={alias_plain}"
+                    "result title marks: layout={layout:?} theme={theme:?} results_layout={results_layout:?} native_view={native_view} selected_row={selected_row} input_focus={input_focus} paint_kept_focus_and_row={paint_kept_focus_and_row} visible_spans={visible_spans} native_focus={native_focus} full_native_label={full_native_label} same_row_repaint={same_row_repaint} alias_plain={alias_plain}"
                 ));
                 hit_paint &= visible_spans == 3 && native_focus && full_native_label
                     && same_row_repaint && alias_plain;
