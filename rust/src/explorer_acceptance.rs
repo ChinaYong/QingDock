@@ -175,7 +175,7 @@ fn hosted_same_frame_capture() {
     );
     let arg = |key| std::env::var(key).unwrap_or_else(|_| panic!("missing fixture field {key}"));
     let phase = arg("QINGDOCK_EXPLORER_PHASE");
-    assert!(matches!(phase.as_str(), "locate" | "outside_locate" | "outside" | "selected" | "empty" | "copy_path"), "fixture phase");
+    assert!(matches!(phase.as_str(), "locate" | "outside_locate" | "outside" | "selected" | "empty" | "copy_path" | "empty_panel"), "fixture phase");
     let tab = arg("QINGDOCK_EXPLORER_TAB");
     assert!(matches!(tab.as_str(), "a" | "b"), "fixture tab");
     let marker = arg("QINGDOCK_EXPLORER_MARKER");
@@ -236,10 +236,14 @@ fn hosted_same_frame_capture() {
     assert_eq!(in_view, phase != "outside", "fixture focus condition not established");
     assert!(!outside_probe || pinned_stable(), "fixture pinned view or focus changed");
 
-    if phase == "copy_path" {
-        crate::app::explorer_panel_acceptance::copy_file_path(root, focus.hwnd, &file);
-        assert!(owned_view(root, focus, &folder) == Some(view), "panel copy fixture view changed");
-        println!("panel_copy exact_path=true clipboard_clean=true source_foreground=true");
+    if matches!(phase.as_str(), "copy_path" | "empty_panel") {
+        assert!(phase != "empty_panel" || tab == "a", "empty panel fixture tab");
+        let expected_file = (phase == "copy_path").then_some(&file);
+        crate::app::explorer_panel_acceptance::exercise_panel(root, focus.hwnd, expected_file);
+        assert!(owned_view(root, focus, &folder) == Some(view), "panel fixture view changed");
+        if expected_file.is_some() {
+            println!("panel_copy exact_path=true clipboard_clean=true source_foreground=true");
+        }
         return;
     }
 

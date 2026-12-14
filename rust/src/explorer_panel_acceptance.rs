@@ -50,7 +50,7 @@ unsafe fn verify_clipboard(window: HWND, before: u32, expected: &[u16]) {
     assert!(exact && cleared, "panel copy exact path or cleanup");
 }
 
-pub(crate) fn copy_file_path(source: HWND, focused: HWND, expected: &PathBuf) {
+pub(crate) fn exercise_panel(source: HWND, focused: HWND, expected_file: Option<&PathBuf>) {
     // Also called only after the ignored test has verified its exact Shell view.
     assert!(
         cfg!(target_arch = "aarch64")
@@ -65,7 +65,6 @@ pub(crate) fn copy_file_path(source: HWND, focused: HWND, expected: &PathBuf) {
     let source_current = || unsafe {
         GetForegroundWindow() == source && native::focused_window(source) == focused
     };
-    let expected_text = native::wide_os(expected.as_os_str()).expect("panel copy fixture path");
     assert!(source_current() && std::env::temp_dir().join("QingDock-CI-Empty")
         .try_exists().is_ok_and(|exists| !exists), "panel copy source or test registry");
 
@@ -97,7 +96,11 @@ pub(crate) fn copy_file_path(source: HWND, focused: HWND, expected: &PathBuf) {
                 0, "panel copy hide test window");
         }
         app.settings.clipboard_fallback = false;
-        let before = {
+        // The empty-pane phase runs before any copy in its own hosted process.
+        // Only observe sequence metadata. A zero baseline cannot verify contents.
+        let before = if expected_file.is_none() {
+            GetClipboardSequenceNumber()
+        } else {
             let _clipboard = Clipboard::open(h);
             let formats = CountClipboardFormats();
             let sequence = GetClipboardSequenceNumber();
@@ -137,11 +140,34 @@ pub(crate) fn copy_file_path(source: HWND, focused: HWND, expected: &PathBuf) {
         assert_ne!(PostMessageW(h, mouse::CAPTURE, source as usize, anchor), 0, "panel copy trigger");
         assert!(app.pump_mouse_fixture(2500) && app.pick_is_passive() && source_current()
             && app.pick_origin.and_then(PickOrigin::target) == Some(source)
-            && app.pick_action_is_current() && app.selection_error.is_none()
-            && app.selection_object.as_files() == Some(std::slice::from_ref(expected))
+            && app.pick_action_is_current() && app.selection_error.is_none(),
+            "panel capture origin or readable input");
+        let Some(expected) = expected_file else {
+            assert!(app.selection_object.kind() == InputKind::None && app.selection_input.is_empty()
+                && app.selection_item_kinds.is_empty() && get(app.title) == "快捷菜单",
+                "panel empty input state");
+            let generic = app.items.iter().enumerate().any(|(row, (_, action))| {
+                matches!(action, Action::Registered(hit) if hit.id == "core/panel/settings"
+                    && hit.surface == Surface::Selection && matches!(hit.run, Run::OpenSettings))
+                    && app.row_bounds(row).is_some()
+            });
+            let copy_paths = app.items.iter().any(|(_, action)| matches!(action,
+                Action::Registered(hit) if hit.id == "core/object/copy-paths"));
+            assert!(generic && !copy_paths && IsWindowVisible(app.active_results()) != 0
+                && !app.object_copy_busy && app.busy.is_none(), "panel empty candidates");
+            app.dismiss();
+            assert!(source_current() && app.pick_exit_is_clean(), "panel empty dismissal");
+            let sequence_unchanged = GetClipboardSequenceNumber() == before;
+            println!("panel_empty generic={generic} copy_paths={copy_paths} clipboard_sequence_nonzero={} clipboard_sequence_unchanged={sequence_unchanged}",
+                before != 0);
+            assert!(sequence_unchanged, "panel empty clipboard sequence changed");
+            return;
+        };
+        assert!(app.selection_object.as_files() == Some(std::slice::from_ref(expected))
             && app.selection_item_kinds.as_slice() == [ShellItemKind::File],
             "panel copy captured file or origin");
         println!("panel_copy captured=true");
+        let expected_text = native::wide_os(expected.as_os_str()).expect("panel copy fixture path");
 
         let mut rows = app.items.iter().enumerate().filter_map(|(row, (_, action))| {
             matches!(action, Action::Registered(hit) if hit.id == "core/object/copy-paths"

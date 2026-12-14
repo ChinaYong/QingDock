@@ -1,3 +1,7 @@
+# The default panel run and the outside-focus probe are independent.
+# Standalone outside proof: beceedd46ee4b31514d2cb0a7063c8ddb1286cc0, run 49278649554 attempt 2.
+param([switch]$OutsideOnly)
+
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $stage = 'platform'
@@ -550,9 +554,10 @@ public static class ExplorerPreflight {
         Write-Host $line
       }
     }
-    if ($phase -in @('outside', 'copy_path')) {
+    if ($phase -in @('outside', 'copy_path', 'empty_panel')) {
       try {
-        Check-Selection $registration $id $expected 1 $false
+        $count = if ($phase -eq 'empty_panel') { 0 } else { 1 }
+        Check-Selection $registration $id $expected $count $false
       } catch {
         Write-Host "${phase}_fixture=unmet reason=selection_after_capture"
         throw
@@ -571,6 +576,9 @@ public static class ExplorerPreflight {
           'panel copy clipboard owner prevents initialization', 'panel copy clipboard sequence initialization failed',
           'panel copy source changed during init', 'panel copy hide test window', 'panel copy trigger precondition',
           'panel copy captured file or origin', 'panel copy action absent', 'panel copy action ambiguous',
+          'panel capture origin or readable input', 'panel fixture view changed',
+          'panel empty input state', 'panel empty candidates', 'panel empty dismissal',
+          'panel empty clipboard sequence changed',
           'panel copy native hit', 'panel copy dispatch', 'panel copy receipt timeout',
           'panel copy clipboard ownership', 'panel copy exact path or cleanup', 'panel copy dismissal')) {
         if ($result.Stderr.Contains($known)) { $reason = $known; break }
@@ -588,6 +596,13 @@ public static class ExplorerPreflight {
         Hwnd = [IntPtr]::new([long]$rows[0].Groups[1].Value)
         InView = $rows[0].Groups[2].Value -ceq 'true'
       }
+    }
+    if ($phase -eq 'empty_panel') {
+      $rows = [regex]::Matches($result.Stdout,
+        '(?m)^panel_empty generic=true copy_paths=false clipboard_sequence_nonzero=(true|false) clipboard_sequence_unchanged=true\r?$')
+      if ($rows.Count -ne 1) { Stop-Probe 'panel_empty_result_receipt' }
+      Write-Host "product_panel_empty tab=$tab accepted=true clipboard_sequence_observable=$($rows[0].Groups[1].Value)"
+      return
     }
     if ($phase -eq 'copy_path') {
       if ([regex]::Matches($result.Stdout,
@@ -720,6 +735,19 @@ public static class ExplorerPreflight {
   $stage = 'a_empty'
   Select-OwnedTab $aTab
   Check-Selection $aEntry $aTab $folderA 0 $false
+  if (-not $OutsideOnly) {
+    $stage = 'a_empty_panel_focus'
+    $location = Invoke-ProductCapture $aEntry $aTab $folderA 'a' 'locate'
+    Write-Host "native_empty_pane_focus tab=a focus_in_view=$($location.InView)"
+    if (-not $location.InView) { Stop-Probe 'empty_panel_focused_pane_unproved' }
+    $stage = 'a_empty_panel'
+    Check-Selection $aEntry $aTab $folderA 0 $false
+    Invoke-ProductCapture $aEntry $aTab $folderA 'a' 'empty_panel'
+    $stage = 'b_retained_after_empty_panel'
+    Select-OwnedTab $bTab
+    Check-Selection $bEntry $bTab $folderB 1 $false
+    Select-OwnedTab $aTab
+  }
   $stage = 'a_select'
   Check-Selection $aEntry $aTab $folderA 1 $true
   $stage = 'b_retained'
@@ -737,8 +765,10 @@ public static class ExplorerPreflight {
   $stage = 'a_capture_selected'
   Check-Selection $aEntry $aTab $folderA 1 $false
   Invoke-ProductCapture $aEntry $aTab $folderA 'a' 'selected'
-  $stage = 'a_panel_copy'
-  Invoke-ProductCapture $aEntry $aTab $folderA 'a' 'copy_path'
+  if (-not $OutsideOnly) {
+    $stage = 'a_panel_copy'
+    Invoke-ProductCapture $aEntry $aTab $folderA 'a' 'copy_path'
+  }
 
   $stage = 'b_focus_before_refocus'
   Select-OwnedTab $bTab
@@ -749,8 +779,12 @@ public static class ExplorerPreflight {
   $stage = 'b_capture_selected'
   Check-Selection $bEntry $bTab $folderB 1 $false
   $bCapturedView = Invoke-ProductCapture $bEntry $bTab $folderB 'b' 'selected'
-  $stage = 'b_panel_copy'
-  Invoke-ProductCapture $bEntry $bTab $folderB 'b' 'copy_path'
+  if (-not $OutsideOnly) {
+    $stage = 'b_panel_copy'
+    Invoke-ProductCapture $bEntry $bTab $folderB 'b' 'copy_path'
+    Write-Host 'outcome=owned_same_frame_panel_verified empty_panel=a panel_clipboard_tabs=2 outside=not_run'
+    return
+  }
 
   $stage = 'b_outside_focus_setup'
   try {
@@ -771,7 +805,7 @@ public static class ExplorerPreflight {
   }
   $stage = 'b_capture_outside'
   Invoke-ProductCapture $bEntry $bTab $folderB 'b' 'outside' $bCapturedView
-  Write-Host 'outcome=owned_same_frame_product_capture_verified outside_safe=true selected_tabs=2 panel_clipboard_tabs=2 product_empty=not_exercised'
+  Write-Host 'outcome=owned_same_frame_product_capture_verified outside_safe=true selected_tabs=2 panel_clipboard_tabs=0 product_empty=not_exercised'
 }
 catch {
   $chain = @()
