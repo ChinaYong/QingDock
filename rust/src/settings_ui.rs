@@ -2907,13 +2907,24 @@ impl Panel {
         msg(self.editor.checks[6], BM_CLICK, 0, 0);
     }
 
-    pub(crate) fn reopened_sys_shortcut_fixture(&self, path: &Path) -> bool {
+    pub(crate) fn reopened_sys_shortcut_fixture(&self, row: usize, path: &Path) -> Result<(), &'static str> {
         let ui = &self.editor;
-        ui.mode == Mode::Commands && ui.index == Some(0)
-            && ui.one(0) == "CI 自定义系统速览" && ui.one(1) == "SyS"
-            && Path::new(&ui.one(2)) == path
-            && ui.one(4) == "^票据：(.+)$" && ui.one(5) == "1"
-            && ui.checked(6) && ui.checked(7) && ui.checked(8)
+        if ui.mode != Mode::Commands || ui.index != Some(row)
+            || msg(ui.list, LB_GETCURSEL, 0, 0) != row as isize
+        {
+            return Err("selected command row");
+        }
+        for (field, valid) in [
+            ("name or keyword", ui.one(0) == "CI 自定义系统速览" && ui.one(1) == "SyS"),
+            ("path", Path::new(&ui.one(2)) == path),
+            ("regex or capture", ui.one(4) == "^票据：(.+)$" && ui.one(5) == "1"),
+            ("URL rule", ui.checked(6)),
+            ("input opt-in", ui.checked(7)),
+            ("confirmation", ui.checked(8)),
+        ] {
+            if !valid { return Err(field); }
+        }
+        Ok(())
     }
 
     pub(crate) fn sys_shortcut_invalid_path_fixture(&self) -> bool {

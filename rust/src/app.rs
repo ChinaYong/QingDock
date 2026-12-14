@@ -7342,19 +7342,26 @@ impl App {
             self.process_settings_outcome();
             let saved_revision = ConfigRevision::read(&self.config).ok()?;
             let saved_settings = saved_revision.settings().ok()?;
+            let saved_row = saved_settings.shortcuts.iter().position(|s| {
+                s.keyword == "SyS" && Path::new(&s.path) == command_path.as_path()
+                    && s.use_input && s.confirm
+            });
             let saved = self.view == View::Plugins && self.builtin_settings_area().is_none()
-                && self.config_revision.as_ref() == Some(&saved_revision)
-                && saved_settings.shortcuts.iter()
-                    .any(|s| s.keyword == "SyS" && Path::new(&s.path) == command_path.as_path()
-                        && s.use_input && s.confirm);
+                && self.config_revision.as_ref() == Some(&saved_revision) && saved_row.is_some();
             if !saved { return Some(false); }
+            let saved_row = saved_row?;
 
             self.settings = saved_settings;
             self.refresh_registry();
             self.open_builtin_settings_fixture(SettingsArea::Shortcuts)?;
-            let reopened = self.settings_panel.as_ref()?.reopened_sys_shortcut_fixture(&command_path);
+            let requested = self.settings_panel.as_ref()?.select_shortcut_history_row_fixture(saved_row);
+            self.process_settings_outcome();
+            let binding = self.settings_panel.as_ref()?.reopened_sys_shortcut_fixture(saved_row, &command_path);
             self.return_to_plugins(false);
-            Self::record_smoke(format_args!("shortcut setup: reopened_binding={reopened}"));
+            let reopened = requested && binding.is_ok();
+            Self::record_smoke(format_args!(
+                "shortcut setup: reopened_binding={reopened} row_requested={requested} fields={binding:?}"
+            ));
             if !reopened { return Some(false); }
             self.switch(View::Home);
 
@@ -7387,21 +7394,25 @@ impl App {
             }
 
             let confirm = |app: &mut Self, choice| {
-                if unsafe { GetForegroundWindow() != app.h } { return false; }
-                let message = match app.view {
-                    View::Home if unsafe { GetFocus() == app.search } => MSG {
-                        hwnd: app.search, message: WM_KEYDOWN, wParam: VK_RETURN as usize,
-                        ..unsafe { std::mem::zeroed() }
-                    },
-                    View::Pick if unsafe { IsWindowVisible(app.buttons[0]) } != 0 => wake,
+                let target = match app.view {
+                    View::Home => app.search,
+                    View::Pick => app.active_results(),
                     _ => return false,
+                };
+                if target.is_null() || unsafe {
+                    GetForegroundWindow() != app.h || GetFocus() != target || IsWindowVisible(target) == 0
+                } {
+                    return false;
+                }
+                let message = MSG {
+                    hwnd: target, message: WM_KEYDOWN, wParam: VK_RETURN as usize,
+                    ..unsafe { std::mem::zeroed() }
                 };
                 OWNED_ACTION_SMOKE.set(Some(OwnedActionSmokeDialog {
                     title: "确认执行", choice, invalidate: false, replied: false,
                 }));
                 let timer = unsafe { SetTimer(app.h, OWNED_ACTION_SMOKE_TIMER, 25, Some(answer_owned_smoke_dialog)) };
                 if timer != 0 {
-                    if app.view == View::Pick { send(app.buttons[0], BM_CLICK, 0, 0); }
                     app.dispatch_native_message(&message);
                     unsafe { KillTimer(app.h, OWNED_ACTION_SMOKE_TIMER); }
                 }
