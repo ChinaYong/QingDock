@@ -119,6 +119,9 @@ jobs:
             dist/QingDock-runner-footprint.json
             dist/QingDock-launcher-fixture.bmp
             dist/QingDock-grouped-fixture.bmp
+            dist/QingDock-title-vs-list-fixture.bmp
+            dist/QingDock-title-vsc-list-fixture.bmp
+            dist/QingDock-title-resource-grouped-fixture.bmp
             dist/QingDock-settings-fixture.bmp
             dist/QingDock-selection-fixture.bmp
             dist/QingDock-no-selection-fixture.bmp

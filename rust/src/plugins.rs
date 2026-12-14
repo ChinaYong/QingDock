@@ -234,6 +234,10 @@ struct Entry {
     run: Run,
 }
 impl Entry {
+    fn needs_url_payload(&self) -> bool {
+        self.id == URL_INSPECT
+    }
+
     fn rules_for(&self, surface: Surface) -> impl Iterator<Item = &Rule> {
         self.rules.iter().filter_map(move |(rule, only)| {
             (self.surfaces.contains(&surface) && only.as_ref().is_none_or(|set| set.contains(&surface)))
@@ -252,12 +256,76 @@ pub struct Package {
     pub problem: Option<String>,
     pub root: Option<PathBuf>,
 }
+pub(crate) const VISIBILITY_FILE: &str = "plugin-visibility.json";
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+struct HiddenSurfaces {
+    #[serde(default, skip_serializing_if = "is_false")]
+    hide_launcher: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    hide_selection: bool,
+}
+
+fn is_false(value: &bool) -> bool { !*value }
+
+#[derive(Default)]
+enum Visibility {
+    #[default]
+    Missing,
+    Saved {
+        #[cfg_attr(not(windows), allow(dead_code))]
+        raw: String,
+        hidden: BTreeMap<String, HiddenSurfaces>,
+    },
+    Invalid,
+}
+
+impl Visibility {
+    fn read(user: &Path) -> Res<Self> {
+        let file = match std::fs::File::open(user.join(VISIBILITY_FILE)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self::Missing),
+            Err(error) => return Err(error.to_string()),
+        };
+        let mut raw = String::new();
+        file.take(MANIFEST_MAX + 1).read_to_string(&mut raw).map_err(|e| e.to_string())?;
+        if raw.len() as u64 > MANIFEST_MAX { return Err("插件入口配置超过 128 KiB。".into()); }
+        let hidden: BTreeMap<String, HiddenSurfaces> =
+            serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
+        if hidden.keys().any(|id| !ident(id)) { return Err("插件入口配置的 ID 无效。".into()); }
+        Ok(Self::Saved { raw, hidden })
+    }
+
+    fn allows(&self, plugin: &str, surface: Surface) -> bool {
+        if plugin.is_empty() { return true; }
+        match self {
+            Self::Missing => true,
+            Self::Invalid => false,
+            Self::Saved { hidden, .. } => hidden.get(plugin).is_none_or(|visibility| match surface {
+                Surface::Launcher => !visibility.hide_launcher,
+                Surface::Selection => !visibility.hide_selection,
+            }),
+        }
+    }
+
+    #[cfg(windows)]
+    fn revision(&self) -> Res<Option<&str>> {
+        match self {
+            Self::Missing => Ok(None),
+            Self::Saved { raw, .. } => Ok(Some(raw)),
+            Self::Invalid => Err("插件入口配置无法读取，请修正后刷新插件。".into()),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Registry {
     pub packages: Vec<Package>,
     entries: Vec<Entry>,
     pub errors: Vec<String>,
     state: BTreeMap<String, bool>,
+    visibility: Visibility,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Match {
@@ -586,6 +654,10 @@ impl Registry {
                 Err(e) => s.errors.push(format!("插件启停配置未采用：{e}")),
             }
         }
+        s.visibility = Visibility::read(user_dir).unwrap_or_else(|error| {
+            s.errors.push(format!("插件入口配置无法读取，已暂停显示插件动作：{error}"));
+            Visibility::Invalid
+        });
         for raw in [BUILTIN_ANYWHERE, BUILTIN_SHORTCUTS] {
             let m = manifest(raw).expect("bundled plugin manifest");
             s.package(&m, None, true);
@@ -799,6 +871,52 @@ impl Registry {
         }
         serde_json::to_string_pretty(&state).map_err(|e| e.to_string())
     }
+    pub(crate) fn plugin_visible(&self, plugin: &str, surface: Surface) -> bool {
+        self.visibility.allows(plugin, surface)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn can_edit_visibility(&self) -> bool {
+        !matches!(self.visibility, Visibility::Invalid)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn toggle_visibility(&mut self, user: &Path, plugin: &str, surface: Surface) -> Res<()> {
+        if !self.packages.iter().any(|p| p.id == plugin && p.enabled && p.problem.is_none()) {
+            return Err("请先选择已启用的插件。".into());
+        }
+        let revision = self.visibility.revision()?;
+        let verify = || {
+            if Visibility::read(user)?.revision()? != revision {
+                return Err("插件入口配置已在外部修改，请先刷新插件。".into());
+            }
+            Ok(())
+        };
+        verify()?;
+        let mut hidden = match &self.visibility {
+            Visibility::Saved { hidden, .. } => hidden.clone(),
+            _ => BTreeMap::new(),
+        };
+        let choice = hidden.entry(plugin.into()).or_default();
+        match surface {
+            Surface::Launcher => choice.hide_launcher = !choice.hide_launcher,
+            Surface::Selection => choice.hide_selection = !choice.hide_selection,
+        }
+        if !choice.hide_launcher && !choice.hide_selection { hidden.remove(plugin); }
+        let raw = serde_json::to_string_pretty(&hidden).map_err(|e| e.to_string())?;
+        if raw.len() as u64 > MANIFEST_MAX { return Err("插件入口配置超过 128 KiB。".into()); }
+        std::fs::create_dir_all(user).map_err(|e| e.to_string())?;
+        crate::native::save_json_checked(user, VISIBILITY_FILE, &raw, verify)?;
+        self.visibility = Visibility::Saved { raw, hidden };
+        Ok(())
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn visibility_on_disk(user: &Path, plugin: &str, surface: Surface) -> Res<bool> {
+        if plugin.is_empty() { return Ok(true); }
+        Ok(Visibility::read(user)?.allows(plugin, surface))
+    }
+
     #[cfg(any(windows, test))]
     pub(crate) fn enabled_on_disk(user: &Path, id: &str, default: bool) -> Res<bool> {
         let path = user.join("plugins-enabled.json");
@@ -822,7 +940,11 @@ impl Registry {
             Run::External { root, .. } | Run::ExternalWindow { root, .. } => root,
             _ => return Ok(false),
         };
-        if !Self::enabled_on_disk(user, &hit.plugin, false)? { return Ok(false); }
+        if !Self::enabled_on_disk(user, &hit.plugin, false)?
+            || !Self::visibility_on_disk(user, &hit.plugin, hit.surface)?
+        {
+            return Ok(false);
+        }
         let file = root.join("plugin.json");
         if !file.symlink_metadata().is_ok_and(|meta| meta.file_type().is_file()) { return Ok(false); }
         let package = read_manifest(&file)?;
@@ -838,7 +960,8 @@ impl Registry {
     }
 
     pub fn action_supports(&self, id: &str, surface: Surface) -> bool {
-        self.entries.iter().any(|entry| entry.id == id && entry.rules_for(surface).next().is_some())
+        self.entries.iter().any(|entry| entry.id == id && self.plugin_visible(&entry.plugin, surface)
+            && entry.rules_for(surface).next().is_some())
     }
     #[cfg(any(windows, test))]
     pub(crate) fn supports_launcher_text(&self, hit: &Match) -> bool {
@@ -859,30 +982,52 @@ impl Registry {
     }
 
     pub fn action_catalog(&self, plugin: &str) -> Vec<String> {
-        self.entries.iter().filter(|entry| entry.plugin == plugin).take(64).filter_map(|entry| {
+        // These are deliberate empty-context entry points, not the blank Home
+        // dashboard. Ask the actual matcher, including its payload guards.
+        let browse = self.query_input(Surface::Launcher, &HostInput::None, true);
+        let no_selection = self.query_pick(&HostInput::None, &[]);
+        self.entries.iter().filter(|entry| entry.plugin == plugin).take(64).map(|entry| {
             let mut lines = vec![entry.title.clone()];
-            for (surface, caption) in [(Surface::Launcher, "键盘搜索"), (Surface::Selection, "超级面板")] {
+            for (surface, caption, empty_hits, empty_label) in [
+                (Surface::Launcher, "主页", &browse, "输入 > 浏览"),
+                (Surface::Selection, "超级面板", &no_selection, "无选区"),
+            ] {
+                if !self.plugin_visible(plugin, surface) {
+                    lines.push(format!("{caption}：已隐藏"));
+                    continue;
+                }
                 let mut rules = Vec::new();
                 for rule in entry.rules_for(surface) {
+                    // Object and input-kind rules return an empty payload.
+                    if entry.needs_url_payload() && matches!(rule, Rule::Input(_) | Rule::Files(_)) {
+                        continue;
+                    }
                     let label = match rule {
+                        Rule::Keyword(word) if entry.needs_url_payload() => format!("关键字 {word} 加网址"),
                         Rule::Keyword(word) => format!("关键字 {word}"),
-                        Rule::Regex(_, _) => "正则文本".into(),
-                        Rule::Url => "网页地址".into(),
-                        Rule::Any | Rule::Input(InputKind::Text) => "文本".into(),
-                        Rule::Featured | Rule::Input(InputKind::None) if surface == Surface::Launcher =>
-                            "空输入（输入 > 查看）".into(),
-                        Rule::Featured | Rule::Input(InputKind::None) => "无选区".into(),
+                        Rule::Regex(_, _) if entry.needs_url_payload() => "正则提取有效网址".into(),
+                        Rule::Regex(_, _) => "符合正则的文字".into(),
+                        Rule::Url => "有效网页地址".into(),
+                        Rule::Any if entry.needs_url_payload() => "有效网页地址".into(),
+                        Rule::Any | Rule::Input(InputKind::Text) => if surface == Surface::Launcher {
+                            "输入文字".into()
+                        } else { "选中文字".into() },
+                        Rule::Featured | Rule::Input(InputKind::None) => continue,
                         Rule::Input(InputKind::Image) => "图片".into(),
-                        Rule::Input(InputKind::FileList) | Rule::Files(FileRule::Any) => "文件".into(),
+                        Rule::Input(InputKind::FileList) | Rule::Files(FileRule::Any) => "文件或文件夹".into(),
                         Rule::Files(FileRule::Stems) => "带扩展名的文件".into(),
                         #[cfg(test)]
                         Rule::Files(FileRule::Extensions(exts)) => exts.join(" / "),
                     };
                     if !rules.contains(&label) { rules.push(label); }
                 }
-                if !rules.is_empty() { lines.push(format!("{caption}：{}", rules.join(" / "))); }
+                if empty_hits.iter().any(|hit| hit.id == entry.id && hit.run == entry.run) {
+                    rules.push(empty_label.into());
+                }
+                let conditions = if rules.is_empty() { "不提供".into() } else { rules.join(" / ") };
+                lines.push(format!("{caption}：{conditions}"));
             }
-            (lines.len() > 1).then(|| lines.join("\n"))
+            lines.join("\n")
         }).collect()
     }
     pub fn enabled(&self, id: &str) -> bool {
@@ -926,7 +1071,8 @@ impl Registry {
         let (head, tail) = core::split_command(t);
         let mut result = vec![];
         for a in &self.entries {
-            if !a.surfaces.contains(&surface) || (command_only && a.plugin.is_empty())
+            if !self.plugin_visible(&a.plugin, surface) || !a.surfaces.contains(&surface)
+                || (command_only && a.plugin.is_empty())
                 || (matches!(a.run, Run::RevealLocalFile) && crate::local_reveal::candidate(input).is_none())
             {
                 continue;
@@ -984,7 +1130,7 @@ impl Registry {
                 }
             }
             if let Some((score, input, file_rule)) = best {
-                if a.id == URL_INSPECT && crate::url_input::parse(input).is_none() {
+                if a.needs_url_payload() && crate::url_input::parse(input).is_none() {
                     continue;
                 }
                 result.push(Match {
@@ -1094,6 +1240,74 @@ mod tests {
         let r = Registry::load(&Settings::default(), &root, &root);
         (root, r)
     }
+    #[test]
+    fn user_visibility_narrows_plugin_rules_and_rechecks_old_matches() {
+        let (root, legacy) = fixture();
+        let id = "example.url-inspect";
+        let home = Surface::Launcher;
+        let panel = Surface::Selection;
+        let settings = Settings::default();
+        let url = HostInput::text("https://example.invalid/a").unwrap();
+        let registry = || Registry::load(&settings, &root, &root);
+        let find = |registry: &Registry, surface, plugin: &str| {
+            let matches = if surface == home {
+                registry.query_input(home, &url, false)
+            } else {
+                registry.query_pick(&url, &[])
+            };
+            matches.into_iter().find(|hit| hit.plugin == plugin)
+        };
+        let state = root.join("plugins-enabled.json");
+        let visibility = root.join(VISIBILITY_FILE);
+        assert!(find(&legacy, home, ANYWHERE).is_some());
+        assert!(find(&legacy, panel, ANYWHERE).is_some());
+        assert!(find(&legacy, home, id).is_none());
+        std::fs::write(&state, r#"{"example.url-inspect":true}"#).unwrap();
+        let enabled = registry();
+        let old_home = find(&enabled, home, id).unwrap();
+        let old_panel = find(&enabled, panel, id).unwrap();
+
+        std::fs::write(&visibility, r#"{"example.url-inspect":{"HideLauncher":true},"qingdock.anywhere":{"HideSelection":true}}"#).unwrap();
+        let narrowed = registry();
+        assert!(find(&narrowed, home, id).is_none());
+        assert!(find(&narrowed, panel, id).is_some());
+        assert!(find(&narrowed, home, ANYWHERE).is_some());
+        assert!(find(&narrowed, panel, ANYWHERE).is_none());
+        assert!(!narrowed.action_supports(&old_home.id, home));
+        assert!(narrowed.supports_launcher_text(&old_panel));
+        assert!(!Registry::external_match_is_current(&old_home, &url, &[], &root).unwrap());
+        assert!(Registry::external_match_is_current(&old_panel, &url, &[], &root).unwrap());
+
+        std::fs::write(&state, "{}").unwrap();
+        assert!(find(&registry(), panel, id).is_none());
+        std::fs::write(&state, r#"{"example.url-inspect":true}"#).unwrap();
+        assert!(find(&registry(), home, id).is_none());
+        assert!(find(&registry(), panel, id).is_some());
+
+        std::fs::write(&visibility, "{}").unwrap();
+        let restored = registry();
+        assert!(find(&restored, home, id).is_some());
+        assert!(find(&restored, panel, ANYWHERE).is_some());
+        let manifest = root.join("plugins/sample/plugin.json");
+        let mut content: serde_json::Value = serde_json::from_str(&read(&manifest).unwrap()).unwrap();
+        content["Actions"][0]["Surfaces"] = serde_json::json!(["Launcher"]);
+        std::fs::write(&manifest, content.to_string()).unwrap();
+        let one_surface = registry();
+        assert!(find(&one_surface, home, id).is_some());
+        assert!(find(&one_surface, panel, id).is_none());
+        assert!(!Registry::external_match_is_current(&old_panel, &url, &[], &root).unwrap());
+
+        std::fs::write(&visibility, "invalid").unwrap();
+        let invalid = registry();
+        assert!(!invalid.errors.is_empty());
+        assert!(find(&invalid, home, id).is_none());
+        assert!(find(&invalid, panel, ANYWHERE).is_none());
+        assert!(invalid.query(home, "sys", false).iter().any(|hit| hit.id == SYSTEM_RESOURCE));
+        assert!(Registry::visibility_on_disk(&root, id, home).is_err());
+        assert_eq!(std::fs::read_to_string(&visibility).unwrap(), "invalid");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn manifest_problems_have_actionable_locations_and_clear_on_rescan() {
         let (root, _) = fixture();
@@ -1273,23 +1487,54 @@ mod tests {
 
     #[test]
     fn catalog_uses_same_surface_filters_as_matching() {
-        let (_root, r) = fixture();
-        let rows = r.action_catalog(ANYWHERE);
+        let (root, default) = fixture();
+        let rows = default.action_catalog(ANYWHERE);
         let description = rows.iter().find(|s| s.starts_with("润色\n")).unwrap();
-        assert!(description.lines().any(|s| s.starts_with("键盘搜索：关键字 rw") && s.contains("空输入")));
-        assert_eq!(description.lines().find(|s| s.starts_with("超级面板")), Some("超级面板：文本"));
+        assert!(description.lines().any(|s| s.starts_with("主页：关键字 rw") && s.contains("输入 >")));
+        assert!(description.contains("超级面板：选中文字"));
         let mut custom = Registry::default();
-        custom.entries.push(Entry {
-            id: "fixture/action".into(), plugin: "fixture".into(), title: "选图".into(),
-            surfaces: vec![Surface::Launcher, Surface::Selection],
-            rules: vec![(Rule::Input(InputKind::Image), Some(vec![Surface::Selection]))],
-            preview: None, run: Run::ObjectDetails,
-        });
-        assert_eq!(custom.action_catalog("fixture"), ["选图\n超级面板：图片"]);
-        let payload = HostInput::image(crate::host_input::ImageMetadata::new(32, 16, crate::host_input::ImageFormat::Dib).unwrap());
-        assert!(custom.query_input(Surface::Launcher, &payload, false).is_empty());
-        assert_eq!(custom.query_input(Surface::Selection, &payload, false).len(), 1);
-        std::fs::remove_dir_all(_root).unwrap();
+        let mut add = |id: &str, placements: Vec<Surface>, rule: Rule, scope: Option<Vec<Surface>>| {
+            custom.entries.push(Entry {
+                id: format!("fixture/{id}"), plugin: "fixture".into(), title: id.into(),
+                surfaces: placements, rules: vec![(rule, scope)], preview: None, run: Run::ObjectDetails,
+            });
+        };
+        let home = Surface::Launcher;
+        let pick = Surface::Selection;
+        add("主页动作", vec![home], Rule::Any, None);
+        add("面板动作", vec![home, pick], Rule::Any, Some(vec![pick]));
+        add("双入口动作", vec![home, pick], Rule::Input(InputKind::None), None);
+        add("无入口动作", vec![home], Rule::Any, Some(vec![pick]));
+        add("选图", vec![home, pick], Rule::Input(InputKind::Image), Some(vec![pick]));
+        assert_eq!(custom.action_catalog("fixture"), [
+            "主页动作\n主页：输入文字\n超级面板：不提供",
+            "面板动作\n主页：不提供\n超级面板：选中文字",
+            "双入口动作\n主页：输入 > 浏览\n超级面板：无选区",
+            "无入口动作\n主页：不提供\n超级面板：不提供",
+            "选图\n主页：不提供\n超级面板：图片",
+        ]);
+        let sample = HostInput::text("fixture text").unwrap();
+        assert_eq!(custom.query_input(home, &sample, false).into_iter().map(|hit| hit.title).collect::<Vec<_>>(), ["主页动作"]);
+        assert_eq!(custom.query_pick(&sample, &[]).into_iter().map(|hit| hit.title).collect::<Vec<_>>(), ["面板动作"]);
+        assert_eq!(custom.query_input(home, &HostInput::None, true)[0].title, "双入口动作");
+        assert_eq!(custom.query_pick(&HostInput::None, &[])[0].title, "双入口动作");
+        let image = HostInput::image(crate::host_input::ImageMetadata::new(32, 16, crate::host_input::ImageFormat::Dib).unwrap());
+        assert!(custom.query_input(home, &image, false).is_empty());
+        assert_eq!(custom.query_pick(&image, &[])[0].title, "选图");
+
+        let sample_id = "example.url-inspect";
+        let url = HostInput::text("https://example.invalid/a").unwrap();
+        assert!(!default.enabled(sample_id) && default.action_catalog(sample_id).is_empty());
+        assert!(!default.query_pick(&url, &[]).iter().any(|hit| hit.plugin == sample_id));
+        std::fs::write(root.join("plugins-enabled.json"), r#"{"example.url-inspect":true}"#).unwrap();
+        let enabled = Registry::load(&Settings::default(), &root, &root);
+        assert!(enabled.action_catalog(sample_id)[0].contains("关键字 url 加网址"));
+        let keyword_only = HostInput::text("url").unwrap();
+        assert!(!enabled.query_input(home, &keyword_only, false).iter().any(|hit| hit.plugin == sample_id));
+        assert!([home, pick].into_iter().all(|surface|
+            enabled.query_input(surface, &url, false).iter().any(|hit| hit.plugin == sample_id)
+        ));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -24,14 +24,18 @@ pub const MAX_KEY_LEN: usize = 2560;
 // exact endpoint and delimit all components, so two case-sensitive paths and
 // two different configurations cannot inadvertently share authorization.
 pub fn target(scope: &Path, provider: &Provider) -> Res<String> {
-    use std::fmt::Write;
     let url = provider.endpoint()?;
+    target_for_endpoint(scope, &provider.id, &url)
+}
+
+pub(crate) fn target_for_endpoint(scope: &Path, id: &str, endpoint: &url::Url) -> Res<String> {
+    use std::fmt::Write;
     let mut key = String::from("QingDock/API/v1/");
     for n in scope.as_os_str().encode_wide() {
         let _ = write!(key, "{n:04x}");
     }
-    let id = provider.id.to_lowercase();
-    for field in [id.as_str(), url.as_str()] {
+    let id = id.to_lowercase();
+    for field in [id.as_str(), endpoint.as_str()] {
         key.push('/');
         for b in field.bytes() {
             let _ = write!(key, "{b:02x}");

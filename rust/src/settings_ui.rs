@@ -1,5 +1,5 @@
 use crate::{
-    core::{self, Preset, Provider, Res, Settings, Shortcut},
+    core::{self, AppearanceChange, Preset, Provider, Res, Settings, SettingsArea, Shortcut},
     credentials::{self, Changes},
     launcher_theme::{self, Palette, ThemeChoice},
     local_launch::{LocalLaunchEntries, LocalLaunchEntry, MAX_LOCAL_ENTRIES},
@@ -9,10 +9,11 @@ use crate::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io::Write,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
+    sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc},
 };
 use windows_sys::Win32::UI::Input::Ime::{
     ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR,
@@ -60,6 +61,16 @@ const CAT_RAIL: u16 = 109;
 const MATCH_TOGGLE: u16 = 110;
 const MATCH_CHECK: u16 = 111;
 const MATCH_SAMPLE: u16 = 112;
+const OPEN_PLUGINS: u16 = 113;
+const PRESET_PROVIDER: u16 = 114;
+const FETCH_MODELS: u16 = 115;
+const MODEL_CATALOG: u16 = 116;
+const MODEL_FIELD: usize = 2;
+const EDIT_CHANGED: u16 = 0x0300;
+const PRESET_PROVIDER_FIELD: usize = 2;
+const LIVE_THEME: u16 = 240;
+const LIVE_LAYOUT: u16 = 241;
+const LIVE_DOUBLE_PINYIN: u16 = 242;
 const MATCH_SAMPLE_LIMIT: usize = 512;
 const MATCH_EXTRA_HEIGHT: i32 = 112;
 const CHECK_SUBCLASS: usize = 1;
@@ -101,21 +112,20 @@ enum Mode {
     LocalLaunch,
 }
 impl Mode {
-    const ALL: [Mode; 6] = [
-        Self::General,
-        Self::Agents,
-        Self::Commands,
-        Self::Providers,
-        Self::Appearance,
-        Self::LocalLaunch,
-    ];
+    fn for_area(area: SettingsArea) -> &'static [Mode] {
+        match area {
+            SettingsArea::Host => &[Self::General, Self::Appearance, Self::LocalLaunch],
+            SettingsArea::Anywhere => &[Self::Agents, Self::Providers],
+            SettingsArea::Shortcuts => &[Self::Commands],
+        }
+    }
     fn has_items(self) -> bool {
         matches!(self, Self::Agents | Self::Commands | Self::Providers | Self::LocalLaunch)
     }
     fn label(self) -> &'static str {
         match self {
             Self::General => "快捷键与翻译",
-            Self::Agents => "AI Anywhere · 预设",
+            Self::Agents => "预设",
             Self::Commands => "快捷指令",
             Self::Providers => "模型连接",
             Self::Appearance => "外观与搜索",
@@ -135,13 +145,13 @@ impl Mode {
         match self {
             Self::General => "临时复制可能被剪贴板历史或同步工具记录。",
             Self::Agents => {
-                "「关键字 + 文字」会运行该预设。网页地址有值时，打开官网并复制文字，不直接发送。"
+                "从「模型连接」选择已配置的连接。填写 HTTPS 网页时只打开网页并复制文字。"
             }
             Self::Commands => {
                 "主页：关键字加文字。也可直接匹配正则或网址。"
             }
-            Self::Providers => "密钥保存在当前 Windows 用户的凭据管理器。接口地址变更后请重新填写密钥。",
-            Self::Appearance => "全拼和首字母始终可用。保存后无须手动重载。",
+            Self::Providers => "填完整推理 URL，含 /chat/completions。更换地址后请重填 API 密钥。",
+            Self::Appearance => "选择后立即保存。双拼仅用于应用名搜索，不影响 Windows 输入法。",
             Self::LocalLaunch => "把程序、文件或文件夹加入搜索，保存后生效。",
         }
     }
@@ -194,7 +204,7 @@ fn fields(m: Mode) -> &'static [Field] {
                 &[
                     field("名称"),
                     field("关键字"),
-                    field("模型连接 ID"),
+                    field("模型连接"),
                     field("官方网页 HTTPS 地址"),
                     large("系统提示词", 103),
                     check("优先显示快速结果（完整可滚动）"),
@@ -231,9 +241,9 @@ fn fields(m: Mode) -> &'static [Field] {
         Mode::Providers => {
             const {
                 &[
-                    field("模型连接 ID"),
-                    field("接口 URL"),
-                    field("模型名"),
+                    field("连接 ID（自定义）"),
+                    field("完整推理 URL"),
+                    field("模型名（服务商）"),
                     field("API 密钥"),
                     field("密钥环境变量（可选）"),
                     check("移除已保存密钥（保存后生效）"),
@@ -249,7 +259,6 @@ enum Event {
     Resize,
 }
 struct Chrome {
-    window: HWND,
     hint: HWND,
     empty: HWND,
     error: HWND,
@@ -266,13 +275,12 @@ impl Drop for Chrome {
     }
 }
 thread_local! {
-    static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
-    // The launcher has at most one Settings panel.
-    static CHROME: RefCell<Option<Chrome>> = const { RefCell::new(None) };
+    static EVENTS: RefCell<BTreeMap<usize, VecDeque<Event>>> = const { RefCell::new(BTreeMap::new()) };
+    static CHROME: RefCell<BTreeMap<usize, Chrome>> = const { RefCell::new(BTreeMap::new()) };
 }
 fn chrome_palette(h: HWND) -> Option<Palette> {
     CHROME.with(|state| {
-        state.borrow().as_ref().filter(|c| c.window == h).map(|c| c.palette)
+        state.borrow().get(&(h as usize)).map(|c| c.palette)
     })
 }
 // Keep the system checkbox's input, name, selection state and accessibility
@@ -362,7 +370,7 @@ unsafe fn paint(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
     let dc = w as HDC;
     CHROME.with(|state| {
         let state = state.borrow();
-        let theme = state.as_ref().filter(|c| c.window == h)?;
+        let theme = state.get(&(h as usize))?;
         if m == WM_ERASEBKGND {
             let mut rect: RECT = std::mem::zeroed();
             GetClientRect(h, &mut rect);
@@ -486,7 +494,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
             );
             return 1;
         }
-        WM_DRAWITEM if l != 0 && matches!(w as u16, ADD | REMOVE | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK) => {
+        WM_DRAWITEM if l != 0 && matches!(w as u16, ADD | REMOVE | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK | OPEN_PLUGINS | FETCH_MODELS) => {
             launcher_theme::draw_settings_button(
                 h, &*(l as *const DRAWITEMSTRUCT), chrome_palette(h), w == SAVE as usize,
             );
@@ -499,12 +507,14 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
         _ => {}
     }
     let event = match m {
+        WM_COMMAND if matches!(w as u16, CAT | PRESET_PROVIDER | FETCH_MODELS | MODEL_CATALOG | LIVE_THEME | LIVE_LAYOUT | LIVE_DOUBLE_PINYIN)
+            && (l == 0 || GetDlgItem(h, i32::from(w as u16)) != l as HWND) => return 0,
         WM_COMMAND => Event::Command(w as u16, (w >> 16) as u16),
         WM_CLOSE => Event::Close,
         WM_SIZE => Event::Resize,
         _ => return DefWindowProcW(h, m, w, l),
     };
-    EVENTS.with(|e| e.borrow_mut().push(event));
+    EVENTS.with(|e| e.borrow_mut().entry(h as usize).or_default().push_back(event));
     0
 }
 fn win(h: HWND, tag: &str, title: &str, style: u32, ex: u32, id: u16) -> HWND {
@@ -569,6 +579,24 @@ pub struct SettingsDraft {
     pub credentials: Changes,
 }
 
+// An abandoned synchronous WinHTTP call is allowed to return on its worker.
+// Keep one transport slot process-wide even if the editor is closed meanwhile.
+static CATALOG_BUSY: AtomicBool = AtomicBool::new(false);
+
+struct CatalogSlot;
+impl Drop for CatalogSlot {
+    fn drop(&mut self) { CATALOG_BUSY.store(false, Ordering::Release); }
+}
+
+struct CatalogRead {
+    stop: Arc<AtomicBool>,
+    answer: mpsc::Receiver<Res<core::ModelCatalog>>,
+}
+
+impl Drop for CatalogRead {
+    fn drop(&mut self) { self.stop.store(true, Ordering::Relaxed); }
+}
+
 struct Editor {
     h: HWND,
     font: *mut std::ffi::c_void,
@@ -579,6 +607,8 @@ struct Editor {
     cat: HWND,
     rail: HWND,
     rail_mode: bool,
+    category_drop: Option<bool>,
+    plugins: HWND,
     heading: HWND,
     empty: HWND,
     list: HWND,
@@ -607,10 +637,24 @@ struct Editor {
     paragraphs: [HWND; 2],
     paragraph_labels: [HWND; 2],
     password_label: HWND,
+    provider_picker: HWND,
+    provider_label: HWND,
+    provider_choices: Vec<Option<String>>,
+    provider_index: usize,
+    provider_drop: Option<bool>,
+    fetch_models: HWND,
+    model_catalog: HWND,
+    catalog_label: HWND,
+    catalog_status: HWND,
+    catalog_read: Option<CatalogRead>,
+    catalog_models: Vec<String>,
+    catalog_drop: Option<bool>,
+    catalog_password_target: Option<String>,
     checks: [HWND; FIELD_COUNT],
     appearance: [HWND; 3],
     appearance_labels: [HWND; 3],
     general: Settings,
+    area: SettingsArea,
     mode: Mode,
     index: Option<usize>,
     local_new: bool,
@@ -622,11 +666,8 @@ impl Drop for Editor {
         unsafe {
             // Keep paint brushes alive until Win32 destroys all child HWNDs.
             DestroyWindow(self.h);
-            CHROME.with(|c| {
-                if c.borrow().as_ref().is_some_and(|p| p.window == self.h) {
-                    *c.borrow_mut() = None;
-                }
-            });
+            CHROME.with(|c| c.borrow_mut().remove(&(self.h as usize)));
+            EVENTS.with(|e| e.borrow_mut().remove(&(self.h as usize)));
             if !self.font.is_null() { DeleteObject(self.font); }
             if !self.title_font.is_null() { DeleteObject(self.title_font); }
         }
@@ -638,6 +679,7 @@ impl Editor {
         current: &Settings,
         config_dir: &Path,
         exe_dir: &Path,
+        area: SettingsArea,
     ) -> Res<Self> {
         let class = wide("QingDockPreferences");
         let instance = GetModuleHandleW(null());
@@ -684,6 +726,8 @@ impl Editor {
             WS_TABSTOP | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS) as u32,
             0, CAT_RAIL,
         );
+        let plugins = win(h, "Button", "插件管理",
+            WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, OPEN_PLUGINS);
         let heading = win(h, "Static", "", 0, 0, 0);
         let empty = win(h, "Static", "", 0, 0, 0);
         let list = win(
@@ -707,6 +751,11 @@ impl Editor {
         let mut script_editor = null_mut();
         // Keep each native label just before its edit control so its accessible
         // Name describes the field, not another row's label or its value.
+        let mut provider_picker = null_mut();
+        let mut provider_label = null_mut();
+        let mut fetch_models = null_mut();
+        let mut model_catalog = null_mut();
+        let mut catalog_label = null_mut();
         let rows: [(HWND, HWND, HWND); FIELD_COUNT] = std::array::from_fn(|i| {
             let label = win(h, "Static", "", 0, 0, 0);
             let edit = win(h, "Edit", "", WS_TABSTOP | ES_AUTOHSCROLL as u32,
@@ -728,7 +777,16 @@ impl Editor {
                     WS_TABSTOP | WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
                     WS_EX_CLIENTEDGE, 260 + j as u16);
             }
-            if i == 2 {
+            if i == PRESET_PROVIDER_FIELD {
+                provider_label = win(h, "Static", "", 0, 0, 0);
+                provider_picker = win(h, "ComboBox", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+                    0, PRESET_PROVIDER);
+            }
+            if i == MODEL_FIELD {
+                fetch_models = win(h, "Button", "获取模型列表", WS_TABSTOP | BS_OWNERDRAW as u32, 0, FETCH_MODELS);
+                catalog_label = win(h, "Static", "可选模型", SS_NOPREFIX, 0, 0);
+                model_catalog = win(h, "ComboBox", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+                    0, MODEL_CATALOG);
                 browse = win(h, "Button", "浏览…", WS_TABSTOP | BS_OWNERDRAW as u32, 0, BROWSE);
                 script_editor = win(h, "Button", "写脚本…", WS_TABSTOP | BS_OWNERDRAW as u32, 0, SCRIPT_EDITOR);
             }
@@ -748,7 +806,7 @@ impl Editor {
                 "",
                 WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
                 0,
-                240 + i as u16,
+                LIVE_THEME + i as u16,
             );
             (label, combo)
         });
@@ -760,10 +818,12 @@ impl Editor {
         msg(match_sample, EM_LIMITTEXT, MATCH_SAMPLE_LIMIT, 0);
         let match_check = win(h, "Button", "检查", WS_TABSTOP | BS_OWNERDRAW as u32, 0, MATCH_CHECK);
         let match_result = win(h, "Static", "", SS_NOPREFIX, 0, 0);
+        let catalog_status = win(h, "Static", "", SS_NOPREFIX, 0, 0);
         let err = win(h, "Static", "", WS_VISIBLE, 0, 0);
         let save = win(h, "Button", "保存", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, SAVE);
         let cancel = win(h, "Button", "取消", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, CANCEL);
-        if [cat, rail, heading, empty, list, hint, err, add, remove, save, cancel, browse, script_editor, password, password_label]
+        if [cat, rail, plugins, heading, empty, list, hint, err, add, remove, save, cancel, browse, script_editor, password, password_label,
+            provider_picker, provider_label, fetch_models, model_catalog, catalog_label, catalog_status]
             .into_iter()
             .chain(labels)
             .chain(texts)
@@ -791,6 +851,8 @@ impl Editor {
             cat,
             rail,
             rail_mode: false,
+            category_drop: None,
+            plugins,
             heading,
             empty,
             list,
@@ -811,11 +873,11 @@ impl Editor {
             match_open: false,
             password,
             credentials: Changes::default(),
-            original_targets: current
-                .providers
-                .iter()
-                .filter_map(|p| credentials::target(config_dir, p).ok())
-                .collect(),
+            original_targets: if area == SettingsArea::Anywhere {
+                current.providers.iter().filter_map(|p| credentials::target(config_dir, p).ok()).collect()
+            } else {
+                BTreeSet::new()
+            },
             config_dir: config_dir.into(),
             exe_dir: exe_dir.into(),
             labels,
@@ -823,22 +885,37 @@ impl Editor {
             paragraphs,
             paragraph_labels,
             password_label,
+            provider_picker,
+            provider_label,
+            provider_choices: Vec::new(),
+            provider_index: 0,
+            provider_drop: None,
+            fetch_models,
+            model_catalog,
+            catalog_label,
+            catalog_status,
+            catalog_read: None,
+            catalog_models: Vec::new(),
+            catalog_drop: None,
+            catalog_password_target: None,
             checks,
             appearance,
             appearance_labels,
             general: current.clone(),
-            mode: Mode::General,
+            area,
+            mode: Mode::for_area(area)[0],
             index: None,
             local_new: false,
             accept: false,
             done: false,
         };
-        for m in Mode::ALL {
+        for m in Mode::for_area(area) {
             let label = wide(m.label());
             msg(cat, CB_ADDSTRING, 0, label.as_ptr() as isize);
             msg(rail, LB_ADDSTRING, 0, label.as_ptr() as isize);
         }
         editor.select_category(0);
+        show(editor.plugins, area == SettingsArea::Host);
         fn add_choices<T>(h: HWND, choices: &[(T, &str)]) {
             for &(_, label) in choices {
                 msg(h, CB_ADDSTRING, 0, wide(label).as_ptr() as isize);
@@ -879,13 +956,13 @@ impl Editor {
     fn use_chrome(&self, next: Option<Palette>) {
         let changed = CHROME.with(|state| {
             let mut state = state.borrow_mut();
-            if state.as_ref().filter(|p| p.window == self.h).map(|p| p.palette) == next {
+            if state.get(&(self.h as usize)).map(|p| p.palette) == next {
                 return false;
             }
-            *state = next.and_then(|palette| {
+            let chrome = next.and_then(|palette| {
                 let c = unsafe {
                     Chrome {
-                        window: self.h, hint: self.hint,
+                        hint: self.hint,
                         empty: self.empty, error: self.err, palette,
                         background: CreateSolidBrush(palette.background),
                         inset: CreateSolidBrush(palette.surface),
@@ -893,6 +970,10 @@ impl Editor {
                 };
                 (!c.background.is_null() && !c.inset.is_null()).then_some(c)
             });
+            state.remove(&(self.h as usize));
+            if let Some(chrome) = chrome {
+                state.insert(self.h as usize, chrome);
+            }
             true
         });
         if changed { launcher_theme::invalidate(self.h); }
@@ -931,6 +1012,14 @@ impl Editor {
             let h = (client.bottom * 96 / dpi - extra).max(MIN_FORM_HEIGHT);
             let rail_mode = w >= RAIL_AT;
             let old_navigation = self.category();
+            let nav_focused = GetFocus() == old_navigation;
+            if rail_mode != self.rail_mode {
+                self.category_drop = None;
+                if rail_mode && msg(self.cat, CB_GETDROPPEDSTATE, 0, 0) != 0 {
+                    msg(self.cat, CB_SHOWDROPDOWN, 0, 0);
+                }
+                self.select_category(self.committed_category());
+            }
             self.rail_mode = rail_mode;
             let compact = w < 620 || h < 510;
             let short = h < 388;
@@ -960,6 +1049,7 @@ impl Editor {
                 for h in [
                     self.cat,
                     self.rail,
+                    self.plugins,
                     self.empty,
                     self.list,
                     self.hint,
@@ -978,6 +1068,12 @@ impl Editor {
                     self.match_result,
                     self.password,
                     self.password_label,
+                    self.provider_picker,
+                    self.provider_label,
+                    self.fetch_models,
+                    self.model_catalog,
+                    self.catalog_label,
+                    self.catalog_status,
                 ]
                 .into_iter()
                 .chain(self.labels)
@@ -1015,10 +1111,12 @@ impl Editor {
             let rect = |hw: HWND, x: i32, y: i32, ww: i32, hh: i32| {
                 MoveWindow(hw, px(x), px(y) - offset, px(ww.max(1)), px(hh.max(1)), 1)
             };
-            rect(self.cat, EDGE, 12, w - EDGE * 2, 200);
-            rect(self.rail, EDGE, 12, RAIL_WIDTH, NAV_ROW_HEIGHT * Mode::ALL.len() as i32 + 2);
+            let plugins_x = w - EDGE - if self.area == SettingsArea::Host { 96 } else { 0 };
+            rect(self.cat, EDGE, 12, plugins_x - EDGE - 8, 200);
+            rect(self.rail, EDGE, 12, RAIL_WIDTH, NAV_ROW_HEIGHT * Mode::for_area(self.area).len() as i32 + 2);
             msg(self.rail, LB_SETITEMHEIGHT, 0, px(NAV_ROW_HEIGHT) as isize);
-            rect(self.heading, content, 12, w - content - EDGE, 26);
+            rect(self.heading, content, 12, plugins_x - content - 8, 26);
+            rect(self.plugins, plugins_x, 12, 96, 26);
             rect(self.hint, content, 42, w - content - EDGE, if short { 22 } else { 32 });
             rect(self.list, content, form_top, collection, action_y - form_top - 8);
             let add_width = ((collection - 6) / 2).max(28);
@@ -1045,7 +1143,6 @@ impl Editor {
             } else if match_available {
                 rect(self.match_toggle, w - 282, footer, 98, 28);
             }
-            let nav_focused = GetFocus() == old_navigation;
             show(self.cat, !rail_mode);
             show(self.rail, rail_mode);
             show(self.heading, rail_mode);
@@ -1065,6 +1162,9 @@ impl Editor {
             let password_visible = m == Mode::Providers && self.index.is_some();
             show(self.password, password_visible);
             show(self.password_label, password_visible);
+            show(self.fetch_models, password_visible);
+            show(self.catalog_status, password_visible);
+            self.show_catalog();
             show(self.empty, m.has_items() && self.index.is_none());
             for (j, paragraph) in self.paragraphs.into_iter().enumerate() {
                 let visible = self.index.is_some()
@@ -1077,12 +1177,15 @@ impl Editor {
             }
             for i in 0..FIELD_COUNT {
                 let is_password = m == Mode::Providers && i == PASSWORD_FIELD;
+                let is_provider = m == Mode::Agents && i == PRESET_PROVIDER_FIELD;
                 let f = fields(m)
                     .get(i)
                     .filter(|_| !m.has_items() || self.index.is_some());
                 let paragraph = self.paragraph(i);
                 let active_label = if m == Mode::Appearance && i < self.appearance_labels.len() {
                     self.appearance_labels[i]
+                } else if is_provider {
+                    self.provider_label
                 } else if is_password {
                     self.password_label
                 } else if let Some(j) = paragraph {
@@ -1090,8 +1193,12 @@ impl Editor {
                 } else {
                     self.labels[i]
                 };
-                let standard_edit = m != Mode::Appearance && !is_password && paragraph.is_none()
-                    && f.is_some_and(|f| !f.check);
+                if i == PRESET_PROVIDER_FIELD {
+                    show(self.provider_label, is_provider && f.is_some());
+                    show(self.provider_picker, is_provider && f.is_some());
+                }
+                let standard_edit = m != Mode::Appearance && !is_password && !is_provider
+                    && paragraph.is_none() && f.is_some_and(|f| !f.check);
                 show(self.labels[i], standard_edit);
                 show(self.texts[i], standard_edit);
                 show(self.checks[i], f.is_some_and(|f| f.check));
@@ -1132,6 +1239,8 @@ impl Editor {
                         rect(
                             if m == Mode::Appearance {
                                 self.appearance[i]
+                            } else if is_provider {
+                                self.provider_picker
                             } else if is_password {
                                 self.password
                             } else {
@@ -1140,7 +1249,7 @@ impl Editor {
                             left + tag,
                             y,
                             w - left - tag - reserved,
-                            if m == Mode::Appearance { 176 } else { row_height },
+                            if m == Mode::Appearance || is_provider { 176 } else { row_height },
                         );
                         if script {
                             if !inline_script {
@@ -1151,7 +1260,18 @@ impl Editor {
                         }
                     }
                     y += row_height + gap;
+                    if password_visible && i == MODEL_FIELD {
+                        let button_width = tag - 7;
+                        rect(self.fetch_models, left, y, button_width, row_height.max(22));
+                        rect(self.catalog_label, left + tag, y + 3, 62, row_height);
+                        rect(self.model_catalog, left + tag + 65, y, w - left - tag - 83, 220);
+                        msg(self.model_catalog, CB_SETDROPPEDWIDTH, px((w - left - tag).max(1)) as usize, 0);
+                        y += row_height.max(22) + gap;
+                    }
                 }
+            }
+            if password_visible {
+                rect(self.catalog_status, left, y + 3, w - left - EDGE, 42);
             }
             show(self.browse, m == Mode::Commands && self.index.is_some());
             show(
@@ -1165,6 +1285,8 @@ impl Editor {
     }
     fn fill(&mut self) {
         self.clear_match_preview();
+        self.clear_catalog();
+        self.catalog_password_target = None;
         put(self.password, "");
         msg(self.password, EM_EMPTYUNDOBUFFER, 0, 0);
         self.flag(REMOVE_PASSWORD_FIELD, false);
@@ -1217,8 +1339,13 @@ impl Editor {
         } else {
             ["", ""]
         };
+        let cues = if self.mode == Mode::Providers {
+            ["例如：my-connection", "例如：https://example.com/v1/chat/completions", "例如：qwen2.5:3b"]
+        } else {
+            [cues[0], cues[1], ""]
+        };
         for (i, cue) in cues.into_iter().enumerate() {
-            msg(self.texts[i], 0x1501, 0, wide(cue).as_ptr() as isize);
+            msg(self.texts[i], 0x1501, usize::from(self.mode == Mode::Providers), wide(cue).as_ptr() as isize);
         }
         match (self.mode, self.index) {
             (Mode::LocalLaunch, Some(i)) => {
@@ -1249,11 +1376,12 @@ impl Editor {
                 self.values(&[
                     v.name.clone(),
                     v.keyword.clone(),
-                    v.provider.clone().unwrap_or_default(),
+                    String::new(),
                     v.web_url.clone().unwrap_or_default(),
                     v.system_prompt.clone(),
                 ]);
                 self.flag(5, v.quick_reply);
+                self.fill_provider_picker(v.provider.clone());
             }
             (Mode::Commands, Some(i)) => {
                 let v = &self.general.shortcuts[i];
@@ -1296,6 +1424,58 @@ impl Editor {
         }
         self.layout();
     }
+    fn fill_provider_picker(&mut self, previous: Option<String>) {
+        self.provider_drop = None;
+        self.provider_index = 0;
+        self.provider_choices.clear();
+        msg(self.provider_picker, CB_RESETCONTENT, 0, 0);
+        msg(self.provider_picker, CB_ADDSTRING, 0, wide("不使用模型连接").as_ptr() as isize);
+        self.provider_choices.push(None);
+        for provider in &self.general.providers {
+            let matches = previous.as_ref().is_some_and(|id| provider.id.eq_ignore_ascii_case(id));
+            if matches { self.provider_index = self.provider_choices.len(); }
+            msg(self.provider_picker, CB_ADDSTRING, 0, wide(&provider.id).as_ptr() as isize);
+            self.provider_choices.push(if matches { previous.clone() } else { Some(provider.id.clone()) });
+        }
+        if let Some(id) = previous.filter(|_| self.provider_index == 0) {
+            let label = format!("找不到连接：{}", compact_match_text(&id, 80));
+            self.provider_index = self.provider_choices.len();
+            msg(self.provider_picker, CB_ADDSTRING, 0, wide(&label).as_ptr() as isize);
+            self.provider_choices.push(Some(id));
+        }
+        if msg(self.provider_picker, CB_GETCOUNT, 0, 0) != self.provider_choices.len() as isize {
+            // An incomplete native list cannot be paired safely with the draft IDs.
+            msg(self.provider_picker, CB_RESETCONTENT, 0, 0);
+            self.provider_choices.clear();
+            put(self.err, "模型连接列表无法加载，请重新打开预设。");
+            return;
+        }
+        msg(self.provider_picker, CB_SETCURSEL, self.provider_index, 0);
+    }
+
+    fn provider_notification(&mut self, code: u16) {
+        let apply = match u32::from(code) {
+            CBN_DROPDOWN => { self.provider_drop = Some(false); false }
+            CBN_SELENDOK if self.provider_drop.is_some() => { self.provider_drop = Some(true); false }
+            CBN_SELENDCANCEL if self.provider_drop.is_some() => { self.provider_drop = Some(false); false }
+            CBN_CLOSEUP => match self.provider_drop.take() {
+                Some(true) => true,
+                Some(false) => {
+                    msg(self.provider_picker, CB_SETCURSEL, self.provider_index, 0);
+                    false
+                }
+                None => false,
+            },
+            CBN_SELCHANGE => self.provider_drop.is_none()
+                && msg(self.provider_picker, CB_GETDROPPEDSTATE, 0, 0) == 0,
+            _ => false,
+        };
+        if apply {
+            let index = msg(self.provider_picker, CB_GETCURSEL, 0, 0) as usize;
+            if index < self.provider_choices.len() { self.provider_index = index; }
+        }
+    }
+
     fn values(&self, v: &[String]) {
         for (i, s) in v.iter().enumerate() {
             put(self.text_at(i), &s.replace('\n', "\r\n"));
@@ -1380,13 +1560,152 @@ impl Editor {
         put(self.match_result, &shown);
     }
 
+    fn provider_draft(&self) -> Provider {
+        Provider {
+            id: self.one(0),
+            url: self.one(1),
+            model: self.one(MODEL_FIELD),
+            token_env: norm(self.one(ENV_FIELD)),
+        }
+    }
+
+    fn show_catalog(&self) {
+        let visible = self.mode == Mode::Providers && self.index.is_some() && !self.catalog_models.is_empty();
+        show(self.catalog_label, visible);
+        show(self.model_catalog, visible);
+    }
+
+    fn clear_catalog(&mut self) {
+        self.catalog_read = None;
+        self.catalog_models.clear();
+        self.catalog_drop = None;
+        msg(self.model_catalog, CB_RESETCONTENT, 0, 0);
+        self.show_catalog();
+        put(self.catalog_status, "");
+    }
+
+    fn catalog_target(&self) -> Res<(Provider, url::Url, String)> {
+        let provider = self.provider_draft();
+        let row = self.index.ok_or("请先选择模型连接。")?;
+        if provider.id.is_empty() || self.general.providers.iter().enumerate()
+            .any(|(i, other)| i != row && other.id.to_lowercase() == provider.id.to_lowercase())
+        {
+            return Err("请填写唯一的连接 ID，或手动填写模型名。".into());
+        }
+        let (endpoint, models) = core::catalog_urls(&provider)?;
+        let target = credentials::target_for_endpoint(&self.config_dir, &provider.id, &endpoint)?;
+        Ok((provider, models, target))
+    }
+
+    fn start_catalog(&mut self) -> Res<()> {
+        self.clear_catalog();
+        let (provider, url, target) = self.catalog_target()?;
+        let password = get(self.password).trim().to_owned();
+        let remove = self.checked(REMOVE_PASSWORD_FIELD);
+        if remove && !password.is_empty() {
+            return Err("请只选择填写新密钥或移除密钥，或手动填写模型名。".into());
+        }
+        let token = if !password.is_empty() {
+            if self.catalog_password_target.as_deref() != Some(target.as_str()) {
+                return Err("连接已变更。请重新输入此连接的 API 密钥，或手动填写模型名。".into());
+            }
+            credentials::validate(&password)?;
+            Some(password)
+        } else if remove {
+            None
+        } else if let Some(pending) = self.credentials.lookup(&target) {
+            pending.map(str::to_owned)
+        } else if self.original_targets.contains(&target) {
+            credentials::read(&target)?
+        } else {
+            None
+        };
+        if token.is_none() && provider.token_env.is_some() {
+            return Err("模型列表只使用此连接的 API 密钥。使用环境变量时请手动填写模型名。".into());
+        }
+        if CATALOG_BUSY.swap(true, Ordering::AcqRel) {
+            return Err("上一次读取尚未结束。请重试，或手动填写模型名。".into());
+        }
+        let slot = CatalogSlot;
+        let (tx, answer) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let owner = self.h as usize;
+        std::thread::Builder::new().name("qingdock-model-catalog".into()).spawn(move || {
+            let result = crate::network::fetch_model_catalog(&url, token.as_deref(), &stopped);
+            drop(slot);
+            if tx.send(result).is_ok() {
+                // No response data or pointer passes through the HWND. Only the
+                // editor's current receiver can accept a result.
+                unsafe { PostMessageW(owner as HWND, WM_NULL, 0, 0); }
+            }
+        }).map_err(|_| "无法开始读取模型列表。请手动填写模型名。")?;
+        self.catalog_read = Some(CatalogRead { stop, answer });
+        put(self.catalog_status, "正在获取模型列表…");
+        // Keep the button focusable while the worker runs. A second click is
+        // ignored until the current request finishes or an edit invalidates it.
+        Ok(())
+    }
+
+    fn poll_catalog(&mut self) {
+        let Some(read) = &self.catalog_read else { return; };
+        let result = match read.answer.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err("无法读取模型列表。请手动填写模型名。".into()),
+        };
+        self.clear_catalog();
+        if self.mode != Mode::Providers || unsafe { IsWindowVisible(self.h) } == 0 { return; }
+        match result {
+            Ok(catalog) => {
+                for id in catalog.models {
+                    let row = msg(self.model_catalog, CB_ADDSTRING, 0, wide(&id).as_ptr() as isize);
+                    if row != self.catalog_models.len() as isize {
+                        self.clear_catalog();
+                        put(self.catalog_status, "无法显示模型列表。请手动填写模型名。");
+                        return;
+                    }
+                    self.catalog_models.push(id);
+                }
+                self.show_catalog();
+                put(self.catalog_status, if catalog.clipped {
+                    "仅显示前 128 项，其余可手动填写。"
+                } else {
+                    "展开列表并确认模型，保存后生效。"
+                });
+            }
+            Err(error) => put(self.catalog_status, &error),
+        }
+    }
+
+    fn catalog_notification(&mut self, code: u16) {
+        match u32::from(code) {
+            CBN_DROPDOWN => self.catalog_drop = Some(false),
+            CBN_SELENDOK if self.catalog_drop.is_some() => self.catalog_drop = Some(true),
+            CBN_SELENDCANCEL if self.catalog_drop.is_some() => self.catalog_drop = Some(false),
+            CBN_SELCHANGE if self.catalog_drop.is_none()
+                && msg(self.model_catalog, CB_GETDROPPEDSTATE, 0, 0) == 0 =>
+            {
+                msg(self.model_catalog, CB_SETCURSEL, usize::MAX, 0);
+            }
+            CBN_CLOSEUP => {
+                let row = msg(self.model_catalog, CB_GETCURSEL, 0, 0);
+                if self.catalog_drop.take() == Some(true) {
+                    if let Some(id) = self.catalog_models.get(row as usize) {
+                        put(self.texts[MODEL_FIELD], id);
+                        unsafe { SetFocus(self.texts[MODEL_FIELD]); }
+                        self.clear_catalog();
+                        return;
+                    }
+                }
+                msg(self.model_catalog, CB_SETCURSEL, usize::MAX, 0);
+            }
+            _ => {}
+        }
+    }
+
     fn capture(&mut self) -> Res<()> {
         match (self.mode, self.index) {
-            (Mode::Appearance, _) => {
-                self.general.ui_theme = current_choice(self.appearance[0], &THEME_CHOICES)?;
-                self.general.result_layout = current_choice(self.appearance[1], &LAYOUT_CHOICES)?;
-                self.general.double_pinyin = current_choice(self.appearance[2], &SHUANGPIN_CHOICES)?;
-            }
             (Mode::General, _) => {
                 let launcher = self.one(0);
                 let selection = self.one(1);
@@ -1424,7 +1743,8 @@ impl Editor {
                 let keyword = self.one(1);
                 valid_keyword(&name, &keyword)?;
                 let web = norm(self.one(3));
-                let provider = norm(self.one(2));
+                let provider = self.provider_choices.get(self.provider_index).cloned()
+                    .ok_or("请重新选择模型连接。")?;
                 if let Some(w) = &web {
                     let u = url::Url::parse(w).map_err(|_| "网页地址无效。")?;
                     if u.scheme() != "https"
@@ -1434,10 +1754,10 @@ impl Editor {
                     {
                         return Err("只接受不带账号密码的 HTTPS 地址。".into());
                     }
-                } else if provider.is_none() {
-                    return Err("请填写模型连接 ID，或填写 HTTPS 网页地址。".into());
                 }
                 self.general.presets[i] = Preset {
+                    history_id: self.general.presets[i].history_id.clone()
+                        .filter(|_| self.general.presets[i].web_url.is_none()),
                     name,
                     keyword,
                     provider,
@@ -1469,14 +1789,21 @@ impl Editor {
                 self.local_new = false;
             }
             (Mode::Providers, Some(i)) => {
-                let v = Provider {
-                    id: self.one(0),
-                    url: self.one(1),
-                    model: self.one(2),
-                    token_env: norm(self.one(ENV_FIELD)),
-                };
+                let v = self.provider_draft();
                 if v.id.is_empty() {
                     return Err("连接 ID 不能为空。".into());
+                }
+                if self.general.providers.iter().enumerate()
+                    .any(|(row, p)| row != i && p.id.to_lowercase() == v.id.to_lowercase())
+                {
+                    return Err("模型连接 ID 已被使用，请换一个。".into());
+                }
+                let previous = &self.general.providers[i].id;
+                if !previous.eq_ignore_ascii_case(&v.id)
+                    && self.general.presets.iter().any(|preset| preset.provider.as_ref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(&v.id)))
+                {
+                    return Err("这个 ID 仍被预设引用。请使用其他 ID，再在预设中选择连接。".into());
                 }
                 v.endpoint()?;
                 if v.token_env
@@ -1518,12 +1845,12 @@ impl Editor {
                         .map(|x| x.keyword.as_str())
                         .chain(self.general.shortcuts.iter().map(|x| x.keyword.as_str())),
                 );
-                let provider = self.general.providers.first().map(|p| p.id.clone());
                 self.general.presets.push(Preset {
+                    history_id: None,
                     name: "新预设".into(),
                     keyword: key,
                     system_prompt: String::new(),
-                    provider,
+                    provider: None,
                     web_url: None,
                     quick_reply: false,
                 });
@@ -1562,7 +1889,8 @@ impl Editor {
             Mode::Providers => {
                 let key = unique(
                     "model",
-                    self.general.providers.iter().map(|v| v.id.as_str()),
+                    self.general.providers.iter().map(|v| v.id.as_str())
+                        .chain(self.general.presets.iter().filter_map(|p| p.provider.as_deref())),
                 );
                 self.general.providers.push(Provider {
                     id: key,
@@ -1724,28 +2052,55 @@ impl Editor {
             .map_err(|e| format!("无法打开记事本：{e}"))?;
         Ok(())
     }
+    fn committed_category(&self) -> usize {
+        Mode::for_area(self.area).iter().position(|mode| *mode == self.mode).unwrap()
+    }
+
+    fn change_category(&mut self, index: usize) -> Res<()> {
+        let Some(new) = Mode::for_area(self.area).get(index).copied() else { return Ok(()); };
+        if new != self.mode {
+            if let Err(error) = self.capture() {
+                self.select_category(self.committed_category());
+                return Err(error);
+            }
+            self.select_category(index);
+            self.mode = new;
+            self.index = None;
+            put(self.err, "");
+            self.fill();
+        }
+        Ok(())
+    }
+
+    fn category_notification(&mut self, code: u16) -> Res<()> {
+        let apply = match u32::from(code) {
+            CBN_DROPDOWN => { self.category_drop = Some(false); false }
+            CBN_SELENDOK if self.category_drop.is_some() => { self.category_drop = Some(true); false }
+            CBN_SELENDCANCEL if self.category_drop.is_some() => { self.category_drop = Some(false); false }
+            CBN_CLOSEUP => match self.category_drop.take() {
+                Some(true) => true,
+                Some(false) => {
+                    self.select_category(self.committed_category());
+                    false
+                }
+                None => false,
+            },
+            CBN_SELCHANGE => self.category_drop.is_none() && msg(self.cat, CB_GETDROPPEDSTATE, 0, 0) == 0,
+            _ => false,
+        };
+        if apply {
+            self.change_category(msg(self.cat, CB_GETCURSEL, 0, 0) as usize)?;
+        }
+        Ok(())
+    }
+
     fn event(&mut self, e: Event) -> Res<()> {
         match e {
             Event::Close => self.done = true,
             Event::Resize => self.layout(),
-            Event::Command(id @ (CAT | CAT_RAIL), ON_SEL) => {
-                let index = if id == CAT {
-                    msg(self.cat, CB_GETCURSEL, 0, 0)
-                } else {
-                    msg(self.rail, LB_GETCURSEL, 0, 0)
-                };
-                let Some(new) = Mode::ALL.get(index as usize).copied() else { return Ok(()); };
-                if new != self.mode {
-                    if let Err(error) = self.capture() {
-                        self.select_category(Mode::ALL.iter().position(|m| *m == self.mode).unwrap());
-                        return Err(error);
-                    }
-                    self.select_category(index as usize);
-                    self.mode = new;
-                    self.index = None;
-                    put(self.err, "");
-                    self.fill();
-                }
+            Event::Command(CAT, code) if !self.rail_mode => self.category_notification(code)?,
+            Event::Command(CAT_RAIL, ON_SEL) if self.rail_mode => {
+                self.change_category(msg(self.rail, LB_GETCURSEL, 0, 0) as usize)?;
             }
             Event::Command(LIST, ON_SEL) => {
                 let n = msg(self.list, LB_GETCURSEL, 0, 0);
@@ -1760,6 +2115,31 @@ impl Editor {
                     self.fill();
                 }
             }
+            Event::Command(PRESET_PROVIDER, code) if self.mode == Mode::Agents => {
+                self.provider_notification(code);
+            }
+            Event::Command(FETCH_MODELS, 0) if self.mode == Mode::Providers && self.catalog_read.is_none()
+                && unsafe { IsWindowVisible(self.fetch_models) } != 0 =>
+            {
+                if let Err(error) = self.start_catalog() {
+                    put(self.catalog_status, &error);
+                }
+            }
+            Event::Command(MODEL_CATALOG, code) if self.mode == Mode::Providers => self.catalog_notification(code),
+            Event::Command(PASSWORD, EDIT_CHANGED) if self.mode == Mode::Providers => {
+                self.clear_catalog();
+                self.catalog_password_target = if get(self.password).trim().is_empty() {
+                    None
+                } else {
+                    self.catalog_target().ok().map(|(_, _, target)| target)
+                };
+            }
+            Event::Command(200 | 201, EDIT_CHANGED) if self.mode == Mode::Providers => {
+                self.clear_catalog();
+                self.catalog_password_target = None;
+            }
+            Event::Command(202 | 204, EDIT_CHANGED) | Event::Command(225, 0)
+                if self.mode == Mode::Providers => self.clear_catalog(),
             Event::Command(ADD, 0) => self.add_item()?,
             Event::Command(REMOVE, 0) => self.remove_item()?,
             Event::Command(BROWSE, 0) => self.browse(),
@@ -1771,24 +2151,26 @@ impl Editor {
                 put(self.match_result, "样本或规则已变更，点「检查」。");
             }
             Event::Command(SAVE, 0) => {
+                if self.mode == Mode::Providers { self.clear_catalog(); }
                 self.capture()?;
                 let json = serde_json::to_string(&self.general).map_err(|e| e.to_string())?;
                 self.general = Settings::parse(&json)?;
-                for a in &self.general.presets {
-                    if a.web_url.is_none() {
-                        let id = a.provider.as_deref().unwrap_or("");
-                        if self.general.provider(id).is_err() {
-                            return Err(format!("预设「{}」的模型连接不存在：{}", a.name, id));
+                if self.area == SettingsArea::Anywhere {
+                    for a in &self.general.presets {
+                        if a.web_url.is_none() {
+                            let Some(id) = a.provider.as_deref() else {
+                                return Err(format!("请为预设「{}」选择模型连接，或填写 HTTPS 网页地址。", a.name));
+                            };
+                            if self.general.provider(id).is_err() {
+                                return Err(format!("预设「{}」的模型连接「{id}」不存在，请重新选择。", a.name));
+                            }
                         }
                     }
+                    let current_targets = self.general.providers.iter()
+                        .filter_map(|p| credentials::target(&self.config_dir, p).ok())
+                        .collect();
+                    self.credentials.reconcile(&self.original_targets, &current_targets);
                 }
-                let current_targets = self
-                    .general
-                    .providers
-                    .iter()
-                    .filter_map(|p| credentials::target(&self.config_dir, p).ok())
-                    .collect();
-                self.credentials.reconcile(&self.original_targets, &current_targets);
                 self.done = true;
                 self.accept = true;
             }
@@ -2053,20 +2435,30 @@ pub struct Panel {
     editor: Editor,
     last_focus: Cell<HWND>,
     revealed_focus: HWND,
+    appearance_drop: [Option<bool>; 3],
 }
 
 pub enum Outcome {
+    Appearance(AppearanceChange),
     Cancel,
+    OpenPlugins,
+    Back,
     Save(SettingsDraft),
 }
 
 impl Panel {
     pub fn open(parent: HWND, current: &Settings, config_dir: &Path, exe_dir: &Path) -> Res<Self> {
-        EVENTS.with(|v| v.borrow_mut().clear());
-        let editor = unsafe { Editor::create(parent, current, config_dir, exe_dir) }?;
+        Self::open_area(parent, current, config_dir, exe_dir, SettingsArea::Host)
+    }
+
+    pub(crate) fn open_area(
+        parent: HWND, current: &Settings, config_dir: &Path, exe_dir: &Path, area: SettingsArea,
+    ) -> Res<Self> {
+        let editor = unsafe { Editor::create(parent, current, config_dir, exe_dir, area) }?;
         let mut panel = Self {
             last_focus: Cell::new(editor.category()),
             revealed_focus: null_mut(),
+            appearance_drop: [None; 3],
             editor,
         };
         let mut bounds: RECT = unsafe { std::mem::zeroed() };
@@ -2077,6 +2469,27 @@ impl Panel {
 
     pub fn hwnd(&self) -> HWND {
         self.editor.h
+    }
+
+    pub(crate) fn area(&self) -> SettingsArea {
+        self.editor.area
+    }
+
+    pub(crate) fn resume(&mut self, current: &Settings) {
+        self.editor.general = self.area().merge(current, &self.editor.general);
+        self.editor.applied_theme = current.ui_theme;
+    }
+
+    pub(crate) fn abandon_catalog(&mut self) {
+        if self.editor.catalog_read.is_some() || !self.editor.catalog_models.is_empty() {
+            self.editor.clear_catalog();
+        }
+    }
+
+    pub(crate) fn park(&mut self) {
+        self.abandon_catalog();
+        show(self.hwnd(), false);
+        EVENTS.with(|events| events.borrow_mut().remove(&(self.hwnd() as usize)));
     }
 
     /// Coordinates and sizes are parent-client pixels (already DPI scaled).
@@ -2127,6 +2540,14 @@ impl Panel {
             return false;
         }
         let e = &self.editor;
+        if focus == message.hwnd && [e.plugins, e.fetch_models].contains(&focus)
+            && message.message == WM_KEYDOWN && message.wParam == VK_RETURN as usize
+        {
+            if message.lParam & (1 << 30) == 0 {
+                msg(focus, BM_CLICK, 0, 0);
+            }
+            return true;
+        }
         if e.match_open && focus == e.match_sample && message.hwnd == e.match_sample
             && message.message == WM_KEYDOWN && message.wParam == VK_RETURN as usize
         {
@@ -2137,12 +2558,21 @@ impl Panel {
             return true;
         }
         if message.message == WM_KEYDOWN
-            && message.wParam == VK_ESCAPE as usize
-            && ![e.cat].into_iter().chain(e.appearance)
+            && matches!(message.wParam as u16, VK_ESCAPE | VK_RETURN)
+            && [e.cat, e.provider_picker, e.model_catalog].into_iter().chain(e.appearance)
                 .any(|h| msg(h, CB_GETDROPPEDSTATE, 0, 0) != 0)
-            && !composing(message.hwnd)
         {
-            EVENTS.with(|v| v.borrow_mut().push(Event::Close));
+            // Let the native drop-down accept or cancel the selection.
+            return false;
+        }
+        if message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE as usize {
+            if composing(message.hwnd) {
+                return false;
+            }
+            if message.lParam & (1 << 30) == 0 {
+                EVENTS.with(|v| v.borrow_mut().entry(self.hwnd() as usize)
+                    .or_default().push_back(Event::Close));
+            }
             return true;
         }
         let is_editor = e.texts.contains(&message.hwnd)
@@ -2180,17 +2610,215 @@ impl Panel {
 
     pub(crate) fn stage_sys_shortcut_create_fixture(&self) {
         let editor = &self.editor;
-        let commands = Mode::ALL.iter().position(|mode| *mode == Mode::Commands).unwrap();
-        msg(editor.rail, LB_SETCURSEL, commands, 0);
-        msg(editor.h, WM_COMMAND, CAT_RAIL as usize | (ON_SEL as usize) << 16, editor.rail as isize);
-        msg(editor.add, BM_CLICK, 0, 0);
+        if editor.mode == Mode::Commands {
+            msg(editor.add, BM_CLICK, 0, 0);
+        }
     }
 
-    pub(crate) fn select_shortcut_history_category_fixture(&self) {
+    pub(crate) fn stage_connection_picker_fixture(&mut self) -> Result<String, &'static str> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_F4};
+
+        let category = |panel: &mut Self, mode: Mode| {
+            let editor = &panel.editor;
+            let Some(row) = Mode::for_area(editor.area).iter().position(|m| *m == mode) else {
+                return false;
+            };
+            let (id, select) = if editor.rail_mode { (CAT_RAIL, LB_SETCURSEL) } else { (CAT, CB_SETCURSEL) };
+            let control = editor.category();
+            msg(control, select, row, 0);
+            msg(editor.h, WM_COMMAND, id as usize | (ON_SEL as usize) << 16, control as isize);
+            panel.take_outcome().is_none()
+        };
+        if self.editor.area != SettingsArea::Anywhere || self.editor.mode != Mode::Agents {
+            return Err("preset form");
+        }
+        let combo = self.editor.provider_picker;
+        if !smoke_accessible_name(combo, "模型连接") || unsafe {
+            GetNextDlgTabItem(self.hwnd(), self.editor.texts[1], 0) != combo
+                || GetNextDlgTabItem(self.hwnd(), combo, 0) != self.editor.texts[3]
+        } {
+            return Err("connection label or tab order");
+        }
+        if !category(self, Mode::Providers) || self.editor.mode != Mode::Providers {
+            return Err("open model connections");
+        }
+        msg(self.editor.add, BM_CLICK, 0, 0);
+        if self.take_outcome().is_some() || self.editor.general.providers.len() != 2 {
+            return Err("add connection");
+        }
+        put(self.editor.texts[0], "LOCAL");
+        if !category(self, Mode::Agents) || self.editor.mode != Mode::Providers
+            || !get(self.editor.err).contains("模型连接 ID 已被使用")
+        {
+            return Err("duplicate ID");
+        }
+        put(self.editor.texts[0], "picker-fixture");
+        let endpoint = self.exercise_catalog_fixture()?;
+        if !category(self, Mode::Agents) || self.editor.mode != Mode::Agents
+            || msg(combo, CB_GETCOUNT, 0, 0) != 3 || self.editor.provider_index != 1
+        {
+            return Err("show staged connection");
+        }
+        let key = |panel: &mut Self, vk| {
+            let message = MSG { hwnd: combo, message: WM_KEYDOWN, wParam: vk as usize, lParam: 1,
+                ..unsafe { std::mem::zeroed() } };
+            if !panel.preprocess(&message) {
+                unsafe { TranslateMessage(&message); DispatchMessageW(&message); }
+            }
+            panel.take_outcome().is_none()
+        };
+        unsafe { SetFocus(combo); }
+        if unsafe { GetFocus() } != combo || !key(self, VK_F4)
+            || msg(combo, CB_GETDROPPEDSTATE, 0, 0) == 0 || !key(self, VK_DOWN)
+            || self.editor.provider_index != 1 || !key(self, VK_ESCAPE)
+            || msg(combo, CB_GETDROPPEDSTATE, 0, 0) != 0 || msg(combo, CB_GETCURSEL, 0, 0) != 1
+        {
+            return Err("cancel temporary connection choice");
+        }
+        if !key(self, VK_DOWN) || !self.provider_picker_fixture_is("picker-fixture")
+            || unsafe { GetFocus() } != combo
+        {
+            return Err("select staged connection");
+        }
+        Ok(endpoint)
+    }
+
+    fn exercise_catalog_fixture(&mut self) -> Result<String, &'static str> {
+        use std::{io::{BufRead, BufReader, Write}, net::TcpListener, thread, time::{Duration, Instant}};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_F4, VK_HOME};
+        let button = self.editor.fetch_models;
+        let combo = self.editor.model_catalog;
+        let url_field = self.editor.texts[1];
+        let model_field = self.editor.texts[MODEL_FIELD];
+        put(model_field, "fixture/manual-model");
+        put(url_field, "http://127.0.0.1:1/v1/chat/completions?version=1");
+        msg(button, BM_CLICK, 0, 0);
+        if self.take_outcome().is_some() || self.editor.catalog_read.is_some()
+            || !get(self.editor.catalog_status).contains("手动填写")
+        {
+            return Err("catalog manual fallback");
+        }
+
+        // Deliver a queued synthetic answer but edit the model before the UI
+        // drains the receipt. No transport is involved in this invalidation case.
+        for (field, value) in [
+            (model_field, "fixture/current-manual-model"),
+            (url_field, "http://127.0.0.1:1/v1/chat/completions"),
+            (self.editor.texts[ENV_FIELD], "FIXTURE_CATALOG_ENV"),
+        ] {
+            let (tx, answer) = mpsc::channel();
+            let stop = Arc::new(AtomicBool::new(false));
+            self.editor.catalog_read = Some(CatalogRead { stop: Arc::clone(&stop), answer });
+            tx.send(Ok(core::ModelCatalog { models: vec!["fixture/stale".into()], clipped: false }))
+                .map_err(|_| "queue stale catalog")?;
+            put(field, value);
+            if self.take_outcome().is_some() || !stop.load(Ordering::Relaxed)
+                || !self.editor.catalog_models.is_empty() || msg(combo, CB_GETCOUNT, 0, 0) != 0
+            {
+                return Err("catalog stale after edit");
+            }
+        }
+        put(self.editor.texts[ENV_FIELD], "");
+
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|_| "bind catalog loopback")?;
+        let addr = listener.local_addr().map_err(|_| "catalog loopback address")?;
+        let endpoint = format!("http://{addr}/custom/v1/chat/completions");
+        listener.set_nonblocking(true).map_err(|_| "configure catalog loopback")?;
+        let server = thread::spawn(move || -> std::io::Result<bool> {
+            let until = Instant::now() + Duration::from_secs(5);
+            let socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < until => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+            socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+            let mut request = BufReader::new(socket);
+            let mut line = String::new();
+            request.read_line(&mut line)?;
+            let mut safe_get = line.starts_with("GET /custom/v1/models ");
+            loop {
+                line.clear();
+                if request.read_line(&mut line)? == 0 { return Ok(false); }
+                if line == "\r\n" { break; }
+                if let Some((name, value)) = line.split_once(':') {
+                    safe_get &= !name.eq_ignore_ascii_case("authorization")
+                        && !name.eq_ignore_ascii_case("transfer-encoding")
+                        && (!name.eq_ignore_ascii_case("content-length") || value.trim() == "0");
+                }
+            }
+            let body = r#"{"data":[{"id":"fixture/exact-model"},{"id":"fixture/other"}]}"#;
+            write!(request.get_mut(), "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())?;
+            Ok(safe_get)
+        });
+        put(url_field, &endpoint);
+        msg(button, BM_CLICK, 0, 0);
+        let mut outcome = self.take_outcome().is_none();
+        let until = Instant::now() + Duration::from_secs(6);
+        while self.editor.catalog_read.is_some() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(10));
+            outcome &= self.take_outcome().is_none();
+        }
+        if !server.join().ok().and_then(Result::ok).unwrap_or(false)
+            || !outcome || self.editor.catalog_models.len() != 2
+            || get(model_field) != "fixture/current-manual-model"
+            || self.editor.general.providers.get(1).is_none_or(|provider| provider.model == "fixture/exact-model")
+            || !smoke_accessible_name(combo, "可选模型")
+        {
+            return Err("catalog GET or draft unchanged");
+        }
+        let password = self.editor.password;
+        if unsafe {
+            GetNextDlgTabItem(self.hwnd(), button, 0) != combo
+                || GetNextDlgTabItem(self.hwnd(), combo, 0) != password
+                || GetNextDlgTabItem(self.hwnd(), password, 1) != combo
+        } {
+            return Err("catalog populated tab order");
+        }
+        let key = |panel: &mut Self, vk| {
+            let event = MSG { hwnd: combo, message: WM_KEYDOWN, wParam: vk as usize, lParam: 1,
+                ..unsafe { std::mem::zeroed() } };
+            if !panel.preprocess(&event) {
+                unsafe { TranslateMessage(&event); DispatchMessageW(&event); }
+            }
+            panel.take_outcome().is_none()
+        };
+        unsafe { SetFocus(combo); }
+        if unsafe { GetFocus() } != combo || !key(self, VK_F4)
+            || msg(combo, CB_GETDROPPEDSTATE, 0, 0) == 0
+            || !key(self, VK_HOME) || !key(self, VK_ESCAPE)
+            || msg(combo, CB_GETDROPPEDSTATE, 0, 0) != 0
+            || get(model_field) != "fixture/current-manual-model"
+        {
+            return Err("catalog cancel");
+        }
+        if !key(self, VK_F4) || msg(combo, CB_GETDROPPEDSTATE, 0, 0) == 0
+            || !key(self, VK_HOME) || !key(self, VK_RETURN)
+            || get(model_field) != "fixture/exact-model"
+        {
+            return Err("catalog choose");
+        }
+        Ok(endpoint)
+    }
+
+    pub(crate) fn provider_picker_fixture_is(&self, expected: &str) -> bool {
         let editor = &self.editor;
-        let commands = Mode::ALL.iter().position(|mode| *mode == Mode::Commands).unwrap();
-        msg(editor.rail, LB_SETCURSEL, commands, 0);
-        msg(editor.h, WM_COMMAND, CAT_RAIL as usize | (ON_SEL as usize) << 16, editor.rail as isize);
+        editor.mode == Mode::Agents
+            && msg(editor.provider_picker, CB_GETCURSEL, 0, 0) == editor.provider_index as isize
+            && editor.provider_choices.get(editor.provider_index).and_then(Option::as_deref) == Some(expected)
+    }
+
+    pub(crate) fn save_preset_history_fixture(&self) -> bool {
+        let editor = &self.editor;
+        if editor.area != SettingsArea::Anywhere || editor.mode != Mode::Agents || editor.index.is_none() {
+            return false;
+        }
+        msg(editor.save, BM_CLICK, 0, 0);
+        true
     }
 
     pub(crate) fn select_shortcut_history_row_fixture(&self, row: usize) -> bool {
@@ -2253,10 +2881,9 @@ impl Panel {
         let empty = run(self, "", "^票据：(.+)$", false).as_deref() == Some("请填写样本文字。");
         msg(toggle, BM_CLICK, 0, 0);
         let closed = self.take_outcome().is_none() && get(sample).is_empty() && !self.editor.match_open;
-        put(regex, "");
-        put(capture, "");
-        self.editor.flag(7, false);
+        // Keep the tested regex, capture group and input opt-in for the real Save.
         opened && off && on && distinct && invalid && empty && closed
+            && get(regex) == "^票据：(.+)$" && get(capture) == "1" && self.editor.checked(7)
             && (get(path), self.editor.checked(8), self.editor.general.shortcuts.clone()) == before
     }
 
@@ -2266,19 +2893,38 @@ impl Panel {
             && !editor.checked(7) && editor.checked(8)
     }
 
-    pub(crate) fn configure_sys_shortcut_input_fixture(&self) {
-        let editor = &self.editor;
-        put(editor.texts[4], r"^票据：(.+)$");
-        put(editor.texts[5], "1");
-        msg(editor.checks[6], BM_CLICK, 0, 0);
-        msg(editor.checks[7], BM_CLICK, 0, 0);
-    }
-
-    pub(crate) fn stage_sys_shortcut_save_fixture(&self, path: &str) {
+    pub(crate) fn stage_sys_shortcut_fixture(&self, path: &str) {
         put(self.editor.texts[0], "CI 自定义系统速览");
         put(self.editor.texts[1], "SyS");
         put(self.editor.texts[2], path);
+    }
+
+    pub(crate) fn save_sys_shortcut_fixture(&self) {
         msg(self.editor.save, BM_CLICK, 0, 0);
+    }
+
+    pub(crate) fn enable_sys_shortcut_url_fixture(&self) {
+        msg(self.editor.checks[6], BM_CLICK, 0, 0);
+    }
+
+    pub(crate) fn reopened_sys_shortcut_fixture(&self, row: usize, path: &Path) -> Result<(), &'static str> {
+        let ui = &self.editor;
+        if ui.mode != Mode::Commands || ui.index != Some(row)
+            || msg(ui.list, LB_GETCURSEL, 0, 0) != row as isize
+        {
+            return Err("selected command row");
+        }
+        for (field, valid) in [
+            ("name or keyword", ui.one(0) == "CI 自定义系统速览" && ui.one(1) == "SyS"),
+            ("path", Path::new(&ui.one(2)) == path),
+            ("regex or capture", ui.one(4) == "^票据：(.+)$" && ui.one(5) == "1"),
+            ("URL rule", ui.checked(6)),
+            ("input opt-in", ui.checked(7)),
+            ("confirmation", ui.checked(8)),
+        ] {
+            if !valid { return Err(field); }
+        }
+        Ok(())
     }
 
     pub(crate) fn sys_shortcut_invalid_path_fixture(&self) -> bool {
@@ -2289,7 +2935,9 @@ impl Panel {
     pub(crate) fn select_appearance_category_fixture(&self) -> bool {
         let editor = &self.editor;
         let category = editor.category();
-        let row = Mode::ALL.iter().position(|m| *m == Mode::Appearance).unwrap();
+        let Some(row) = Mode::for_area(editor.area).iter().position(|m| *m == Mode::Appearance) else {
+            return false;
+        };
         let (id, select, selected) = if editor.rail_mode {
             (CAT_RAIL, LB_SETCURSEL, LB_GETCURSEL)
         } else {
@@ -2306,6 +2954,59 @@ impl Panel {
         true
     }
 
+    pub(crate) fn stage_plugin_navigation_fixture(&self, draft: ResultLayout) -> Option<(HWND, HWND)> {
+        let editor = &self.editor;
+        if editor.mode != Mode::Appearance { return None; }
+        select_choice(editor.appearance[1], &LAYOUT_CHOICES, &draft);
+        let category = editor.category();
+        unsafe { SetFocus(category); }
+        (self.plugin_navigation_draft(draft) && unsafe { GetFocus() == category })
+            .then_some((category, editor.plugins))
+    }
+
+    pub(crate) fn open_plugins_fixture(&self) -> bool {
+        let button = self.editor.plugins;
+        if self.editor.area != SettingsArea::Host || unsafe { IsWindowVisible(button) } == 0 {
+            return false;
+        }
+        msg(button, BM_CLICK, 0, 0);
+        true
+    }
+
+    pub(crate) fn plugin_navigation_draft(&self, draft: ResultLayout) -> bool {
+        self.editor.mode == Mode::Appearance
+            && current_choice(self.editor.appearance[1], &LAYOUT_CHOICES).ok() == Some(draft)
+    }
+
+    pub(crate) fn builtin_fixture_field(&self, area: SettingsArea) -> Result<HWND, &'static str> {
+        let e = &self.editor;
+        let categories: &[&str] = match area {
+            SettingsArea::Anywhere => &["预设", "模型连接"],
+            SettingsArea::Shortcuts => &["快捷指令"],
+            SettingsArea::Host => return Err("host_area"),
+        };
+        let category = e.category();
+        let (count, get_text) = if e.rail_mode { (LB_GETCOUNT, LB_GETTEXT) }
+            else { (CB_GETCOUNT, CB_GETLBTEXT) };
+        let labels_match = msg(category, count, 0, 0) == categories.len() as isize
+            && categories.iter().enumerate().all(|(i, expected)| {
+                let mut label = [0u16; 64];
+                let n = msg(category, get_text, i, label.as_mut_ptr() as isize);
+                usize::try_from(n).ok().and_then(|len| label.get(..len))
+                    .is_some_and(|text| String::from_utf16_lossy(text) == *expected)
+            });
+        if e.area != area { return Err("wrong_area"); }
+        if !labels_match { return Err("category_labels"); }
+        if unsafe { IsWindowVisible(category) == 0 } { return Err("category_hidden"); }
+        if unsafe { IsWindowVisible(e.plugins) != 0 } { return Err("host_control_visible"); }
+        if unsafe { IsWindowVisible(e.texts[0]) == 0 } { return Err("draft_field_hidden"); }
+        Ok(e.texts[0])
+    }
+
+    pub(crate) fn cancel_builtin_fixture(&self) {
+        msg(self.editor.cancel, BM_CLICK, 0, 0);
+    }
+
     pub(crate) fn stage_result_layout_fixture(&self, from: ResultLayout, to: ResultLayout) -> bool {
         let editor = &self.editor;
         let control = editor.appearance[1];
@@ -2318,8 +3019,68 @@ impl Panel {
         if current_choice(control, &LAYOUT_CHOICES).ok() != Some(to) {
             return false;
         }
-        msg(editor.save, BM_CLICK, 0, 0);
+        msg(editor.h, WM_COMMAND, LIVE_LAYOUT as usize | ((CBN_SELCHANGE as usize) << 16), control as isize);
         true
+    }
+
+    pub(crate) fn focus_appearance_theme_fixture(&self) -> Option<HWND> {
+        let editor = &self.editor;
+        let theme = editor.appearance[0];
+        if editor.mode != Mode::Appearance || unsafe { IsWindowVisible(theme) } == 0 {
+            return None;
+        }
+        unsafe { SetFocus(theme); }
+        (unsafe { GetFocus() } == theme).then_some(theme)
+    }
+
+    pub(crate) fn appearance_theme_fixture(
+        &self, theme: ThemeChoice, dropped: bool, error: &str,
+    ) -> bool {
+        let editor = &self.editor;
+        let control = editor.appearance[0];
+        editor.mode == Mode::Appearance
+            && current_choice(control, &THEME_CHOICES).ok() == Some(theme)
+            && (msg(control, CB_GETDROPPEDSTATE, 0, 0) != 0) == dropped
+            && current_choice(editor.appearance[2], &SHUANGPIN_CHOICES).ok() == Some(editor.general.double_pinyin)
+            && (dropped || unsafe { GetFocus() } == control)
+            && get(editor.err) == error
+    }
+
+    pub(crate) fn focus_double_pinyin_fixture(&self) -> Option<HWND> {
+        let control = self.editor.appearance[2];
+        if self.editor.mode != Mode::Appearance || unsafe { IsWindowVisible(control) } == 0 {
+            return None;
+        }
+        unsafe { SetFocus(control); }
+        (unsafe { GetFocus() } == control).then_some(control)
+    }
+
+    pub(crate) fn double_pinyin_fixture(
+        &self, shown: ShuangpinScheme, accepted: ShuangpinScheme, dropped: bool, error: &str,
+    ) -> bool {
+        let editor = &self.editor;
+        let control = editor.appearance[2];
+        editor.mode == Mode::Appearance
+            && current_choice(control, &SHUANGPIN_CHOICES).ok() == Some(shown)
+            && editor.general.double_pinyin == accepted
+            && (msg(control, CB_GETDROPPEDSTATE, 0, 0) != 0) == dropped
+            && (dropped || unsafe { GetFocus() } == control)
+            && get(editor.err) == error
+    }
+
+    pub(crate) fn stage_host_language_fixture(&self, value: &str) -> bool {
+        let editor = &self.editor;
+        if editor.area != SettingsArea::Host || editor.mode != Mode::General
+            || unsafe { IsWindowVisible(editor.texts[5]) } == 0
+        {
+            return false;
+        }
+        put(editor.texts[5], value);
+        get(editor.texts[5]) == value
+    }
+
+    pub(crate) fn host_language_draft_is(&self, value: &str) -> bool {
+        self.editor.general.target_language == value
     }
 
     pub(crate) fn stage_config_save_fixture(&self) {
@@ -2335,17 +3096,85 @@ impl Panel {
         put(self.editor.err, error);
     }
 
-    pub fn take_outcome(&mut self) -> Option<Outcome> {
-        let editor = &mut self.editor;
-        let events = EVENTS.with(|v| std::mem::take(&mut *v.borrow_mut()));
-        for event in events {
-            if editor.done {
-                break;
+    pub(crate) fn set_appearance(&mut self, value: AppearanceChange) {
+        value.apply(&mut self.editor.general);
+        match value {
+            AppearanceChange::Theme(theme) => {
+                self.editor.applied_theme = theme;
+                select_choice(self.editor.appearance[0], &THEME_CHOICES, &theme);
             }
-            if let Err(error) = editor.event(event) {
-                put(editor.err, &error);
+            AppearanceChange::Layout(layout) => {
+                select_choice(self.editor.appearance[1], &LAYOUT_CHOICES, &layout);
+            }
+            AppearanceChange::DoublePinyin(scheme) => {
+                select_choice(self.editor.appearance[2], &SHUANGPIN_CHOICES, &scheme);
             }
         }
+    }
+
+    fn appearance_notification(&mut self, id: u16, code: u16) -> Option<AppearanceChange> {
+        let slot = usize::from(id - LIVE_THEME);
+        let control = self.editor.appearance[slot];
+        let state = &mut self.appearance_drop[slot];
+        let apply = match u32::from(code) {
+            CBN_DROPDOWN => { *state = Some(false); false }
+            CBN_SELENDOK if state.is_some() => { *state = Some(true); false }
+            CBN_SELENDCANCEL if state.is_some() => { *state = Some(false); false }
+            CBN_CLOSEUP => match state.take() {
+                Some(true) => true,
+                Some(false) => {
+                    match id {
+                        LIVE_THEME => select_choice(control, &THEME_CHOICES, &self.editor.general.ui_theme),
+                        LIVE_LAYOUT => select_choice(control, &LAYOUT_CHOICES, &self.editor.general.result_layout),
+                        LIVE_DOUBLE_PINYIN => select_choice(control, &SHUANGPIN_CHOICES, &self.editor.general.double_pinyin),
+                        _ => unreachable!(),
+                    }
+                    false
+                }
+                None => false,
+            },
+            CBN_SELCHANGE => state.is_none() && msg(control, CB_GETDROPPEDSTATE, 0, 0) == 0,
+            _ => false,
+        };
+        if !apply || self.editor.mode != Mode::Appearance { return None; }
+        match id {
+            LIVE_THEME => current_choice(control, &THEME_CHOICES).ok().map(AppearanceChange::Theme),
+            LIVE_LAYOUT => current_choice(control, &LAYOUT_CHOICES).ok().map(AppearanceChange::Layout),
+            LIVE_DOUBLE_PINYIN => current_choice(control, &SHUANGPIN_CHOICES).ok().map(AppearanceChange::DoublePinyin),
+            _ => None,
+        }
+    }
+
+    pub fn take_outcome(&mut self) -> Option<Outcome> {
+        let owner = self.hwnd() as usize;
+        while !self.editor.done {
+            let event = EVENTS.with(|v| v.borrow_mut().get_mut(&owner).and_then(VecDeque::pop_front));
+            let Some(event) = event else { break; };
+            if let Event::Command(id @ (LIVE_THEME | LIVE_LAYOUT | LIVE_DOUBLE_PINYIN), code) = event {
+                if self.editor.area == SettingsArea::Host {
+                    if let Some(change) = self.appearance_notification(id, code) {
+                        return Some(Outcome::Appearance(change));
+                    }
+                }
+                continue;
+            }
+            if self.editor.area != SettingsArea::Host && matches!(event, Event::Close) {
+                return Some(Outcome::Back);
+            }
+            if self.editor.area == SettingsArea::Host && matches!(event, Event::Command(OPEN_PLUGINS, 0))
+                && unsafe { IsWindowVisible(self.editor.plugins) } != 0
+            {
+                // Keep the live editor intact, including fields not captured yet.
+                self.last_focus.set(self.editor.plugins);
+                EVENTS.with(|v| v.borrow_mut().remove(&owner));
+                return Some(Outcome::OpenPlugins);
+            }
+            if let Err(error) = self.editor.event(event) {
+                put(self.editor.err, &error);
+            }
+        }
+        let editor = &mut self.editor;
+        if !editor.done { editor.poll_catalog(); }
         let focus = unsafe { GetFocus() };
         if focus != self.revealed_focus {
             self.revealed_focus = focus;
@@ -2393,6 +3222,141 @@ pub fn smoke_accessible_name(hwnd: HWND, expected: &str) -> bool {
     }
 }
 
+pub(crate) fn smoke_compact_categories(parent: HWND, current: &Settings) -> Result<(), String> {
+    use windows_sys::Win32::UI::{
+        Controls::{GetComboBoxInfo, COMBOBOXINFO},
+        Input::KeyboardAndMouse::{VK_DOWN, VK_F4, VK_UP},
+    };
+
+    let mut panel = Panel::open(parent, current, Path::new("."), Path::new("."))
+        .map_err(|_| "open")?;
+    let dpi = unsafe { GetDpiForWindow(panel.hwnd()) }.max(96) as i32;
+    let resize = |panel: &mut Panel, width| panel.set_bounds(0, 0, width * dpi / 96, 420 * dpi / 96);
+    let cat = panel.editor.cat;
+    let rail = panel.editor.rail;
+    let field = panel.editor.texts[5];
+    let draft = if current.target_language == "ja" { "zh-TW" } else { "ja" };
+    let key = |panel: &mut Panel, vk: u16| {
+        let message = MSG {
+            hwnd: cat, message: WM_KEYDOWN, wParam: vk as usize, lParam: 1,
+            ..unsafe { std::mem::zeroed() }
+        };
+        let preprocessed = panel.preprocess(&message);
+        if !preprocessed {
+            unsafe {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        (panel.take_outcome(), preprocessed)
+    };
+    let dropped = || msg(cat, CB_GETDROPPEDSTATE, 0, 0) != 0;
+    let cat_row = || msg(cat, CB_GETCURSEL, 0, 0);
+    let rail_row = || msg(rail, LB_GETCURSEL, 0, 0);
+    let popup_rows = || {
+        let mut info = COMBOBOXINFO {
+            cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+            ..unsafe { std::mem::zeroed() }
+        };
+        if unsafe { GetComboBoxInfo(cat, &mut info) } == 0 || info.hwndCombo != cat
+            || info.hwndList.is_null() || unsafe { IsWindowVisible(info.hwndList) } == 0
+        {
+            return None;
+        }
+        Some((msg(info.hwndList, LB_GETCARETINDEX, 0, 0), msg(info.hwndList, LB_GETCURSEL, 0, 0)))
+    };
+    let browse = |panel: &mut Panel, phase: &str| -> Result<(), String> {
+        let (outcome, preprocessed) = key(panel, VK_F4);
+        if outcome.is_some() || !dropped() || panel.editor.category_drop != Some(false) {
+            return Err(format!("{phase}: F4 preprocessed={preprocessed} outcome={} dropped={} tracked={:?} focus_on_combo={}",
+                outcome.is_some(), dropped(), panel.editor.category_drop, unsafe { GetFocus() } == cat));
+        }
+        let before = popup_rows();
+        if !before.is_some_and(|(caret, selected)| {
+            (caret == 0 || selected == 0) && caret != 1 && selected != 1
+        }) {
+            return Err(format!("{phase}: popup initial rows={before:?}"));
+        }
+        let (outcome, preprocessed) = key(panel, VK_DOWN);
+        let after = popup_rows();
+        if outcome.is_some() || !dropped() || !after.is_some_and(|(caret, selected)| caret == 1 || selected == 1) {
+            return Err(format!("{phase}: Down preprocessed={preprocessed} outcome={} dropped={} before={before:?} after={after:?} combo_row={}",
+                outcome.is_some(), dropped(), cat_row()));
+        }
+        Ok(())
+    };
+    let untouched = |panel: &Panel| panel.editor.mode == Mode::General
+        && panel.editor.general.target_language == current.target_language && get(field) == draft;
+
+    resize(&mut panel, 520);
+    // Drain the initial resize notifications before opening the native list.
+    if panel.take_outcome().is_some() || panel.editor.rail_mode {
+        return Err("initial compact layout".into());
+    }
+    put(field, draft);
+    unsafe { SetFocus(cat); }
+    let foreground = unsafe { GetForegroundWindow() } == parent;
+    let focus = unsafe { GetFocus() } == cat;
+    let visible = unsafe { IsWindowVisible(cat) } != 0;
+    if !(foreground && focus && visible) {
+        return Err(format!("initial combo foreground={foreground} focus={focus} visible={visible}"));
+    }
+    browse(&mut panel, "cancel case")?;
+    if rail_row() != 0 || !untouched(&panel) {
+        return Err("highlight changed page or draft".into());
+    }
+    if key(&mut panel, VK_ESCAPE).0.is_some() || dropped() || cat_row() != 0
+        || rail_row() != 0 || !untouched(&panel) || unsafe { GetFocus() } != cat
+    {
+        return Err("cancel".into());
+    }
+    browse(&mut panel, "resize case")?;
+    if rail_row() != 0 || !untouched(&panel) {
+        return Err("highlight before resize changed page or draft".into());
+    }
+    resize(&mut panel, 760);
+    if panel.take_outcome().is_some() || dropped() || !panel.editor.rail_mode
+        || panel.editor.category_drop.is_some() || cat_row() != 0 || rail_row() != 0
+        || !untouched(&panel) || unsafe { GetFocus() } != rail
+    {
+        return Err("resize_wide".into());
+    }
+    resize(&mut panel, 520);
+    if panel.take_outcome().is_some() || panel.editor.rail_mode || unsafe { GetFocus() } != cat
+        || cat_row() != 0 || rail_row() != 0 || !untouched(&panel)
+    {
+        return Err("resize_narrow".into());
+    }
+    browse(&mut panel, "accept case")?;
+    if rail_row() != 0 || !untouched(&panel)
+        || key(&mut panel, VK_RETURN).0.is_some() || dropped()
+        || panel.editor.mode != Mode::Appearance || panel.editor.general.target_language != draft
+        || cat_row() != 1 || rail_row() != 1 || unsafe { GetFocus() } != cat
+    {
+        return Err("accept".into());
+    }
+    if key(&mut panel, VK_UP).0.is_some() || panel.editor.mode != Mode::General
+        || get(field) != draft || cat_row() != 0 || rail_row() != 0
+    {
+        return Err("closed_arrow".into());
+    }
+    put(field, "");
+    browse(&mut panel, "invalid form case")?;
+    if !get(panel.editor.err).is_empty() || panel.editor.mode != Mode::General
+        || rail_row() != 0 || !get(field).is_empty()
+        || key(&mut panel, VK_RETURN).0.is_some() || dropped() || panel.editor.mode != Mode::General
+        || cat_row() != 0 || rail_row() != 0 || !get(field).is_empty()
+        || panel.editor.general.target_language != draft
+        || !get(panel.editor.err).contains("请输入翻译目标语言")
+    {
+        return Err("invalid_form".into());
+    }
+    if !matches!(key(&mut panel, VK_ESCAPE).0, Some(Outcome::Cancel)) {
+        return Err("escape_back".into());
+    }
+    Ok(())
+}
+
 pub fn smoke(parent: HWND, current: &Settings) -> bool {
     let Ok(mut panel) = Panel::open(parent, current, Path::new("."), Path::new(".")) else {
         return false;
@@ -2407,11 +3371,24 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
     // Keep the earlier standalone 510x400 window's compact client footprint.
     panel.set_bounds(0, 0, 490 * dpi / 96, 361 * dpi / 96);
     let ui = &mut panel.editor;
+    let compact_plugins = unsafe {
+        let mut client = RECT::default();
+        GetClientRect(ui.h, &mut client) != 0
+            && GetWindowLongW(ui.plugins, GWL_STYLE) as u32 & (WS_VISIBLE | WS_TABSTOP)
+                == (WS_VISIBLE | WS_TABSTOP)
+            && get(ui.plugins) == "插件管理"
+            && settings_child_rect(ui.h, ui.cat).zip(settings_child_rect(ui.h, ui.plugins))
+                .is_some_and(|(cat, button)| {
+                    cat.right < button.left && button.right <= client.right
+                        && button.top >= 0 && button.bottom <= client.bottom
+                        && button.right - button.left >= 80 * dpi / 96
+                })
+    };
     let old_clipboard = ui.checked(6);
     let old_translation = ui.checked(7);
     ui.flag(6, false);
     ui.flag(7, true);
-    if !ui.custom_checks || ui.checked(6) || !ui.checked(7)
+    if !compact_plugins || !ui.custom_checks || ui.checked(6) || !ui.checked(7)
         || !smoke_accessible_name(ui.texts[0], "启动器快捷键")
         || !smoke_accessible_name(ui.texts[1], "划词快捷键")
     {
@@ -2419,11 +3396,14 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
     }
     ui.flag(6, old_clipboard);
     ui.flag(7, old_translation);
+    panel.park();
+    let Ok(mut commands) = Panel::open_area(parent, current, Path::new("."), Path::new("."), SettingsArea::Shortcuts) else {
+        return false;
+    };
+    commands.set_bounds(0, 0, 490 * dpi / 96, 361 * dpi / 96);
+    let ui = &commands.editor;
+    if ui.mode != Mode::Commands || ui.index.is_none() { return false; }
     unsafe {
-        msg(ui.cat, CB_SETCURSEL, 2, 0);
-        if ui.event(Event::Command(CAT, ON_SEL)).is_err() || ui.index.is_none() {
-            return false;
-        }
         let mut script: RECT = std::mem::zeroed();
         let mut save: RECT = std::mem::zeroed();
         let mut error_row: RECT = std::mem::zeroed();
@@ -2444,11 +3424,11 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
     }
     // Emulate a short work area without altering the runner's monitor settings.
     // This tests real positioning/focus. It does not set a different monitor DPI.
-    panel.set_bounds(0, 0, 490 * dpi / 96, 260 * dpi / 96);
-    let h = panel.hwnd();
-    let field = panel.editor.checks[8];
-    let save = panel.editor.save;
-    let top = panel.editor.cat;
+    commands.set_bounds(0, 0, 490 * dpi / 96, 260 * dpi / 96);
+    let h = commands.hwnd();
+    let field = commands.editor.checks[8];
+    let save = commands.editor.save;
+    let top = commands.editor.cat;
     let short_layout = unsafe {
         let info = scroll_info(h, SIF_ALL);
         let view = info.nPage as i32;
@@ -2465,25 +3445,32 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
             && settings_child_rect(h, top).is_some_and(|r| r.top >= 0 && r.bottom <= view);
         SetFocus(field);
         let focused = GetFocus() == field;
-        let _ = panel.take_outcome();
+        let _ = commands.take_outcome();
         let revealed = settings_child_rect(h, field).is_some_and(|r| r.top >= 0 && r.bottom <= view);
         SetFocus(top);
-        let _ = panel.take_outcome();
+        let _ = commands.take_outcome();
         init && wheel && bottom && returns && focused && revealed
     };
-    panel.set_bounds(0, 0, 490 * dpi / 96, 361 * dpi / 96);
-    let ui = &mut panel.editor;
+    commands.set_bounds(0, 0, 490 * dpi / 96, 361 * dpi / 96);
     let normal_layout = unsafe {
         GetWindowLongW(h, GWL_STYLE) as u32 & WS_VSCROLL == 0 && scroll_info(h, SIF_ALL).nPos == 0
     };
     if !short_layout || !normal_layout { return false; }
-    msg(ui.cat, CB_SETCURSEL, 1, 0);
-    if ui.event(Event::Command(CAT, ON_SEL)).is_err() {
+    commands.set_bounds(0, 0, 760 * dpi / 96, 420 * dpi / 96);
+    let ui = &commands.editor;
+    let wide_form = ui.mode == Mode::Commands && ui.category() == ui.rail
+        && msg(ui.cat, CB_GETCURSEL, 0, 0) == 0 && unsafe {
+            GetWindowLongW(ui.texts[2], GWL_STYLE) & ES_MULTILINE as i32 == 0
+                && GetWindowLongW(ui.text_at(3), GWL_STYLE) & ES_MULTILINE as i32 != 0
+        };
+    drop(commands);
+
+    let Ok(mut anywhere) = Panel::open_area(parent, current, Path::new("."), Path::new("."), SettingsArea::Anywhere) else {
         return false;
-    }
-    if ui.mode != Mode::Agents || ui.index != Some(0) {
-        return false;
-    }
+    };
+    anywhere.set_bounds(0, 0, 490 * dpi / 96, 361 * dpi / 96);
+    let ui = &mut anywhere.editor;
+    if ui.mode != Mode::Agents || ui.index != Some(0) { return false; }
     put(ui.texts[0], "CI 预设");
     put(ui.text_at(4), "CI 只读测试提示词");
     if !exercise_select_all(ui.texts[0]) || !exercise_select_all(ui.text_at(4))
@@ -2492,7 +3479,7 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
     {
         return false;
     }
-    msg(ui.cat, CB_SETCURSEL, 3, 0);
+    msg(ui.cat, CB_SETCURSEL, 1, 0);
     if ui.event(Event::Command(CAT, ON_SEL)).is_err()
         || ui.mode != Mode::Providers
         || ui.index != Some(0)
@@ -2504,13 +3491,49 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
     if !exercise_select_all(ui.password)
         || !smoke_accessible_name(ui.password, "API 密钥")
         || !smoke_accessible_name(ui.texts[4], "密钥环境变量（可选）")
-        || unsafe { GetNextDlgTabItem(ui.h, ui.texts[2], 0) != ui.password
+        || unsafe { GetNextDlgTabItem(ui.h, ui.texts[MODEL_FIELD], 0) != ui.fetch_models
+            || GetNextDlgTabItem(ui.h, ui.fetch_models, 0) != ui.password
+            || GetNextDlgTabItem(ui.h, ui.password, 1) != ui.fetch_models
             || GetNextDlgTabItem(ui.h, ui.password, 0) != ui.texts[4]
             || GetNextDlgTabItem(ui.h, ui.checks[5], 0) != ui.save }
     {
         return false;
     }
-    msg(ui.cat, CB_SETCURSEL, 4, 0);
+    if ui.event(Event::Command(SAVE, 0)).is_err() { return false; }
+    let Ok(target) = credentials::target(&ui.config_dir, &ui.general.providers[0]) else {
+        return false;
+    };
+    let form_ok = ui.accept
+        && ui.general.presets[0].name == "CI 预设"
+        && ui.general.presets[0].system_prompt == "CI 只读测试提示词"
+        && ui.credentials.lookup(&target) == Some(Some("ci-test-key-not-a-real-secret"))
+        && serde_json::to_string(&ui.general)
+            .is_ok_and(|json| !json.contains("ci-test-key-not-a-real-secret"));
+    let anywhere_saved = matches!(anywhere.take_outcome(), Some(Outcome::Save(_)));
+    drop(anywhere);
+    let mut legacy = Settings::default();
+    legacy.providers.clear();
+    legacy.presets.truncate(1);
+    legacy.presets[0].provider = Some("old-missing-id".into());
+    let Ok(mut offline) = Panel::open_area(parent, &legacy, Path::new("."), Path::new("."), SettingsArea::Anywhere) else {
+        return false;
+    };
+    let missing_kept = offline.provider_picker_fixture_is("old-missing-id")
+        && offline.editor.event(Event::Command(SAVE, 0)).is_err()
+        && offline.editor.general.presets[0].provider.as_deref() == Some("old-missing-id");
+    put(offline.editor.texts[3], "https://example.invalid/");
+    let combo = offline.editor.provider_picker;
+    msg(combo, CB_SETCURSEL, 0, 0);
+    msg(offline.hwnd(), WM_COMMAND, PRESET_PROVIDER as usize | (CBN_SELCHANGE as usize) << 16,
+        combo as isize);
+    msg(offline.editor.save, BM_CLICK, 0, 0);
+    let web_only = matches!(offline.take_outcome(), Some(Outcome::Save(draft))
+        if draft.settings.providers.is_empty() && draft.settings.presets[0].provider.is_none()
+            && draft.settings.presets[0].web_url.as_deref() == Some("https://example.invalid/"));
+    drop(offline);
+    panel.set_bounds(0, 0, 490 * dpi / 96, 361 * dpi / 96);
+    let ui = &mut panel.editor;
+    msg(ui.cat, CB_SETCURSEL, 1, 0);
     if ui.event(Event::Command(CAT, ON_SEL)).is_err() || ui.mode != Mode::Appearance {
         return false;
     }
@@ -2522,7 +3545,12 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
     }
     msg(ui.appearance[0], CB_SETCURSEL, 1, 0);
     msg(ui.appearance[1], CB_SETCURSEL, 0, 0);
-    msg(ui.appearance[2], CB_SETCURSEL, 2, 0);
+    let unsaved_scheme = if current.double_pinyin == ShuangpinScheme::Microsoft {
+        ShuangpinScheme::Off
+    } else {
+        ShuangpinScheme::Microsoft
+    };
+    select_choice(ui.appearance[2], &SHUANGPIN_CHOICES, &unsaved_scheme);
     if ui.event(Event::Command(SAVE, 0)).is_err() {
         return false;
     }
@@ -2530,37 +3558,20 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
         .ok()
         .and_then(|json| Settings::parse(&json).ok())
         .is_some_and(|settings| {
-            settings.ui_theme == ThemeChoice::Light
-                && settings.result_layout == ResultLayout::List
-                && settings.double_pinyin == ShuangpinScheme::Microsoft
+            settings.ui_theme == current.ui_theme
+                && settings.result_layout == current.result_layout
+                && settings.double_pinyin == current.double_pinyin
         });
-    let Ok(target) = credentials::target(&ui.config_dir, &ui.general.providers[0]) else {
-        return false;
-    };
-    let form_ok = ui.accept
-        && saved_appearance
-        && ui.general.presets[0].name == "CI 预设"
-        && ui.general.presets[0].system_prompt == "CI 只读测试提示词"
-        && ui.credentials.lookup(&target) == Some(Some("ci-test-key-not-a-real-secret"))
-        && serde_json::to_string(&ui.general)
-            .is_ok_and(|json| !json.contains("ci-test-key-not-a-real-secret"));
     let saved = matches!(panel.take_outcome(), Some(Outcome::Save(_)));
     panel.set_bounds(0, 0, 760 * dpi / 96, 420 * dpi / 96);
     let ui = &mut panel.editor;
     let wide_navigation = ui.rail_mode && ui.category() == ui.rail
-        && msg(ui.rail, LB_GETCOUNT, 0, 0) == Mode::ALL.len() as isize
-        && msg(ui.rail, LB_GETCURSEL, 0, 0) == 4
+        && msg(ui.rail, LB_GETCOUNT, 0, 0) == Mode::for_area(SettingsArea::Host).len() as isize
+        && msg(ui.rail, LB_GETCURSEL, 0, 0) == 1
         && get(ui.heading) == "外观与搜索";
-    msg(ui.rail, LB_SETCURSEL, 2, 0);
-    let wide_form = ui.event(Event::Command(CAT_RAIL, ON_SEL)).is_ok() && ui.mode == Mode::Commands
-        && msg(ui.cat, CB_GETCURSEL, 0, 0) == 2
-        && unsafe {
-            GetWindowLongW(ui.texts[2], GWL_STYLE) & ES_MULTILINE as i32 == 0
-                && GetWindowLongW(ui.text_at(3), GWL_STYLE) & ES_MULTILINE as i32 != 0
-        };
     let original_local = ui.general.local_launch.clone();
     let n = original_local.len();
-    msg(ui.rail, LB_SETCURSEL, 5, 0);
+    msg(ui.rail, LB_SETCURSEL, 2, 0);
     if ui.event(Event::Command(CAT_RAIL, ON_SEL)).is_err()
         || ui.mode != Mode::LocalLaunch
         || ui.event(Event::Command(ADD, 0)).is_err()
@@ -2622,7 +3633,8 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
         hwnd: canceled.hwnd(), message: WM_KEYDOWN, wParam: VK_ESCAPE as usize,
         ..unsafe { std::mem::zeroed() }
     };
-    form_ok && saved && wide_navigation && wide_form && local_saved
+    form_ok && anywhere_saved && missing_kept && web_only
+        && saved_appearance && saved && wide_navigation && wide_form && local_saved
         && canceled.preprocess(&escape)
         && matches!(canceled.take_outcome(), Some(Outcome::Cancel))
 }
