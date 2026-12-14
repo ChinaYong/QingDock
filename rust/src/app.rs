@@ -2886,16 +2886,28 @@ impl App {
 
     fn expand_quick_answer(&mut self) {
         use windows_sys::Win32::UI::Controls::EM_LINEFROMCHAR;
-        // Quick is the tail of the transcript. Map the visible UTF-16 offset
-        // through the same CRLF conversion used by the native edit control.
+        // The rendered quick result is a suffix of the transcript. Offsets
+        // from the read-only Edit are UTF-16 after CRLF conversion.
         let quick = self.conv.quick_display();
-        let anchor = self.output_first_char().and_then(|offset| {
-            self.conv.text.strip_suffix(quick.as_ref())
-                .map(|prefix| lines(prefix).encode_utf16().count() + offset)
-        });
+        let base = self.conv.text.strip_suffix(quick.as_ref())
+            .map(|prefix| lines(prefix).encode_utf16().count());
+        let first = self.output_first_char();
+        let (start, end) = edit_selection(self.text);
+        let read_selection = start < end && !self.conv.incomplete();
         self.switch(View::Answer);
-        if let Some(anchor) = anchor {
-            let target = send(self.text, EM_LINEFROMCHAR, anchor, 0);
+        let Some(base) = base else { return; };
+        let end = base + end as usize;
+        if end <= unsafe { GetWindowTextLengthW(self.text) }.max(0) as usize {
+            // Keep a live selection immediately copyable. Plain expansion
+            // and the explicit edit-and-retry path still focus the question.
+            if read_selection && unsafe { GetForegroundWindow() == self.h } {
+                unsafe { SetFocus(self.text); }
+            }
+            send(self.text, EM_SETSEL, base + start as usize, end as isize);
+        }
+        // Restoring the selection or focus can scroll the control.
+        if let Some(first) = first {
+            let target = send(self.text, EM_LINEFROMCHAR, base + first, 0);
             let current = send(self.text, EM_GETFIRSTVISIBLELINE, 0, 0);
             if target >= 0 && target != current {
                 send(self.text, EM_LINESCROLL, 0, target - current);
@@ -6867,17 +6879,35 @@ impl App {
         let first = send(self.text, EM_GETFIRSTVISIBLELINE, 0, 0);
         send(self.text, EM_LINESCROLL, 0, 16 - first);
         let reading = visible_line(self).as_deref() == Some("回复第 16 行 🦊");
+        let read_selection = surface == Surface::Selection;
+        if read_selection {
+            let Some(first) = self.output_first_char() else { return false; };
+            let emoji = first + "回复第 16 行 ".encode_utf16().count();
+            send(self.text, EM_SETSEL, emoji, (emoji + 2) as isize);
+        }
+        let (quick_start, quick_end) = edit_selection(self.text);
 
         let requests = self.next;
         let repeated = self.exercise_key(VK_RETURN, self.text, true) && self.view == View::Quick;
         let opened = repeated && self.exercise_key(VK_RETURN, self.text, false) && self.view == View::Answer;
         let same_position = opened && visible_line(self).as_deref() == Some("回复第 16 行 🦊");
-        let full = opened && get(self.text).ends_with(lines(&answer).as_str())
-            && self.next == requests && self.busy.is_none() && unsafe { GetFocus() == self.edit };
+        let output = get_units(self.text);
+        let answer_units: Vec<_> = lines(&answer).encode_utf16().collect();
+        let (start, end) = edit_selection(self.text);
+        let selection_kept = output.strip_suffix(answer_units.as_slice()).is_some_and(|prefix| {
+            let base = prefix.len();
+            start as usize == base + quick_start as usize && end as usize == base + quick_end as usize
+                && (!read_selection || output.get(start as usize..end as usize) == Some(&[0xd83e, 0xdd8a][..]))
+        });
+        let focus_kept = unsafe { GetFocus() == if read_selection { self.text } else { self.edit } };
+        let full = opened && output.ends_with(&answer_units)
+            && self.next == requests && self.busy.is_none() && focus_kept;
         Self::record_smoke(format_args!(
-            "AI fixture expanded: surface={surface:?} clipboard={clipboard_copy:?} tail={tail} reading={reading} repeat_ignored={repeated} opened={opened} same_position={same_position} full={full}"
+            "AI fixture expanded: surface={surface:?} clipboard={clipboard_copy:?} tail={tail} reading={reading} repeat_ignored={repeated} opened={opened} same_position={same_position} selection_kept={selection_kept} focus_kept={focus_kept} full={full}"
         ));
-        if !(clipboard_copy.unwrap_or(true) && tail && reading && same_position && full) { return false; }
+        if !(clipboard_copy.unwrap_or(true) && tail && reading && same_position && selection_kept && full) {
+            return false;
+        }
         self.app_history.complete_action(Some((String::new(), plugins::SYSTEM_RESOURCE.into())), true);
         let history_before_followup = self.app_history.json();
         set(self.edit, smoke::CONTINUED);
@@ -6971,7 +7001,9 @@ impl App {
         let prior_question = "上一次已完成的提问";
         let prior_answer = "上一次已完成的回答";
         self.conv.received(prior_question.into(), prior_answer.into());
-        self.conv.text = format!("输入：{prior_question}\n回答：{prior_answer}\n\n输入：{prompt}\n回答：\n");
+        let transcript_prefix = format!("输入：{prior_question}\n回答：{prior_answer}\n\n输入：{prompt}\n回答：\n");
+        let prefix_units = lines(&transcript_prefix).encode_utf16().count() as u32;
+        self.conv.text = transcript_prefix;
         self.conv.last = prior_answer.into();
         self.switch(View::Quick);
         let Ok((quick_id, stop)) = self.begin(Job::Assistant, prompt.into(), None) else { return false; };
@@ -6983,12 +7015,33 @@ impl App {
         self.refresh_output(true);
         let hwnd = self.h;
         let wake = |message| MSG { hwnd, message, ..unsafe { std::mem::zeroed() } };
-        if self.bridge.tx.send(Worker::Chunk(quick_id, partial.into())).is_err() { return false; }
+        let (first_chunk, queued_chunk) = partial.split_at("已收到的部分".len());
+        if self.bridge.tx.send(Worker::Chunk(quick_id, first_chunk.into())).is_err() { return false; }
         self.dispatch_native_message(&wake(WORK_MSG));
         let generating = get(self.buttons[1]) == "回答生成中"
             && self.event(Event::Command(COPY, 0)).is_err()
             && self.event(Event::Command(SESSION, 0)).is_err()
             && unsafe { IsWindowVisible(self.buttons[4]) == 0 };
+        self.flush_output();
+        send(self.text, EM_SETSEL, 1, 4);
+        if self.bridge.tx.send(Worker::Chunk(quick_id, queued_chunk.into())).is_err() { return false; }
+        self.dispatch_native_message(&wake(WORK_MSG));
+        let pending_frame = self.output_pending && get(self.text) == first_chunk;
+        self.dispatch_native_message(&MSG {
+            hwnd: self.text, message: WM_KEYDOWN, wParam: VK_RETURN as usize, lParam: 1,
+            ..unsafe { std::mem::zeroed() }
+        });
+        let expanded_stream = self.view == View::Answer;
+        self.flush_output();
+        let kept_stream = expanded_stream && self.next == quick_id
+            && self.busy.as_ref().is_some_and(|job| job.id == quick_id) && !stop.load(Ordering::Relaxed)
+            && get(self.text).ends_with(partial)
+            && edit_selection(self.text) == (prefix_units + 1, prefix_units + 4)
+            && unsafe { GetFocus() == self.text };
+        self.switch(View::Quick);
+        Self::record_smoke(format_args!(
+            "AI expansion during stream: pending_frame={pending_frame} opened={expanded_stream} kept_selection_and_job={kept_stream}"
+        ));
         // Queue a successful receipt, then deliver the user's cancel command
         // before delivering the worker wake to the actual message dispatcher.
         if self.bridge.tx.send(Worker::Done(quick_id, Ok(partial.into()), true)).is_err() { return false; }
@@ -7023,8 +7076,10 @@ impl App {
         self.status("另一个页面的提示。");
         self.switch(View::Quick);
         let reopened_reason = get(self.status).contains("已取消") && get(self.text).contains(partial);
+        send(self.text, EM_SETSEL, 1, 4);
         let manual = self.exercise_key(VK_RETURN, self.text, false) && self.view == View::Answer
             && get(self.edit) == prompt && self.busy.is_none() && self.next == quick_id
+            && edit_selection(self.text) == (prefix_units + 1, prefix_units + 4)
             && unsafe { GetFocus() == self.edit }
             && get(self.text).contains("未完成") && get(self.status).contains("已取消")
             && get(self.buttons[1]) == "复制部分";
@@ -7072,7 +7127,7 @@ impl App {
         Self::record_smoke(format_args!("AI preset rejected receipts: late_ignored={late_ignored} failed_uncredited={visible_quota} truncated_uncredited={truncated_uncredited}"));
         Self::record_smoke(format_args!("AI recovery: queued_success_cancelled={cancelled} partial_visible={partial_visible} clipboard={clipboard_copy:?} reopened_reason={reopened_reason} manual_retry={manual} history={history} hidden_restored={hidden_restored} newer_draft_kept={newer_kept}"));
         Self::record_smoke(format_args!("quick copy: generating_blocked={generating} partial_safe={partial_copy} empty_blocked={no_copy}"));
-        cancelled && partial_visible && reopened_reason && manual && history
+        pending_frame && kept_stream && cancelled && partial_visible && reopened_reason && manual && history
             && late_ignored && truncated_uncredited && hidden_restored && newer_kept && generating && partial_copy && no_copy
             && clipboard_copy.unwrap_or(true)
     }
