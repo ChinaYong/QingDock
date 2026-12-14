@@ -1,31 +1,34 @@
 //! Safe local external plugin folder import for Settings -> Plugin Management.
 //!
-//! Security model & honest Win32 TOCTOU boundary:
-//! - Only accepts a user-chosen local directory directly containing `plugin.json`.
-//!   Rejects archives, network/UNC/device paths, mapped network drives, reparse
-//!   points (symlinks/junctions/mount points), offline/cloud placeholders, and
-//!   self/nested recursion.
-//! - Copies bounded files into a controlled sibling staging directory on the
-//!   same volume (`<user_dir>/.plugin-import-staging/<stage>`), invisible to
-//!   `Registry::load()`, validates the v1 manifest and declared action targets
-//!   against the *frozen staged copy* (zero execution), and publishes without
-//!   overwrite (`MoveFileExW(stage, dest, 0)` without `MOVEFILE_REPLACE_EXISTING`
-//!   or `MOVEFILE_COPY_ALLOWED`).
-//! - Never modifies `plugins-enabled.json` or `plugin-visibility.json`; imported
-//!   plugins always start disabled and are rejected if `plugins-enabled.json` is
-//!   corrupt or already contains `"<id>": true`.
-//! - Residual same-privilege blocker (NOT hidden behind `canonicalize()`):
-//!   Every handle opened during copy/validation uses `FILE_FLAG_OPEN_REPARSE_POINT`
-//!   and is immediately verified with `GetFileInformationByHandle` and
-//!   `GetFinalPathNameByHandleW` before any read or write. However, public Win32
-//!   `CreateDirectoryW`, `CreateFileW`, and `MoveFileExW` still take path strings
-//!   rather than an opened parent `RootDirectory` handle. A concurrent
-//!   same-privilege process with write access to an ancestor directory could
-//!   swap an ancestor into a junction between handle verification and
-//!   `CreateDirectoryW`/`MoveFileExW`. Fully closing that final same-privilege
-//!   window requires NT native handle-relative APIs (`NtCreateFile` with
-//!   `RootDirectory` + `OBJ_DONT_REPARSE`, and `NtSetInformationFile` with
-//!   `FileRenameInformationEx` targeting the opened `plugins` directory handle).
+//! Security model & explicit threat boundary (public Win32 only; no NT kernel APIs):
+//! - Scope: only accepts a user-chosen local directory directly containing
+//!   `plugin.json`. Rejects archives, network/UNC/device paths, mapped network
+//!   drives, reparse points (symlinks/junctions/mount points), offline/cloud
+//!   placeholders, multi-link regular files (hard links, `nNumberOfLinks > 1`),
+//!   and self/nested recursion.
+//! - Controlled staging & publish: copies bounded files into a sibling staging
+//!   directory on the same volume (`<user_dir>/.plugin-import-staging/<stage>`),
+//!   invisible to `Registry::load()`, validates the v1 manifest and declared
+//!   action paths against the *frozen staged copy* (zero execution), and
+//!   publishes without overwrite (`MoveFileExW(stage, dest, 0)` without
+//!   `MOVEFILE_REPLACE_EXISTING` or `MOVEFILE_COPY_ALLOWED`).
+//! - Provenance preservation: on Windows, copies only the bounded Mark of the Web
+//!   stream (`:Zone.Identifier`, <= 4 KiB) verbatim on each regular file and fails
+//!   closed (rolling back the entire import) if an existing `Zone.Identifier`
+//!   cannot be safely read, exceeds the limit, or cannot be written verbatim.
+//!   Never copies arbitrary other ADS streams and never changes PowerShell or
+//!   Windows execution policies.
+//! - State protection: never modifies `plugins-enabled.json` or
+//!   `plugin-visibility.json`; imported plugins start disabled and are rejected if
+//!   `plugins-enabled.json` is corrupt or already contains `"<id>": true`.
+//! - Out of scope by design: an already-running arbitrary process with the same
+//!   user privilege can already modify `user_dir/plugins`, `plugins-enabled.json`,
+//!   or the QingDock process directly. Concurrent same-user ancestor-swap races
+//!   against path-taking Win32 syscalls (`CreateDirectoryW`/`CreateFileW`/`MoveFileExW`)
+//!   are therefore outside this importer's threat model and NT native APIs are
+//!   intentionally not introduced. Ancestor directories carrying
+//!   `FILE_ATTRIBUTE_REPARSE_POINT` (such as OneDrive-synced folders) are rejected
+//!   consistently with `local_reveal.rs`; move the folder to a plain local path first.
 
 use crate::{
     core::Res,
@@ -56,6 +59,10 @@ const MAX_ENTRY_NAME_LEN: usize = 120;
 const MAX_TARGET_PATH_LEN: usize = 240;
 const MANIFEST_MAX_BYTES: u64 = 128 * 1024;
 const COPY_BUF_BYTES: usize = 64 * 1024;
+#[cfg_attr(not(windows), allow(dead_code))]
+const ZONE_IDENTIFIER_STREAM: &str = ":Zone.Identifier";
+#[cfg_attr(not(windows), allow(dead_code))]
+const MAX_ZONE_IDENTIFIER_BYTES: u64 = 4 * 1024;
 
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -770,7 +777,7 @@ fn copy_dir_tree(
                 ));
             }
 
-            let mut dst_file = sys::create_stage_file(
+            let (mut dst_file, dst_info) = sys::create_stage_file(
                 &dst_child,
                 stage_root.id.volume,
                 &stage_root.final_path,
@@ -782,13 +789,47 @@ fn copy_dir_tree(
                 budget.limits.max_total_bytes.saturating_sub(budget.total_bytes),
                 &name,
             )?;
+            drop(src_file);
+            drop(dst_file);
             budget.files += 1;
             budget.total_bytes = budget.total_bytes.saturating_add(copied);
+            let motw_bytes = sys::preserve_zone_identifier(
+                &src_child,
+                &dst_child,
+                file_info.id,
+                dst_info.id,
+                budget.limits.max_total_bytes.saturating_sub(budget.total_bytes),
+                &name,
+            )?;
+            budget.total_bytes = budget.total_bytes.saturating_add(motw_bytes);
         } else {
             return Err(format!("插件目录包含不受支持的特殊文件（{name}），已拒绝导入。"));
         }
     }
     Ok(())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn zone_identifier_path(base: &Path) -> PathBuf {
+    let mut os = base.as_os_str().to_os_string();
+    os.push(ZONE_IDENTIFIER_STREAM);
+    PathBuf::from(os)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn read_bounded_zone_bytes<R: Read>(reader: R, limit: u64, name: &str) -> Res<Vec<u8>> {
+    let mut raw = Vec::new();
+    reader
+        .take(limit + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("读取文件来源标记失败（Zone.Identifier，{name}）：{e}"))?;
+    if raw.len() as u64 > limit {
+        return Err(format!(
+            "文件来源标记（Zone.Identifier，{name}）超过 {} KiB 上限，已拒绝导入。",
+            limit / 1024
+        ));
+    }
+    Ok(raw)
 }
 
 fn stream_copy_bounded(
@@ -1013,7 +1054,9 @@ pub(crate) fn pick_plugin_folder(
 #[cfg(windows)]
 mod sys {
     use super::{
-        is_archive_name, is_same_or_descendant, strip_dos_verbatim_prefix, FileId, HandleInfo,
+        is_archive_name, is_same_or_descendant, read_bounded_zone_bytes,
+        strip_dos_verbatim_prefix, zone_identifier_path, FileId, HandleInfo,
+        MAX_ZONE_IDENTIFIER_BYTES,
     };
     use crate::{
         core::Res,
@@ -1022,7 +1065,7 @@ mod sys {
     use std::{
         ffi::OsString,
         fs::{File, OpenOptions},
-        io,
+        io::{self, Write},
         os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle},
         path::{Component, Path, PathBuf, Prefix},
     };
@@ -1092,6 +1135,10 @@ mod sys {
             return Err(format!("无法验证文件句柄信息：{}", io::Error::last_os_error()));
         }
         check_attributes(info.dwFileAttributes)?;
+        let is_dir = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+        if !is_dir && info.nNumberOfLinks > 1 {
+            return Err("不支持多硬链接普通文件，已拒绝导入。".into());
+        }
 
         let mut buf = vec![0u16; 512];
         let mut len = unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0) };
@@ -1124,7 +1171,7 @@ mod sys {
         };
         Ok(HandleInfo {
             id,
-            is_dir: info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0,
+            is_dir,
             size,
             final_path,
         })
@@ -1234,7 +1281,7 @@ mod sys {
         path: &Path,
         stage_volume: u64,
         stage_final: &str,
-    ) -> Res<File> {
+    ) -> Res<(File, HandleInfo)> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -1250,7 +1297,93 @@ mod sys {
         {
             return Err("暂存文件校验脱离受控目录，已中止导入。".into());
         }
-        Ok(file)
+        Ok((file, info))
+    }
+
+    fn verify_zone_stream_handle(file: &File, expected_id: FileId, name: &str) -> Res<u64> {
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut info) } == 0 {
+            return Err(format!(
+                "无法验证文件来源标记句柄（Zone.Identifier，{name}）：{}",
+                io::Error::last_os_error()
+            ));
+        }
+        check_attributes(info.dwFileAttributes)?;
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            return Err(format!(
+                "文件来源标记目标不是普通文件（Zone.Identifier，{name}），已中止导入。"
+            ));
+        }
+        if info.nNumberOfLinks > 1 {
+            return Err("不支持多硬链接普通文件，已拒绝导入。".into());
+        }
+        let id = FileId {
+            volume: u64::from(info.dwVolumeSerialNumber),
+            index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        };
+        if id != expected_id {
+            return Err(format!(
+                "文件来源标记句柄与已校验文件不一致（Zone.Identifier，{name}），已中止导入。"
+            ));
+        }
+        Ok((u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow))
+    }
+
+    /// Preserve only the Windows Mark of the Web (`:Zone.Identifier`) stream on
+    /// regular files. Never copies arbitrary other ADS streams and fails closed
+    /// (aborting & rolling back the entire import) if an existing `Zone.Identifier`
+    /// cannot be safely read, exceeds 4 KiB, or cannot be written verbatim.
+    pub(super) fn preserve_zone_identifier(
+        src_path: &Path,
+        dst_path: &Path,
+        src_id: FileId,
+        dst_id: FileId,
+        remaining_total: u64,
+        name: &str,
+    ) -> Res<u64> {
+        let src_zone = zone_identifier_path(src_path);
+        let zone_src = match OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&src_zone)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => {
+                return Err(format!(
+                    "无法安全读取文件来源标记（Zone.Identifier，{name}）：{e}"
+                ));
+            }
+        };
+
+        let declared_size = verify_zone_stream_handle(&zone_src, src_id, name)?;
+        if declared_size > MAX_ZONE_IDENTIFIER_BYTES {
+            return Err(format!(
+                "文件来源标记（Zone.Identifier，{name}）超过 {} KiB 上限，已拒绝导入。",
+                MAX_ZONE_IDENTIFIER_BYTES / 1024
+            ));
+        }
+        let bytes = read_bounded_zone_bytes(zone_src, MAX_ZONE_IDENTIFIER_BYTES, name)?;
+        if bytes.len() as u64 > remaining_total {
+            return Err("保留文件来源标记后插件总大小超过上限，已中止导入。".into());
+        }
+
+        let dst_zone = zone_identifier_path(dst_path);
+        let mut zone_dst = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&dst_zone)
+            .map_err(|e| format!("无法写入文件来源标记（Zone.Identifier，{name}）：{e}"))?;
+        let _ = verify_zone_stream_handle(&zone_dst, dst_id, name)?;
+        zone_dst
+            .write_all(&bytes)
+            .and_then(|_| zone_dst.flush())
+            .map_err(|e| format!("无法完整写入文件来源标记（Zone.Identifier，{name}）：{e}"))?;
+        Ok(bytes.len() as u64)
     }
 
     pub(super) fn open_checked_regular_file(
@@ -1352,6 +1485,10 @@ mod sys {
         if meta.file_type().is_symlink() {
             return Err("不支持符号链接、联接点或重解析点。".into());
         }
+        #[cfg(unix)]
+        if meta.is_file() && meta.nlink() > 1 {
+            return Err("不支持多硬链接普通文件，已拒绝导入。".into());
+        }
         Ok(HandleInfo {
             id: meta_id(meta),
             is_dir: meta.is_dir(),
@@ -1452,7 +1589,7 @@ mod sys {
         path: &Path,
         _stage_volume: u64,
         stage_final: &str,
-    ) -> Res<File> {
+    ) -> Res<(File, HandleInfo)> {
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -1467,7 +1604,18 @@ mod sys {
         if !meta.is_file() || !is_same_or_descendant(stage_final, &info.final_path, false) {
             return Err("暂存文件校验脱离受控目录，已中止导入。".into());
         }
-        Ok(file)
+        Ok((file, info))
+    }
+
+    pub(super) fn preserve_zone_identifier(
+        _src_path: &Path,
+        _dst_path: &Path,
+        _src_id: FileId,
+        _dst_id: FileId,
+        _remaining_total: u64,
+        _name: &str,
+    ) -> Res<u64> {
+        Ok(0)
     }
 
     pub(super) fn open_checked_regular_file(
@@ -2182,5 +2330,155 @@ mod tests {
         .is_err());
         assert!(!user.join("plugins/real-pkg").exists());
         assert!(!user.join(STAGING_DIR_NAME).exists());
+    }
+
+    #[test]
+    fn zone_identifier_path_and_bounded_reader_enforce_limit() {
+        let p = zone_identifier_path(Path::new(r"C:\pkg\bin\run.ps1"));
+        assert_eq!(p.to_str().unwrap(), r"C:\pkg\bin\run.ps1:Zone.Identifier");
+
+        let exact = vec![b'a'; MAX_ZONE_IDENTIFIER_BYTES as usize];
+        let got = read_bounded_zone_bytes(std::io::Cursor::new(&exact), MAX_ZONE_IDENTIFIER_BYTES, "run.ps1")
+            .expect("exact 4 KiB Zone.Identifier should be allowed");
+        assert_eq!(got, exact);
+
+        let over = vec![b'a'; (MAX_ZONE_IDENTIFIER_BYTES + 1) as usize];
+        assert!(read_bounded_zone_bytes(std::io::Cursor::new(&over), MAX_ZONE_IDENTIFIER_BYTES, "run.ps1")
+            .unwrap_err()
+            .contains("上限"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_rejects_unix_hard_links_and_rolls_back() {
+        let tmp = TempRoot::new("hardlink");
+        let user = tmp.path().join("user");
+        let app = tmp.path().join("app");
+        std::fs::create_dir_all(&user).unwrap();
+        let src = write_sample_pkg(tmp.path(), "hl-pkg", "example.hardlink", "硬链接测试");
+        let original_manifest = std::fs::read_to_string(src.join("plugin.json")).unwrap();
+        let original_script = std::fs::read_to_string(src.join("bin/run.ps1")).unwrap();
+
+        let outside = tmp.path().join("outside-secret.txt");
+        std::fs::write(&outside, "secret-data").unwrap();
+        std::fs::hard_link(&outside, src.join("linked.txt")).unwrap();
+
+        let err = import_plugin_package(&ImportRequest {
+            source: &src,
+            user_dir: &user,
+            app_dir: &app,
+            loaded_packages: &[],
+        })
+        .unwrap_err();
+        assert!(err.contains("硬链接"), "unexpected error: {err}");
+        assert!(!user.join("plugins/hl-pkg").exists());
+        assert!(!user.join(STAGING_DIR_NAME).exists());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "secret-data");
+        assert_eq!(std::fs::read_to_string(src.join("plugin.json")).unwrap(), original_manifest);
+        assert_eq!(std::fs::read_to_string(src.join("bin/run.ps1")).unwrap(), original_script);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn import_rejects_windows_hard_links_and_preserves_zone_identifier() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let tmp = TempRoot::new("win-hl-motw");
+        let user = tmp.path().join("user");
+        let app = tmp.path().join("app");
+        std::fs::create_dir_all(&user).unwrap();
+
+        // 1. Multi-link regular file (hard link) must be rejected with full rollback and intact source.
+        let hl_src = write_sample_pkg(tmp.path(), "hl-pkg", "example.win-hl", "硬链接测试");
+        let outside = tmp.path().join("outside-secret.txt");
+        std::fs::write(&outside, "do-not-exfiltrate").unwrap();
+        std::fs::hard_link(&outside, hl_src.join("linked.txt")).expect("create NTFS hard link");
+        let err = import_plugin_package(&ImportRequest {
+            source: &hl_src,
+            user_dir: &user,
+            app_dir: &app,
+            loaded_packages: &[],
+        })
+        .unwrap_err();
+        assert!(err.contains("硬链接"), "unexpected error: {err}");
+        assert!(!user.join("plugins/hl-pkg").exists());
+        assert!(!user.join(STAGING_DIR_NAME).exists());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "do-not-exfiltrate");
+
+        // 2. Valid Zone.Identifier is preserved verbatim; arbitrary other ADS is NOT copied.
+        let motw_src = write_sample_pkg(tmp.path(), "motw-pkg", "example.win-motw", "来源标记测试");
+        let src_script = motw_src.join("bin/run.ps1");
+        let motw_bytes = b"[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://example.invalid/plugin.zip\r\n";
+        std::fs::write(zone_identifier_path(&src_script), motw_bytes).expect("write Zone.Identifier");
+        let mut extra_ads = src_script.as_os_str().to_os_string();
+        extra_ads.push(":ExtraStream");
+        std::fs::write(PathBuf::from(&extra_ads), b"should-not-copy").expect("write extra ADS");
+
+        let imported = import_plugin_package(&ImportRequest {
+            source: &motw_src,
+            user_dir: &user,
+            app_dir: &app,
+            loaded_packages: &[],
+        })
+        .expect("import with valid Zone.Identifier should succeed");
+        let dst_script = imported.installed_dir.join("bin/run.ps1");
+        assert_eq!(
+            std::fs::read(zone_identifier_path(&dst_script)).expect("Zone.Identifier preserved"),
+            motw_bytes
+        );
+        let mut dst_extra_ads = dst_script.as_os_str().to_os_string();
+        dst_extra_ads.push(":ExtraStream");
+        assert!(
+            std::fs::read(PathBuf::from(&dst_extra_ads)).is_err(),
+            "arbitrary non-Zone.Identifier ADS must not be copied"
+        );
+        assert_eq!(
+            std::fs::read(zone_identifier_path(&src_script)).unwrap(),
+            motw_bytes
+        );
+
+        // 3. Oversized Zone.Identifier (> 4 KiB) fails the entire import and rolls back cleanly.
+        let over_src = write_sample_pkg(tmp.path(), "motw-over", "example.win-motw-over", "超限标记");
+        let over_script = over_src.join("bin/run.ps1");
+        let oversized = vec![b'z'; (MAX_ZONE_IDENTIFIER_BYTES + 1) as usize];
+        std::fs::write(zone_identifier_path(&over_script), &oversized).unwrap();
+        let over_err = import_plugin_package(&ImportRequest {
+            source: &over_src,
+            user_dir: &user,
+            app_dir: &app,
+            loaded_packages: &[],
+        })
+        .unwrap_err();
+        assert!(
+            over_err.contains("Zone.Identifier") && over_err.contains("上限"),
+            "unexpected error: {over_err}"
+        );
+        assert!(!user.join("plugins/motw-over").exists());
+        assert!(!user.join(STAGING_DIR_NAME).exists());
+        assert_eq!(std::fs::read(zone_identifier_path(&over_script)).unwrap(), oversized);
+
+        // 4. Existing but unreadable (exclusively locked) Zone.Identifier fails instead of silently dropping.
+        let locked_src = write_sample_pkg(tmp.path(), "motw-locked", "example.win-motw-locked", "不可读标记");
+        let locked_script = locked_src.join("bin/run.ps1");
+        let locked_zone_path = zone_identifier_path(&locked_script);
+        std::fs::write(&locked_zone_path, motw_bytes).unwrap();
+        let _exclusive_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&locked_zone_path)
+            .expect("hold exclusive lock on Zone.Identifier");
+        let lock_err = import_plugin_package(&ImportRequest {
+            source: &locked_src,
+            user_dir: &user,
+            app_dir: &app,
+            loaded_packages: &[],
+        })
+        .unwrap_err();
+        assert!(lock_err.contains("Zone.Identifier"), "unexpected error: {lock_err}");
+        assert!(!user.join("plugins/motw-locked").exists());
+        assert!(!user.join(STAGING_DIR_NAME).exists());
+        drop(_exclusive_lock);
+        assert_eq!(std::fs::read(&locked_zone_path).unwrap(), motw_bytes);
     }
 }
