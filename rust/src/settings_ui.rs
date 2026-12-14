@@ -2881,10 +2881,9 @@ impl Panel {
         let empty = run(self, "", "^票据：(.+)$", false).as_deref() == Some("请填写样本文字。");
         msg(toggle, BM_CLICK, 0, 0);
         let closed = self.take_outcome().is_none() && get(sample).is_empty() && !self.editor.match_open;
-        put(regex, "");
-        put(capture, "");
-        self.editor.flag(7, false);
+        // Keep the tested regex, capture group and input opt-in for the real Save.
         opened && off && on && distinct && invalid && empty && closed
+            && get(regex) == "^票据：(.+)$" && get(capture) == "1" && self.editor.checked(7)
             && (get(path), self.editor.checked(8), self.editor.general.shortcuts.clone()) == before
     }
 
@@ -2894,19 +2893,27 @@ impl Panel {
             && !editor.checked(7) && editor.checked(8)
     }
 
-    pub(crate) fn configure_sys_shortcut_input_fixture(&self) {
-        let editor = &self.editor;
-        put(editor.texts[4], r"^票据：(.+)$");
-        put(editor.texts[5], "1");
-        msg(editor.checks[6], BM_CLICK, 0, 0);
-        msg(editor.checks[7], BM_CLICK, 0, 0);
-    }
-
-    pub(crate) fn stage_sys_shortcut_save_fixture(&self, path: &str) {
+    pub(crate) fn stage_sys_shortcut_fixture(&self, path: &str) {
         put(self.editor.texts[0], "CI 自定义系统速览");
         put(self.editor.texts[1], "SyS");
         put(self.editor.texts[2], path);
+    }
+
+    pub(crate) fn save_sys_shortcut_fixture(&self) {
         msg(self.editor.save, BM_CLICK, 0, 0);
+    }
+
+    pub(crate) fn enable_sys_shortcut_url_fixture(&self) {
+        msg(self.editor.checks[6], BM_CLICK, 0, 0);
+    }
+
+    pub(crate) fn reopened_sys_shortcut_fixture(&self, path: &Path) -> bool {
+        let ui = &self.editor;
+        ui.mode == Mode::Commands && ui.index == Some(0)
+            && ui.one(0) == "CI 自定义系统速览" && ui.one(1) == "SyS"
+            && Path::new(&ui.one(2)) == path
+            && ui.one(4) == "^票据：(.+)$" && ui.one(5) == "1"
+            && ui.checked(6) && ui.checked(7) && ui.checked(8)
     }
 
     pub(crate) fn sys_shortcut_invalid_path_fixture(&self) -> bool {

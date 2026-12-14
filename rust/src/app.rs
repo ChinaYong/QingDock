@@ -7281,6 +7281,7 @@ impl App {
             return true;
         }
 
+        if !self.test || self.busy.is_some() { return false; }
         let root = std::env::temp_dir().join(format!("QingDock-SysFixture-{}", std::process::id()));
         if std::fs::create_dir(&root).is_err() { return false; }
         let config = std::mem::replace(&mut self.config, root.join("config.json"));
@@ -7290,6 +7291,9 @@ impl App {
         let registry = std::mem::take(&mut self.registry);
         let pins = std::mem::take(&mut self.pins);
         let hotkeys = std::mem::take(&mut self.hotkeys);
+        let history = std::mem::take(&mut self.app_history);
+        let history_dirty = self.launcher_history_dirty;
+        let log = std::mem::take(&mut self.log);
 
         let result = (|| -> Option<bool> {
             self.settings.launcher_hotkey = "Ctrl+Alt+Shift+F20".into();
@@ -7299,10 +7303,13 @@ impl App {
             let initial = serde_json::to_string(&self.settings).ok()?;
             std::fs::write(&self.config, &initial).ok()?;
             self.config_revision = Some(ConfigRevision::File(initial.clone()));
-            // Valid path and extension for the existing confirmation route,
-            // but these bytes cannot start an executable even on a regression.
-            let command_path = root.join("fixture script.exe");
-            std::fs::write(&command_path, b"not a Windows executable").ok()?;
+            // Use an owned script that only reports the process environment value.
+            // The matched text is never interpreted as PowerShell source or arguments.
+            let command_path = root.join("fixture script.ps1");
+            std::fs::write(&command_path, concat!(
+                "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\r\n",
+                "[Console]::Write('INPUT=[' + [Environment]::GetEnvironmentVariable('QINGDOCK_INPUT') + ']')\r\n",
+            )).ok()?;
             self.refresh_registry();
 
             let jobs = self.next;
@@ -7314,21 +7321,41 @@ impl App {
                 Self::record_smoke(format_args!("shortcut setup: input opt-in or confirmation default is wrong"));
                 return Some(false);
             }
-            let draft_match_preview = self.settings_panel.as_mut()?.exercise_shortcut_match_preview();
-            Self::record_smoke(format_args!("shortcut draft match preview={draft_match_preview}"));
-            if !draft_match_preview { return Some(false); }
-            self.settings_panel.as_ref()?.stage_sys_shortcut_save_fixture("fixture.txt");
+            self.settings_panel.as_ref()?.stage_sys_shortcut_fixture("fixture.txt");
+            self.settings_panel.as_ref()?.save_sys_shortcut_fixture();
             self.process_settings_outcome();
             let invalid = self.settings_panel.as_ref()?.sys_shortcut_invalid_path_fixture()
                 && std::fs::read_to_string(&self.config).ok()? == initial;
-            self.settings_panel.as_ref()?.configure_sys_shortcut_input_fixture();
-            self.settings_panel.as_ref()?.stage_sys_shortcut_save_fixture(&format!("\"{}\"", command_path.display()));
+
+            self.settings_panel.as_ref()?.stage_sys_shortcut_fixture(&format!("\"{}\"", command_path.display()));
+            self.settings_panel.as_ref()?.enable_sys_shortcut_url_fixture();
+            let history_before = self.app_history.json().ok()?;
+            let draft_match_preview = self.settings_panel.as_mut()?.exercise_shortcut_match_preview();
+            let preview_idle = self.busy.is_none() && self.next == jobs
+                && self.app_history.json().ok()? == history_before
+                && !root.join("app-history.json").exists()
+                && std::fs::read_to_string(&self.config).ok()? == initial;
+            Self::record_smoke(format_args!("shortcut draft match preview={draft_match_preview} no_run_history_or_save={preview_idle}"));
+            if !draft_match_preview || !preview_idle { return Some(false); }
+
+            self.settings_panel.as_ref()?.save_sys_shortcut_fixture();
             self.process_settings_outcome();
+            let saved_revision = ConfigRevision::read(&self.config).ok()?;
+            let saved_settings = saved_revision.settings().ok()?;
             let saved = self.view == View::Plugins && self.builtin_settings_area().is_none()
-                && Settings::parse(&std::fs::read_to_string(&self.config).ok()?).ok()?.shortcuts.iter()
+                && self.config_revision.as_ref() == Some(&saved_revision)
+                && saved_settings.shortcuts.iter()
                     .any(|s| s.keyword == "SyS" && Path::new(&s.path) == command_path.as_path()
                         && s.use_input && s.confirm);
             if !saved { return Some(false); }
+
+            self.settings = saved_settings;
+            self.refresh_registry();
+            self.open_builtin_settings_fixture(SettingsArea::Shortcuts)?;
+            let reopened = self.settings_panel.as_ref()?.reopened_sys_shortcut_fixture(&command_path);
+            self.return_to_plugins(false);
+            Self::record_smoke(format_args!("shortcut setup: reopened_binding={reopened}"));
+            if !reopened { return Some(false); }
             self.switch(View::Home);
 
             self.pins.toggle(Surface::Launcher, plugins::SYSTEM_RESOURCE);
@@ -7359,18 +7386,29 @@ impl App {
                 return Some(false);
             }
 
-            OWNED_ACTION_SMOKE.set(Some(OwnedActionSmokeDialog {
-                title: "确认执行", choice: IDCANCEL, invalidate: false, replied: false,
-            }));
-            let timer = unsafe { SetTimer(self.h, OWNED_ACTION_SMOKE_TIMER, 25, Some(answer_owned_smoke_dialog)) };
-            if timer != 0 {
-                let enter = MSG { hwnd: self.search, message: WM_KEYDOWN, wParam: VK_RETURN as usize,
-                    ..unsafe { std::mem::zeroed() } };
-                self.dispatch_native_message(&enter);
-                unsafe { KillTimer(self.h, OWNED_ACTION_SMOKE_TIMER); }
-            }
-            let canceled = OWNED_ACTION_SMOKE.take().is_some_and(|f| f.replied)
-                && self.view == View::Home && self.busy.is_none() && self.next == jobs;
+            let confirm = |app: &mut Self, choice| {
+                if unsafe { GetForegroundWindow() != app.h } { return false; }
+                let message = match app.view {
+                    View::Home if unsafe { GetFocus() == app.search } => MSG {
+                        hwnd: app.search, message: WM_KEYDOWN, wParam: VK_RETURN as usize,
+                        ..unsafe { std::mem::zeroed() }
+                    },
+                    View::Pick if unsafe { IsWindowVisible(app.buttons[0]) } != 0 => wake,
+                    _ => return false,
+                };
+                OWNED_ACTION_SMOKE.set(Some(OwnedActionSmokeDialog {
+                    title: "确认执行", choice, invalidate: false, replied: false,
+                }));
+                let timer = unsafe { SetTimer(app.h, OWNED_ACTION_SMOKE_TIMER, 25, Some(answer_owned_smoke_dialog)) };
+                if timer != 0 {
+                    if app.view == View::Pick { send(app.buttons[0], BM_CLICK, 0, 0); }
+                    app.dispatch_native_message(&message);
+                    unsafe { KillTimer(app.h, OWNED_ACTION_SMOKE_TIMER); }
+                }
+                OWNED_ACTION_SMOKE.take().is_some_and(|f| f.replied)
+            };
+            let canceled = confirm(self, IDCANCEL) && self.view == View::Home
+                && self.busy.is_none() && self.next == jobs && self.app_history.json().ok()? == history_before;
 
             self.capture_done(Ok(String::new()));
             let panel_core = self.items.iter().any(|(_, a)|
@@ -7383,6 +7421,46 @@ impl App {
                 self.capture_done(Ok(query.into()));
                 has_input(self, expected) && unsafe { IsWindowVisible(self.edit) == 0 }
             });
+
+            let run_confirmed = |app: &mut Self, surface, query: &str, payload: &str| {
+                if app.busy.is_some() { return false; }
+                match surface {
+                    Surface::Launcher => {
+                        app.switch(View::Home);
+                        app.reveal();
+                        set(app.search, query);
+                        app.dispatch_native_message(&wake);
+                    }
+                    Surface::Selection => app.capture_done(Ok(query.to_owned())),
+                }
+                let row = app.items.iter().position(|(_, action)| {
+                    matches!(action, Action::Registered(hit) if hit.surface == surface && hit.input == payload
+                        && matches!(&hit.run, Run::Shortcut(s) if s.keyword == "SyS" && s.use_input
+                            && s.confirm && Path::new(&s.path) == command_path.as_path()))
+                });
+                let Some(row) = row else {
+                    Self::record_smoke(format_args!("shortcut setup run: surface={surface:?} matched=false"));
+                    return false;
+                };
+                app.select_row(row);
+                let before = app.next;
+                let accepted = confirm(app, IDOK);
+                let started = app.view == View::Log && app.next == before + 1;
+                let completed = app.pump_test_reply();
+                if !completed {
+                    if let Some(job) = &app.busy { job.cancel.store(true, Ordering::Relaxed); }
+                    let _ = app.pump_test_reply();
+                }
+                let expected = format!("退出码：0\n\nINPUT=[{payload}]");
+                let exact_output = completed && started && app.view == View::Log
+                    && app.log == expected && get(app.text) == lines(&expected);
+                Self::record_smoke(format_args!(
+                    "shortcut setup run: surface={surface:?} matched=true accepted={accepted} started_once={started} completed={completed} exact_output={exact_output}"
+                ));
+                accepted && started && completed && exact_output
+            };
+            let ran_home = run_confirmed(self, Surface::Launcher, "票据：中文 样例", "中文 样例");
+            let ran_panel = run_confirmed(self, Surface::Selection, "票据：面板 样例", "面板 样例");
 
             self.switch(View::Plugins);
             let row = self.items.iter().position(|(_, a)| matches!(a, Action::PluginToggle(id) if id == plugins::SHORTCUTS))?;
@@ -7402,7 +7480,8 @@ impl App {
             Self::record_smoke(format_args!(
                 "shortcut setup: default_consent={default_consent} quoted_path_saved={saved} home_rules={home_rules} panel_rules={panel_rules}"
             ));
-            Some(invalid && saved && empty_home && overridden && canceled && panel_core && panel_text_filtered && restored && home_rules && panel_rules)
+            Some(invalid && saved && empty_home && overridden && canceled && panel_core && panel_text_filtered
+                && restored && home_rules && panel_rules && ran_home && ran_panel)
         })().unwrap_or(false);
 
         self.hotkeys.clear(self.h);
@@ -7414,8 +7493,11 @@ impl App {
         self.settings = settings;
         self.registry = registry;
         self.pins = pins;
+        self.app_history = history;
+        self.log = log;
         set(self.search, "");
         self.switch(View::Home);
+        self.launcher_history_dirty = history_dirty;
         let _ = std::fs::remove_dir_all(root);
         result
     }
