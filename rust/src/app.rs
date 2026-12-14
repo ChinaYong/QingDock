@@ -199,6 +199,7 @@ thread_local! {static TASKBAR_CREATED:Cell<u32>=const{Cell::new(0)};}
 thread_local! {static EVENTS:RefCell<VecDeque<Event>>=const{RefCell::new(VecDeque::new())};}
 thread_local! {static INPUT_EPOCH: InputEpoch = InputEpoch::default();}
 thread_local! {static HOME_RESULT_ROWS: Cell<u64> = const { Cell::new(0) };}
+thread_local! {static IMPORT_BENCH_US: Cell<Option<(u64, u64)>> = const { Cell::new(None) };}
 
 fn home_result_invoke(row: usize) -> Event {
     Event::HomeResultInvoke {
@@ -4245,12 +4246,15 @@ impl App {
             return Ok(());
         };
         let user_dir = self.config.parent().ok_or("找不到配置目录。")?.to_path_buf();
+        let import_started = self.test.then(std::time::Instant::now);
         let imported = plugin_import::import_plugin_package(&plugin_import::ImportRequest {
             source: &source,
             user_dir: &user_dir,
             app_dir: &self.exe,
             loaded_packages: &self.registry.packages,
         })?;
+        let import_us = import_started.map_or(0, |t| t.elapsed().as_micros() as u64);
+        let refresh_started = self.test.then(std::time::Instant::now);
         self.refresh_registry();
         self.rebuild();
         if let Some(index) = self.items.iter().position(|(_, action)| {
@@ -4265,6 +4269,10 @@ impl App {
             format!("默认已停用；另有 {} 条加载问题可查看。", self.registry.errors.len())
         };
         self.status(&format!("已导入插件「{}」（{}）。{suffix}", imported.name, imported.folder_name));
+        if self.test {
+            let refresh_us = refresh_started.map_or(0, |t| t.elapsed().as_micros() as u64);
+            IMPORT_BENCH_US.with(|slot| slot.set(Some((import_us, refresh_us))));
+        }
         Ok(())
     }
     fn toggle_plugin(&mut self, id: &str) -> Res<()> {
@@ -11000,17 +11008,99 @@ impl App {
         let archive_blocked = get(self.status).contains("压缩包")
             && !root.join(plugin_import::STAGING_DIR_NAME).exists();
 
-        // Clean up the synthetic imported folder so subsequent visibility smoke starts clean.
+        // Clean up step 2 install while keeping `incoming` so the benchmark reuses `valid_src` and `manifest`.
         let _ = std::fs::remove_dir_all(&installed_dir);
-        let _ = std::fs::remove_dir_all(&incoming);
         self.rescan_plugins();
+
+        // 6. Minimal Windows timing benchmark: small (2 files) vs near-limit (256 files, ~32 MiB).
+        // Synchronous callback wall time equals the window where the UI thread cannot serve normal messages.
+        const BENCH_SAMPLES: usize = 3;
+        const BENCH_LARGE_FILES: usize = 256;
+        const BENCH_LARGE_BYTES: u64 = 32 * 1024 * 1024 - 1024;
+        let script = "Set-Content 'NEVER_RUN.txt' 'bad'\n";
+        let small_bytes = manifest.len() as u64 + script.len() as u64;
+        let large_src = incoming.join("smoke-large-pkg");
+        std::fs::create_dir_all(large_src.join("bin")).ok()?;
+        std::fs::create_dir_all(large_src.join("assets")).ok()?;
+        std::fs::write(large_src.join("plugin.json"), manifest).ok()?;
+        std::fs::write(large_src.join("bin/tool.ps1"), script).ok()?;
+        let payload_files = BENCH_LARGE_FILES - 2;
+        let payload_budget = BENCH_LARGE_BYTES.saturating_sub(small_bytes);
+        let per_file = payload_budget / payload_files as u64;
+        let extra = payload_budget % payload_files as u64;
+        let zeros = [0u8; 64 * 1024];
+        for idx in 0..payload_files {
+            use std::io::Write;
+            let mut rem = per_file + u64::from((idx as u64) < extra);
+            let mut file = std::fs::File::create(large_src.join(format!("assets/p{idx:03}.bin"))).ok()?;
+            while rem > 0 {
+                let n = rem.min(zeros.len() as u64) as usize;
+                file.write_all(&zeros[..n]).ok()?;
+                rem -= n as u64;
+            }
+        }
+        let fmt_ms = |vals: &[u64]| -> String {
+            let parts: Vec<String> = vals.iter().map(|&us| format!("{:.1}", us as f64 / 1000.0)).collect();
+            format!("[{}]", parts.join(","))
+        };
+        let (mut s_cb, mut s_imp, mut s_ref) = (Vec::with_capacity(BENCH_SAMPLES), Vec::with_capacity(BENCH_SAMPLES), Vec::with_capacity(BENCH_SAMPLES));
+        let (mut l_cb, mut l_imp, mut l_ref) = (Vec::with_capacity(BENCH_SAMPLES), Vec::with_capacity(BENCH_SAMPLES), Vec::with_capacity(BENCH_SAMPLES));
+        let mut bench_ok = true;
+        for (kind, folder, src, files, bytes, is_large) in [
+            ("small", "smoke-imported-pkg", &valid_src, 2usize, small_bytes, false),
+            ("near_limit", "smoke-large-pkg", &large_src, BENCH_LARGE_FILES, BENCH_LARGE_BYTES, true),
+        ] {
+            let target_dir = root.join("plugins").join(folder);
+            for sample in 1..=BENCH_SAMPLES {
+                let _ = std::fs::remove_dir_all(&target_dir);
+                unsafe { SetFocus(self.plugin_import_button); }
+                IMPORT_BENCH_US.with(|slot| slot.set(None));
+                self.plugin_import_fixture = Some(Some(src.clone()));
+                let started = std::time::Instant::now();
+                send(self.plugin_import_button, BM_CLICK, 0, 0);
+                wake(self);
+                let cb_us = started.elapsed().as_micros() as u64;
+                let timings = IMPORT_BENCH_US.with(|slot| slot.take());
+                let (imp_us, ref_us) = timings.unwrap_or((0, 0));
+                let sample_ok = timings.is_some()
+                    && target_dir.join("plugin.json").is_file()
+                    && target_dir.join("bin/tool.ps1").is_file()
+                    && (!is_large || (target_dir.join("assets/p000.bin").is_file() && target_dir.join("assets/p253.bin").is_file()))
+                    && !root.join(plugin_import::STAGING_DIR_NAME).exists()
+                    && !root.join("plugins-enabled.json").exists()
+                    && !target_dir.join("NEVER_RUN.txt").exists()
+                    && !src.join("NEVER_RUN.txt").exists()
+                    && self.next == before_jobs
+                    && self.busy.is_none()
+                    && self.registry.packages.iter().any(|p| p.id == "example.smoke-import" && !p.enabled)
+                    && unsafe { GetFocus() == self.plugin_import_button }
+                    && !self.plugin_import_open;
+                bench_ok &= sample_ok;
+                if is_large {
+                    l_cb.push(cb_us); l_imp.push(imp_us); l_ref.push(ref_us);
+                } else {
+                    s_cb.push(cb_us); s_imp.push(imp_us); s_ref.push(ref_us);
+                }
+                Self::record_smoke(format_args!(
+                    "plugin import bench: kind={kind} sample={sample}/{BENCH_SAMPLES} files={files} bytes={bytes} picker_mode=fixture callback_ms={:.1} import_ms={:.1} refresh_ms={:.1} ok={sample_ok}",
+                    cb_us as f64 / 1000.0, imp_us as f64 / 1000.0, ref_us as f64 / 1000.0
+                ));
+                let _ = std::fs::remove_dir_all(&target_dir);
+                self.rescan_plugins();
+            }
+        }
+        Self::record_smoke(format_args!(
+            "plugin import bench summary: samples={BENCH_SAMPLES} small_cb_ms={} small_import_ms={} small_refresh_ms={} near_limit_cb_ms={} near_limit_import_ms={} near_limit_refresh_ms={} ok={bench_ok}",
+            fmt_ms(&s_cb), fmt_ms(&s_imp), fmt_ms(&s_ref), fmt_ms(&l_cb), fmt_ms(&l_imp), fmt_ms(&l_ref)
+        ));
+        let _ = std::fs::remove_dir_all(&incoming);
 
         let no_exec = self.next == before_jobs && self.busy.is_none();
         Self::record_smoke(format_args!(
-            "plugin import: button={button_ready} geometry={geometry} canceled={canceled} imported_disabled={imported_ok} dup_folder={dup_folder_blocked} dup_id={dup_id_blocked} missing_manifest={missing_manifest_blocked} archive={archive_blocked} no_exec={no_exec}"
+            "plugin import: button={button_ready} geometry={geometry} canceled={canceled} imported_disabled={imported_ok} dup_folder={dup_folder_blocked} dup_id={dup_id_blocked} missing_manifest={missing_manifest_blocked} archive={archive_blocked} bench={bench_ok} no_exec={no_exec}"
         ));
         Some(button_ready && geometry && canceled && imported_ok && dup_folder_blocked
-            && dup_id_blocked && missing_manifest_blocked && archive_blocked && no_exec)
+            && dup_id_blocked && missing_manifest_blocked && archive_blocked && bench_ok && no_exec)
     }
     fn exercise_plugin_visibility(&mut self, root: &Path) -> Option<bool> {
         const SAMPLE: &str = "example.url-inspect";
