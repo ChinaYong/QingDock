@@ -175,7 +175,7 @@ jobs:
             $foregroundViews = 0
             $firstFrame = [IntPtr]::Zero
 
-            foreach ($label in @('a', 'b')) {
+            foreach ($label in @('a')) {
               if ((Get-InputDesktopState) -ne 'active') {
                 Write-Host 'outcome=input_desktop_changed'
                 return
@@ -275,7 +275,221 @@ jobs:
               if ($foreground) { $foregroundViews++ }
             }
 
-            Write-Host "outcome=owned_views_verified separate_windows=$verified foreground_views=$foregroundViews two_tabs=not_exercised"
+            $stage = 'load_uia'
+            Add-Type -AssemblyName UIAutomationTypes, UIAutomationClient
+            [uint32]$explorerPid = 0
+            [void][ExplorerPreflight]::GetWindowThreadProcessId($firstFrame, [ref]$explorerPid)
+            $folderA = $folder
+            $folderB = Join-Path $root "$marker-b"
+            [void][IO.Directory]::CreateDirectory($folderB)
+            [IO.File]::WriteAllText((Join-Path $folderB 'same-name.txt'), 'b')
+
+            function Stop-Probe([string]$reason) {
+              Write-Host "check_failed=$reason"
+              throw [InvalidOperationException]::new($reason)
+            }
+
+            function Assert-OwnedFrame {
+              [uint32]$currentPid = 0
+              [void][ExplorerPreflight]::GetWindowThreadProcessId($firstFrame, [ref]$currentPid)
+              if ($explorerPid -eq 0 -or $currentPid -ne $explorerPid -or
+                  (Get-InputDesktopState) -ne 'active' -or
+                  [ExplorerPreflight]::GetForegroundWindow() -ne $firstFrame -or
+                  -not (Test-NewExplorerFrame $firstFrame $baseline $session)) {
+                Stop-Probe 'owned_foreground_lost'
+              }
+            }
+
+            function Get-OwnedTabs {
+              Assert-OwnedFrame
+              $uiaRoot = [System.Windows.Automation.AutomationElement]::FromHandle($firstFrame)
+              if ($null -eq $uiaRoot -or [IntPtr][long]$uiaRoot.Current.NativeWindowHandle -ne $firstFrame -or
+                  $uiaRoot.Current.ProcessId -ne $explorerPid) { Stop-Probe 'uia_root' }
+              $ae = [System.Windows.Automation.AutomationElement]
+              $typeCondition = [System.Windows.Automation.PropertyCondition]::new(
+                $ae::ControlTypeProperty, [System.Windows.Automation.ControlType]::Tab)
+              $strips = $uiaRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, $typeCondition)
+              if ($strips.Count -ne 1) { Stop-Probe 'tab_strip_missing_or_ambiguous' }
+              $strip = $strips[0]
+              $itemCondition = [System.Windows.Automation.PropertyCondition]::new(
+                $ae::ControlTypeProperty, [System.Windows.Automation.ControlType]::TabItem)
+              $items = @(
+                foreach ($item in $strip.FindAll([System.Windows.Automation.TreeScope]::Children, $itemCondition)) {
+                  $pattern = $null
+                  if ($item.Current.ProcessId -ne $explorerPid -or -not $item.TryGetCurrentPattern(
+                      [System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern)) {
+                    Stop-Probe 'tab_selection_pattern'
+                  }
+                  if (($pattern.Current.SelectionContainer.GetRuntimeId() -join '.') -cne
+                      ($strip.GetRuntimeId() -join '.')) { Stop-Probe 'tab_selection_container' }
+                  [pscustomobject]@{
+                    Id = $item.GetRuntimeId() -join '.'
+                    Selected = $pattern.Current.IsSelected
+                    CanSelect = $item.Current.IsEnabled -and -not $item.Current.IsOffscreen
+                    Pattern = $pattern
+                  }
+                }
+              )
+              if ($items.Count -lt 1 -or $items.Count -gt 2 -or
+                  $items.Id -contains '' -or @($items.Id | Select-Object -Unique).Count -ne $items.Count -or
+                  @($items | Where-Object Selected).Count -gt 1) { Stop-Probe 'tab_identity_ambiguous' }
+              [pscustomobject]@{ Root = $uiaRoot; Items = $items }
+            }
+
+            function Get-OwnedRegistrations {
+              Assert-OwnedFrame
+              $views = $shell.Windows()
+              if ($views.Count -gt 64) { Stop-Probe 'shell_registration_limit' }
+              for ($i = 0; $i -lt [int]$views.Count; $i++) {
+                $entry = $views.Item($i)
+                if ($null -eq $entry -or [IntPtr][long]$entry.HWND -ne $firstFrame) { continue }
+                $identity = [Runtime.InteropServices.Marshal]::GetIUnknownForObject($entry)
+                try { [pscustomobject]@{ Id = $identity; Entry = $entry } }
+                finally { [void][Runtime.InteropServices.Marshal]::Release($identity) }
+              }
+            }
+
+            function Test-ActiveTab($state, [string]$id) {
+              return ($state.Items.Count -eq 2 -and $state.Items.Id -contains $aTab -and
+                      $state.Items.Id -contains $bTab -and
+                      @($state.Items | Where-Object { $_.Selected -and $_.Id -ceq $id }).Count -eq 1)
+            }
+
+            function Assert-OwnedPair {
+              $live = @(Get-OwnedRegistrations)
+              if ($live.Count -ne 2 -or $live.Id -notcontains $aEntry.Id -or
+                  $live.Id -notcontains $bEntry.Id) { Stop-Probe 'tab_registration_pair_changed' }
+            }
+
+            function Get-ExactView($registration, [string]$expected) {
+              Assert-OwnedFrame
+              if ([IntPtr][long]$registration.Entry.HWND -ne $firstFrame -or
+                  -not (Test-OwnedLocation $registration.Entry.LocationURL $expected)) { return $null }
+              $doc = $registration.Entry.Document
+              if ($null -eq $doc -or -not (Test-ExactFixturePath $doc.Folder.Self.Path $expected)) { return $null }
+              [pscustomobject]@{ Document = $doc }
+            }
+
+            $stage = 'baseline_tab'
+            $initial = Get-OwnedTabs
+            $initialEntries = @(Get-OwnedRegistrations)
+            if ($initial.Items.Count -ne 1 -or -not $initial.Items[0].Selected -or
+                $initialEntries.Count -ne 1 -or $null -eq (Get-ExactView $initialEntries[0] $folderA)) {
+              Stop-Probe 'initial_tab_or_registration'
+            }
+            $aTab = $initial.Items[0].Id
+            $aEntry = $initialEntries[0]
+            $buttonCondition = [System.Windows.Automation.PropertyCondition]::new(
+              [System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'AddButton')
+            $buttons = $initial.Root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $buttonCondition)
+            if ($buttons.Count -ne 1) { Stop-Probe 'add_tab_missing_or_ambiguous' }
+            $button = $buttons[0]
+            $invoke = $null
+            if ($button.Current.ProcessId -ne $explorerPid -or
+                $button.Current.ControlType -ne [System.Windows.Automation.ControlType]::Button -or
+                $button.Current.Name -cne 'Add new tab' -or -not $button.Current.IsEnabled -or
+                $button.Current.IsOffscreen -or -not $button.TryGetCurrentPattern(
+                  [System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
+              Stop-Probe 'add_tab_control'
+            }
+            $stage = 'invoke_owned_add_tab'
+            Assert-OwnedFrame
+            $invoke.Invoke()
+
+            $stage = 'bind_new_tab'
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            $bEntry = $null
+            do {
+              $tabs = Get-OwnedTabs
+              $entries = @(Get-OwnedRegistrations)
+              $newTabs = @($tabs.Items | Where-Object { $_.Id -cne $aTab -and $_.Selected })
+              $newEntries = @($entries | Where-Object { $_.Id -ne $aEntry.Id })
+              if ($entries.Count -gt 2 -or $newEntries.Count -gt 1) { Stop-Probe 'new_registration_ambiguous' }
+              if ($tabs.Items.Count -eq 2 -and $tabs.Items.Id -contains $aTab -and
+                  $newTabs.Count -eq 1 -and $entries.Count -eq 2 -and $newEntries.Count -eq 1 -and
+                  $null -ne (Get-ExactView $aEntry $folderA)) {
+                $bTab = $newTabs[0].Id
+                $bEntry = $newEntries[0]
+                break
+              }
+              Start-Sleep -Milliseconds 125
+            } while ($clock.Elapsed.TotalSeconds -lt 6)
+            if ($null -eq $bEntry) { Stop-Probe 'new_tab_or_registration_not_proved' }
+
+            $stage = 'navigate_owned_new_tab'
+            Assert-OwnedPair
+            if (-not (Test-ActiveTab (Get-OwnedTabs) $bTab) -or
+                [IntPtr][long]$bEntry.Entry.HWND -ne $firstFrame) { Stop-Probe 'new_tab_became_stale' }
+            # Only the new registration in this frame navigates. Its initial page is not inspected.
+            $bEntry.Entry.Navigate2($folderB)
+
+            function Wait-ActiveView($registration, [string]$tabId, [string]$expected) {
+              $clock = [Diagnostics.Stopwatch]::StartNew()
+              do {
+                if (Test-ActiveTab (Get-OwnedTabs) $tabId) {
+                  Assert-OwnedPair
+                  $view = Get-ExactView $registration $expected
+                  if ($null -ne $view -and (Test-ActiveTab (Get-OwnedTabs) $tabId)) { return $view }
+                }
+                Start-Sleep -Milliseconds 125
+              } while ($clock.Elapsed.TotalSeconds -lt 6)
+              Stop-Probe 'active_fixture_view_not_proved'
+            }
+
+            function Select-OwnedTab([string]$id) {
+              $state = Get-OwnedTabs
+              $match = @($state.Items | Where-Object { $_.Id -ceq $id -and $_.CanSelect })
+              if ($state.Items.Count -ne 2 -or $state.Items.Id -notcontains $aTab -or
+                  $state.Items.Id -notcontains $bTab -or $match.Count -ne 1) { Stop-Probe 'tab_target_not_unique' }
+              Assert-OwnedFrame
+              $match[0].Pattern.Select()
+            }
+
+            function Check-Selection($registration, [string]$tabId, [string]$expected, [int]$count, [bool]$setItem) {
+              $view = Wait-ActiveView $registration $tabId $expected
+              $expectedFile = Join-Path $expected 'same-name.txt'
+              if ($setItem) {
+                $item = $view.Document.Folder.ParseName('same-name.txt')
+                if ($null -eq $item -or -not (Test-ExactFixturePath $item.Path $expectedFile) -or
+                    -not (Test-ActiveTab (Get-OwnedTabs) $tabId)) { Stop-Probe 'selection_target' }
+                Assert-OwnedFrame
+                # SELECT | DESELECTOTHERS | ENSUREVISIBLE | FOCUSED
+                $view.Document.SelectItem($item, 29)
+              }
+              $view = Wait-ActiveView $registration $tabId $expected
+              $selected = $view.Document.SelectedItems()
+              $actual = [int]$selected.Count
+              $exact = $actual -eq $count -and ($actual -eq 0 -or
+                ($actual -eq 1 -and (Test-ExactFixturePath $selected.Item(0).Path $expectedFile)))
+              $state = Get-OwnedTabs
+              $focusCondition = [System.Windows.Automation.PropertyCondition]::new(
+                [System.Windows.Automation.AutomationElement]::HasKeyboardFocusProperty, $true)
+              $focus = $state.Root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $focusCondition)
+              $fileItemFocus = $focus.Count -eq 1 -and
+                $focus[0].Current.ProcessId -eq $explorerPid -and -not $focus[0].Current.IsOffscreen -and
+                $focus[0].Current.ControlType -eq [System.Windows.Automation.ControlType]::ListItem -and
+                $focus[0].Current.Name -cin @('same-name', 'same-name.txt')
+              Assert-OwnedPair
+              $stillCurrent = (Test-ActiveTab $state $tabId) -and
+                $null -ne (Get-ExactView $registration $expected)
+              Write-Host "stage=$stage count=$actual exact=$exact active_view_stable=$stillCurrent file_item_keyboard_focus=$fileItemFocus"
+              if (-not $exact -or -not $stillCurrent) { Stop-Probe 'selection_or_active_view' }
+            }
+
+            $stage = 'b_select'
+            Check-Selection $bEntry $bTab $folderB 1 $true
+            $stage = 'a_empty'
+            Select-OwnedTab $aTab
+            Check-Selection $aEntry $aTab $folderA 0 $false
+            $stage = 'a_select'
+            Check-Selection $aEntry $aTab $folderA 1 $true
+            $stage = 'b_retained'
+            Select-OwnedTab $bTab
+            Check-Selection $bEntry $bTab $folderB 1 $false
+            $stage = 'a_retained'
+            Select-OwnedTab $aTab
+            Check-Selection $aEntry $aTab $folderA 1 $false
+            Write-Host 'outcome=owned_same_frame_tabs_verified tabs=2 independent_selections=true product_capture=not_exercised'
           }
           catch {
             $chain = @()
