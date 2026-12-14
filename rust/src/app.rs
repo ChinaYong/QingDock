@@ -19,7 +19,7 @@ use crate::{
     plugins::{self, Pins, Registry, Run, Surface},
     selection_panel::{self, LayoutRect, PanelLayoutInput, PanelSnapshot, PanelView},
     app_icons, context, launcher_theme, result_layout::{ResultLayout, Results, TileDirection}, settings_ui, smoke,
-    search::{SearchKey, SearchQuery},
+    search::{SearchKey, SearchQuery, ShuangpinScheme},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -737,6 +737,7 @@ enum RebuildSelection<'a> {
 
 struct HomeLayoutSnapshot {
     search_range: (u32, u32),
+    double_pinyin: ShuangpinScheme,
     selected: Option<Action>,
     selected_visible: bool,
     viewport: Option<(Action, i32)>,
@@ -2672,10 +2673,17 @@ impl App {
         }
         self.grouped_arrow_navigation = false;
         self.suppress_context_keyup = None;
+        let returning_to_refiltered_home = self.view != View::Home && v == View::Home
+            && self.settings_home_layout.as_ref().is_some_and(|snapshot| {
+                snapshot.double_pinyin != self.settings.double_pinyin
+            });
         self.remember();
         self.view = v;
         self.render();
         self.focus();
+        if returning_to_refiltered_home {
+            self.restore_settings_home();
+        }
     }
     fn sync_host_chrome(&self, view: View) {
         if view == View::Pick { return; }
@@ -4258,12 +4266,12 @@ impl App {
     }
 
     fn graphical_settings(&mut self) -> Res<()> {
+        if self.view == View::Home {
+            self.settings_home_layout = self.home_layout_snapshot();
+        } else if self.settings_panel.is_none() {
+            self.settings_home_layout = None;
+        }
         if self.settings_panel.is_none() {
-            self.settings_home_layout = if self.view == View::Home {
-                self.home_layout_snapshot()
-            } else {
-                None
-            };
             let panel = settings_ui::Panel::open(
                 self.h,
                 &self.settings,
@@ -4368,6 +4376,7 @@ impl App {
         let top = self.results.first_visible();
         Some(HomeLayoutSnapshot {
             search_range: self.search_selection(),
+            double_pinyin: self.settings.double_pinyin,
             selected: selected
                 .and_then(|row| self.items.get(row))
                 .map(|(_, action)| action.clone()),
@@ -4406,6 +4415,14 @@ impl App {
         snapshot.selected.is_some() && row.is_none()
     }
 
+    fn restore_settings_home(&mut self) {
+        if let Some(snapshot) = self.settings_home_layout.take() {
+            if self.restore_home_layout(snapshot) {
+                self.status("原选中项已不在结果中，请重新选择。");
+            }
+        }
+    }
+
     fn apply_graphical_settings(&mut self, edit: settings_ui::SettingsDraft) -> Res<()> {
         self.ensure_config_revision()?;
         let draft = SettingsArea::Host.merge(&self.settings, &edit.settings);
@@ -4423,17 +4440,17 @@ impl App {
         })?;
         self.config_revision = Some(ConfigRevision::File(data));
         let refresh_apps = self.settings.local_launch != draft.local_launch;
-        let layout_snapshot = (self.settings.result_layout != draft.result_layout)
-            .then(|| self.home_layout_snapshot())
-            .flatten();
-        self.settings_home_layout = None;
+        let home_snapshot = self.settings_home_layout.take()
+            .filter(|snapshot| snapshot.double_pinyin != draft.double_pinyin)
+            .or_else(|| (self.settings.result_layout != draft.result_layout)
+                .then(|| self.home_layout_snapshot()).flatten());
         self.settings = draft;
         self.finish_side_test(SIDE_TEST_CANCELED);
         self.side_test_notice = None;
         self.settings_panel = None;
         self.switch(View::Home);
         self.refresh_configuration(false, refresh_apps);
-        let removed = layout_snapshot.is_some_and(|snapshot| self.restore_home_layout(snapshot));
+        let removed = home_snapshot.is_some_and(|snapshot| self.restore_home_layout(snapshot));
         self.status(if removed {
             "配置已保存。原选中项已不在结果中，请重新选择。"
         } else {
@@ -4529,11 +4546,7 @@ impl App {
                     self.side_test_notice = None;
                     self.settings_panel = None;
                     self.switch(View::Home);
-                    if let Some(snapshot) = self.settings_home_layout.take() {
-                        if self.restore_home_layout(snapshot) {
-                            self.status("原选中项已不在结果中，请重新选择。");
-                        }
-                    }
+                    self.restore_settings_home();
                 }
                 settings_ui::Outcome::OpenPlugins => self.switch(View::Plugins),
                 settings_ui::Outcome::Save(edit) => {
@@ -8346,6 +8359,7 @@ impl App {
             self.settings.ui_theme = ThemeChoice::Dark;
             self.settings.double_pinyin = crate::search::ShuangpinScheme::Off;
             self.graphical_settings().ok()?;
+            let host_draft = self.settings_panel.as_ref()?.stage_host_language_fixture("ja");
             let category = self.settings_panel.as_ref()?.select_appearance_category_fixture();
             pump(self);
             let panel_hwnd = self.settings_panel.as_ref()?.hwnd();
@@ -8362,6 +8376,7 @@ impl App {
             let panel_state = |app: &Self, theme, dropped, error: &str| {
                 app.view == View::Settings && app.settings_panel.as_ref().is_some_and(|panel| {
                     panel.hwnd() == panel_hwnd && panel.appearance_theme_fixture(theme, dropped, error)
+                        && panel.host_language_draft_is("ja")
                 })
             };
             let disk_is = |app: &Self, expected: &str| {
@@ -8369,7 +8384,7 @@ impl App {
             };
             key(self, VK_F4);
             key(self, VK_DOWN);
-            let highlighted = category && panel_state(self, ThemeChoice::Light, true, "")
+            let highlighted = host_draft && category && panel_state(self, ThemeChoice::Light, true, "")
                 && self.settings.ui_theme == ThemeChoice::Dark && disk_is(self, initial);
             key(self, VK_ESCAPE);
             let canceled = panel_state(self, ThemeChoice::Dark, false, "")
@@ -8654,7 +8669,8 @@ impl App {
                         && spans == 1 && full_title && stable && screenshot;
                 }
             }
-            Some(hit_paint && self.result_reflow_opens.as_ref()?.is_empty())
+            let double_pinyin = self.exercise_live_double_pinyin(&root)?;
+            Some(hit_paint && double_pinyin && self.result_reflow_opens.as_ref()?.is_empty())
         })();
         if let Some(icons) = previous_icons {
             self.icons = icons;
@@ -8681,6 +8697,131 @@ impl App {
         resize(self, window.right - window.left);
         let _ = std::fs::remove_dir_all(root);
         observed.unwrap_or(false)
+    }
+
+    fn exercise_live_double_pinyin(&mut self, root: &Path) -> Option<bool> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F4;
+        use ShuangpinScheme::{Off, Xiaohe};
+
+        const QUERY: &str = "bw jk";
+        const RANGE: (u32, u32) = (1, 4);
+        const HOST_DRAFT: &str = "ja";
+        let initial = "{ \"DoublePinyin\" : \"Off\", \"UnrelatedFixture\" : [1, 2] }\n";
+        let saved = initial.replace("\"Off\"", "\"Xiaohe\"");
+        std::fs::write(&self.config, initial).ok()?;
+        self.config_revision = Some(ConfigRevision::File(initial.into()));
+        self.settings.double_pinyin = Off;
+        self.settings.result_layout = ResultLayout::List;
+        let beijing = root.join("double-pinyin-beijing.lnk");
+        let fallback = root.join("double-pinyin-literal.lnk");
+        self.apps = vec![
+            IndexedApp { label: "北京".into(), search: SearchKey::new("北京"), path: beijing.clone() },
+            IndexedApp { label: "字面匹配".into(), search: SearchKey::new("fixture bw jk"), path: fallback.clone() },
+        ];
+        let wake = |app: &mut Self| app.dispatch_native_message(&MSG {
+            hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+        });
+        let key = |app: &mut Self, vk: u16| app.dispatch_native_message(&MSG {
+            hwnd: unsafe { GetFocus() }, message: WM_KEYDOWN, wParam: vk as usize, lParam: 1,
+            ..unsafe { std::mem::zeroed() }
+        });
+        let path_at = |app: &Self, row: usize, path: &Path| {
+            matches!(app.items.get(row), Some((_, Action::App(found))) if found == path)
+        };
+        let selected = |app: &Self, path: &Path| path_at(app, app.selected_row() as usize, path);
+        let disk_is = |app: &Self, expected: &str| {
+            std::fs::read_to_string(&app.config).is_ok_and(|data| data == expected)
+        };
+        let home = |app: &Self| app.view == View::Home && get(app.search) == QUERY
+            && app.search_selection() == RANGE && unsafe { GetFocus() == app.search };
+        let scheme_open = |app: &mut Self| {
+            let category = app.settings_panel.as_ref()?.select_appearance_category_fixture();
+            wake(app);
+            app.settings_panel.as_ref()?.focus_double_pinyin_fixture().filter(|_| category)
+        };
+
+        self.render();
+        self.focus();
+        set(self.search, QUERY);
+        wake(self);
+        send(self.search, EM_SETSEL, RANGE.0 as usize, RANGE.1 as isize);
+        let initial_home = home(self) && self.items.len() == 1 && selected(self, &fallback);
+        let history = self.app_history.json().ok()?;
+        let next = self.next;
+        self.graphical_settings().ok()?;
+        let staged = self.settings_panel.as_ref()?.stage_host_language_fixture(HOST_DRAFT);
+        scheme_open(self)?;
+        let panel_hwnd = self.settings_panel.as_ref()?.hwnd();
+        let panel = |app: &Self, shown, accepted, dropped, error| {
+            app.view == View::Settings && app.settings.double_pinyin == accepted
+                && app.settings_panel.as_ref().is_some_and(|panel| {
+                    panel.hwnd() == panel_hwnd && panel.host_language_draft_is(HOST_DRAFT)
+                        && panel.double_pinyin_fixture(shown, accepted, dropped, error)
+                })
+        };
+        let change = |app: &mut Self, arrow| {
+            key(app, VK_F4);
+            key(app, arrow);
+            key(app, VK_RETURN);
+        };
+        key(self, VK_F4);
+        key(self, VK_DOWN);
+        let highlighted = staged && panel(self, Xiaohe, Off, true, "") && disk_is(self, initial);
+        key(self, VK_ESCAPE);
+        let canceled = panel(self, Off, Off, false, "") && disk_is(self, initial);
+        change(self, VK_DOWN);
+        let accepted = panel(self, Xiaohe, Xiaohe, false, "") && disk_is(self, &saved);
+
+        let external = format!(" {saved}");
+        std::fs::write(&self.config, &external).ok()?;
+        key(self, VK_F4);
+        key(self, VK_RETURN);
+        let same = panel(self, Xiaohe, Xiaohe, false, "") && disk_is(self, &external);
+        change(self, VK_UP);
+        let conflict = panel(self, Xiaohe, Xiaohe, false, SETTINGS_FILE_CONFLICT)
+            && disk_is(self, &external);
+        std::fs::write(&self.config, &saved).ok()?;
+        key(self, VK_ESCAPE);
+        // The newly eligible Beijing row ranks above the literal fallback.
+        // Closing settings must not move selection from the old exact target.
+        let retained = home(self) && self.items.len() == 2 && path_at(self, 0, &beijing)
+            && selected(self, &fallback) && disk_is(self, &saved)
+            && self.settings.double_pinyin == Xiaohe && self.settings_panel.is_none();
+        if !retained {
+            Self::record_smoke(format_args!(
+                "live double pinyin: initial_home={initial_home} highlighted={highlighted} canceled={canceled} accepted={accepted} same={same} conflict={conflict} retained={retained}"
+            ));
+            return Some(false);
+        }
+        key(self, VK_UP);
+        let beijing_selected = selected(self, &beijing) && home(self);
+        if beijing_selected {
+            key(self, VK_RETURN);
+        }
+        let exact_dispatch = std::mem::take(self.result_reflow_opens.as_mut()?)
+            == [(beijing.clone(), false)];
+        self.graphical_settings().ok()?;
+        scheme_open(self)?;
+        change(self, VK_UP);
+        let off_accepted = self.view == View::Settings && self.settings.double_pinyin == Off
+            && self.settings_panel.as_ref()?.double_pinyin_fixture(Off, Off, false, "")
+            && disk_is(self, initial);
+        // The header path parks the host draft. It must also re-filter and
+        // clear the vanished selection before another Enter can be handled.
+        send(self.nav[0], BM_CLICK, 0, 0);
+        wake(self);
+        let invalidated = home(self) && self.items.len() == 1 && path_at(self, 0, &fallback)
+            && self.selected_row() == -1 && get(self.status).contains("原选中项已不在结果中");
+        if self.view == View::Home && unsafe { GetFocus() == self.search } {
+            key(self, VK_RETURN);
+        }
+        let quiet = self.result_reflow_opens.as_ref()?.is_empty() && self.busy.is_none()
+            && self.next == next && self.app_history.json().ok()? == history;
+        Self::record_smoke(format_args!(
+            "live double pinyin: initial_home={initial_home} highlighted={highlighted} canceled={canceled} accepted={accepted} same={same} conflict={conflict} retained={retained} beijing_selected={beijing_selected} exact_dispatch={exact_dispatch} off_accepted={off_accepted} invalidated={invalidated} quiet={quiet}"
+        ));
+        Some(initial_home && highlighted && canceled && accepted && same && conflict && retained
+            && beijing_selected && exact_dispatch && off_accepted && invalidated && quiet)
     }
 
     fn exercise_home_search_clear(&mut self) -> bool {
@@ -9776,14 +9917,16 @@ impl App {
         use launcher_theme::ThemeChoice;
         if !self.test { return None; }
         let original_theme = self.settings.ui_theme;
+        let original_pinyin = self.settings.double_pinyin;
         let (theme, arrow) = match original_theme {
             ThemeChoice::Dark => (ThemeChoice::Light, VK_DOWN),
             ThemeChoice::Light => (ThemeChoice::Dark, VK_UP),
             ThemeChoice::System => (ThemeChoice::Light, VK_UP),
         };
+        let pinyin = serde_json::to_string(&original_pinyin).ok()?;
         let config = |theme| {
             let theme = serde_json::to_string(&theme).ok()?;
-            Some(format!("{{ \"UiTheme\": {theme}, \"Presets\": [], \"Shortcuts\": [], \"UnknownFixture\": true }}\n"))
+            Some(format!("{{ \"UiTheme\": {theme}, \"DoublePinyin\": {pinyin}, \"Presets\": [], \"Shortcuts\": [], \"UnknownFixture\": true }}\n"))
         };
         let initial = config(original_theme)?;
         let expected = config(theme)?;
@@ -9799,8 +9942,10 @@ impl App {
         self.config = previous_config;
         self.config_revision = previous_revision;
         self.settings.ui_theme = original_theme;
+        self.settings.double_pinyin = original_pinyin;
         if let Some(panel) = &mut self.settings_panel {
             panel.set_appearance(AppearanceChange::Theme(original_theme));
+            panel.set_appearance(AppearanceChange::DoublePinyin(original_pinyin));
         }
         self.refresh_theme();
         let _ = std::fs::remove_dir_all(root);
@@ -9888,7 +10033,7 @@ impl App {
             if !returned(self, area, "escape") { return Some(false); }
         }
         // Both plugin editors are parked. Use the normal catalog back and
-        // host entry controls, then confirm an actual native theme drop-down.
+        // host entry controls, then confirm the native appearance controls.
         let parked = self.plugin_settings_drafts.iter().all(Option::is_some);
         let catalog_revision = self.catalog_revision;
         send(self.nav[0], BM_CLICK, 0, 0);
@@ -9900,13 +10045,32 @@ impl App {
             key(self, VK_RETURN);
         }
         let theme_committed = host && self.view == View::Settings && self.settings.ui_theme == theme;
-        let unchanged_catalog = self.catalog_revision == catalog_revision;
         let appearance_only = std::fs::read_to_string(&self.config).is_ok_and(|raw| raw == expected_config);
+        let (pinyin, arrow, presses) = match self.settings.double_pinyin {
+            ShuangpinScheme::Off => (ShuangpinScheme::Xiaohe, VK_DOWN, 1),
+            ShuangpinScheme::Xiaohe => (ShuangpinScheme::Off, VK_UP, 1),
+            ShuangpinScheme::Microsoft => (ShuangpinScheme::Off, VK_UP, 2),
+            ShuangpinScheme::Ziranma => (ShuangpinScheme::Off, VK_UP, 3),
+        };
+        let expected = AppearanceChange::DoublePinyin(pinyin).update_json(expected_config).ok()?;
+        let pinyin_control = host && self.settings_panel.as_ref()?.focus_double_pinyin_fixture().is_some();
+        if pinyin_control {
+            key(self, VK_F4);
+            for _ in 0..presses {
+                key(self, arrow);
+            }
+            key(self, VK_RETURN);
+        }
+        let pinyin_committed = pinyin_control && self.view == View::Settings
+            && self.settings.double_pinyin == pinyin
+            && self.settings_panel.as_ref()?.double_pinyin_fixture(pinyin, pinyin, false, "")
+            && std::fs::read_to_string(&self.config).is_ok_and(|raw| raw == expected);
+        let unchanged_catalog = self.catalog_revision == catalog_revision;
         let open_catalog = self.settings_panel.as_ref()?.open_plugins_fixture();
         wake(self);
         let catalog_return = open_catalog && self.view == View::Plugins;
         Self::record_smoke(format_args!(
-            "parked plugin appearance: parked={parked} committed={theme_committed} appearance_only={appearance_only} unchanged_catalog={unchanged_catalog} catalog_return={catalog_return}"
+            "parked plugin appearance: parked={parked} committed={theme_committed} appearance_only={appearance_only} pinyin_committed={pinyin_committed} unchanged_catalog={unchanged_catalog} catalog_return={catalog_return}"
         ));
         if !catalog_return { return Some(false); }
         let mut drafts_kept = true;
@@ -9935,7 +10099,7 @@ impl App {
         Self::record_smoke(format_args!(
             "builtin settings: scoped=true keyboard=true exact_return=true drafts_kept={drafts_kept} canceled={canceled} no_execution={no_execution}"
         ));
-        Some(parked && theme_committed && appearance_only && unchanged_catalog
+        Some(parked && theme_committed && appearance_only && pinyin_committed && unchanged_catalog
             && drafts_kept && canceled && no_execution)
     }
 

@@ -63,6 +63,7 @@ const MATCH_SAMPLE: u16 = 112;
 const OPEN_PLUGINS: u16 = 113;
 const LIVE_THEME: u16 = 240;
 const LIVE_LAYOUT: u16 = 241;
+const LIVE_DOUBLE_PINYIN: u16 = 242;
 const MATCH_SAMPLE_LIMIT: usize = 512;
 const MATCH_EXTRA_HEIGHT: i32 = 112;
 const CHECK_SUBCLASS: usize = 1;
@@ -143,7 +144,7 @@ impl Mode {
                 "主页：关键字加文字。也可直接匹配正则或网址。"
             }
             Self::Providers => "密钥保存在当前 Windows 用户的凭据管理器。接口地址变更后请重新填写密钥。",
-            Self::Appearance => "全拼和首字母始终可用。保存后无须手动重载。",
+            Self::Appearance => "选择后立即保存。双拼仅用于应用名搜索，不影响 Windows 输入法。",
             Self::LocalLaunch => "把程序、文件或文件夹加入搜索，保存后生效。",
         }
     }
@@ -499,7 +500,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
         _ => {}
     }
     let event = match m {
-        WM_COMMAND if matches!(w as u16, LIVE_THEME | LIVE_LAYOUT)
+        WM_COMMAND if matches!(w as u16, LIVE_THEME | LIVE_LAYOUT | LIVE_DOUBLE_PINYIN)
             && (l == 0 || GetDlgItem(h, i32::from(w as u16)) != l as HWND) => return 0,
         WM_COMMAND => Event::Command(w as u16, (w >> 16) as u16),
         WM_CLOSE => Event::Close,
@@ -1396,9 +1397,6 @@ impl Editor {
 
     fn capture(&mut self) -> Res<()> {
         match (self.mode, self.index) {
-            (Mode::Appearance, _) => {
-                self.general.double_pinyin = current_choice(self.appearance[2], &SHUANGPIN_CHOICES)?;
-            }
             (Mode::General, _) => {
                 let launcher = self.one(0);
                 let selection = self.one(1);
@@ -2068,7 +2066,7 @@ pub struct Panel {
     editor: Editor,
     last_focus: Cell<HWND>,
     revealed_focus: HWND,
-    appearance_drop: [Option<bool>; 2],
+    appearance_drop: [Option<bool>; 3],
 }
 
 pub enum Outcome {
@@ -2091,7 +2089,7 @@ impl Panel {
         let mut panel = Self {
             last_focus: Cell::new(editor.category()),
             revealed_focus: null_mut(),
-            appearance_drop: [None; 2],
+            appearance_drop: [None; 3],
             editor,
         };
         let mut bounds: RECT = unsafe { std::mem::zeroed() };
@@ -2440,7 +2438,6 @@ impl Panel {
         if editor.mode != Mode::Appearance || unsafe { IsWindowVisible(theme) } == 0 {
             return None;
         }
-        select_choice(editor.appearance[2], &SHUANGPIN_CHOICES, &ShuangpinScheme::Xiaohe);
         unsafe { SetFocus(theme); }
         (unsafe { GetFocus() } == theme).then_some(theme)
     }
@@ -2453,9 +2450,46 @@ impl Panel {
         editor.mode == Mode::Appearance
             && current_choice(control, &THEME_CHOICES).ok() == Some(theme)
             && (msg(control, CB_GETDROPPEDSTATE, 0, 0) != 0) == dropped
-            && current_choice(editor.appearance[2], &SHUANGPIN_CHOICES).ok() == Some(ShuangpinScheme::Xiaohe)
+            && current_choice(editor.appearance[2], &SHUANGPIN_CHOICES).ok() == Some(editor.general.double_pinyin)
             && (dropped || unsafe { GetFocus() } == control)
             && get(editor.err) == error
+    }
+
+    pub(crate) fn focus_double_pinyin_fixture(&self) -> Option<HWND> {
+        let control = self.editor.appearance[2];
+        if self.editor.mode != Mode::Appearance || unsafe { IsWindowVisible(control) } == 0 {
+            return None;
+        }
+        unsafe { SetFocus(control); }
+        (unsafe { GetFocus() } == control).then_some(control)
+    }
+
+    pub(crate) fn double_pinyin_fixture(
+        &self, shown: ShuangpinScheme, accepted: ShuangpinScheme, dropped: bool, error: &str,
+    ) -> bool {
+        let editor = &self.editor;
+        let control = editor.appearance[2];
+        editor.mode == Mode::Appearance
+            && current_choice(control, &SHUANGPIN_CHOICES).ok() == Some(shown)
+            && editor.general.double_pinyin == accepted
+            && (msg(control, CB_GETDROPPEDSTATE, 0, 0) != 0) == dropped
+            && (dropped || unsafe { GetFocus() } == control)
+            && get(editor.err) == error
+    }
+
+    pub(crate) fn stage_host_language_fixture(&self, value: &str) -> bool {
+        let editor = &self.editor;
+        if editor.area != SettingsArea::Host || editor.mode != Mode::General
+            || unsafe { IsWindowVisible(editor.texts[5]) } == 0
+        {
+            return false;
+        }
+        put(editor.texts[5], value);
+        get(editor.texts[5]) == value
+    }
+
+    pub(crate) fn host_language_draft_is(&self, value: &str) -> bool {
+        self.editor.general.target_language == value
     }
 
     pub(crate) fn stage_config_save_fixture(&self) {
@@ -2481,6 +2515,9 @@ impl Panel {
             AppearanceChange::Layout(layout) => {
                 select_choice(self.editor.appearance[1], &LAYOUT_CHOICES, &layout);
             }
+            AppearanceChange::DoublePinyin(scheme) => {
+                select_choice(self.editor.appearance[2], &SHUANGPIN_CHOICES, &scheme);
+            }
         }
     }
 
@@ -2495,10 +2532,11 @@ impl Panel {
             CBN_CLOSEUP => match state.take() {
                 Some(true) => true,
                 Some(false) => {
-                    if id == LIVE_THEME {
-                        select_choice(control, &THEME_CHOICES, &self.editor.general.ui_theme);
-                    } else {
-                        select_choice(control, &LAYOUT_CHOICES, &self.editor.general.result_layout);
+                    match id {
+                        LIVE_THEME => select_choice(control, &THEME_CHOICES, &self.editor.general.ui_theme),
+                        LIVE_LAYOUT => select_choice(control, &LAYOUT_CHOICES, &self.editor.general.result_layout),
+                        LIVE_DOUBLE_PINYIN => select_choice(control, &SHUANGPIN_CHOICES, &self.editor.general.double_pinyin),
+                        _ => unreachable!(),
                     }
                     false
                 }
@@ -2508,10 +2546,11 @@ impl Panel {
             _ => false,
         };
         if !apply || self.editor.mode != Mode::Appearance { return None; }
-        if id == LIVE_THEME {
-            current_choice(control, &THEME_CHOICES).ok().map(AppearanceChange::Theme)
-        } else {
-            current_choice(control, &LAYOUT_CHOICES).ok().map(AppearanceChange::Layout)
+        match id {
+            LIVE_THEME => current_choice(control, &THEME_CHOICES).ok().map(AppearanceChange::Theme),
+            LIVE_LAYOUT => current_choice(control, &LAYOUT_CHOICES).ok().map(AppearanceChange::Layout),
+            LIVE_DOUBLE_PINYIN => current_choice(control, &SHUANGPIN_CHOICES).ok().map(AppearanceChange::DoublePinyin),
+            _ => None,
         }
     }
 
@@ -2520,7 +2559,7 @@ impl Panel {
         while !self.editor.done {
             let event = EVENTS.with(|v| v.borrow_mut().get_mut(&owner).and_then(VecDeque::pop_front));
             let Some(event) = event else { break; };
-            if let Event::Command(id @ (LIVE_THEME | LIVE_LAYOUT), code) = event {
+            if let Event::Command(id @ (LIVE_THEME | LIVE_LAYOUT | LIVE_DOUBLE_PINYIN), code) = event {
                 if self.editor.area == SettingsArea::Host {
                     if let Some(change) = self.appearance_notification(id, code) {
                         return Some(Outcome::Appearance(change));
@@ -2757,7 +2796,12 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
     }
     msg(ui.appearance[0], CB_SETCURSEL, 1, 0);
     msg(ui.appearance[1], CB_SETCURSEL, 0, 0);
-    msg(ui.appearance[2], CB_SETCURSEL, 2, 0);
+    let unsaved_scheme = if current.double_pinyin == ShuangpinScheme::Microsoft {
+        ShuangpinScheme::Off
+    } else {
+        ShuangpinScheme::Microsoft
+    };
+    select_choice(ui.appearance[2], &SHUANGPIN_CHOICES, &unsaved_scheme);
     if ui.event(Event::Command(SAVE, 0)).is_err() {
         return false;
     }
@@ -2767,7 +2811,7 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
         .is_some_and(|settings| {
             settings.ui_theme == current.ui_theme
                 && settings.result_layout == current.result_layout
-                && settings.double_pinyin == ShuangpinScheme::Microsoft
+                && settings.double_pinyin == current.double_pinyin
         });
     let saved = matches!(panel.take_outcome(), Some(Outcome::Save(_)));
     panel.set_bounds(0, 0, 760 * dpi / 96, 420 * dpi / 96);

@@ -128,8 +128,9 @@ impl SettingsArea {
     pub(crate) fn merge(self, current: &Settings, draft: &Settings) -> Settings {
         if self == Self::Host {
             let mut next = draft.clone();
-            // The Super Panel's own menu saves this independently of the host editor.
+            // These preferences are saved independently of the host draft.
             next.panel_grid = current.panel_grid;
+            next.double_pinyin = current.double_pinyin;
             next.providers.clone_from(&current.providers);
             next.presets.clone_from(&current.presets);
             next.shortcuts.clone_from(&current.shortcuts);
@@ -154,6 +155,7 @@ fn settings_areas_keep_sibling_and_host_fields() {
     let current = Settings::default();
     let mut draft = current.clone();
     draft.target_language = "host-draft".into();
+    draft.double_pinyin = crate::search::ShuangpinScheme::Off;
     draft.providers[0].model = "fixture-model".into();
     draft.presets[0].name = "fixture-preset".into();
     draft.shortcuts.clear();
@@ -161,6 +163,7 @@ fn settings_areas_keep_sibling_and_host_fields() {
     let anywhere = SettingsArea::Anywhere.merge(&current, &draft);
     let shortcuts = SettingsArea::Shortcuts.merge(&current, &draft);
     assert_eq!(host.target_language, draft.target_language);
+    assert_eq!(host.double_pinyin, current.double_pinyin);
     assert_eq!(host.providers[0].model, current.providers[0].model);
     assert_eq!(host.presets[0].name, current.presets[0].name);
     assert_eq!(host.shortcuts.len(), current.shortcuts.len());
@@ -178,6 +181,7 @@ fn settings_areas_keep_sibling_and_host_fields() {
 pub(crate) enum AppearanceChange {
     Theme(crate::launcher_theme::ThemeChoice),
     Layout(crate::result_layout::ResultLayout),
+    DoublePinyin(crate::search::ShuangpinScheme),
 }
 
 impl AppearanceChange {
@@ -185,6 +189,7 @@ impl AppearanceChange {
         match self {
             Self::Theme(_) => Self::Theme(settings.ui_theme),
             Self::Layout(_) => Self::Layout(settings.result_layout),
+            Self::DoublePinyin(_) => Self::DoublePinyin(settings.double_pinyin),
         }
     }
 
@@ -192,6 +197,7 @@ impl AppearanceChange {
         match self {
             Self::Theme(value) => value != settings.ui_theme,
             Self::Layout(value) => value != settings.result_layout,
+            Self::DoublePinyin(value) => value != settings.double_pinyin,
         }
     }
 
@@ -199,6 +205,7 @@ impl AppearanceChange {
         match self {
             Self::Theme(value) => settings.ui_theme = value,
             Self::Layout(value) => settings.result_layout = value,
+            Self::DoublePinyin(value) => settings.double_pinyin = value,
         }
     }
 
@@ -206,6 +213,7 @@ impl AppearanceChange {
         let (key, value) = match self {
             Self::Theme(value) => ("UiTheme", serde_json::to_string(&value)),
             Self::Layout(value) => ("ResultLayout", serde_json::to_string(&value)),
+            Self::DoublePinyin(value) => ("DoublePinyin", serde_json::to_string(&value)),
         };
         patch_config_field(raw, key, &value.map_err(|e| e.to_string())?)
     }
@@ -251,6 +259,16 @@ fn appearance_patch_preserves_unrelated_bytes() {
         "{\"ResultLayout\":\"Grouped\"}"
     );
     assert!(AppearanceChange::Layout(ResultLayout::List).update_json("[]").is_err());
+
+    use crate::search::ShuangpinScheme::{Off, Xiaohe};
+    let raw = "\u{feff}{ \"Earlier\": \"Off\", \"DoublePinyin\" : \"Off\", \"Extra\": [1, 2] }\n";
+    let patched = AppearanceChange::DoublePinyin(Xiaohe).update_json(raw).unwrap();
+    assert_eq!(patched, raw.replace("\"DoublePinyin\" : \"Off\"", "\"DoublePinyin\" : \"Xiaohe\""));
+    assert_eq!(AppearanceChange::DoublePinyin(Off).update_json(&patched).unwrap(), raw);
+    let legacy = "{ \"Extra\": [1, 2] }\n";
+    assert_eq!(Settings::parse(legacy).unwrap().double_pinyin, Xiaohe);
+    let patched = AppearanceChange::DoublePinyin(Off).update_json(legacy).unwrap();
+    assert_eq!(Settings::parse(&patched).unwrap().double_pinyin, Off);
 }
 
 #[cfg(test)]
