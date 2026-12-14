@@ -1,0 +1,33 @@
+name: Explorer Arm64 product capture
+
+'on':
+  push:
+    branches:
+      - test/v03-explorer-product-capture-arm
+    paths:
+      - .github/workflows/explorer-product-capture-arm.yml
+      - rust/src/explorer_acceptance.rs
+      - tools/Test-ExplorerProductCaptureArm.ps1
+
+permissions:
+  contents: read
+
+jobs:
+  explorer-product-capture:
+    if: >-
+      github.repository == 'ChinaYong/QingDock' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/test/v03-explorer-product-capture-arm' &&
+      !github.event.deleted
+    runs-on: windows-11-arm
+    timeout-minutes: 8
+    env:
+      POWERSHELL_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify product capture in owned Explorer tabs
+        shell: pwsh -NoLogo -NoProfile -STA -File {0}
+        run: ./tools/Test-ExplorerProductCaptureArm.ps1

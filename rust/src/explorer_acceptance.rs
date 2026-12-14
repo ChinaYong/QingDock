@@ -156,3 +156,87 @@ fn foreground_explorer_owned_fixture() {
         println!("Checked: {step}");
     }
 }
+
+// The hosted driver creates and owns the two tabs. Rust independently checks
+// the exact foreground HWND, active Shell view, folder, and native focus.
+#[test]
+#[ignore = "requires the owned same-frame Explorer fixture on hosted Windows ARM64"]
+fn hosted_same_frame_capture() {
+    use std::{os::windows::fs::MetadataExt, path::Prefix};
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, FILE_ATTRIBUTE_REPARSE_POINT};
+
+    assert!(
+        cfg!(target_arch = "aarch64")
+            && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+            && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted")
+            && std::env::var("RUNNER_ARCH").as_deref() == Ok("ARM64")
+            && std::env::var("QINGDOCK_HOSTED_EXPLORER_CAPTURE").as_deref() == Ok("1"),
+        "requires explicit opt-in on the GitHub-hosted Windows ARM64 fixture",
+    );
+    let arg = |key| std::env::var(key).unwrap_or_else(|_| panic!("missing fixture field {key}"));
+    let phase = arg("QINGDOCK_EXPLORER_PHASE");
+    assert!(matches!(phase.as_str(), "locate" | "outside" | "selected" | "empty"), "fixture phase");
+    let tab = arg("QINGDOCK_EXPLORER_TAB");
+    assert!(matches!(tab.as_str(), "a" | "b"), "fixture tab");
+    let marker = arg("QINGDOCK_EXPLORER_MARKER");
+    assert!(marker.strip_prefix("qd-").is_some_and(|id| id.len() == 32
+        && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))), "fixture marker");
+    let root = arg("QINGDOCK_EXPLORER_HWND").parse::<usize>().ok()
+        .filter(|&hwnd| hwnd != 0).expect("fixture frame") as HWND;
+    let explorer_pid = arg("QINGDOCK_EXPLORER_PID").parse::<u32>().ok()
+        .filter(|&pid| pid != 0).expect("fixture process");
+    let owned_focus = || view_focus(root).filter(|focus| focus.process == explorer_pid);
+    assert!(is_file_explorer(root) && owned_focus().is_some(), "fixture foreground");
+
+    let temp = PathBuf::from(arg("RUNNER_TEMP"));
+    let mut components = temp.components();
+    let Some(Component::Prefix(prefix)) = components.next() else { panic!("fixture temp drive") };
+    let Prefix::Disk(drive) = prefix.kind() else { panic!("fixture temp drive") };
+    assert!(temp.is_absolute() && components.all(|part| matches!(part, Component::RootDir | Component::Normal(_))),
+        "fixture temp path");
+    let drive_root = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
+    const DRIVE_FIXED: u32 = 3;
+    assert_eq!(unsafe { GetDriveTypeW(drive_root.as_ptr()) }, DRIVE_FIXED, "fixture temp drive");
+    let fixture = temp.join(&marker);
+    let folder = fixture.join(format!("{marker}-{tab}"));
+    let file = folder.join("same-name.txt");
+    for (path, directory) in [(&temp, true), (&fixture, true), (&folder, true), (&file, false)] {
+        let meta = fs::symlink_metadata(path).expect("fixture metadata");
+        assert!(meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            && if directory { meta.is_dir() } else { meta.is_file() }, "fixture path type");
+    }
+    // canonicalize returns a verbatim path on Windows; the Shell reports a
+    // normal filesystem path. Reject redirection and compare the exact spelling.
+    let canonical = fs::canonicalize(&folder).expect("fixture canonical folder");
+    assert!(canonical.to_str().and_then(|path| path.strip_prefix(r"\\?\")).is_some_and(|path| Some(path) == folder.to_str()),
+        "fixture folder differs from its canonical local path");
+
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok().expect("fixture STA");
+    let _apartment = Apartment;
+    let focus = owned_focus().expect("fixture focus changed before capture");
+    let view = owned_view(root, focus, &folder).expect("exact active fixture view not verified");
+    let in_view = owns_focus(view, focus);
+    if phase == "locate" {
+        // Driver consumes this handle privately to scope UI Automation.
+        println!("\nowned_view_hwnd={} focus_in_view={in_view}", view as usize);
+        return;
+    }
+    println!("\ncapture_probe phase={phase} focus_in_view={in_view}");
+    assert_eq!(in_view, phase != "outside", "fixture focus condition not established");
+
+    let captured = capture(root, focus.hwnd as usize);
+    let (kind, exact) = match (&captured, phase.as_str()) {
+        (ExplorerFiles::Files { input, kinds }, phase) => ("files", phase == "selected"
+            && input.as_files().is_some_and(|paths| paths.len() == 1 && paths[0] == file)
+            && kinds.as_slice() == [ShellItemKind::File]),
+        (ExplorerFiles::NoFiles, phase) => ("empty", phase == "empty"),
+        (ExplorerFiles::TextFocus(hwnd), phase) => ("text_route", phase == "outside" && *hwnd == focus.hwnd as usize),
+        (ExplorerFiles::Unavailable, _) => ("unavailable", false),
+        (ExplorerFiles::NotExplorer, _) => ("not_explorer", false),
+    };
+    let stable = owned_view(root, focus, &folder) == Some(view);
+    assert!(stable, "fixture active view or focus changed after capture");
+    let stale_closed = matches!(capture(root, 0), ExplorerFiles::Unavailable);
+    println!("capture_probe phase={phase} result={kind} exact={exact} stable={stable} stale_closed={stale_closed}");
+    assert!(exact && stale_closed, "product capture differed from verified fixture expectation");
+}
