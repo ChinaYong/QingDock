@@ -2665,8 +2665,11 @@ pub fn smoke_accessible_name(hwnd: HWND, expected: &str) -> bool {
     }
 }
 
-pub(crate) fn smoke_compact_categories(parent: HWND, current: &Settings) -> Result<(), &'static str> {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_F4, VK_UP};
+pub(crate) fn smoke_compact_categories(parent: HWND, current: &Settings) -> Result<(), String> {
+    use windows_sys::Win32::UI::{
+        Controls::{GetComboBoxInfo, COMBOBOXINFO},
+        Input::KeyboardAndMouse::{VK_DOWN, VK_F4, VK_UP},
+    };
 
     let mut panel = Panel::open(parent, current, Path::new("."), Path::new("."))
         .map_err(|_| "open")?;
@@ -2681,70 +2684,118 @@ pub(crate) fn smoke_compact_categories(parent: HWND, current: &Settings) -> Resu
             hwnd: cat, message: WM_KEYDOWN, wParam: vk as usize, lParam: 1,
             ..unsafe { std::mem::zeroed() }
         };
-        if !panel.preprocess(&message) {
-            unsafe { DispatchMessageW(&message); }
+        let preprocessed = panel.preprocess(&message);
+        if !preprocessed {
+            unsafe {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
         }
-        panel.take_outcome()
+        (panel.take_outcome(), preprocessed)
     };
-    let browse = |panel: &mut Panel| key(panel, VK_F4).is_none() && key(panel, VK_DOWN).is_none();
     let dropped = || msg(cat, CB_GETDROPPEDSTATE, 0, 0) != 0;
     let cat_row = || msg(cat, CB_GETCURSEL, 0, 0);
     let rail_row = || msg(rail, LB_GETCURSEL, 0, 0);
+    let popup_rows = || {
+        let mut info = COMBOBOXINFO {
+            cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+            ..unsafe { std::mem::zeroed() }
+        };
+        if unsafe { GetComboBoxInfo(cat, &mut info) } == 0 || info.hwndCombo != cat
+            || info.hwndList.is_null() || unsafe { IsWindowVisible(info.hwndList) } == 0
+        {
+            return None;
+        }
+        Some((msg(info.hwndList, LB_GETCARETINDEX, 0, 0), msg(info.hwndList, LB_GETCURSEL, 0, 0)))
+    };
+    let browse = |panel: &mut Panel, phase: &str| -> Result<(), String> {
+        let (outcome, preprocessed) = key(panel, VK_F4);
+        if outcome.is_some() || !dropped() || panel.editor.category_drop != Some(false) {
+            return Err(format!("{phase}: F4 preprocessed={preprocessed} outcome={} dropped={} tracked={:?} focus_on_combo={}",
+                outcome.is_some(), dropped(), panel.editor.category_drop, unsafe { GetFocus() } == cat));
+        }
+        let before = popup_rows();
+        if !before.is_some_and(|(caret, selected)| {
+            (caret == 0 || selected == 0) && caret != 1 && selected != 1
+        }) {
+            return Err(format!("{phase}: popup initial rows={before:?}"));
+        }
+        let (outcome, preprocessed) = key(panel, VK_DOWN);
+        let after = popup_rows();
+        if outcome.is_some() || !dropped() || !after.is_some_and(|(caret, selected)| caret == 1 || selected == 1) {
+            return Err(format!("{phase}: Down preprocessed={preprocessed} outcome={} dropped={} before={before:?} after={after:?} combo_row={}",
+                outcome.is_some(), dropped(), cat_row()));
+        }
+        Ok(())
+    };
     let untouched = |panel: &Panel| panel.editor.mode == Mode::General
         && panel.editor.general.target_language == current.target_language && get(field) == draft;
 
     resize(&mut panel, 520);
+    // Drain the initial resize notifications before opening the native list.
+    if panel.take_outcome().is_some() || panel.editor.rail_mode {
+        return Err("initial compact layout".into());
+    }
     put(field, draft);
     unsafe { SetFocus(cat); }
-    if panel.editor.rail_mode || unsafe { GetFocus() } != cat || !browse(&mut panel)
-        || !dropped() || cat_row() != 1 || rail_row() != 0 || !untouched(&panel)
-    {
-        return Err("highlight");
+    let foreground = unsafe { GetForegroundWindow() } == parent;
+    let focus = unsafe { GetFocus() } == cat;
+    let visible = unsafe { IsWindowVisible(cat) } != 0;
+    if !(foreground && focus && visible) {
+        return Err(format!("initial combo foreground={foreground} focus={focus} visible={visible}"));
     }
-    if key(&mut panel, VK_ESCAPE).is_some() || dropped() || cat_row() != 0
+    browse(&mut panel, "cancel case")?;
+    if rail_row() != 0 || !untouched(&panel) {
+        return Err("highlight changed page or draft".into());
+    }
+    if key(&mut panel, VK_ESCAPE).0.is_some() || dropped() || cat_row() != 0
         || rail_row() != 0 || !untouched(&panel) || unsafe { GetFocus() } != cat
     {
-        return Err("cancel");
+        return Err("cancel".into());
     }
-    if !browse(&mut panel) || !dropped() || cat_row() != 1 || !untouched(&panel) {
-        return Err("highlight_before_resize");
+    browse(&mut panel, "resize case")?;
+    if rail_row() != 0 || !untouched(&panel) {
+        return Err("highlight before resize changed page or draft".into());
     }
     resize(&mut panel, 760);
     if panel.take_outcome().is_some() || dropped() || !panel.editor.rail_mode
         || panel.editor.category_drop.is_some() || cat_row() != 0 || rail_row() != 0
         || !untouched(&panel) || unsafe { GetFocus() } != rail
     {
-        return Err("resize_wide");
+        return Err("resize_wide".into());
     }
     resize(&mut panel, 520);
     if panel.take_outcome().is_some() || panel.editor.rail_mode || unsafe { GetFocus() } != cat
         || cat_row() != 0 || rail_row() != 0 || !untouched(&panel)
     {
-        return Err("resize_narrow");
+        return Err("resize_narrow".into());
     }
-    if !browse(&mut panel) || !dropped() || cat_row() != 1 || !untouched(&panel)
-        || key(&mut panel, VK_RETURN).is_some() || dropped()
+    browse(&mut panel, "accept case")?;
+    if rail_row() != 0 || !untouched(&panel)
+        || key(&mut panel, VK_RETURN).0.is_some() || dropped()
         || panel.editor.mode != Mode::Appearance || panel.editor.general.target_language != draft
         || cat_row() != 1 || rail_row() != 1 || unsafe { GetFocus() } != cat
     {
-        return Err("accept");
+        return Err("accept".into());
     }
-    if key(&mut panel, VK_UP).is_some() || panel.editor.mode != Mode::General
+    if key(&mut panel, VK_UP).0.is_some() || panel.editor.mode != Mode::General
         || get(field) != draft || cat_row() != 0 || rail_row() != 0
     {
-        return Err("closed_arrow");
+        return Err("closed_arrow".into());
     }
     put(field, "");
-    if !browse(&mut panel) || !dropped() || cat_row() != 1 || !get(panel.editor.err).is_empty()
-        || key(&mut panel, VK_RETURN).is_some() || dropped() || panel.editor.mode != Mode::General
+    browse(&mut panel, "invalid form case")?;
+    if !get(panel.editor.err).is_empty() || panel.editor.mode != Mode::General
+        || rail_row() != 0 || !get(field).is_empty()
+        || key(&mut panel, VK_RETURN).0.is_some() || dropped() || panel.editor.mode != Mode::General
         || cat_row() != 0 || rail_row() != 0 || !get(field).is_empty()
         || panel.editor.general.target_language != draft
         || !get(panel.editor.err).contains("请输入翻译目标语言")
     {
-        return Err("invalid_form");
+        return Err("invalid_form".into());
     }
-    if !matches!(key(&mut panel, VK_ESCAPE), Some(Outcome::Cancel)) {
-        return Err("escape_back");
+    if !matches!(key(&mut panel, VK_ESCAPE).0, Some(Outcome::Cancel)) {
+        return Err("escape_back".into());
     }
     Ok(())
 }
