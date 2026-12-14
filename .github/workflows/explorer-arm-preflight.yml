@@ -313,26 +313,43 @@ jobs:
               $strip = $strips[0]
               $itemCondition = [System.Windows.Automation.PropertyCondition]::new(
                 $ae::ControlTypeProperty, [System.Windows.Automation.ControlType]::TabItem)
-              $items = @(
-                foreach ($item in $strip.FindAll([System.Windows.Automation.TreeScope]::Children, $itemCondition)) {
+              $controls = $strip.FindAll([System.Windows.Automation.TreeScope]::Descendants, $itemCondition)
+              $stripId = $strip.GetRuntimeId() -join '.'
+              $items = @()
+              $failure = switch ($controls.Count) {
+                0 { 'tab_candidates_missing' }
+                { $_ -gt 2 } { 'tab_candidates_ambiguous' }
+              }
+              if (-not $failure -and -not $stripId) { $failure = 'tab_strip_runtime_id' }
+              if (-not $failure) {
+                foreach ($item in $controls) {
                   $pattern = $null
                   if ($item.Current.ProcessId -ne $explorerPid -or -not $item.TryGetCurrentPattern(
                       [System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern)) {
-                    Stop-Probe 'tab_selection_pattern'
+                    $failure = 'tab_selection_pattern'
+                    break
                   }
-                  if (($pattern.Current.SelectionContainer.GetRuntimeId() -join '.') -cne
-                      ($strip.GetRuntimeId() -join '.')) { Stop-Probe 'tab_selection_container' }
-                  [pscustomobject]@{
+                  $container = $pattern.Current.SelectionContainer
+                  if ($null -eq $container -or ($container.GetRuntimeId() -join '.') -cne $stripId) {
+                    $failure = 'tab_selection_container'
+                    break
+                  }
+                  $items += [pscustomobject]@{
                     Id = $item.GetRuntimeId() -join '.'
                     Selected = $pattern.Current.IsSelected
                     CanSelect = $item.Current.IsEnabled -and -not $item.Current.IsOffscreen
                     Pattern = $pattern
                   }
                 }
-              )
-              if ($items.Count -lt 1 -or $items.Count -gt 2 -or
-                  $items.Id -contains '' -or @($items.Id | Select-Object -Unique).Count -ne $items.Count -or
-                  @($items | Where-Object Selected).Count -gt 1) { Stop-Probe 'tab_identity_ambiguous' }
+              }
+              $ids = @($items | ForEach-Object { if ($_.Id) { $_.Id } } | Select-Object -Unique)
+              $selectedCount = @($items | Where-Object Selected).Count
+              if (-not $failure -and $ids.Count -ne $items.Count) { $failure = 'tab_runtime_id_invalid_or_duplicate' }
+              if (-not $failure -and $selectedCount -gt 1) { $failure = 'tab_selection_ambiguous' }
+              if ($failure -or $stage -eq 'baseline_tab') {
+                Write-Host "tab_candidates=$($controls.Count) eligible_ids=$($ids.Count) selected=$selectedCount"
+              }
+              if ($failure) { Stop-Probe $failure }
               [pscustomobject]@{ Root = $uiaRoot; Items = $items }
             }
 
