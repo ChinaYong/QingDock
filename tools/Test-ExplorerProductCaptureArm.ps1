@@ -396,6 +396,7 @@ public static class ExplorerPreflight {
           Selected = $pattern.Current.IsSelected
           CanSelect = $item.Current.IsEnabled -and -not $item.Current.IsOffscreen
           Pattern = $pattern
+          Element = $item
         }
       }
     }
@@ -407,7 +408,7 @@ public static class ExplorerPreflight {
       Write-Host "tab_candidates=$($controls.Count) eligible_ids=$($ids.Count) selected=$selectedCount"
     }
     if ($failure) { Stop-Probe $failure }
-    [pscustomobject]@{ Root = $uiaRoot; Items = $items }
+    [pscustomobject]@{ Root = $uiaRoot; StripId = $stripId; Items = $items }
   }
 
   function Get-OwnedRegistrations {
@@ -610,6 +611,38 @@ public static class ExplorerPreflight {
     $target.SetFocus()
   }
 
+  function Focus-OwnedActiveTab([string]$id) {
+    $state = Get-OwnedTabs
+    $active = @($state.Items | Where-Object { $_.Id -ceq $id -and $_.Selected -and $_.CanSelect })
+    if (-not (Test-ActiveTab $state $id) -or $active.Count -ne 1) {
+      Stop-Probe 'outside_tab_identity_unproved'
+    }
+    $target = $active[0].Element
+    $current = $target.Current
+    $pattern = $active[0].Pattern.Current
+    $container = $pattern.SelectionContainer
+    if (($target.GetRuntimeId() -join '.') -cne $id -or $current.ProcessId -ne $explorerPid -or
+        $current.ControlType -ne [System.Windows.Automation.ControlType]::TabItem -or
+        $current.IsOffscreen -or -not $current.IsEnabled -or -not $current.IsKeyboardFocusable -or
+        -not $pattern.IsSelected -or $null -eq $container -or
+        $container.Current.ProcessId -ne $explorerPid -or $container.Current.IsOffscreen -or
+        ($container.GetRuntimeId() -join '.') -cne $state.StripId) {
+      Stop-Probe 'outside_tab_focus_target_unavailable'
+    }
+    $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+    $parent = $target
+    for ($depth = 0; $depth -lt 8; $depth++) {
+      $parent = $walker.GetParent($parent)
+      if ($null -eq $parent -or $parent.Current.ProcessId -ne $explorerPid) { break }
+      if (($parent.GetRuntimeId() -join '.') -ceq $state.StripId) {
+        Assert-OwnedFrame
+        $target.SetFocus()
+        return
+      }
+    }
+    Stop-Probe 'outside_tab_parent_unproved'
+  }
+
   function Check-Selection($registration, [string]$tabId, [string]$expected, [int]$count, [bool]$setItem) {
     $view = Wait-ActiveView $registration $tabId $expected
     $expectedFile = Join-Path $expected 'same-name.txt'
@@ -656,29 +689,43 @@ public static class ExplorerPreflight {
   Check-Selection $aEntry $aTab $folderA 1 $false
   Write-Host 'fixture_verified=owned_same_frame_tabs tabs=2 independent_selections=true shell_empty_verified=true'
 
-  # No explicit UIA focus request has been made. Read native focus now,
-  # and require the outside precondition again at the product call.
   $stage = 'a_focus_before_refocus'
   $before = Invoke-ProductCapture $aEntry $aTab $folderA 'a' 'locate'
   Write-Host "native_focus_before_refocus tab=a focus_in_view=$($before.InView)"
-  if ($before.InView) { Stop-Probe 'outside_focus_precondition_absent' }
-  $stage = 'a_capture_outside'
-  Invoke-ProductCapture $aEntry $aTab $folderA 'a' 'outside'
-
-  $stage = 'a_focus_owned_view'
-  Focus-OwnedFileView $aEntry $aTab $folderA 'a' $before
+  if (-not $before.InView) { Focus-OwnedFileView $aEntry $aTab $folderA 'a' $before }
   $stage = 'a_capture_selected'
   Check-Selection $aEntry $aTab $folderA 1 $false
   Invoke-ProductCapture $aEntry $aTab $folderA 'a' 'selected'
 
-  $stage = 'b_focus_owned_view'
+  $stage = 'b_focus_before_refocus'
   Select-OwnedTab $bTab
   Check-Selection $bEntry $bTab $folderB 1 $false
   $locationB = Invoke-ProductCapture $bEntry $bTab $folderB 'b' 'locate'
-  Focus-OwnedFileView $bEntry $bTab $folderB 'b' $locationB
+  Write-Host "native_focus_before_refocus tab=b focus_in_view=$($locationB.InView)"
+  if (-not $locationB.InView) { Focus-OwnedFileView $bEntry $bTab $folderB 'b' $locationB }
   $stage = 'b_capture_selected'
   Check-Selection $bEntry $bTab $folderB 1 $false
   Invoke-ProductCapture $bEntry $bTab $folderB 'b' 'selected'
+
+  $stage = 'b_outside_focus_setup'
+  try {
+    $outside = Invoke-ProductCapture $bEntry $bTab $folderB 'b' 'locate'
+    Write-Host "native_focus_before_outside_setup tab=b focus_in_view=$($outside.InView)"
+    if ($outside.InView) {
+      Focus-OwnedActiveTab $bTab
+      $refocused = Invoke-ProductCapture $bEntry $bTab $folderB 'b' 'locate'
+      Write-Host "native_focus_after_tab_focus tab=b focus_in_view=$($refocused.InView)"
+      if ($refocused.Hwnd -ne $outside.Hwnd -or $refocused.InView) {
+        Stop-Probe 'outside_focus_precondition_absent'
+      }
+    }
+    Check-Selection $bEntry $bTab $folderB 1 $false
+  } catch {
+    Write-Host 'outside_fixture=unmet'
+    throw
+  }
+  $stage = 'b_capture_outside'
+  Invoke-ProductCapture $bEntry $bTab $folderB 'b' 'outside'
   Write-Host 'outcome=owned_same_frame_product_capture_verified outside_text_route=true selected_tabs=2 product_empty=not_exercised'
 }
 catch {
