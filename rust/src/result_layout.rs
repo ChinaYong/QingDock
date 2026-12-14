@@ -645,10 +645,11 @@ mod native {
                         let Some(item) = item_attributes(self.h, row, LVIF_STATE | LVIF_IMAGE)
                             else { return false; };
                         // With and without the combined result, use the same native row.
-                        [Some(&item), None].into_iter().all(|appearance| {
+                        let agrees = [Some(&item), None].into_iter().all(|appearance| {
                             item_selected(self.h, row, appearance) == selected
                                 && item_image(self.h, row, appearance) == Some(image)
-                        })
+                        });
+                        agrees
                     };
                     passed &= matches(0, true, 1) && matches(1, false, 2)
                         && matches(3, false, self.placeholder)
