@@ -42,7 +42,7 @@ use std::{
     fs::File,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 pub(crate) const STAGING_DIR_NAME: &str = ".plugin-import-staging";
@@ -150,16 +150,34 @@ impl Drop for StageGuard {
     }
 }
 
+fn check_cancelled(cancel: Option<&AtomicBool>) -> Res<()> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err("导入已取消。".into());
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn import_plugin_package(req: &ImportRequest<'_>) -> Res<ImportedPlugin> {
-    import_plugin_package_with(
+    import_plugin_package_cancellable(req, None)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn import_plugin_package_cancellable(
+    req: &ImportRequest<'_>,
+    cancel: Option<&AtomicBool>,
+) -> Res<ImportedPlugin> {
+    import_plugin_package_with_cancel(
         req,
         CopyLimits::DEFAULT,
+        cancel,
         validate_package_manifest,
         extract_manifest_id_for_conflict,
         parse_enabled_state_json,
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn import_plugin_package_with<V, E, S>(
     req: &ImportRequest<'_>,
     limits: CopyLimits,
@@ -172,6 +190,30 @@ where
     E: Fn(&str) -> Option<String>,
     S: Fn(&str) -> Res<BTreeMap<String, bool>>,
 {
+    import_plugin_package_with_cancel(
+        req,
+        limits,
+        None,
+        validate_manifest,
+        extract_conflict_id,
+        parse_enabled_state,
+    )
+}
+
+pub(crate) fn import_plugin_package_with_cancel<V, E, S>(
+    req: &ImportRequest<'_>,
+    limits: CopyLimits,
+    cancel: Option<&AtomicBool>,
+    validate_manifest: V,
+    extract_conflict_id: E,
+    parse_enabled_state: S,
+) -> Res<ImportedPlugin>
+where
+    V: Fn(&str, &Path) -> Res<ValidatedPackage>,
+    E: Fn(&str) -> Option<String>,
+    S: Fn(&str) -> Res<BTreeMap<String, bool>>,
+{
+    check_cancelled(cancel)?;
     let folder_name = validate_source_lexical(req.source)?;
     let plugins_root = req.user_dir.join("plugins");
     let staging_root = req.user_dir.join(STAGING_DIR_NAME);
@@ -266,8 +308,10 @@ where
         &stage_info,
         &mut budget,
         &mut visited_dirs,
+        cancel,
     )?;
 
+    check_cancelled(cancel)?;
     // Validate the frozen staged copy (never the live source directory, never executing anything).
     let staged_manifest_path = stage_dir.join("plugin.json");
     let manifest_raw = read_bounded_utf8_checked(
@@ -331,6 +375,7 @@ where
         return Err("发布前检测到插件目录或暂存目录发生变化，已取消导入。".into());
     }
 
+    check_cancelled(cancel)?;
     // Publish atomically on the same volume without overwriting any existing entry.
     sys::publish_stage_no_overwrite(&stage_dir, &dest_dir)?;
     guard.disarm();
@@ -672,7 +717,9 @@ fn copy_dir_tree(
     stage_root: &HandleInfo,
     budget: &mut CopyBudget,
     visited_dirs: &mut HashSet<FileId>,
+    cancel: Option<&AtomicBool>,
 ) -> Res<()> {
+    check_cancelled(cancel)?;
     let ci = cfg!(windows);
     let read = std::fs::read_dir(src_dir).map_err(|e| format!("无法读取插件源目录：{e}"))?;
     let mut entries = Vec::new();
@@ -691,6 +738,7 @@ fn copy_dir_tree(
 
     let mut seen_names = HashSet::new();
     for (name, entry) in entries {
+        check_cancelled(cancel)?;
         if !seen_names.insert(name.to_lowercase()) {
             return Err("插件目录中存在仅大小写不同的重名条目，已拒绝导入。".into());
         }
@@ -748,6 +796,7 @@ fn copy_dir_tree(
                 stage_root,
                 budget,
                 visited_dirs,
+                cancel,
             )?;
         } else if ftype.is_file() {
             if budget.files >= budget.limits.max_files {
@@ -788,6 +837,7 @@ fn copy_dir_tree(
                 budget.limits.max_file_bytes,
                 budget.limits.max_total_bytes.saturating_sub(budget.total_bytes),
                 &name,
+                cancel,
             )?;
             drop(src_file);
             drop(dst_file);
@@ -838,10 +888,12 @@ fn stream_copy_bounded(
     max_file_bytes: u64,
     remaining_total: u64,
     name: &str,
+    cancel: Option<&AtomicBool>,
 ) -> Res<u64> {
     let mut buf = vec![0u8; COPY_BUF_BYTES];
     let mut written: u64 = 0;
     loop {
+        check_cancelled(cancel)?;
         let n = src
             .read(&mut buf)
             .map_err(|e| format!("读取插件文件失败（{name}）：{e}"))?;
@@ -2480,5 +2532,77 @@ mod tests {
         assert!(!user.join(STAGING_DIR_NAME).exists());
         drop(_exclusive_lock);
         assert_eq!(std::fs::read(&locked_zone_path).unwrap(), motw_bytes);
+    }
+
+    #[test]
+    fn import_cancelled_before_start_or_before_publish_rolls_back_cleanly() {
+        let tmp = TempRoot::new("cancel-rollback");
+        let user = tmp.path().join("user");
+        let app = tmp.path().join("app");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        let src = write_sample_pkg(tmp.path(), "cancel-pkg", "example.cancel-pkg", "取消测试包");
+
+        // 1. Pre-cancelled before entering import: zero filesystem mutation.
+        let pre_cancel = AtomicBool::new(true);
+        let err = import_plugin_package_cancellable(
+            &ImportRequest {
+                source: &src,
+                user_dir: &user,
+                app_dir: &app,
+                loaded_packages: &[],
+            },
+            Some(&pre_cancel),
+        )
+        .unwrap_err();
+        assert!(err.contains("已取消"), "unexpected error: {err}");
+        assert!(!user.join("plugins/cancel-pkg").exists());
+        assert!(!user.join(STAGING_DIR_NAME).exists());
+
+        // 2. Cancelled after full staging copy and manifest validation, right before atomic publish:
+        // StageGuard must roll back staging and never publish into plugins/.
+        let late_cancel = AtomicBool::new(false);
+        let err = import_plugin_package_with_cancel(
+            &ImportRequest {
+                source: &src,
+                user_dir: &user,
+                app_dir: &app,
+                loaded_packages: &[],
+            },
+            CopyLimits::DEFAULT,
+            Some(&late_cancel),
+            |raw, root| {
+                late_cancel.store(true, Ordering::Relaxed);
+                validate_package_manifest(raw, root)
+            },
+            extract_manifest_id_for_conflict,
+            parse_enabled_state_json,
+        )
+        .unwrap_err();
+        assert!(err.contains("已取消"), "unexpected error: {err}");
+        assert!(!user.join("plugins/cancel-pkg").exists());
+        assert!(!user.join(STAGING_DIR_NAME).exists());
+        assert!(!user.join("plugins-enabled.json").exists());
+    }
+
+    #[test]
+    fn staged_import_is_invisible_to_registry_if_process_exits_before_publish() {
+        let tmp = TempRoot::new("staging-invisible");
+        let user = tmp.path().join("user");
+        let app = tmp.path().join("app");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        let stage_dir = user.join(STAGING_DIR_NAME).join("stage-999-1");
+        write_sample_pkg(
+            stage_dir.parent().unwrap(),
+            "stage-999-1",
+            "example.staged-only",
+            "未发布暂存包",
+        );
+
+        let reg = Registry::load(&crate::core::Settings::default(), &app, &user);
+        assert!(reg.packages.iter().all(|p| p.id != "example.staged-only"));
+        assert!(reg.errors.is_empty());
+        assert!(!user.join("plugins").exists());
     }
 }
