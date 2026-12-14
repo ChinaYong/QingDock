@@ -1245,9 +1245,17 @@ unsafe extern "system" fn drive_plugin_import_dialog(owner: HWND, _: u32, _: usi
             && pid == std::process::id();
         let owned = same_thread && GetWindow(dialog, GW_OWNER) == owner;
 
+        let target_matches = if owned && IsWindowVisible(dialog) != 0 {
+            let mut class = [0u16; 32];
+            let class_len = GetClassNameW(dialog, class.as_mut_ptr(), class.len() as i32);
+            class_len > 0 && "#32770".encode_utf16().eq(class[..class_len as usize].iter().copied())
+                && get(dialog) == plugin_import::PICKER_TITLE
+        } else {
+            false
+        };
         if std::time::Instant::now() >= fixture.deadline {
             fixture.timed_out = true;
-            if owned {
+            if target_matches {
                 let _ = PostMessageW(dialog, WM_COMMAND, IDCANCEL as usize, 0);
                 let _ = PostMessageW(dialog, WM_CLOSE, 0, 0);
             }
@@ -1261,16 +1269,7 @@ unsafe extern "system" fn drive_plugin_import_dialog(owner: HWND, _: u32, _: usi
             }
             return;
         }
-        if !owned || IsWindowVisible(dialog) == 0 {
-            return;
-        }
-        let mut class = [0u16; 32];
-        let class_len = GetClassNameW(dialog, class.as_mut_ptr(), class.len() as i32);
-        let is_dialog_class = class_len > 0
-            && "#32770"
-                .encode_utf16()
-                .eq(class[..class_len as usize].iter().copied());
-        if !is_dialog_class || get(dialog) != plugin_import::PICKER_TITLE {
+        if !target_matches {
             return;
         }
         fixture.seen = true;
