@@ -539,7 +539,10 @@ public static class ExplorerPreflight {
       QINGDOCK_EXPLORER_VIEW_HWND = [string]$pinnedView.ToInt64()
     }
     foreach ($line in ($result.Stdout -split '\r?\n')) {
-      if ($line -ceq 'panel_copy captured=true') { Write-Host $line }
+      if ($line -ceq 'panel_copy captured=true' -or $line -cmatch
+          '^panel_copy_clipboard (formats=[0-9]+ sequence_nonzero=(true|false) owner_present=(true|false)|initialized=(true|false) sequence_nonzero=(true|false) still_empty=(true|false) owned=(true|false))$') {
+        Write-Host $line
+      }
       if ($line -cmatch '^capture_probe phase=(outside|selected) (focus_in_view=(true|false)|result=(files|empty|text_route|unavailable|not_explorer) exact=(true|false) stable=(true|false) stale_closed=(true|false))$') {
         Write-Host $line
       }
@@ -561,7 +564,9 @@ public static class ExplorerPreflight {
           'fixture focus condition not established',
           'fixture active view or focus changed after capture',
           'product capture differed from verified fixture expectation',
-          'panel copy clipboard not empty', 'panel copy clipboard lock', 'panel copy trigger precondition',
+          'panel copy clipboard not empty', 'panel copy clipboard emptiness unverified', 'panel copy clipboard lock',
+          'panel copy clipboard owner prevents initialization', 'panel copy clipboard sequence initialization failed',
+          'panel copy trigger precondition',
           'panel copy captured file or origin', 'panel copy action absent', 'panel copy action ambiguous',
           'panel copy native hit', 'panel copy dispatch', 'panel copy receipt timeout',
           'panel copy clipboard ownership', 'panel copy exact path or cleanup', 'panel copy dismissal')) {

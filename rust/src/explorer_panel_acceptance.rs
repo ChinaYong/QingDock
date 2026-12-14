@@ -1,8 +1,8 @@
 //! Hosted-only bridge from the real Explorer fixture into the native panel.
 use super::*;
 use windows_sys::Win32::System::{
-    DataExchange::{CloseClipboard, CountClipboardFormats, EmptyClipboard, GetClipboardData,
-        GetClipboardOwner, GetClipboardSequenceNumber, OpenClipboard},
+    DataExchange::{CloseClipboard, CountClipboardFormats, EmptyClipboard, EnumClipboardFormats,
+        GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber, OpenClipboard},
     Memory::{GlobalLock, GlobalSize, GlobalUnlock},
 };
 
@@ -84,9 +84,30 @@ pub(crate) fn copy_file_path(source: HWND, focused: HWND, expected: &PathBuf) {
         app.settings.clipboard_fallback = false;
         let before = {
             let _clipboard = Clipboard::open(h);
+            let formats = CountClipboardFormats();
             let sequence = GetClipboardSequenceNumber();
-            assert!(CountClipboardFormats() == 0 && sequence != 0, "panel copy clipboard not empty");
-            sequence
+            let owner = GetClipboardOwner();
+            println!("panel_copy_clipboard formats={formats} sequence_nonzero={} owner_present={}",
+                sequence != 0, !owner.is_null());
+            assert_eq!(formats, 0, "panel copy clipboard not empty");
+            // CountClipboardFormats also returns zero on error. Enumeration
+            // distinguishes a confirmed empty clipboard from a failed read.
+            let no_formats = || EnumClipboardFormats(0) == 0 && GetLastError() == 0;
+            assert!(no_formats(), "panel copy clipboard emptiness unverified");
+            if sequence != 0 {
+                sequence
+            } else {
+                assert!(owner.is_null() || owner == h, "panel copy clipboard owner prevents initialization");
+                // The clipboard is locked and proven empty. Publish no data.
+                let initialized = EmptyClipboard() != 0;
+                let sequence = GetClipboardSequenceNumber();
+                let empty = CountClipboardFormats() == 0 && no_formats();
+                let owned = GetClipboardOwner() == h;
+                println!("panel_copy_clipboard initialized={initialized} sequence_nonzero={} still_empty={empty} owned={owned}",
+                    sequence != 0);
+                assert!(initialized && sequence != 0 && empty && owned, "panel copy clipboard sequence initialization failed");
+                sequence
+            }
         };
 
         let mut bounds = RECT::default();
