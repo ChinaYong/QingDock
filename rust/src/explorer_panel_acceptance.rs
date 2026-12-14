@@ -138,10 +138,33 @@ pub(crate) fn exercise_panel(source: HWND, focused: HWND, expected_file: Option<
             "panel copy trigger precondition");
         let anchor = (((bounds.top as u32 as u64) << 32) | bounds.left as u32 as u64) as LPARAM;
         assert_ne!(PostMessageW(h, mouse::CAPTURE, source as usize, anchor), 0, "panel copy trigger");
-        assert!(app.pump_mouse_fixture(2500) && app.pick_is_passive() && source_current()
-            && app.pick_origin.and_then(PickOrigin::target) == Some(source)
-            && app.pick_action_is_current() && app.selection_error.is_none(),
-            "panel capture origin or readable input");
+        let mut trigger_received = false;
+        let mut read_started = false;
+        let presented = app.pump_mouse_fixture_until(2500, |app, msg| {
+            if msg.hwnd == h && msg.message == mouse::CAPTURE && msg.wParam == source as usize
+                && msg.lParam == anchor
+            {
+                trigger_received = true;
+                read_started = app.selection_read.as_ref().is_some_and(|read| {
+                    read.origin.window == source as usize && read.focused == focused as usize && read.passive
+                });
+            }
+            true
+        });
+        let passive = app.pick_is_passive();
+        let source_foreground = GetForegroundWindow() == source;
+        let source_focus = native::focused_window(source) == focused;
+        let origin = app.pick_origin.and_then(PickOrigin::target) == Some(source);
+        let current = app.pick_action_is_current();
+        let error_present = app.selection_error.is_some();
+        let explorer_unavailable = app.selection_error.as_deref() == Some(EXPLORER_SELECTION_UNAVAILABLE);
+        let input_none = app.selection_object.kind() == InputKind::None;
+        let text_empty = app.selection_input.is_empty();
+        let kinds_empty = app.selection_item_kinds.is_empty();
+        let empty_menu = get(app.title) == "快捷菜单";
+        println!("panel_capture trigger_received={trigger_received} read_started={read_started} presented={presented} passive={passive} source_foreground={source_foreground} source_focus={source_focus} origin={origin} current={current} error_present={error_present} explorer_unavailable={explorer_unavailable} input_none={input_none} text_empty={text_empty} kinds_empty={kinds_empty} empty_menu={empty_menu}");
+        assert!(presented && passive && source_foreground && source_focus && origin && current
+            && !error_present, "panel capture origin or readable input");
         let Some(expected) = expected_file else {
             assert!(app.selection_object.kind() == InputKind::None && app.selection_input.is_empty()
                 && app.selection_item_kinds.is_empty() && get(app.title) == "快捷菜单",
