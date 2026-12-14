@@ -14155,7 +14155,10 @@ impl App {
             self.activate().is_ok() && self.view == View::Answer && get(self.text) == "先前回答";
         let basics = first && preserved && round_trip && compact && coalesced && frame && restored;
         Self::record_smoke(format_args!("base: first={first} preserved={preserved} round_trip={round_trip} compact={compact} coalesced={coalesced} frame={frame} restored={restored}"));
-        let settings = settings_ui::smoke(self.h, &self.settings);
+        self.reveal();
+        let categories = settings_ui::smoke_compact_categories(self.h, &self.settings);
+        Self::record_smoke(format_args!("settings compact category notifications: {categories:?}"));
+        let settings = settings_ui::smoke(self.h, &self.settings) && categories.is_ok();
         Self::record_smoke(format_args!("settings={settings}"));
         let settings_theme = self.exercise_settings_theme_broadcast();
         let config_conflict = self.exercise_config_conflict();

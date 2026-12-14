@@ -500,7 +500,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
         _ => {}
     }
     let event = match m {
-        WM_COMMAND if matches!(w as u16, LIVE_THEME | LIVE_LAYOUT | LIVE_DOUBLE_PINYIN)
+        WM_COMMAND if matches!(w as u16, CAT | LIVE_THEME | LIVE_LAYOUT | LIVE_DOUBLE_PINYIN)
             && (l == 0 || GetDlgItem(h, i32::from(w as u16)) != l as HWND) => return 0,
         WM_COMMAND => Event::Command(w as u16, (w >> 16) as u16),
         WM_CLOSE => Event::Close,
@@ -582,6 +582,7 @@ struct Editor {
     cat: HWND,
     rail: HWND,
     rail_mode: bool,
+    category_drop: Option<bool>,
     plugins: HWND,
     heading: HWND,
     empty: HWND,
@@ -796,6 +797,7 @@ impl Editor {
             cat,
             rail,
             rail_mode: false,
+            category_drop: None,
             plugins,
             heading,
             empty,
@@ -943,6 +945,14 @@ impl Editor {
             let h = (client.bottom * 96 / dpi - extra).max(MIN_FORM_HEIGHT);
             let rail_mode = w >= RAIL_AT;
             let old_navigation = self.category();
+            let nav_focused = GetFocus() == old_navigation;
+            if rail_mode != self.rail_mode {
+                self.category_drop = None;
+                if rail_mode && msg(self.cat, CB_GETDROPPEDSTATE, 0, 0) != 0 {
+                    msg(self.cat, CB_SHOWDROPDOWN, 0, 0);
+                }
+                self.select_category(self.committed_category());
+            }
             self.rail_mode = rail_mode;
             let compact = w < 620 || h < 510;
             let short = h < 388;
@@ -1060,7 +1070,6 @@ impl Editor {
             } else if match_available {
                 rect(self.match_toggle, w - 282, footer, 98, 28);
             }
-            let nav_focused = GetFocus() == old_navigation;
             show(self.cat, !rail_mode);
             show(self.rail, rail_mode);
             show(self.heading, rail_mode);
@@ -1737,29 +1746,55 @@ impl Editor {
             .map_err(|e| format!("无法打开记事本：{e}"))?;
         Ok(())
     }
+    fn committed_category(&self) -> usize {
+        Mode::for_area(self.area).iter().position(|mode| *mode == self.mode).unwrap()
+    }
+
+    fn change_category(&mut self, index: usize) -> Res<()> {
+        let Some(new) = Mode::for_area(self.area).get(index).copied() else { return Ok(()); };
+        if new != self.mode {
+            if let Err(error) = self.capture() {
+                self.select_category(self.committed_category());
+                return Err(error);
+            }
+            self.select_category(index);
+            self.mode = new;
+            self.index = None;
+            put(self.err, "");
+            self.fill();
+        }
+        Ok(())
+    }
+
+    fn category_notification(&mut self, code: u16) -> Res<()> {
+        let apply = match u32::from(code) {
+            CBN_DROPDOWN => { self.category_drop = Some(false); false }
+            CBN_SELENDOK if self.category_drop.is_some() => { self.category_drop = Some(true); false }
+            CBN_SELENDCANCEL if self.category_drop.is_some() => { self.category_drop = Some(false); false }
+            CBN_CLOSEUP => match self.category_drop.take() {
+                Some(true) => true,
+                Some(false) => {
+                    self.select_category(self.committed_category());
+                    false
+                }
+                None => false,
+            },
+            CBN_SELCHANGE => self.category_drop.is_none() && msg(self.cat, CB_GETDROPPEDSTATE, 0, 0) == 0,
+            _ => false,
+        };
+        if apply {
+            self.change_category(msg(self.cat, CB_GETCURSEL, 0, 0) as usize)?;
+        }
+        Ok(())
+    }
+
     fn event(&mut self, e: Event) -> Res<()> {
         match e {
             Event::Close => self.done = true,
             Event::Resize => self.layout(),
-            Event::Command(id @ (CAT | CAT_RAIL), ON_SEL) => {
-                let index = if id == CAT {
-                    msg(self.cat, CB_GETCURSEL, 0, 0)
-                } else {
-                    msg(self.rail, LB_GETCURSEL, 0, 0)
-                };
-                let modes = Mode::for_area(self.area);
-                let Some(new) = modes.get(index as usize).copied() else { return Ok(()); };
-                if new != self.mode {
-                    if let Err(error) = self.capture() {
-                        self.select_category(modes.iter().position(|m| *m == self.mode).unwrap());
-                        return Err(error);
-                    }
-                    self.select_category(index as usize);
-                    self.mode = new;
-                    self.index = None;
-                    put(self.err, "");
-                    self.fill();
-                }
+            Event::Command(CAT, code) if !self.rail_mode => self.category_notification(code)?,
+            Event::Command(CAT_RAIL, ON_SEL) if self.rail_mode => {
+                self.change_category(msg(self.rail, LB_GETCURSEL, 0, 0) as usize)?;
             }
             Event::Command(LIST, ON_SEL) => {
                 let n = msg(self.list, LB_GETCURSEL, 0, 0);
@@ -2628,6 +2663,90 @@ pub fn smoke_accessible_name(hwnd: HWND, expected: &str) -> bool {
         if init.is_ok() { CoUninitialize(); }
         ok
     }
+}
+
+pub(crate) fn smoke_compact_categories(parent: HWND, current: &Settings) -> Result<(), &'static str> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_F4, VK_UP};
+
+    let mut panel = Panel::open(parent, current, Path::new("."), Path::new("."))
+        .map_err(|_| "open")?;
+    let dpi = unsafe { GetDpiForWindow(panel.hwnd()) }.max(96) as i32;
+    let resize = |panel: &mut Panel, width| panel.set_bounds(0, 0, width * dpi / 96, 420 * dpi / 96);
+    let cat = panel.editor.cat;
+    let rail = panel.editor.rail;
+    let field = panel.editor.texts[5];
+    let draft = if current.target_language == "ja" { "zh-TW" } else { "ja" };
+    let key = |panel: &mut Panel, vk: u16| {
+        let message = MSG {
+            hwnd: cat, message: WM_KEYDOWN, wParam: vk as usize, lParam: 1,
+            ..unsafe { std::mem::zeroed() }
+        };
+        if !panel.preprocess(&message) {
+            unsafe { DispatchMessageW(&message); }
+        }
+        panel.take_outcome()
+    };
+    let browse = |panel: &mut Panel| key(panel, VK_F4).is_none() && key(panel, VK_DOWN).is_none();
+    let dropped = || msg(cat, CB_GETDROPPEDSTATE, 0, 0) != 0;
+    let cat_row = || msg(cat, CB_GETCURSEL, 0, 0);
+    let rail_row = || msg(rail, LB_GETCURSEL, 0, 0);
+    let untouched = |panel: &Panel| panel.editor.mode == Mode::General
+        && panel.editor.general.target_language == current.target_language && get(field) == draft;
+
+    resize(&mut panel, 520);
+    put(field, draft);
+    unsafe { SetFocus(cat); }
+    if panel.editor.rail_mode || unsafe { GetFocus() } != cat || !browse(&mut panel)
+        || !dropped() || cat_row() != 1 || rail_row() != 0 || !untouched(&panel)
+    {
+        return Err("highlight");
+    }
+    if key(&mut panel, VK_ESCAPE).is_some() || dropped() || cat_row() != 0
+        || rail_row() != 0 || !untouched(&panel) || unsafe { GetFocus() } != cat
+    {
+        return Err("cancel");
+    }
+    if !browse(&mut panel) || !dropped() || cat_row() != 1 || !untouched(&panel) {
+        return Err("highlight_before_resize");
+    }
+    resize(&mut panel, 760);
+    if panel.take_outcome().is_some() || dropped() || !panel.editor.rail_mode
+        || panel.editor.category_drop.is_some() || cat_row() != 0 || rail_row() != 0
+        || !untouched(&panel) || unsafe { GetFocus() } != rail
+    {
+        return Err("resize_wide");
+    }
+    resize(&mut panel, 520);
+    if panel.take_outcome().is_some() || panel.editor.rail_mode || unsafe { GetFocus() } != cat
+        || cat_row() != 0 || rail_row() != 0 || !untouched(&panel)
+    {
+        return Err("resize_narrow");
+    }
+    if !browse(&mut panel) || !dropped() || cat_row() != 1 || !untouched(&panel)
+        || key(&mut panel, VK_RETURN).is_some() || dropped()
+        || panel.editor.mode != Mode::Appearance || panel.editor.general.target_language != draft
+        || cat_row() != 1 || rail_row() != 1 || unsafe { GetFocus() } != cat
+    {
+        return Err("accept");
+    }
+    if key(&mut panel, VK_UP).is_some() || panel.editor.mode != Mode::General
+        || get(field) != draft || cat_row() != 0 || rail_row() != 0
+    {
+        return Err("closed_arrow");
+    }
+    put(field, "");
+    if !browse(&mut panel) || !dropped() || cat_row() != 1 || !get(panel.editor.err).is_empty()
+        || key(&mut panel, VK_RETURN).is_some() || dropped() || panel.editor.mode != Mode::General
+        || cat_row() != 0 || rail_row() != 0 || !get(field).is_empty()
+        || panel.editor.general.target_language != draft
+        || !get(panel.editor.err).contains("请输入翻译目标语言")
+    {
+        return Err("invalid_form");
+    }
+    if !matches!(key(&mut panel, VK_ESCAPE), Some(Outcome::Cancel)) {
+        return Err("escape_back");
+    }
+    Ok(())
 }
 
 pub fn smoke(parent: HWND, current: &Settings) -> bool {
