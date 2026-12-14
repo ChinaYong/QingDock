@@ -137,6 +137,8 @@ const NAV_HOME_HELP: u16 = 135;
 const NAV_PLUGIN_SETTINGS: u16 = 136;
 const NAV_PICK_GRID: u16 = 137;
 const NAV_CLEAR_SEARCH: u16 = 138;
+const NAV_PLUGIN_HOME_VISIBILITY: u16 = 139;
+const NAV_PLUGIN_PANEL_VISIBILITY: u16 = 140;
 const HOME_HELP_TITLE: &str = "快捷主页操作帮助";
 const HOME_OBJECT_READY: &str = "已接收对象；按 Esc 或选择「清除对象」可恢复搜索。";
 const HOME_SEARCH_CUE: &str = "输入名称、拼音或指令，也可粘贴图片 / 文件";
@@ -509,7 +511,9 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             return 1;
         }
         WM_DRAWITEM if l != 0 && (w == NAV_HOME as usize || w == NAV_INLINE_OPEN as usize
-            || w == NAV_CLEAR_INPUT as usize || (DO as usize..=PIN as usize).contains(&w)) =>
+            || w == NAV_CLEAR_INPUT as usize
+            || matches!(w as u16, NAV_PLUGIN_HOME_VISIBILITY | NAV_PLUGIN_PANEL_VISIBILITY)
+            || (DO as usize..=PIN as usize).contains(&w)) =>
         {
             launcher_theme::draw_settings_button(hwnd, &*(l as *const DRAWITEMSTRUCT),
                 launcher_theme::palette(), w == DO as usize);
@@ -1002,6 +1006,7 @@ struct App {
     parked_host_settings: Option<settings_ui::Panel>,
     plugin_settings_drafts: [Option<settings_ui::Panel>; 2],
     plugin_settings_button: HWND,
+    plugin_visibility_buttons: [HWND; 2],
     main_placement: Option<WINDOWPLACEMENT>,
     panel_reanchor: bool,
     panel_trigger_anchor: Option<(i32, i32)>,
@@ -1547,6 +1552,8 @@ impl App {
         .map(|(id, name)| ctl(h, "Button", name, WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, id));
         let plugin_settings_button = ctl(h, "Button", "插件设置", WS_TABSTOP | BS_OWNERDRAW as u32,
             0, NAV_PLUGIN_SETTINGS);
+        let plugin_visibility_buttons = [NAV_PLUGIN_HOME_VISIBILITY, NAV_PLUGIN_PANEL_VISIBILITY]
+            .map(|id| ctl(h, "Button", "", WS_TABSTOP | BS_OWNERDRAW as u32, 0, id));
         let results = Results::new(h, RESULTS);
         // Append to the native Tab order after all existing controls.
         let home_help_name = format!("{HOME_HELP_TITLE}。{}", HOME_HELP_TEXT.replace("\r\n", " "));
@@ -1564,6 +1571,7 @@ impl App {
             .chain(nav)
             .chain([more, home_help, home_empty, home_object_chip, home_object_clear, home_search_clear, plugin_settings_button])
             .chain(buttons)
+            .chain(plugin_visibility_buttons)
             .any(|x| x.is_null())
         {
             return None;
@@ -1687,6 +1695,7 @@ impl App {
             parked_host_settings: None,
             plugin_settings_drafts: [None, None],
             plugin_settings_button,
+            plugin_visibility_buttons,
             main_placement: None,
             panel_reanchor: false,
             panel_trigger_anchor: None,
@@ -1958,6 +1967,7 @@ impl App {
         .chain([self.more, self.home_help, self.home_empty, self.home_object_chip,
             self.home_object_clear, self.home_search_clear, self.preview_heading, self.preview_body, self.preview_open,
             self.preview_thumbnail, self.plugin_settings_button])
+        .chain(self.plugin_visibility_buttons)
         .chain(self.buttons)
     }
     fn layout(&mut self) {
@@ -2195,8 +2205,14 @@ impl App {
             if self.view == View::Plugins {
                 let sidebar = (width / 3).max(px(144)).min(width / 2);
                 MoveWindow(self.list, gutter, px(top), sidebar, main, 1);
-                MoveWindow(self.text, gutter + sidebar + px(10), px(top),
-                    (width - sidebar - px(10)).max(1), main, 1);
+                let details_x = gutter + sidebar + px(10);
+                let details_width = (width - sidebar - px(10)).max(1);
+                let button_width = ((details_width - px(8)) / 2).clamp(1, px(140));
+                for (i, button) in self.plugin_visibility_buttons.into_iter().enumerate() {
+                    MoveWindow(button, details_x + i as i32 * (button_width + px(8)), px(top),
+                        button_width, px(28), 1);
+                }
+                MoveWindow(self.text, details_x, px(top + 36), details_width, (main - px(36)).max(1), 1);
             } else {
                 MoveWindow(self.list, gutter, px(top), width, main, 1);
                 MoveWindow(self.text, gutter, px(top), width, main, 1);
@@ -2738,6 +2754,7 @@ impl App {
         show(self.title, view != View::Home);
         show(self.more, builtin.is_none() && (view != View::Pick || self.pick_retry_focus.is_none()));
         show(self.plugin_settings_button, false);
+        for button in self.plugin_visibility_buttons { show(button, false); }
         if view != View::Home {
             self.home_clear_undo = None;
             show(self.home_help, false);
@@ -3549,6 +3566,26 @@ impl App {
     }
     fn refresh_plugin_details(&self) {
         show(self.plugin_settings_button, false);
+        let package = self.items.get(self.selected_row() as usize).and_then(|(_, action)| {
+            let Action::PluginToggle(id) = action else { return None; };
+            self.registry.packages.iter().find(|p| p.id == *id)
+        });
+        let editable = self.registry.can_edit_visibility()
+            && package.is_some_and(|p| p.enabled && p.problem.is_none());
+        for (button, surface, name) in [
+            (self.plugin_visibility_buttons[0], Surface::Launcher, "主页"),
+            (self.plugin_visibility_buttons[1], Surface::Selection, "超级面板"),
+        ] {
+            if let Some(package) = package.filter(|_| editable) {
+                let label = if self.registry.plugin_visible(&package.id, surface) {
+                    format!("在{name}隐藏")
+                } else {
+                    format!("允许在{name}显示")
+                };
+                if get(button) != label { set(button, &label); }
+            }
+            show(button, editable);
+        }
         let Ok(index) = usize::try_from(self.selected_row()) else {
             set(self.text, "没有本地插件。");
             return;
@@ -3591,7 +3628,14 @@ impl App {
                 format!("触发条件（符合其一才进入候选）\n{}", catalog.join("\n\n"))
             }
         };
-        let body = format!("{}  ·  {}  ·  {state}\n{}\n\n{details}", package.name, package.version, package.description);
+        let visibility = if self.registry.can_edit_visibility() {
+            let caption = |surface| if self.registry.plugin_visible(id, surface) { "按规则显示" } else { "已隐藏" };
+            format!("入口偏好：主页 {}，超级面板 {}", caption(Surface::Launcher), caption(Surface::Selection))
+        } else {
+            "插件入口配置无法读取，请修正后刷新插件。".into()
+        };
+        let body = format!("{}  ·  {}  ·  {state}\n{}\n{visibility}\n\n{details}",
+            package.name, package.version, package.description);
         set(self.text, &lines(&body));
     }
     fn request_visible_icons(&mut self) {
@@ -4036,10 +4080,29 @@ impl App {
     fn plugin_dir(&self) -> PathBuf {
         self.config.parent().unwrap_or(&self.exe).join("plugins")
     }
-    fn refresh_registry(&mut self) {
+    fn invalidate_action_catalog(&mut self) {
         self.catalog_revision = self.catalog_revision.wrapping_add(1);
         INPUT_EPOCH.with(InputEpoch::invalidate);
         self.invalidate_pick_click();
+    }
+
+    fn change_plugin_visibility(&mut self, surface: Surface, button: HWND) -> Res<()> {
+        if self.view != View::Plugins || unsafe { IsWindowVisible(button) } == 0 {
+            return Ok(());
+        }
+        let Some((_, Action::PluginToggle(id))) = self.items.get(self.selected_row() as usize) else {
+            return Ok(());
+        };
+        let user = self.config.parent().ok_or("找不到配置目录。")?;
+        self.registry.toggle_visibility(user, id, surface)?;
+        self.invalidate_action_catalog();
+        self.refresh_plugin_details();
+        self.status("插件入口偏好已保存。");
+        Ok(())
+    }
+
+    fn refresh_registry(&mut self) {
+        self.invalidate_action_catalog();
         let user = self.config.parent().unwrap_or(&self.exe);
         self.registry = Registry::load(&self.settings, &self.exe, user);
         let invalid_credit = self.busy.as_ref().and_then(|job| job.launcher_use.as_ref())
@@ -5026,7 +5089,20 @@ impl App {
         }
     }
 
+    fn require_plugin_visible(&self, plugin: &str, surface: Surface) -> Res<()> {
+        if plugin.is_empty() { return Ok(()); }
+        let user = self.config.parent().ok_or("找不到配置目录。")?;
+        if self.registry.plugin_visible(plugin, surface)
+            && Registry::visibility_on_disk(user, plugin, surface)?
+        {
+            Ok(())
+        } else {
+            Err("此插件已在当前入口隐藏，请重新选择。".into())
+        }
+    }
+
     fn url_sample_evidence(&self, surface: Surface, root: &Path, input: &str) -> Res<UrlSampleEvidence> {
+        self.require_plugin_visible("example.url-inspect", surface)?;
         let sample_path = Path::new("url-inspect.exe");
         let program = native::local_plugin_exe(root, sample_path)?;
         let state_path = self.config.parent().ok_or("找不到配置目录。")?.join("plugins-enabled.json");
@@ -5277,6 +5353,7 @@ impl App {
         if hit.surface == Surface::Selection {
             self.verify_pick_launch(stamp, session, origin, hit, input, kinds)?;
         }
+        self.require_plugin_visible(&hit.plugin, hit.surface)?;
         Ok(true)
     }
 
@@ -5351,6 +5428,7 @@ impl App {
         if m.id == plugins::URL_INSPECT {
             return self.authorize_url(m.as_ref());
         }
+        self.require_plugin_visible(&m.plugin, m.surface)?;
         let opens_ui = match &m.run {
             Run::ObjectDetails | Run::System | Run::OpenSettings | Run::OpenConversation
                 | Run::Shortcut(_) | Run::ExternalWindow { .. } | Run::External { .. }
@@ -6131,6 +6209,12 @@ impl App {
                 (NAV_CLEAR_SEARCH, 0) => self.clear_home_search(),
                 (NAV_OPEN_CURRENT, 0) => self.reveal_launcher(),
                 (NAV_PLUGIN_SETTINGS, 0) => self.open_builtin_settings()?,
+                (NAV_PLUGIN_HOME_VISIBILITY, 0) => {
+                    self.change_plugin_visibility(Surface::Launcher, self.plugin_visibility_buttons[0])?;
+                }
+                (NAV_PLUGIN_PANEL_VISIBILITY, 0) => {
+                    self.change_plugin_visibility(Surface::Selection, self.plugin_visibility_buttons[1])?;
+                }
                 (NAV_HOME, 0) if self.view == View::Settings && self.builtin_settings_area().is_some() => {
                     self.return_to_plugins(true);
                 }
@@ -6338,6 +6422,14 @@ impl App {
                     SetFocus(next);
                     return true;
                 }
+            }
+            if self.view == View::Plugins && key == VK_RETURN && plain
+                && self.plugin_visibility_buttons.contains(&f)
+            {
+                if m.lParam & (1 << 30) == 0 {
+                    send(f, BM_CLICK, 0, 0);
+                }
+                return true;
             }
             if self.view == View::Plugins && f == self.plugin_settings_button && key == VK_RETURN && plain {
                 if m.lParam & (1 << 30) == 0 {
@@ -10216,7 +10308,8 @@ impl App {
             let isolated = self.settings.target_language == old_lang && self.index_gen == index_gen
                 && !root.join("plugins-enabled.json").exists();
             Self::record_smoke(format_args!("plugin rescan: selected_kept={stays} diagnostic={detail} repaired_and_disabled={repaired} disabled_details={disabled} settings_untouched={isolated} hidden_skipped={hidden_skipped}"));
-            Some(stays && detail && repaired && disabled && isolated && hidden_skipped)
+            let visibility = self.exercise_plugin_visibility(&root)?;
+            Some(stays && detail && repaired && disabled && isolated && hidden_skipped && visibility)
         })().unwrap_or(false);
         self.config = config;
         self.exe = exe;
@@ -10226,6 +10319,104 @@ impl App {
         let _ = std::fs::remove_dir_all(root);
         done
     }
+    fn exercise_plugin_visibility(&mut self, root: &Path) -> Option<bool> {
+        const SAMPLE: &str = "example.url-inspect";
+        const ENABLED: &str = r#"{"example.url-inspect":true}"#;
+        let state = root.join("plugins-enabled.json");
+        let visibility = root.join(plugins::VISIBILITY_FILE);
+        let url = HostInput::text("https://example.invalid/a").ok()?;
+        let find = |app: &Self, plugin: &str| {
+            let home = app.registry.query_input(Surface::Launcher, &url, false)
+                .iter().any(|hit| hit.plugin == plugin);
+            let panel = app.registry.query_pick(&url, &[])
+                .iter().any(|hit| hit.plugin == plugin);
+            (home, panel)
+        };
+        let choose = |app: &Self, plugin: &str| {
+            let row = app.items.iter().position(|(_, action)| {
+                matches!(action, Action::PluginToggle(id) if id == plugin)
+            })?;
+            app.select_row(row);
+            app.refresh_plugin_details();
+            Some(row)
+        };
+        let wake = |app: &mut Self| app.dispatch_native_message(&MSG {
+            hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+        });
+        let click = |app: &mut Self, button| {
+            send(button, BM_CLICK, 0, 0);
+            wake(app);
+        };
+        let [home, panel] = self.plugin_visibility_buttons;
+        let history = self.app_history.json().ok()?;
+        let next = self.next;
+        std::fs::write(&state, ENABLED).ok()?;
+        self.rescan_plugins();
+        let row = choose(self, SAMPLE)?;
+        let geometry = unsafe {
+            let (mut first, mut second, mut details) = (RECT::default(), RECT::default(), RECT::default());
+            GetWindowRect(home, &mut first) != 0 && GetWindowRect(panel, &mut second) != 0
+                && GetWindowRect(self.text, &mut details) != 0
+                && details.left <= first.left && first.right <= second.left
+                && second.right <= details.right && second.bottom <= details.top
+        };
+        let default = find(self, SAMPLE) == (true, true)
+            && unsafe { IsWindowVisible(home) != 0 && IsWindowVisible(panel) != 0 };
+        unsafe { SetFocus(home); }
+        if unsafe { GetFocus() } != home || !default || !geometry {
+            Self::record_smoke(format_args!("plugin visibility: default={default} geometry={geometry} focus={}",
+                unsafe { GetFocus() } == home));
+            return Some(false);
+        }
+        self.dispatch_native_message(&MSG { hwnd: home, message: WM_KEYDOWN,
+            wParam: VK_RETURN as usize, lParam: 1, ..unsafe { std::mem::zeroed() } });
+        let home_hidden = find(self, SAMPLE) == (false, true)
+            && get(home) == "允许在主页显示" && unsafe { GetFocus() } == home
+            && self.selected_row() == row as isize;
+        let panel_tab = self.plugin_catalog_tab_fixture(false) && unsafe { GetFocus() } == panel;
+        click(self, panel);
+        let both_hidden = panel_tab && find(self, SAMPLE) == (false, false);
+        let saved = std::fs::read_to_string(&visibility).ok()?;
+
+        let external = format!(" {saved}");
+        std::fs::write(&visibility, &external).ok()?;
+        click(self, home);
+        let conflict = find(self, SAMPLE) == (false, false)
+            && get(home) == "允许在主页显示" && get(self.status).contains("外部修改")
+            && std::fs::read_to_string(&visibility).ok()? == external;
+        std::fs::write(&visibility, &saved).ok()?;
+
+        std::fs::write(&state, "{}").ok()?;
+        self.rescan_plugins();
+        choose(self, SAMPLE)?;
+        let disabled = !self.registry.enabled(SAMPLE)
+            && find(self, SAMPLE) == (false, false)
+            && unsafe { IsWindowVisible(home) == 0 && IsWindowVisible(panel) == 0 }
+            && std::fs::read_to_string(&visibility).ok()? == saved;
+        std::fs::write(&state, ENABLED).ok()?;
+        self.rescan_plugins();
+        choose(self, SAMPLE)?;
+        let retained = find(self, SAMPLE) == (false, false)
+            && get(home) == "允许在主页显示" && get(panel) == "允许在超级面板显示";
+        click(self, home);
+        click(self, panel);
+        let restored = find(self, SAMPLE) == (true, true)
+            && std::fs::read_to_string(&state).ok()? == ENABLED;
+
+        choose(self, plugins::ANYWHERE)?;
+        let before = find(self, plugins::ANYWHERE);
+        click(self, panel);
+        let builtin = before == (true, true) && find(self, plugins::ANYWHERE) == (true, false);
+        click(self, panel);
+        let isolated = find(self, plugins::ANYWHERE) == before
+            && self.next == next && self.app_history.json().ok()? == history;
+        Self::record_smoke(format_args!(
+            "plugin visibility: default={default} geometry={geometry} home_hidden={home_hidden} both_hidden={both_hidden} conflict={conflict} disabled={disabled} retained={retained} restored={restored} builtin={builtin} isolated={isolated}"
+        ));
+        Some(default && home_hidden && both_hidden && conflict && disabled && retained
+            && restored && builtin && isolated)
+    }
+
     fn exercise_selection_translation(&mut self) -> bool {
         fn click(app: &mut App, button: HWND) {
             send(button, BM_CLICK, 0, 0);

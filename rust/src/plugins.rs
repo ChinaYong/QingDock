@@ -256,12 +256,76 @@ pub struct Package {
     pub problem: Option<String>,
     pub root: Option<PathBuf>,
 }
+pub(crate) const VISIBILITY_FILE: &str = "plugin-visibility.json";
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+struct HiddenSurfaces {
+    #[serde(default, skip_serializing_if = "is_false")]
+    hide_launcher: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    hide_selection: bool,
+}
+
+fn is_false(value: &bool) -> bool { !*value }
+
+#[derive(Default)]
+enum Visibility {
+    #[default]
+    Missing,
+    Saved {
+        #[cfg_attr(not(windows), allow(dead_code))]
+        raw: String,
+        hidden: BTreeMap<String, HiddenSurfaces>,
+    },
+    Invalid,
+}
+
+impl Visibility {
+    fn read(user: &Path) -> Res<Self> {
+        let file = match std::fs::File::open(user.join(VISIBILITY_FILE)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self::Missing),
+            Err(error) => return Err(error.to_string()),
+        };
+        let mut raw = String::new();
+        file.take(MANIFEST_MAX + 1).read_to_string(&mut raw).map_err(|e| e.to_string())?;
+        if raw.len() as u64 > MANIFEST_MAX { return Err("插件入口配置超过 128 KiB。".into()); }
+        let hidden: BTreeMap<String, HiddenSurfaces> =
+            serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
+        if hidden.keys().any(|id| !ident(id)) { return Err("插件入口配置的 ID 无效。".into()); }
+        Ok(Self::Saved { raw, hidden })
+    }
+
+    fn allows(&self, plugin: &str, surface: Surface) -> bool {
+        if plugin.is_empty() { return true; }
+        match self {
+            Self::Missing => true,
+            Self::Invalid => false,
+            Self::Saved { hidden, .. } => hidden.get(plugin).is_none_or(|visibility| match surface {
+                Surface::Launcher => !visibility.hide_launcher,
+                Surface::Selection => !visibility.hide_selection,
+            }),
+        }
+    }
+
+    #[cfg(windows)]
+    fn revision(&self) -> Res<Option<&str>> {
+        match self {
+            Self::Missing => Ok(None),
+            Self::Saved { raw, .. } => Ok(Some(raw)),
+            Self::Invalid => Err("插件入口配置无法读取，请修正后刷新插件。".into()),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Registry {
     pub packages: Vec<Package>,
     entries: Vec<Entry>,
     pub errors: Vec<String>,
     state: BTreeMap<String, bool>,
+    visibility: Visibility,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Match {
@@ -590,6 +654,10 @@ impl Registry {
                 Err(e) => s.errors.push(format!("插件启停配置未采用：{e}")),
             }
         }
+        s.visibility = Visibility::read(user_dir).unwrap_or_else(|error| {
+            s.errors.push(format!("插件入口配置无法读取，已暂停显示插件动作：{error}"));
+            Visibility::Invalid
+        });
         for raw in [BUILTIN_ANYWHERE, BUILTIN_SHORTCUTS] {
             let m = manifest(raw).expect("bundled plugin manifest");
             s.package(&m, None, true);
@@ -803,6 +871,52 @@ impl Registry {
         }
         serde_json::to_string_pretty(&state).map_err(|e| e.to_string())
     }
+    pub(crate) fn plugin_visible(&self, plugin: &str, surface: Surface) -> bool {
+        self.visibility.allows(plugin, surface)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn can_edit_visibility(&self) -> bool {
+        !matches!(self.visibility, Visibility::Invalid)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn toggle_visibility(&mut self, user: &Path, plugin: &str, surface: Surface) -> Res<()> {
+        if !self.packages.iter().any(|p| p.id == plugin && p.enabled && p.problem.is_none()) {
+            return Err("请先选择已启用的插件。".into());
+        }
+        let revision = self.visibility.revision()?;
+        let verify = || {
+            if Visibility::read(user)?.revision()? != revision {
+                return Err("插件入口配置已在外部修改，请先刷新插件。".into());
+            }
+            Ok(())
+        };
+        verify()?;
+        let mut hidden = match &self.visibility {
+            Visibility::Saved { hidden, .. } => hidden.clone(),
+            _ => BTreeMap::new(),
+        };
+        let choice = hidden.entry(plugin.into()).or_default();
+        match surface {
+            Surface::Launcher => choice.hide_launcher = !choice.hide_launcher,
+            Surface::Selection => choice.hide_selection = !choice.hide_selection,
+        }
+        if !choice.hide_launcher && !choice.hide_selection { hidden.remove(plugin); }
+        let raw = serde_json::to_string_pretty(&hidden).map_err(|e| e.to_string())?;
+        if raw.len() as u64 > MANIFEST_MAX { return Err("插件入口配置超过 128 KiB。".into()); }
+        std::fs::create_dir_all(user).map_err(|e| e.to_string())?;
+        crate::native::save_json_checked(user, VISIBILITY_FILE, &raw, verify)?;
+        self.visibility = Visibility::Saved { raw, hidden };
+        Ok(())
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn visibility_on_disk(user: &Path, plugin: &str, surface: Surface) -> Res<bool> {
+        if plugin.is_empty() { return Ok(true); }
+        Ok(Visibility::read(user)?.allows(plugin, surface))
+    }
+
     #[cfg(any(windows, test))]
     pub(crate) fn enabled_on_disk(user: &Path, id: &str, default: bool) -> Res<bool> {
         let path = user.join("plugins-enabled.json");
@@ -826,7 +940,11 @@ impl Registry {
             Run::External { root, .. } | Run::ExternalWindow { root, .. } => root,
             _ => return Ok(false),
         };
-        if !Self::enabled_on_disk(user, &hit.plugin, false)? { return Ok(false); }
+        if !Self::enabled_on_disk(user, &hit.plugin, false)?
+            || !Self::visibility_on_disk(user, &hit.plugin, hit.surface)?
+        {
+            return Ok(false);
+        }
         let file = root.join("plugin.json");
         if !file.symlink_metadata().is_ok_and(|meta| meta.file_type().is_file()) { return Ok(false); }
         let package = read_manifest(&file)?;
@@ -842,7 +960,8 @@ impl Registry {
     }
 
     pub fn action_supports(&self, id: &str, surface: Surface) -> bool {
-        self.entries.iter().any(|entry| entry.id == id && entry.rules_for(surface).next().is_some())
+        self.entries.iter().any(|entry| entry.id == id && self.plugin_visible(&entry.plugin, surface)
+            && entry.rules_for(surface).next().is_some())
     }
     #[cfg(any(windows, test))]
     pub(crate) fn supports_launcher_text(&self, hit: &Match) -> bool {
@@ -873,6 +992,10 @@ impl Registry {
                 (Surface::Launcher, "主页", &browse, "输入 > 浏览"),
                 (Surface::Selection, "超级面板", &no_selection, "无选区"),
             ] {
+                if !self.plugin_visible(plugin, surface) {
+                    lines.push(format!("{caption}：已隐藏"));
+                    continue;
+                }
                 let mut rules = Vec::new();
                 for rule in entry.rules_for(surface) {
                     // Object and input-kind rules return an empty payload.
@@ -948,7 +1071,8 @@ impl Registry {
         let (head, tail) = core::split_command(t);
         let mut result = vec![];
         for a in &self.entries {
-            if !a.surfaces.contains(&surface) || (command_only && a.plugin.is_empty())
+            if !self.plugin_visible(&a.plugin, surface) || !a.surfaces.contains(&surface)
+                || (command_only && a.plugin.is_empty())
                 || (matches!(a.run, Run::RevealLocalFile) && crate::local_reveal::candidate(input).is_none())
             {
                 continue;
@@ -1116,6 +1240,74 @@ mod tests {
         let r = Registry::load(&Settings::default(), &root, &root);
         (root, r)
     }
+    #[test]
+    fn user_visibility_narrows_plugin_rules_and_rechecks_old_matches() {
+        let (root, legacy) = fixture();
+        let id = "example.url-inspect";
+        let home = Surface::Launcher;
+        let panel = Surface::Selection;
+        let settings = Settings::default();
+        let url = HostInput::text("https://example.invalid/a").unwrap();
+        let registry = || Registry::load(&settings, &root, &root);
+        let find = |registry: &Registry, surface, plugin: &str| {
+            let matches = if surface == home {
+                registry.query_input(home, &url, false)
+            } else {
+                registry.query_pick(&url, &[])
+            };
+            matches.into_iter().find(|hit| hit.plugin == plugin)
+        };
+        let state = root.join("plugins-enabled.json");
+        let visibility = root.join(VISIBILITY_FILE);
+        assert!(find(&legacy, home, ANYWHERE).is_some());
+        assert!(find(&legacy, panel, ANYWHERE).is_some());
+        assert!(find(&legacy, home, id).is_none());
+        std::fs::write(&state, r#"{"example.url-inspect":true}"#).unwrap();
+        let enabled = registry();
+        let old_home = find(&enabled, home, id).unwrap();
+        let old_panel = find(&enabled, panel, id).unwrap();
+
+        std::fs::write(&visibility, r#"{"example.url-inspect":{"HideLauncher":true},"qingdock.anywhere":{"HideSelection":true}}"#).unwrap();
+        let narrowed = registry();
+        assert!(find(&narrowed, home, id).is_none());
+        assert!(find(&narrowed, panel, id).is_some());
+        assert!(find(&narrowed, home, ANYWHERE).is_some());
+        assert!(find(&narrowed, panel, ANYWHERE).is_none());
+        assert!(!narrowed.action_supports(&old_home.id, home));
+        assert!(narrowed.supports_launcher_text(&old_panel));
+        assert!(!Registry::external_match_is_current(&old_home, &url, &[], &root).unwrap());
+        assert!(Registry::external_match_is_current(&old_panel, &url, &[], &root).unwrap());
+
+        std::fs::write(&state, "{}").unwrap();
+        assert!(find(&registry(), panel, id).is_none());
+        std::fs::write(&state, r#"{"example.url-inspect":true}"#).unwrap();
+        assert!(find(&registry(), home, id).is_none());
+        assert!(find(&registry(), panel, id).is_some());
+
+        std::fs::write(&visibility, "{}").unwrap();
+        let restored = registry();
+        assert!(find(&restored, home, id).is_some());
+        assert!(find(&restored, panel, ANYWHERE).is_some());
+        let manifest = root.join("plugins/sample/plugin.json");
+        let mut content: serde_json::Value = serde_json::from_str(&read(&manifest).unwrap()).unwrap();
+        content["Actions"][0]["Surfaces"] = serde_json::json!(["Launcher"]);
+        std::fs::write(&manifest, content.to_string()).unwrap();
+        let one_surface = registry();
+        assert!(find(&one_surface, home, id).is_some());
+        assert!(find(&one_surface, panel, id).is_none());
+        assert!(!Registry::external_match_is_current(&old_panel, &url, &[], &root).unwrap());
+
+        std::fs::write(&visibility, "invalid").unwrap();
+        let invalid = registry();
+        assert!(!invalid.errors.is_empty());
+        assert!(find(&invalid, home, id).is_none());
+        assert!(find(&invalid, panel, ANYWHERE).is_none());
+        assert!(invalid.query(home, "sys", false).iter().any(|hit| hit.id == SYSTEM_RESOURCE));
+        assert!(Registry::visibility_on_disk(&root, id, home).is_err());
+        assert_eq!(std::fs::read_to_string(&visibility).unwrap(), "invalid");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn manifest_problems_have_actionable_locations_and_clear_on_rescan() {
         let (root, _) = fixture();
