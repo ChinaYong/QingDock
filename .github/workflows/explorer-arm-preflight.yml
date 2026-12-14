@@ -101,6 +101,46 @@ jobs:
               return 'active'
             }
 
+            function Test-NewExplorerFrame([IntPtr]$frame, [IntPtr[]]$baseline, [int]$session) {
+              if ($frame -eq [IntPtr]::Zero -or $baseline -contains $frame -or
+                  [ExplorerPreflight]::GetAncestor($frame, 2) -ne $frame -or
+                  -not [ExplorerPreflight]::IsWindowVisible($frame)) { return $false }
+              [uint32]$windowPid = 0
+              [void][ExplorerPreflight]::GetWindowThreadProcessId($frame, [ref]$windowPid)
+              if ($windowPid -eq 0) { return $false }
+              $owner = Get-Process -Id $windowPid -ErrorAction SilentlyContinue
+              return ($null -ne $owner -and $owner.SessionId -eq $session -and
+                      $owner.ProcessName -ieq 'explorer')
+            }
+
+            function Get-CanonicalDrivePath([string]$path) {
+              if ($path -notmatch '^[A-Za-z]:[\\/]') { return $null }
+              try {
+                return [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($path))
+              } catch [ArgumentException] {
+                return $null
+              } catch [NotSupportedException] {
+                return $null
+              }
+            }
+
+            function Test-ExactFixturePath([string]$path, [string]$expected) {
+              $canonical = Get-CanonicalDrivePath $path
+              return ($null -ne $canonical -and
+                      [string]::Equals($canonical, $expected, [StringComparison]::OrdinalIgnoreCase))
+            }
+
+            function Test-OwnedLocation([string]$location, [string]$expected) {
+              if ([string]::IsNullOrEmpty($location) -or
+                  -not $location.StartsWith('file:', [StringComparison]::OrdinalIgnoreCase) -or
+                  $location.IndexOfAny([char[]]'?#') -ge 0) { return $false }
+              [Uri]$uri = $null
+              if (-not [Uri]::TryCreate($location, [UriKind]::Absolute, [ref]$uri) -or
+                  -not $uri.IsFile -or $uri.IsUnc -or $uri.Host -or
+                  $uri.UserInfo -or $uri.Query -or $uri.Fragment) { return $false }
+              return (Test-ExactFixturePath $uri.LocalPath $expected)
+            }
+
             $desktopState = Get-InputDesktopState
             $shellPresent = [ExplorerPreflight]::GetShellWindow() -ne [IntPtr]::Zero
             Write-Host "input_desktop=$desktopState shell_desktop_window=$shellPresent"
@@ -122,8 +162,14 @@ jobs:
             $shell = New-Object -ComObject Shell.Application
 
             $stage = 'owned_fixtures'
+            $temp = Get-CanonicalDrivePath $env:RUNNER_TEMP
+            if ($null -eq $temp -or
+                [IO.DriveInfo]::new([IO.Path]::GetPathRoot($temp)).DriveType -ne [IO.DriveType]::Fixed) {
+              Write-Host 'outcome=no_local_fixture_directory'
+              return
+            }
             $marker = 'qd-' + [Guid]::NewGuid().ToString('N')
-            $root = Join-Path $env:RUNNER_TEMP $marker
+            $root = Join-Path $temp $marker
             [void][IO.Directory]::CreateDirectory($root)
             $verified = 0
             $foregroundViews = 0
@@ -140,7 +186,6 @@ jobs:
               $file = Join-Path $folder 'same-name.txt'
               [IO.File]::WriteAllText($file, $label)
 
-              # Snapshots and initial COM filtering contain HWNDs only.
               $stage = "snapshot_$label"
               $baseline = @([ExplorerPreflight]::SnapshotTopLevel())
               $beforeViews = $shell.Windows()
@@ -152,13 +197,12 @@ jobs:
 
               $stage = "open_explorer_$label"
               Write-Host "stage=$stage"
-              $explorer = Join-Path $env:WINDIR 'explorer.exe'
-              Start-Process -FilePath $explorer -ArgumentList ('"' + $folder + '"')
+              Start-Process -FilePath (Join-Path $env:WINDIR 'explorer.exe') -ArgumentList ('"' + $folder + '"')
 
-              $stage = "observe_shell_views_$label"
               $clock = [Diagnostics.Stopwatch]::StartNew()
               $newExplorerSeen = $false
               $expectedCaptionSeen = $false
+              $locationMatched = $false
               $folderMatched = $false
               $itemMatched = $false
               $foreground = $false
@@ -168,47 +212,48 @@ jobs:
                   Write-Host 'outcome=input_desktop_changed'
                   return
                 }
+                $stage = "enumerate_shell_views_$label"
                 $views = $shell.Windows()
                 $eligible = @()
                 for ($i = 0; $i -lt [int]$views.Count; $i++) {
                   $entry = $views.Item($i)
                   if ($null -eq $entry) { continue }
                   $frame = [IntPtr][long]$entry.HWND
-                  if ($frame -eq [IntPtr]::Zero -or $baseline -contains $frame -or
-                      [ExplorerPreflight]::GetAncestor($frame, 2) -ne $frame -or
-                      -not [ExplorerPreflight]::IsWindowVisible($frame)) { continue }
-
-                  [uint32]$windowPid = 0
-                  [void][ExplorerPreflight]::GetWindowThreadProcessId($frame, [ref]$windowPid)
-                  $owner = Get-Process -Id $windowPid -ErrorAction SilentlyContinue
-                  if ($null -eq $owner -or $owner.SessionId -ne $session -or
-                      $owner.ProcessName -ine 'explorer') { continue }
+                  if (-not (Test-NewExplorerFrame $frame $baseline $session)) { continue }
                   $newExplorerSeen = $true
+                  $expectedCaptionSeen = $expectedCaptionSeen -or
+                    [ExplorerPreflight]::HasExactCaption($frame, $leaf) -or
+                    [ExplorerPreflight]::HasExactCaption($frame, $folder)
 
-                  if (-not [ExplorerPreflight]::HasExactCaption($frame, $leaf) -and
-                      -not [ExplorerPreflight]::HasExactCaption($frame, $folder)) { continue }
-                  $expectedCaptionSeen = $true
-                  $eligible += [pscustomobject]@{ Frame = $frame; Entry = $entry }
+                  $stage = "compare_location_$label"
+                  if (Test-OwnedLocation $entry.LocationURL $folder) {
+                    $eligible += [pscustomobject]@{ Frame = $frame; Entry = $entry }
+                  }
+                  $stage = "enumerate_shell_views_$label"
                 }
 
                 if ($eligible.Count -gt 1) {
-                  Write-Host "outcome=ambiguous_owned_window view=$label"
+                  Write-Host "outcome=ambiguous_owned_location view=$label"
                   return
                 }
                 if ($eligible.Count -eq 1) {
+                  $locationMatched = $true
                   $candidate = $eligible[0]
+                  $stage = "recheck_owned_location_$label"
                   if ([IntPtr][long]$candidate.Entry.HWND -eq $candidate.Frame -and
-                      ([ExplorerPreflight]::HasExactCaption($candidate.Frame, $leaf) -or
-                       [ExplorerPreflight]::HasExactCaption($candidate.Frame, $folder))) {
+                      (Test-NewExplorerFrame $candidate.Frame $baseline $session) -and
+                      (Test-OwnedLocation $candidate.Entry.LocationURL $folder)) {
                     $stage = "read_owned_folder_$label"
                     $viewFolder = $candidate.Entry.Document.Folder
                     if ($null -ne $viewFolder -and
-                        ($viewFolder.Title -ieq $leaf -or $viewFolder.Title -ieq $folder) -and
-                        $viewFolder.Self.Path -ieq $folder) {
+                        (Test-ExactFixturePath $viewFolder.Self.Path $folder)) {
                       $folderMatched = $true
                       $stage = "read_owned_item_$label"
                       $item = $viewFolder.ParseName('same-name.txt')
-                      if ($null -ne $item -and $item.Path -ieq $file) {
+                      if ($null -ne $item -and (Test-ExactFixturePath $item.Path $file) -and
+                          [IntPtr][long]$candidate.Entry.HWND -eq $candidate.Frame -and
+                          (Test-NewExplorerFrame $candidate.Frame $baseline $session) -and
+                          (Test-OwnedLocation $candidate.Entry.LocationURL $folder)) {
                         $itemMatched = $true
                         $verifiedFrame = $candidate.Frame
                         $foreground = [ExplorerPreflight]::GetForegroundWindow() -eq $verifiedFrame
@@ -217,11 +262,10 @@ jobs:
                     }
                   }
                 }
-                $stage = "observe_shell_views_$label"
                 Start-Sleep -Milliseconds 125
               } while ($clock.Elapsed.TotalSeconds -lt 8)
 
-              Write-Host "view=$label new_explorer=$newExplorerSeen owned_caption=$expectedCaptionSeen folder=$folderMatched item=$itemMatched foreground=$foreground"
+              Write-Host "view=$label new_explorer=$newExplorerSeen fixture_caption_seen=$expectedCaptionSeen location=$locationMatched folder=$folderMatched item=$itemMatched foreground=$foreground"
               if (-not $itemMatched) {
                 Write-Host 'outcome=owned_shell_view_not_verified'
                 return
