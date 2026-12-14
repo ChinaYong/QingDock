@@ -741,7 +741,6 @@ enum RebuildSelection<'a> {
 
 struct HomeLayoutSnapshot {
     search_range: (u32, u32),
-    double_pinyin: ShuangpinScheme,
     selected: Option<Action>,
     selected_visible: bool,
     viewport: Option<(Action, i32)>,
@@ -1003,6 +1002,7 @@ struct App {
     view: View,
     settings_panel: Option<settings_ui::Panel>,
     settings_home_layout: Option<HomeLayoutSnapshot>,
+    plugins_return_to_settings: bool,
     parked_host_settings: Option<settings_ui::Panel>,
     plugin_settings_drafts: [Option<settings_ui::Panel>; 2],
     plugin_settings_button: HWND,
@@ -1692,6 +1692,7 @@ impl App {
             view: View::Home,
             settings_panel: None,
             settings_home_layout: None,
+            plugins_return_to_settings: false,
             parked_host_settings: None,
             plugin_settings_drafts: [None, None],
             plugin_settings_button,
@@ -2672,6 +2673,10 @@ impl App {
         }
     }
     fn switch(&mut self, v: View) {
+        let previous = self.view;
+        if previous == View::Home && v == View::Plugins {
+            self.settings_home_layout = self.home_layout_snapshot();
+        }
         if self.view == View::Settings && v != View::Settings && self.builtin_settings_area().is_some() {
             self.detach_builtin_settings(true);
         }
@@ -2689,16 +2694,19 @@ impl App {
         }
         self.grouped_arrow_navigation = false;
         self.suppress_context_keyup = None;
-        let returning_to_refiltered_home = self.view != View::Home && v == View::Home
-            && self.settings_home_layout.as_ref().is_some_and(|snapshot| {
-                snapshot.double_pinyin != self.settings.double_pinyin
-            });
         self.remember();
         self.view = v;
         self.render();
         self.focus();
-        if returning_to_refiltered_home {
+        if previous != View::Home && v == View::Home {
             self.restore_settings_home();
+        }
+    }
+    fn back_caption(&self) -> &'static str {
+        match self.view {
+            View::Settings if self.builtin_settings_area().is_some() => "返回插件",
+            View::Plugins if self.plugins_return_to_settings => "返回设置",
+            _ => "返回搜索",
         }
     }
     fn sync_host_chrome(&self, view: View) {
@@ -2741,10 +2749,7 @@ impl App {
         launcher_theme::enable(self.h, matches!(view, View::Home | View::Pick | View::Settings | View::Plugins), self.settings.ui_theme);
         self.update_more_control(view);
         let builtin = self.builtin_settings_area().filter(|_| view == View::Settings);
-        let back_label = if builtin.is_some() { "‹ 返回插件" }
-            else if view == View::Plugins && self.settings_panel.is_some() { "‹ 返回设置" }
-            else { "‹ 返回搜索" };
-        set(self.nav[0], back_label);
+        set(self.nav[0], &format!("‹ {}", self.back_caption()));
         self.results.colors();
         set(self.title, match builtin {
             Some(SettingsArea::Anywhere) => "AI Anywhere 设置",
@@ -3962,7 +3967,7 @@ impl App {
                 let name = if app.settings.panel_grid { "改用列表" } else { "改用四列聚合" };
                 AppendMenuW(menu, MF_STRING, NAV_PICK_GRID as usize, wide(name).as_ptr());
             }
-            AppendMenuW(menu, MF_STRING, NAV_HOME as usize, wide("返回搜索").as_ptr());
+            AppendMenuW(menu, MF_STRING, NAV_HOME as usize, wide(app.back_caption()).as_ptr());
             if app.view == View::Home {
                 AppendMenuW(menu, MF_STRING, NAV_IMPORT as usize, wide("粘贴图片或文件").as_ptr());
                 if app.launcher_object.kind() != InputKind::None {
@@ -3989,7 +3994,7 @@ impl App {
                 let side_test = if app.side_test_until.is_some() { "取消侧键测试" } else { "测试侧键长按" };
                 AppendMenuW(management, MF_STRING, NAV_SIDE_TEST as usize, wide(side_test).as_ptr());
                 for (id, name) in [(NAV_PLUGINS, "插件管理"), (NAV_CONFIG_FILE, "编辑 config.json"), (NAV_RELOAD, "重新读取配置文件")] {
-                    if id != NAV_PLUGINS || app.view != View::Settings {
+                    if id != NAV_PLUGINS || !matches!(app.view, View::Settings | View::Plugins) {
                         AppendMenuW(management, MF_STRING, id as usize, wide(name).as_ptr());
                     }
                 }
@@ -4439,7 +4444,6 @@ impl App {
         let top = self.results.first_visible();
         Some(HomeLayoutSnapshot {
             search_range: self.search_selection(),
-            double_pinyin: self.settings.double_pinyin,
             selected: selected
                 .and_then(|row| self.items.get(row))
                 .map(|(_, action)| action.clone()),
@@ -4504,7 +4508,6 @@ impl App {
         self.config_revision = Some(ConfigRevision::File(data));
         let refresh_apps = self.settings.local_launch != draft.local_launch;
         let home_snapshot = self.settings_home_layout.take()
-            .filter(|snapshot| snapshot.double_pinyin != draft.double_pinyin)
             .or_else(|| (self.settings.result_layout != draft.result_layout)
                 .then(|| self.home_layout_snapshot()).flatten());
         self.settings = draft;
@@ -4609,9 +4612,11 @@ impl App {
                     self.side_test_notice = None;
                     self.settings_panel = None;
                     self.switch(View::Home);
-                    self.restore_settings_home();
                 }
-                settings_ui::Outcome::OpenPlugins => self.switch(View::Plugins),
+                settings_ui::Outcome::OpenPlugins => {
+                    self.plugins_return_to_settings = true;
+                    self.switch(View::Plugins);
+                }
                 settings_ui::Outcome::Save(edit) => {
                     let saved = match area {
                         Some(area) => self.apply_builtin_settings(area, edit),
@@ -6219,7 +6224,7 @@ impl App {
                 (NAV_HOME, 0) if self.view == View::Settings && self.builtin_settings_area().is_some() => {
                     self.return_to_plugins(true);
                 }
-                (NAV_HOME, 0) if self.view == View::Plugins && self.settings_panel.is_some() => {
+                (NAV_HOME, 0) if self.view == View::Plugins && self.plugins_return_to_settings => {
                     self.graphical_settings()?;
                 }
                 (NAV_HOME, 0) if self.focus_for_pick_action() => {
@@ -6231,7 +6236,10 @@ impl App {
                 (NAV_LOG, 0) if self.focus_for_pick_action() => self.switch(View::Log),
                 (NAV_TRANSLATION, 0) if self.view != View::Pick
                     && !self.translation_output.status.is_empty() => self.switch(View::Translation),
-                (NAV_PLUGINS, 0) if self.focus_for_pick_action() => self.switch(View::Plugins),
+                (NAV_PLUGINS, 0) if self.view != View::Plugins && self.focus_for_pick_action() => {
+                    self.plugins_return_to_settings = false;
+                    self.switch(View::Plugins);
+                }
                 (NAV_SETTINGS, 0) if self.focus_for_pick_action() => self.graphical_settings()?,
                 (NAV_SIDE_TEST, 0) if self.focus_for_pick_action() => self.toggle_side_test()?,
                 (NAV_CONFIG_FILE, 0) => self.open_config()?,
@@ -10364,6 +10372,96 @@ impl App {
             && returns && draft_kept && focus_restored
     }
 
+    fn exercise_plugin_return_routes(&mut self) -> bool {
+        const QUERY: &str = "返回验收 🦊";
+        const RANGE: (u32, u32) = (5, 7);
+        if !self.test || self.view != View::Home || self.settings_panel.is_some()
+            || self.launcher_object.kind() != InputKind::None || self.busy.is_some()
+        {
+            return false;
+        }
+        let dispatch = |app: &mut Self, target, message, key| {
+            app.dispatch_native_message(&MSG {
+                hwnd: target, message, wParam: key, lParam: 1, ..unsafe { std::mem::zeroed() }
+            });
+        };
+        let wake = |app: &mut Self| {
+            let owner = app.h;
+            dispatch(app, owner, WM_NULL, 0);
+        };
+        let paths = ["settings-return-a.lnk", "settings-return-b.lnk"].map(|name| self.exe.join(name));
+        let synthetic_apps = paths.iter().map(|path| IndexedApp {
+            label: QUERY.into(), search: SearchKey::new(QUERY), path: path.clone(),
+        }).collect();
+        let old_apps = std::mem::replace(&mut self.apps, synthetic_apps);
+        let old_query = get(self.search);
+        let old_range = self.search_selection();
+        let old_status = get(self.status);
+        let old_jobs = self.next;
+        let old_opens = self.result_reflow_opens.replace(Vec::new());
+        let verdict = (|| -> Option<bool> {
+            self.reveal();
+            set(self.search, QUERY);
+            wake(self);
+            let row = self.items.iter().enumerate().rfind(|(row, (_, action))| {
+                *row > 0 && matches!(action, Action::App(path) if paths.contains(path))
+            })?.0;
+            let target = self.items[row].1.clone();
+            self.select_row(row);
+            send(self.search, EM_SETSEL, RANGE.0 as usize, RANGE.1 as isize);
+            let restored = |app: &Self| {
+                app.view == View::Home && get(app.search) == QUERY && app.search_selection() == RANGE
+                    && unsafe { GetFocus() == app.search }
+                    && app.items.get(app.selected_row() as usize)
+                        .is_some_and(|(_, action)| action.same_target(&target))
+            };
+            let ready = restored(self) && self.selected_row() == row as isize;
+
+            send(self.more, BM_CLICK, 0, 0);
+            wake(self);
+            if self.view != View::Settings { return None; }
+            let host = self.settings_panel.as_ref()?;
+            let host_hwnd = host.hwnd();
+            if !host.open_plugins_fixture() { return None; }
+            wake(self);
+            let nested_catalog = self.view == View::Plugins && get(self.nav[0]) == "‹ 返回设置";
+            send(self.nav[0], BM_CLICK, 0, 0);
+            wake(self);
+            let nested_back = self.view == View::Settings
+                && self.settings_panel.as_ref().is_some_and(|p| p.hwnd() == host_hwnd);
+            send(self.nav[0], BM_CLICK, 0, 0);
+            wake(self);
+            let nested_home = restored(self);
+
+            // The More menu sends this command. Keep the host editor parked so
+            // using its existence as the return destination would fail here.
+            send(self.h, WM_COMMAND, NAV_PLUGINS as usize, 0);
+            wake(self);
+            let direct_catalog = self.view == View::Plugins && get(self.nav[0]) == "‹ 返回搜索"
+                && self.settings_panel.as_ref().is_some_and(|p| p.hwnd() == host_hwnd);
+            dispatch(self, unsafe { GetFocus() }, WM_KEYDOWN, VK_ESCAPE as usize);
+            let direct_home = restored(self)
+                && self.settings_panel.as_ref().is_some_and(|p| p.hwnd() == host_hwnd);
+            let no_execution = self.next == old_jobs && self.busy.is_none()
+                && self.result_reflow_opens.as_ref().is_some_and(Vec::is_empty);
+            Self::record_smoke(format_args!(
+                "plugin return routes: ready={ready} nested_catalog={nested_catalog} nested_back={nested_back} nested_home={nested_home} direct_catalog={direct_catalog} direct_home={direct_home} no_execution={no_execution}"
+            ));
+            Some(ready && nested_catalog && nested_back && nested_home && direct_catalog
+                && direct_home && no_execution)
+        })();
+        self.settings_panel = None;
+        self.settings_home_layout = None;
+        self.result_reflow_opens = old_opens;
+        self.apps = old_apps;
+        self.switch(View::Home);
+        set(self.search, &old_query);
+        wake(self);
+        send(self.search, EM_SETSEL, old_range.0 as usize, old_range.1 as isize);
+        self.status(&old_status);
+        verdict == Some(true)
+    }
+
     fn exercise_plugin_rescan(&mut self) -> bool {
         let root = std::env::temp_dir().join(format!("QingDock-PluginRescan-{}", std::process::id()));
         if std::fs::create_dir(&root).is_err() { return false; }
@@ -14419,7 +14517,7 @@ impl App {
         let typed_input = self.exercise_typed_input();
         let file_drop = self.exercise_native_file_drop();
         let panel_click = self.exercise_panel_mouse_actions();
-        let plugin_management = self.exercise_plugin_management();
+        let plugin_management = self.exercise_plugin_management() && self.exercise_plugin_return_routes();
         let url_candidates = self.exercise_url_candidates();
         let translation_completion = self.exercise_selection_translation();
         let side_button = self.exercise_side_button_selection();
