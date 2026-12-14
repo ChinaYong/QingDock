@@ -2771,6 +2771,14 @@ impl Panel {
         {
             return Err("catalog GET or draft unchanged");
         }
+        let password = self.editor.password;
+        if unsafe {
+            GetNextDlgTabItem(self.hwnd(), button, 0) != combo
+                || GetNextDlgTabItem(self.hwnd(), combo, 0) != password
+                || GetNextDlgTabItem(self.hwnd(), password, 1) != combo
+        } {
+            return Err("catalog populated tab order");
+        }
         let key = |panel: &mut Self, vk| {
             let event = MSG { hwnd: combo, message: WM_KEYDOWN, wParam: vk as usize, lParam: 1,
                 ..unsafe { std::mem::zeroed() } };
@@ -3465,7 +3473,9 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
     if !exercise_select_all(ui.password)
         || !smoke_accessible_name(ui.password, "API 密钥")
         || !smoke_accessible_name(ui.texts[4], "密钥环境变量（可选）")
-        || unsafe { GetNextDlgTabItem(ui.h, ui.texts[2], 0) != ui.password
+        || unsafe { GetNextDlgTabItem(ui.h, ui.texts[MODEL_FIELD], 0) != ui.fetch_models
+            || GetNextDlgTabItem(ui.h, ui.fetch_models, 0) != ui.password
+            || GetNextDlgTabItem(ui.h, ui.password, 1) != ui.fetch_models
             || GetNextDlgTabItem(ui.h, ui.password, 0) != ui.texts[4]
             || GetNextDlgTabItem(ui.h, ui.checks[5], 0) != ui.save }
     {
