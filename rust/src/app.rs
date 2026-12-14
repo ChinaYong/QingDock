@@ -8238,6 +8238,8 @@ impl App {
             GetWindowRect(self.h, &mut window);
         }
         let dpi = unsafe { GetDpiForWindow(self.h) }.max(96) as i32;
+        let mut previous_icons = None;
+        let previous_fixture_icons = self.scroll_fixture_icons;
         const QUERY: &str = "原🦊始 查询 ";
         const RANGE: (u32, u32) = (1, 3);
         let label = "QingDock 窄窗 Mixed 名称 Visual Studio Code · 开发工具名称".repeat(3);
@@ -8514,12 +8516,38 @@ impl App {
                 && self.exercise_native_launcher_object_paste();
             if !combined { return Some(false); }
             use windows_sys::Win32::UI::Controls::{LVITEMW, LVM_GETITEMTEXTW, LV_VIEW_DETAILS, LV_VIEW_TILE};
+            const CODE: &str = "Visual Studio Code";
+            const RESOURCE: &str = "资源管理器";
+            // The existing scroll fixture writes opaque BGRA [60, a0, ff, ff].
+            const FIXTURE_COLOR: u32 = 0x0060_a0ff;
+            let Some(code_path) = app_icons::create_scroll_fixture(&root, 1).and_then(|mut paths| paths.pop()) else {
+                Self::record_smoke(format_args!("result title marks: owned icon fixture unavailable"));
+                return Some(false);
+            };
+            previous_icons = Some(std::mem::replace(&mut self.icons, app_icons::IconCache::for_fixture(self.h, &root)));
+            self.scroll_fixture_icons = false;
+            let capture_path = std::env::var_os("QINGDOCK_CI_CAPTURE").map(PathBuf::from)?;
+            let capture = |app: &Self, name| unsafe { GetForegroundWindow() == app.h }
+                && launcher_theme::capture_fixture(app.h, &capture_path.with_file_name(name)).is_ok();
+            let app_row = |app: &Self, path: &Path| {
+                app.items.iter().position(|(_, action)| matches!(action, Action::App(p) if p == path))
+            };
+            let native_label = |app: &Self, row: usize, expected: &str| {
+                let mut label = [0u16; 64];
+                let mut item = LVITEMW { iSubItem: 0, pszText: label.as_mut_ptr(),
+                    cchTextMax: label.len() as i32, ..unsafe { std::mem::zeroed() } };
+                let len = send(app.results.hwnd(), LVM_GETITEMTEXTW, row, &mut item as *mut LVITEMW as isize);
+                label.get(..len.max(0) as usize).is_some_and(|units| units.iter().copied().eq(expected.encode_utf16()))
+            };
+            let rival_path = root.join("hit-vs.lnk");
+            let resource_path = root.join("hit-resource.lnk");
             let mut hit_paint = true;
             self.apps = vec![
-                IndexedApp { label: "Visual Studio Code".into(),
-                    search: SearchKey::new("Visual Studio Code"), path: PathBuf::from(r"C:\Fixture\hit-vsc.lnk") },
+                IndexedApp { label: CODE.into(), search: SearchKey::new(CODE), path: code_path.clone() },
+                IndexedApp { label: "VS".into(), search: SearchKey::new("VS"), path: rival_path.clone() },
+                IndexedApp { label: RESOURCE.into(), search: SearchKey::new(RESOURCE), path: resource_path.clone() },
                 IndexedApp { label: "记事本".into(),
-                    search: SearchKey::new("HiddenFixtureAlias"), path: PathBuf::from(r"C:\Fixture\hit-alias.lnk") },
+                    search: SearchKey::new("HiddenFixtureAlias"), path: root.join("hit-alias.lnk") },
             ];
             for (layout, theme) in [(ResultLayout::List, ThemeChoice::Light),
                                     (ResultLayout::Grouped, ThemeChoice::Dark)] {
@@ -8531,15 +8559,45 @@ impl App {
                 // not apply the new result layout. Run the normal layout path.
                 self.layout();
                 self.focus();
-                set(self.search, "vsc");
-                pump(self);
-                let full_native_label = {
-                    let mut label = [0u16; 64];
-                    let mut item = LVITEMW { iSubItem: 0, pszText: label.as_mut_ptr(),
-                        cchTextMax: label.len() as i32, ..unsafe { std::mem::zeroed() } };
-                    let len = send(self.results.hwnd(), LVM_GETITEMTEXTW, 0, &mut item as *mut LVITEMW as isize);
-                    label[..len.max(0) as usize].iter().copied().eq("Visual Studio Code".encode_utf16())
-                };
+                if layout == ResultLayout::List {
+                    set(self.search, "vs");
+                    pump(self);
+                    let before_row = app_row(self, &code_path);
+                    let two_matches = self.items.len() == 2 && before_row == Some(1)
+                        && app_row(self, &rival_path) == Some(0) && self.selected_row() == 0
+                        && unsafe { GetFocus() == self.search };
+                    let painted_icon = |app: &Self, row| app.results.smoke_painted_title(row, Some(FIXTURE_COLOR));
+                    let placeholder = before_row.is_some_and(|row| {
+                        painted_icon(self, Some(row)) == (2, true, false)
+                    });
+                    self.scroll_fixture_icons = true;
+                    self.request_visible_icons();
+                    let loaded = self.pump_paste_test(2000, |app| app.icons.get(&code_path).is_some());
+                    let handle = self.icons.get(&code_path);
+                    let wide_icon = before_row.is_some_and(|row| {
+                        painted_icon(self, Some(row)) == (2, true, true) && native_label(self, row, CODE)
+                    });
+                    let wide_capture = capture(self, "QingDock-title-vs-list-fixture.bmp");
+                    send(self.search, EM_SETSEL, 2, 2);
+                    self.dispatch_native_message(&MSG { hwnd: self.search, message: WM_CHAR,
+                        wParam: b'c' as usize, lParam: 1, ..unsafe { std::mem::zeroed() } });
+                    pump(self);
+                    let narrowed = get(self.search) == "vsc" && self.items.len() == 1
+                        && app_row(self, &code_path) == Some(0) && app_row(self, &rival_path).is_none();
+                    let narrow_icon = painted_icon(self, Some(0)) == (3, true, true) && native_label(self, 0, CODE);
+                    let cache_retained = handle.is_some() && self.icons.get(&code_path) == handle;
+                    let narrow_capture = capture(self, "QingDock-title-vsc-list-fixture.bmp");
+                    self.scroll_fixture_icons = false;
+                    Self::record_smoke(format_args!(
+                        "result icon narrowing: two_matches={two_matches} placeholder={placeholder} loaded={loaded} wide_icon={wide_icon} narrowed={narrowed} narrow_icon={narrow_icon} cache_retained={cache_retained} captures={wide_capture}/{narrow_capture}"
+                    ));
+                    hit_paint &= two_matches && placeholder && loaded && wide_icon && narrowed && narrow_icon
+                        && cache_retained && wide_capture && narrow_capture;
+                } else {
+                    set(self.search, "vsc");
+                    pump(self);
+                }
+                let full_native_label = native_label(self, 0, CODE);
                 let focus_before_paint = unsafe { GetFocus() };
                 let row_before_paint = self.selected_row();
                 let visible_spans = self.results.smoke_painted_marks();
@@ -8568,9 +8626,30 @@ impl App {
                 ));
                 hit_paint &= visible_spans == 3 && native_focus && full_native_label
                     && same_row_repaint && alias_plain;
+                if layout == ResultLayout::Grouped {
+                    set(self.search, "资源");
+                    pump(self);
+                    let exact_row = self.results.native_view() == LV_VIEW_TILE as isize
+                        && self.items.len() == 1 && app_row(self, &resource_path) == Some(0);
+                    let label = native_label(self, 0, RESOURCE);
+                    let focus = unsafe { GetFocus() == self.search };
+                    let selection = self.selected_row();
+                    let (spans, full_title, _) = self.results.smoke_painted_title(Some(0), None);
+                    let screenshot = capture(self, "QingDock-title-resource-grouped-fixture.bmp");
+                    let stable = focus && unsafe { GetFocus() == self.search }
+                        && selection == 0 && self.selected_row() == selection;
+                    Self::record_smoke(format_args!(
+                        "result CJK marks: exact_row={exact_row} label={label} spans={spans} full_title={full_title} stable={stable} capture={screenshot}"
+                    ));
+                    hit_paint &= exact_row && label && spans == 1 && full_title && stable && screenshot;
+                }
             }
             Some(hit_paint && self.result_reflow_opens.as_ref()?.is_empty())
         })();
+        if let Some(icons) = previous_icons {
+            self.icons = icons;
+        }
+        self.scroll_fixture_icons = previous_fixture_icons;
         self.result_reflow_opens = None;
         self.settings_panel = None;
         self.settings_home_layout = None;

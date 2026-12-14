@@ -154,9 +154,19 @@ mod native {
         marks: Vec<(i32, i32)>,
     }
 
+    #[derive(Clone, Copy)]
+    struct TitlePaintProbe {
+        owner: HWND,
+        row: Option<usize>,
+        spans: usize,
+        full_title: bool,
+        icon_color: Option<u32>,
+        icon: bool,
+    }
+
     thread_local! {
         static TITLE_MARKS: RefCell<Option<(HWND, Vec<Option<MarkedTitle>>)>> = const { RefCell::new(None) };
-        static MARK_SMOKE: Cell<Option<(HWND, usize)>> = const { Cell::new(None) };
+        static MARK_SMOKE: Cell<Option<TitlePaintProbe>> = const { Cell::new(None) };
     }
 
     impl MarkedTitle {
@@ -208,7 +218,7 @@ mod native {
             Some(MarkedLine { text: display, width: x(prefix) + dots, height: extent.cy, marks })
         }
 
-        unsafe fn draw(&self, hwnd: HWND, dc: HDC, rect: RECT, dpi: u32, font: usize,
+        unsafe fn draw(&self, hwnd: HWND, row: usize, dc: HDC, rect: RECT, dpi: u32, font: usize,
                        centered: bool, accent: u32) -> bool {
             let width = rect.right - rect.left;
             let key = (width, font, dpi);
@@ -221,11 +231,12 @@ mod native {
             // change text shaping, kerning, or the accessible item name.
             let left = rect.left + if centered { (width - line.width).max(0) / 2 } else { 0 };
             let mut text_rect = RECT { left, ..rect };
-            DrawTextW(dc, line.text.as_ptr(), line.text.len() as i32, &mut text_rect,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            let text_drawn = DrawTextW(dc, line.text.as_ptr(), line.text.len() as i32, &mut text_rect,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX) > 0;
             let y = (rect.top + (rect.bottom - rect.top + line.height) / 2)
                 .min(rect.bottom - 1);
-            let probe = MARK_SMOKE.with(Cell::get).filter(|(owner, _)| *owner == hwnd);
+            let probe = MARK_SMOKE.with(Cell::get)
+                .filter(|probe| probe.owner == hwnd && probe.row.is_none_or(|target| target == row));
             let mut count = 0;
             for &(from, to) in &line.marks {
                 let mark = RECT { left: left + from, right: (left + to).min(rect.right),
@@ -237,8 +248,11 @@ mod native {
                     }
                 }
             }
-            if let Some((owner, last)) = probe {
-                MARK_SMOKE.with(|state| state.set(Some((owner, last.max(count)))));
+            if let Some(mut probe) = probe {
+                probe.spans = probe.spans.max(count);
+                probe.full_title |= text_drawn && line.text == self.text
+                    && line.height <= rect.bottom - rect.top;
+                MARK_SMOKE.with(|state| state.set(Some(probe)));
             }
             true
         }
@@ -444,10 +458,18 @@ mod native {
         }
 
         pub fn smoke_painted_marks(&self) -> usize {
-            MARK_SMOKE.with(|probe| probe.set(Some((self.h, 0))));
-            // This measures the paint path, not scroll responsiveness.
+            self.smoke_painted_title(None, None).0
+        }
+
+        pub fn smoke_painted_title(&self, row: Option<usize>, icon_color: Option<u32>) -> (usize, bool, bool) {
+            MARK_SMOKE.with(|probe| probe.set(Some(TitlePaintProbe {
+                owner: self.h, row, spans: 0, full_title: false, icon_color, icon: false,
+            })));
+            // Inspect the live native paint DC, independently of screen presentation.
             unsafe { RedrawWindow(self.h, null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW); }
-            MARK_SMOKE.with(|probe| probe.take().map_or(0, |(_, count)| count))
+            MARK_SMOKE.with(|probe| probe.take().map_or((0, false, false), |sample| {
+                (sample.spans, sample.full_title, sample.icon)
+            }))
         }
 
         pub fn reset<'a>(&mut self, labels: impl IntoIterator<Item = &'a str>, selected: Option<usize>) {
@@ -918,7 +940,20 @@ mod native {
         if font != 0 { SelectObject(dc, font as _); }
         SetBkMode(dc, TRANSPARENT as i32);
         SetTextColor(dc, p.text);
-        let drawn = marks.draw(hwnd, dc, label, dpi, font as usize, false, p.accent);
+        let drawn = marks.draw(hwnd, row, dc, label, dpi, font as usize, false, p.accent);
+        if drawn && icon.left < icon.right && icon.top < icon.bottom {
+            MARK_SMOKE.with(|state| {
+                let Some(mut probe) = state.get() else { return; };
+                if probe.owner == hwnd && probe.row == Some(row) {
+                    if let Some(color) = probe.icon_color {
+                        let x = icon.left + (icon.right - icon.left) / 2;
+                        let y = icon.top + (icon.bottom - icon.top) / 2;
+                        probe.icon |= GetPixel(dc, x, y) == color;
+                        state.set(Some(probe));
+                    }
+                }
+            });
+        }
         if drawn && selected {
             let mid = (rect.top + rect.bottom) / 2;
             launcher_theme::fill(dc, &RECT {
@@ -1002,7 +1037,7 @@ mod native {
         };
         if text.right > text.left && text.bottom > text.top
             && !palette.zip(marks).is_some_and(|(p, marks)| {
-                marks.draw(hwnd, dc, text, dpi, font as usize, true, p.accent)
+                marks.draw(hwnd, row, dc, text, dpi, font as usize, true, p.accent)
             })
         {
             let mut label = [0u16; 1024];
