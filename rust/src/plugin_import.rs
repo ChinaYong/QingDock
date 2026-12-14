@@ -976,6 +976,9 @@ where
 }
 
 #[cfg(windows)]
+pub(crate) const PICKER_TITLE: &str = "选择本地插件包文件夹（需直接包含 plugin.json）";
+
+#[cfg(windows)]
 pub(crate) fn pick_plugin_folder(
     owner: windows_sys::Win32::Foundation::HWND,
 ) -> Res<Option<PathBuf>> {
@@ -1027,7 +1030,7 @@ pub(crate) fn pick_plugin_folder(
                     | FOS_NOCHANGEDIR,
             )
             .map_err(|_| "无法配置文件夹选择器选项。".to_string())?;
-        let title = wide("选择本地插件包文件夹（需直接包含 plugin.json）");
+        let title = wide(PICKER_TITLE);
         let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
 
         match dialog.Show((!owner.is_null()).then_some(ComHwnd(owner))) {
