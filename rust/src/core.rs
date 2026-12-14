@@ -101,6 +101,7 @@ pub struct Settings {
     pub launcher_hotkey: String,
     pub ui_theme: crate::launcher_theme::ThemeChoice,
     pub result_layout: crate::result_layout::ResultLayout,
+    pub panel_grid: bool,
     pub double_pinyin: crate::search::ShuangpinScheme,
     pub local_launch: crate::local_launch::LocalLaunchEntries,
     pub selection_hotkey: String,
@@ -127,6 +128,8 @@ impl SettingsArea {
     pub(crate) fn merge(self, current: &Settings, draft: &Settings) -> Settings {
         if self == Self::Host {
             let mut next = draft.clone();
+            // The Super Panel's own menu saves this independently of the host editor.
+            next.panel_grid = current.panel_grid;
             next.providers.clone_from(&current.providers);
             next.presets.clone_from(&current.presets);
             next.shortcuts.clone_from(&current.shortcuts);
@@ -200,33 +203,40 @@ impl AppearanceChange {
     }
 
     pub(crate) fn update_json(self, raw: &str) -> Res<String> {
-        use serde_json::value::RawValue;
         let (key, value) = match self {
             Self::Theme(value) => ("UiTheme", serde_json::to_string(&value)),
             Self::Layout(value) => ("ResultLayout", serde_json::to_string(&value)),
         };
-        let value = value.map_err(|e| e.to_string())?;
-        let json = raw.trim_start_matches('\u{feff}');
-        if !json.trim_start().starts_with('{') {
-            return Err("配置必须为 JSON 对象。".into());
-        }
-        let fields: std::collections::BTreeMap<String, &RawValue> =
-            serde_json::from_str(json).map_err(|e| format!("配置无法读取：{e}"))?;
-        let mut result = raw.to_owned();
-        if let Some(old) = fields.get(key) {
-            // Borrowed RawValue points into the original input. Preserve every
-            // other member verbatim, including unknown or legacy fields.
-            let old = old.get();
-            let start = old.as_ptr() as usize - raw.as_ptr() as usize;
-            result.replace_range(start..start + old.len(), &value);
-        } else {
-            let end = raw.trim_end().len().checked_sub(1).filter(|&i| raw.as_bytes()[i] == b'}')
-                .ok_or("配置必须为 JSON 对象。")?;
-            let separator = if fields.is_empty() { "" } else { "," };
-            result.insert_str(end, &format!("{separator}\"{key}\":{value}"));
-        }
-        Ok(result)
+        patch_config_field(raw, key, &value.map_err(|e| e.to_string())?)
     }
+}
+
+pub(crate) fn patch_panel_grid(raw: &str, grouped: bool) -> Res<String> {
+    patch_config_field(raw, "PanelGrid", if grouped { "true" } else { "false" })
+}
+
+fn patch_config_field(raw: &str, key: &str, value: &str) -> Res<String> {
+    use serde_json::value::RawValue;
+    let json = raw.trim_start_matches('\u{feff}');
+    if !json.trim_start().starts_with('{') {
+        return Err("配置必须为 JSON 对象。".into());
+    }
+    let fields: std::collections::BTreeMap<String, &RawValue> =
+        serde_json::from_str(json).map_err(|e| format!("配置无法读取：{e}"))?;
+    let mut result = raw.to_owned();
+    if let Some(old) = fields.get(key) {
+        // Borrowed RawValue points into the original input. Preserve every
+        // other member verbatim, including unknown or legacy fields.
+        let old = old.get();
+        let start = old.as_ptr() as usize - raw.as_ptr() as usize;
+        result.replace_range(start..start + old.len(), value);
+    } else {
+        let end = raw.trim_end().len().checked_sub(1).filter(|&i| raw.as_bytes()[i] == b'}')
+            .ok_or("配置必须为 JSON 对象。")?;
+        let separator = if fields.is_empty() { "" } else { "," };
+        result.insert_str(end, &format!("{separator}\"{key}\":{value}"));
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -243,12 +253,41 @@ fn appearance_patch_preserves_unrelated_bytes() {
     assert!(AppearanceChange::Layout(ResultLayout::List).update_json("[]").is_err());
 }
 
+#[cfg(test)]
+#[test]
+fn panel_grid_preference_round_trips_independently() {
+    use crate::result_layout::ResultLayout;
+    let legacy = "\u{feff}{ \"ResultLayout\" : \"Grouped\", \"FutureOption\": [1, 2] }\n";
+    let old = Settings::parse(legacy).unwrap();
+    assert!(!Settings::default().panel_grid);
+    assert!(!old.panel_grid);
+
+    let grouped_json = patch_panel_grid(legacy, true).unwrap();
+    let reloaded = Settings::parse(&grouped_json).unwrap();
+    assert!(reloaded.panel_grid);
+    assert_eq!(reloaded.result_layout, ResultLayout::Grouped);
+
+    let mut parked_host = old;
+    parked_host.result_layout = ResultLayout::List;
+    let host_saved = SettingsArea::Host.merge(&reloaded, &parked_host);
+    assert!(host_saved.panel_grid);
+    assert_eq!(host_saved.result_layout, ResultLayout::List);
+
+    let list_json = patch_panel_grid(&grouped_json, false).unwrap();
+    assert_eq!(list_json, grouped_json.replacen("\"PanelGrid\":true", "\"PanelGrid\":false", 1));
+    assert_eq!(grouped_json.replacen(",\"PanelGrid\":true", "", 1), legacy);
+    let reloaded = Settings::parse(&list_json).unwrap();
+    assert!(!reloaded.panel_grid);
+    assert_eq!(reloaded.result_layout, ResultLayout::Grouped);
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
             launcher_hotkey: "Ctrl+Shift+Space".into(),
             ui_theme: Default::default(),
             result_layout: Default::default(),
+            panel_grid: false,
             double_pinyin: Default::default(),
             local_launch: Default::default(),
             selection_hotkey: "Ctrl+Alt+Q".into(),

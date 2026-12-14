@@ -798,6 +798,7 @@ impl ConfigRevision {
 }
 const SETTINGS_FILE_CONFLICT: &str = "磁盘配置已改变。未覆盖文件；取消本页后可重新读取配置。";
 const SETTINGS_RELOAD_DRAFT: &str = "设置页仍打开。先保存或取消本页，再重新读取配置。";
+const PANEL_GRID_SAVE_FAILED: &str = "未保存超级面板布局：";
 
 struct SelectionRead {
     request: u64,
@@ -960,7 +961,6 @@ struct App {
     suppress_context_keyup: Option<SuppressedContextKeyup>,
     pick_click: PickClick,
     pick_context_click: PickClick,
-    pick_grid_preferred: bool,
     pick_grid: Option<PickGrid>,
     pick_generation: u64,
     pick_session: u64,
@@ -1646,7 +1646,6 @@ impl App {
             suppress_context_keyup: None,
             pick_click: PickClick::default(),
             pick_context_click: PickClick::default(),
-            pick_grid_preferred: false,
             pick_grid: None,
             pick_generation: 0,
             pick_session: 0,
@@ -2515,7 +2514,7 @@ impl App {
     }
 
     fn pick_grid_fallback(&self) -> bool {
-        self.pick_grid_preferred && self.pick_grid.is_none() && !self.items.is_empty()
+        self.settings.panel_grid && self.pick_grid.is_none() && !self.items.is_empty()
             && self.selection_error.is_none()
     }
 
@@ -2569,7 +2568,7 @@ impl App {
     }
 
     fn prepare_pick_grid(&mut self) {
-        if !self.pick_grid_preferred {
+        if !self.settings.panel_grid {
             self.clear_pick_grid();
             return;
         }
@@ -3877,7 +3876,7 @@ impl App {
             let menu = CreatePopupMenu();
             if menu.is_null() { return None; }
             if app.view == View::Pick && app.pick_retry_focus.is_none() {
-                let name = if app.pick_grid_preferred { "改用列表" } else { "改用四列聚合" };
+                let name = if app.settings.panel_grid { "改用列表" } else { "改用四列聚合" };
                 AppendMenuW(menu, MF_STRING, NAV_PICK_GRID as usize, wide(name).as_ptr());
             }
             AppendMenuW(menu, MF_STRING, NAV_HOME as usize, wide("返回搜索").as_ptr());
@@ -3931,7 +3930,12 @@ impl App {
         });
         match command {
             Some(NAV_PICK_GRID) if self.pick_pin_is_current() => {
-                self.pick_grid_preferred = !self.pick_grid_preferred;
+                let grouped = !self.settings.panel_grid;
+                if let Err(error) = self.apply_panel_grid_preference(grouped) {
+                    self.status(&format!("{PANEL_GRID_SAVE_FAILED}{error}"));
+                    return;
+                }
+                if get(self.status).starts_with(PANEL_GRID_SAVE_FAILED) { self.status(""); }
                 self.invalidate_pick_click();
                 self.refresh_pick();
                 if unsafe { GetForegroundWindow() } == self.h { self.focus(); }
@@ -4438,19 +4442,31 @@ impl App {
 
     fn apply_appearance(&mut self, change: AppearanceChange) -> Res<()> {
         if !change.changes(&self.settings) { return Ok(()); }
+        self.save_config_field(|raw| change.update_json(raw))?;
+        change.apply(&mut self.settings);
+        Ok(())
+    }
+
+    fn apply_panel_grid_preference(&mut self, grouped: bool) -> Res<()> {
+        if self.settings.panel_grid == grouped { return Ok(()); }
+        self.save_config_field(|raw| core::patch_panel_grid(raw, grouped))?;
+        self.settings.panel_grid = grouped;
+        Ok(())
+    }
+
+    fn save_config_field(&mut self, patch: impl FnOnce(&str) -> Res<String>) -> Res<()> {
         self.ensure_config_revision()?;
         let baseline = self.config_revision.as_ref().ok_or(SETTINGS_FILE_CONFLICT)?;
         let raw = match baseline {
             ConfigRevision::Missing => "{}",
             ConfigRevision::File(raw) => raw,
         };
-        let data = change.update_json(raw)?;
+        let data = patch(raw)?;
         if data.len() as u64 > ConfigRevision::MAX_BYTES { return Err("配置超过 2 MiB。".into()); }
         let parent = self.config.parent().ok_or("找不到配置目录。")?;
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         native::save_json_checked(parent, "config.json", &data, || self.ensure_config_revision())?;
         self.config_revision = Some(ConfigRevision::File(data));
-        change.apply(&mut self.settings);
         Ok(())
     }
 
@@ -13361,13 +13377,26 @@ impl App {
         })().unwrap_or(false);
         self.pins = saved_pins;
 
-        let grid_inputs_ok = {
+        let grid_inputs_ok = (|| -> Option<bool> {
+            let home_layout = self.settings.result_layout;
+            let home_json = serde_json::to_string(&home_layout).ok()?;
+            let legacy = format!("{{\"ResultLayout\":{home_json},\"UnrelatedFixture\":true}}\n");
+            let root = std::env::temp_dir().join(format!("QingDock-PanelLayout-{}", std::process::id()));
+            std::fs::create_dir(&root).ok()?;
+            let path = root.join("config.json");
+            if std::fs::write(&path, &legacy).is_err() {
+                let _ = std::fs::remove_dir_all(&root);
+                Self::record_smoke(format_args!("pick grid persistence: fixture_config=false"));
+                return None;
+            }
+            let previous_config = std::mem::replace(&mut self.config, path);
+            let previous_revision = self.config_revision.replace(ConfigRevision::File(legacy));
             let registry = std::mem::take(&mut self.registry);
             let apps = std::mem::take(&mut self.apps);
             let history = std::mem::take(&mut self.app_history);
             let prior_opens = self.result_reflow_opens.replace(Vec::new());
-            let preference = self.pick_grid_preferred;
-            self.pick_grid_preferred = false;
+            let preference = self.settings.panel_grid;
+            self.settings.panel_grid = false;
             let checked = (|| -> Option<bool> {
                 use windows_sys::Win32::UI::Controls::{LVIR_ICON, LVM_GETITEMRECT};
                 for row in 0..9 {
@@ -13377,17 +13406,24 @@ impl App {
                 self.app_history.panel = self.apps.iter().take(5).map(|app| app.path.clone()).collect();
                 self.capture_done(Ok(String::new()));
                 drain_pending_events(self);
-                let list_default = self.pick_grid.is_none() && unsafe { IsWindowVisible(self.list) != 0 };
-                let menu = run_with_menu_smoke(self, "pick-grid-more", MenuSmokeMode::SelectPickGrid, |app| {
-                    let button = app.more;
-                    unsafe { SetFocus(button); }
-                    let msg = MSG { hwnd: app.h, message: WM_CONTEXTMENU, wParam: button as usize,
-                        lParam: -1, ..unsafe { std::mem::zeroed() } };
-                    app.dispatch_native_message(&msg);
-                });
-                let opted = menu.menu_seen && !menu.watchdog
-                    && menu.trace.track_returned.is_some_and(|(_, id)| id == i32::from(NAV_PICK_GRID))
-                    && self.pick_grid_preferred && self.pick_grid.is_some()
+                let stored = |app: &Self, grouped| ConfigRevision::read(&app.config)
+                    .and_then(|revision| revision.settings())
+                    .is_ok_and(|saved| saved.panel_grid == grouped && saved.result_layout == home_layout);
+                let list_default = stored(self, false) && self.pick_grid.is_none()
+                    && unsafe { IsWindowVisible(self.list) != 0 };
+                let choose_layout = |app: &mut Self, case: &str| {
+                    let menu = run_with_menu_smoke(app, case, MenuSmokeMode::SelectPickGrid, |app| {
+                        let button = app.more;
+                        unsafe { SetFocus(button); }
+                        let msg = MSG { hwnd: app.h, message: WM_CONTEXTMENU, wParam: button as usize,
+                            lParam: -1, ..unsafe { std::mem::zeroed() } };
+                        app.dispatch_native_message(&msg);
+                    });
+                    menu.menu_seen && !menu.watchdog
+                        && menu.trace.track_returned.is_some_and(|(_, id)| id == i32::from(NAV_PICK_GRID))
+                };
+                let opted = choose_layout(self, "pick-grid-more") && stored(self, true)
+                    && self.settings.panel_grid && self.pick_grid.is_some()
                     && unsafe { IsWindowVisible(self.list) == 0 && GetFocus() == self.active_results() };
                 let point = |app: &Self, row| {
                     let grid = app.pick_grid.as_ref()?;
@@ -13397,8 +13433,8 @@ impl App {
                 };
                 if !list_default || !opted {
                     Self::record_smoke(format_args!(
-                        "pick grid inputs: default={list_default} opted={opted} menu={:?}",
-                        menu.trace.track_returned
+                        "pick grid inputs: default={list_default} opted={opted} stored_grid={}",
+                        stored(self, true)
                     ));
                     return Some(false);
                 }
@@ -13447,8 +13483,8 @@ impl App {
                 self.rebuild();
                 self.refresh_pick();
                 drain_pending_events(self);
-                let fallback = self.pick_grid_preferred && self.pick_grid.is_none() && self.items.len() == 9
-                    && unsafe { IsWindowVisible(self.list) != 0 };
+                let fallback = self.settings.panel_grid && self.pick_grid.is_none() && self.items.len() == 9
+                    && unsafe { IsWindowVisible(self.list) != 0 } && stored(self, true);
                 self.app_history.panel.truncate(5);
                 self.rebuild();
                 self.refresh_pick();
@@ -13456,22 +13492,43 @@ impl App {
                 let recovered = self.pick_grid.is_some() && self.items.len() == 5;
                 let grid = self.active_results();
                 dispatch_key(self, grid, WM_KEYDOWN, VK_ESCAPE);
-                let escape = unsafe { IsWindowVisible(self.h) == 0 } && self.pick_grid_preferred;
+                let escape = unsafe { IsWindowVisible(self.h) == 0 } && self.settings.panel_grid;
                 Self::record_smoke(format_args!(
                     "pick grid inputs: default={list_default} opted={opted} blank_mismatch={untouched} click={click_target} menu_target={menu_target} stale={stale} arrows={arrows} enter={enter_target} fallback={fallback} recovered={recovered} escape={escape}"
                 ));
+                let saved_grid = std::fs::read_to_string(&self.config).ok()?;
+                self.capture_done(Ok(String::new()));
+                drain_pending_events(self);
+                let reopened = self.pick_grid.is_some() && stored(self, true);
+                let external = format!("{saved_grid}\n");
+                std::fs::write(&self.config, &external).ok()?;
+                let conflict = choose_layout(self, "pick-grid-save-conflict")
+                    && get(self.status).starts_with(PANEL_GRID_SAVE_FAILED)
+                    && self.settings.panel_grid && self.pick_grid.is_some()
+                    && std::fs::read_to_string(&self.config).is_ok_and(|raw| raw == external);
+                std::fs::write(&self.config, saved_grid).ok()?;
+                let stored_list = choose_layout(self, "pick-grid-save-list")
+                    && !self.settings.panel_grid && self.pick_grid.is_none() && stored(self, false)
+                    && !get(self.status).starts_with(PANEL_GRID_SAVE_FAILED);
+                let home_kept = self.settings.result_layout == home_layout;
+                Self::record_smoke(format_args!(
+                    "pick grid persistence: grid_reopened={reopened} fallback_kept_grid={fallback} conflict_kept_grid={conflict} stored_list={stored_list} home_kept={home_kept}"
+                ));
                 Some(list_default && opted && untouched && click_target && menu_target && stale && arrows && enter_target
-                    && fallback && recovered && escape)
+                    && fallback && recovered && escape && reopened && conflict && stored_list && home_kept)
             })().unwrap_or(false);
-            self.pick_grid_preferred = preference;
+            self.settings.panel_grid = preference;
+            self.config = previous_config;
+            self.config_revision = previous_revision;
+            let _ = std::fs::remove_dir_all(&root);
             self.switch(View::Home);
             self.registry = registry;
             self.apps = apps;
             self.app_history = history;
             self.result_reflow_opens = prior_opens;
             self.rebuild();
-            checked
-        };
+            Some(checked)
+        })().unwrap_or(false);
 
         let native_mouse_ok = if hosted {
             let registry = std::mem::take(&mut self.registry);
