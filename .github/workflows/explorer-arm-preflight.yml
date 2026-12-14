@@ -23,20 +23,18 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $stage = 'platform'
           $root = $null
-          $browser = $null
-          $ownedFrame = [IntPtr]::Zero
-          $ownedFolder = $null
 
           try {
             $os = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
-            $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
-            $processArch = [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture
+            $arch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+            $processArch = [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture
             $session = (Get-Process -Id $PID).SessionId
             $interactive = [Environment]::UserInteractive
             $apartment = [Threading.Thread]::CurrentThread.GetApartmentState()
             Write-Host "build=$($os.CurrentBuildNumber).$($os.UBR) installation=$($os.InstallationType) os_arch=$arch process_arch=$processArch session=$session user_interactive=$interactive apartment=$apartment"
             if ($arch -ne 'Arm64' -or $os.InstallationType -ne 'Client' -or
-                [int]$os.CurrentBuildNumber -lt 22000 -or $apartment -ne 'STA') {
+                [int]$os.CurrentBuildNumber -lt 22000 -or $apartment -ne 'STA' -or
+                $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
               Write-Host 'outcome=unexpected_platform_or_apartment'
               return
             }
@@ -44,9 +42,18 @@ jobs:
             $stage = 'input_desktop'
             Add-Type -TypeDefinition @'
           using System;
+          using System.Collections.Generic;
+          using System.ComponentModel;
           using System.Runtime.InteropServices;
+          using System.Text;
 
           public static class ExplorerPreflight {
+              private delegate bool EnumWindow(IntPtr window, IntPtr data);
+
+              [DllImport("user32.dll", SetLastError = true)]
+              private static extern bool EnumWindows(EnumWindow callback, IntPtr data);
+              [DllImport("user32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+              private static extern int GetWindowTextW(IntPtr window, StringBuilder text, int size);
               [DllImport("kernel32.dll")]
               public static extern uint GetCurrentThreadId();
               [DllImport("user32.dll")]
@@ -64,24 +71,37 @@ jobs:
               public static extern bool IsWindowVisible(IntPtr window);
               [DllImport("user32.dll")]
               public static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+
+              public static IntPtr[] SnapshotTopLevel() {
+                  var windows = new List<IntPtr>();
+                  if (!EnumWindows((window, _) => { windows.Add(window); return true; }, IntPtr.Zero))
+                      throw new Win32Exception(Marshal.GetLastWin32Error());
+                  return windows.ToArray();
+              }
+
+              public static bool HasExactCaption(IntPtr window, string expected) {
+                  var buffer = new StringBuilder(expected.Length + 2);
+                  int length = GetWindowTextW(window, buffer, buffer.Capacity);
+                  return length == expected.Length &&
+                         String.Equals(buffer.ToString(), expected, StringComparison.OrdinalIgnoreCase);
+              }
           }
           '@
 
-            function Test-InputDesktop {
+            function Get-InputDesktopState {
               $desktop = [ExplorerPreflight]::GetThreadDesktop([ExplorerPreflight]::GetCurrentThreadId())
               if ($desktop -eq [IntPtr]::Zero) { return 'unknown' }
-              [int]$receivesInput = 0
+              [int]$inputFlag = 0
               [uint32]$needed = 0
-              # UOI_IO tests whether this thread's desktop is receiving input.
               if (-not [ExplorerPreflight]::GetUserObjectInformationW(
-                    $desktop, 6, [ref]$receivesInput, 4, [ref]$needed)) {
+                    $desktop, 6, [ref]$inputFlag, 4, [ref]$needed)) {
                 return 'unknown'
               }
-              if ($receivesInput -eq 0) { return 'inactive' }
+              if ($inputFlag -eq 0) { return 'inactive' }
               return 'active'
             }
 
-            $desktopState = Test-InputDesktop
+            $desktopState = Get-InputDesktopState
             $shellPresent = [ExplorerPreflight]::GetShellWindow() -ne [IntPtr]::Zero
             Write-Host "input_desktop=$desktopState shell_desktop_window=$shellPresent"
             if ($session -eq 0 -or $desktopState -eq 'inactive') {
@@ -97,98 +117,142 @@ jobs:
               return
             }
 
-            $stage = 'owned_fixtures'
-            $root = Join-Path $env:RUNNER_TEMP ('qingdock-explorer-' + [Guid]::NewGuid().ToString('N'))
-            foreach ($label in @('a', 'b')) {
-              $folder = Join-Path $root $label
-              [void][IO.Directory]::CreateDirectory($folder)
-              [IO.File]::WriteAllText((Join-Path $folder 'same-name.txt'), $label)
-            }
-
-            $stage = 'create_owned_explorer'
+            $stage = 'activate_shell_automation'
             Write-Host "stage=$stage"
-            # CLSID_ShellBrowserWindow creates a new Explorer window.
-            $class = [type]::GetTypeFromCLSID([Guid]'c08afd90-f2a1-11d1-8455-00a0c91f3880', $true)
-            $browser = [Activator]::CreateInstance($class)
+            $shell = New-Object -ComObject Shell.Application
+
+            $stage = 'owned_fixtures'
+            $marker = 'qd-' + [Guid]::NewGuid().ToString('N')
+            $root = Join-Path $env:RUNNER_TEMP $marker
+            [void][IO.Directory]::CreateDirectory($root)
+            $verified = 0
             $foregroundViews = 0
+            $firstFrame = [IntPtr]::Zero
+
             foreach ($label in @('a', 'b')) {
-              if ((Test-InputDesktop) -ne 'active') {
+              if ((Get-InputDesktopState) -ne 'active') {
                 Write-Host 'outcome=input_desktop_changed'
                 return
               }
-              if ($ownedFrame -ne [IntPtr]::Zero -and
-                  ([IntPtr][long]$browser.HWND -ne $ownedFrame -or
-                   $browser.Document.Folder.Self.Path -ine $ownedFolder)) {
-                Write-Host 'outcome=owned_view_changed'
-                return
-              }
+              $leaf = "$marker-$label"
+              $folder = Join-Path $root $leaf
+              [void][IO.Directory]::CreateDirectory($folder)
+              $file = Join-Path $folder 'same-name.txt'
+              [IO.File]::WriteAllText($file, $label)
 
-              $stage = "navigate_$label"
+              # Snapshots and initial COM filtering contain HWNDs only.
+              $stage = "snapshot_$label"
+              $baseline = @([ExplorerPreflight]::SnapshotTopLevel())
+              $beforeViews = $shell.Windows()
+              for ($i = 0; $i -lt [int]$beforeViews.Count; $i++) {
+                $beforeView = $beforeViews.Item($i)
+                if ($null -ne $beforeView) { $baseline += [IntPtr][long]$beforeView.HWND }
+              }
+              if ($firstFrame -ne [IntPtr]::Zero) { $baseline += $firstFrame }
+
+              $stage = "open_explorer_$label"
               Write-Host "stage=$stage"
-              $expected = Join-Path $root $label
-              $browser.Navigate2($expected)
-              $browser.Visible = $true
-              $watch = [Diagnostics.Stopwatch]::StartNew()
-              $observedFrame = [IntPtr]::Zero
+              $explorer = Join-Path $env:WINDIR 'explorer.exe'
+              Start-Process -FilePath $explorer -ArgumentList ('"' + $folder + '"')
+
+              $stage = "observe_shell_views_$label"
+              $clock = [Diagnostics.Stopwatch]::StartNew()
+              $newExplorerSeen = $false
+              $expectedCaptionSeen = $false
+              $folderMatched = $false
+              $itemMatched = $false
               $foreground = $false
+              $verifiedFrame = [IntPtr]::Zero
               do {
-                $frame = [IntPtr][long]$browser.HWND
-                if ($frame -ne [IntPtr]::Zero -and $ownedFrame -ne [IntPtr]::Zero -and $frame -ne $ownedFrame) {
-                  Write-Host 'outcome=second_navigation_changed_frame'
+                if ((Get-InputDesktopState) -ne 'active') {
+                  Write-Host 'outcome=input_desktop_changed'
                   return
                 }
-                if ($frame -ne [IntPtr]::Zero -and [ExplorerPreflight]::IsWindowVisible($frame) -and
-                    [ExplorerPreflight]::GetAncestor($frame, 2) -eq $frame) {
+                $views = $shell.Windows()
+                $eligible = @()
+                for ($i = 0; $i -lt [int]$views.Count; $i++) {
+                  $entry = $views.Item($i)
+                  if ($null -eq $entry) { continue }
+                  $frame = [IntPtr][long]$entry.HWND
+                  if ($frame -eq [IntPtr]::Zero -or $baseline -contains $frame -or
+                      [ExplorerPreflight]::GetAncestor($frame, 2) -ne $frame -or
+                      -not [ExplorerPreflight]::IsWindowVisible($frame)) { continue }
+
                   [uint32]$windowPid = 0
                   [void][ExplorerPreflight]::GetWindowThreadProcessId($frame, [ref]$windowPid)
                   $owner = Get-Process -Id $windowPid -ErrorAction SilentlyContinue
-                  if ($null -ne $owner -and $owner.ProcessName -ieq 'explorer' -and $owner.SessionId -eq $session) {
-                    $viewFolder = $browser.Document.Folder
-                    if ($null -ne $viewFolder -and $viewFolder.Self.Path -ieq $expected) {
+                  if ($null -eq $owner -or $owner.SessionId -ne $session -or
+                      $owner.ProcessName -ine 'explorer') { continue }
+                  $newExplorerSeen = $true
+
+                  if (-not [ExplorerPreflight]::HasExactCaption($frame, $leaf) -and
+                      -not [ExplorerPreflight]::HasExactCaption($frame, $folder)) { continue }
+                  $expectedCaptionSeen = $true
+                  $eligible += [pscustomobject]@{ Frame = $frame; Entry = $entry }
+                }
+
+                if ($eligible.Count -gt 1) {
+                  Write-Host "outcome=ambiguous_owned_window view=$label"
+                  return
+                }
+                if ($eligible.Count -eq 1) {
+                  $candidate = $eligible[0]
+                  if ([IntPtr][long]$candidate.Entry.HWND -eq $candidate.Frame -and
+                      ([ExplorerPreflight]::HasExactCaption($candidate.Frame, $leaf) -or
+                       [ExplorerPreflight]::HasExactCaption($candidate.Frame, $folder))) {
+                    $stage = "read_owned_folder_$label"
+                    $viewFolder = $candidate.Entry.Document.Folder
+                    if ($null -ne $viewFolder -and
+                        ($viewFolder.Title -ieq $leaf -or $viewFolder.Title -ieq $folder) -and
+                        $viewFolder.Self.Path -ieq $folder) {
+                      $folderMatched = $true
+                      $stage = "read_owned_item_$label"
                       $item = $viewFolder.ParseName('same-name.txt')
-                      if ($null -ne $item -and $item.Path -ieq (Join-Path $expected 'same-name.txt')) {
-                        $observedFrame = $frame
-                        $foreground = [ExplorerPreflight]::GetForegroundWindow() -eq $frame
-                        if ($foreground) { break }
+                      if ($null -ne $item -and $item.Path -ieq $file) {
+                        $itemMatched = $true
+                        $verifiedFrame = $candidate.Frame
+                        $foreground = [ExplorerPreflight]::GetForegroundWindow() -eq $verifiedFrame
+                        break
                       }
                     }
                   }
                 }
-                Start-Sleep -Milliseconds 100
-              } while ($watch.Elapsed.TotalSeconds -lt 6)
+                $stage = "observe_shell_views_$label"
+                Start-Sleep -Milliseconds 125
+              } while ($clock.Elapsed.TotalSeconds -lt 8)
 
-              $verified = $observedFrame -ne [IntPtr]::Zero
-              Write-Host "view=$label verified=$verified foreground=$foreground"
-              if (-not $verified) {
-                Write-Host 'outcome=owned_shell_view_not_observed'
+              Write-Host "view=$label new_explorer=$newExplorerSeen owned_caption=$expectedCaptionSeen folder=$folderMatched item=$itemMatched foreground=$foreground"
+              if (-not $itemMatched) {
+                Write-Host 'outcome=owned_shell_view_not_verified'
                 return
               }
-              $ownedFrame = $observedFrame
-              $ownedFolder = $expected
+              $verified++
+              if ($label -eq 'a') { $firstFrame = $verifiedFrame }
               if ($foreground) { $foregroundViews++ }
             }
-            Write-Host "outcome=owned_views_verified same_window_navigation=true foreground_views=$foregroundViews two_tabs=not_exercised"
+
+            Write-Host "outcome=owned_views_verified separate_windows=$verified foreground_views=$foregroundViews two_tabs=not_exercised"
           }
           catch {
-            Write-Host "outcome=probe_error stage=$stage hresult=$($_.Exception.HResult)"
+            $chain = @()
+            $errorNode = $_.Exception
+            for ($depth = 0; $depth -lt 6 -and $null -ne $errorNode; $depth++) {
+              $entry = '{0}/0x{1:X8}' -f $errorNode.GetType().Name, $errorNode.HResult
+              if ($errorNode -is [ComponentModel.Win32Exception]) {
+                $entry += "/win32=$($errorNode.NativeErrorCode)"
+              }
+              $chain += $entry
+              $errorNode = $errorNode.InnerException
+            }
+            Write-Host "outcome=probe_error stage=$stage chain=$($chain -join ',')"
             exit 1
           }
           finally {
-            if ($null -ne $browser -and $ownedFrame -ne [IntPtr]::Zero) {
-              try {
-                if ([IntPtr][long]$browser.HWND -eq $ownedFrame -and
-                    $browser.Document.Folder.Self.Path -ieq $ownedFolder) {
-                  $browser.Quit()
-                }
-              } catch {
-                Write-Host 'owned_window_cleanup=deferred_to_runner_teardown'
-              }
-            }
             if ($null -ne $root -and [IO.Directory]::Exists($root)) {
               try {
                 [IO.Directory]::Delete($root, $true)
               } catch {
-                Write-Host 'owned_files_cleanup=deferred_to_runner_teardown'
+                Write-Host 'fixture_cleanup=deferred_to_runner_teardown'
               }
             }
           }
