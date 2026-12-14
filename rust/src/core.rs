@@ -20,6 +20,14 @@ pub struct Provider {
 }
 impl Provider {
     pub fn endpoint(&self) -> Res<Url> {
+        let u = self.endpoint_url()?;
+        if self.model.trim().is_empty() {
+            return Err("模型名不能为空。".into());
+        }
+        Ok(u)
+    }
+
+    fn endpoint_url(&self) -> Res<Url> {
         let u = Url::parse(&self.url).map_err(|_| "模型地址无法解析。".to_string())?;
         if u.host().is_none()
             || !u.username().is_empty()
@@ -29,16 +37,14 @@ impl Provider {
         {
             return Err("模型地址必须为 HTTPS 或本机 HTTP，且不能包含登录信息。".into());
         }
-        if self.model.trim().is_empty() {
-            return Err("模型名不能为空。".into());
-        }
         Ok(u)
     }
+
     pub fn is_local(&self) -> bool {
         self.endpoint().is_ok_and(|u| local(&u))
     }
 }
-fn local(u: &Url) -> bool {
+pub(crate) fn local(u: &Url) -> bool {
     use url::Host;
     match u.host() {
         Some(Host::Domain(h)) => h.eq_ignore_ascii_case("localhost"),
@@ -47,6 +53,74 @@ fn local(u: &Url) -> bool {
         None => false,
     }
 }
+#[cfg(any(windows, test))]
+pub(crate) fn catalog_urls(provider: &Provider) -> Res<(Url, Url)> {
+    const MANUAL: &str = "此地址无法确定模型列表。请手动填写模型名。";
+    let raw = provider.url.as_str();
+    // Require a literal full endpoint. The URL parser normalizes dot segments
+    // and backslashes, which would conceal an ambiguous user-entered route.
+    let (_, authority_and_path) = raw.split_once("://").ok_or(MANUAL)?;
+    let (authority, path) = authority_and_path.split_once('/').ok_or(MANUAL)?;
+    if authority.is_empty() || authority.contains('@')
+        || raw.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        || raw.contains(['\\', '?', '#'])
+        || path.split('/').any(|part| part.is_empty() || matches!(part, "." | ".."))
+        || !path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/-._~".contains(&b))
+    {
+        return Err(MANUAL.into());
+    }
+    let endpoint = provider.endpoint_url().map_err(|_| MANUAL)?;
+    let prefix = endpoint.path().strip_suffix("/chat/completions").ok_or(MANUAL)?;
+    let models_path = format!("{prefix}/models");
+    let mut models = endpoint.clone();
+    models.set_path(&models_path);
+    Ok((endpoint, models))
+}
+
+#[cfg(any(windows, test))]
+pub(crate) const MAX_CATALOG_BODY: usize = 256 * 1024;
+
+#[cfg(any(windows, test))]
+pub(crate) struct ModelCatalog {
+    pub models: Vec<String>,
+    pub clipped: bool,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn decode_catalog(body: &[u8], bearer: Option<&str>) -> Res<ModelCatalog> {
+    const MAX_MODELS: usize = 128;
+    const MANUAL: &str = "模型列表格式不受支持。请手动填写模型名。";
+    #[derive(Deserialize)]
+    struct List { data: Vec<Model> }
+    #[derive(Deserialize)]
+    struct Model { id: String }
+
+    if body.len() > MAX_CATALOG_BODY {
+        return Err("模型列表过大。请手动填写模型名。".into());
+    }
+    let list = serde_json::from_slice::<List>(body).map_err(|_| MANUAL)?;
+    let mut models = Vec::new();
+    let mut clipped = false;
+    for Model { id } in list.data {
+        if id.is_empty() || id.len() > 256
+            || !id.bytes().all(|b| (0x21..=0x7e).contains(&b))
+            || bearer.is_some_and(|key| id.contains(key))
+            || models.contains(&id)
+        {
+            continue;
+        }
+        if models.len() == MAX_MODELS {
+            clipped = true;
+            break;
+        }
+        models.push(id);
+    }
+    if models.is_empty() {
+        return Err("服务未返回可选模型。请手动填写模型名。".into());
+    }
+    Ok(ModelCatalog { models, clipped })
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct Preset {
@@ -915,6 +989,60 @@ mod tests {
         .unwrap();
         assert!(!d.presets[0].quick_reply);
     }
+    #[test]
+    fn catalog_only_maps_literal_chat_completions_to_the_same_authority() {
+        let mut provider = Provider {
+            id: "fixture".into(), url: String::new(), model: String::new(), token_env: None,
+        };
+        for (input, expected) in [
+            ("https://example.invalid/v1/chat/completions", "https://example.invalid/v1/models"),
+            ("http://[::1]:8462/custom/v2/chat/completions", "http://[::1]:8462/custom/v2/models"),
+            ("https://example.invalid/chat/completions", "https://example.invalid/models"),
+        ] {
+            provider.url = input.into();
+            let (endpoint, models) = catalog_urls(&provider).unwrap();
+            assert_eq!(endpoint.as_str(), input);
+            assert_eq!(models.as_str(), expected);
+            assert_eq!(endpoint.origin(), models.origin());
+            assert!(provider.endpoint().is_err()); // Manual inference still requires a model.
+        }
+        for input in [
+            "https://example.invalid/custom/completions",
+            "https://example.invalid/v1/chat/completions/",
+            "https://example.invalid/v1/chat/completions?version=1",
+            "https://example.invalid/v1/chat/completions#route",
+            "https://example.invalid/v1/%63hat/completions",
+            "https://example.invalid/v1/../chat/completions",
+            "https://example.invalid/v1//chat/completions",
+            "https://user@example.invalid/v1/chat/completions",
+            "http://example.invalid/v1/chat/completions",
+        ] {
+            provider.url = input.into();
+            assert!(catalog_urls(&provider).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn catalog_parser_accepts_ordered_safe_ids_and_limits_results() {
+        let parsed = decode_catalog(
+            br#"{"object":"list","data":[{"id":"org/name:latest"},{"id":"org/name:latest"},{"id":"hidden-fixture-value"},{"id":"unsafe\nlabel"},{"id":"another"}]}"#,
+            Some("fixture-value"),
+        ).unwrap();
+        assert_eq!(parsed.models, ["org/name:latest", "another"]);
+        assert!(!parsed.clipped);
+        for invalid in [b"server error".as_slice(), br#"{"data":[]}"#, br#"{"data":[{"id":3}]}"#] {
+            assert!(decode_catalog(invalid, None).is_err());
+        }
+        assert!(decode_catalog(&vec![b' '; MAX_CATALOG_BODY + 1], None).is_err());
+        let body = serde_json::to_vec(&serde_json::json!({
+            "data": (0..130).map(|i| serde_json::json!({"id":format!("fixture-{i}")})).collect::<Vec<_>>()
+        })).unwrap();
+        let parsed = decode_catalog(&body, None).unwrap();
+        assert_eq!(parsed.models.len(), 128);
+        assert_eq!(parsed.models.last().unwrap(), "fixture-127");
+        assert!(parsed.clipped);
+    }
+
     #[test]
     fn endpoint() {
         let mut p = Settings::default().providers.remove(0);

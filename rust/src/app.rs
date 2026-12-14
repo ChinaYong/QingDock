@@ -4403,7 +4403,7 @@ impl App {
     fn detach_builtin_settings(&mut self, keep_draft: bool) -> Option<SettingsArea> {
         let area = self.builtin_settings_area()?;
         let (index, _) = Self::builtin_settings_identity(area);
-        let editor = self.settings_panel.take()?;
+        let mut editor = self.settings_panel.take()?;
         editor.park();
         if keep_draft { self.plugin_settings_drafts[index] = Some(editor); }
         self.settings_panel = self.parked_host_settings.take();
@@ -4636,6 +4636,7 @@ impl App {
     }
 
     fn dismiss(&mut self) {
+        if let Some(panel) = &mut self.settings_panel { panel.abandon_catalog(); }
         self.home_clear_undo = None;
         self.show_focused_home_help(false);
         self.url_consent = None;
@@ -7502,18 +7503,20 @@ impl App {
                 Self::record_smoke(format_args!("shortcut history: settings save row={row} published={published} edited_row={edited_row}"));
                 (published && edited_row).then_some(())
             };
-            let save_anywhere = |app: &mut App, bind_connection| -> Option<()> {
+            let save_anywhere = |app: &mut App, bind_connection| -> Option<String> {
                 app.open_builtin_settings_fixture(SettingsArea::Anywhere)?;
+                let mut endpoint = String::new();
                 if bind_connection {
                     let staged = app.settings_panel.as_mut()?.stage_connection_picker_fixture();
-                    Self::record_smoke(format_args!("Anywhere provider picker: staged={staged:?}"));
-                    staged.ok()?;
+                    Self::record_smoke(format_args!("Anywhere provider picker and catalog: staged={:?}",
+                        staged.as_ref().map(|_| ())));
+                    endpoint = staged.ok()?;
                 }
                 if !app.settings_panel.as_ref()?.save_preset_history_fixture() {
                     return None;
                 }
                 app.process_settings_outcome();
-                (app.builtin_settings_area().is_none() && app.view == View::Plugins).then_some(())
+                (app.builtin_settings_area().is_none() && app.view == View::Plugins).then_some(endpoint)
             };
             let start = |app: &mut App, keyword: &str, panel: bool, choice| -> Option<Option<u64>> {
                 if panel {
@@ -7603,12 +7606,11 @@ impl App {
             reload(self)?;
             let untouched_by_shortcut_save = self.settings.presets[0].history_id.is_none();
             stage = "first scoped Anywhere save";
-            save_anywhere(self, true)?;
+            let fixture_endpoint = save_anywhere(self, true)?;
             reload(self)?;
             let bound = self.settings.presets[0].provider.as_deref() == Some("picker-fixture")
                 && self.settings.provider("picker-fixture").is_ok_and(|provider| {
-                    provider.url == "http://127.0.0.1:1/custom/v1/chat/completions"
-                        && provider.model == "fixture/exact-model"
+                    provider.url == fixture_endpoint && provider.model == "fixture/exact-model"
                 });
             self.open_builtin_settings_fixture(SettingsArea::Anywhere)?;
             let picker_reopened = self.settings_panel.as_ref()?.provider_picker_fixture_is("picker-fixture");

@@ -13,6 +13,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
+    sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc},
 };
 use windows_sys::Win32::UI::Input::Ime::{
     ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR,
@@ -62,6 +63,10 @@ const MATCH_CHECK: u16 = 111;
 const MATCH_SAMPLE: u16 = 112;
 const OPEN_PLUGINS: u16 = 113;
 const PRESET_PROVIDER: u16 = 114;
+const FETCH_MODELS: u16 = 115;
+const MODEL_CATALOG: u16 = 116;
+const MODEL_FIELD: usize = 2;
+const EDIT_CHANGED: u16 = 0x0300;
 const PRESET_PROVIDER_FIELD: usize = 2;
 const LIVE_THEME: u16 = 240;
 const LIVE_LAYOUT: u16 = 241;
@@ -489,7 +494,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
             );
             return 1;
         }
-        WM_DRAWITEM if l != 0 && matches!(w as u16, ADD | REMOVE | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK | OPEN_PLUGINS) => {
+        WM_DRAWITEM if l != 0 && matches!(w as u16, ADD | REMOVE | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK | OPEN_PLUGINS | FETCH_MODELS) => {
             launcher_theme::draw_settings_button(
                 h, &*(l as *const DRAWITEMSTRUCT), chrome_palette(h), w == SAVE as usize,
             );
@@ -502,7 +507,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
         _ => {}
     }
     let event = match m {
-        WM_COMMAND if matches!(w as u16, CAT | PRESET_PROVIDER | LIVE_THEME | LIVE_LAYOUT | LIVE_DOUBLE_PINYIN)
+        WM_COMMAND if matches!(w as u16, CAT | PRESET_PROVIDER | FETCH_MODELS | MODEL_CATALOG | LIVE_THEME | LIVE_LAYOUT | LIVE_DOUBLE_PINYIN)
             && (l == 0 || GetDlgItem(h, i32::from(w as u16)) != l as HWND) => return 0,
         WM_COMMAND => Event::Command(w as u16, (w >> 16) as u16),
         WM_CLOSE => Event::Close,
@@ -574,6 +579,24 @@ pub struct SettingsDraft {
     pub credentials: Changes,
 }
 
+// An abandoned synchronous WinHTTP call is allowed to return on its worker.
+// Keep one transport slot process-wide even if the editor is closed meanwhile.
+static CATALOG_BUSY: AtomicBool = AtomicBool::new(false);
+
+struct CatalogSlot;
+impl Drop for CatalogSlot {
+    fn drop(&mut self) { CATALOG_BUSY.store(false, Ordering::Release); }
+}
+
+struct CatalogRead {
+    stop: Arc<AtomicBool>,
+    answer: mpsc::Receiver<Res<core::ModelCatalog>>,
+}
+
+impl Drop for CatalogRead {
+    fn drop(&mut self) { self.stop.store(true, Ordering::Relaxed); }
+}
+
 struct Editor {
     h: HWND,
     font: *mut std::ffi::c_void,
@@ -619,6 +642,14 @@ struct Editor {
     provider_choices: Vec<Option<String>>,
     provider_index: usize,
     provider_drop: Option<bool>,
+    fetch_models: HWND,
+    model_catalog: HWND,
+    catalog_label: HWND,
+    catalog_status: HWND,
+    catalog_read: Option<CatalogRead>,
+    catalog_models: Vec<String>,
+    catalog_drop: Option<bool>,
+    catalog_password_target: Option<String>,
     checks: [HWND; FIELD_COUNT],
     appearance: [HWND; 3],
     appearance_labels: [HWND; 3],
@@ -722,6 +753,9 @@ impl Editor {
         // Name describes the field, not another row's label or its value.
         let mut provider_picker = null_mut();
         let mut provider_label = null_mut();
+        let mut fetch_models = null_mut();
+        let mut model_catalog = null_mut();
+        let mut catalog_label = null_mut();
         let rows: [(HWND, HWND, HWND); FIELD_COUNT] = std::array::from_fn(|i| {
             let label = win(h, "Static", "", 0, 0, 0);
             let edit = win(h, "Edit", "", WS_TABSTOP | ES_AUTOHSCROLL as u32,
@@ -748,7 +782,11 @@ impl Editor {
                 provider_picker = win(h, "ComboBox", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
                     0, PRESET_PROVIDER);
             }
-            if i == 2 {
+            if i == MODEL_FIELD {
+                fetch_models = win(h, "Button", "获取模型列表", WS_TABSTOP | BS_OWNERDRAW as u32, 0, FETCH_MODELS);
+                catalog_label = win(h, "Static", "可选模型", SS_NOPREFIX, 0, 0);
+                model_catalog = win(h, "ComboBox", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+                    0, MODEL_CATALOG);
                 browse = win(h, "Button", "浏览…", WS_TABSTOP | BS_OWNERDRAW as u32, 0, BROWSE);
                 script_editor = win(h, "Button", "写脚本…", WS_TABSTOP | BS_OWNERDRAW as u32, 0, SCRIPT_EDITOR);
             }
@@ -780,11 +818,12 @@ impl Editor {
         msg(match_sample, EM_LIMITTEXT, MATCH_SAMPLE_LIMIT, 0);
         let match_check = win(h, "Button", "检查", WS_TABSTOP | BS_OWNERDRAW as u32, 0, MATCH_CHECK);
         let match_result = win(h, "Static", "", SS_NOPREFIX, 0, 0);
+        let catalog_status = win(h, "Static", "", SS_NOPREFIX, 0, 0);
         let err = win(h, "Static", "", WS_VISIBLE, 0, 0);
         let save = win(h, "Button", "保存", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, SAVE);
         let cancel = win(h, "Button", "取消", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, CANCEL);
         if [cat, rail, plugins, heading, empty, list, hint, err, add, remove, save, cancel, browse, script_editor, password, password_label,
-            provider_picker, provider_label]
+            provider_picker, provider_label, fetch_models, model_catalog, catalog_label, catalog_status]
             .into_iter()
             .chain(labels)
             .chain(texts)
@@ -851,6 +890,14 @@ impl Editor {
             provider_choices: Vec::new(),
             provider_index: 0,
             provider_drop: None,
+            fetch_models,
+            model_catalog,
+            catalog_label,
+            catalog_status,
+            catalog_read: None,
+            catalog_models: Vec::new(),
+            catalog_drop: None,
+            catalog_password_target: None,
             checks,
             appearance,
             appearance_labels,
@@ -1023,6 +1070,10 @@ impl Editor {
                     self.password_label,
                     self.provider_picker,
                     self.provider_label,
+                    self.fetch_models,
+                    self.model_catalog,
+                    self.catalog_label,
+                    self.catalog_status,
                 ]
                 .into_iter()
                 .chain(self.labels)
@@ -1111,6 +1162,9 @@ impl Editor {
             let password_visible = m == Mode::Providers && self.index.is_some();
             show(self.password, password_visible);
             show(self.password_label, password_visible);
+            show(self.fetch_models, password_visible);
+            show(self.catalog_status, password_visible);
+            self.show_catalog();
             show(self.empty, m.has_items() && self.index.is_none());
             for (j, paragraph) in self.paragraphs.into_iter().enumerate() {
                 let visible = self.index.is_some()
@@ -1206,7 +1260,18 @@ impl Editor {
                         }
                     }
                     y += row_height + gap;
+                    if password_visible && i == MODEL_FIELD {
+                        let button_width = tag - 7;
+                        rect(self.fetch_models, left, y, button_width, row_height.max(22));
+                        rect(self.catalog_label, left + tag, y + 3, 62, row_height);
+                        rect(self.model_catalog, left + tag + 65, y, w - left - tag - 83, 220);
+                        msg(self.model_catalog, CB_SETDROPPEDWIDTH, px((w - left - tag).max(1)) as usize, 0);
+                        y += row_height.max(22) + gap;
+                    }
                 }
+            }
+            if password_visible {
+                rect(self.catalog_status, left, y + 3, w - left - EDGE, 42);
             }
             show(self.browse, m == Mode::Commands && self.index.is_some());
             show(
@@ -1220,6 +1285,8 @@ impl Editor {
     }
     fn fill(&mut self) {
         self.clear_match_preview();
+        self.clear_catalog();
+        self.catalog_password_target = None;
         put(self.password, "");
         msg(self.password, EM_EMPTYUNDOBUFFER, 0, 0);
         self.flag(REMOVE_PASSWORD_FIELD, false);
@@ -1493,6 +1560,150 @@ impl Editor {
         put(self.match_result, &shown);
     }
 
+    fn provider_draft(&self) -> Provider {
+        Provider {
+            id: self.one(0),
+            url: self.one(1),
+            model: self.one(MODEL_FIELD),
+            token_env: norm(self.one(ENV_FIELD)),
+        }
+    }
+
+    fn show_catalog(&self) {
+        let visible = self.mode == Mode::Providers && self.index.is_some() && !self.catalog_models.is_empty();
+        show(self.catalog_label, visible);
+        show(self.model_catalog, visible);
+    }
+
+    fn clear_catalog(&mut self) {
+        self.catalog_read = None;
+        self.catalog_models.clear();
+        self.catalog_drop = None;
+        msg(self.model_catalog, CB_RESETCONTENT, 0, 0);
+        self.show_catalog();
+        put(self.catalog_status, "");
+    }
+
+    fn catalog_target(&self) -> Res<(Provider, url::Url, String)> {
+        let provider = self.provider_draft();
+        let row = self.index.ok_or("请先选择模型连接。")?;
+        if provider.id.is_empty() || self.general.providers.iter().enumerate()
+            .any(|(i, other)| i != row && other.id.to_lowercase() == provider.id.to_lowercase())
+        {
+            return Err("请填写唯一的连接 ID，或手动填写模型名。".into());
+        }
+        let (endpoint, models) = core::catalog_urls(&provider)?;
+        let target = credentials::target_for_endpoint(&self.config_dir, &provider.id, &endpoint)?;
+        Ok((provider, models, target))
+    }
+
+    fn start_catalog(&mut self) -> Res<()> {
+        self.clear_catalog();
+        let (provider, url, target) = self.catalog_target()?;
+        let password = get(self.password).trim().to_owned();
+        let remove = self.checked(REMOVE_PASSWORD_FIELD);
+        if remove && !password.is_empty() {
+            return Err("请只选择填写新密钥或移除密钥，或手动填写模型名。".into());
+        }
+        let token = if !password.is_empty() {
+            if self.catalog_password_target.as_deref() != Some(target.as_str()) {
+                return Err("连接已变更。请重新输入此连接的 API 密钥，或手动填写模型名。".into());
+            }
+            credentials::validate(&password)?;
+            Some(password)
+        } else if remove {
+            None
+        } else if let Some(pending) = self.credentials.lookup(&target) {
+            pending.map(str::to_owned)
+        } else if self.original_targets.contains(&target) {
+            credentials::read(&target)?
+        } else {
+            None
+        };
+        if token.is_none() && provider.token_env.is_some() {
+            return Err("模型列表只使用此连接的 API 密钥。使用环境变量时请手动填写模型名。".into());
+        }
+        if CATALOG_BUSY.swap(true, Ordering::AcqRel) {
+            return Err("上一次读取尚未结束。请重试，或手动填写模型名。".into());
+        }
+        let slot = CatalogSlot;
+        let (tx, answer) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let owner = self.h as usize;
+        std::thread::Builder::new().name("qingdock-model-catalog".into()).spawn(move || {
+            let result = crate::network::fetch_model_catalog(&url, token.as_deref(), &stopped);
+            drop(slot);
+            if tx.send(result).is_ok() {
+                // No response data or pointer passes through the HWND. Only the
+                // editor's current receiver can accept a result.
+                unsafe { PostMessageW(owner as HWND, WM_NULL, 0, 0); }
+            }
+        }).map_err(|_| "无法开始读取模型列表。请手动填写模型名。")?;
+        self.catalog_read = Some(CatalogRead { stop, answer });
+        put(self.catalog_status, "正在获取模型列表…");
+        // Keep the button focusable while the worker runs. A second click is
+        // ignored until the current request finishes or an edit invalidates it.
+        Ok(())
+    }
+
+    fn poll_catalog(&mut self) {
+        let Some(read) = &self.catalog_read else { return; };
+        let result = match read.answer.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err("无法读取模型列表。请手动填写模型名。".into()),
+        };
+        self.clear_catalog();
+        if self.mode != Mode::Providers || unsafe { IsWindowVisible(self.h) } == 0 { return; }
+        match result {
+            Ok(catalog) => {
+                for id in catalog.models {
+                    let row = msg(self.model_catalog, CB_ADDSTRING, 0, wide(&id).as_ptr() as isize);
+                    if row != self.catalog_models.len() as isize {
+                        self.clear_catalog();
+                        put(self.catalog_status, "无法显示模型列表。请手动填写模型名。");
+                        return;
+                    }
+                    self.catalog_models.push(id);
+                }
+                self.show_catalog();
+                put(self.catalog_status, if catalog.clipped {
+                    "仅显示前 128 项，其余可手动填写。"
+                } else {
+                    "展开列表并确认模型，保存后生效。"
+                });
+            }
+            Err(error) => put(self.catalog_status, &error),
+        }
+    }
+
+    fn catalog_notification(&mut self, code: u16) {
+        match u32::from(code) {
+            CBN_DROPDOWN => self.catalog_drop = Some(false),
+            CBN_SELENDOK if self.catalog_drop.is_some() => self.catalog_drop = Some(true),
+            CBN_SELENDCANCEL if self.catalog_drop.is_some() => self.catalog_drop = Some(false),
+            CBN_SELCHANGE if self.catalog_drop.is_none()
+                && msg(self.model_catalog, CB_GETDROPPEDSTATE, 0, 0) == 0 =>
+            {
+                msg(self.model_catalog, CB_SETCURSEL, usize::MAX, 0);
+            }
+            CBN_CLOSEUP => {
+                let row = msg(self.model_catalog, CB_GETCURSEL, 0, 0);
+                if self.catalog_drop.take() == Some(true) {
+                    if let Some(id) = self.catalog_models.get(row as usize) {
+                        put(self.texts[MODEL_FIELD], id);
+                        unsafe { SetFocus(self.texts[MODEL_FIELD]); }
+                        self.clear_catalog();
+                        return;
+                    }
+                }
+                msg(self.model_catalog, CB_SETCURSEL, usize::MAX, 0);
+            }
+            _ => {}
+        }
+    }
+
     fn capture(&mut self) -> Res<()> {
         match (self.mode, self.index) {
             (Mode::General, _) => {
@@ -1578,12 +1789,7 @@ impl Editor {
                 self.local_new = false;
             }
             (Mode::Providers, Some(i)) => {
-                let v = Provider {
-                    id: self.one(0),
-                    url: self.one(1),
-                    model: self.one(2),
-                    token_env: norm(self.one(ENV_FIELD)),
-                };
+                let v = self.provider_draft();
                 if v.id.is_empty() {
                     return Err("连接 ID 不能为空。".into());
                 }
@@ -1912,6 +2118,28 @@ impl Editor {
             Event::Command(PRESET_PROVIDER, code) if self.mode == Mode::Agents => {
                 self.provider_notification(code);
             }
+            Event::Command(FETCH_MODELS, 0) if self.mode == Mode::Providers && self.catalog_read.is_none()
+                && unsafe { IsWindowVisible(self.fetch_models) } != 0 =>
+            {
+                if let Err(error) = self.start_catalog() {
+                    put(self.catalog_status, &error);
+                }
+            }
+            Event::Command(MODEL_CATALOG, code) if self.mode == Mode::Providers => self.catalog_notification(code),
+            Event::Command(PASSWORD, EDIT_CHANGED) if self.mode == Mode::Providers => {
+                self.clear_catalog();
+                self.catalog_password_target = if get(self.password).trim().is_empty() {
+                    None
+                } else {
+                    self.catalog_target().ok().map(|(_, _, target)| target)
+                };
+            }
+            Event::Command(200 | 201, EDIT_CHANGED) if self.mode == Mode::Providers => {
+                self.clear_catalog();
+                self.catalog_password_target = None;
+            }
+            Event::Command(202 | 204, EDIT_CHANGED) | Event::Command(225, 0)
+                if self.mode == Mode::Providers => self.clear_catalog(),
             Event::Command(ADD, 0) => self.add_item()?,
             Event::Command(REMOVE, 0) => self.remove_item()?,
             Event::Command(BROWSE, 0) => self.browse(),
@@ -1923,6 +2151,7 @@ impl Editor {
                 put(self.match_result, "样本或规则已变更，点「检查」。");
             }
             Event::Command(SAVE, 0) => {
+                if self.mode == Mode::Providers { self.clear_catalog(); }
                 self.capture()?;
                 let json = serde_json::to_string(&self.general).map_err(|e| e.to_string())?;
                 self.general = Settings::parse(&json)?;
@@ -2251,7 +2480,14 @@ impl Panel {
         self.editor.applied_theme = current.ui_theme;
     }
 
-    pub(crate) fn park(&self) {
+    pub(crate) fn abandon_catalog(&mut self) {
+        if self.editor.catalog_read.is_some() || !self.editor.catalog_models.is_empty() {
+            self.editor.clear_catalog();
+        }
+    }
+
+    pub(crate) fn park(&mut self) {
+        self.abandon_catalog();
         show(self.hwnd(), false);
         EVENTS.with(|events| events.borrow_mut().remove(&(self.hwnd() as usize)));
     }
@@ -2304,11 +2540,11 @@ impl Panel {
             return false;
         }
         let e = &self.editor;
-        if focus == e.plugins && message.hwnd == e.plugins
+        if focus == message.hwnd && [e.plugins, e.fetch_models].contains(&focus)
             && message.message == WM_KEYDOWN && message.wParam == VK_RETURN as usize
         {
             if message.lParam & (1 << 30) == 0 {
-                msg(e.plugins, BM_CLICK, 0, 0);
+                msg(focus, BM_CLICK, 0, 0);
             }
             return true;
         }
@@ -2323,7 +2559,7 @@ impl Panel {
         }
         if message.message == WM_KEYDOWN
             && matches!(message.wParam as u16, VK_ESCAPE | VK_RETURN)
-            && [e.cat, e.provider_picker].into_iter().chain(e.appearance)
+            && [e.cat, e.provider_picker, e.model_catalog].into_iter().chain(e.appearance)
                 .any(|h| msg(h, CB_GETDROPPEDSTATE, 0, 0) != 0)
         {
             // Let the native drop-down accept or cancel the selection.
@@ -2379,7 +2615,7 @@ impl Panel {
         }
     }
 
-    pub(crate) fn stage_connection_picker_fixture(&mut self) -> Result<(), &'static str> {
+    pub(crate) fn stage_connection_picker_fixture(&mut self) -> Result<String, &'static str> {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_F4};
 
         let category = |panel: &mut Self, mode: Mode| {
@@ -2417,8 +2653,7 @@ impl Panel {
             return Err("duplicate ID");
         }
         put(self.editor.texts[0], "picker-fixture");
-        put(self.editor.texts[1], "http://127.0.0.1:1/custom/v1/chat/completions");
-        put(self.editor.texts[2], "fixture/exact-model");
+        let endpoint = self.exercise_catalog_fixture()?;
         if !category(self, Mode::Agents) || self.editor.mode != Mode::Agents
             || msg(combo, CB_GETCOUNT, 0, 0) != 3 || self.editor.provider_index != 1
         {
@@ -2445,7 +2680,121 @@ impl Panel {
         {
             return Err("select staged connection");
         }
-        Ok(())
+        Ok(endpoint)
+    }
+
+    fn exercise_catalog_fixture(&mut self) -> Result<String, &'static str> {
+        use std::{io::{BufRead, BufReader, Write}, net::TcpListener, thread, time::{Duration, Instant}};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_F4, VK_HOME};
+        let button = self.editor.fetch_models;
+        let combo = self.editor.model_catalog;
+        let url_field = self.editor.texts[1];
+        let model_field = self.editor.texts[MODEL_FIELD];
+        put(model_field, "fixture/manual-model");
+        put(url_field, "http://127.0.0.1:1/v1/chat/completions?version=1");
+        msg(button, BM_CLICK, 0, 0);
+        if self.take_outcome().is_some() || self.editor.catalog_read.is_some()
+            || !get(self.editor.catalog_status).contains("手动填写")
+        {
+            return Err("catalog manual fallback");
+        }
+
+        // Deliver a queued synthetic answer but edit the model before the UI
+        // drains the receipt. No transport is involved in this invalidation case.
+        for (field, value) in [
+            (model_field, "fixture/current-manual-model"),
+            (url_field, "http://127.0.0.1:1/v1/chat/completions"),
+            (self.editor.texts[ENV_FIELD], "FIXTURE_CATALOG_ENV"),
+        ] {
+            let (tx, answer) = mpsc::channel();
+            let stop = Arc::new(AtomicBool::new(false));
+            self.editor.catalog_read = Some(CatalogRead { stop: Arc::clone(&stop), answer });
+            tx.send(Ok(core::ModelCatalog { models: vec!["fixture/stale".into()], clipped: false }))
+                .map_err(|_| "queue stale catalog")?;
+            put(field, value);
+            if self.take_outcome().is_some() || !stop.load(Ordering::Relaxed)
+                || !self.editor.catalog_models.is_empty() || msg(combo, CB_GETCOUNT, 0, 0) != 0
+            {
+                return Err("catalog stale after edit");
+            }
+        }
+        put(self.editor.texts[ENV_FIELD], "");
+
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|_| "bind catalog loopback")?;
+        let addr = listener.local_addr().map_err(|_| "catalog loopback address")?;
+        let endpoint = format!("http://{addr}/custom/v1/chat/completions");
+        listener.set_nonblocking(true).map_err(|_| "configure catalog loopback")?;
+        let server = thread::spawn(move || -> std::io::Result<bool> {
+            let until = Instant::now() + Duration::from_secs(5);
+            let socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < until => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+            socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+            let mut request = BufReader::new(socket);
+            let mut line = String::new();
+            request.read_line(&mut line)?;
+            let mut safe_get = line.starts_with("GET /custom/v1/models ");
+            loop {
+                line.clear();
+                if request.read_line(&mut line)? == 0 { return Ok(false); }
+                if line == "\r\n" { break; }
+                if let Some((name, value)) = line.split_once(':') {
+                    safe_get &= !name.eq_ignore_ascii_case("authorization")
+                        && !name.eq_ignore_ascii_case("transfer-encoding")
+                        && (!name.eq_ignore_ascii_case("content-length") || value.trim() == "0");
+                }
+            }
+            let body = r#"{"data":[{"id":"fixture/exact-model"},{"id":"fixture/other"}]}"#;
+            write!(request.get_mut(), "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())?;
+            Ok(safe_get)
+        });
+        put(url_field, &endpoint);
+        msg(button, BM_CLICK, 0, 0);
+        let mut outcome = self.take_outcome().is_none();
+        let until = Instant::now() + Duration::from_secs(6);
+        while self.editor.catalog_read.is_some() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(10));
+            outcome &= self.take_outcome().is_none();
+        }
+        if !server.join().ok().and_then(Result::ok).unwrap_or(false)
+            || !outcome || self.editor.catalog_models.len() != 2
+            || get(model_field) != "fixture/current-manual-model"
+            || self.editor.general.providers.get(1).is_none_or(|provider| provider.model == "fixture/exact-model")
+            || !smoke_accessible_name(combo, "可选模型")
+        {
+            return Err("catalog GET or draft unchanged");
+        }
+        let key = |panel: &mut Self, vk| {
+            let event = MSG { hwnd: combo, message: WM_KEYDOWN, wParam: vk as usize, lParam: 1,
+                ..unsafe { std::mem::zeroed() } };
+            if !panel.preprocess(&event) {
+                unsafe { TranslateMessage(&event); DispatchMessageW(&event); }
+            }
+            panel.take_outcome().is_none()
+        };
+        unsafe { SetFocus(combo); }
+        if unsafe { GetFocus() } != combo || !key(self, VK_F4)
+            || msg(combo, CB_GETDROPPEDSTATE, 0, 0) == 0
+            || !key(self, VK_HOME) || !key(self, VK_ESCAPE)
+            || msg(combo, CB_GETDROPPEDSTATE, 0, 0) != 0
+            || get(model_field) != "fixture/current-manual-model"
+        {
+            return Err("catalog cancel");
+        }
+        if !key(self, VK_F4) || msg(combo, CB_GETDROPPEDSTATE, 0, 0) == 0
+            || !key(self, VK_HOME) || !key(self, VK_RETURN)
+            || get(model_field) != "fixture/exact-model"
+        {
+            return Err("catalog choose");
+        }
+        Ok(endpoint)
     }
 
     pub(crate) fn provider_picker_fixture_is(&self, expected: &str) -> bool {
@@ -2799,6 +3148,7 @@ impl Panel {
             }
         }
         let editor = &mut self.editor;
+        if !editor.done { editor.poll_catalog(); }
         let focus = unsafe { GetFocus() };
         if focus != self.revealed_focus {
             self.revealed_focus = focus;
