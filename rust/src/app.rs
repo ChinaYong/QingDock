@@ -8629,19 +8629,29 @@ impl App {
                 if layout == ResultLayout::Grouped {
                     set(self.search, "资源");
                     pump(self);
-                    let exact_row = self.results.native_view() == LV_VIEW_TILE as isize
-                        && self.items.len() == 1 && app_row(self, &resource_path) == Some(0);
-                    let label = native_label(self, 0, RESOURCE);
+                    // The same query also matches the built-in System Overview title.
+                    let fixture_row = app_row(self, &resource_path);
+                    let system_match = self.items.iter().any(|(_, action)| {
+                        matches!(action, Action::Registered(hit) if hit.id == plugins::SYSTEM_RESOURCE)
+                    });
+                    let native_tile = self.results.mode() == ResultLayout::Grouped
+                        && self.results.native_view() == LV_VIEW_TILE as isize;
+                    let label = fixture_row.is_some_and(|row| native_label(self, row, RESOURCE));
                     let focus = unsafe { GetFocus() == self.search };
                     let selection = self.selected_row();
-                    let (spans, full_title, _) = self.results.smoke_painted_title(Some(0), None);
+                    let target_selected = fixture_row.is_some_and(|row| selection == row as isize);
+                    let (spans, full_title, _) = fixture_row.map_or((0, false, false), |row| {
+                        self.results.smoke_painted_title(Some(row), None)
+                    });
                     let screenshot = capture(self, "QingDock-title-resource-grouped-fixture.bmp");
                     let stable = focus && unsafe { GetFocus() == self.search }
-                        && selection == 0 && self.selected_row() == selection;
+                        && self.selected_row() == selection && app_row(self, &resource_path) == fixture_row;
                     Self::record_smoke(format_args!(
-                        "result CJK marks: exact_row={exact_row} label={label} spans={spans} full_title={full_title} stable={stable} capture={screenshot}"
+                        "result CJK marks: matches={} fixture_row={fixture_row:?} selection={selection} system_match={system_match} native_tile={native_tile} target_selected={target_selected} label={label} spans={spans} full_title={full_title} stable={stable} capture={screenshot}",
+                        self.items.len()
                     ));
-                    hit_paint &= exact_row && label && spans == 1 && full_title && stable && screenshot;
+                    hit_paint &= native_tile && target_selected && system_match && label
+                        && spans == 1 && full_title && stable && screenshot;
                 }
             }
             Some(hit_paint && self.result_reflow_opens.as_ref()?.is_empty())
