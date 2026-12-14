@@ -145,6 +145,10 @@ fn write(target: &str, value: Option<&str>) -> Res<()> {
 pub struct Changes(BTreeMap<String, Option<String>>);
 
 impl Changes {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub fn lookup(&self, name: &str) -> Option<Option<&str>> {
         self.0.get(name).map(|value| value.as_deref())
     }

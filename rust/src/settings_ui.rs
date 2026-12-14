@@ -19,7 +19,7 @@ use windows_sys::Win32::UI::Input::Ime::{
     ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR,
 };
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Foundation::{GetLastError, SetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{
         BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
         FillRect, GetStockObject, GetSysColorBrush, InvalidateRect, InflateRect, LineTo, MapWindowPoints, MoveToEx,
@@ -597,6 +597,12 @@ impl Drop for CatalogRead {
     fn drop(&mut self) { self.stop.store(true, Ordering::Relaxed); }
 }
 
+#[derive(PartialEq, Eq)]
+enum PluginFieldValue {
+    Text(Vec<u16>),
+    Choice(isize),
+}
+
 struct Editor {
     h: HWND,
     font: *mut std::ffi::c_void,
@@ -657,6 +663,7 @@ struct Editor {
     area: SettingsArea,
     mode: Mode,
     index: Option<usize>,
+    loaded_plugin_fields: Option<Vec<PluginFieldValue>>,
     local_new: bool,
     accept: bool,
     done: bool,
@@ -905,6 +912,7 @@ impl Editor {
             area,
             mode: Mode::for_area(area)[0],
             index: None,
+            loaded_plugin_fields: None,
             local_new: false,
             accept: false,
             done: false,
@@ -1423,7 +1431,71 @@ impl Editor {
             EnableWindow(self.remove, self.index.is_some() as i32);
         }
         self.layout();
+        self.loaded_plugin_fields = self.plugin_field_values();
     }
+
+    fn plugin_field_values(&self) -> Option<Vec<PluginFieldValue>> {
+        if self.area == SettingsArea::Host || self.category_drop.is_some()
+            || self.provider_drop.is_some() || self.catalog_drop.is_some()
+            || [self.cat, self.provider_picker, self.model_catalog].into_iter()
+                .any(|control| msg(control, CB_GETDROPPEDSTATE, 0, 0) != 0)
+            || unsafe { IsWindow(self.list) } == 0
+            || msg(self.list, LB_GETCURSEL, 0, 0) != self.index.map_or(-1, |row| row as isize)
+            // A pending key is always a draft. Never copy its value.
+            || edit_length(self.password)? != 0 || composing(self.password)
+        {
+            return None;
+        }
+        if self.index.is_none() {
+            return (msg(self.list, LB_GETCOUNT, 0, 0) == 0).then(Vec::new);
+        }
+        let mut values = Vec::new();
+        for (i, field) in fields(self.mode).iter().enumerate() {
+            let value = if field.check {
+                let control = self.checks[i];
+                if unsafe { IsWindow(control) } == 0 { return None; }
+                let check = msg(control, BM_GETCHECK, 0, 0);
+                if check != 0 && check != BST_CHECKED as isize { return None; }
+                PluginFieldValue::Choice(check)
+            } else if self.mode == Mode::Providers && i == PASSWORD_FIELD {
+                continue;
+            } else if self.mode == Mode::Agents && i == PRESET_PROVIDER_FIELD {
+                if unsafe { IsWindow(self.provider_picker) } == 0 { return None; }
+                let row = msg(self.provider_picker, CB_GETCURSEL, 0, 0);
+                if row != self.provider_index as isize || self.provider_index >= self.provider_choices.len() {
+                    return None;
+                }
+                PluginFieldValue::Choice(row)
+            } else {
+                let control = self.text_at(i);
+                let len = edit_length(control)?;
+                if len > 25_000 || composing(control) { return None; }
+                let mut raw = vec![0; len + 1];
+                if len != 0 && unsafe {
+                    GetWindowTextW(control, raw.as_mut_ptr(), raw.len() as i32)
+                } != len as i32 {
+                    return None;
+                }
+                raw.truncate(len);
+                PluginFieldValue::Text(raw)
+            };
+            values.push(value);
+        }
+        Some(values)
+    }
+
+    fn pristine_plugin(&self, current: &Settings) -> bool {
+        let staged_matches = match self.area {
+            SettingsArea::Anywhere => self.general.presets == current.presets
+                && self.general.providers == current.providers,
+            SettingsArea::Shortcuts => self.general.shortcuts == current.shortcuts,
+            SettingsArea::Host => return false,
+        };
+        staged_matches && self.credentials.is_empty()
+            && self.loaded_plugin_fields.as_ref()
+                .is_some_and(|fields| self.plugin_field_values().as_ref() == Some(fields))
+    }
+
     fn fill_provider_picker(&mut self, previous: Option<String>) {
         self.provider_drop = None;
         self.provider_index = 0;
@@ -2358,6 +2430,17 @@ fn current_choice<T: Clone>(h: HWND, options: &[(T, &str)]) -> Res<T> {
         .ok_or_else(|| "请选择有效的外观与搜索选项。".into())
 }
 
+// This is also used for the password Edit, without retrieving its text.
+fn edit_length(h: HWND) -> Option<usize> {
+    unsafe {
+        if IsWindow(h) == 0 { return None; }
+        SetLastError(0);
+        let len = GetWindowTextLengthW(h);
+        if len == 0 && GetLastError() != 0 { return None; }
+        usize::try_from(len).ok()
+    }
+}
+
 fn composing(h: HWND) -> bool {
     unsafe {
         let ctx = ImmGetContext(h);
@@ -2436,6 +2519,7 @@ pub struct Panel {
     last_focus: Cell<HWND>,
     revealed_focus: HWND,
     appearance_drop: [Option<bool>; 3],
+    pristine_when_parked: bool,
 }
 
 pub enum Outcome {
@@ -2459,6 +2543,7 @@ impl Panel {
             last_focus: Cell::new(editor.category()),
             revealed_focus: null_mut(),
             appearance_drop: [None; 3],
+            pristine_when_parked: false,
             editor,
         };
         let mut bounds: RECT = unsafe { std::mem::zeroed() };
@@ -2486,7 +2571,12 @@ impl Panel {
         }
     }
 
-    pub(crate) fn park(&mut self) {
+    pub(crate) fn pristine_when_parked(&self) -> bool {
+        self.pristine_when_parked
+    }
+
+    pub(crate) fn park(&mut self, current: &Settings) {
+        self.pristine_when_parked = self.editor.pristine_plugin(current);
         self.abandon_catalog();
         show(self.hwnd(), false);
         EVENTS.with(|events| events.borrow_mut().remove(&(self.hwnd() as usize)));

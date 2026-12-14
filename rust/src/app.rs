@@ -801,7 +801,7 @@ impl ConfigRevision {
     }
 }
 const SETTINGS_FILE_CONFLICT: &str = "磁盘配置已改变。未覆盖文件；取消本页后可重新读取配置。";
-const SETTINGS_RELOAD_DRAFT: &str = "设置页仍打开。先保存或取消本页，再重新读取配置。";
+const SETTINGS_RELOAD_DRAFT: &str = "宿主设置仍打开。若要放弃，请点「取消」后重新读取。磁盘已改变时无法保存。";
 const PANEL_GRID_SAVE_FAILED: &str = "未保存超级面板布局：";
 
 struct SelectionRead {
@@ -4210,24 +4210,55 @@ impl App {
     fn hotkey_registration_issue(&self) -> Option<&'static str> {
         if self.test { None } else { self.hotkeys.registration_issue(&self.settings) }
     }
+    fn explicit_reload_blocker(&self) -> Option<String> {
+        if let Some(panel) = &self.settings_panel {
+            return Some(match panel.area() {
+                SettingsArea::Host => SETTINGS_RELOAD_DRAFT,
+                SettingsArea::Anywhere => "AI Anywhere 设置仍打开。若要放弃，请点「取消」后重新读取。磁盘已改变时无法保存。",
+                SettingsArea::Shortcuts => "快捷指令设置仍打开。若要放弃，请点「取消」后重新读取。磁盘已改变时无法保存。",
+            }.into());
+        }
+        let names: Vec<_> = self.plugin_settings_drafts.iter().flatten()
+            .filter(|panel| !panel.pristine_when_parked())
+            .map(|panel| match panel.area() {
+                SettingsArea::Anywhere => "AI Anywhere",
+                SettingsArea::Shortcuts => "快捷指令",
+                SettingsArea::Host => "宿主设置",
+            })
+            .collect();
+        (!names.is_empty()).then(|| format!(
+            "以下插件仍有草稿：{}。磁盘已改变时无法保存。若要放弃，请在相应设置点「取消」后重新读取。",
+            names.join("、")
+        ))
+    }
+
+    fn apply_disk_reload(
+        &mut self,
+        register: impl FnOnce(&mut Hotkeys, HWND, &Settings) -> Res<()>,
+    ) -> Res<()> {
+        if let Some(message) = self.explicit_reload_blocker() { return Err(message); }
+        let revision = ConfigRevision::read(&self.config)?;
+        let draft = revision.settings()?;
+        register(&mut self.hotkeys, self.h, &draft)?;
+        self.settings = draft;
+        self.config_revision = Some(revision);
+        // Reopen read-only editors from the new file after a successful reload.
+        self.plugin_settings_drafts = [None, None];
+        Ok(())
+    }
+
     fn reload(&mut self, announce: bool) {
-        if announce {
-            if let Some(panel) = &self.settings_panel {
-                panel.show_error(SETTINGS_RELOAD_DRAFT);
-                self.status(SETTINGS_RELOAD_DRAFT);
-                return;
-            }
-            if self.plugin_settings_drafts.iter().any(Option::is_some) {
-                self.status("插件设置仍有编辑页。请回到该插件保存或取消，再重新读取配置。");
-                return;
-            }
+        if let Some(message) = announce.then(|| self.explicit_reload_blocker()).flatten() {
+            if let Some(panel) = &self.settings_panel { panel.show_error(&message); }
+            self.status(&message);
+            return;
         }
         if self.test { return; }
-        let draft = ConfigRevision::read(&self.config).and_then(|revision|
-            revision.settings().map(|settings| (settings, revision)));
         let mut warning = None;
         if !announce {
-            match draft {
+            match ConfigRevision::read(&self.config).and_then(|revision|
+                revision.settings().map(|settings| (settings, revision))
+            ) {
                 Ok((draft, revision)) => {
                     self.settings = draft;
                     self.config_revision = Some(revision);
@@ -4240,12 +4271,8 @@ impl App {
                 _ => {},
             }
         } else {
-            match draft.and_then(|(draft, revision)| {
-                self.hotkeys
-                    .replace(self.h, Hotkeys::desired(&draft)?, || Ok(()))?;
-                self.settings = draft;
-                self.config_revision = Some(revision);
-                Ok(())
+            match self.apply_disk_reload(|hotkeys, window, draft| {
+                hotkeys.replace(window, Hotkeys::desired(draft)?, || Ok(()))
             }) {
                 Err(e) => warning = Some(e),
                 Ok(()) => self.status("配置已重载。"),
@@ -4409,7 +4436,7 @@ impl App {
         let area = self.builtin_settings_area()?;
         let (index, _) = Self::builtin_settings_identity(area);
         let mut editor = self.settings_panel.take()?;
-        editor.park();
+        editor.park(&self.settings);
         if keep_draft { self.plugin_settings_drafts[index] = Some(editor); }
         self.settings_panel = self.parked_host_settings.take();
         Some(area)
@@ -7481,7 +7508,9 @@ impl App {
             let ran_home = run_confirmed(self, Surface::Launcher, "票据：中文 样例", "中文 样例");
             let ran_panel = run_confirmed(self, Surface::Selection, "票据：面板 样例", "面板 样例");
 
-            self.switch(View::Plugins);
+            send(self.h, WM_COMMAND, NAV_PLUGINS as usize, 0);
+            self.dispatch_native_message(&wake);
+            if self.view != View::Plugins { return Some(false); }
             let row = self.items.iter().position(|(_, a)| matches!(a, Action::PluginToggle(id) if id == plugins::SHORTCUTS))?;
             self.select_row(row);
             send(self.buttons[0], BM_CLICK, 0, 0);
@@ -10460,6 +10489,115 @@ impl App {
         send(self.search, EM_SETSEL, old_range.0 as usize, old_range.1 as isize);
         self.status(&old_status);
         verdict == Some(true)
+    }
+
+    fn exercise_pristine_plugin_reload(&mut self) -> Option<bool> {
+        if !self.test || self.view != View::Home || self.settings_panel.is_some()
+            || self.plugin_settings_drafts.iter().any(Option::is_some)
+        {
+            return None;
+        }
+        let root = std::env::temp_dir().join(format!("QingDock-ReopenPlugins-{}", std::process::id()));
+        std::fs::create_dir(&root).ok()?;
+        let config = std::mem::replace(&mut self.config, root.join("config.json"));
+        let revision = self.config_revision.take();
+        let old_settings = self.settings.clone();
+        let registry = std::mem::replace(&mut self.registry, Registry::load(&self.settings, &self.exe, &root));
+        let verdict = (|| -> Option<bool> {
+            let mut baseline = Settings::default();
+            baseline.providers.clear();
+            baseline.presets = vec![core::Preset {
+                name: "原预设".into(), keyword: "reload-preset".into(),
+                web_url: Some("https://example.invalid/".into()), history_id: None,
+                provider: None, system_prompt: String::new(), quick_reply: false,
+            }];
+            baseline.shortcuts = ["原指令", "第二条指令"].into_iter().enumerate().map(|(i, name)| {
+                core::Shortcut {
+                    name: name.into(), keyword: format!("reload-shortcut-{i}"),
+                    path: "fixture.ps1".into(), args: vec![], use_input: false, confirm: true,
+                    matchers: vec![], history_id: None,
+                }
+            }).collect();
+            let write = |app: &Self, settings: &Settings| {
+                let raw = serde_json::to_string(settings).ok()?;
+                std::fs::write(&app.config, &raw).ok()?;
+                Some(raw)
+            };
+            self.config_revision = Some(ConfigRevision::File(write(self, &baseline)?));
+            self.settings = baseline.clone();
+            self.refresh_registry();
+            let wake = |app: &mut Self| app.dispatch_native_message(&MSG {
+                hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+            });
+            let back = |app: &mut Self| {
+                send(app.nav[0], BM_CLICK, 0, 0);
+                wake(app);
+                app.view == View::Plugins && app.settings_panel.is_none()
+            };
+            let field = |app: &Self, area| app.settings_panel.as_ref()?.builtin_fixture_field(area).ok();
+
+            self.open_builtin_settings_fixture(SettingsArea::Anywhere)?;
+            let saw_preset = get(field(self, SettingsArea::Anywhere)?) == "原预设";
+            if !back(self) { return None; }
+            self.open_builtin_settings_fixture(SettingsArea::Shortcuts)?;
+            let row_requested = self.settings_panel.as_ref()?.select_shortcut_history_row_fixture(1);
+            wake(self);
+            let read_second = row_requested && get(field(self, SettingsArea::Shortcuts)?) == "第二条指令";
+            if !back(self) { return None; }
+            let both_read_only = self.plugin_settings_drafts.iter()
+                .all(|p| p.as_ref().is_some_and(settings_ui::Panel::pristine_when_parked));
+            let mut external = baseline.clone();
+            external.presets[0].name = "新预设".into();
+            external.shortcuts[0].name = "磁盘指令".into();
+            write(self, &external)?;
+
+            // A rejected activation keeps the current revision and both cached pages.
+            let reload_failed = self.apply_disk_reload(|_, _, _| Err("fixture".into())).is_err()
+                && self.settings.presets == baseline.presets
+                && self.plugin_settings_drafts.iter().all(Option::is_some);
+            // Exercise the real disk read, publish, and cache retirement. Omit OS key registration.
+            let reloaded = self.apply_disk_reload(|_, _, _| Ok(())).is_ok()
+                && self.plugin_settings_drafts.iter().all(Option::is_none);
+            self.open_builtin_settings_fixture(SettingsArea::Anywhere)?;
+            let fresh_preset = get(field(self, SettingsArea::Anywhere)?) == "新预设";
+            if !back(self) { return None; }
+            self.open_builtin_settings_fixture(SettingsArea::Shortcuts)?;
+            let edit = field(self, SettingsArea::Shortcuts)?;
+            let fresh_shortcut = get(edit) == "磁盘指令";
+            set(edit, "未保存的指令");
+            if !back(self) { return None; }
+            external.shortcuts[0].name = "磁盘更新的指令".into();
+            let raw = write(self, &external)?;
+            send(self.h, WM_COMMAND, NAV_RELOAD as usize, 0);
+            wake(self);
+            let notice = get(self.status);
+            let named_blocker = notice.contains("快捷指令") && !notice.contains("AI Anywhere");
+            let protected = self.ensure_config_revision().is_err()
+                && self.settings.shortcuts[0].name == "磁盘指令"
+                && std::fs::read_to_string(&self.config).ok()? == raw;
+            self.open_builtin_settings_fixture(SettingsArea::Shortcuts)?;
+            let edit_kept = get(field(self, SettingsArea::Shortcuts)?) == "未保存的指令";
+            self.settings_panel.as_ref()?.cancel_builtin_fixture();
+            wake(self);
+            let cancel_then_reload = self.view == View::Plugins
+                && self.apply_disk_reload(|_, _, _| Ok(())).is_ok()
+                && self.settings.shortcuts[0].name == "磁盘更新的指令";
+            Self::record_smoke(format_args!(
+                "plugin config reload: saw_preset={saw_preset} read_second={read_second} both_read_only={both_read_only} reload_failed={reload_failed} reloaded={reloaded} fresh_preset={fresh_preset} fresh_shortcut={fresh_shortcut} named_blocker={named_blocker} protected={protected} edit_kept={edit_kept} cancel_then_reload={cancel_then_reload}"
+            ));
+            Some(saw_preset && read_second && both_read_only && reload_failed && reloaded
+                && fresh_preset && fresh_shortcut && named_blocker && protected && edit_kept
+                && cancel_then_reload)
+        })();
+        if self.builtin_settings_area().is_some() { self.return_to_plugins(false); }
+        self.plugin_settings_drafts = [None, None];
+        self.settings = old_settings;
+        self.registry = registry;
+        self.config_revision = revision;
+        self.config = config;
+        self.switch(View::Home);
+        let _ = std::fs::remove_dir_all(root);
+        verdict
     }
 
     fn exercise_plugin_rescan(&mut self) -> bool {
@@ -14517,7 +14655,8 @@ impl App {
         let typed_input = self.exercise_typed_input();
         let file_drop = self.exercise_native_file_drop();
         let panel_click = self.exercise_panel_mouse_actions();
-        let plugin_management = self.exercise_plugin_management() && self.exercise_plugin_return_routes();
+        let plugin_management = self.exercise_plugin_management() && self.exercise_plugin_return_routes()
+            && self.exercise_pristine_plugin_reload() == Some(true);
         let url_candidates = self.exercise_url_candidates();
         let translation_completion = self.exercise_selection_translation();
         let side_button = self.exercise_side_button_selection();

@@ -9,7 +9,7 @@ pub const MAX_TEXT: usize = 16_000;
 pub const MAX_ANSWER: usize = 300_000;
 const MAX_PACKET: usize = 1_000_000;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct Provider {
     pub id: String,
