@@ -20,6 +20,14 @@ pub struct Provider {
 }
 impl Provider {
     pub fn endpoint(&self) -> Res<Url> {
+        let u = self.endpoint_url()?;
+        if self.model.trim().is_empty() {
+            return Err("模型名不能为空。".into());
+        }
+        Ok(u)
+    }
+
+    fn endpoint_url(&self) -> Res<Url> {
         let u = Url::parse(&self.url).map_err(|_| "模型地址无法解析。".to_string())?;
         if u.host().is_none()
             || !u.username().is_empty()
@@ -29,16 +37,14 @@ impl Provider {
         {
             return Err("模型地址必须为 HTTPS 或本机 HTTP，且不能包含登录信息。".into());
         }
-        if self.model.trim().is_empty() {
-            return Err("模型名不能为空。".into());
-        }
         Ok(u)
     }
+
     pub fn is_local(&self) -> bool {
         self.endpoint().is_ok_and(|u| local(&u))
     }
 }
-fn local(u: &Url) -> bool {
+pub(crate) fn local(u: &Url) -> bool {
     use url::Host;
     match u.host() {
         Some(Host::Domain(h)) => h.eq_ignore_ascii_case("localhost"),
@@ -47,9 +53,79 @@ fn local(u: &Url) -> bool {
         None => false,
     }
 }
+#[cfg(any(windows, test))]
+pub(crate) fn catalog_urls(provider: &Provider) -> Res<(Url, Url)> {
+    const MANUAL: &str = "此地址无法确定模型列表。请手动填写模型名。";
+    let raw = provider.url.as_str();
+    // Require a literal full endpoint. The URL parser normalizes dot segments
+    // and backslashes, which would conceal an ambiguous user-entered route.
+    let (_, authority_and_path) = raw.split_once("://").ok_or(MANUAL)?;
+    let (authority, path) = authority_and_path.split_once('/').ok_or(MANUAL)?;
+    if authority.is_empty() || authority.contains('@')
+        || raw.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        || raw.contains(['\\', '?', '#'])
+        || path.split('/').any(|part| part.is_empty() || matches!(part, "." | ".."))
+        || !path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/-._~".contains(&b))
+    {
+        return Err(MANUAL.into());
+    }
+    let endpoint = provider.endpoint_url().map_err(|_| MANUAL)?;
+    let prefix = endpoint.path().strip_suffix("/chat/completions").ok_or(MANUAL)?;
+    let models_path = format!("{prefix}/models");
+    let mut models = endpoint.clone();
+    models.set_path(&models_path);
+    Ok((endpoint, models))
+}
+
+#[cfg(any(windows, test))]
+pub(crate) const MAX_CATALOG_BODY: usize = 256 * 1024;
+
+#[cfg(any(windows, test))]
+pub(crate) struct ModelCatalog {
+    pub models: Vec<String>,
+    pub clipped: bool,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn decode_catalog(body: &[u8], bearer: Option<&str>) -> Res<ModelCatalog> {
+    const MAX_MODELS: usize = 128;
+    const MANUAL: &str = "模型列表格式不受支持。请手动填写模型名。";
+    #[derive(Deserialize)]
+    struct List { data: Vec<Model> }
+    #[derive(Deserialize)]
+    struct Model { id: String }
+
+    if body.len() > MAX_CATALOG_BODY {
+        return Err("模型列表过大。请手动填写模型名。".into());
+    }
+    let list = serde_json::from_slice::<List>(body).map_err(|_| MANUAL)?;
+    let mut models = Vec::new();
+    let mut clipped = false;
+    for Model { id } in list.data {
+        if id.is_empty() || id.len() > 256
+            || !id.bytes().all(|b| (0x21..=0x7e).contains(&b))
+            || bearer.is_some_and(|key| id.contains(key))
+            || models.contains(&id)
+        {
+            continue;
+        }
+        if models.len() == MAX_MODELS {
+            clipped = true;
+            break;
+        }
+        models.push(id);
+    }
+    if models.is_empty() {
+        return Err("服务未返回可选模型。请手动填写模型名。".into());
+    }
+    Ok(ModelCatalog { models, clipped })
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct Preset {
+    #[serde(default, deserialize_with = "read_shortcut_history_id", skip_serializing_if = "Option::is_none")]
+    pub history_id: Option<String>,
     pub name: String,
     pub keyword: String,
     #[serde(default)]
@@ -99,6 +175,7 @@ pub struct Settings {
     pub launcher_hotkey: String,
     pub ui_theme: crate::launcher_theme::ThemeChoice,
     pub result_layout: crate::result_layout::ResultLayout,
+    pub panel_grid: bool,
     pub double_pinyin: crate::search::ShuangpinScheme,
     pub local_launch: crate::local_launch::LocalLaunchEntries,
     pub selection_hotkey: String,
@@ -113,12 +190,196 @@ pub struct Settings {
     pub presets: Vec<Preset>,
     pub shortcuts: Vec<Shortcut>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettingsArea {
+    Host,
+    Anywhere,
+    Shortcuts,
+}
+
+impl SettingsArea {
+    /// Overlay only the fields owned by this visible editor.
+    pub(crate) fn merge(self, current: &Settings, draft: &Settings) -> Settings {
+        if self == Self::Host {
+            let mut next = draft.clone();
+            // These preferences are saved independently of the host draft.
+            next.panel_grid = current.panel_grid;
+            next.double_pinyin = current.double_pinyin;
+            next.providers.clone_from(&current.providers);
+            next.presets.clone_from(&current.presets);
+            next.shortcuts.clone_from(&current.shortcuts);
+            return next;
+        }
+        let mut next = current.clone();
+        match self {
+            Self::Anywhere => {
+                next.providers.clone_from(&draft.providers);
+                next.presets.clone_from(&draft.presets);
+            }
+            Self::Shortcuts => next.shortcuts.clone_from(&draft.shortcuts),
+            Self::Host => unreachable!(),
+        }
+        next
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn settings_areas_keep_sibling_and_host_fields() {
+    let current = Settings::default();
+    let mut draft = current.clone();
+    draft.target_language = "host-draft".into();
+    draft.double_pinyin = crate::search::ShuangpinScheme::Off;
+    draft.providers[0].model = "fixture-model".into();
+    draft.presets[0].name = "fixture-preset".into();
+    draft.shortcuts.clear();
+    let host = SettingsArea::Host.merge(&current, &draft);
+    let anywhere = SettingsArea::Anywhere.merge(&current, &draft);
+    let shortcuts = SettingsArea::Shortcuts.merge(&current, &draft);
+    assert_eq!(host.target_language, draft.target_language);
+    assert_eq!(host.double_pinyin, current.double_pinyin);
+    assert_eq!(host.providers[0].model, current.providers[0].model);
+    assert_eq!(host.presets[0].name, current.presets[0].name);
+    assert_eq!(host.shortcuts.len(), current.shortcuts.len());
+    assert_eq!(anywhere.target_language, current.target_language);
+    assert_eq!(anywhere.providers[0].model, draft.providers[0].model);
+    assert_eq!(anywhere.presets[0].name, draft.presets[0].name);
+    assert_eq!(anywhere.shortcuts.len(), current.shortcuts.len());
+    assert_eq!(shortcuts.target_language, current.target_language);
+    assert_eq!(shortcuts.providers[0].model, current.providers[0].model);
+    assert_eq!(shortcuts.presets[0].name, current.presets[0].name);
+    assert_eq!(shortcuts.shortcuts.len(), draft.shortcuts.len());
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum AppearanceChange {
+    Theme(crate::launcher_theme::ThemeChoice),
+    Layout(crate::result_layout::ResultLayout),
+    DoublePinyin(crate::search::ShuangpinScheme),
+}
+
+impl AppearanceChange {
+    pub(crate) fn current(self, settings: &Settings) -> Self {
+        match self {
+            Self::Theme(_) => Self::Theme(settings.ui_theme),
+            Self::Layout(_) => Self::Layout(settings.result_layout),
+            Self::DoublePinyin(_) => Self::DoublePinyin(settings.double_pinyin),
+        }
+    }
+
+    pub(crate) fn changes(self, settings: &Settings) -> bool {
+        match self {
+            Self::Theme(value) => value != settings.ui_theme,
+            Self::Layout(value) => value != settings.result_layout,
+            Self::DoublePinyin(value) => value != settings.double_pinyin,
+        }
+    }
+
+    pub(crate) fn apply(self, settings: &mut Settings) {
+        match self {
+            Self::Theme(value) => settings.ui_theme = value,
+            Self::Layout(value) => settings.result_layout = value,
+            Self::DoublePinyin(value) => settings.double_pinyin = value,
+        }
+    }
+
+    pub(crate) fn update_json(self, raw: &str) -> Res<String> {
+        let (key, value) = match self {
+            Self::Theme(value) => ("UiTheme", serde_json::to_string(&value)),
+            Self::Layout(value) => ("ResultLayout", serde_json::to_string(&value)),
+            Self::DoublePinyin(value) => ("DoublePinyin", serde_json::to_string(&value)),
+        };
+        patch_config_field(raw, key, &value.map_err(|e| e.to_string())?)
+    }
+}
+
+pub(crate) fn patch_panel_grid(raw: &str, grouped: bool) -> Res<String> {
+    patch_config_field(raw, "PanelGrid", if grouped { "true" } else { "false" })
+}
+
+fn patch_config_field(raw: &str, key: &str, value: &str) -> Res<String> {
+    use serde_json::value::RawValue;
+    let json = raw.trim_start_matches('\u{feff}');
+    if !json.trim_start().starts_with('{') {
+        return Err("配置必须为 JSON 对象。".into());
+    }
+    let fields: std::collections::BTreeMap<String, &RawValue> =
+        serde_json::from_str(json).map_err(|e| format!("配置无法读取：{e}"))?;
+    let mut result = raw.to_owned();
+    if let Some(old) = fields.get(key) {
+        // Borrowed RawValue points into the original input. Preserve every
+        // other member verbatim, including unknown or legacy fields.
+        let old = old.get();
+        let start = old.as_ptr() as usize - raw.as_ptr() as usize;
+        result.replace_range(start..start + old.len(), value);
+    } else {
+        let end = raw.trim_end().len().checked_sub(1).filter(|&i| raw.as_bytes()[i] == b'}')
+            .ok_or("配置必须为 JSON 对象。")?;
+        let separator = if fields.is_empty() { "" } else { "," };
+        result.insert_str(end, &format!("{separator}\"{key}\":{value}"));
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+#[test]
+fn appearance_patch_preserves_unrelated_bytes() {
+    use crate::{launcher_theme::ThemeChoice, result_layout::ResultLayout};
+    let raw = "\u{feff}{ \"UiTheme\" : \"Dark\", \"Extra\": 1e10000, \"Shortcuts\": [{\"Name\":\"旧\"}] }\n";
+    let patched = AppearanceChange::Theme(ThemeChoice::Light).update_json(raw).unwrap();
+    assert_eq!(patched, raw.replacen("\"Dark\"", "\"Light\"", 1));
+    assert_eq!(
+        AppearanceChange::Layout(ResultLayout::Grouped).update_json("{}").unwrap(),
+        "{\"ResultLayout\":\"Grouped\"}"
+    );
+    assert!(AppearanceChange::Layout(ResultLayout::List).update_json("[]").is_err());
+
+    use crate::search::ShuangpinScheme::{Off, Xiaohe};
+    let raw = "\u{feff}{ \"Earlier\": \"Off\", \"DoublePinyin\" : \"Off\", \"Extra\": [1, 2] }\n";
+    let patched = AppearanceChange::DoublePinyin(Xiaohe).update_json(raw).unwrap();
+    assert_eq!(patched, raw.replace("\"DoublePinyin\" : \"Off\"", "\"DoublePinyin\" : \"Xiaohe\""));
+    assert_eq!(AppearanceChange::DoublePinyin(Off).update_json(&patched).unwrap(), raw);
+    let legacy = "{ \"Extra\": [1, 2] }\n";
+    assert_eq!(Settings::parse(legacy).unwrap().double_pinyin, Xiaohe);
+    let patched = AppearanceChange::DoublePinyin(Off).update_json(legacy).unwrap();
+    assert_eq!(Settings::parse(&patched).unwrap().double_pinyin, Off);
+}
+
+#[cfg(test)]
+#[test]
+fn panel_grid_preference_round_trips_independently() {
+    use crate::result_layout::ResultLayout;
+    let legacy = "\u{feff}{ \"ResultLayout\" : \"Grouped\", \"FutureOption\": [1, 2] }\n";
+    let old = Settings::parse(legacy).unwrap();
+    assert!(!Settings::default().panel_grid);
+    assert!(!old.panel_grid);
+
+    let grouped_json = patch_panel_grid(legacy, true).unwrap();
+    let reloaded = Settings::parse(&grouped_json).unwrap();
+    assert!(reloaded.panel_grid);
+    assert_eq!(reloaded.result_layout, ResultLayout::Grouped);
+
+    let mut parked_host = old;
+    parked_host.result_layout = ResultLayout::List;
+    let host_saved = SettingsArea::Host.merge(&reloaded, &parked_host);
+    assert!(host_saved.panel_grid);
+    assert_eq!(host_saved.result_layout, ResultLayout::List);
+
+    let list_json = patch_panel_grid(&grouped_json, false).unwrap();
+    assert_eq!(list_json, grouped_json.replacen("\"PanelGrid\":true", "\"PanelGrid\":false", 1));
+    assert_eq!(grouped_json.replacen(",\"PanelGrid\":true", "", 1), legacy);
+    let reloaded = Settings::parse(&list_json).unwrap();
+    assert!(!reloaded.panel_grid);
+    assert_eq!(reloaded.result_layout, ResultLayout::Grouped);
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
             launcher_hotkey: "Ctrl+Shift+Space".into(),
             ui_theme: Default::default(),
             result_layout: Default::default(),
+            panel_grid: false,
             double_pinyin: Default::default(),
             local_launch: Default::default(),
             selection_hotkey: "Ctrl+Alt+Q".into(),
@@ -144,6 +405,7 @@ impl Default for Settings {
                     "用简体中文先回答要点，再补充必要细节。",
                 ),
                 Preset {
+                    history_id: None,
                     name: "在 ChatGPT 网页继续".into(),
                     keyword: "gpt".into(),
                     system_prompt: String::new(),
@@ -152,6 +414,7 @@ impl Default for Settings {
                     quick_reply: false,
                 },
                 Preset {
+                    history_id: None,
                     name: "在 Gemini 网页继续".into(),
                     keyword: "gemini".into(),
                     system_prompt: String::new(),
@@ -175,6 +438,7 @@ impl Default for Settings {
 }
 fn preset(n: &str, k: &str, p: &str) -> Preset {
     Preset {
+        history_id: None,
         name: n.into(),
         keyword: k.into(),
         system_prompt: p.into(),
@@ -211,6 +475,52 @@ impl Settings {
                 }
             }
             shortcut.history_id = Some(fresh.ok_or("无法生成唯一的快捷指令历史标识。")?);
+        }
+        Ok(())
+    }
+
+    #[cfg(any(windows, test))]
+    fn preset_history_id_counts(&self) -> std::collections::HashMap<String, usize> {
+        let mut counts = std::collections::HashMap::new();
+        for id in self.presets.iter().filter_map(|preset| preset.history_id.as_ref())
+            .filter(|id| valid_shortcut_history_id(id))
+        {
+            *counts.entry(id.clone()).or_default() += 1;
+        }
+        counts
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn eligible_preset_history_ids(&self) -> std::collections::HashSet<&str> {
+        let counts = self.preset_history_id_counts();
+        self.presets.iter().filter_map(|preset| {
+            let id = preset.history_id.as_deref()?;
+            let provider = preset.provider.as_deref().unwrap_or("");
+            (preset.web_url.is_none() && counts.get(id) == Some(&1)
+                && self.providers.iter().any(|p| p.id.eq_ignore_ascii_case(provider)))
+                .then_some(id)
+        }).collect()
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn repair_preset_history_ids(&mut self, mut generate: impl FnMut() -> Res<String>) -> Res<()> {
+        let counts = self.preset_history_id_counts();
+        // Include browser and duplicate IDs so this save cannot transfer a claim.
+        let mut reserved: std::collections::HashSet<_> = counts.keys().cloned().collect();
+        for preset in &mut self.presets {
+            if preset.web_url.is_some() {
+                preset.history_id = None;
+            } else if preset.history_id.as_ref().and_then(|id| counts.get(id)) != Some(&1) {
+                let mut fresh = None;
+                for _ in 0..16 {
+                    let id = generate()?;
+                    if valid_shortcut_history_id(&id) && reserved.insert(id.clone()) {
+                        fresh = Some(id);
+                        break;
+                    }
+                }
+                preset.history_id = Some(fresh.ok_or("无法生成唯一的预设历史标识。")?);
+            }
         }
         Ok(())
     }
@@ -253,6 +563,7 @@ impl Settings {
     }
     pub fn translation(&self) -> Preset {
         Preset {
+            history_id: None,
             name: "译文".into(),
             keyword: "translate".into(),
             system_prompt: format!(
@@ -416,11 +727,23 @@ fn check_reply_finish(reason: Option<&str>, has_text: bool) -> Res<()> {
     }
 }
 
+pub struct Reply {
+    pub text: String,
+    pub complete_for_history: bool,
+}
+
+#[cfg(test)]
 pub fn decode_reply(
+    r: impl BufRead, streaming: bool, delta: impl FnMut(&str) -> Res<()>,
+) -> Res<String> {
+    decode_reply_with_completion(r, streaming, delta).map(|reply| reply.text)
+}
+
+pub fn decode_reply_with_completion(
     mut r: impl BufRead,
     streaming: bool,
     mut delta: impl FnMut(&str) -> Res<()>,
-) -> Res<String> {
+) -> Res<Reply> {
     let mut out = String::new();
     let mut has_text = false;
     let mut add = |s: &str| -> Res<()> {
@@ -433,6 +756,8 @@ pub fn decode_reply(
         delta(s)
     };
     let mut finish = None;
+    let mut positive = false;
+    let mut adverse = false;
     if streaming {
         let mut line = vec![];
         let mut done = false;
@@ -443,6 +768,7 @@ pub fn decode_reply(
                 continue;
             };
             if chunk == "[DONE]" {
+                positive = true;
                 done = true;
                 break;
             }
@@ -459,7 +785,12 @@ pub fn decode_reply(
             if let Some(s) = v.pointer("/choices/0/delta/content").and_then(Value::as_str) {
                 add(s)?;
             }
-            if let Some(reason) = v.pointer("/choices/0/finish_reason").and_then(Value::as_str) {
+            let terminal = v.pointer("/choices/0/finish_reason").filter(|reason| !reason.is_null());
+            if let Some(reason) = terminal {
+                positive |= reason.as_str() == Some("stop");
+                adverse |= reason.as_str() != Some("stop");
+            }
+            if let Some(reason) = terminal.and_then(Value::as_str) {
                 // Retain adverse terminal metadata when the provider sends
                 // trailing usage or an additional terminal chunk.
                 if !matches!(finish.as_deref(), Some("length" | "error" | "content_filter"))
@@ -494,16 +825,72 @@ pub fn decode_reply(
             add(s)?;
         }
         finish = v.pointer("/choices/0/finish_reason").and_then(Value::as_str).map(str::to_owned);
+        positive = finish.as_deref() == Some("stop");
     }
     check_reply_finish(finish.as_deref(), has_text)?;
     if has_text {
-        Ok(out)
+        Ok(Reply { text: out, complete_for_history: positive && !adverse })
     } else {
         Err("模型没有返回可显示的文本。".into())
     }
 }
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn preset_history_repairs_ids_on_save_and_reserves_browser_duplicates() {
+        let mut settings = Settings::parse(r#"{"Presets":[
+            {"Name":"old","Keyword":"old","HistoryId":42},
+            {"Name":"api","Keyword":"api","HistoryId":"11111111111111111111111111111111"},
+            {"Name":"web","Keyword":"web","WebUrl":"https://example.invalid","HistoryId":"11111111111111111111111111111111"},
+            {"Name":"edit","Keyword":"edit","HistoryId":"22222222222222222222222222222222"}
+        ]}"#).unwrap();
+        assert_eq!(settings.presets[0].history_id, None);
+        assert!(settings.eligible_preset_history_ids().is_empty());
+        assert_eq!(settings.preset_history_id_counts().get(&"1".repeat(32)), Some(&2));
+        let mut ids = [1, 3, 4].into_iter();
+        settings.repair_preset_history_ids(|| Ok(ids.next().unwrap().to_string().repeat(32))).unwrap();
+        assert_eq!(settings.presets.iter().map(|p| p.history_id.clone()).collect::<Vec<_>>(),
+            [Some("3".repeat(32)), Some("4".repeat(32)), None, Some("2".repeat(32))]);
+        settings.presets.swap(0, 3);
+        settings.presets[0].name = "renamed".into();
+        settings.presets[0].keyword = "new".into();
+        settings.repair_preset_history_ids(|| panic!("valid IDs are kept")).unwrap();
+        assert_eq!(settings.presets[0].history_id, Some("2".repeat(32)));
+        settings.presets[0].provider = Some("local".into());
+        assert!(settings.eligible_preset_history_ids().contains("2".repeat(32).as_str()));
+        settings.presets[0].provider = Some("missing".into());
+        assert!(!settings.eligible_preset_history_ids().contains("2".repeat(32).as_str()));
+        let mut created = settings.presets.remove(0);
+        created.history_id = None; // New row, even if the user types the same name and keyword.
+        settings.presets.push(created);
+        settings.repair_preset_history_ids(|| Ok("5".repeat(32))).unwrap();
+        assert_eq!(settings.presets.last().unwrap().history_id, Some("5".repeat(32)));
+    }
+
+    #[test]
+    fn reply_credit_requires_positive_terminal_without_adverse_reason() {
+        const TEXT: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"合成正文\"}}]}\n\n";
+        const STOP: &str = "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n";
+        const UNKNOWN: &str = "data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\n\n";
+        const DONE: &str = "data: [DONE]\n\n";
+        for (tail, expected) in [(STOP, true), (DONE, true), (UNKNOWN, false)] {
+            let wire = [TEXT, tail].concat();
+            let reply = decode_reply_with_completion(wire.as_bytes(), true, |_| Ok(())).unwrap();
+            assert_eq!(reply.text, "合成正文");
+            assert_eq!(reply.complete_for_history, expected);
+        }
+        let wire = [TEXT, UNKNOWN, STOP, DONE].concat();
+        assert!(!decode_reply_with_completion(wire.as_bytes(), true, |_| Ok(())).unwrap().complete_for_history);
+        for wire in [TEXT, DONE] {
+            assert!(decode_reply_with_completion(wire.as_bytes(), true, |_| Ok(())).is_err());
+        }
+        for (reason, expected) in [("null", false), ("\"stop\"", true)] {
+            let wire = format!(r#"{{"choices":[{{"message":{{"content":"text"}},"finish_reason":{reason}}}]}}"#);
+            assert_eq!(decode_reply_with_completion(wire.as_bytes(), false, |_| Ok(())).unwrap()
+                .complete_for_history, expected);
+        }
+    }
 
     #[test]
     fn shortcut_history_repair_preserves_only_unique_explicit_ids() {
@@ -602,6 +989,60 @@ mod tests {
         .unwrap();
         assert!(!d.presets[0].quick_reply);
     }
+    #[test]
+    fn catalog_only_maps_literal_chat_completions_to_the_same_authority() {
+        let mut provider = Provider {
+            id: "fixture".into(), url: String::new(), model: String::new(), token_env: None,
+        };
+        for (input, expected) in [
+            ("https://example.invalid/v1/chat/completions", "https://example.invalid/v1/models"),
+            ("http://[::1]:8462/custom/v2/chat/completions", "http://[::1]:8462/custom/v2/models"),
+            ("https://example.invalid/chat/completions", "https://example.invalid/models"),
+        ] {
+            provider.url = input.into();
+            let (endpoint, models) = catalog_urls(&provider).unwrap();
+            assert_eq!(endpoint.as_str(), input);
+            assert_eq!(models.as_str(), expected);
+            assert_eq!(endpoint.origin(), models.origin());
+            assert!(provider.endpoint().is_err()); // Manual inference still requires a model.
+        }
+        for input in [
+            "https://example.invalid/custom/completions",
+            "https://example.invalid/v1/chat/completions/",
+            "https://example.invalid/v1/chat/completions?version=1",
+            "https://example.invalid/v1/chat/completions#route",
+            "https://example.invalid/v1/%63hat/completions",
+            "https://example.invalid/v1/../chat/completions",
+            "https://example.invalid/v1//chat/completions",
+            "https://user@example.invalid/v1/chat/completions",
+            "http://example.invalid/v1/chat/completions",
+        ] {
+            provider.url = input.into();
+            assert!(catalog_urls(&provider).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn catalog_parser_accepts_ordered_safe_ids_and_limits_results() {
+        let parsed = decode_catalog(
+            br#"{"object":"list","data":[{"id":"org/name:latest"},{"id":"org/name:latest"},{"id":"hidden-fixture-value"},{"id":"unsafe\nlabel"},{"id":"another"}]}"#,
+            Some("fixture-value"),
+        ).unwrap();
+        assert_eq!(parsed.models, ["org/name:latest", "another"]);
+        assert!(!parsed.clipped);
+        for invalid in [b"server error".as_slice(), br#"{"data":[]}"#, br#"{"data":[{"id":3}]}"#] {
+            assert!(decode_catalog(invalid, None).is_err());
+        }
+        assert!(decode_catalog(&vec![b' '; MAX_CATALOG_BODY + 1], None).is_err());
+        let body = serde_json::to_vec(&serde_json::json!({
+            "data": (0..130).map(|i| serde_json::json!({"id":format!("fixture-{i}")})).collect::<Vec<_>>()
+        })).unwrap();
+        let parsed = decode_catalog(&body, None).unwrap();
+        assert_eq!(parsed.models.len(), 128);
+        assert_eq!(parsed.models.last().unwrap(), "fixture-127");
+        assert!(parsed.clipped);
+    }
+
     #[test]
     fn endpoint() {
         let mut p = Settings::default().providers.remove(0);

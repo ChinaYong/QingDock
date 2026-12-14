@@ -10,6 +10,7 @@ use std::{
     path::Path,
     ptr::{null, null_mut},
     sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::Networking::WinHttp::*;
 
@@ -95,7 +96,7 @@ pub fn ask_scoped(
     cancel: &AtomicBool,
     auto: Option<&TranslationPermit>,
     on_delta: impl FnMut(&str) -> Res<()>,
-) -> Res<String> {
+) -> Res<core::Reply> {
     let saved_key = credentials::read(&credentials::target(scope, provider)?)?;
     ask_inner(provider, saved_key, turns, cancel, auto, on_delta)
 }
@@ -119,7 +120,7 @@ fn ask_inner(
     cancel: &AtomicBool,
     auto: Option<&TranslationPermit>,
     on_delta: impl FnMut(&str) -> Res<()>,
-) -> Res<String> {
+) -> Res<core::Reply> {
     let url = provider.endpoint()?;
     let host = match url.host().unwrap() {
         url::Host::Ipv6(ip) => ip.to_string(),
@@ -256,7 +257,106 @@ fn ask_inner(
             && String::from_utf16_lossy(&content_type[..(size / 2) as usize])
                 .to_ascii_lowercase()
                 .contains("text/event-stream");
-        core::decode_reply(BufReader::new(Response(&req, cancel)), sse, on_delta)
+        core::decode_reply_with_completion(BufReader::new(Response(&req, cancel)), sse, on_delta)
+    }
+}
+
+pub(crate) fn fetch_model_catalog(
+    url: &url::Url, token: Option<&str>, cancel: &AtomicBool,
+) -> Res<core::ModelCatalog> {
+    const CONNECTION: &str = "未能读取模型列表。请检查连接，或手动填写模型名。";
+    let deadline = Instant::now() + Duration::from_secs(7);
+    let current = || {
+        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            Err(CONNECTION.to_owned())
+        } else {
+            Ok(())
+        }
+    };
+    current()?;
+    let host = match url.host().ok_or(CONNECTION)? {
+        url::Host::Ipv6(ip) => ip.to_string(),
+        host => host.to_string(),
+    };
+    let agent = wide(concat!("QingDock/", env!("CARGO_PKG_VERSION")));
+    let host = wide(&host);
+    let path = wide(url.path());
+    let method = wide("GET");
+    let mut headers = "Accept: application/json\r\n".to_owned();
+    if let Some(token) = token {
+        credentials::validate(token)?;
+        headers.push_str("Authorization: Bearer ");
+        headers.push_str(token);
+        headers.push_str("\r\n");
+    }
+    let headers = wide(&headers);
+    let access = if core::local(url) {
+        WINHTTP_ACCESS_TYPE_NO_PROXY
+    } else {
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+    };
+    let connected = |ok| if ok { Ok(()) } else { Err(CONNECTION.to_owned()) };
+    unsafe {
+        let session = Handle(WinHttpOpen(agent.as_ptr(), access, null(), null(), 0));
+        connected(!session.0.is_null())?;
+        connected(WinHttpSetTimeouts(session.0, 2000, 2000, 2000, 1500) != 0)?;
+        let conn = Handle(WinHttpConnect(
+            session.0, host.as_ptr(), url.port_or_known_default().ok_or(CONNECTION)?, 0,
+        ));
+        connected(!conn.0.is_null())?;
+        let request = Handle(WinHttpOpenRequest(
+            conn.0, method.as_ptr(), path.as_ptr(), null(), null(), null(),
+            if url.scheme() == "https" { WINHTTP_FLAG_SECURE } else { 0 },
+        ));
+        connected(!request.0.is_null())?;
+        let disable = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION;
+        // Cap the whole header wait in addition to the per-receive timeout.
+        let header_ms = 2000u32;
+        for (option, value) in [
+            (WINHTTP_OPTION_DISABLE_FEATURE, disable),
+            (WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, header_ms),
+        ] {
+            connected(WinHttpSetOption(
+                request.0, option, (&value as *const u32).cast(), 4,
+            ) != 0)?;
+        }
+        current()?;
+        connected(WinHttpSendRequest(
+            request.0, headers.as_ptr(), (headers.len() - 1) as u32, null(), 0, 0, 0,
+        ) != 0)?;
+        current()?;
+        connected(WinHttpReceiveResponse(request.0, null_mut()) != 0)?;
+        current()?;
+        let mut status = 0u32;
+        let mut size = 4;
+        connected(WinHttpQueryHeaders(
+            request.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            null(), (&mut status as *mut u32).cast(), &mut size, null_mut(),
+        ) != 0)?;
+        if status != 200 {
+            let reason = match status {
+                401 | 403 => "模型列表未授权，请检查 API 密钥和权限。",
+                404 | 405 => "此服务未提供兼容的模型列表。",
+                300..=399 => "模型列表返回重定向。",
+                _ => "服务未返回模型列表。",
+            };
+            return Err(format!("HTTP {status}：{reason}请手动填写模型名。"));
+        }
+        let mut body = Vec::new();
+        let mut chunk = [0; 8192];
+        let mut reader = Response(&request, cancel);
+        loop {
+            current()?;
+            let remaining = (core::MAX_CATALOG_BODY + 1 - body.len()).min(chunk.len());
+            let n = reader.read(&mut chunk[..remaining]).map_err(|_| CONNECTION)?;
+            current()?;
+            if n == 0 { break; }
+            if body.len() + n > core::MAX_CATALOG_BODY {
+                return Err("模型列表过大。请手动填写模型名。".into());
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+        core::decode_catalog(&body, token)
     }
 }
 
@@ -360,7 +460,7 @@ mod tests {
         let listener = thread.join().unwrap();
         assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
             "a single user request must not open a second connection");
-        (answer, visible)
+        (answer.map(|reply| reply.text), visible)
     }
 
     #[test]
@@ -379,6 +479,68 @@ mod tests {
             assert_eq!(error.contains("17 秒"), delay, "{error}");
             assert!(!error.contains("99999") && !error.contains("untrusted server body"));
             assert!(visible.is_empty());
+        }
+    }
+
+    #[test]
+    fn winhttp_catalog_uses_one_get_without_body_and_never_follows_redirects() {
+        for (status, body, expected) in [
+            (200, r#"{"data":[{"id":"fixture/model"}]}"#, "fixture/model"),
+            (200, r#"{"data":[]}"#, "未返回可选模型"),
+            (200, "server-fixture-private", "格式"),
+            (302, "server-fixture-private", "重定向"),
+            (401, "server-fixture-private", "未授权"),
+            (404, "server-fixture-private", "未提供"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = url::Url::parse(&format!("http://{}/custom/v1/models", listener.local_addr().unwrap())).unwrap();
+            let worker = thread::spawn(move || {
+                listener.set_nonblocking(true).unwrap();
+                let start = Instant::now();
+                let socket = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock
+                            && start.elapsed() < Duration::from_secs(5) =>
+                        {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => panic!("loopback catalog accept: {error}"),
+                    }
+                };
+                socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut reader = BufReader::new(socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with("GET /custom/v1/models "));
+                let mut authorization = false;
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" { break; }
+                    let (name, value) = line.split_once(':').unwrap();
+                    if name.eq_ignore_ascii_case("authorization") {
+                        authorization = value.trim() == "Bearer fixture-marker";
+                    }
+                    if name.eq_ignore_ascii_case("content-length") {
+                        assert_eq!(value.trim(), "0");
+                    }
+                    assert!(!name.eq_ignore_ascii_case("transfer-encoding"));
+                }
+                assert!(authorization);
+                let location = if status == 302 { "Location: /must-not-follow\r\n" } else { "" };
+                write!(reader.get_mut(), "HTTP/1.1 {status} Fixture\r\n{location}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                listener
+            });
+            let result = fetch_model_catalog(&url, Some("fixture-marker"), &AtomicBool::new(false));
+            let listener = worker.join().unwrap();
+            assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+            let shown = match result {
+                Ok(catalog) => catalog.models.join(","),
+                Err(error) => error,
+            };
+            assert!(shown.contains(expected));
+            assert!(!shown.contains("fixture-marker") && !shown.contains("server-fixture-private"));
         }
     }
 

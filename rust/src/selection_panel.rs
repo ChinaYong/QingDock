@@ -4,7 +4,8 @@ use crate::host_input::{HostInput, InputKind, ShellItemKind};
 
 pub(crate) const MAX_FILE_NAME_CHARS: usize = 20;
 pub(crate) const MAX_REASON_CHARS: usize = 22;
-pub(crate) const PANEL_WIDTH_DIP: i32 = 336;
+// Both v03 themes use a 304 DIP frame, including its border.
+pub(crate) const PANEL_OUTER_WIDTH_DIP: i32 = 304;
 pub(crate) const PANEL_MIN_HEIGHT_DIP: i32 = 110;
 pub(crate) const PANEL_ROW_HEIGHT_DIP: i32 = 34;
 pub(crate) const PANEL_MAX_VISIBLE_ROWS: usize = 6;
@@ -168,7 +169,12 @@ pub(crate) fn compact_reason(raw: &str) -> String {
         .unwrap_or(first)
         .trim();
     let base = if trimmed.is_empty() { &cleaned } else { trimmed };
-    truncate_chars(base, MAX_REASON_CHARS)
+    let compact = match base {
+        "没有可读选区" => "没有可读选区，重选后呼出",
+        "无法确认选区" => "选区未确认，重选后呼出",
+        _ => base,
+    };
+    truncate_chars(compact, MAX_REASON_CHARS)
 }
 
 fn object_summary(object: &HostInput, kinds: &[ShellItemKind]) -> String {
@@ -248,10 +254,19 @@ pub(crate) fn compute_layout(
     input: PanelLayoutInput,
     client_size: Option<(i32, i32)>,
 ) -> PanelLayout {
+    compute_pick_layout(input, client_size, None)
+}
+
+pub(crate) fn compute_pick_layout(
+    input: PanelLayoutInput,
+    client_size: Option<(i32, i32)>,
+    grid: Option<&GridPlan>,
+) -> PanelLayout {
     let dpi = input.dpi.max(96) as i32;
     let px = |dip: i32| dip * dpi / 96;
 
-    let preferred_client_w = px(PANEL_WIDTH_DIP);
+    let preferred_window_w = grid.map_or(px(PANEL_OUTER_WIDTH_DIP), |plan| plan.window_width.1);
+    let preferred_client_w = preferred_window_w - PANEL_BORDER_PX * 2;
     let client_w = client_size.map_or(preferred_client_w, |(w, _)| w.max(1));
     let gutter = px(12);
     let gap = px(8);
@@ -262,7 +277,9 @@ pub(crate) fn compute_layout(
     let row_height = px(PANEL_ROW_HEIGHT_DIP).max(1);
 
     let pref_hint = if input.has_hint { px(22) } else { 0 };
-    let pref_list = if visible_rows > 0 {
+    let pref_list = if let Some(plan) = grid {
+        input.item_count.div_ceil(GRID_COLUMNS) as i32 * plan.slot.1
+    } else if visible_rows > 0 {
         visible_rows as i32 * row_height + 2
     } else {
         0
@@ -286,13 +303,16 @@ pub(crate) fn compute_layout(
         } else {
             norm_bottom_pad
         };
-    let preferred_client_h = (norm_top_pad
+    let mut preferred_client_h = (norm_top_pad
         + header_h
         + norm_header_gap
         + pref_content_h
         + norm_footer_gap
         + norm_footer_reserve)
         .max(px(PANEL_MIN_HEIGHT_DIP));
+    if let Some(plan) = grid {
+        preferred_client_h = preferred_client_h.max(plan.min_window_height - PANEL_BORDER_PX * 2);
+    }
     let client_h = client_size.map_or(preferred_client_h, |(_, h)| h.max(1));
 
     struct Packed {
@@ -332,7 +352,7 @@ pub(crate) fn compute_layout(
         let budget = client_h - y_start - footer_gap - footer_reserve;
 
         let min_hint = if use_hint { pref_hint } else { 0 };
-        let min_list = if use_list { row_height } else { 0 };
+        let min_list = if !use_list { 0 } else if grid.is_some() { pref_list } else { row_height };
         let count = usize::from(use_hint) + usize::from(use_list);
         let gaps = count.saturating_sub(1) as i32 * sec_gap;
         let min_total = min_hint + min_list + gaps;
@@ -434,7 +454,10 @@ pub(crate) fn compute_layout(
     } else {
         content_bottom + packed.footer_gap
     };
-    let pin_w = px(76).min((content_w / 4).max(1));
+    // Keep the normal pin target at the compact width. If the monitor
+    // clamps the client, share only space the copy target can spare.
+    let copy_reserve = if input.has_copy { px(116) + gap } else { 0 };
+    let pin_w = px(76).min((content_w - copy_reserve).max(content_w / 4).max(1));
     let copy_avail = if visible_rows > 0 { (content_w - pin_w - gap).max(1) } else { content_w };
     let copy = LayoutRect {
         x: gutter,
@@ -458,7 +481,7 @@ pub(crate) fn compute_layout(
     };
 
     PanelLayout {
-        window_width: preferred_client_w + PANEL_BORDER_PX * 2,
+        window_width: preferred_window_w,
         window_height: preferred_client_h + PANEL_BORDER_PX * 2,
         client_width: client_w,
         client_height: client_h,
@@ -472,6 +495,76 @@ pub(crate) fn compute_layout(
         pin,
         status,
     }
+}
+
+pub(crate) const GRID_COLUMNS: usize = 4;
+const GRID_MAX_ROWS: usize = 2;
+const GRID_MAX_WINDOW_DIP: i32 = 336;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GridFallback {
+    SelectionUnavailable,
+    NoActions,
+    TooManyActions,
+    FontUnmeasured,
+    TooNarrow,
+    TooShort,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GridPlan {
+    pub window_width: (i32, i32),
+    pub min_window_height: i32,
+    pub slot: (i32, i32),
+    pub min_card: (i32, i32),
+}
+
+/// Budget only. A native control must still prove that all item rectangles fit
+/// without scrollbars. Measurements and the work area are in device pixels.
+pub(crate) fn plan_grid(
+    input: PanelLayoutInput,
+    state: PanelState,
+    work_area: (i32, i32),
+    font_line_px: i32,
+) -> Result<GridPlan, GridFallback> {
+    if state == PanelState::Unavailable {
+        return Err(GridFallback::SelectionUnavailable);
+    }
+    if input.item_count == 0 {
+        return Err(GridFallback::NoActions);
+    }
+    if input.item_count > GRID_COLUMNS * GRID_MAX_ROWS {
+        return Err(GridFallback::TooManyActions);
+    }
+    if font_line_px <= 0 {
+        return Err(GridFallback::FontUnmeasured);
+    }
+
+    let dpi = input.dpi.clamp(96, u32::from(u16::MAX));
+    let px = |dip: i32| dip * dpi as i32 / 96;
+    let slot_width = px(72);
+    let min_width = GRID_COLUMNS as i32 * slot_width + 2 * (px(12) + PANEL_BORDER_PX);
+    let max_width = px(GRID_MAX_WINDOW_DIP).min(work_area.0);
+    if min_width > max_width {
+        return Err(GridFallback::TooNarrow);
+    }
+
+    let rows = input.item_count.div_ceil(GRID_COLUMNS);
+    let card_height = i64::from(px(66)).max(i64::from(px(42)) + 2 * i64::from(font_line_px));
+    let slot_height = card_height + i64::from(px(6));
+    let list_layout = compute_layout(PanelLayoutInput { dpi, ..input }, None);
+    let chrome_height = i64::from(list_layout.window_height - list_layout.list.height);
+    let min_height = chrome_height + rows as i64 * slot_height;
+    if min_height > i64::from(work_area.1) {
+        return Err(GridFallback::TooShort);
+    }
+
+    Ok(GridPlan {
+        window_width: (min_width, max_width),
+        min_window_height: min_height as i32,
+        slot: (slot_width, slot_height as i32),
+        min_card: (px(64), card_height as i32),
+    })
 }
 
 #[cfg(test)]
@@ -505,8 +598,8 @@ mod tests {
         });
         assert_eq!(unavailable.state, PanelState::Unavailable);
         assert_eq!(unavailable.title, "未能读取选区");
-        assert_eq!(unavailable.reason.as_deref(), Some("没有可读选区"));
-        assert_eq!(unavailable.hint_text(), "没有可读选区");
+        assert_eq!(unavailable.reason.as_deref(), Some("没有可读选区，重选后呼出"));
+        assert_eq!(unavailable.hint_text(), "没有可读选区，重选后呼出");
         assert!(unavailable.show_hint);
         assert!(!unavailable.show_list);
         assert_ne!(no_input.title, unavailable.title);
@@ -516,9 +609,10 @@ mod tests {
     fn unavailable_reasons_stay_compact_single_line_and_bounded() {
         for (raw, expected) in [
             ("不读取密码字段。", "不读取密码字段"),
-            ("没有可读选区。可手动复制并粘贴。", "没有可读选区"),
+            ("没有可读选区。可手动复制并粘贴。", "没有可读选区，重选后呼出"),
+            ("文件选区不明，重选后呼出。", "文件选区不明，重选后呼出"),
             ("上次选区读取尚未结束。可手动复制并粘贴。", "上次选区读取尚未结束"),
-            ("无法确认选区。未向原应用发送复制，请手动复制并粘贴。", "无法确认选区"),
+            ("无法确认选区。未向原应用发送复制，请手动复制并粘贴。", "选区未确认，重选后呼出"),
             ("剪贴板含非纯文本，未自动覆盖；请改用手动复制粘贴。", "剪贴板含非纯文本，未自动覆盖"),
             ("没有复制到文本，可手动复制并粘贴。", "没有复制到文本"),
             (" \r\n\t\0 ", "未能读取当前选区"),
@@ -555,6 +649,7 @@ mod tests {
         let file_view = build_view(&PanelSnapshot {
             object: &file,
             file_kinds: &[ShellItemKind::File],
+            has_items: false,
             ..snapshot()
         });
         assert_eq!(file_view.state, PanelState::Ready);
@@ -562,6 +657,8 @@ mod tests {
         assert!(file_view.title.ends_with('…'));
         assert!(!file_view.title.contains("private-secret-folder"));
         assert!(!file_view.show_copy_button);
+        assert!(!file_view.show_list && file_view.show_hint);
+        assert_eq!(file_view.hint_text(), "没有匹配的动作。");
 
         let mixed = HostInput::files(vec![root.join("dir-a"), root.join("note.md")]).unwrap();
         let mixed_view = build_view(&PanelSnapshot {
@@ -715,6 +812,93 @@ mod tests {
     }
 
     #[test]
+    fn grid_budget_keeps_all_actions_and_reserves_four_full_slots() {
+        for dpi in [96, 120, 144, 192] {
+            let px = |dip: i32| dip * dpi as i32 / 96;
+            for count in 0..=9 {
+                let input = PanelLayoutInput {
+                    dpi,
+                    item_count: count,
+                    has_hint: count == 0,
+                    has_copy: true,
+                    has_status: true,
+                };
+                let line = px(18);
+                let plan = match count {
+                    0 => {
+                        assert_eq!(plan_grid(input, PanelState::Ready, (1600, 1200), line),
+                            Err(GridFallback::NoActions));
+                        continue;
+                    }
+                    9 => {
+                        assert_eq!(plan_grid(input, PanelState::Ready, (1600, 1200), line),
+                            Err(GridFallback::TooManyActions));
+                        continue;
+                    }
+                    _ => plan_grid(input, PanelState::Ready, (1600, 1200), line).unwrap(),
+                };
+                let (min, max) = plan.window_width;
+                let height = plan.min_window_height;
+                let original = compute_layout(input, None);
+                assert_eq!(original.window_width, px(304));
+                assert_eq!(min, 4 * px(72) + 2 * (px(12) + PANEL_BORDER_PX));
+                assert_eq!(max, px(336));
+                assert_eq!(plan.min_card, (px(64), px(42) + line * 2));
+                assert_eq!(height, original.window_height - original.list.height
+                    + count.div_ceil(4) as i32 * plan.slot.1);
+                assert!(plan_grid(input, PanelState::NoInput, (min, height), line).is_ok());
+                assert_eq!(plan_grid(input, PanelState::Ready, (min - 1, height), line),
+                    Err(GridFallback::TooNarrow));
+                assert_eq!(plan_grid(input, PanelState::Ready, (min, height - 1), line),
+                    Err(GridFallback::TooShort));
+            }
+        }
+    }
+
+    #[test]
+    fn grid_uses_two_whole_rows_without_obscuring_footer() {
+        for dpi in [96, 120, 144, 192] {
+            let input = PanelLayoutInput {
+                dpi,
+                item_count: 5,
+                has_hint: false,
+                has_copy: true,
+                has_status: true,
+            };
+            let line = 18 * dpi as i32 / 96;
+            let plan = plan_grid(input, PanelState::Ready, (1800, 1400), line).unwrap();
+            let grid = compute_pick_layout(input, None, Some(&plan));
+            assert_eq!(grid.window_width, plan.window_width.1);
+            assert!(grid.list.width >= 4 * plan.slot.0);
+            assert_eq!(grid.list.height, 2 * plan.slot.1);
+            assert_valid_layout(input, grid, false, "grid footer");
+            assert!(grid.pin.bottom() < grid.status.y);
+            let list = compute_layout(input, None);
+            assert_eq!(list.window_width, PANEL_OUTER_WIDTH_DIP * dpi as i32 / 96);
+        }
+    }
+
+    #[test]
+    fn grid_budget_requires_a_readable_state_and_measured_label_room() {
+        let input = PanelLayoutInput {
+            dpi: 96,
+            item_count: 5,
+            has_hint: false,
+            has_copy: false,
+            has_status: false,
+        };
+        assert_eq!(plan_grid(input, PanelState::Unavailable, (336, 500), 16),
+            Err(GridFallback::SelectionUnavailable));
+        assert_eq!(plan_grid(input, PanelState::NoInput, (336, 500), 0),
+            Err(GridFallback::FontUnmeasured));
+        let compact = plan_grid(input, PanelState::Ready, (336, 500), 16).unwrap();
+        let large = plan_grid(input, PanelState::Ready, (336, 500), 24).unwrap();
+        assert_eq!(large.min_window_height - compact.min_window_height, 32);
+        assert_eq!(plan_grid(input, PanelState::Ready, (336, compact.min_window_height), 24),
+            Err(GridFallback::TooShort));
+    }
+
+    #[test]
     fn compact_panel_layout_shrinks_by_content_and_avoids_overlap_across_dpis() {
         for dpi in [96u32, 120, 144, 192] {
             let min_track_w = 216 * dpi as i32 / 96;
@@ -778,6 +962,14 @@ mod tests {
                     layout.window_height
                 );
                 assert_valid_layout(input, layout, false, &format!("dpi={dpi}:{name}"));
+                assert_eq!(layout.window_width, 304 * dpi as i32 / 96);
+                assert_eq!(layout.more.width, 58 * dpi as i32 / 96);
+                if input.item_count > 0 {
+                    assert_eq!(layout.pin.width, 76 * dpi as i32 / 96);
+                }
+                if input.has_copy {
+                    assert_eq!(layout.copy.width, 116 * dpi as i32 / 96);
+                }
 
                 // Re-running with explicit GetClientRect dimensions must reproduce exact coordinates.
                 let from_client = compute_layout(input, Some((layout.client_width, layout.client_height)));
@@ -806,6 +998,10 @@ mod tests {
             // Narrow minimum track width & slightly clamped height must still keep controls non-overlapping.
             let narrow = compute_layout(unavailable, Some((min_track_w - 2, l_unavail.client_height - 2)));
             assert_valid_layout(unavailable, narrow, true, &format!("dpi={dpi}:narrow_clamped"));
+            let narrow_actions = compute_layout(ready_text, Some((min_track_w - 2, l_text.client_height)));
+            assert_valid_layout(ready_text, narrow_actions, false, "narrow copy and pin");
+            assert_eq!(narrow_actions.copy.width, l_text.copy.width);
+            assert!(narrow_actions.pin.width >= 64 * dpi as i32 / 96);
         }
     }
 
@@ -819,7 +1015,7 @@ mod tests {
             has_copy: false,
             has_status: true,
         };
-        let l150 = compute_layout(exact_150, Some((PANEL_WIDTH_DIP * 144 / 96, 225)));
+        let l150 = compute_layout(exact_150, Some((PANEL_OUTER_WIDTH_DIP * 144 / 96 - PANEL_BORDER_PX * 2, 225)));
         assert_valid_layout(exact_150, l150, true, "dpi=144:225px");
         assert_eq!(l150.row_height, 51);
         assert!(l150.list.height >= l150.row_height, "150% 225px list={} < row={}", l150.list.height, l150.row_height);

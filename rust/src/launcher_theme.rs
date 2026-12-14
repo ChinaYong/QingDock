@@ -68,6 +68,15 @@ fn resolve_palette(
 #[cfg(windows)]
 pub use win::*;
 
+pub(crate) fn search_clear_widths(available: i32, dpi: u32) -> (i32, i32) {
+    let px = |dip: i32| dip * dpi.max(96) as i32 / 96;
+    if available >= px(72) + px(4) + px(28) {
+        (available - px(4) - px(28), px(28))
+    } else {
+        (available, 0)
+    }
+}
+
 #[cfg(windows)]
 mod win {
     use super::{resolve_palette, Palette, ThemeChoice};
@@ -311,8 +320,8 @@ mod win {
         draw_button(owner, item, p, primary, None);
     }
 
-    pub unsafe fn draw_help_button(owner: HWND, item: &DRAWITEMSTRUCT) {
-        draw_button(owner, item, palette(), false, Some(b'?' as u16));
+    pub unsafe fn draw_glyph_button(owner: HWND, item: &DRAWITEMSTRUCT, glyph: u16) {
+        draw_button(owner, item, palette(), false, Some(glyph));
     }
 
     unsafe fn draw_button(
@@ -444,6 +453,21 @@ mod tests {
     fn contrast(a: u32, b: u32) -> f64 {
         let (a, b) = (luminance(a), luminance(b));
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn search_clear_keeps_a_gap_and_a_workable_edit_at_each_scale() {
+        for dpi in [96, 120, 144, 192] {
+            let px = |dip: i32| dip * dpi as i32 / 96;
+            for available in [px(190), px(512)] {
+                let (edit, clear) = search_clear_widths(available, dpi);
+                assert_eq!(clear, px(28));
+                assert!(edit >= px(72));
+                assert_eq!(available - edit - clear, px(4));
+            }
+            let narrow = px(72) + px(4) + px(28) - 1;
+            assert_eq!(search_clear_widths(narrow, dpi), (narrow, 0));
+        }
     }
 
     #[test]
