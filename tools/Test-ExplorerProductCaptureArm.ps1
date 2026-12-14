@@ -539,15 +539,16 @@ public static class ExplorerPreflight {
       QINGDOCK_EXPLORER_VIEW_HWND = [string]$pinnedView.ToInt64()
     }
     foreach ($line in ($result.Stdout -split '\r?\n')) {
+      if ($line -ceq 'panel_copy captured=true') { Write-Host $line }
       if ($line -cmatch '^capture_probe phase=(outside|selected) (focus_in_view=(true|false)|result=(files|empty|text_route|unavailable|not_explorer) exact=(true|false) stable=(true|false) stale_closed=(true|false))$') {
         Write-Host $line
       }
     }
-    if ($phase -eq 'outside') {
+    if ($phase -in @('outside', 'copy_path')) {
       try {
         Check-Selection $registration $id $expected 1 $false
       } catch {
-        Write-Host 'outside_fixture=unmet reason=selection_after_capture'
+        Write-Host "${phase}_fixture=unmet reason=selection_after_capture"
         throw
       }
     }
@@ -559,7 +560,11 @@ public static class ExplorerPreflight {
           'fixture pinned tab', 'fixture pinned view handle', 'fixture pinned view or focus changed',
           'fixture focus condition not established',
           'fixture active view or focus changed after capture',
-          'product capture differed from verified fixture expectation')) {
+          'product capture differed from verified fixture expectation',
+          'panel copy clipboard not empty', 'panel copy clipboard lock', 'panel copy trigger precondition',
+          'panel copy captured file or origin', 'panel copy action absent', 'panel copy action ambiguous',
+          'panel copy native hit', 'panel copy dispatch', 'panel copy receipt timeout',
+          'panel copy clipboard ownership', 'panel copy exact path or cleanup', 'panel copy dismissal')) {
         if ($result.Stderr.Contains($known)) { $reason = $known; break }
       }
       if ($phase -eq 'outside' -and $reason.StartsWith('fixture ')) {
@@ -575,6 +580,14 @@ public static class ExplorerPreflight {
         Hwnd = [IntPtr]::new([long]$rows[0].Groups[1].Value)
         InView = $rows[0].Groups[2].Value -ceq 'true'
       }
+    }
+    if ($phase -eq 'copy_path') {
+      if ([regex]::Matches($result.Stdout,
+          '(?m)^panel_copy exact_path=true clipboard_clean=true source_foreground=true\r?$').Count -ne 1) {
+        Stop-Probe 'panel_copy_result_receipt'
+      }
+      Write-Host "product_panel_copy tab=$tab clipboard_exact=true cleanup=true"
+      return
     }
     $kind = if ($phase -eq 'outside') { '(text_route|unavailable)' } else { 'files' }
     $expectedLine = '(?m)^capture_probe phase=' + $phase + ' result=' + $kind +
@@ -716,6 +729,8 @@ public static class ExplorerPreflight {
   $stage = 'a_capture_selected'
   Check-Selection $aEntry $aTab $folderA 1 $false
   Invoke-ProductCapture $aEntry $aTab $folderA 'a' 'selected'
+  $stage = 'a_panel_copy'
+  Invoke-ProductCapture $aEntry $aTab $folderA 'a' 'copy_path'
 
   $stage = 'b_focus_before_refocus'
   Select-OwnedTab $bTab
@@ -726,6 +741,8 @@ public static class ExplorerPreflight {
   $stage = 'b_capture_selected'
   Check-Selection $bEntry $bTab $folderB 1 $false
   $bCapturedView = Invoke-ProductCapture $bEntry $bTab $folderB 'b' 'selected'
+  $stage = 'b_panel_copy'
+  Invoke-ProductCapture $bEntry $bTab $folderB 'b' 'copy_path'
 
   $stage = 'b_outside_focus_setup'
   try {
@@ -746,7 +763,7 @@ public static class ExplorerPreflight {
   }
   $stage = 'b_capture_outside'
   Invoke-ProductCapture $bEntry $bTab $folderB 'b' 'outside' $bCapturedView
-  Write-Host 'outcome=owned_same_frame_product_capture_verified outside_safe=true selected_tabs=2 product_empty=not_exercised'
+  Write-Host 'outcome=owned_same_frame_product_capture_verified outside_safe=true selected_tabs=2 panel_clipboard_tabs=2 product_empty=not_exercised'
 }
 catch {
   $chain = @()

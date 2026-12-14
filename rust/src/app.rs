@@ -5478,6 +5478,10 @@ impl App {
                 if self.object_copy_busy { return Err("上一次复制尚未完成。".into()); }
                 let current = foreground.map(|window| (window, INPUT_EPOCH.with(InputEpoch::guard)));
                 let sequence = host_clipboard::launcher_clipboard_sequence();
+                #[cfg(test)]
+                if explorer_panel_acceptance::COPY_SEQUENCE.get().is_some_and(|expected| expected != sequence) {
+                    return Err("夹具剪贴板序号已改变。".into());
+                }
                 let source_session = (self.view == View::Pick).then_some(self.pick_session);
                 let return_on_ok = self.view == View::Pick && self.pick_origin.is_some();
                 // Clipboard ownership changes can notify the previous owner;
@@ -14643,6 +14647,10 @@ pub fn run(test: bool, tray_start: bool) -> bool {
         ok
     }
 }
+
+#[cfg(test)]
+#[path = "explorer_panel_acceptance.rs"]
+pub(crate) mod explorer_panel_acceptance;
 
 #[cfg(test)]
 mod tray_callback_tests {

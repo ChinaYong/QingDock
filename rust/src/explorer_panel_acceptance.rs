@@ -1,0 +1,137 @@
+//! Hosted-only bridge from the real Explorer fixture into the native panel.
+use super::*;
+use windows_sys::Win32::System::{
+    DataExchange::{CloseClipboard, CountClipboardFormats, EmptyClipboard, GetClipboardData,
+        GetClipboardOwner, GetClipboardSequenceNumber, OpenClipboard},
+    Memory::{GlobalLock, GlobalSize, GlobalUnlock},
+};
+
+thread_local! {
+    // The shipping worker still checks this observed sequence under its own lock.
+    pub(super) static COPY_SEQUENCE: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+struct Clipboard;
+
+impl Clipboard {
+    fn open(window: HWND) -> Self {
+        assert_ne!(unsafe { OpenClipboard(window) }, 0, "panel copy clipboard lock");
+        Self
+    }
+}
+
+impl Drop for Clipboard {
+    fn drop(&mut self) {
+        unsafe { CloseClipboard(); }
+    }
+}
+
+// Only inspect this test window's completed Unicode write, then clear that write.
+unsafe fn verify_clipboard(window: HWND, before: u32, expected: &[u16]) {
+    let _clipboard = Clipboard::open(window);
+    assert!(GetClipboardOwner() == window && GetClipboardSequenceNumber() != before,
+        "panel copy clipboard ownership");
+    let handle = GetClipboardData(13); // CF_UNICODETEXT
+    let exact = if handle.is_null() || GlobalSize(handle) < expected.len() * 2 {
+        false
+    } else {
+        let bytes = GlobalLock(handle).cast::<u16>();
+        if bytes.is_null() {
+            false
+        } else {
+            let exact = std::slice::from_raw_parts(bytes, expected.len()) == expected;
+            GlobalUnlock(handle);
+            exact
+        }
+    };
+    let cleared = EmptyClipboard() != 0 && CountClipboardFormats() == 0;
+    assert!(exact && cleared, "panel copy exact path or cleanup");
+}
+
+pub(crate) fn copy_file_path(source: HWND, focused: HWND, expected: &PathBuf) {
+    // Also called only after the ignored test has verified its exact Shell view.
+    assert!(
+        cfg!(target_arch = "aarch64")
+            && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+            && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted")
+            && std::env::var("GITHUB_REPOSITORY").as_deref() == Ok("ChinaYong/QingDock")
+            && std::env::var("GITHUB_EVENT_NAME").as_deref() == Ok("push")
+            && std::env::var("GITHUB_REF").as_deref() == Ok("refs/heads/test/v03-explorer-product-capture-arm")
+            && std::env::var("QINGDOCK_HOSTED_EXPLORER_CAPTURE").as_deref() == Ok("1"),
+        "panel copy requires the isolated hosted fixture",
+    );
+    let source_current = || unsafe {
+        GetForegroundWindow() == source && native::focused_window(source) == focused
+    };
+    let expected_text = native::wide_os(expected.as_os_str()).expect("panel copy fixture path");
+    assert!(source_current() && std::env::temp_dir().join("QingDock-CI-Empty")
+        .try_exists().is_ok_and(|exists| !exists), "panel copy source or test registry");
+
+    unsafe {
+        let instance = GetModuleHandleW(null());
+        let class = wide("QingDockExplorerCopyAcceptance");
+        let wc = WNDCLASSW { lpfnWndProc: Some(wnd), hInstance: instance,
+            lpszClassName: class.as_ptr(), ..std::mem::zeroed() };
+        assert_ne!(RegisterClassW(&wc), 0, "panel copy class");
+        let h = CreateWindowExW(WS_EX_TOOLWINDOW, class.as_ptr(), class.as_ptr(),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 680, 480,
+            null_mut(), null_mut(), instance, null());
+        assert!(!h.is_null(), "panel copy window");
+        let Some(mut app) = App::new(h, true, null_mut()) else {
+            DestroyWindow(h);
+            panic!("panel copy app");
+        };
+        app.settings.clipboard_fallback = false;
+        let before = {
+            let _clipboard = Clipboard::open(h);
+            let sequence = GetClipboardSequenceNumber();
+            assert!(CountClipboardFormats() == 0 && sequence != 0, "panel copy clipboard not empty");
+            sequence
+        };
+
+        let mut bounds = RECT::default();
+        assert!(source_current() && IsWindowVisible(h) == 0 && GetWindowRect(source, &mut bounds) != 0,
+            "panel copy trigger precondition");
+        let anchor = (((bounds.top as u32 as u64) << 32) | bounds.left as u32 as u64) as LPARAM;
+        assert_ne!(PostMessageW(h, mouse::CAPTURE, source as usize, anchor), 0, "panel copy trigger");
+        assert!(app.pump_mouse_fixture(2500) && app.pick_is_passive() && source_current()
+            && app.pick_origin.and_then(PickOrigin::target) == Some(source)
+            && app.pick_action_is_current() && app.selection_error.is_none()
+            && app.selection_object.as_files() == Some(std::slice::from_ref(expected))
+            && app.selection_item_kinds.as_slice() == [ShellItemKind::File],
+            "panel copy captured file or origin");
+        println!("panel_copy captured=true");
+
+        let mut rows = app.items.iter().enumerate().filter_map(|(row, (_, action))| {
+            matches!(action, Action::Registered(hit) if hit.id == "core/object/copy-paths"
+                && hit.surface == Surface::Selection
+                && matches!(hit.run, Run::CopyObject(plugins::ObjectCopy::FilePaths))).then_some(row)
+        });
+        let row = rows.next().expect("panel copy action absent");
+        assert!(rows.next().is_none(), "panel copy action ambiguous");
+        let rect = app.row_bounds(row).expect("panel copy action not visible");
+        let point = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+        let target = app.active_results();
+        let hit = MSG { hwnd: target, lParam: (((point.1 as u16 as u32) << 16)
+            | point.0 as u16 as u32) as i32 as LPARAM, ..std::mem::zeroed() };
+        let key = app.pick_hit(&hit).filter(|key| key.index == row).expect("panel copy native hit");
+        assert!(IsChild(h, target) != 0 && IsWindowVisible(target) != 0, "panel copy owned list");
+
+        COPY_SEQUENCE.set(Some(before));
+        app.send_pick_mouse_fixture(WM_LBUTTONDOWN, point, 1000);
+        if app.pick_hit(&hit) != Some(key) || !app.pick_click.is_pressed()
+            || !app.pick_action_is_current() || !source_current() {
+            send(target, WM_CANCELMODE, 0, 0);
+            panic!("panel copy target changed while pressed");
+        }
+        app.send_pick_mouse_fixture(WM_LBUTTONUP, point, 1010);
+        COPY_SEQUENCE.set(None);
+        assert!(app.selected_row() == row as isize && app.object_copy_busy, "panel copy dispatch");
+        assert!(app.pump_paste_test(2500, |app| !app.object_copy_busy), "panel copy receipt timeout");
+        verify_clipboard(h, before, &expected_text);
+        assert!(get(app.status) == "已复制到剪贴板。", "panel copy receipt failed");
+        assert!(source_current() && app.view == View::Pick, "panel copy source changed");
+        app.dismiss();
+        assert!(source_current() && app.pick_exit_is_clean(), "panel copy dismissal");
+    }
+}
