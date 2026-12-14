@@ -205,8 +205,22 @@ fn selection(view: &IShellView) -> Option<ExplorerFiles> {
     unsafe {
         let view = view.cast::<IFolderView2>().ok()?;
         // false: do not substitute the open folder when nothing is selected.
+        #[cfg(test)]
+        let trace_empty = acceptance::hosted_empty_shell_probe();
+        #[cfg(test)]
+        let items = if trace_empty {
+            acceptance::trace_shell_selection(&view)
+        } else {
+            view.GetSelection(false).ok()
+        }?;
+        #[cfg(not(test))]
         let items = view.GetSelection(false).ok()?;
-        let count = items.GetCount().ok()?;
+        let count = items.GetCount();
+        #[cfg(test)]
+        if trace_empty {
+            println!("shell_empty_array count_ok={} count_zero={}", count.is_ok(), matches!(&count, Ok(0)));
+        }
+        let count = count.ok()?;
         let mut batch_units = 0;
         let batch = shell_selection(count as usize, |n| {
             let item = items.GetItemAt(n as u32).ok()?;
@@ -246,7 +260,13 @@ pub fn capture(root: HWND, expected_focus: usize) -> ExplorerFiles {
         }
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok().ok()?;
         let _apartment = Apartment;
-        let (browser, view, view_hwnd) = active_shell_view(root, focus)?;
+        let resolved = active_shell_view(root, focus);
+        #[cfg(test)]
+        if acceptance::hosted_empty_shell_probe() {
+            println!("shell_empty_view resolved={} owns_focus={}", resolved.is_some(),
+                resolved.as_ref().is_some_and(|(_, _, view_hwnd)| owns_focus(*view_hwnd, focus)));
+        }
+        let (browser, view, view_hwnd) = resolved?;
         let selected = if owns_focus(view_hwnd, focus) {
             selection(&view)?
         } else {

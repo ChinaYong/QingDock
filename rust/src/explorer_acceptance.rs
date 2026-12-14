@@ -9,8 +9,29 @@ use std::{
     sync::atomic::AtomicBool,
     time::Duration,
 };
-use windows::Win32::UI::Shell::IShellItemArray;
+use windows::Win32::UI::Shell::{IFolderView, IShellItemArray, SVGIO_SELECTION};
 use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
+
+pub(super) fn hosted_empty_shell_probe() -> bool {
+    cfg!(target_arch = "aarch64")
+        && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+        && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted")
+        && std::env::var("QINGDOCK_HOSTED_EXPLORER_CAPTURE").as_deref() == Ok("1")
+        && std::env::var("QINGDOCK_EXPLORER_PHASE").as_deref() == Ok("empty_panel")
+        && std::env::var("QINGDOCK_EXPLORER_TAB").as_deref() == Ok("a")
+}
+
+pub(super) unsafe fn trace_shell_selection(view: &IFolderView2) -> Option<IShellItemArray> {
+    let mut items = std::ptr::null_mut();
+    let selection_hr = (view.vtable().GetSelection)(view.as_raw(), false.into(), &mut items);
+    let folder: &IFolderView = view;
+    let mut selected = -1;
+    let count_hr = (folder.vtable().ItemCount)(folder.as_raw(), SVGIO_SELECTION.0 as u32, &mut selected);
+    println!("shell_empty_native selection_hr={:08X} array_present={} item_count_hr={:08X} item_count_zero={}",
+        selection_hr.0 as u32, !items.is_null(), count_hr.0 as u32, selected == 0);
+    // Match the generated binding. This probe records evidence without accepting a null array.
+    selection_hr.and_then(|| windows::core::Type::from_abi(items)).ok()
+}
 
 struct Fixture(PathBuf);
 
