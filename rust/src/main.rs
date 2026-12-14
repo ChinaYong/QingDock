@@ -55,6 +55,8 @@ mod native;
 #[cfg(windows)]
 mod network;
 #[cfg(any(windows, test))]
+mod plugin_import;
+#[cfg(any(windows, test))]
 mod plugins;
 #[cfg(windows)]
 mod settings_ui;

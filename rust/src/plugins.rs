@@ -1180,6 +1180,61 @@ fn read_manifest(path: &Path) -> Res<Manifest> {
     manifest(&read(path)?)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ValidatedPackage {
+    pub id: String,
+    pub name: String,
+    pub action_paths: Vec<PathBuf>,
+}
+
+/// Validate a raw UTF-8 plugin.json manifest and all v1 action/path rules
+/// without executing any program or probing files outside the package.
+pub(crate) fn validate_package_manifest(raw: &str, root: &Path) -> Res<ValidatedPackage> {
+    let m = manifest(raw)?;
+    if m.id.starts_with("qingdock.") {
+        return Err("插件 ID 不能使用保留前缀 qingdock.。".into());
+    }
+    if m.actions.is_empty() {
+        return Err("插件清单没有声明动作。".into());
+    }
+    let mut ids = HashSet::new();
+    let mut action_paths = Vec::with_capacity(m.actions.len());
+    for a in &m.actions {
+        if !ids.insert(&a.id) {
+            return Err("插件动作 ID 重复。".into());
+        }
+        let compiled = entry(a, &m.id, root)?;
+        match compiled.run {
+            Run::External { path, .. } | Run::ExternalWindow { path, .. } => {
+                action_paths.push(path);
+            }
+            _ => return Err("外部插件动作配置无效。".into()),
+        }
+    }
+    Ok(ValidatedPackage {
+        id: m.id,
+        name: m.name,
+        action_paths,
+    })
+}
+
+/// Extract a plugin ID for duplicate-ID protection even if an already-installed
+/// package is disabled or has a partially broken manifest.
+pub(crate) fn extract_manifest_id_for_conflict(raw: &str) -> Option<String> {
+    if let Ok(m) = manifest(raw) {
+        return Some(m.id);
+    }
+    let value: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+    let id = value.get("Id")?.as_str()?.trim();
+    ident(id).then(|| id.to_string())
+}
+
+/// Parse plugins-enabled.json using the same schema as Registry::load.
+pub(crate) fn parse_enabled_state_json(raw: &str) -> Res<BTreeMap<String, bool>> {
+    serde_json::from_str::<BTreeMap<String, bool>>(raw.trim_start_matches('\u{feff}'))
+        .map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
 

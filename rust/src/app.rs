@@ -16,6 +16,7 @@ use crate::{
     native::{self, wide},
     network,
     pick_click::{Gesture as PickClick, RowKey},
+    plugin_import,
     plugins::{self, Pins, Registry, Run, Surface},
     selection_panel::{self, LayoutRect, PanelLayoutInput, PanelSnapshot, PanelView},
     app_icons, context, launcher_theme, result_layout::{ResultLayout, Results, TileDirection}, settings_ui, smoke,
@@ -139,6 +140,7 @@ const NAV_PICK_GRID: u16 = 137;
 const NAV_CLEAR_SEARCH: u16 = 138;
 const NAV_PLUGIN_HOME_VISIBILITY: u16 = 139;
 const NAV_PLUGIN_PANEL_VISIBILITY: u16 = 140;
+const NAV_PLUGIN_IMPORT: u16 = 141;
 const HOME_HELP_TITLE: &str = "快捷主页操作帮助";
 const HOME_OBJECT_READY: &str = "已接收对象；按 Esc 或选择「清除对象」可恢复搜索。";
 const HOME_SEARCH_CUE: &str = "输入名称、拼音或指令，也可粘贴图片 / 文件";
@@ -512,7 +514,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         }
         WM_DRAWITEM if l != 0 && (w == NAV_HOME as usize || w == NAV_INLINE_OPEN as usize
             || w == NAV_CLEAR_INPUT as usize
-            || matches!(w as u16, NAV_PLUGIN_HOME_VISIBILITY | NAV_PLUGIN_PANEL_VISIBILITY)
+            || matches!(w as u16, NAV_PLUGIN_IMPORT | NAV_PLUGIN_HOME_VISIBILITY | NAV_PLUGIN_PANEL_VISIBILITY)
             || (DO as usize..=PIN as usize).contains(&w)) =>
         {
             launcher_theme::draw_settings_button(hwnd, &*(l as *const DRAWITEMSTRUCT),
@@ -588,7 +590,11 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         }
         app_icons::ICONS_READY => Event::IconsReady,
         WM_COMMAND if w == NAV_INLINE_OPEN as usize => {
-            if l == 0 || l as HWND != GetDlgItem(hwnd, NAV_INLINE_OPEN as i32) { return 0; }
+            if l == 0 || l as HWND != GetDlgItem(hwnd, NAV_INLINE_OPEN as i32)
+                || IsWindowVisible(l as HWND) == 0
+            {
+                return 0;
+            }
             let row = send(GetDlgItem(hwnd, RESULTS as i32), LVM_GETNEXTITEM, usize::MAX,
                 LVNI_SELECTED as isize);
             let Ok(row) = usize::try_from(row) else { return 0; };
@@ -943,6 +949,11 @@ impl PickGrid {
     }
 }
 
+struct SystemPreviewFixture {
+    memory: Option<(u64, u64)>,
+    reads: usize,
+}
+
 struct App {
     h: HWND,
     font: *mut std::ffi::c_void,
@@ -985,6 +996,8 @@ struct App {
     preview_open: HWND,
     preview_thumbnail: HWND,
     preview_shown: bool,
+    system_preview: Option<String>,
+    system_preview_fixture: Option<SystemPreviewFixture>,
     launcher_object: HostInput,
     launcher_draft: Option<LauncherDraft>,
     home_clear_undo: Option<(u64, LauncherDraft)>,
@@ -1005,6 +1018,9 @@ struct App {
     plugins_return_to_settings: bool,
     parked_host_settings: Option<settings_ui::Panel>,
     plugin_settings_drafts: [Option<settings_ui::Panel>; 2],
+    plugin_import_button: HWND,
+    plugin_import_open: bool,
+    plugin_import_fixture: Option<Option<PathBuf>>,
     plugin_settings_button: HWND,
     plugin_visibility_buttons: [HWND; 2],
     main_placement: Option<WINDOWPLACEMENT>,
@@ -1550,6 +1566,8 @@ impl App {
             (PIN, "固定 / 取消"),
         ]
         .map(|(id, name)| ctl(h, "Button", name, WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, id));
+        let plugin_import_button = ctl(h, "Button", "导入插件", WS_TABSTOP | BS_OWNERDRAW as u32,
+            0, NAV_PLUGIN_IMPORT);
         let plugin_settings_button = ctl(h, "Button", "插件设置", WS_TABSTOP | BS_OWNERDRAW as u32,
             0, NAV_PLUGIN_SETTINGS);
         let plugin_visibility_buttons = [NAV_PLUGIN_HOME_VISIBILITY, NAV_PLUGIN_PANEL_VISIBILITY]
@@ -1569,7 +1587,7 @@ impl App {
         if [title, hint, status, search_label, search, edit, list, text, results.hwnd(), preview_heading, preview_body, preview_open, preview_thumbnail]
             .into_iter()
             .chain(nav)
-            .chain([more, home_help, home_empty, home_object_chip, home_object_clear, home_search_clear, plugin_settings_button])
+            .chain([more, home_help, home_empty, home_object_chip, home_object_clear, home_search_clear, plugin_import_button, plugin_settings_button])
             .chain(buttons)
             .chain(plugin_visibility_buttons)
             .any(|x| x.is_null())
@@ -1675,6 +1693,8 @@ impl App {
             preview_open,
             preview_thumbnail,
             preview_shown: false,
+            system_preview: None,
+            system_preview_fixture: None,
             launcher_object: HostInput::None,
             launcher_draft: None,
             home_clear_undo: None,
@@ -1695,6 +1715,9 @@ impl App {
             plugins_return_to_settings: false,
             parked_host_settings: None,
             plugin_settings_drafts: [None, None],
+            plugin_import_button,
+            plugin_import_open: false,
+            plugin_import_fixture: None,
             plugin_settings_button,
             plugin_visibility_buttons,
             main_placement: None,
@@ -1967,7 +1990,7 @@ impl App {
         .chain(self.nav)
         .chain([self.more, self.home_help, self.home_empty, self.home_object_chip,
             self.home_object_clear, self.home_search_clear, self.preview_heading, self.preview_body, self.preview_open,
-            self.preview_thumbnail, self.plugin_settings_button])
+            self.preview_thumbnail, self.plugin_import_button, self.plugin_settings_button])
         .chain(self.plugin_visibility_buttons)
         .chain(self.buttons)
     }
@@ -2220,7 +2243,9 @@ impl App {
             }
             let step = (width / self.buttons.len() as i32).min(px(115));
             if self.view == View::Plugins {
-                MoveWindow(self.plugin_settings_button, gutter + step * 3, h - px(60),
+                MoveWindow(self.plugin_import_button, gutter + step * 3, h - px(60),
+                    (step - px(7)).max(1), px(30), 1);
+                MoveWindow(self.plugin_settings_button, gutter + step * 4, h - px(60),
                     (step * 2 - px(7)).max(1), px(30), 1);
             }
             for (i, hw) in self.buttons.iter().enumerate() {
@@ -2269,6 +2294,7 @@ impl App {
             }
             SetForegroundWindow(self.h);
         }
+        if self.view == View::Home { self.refresh_inline_preview(); }
         self.request_visible_icons();
         self.focus();
     }
@@ -2758,6 +2784,7 @@ impl App {
         });
         show(self.title, view != View::Home);
         show(self.more, builtin.is_none() && (view != View::Pick || self.pick_retry_focus.is_none()));
+        show(self.plugin_import_button, view == View::Plugins);
         show(self.plugin_settings_button, false);
         for button in self.plugin_visibility_buttons { show(button, false); }
         if view != View::Home {
@@ -2797,7 +2824,7 @@ impl App {
         show(self.buttons[1], action_view);
         set(self.buttons[2], "保存");
         show(self.buttons[2], action_view);
-        show(self.buttons[3], action_view && view != View::Pick && self.can_cancel_in_view());
+        show(self.buttons[3], action_view && !matches!(view, View::Pick | View::Plugins) && self.can_cancel_in_view());
         show(self.buttons[4], matches!(view, View::Answer | View::Quick));
         show(self.buttons[5], view == View::Pick);
         unsafe {
@@ -2867,7 +2894,7 @@ impl App {
             View::Plugins => {
                 set(
                     self.hint,
-                    "只启用信任的插件。放入插件包或修改清单后，点「刷新插件」。",
+                    "只启用信任的插件。可导入本地插件包文件夹，或放入目录后点「刷新插件」。",
                 );
                 self.status("↑↓ 浏览插件   ·   Enter 切换启用状态   ·   Tab 切换控件");
                 set(self.buttons[0], "切换状态");
@@ -3406,28 +3433,59 @@ impl App {
 ")
         } else { String::new() }
     }
+    fn read_system_preview(fixture: &mut Option<SystemPreviewFixture>) -> String {
+        let memory = match fixture {
+            Some(fixture) => {
+                fixture.reads += 1;
+                fixture.memory
+            }
+            None => native::physical_memory(),
+        };
+        const MIB: u64 = 1_048_576;
+        match memory {
+            Some((available, total)) if total != 0 && available <= total => {
+                format!("物理内存 · 可用 {} MiB / 总量 {} MiB", available / MIB, total / MIB)
+            }
+            _ => "暂无法读取物理内存".into(),
+        }
+    }
+
     fn refresh_inline_preview(&mut self) {
-        let candidate = if self.view == View::Home {
+        let selected = if self.view == View::Home {
             usize::try_from(self.results.selected()).ok()
                 .and_then(|index| self.items.get(index))
-                .and_then(|(_, action)| match action {
-                    Action::Registered(m) => {
-                        if let Some(p) = &m.preview {
-                            let button = if matches!(m.run, Run::ExternalWindow { .. }) { "进入应用" } else { "执行操作" };
-                            Some((p.heading.clone(), p.lines.join("\r\n"), button))
-                        } else if matches!(m.run, Run::ObjectDetails) {
-                            let head = Self::object_label(&self.launcher_object);
-                            let body = if let Some(paths) = self.launcher_object.as_files() {
-                                paths.iter().take(3).map(|p| {
-                                    p.file_name().unwrap_or(p.as_os_str()).to_string_lossy()
-                                }).collect::<Vec<_>>().join("\r\n")
-                            } else { Self::object_details(&self.launcher_object) };
-                            Some((head, body, "查看详情"))
-                        } else { None }
-                    }
-                    _ => None,
-                })
+                .map(|(_, action)| action)
         } else { None };
+        let system_selected = self.items_view == Some(View::Home)
+            && matches!(selected, Some(Action::Registered(m)) if m.id == plugins::SYSTEM_RESOURCE
+                && m.plugin.is_empty() && m.surface == Surface::Launcher && matches!(m.run, Run::System))
+            && unsafe { IsWindowVisible(self.h) != 0 && IsIconic(self.h) == 0 };
+        if !system_selected {
+            self.system_preview = None;
+        } else if self.system_preview.is_none() {
+            self.system_preview = Some(Self::read_system_preview(&mut self.system_preview_fixture));
+        }
+        let candidate = if let Some(body) = &self.system_preview {
+            Some(("系统资源速览".to_owned(), body.clone(), "进入"))
+        } else {
+            selected.and_then(|action| match action {
+                Action::Registered(m) => {
+                    if let Some(p) = &m.preview {
+                        let button = if matches!(m.run, Run::ExternalWindow { .. }) { "进入应用" } else { "执行操作" };
+                        Some((p.heading.clone(), p.lines.join("\r\n"), button))
+                    } else if matches!(m.run, Run::ObjectDetails) {
+                        let head = Self::object_label(&self.launcher_object);
+                        let body = if let Some(paths) = self.launcher_object.as_files() {
+                            paths.iter().take(3).map(|p| {
+                                p.file_name().unwrap_or(p.as_os_str()).to_string_lossy()
+                            }).collect::<Vec<_>>().join("\r\n")
+                        } else { Self::object_details(&self.launcher_object) };
+                        Some((head, body, "查看详情"))
+                    } else { None }
+                }
+                _ => None,
+            })
+        };
         let resized = self.preview_shown != candidate.is_some();
         self.preview_shown = candidate.is_some();
         if let Some((head, body, button)) = candidate {
@@ -4149,6 +4207,66 @@ impl App {
         self.status(&if count == 0 { "插件列表已刷新，未发现加载问题。".into() }
             else { format!("插件列表已刷新。选择「加载问题」查看 {count} 条诊断。") });
     }
+    fn import_external_plugin(&mut self) -> Res<()> {
+        if self.view != View::Plugins || self.plugin_import_open {
+            return Ok(());
+        }
+        let picker_focus = unsafe { GetFocus() };
+        self.plugin_import_open = true;
+        let picked = if self.test {
+            if let Some(fixture) = self.plugin_import_fixture.take() {
+                Ok(fixture)
+            } else {
+                plugin_import::pick_plugin_folder(self.h)
+            }
+        } else {
+            plugin_import::pick_plugin_folder(self.h)
+        };
+        self.plugin_import_open = false;
+        let chosen = picked?;
+        if self.view != View::Plugins {
+            return Ok(());
+        }
+        let outcome = self.import_external_plugin_selection(chosen);
+        if self.view == View::Plugins
+            && !picker_focus.is_null()
+            && unsafe {
+                IsWindowVisible(picker_focus) != 0
+                    && windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(picker_focus) != 0
+            }
+        {
+            unsafe { SetFocus(picker_focus); }
+        }
+        outcome
+    }
+    fn import_external_plugin_selection(&mut self, chosen: Option<PathBuf>) -> Res<()> {
+        let Some(source) = chosen else {
+            self.status("已取消导入插件。");
+            return Ok(());
+        };
+        let user_dir = self.config.parent().ok_or("找不到配置目录。")?.to_path_buf();
+        let imported = plugin_import::import_plugin_package(&plugin_import::ImportRequest {
+            source: &source,
+            user_dir: &user_dir,
+            app_dir: &self.exe,
+            loaded_packages: &self.registry.packages,
+        })?;
+        self.refresh_registry();
+        self.rebuild();
+        if let Some(index) = self.items.iter().position(|(_, action)| {
+            matches!(action, Action::PluginToggle(id) if id == &imported.id)
+        }) {
+            self.select_row(index);
+        }
+        self.refresh_plugin_details();
+        let suffix = if self.registry.errors.is_empty() {
+            "默认已停用，确认信任后再手动启用。".to_string()
+        } else {
+            format!("默认已停用；另有 {} 条加载问题可查看。", self.registry.errors.len())
+        };
+        self.status(&format!("已导入插件「{}」（{}）。{suffix}", imported.name, imported.folder_name));
+        Ok(())
+    }
     fn toggle_plugin(&mut self, id: &str) -> Res<()> {
         let old = self
             .registry
@@ -4681,6 +4799,7 @@ impl App {
         self.suppress_context_keyup = None;
         self.remember();
         show(self.h, false);
+        if self.system_preview.is_some() { self.refresh_inline_preview(); }
         if self.view == View::Pick { self.clear_pick_window_state(); }
     }
 
@@ -4690,6 +4809,7 @@ impl App {
             self.dismiss();
         } else {
             show(self.h, false);
+            if self.system_preview.is_some() { self.refresh_inline_preview(); }
         }
     }
 
@@ -6242,6 +6362,7 @@ impl App {
                 (NAV_CLEAR_SEARCH, 0) => self.clear_home_search(),
                 (NAV_OPEN_CURRENT, 0) => self.reveal_launcher(),
                 (NAV_PLUGIN_SETTINGS, 0) => self.open_builtin_settings()?,
+                (NAV_PLUGIN_IMPORT, 0) if self.view == View::Plugins => self.import_external_plugin()?,
                 (NAV_PLUGIN_HOME_VISIBILITY, 0) => {
                     self.change_plugin_visibility(Surface::Launcher, self.plugin_visibility_buttons[0])?;
                 }
@@ -6438,8 +6559,9 @@ impl App {
             {
                 return true;
             }
-            if self.view == View::Home && (f == self.home_object_clear || f == self.home_search_clear)
-                && key == VK_RETURN && plain
+            if self.view == View::Home && key == VK_RETURN && plain
+                && (f == self.home_object_clear || f == self.home_search_clear
+                    || (f == self.preview_open && self.system_preview.is_some()))
             {
                 if m.lParam & (1 << 30) == 0 {
                     send(f, BM_CLICK, 0, 0);
@@ -6464,6 +6586,12 @@ impl App {
             {
                 if m.lParam & (1 << 30) == 0 {
                     send(f, BM_CLICK, 0, 0);
+                }
+                return true;
+            }
+            if self.view == View::Plugins && f == self.plugin_import_button && key == VK_RETURN && plain {
+                if m.lParam & (1 << 30) == 0 {
+                    if let Err(e) = self.import_external_plugin() { self.status(&e); }
                 }
                 return true;
             }
@@ -7423,7 +7551,9 @@ impl App {
             let overridden = matches!(self.items.get(self.selected_row().max(0) as usize),
                 Some((_, Action::Registered(m))) if m.input == "tail"
                     && matches!(&m.run, Run::Shortcut(s) if s.keyword == "SyS" && s.confirm))
-                && self.items.iter().all(|(_, a)| !matches!(a, Action::Registered(m) if m.id == plugins::SYSTEM_RESOURCE));
+                && self.items.iter().all(|(_, a)| !matches!(a, Action::Registered(m) if m.id == plugins::SYSTEM_RESOURCE))
+                && self.system_preview.is_none() && !self.preview_shown
+                && unsafe { IsWindowVisible(self.preview_open) == 0 };
             if !overridden || unsafe { GetForegroundWindow() != self.h || GetFocus() != self.search } {
                 return Some(false);
             }
@@ -7991,6 +8121,7 @@ impl App {
             ));
             Some(blank && filtered && builtin && ordered && no_match && failure && cancellation)
         })().unwrap_or(false);
+        let preview = self.exercise_system_inline_preview();
         let cross_kind = self.exercise_v1_launcher_recency(&root);
         if cross_kind.is_none() { Self::record_smoke(format_args!("launcher recency v1 matrix: setup_or_receipt_failed")); }
 
@@ -8001,7 +8132,98 @@ impl App {
         set(self.search, &old_search);
         self.switch(View::Home);
         let _ = std::fs::remove_dir_all(root);
-        observed && cross_kind == Some(true)
+        observed && preview && cross_kind == Some(true)
+    }
+
+    // Runs with the isolated registry, applications and history of the recency smoke.
+    fn exercise_system_inline_preview(&mut self) -> bool {
+        const SAMPLE: (u64, u64) = (512 * 1_048_576, 2048 * 1_048_576);
+        let wake = |app: &mut Self| app.dispatch_native_message(&MSG {
+            hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+        });
+        let reads = |app: &Self| app.system_preview_fixture.as_ref().map_or(0, |f| f.reads);
+        let shown = |app: &Self| unsafe {
+            IsWindowVisible(app.preview_heading) != 0 && IsWindowVisible(app.preview_body) != 0
+                && IsWindowVisible(app.preview_open) != 0
+        };
+        self.system_preview_fixture = Some(SystemPreviewFixture { memory: Some(SAMPLE), reads: 0 });
+        let result = [ResultLayout::List, ResultLayout::Grouped].into_iter().all(|layout| {
+            (|| -> Option<bool> {
+                self.app_history = AppHistory::default();
+                self.settings.result_layout = layout;
+                self.system_preview_fixture.as_mut()?.memory = Some(SAMPLE);
+                set(self.search, "");
+                self.switch(View::Home);
+                self.reveal();
+                wake(self);
+                set(self.search, "sys");
+                wake(self);
+                let sys = self.items.iter().position(|(_, item)| {
+                    matches!(item, Action::Registered(m) if m.id == plugins::SYSTEM_RESOURCE
+                        && matches!(m.run, Run::System))
+                })?;
+                let other = self.items.iter().position(|(_, item)| matches!(item, Action::App(_)))?;
+                self.select_row(other);
+                wake(self);
+                let initial_reads = reads(self);
+                let initial_history = self.app_history.json().ok()?;
+                self.select_row(sys);
+                wake(self);
+                let sampled = self.results.mode() == layout && shown(self)
+                    && reads(self) == initial_reads + 1 && self.selected_row() == sys as isize
+                    && get(self.preview_heading) == "系统资源速览" && get(self.preview_open) == "进入"
+                    && get(self.preview_body) == "物理内存 · 可用 512 MiB / 总量 2048 MiB";
+                self.refresh_inline_preview();
+                self.layout();
+                wake(self);
+                let cached = reads(self) == initial_reads + 1;
+
+                unsafe { SetFocus(self.preview_open); }
+                let button_focused = unsafe { GetFocus() == self.preview_open };
+                self.select_row(other);
+                wake(self);
+                let left = button_focused && !self.preview_shown && !shown(self)
+                    && self.system_preview.is_none() && unsafe { GetFocus() == self.search };
+                self.system_preview_fixture.as_mut()?.memory = None;
+                self.select_row(sys);
+                wake(self);
+                let unavailable = shown(self) && reads(self) == initial_reads + 2
+                    && get(self.preview_body) == "暂无法读取物理内存";
+                self.dismiss();
+                self.refresh_inline_preview();
+                let hidden = self.system_preview.is_none() && !self.preview_shown
+                    && reads(self) == initial_reads + 2;
+                self.system_preview_fixture.as_mut()?.memory = Some(SAMPLE);
+                self.reveal_launcher();
+                wake(self);
+                let reopened = shown(self) && self.selected_row() == sys as isize
+                    && reads(self) == initial_reads + 3
+                    && get(self.preview_body) == "物理内存 · 可用 512 MiB / 总量 2048 MiB";
+                let uncredited = self.app_history.json().ok()? == initial_history;
+                if !reopened || !uncredited { return Some(false); }
+                if layout == ResultLayout::List {
+                    send(self.preview_open, BM_CLICK, 0, 0);
+                    wake(self);
+                } else {
+                    unsafe { SetFocus(self.preview_open); }
+                    if unsafe { GetFocus() != self.preview_open } { return Some(false); }
+                    self.dispatch_native_message(&MSG {
+                        hwnd: self.preview_open, message: WM_KEYDOWN, wParam: VK_RETURN as usize,
+                        lParam: 1, ..unsafe { std::mem::zeroed() }
+                    });
+                }
+                let entered = self.view == View::Log && !self.log.is_empty()
+                    && self.system_preview.is_none()
+                    && self.app_history.order().action(("", plugins::SYSTEM_RESOURCE)) == Some(0);
+                Self::record_smoke(format_args!(
+                    "system inline preview: layout={layout:?} sampled={sampled} cached={cached} left={left} unavailable={unavailable} hidden={hidden} reopened={reopened} uncredited={uncredited} entered={entered}"
+                ));
+                Some(sampled && cached && left && unavailable && hidden && reopened
+                    && uncredited && entered)
+            })() == Some(true)
+        });
+        self.system_preview_fixture = None;
+        result
     }
 
     fn exercise_v1_launcher_recency(&mut self, root: &Path) -> Option<bool> {
@@ -10218,7 +10440,7 @@ impl App {
             let button_visible = unsafe { IsWindowVisible(app.plugin_settings_button) != 0 };
             let mut tabs = 0;
             let mut before_button = app.list;
-            for _ in 0..8 {
+            for _ in 0..10 {
                 if unsafe { GetFocus() } == app.plugin_settings_button { break; }
                 before_button = unsafe { GetFocus() };
                 if !app.plugin_catalog_tab_fixture(false) { break; }
@@ -10644,18 +10866,22 @@ impl App {
                 && unsafe { GetFocus() } == focus;
             unsafe { SetFocus(self.buttons[2]); }
             let hidden = unsafe { IsWindowVisible(self.plugin_settings_button) == 0
+                && IsWindowVisible(self.plugin_import_button) != 0
                 && GetFocus() == self.buttons[2] };
-            let forward_skips_hidden = hidden && self.plugin_catalog_tab_fixture(false)
+            let tab_to_import = hidden && self.plugin_catalog_tab_fixture(false)
+                && unsafe { GetFocus() == self.plugin_import_button };
+            let forward_skips_hidden = tab_to_import && self.plugin_catalog_tab_fixture(false)
                 && unsafe { GetFocus() == self.list };
             let reverse_skips_hidden = forward_skips_hidden && self.plugin_catalog_tab_fixture(true)
-                && unsafe { GetFocus() == self.buttons[2] };
+                && unsafe { GetFocus() == self.plugin_import_button };
             let hidden_skipped = reverse_skips_hidden && self.selected_row() == row as isize;
             unsafe { SetFocus(focus); }
             let isolated = self.settings.target_language == old_lang && self.index_gen == index_gen
                 && !root.join("plugins-enabled.json").exists();
             Self::record_smoke(format_args!("plugin rescan: selected_kept={stays} diagnostic={detail} repaired_and_disabled={repaired} disabled_details={disabled} settings_untouched={isolated} hidden_skipped={hidden_skipped}"));
+            let imported = self.exercise_plugin_import(&root)?;
             let visibility = self.exercise_plugin_visibility(&root)?;
-            Some(stays && detail && repaired && disabled && isolated && hidden_skipped && visibility)
+            Some(stays && detail && repaired && disabled && isolated && hidden_skipped && imported && visibility)
         })().unwrap_or(false);
         self.config = config;
         self.exe = exe;
@@ -10664,6 +10890,127 @@ impl App {
         self.refresh_plugin_details();
         let _ = std::fs::remove_dir_all(root);
         done
+    }
+
+    fn exercise_plugin_import(&mut self, root: &Path) -> Option<bool> {
+        let wake = |app: &mut Self| app.dispatch_native_message(&MSG {
+            hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+        });
+        let press_enter = |app: &mut Self, hwnd| app.dispatch_native_message(&MSG {
+            hwnd, message: WM_KEYDOWN, wParam: VK_RETURN as usize, lParam: 1,
+            ..unsafe { std::mem::zeroed() }
+        });
+
+        let button_ready = get(self.plugin_import_button) == "导入插件"
+            && unsafe { IsWindowVisible(self.plugin_import_button) != 0 };
+        let geometry = unsafe {
+            let (mut refresh_rect, mut import_rect) = (RECT::default(), RECT::default());
+            GetWindowRect(self.buttons[2], &mut refresh_rect) != 0
+                && GetWindowRect(self.plugin_import_button, &mut import_rect) != 0
+                && refresh_rect.right <= import_rect.left
+        };
+
+        // 1. Cancel picker via keyboard Enter: zero filesystem/catalog/execution side effects.
+        let before_rev = self.catalog_revision;
+        let before_jobs = self.next;
+        unsafe { SetFocus(self.plugin_import_button); }
+        self.plugin_import_fixture = Some(None);
+        press_enter(self, self.plugin_import_button);
+        let canceled = get(self.status).contains("已取消")
+            && self.catalog_revision == before_rev
+            && self.next == before_jobs
+            && unsafe { GetFocus() == self.plugin_import_button }
+            && !root.join(plugin_import::STAGING_DIR_NAME).exists();
+
+        // 2. Valid local plugin folder via keyboard Enter: installed, selected, default disabled, no exec.
+        let incoming = root.join("incoming");
+        let valid_src = incoming.join("smoke-imported-pkg");
+        std::fs::create_dir_all(valid_src.join("bin")).ok()?;
+        let manifest = r#"{
+  "ApiVersion": 1,
+  "Id": "example.smoke-import",
+  "Name": "导入冒烟插件",
+  "Version": "1.0.0",
+  "Description": "Synthetic smoke package.",
+  "Actions": [
+    {
+      "Id": "check",
+      "Title": "冒烟动作",
+      "Surfaces": ["Launcher", "Selection"],
+      "Match": [{"Kind": "Keyword", "Value": "smokepkg", "Surfaces": ["Launcher"]}, {"Kind": "Url"}],
+      "Run": {"Kind": "Process", "Path": "bin/tool.ps1"}
+    }
+  ]
+}"#;
+        std::fs::write(valid_src.join("plugin.json"), manifest).ok()?;
+        std::fs::write(valid_src.join("bin/tool.ps1"), "Set-Content 'NEVER_RUN.txt' 'bad'\n").ok()?;
+
+        self.plugin_import_fixture = Some(Some(valid_src.clone()));
+        press_enter(self, self.plugin_import_button);
+        let installed_dir = root.join("plugins/smoke-imported-pkg");
+        let url = HostInput::text("https://example.invalid/smoke").ok()?;
+        let imported_ok = installed_dir.join("plugin.json").is_file()
+            && installed_dir.join("bin/tool.ps1").is_file()
+            && !root.join(plugin_import::STAGING_DIR_NAME).exists()
+            && !root.join("plugins-enabled.json").exists()
+            && !installed_dir.join("NEVER_RUN.txt").exists()
+            && !valid_src.join("NEVER_RUN.txt").exists()
+            && self.next == before_jobs
+            && self.registry.packages.iter().any(|p| p.id == "example.smoke-import" && !p.enabled)
+            && matches!(self.items.get(self.selected_row() as usize),
+                Some((_, Action::PluginToggle(id))) if id == "example.smoke-import")
+            && self.registry.query_input(Surface::Launcher, &url, false)
+                .iter().all(|h| h.plugin != "example.smoke-import")
+            && self.registry.query_pick(&url, &[])
+                .iter().all(|h| h.plugin != "example.smoke-import");
+
+        // 3. Duplicate folder (BM_CLICK) must be rejected without overwriting existing files.
+        std::fs::write(installed_dir.join("sentinel.txt"), "keep-me").ok()?;
+        self.plugin_import_fixture = Some(Some(valid_src.clone()));
+        send(self.plugin_import_button, BM_CLICK, 0, 0);
+        wake(self);
+        let dup_folder_blocked = get(self.status).contains("同名")
+            && std::fs::read_to_string(installed_dir.join("sentinel.txt")).ok().as_deref() == Some("keep-me");
+
+        // 4. Duplicate plugin ID in a different folder must be rejected without creating target dir.
+        let dup_id_src = incoming.join("smoke-imported-pkg-copy");
+        std::fs::create_dir_all(dup_id_src.join("bin")).ok()?;
+        std::fs::write(dup_id_src.join("plugin.json"), manifest).ok()?;
+        std::fs::write(dup_id_src.join("bin/tool.ps1"), "ok").ok()?;
+        self.plugin_import_fixture = Some(Some(dup_id_src));
+        send(self.plugin_import_button, BM_CLICK, 0, 0);
+        wake(self);
+        let dup_id_blocked = get(self.status).contains("相同插件 ID")
+            && !root.join("plugins/smoke-imported-pkg-copy").exists();
+
+        // 5. Missing plugin.json and archive path must fail cleanly without leaving staging.
+        let empty_src = incoming.join("no-manifest-dir");
+        std::fs::create_dir_all(&empty_src).ok()?;
+        self.plugin_import_fixture = Some(Some(empty_src));
+        send(self.plugin_import_button, BM_CLICK, 0, 0);
+        wake(self);
+        let missing_manifest_blocked = get(self.status).contains("plugin.json")
+            && !root.join("plugins/no-manifest-dir").exists();
+
+        let archive_src = incoming.join("not-supported.zip");
+        std::fs::write(&archive_src, b"PK\x03\x04").ok()?;
+        self.plugin_import_fixture = Some(Some(archive_src));
+        send(self.plugin_import_button, BM_CLICK, 0, 0);
+        wake(self);
+        let archive_blocked = get(self.status).contains("压缩包")
+            && !root.join(plugin_import::STAGING_DIR_NAME).exists();
+
+        // Clean up the synthetic imported folder so subsequent visibility smoke starts clean.
+        let _ = std::fs::remove_dir_all(&installed_dir);
+        let _ = std::fs::remove_dir_all(&incoming);
+        self.rescan_plugins();
+
+        let no_exec = self.next == before_jobs && self.busy.is_none();
+        Self::record_smoke(format_args!(
+            "plugin import: button={button_ready} geometry={geometry} canceled={canceled} imported_disabled={imported_ok} dup_folder={dup_folder_blocked} dup_id={dup_id_blocked} missing_manifest={missing_manifest_blocked} archive={archive_blocked} no_exec={no_exec}"
+        ));
+        Some(button_ready && geometry && canceled && imported_ok && dup_folder_blocked
+            && dup_id_blocked && missing_manifest_blocked && archive_blocked && no_exec)
     }
     fn exercise_plugin_visibility(&mut self, root: &Path) -> Option<bool> {
         const SAMPLE: &str = "example.url-inspect";
