@@ -588,7 +588,11 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         }
         app_icons::ICONS_READY => Event::IconsReady,
         WM_COMMAND if w == NAV_INLINE_OPEN as usize => {
-            if l == 0 || l as HWND != GetDlgItem(hwnd, NAV_INLINE_OPEN as i32) { return 0; }
+            if l == 0 || l as HWND != GetDlgItem(hwnd, NAV_INLINE_OPEN as i32)
+                || IsWindowVisible(l as HWND) == 0
+            {
+                return 0;
+            }
             let row = send(GetDlgItem(hwnd, RESULTS as i32), LVM_GETNEXTITEM, usize::MAX,
                 LVNI_SELECTED as isize);
             let Ok(row) = usize::try_from(row) else { return 0; };
@@ -943,6 +947,11 @@ impl PickGrid {
     }
 }
 
+struct SystemPreviewFixture {
+    memory: Option<(u64, u64)>,
+    reads: usize,
+}
+
 struct App {
     h: HWND,
     font: *mut std::ffi::c_void,
@@ -985,6 +994,8 @@ struct App {
     preview_open: HWND,
     preview_thumbnail: HWND,
     preview_shown: bool,
+    system_preview: Option<String>,
+    system_preview_fixture: Option<SystemPreviewFixture>,
     launcher_object: HostInput,
     launcher_draft: Option<LauncherDraft>,
     home_clear_undo: Option<(u64, LauncherDraft)>,
@@ -1675,6 +1686,8 @@ impl App {
             preview_open,
             preview_thumbnail,
             preview_shown: false,
+            system_preview: None,
+            system_preview_fixture: None,
             launcher_object: HostInput::None,
             launcher_draft: None,
             home_clear_undo: None,
@@ -2269,6 +2282,7 @@ impl App {
             }
             SetForegroundWindow(self.h);
         }
+        if self.view == View::Home { self.refresh_inline_preview(); }
         self.request_visible_icons();
         self.focus();
     }
@@ -3406,28 +3420,59 @@ impl App {
 ")
         } else { String::new() }
     }
+    fn read_system_preview(fixture: &mut Option<SystemPreviewFixture>) -> String {
+        let memory = match fixture {
+            Some(fixture) => {
+                fixture.reads += 1;
+                fixture.memory
+            }
+            None => native::physical_memory(),
+        };
+        const MIB: u64 = 1_048_576;
+        match memory {
+            Some((available, total)) if total != 0 && available <= total => {
+                format!("物理内存 · 可用 {} MiB / 总量 {} MiB", available / MIB, total / MIB)
+            }
+            _ => "暂无法读取物理内存".into(),
+        }
+    }
+
     fn refresh_inline_preview(&mut self) {
-        let candidate = if self.view == View::Home {
+        let selected = if self.view == View::Home {
             usize::try_from(self.results.selected()).ok()
                 .and_then(|index| self.items.get(index))
-                .and_then(|(_, action)| match action {
-                    Action::Registered(m) => {
-                        if let Some(p) = &m.preview {
-                            let button = if matches!(m.run, Run::ExternalWindow { .. }) { "进入应用" } else { "执行操作" };
-                            Some((p.heading.clone(), p.lines.join("\r\n"), button))
-                        } else if matches!(m.run, Run::ObjectDetails) {
-                            let head = Self::object_label(&self.launcher_object);
-                            let body = if let Some(paths) = self.launcher_object.as_files() {
-                                paths.iter().take(3).map(|p| {
-                                    p.file_name().unwrap_or(p.as_os_str()).to_string_lossy()
-                                }).collect::<Vec<_>>().join("\r\n")
-                            } else { Self::object_details(&self.launcher_object) };
-                            Some((head, body, "查看详情"))
-                        } else { None }
-                    }
-                    _ => None,
-                })
+                .map(|(_, action)| action)
         } else { None };
+        let system_selected = self.items_view == Some(View::Home)
+            && matches!(selected, Some(Action::Registered(m)) if m.id == plugins::SYSTEM_RESOURCE
+                && m.plugin.is_empty() && m.surface == Surface::Launcher && matches!(m.run, Run::System))
+            && unsafe { IsWindowVisible(self.h) != 0 && IsIconic(self.h) == 0 };
+        if !system_selected {
+            self.system_preview = None;
+        } else if self.system_preview.is_none() {
+            self.system_preview = Some(Self::read_system_preview(&mut self.system_preview_fixture));
+        }
+        let candidate = if let Some(body) = &self.system_preview {
+            Some(("系统资源速览".to_owned(), body.clone(), "进入"))
+        } else {
+            selected.and_then(|action| match action {
+                Action::Registered(m) => {
+                    if let Some(p) = &m.preview {
+                        let button = if matches!(m.run, Run::ExternalWindow { .. }) { "进入应用" } else { "执行操作" };
+                        Some((p.heading.clone(), p.lines.join("\r\n"), button))
+                    } else if matches!(m.run, Run::ObjectDetails) {
+                        let head = Self::object_label(&self.launcher_object);
+                        let body = if let Some(paths) = self.launcher_object.as_files() {
+                            paths.iter().take(3).map(|p| {
+                                p.file_name().unwrap_or(p.as_os_str()).to_string_lossy()
+                            }).collect::<Vec<_>>().join("\r\n")
+                        } else { Self::object_details(&self.launcher_object) };
+                        Some((head, body, "查看详情"))
+                    } else { None }
+                }
+                _ => None,
+            })
+        };
         let resized = self.preview_shown != candidate.is_some();
         self.preview_shown = candidate.is_some();
         if let Some((head, body, button)) = candidate {
@@ -4681,6 +4726,7 @@ impl App {
         self.suppress_context_keyup = None;
         self.remember();
         show(self.h, false);
+        if self.system_preview.is_some() { self.refresh_inline_preview(); }
         if self.view == View::Pick { self.clear_pick_window_state(); }
     }
 
@@ -4690,6 +4736,7 @@ impl App {
             self.dismiss();
         } else {
             show(self.h, false);
+            if self.system_preview.is_some() { self.refresh_inline_preview(); }
         }
     }
 
@@ -6438,8 +6485,9 @@ impl App {
             {
                 return true;
             }
-            if self.view == View::Home && (f == self.home_object_clear || f == self.home_search_clear)
-                && key == VK_RETURN && plain
+            if self.view == View::Home && key == VK_RETURN && plain
+                && (f == self.home_object_clear || f == self.home_search_clear
+                    || (f == self.preview_open && self.system_preview.is_some()))
             {
                 if m.lParam & (1 << 30) == 0 {
                     send(f, BM_CLICK, 0, 0);
@@ -7423,7 +7471,9 @@ impl App {
             let overridden = matches!(self.items.get(self.selected_row().max(0) as usize),
                 Some((_, Action::Registered(m))) if m.input == "tail"
                     && matches!(&m.run, Run::Shortcut(s) if s.keyword == "SyS" && s.confirm))
-                && self.items.iter().all(|(_, a)| !matches!(a, Action::Registered(m) if m.id == plugins::SYSTEM_RESOURCE));
+                && self.items.iter().all(|(_, a)| !matches!(a, Action::Registered(m) if m.id == plugins::SYSTEM_RESOURCE))
+                && self.system_preview.is_none() && !self.preview_shown
+                && unsafe { IsWindowVisible(self.preview_open) == 0 };
             if !overridden || unsafe { GetForegroundWindow() != self.h || GetFocus() != self.search } {
                 return Some(false);
             }
@@ -7991,6 +8041,7 @@ impl App {
             ));
             Some(blank && filtered && builtin && ordered && no_match && failure && cancellation)
         })().unwrap_or(false);
+        let preview = self.exercise_system_inline_preview();
         let cross_kind = self.exercise_v1_launcher_recency(&root);
         if cross_kind.is_none() { Self::record_smoke(format_args!("launcher recency v1 matrix: setup_or_receipt_failed")); }
 
@@ -8001,7 +8052,98 @@ impl App {
         set(self.search, &old_search);
         self.switch(View::Home);
         let _ = std::fs::remove_dir_all(root);
-        observed && cross_kind == Some(true)
+        observed && preview && cross_kind == Some(true)
+    }
+
+    // Runs with the isolated registry, applications and history of the recency smoke.
+    fn exercise_system_inline_preview(&mut self) -> bool {
+        const SAMPLE: (u64, u64) = (512 * 1_048_576, 2048 * 1_048_576);
+        let wake = |app: &mut Self| app.dispatch_native_message(&MSG {
+            hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+        });
+        let reads = |app: &Self| app.system_preview_fixture.as_ref().map_or(0, |f| f.reads);
+        let shown = |app: &Self| unsafe {
+            IsWindowVisible(app.preview_heading) != 0 && IsWindowVisible(app.preview_body) != 0
+                && IsWindowVisible(app.preview_open) != 0
+        };
+        self.system_preview_fixture = Some(SystemPreviewFixture { memory: Some(SAMPLE), reads: 0 });
+        let result = [ResultLayout::List, ResultLayout::Grouped].into_iter().all(|layout| {
+            (|| -> Option<bool> {
+                self.app_history = AppHistory::default();
+                self.settings.result_layout = layout;
+                self.system_preview_fixture.as_mut()?.memory = Some(SAMPLE);
+                set(self.search, "");
+                self.switch(View::Home);
+                self.reveal();
+                wake(self);
+                set(self.search, "sys");
+                wake(self);
+                let sys = self.items.iter().position(|(_, item)| {
+                    matches!(item, Action::Registered(m) if m.id == plugins::SYSTEM_RESOURCE
+                        && matches!(m.run, Run::System))
+                })?;
+                let other = self.items.iter().position(|(_, item)| matches!(item, Action::App(_)))?;
+                self.select_row(other);
+                wake(self);
+                let initial_reads = reads(self);
+                let initial_history = self.app_history.json().ok()?;
+                self.select_row(sys);
+                wake(self);
+                let sampled = self.results.mode() == layout && shown(self)
+                    && reads(self) == initial_reads + 1 && self.selected_row() == sys as isize
+                    && get(self.preview_heading) == "系统资源速览" && get(self.preview_open) == "进入"
+                    && get(self.preview_body) == "物理内存 · 可用 512 MiB / 总量 2048 MiB";
+                self.refresh_inline_preview();
+                self.layout();
+                wake(self);
+                let cached = reads(self) == initial_reads + 1;
+
+                unsafe { SetFocus(self.preview_open); }
+                let button_focused = unsafe { GetFocus() == self.preview_open };
+                self.select_row(other);
+                wake(self);
+                let left = button_focused && !self.preview_shown && !shown(self)
+                    && self.system_preview.is_none() && unsafe { GetFocus() == self.search };
+                self.system_preview_fixture.as_mut()?.memory = None;
+                self.select_row(sys);
+                wake(self);
+                let unavailable = shown(self) && reads(self) == initial_reads + 2
+                    && get(self.preview_body) == "暂无法读取物理内存";
+                self.dismiss();
+                self.refresh_inline_preview();
+                let hidden = self.system_preview.is_none() && !self.preview_shown
+                    && reads(self) == initial_reads + 2;
+                self.system_preview_fixture.as_mut()?.memory = Some(SAMPLE);
+                self.reveal_launcher();
+                wake(self);
+                let reopened = shown(self) && self.selected_row() == sys as isize
+                    && reads(self) == initial_reads + 3
+                    && get(self.preview_body) == "物理内存 · 可用 512 MiB / 总量 2048 MiB";
+                let uncredited = self.app_history.json().ok()? == initial_history;
+                if !reopened || !uncredited { return Some(false); }
+                if layout == ResultLayout::List {
+                    send(self.preview_open, BM_CLICK, 0, 0);
+                    wake(self);
+                } else {
+                    unsafe { SetFocus(self.preview_open); }
+                    if unsafe { GetFocus() != self.preview_open } { return Some(false); }
+                    self.dispatch_native_message(&MSG {
+                        hwnd: self.preview_open, message: WM_KEYDOWN, wParam: VK_RETURN as usize,
+                        lParam: 1, ..unsafe { std::mem::zeroed() }
+                    });
+                }
+                let entered = self.view == View::Log && !self.log.is_empty()
+                    && self.system_preview.is_none()
+                    && self.app_history.order().action(("", plugins::SYSTEM_RESOURCE)) == Some(0);
+                Self::record_smoke(format_args!(
+                    "system inline preview: layout={layout:?} sampled={sampled} cached={cached} left={left} unavailable={unavailable} hidden={hidden} reopened={reopened} uncredited={uncredited} entered={entered}"
+                ));
+                Some(sampled && cached && left && unavailable && hidden && reopened
+                    && uncredited && entered)
+            })() == Some(true)
+        });
+        self.system_preview_fixture = None;
+        result
     }
 
     fn exercise_v1_launcher_recency(&mut self, root: &Path) -> Option<bool> {

@@ -110,20 +110,21 @@ pub fn apps() -> Vec<(String, PathBuf)> {
     out.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
     out
 }
-pub fn system() -> (String, bool) {
+pub(crate) fn physical_memory() -> Option<(u64, u64)> {
     let mut memory: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     memory.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    (unsafe { GlobalMemoryStatusEx(&mut memory) } != 0)
+        .then_some((memory.ullAvailPhys, memory.ullTotalPhys))
+}
+
+pub fn system() -> (String, bool) {
     let mut own: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
     own.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
     let mib = 1_048_576;
-    let has_memory = unsafe { GlobalMemoryStatusEx(&mut memory) } != 0;
+    let memory = physical_memory();
     let has_working_set = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut own, own.cb) } != 0;
-    let total = if has_memory {
-        format!(
-            "机器可用物理内存：{} MiB / {} MiB",
-            memory.ullAvailPhys / mib,
-            memory.ullTotalPhys / mib
-        )
+    let total = if let Some((available, total)) = memory {
+        format!("机器可用物理内存：{} MiB / {} MiB", available / mib, total / mib)
     } else {
         "无法读取系统内存".into()
     };
@@ -136,7 +137,7 @@ pub fn system() -> (String, bool) {
         "无法读取轻坞工作集".into()
     };
     let report = format!("{total}\n{ours}\n\n工作集是当前驻留页面，不是私有提交；打开本窗口也会改变读数。\n不包含浏览器或 Ollama。");
-    (report, has_memory || has_working_set)
+    (report, memory.is_some() || has_working_set)
 }
 pub use crate::core::supported_shortcut;
 pub fn script_path(s: &Shortcut, exe_dir: &Path, config_dir: &Path) -> Res<PathBuf> {
