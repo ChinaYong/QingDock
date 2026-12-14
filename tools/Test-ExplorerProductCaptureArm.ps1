@@ -550,9 +550,6 @@ public static class ExplorerPreflight {
       if ($line -cmatch '^panel_copy_(init source_foreground=(true|false) source_focus=(true|false) app_visible=(true|false)|trigger source_foreground=(true|false) source_focus=(true|false) app_hidden=(true|false) source_rect=(true|false))$') {
         Write-Host $line
       }
-      if ($line -cmatch '^shell_empty_(view resolved=(true|false) owns_focus=(true|false)|native selection_hr=[0-9A-F]{8} array_present=(true|false) item_count_hr=[0-9A-F]{8} item_count_zero=(true|false)|array count_ok=(true|false) count_zero=(true|false))$') {
-        Write-Host $line
-      }
       if ($line -cmatch '^panel_capture trigger_received=(true|false) read_started=(true|false) presented=(true|false) passive=(true|false) source_foreground=(true|false) source_focus=(true|false) origin=(true|false) current=(true|false) error_present=(true|false) explorer_unavailable=(true|false) input_none=(true|false) text_empty=(true|false) kinds_empty=(true|false) empty_menu=(true|false)$') {
         Write-Host $line
       }

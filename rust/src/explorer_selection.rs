@@ -7,9 +7,9 @@ use std::{
     path::{Component, PathBuf, Prefix},
 };
 use windows::{
-    core::{Interface, PCWSTR},
+    core::{Interface, HRESULT, PCWSTR},
     Win32::{
-        Foundation::HWND as ComHwnd,
+        Foundation::{ERROR_NOT_FOUND, HWND as ComHwnd, S_OK},
         System::{
             Com::{
                 CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IServiceProvider,
@@ -19,8 +19,8 @@ use windows::{
             Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_I4},
         },
         UI::Shell::{
-            IFolderView2, IShellBrowser, IShellView, IShellWindows, IWebBrowserApp, ShellWindows,
-            SID_STopLevelBrowser, SIGDN_FILESYSPATH,
+            IFolderView, IFolderView2, IShellBrowser, IShellView, IShellWindows, IWebBrowserApp,
+            ShellWindows, SID_STopLevelBrowser, SIGDN_FILESYSPATH, SVGIO_SELECTION,
         },
     },
 };
@@ -36,6 +36,7 @@ use windows_sys::Win32::{
 const MAX_SHELL_WINDOWS: i32 = 128;
 const MAX_PATH_UNITS: usize = 4096;
 const MAX_BATCH_UNITS: usize = 16_384;
+const SELECTION_NOT_FOUND: HRESULT = HRESULT::from_win32(ERROR_NOT_FOUND.0);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ExplorerFiles {
@@ -201,26 +202,34 @@ pub(crate) fn filesystem_kind(attributes: SFGAO_FLAGS) -> Option<ShellItemKind> 
     })
 }
 
+fn confirmed_empty_after_selection_error(
+    selection_error: HRESULT,
+    query_count: impl FnOnce(&mut i32) -> HRESULT,
+) -> bool {
+    if selection_error != SELECTION_NOT_FOUND {
+        return false;
+    }
+    let mut selected = -1;
+    query_count(&mut selected) == S_OK && selected == 0
+}
+
 fn selection(view: &IShellView) -> Option<ExplorerFiles> {
     unsafe {
         let view = view.cast::<IFolderView2>().ok()?;
         // false: do not substitute the open folder when nothing is selected.
-        #[cfg(test)]
-        let trace_empty = acceptance::hosted_empty_shell_probe();
-        #[cfg(test)]
-        let items = if trace_empty {
-            acceptance::trace_shell_selection(&view)
-        } else {
-            view.GetSelection(false).ok()
-        }?;
-        #[cfg(not(test))]
-        let items = view.GetSelection(false).ok()?;
-        let count = items.GetCount();
-        #[cfg(test)]
-        if trace_empty {
-            println!("shell_empty_array count_ok={} count_zero={}", count.is_ok(), matches!(&count, Ok(0)));
-        }
-        let count = count.ok()?;
+        let items = match view.GetSelection(false) {
+            Ok(items) => items,
+            Err(error) => {
+                // Explorer can return ERROR_NOT_FOUND for an empty focused view.
+                // Confirm zero on this same view without losing the count HRESULT.
+                let folder: &IFolderView = &view;
+                return confirmed_empty_after_selection_error(error.code(), |selected| {
+                    (folder.vtable().ItemCount)(folder.as_raw(), SVGIO_SELECTION.0 as u32, selected)
+                })
+                .then_some(ExplorerFiles::NoFiles);
+            }
+        };
+        let count = items.GetCount().ok()?;
         let mut batch_units = 0;
         let batch = shell_selection(count as usize, |n| {
             let item = items.GetItemAt(n as u32).ok()?;
@@ -260,13 +269,7 @@ pub fn capture(root: HWND, expected_focus: usize) -> ExplorerFiles {
         }
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok().ok()?;
         let _apartment = Apartment;
-        let resolved = active_shell_view(root, focus);
-        #[cfg(test)]
-        if acceptance::hosted_empty_shell_probe() {
-            println!("shell_empty_view resolved={} owns_focus={}", resolved.is_some(),
-                resolved.as_ref().is_some_and(|(_, _, view_hwnd)| owns_focus(*view_hwnd, focus)));
-        }
-        let (browser, view, view_hwnd) = resolved?;
+        let (browser, view, view_hwnd) = active_shell_view(root, focus)?;
         let selected = if owns_focus(view_hwnd, focus) {
             selection(&view)?
         } else {
@@ -288,6 +291,32 @@ pub fn capture(root: HWND, expected_focus: usize) -> ExplorerFiles {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Foundation::{E_ACCESSDENIED, E_FAIL, S_FALSE};
+
+    #[test]
+    fn not_found_requires_an_explicit_successful_zero_count() {
+        assert!(confirmed_empty_after_selection_error(SELECTION_NOT_FOUND, |count| {
+            assert_eq!(*count, -1);
+            *count = 0;
+            S_OK
+        }));
+        for (result, value) in [(S_OK, 1), (S_FALSE, 0), (E_FAIL, 0)] {
+            assert!(!confirmed_empty_after_selection_error(SELECTION_NOT_FOUND, |count| {
+                *count = value;
+                result
+            }));
+        }
+        assert!(!confirmed_empty_after_selection_error(SELECTION_NOT_FOUND, |_| S_OK));
+    }
+
+    #[test]
+    fn unrelated_selection_errors_do_not_query_the_view_count() {
+        for error in [E_FAIL, E_ACCESSDENIED, S_FALSE] {
+            assert!(!confirmed_empty_after_selection_error(error, |_| {
+                panic!("unexpected selection count query")
+            }));
+        }
+    }
 
     fn parse(path: &str) -> Option<PathBuf> {
         file_path(&path.encode_utf16().collect::<Vec<_>>())
