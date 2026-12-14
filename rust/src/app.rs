@@ -11340,6 +11340,20 @@ impl App {
         // 6. Gated busy worker while user toggles another plugin and leaves View::Plugins via Esc -> Home:
         // must not hijack view, steal focus, overwrite Home status, or lose concurrent toggle;
         // re-entering View::Plugins displays the final result (both success and failure).
+        // Save Settings-origin return state from `exercise_plugin_management` and enter via the real
+        // direct-from-Home `NAV_PLUGINS` route so `Esc` targets `View::Home` rather than `View::Settings`.
+        let saved_return_to_settings = self.plugins_return_to_settings;
+        let saved_home_layout = self.settings_home_layout.take();
+        let saved_search = get(self.search);
+        let saved_launcher_draft = self.launcher_draft.take();
+        self.switch(View::Home);
+        set(self.search, "");
+        wake(self);
+        self.status("");
+        send(self.h, WM_COMMAND, NAV_PLUGINS as usize, 0);
+        wake(self);
+        let away_entered_direct = self.view == View::Plugins && get(self.nav[0]) == "‹ 返回搜索";
+
         let away_src = incoming.join("smoke-away-pkg");
         std::fs::create_dir_all(away_src.join("bin")).ok()?;
         let away_manifest = manifest.replace("example.smoke-import", "example.smoke-away");
@@ -11354,42 +11368,58 @@ impl App {
         let away_started = self.plugin_import_job.is_some() && gate_away.wait_entered(2000);
         // Concurrent atomic toggle of another plugin while import worker is in flight.
         let toggle_during_busy = away_started && self.toggle_plugin(plugins::SHORTCUTS).is_ok();
-        // Press Esc while worker is busy to leave View::Plugins cleanly to View::Home.
-        press_key(self, self.list, VK_ESCAPE);
-        let left_to_home = self.view == View::Home && unsafe { GetFocus() == self.search };
+        // Press Esc on the actual focused control while worker is busy to leave View::Plugins to View::Home.
+        let esc_target = unsafe { GetFocus() };
+        press_key(self, esc_target, VK_ESCAPE);
+        let esc_home = self.view == View::Home;
+        let esc_focus = unsafe { GetFocus() == self.search };
+        // Flush EN_CHANGE query rebuild before setting the Home status sentinel.
         set(self.search, "away-keep");
+        wake(self);
+        let query_ready = get(self.search) == "away-keep";
         self.status("主页保持状态");
         gate_away.release();
         let away_done = self.wait_plugin_import_done(4000);
-        let home_undisturbed = away_done
-            && toggle_during_busy
-            && left_to_home
-            && self.view == View::Home
-            && unsafe { GetFocus() == self.search }
-            && get(self.search) == "away-keep"
-            && get(self.status) == "主页保持状态"
-            && self.registry.query_input(Surface::Launcher, &url, false)
-                .iter().all(|h| h.plugin != "example.smoke-away")
-            && self.registry.query_pick(&url, &[])
-                .iter().all(|h| h.plugin != "example.smoke-away");
+        let still_home = self.view == View::Home;
+        let focus_kept = unsafe { GetFocus() == self.search };
+        let query_kept = get(self.search) == "away-keep";
+        let status_kept = get(self.status) == "主页保持状态";
+        let pending_set = self.plugin_import_pending.is_some();
+        let not_in_launcher = self.registry.query_input(Surface::Launcher, &url, false)
+            .iter().all(|h| h.plugin != "example.smoke-away");
+        let not_in_panel = self.registry.query_pick(&url, &[])
+            .iter().all(|h| h.plugin != "example.smoke-away");
         set(self.search, "");
+        wake(self);
         self.status("");
-        self.switch(View::Plugins);
-        let away_reenter_ok = home_undisturbed
-            && self.view == View::Plugins
-            && get(self.status).contains("已导入插件")
-            && get(self.status).contains("默认已停用")
-            && self.registry.packages.iter().any(|p| p.id == "example.smoke-away" && !p.enabled)
-            && self.registry.packages.iter().any(|p| p.id == plugins::SHORTCUTS && !p.enabled)
-            && matches!(self.items.get(self.selected_row() as usize),
-                Some((_, Action::PluginToggle(id))) if id == "example.smoke-away")
-            && !root.join(plugin_import::STAGING_DIR_NAME).exists()
+        send(self.h, WM_COMMAND, NAV_PLUGINS as usize, 0);
+        wake(self);
+        let reentered = self.view == View::Plugins;
+        let pending_cleared = self.plugin_import_pending.is_none();
+        let status_final = get(self.status).contains("已导入插件")
+            && get(self.status).contains("默认已停用");
+        let pkg_disabled = self.registry.packages.iter()
+            .any(|p| p.id == "example.smoke-away" && !p.enabled);
+        let toggle_kept = self.registry.packages.iter()
+            .any(|p| p.id == plugins::SHORTCUTS && !p.enabled);
+        let selected = matches!(self.items.get(self.selected_row() as usize),
+            Some((_, Action::PluginToggle(id))) if id == "example.smoke-away");
+        let clean = !root.join(plugin_import::STAGING_DIR_NAME).exists()
             && !root.join("plugins/smoke-away-pkg/NEVER_RUN.txt").exists();
+        Self::record_smoke(format_args!(
+            "plugin import away ok: direct={away_entered_direct} started={away_started} toggled={toggle_during_busy} esc_home={esc_home} esc_focus={esc_focus} query_ready={query_ready} done={away_done} still_home={still_home} focus_kept={focus_kept} query_kept={query_kept} status_kept={status_kept} pending_set={pending_set} not_in_launcher={not_in_launcher} not_in_panel={not_in_panel} reentered={reentered} pending_cleared={pending_cleared} status_final={status_final} pkg_disabled={pkg_disabled} toggle_kept={toggle_kept} selected={selected} clean={clean}"
+        ));
+        let away_reenter_ok = away_entered_direct && away_started && toggle_during_busy
+            && esc_home && esc_focus && query_ready && away_done && still_home && focus_kept
+            && query_kept && status_kept && pending_set && not_in_launcher && not_in_panel
+            && reentered && pending_cleared && status_final && pkg_disabled && toggle_kept
+            && selected && clean;
         let _ = std::fs::remove_dir_all(root.join("plugins/smoke-away-pkg"));
         let _ = std::fs::remove_file(root.join("plugins-enabled.json"));
         self.rescan_plugins();
 
         // 6b. Failure while user left View::Plugins: Home stays untouched, error shown on re-enter.
+        let fail_entered_direct = self.view == View::Plugins && get(self.nav[0]) == "‹ 返回搜索";
         let gate_fail = PluginImportTestGate::new();
         self.plugin_import_test_gate = Some(Arc::clone(&gate_fail));
         self.plugin_import_fixture = Some(Some(empty_src));
@@ -11397,20 +11427,39 @@ impl App {
         send(self.plugin_import_button, BM_CLICK, 0, 0);
         wake(self);
         let fail_away_started = self.plugin_import_job.is_some() && gate_fail.wait_entered(2000);
-        press_key(self, self.plugin_import_button, VK_ESCAPE);
-        let fail_left_home = self.view == View::Home && unsafe { GetFocus() == self.search };
+        let fail_esc_target = unsafe { GetFocus() };
+        press_key(self, fail_esc_target, VK_ESCAPE);
+        let fail_esc_home = self.view == View::Home;
+        let fail_esc_focus = unsafe { GetFocus() == self.search };
+        wake(self);
         self.status("主页错误隔离");
         gate_fail.release();
         let fail_away_done = self.wait_plugin_import_done(4000);
-        let fail_home_untouched = fail_away_started
-            && fail_left_home
-            && fail_away_done
-            && self.view == View::Home
-            && unsafe { GetFocus() == self.search }
-            && get(self.status) == "主页错误隔离";
+        let fail_still_home = self.view == View::Home;
+        let fail_focus_kept = unsafe { GetFocus() == self.search };
+        let fail_status_kept = get(self.status) == "主页错误隔离";
+        let fail_pending_set = self.plugin_import_pending.is_some();
         self.status("");
-        self.switch(View::Plugins);
-        let away_fail_ok = fail_home_untouched && get(self.status).contains("plugin.json");
+        send(self.h, WM_COMMAND, NAV_PLUGINS as usize, 0);
+        wake(self);
+        let fail_reentered = self.view == View::Plugins;
+        let fail_pending_cleared = self.plugin_import_pending.is_none();
+        let fail_err_shown = get(self.status).contains("plugin.json");
+        Self::record_smoke(format_args!(
+            "plugin import away fail: direct={fail_entered_direct} started={fail_away_started} esc_home={fail_esc_home} esc_focus={fail_esc_focus} done={fail_away_done} still_home={fail_still_home} focus_kept={fail_focus_kept} status_kept={fail_status_kept} pending_set={fail_pending_set} reentered={fail_reentered} pending_cleared={fail_pending_cleared} err_shown={fail_err_shown}"
+        ));
+        let away_fail_ok = fail_entered_direct && fail_away_started && fail_esc_home
+            && fail_esc_focus && fail_away_done && fail_still_home && fail_focus_kept
+            && fail_status_kept && fail_pending_set && fail_reentered && fail_pending_cleared
+            && fail_err_shown;
+
+        // Restore Settings-origin return context for trailing `exercise_plugin_management` checks.
+        self.plugins_return_to_settings = saved_return_to_settings;
+        self.settings_home_layout = saved_home_layout;
+        self.launcher_draft = saved_launcher_draft;
+        set(self.search, &saved_search);
+        wake(self);
+        self.render();
 
         // Clean up step 2 install while keeping `incoming` so the comparable timing check reuses `valid_src` and `manifest`.
         let _ = std::fs::remove_dir_all(&installed_dir);
