@@ -3116,6 +3116,7 @@ impl App {
 
     fn rebuild_with_selection(&mut self, selection: RebuildSelection<'_>) {
         let mut rows: Vec<(i32, Item)> = vec![];
+        let mut visible_query = String::new();
         let home_object = self.view == View::Home && self.launcher_object.kind() != InputKind::None;
         let mut filtered_out = false;
         let mut rank_by_use = false;
@@ -3145,6 +3146,7 @@ impl App {
             } else {
                 (input.trim(), false)
             };
+            if launcher { visible_query.push_str(query); }
             let surface = if launcher {
                 Surface::Launcher
             } else {
@@ -3289,6 +3291,7 @@ impl App {
         self.items = next;
         if same_labels {
             if self.view == View::Home {
+                self.update_home_title_marks(&visible_query);
                 self.refresh_inline_preview();
                 self.request_visible_icons();
             }
@@ -3298,9 +3301,11 @@ impl App {
             self.status("原选中项已不在结果中，请重新选择。");
         }
         if self.view == View::Home {
+            self.results.clear_title_marks();
             self.results.reset_with_reveal(
                 self.items.iter().map(|(label, _)| label.as_str()), selected, anchor.is_none(),
             );
+            self.update_home_title_marks(&visible_query);
             let had_preview = self.preview_shown;
             self.refresh_inline_preview();
             // Visibility changes already lay out the controls. If the preview
@@ -3327,6 +3332,20 @@ impl App {
             windows_sys::Win32::Graphics::Gdi::InvalidateRect(self.list, null(), 1);
         }
     }
+    fn update_home_title_marks(&self, query: &str) {
+        let titles = self.items.iter().map(|(label, action)| {
+            let title = match action {
+                Action::Registered(hit) => hit.title.as_str(),
+                Action::App(path) if self.app_history.launcher.contains(path) =>
+                    label.strip_prefix("★  ").unwrap_or(label),
+                Action::App(_) => label,
+                _ => "",
+            };
+            (label.as_str(), title)
+        });
+        self.results.update_title_marks(titles, query);
+    }
+
     fn object_label(input: &HostInput) -> String {
         if let Some(image) = input.as_image() {
             format!("图片 · {} × {}", image.width(), image.height())
@@ -8435,7 +8454,49 @@ impl App {
             // Continue from the live Settings commit with the same draft and native results.
             let combined = passed && report_phase(self, ResultLayout::List, "before_object_paste")
                 && self.exercise_native_launcher_object_paste();
-            Some(combined && self.result_reflow_opens.as_ref()?.is_empty())
+            if !combined { return Some(false); }
+            use windows_sys::Win32::UI::Controls::{LVITEMW, LVM_GETITEMTEXTW};
+            let mut hit_paint = true;
+            self.apps = vec![
+                IndexedApp { label: "Visual Studio Code".into(),
+                    search: SearchKey::new("Visual Studio Code"), path: PathBuf::from(r"C:\Fixture\hit-vsc.lnk") },
+                IndexedApp { label: "记事本".into(),
+                    search: SearchKey::new("HiddenFixtureAlias"), path: PathBuf::from(r"C:\Fixture\hit-alias.lnk") },
+            ];
+            for (layout, theme) in [(ResultLayout::List, ThemeChoice::Light),
+                                    (ResultLayout::Grouped, ThemeChoice::Dark)] {
+                self.settings.result_layout = layout;
+                self.settings.ui_theme = theme;
+                self.refresh_theme();
+                resize(self, 980 * dpi / 96);
+                self.focus();
+                set(self.search, "vsc");
+                pump(self);
+                let full_native_label = {
+                    let mut label = [0u16; 64];
+                    let mut item = LVITEMW { iSubItem: 0, pszText: label.as_mut_ptr(),
+                        cchTextMax: label.len() as i32, ..unsafe { std::mem::zeroed() } };
+                    let len = send(self.results.hwnd(), LVM_GETITEMTEXTW, 0, &mut item as *mut LVITEMW as isize);
+                    label[..len.max(0) as usize].iter().copied().eq("Visual Studio Code".encode_utf16())
+                };
+                let native_focus = self.results.mode() == layout && self.selected_row() == 0
+                    && unsafe { GetFocus() == self.search };
+                let visible_spans = self.results.smoke_painted_marks();
+                set(self.search, "studio");
+                pump(self);
+                let same_row_repaint = self.items.len() == 1 && self.items[0].0 == "Visual Studio Code"
+                    && self.results.smoke_painted_marks() == 1;
+                set(self.search, "HiddenFixtureAlias");
+                pump(self);
+                let alias_plain = self.items.len() == 1 && self.items[0].0 == "记事本"
+                    && self.results.smoke_painted_marks() == 0;
+                Self::record_smoke(format_args!(
+                    "result title marks: layout={layout:?} theme={theme:?} visible_spans={visible_spans} native_focus={native_focus} full_native_label={full_native_label} same_row_repaint={same_row_repaint} alias_plain={alias_plain}"
+                ));
+                hit_paint &= visible_spans == 3 && native_focus && full_native_label
+                    && same_row_repaint && alias_plain;
+            }
+            Some(hit_paint && self.result_reflow_opens.as_ref()?.is_empty())
         })();
         self.result_reflow_opens = None;
         self.settings_panel = None;

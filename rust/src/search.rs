@@ -143,7 +143,7 @@ fn normalize_umlaut(input: &str) -> String {
 
 // Split both spaces and customary Pascal/camel-case bounds, without splitting an
 // uppercase run such as OBS. This need not recognize every marketing abbreviation.
-fn english_aliases(name: &str) -> (String, String) {
+fn english_words(name: &str) -> Vec<&str> {
     let raw = name.as_bytes();
     let mut words = Vec::new();
     let mut i = 0;
@@ -167,6 +167,11 @@ fn english_aliases(name: &str) -> (String, String) {
         }
         words.push(&name[start..i]);
     }
+    words
+}
+
+fn english_aliases(name: &str) -> (String, String) {
+    let words = english_words(name);
     if words.len() < 2 {
         return (String::new(), String::new());
     }
@@ -177,6 +182,75 @@ fn english_aliases(name: &str) -> (String, String) {
     let last = words.last().expect("at least two words").to_ascii_lowercase();
     let short = format!("{}{last}", &acronym[..acronym.len() - 1]);
     (acronym, short)
+}
+
+// Only use the single-line GDI advances for bounded, left-to-right labels.
+pub(crate) fn title_markable(title: &str) -> bool {
+    title.len() <= 768 && !title.chars().any(|c|
+        c.is_control() || matches!(c, '\u{0590}'..='\u{08ff}' | '\u{200e}'..='\u{200f}' |
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{fb1d}'..='\u{fefc}' |
+            '\u{10800}'..='\u{10fff}' | '\u{1e800}'..='\u{1eeff}'))
+}
+
+// Decoration only. Work on the visible title, independently of eligibility.
+pub(crate) fn title_hits(title: &str, input: &str) -> Vec<std::ops::Range<usize>> {
+    let input = input.trim();
+    if input.is_empty() || input.len() > 192 || !title_markable(title) {
+        return Vec::new();
+    }
+    let mut scalars = Vec::new();
+    let mut offset = 0;
+    for c in title.chars() {
+        let end = offset + c.len_utf16();
+        scalars.extend(c.to_lowercase().map(|ch| (ch, offset, end)));
+        offset = end;
+    }
+    let needle: Vec<_> = input.chars().flat_map(char::to_lowercase).collect();
+    if let Some(i) = scalars.windows(needle.len()).position(|w|
+        w.iter().map(|&(ch, _, _)| ch).eq(needle.iter().copied()))
+    {
+        return vec![scalars[i].1..scalars[i + needle.len() - 1].2];
+    }
+    if !input.bytes().all(|b| b.is_ascii_alphanumeric()) { return Vec::new(); }
+    let compact: Vec<_> = scalars.iter().copied().filter(|&(ch, _, _)| ch.is_alphanumeric()).collect();
+    if let Some(found) = compact.windows(needle.len()).find(|w|
+        w.iter().map(|&(ch, _, _)| ch).eq(needle.iter().copied()))
+    {
+        let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+        for &(_, start, end) in found {
+            if let Some(last) = runs.last_mut().filter(|last| last.end >= start) {
+                last.end = end;
+            } else {
+                runs.push(start..end);
+            }
+        }
+        return runs;
+    }
+    let words = english_words(title);
+    if words.len() < 2 || !words.iter().map(|word| word.as_bytes()[0].to_ascii_lowercase() as char)
+        .take(needle.len()).eq(needle.iter().copied())
+    {
+        return Vec::new();
+    }
+    words.into_iter().take(needle.len()).map(|word| {
+        let at = word.as_ptr() as usize - title.as_ptr() as usize;
+        let start = title[..at].encode_utf16().count();
+        start..start + 1
+    }).collect()
+}
+
+#[test]
+fn title_hit_offsets_cover_only_visible_evidence() {
+    assert_eq!(title_hits("Visual Studio Code", "VSC"), [0..1, 7..8, 14..15]);
+    assert_eq!(title_hits("用 VS Code 打开", "vsc"), [2..4, 5..6]);
+    assert_eq!(title_hits("🦊中文 Test", "中文"), [2..4]);
+    assert_eq!(title_hits("🦊中文 Test", "🦊"), [0..2]);
+    assert_eq!(title_hits("VisualStudioCode", "vsc"), [0..1, 6..7, 12..13]);
+    assert!(title_hits("记事本", "jsb").is_empty());
+    assert!(title_hits("Visual Studio Code", "vscode.com").is_empty());
+    assert!(title_hits("abc العربية", "abc").is_empty());
+    assert!(title_hits("abc", " ").is_empty());
+    assert!(title_hits(&"x".repeat(769), "x").is_empty());
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

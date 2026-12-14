@@ -128,8 +128,8 @@ mod native {
         grouped_size, icon_priority, page_row, page_tile, report_width, result_px, tile_neighbor,
         GroupedSize, ResultLayout, TileDirection, TileRect,
     };
-    use crate::{launcher_theme, native::wide};
-    use std::{cell::Cell, ptr::{null, null_mut}};
+    use crate::{launcher_theme, native::wide, search::{title_hits, title_markable}};
+    use std::{cell::{Cell, RefCell}, ops::Range, ptr::{null, null_mut}};
     use windows_sys::Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE},
         Graphics::Gdi::*,
@@ -139,6 +139,110 @@ mod native {
             WindowsAndMessaging::*,
         },
     };
+
+    struct MarkedTitle {
+        text: Vec<u16>,
+        spans: Vec<Range<usize>>,
+        // Width, font and DPI are enough for the single-line LTR geometry.
+        line: RefCell<Option<((i32, usize, u32), Option<MarkedLine>)>>,
+    }
+
+    struct MarkedLine {
+        text: Vec<u16>,
+        width: i32,
+        height: i32,
+        marks: Vec<(i32, i32)>,
+    }
+
+    thread_local! {
+        static TITLE_MARKS: RefCell<Option<(HWND, Vec<Option<MarkedTitle>>)>> = const { RefCell::new(None) };
+        static MARK_SMOKE: Cell<Option<(HWND, usize)>> = const { Cell::new(None) };
+    }
+
+    impl MarkedTitle {
+        fn new(label: &str, title: &str, query: &str) -> Option<Self> {
+            let prefix = label.strip_suffix(title)?;
+            let mut spans = title_hits(title, query);
+            if spans.is_empty() || spans.len() > 12 || !title_markable(label) { return None; }
+            let offset = prefix.encode_utf16().count();
+            for span in &mut spans {
+                span.start += offset;
+                span.end += offset;
+            }
+            Some(Self { text: label.encode_utf16().collect(), spans, line: RefCell::new(None) })
+        }
+
+        unsafe fn measure(&self, dc: HDC, available: i32) -> Option<MarkedLine> {
+            if available <= 0 { return None; }
+            let mut advances = [0; 768];
+            let mut fit = 0;
+            let mut extent = SIZE::default();
+            if GetTextExtentExPointW(dc, self.text.as_ptr(), self.text.len() as i32, available,
+                &mut fit, advances.as_mut_ptr(), &mut extent) == 0
+            {
+                return None;
+            }
+            let mut prefix = self.text.len();
+            let mut dots = 0;
+            if extent.cx > available {
+                let mut ellipsis = SIZE::default();
+                if GetTextExtentPoint32W(dc, [b'.' as u16; 3].as_ptr(), 3, &mut ellipsis) == 0
+                    || ellipsis.cx > available
+                {
+                    return None;
+                }
+                dots = ellipsis.cx;
+                prefix = advances[..(fit as usize).min(prefix)]
+                    .partition_point(|&x| x <= available - dots);
+                if self.text.get(prefix).is_some_and(|u| (0xdc00..=0xdfff).contains(u)) {
+                    prefix = prefix.saturating_sub(1);
+                }
+            }
+            let x = |end: usize| end.checked_sub(1).map_or(0, |i| advances[i]);
+            let mut display = self.text[..prefix].to_vec();
+            if dots != 0 { display.extend([b'.' as u16; 3]); }
+            let marks = self.spans.iter().filter_map(|span| {
+                let end = span.end.min(prefix);
+                (span.start < end).then(|| (x(span.start), x(end)))
+            }).collect();
+            Some(MarkedLine { text: display, width: x(prefix) + dots, height: extent.cy, marks })
+        }
+
+        unsafe fn draw(&self, hwnd: HWND, dc: HDC, rect: RECT, dpi: u32, font: usize,
+                       centered: bool, accent: u32) -> bool {
+            let width = rect.right - rect.left;
+            let key = (width, font, dpi);
+            let mut cache = self.line.borrow_mut();
+            if cache.as_ref().is_none_or(|(old, _)| *old != key) {
+                *cache = Some((key, self.measure(dc, width)));
+            }
+            let Some((_, Some(line))) = cache.as_ref() else { return false; };
+            // Draw the entire run at once so selecting match spans cannot
+            // change text shaping, kerning, or the accessible item name.
+            let left = rect.left + if centered { (width - line.width).max(0) / 2 } else { 0 };
+            let mut text_rect = RECT { left, ..rect };
+            DrawTextW(dc, line.text.as_ptr(), line.text.len() as i32, &mut text_rect,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            let y = (rect.top + (rect.bottom - rect.top + line.height) / 2)
+                .min(rect.bottom - 1);
+            let probe = MARK_SMOKE.with(Cell::get).filter(|(owner, _)| *owner == hwnd);
+            let mut count = 0;
+            for &(from, to) in &line.marks {
+                let mark = RECT { left: left + from, right: (left + to).min(rect.right),
+                                  top: y - 1, bottom: y + 1 };
+                if y > rect.top && mark.left < mark.right {
+                    launcher_theme::fill(dc, &mark, accent);
+                    if probe.is_some() && GetPixel(dc, mark.left + (mark.right - mark.left) / 2, y) == accent {
+                        count += 1;
+                    }
+                }
+            }
+            if let Some((owner, last)) = probe {
+                MARK_SMOKE.with(|state| state.set(Some((owner, last.max(count)))));
+            }
+            true
+        }
+    }
 
     #[derive(Clone, Copy)]
     struct IconSlot {
@@ -305,7 +409,49 @@ mod native {
             send(self.h, LVM_SETITEMW, 0, &item as *const _ as isize) != 0
         }
 
+        pub fn update_title_marks<'a>(
+            &self, titles: impl IntoIterator<Item = (&'a str, &'a str)>, query: &str,
+        ) {
+            let mut next = Vec::new();
+            if !query.trim().is_empty() {
+                next.extend(titles.into_iter().map(|(label, title)| MarkedTitle::new(label, title, query)));
+                if next.len() != self.count || next.iter().all(Option::is_none) { next.clear(); }
+            }
+            let changed = TITLE_MARKS.with(|state| {
+                let mut state = state.borrow_mut();
+                if next.is_empty() {
+                    if state.as_ref().is_some_and(|(owner, _)| *owner == self.h) {
+                        *state = None;
+                        return true;
+                    }
+                    return false;
+                }
+                if state.as_ref().is_some_and(|(owner, old)| *owner == self.h
+                    && old.len() == next.len()
+                    && old.iter().zip(&next).all(|(x, y)| x.as_ref().map(|m| (&m.text, &m.spans))
+                        == y.as_ref().map(|m| (&m.text, &m.spans))))
+                {
+                    return false;
+                }
+                *state = Some((self.h, next));
+                true
+            });
+            if changed { unsafe { InvalidateRect(self.h, null(), 0); } }
+        }
+
+        pub fn clear_title_marks(&self) {
+            self.update_title_marks(std::iter::empty(), "");
+        }
+
+        pub fn smoke_painted_marks(&self) -> usize {
+            MARK_SMOKE.with(|probe| probe.set(Some((self.h, 0))));
+            // This measures the paint path, not scroll responsiveness.
+            unsafe { RedrawWindow(self.h, null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW); }
+            MARK_SMOKE.with(|probe| probe.take().map_or(0, |(_, count)| count))
+        }
+
         pub fn reset<'a>(&mut self, labels: impl IntoIterator<Item = &'a str>, selected: Option<usize>) {
+            self.clear_title_marks();
             self.reset_with_reveal(labels, selected, true);
         }
 
@@ -337,6 +483,11 @@ mod native {
                     self.copied_icons.push(Cell::new(None));
                 }
             }
+            // Reflow reinserts the same rows. If native insertion was partial,
+            // discard row-indexed paint data instead of using another title's spans.
+            let lost_rows = TITLE_MARKS.with(|state| state.borrow().as_ref()
+                .is_some_and(|(owner, titles)| *owner == self.h && titles.len() != self.count));
+            if lost_rows { self.clear_title_marks(); }
             if let Some(index) = selected.filter(|&index| index < self.count) {
                 self.select(index, reveal);
             } else {
@@ -676,17 +827,32 @@ mod native {
         let palette = launcher_theme::palette();
         match item.dwDrawStage {
             CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW as LRESULT,
-            CDDS_ITEMPREPAINT if send(hwnd, LVM_GETVIEW, 0, 0) == LV_VIEW_TILE as isize => {
-                if item_bounds(hwnd, row).is_some_and(|rect| {
-                    draw_grouped_item(hwnd, row, item.hdc, rect, palette, selected(hwnd, row))
-                }) {
+            CDDS_ITEMPREPAINT => {
+                let view = send(hwnd, LVM_GETVIEW, 0, 0);
+                let drawn = TITLE_MARKS.with(|state| {
+                    let state = state.borrow();
+                    let marks = state.as_ref().filter(|(owner, _)| *owner == hwnd)
+                        .and_then(|(_, titles)| titles.get(row)).and_then(Option::as_ref);
+                    if view == LV_VIEW_TILE as isize {
+                        item_bounds(hwnd, row).is_some_and(|rect| {
+                            draw_grouped_item(hwnd, row, item.hdc, rect, palette, selected(hwnd, row), marks)
+                        })
+                    } else if view == LV_VIEW_DETAILS as isize {
+                        palette.zip(marks).is_some_and(|(p, marks)| {
+                            draw_marked_report(hwnd, row, item.hdc, p, selected(hwnd, row),
+                                item.uItemState & CDIS_HOT != 0, marks)
+                        })
+                    } else {
+                        false
+                    }
+                });
+                if drawn {
                     CDRF_SKIPDEFAULT as LRESULT
+                } else if view != LV_VIEW_TILE as isize && palette.is_some() && selected(hwnd, row) {
+                    CDRF_NOTIFYPOSTPAINT as LRESULT
                 } else {
                     CDRF_DODEFAULT as LRESULT
                 }
-            }
-            CDDS_ITEMPREPAINT if palette.is_some() && selected(hwnd, row) => {
-                CDRF_NOTIFYPOSTPAINT as LRESULT
             }
             CDDS_ITEMPOSTPAINT => {
                 if let Some((p, rect)) = palette.zip(item_bounds(hwnd, row)) {
@@ -710,6 +876,65 @@ mod native {
         }
     }
 
+    unsafe fn draw_item_icon(hwnd: HWND, row: usize, dc: HDC, list: u32, rect: RECT,
+                             top: Option<i32>) -> i32 {
+        let images = send(hwnd, LVM_GETIMAGELIST, list as usize, 0) as HIMAGELIST;
+        let mut item = LVITEMW { mask: LVIF_IMAGE, iItem: row as i32, ..std::mem::zeroed() };
+        let (mut width, mut height) = (0, 0);
+        if images != 0 && ImageList_GetIconSize(images, &mut width, &mut height) != 0
+            && send(hwnd, LVM_GETITEMW, 0, &mut item as *mut LVITEMW as LPARAM) != 0 && item.iImage >= 0
+        {
+            let x = rect.left + (rect.right - rect.left - width) / 2;
+            let y = top.unwrap_or(rect.top + (rect.bottom - rect.top - height) / 2);
+            ImageList_Draw(images, item.iImage, dc, x, y, ILD_TRANSPARENT);
+        }
+        height
+    }
+
+    unsafe fn draw_marked_report(hwnd: HWND, row: usize, dc: HDC, p: launcher_theme::Palette,
+                                 selected: bool, hot: bool, marks: &MarkedTitle) -> bool {
+        let Some(rect) = item_bounds(hwnd, row) else { return false; };
+        let mut label = RECT { left: LVIR_LABEL as i32, ..RECT::default() };
+        let mut icon = RECT { left: LVIR_ICON as i32, ..RECT::default() };
+        if send(hwnd, LVM_GETITEMRECT, row, &mut label as *mut RECT as isize) == 0
+            || send(hwnd, LVM_GETITEMRECT, row, &mut icon as *mut RECT as isize) == 0
+        {
+            return false;
+        }
+        let dpi = GetDpiForWindow(hwnd);
+        let px = |n| result_px(n, dpi);
+        label.left += px(2);
+        label.right = label.right.min(rect.right) - px(2);
+        if label.left >= label.right || label.top >= label.bottom { return false; }
+        let saved = SaveDC(dc);
+        if saved == 0 { return false; }
+        if IntersectClipRect(dc, rect.left, rect.top, rect.right, rect.bottom) == 0 {
+            RestoreDC(dc, saved);
+            return false;
+        }
+        launcher_theme::fill(dc, &rect, if selected { p.selection } else if hot { p.surface } else { p.background });
+        draw_item_icon(hwnd, row, dc, LVSIL_SMALL, icon, None);
+        let font = send(hwnd, WM_GETFONT, 0, 0);
+        if font != 0 { SelectObject(dc, font as _); }
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, p.text);
+        let drawn = marks.draw(hwnd, dc, label, dpi, font as usize, false, p.accent);
+        if drawn && selected {
+            let mid = (rect.top + rect.bottom) / 2;
+            launcher_theme::fill(dc, &RECT {
+                left: rect.left, right: rect.left + px(2),
+                top: mid - px(8), bottom: mid + px(8),
+            }, p.accent);
+            if windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() == hwnd {
+                let mut focus = rect;
+                InflateRect(&mut focus, -1, -1);
+                DrawFocusRect(dc, &focus);
+            }
+        }
+        RestoreDC(dc, saved);
+        drawn
+    }
+
     // Common Controls owns each tile's bounds, selection, hit testing and scroll.
     // Draw only the visible cell, with its icon above an ellipsized native label.
     unsafe fn draw_grouped_item(
@@ -719,6 +944,7 @@ mod native {
         rect: RECT,
         palette: Option<launcher_theme::Palette>,
         selected: bool,
+        marks: Option<&MarkedTitle>,
     ) -> bool {
         let dpi = GetDpiForWindow(hwnd);
         let px = |n| result_px(n, dpi);
@@ -761,31 +987,7 @@ mod native {
             SetDCBrushColor(dc, outline);
             FrameRect(dc, &card, GetStockObject(DC_BRUSH) as HBRUSH);
         }
-        let images = send(hwnd, LVM_GETIMAGELIST, LVSIL_NORMAL as usize, 0) as HIMAGELIST;
-        let mut icon = LVITEMW {
-            mask: LVIF_IMAGE,
-            iItem: row as i32,
-            ..std::mem::zeroed()
-        };
-        let mut icon_width = 0;
-        let mut icon_height = 0;
-        if images != 0
-            && ImageList_GetIconSize(images, &mut icon_width, &mut icon_height) != 0
-            && send(hwnd, LVM_GETITEMW, 0, &mut icon as *mut LVITEMW as LPARAM) != 0
-            && icon.iImage >= 0
-        {
-            let x = rect.left + (rect.right - rect.left - icon_width) / 2;
-            ImageList_Draw(
-                images,
-                icon.iImage,
-                dc,
-                x,
-                rect.top + px(12),
-                ILD_TRANSPARENT,
-            );
-        }
-        let mut label = [0u16; 1024];
-        let length = item_text(hwnd, row, &mut label);
+        let icon_height = draw_item_icon(hwnd, row, dc, LVSIL_NORMAL, rect, Some(rect.top + px(12)));
         let font = send(hwnd, WM_GETFONT, 0, 0);
         if font != 0 {
             SelectObject(dc, font as _);
@@ -798,14 +1000,17 @@ mod native {
             top: rect.top + px(12) + icon_height + px(5),
             bottom: card.bottom - px(4),
         };
-        if length > 0 && text.right > text.left && text.bottom > text.top {
-            DrawTextW(
-                dc,
-                label.as_ptr(),
-                length,
-                &mut text,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
+        if text.right > text.left && text.bottom > text.top
+            && !palette.zip(marks).is_some_and(|(p, marks)| {
+                marks.draw(hwnd, dc, text, dpi, font as usize, true, p.accent)
+            })
+        {
+            let mut label = [0u16; 1024];
+            let length = item_text(hwnd, row, &mut label);
+            if length > 0 {
+                DrawTextW(dc, label.as_ptr(), length, &mut text,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            }
         }
         if selected && windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() == hwnd {
             InflateRect(&mut card, -1, -1);
@@ -817,6 +1022,7 @@ mod native {
 
     impl Drop for Results {
         fn drop(&mut self) {
+            self.clear_title_marks();
             if self.images != 0 {
                 unsafe { ImageList_Destroy(self.images); }
             }
