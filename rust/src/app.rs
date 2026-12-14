@@ -11548,17 +11548,189 @@ impl App {
             fmt_ms(&s_kick), fmt_ms(&s_bg), fmt_ms(&s_fin), fmt_ms(&l_kick), fmt_ms(&l_bg), fmt_ms(&l_fin)
         ));
 
+        let normal_external_base = self
+            .registry
+            .packages
+            .iter()
+            .filter(|p| p.root.is_some())
+            .count();
+
+        // 8. Loaded-registry comparison: 64 pre-installed disabled synthetic v1 packages vs normal load
+        // for the same near-limit import, observing `ui_finish_ms` and scanned package count without timing gates.
+        const LOAD_INSTALLED: usize = 64;
+        const LOAD_SAMPLES: usize = 2;
+        let load_script = "Set-Content 'NEVER_RUN_LOAD.txt' 'bad'\n";
+        let mut load_dirs = Vec::with_capacity(LOAD_INSTALLED);
+        for idx in 0..LOAD_INSTALLED {
+            let folder = format!("smoke-load-{idx:02}");
+            let dir = root.join("plugins").join(&folder);
+            std::fs::create_dir_all(&dir).ok()?;
+            let load_manifest = format!(
+                r#"{{
+  "ApiVersion": 1,
+  "Id": "example.smoke-load-{idx:02}",
+  "Name": "负载测试包 {idx:02}",
+  "Version": "1.0.0",
+  "Description": "Synthetic disabled load package.",
+  "Actions": [
+    {{
+      "Id": "noop",
+      "Title": "负载动作 {idx:02}",
+      "Surfaces": ["Launcher"],
+      "Match": [{{"Kind": "Keyword", "Value": "loadpkg{idx:02}"}}],
+      "Run": {{"Kind": "Process", "Path": "tool.ps1"}}
+    }}
+  ]
+}}"#
+            );
+            std::fs::write(dir.join("plugin.json"), load_manifest).ok()?;
+            std::fs::write(dir.join("tool.ps1"), load_script).ok()?;
+            load_dirs.push(dir);
+        }
+        self.rescan_plugins();
+        let pre_load_external = self
+            .registry
+            .packages
+            .iter()
+            .filter(|p| p.root.is_some())
+            .count();
+        let pre_load_ok = self.registry.errors.is_empty()
+            && pre_load_external == normal_external_base + LOAD_INSTALLED
+            && self
+                .registry
+                .packages
+                .iter()
+                .filter(|p| p.id.starts_with("example.smoke-load-") && !p.enabled)
+                .count()
+                == LOAD_INSTALLED
+            && !root.join("plugins-enabled.json").exists();
+
+        let (mut load_kick, mut load_bg, mut load_fin) = (
+            Vec::with_capacity(LOAD_SAMPLES),
+            Vec::with_capacity(LOAD_SAMPLES),
+            Vec::with_capacity(LOAD_SAMPLES),
+        );
+        let mut load_samples_ok = pre_load_ok;
+        let load_target_dir = root.join("plugins/smoke-large-pkg");
+        for sample in 1..=LOAD_SAMPLES {
+            let _ = std::fs::remove_dir_all(&load_target_dir);
+            unsafe { SetFocus(self.plugin_import_button); }
+            self.plugin_import_fixture = Some(Some(large_src.clone()));
+            let started = std::time::Instant::now();
+            send(self.plugin_import_button, BM_CLICK, 0, 0);
+            wake(self);
+            let kick_us = started.elapsed().as_micros() as u64;
+            let done = self.wait_plugin_import_done(10_000);
+            let wall_us = started.elapsed().as_micros() as u64;
+            let timings = self.plugin_import_last_bench.take();
+            let (bg_us, fin_us) = timings.unwrap_or((0, 0));
+            let scanned_total = self.registry.packages.len();
+            let scanned_external = self
+                .registry
+                .packages
+                .iter()
+                .filter(|p| p.root.is_some())
+                .count();
+            let all_disabled = self
+                .registry
+                .packages
+                .iter()
+                .filter(|p| p.id.starts_with("example.smoke-load-") && !p.enabled)
+                .count()
+                == LOAD_INSTALLED
+                && self
+                    .registry
+                    .packages
+                    .iter()
+                    .any(|p| p.id == "example.smoke-import" && !p.enabled)
+                && self
+                    .registry
+                    .query_input(Surface::Launcher, &url, false)
+                    .iter()
+                    .all(|h| h.plugin != "example.smoke-import" && !h.plugin.starts_with("example.smoke-load-"))
+                && self
+                    .registry
+                    .query_pick(&url, &[])
+                    .iter()
+                    .all(|h| h.plugin != "example.smoke-import" && !h.plugin.starts_with("example.smoke-load-"));
+            let no_load_exec = self.next == before_jobs
+                && self.busy.is_none()
+                && !load_target_dir.join("NEVER_RUN.txt").exists()
+                && !large_src.join("NEVER_RUN.txt").exists()
+                && load_dirs.iter().all(|dir| !dir.join("NEVER_RUN_LOAD.txt").exists());
+            let sample_ok = done
+                && timings.is_some()
+                && self.registry.errors.is_empty()
+                && scanned_external == pre_load_external + 1
+                && load_target_dir.join("plugin.json").is_file()
+                && load_target_dir.join("bin/tool.ps1").is_file()
+                && load_target_dir.join("assets/p000.bin").is_file()
+                && load_target_dir.join("assets/p253.bin").is_file()
+                && !root.join(plugin_import::STAGING_DIR_NAME).exists()
+                && !root.join("plugins-enabled.json").exists()
+                && all_disabled
+                && no_load_exec
+                && matches!(
+                    self.items.get(self.selected_row() as usize),
+                    Some((_, Action::PluginToggle(id))) if id == "example.smoke-import"
+                )
+                && self.view == View::Plugins
+                && (!saved_return_to_settings || get(self.nav[0]) == "‹ 返回设置")
+                && unsafe { GetFocus() == self.plugin_import_button }
+                && !self.plugin_import_open;
+            load_samples_ok &= sample_ok;
+            load_kick.push(kick_us);
+            load_bg.push(bg_us);
+            load_fin.push(fin_us);
+            Self::record_smoke(format_args!(
+                "plugin import load bench: load=64_pkgs sample={sample}/{LOAD_SAMPLES} scanned_total={scanned_total} scanned_external={scanned_external} files={BENCH_LARGE_FILES} bytes={BENCH_LARGE_BYTES} picker_mode=fixture ui_kick_ms={:.1} bg_import_ms={:.1} ui_finish_ms={:.1} total_wall_ms={:.1} ok={sample_ok}",
+                kick_us as f64 / 1000.0,
+                bg_us as f64 / 1000.0,
+                fin_us as f64 / 1000.0,
+                wall_us as f64 / 1000.0
+            ));
+            let _ = std::fs::remove_dir_all(&load_target_dir);
+            self.rescan_plugins();
+        }
+        for dir in &load_dirs {
+            let _ = std::fs::remove_dir_all(dir);
+        }
         let _ = std::fs::remove_dir_all(&incoming);
         self.plugin_import_pending = None;
         self.rescan_plugins();
+        let load_cleanup_ok = self.registry.errors.is_empty()
+            && self
+                .registry
+                .packages
+                .iter()
+                .filter(|p| p.root.is_some())
+                .count()
+                == normal_external_base
+            && self
+                .registry
+                .packages
+                .iter()
+                .all(|p| !p.id.starts_with("example.smoke-load-") && p.id != "example.smoke-import")
+            && !root.join(plugin_import::STAGING_DIR_NAME).exists()
+            && !root.join("plugins-enabled.json").exists();
+        let load_bench_ok = load_samples_ok && load_cleanup_ok;
+        Self::record_smoke(format_args!(
+            "plugin import load bench summary: normal_ext={} normal_near_limit_ui_finish_ms={} loaded_ext={} loaded_ui_kick_ms={} loaded_bg_import_ms={} loaded_ui_finish_ms={} pre_load={pre_load_ok} cleanup={load_cleanup_ok} ok={load_bench_ok}",
+            normal_external_base + 1,
+            fmt_ms(&l_fin),
+            pre_load_external + 1,
+            fmt_ms(&load_kick),
+            fmt_ms(&load_bg),
+            fmt_ms(&load_fin),
+        ));
 
         let no_exec = self.next == before_jobs && self.busy.is_none();
         Self::record_smoke(format_args!(
-            "plugin import: button={button_ready} geometry={geometry} canceled={canceled} imported_disabled={imported_ok} unique_receipt={unique_receipt} dup_folder={dup_folder_blocked} dup_id={dup_id_blocked} missing_manifest={missing_manifest_blocked} archive={archive_blocked} away_ok={away_reenter_ok} away_fail={away_fail_ok} bench={bench_ok} no_exec={no_exec}"
+            "plugin import: button={button_ready} geometry={geometry} canceled={canceled} imported_disabled={imported_ok} unique_receipt={unique_receipt} dup_folder={dup_folder_blocked} dup_id={dup_id_blocked} missing_manifest={missing_manifest_blocked} archive={archive_blocked} away_ok={away_reenter_ok} away_fail={away_fail_ok} bench={bench_ok} load_bench={load_bench_ok} no_exec={no_exec}"
         ));
         Some(button_ready && geometry && canceled && imported_ok && unique_receipt && dup_folder_blocked
             && dup_id_blocked && missing_manifest_blocked && archive_blocked && away_reenter_ok
-            && away_fail_ok && bench_ok && no_exec)
+            && away_fail_ok && bench_ok && load_bench_ok && no_exec)
     }
     fn exercise_plugin_visibility(&mut self, root: &Path) -> Option<bool> {
         const SAMPLE: &str = "example.url-inspect";
