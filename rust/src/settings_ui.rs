@@ -3486,7 +3486,7 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
     }
     ui.flag(6, old_clipboard);
     ui.flag(7, old_translation);
-    panel.park();
+    panel.park(current);
     let Ok(mut commands) = Panel::open_area(parent, current, Path::new("."), Path::new("."), SettingsArea::Shortcuts) else {
         return false;
     };
