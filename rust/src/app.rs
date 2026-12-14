@@ -2646,6 +2646,10 @@ impl App {
         }
     }
     fn focus(&self) {
+        #[cfg(test)]
+        if explorer_panel_acceptance::HIDDEN_INIT_WINDOW.get() == Some(self.h) {
+            return;
+        }
         if self.pick_grid.is_some() && (self.pick_is_passive() || unsafe { GetForegroundWindow() } != self.h) {
             return;
         }

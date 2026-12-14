@@ -543,6 +543,9 @@ public static class ExplorerPreflight {
           '^panel_copy_clipboard (formats=[0-9]+ sequence_nonzero=(true|false) owner_present=(true|false)|initialized=(true|false) sequence_nonzero=(true|false) still_empty=(true|false) owned=(true|false))$') {
         Write-Host $line
       }
+      if ($line -cmatch '^panel_copy_(init source_foreground=(true|false) source_focus=(true|false) app_visible=(true|false)|trigger source_foreground=(true|false) source_focus=(true|false) app_hidden=(true|false) source_rect=(true|false))$') {
+        Write-Host $line
+      }
       if ($line -cmatch '^capture_probe phase=(outside|selected) (focus_in_view=(true|false)|result=(files|empty|text_route|unavailable|not_explorer) exact=(true|false) stable=(true|false) stale_closed=(true|false))$') {
         Write-Host $line
       }
@@ -566,7 +569,7 @@ public static class ExplorerPreflight {
           'product capture differed from verified fixture expectation',
           'panel copy clipboard not empty', 'panel copy clipboard emptiness unverified', 'panel copy clipboard lock',
           'panel copy clipboard owner prevents initialization', 'panel copy clipboard sequence initialization failed',
-          'panel copy trigger precondition',
+          'panel copy source changed during init', 'panel copy hide test window', 'panel copy trigger precondition',
           'panel copy captured file or origin', 'panel copy action absent', 'panel copy action ambiguous',
           'panel copy native hit', 'panel copy dispatch', 'panel copy receipt timeout',
           'panel copy clipboard ownership', 'panel copy exact path or cleanup', 'panel copy dismissal')) {

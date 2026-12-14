@@ -7,6 +7,8 @@ use windows_sys::Win32::System::{
 };
 
 thread_local! {
+    // App::new lays out Home without focusing it while Explorer owns the input.
+    pub(super) static HIDDEN_INIT_WINDOW: Cell<Option<HWND>> = const { Cell::new(None) };
     // The shipping worker still checks this observed sequence under its own lock.
     pub(super) static COPY_SEQUENCE: Cell<Option<u32>> = const { Cell::new(None) };
 }
@@ -77,10 +79,23 @@ pub(crate) fn copy_file_path(source: HWND, focused: HWND, expected: &PathBuf) {
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 680, 480,
             null_mut(), null_mut(), instance, null());
         assert!(!h.is_null(), "panel copy window");
-        let Some(mut app) = App::new(h, true, null_mut()) else {
+        HIDDEN_INIT_WINDOW.set(Some(h));
+        let initialized = App::new(h, true, null_mut());
+        HIDDEN_INIT_WINDOW.set(None);
+        let Some(mut app) = initialized else {
             DestroyWindow(h);
             panic!("panel copy app");
         };
+        let source_foreground = GetForegroundWindow() == source;
+        let source_focus = native::focused_window(source) == focused;
+        let app_visible = IsWindowVisible(h) != 0;
+        println!("panel_copy_init source_foreground={source_foreground} source_focus={source_focus} app_visible={app_visible}");
+        assert!(source_foreground && source_focus, "panel copy source changed during init");
+        if app_visible {
+            assert_ne!(SetWindowPos(h, null_mut(), 0, 0, 0, 0,
+                SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER),
+                0, "panel copy hide test window");
+        }
         app.settings.clipboard_fallback = false;
         let before = {
             let _clipboard = Clipboard::open(h);
@@ -111,7 +126,12 @@ pub(crate) fn copy_file_path(source: HWND, focused: HWND, expected: &PathBuf) {
         };
 
         let mut bounds = RECT::default();
-        assert!(source_current() && IsWindowVisible(h) == 0 && GetWindowRect(source, &mut bounds) != 0,
+        let source_rect = GetWindowRect(source, &mut bounds) != 0;
+        let app_hidden = IsWindowVisible(h) == 0;
+        let source_foreground = GetForegroundWindow() == source;
+        let source_focus = native::focused_window(source) == focused;
+        println!("panel_copy_trigger source_foreground={source_foreground} source_focus={source_focus} app_hidden={app_hidden} source_rect={source_rect}");
+        assert!(source_foreground && source_focus && app_hidden && source_rect,
             "panel copy trigger precondition");
         let anchor = (((bounds.top as u32 as u64) << 32) | bounds.left as u32 as u64) as LPARAM;
         assert_ne!(PostMessageW(h, mouse::CAPTURE, source as usize, anchor), 0, "panel copy trigger");
