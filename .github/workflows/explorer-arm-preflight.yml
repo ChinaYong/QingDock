@@ -402,13 +402,17 @@ jobs:
             if ($buttons.Count -ne 1) { Stop-Probe 'add_tab_missing_or_ambiguous' }
             $button = $buttons[0]
             $invoke = $null
-            if ($button.Current.ProcessId -ne $explorerPid -or
-                $button.Current.ControlType -ne [System.Windows.Automation.ControlType]::Button -or
-                $button.Current.Name -cne 'Add new tab' -or -not $button.Current.IsEnabled -or
-                $button.Current.IsOffscreen -or -not $button.TryGetCurrentPattern(
-                  [System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
-              Stop-Probe 'add_tab_control'
-            }
+            $buttonSameProcess = $button.Current.ProcessId -eq $explorerPid
+            $buttonIsButton = $button.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button
+            $buttonEnabled = $button.Current.IsEnabled
+            $buttonVisible = -not $button.Current.IsOffscreen
+            $buttonInvokable = $button.TryGetCurrentPattern(
+              [System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)
+            Write-Host "owned_add_button same_process=$buttonSameProcess is_button=$buttonIsButton enabled=$buttonEnabled visible=$buttonVisible invokable=$buttonInvokable"
+            # Exact unique AddButton already found under the verified Explorer root.
+            # Its localized accessible name is not an identity check.
+            if (-not ($buttonSameProcess -and $buttonIsButton -and $buttonEnabled -and
+                      $buttonVisible -and $buttonInvokable)) { Stop-Probe 'add_tab_control' }
             $stage = 'invoke_owned_add_tab'
             Assert-OwnedFrame
             $invoke.Invoke()
