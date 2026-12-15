@@ -1467,11 +1467,17 @@ enum MenuSmokeMode {
     SelectPanelPin { invalidate: bool },
     SelectPickGrid,
     SelectHomeLayout(u16),
+    SelectTrayOpen,
+    EscapeOwnedTray,
     FailAction,
     WatchdogOnly,
 }
 
 impl MenuSmokeMode {
+    fn tracks_exact_item(self) -> bool {
+        matches!(self, Self::SelectHomeLayout(_) | Self::SelectTrayOpen | Self::EscapeOwnedTray)
+    }
+
     fn budget(self) -> MenuWatchdogBudget {
         if self == Self::WatchdogOnly {
             return MenuWatchdogBudget { popup_ms: 150, after_popup_ms: 150, total_ms: 150 };
@@ -1492,6 +1498,7 @@ struct MenuSmoke {
     stage: u8,
     acted: bool,
     watchdog: bool,
+    tray_open_dispatched: bool,
     trace: MenuSmokeTrace,
 }
 
@@ -1574,6 +1581,16 @@ fn observe_menu_track(result: Option<i32>) {
     });
 }
 
+fn observe_tray_open_command() {
+    MENU_SMOKE.with(|slot| {
+        let Some(mut fixture) = slot.get().filter(|f| f.mode == MenuSmokeMode::SelectTrayOpen
+            && f.trace.track_returned.is_some_and(|(_, command)| command == i32::from(NAV_OPEN_CURRENT)))
+        else { return; };
+        fixture.tray_open_dispatched = true;
+        slot.set(Some(fixture));
+    });
+}
+
 // Installed only while smoke owns the host window. Tag the fallback before
 // posting it so an ended scenario cannot cancel the next real menu.
 unsafe extern "system" fn menu_smoke_owner_proc(
@@ -1597,14 +1614,16 @@ unsafe extern "system" fn menu_smoke_owner_proc(
                     WM_ENTERMENULOOP => { fixture.trace.menu_loop_entered.get_or_insert(elapsed); }
                     WM_INITMENUPOPUP => {
                         fixture.trace.menu_initialized.get_or_insert(elapsed);
-                        if matches!(fixture.mode, MenuSmokeMode::SelectHomeLayout(_)) && w != 0
+                        if fixture.mode.tracks_exact_item() && w != 0
                             && fixture.trace.track_entered.is_some() && fixture.trace.track_returned.is_none()
+                            && (!matches!(fixture.mode, MenuSmokeMode::SelectTrayOpen | MenuSmokeMode::EscapeOwnedTray)
+                                || GetMenuItemID(w as HMENU, 0) == u32::from(NAV_OPEN_CURRENT))
                         {
                             fixture.trace.layout_menu.get_or_insert(w);
                         }
                     }
                     WM_MENUSELECT => {
-                        if matches!(fixture.mode, MenuSmokeMode::SelectHomeLayout(_)) {
+                        if fixture.mode.tracks_exact_item() {
                             let flags = (w >> 16) as u32 & 0xffff;
                             fixture.trace.layout_entry = (fixture.trace.layout_menu == Some(l as usize)
                                 && fixture.trace.track_returned.is_none() && flags & MF_HILITE != 0
@@ -1739,6 +1758,30 @@ unsafe extern "system" fn answer_menu_smoke(owner: HWND, _: u32, _: usize, _: u3
                         fixture.stage += 1;
                     }
                 }
+                MenuSmokeMode::SelectTrayOpen | MenuSmokeMode::EscapeOwnedTray => {
+                    let focus = GetFocus();
+                    let target = if focus.is_null() { owner } else { focus };
+                    let foreground = GetForegroundWindow();
+                    // count_thread_popup_menus only accepts visible windows on
+                    // the owner's UI thread. Also require this exact native menu
+                    // loop and an owned foreground and keyboard target.
+                    let owned = menu_count == 1 && (foreground == owner || foreground == menu)
+                        && (target == menu || GetAncestor(target, GA_ROOT) == owner)
+                        && fixture.trace.layout_menu.is_some()
+                        && fixture.trace.track_entered.is_some() && fixture.trace.track_returned.is_none();
+                    if owned && fixture.mode == MenuSmokeMode::EscapeOwnedTray {
+                        fixture.acted = PostMessageW(target, WM_KEYDOWN, VK_ESCAPE as usize, 0) != 0;
+                    } else if owned && fixture.stage > 0
+                        && fixture.trace.layout_entry == Some(NAV_OPEN_CURRENT)
+                    {
+                        fixture.acted = PostMessageW(target, WM_KEYDOWN, VK_RETURN as usize, 0) != 0;
+                        if fixture.acted { fixture.trace.layout_enter = Some(NAV_OPEN_CURRENT); }
+                    } else if owned && fixture.stage < 6
+                        && PostMessageW(target, WM_KEYDOWN, VK_DOWN as usize, 0) != 0
+                    {
+                        fixture.stage += 1;
+                    }
+                }
                 MenuSmokeMode::FailAction => {
                     // Simulate a failing dismissal (acted stays false) so the monotonic
                     // post-popup budget must still terminate TrackPopupMenu via EndMenu().
@@ -1750,6 +1793,76 @@ unsafe extern "system" fn answer_menu_smoke(owner: HWND, _: u32, _: usize, _: u3
         }
         state.set(Some(fixture));
     });
+}
+
+fn run_with_menu_smoke(
+    app: &mut App,
+    case: &str,
+    mode: MenuSmokeMode,
+    action: impl FnOnce(&mut App),
+) -> MenuSmoke {
+    let ticket = MENU_SMOKE_TICKET.with(|slot| {
+        let ticket = slot.get() + 1;
+        slot.set(ticket);
+        ticket
+    });
+    let started = std::time::Instant::now();
+    let initial = MenuSmoke {
+        mode,
+        ticket,
+        started,
+        menu_seen: false,
+        menu_rect: [0; 4],
+        stage: 0,
+        acted: false,
+        watchdog: false,
+        tray_open_dispatched: false,
+        trace: MenuSmokeTrace::default(),
+    };
+    MENU_SMOKE.set(Some(initial));
+    let armed = unsafe {
+        SetTimer(app.h, MENU_SMOKE_TIMER, 25, Some(answer_menu_smoke)) != 0
+    };
+    if armed {
+        action(app);
+        unsafe { KillTimer(app.h, MENU_SMOKE_TIMER); }
+    }
+    let mut fixture = MENU_SMOKE.take().unwrap_or(initial);
+    fixture.watchdog |= !armed;
+    if !fixture.watchdog {
+        if mode == MenuSmokeMode::WatchdogOnly && fixture.trace.track_entered.is_some() {
+            fixture.trace.timeout = Some(MenuWatchdogTimeout::UnexpectedPopup);
+        } else if let Some((returned, _)) = fixture.trace.track_returned {
+            // TrackPopupMenu can return before the next timer tick.
+            if let MenuWatchdogStep::Timeout(reason) = keyboard_menu::menu_watchdog_step(
+                returned, fixture.trace.popup.map(|(ms, _)| ms), false, fixture.acted,
+                false, mode.budget(),
+            ) {
+                fixture.trace.timeout = Some(reason);
+            }
+        }
+        fixture.watchdog |= fixture.trace.timeout.is_some();
+    }
+    // The exact private message and owner identify smoke work. Leave
+    // ordinary Win32 cancellations and unrelated input in the queue.
+    unsafe {
+        let mut msg: MSG = std::mem::zeroed();
+        while PeekMessageW(&mut msg, app.h, MENU_SMOKE_CANCEL, MENU_SMOKE_CANCEL, PM_REMOVE) != 0 {
+            if msg.message == WM_QUIT {
+                PostQuitMessage(msg.wParam as i32);
+                break;
+            }
+            fixture.trace.cancel_drained |= msg.wParam == ticket;
+        }
+    }
+    if !matches!(mode, MenuSmokeMode::SelectTrayOpen | MenuSmokeMode::EscapeOwnedTray) {
+        App::record_smoke(format_args!(
+            "keyboard menu trace: case={case} ticket={ticket} mode={mode:?} budget={:?} elapsed_ms={} {:?}",
+            mode.budget(), started.elapsed().as_millis(),
+            fixture.trace,
+        ));
+    }
+    fixture
 }
 
 fn hover_tool(owner: HWND, control: HWND, text: *mut u16) -> TTTOOLINFOW {
@@ -6797,6 +6910,7 @@ impl App {
             let mut p = POINT { x: 0, y: 0 };
             GetCursorPos(&mut p);
             SetForegroundWindow(self.h);
+            if self.test { observe_menu_track(None); }
             let id = TrackPopupMenu(
                 menu,
                 TPM_RETURNCMD | TPM_RIGHTBUTTON,
@@ -6806,6 +6920,7 @@ impl App {
                 self.h,
                 null(),
             );
+            if self.test { observe_menu_track(Some(id)); }
             DestroyMenu(menu);
             PostMessageW(self.h, WM_NULL, 0, 0);
             if id != 0 {
@@ -6977,7 +7092,10 @@ impl App {
                 }
                 (NAV_CLEAR_INPUT, 0) if self.view == View::Home => self.restore_launcher_draft(),
                 (NAV_CLEAR_SEARCH, 0) => self.clear_home_search(),
-                (NAV_OPEN_CURRENT, 0) => self.reveal_launcher(),
+                (NAV_OPEN_CURRENT, 0) => {
+                    if self.test { observe_tray_open_command(); }
+                    self.reveal_launcher();
+                }
                 (NAV_PLUGIN_SETTINGS, 0) => self.open_builtin_settings()?,
                 (NAV_PLUGIN_IMPORT, 0) if self.view == View::Plugins => self.import_external_plugin()?,
                 (NAV_PLUGIN_HOME_VISIBILITY, 0) => {
@@ -15366,12 +15484,56 @@ exit $Code
             let wrong_icon = tray_away
                 && deliver(self, TRAY_MSG, TRAY_ID as usize + 1, WM_LBUTTONDBLCLK as isize)
                 && foreign(self);
-            // The callback is real, posted to the owned HWND. No shell click or
-            // right-click menu is synthesized in this cross-process case.
+            // Post the owned callback; this is not a click on Explorer's tray.
             let tray_receipt = wrong_icon && deliver(self, TRAY_MSG, TRAY_ID as usize, WM_LBUTTONDBLCLK as isize);
             let tray_root = tray_receipt && foreground(self);
             let tray_focus = tray_root && field_focus();
             let tray_draft = tray_receipt && draft_kept(self);
+
+            let right_case = |app: &mut Self, case, mode| {
+                if !foreign(app) || MENU_SMOKE.with(|state| state.get().is_some())
+                    || unsafe { count_thread_popup_menus().0 != 0
+                        || SetWindowSubclass(app.h, Some(menu_smoke_owner_proc), MENU_SMOKE_SUBCLASS, 0) == 0 }
+                {
+                    return None;
+                }
+                let mut delivered = false;
+                let retained = run_with_menu_smoke(app, case, mode, |app| {
+                    delivered = deliver(app, TRAY_MSG, TRAY_ID as usize, WM_RBUTTONUP as isize);
+                });
+                let removed = unsafe {
+                    RemoveWindowSubclass(app.h, Some(menu_smoke_owner_proc), MENU_SMOKE_SUBCLASS) != 0
+                        && count_thread_popup_menus().0 == 0
+                };
+                let trace = retained.trace;
+                Self::record_smoke(format_args!(
+                    "settings tray menu observer: case={case} callback={delivered} removed={removed} popup={} acted={} watchdog={} first_item={} calls={} returns={} loop={} init={} keyboard_steps={}",
+                    retained.menu_seen, retained.acted, retained.watchdog, trace.layout_menu.is_some(),
+                    trace.track_calls, trace.track_returns, trace.menu_loop_entered.is_some(),
+                    trace.menu_initialized.is_some(), retained.stage,
+                ));
+                let observed = delivered && removed && retained.menu_seen && retained.acted && !retained.watchdog
+                    && trace.track_calls == 1 && trace.track_returns == 1
+                    && trace.menu_loop_entered.is_some() && trace.menu_initialized.is_some()
+                    && trace.peak_popups == 1 && trace.layout_menu.is_some();
+                Some((observed, trace.track_returned.map(|(_, id)| id),
+                    trace.layout_enter, retained.tray_open_dispatched))
+            };
+            let cancel_away = tray_root && away(self) && foreign(self);
+            let cancel = cancel_away.then(|| right_case(self, "tray-cancel", MenuSmokeMode::EscapeOwnedTray)).flatten();
+            let canceled = cancel == Some((true, Some(0), None, false)) && draft_kept(self);
+            let open_away = canceled && away(self) && foreign(self);
+            let open = open_away.then(|| right_case(self, "tray-open", MenuSmokeMode::SelectTrayOpen)).flatten();
+            let entered = open.is_some_and(|(_, _, entered, _)| entered == Some(NAV_OPEN_CURRENT));
+            let command = open.is_some_and(|(_, returned, _, dispatched)|
+                returned == Some(i32::from(NAV_OPEN_CURRENT)) && dispatched);
+            let opened = open.is_some_and(|(observed, _, _, _)| observed) && entered && command;
+            let open_focus = opened && foreground(self) && field_focus();
+            let open_draft = opened && draft_kept(self);
+            Self::record_smoke(format_args!(
+                "settings external tray right-click: cancel_away={cancel_away} cancel={cancel:?} canceled={canceled} open_away={open_away} open={open:?} exact_enter={entered} exact_dispatched={command} foreground_field={open_focus} draft={open_draft}"
+            ));
+
             let no_save = std::fs::read(&self.config).ok().as_deref() == Some(CONFIG.as_bytes())
                 && self.config_revision.as_ref().is_some_and(|revision|
                     matches!(revision, ConfigRevision::File(raw) if raw == CONFIG))
@@ -15382,7 +15544,8 @@ exit $Code
                 "settings external recall: ready={ready} hot_away={hot_away} hot_receipt={hot_receipt} hot_root={hot_root} hot_focus={hot_focus} hot_draft={hot_draft} tray_away={tray_away} wrong_icon={wrong_icon} tray_receipt={tray_receipt} tray_root={tray_root} tray_focus={tray_focus} tray_draft={tray_draft} no_save={no_save} no_execution={quiet}"
             ));
             Some(ready && hot_away && hot_receipt && hot_focus && hot_draft && tray_away && wrong_icon
-                && tray_receipt && tray_focus && tray_draft && no_save && quiet)
+                && tray_receipt && tray_focus && tray_draft
+                && canceled && opened && open_focus && open_draft && no_save && quiet)
         })();
         if passed.is_none() { Self::record_smoke(format_args!("settings external recall: stopped at {phase}")); }
 
@@ -15549,7 +15712,8 @@ exit $Code
             if !belongs_to_fixture(source) || !focus_source(self, false)
                 || !self.exercise_settings_external_recall(source, |app| {
                     belongs_to_fixture(source) && unsafe {
-                        GetForegroundWindow() == app.h && AllowSetForegroundWindow(child.id()) != 0
+                        let foreground = GetForegroundWindow();
+                        foreground == source || (foreground == app.h && AllowSetForegroundWindow(child.id()) != 0)
                     } && focus_source(app, false)
                 })
             {
@@ -16921,73 +17085,6 @@ exit $Code
     }
 
     fn exercise_keyboard_app_menu(&mut self) -> bool {
-        fn run_with_menu_smoke(
-            app: &mut App,
-            case: &str,
-            mode: MenuSmokeMode,
-            action: impl FnOnce(&mut App),
-        ) -> MenuSmoke {
-            let ticket = MENU_SMOKE_TICKET.with(|slot| {
-                let ticket = slot.get() + 1;
-                slot.set(ticket);
-                ticket
-            });
-            let started = std::time::Instant::now();
-            let initial = MenuSmoke {
-                mode,
-                ticket,
-                started,
-                menu_seen: false,
-                menu_rect: [0; 4],
-                stage: 0,
-                acted: false,
-                watchdog: false,
-                trace: MenuSmokeTrace::default(),
-            };
-            MENU_SMOKE.set(Some(initial));
-            let armed = unsafe {
-                SetTimer(app.h, MENU_SMOKE_TIMER, 25, Some(answer_menu_smoke)) != 0
-            };
-            if armed {
-                action(app);
-                unsafe { KillTimer(app.h, MENU_SMOKE_TIMER); }
-            }
-            let mut fixture = MENU_SMOKE.take().unwrap_or(initial);
-            fixture.watchdog |= !armed;
-            if !fixture.watchdog {
-                if mode == MenuSmokeMode::WatchdogOnly && fixture.trace.track_entered.is_some() {
-                    fixture.trace.timeout = Some(MenuWatchdogTimeout::UnexpectedPopup);
-                } else if let Some((returned, _)) = fixture.trace.track_returned {
-                    // TrackPopupMenu can return before the next timer tick.
-                    if let MenuWatchdogStep::Timeout(reason) = keyboard_menu::menu_watchdog_step(
-                        returned, fixture.trace.popup.map(|(ms, _)| ms), false, fixture.acted,
-                        false, mode.budget(),
-                    ) {
-                        fixture.trace.timeout = Some(reason);
-                    }
-                }
-                fixture.watchdog |= fixture.trace.timeout.is_some();
-            }
-            // The exact private message and owner identify smoke work. Leave
-            // ordinary Win32 cancellations and unrelated input in the queue.
-            unsafe {
-                let mut msg: MSG = std::mem::zeroed();
-                while PeekMessageW(&mut msg, app.h, MENU_SMOKE_CANCEL, MENU_SMOKE_CANCEL, PM_REMOVE) != 0 {
-                    if msg.message == WM_QUIT {
-                        PostQuitMessage(msg.wParam as i32);
-                        break;
-                    }
-                    fixture.trace.cancel_drained |= msg.wParam == ticket;
-                }
-            }
-            App::record_smoke(format_args!(
-                "keyboard menu trace: case={case} ticket={ticket} mode={mode:?} budget={:?} elapsed_ms={} {:?}",
-                mode.budget(), started.elapsed().as_millis(),
-                fixture.trace,
-            ));
-            fixture
-        }
-
         // Only called inside the hosted branch below with its menu watchdog armed.
         fn right_click(app: &mut App, point: POINT) -> (u32, usize, usize, bool) {
             use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
