@@ -1883,6 +1883,9 @@ impl App {
         {
             return None;
         }
+        // Native dialog navigation follows the sibling Z order. Put Home's
+        // results right after its search edit without moving the other controls.
+        SetWindowPos(results.hwnd(), search, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         let tooltip = CreateWindowExW(
             WS_EX_TOPMOST, wide("tooltips_class32").as_ptr(), null(),
             WS_POPUP | TTS_ALWAYSTIP as u32, CW_USEDEFAULT, CW_USEDEFAULT,
@@ -7618,6 +7621,43 @@ impl App {
             self.shortcut(&msg)
         }
     }
+
+    fn smoke_home_tab(&mut self, reverse: bool) -> Option<HWND> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LSHIFT, VK_RSHIFT, VK_TAB};
+
+        let focus = unsafe { GetFocus() };
+        if self.view != View::Home || focus.is_null() || unsafe {
+            GetForegroundWindow() != self.h || GetParent(focus) != self.h
+        } {
+            return None;
+        }
+        let mut saved = [0u8; 256];
+        if unsafe { GetKeyboardState(saved.as_mut_ptr()) } == 0 { return None; }
+        let mut keys = saved;
+        for key in [VK_SHIFT, VK_LSHIFT, VK_RSHIFT] { keys[key as usize] &= 0x7f; }
+        if reverse {
+            keys[VK_SHIFT as usize] |= 0x80;
+            keys[VK_LSHIFT as usize] |= 0x80;
+        }
+        if unsafe { SetKeyboardState(keys.as_ptr()) } == 0 { return None; }
+        self.dispatch_native_message(&MSG {
+            hwnd: focus, message: WM_KEYDOWN, wParam: VK_TAB as usize, lParam: 1,
+            ..unsafe { std::mem::zeroed() }
+        });
+        let next = unsafe { GetFocus() };
+        if !next.is_null() && unsafe { GetParent(next) == self.h } {
+            self.dispatch_native_message(&MSG {
+                hwnd: next, message: WM_KEYUP, wParam: VK_TAB as usize, lParam: 0xc000_0001_u32 as i32 as isize,
+                ..unsafe { std::mem::zeroed() }
+            });
+        }
+        let restored = unsafe { SetKeyboardState(saved.as_ptr()) } != 0;
+        (restored && self.view == View::Home && !next.is_null() && unsafe {
+            GetForegroundWindow() == self.h && GetParent(next) == self.h && GetFocus() == next
+        }).then_some(next)
+    }
+
+
     fn exercise_reopen_workflow() -> bool {
         // The production process uses isolated portable settings on a hosted
         // runner. Do not start another instance or touch the tray in a local smoke.
@@ -8945,8 +8985,17 @@ impl App {
                 wake(self);
                 let cached = reads(self) == initial_reads + 1;
 
-                unsafe { SetFocus(self.preview_open); }
-                let button_focused = unsafe { GetFocus() == self.preview_open };
+                self.focus();
+                let first_tab = self.smoke_home_tab(false) == Some(self.results.hwnd());
+                let mut tab = unsafe { GetFocus() };
+                for _ in 0..8 {
+                    if tab == self.preview_open { break; }
+                    let Some(next) = self.smoke_home_tab(false) else { break; };
+                    tab = next;
+                    if tab == self.search { break; }
+                }
+                let button_focused = first_tab && tab == self.preview_open && unsafe { GetFocus() == self.preview_open };
+                Self::record_smoke(format_args!("home native tab preview: layout={layout:?} reachable={button_focused}"));
                 self.select_row(other);
                 wake(self);
                 let left = button_focused && !self.preview_shown && !shown(self)
@@ -10487,7 +10536,7 @@ exit $Code
     }
 
     fn exercise_home_help(&mut self) -> bool {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_TAB;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, VK_TAB};
         let fixture = |file: &str| IndexedApp {
             label: "QingDockHelpFixture".into(),
             path: PathBuf::from(file),
@@ -10516,6 +10565,10 @@ exit $Code
         self.rebuild();
         let recent_empty = get(self.home_empty) == "还没有最近使用" && visible(self.home_empty)
             && !visible(self.hint) && !visible(self.home_help) && !visible(self.status);
+        let empty_tab = recent_empty && unsafe { GetFocus() == self.search }
+            && self.smoke_home_tab(false).is_some_and(|control| control != self.search
+                && control != self.results.hwnd() && control != self.home_help);
+        self.focus();
         set(self.search, "absent-qd-home-help");
         self.rebuild();
         // Exercise the same failed drop feedback without touching the shell or clipboard.
@@ -10553,6 +10606,53 @@ exit $Code
             let layout_ok = visible(self.home_help) && !visible(self.home_empty) && visible(self.more)
                 && help.left >= heading.right && help.top < heading.bottom && help.bottom > heading.top;
             let initial_focus = unsafe { GetFocus() == self.search };
+            let original = get_units(self.search);
+            let first_tab = initial_focus
+                && unsafe { GetNextDlgTabItem(self.h, self.search, 0) == self.results.hwnd() }
+                && self.smoke_home_tab(false) == Some(self.results.hwnd());
+            let after_forward = self.search_selection();
+            let shift_back = first_tab && self.smoke_home_tab(true) == Some(self.search);
+            let after_reverse = self.search_selection();
+            let unchanged = shift_back && after_forward == (3, 8) && after_reverse == (3, 8)
+                && get_units(self.search) == original && self.selected_row() == row as isize
+                && self.items.get(row).is_some_and(|(_, action)| target.same_target(action));
+
+            self.focus();
+            let old_ime = ime_state_for(self.search);
+            update_ime_state(self.search, ImeUiState::on_start_composition);
+            let ime_tab = self.smoke_home_tab(false) == Some(self.search);
+            update_ime_state(self.search, |state| *state = old_ime);
+
+            let results = self.results.hwnd();
+            let was_enabled = unsafe { IsWindowEnabled(results) } != 0;
+            unsafe { EnableWindow(results, 0); }
+            let disabled_skipped = was_enabled && unsafe { IsWindowEnabled(results) == 0 }
+                && self.smoke_home_tab(false).is_some_and(|control| control != self.search && control != results);
+            unsafe { EnableWindow(results, i32::from(was_enabled)); }
+
+            self.focus();
+            let eligible = [self.search, results, self.more, self.preview_open, self.home_help,
+                self.home_object_clear, self.home_search_clear,
+                self.home_layout_buttons[0], self.home_layout_buttons[1]]
+                .into_iter().filter(|&control| visible(control) && unsafe { IsWindowEnabled(control) != 0 })
+                .collect::<Vec<_>>();
+            let mut visited = vec![self.search];
+            let mut closed = false;
+            for _ in 0..12 {
+                let Some(next) = self.smoke_home_tab(false) else { break; };
+                if next == self.search { closed = true; break; }
+                if visited.contains(&next) { break; }
+                visited.push(next);
+            }
+            let full_cycle = closed && visited.len() == eligible.len()
+                && eligible.into_iter().all(|control| visited.contains(&control));
+            Self::record_smoke(format_args!(
+                "home native tab: layout={layout:?} first={first_tab} shift_back={shift_back} unchanged={unchanged} ranges={after_forward:?}/{after_reverse:?} ime={ime_tab} skips_disabled={disabled_skipped} full_cycle={full_cycle}"
+            ));
+            if !first_tab || !shift_back || !unchanged || !ime_tab || !disabled_skipped || !full_cycle {
+                return false;
+            }
+            self.focus();
             for _ in 0..4 {
                 if unsafe { GetFocus() } == self.home_help { break; }
                 key(self, VK_TAB);
@@ -10589,7 +10689,8 @@ exit $Code
         self.render();
         self.focus();
         Self::record_smoke(format_args!("home help states: recent_empty={recent_empty} no_match_error={no_match} mouse_warning={registration_visible} stale={stale}"));
-        recent_empty && no_match && registration_visible && both_layouts && stale
+        Self::record_smoke(format_args!("home native tab empty: skipped_hidden={empty_tab}"));
+        recent_empty && empty_tab && no_match && registration_visible && both_layouts && stale
     }
 
     fn exercise_launcher(&mut self) -> bool {
@@ -13034,8 +13135,17 @@ exit $Code
                 "home translation admission: ready={ready} same_row={same_row} stale={direct_stale} current_payload={current_payload} search_enter={search_enter} ime={ime} pending={pending} disabled={disabled} hidden={hidden} object={object}"
             ));
             if !pre_authorized { return Some(false); }
-            let opened = self.exercise_key(VK_RETURN, self.results.hwnd(), false)
-                && self.view == View::Translation && self.next == next + 1;
+            self.focus();
+            let one_tab = self.smoke_home_tab(false) == Some(self.results.hwnd())
+                && self.selected_row() == current as isize && dormant(self);
+            Self::record_smoke(format_args!("home translation keyboard: one_tab={one_tab}"));
+            if one_tab {
+                self.dispatch_native_message(&MSG {
+                    hwnd: self.results.hwnd(), message: WM_KEYDOWN, wParam: VK_RETURN as usize,
+                    lParam: 1, ..unsafe { std::mem::zeroed() }
+                });
+            }
+            let opened = one_tab && self.view == View::Translation && self.next == next + 1;
             let completed = opened && self.pump_test_reply() && self.busy.is_none()
                 && get(self.title) == "翻译结果" && get(self.text) == lines(smoke::FIRST)
                 && self.translation_output.text == smoke::FIRST;
@@ -17625,6 +17735,14 @@ exit $Code
                 let _ = std::fs::remove_dir_all(root);
                 accepted
             };
+            let narrow_tab = shrunk && hidden && selected && {
+                self.focus();
+                let draft = (get_units(self.search), self.search_selection(), self.selected_row());
+                self.smoke_home_tab(false) == Some(self.results.hwnd())
+                    && self.smoke_home_tab(true) == Some(self.search)
+                    && (get_units(self.search), self.search_selection(), self.selected_row()) == draft
+            };
+            Self::record_smoke(format_args!("home native tab narrow: round_trip={narrow_tab}"));
             let restored = !shrunk || unsafe { SetWindowPos(self.h, null_mut(), 0, 0, saved.right - saved.left,
                 saved.bottom - saved.top, SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER) != 0 };
             drain_pending_events(self);
@@ -17639,7 +17757,7 @@ exit $Code
                 "home inline layout narrow: shrunk={shrunk} hidden={hidden} checked_choices={actual_choices} rehomed_focus={focused} hidden_not_tabbed={hidden_not_tabbed} keyboard_popup={opened} keyboard_selection={selected} restored={restored} restored_buttons={restored_buttons}"
             ));
             shrunk && hidden && actual_choices && focused && hidden_not_tabbed
-                && opened && selected && restored && restored_buttons
+                && opened && selected && narrow_tab && restored && restored_buttons
         } else { true };
 
         self.settings.result_layout = old_mode;
