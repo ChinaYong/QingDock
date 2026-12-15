@@ -7485,6 +7485,44 @@ impl App {
         None
     }
 
+    fn dispatch_dialog_navigation(&self, message: &MSG) -> bool {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, VK_TAB};
+
+        let results = self.results.hwnd();
+        let current_home = || self.view == View::Home && self.items_view == Some(View::Home) && unsafe {
+            GetForegroundWindow() == self.h && GetParent(self.search) == self.h
+                && GetParent(results) == self.h && IsWindowVisible(self.search) != 0
+                && IsWindowVisible(results) != 0 && IsWindowEnabled(self.search) != 0
+                && IsWindowEnabled(results) != 0
+        };
+        let returning = message.message == WM_KEYDOWN && message.wParam == VK_TAB as usize
+            && message.hwnd == results && current_home() && unsafe {
+                GetFocus() == results && GetKeyState(VK_SHIFT as i32) < 0
+                    && GetKeyState(VK_CONTROL as i32) >= 0 && GetAsyncKeyState(VK_CONTROL as i32) >= 0
+                    && GetKeyState(VK_MENU as i32) >= 0 && GetAsyncKeyState(VK_MENU as i32) >= 0
+            }
+            && !self.ime_blocks_focus(self.search);
+        let before = returning.then(|| {
+            (self.action_stamp(), HOME_RESULT_ROWS.with(Cell::get), self.selected_row(),
+                get_units(self.search), self.search_selection())
+        });
+
+        let handled = unsafe { IsDialogMessageW(self.h, message) != 0 };
+        if let Some((stamp, rows, row, input, range)) = before {
+            // Let the native dialog manager move focus and update the normal
+            // tab ring. Only undo its select-all on this exact return to Search.
+            if handled && current_home() && unsafe { GetFocus() == self.search }
+                && !self.ime_blocks_focus(self.search) && self.action_stamp() == stamp
+                && HOME_RESULT_ROWS.with(Cell::get) == rows && self.selected_row() == row
+                && range.0 <= range.1 && range.1 as usize <= input.len()
+                && get_units(self.search) == input && self.search_selection() != range
+            {
+                send(self.search, EM_SETSEL, range.0 as usize, range.1 as isize);
+            }
+        }
+        handled
+    }
+
     // The production and native smoke paths share this exact message routing.
     // Dialog preprocessing is only for UI interaction, not internal wakeups.
     fn dispatch_native_message(&mut self, message: &MSG) {
@@ -7539,7 +7577,7 @@ impl App {
             if matching_release { self.suppress_context_keyup = None; }
             false
         } else {
-            self.shortcut_after_ime(message, false) || unsafe { IsDialogMessageW(self.h, message) != 0 }
+            self.shortcut_after_ime(message, false) || self.dispatch_dialog_navigation(message)
         };
         if !consumed {
             unsafe {
@@ -7645,6 +7683,7 @@ impl App {
             ..unsafe { std::mem::zeroed() }
         });
         let next = unsafe { GetFocus() };
+        let after_press = (reverse && next == self.search).then(|| self.search_selection());
         if !next.is_null() && unsafe { GetParent(next) == self.h } {
             self.dispatch_native_message(&MSG {
                 hwnd: next, message: WM_KEYUP, wParam: VK_TAB as usize, lParam: 0xc000_0001_u32 as i32 as isize,
@@ -7652,7 +7691,12 @@ impl App {
             });
         }
         let restored = unsafe { SetKeyboardState(saved.as_ptr()) } != 0;
-        (restored && self.view == View::Home && !next.is_null() && unsafe {
+        let stable = after_press.is_none_or(|down| {
+            let up = self.search_selection();
+            Self::record_smoke(format_args!("home native tab keyup: stable={} down={down:?} up={up:?}", down == up));
+            down == up
+        });
+        (restored && stable && self.view == View::Home && !next.is_null() && unsafe {
             GetForegroundWindow() == self.h && GetParent(next) == self.h && GetFocus() == next
         }).then_some(next)
     }
@@ -10653,6 +10697,9 @@ exit $Code
                 return false;
             }
             self.focus();
+            // The unrelated full forward ring may use native select-all on
+            // entry to Search. Start the existing Help→Esc test anew.
+            send(self.search, EM_SETSEL, 3, 8);
             for _ in 0..4 {
                 if unsafe { GetFocus() } == self.home_help { break; }
                 key(self, VK_TAB);
@@ -17738,9 +17785,16 @@ exit $Code
             let narrow_tab = shrunk && hidden && selected && {
                 self.focus();
                 let draft = (get_units(self.search), self.search_selection(), self.selected_row());
-                self.smoke_home_tab(false) == Some(self.results.hwnd())
-                    && self.smoke_home_tab(true) == Some(self.search)
-                    && (get_units(self.search), self.search_selection(), self.selected_row()) == draft
+                let forward = self.smoke_home_tab(false) == Some(self.results.hwnd());
+                let after_forward = self.search_selection();
+                let reverse = forward && self.smoke_home_tab(true) == Some(self.search);
+                let after_reverse = self.search_selection();
+                let unchanged = (get_units(self.search), after_reverse, self.selected_row()) == draft;
+                Self::record_smoke(format_args!(
+                    "home native tab narrow ranges: forward={forward} reverse={reverse} preserved={unchanged} before={:?} in_results={after_forward:?} returned={after_reverse:?}",
+                    draft.1
+                ));
+                forward && reverse && after_forward == draft.1 && unchanged
             };
             Self::record_smoke(format_args!("home native tab narrow: round_trip={narrow_tab}"));
             let restored = !shrunk || unsafe { SetWindowPos(self.h, null_mut(), 0, 0, saved.right - saved.left,
