@@ -9568,8 +9568,26 @@ impl App {
             Self::record_smoke(format_args!("reply refresh profile: omitted=not_quiescent"));
             return;
         }
+        // Never change the shipped control. This lease exists only inside
+        // one hosted observation and restores the exact native default.
+        struct ProbeEditLimit {
+            edit: HWND,
+            owner: HWND,
+            limit: usize,
+        }
+        impl Drop for ProbeEditLimit {
+            fn drop(&mut self) {
+                if unsafe {
+                    GetParent(self.edit) == self.owner
+                        && GetWindowThreadProcessId(self.edit, null_mut()) == GetCurrentThreadId()
+                } {
+                    send(self.edit, EM_LIMITTEXT, self.limit, 0);
+                }
+            }
+        }
         const WARM: usize = 2;
         const SAMPLES: usize = 20;
+        const PROBE_UNITS: usize = 160_000;
         const PREFIX: &str = "输入：合成提问\n\n回答：\n";
         const ROW: &str = "A QingDock fixture paragraph with ordinary words, numbers 123 and mixed text 选区 🦊。\n\
             The next line is long enough to wrap naturally and still carries 可见文本 🦊.\r\n";
@@ -9584,24 +9602,30 @@ impl App {
         });
         let readonly = |app: &Self| unsafe { GetWindowLongW(app.text, GWL_STYLE) as u32 & ES_READONLY as u32 != 0 };
         let mut last_baseline = None;
+        let initial_limit = send(self.text, EM_GETLIMITTEXT, 0, 0);
         Self::record_smoke(format_args!(
-            "reply refresh profile: spans=sync_refresh_output,readonly_native_append warm_frames={WARM} samples_per_case={SAMPLES} budget_ms=4000"
+            "reply refresh profile: spans=sync_refresh_output,readonly_native_append warm_frames={WARM} samples_per_case={SAMPLES} budget_ms=4000 initial_limit={initial_limit} probe_limit={PROBE_UNITS}"
         ));
-        for (name, view, target_units, parked, hidden, append) in [
-            ("quick-medium-tail", View::Quick, 53_000, false, false, false),
-            ("quick-medium-tail", View::Quick, 53_000, false, false, true),
-            ("quick-large-tail", View::Quick, 140_000, false, false, false),
-            ("quick-large-tail", View::Quick, 140_000, false, false, true),
-            ("quick-small-tail", View::Quick, 5_000, false, false, false),
-            ("quick-small-tail", View::Quick, 5_000, false, false, true),
-            ("answer-medium-tail", View::Answer, 53_000, false, false, false),
-            ("answer-medium-selection", View::Answer, 53_000, true, false, false),
-            ("answer-medium-hidden-tail", View::Answer, 53_000, false, true, false),
+        for (name, view, target_units, parked, hidden, append, larger) in [
+            ("quick-small-tail", View::Quick, 5_000, false, false, false, false),
+            ("quick-small-tail", View::Quick, 5_000, false, false, true, false),
+            ("quick-medium-tail", View::Quick, 53_000, false, false, false, true),
+            ("quick-medium-tail", View::Quick, 53_000, false, false, true, true),
+            ("quick-large-tail", View::Quick, 140_000, false, false, false, true),
+            ("quick-large-tail", View::Quick, 140_000, false, false, true, true),
+            ("answer-medium-tail", View::Answer, 53_000, false, false, false, false),
+            ("answer-medium-selection", View::Answer, 53_000, true, false, false, false),
+            ("answer-medium-hidden-tail", View::Answer, 53_000, false, true, false, false),
         ] {
             let method = if append { "readonly_native_append" } else { "sync_refresh_output" };
+            let scope = if larger { "temporary" } else { "default" };
             if Instant::now() >= deadline {
-                Self::record_smoke(format_args!("reply refresh case: case={name} method={method} omitted=budget"));
+                Self::record_smoke(format_args!("reply refresh case: case={name} method={method} scope={scope} omitted=budget"));
                 continue;
+            }
+            if send(self.text, EM_GETLIMITTEXT, 0, 0) != initial_limit {
+                Self::record_smoke(format_args!("reply refresh case: case={name} method={method} scope={scope} omitted=limit_not_restored"));
+                break;
             }
             self.switch(View::Home);
             self.conv = Conversation::default();
@@ -9639,17 +9663,34 @@ impl App {
             let payload_bytes = |app: &Self| if view == View::Quick { app.conv.last.len() } else { app.conv.text.len() };
             let before_bytes = payload_bytes(self);
             let before_units = unsafe { GetWindowTextLengthW(self.text) };
+            let before_limit = send(self.text, EM_GETLIMITTEXT, 0, 0);
+            let readonly_before = readonly(self);
+            let owned = unsafe {
+                GetParent(self.text) == self.h
+                    && GetWindowThreadProcessId(self.text, null_mut()) == GetCurrentThreadId()
+            };
+            let limit_restore = (larger && owned && readonly_before && before_limit > 0
+                && before_limit == initial_limit && (before_limit as usize) < PROBE_UNITS)
+                .then(|| {
+                    let restore = ProbeEditLimit { edit: self.text, owner: self.h, limit: before_limit as usize };
+                    send(self.text, EM_LIMITTEXT, PROBE_UNITS, 0);
+                    restore
+                });
             let limit = send(self.text, EM_GETLIMITTEXT, 0, 0);
+            let scoped_limit = before_limit == initial_limit && if larger {
+                limit_restore.is_some() && readonly(self) && limit == PROBE_UNITS as isize
+                    && unsafe { GetWindowTextLengthW(self.text) } == before_units
+            } else { limit == before_limit };
             let signature = (name, before_bytes, before_units, width, height, dpi, limit);
             let matched = !append || last_baseline == Some(signature);
-            let readonly_before = readonly(self);
             let mut append_preflight = false;
             let mut append_accepted = None;
             let mut append_attempts = 0;
             let mut growth = 0;
             let mut samples = Vec::with_capacity(SAMPLES);
             let mut frames = 0;
-            let mut timer_ok = setup && expected_surface(self) && matched && (!append || readonly_before);
+            let mut timer_ok = setup && expected_surface(self) && matched && scoped_limit
+                && (!append || readonly_before);
             let mut viewport_ok = timer_ok;
             while frames < WARM + SAMPLES && timer_ok && viewport_ok && Instant::now() < deadline {
                 if self.bridge.tx.send(Worker::Chunk(id, DELTA.into())).is_err() { break; }
@@ -9724,22 +9765,32 @@ impl App {
             let median = (n > 0).then(|| (samples[(n - 1) / 2] + samples[n / 2]) / 2);
             let p95 = (n > 0).then(|| samples[(n * 95).div_ceil(100) - 1]);
             let max = samples.last();
-            let valid = n == SAMPLES && exact && timer_ok && viewport_ok
+            let active_limit_held = send(self.text, EM_GETLIMITTEXT, 0, 0) == limit
+                && readonly(self) == readonly_before;
+            drop(limit_restore);
+            let restored_limit = send(self.text, EM_GETLIMITTEXT, 0, 0);
+            let restored = restored_limit == before_limit && restored_limit == initial_limit
+                && (!larger || readonly(self) && actual == get_units(self.text));
+            let valid = n == SAMPLES && exact && timer_ok && viewport_ok && scoped_limit && active_limit_held && restored
                 && (!append || append_preflight && append_accepted == Some(true)
                     && same_style_limit && no_undo && user_input_blocked);
             if !append { last_baseline = valid.then_some(signature); }
             Self::record_smoke(format_args!(
-                "reply refresh case: case={name} method={method} valid={valid} n={n} frames={frames} raw_utf8={before_bytes}..{after_bytes} native_utf16={before_units}..{after_units} width={width} height={height} dpi={dpi} timer={timer_ok} viewport={viewport_ok} exact={exact} p50_us={median:?} p95_us={p95:?} max_us={max:?}"
+                "reply refresh case: case={name} method={method} scope={scope} valid={valid} n={n} frames={frames} raw_utf8={before_bytes}..{after_bytes} native_utf16={before_units}..{after_units} width={width} height={height} dpi={dpi} timer={timer_ok} viewport={viewport_ok} exact={exact} p50_us={median:?} p95_us={p95:?} max_us={max:?}"
+            ));
+            Self::record_smoke(format_args!(
+                "reply edit limit: case={name} method={method} scope={scope} before={before_limit} active={limit} after={restored_limit} scoped={scoped_limit} held={active_limit_held} restored={restored}"
             ));
             if append {
                 Self::record_smoke(format_args!(
-                    "reply native append: case={name} paired={matched} limit={limit} readonly_same_limit={same_style_limit} eligible={append_preflight} accepted={append_accepted:?} attempts={append_attempts} last_growth={growth} no_undo={no_undo} input_blocked={user_input_blocked}"
+                    "reply native append: case={name} scope={scope} paired={matched} limit={limit} readonly_same_limit={same_style_limit} eligible={append_preflight} accepted={append_accepted:?} attempts={append_attempts} last_growth={growth} no_undo={no_undo} input_blocked={user_input_blocked}"
                 ));
             }
             if self.bridge.tx.send(Worker::Done(id, Ok(self.conv.last.clone()), true)).is_ok() { wake(self); }
             // No real worker was ever spawned, including for invalid samples.
             self.flush_output();
             self.busy = None;
+            if !restored { break; }
         }
         self.switch(View::Home);
         self.conv = old_conv;
