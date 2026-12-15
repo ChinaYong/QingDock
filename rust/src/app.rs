@@ -16983,24 +16983,24 @@ exit $Code
         let jobs = self.next;
         let temporary = self.hotkeys.empty();
         if temporary { self.hotkeys.initial(self.h, [(0x4007, 0x86), (0x4007, 0x87)]); }
+        let wake = |app: &mut Self| app.dispatch_native_message(&MSG {
+            hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+        });
+        let deliver = |app: &mut Self, message, w, l| unsafe {
+            if PostMessageW(app.h, message, w, l) == 0 { return false; }
+            let mut received: MSG = std::mem::zeroed();
+            if PeekMessageW(&mut received, app.h, message, message, PM_REMOVE) == 0
+                || received.hwnd != app.h || received.message != message
+                || received.wParam != w || received.lParam != l
+            {
+                return false;
+            }
+            app.dispatch_native_message(&received);
+            true
+        };
         let mut phase = "hotkey";
         let passed = (|| -> Option<bool> {
             let (hotkey_id, packed) = self.hotkeys.fixture_message(0)?;
-            let wake = |app: &mut Self| app.dispatch_native_message(&MSG {
-                hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
-            });
-            let deliver = |app: &mut Self, message, w, l| unsafe {
-                if PostMessageW(app.h, message, w, l) == 0 { return false; }
-                let mut received: MSG = std::mem::zeroed();
-                if PeekMessageW(&mut received, app.h, message, message, PM_REMOVE) == 0
-                    || received.hwnd != app.h || received.message != message
-                    || received.wParam != w || received.lParam != l
-                {
-                    return false;
-                }
-                app.dispatch_native_message(&received);
-                true
-            };
 
             phase = "embedded model editor";
             self.switch(View::Home);
@@ -17119,10 +17119,75 @@ exit $Code
         })();
         if passed.is_none() { Self::record_smoke(format_args!("settings external recall: stopped at {phase}")); }
 
-        if temporary { self.hotkeys.clear(self.h); }
         if self.builtin_settings_area().is_some() { self.detach_builtin_settings(false); }
         self.settings_panel = None;
         self.switch(View::Home);
+        if passed == Some(true) {
+            // Same owned source/foreground grant as the functional proof above.
+            // Measure only warm Home's queued native callback, not shell input,
+            // process startup or display. Missing samples stay diagnostic.
+            const WARM: usize = 2;
+            const SAMPLES: usize = 12;
+            self.reveal_launcher();
+            wake(self);
+            let (query, range, row) = (get_units(self.search), self.search_selection(), self.selected_row());
+            let selected = self.items.get(row as usize).map(|(_, action)| action.clone());
+            let same_view_state = |app: &Self| app.view == View::Home && get_units(app.search) == query
+                && app.search_selection() == range && app.selected_row() == row
+                && match (&selected, app.items.get(row as usize)) {
+                    (None, None) => true,
+                    (Some(previous), Some((_, current))) => previous.same_launcher_bookmark(current),
+                    _ => false,
+                };
+            let mut first = None;
+            let mut measured = Vec::new();
+            let mut stop = "no_registered_id";
+            let budget = std::time::Instant::now() + std::time::Duration::from_millis(2500);
+            if let Some((id, packed)) = self.hotkeys.fixture_message(0) {
+                stop = "complete";
+                for round in 0..1 + WARM + SAMPLES {
+                    if std::time::Instant::now() >= budget { stop = "fixture_budget"; break; }
+                    if !away(self) { stop = "source_not_foreground"; break; }
+                    wake(self);
+                    if !same_view_state(self) || unsafe {
+                        GetForegroundWindow() != source || IsWindowVisible(self.h) != 0
+                    } {
+                        stop = "hidden_home_not_ready";
+                        break;
+                    }
+                    let started = std::time::Instant::now();
+                    let delivered = deliver(self, WM_HOTKEY, id, packed);
+                    let visible_focus = delivered && unsafe {
+                        GetForegroundWindow() == self.h && IsWindowVisible(self.h) != 0
+                            && GetParent(self.search) == self.h && GetFocus() == self.search
+                            && IsWindowVisible(self.search) != 0
+                    };
+                    let us = started.elapsed().as_micros();
+                    if !delivered { stop = "callback_not_delivered"; break; }
+                    if !visible_focus { stop = "visible_search_not_focused"; break; }
+                    if !same_view_state(self) { stop = "home_state_changed"; break; }
+                    if round == 0 { first = Some(us); }
+                    if round > WARM { measured.push(us); }
+                }
+            }
+            let quiet = self.next == jobs && self.busy.is_none()
+                && self.app_history.json().ok() == history_before
+                && self.result_reflow_opens.as_ref().is_some_and(Vec::is_empty);
+            if !quiet {
+                first = None;
+                measured.clear();
+                stop = "unexpected_activity";
+            }
+            let mut sorted = measured.clone();
+            sorted.sort_unstable();
+            let count = sorted.len();
+            let median = (count > 0).then(|| (sorted[(count - 1) / 2] + sorted[count / 2]) / 2);
+            Self::record_smoke(format_args!(
+                "owned resident Home callback to visible search focus: first_us={first:?} warm_n={count} warm_us={measured:?} min_us={:?} median_us={median:?} max_us={:?} stop={stop} no_execution={quiet}",
+                sorted.first(), sorted.last(),
+            ));
+        }
+        if temporary { self.hotkeys.clear(self.h); }
         self.settings_home_layout = prior_layout;
         self.plugins_return_to_settings = prior_route;
         self.result_reflow_opens = prior_opens;
