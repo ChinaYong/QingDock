@@ -365,7 +365,7 @@ mod tests {
     use super::*;
     use std::{
         io::{BufRead, Write},
-        net::TcpListener,
+        net::{TcpListener, TcpStream},
         thread,
         time::Duration,
     };
@@ -383,6 +383,41 @@ mod tests {
         .unwrap();
         assert_eq!(inherited_key.as_deref(), Some("inherited"));
         assert!(resolve_token(None, None, |_| unreachable!()).unwrap().is_none());
+    }
+
+    fn fixture_reader(socket: TcpStream, timeout: Duration) -> BufReader<TcpStream> {
+        // Winsock accepts streams in the listener's nonblocking mode. Keep
+        // listener.accept() bounded, but let the connected stream wait for I/O.
+        socket.set_nonblocking(false).expect("loopback stream: restore blocking mode");
+        socket.set_read_timeout(Some(timeout)).expect("loopback stream: set read timeout");
+        socket.set_write_timeout(Some(timeout)).expect("loopback stream: set write timeout");
+        BufReader::new(socket)
+    }
+
+    #[test]
+    fn loopback_fixture_waits_for_silent_peer_with_a_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let _client = TcpStream::connect_timeout(
+            &listener.local_addr().unwrap(), Duration::from_secs(2),
+        ).unwrap();
+        let accept_start = Instant::now();
+        let socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock
+                    && accept_start.elapsed() < Duration::from_secs(2) =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("loopback idle fixture accept: {error}"),
+            }
+        };
+        let mut reader = fixture_reader(socket, Duration::from_millis(100));
+        // Leave the peer connected without writing. A nonblocking accepted
+        // stream would return WouldBlock instead of Windows' receive timeout.
+        let err = reader.read_line(&mut String::new()).expect_err("silent peer must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "unexpected idle receive error: {err:?}");
     }
 
     fn local_sse(body: &'static str) -> (Res<String>, String) {
@@ -412,15 +447,12 @@ mod tests {
                     {
                         thread::sleep(Duration::from_millis(20))
                     }
-                    Err(e) => panic!("{e}"),
+                    Err(e) => panic!("loopback SSE accept: {e}"),
                 }
             };
-            socket
-                .set_read_timeout(Some(Duration::from_secs(4)))
-                .unwrap();
-            let mut reader = BufReader::new(socket);
+            let mut reader = fixture_reader(socket, Duration::from_secs(4));
             let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
+            reader.read_line(&mut line).expect("loopback SSE request line");
             assert!(line.starts_with("POST /v1/chat/completions "));
             let mut length = 0;
             let mut authorized = false;
@@ -508,10 +540,9 @@ mod tests {
                         Err(error) => panic!("loopback catalog accept: {error}"),
                     }
                 };
-                socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-                let mut reader = BufReader::new(socket);
+                let mut reader = fixture_reader(socket, Duration::from_secs(3));
                 let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
+                reader.read_line(&mut line).expect("loopback catalog request line");
                 assert!(line.starts_with("GET /custom/v1/models "));
                 let mut authorization = false;
                 loop {
@@ -533,8 +564,9 @@ mod tests {
                 listener
             });
             let result = fetch_model_catalog(&url, Some("fixture-marker"), &AtomicBool::new(false));
-            let listener = worker.join().unwrap();
-            assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+            let listener = worker.join().expect("loopback catalog fixture worker");
+            assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+                "a single model catalog request must not open a second connection");
             let shown = match result {
                 Ok(catalog) => catalog.models.join(","),
                 Err(error) => error,

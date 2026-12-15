@@ -162,6 +162,8 @@ mod native {
         full_title: bool,
         icon_color: Option<u32>,
         icon: bool,
+        // ImageList_Draw success, DC clip membership, and observed COLORREF.
+        icon_sample: Option<(bool, bool, u32)>,
     }
 
     thread_local! {
@@ -256,6 +258,27 @@ mod native {
             }
             true
         }
+    }
+
+    // Only the hosted paint fixture uses this; Win32 can round each channel
+    // by one step when scaling our 32px opaque ICO into the 36px tile atlas.
+    fn smoke_icon_color_matches(actual: u32, expected: u32, tolerance: u32) -> bool {
+        (actual | expected) & 0xff00_0000 == 0
+            && [0, 8, 16].into_iter().all(|shift| {
+                ((actual >> shift) & 0xff).abs_diff((expected >> shift) & 0xff) <= tolerance
+            })
+    }
+
+    #[test]
+    fn smoke_icon_color_tolerates_only_independent_one_step_rounding() {
+        const FIXTURE: u32 = 0x0060_a0ff;
+        assert!(smoke_icon_color_matches(FIXTURE, FIXTURE, 0));
+        assert!(smoke_icon_color_matches(0x0060_9ffe, FIXTURE, 1));
+        assert!(!smoke_icon_color_matches(0x0060_9ffe, FIXTURE, 0));
+        assert!(!smoke_icon_color_matches(0x0060_a1fd, FIXTURE, 1));
+        assert!(!smoke_icon_color_matches(0x0062_a0ff, FIXTURE, 1));
+        assert!(!smoke_icon_color_matches(0x0060_9eff, FIXTURE, 1));
+        assert!(!smoke_icon_color_matches(u32::MAX, 0x00ff_ffff, 1));
     }
 
     #[derive(Clone, Copy)]
@@ -461,15 +484,48 @@ mod native {
             self.smoke_painted_title(None, None).0
         }
 
-        pub fn smoke_painted_title(&self, row: Option<usize>, icon_color: Option<u32>) -> (usize, bool, bool) {
+        fn smoke_title_probe(&self, row: Option<usize>, icon_color: Option<u32>) -> Option<TitlePaintProbe> {
             MARK_SMOKE.with(|probe| probe.set(Some(TitlePaintProbe {
-                owner: self.h, row, spans: 0, full_title: false, icon_color, icon: false,
+                owner: self.h, row, spans: 0, full_title: false, icon_color, icon: false, icon_sample: None,
             })));
             // Inspect the live native paint DC, independently of screen presentation.
             unsafe { RedrawWindow(self.h, null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW); }
-            MARK_SMOKE.with(|probe| probe.take().map_or((0, false, false), |sample| {
+            MARK_SMOKE.with(Cell::take)
+        }
+
+        pub fn smoke_painted_title(&self, row: Option<usize>, icon_color: Option<u32>) -> (usize, bool, bool) {
+            self.smoke_title_probe(row, icon_color).map_or((0, false, false), |sample| {
                 (sample.spans, sample.full_title, sample.icon)
-            }))
+            })
+        }
+
+        pub fn smoke_icon_diagnostics(&self, row: usize, color: u32, cached: Option<HICON>) -> (bool, String) {
+            let native = self.native_view();
+            let grouped = native == LV_VIEW_TILE as isize;
+            let kind = if grouped { LVSIL_NORMAL } else { LVSIL_SMALL };
+            let installed = send(self.h, LVM_GETIMAGELIST, kind as usize, 0) as HIMAGELIST;
+            let atlas = unsafe {
+                let (mut w, mut h) = (0, 0);
+                (installed != 0 && ImageList_GetIconSize(installed, &mut w, &mut h) != 0)
+                    .then(|| (w, h, ImageList_GetImageCount(installed)))
+            };
+            let attached = installed != 0 && installed == self.images;
+            let image = item_image(self.h, row, None);
+            let bound = cached.zip(self.copied_icons.get(row).and_then(Cell::get))
+                .is_some_and(|(handle, slot)| slot.handle == handle as usize && image == Some(slot.index));
+            let visible = self.visible_bounds(row).is_some();
+            let (spans, title, draw) = self.smoke_title_probe(Some(row), Some(color))
+                .map_or((0, false, None), |sample| (sample.spans, sample.full_title, sample.icon_sample));
+            let non_placeholder = atlas.is_some_and(|(w, h, count)| {
+                w > 0 && h > 0 && image.is_some_and(|index| index != self.placeholder && index < count)
+            });
+            let pixel = draw.is_some_and(|(drawn, in_clip, actual)| {
+                drawn && in_clip && smoke_icon_color_matches(actual, color, if grouped { 1 } else { 0 })
+            });
+            let pass = visible && attached && non_placeholder && bound && pixel;
+            (pass, format!(
+                "native={native} visible={visible} image={image:?} non_placeholder={non_placeholder} bound={bound} attached={attached} atlas={atlas:?} spans={spans} title={title} pixel={pixel} draw_clip_color={draw:?}"
+            ))
         }
 
         pub fn reset<'a>(&mut self, labels: impl IntoIterator<Item = &'a str>, selected: Option<usize>) {
@@ -946,7 +1002,18 @@ mod native {
             if let Some(image) = item_image(hwnd, row, appearance) {
                 let x = rect.left + (rect.right - rect.left - width) / 2;
                 let y = top.unwrap_or(rect.top + (rect.bottom - rect.top - height) / 2);
-                ImageList_Draw(images, image, dc, x, y, ILD_TRANSPARENT);
+                let drawn = ImageList_Draw(images, image, dc, x, y, ILD_TRANSPARENT) != 0;
+                MARK_SMOKE.with(|state| {
+                    let Some(mut probe) = state.get() else { return; };
+                    let Some(expected) = probe.icon_color.filter(|_| probe.owner == hwnd && probe.row == Some(row)) else { return; };
+                    if !probe.icon {
+                        let (cx, cy) = (x + width / 2, y + height / 2);
+                        let pixel = GetPixel(dc, cx, cy);
+                        probe.icon_sample = Some((drawn, PtVisible(dc, cx, cy) != 0, pixel));
+                        probe.icon = drawn && pixel == expected;
+                        state.set(Some(probe));
+                    }
+                });
             }
         }
         height
@@ -980,19 +1047,6 @@ mod native {
         SetBkMode(dc, TRANSPARENT as i32);
         SetTextColor(dc, p.text);
         let drawn = marks.draw(hwnd, row, dc, label, dpi, font as usize, false, p.accent);
-        if drawn && icon.left < icon.right && icon.top < icon.bottom {
-            MARK_SMOKE.with(|state| {
-                let Some(mut probe) = state.get() else { return; };
-                if probe.owner == hwnd && probe.row == Some(row) {
-                    if let Some(color) = probe.icon_color {
-                        let x = icon.left + (icon.right - icon.left) / 2;
-                        let y = icon.top + (icon.bottom - icon.top) / 2;
-                        probe.icon |= GetPixel(dc, x, y) == color;
-                        state.set(Some(probe));
-                    }
-                }
-            });
-        }
         if drawn && selected {
             let mid = (rect.top + rect.bottom) / 2;
             launcher_theme::fill(dc, &RECT {
@@ -1062,8 +1116,9 @@ mod native {
             SetDCBrushColor(dc, outline);
             FrameRect(dc, &card, GetStockObject(DC_BRUSH) as HBRUSH);
         }
+        let icon_top = rect.top + px(12);
         let icon_height = draw_item_icon(
-            hwnd, row, dc, LVSIL_NORMAL, rect, Some(rect.top + px(12)), appearance.as_ref(),
+            hwnd, row, dc, LVSIL_NORMAL, rect, Some(icon_top), appearance.as_ref(),
         );
         let font = send(hwnd, WM_GETFONT, 0, 0);
         if font != 0 {
@@ -1074,7 +1129,7 @@ mod native {
         let mut text = RECT {
             left: card.left + px(3),
             right: card.right - px(3),
-            top: rect.top + px(12) + icon_height + px(5),
+            top: icon_top + icon_height + px(5),
             bottom: card.bottom - px(4),
         };
         if text.right > text.left && text.bottom > text.top

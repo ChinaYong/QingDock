@@ -1296,6 +1296,25 @@ pub fn smoke_busy_provider(source: HWND, edit: HWND, owner: HWND, fixture: &str)
      format!("off={off} empty={empty} password={password_blocked} canceled_request={canceled_request} canceled_before_copy={canceled_before_copy} copied={copied} restored={restored} lease={lease_held} copy_error={reason}"))
 }
 
+// Read back only a just-copied synthetic answer owned by this app, with a
+// known CF_UNICODETEXT length. Never raise the real clipboard input limit.
+pub(crate) fn smoke_copied_answer_matches(owner: HWND, sequence: u32, expected: &str) -> bool {
+    if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+        || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+        || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        || expected.len() > core::MAX_ANSWER * 2 || expected.contains('\0')
+    {
+        return false;
+    }
+    let Ok(_clip) = clip(owner) else { return false; };
+    if sequence == 0 || unsafe { GetClipboardSequenceNumber() != sequence || GetClipboardOwner() != owner } {
+        return false;
+    }
+    // Compare through the terminator; GlobalSize may also include padding.
+    let bytes: Vec<_> = wide(expected).into_iter().flat_map(u16::to_le_bytes).collect();
+    read_format(13, bytes.len(), true).is_ok_and(|got| got == bytes)
+}
+
 fn read_plain_clipboard(owner: HWND) -> Option<Option<Vec<u8>>> {
     let _c = clip(owner).ok()?;
     let mut format = unsafe { EnumClipboardFormats(0) };

@@ -111,6 +111,7 @@ const SELECTION_RETRY_LATER: &str = "上次读取未完成，稍后重试。";
 const EXPLORER_SELECTION_UNAVAILABLE: &str = "文件选区不明，重选后呼出。";
 // Bound in-memory conversation growth without silently discarding a transcript.
 const MAX_TRANSCRIPT_BEFORE_SEND: usize = 500_000;
+const ANSWER_COPY_PENDING: &str = "回答还在生成，可先阅读或复制选中的文字。";
 const SS_NOPREFIX_CODE: u32 = 0x0080;
 const SS_CENTERIMAGE_CODE: u32 = 0x0200;
 const SEARCH: u16 = 100;
@@ -837,6 +838,11 @@ enum Worker {
     Chunk(u64, String),
     Done(u64, Res<String>, bool), // final flag: qualifying assistant completion
     UrlFingerprint(u64, Res<u64>),
+    PluginImportDone {
+        id: u64,
+        result: Res<plugin_import::ImportedPlugin>,
+        import_us: u64,
+    },
 }
 #[derive(Clone)]
 struct Bridge {
@@ -865,6 +871,90 @@ struct Active {
 impl Active {
     fn is_stale(&self) -> bool {
         self.stale || self.automatic.as_ref().is_some_and(|permit| !permit.is_current())
+    }
+}
+
+const PLUGIN_IMPORT_BUSY: &str = "正在导入插件，请稍候…";
+
+struct PluginImportJob {
+    id: u64,
+    user_dir: PathBuf,
+    app_dir: PathBuf,
+    cancel: Arc<AtomicBool>,
+}
+
+enum PendingPluginImportOutcome {
+    Imported {
+        id: String,
+        name: String,
+        folder_name: String,
+    },
+    Failed(String),
+}
+
+struct PendingPluginImport {
+    user_dir: PathBuf,
+    app_dir: PathBuf,
+    outcome: PendingPluginImportOutcome,
+}
+
+struct PluginImportTestGate {
+    entered: std::sync::Condvar,
+    release: std::sync::Condvar,
+    state: std::sync::Mutex<(bool, bool)>,
+}
+
+impl PluginImportTestGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            entered: std::sync::Condvar::new(),
+            release: std::sync::Condvar::new(),
+            state: std::sync::Mutex::new((false, false)),
+        })
+    }
+
+    fn worker_pause(&self) {
+        let Ok(mut state) = self.state.lock() else { return; };
+        state.0 = true;
+        self.entered.notify_all();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !state.1 {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            let Ok((next, timeout)) = self.release.wait_timeout(state, rem) else {
+                return;
+            };
+            state = next;
+            if timeout.timed_out() {
+                break;
+            }
+        }
+    }
+
+    fn wait_entered(&self, timeout_ms: u64) -> bool {
+        let Ok(mut state) = self.state.lock() else { return false; };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        while !state.0 {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            let Ok((next, timeout)) = self.entered.wait_timeout(state, rem) else {
+                return false;
+            };
+            state = next;
+            if timeout.timed_out() {
+                return state.0;
+            }
+        }
+        true
+    }
+
+    fn release(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.1 = true;
+            self.release.notify_all();
+        }
     }
 }
 #[derive(PartialEq, Eq)]
@@ -1021,6 +1111,11 @@ struct App {
     plugin_import_button: HWND,
     plugin_import_open: bool,
     plugin_import_fixture: Option<Option<PathBuf>>,
+    plugin_import_seq: u64,
+    plugin_import_job: Option<PluginImportJob>,
+    plugin_import_pending: Option<PendingPluginImport>,
+    plugin_import_test_gate: Option<Arc<PluginImportTestGate>>,
+    plugin_import_last_bench: Option<(u64, u64)>,
     plugin_settings_button: HWND,
     plugin_visibility_buttons: [HWND; 2],
     main_placement: Option<WINDOWPLACEMENT>,
@@ -1737,6 +1832,11 @@ impl App {
             plugin_import_button,
             plugin_import_open: false,
             plugin_import_fixture: None,
+            plugin_import_seq: 0,
+            plugin_import_job: None,
+            plugin_import_pending: None,
+            plugin_import_test_gate: None,
+            plugin_import_last_bench: None,
             plugin_settings_button,
             plugin_visibility_buttons,
             main_placement: None,
@@ -2915,12 +3015,27 @@ impl App {
                     self.hint,
                     "只启用信任的插件。可导入本地插件包文件夹，或放入目录后点「刷新插件」。",
                 );
-                self.status("↑↓ 浏览插件   ·   Enter 切换启用状态   ·   Tab 切换控件");
+                let pending = self.take_matching_pending_plugin_import();
+                if matches!(
+                    pending.as_ref().map(|p| &p.outcome),
+                    Some(PendingPluginImportOutcome::Imported { .. })
+                ) {
+                    self.refresh_registry();
+                }
+                self.status(if self.plugin_import_job.is_some() {
+                    PLUGIN_IMPORT_BUSY
+                } else {
+                    "↑↓ 浏览插件   ·   Enter 切换启用状态   ·   Tab 切换控件"
+                });
                 set(self.buttons[0], "切换状态");
                 set(self.buttons[1], "打开插件目录");
                 set(self.buttons[2], "刷新插件");
                 self.rebuild();
-                self.refresh_plugin_details();
+                if let Some(pending) = pending {
+                    self.apply_plugin_import_outcome_on_plugins_view(pending.outcome, None);
+                } else {
+                    self.refresh_plugin_details();
+                }
             }
             View::Settings => {}
         }
@@ -2991,9 +3106,13 @@ impl App {
         }
     }
 
+    fn assistant_reply_in_flight(&self) -> bool {
+        self.busy.as_ref().is_some_and(|job| job.kind == Job::Assistant)
+    }
+
     fn quick_copy_text(&self, dismiss: bool) -> Result<&str, &'static str> {
         if self.busy.is_some() {
-            return Err("回答还在生成，可先阅读或复制选中的文字。");
+            return Err(ANSWER_COPY_PENDING);
         }
         if self.conv.last.trim().is_empty() {
             return Err("没有回答正文可复制。");
@@ -3005,7 +3124,9 @@ impl App {
     }
     fn update_answer_copy_action(&self) {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
-        let (label, enabled) = if !self.conv.incomplete() {
+        let (label, enabled) = if self.assistant_reply_in_flight() {
+            ("回答生成中", false)
+        } else if !self.conv.incomplete() {
             ("复制最近回答", true)
         } else if self.conv.last.trim().is_empty() {
             ("无正文可复制", false)
@@ -4208,6 +4329,7 @@ impl App {
         }
     }
     fn rescan_plugins(&mut self) {
+        self.plugin_import_pending = None;
         let selected = self.items.get(self.selected_row().max(0) as usize)
             .and_then(|(_, action)| match action {
                 Action::PluginToggle(id) => Some(id.clone()),
@@ -4223,11 +4345,19 @@ impl App {
         }
         self.refresh_plugin_details();
         let count = self.registry.errors.len();
-        self.status(&if count == 0 { "插件列表已刷新，未发现加载问题。".into() }
-            else { format!("插件列表已刷新。选择「加载问题」查看 {count} 条诊断。") });
+        let busy_note = if self.plugin_import_job.is_some() { "（后台仍在导入插件…）" } else { "" };
+        self.status(&if count == 0 {
+            format!("插件列表已刷新，未发现加载问题。{busy_note}")
+        } else {
+            format!("插件列表已刷新。选择「加载问题」查看 {count} 条诊断。{busy_note}")
+        });
     }
     fn import_external_plugin(&mut self) -> Res<()> {
         if self.view != View::Plugins || self.plugin_import_open {
+            return Ok(());
+        }
+        if self.plugin_import_job.is_some() {
+            self.status(PLUGIN_IMPORT_BUSY);
             return Ok(());
         }
         let picker_focus = unsafe { GetFocus() };
@@ -4246,7 +4376,13 @@ impl App {
         if self.view != View::Plugins {
             return Ok(());
         }
-        let outcome = self.import_external_plugin_selection(chosen);
+        let outcome = match chosen {
+            None => {
+                self.status("已取消导入插件。");
+                Ok(())
+            }
+            Some(source) => self.start_plugin_import(source),
+        };
         if self.view == View::Plugins
             && !picker_focus.is_null()
             && unsafe {
@@ -4258,33 +4394,162 @@ impl App {
         }
         outcome
     }
-    fn import_external_plugin_selection(&mut self, chosen: Option<PathBuf>) -> Res<()> {
-        let Some(source) = chosen else {
-            self.status("已取消导入插件。");
+    fn start_plugin_import(&mut self, source: PathBuf) -> Res<()> {
+        if self.plugin_import_job.is_some() {
+            self.status(PLUGIN_IMPORT_BUSY);
             return Ok(());
-        };
-        let user_dir = self.config.parent().ok_or("找不到配置目录。")?.to_path_buf();
-        let imported = plugin_import::import_plugin_package(&plugin_import::ImportRequest {
-            source: &source,
-            user_dir: &user_dir,
-            app_dir: &self.exe,
-            loaded_packages: &self.registry.packages,
-        })?;
-        self.refresh_registry();
-        self.rebuild();
-        if let Some(index) = self.items.iter().position(|(_, action)| {
-            matches!(action, Action::PluginToggle(id) if id == &imported.id)
-        }) {
-            self.select_row(index);
         }
-        self.refresh_plugin_details();
-        let suffix = if self.registry.errors.is_empty() {
-            "默认已停用，确认信任后再手动启用。".to_string()
-        } else {
-            format!("默认已停用；另有 {} 条加载问题可查看。", self.registry.errors.len())
-        };
-        self.status(&format!("已导入插件「{}」（{}）。{suffix}", imported.name, imported.folder_name));
+        let user_dir = self.config.parent().ok_or("找不到配置目录。")?.to_path_buf();
+        let app_dir = self.exe.clone();
+        let loaded_packages = self.registry.packages.clone();
+        self.plugin_import_seq = self.plugin_import_seq.wrapping_add(1).max(1);
+        let job_id = self.plugin_import_seq;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let bridge = self.bridge.clone();
+        let gate = if self.test { self.plugin_import_test_gate.take() } else { None };
+        let measure = self.test;
+        let worker_user_dir = user_dir.clone();
+        let worker_app_dir = app_dir.clone();
+        let worker_cancel = Arc::clone(&cancel);
+
+        self.plugin_import_pending = None;
+        self.plugin_import_last_bench = None;
+        self.plugin_import_job = Some(PluginImportJob {
+            id: job_id,
+            user_dir,
+            app_dir,
+            cancel,
+        });
+        self.status(PLUGIN_IMPORT_BUSY);
+
+        if thread::Builder::new()
+            .name("qingdock-plugin-import".into())
+            .spawn(move || {
+                if let Some(gate) = gate {
+                    gate.worker_pause();
+                }
+                let started = measure.then(std::time::Instant::now);
+                let result = plugin_import::import_plugin_package_cancellable(
+                    &plugin_import::ImportRequest {
+                        source: &source,
+                        user_dir: &worker_user_dir,
+                        app_dir: &worker_app_dir,
+                        loaded_packages: &loaded_packages,
+                    },
+                    Some(&worker_cancel),
+                );
+                let import_us = started.map_or(0, |t| t.elapsed().as_micros() as u64);
+                bridge.send(Worker::PluginImportDone {
+                    id: job_id,
+                    result,
+                    import_us,
+                });
+            })
+            .is_err()
+        {
+            self.plugin_import_job = None;
+            return Err("无法启动后台导入任务。".into());
+        }
         Ok(())
+    }
+    fn take_matching_pending_plugin_import(&mut self) -> Option<PendingPluginImport> {
+        let pending = self.plugin_import_pending.take()?;
+        if self.config.parent() == Some(pending.user_dir.as_path()) && self.exe == pending.app_dir {
+            Some(pending)
+        } else {
+            None
+        }
+    }
+    fn apply_plugin_import_outcome_on_plugins_view(
+        &mut self,
+        outcome: PendingPluginImportOutcome,
+        preserve_selected: Option<&str>,
+    ) {
+        match outcome {
+            PendingPluginImportOutcome::Imported { id, name, folder_name } => {
+                let target_id = preserve_selected.unwrap_or(&id);
+                if let Some(index) = self.items.iter().position(|(_, action)| {
+                    matches!(action, Action::PluginToggle(k) if k == target_id)
+                }) {
+                    self.select_row(index);
+                }
+                self.refresh_plugin_details();
+                let suffix = if self.registry.errors.is_empty() {
+                    "默认已停用，确认信任后再手动启用。".to_string()
+                } else {
+                    format!("默认已停用；另有 {} 条加载问题可查看。", self.registry.errors.len())
+                };
+                self.status(&format!("已导入插件「{name}」（{folder_name}）。{suffix}"));
+            }
+            PendingPluginImportOutcome::Failed(error) => {
+                self.refresh_plugin_details();
+                self.status(&error);
+            }
+        }
+    }
+    fn finish_plugin_import(
+        &mut self,
+        id: u64,
+        result: Res<plugin_import::ImportedPlugin>,
+        import_us: u64,
+    ) {
+        if !self.plugin_import_job.as_ref().is_some_and(|job| job.id == id) {
+            return;
+        }
+        let Some(job) = self.plugin_import_job.take() else { return; };
+        if self.quit
+            || self.config.parent() != Some(job.user_dir.as_path())
+            || self.exe != job.app_dir
+        {
+            return;
+        }
+        let outcome = match result {
+            Ok(imported) => PendingPluginImportOutcome::Imported {
+                id: imported.id,
+                name: imported.name,
+                folder_name: imported.folder_name,
+            },
+            Err(error) => PendingPluginImportOutcome::Failed(error),
+        };
+        if self.view == View::Plugins {
+            let ui_started = self.test.then(std::time::Instant::now);
+            match outcome {
+                PendingPluginImportOutcome::Imported { .. } => {
+                    let focus = unsafe { GetFocus() };
+                    let keep_detail_focus = focus == self.plugin_settings_button
+                        || self.plugin_visibility_buttons.contains(&focus);
+                    let prev_selected = if keep_detail_focus {
+                        self.items.get(self.selected_row().max(0) as usize).and_then(|(_, action)| {
+                            match action {
+                                Action::PluginToggle(k) => Some(k.clone()),
+                                _ => None,
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    self.refresh_registry();
+                    self.rebuild();
+                    self.apply_plugin_import_outcome_on_plugins_view(outcome, prev_selected.as_deref());
+                }
+                PendingPluginImportOutcome::Failed(error) => {
+                    self.status(&error);
+                }
+            }
+            if self.test {
+                let ui_us = ui_started.map_or(0, |t| t.elapsed().as_micros() as u64);
+                self.plugin_import_last_bench = Some((import_us, ui_us));
+            }
+        } else {
+            self.plugin_import_pending = Some(PendingPluginImport {
+                user_dir: job.user_dir,
+                app_dir: job.app_dir,
+                outcome,
+            });
+            if self.test {
+                self.plugin_import_last_bench = Some((import_us, 0));
+            }
+        }
     }
     fn toggle_plugin(&mut self, id: &str) -> Res<()> {
         let old = self
@@ -5860,6 +6125,9 @@ impl App {
                         self.url_fingerprint = Some((id, result));
                     }
                 }
+                Worker::PluginImportDone { id, result, import_us } => {
+                    self.finish_plugin_import(id, result, import_us);
+                }
                 Worker::LocalFileRevealed(result) => {
                     self.local_reveal_busy = false;
                     if matches!(self.view, View::Home | View::Pick) && unsafe { GetForegroundWindow() == self.h } {
@@ -6032,6 +6300,9 @@ impl App {
     fn copy_value(&mut self) -> Res<()> {
         if self.view == View::Pick && !self.pick_action_is_current() {
             return Ok(());
+        }
+        if self.view == View::Answer && self.assistant_reply_in_flight() {
+            return Err(ANSWER_COPY_PENDING.into());
         }
         self.remember();
         let text = match self.view {
@@ -6320,7 +6591,12 @@ impl App {
             Event::OutputFrame => self.flush_output(),
             Event::Hide => self.dismiss_and_return(),
             Event::ForegroundLost => self.external_focus_changed(),
-            Event::Shutdown => self.quit = true,
+            Event::Shutdown => {
+                self.quit = true;
+                if let Some(job) = &self.plugin_import_job {
+                    job.cancel.store(true, Ordering::Relaxed);
+                }
+            }
             Event::Reopen => self.reveal_launcher(),
             Event::Tray(l) if l as u32 == WM_LBUTTONDBLCLK => self.reveal_launcher(),
             Event::Tray(l) if l as u32 == WM_RBUTTONUP => self.tray_menu(),
@@ -6437,7 +6713,12 @@ impl App {
                         self.status(NOTICE);
                     }
                 }
-                (EXIT, 0) => self.quit = true,
+                (EXIT, 0) => {
+                    self.quit = true;
+                    if let Some(job) = &self.plugin_import_job {
+                        job.cancel.store(true, Ordering::Relaxed);
+                    }
+                }
                 _ => {}
             },
         }
@@ -7053,10 +7334,11 @@ impl App {
         if std::fs::create_dir(&root).is_err() { return false; }
         let config = std::mem::replace(&mut self.config, root.join("config.json"));
         let history = self.app_history.clone();
-        let ok = [Surface::Launcher, Surface::Selection].into_iter().all(|surface| {
-            self.app_history = history.clone();
-            self.exercise_quick_answer(surface, &root)
-        });
+        let ok = [(Surface::Launcher, false), (Surface::Selection, false), (Surface::Selection, true)]
+            .into_iter().all(|(surface, length_limited)| {
+                self.app_history = history.clone();
+                self.exercise_quick_answer(surface, &root, length_limited)
+            });
         self.app_history = history;
         self.launcher_history_dirty = true;
         self.config = config;
@@ -7064,14 +7346,18 @@ impl App {
         ok
     }
 
-    fn exercise_quick_answer(&mut self, surface: Surface, root: &Path) -> bool {
-        let question = match surface {
-            Surface::Launcher => smoke::QUESTION,
-            Surface::Selection => "这是从原窗口选中的合成文字。",
-        };
+    fn exercise_quick_answer(&mut self, surface: Surface, root: &Path, length_limited: bool) -> bool {
+        let selected_source = surface == Surface::Selection;
+        let question = if selected_source { "  if ok {\r\n\t示例🦊\n  }\r\n" } else { smoke::QUESTION };
         let mut answer: String = (0..96).map(|i| format!("回复第 {i:02} 行 🦊\n")).collect();
-        answer.push_str("最后一行要能检查。");
-        let Ok((provider, worker)) = smoke::loopback(question, &answer) else {
+        if selected_source {
+            let repeat = if length_limited { 192 } else { 1024 };
+            answer.push_str(&"  合成正文 🦊 abcdefghijklmnopqrstuvwxyz 0123456789  \n".repeat(repeat));
+        }
+        answer.push_str(if length_limited { "只到这一段为止 🦊" } else { "最后一行要能检查。" });
+        let fake = if selected_source { smoke::selection_loopback(question, &answer, length_limited) }
+            else { smoke::loopback(question, &answer) };
+        let Ok((provider, worker)) = fake else {
             Self::record_smoke(format_args!("AI fixture: loopback_bind=false"));
             return false;
         };
@@ -7086,6 +7372,7 @@ impl App {
         preset.history_id = Some(history_id.clone());
         preset.provider = Some(provider.id.clone());
         preset.quick_reply = true;
+        if selected_source { preset.system_prompt.clear(); }
         self.settings.providers.retain(|p| p.id != provider.id);
         self.settings.providers.push(provider);
         self.settings.presets.retain(|p| p.keyword != "rw");
@@ -7121,18 +7408,76 @@ impl App {
             .send(Worker::Chunk(legacy_id, "陈旧译文".into()));
         self.bridge
             .send(Worker::Done(legacy_id, Ok("过时工作".into()), false));
+        let history_before_request = self.app_history.json();
         let started = self.exercise_key(VK_RETURN, target, false);
         let cancelled = legacy_stop.load(Ordering::Relaxed);
         let quick = self.view == View::Quick;
         let first_done = started && cancelled && quick && self.pump_test_reply();
         let credited = self.app_history.order().action((launcher_history::PRESET_HISTORY, &history_id)) == Some(0);
         let reply = first_done && self.conv.last == answer;
-        let quick_text = reply && get(self.text) == lines(&answer);
+        let display = lines(&answer);
+        let answer_units: Vec<_> = display.encode_utf16().collect();
+        let quick_units = get_units(self.text);
+        // Exercise the real Copy button, but never write to a real user's clipboard.
+        let hosted = std::env::var_os("QINGDOCK_CI_CAPTURE").is_some()
+            && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+            && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted");
+        let click_copy = |app: &mut Self| {
+            if !hosted { return None; }
+            let before = host_clipboard::launcher_clipboard_sequence();
+            send(app.buttons[1], BM_CLICK, 0, 0);
+            app.dispatch_native_message(&MSG { hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } });
+            let current = host_clipboard::launcher_clipboard_sequence();
+            Some(current != before && native::smoke_copied_answer_matches(app.h, current, &display))
+        };
+        if length_limited {
+            const NOTICE: &str = "［回答未完成，已保留收到的正文］";
+            let partial = reply && self.conv.incomplete()
+                && self.conv.incomplete_reason().is_some_and(|reason| reason.contains("模型输出上限"));
+            let partial_display = format!("{display}\r\n\r\n{NOTICE}");
+            let quick_partial = partial && get(self.text) == partial_display
+                && get(self.status).contains("模型输出上限")
+                && get(self.buttons[0]) == "编辑后重试" && get(self.buttons[1]) == "复制已收到内容"
+                && self.quick_copy_text(false) == Ok(answer.as_str());
+            let blocked = self.quick_copy_text(true).is_err() && unsafe {
+                IsWindowVisible(self.h) != 0 && IsWindowVisible(self.buttons[4]) == 0
+                    && windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(self.buttons[4]) == 0
+            };
+            let blocked = blocked && (!hosted || {
+                let sequence = host_clipboard::launcher_clipboard_sequence();
+                self.event(Event::Command(SESSION, 0)).is_err()
+                    && host_clipboard::launcher_clipboard_sequence() == sequence
+                    && unsafe { IsWindowVisible(self.h) != 0 }
+            });
+            let quick_copy = if quick_partial { click_copy(self) } else { None };
+            let copied_part = |app: &Self| get(app.status).contains("已复制收到的部分")
+                && get(app.status).contains("模型输出上限");
+            let quick_copy_ok = !hosted || (quick_copy == Some(true) && copied_part(self));
+            let expanded = quick_partial && self.exercise_key(VK_RETURN, self.text, false)
+                && self.view == View::Answer && get(self.text).ends_with(&partial_display)
+                && get(self.status).contains("模型输出上限") && get(self.buttons[1]) == "复制部分"
+                && get(self.edit) == lines(question) && unsafe { GetFocus() == self.edit };
+            let expanded_copy = if expanded { click_copy(self) } else { None };
+            let expanded_copy_ok = !hosted || (expanded_copy == Some(true) && copied_part(self));
+            let no_mru = history_before_request.as_ref().is_ok_and(|before|
+                self.app_history.json().is_ok_and(|after| &after == before));
+            let no_history = self.conv.request("仅检查未发送的测试草稿").len() == 1;
+            let no_new_request = self.next == legacy_id + 1 && self.busy.is_none();
+            let server = worker.finish(false);
+            Self::record_smoke(format_args!(
+                "AI selected length: partial={partial} displayed={quick_partial} copy_and_dismiss_blocked={blocked} quick_copy={quick_copy:?} quick_copy_ok={quick_copy_ok} expanded={expanded} expanded_copy={expanded_copy:?} expanded_copy_ok={expanded_copy_ok} no_mru={no_mru} no_history={no_history} no_new_request={no_new_request} server={}/{}/{:?}",
+                server.stage, server.state, server.os_error
+            ));
+            return quick_partial && blocked && quick_copy_ok && expanded && expanded_copy_ok
+                && no_mru && no_history && no_new_request && server.state == "served";
+        }
+        let quick_text = reply && quick_units == answer_units;
         let complete_copy = self.quick_copy_text(true) == Ok(answer.as_str())
             && get(self.buttons[1]) == "复制全文" && get(self.buttons[4]) == "复制并收起"
             && unsafe { IsWindowVisible(self.buttons[4]) != 0 };
         Self::record_smoke(format_args!(
-            "AI fixture first: surface={surface:?} key={started} stale_cancelled={cancelled} quick={quick} completed={first_done} reply={reply} displayed={quick_text} preset_mru={credited}"
+            "AI fixture first: surface={surface:?} key={started} stale_cancelled={cancelled} quick={quick} completed={first_done} reply={reply} displayed={quick_text} preset_mru={credited} quick_units={} expected_units={}",
+            quick_units.len(), answer_units.len()
         ));
         if !quick_text || !complete_copy || !credited {
             let client = smoke::client_trace(&get(self.status));
@@ -7141,20 +7486,7 @@ impl App {
                 client.stage, client.os_error, server.stage, server.state, server.os_error));
             return false;
         }
-        // Write and read the synthetic reply only on the isolated hosted clipboard.
-        let clipboard_copy = if std::env::var_os("QINGDOCK_CI_CAPTURE").is_some()
-            && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
-            && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted")
-        {
-            let before = host_clipboard::launcher_clipboard_sequence();
-            send(self.buttons[1], BM_CLICK, 0, 0);
-            self.dispatch_native_message(&MSG { hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } });
-            let current = host_clipboard::launcher_clipboard_sequence();
-            Some(current != before && matches!(host_clipboard::read_launcher_clipboard(current, true),
-                Some(LauncherClipboard::Text(units)) if units == lines(&answer).encode_utf16().collect::<Vec<_>>()))
-        } else {
-            None
-        };
+        let clipboard_copy = click_copy(self);
         let visible_line = |app: &Self| -> Option<String> {
             let units = get_units(app.text);
             let line = units.get(app.output_first_char()?..)?
@@ -7168,7 +7500,7 @@ impl App {
         let first = send(self.text, EM_GETFIRSTVISIBLELINE, 0, 0);
         send(self.text, EM_LINESCROLL, 0, 16 - first);
         let reading = visible_line(self).as_deref() == Some("回复第 16 行 🦊");
-        let read_selection = surface == Surface::Selection;
+        let read_selection = selected_source;
         if read_selection {
             let Some(first) = self.output_first_char() else { return false; };
             let emoji = first + "回复第 16 行 ".encode_utf16().count();
@@ -7181,7 +7513,6 @@ impl App {
         let opened = repeated && self.exercise_key(VK_RETURN, self.text, false) && self.view == View::Answer;
         let same_position = opened && visible_line(self).as_deref() == Some("回复第 16 行 🦊");
         let output = get_units(self.text);
-        let answer_units: Vec<_> = lines(&answer).encode_utf16().collect();
         let (start, end) = edit_selection(self.text);
         let selection_kept = output.strip_suffix(answer_units.as_slice()).is_some_and(|prefix| {
             let base = prefix.len();
@@ -7197,19 +7528,35 @@ impl App {
         if !(clipboard_copy.unwrap_or(true) && tail && reading && same_position && selection_kept && full) {
             return false;
         }
+        if selected_source {
+            let expanded_copy = click_copy(self);
+            let server = worker.finish(true);
+            let large = (45_000..=70_000).contains(&answer_units.len());
+            let no_new_request = self.next == requests && self.busy.is_none();
+            Self::record_smoke(format_args!(
+                "AI selected long: units={} quick_copy={clipboard_copy:?} expanded_copy={expanded_copy:?} no_new_request={no_new_request} server={}/{}/{:?}",
+                answer_units.len(), server.stage, server.state, server.os_error
+            ));
+            return large && expanded_copy.unwrap_or(true) && no_new_request && server.state == "served";
+        }
         self.app_history.complete_action(Some((String::new(), plugins::SYSTEM_RESOURCE.into())), true);
         let history_before_followup = self.app_history.json();
         set(self.edit, smoke::CONTINUED);
         let sent = self.send_ai();
         let follow_up = sent.is_ok();
+        let direct_generating = follow_up && self.assistant_reply_in_flight()
+            && get(self.buttons[1]) == "回答生成中"
+            && unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(self.buttons[1]) == 0 };
         let finished = follow_up && self.pump_test_reply();
         let continued = finished && self.conv.last == smoke::SECOND && self.next == requests + 1;
+        let complete_copy_ready = continued && get(self.buttons[1]) == "复制最近回答"
+            && unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(self.buttons[1]) != 0 };
         let status = sent.err().unwrap_or_else(|| get(self.status));
         let client = smoke::client_trace(&status);
         let server = worker.finish(continued);
         let verified_history = server.state == "served";
         Self::record_smoke(format_args!(
-            "AI fixture follow-up: sent={follow_up} completed={finished} reply={continued} fixture_history={verified_history} client={}/{:?} server={}/{}/{:?} visible_bytes={}",
+            "AI fixture follow-up: sent={follow_up} completed={finished} reply={continued} fixture_history={verified_history} direct_generating={direct_generating} complete_copy_ready={complete_copy_ready} client={}/{:?} server={}/{}/{:?} visible_bytes={}",
             client.stage, client.os_error, server.stage, server.state, server.os_error, self.conv.last.len()
         ));
         let no_followup_credit = self.app_history.json() == history_before_followup;
@@ -7217,6 +7564,7 @@ impl App {
             || (continued && verified_history && self.exercise_preset_history_tab(root, &history_id));
         Self::record_smoke(format_args!("AI preset history: surface={surface:?} first={credited} followup_unchanged={no_followup_credit} keyboard_choice={keyboard_choice}"));
         continued && verified_history && no_followup_credit && keyboard_choice
+            && direct_generating && complete_copy_ready
     }
     fn exercise_preset_history_tab(&mut self, root: &Path, history_id: &str) -> bool {
         use windows_sys::Win32::UI::{
@@ -7284,6 +7632,8 @@ impl App {
     }
     fn exercise_failed_ai_navigation(&mut self) -> bool {
         let Some(preset) = self.conv.preset.clone() else { return false; };
+        // Leave the preceding fixture's live editor before resetting its conversation.
+        if self.view == View::Answer { self.switch(View::Home); }
         self.conv.clear_for(preset);
         let prompt = "合成测试提问";
         let partial = "已收到的部分正文";
@@ -7303,6 +7653,9 @@ impl App {
         self.conv.begin_answer();
         self.refresh_output(true);
         let hwnd = self.h;
+        let hosted = std::env::var_os("QINGDOCK_CI_CAPTURE").is_some()
+            && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+            && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted");
         let wake = |message| MSG { hwnd, message, ..unsafe { std::mem::zeroed() } };
         let (first_chunk, queued_chunk) = partial.split_at("已收到的部分".len());
         if self.bridge.tx.send(Worker::Chunk(quick_id, first_chunk.into())).is_err() { return false; }
@@ -7327,7 +7680,38 @@ impl App {
             && get(self.text).ends_with(partial)
             && edit_selection(self.text) == (prefix_units + 1, prefix_units + 4)
             && unsafe { GetFocus() == self.text };
-        self.switch(View::Quick);
+        let answer_generating = get(self.buttons[1]) == "回答生成中"
+            && unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(self.buttons[1]) == 0 };
+        let earlier_editor = get(self.edit);
+        let earlier_draft = self.conv.draft.clone();
+        let draft = "尚未发送的草稿";
+        set(self.edit, draft);
+        let (click_blocked, command_blocked, native_selection_copy) = if hosted && kept_stream {
+            let before = host_clipboard::launcher_clipboard_sequence();
+            send(self.buttons[1], BM_CLICK, 0, 0);
+            self.dispatch_native_message(&wake(WM_NULL));
+            let click = host_clipboard::launcher_clipboard_sequence() == before;
+            // Exercise the whole-answer command independently of the disabled button.
+            send(self.h, WM_COMMAND, COPY as usize, 0);
+            self.dispatch_native_message(&wake(WM_NULL));
+            let command = host_clipboard::launcher_clipboard_sequence() == before
+                && get(self.status) == ANSWER_COPY_PENDING;
+            // This is the ordinary read-only Edit WM_COPY path behind Ctrl+C,
+            // not the application's whole-answer command.
+            send(self.text, WM_COPY, 0, 0);
+            let current = host_clipboard::launcher_clipboard_sequence();
+            let selected: Vec<_> = partial.encode_utf16().skip(1).take(3).collect();
+            let native = current != before && matches!(host_clipboard::read_launcher_clipboard(current, true),
+                Some(LauncherClipboard::Text(units)) if units == selected);
+            (Some(click), Some(command), Some(native))
+        } else { (None, None, None) };
+        let reading_kept = get(self.edit) == draft && self.conv.draft == earlier_draft
+            && edit_selection(self.text) == (prefix_units + 1, prefix_units + 4)
+            && unsafe { GetFocus() == self.text } && self.next == quick_id;
+        // Restore pre-existing fixture state; its cancellation check below
+        // expects an empty live draft so it can verify restore-on-cancel.
+        set(self.edit, &earlier_editor);
+        self.conv.draft = earlier_draft;
         Self::record_smoke(format_args!(
             "AI expansion during stream: pending_frame={pending_frame} opened={expanded_stream} kept_selection_and_job={kept_stream}"
         ));
@@ -7337,6 +7721,9 @@ impl App {
         send(self.buttons[3], BM_CLICK, 0, 0);
         self.dispatch_native_message(&wake(WM_NULL));
         let cancel_seen = stop.load(Ordering::Relaxed) && get(self.status).contains("正在取消");
+        let cancel_pending_locked = self.assistant_reply_in_flight() && get(self.buttons[1]) == "回答生成中"
+            && unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(self.buttons[1]) == 0 };
+        self.switch(View::Quick);
         self.dispatch_native_message(&wake(WORK_MSG));
         let cancelled = cancel_seen && self.conv.incomplete() && get(self.status).contains("已取消")
             && self.app_history.json() == history_before_cancel;
@@ -7346,10 +7733,7 @@ impl App {
             && unsafe { IsWindowVisible(self.h) != 0 && IsWindowVisible(self.buttons[4]) == 0 };
         let partial_visible = get(self.text).contains(partial) && get(self.text).contains("未完成")
             && get(self.buttons[0]) == "编辑后重试" && self.conv.last == partial;
-        let clipboard_copy = if cancelled && partial_copy && std::env::var_os("QINGDOCK_CI_CAPTURE").is_some()
-            && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
-            && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted")
-        {
+        let clipboard_copy = if cancelled && partial_copy && hosted {
             let before = host_clipboard::launcher_clipboard_sequence();
             send(self.buttons[1], BM_CLICK, 0, 0);
             self.dispatch_native_message(&wake(WM_NULL));
@@ -7371,7 +7755,16 @@ impl App {
             && edit_selection(self.text) == (prefix_units + 1, prefix_units + 4)
             && unsafe { GetFocus() == self.edit }
             && get(self.text).contains("未完成") && get(self.status).contains("已取消")
-            && get(self.buttons[1]) == "复制部分";
+            && get(self.buttons[1]) == "复制部分"
+            && unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(self.buttons[1]) != 0 };
+        let answer_partial_copy = if hosted && manual {
+            let before = host_clipboard::launcher_clipboard_sequence();
+            send(self.buttons[1], BM_CLICK, 0, 0);
+            self.dispatch_native_message(&wake(WM_NULL));
+            let current = host_clipboard::launcher_clipboard_sequence();
+            Some(current != before && native::smoke_copied_answer_matches(self.h, current, partial)
+                && get(self.status).contains("已复制收到的部分") && get(self.status).contains("已取消"))
+        } else { None };
         let retry = self.conv.request("新问题");
         let history = retry.iter().any(|turn| turn.role == "assistant" && turn.content == prior_answer)
             && retry.last().is_some_and(|turn| turn.role == "user" && turn.content == "新问题")
@@ -7416,9 +7809,14 @@ impl App {
         Self::record_smoke(format_args!("AI preset rejected receipts: late_ignored={late_ignored} failed_uncredited={visible_quota} truncated_uncredited={truncated_uncredited}"));
         Self::record_smoke(format_args!("AI recovery: queued_success_cancelled={cancelled} partial_visible={partial_visible} clipboard={clipboard_copy:?} reopened_reason={reopened_reason} manual_retry={manual} history={history} hidden_restored={hidden_restored} newer_draft_kept={newer_kept}"));
         Self::record_smoke(format_args!("quick copy: generating_blocked={generating} partial_safe={partial_copy} empty_blocked={no_copy}"));
+        Self::record_smoke(format_args!(
+            "answer copy: generating_disabled={answer_generating} click_blocked={click_blocked:?} command_blocked={command_blocked:?} native_selection_copy={native_selection_copy:?} draft_focus_selection_kept={reading_kept} cancel_pending_locked={cancel_pending_locked} canceled_partial_copy={answer_partial_copy:?}"
+        ));
         pending_frame && kept_stream && cancelled && partial_visible && reopened_reason && manual && history
             && late_ignored && truncated_uncredited && hidden_restored && newer_kept && generating && partial_copy && no_copy
-            && clipboard_copy.unwrap_or(true)
+            && clipboard_copy.unwrap_or(true) && answer_generating && reading_kept && cancel_pending_locked
+            && (!hosted || [click_blocked, command_blocked, native_selection_copy, answer_partial_copy]
+                .into_iter().all(|result| result == Some(true)))
     }
     fn exercise_config_conflict(&mut self) -> bool {
         let root = std::env::temp_dir().join(format!("QingDock config fixture {}", std::process::id()));
@@ -8456,61 +8854,148 @@ impl App {
             && self.export_text() == Some(before.as_str())
     }
     fn exercise_command_workflow(&mut self) -> Res<bool> {
-        let root = std::env::temp_dir().join(format!("QingDock app smoke {}", std::process::id()));
+        if !self.test || self.busy.is_some() { return Ok(false); }
+        const KEY: &str = "ciqread";
+        const FAIL: &str = "ciqfail";
+        const ARG: &str = "固定 参数🦊";
+        const RAW: &str = "  中文🦊  \r\n\t下一行\n末尾 \r\n  ";
+        let root = std::env::temp_dir().join(format!("QingDock-CommandSmoke-{}", native::new_shortcut_history_id()?));
         std::fs::create_dir(&root).map_err(|e| e.to_string())?;
-        let outcome = (|| {
-            std::fs::write(
-                root.join("read context.cmd"),
-                b"@echo off\r\necho INPUT=[%QINGDOCK_INPUT%]\r\n",
-            )
-            .map_err(|e| e.to_string())?;
-            let command: core::Shortcut = serde_json::from_str(
-                r#"{"Name":"CI capture","Keyword":"ciread","Path":"read context.cmd","UseInput":true,"Confirm":false,"Match":[{"Kind":"Regex","Value":"^ticket: ([a-z ]+)$","Capture":1}]}"#,
-            )
-            .map_err(|e| e.to_string())?;
-            self.config = root.join("config.json");
-            self.settings.shortcuts.push(command);
+        let config = std::mem::replace(&mut self.config, root.join("config.json"));
+        let revision = self.config_revision.take();
+        let settings = self.settings.clone();
+        let registry = std::mem::take(&mut self.registry);
+        let history = self.app_history.clone();
+        let dirty = self.launcher_history_dirty;
+        let log = std::mem::take(&mut self.log);
+        let search = get(self.search);
+        let view = self.view;
+        let outcome = (|| -> Res<bool> {
+            // Fixed test program: never parse, interpolate into code, or execute the payload.
+            let script = r#"param([string] $Literal, [int] $Code)
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+function As-Hex([string] $Value) {
+    [BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes($Value)).Replace('-', '')
+}
+$value = [Environment]::GetEnvironmentVariable('QINGDOCK_INPUT', [EnvironmentVariableTarget]::Process)
+$receipt = if ($null -eq $value) { 'ABSENT' } else { As-Hex $value }
+$stdin = [Console]::OpenStandardInput().ReadByte()
+$text = [string][char]0x4e2d + [char]::ConvertFromUtf32(0x1f98a)
+[Console]::Write(('ARG={0};INPUT={1};STDIN={2};TEXT={3}' -f (As-Hex $Literal), $receipt, $stdin, $text))
+if ($Code -ne 0) { [Console]::Error.Write('qc-fixture-stderr') }
+exit $Code
+"#;
+            let file = "read literal context.ps1";
+            std::fs::write(root.join(file), script).map_err(|e| e.to_string())?;
+            let command = |keyword: &str, code: u8, use_input| -> Res<core::Shortcut> {
+                Ok(core::Shortcut {
+                    history_id: Some(native::new_shortcut_history_id()?),
+                    name: format!("合成快捷指令 {keyword}"),
+                    keyword: keyword.into(), path: file.into(),
+                    args: vec![ARG.into(), code.to_string()], use_input, confirm: true,
+                    matchers: vec![],
+                })
+            };
+            let run = command(KEY, 0, true)?;
+            let fail = command(FAIL, 7, false)?;
+            self.settings.shortcuts = vec![run.clone(), fail.clone()];
             native::save_json(&root, "config.json", &serde_json::to_string(&self.settings).map_err(|e| e.to_string())?)?;
             self.config_revision = Some(ConfigRevision::read(&self.config)?);
             self.registry = Registry::load(&self.settings, &root, &root);
-            for (surface, selection, expected) in [
-                (
-                    Surface::Launcher,
-                    "ticket: launcher context",
-                    "INPUT=[launcher context]",
-                ),
-                (
-                    Surface::Selection,
-                    "ticket: selected context",
-                    "INPUT=[selected context]",
-                ),
+            let hex = |s: &str| -> String { s.bytes().map(|b| format!("{b:02X}")).collect() };
+            let confirm = |app: &mut Self, target, choice| {
+                if unsafe { GetForegroundWindow() != app.h || IsWindowVisible(target) == 0 } {
+                    return false;
+                }
+                OWNED_ACTION_SMOKE.set(Some(OwnedActionSmokeDialog {
+                    title: "确认执行", choice, invalidate: false, replied: false,
+                }));
+                let timer = unsafe { SetTimer(app.h, OWNED_ACTION_SMOKE_TIMER, 25, Some(answer_owned_smoke_dialog)) };
+                let handled = timer != 0 && app.exercise_key(VK_RETURN, target, false);
+                if timer != 0 { unsafe { KillTimer(app.h, OWNED_ACTION_SMOKE_TIMER); } }
+                let replied = OWNED_ACTION_SMOKE.take().is_some_and(|f| f.replied);
+                handled && replied
+            };
+            for (surface, query, payload, expected, code) in [
+                (Surface::Launcher, ">   ciqread   中文🦊  正文  ", "中文🦊  正文", &run, 0),
+                (Surface::Selection, RAW, RAW, &run, 0),
+                (Surface::Selection, RAW, RAW, &fail, 7),
             ] {
-                match surface {
+                let target = match surface {
                     Surface::Launcher => {
                         self.switch(View::Home);
-                        set(self.search, selection);
-                        self.rebuild();
+                        self.reveal();
+                        set(self.search, query);
+                        self.dispatch_native_message(&MSG {
+                            hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+                        });
+                        self.search
                     }
-                    Surface::Selection => self.capture_done(Ok(selection.to_string())),
-                }
-                let Some(position) = self.items.iter().position(
-                    |(_, a)| matches!(a, Action::Registered(m) if m.surface == surface && matches!(&m.run, Run::Shortcut(s) if s.keyword == "ciread")),
-                ) else {
-                    return Err("command not found on expected surface".into());
+                    Surface::Selection => {
+                        self.capture_done(Ok(query.to_owned()));
+                        self.active_results()
+                    }
                 };
-                self.select_row(position);
-                self.activate()?;
-                if self.view != View::Log
-                    || !self.pump_test_reply()
-                    || !get(self.text).contains(expected)
-                {
-                    return Err(format!("unexpected display: {}", get(self.text)));
+                let row = self.items.iter().position(|(_, action)| {
+                    matches!(action, Action::Registered(hit)
+                        if hit.surface == surface && hit.input == payload
+                            && matches!(&hit.run, Run::Shortcut(s) if s == expected))
+                });
+                let Some(row) = row else {
+                    Self::record_smoke(format_args!("quick command literal: surface={surface:?} code={code} matched=false"));
+                    return Ok(false);
+                };
+                self.select_row(row);
+                let before = self.next;
+                let mru = self.app_history.json()?;
+                let refused = surface != Surface::Launcher
+                    || (confirm(self, target, IDCANCEL) && self.next == before && self.busy.is_none()
+                        && self.view == View::Home && self.app_history.json()? == mru);
+                if !refused {
+                    Self::record_smoke(format_args!("quick command literal: surface={surface:?} code={code} refused=false"));
+                    return Ok(false);
                 }
+                let accepted = confirm(self, target, IDOK);
+                let started = self.view == View::Log && self.next == before + 1
+                    && self.busy.as_ref().is_some_and(|job| job.kind == Job::Script);
+                let output_focus = unsafe { GetFocus() } == self.text;
+                let completed = started && self.pump_test_reply() && self.next == before + 1;
+                let delivered = if expected.use_input { hex(payload) } else { "ABSENT".into() };
+                let stderr = if code == 0 { "" } else { "\n[stderr]\nqc-fixture-stderr" };
+                let expected_log = format!("退出码：{code}\n\nARG={};INPUT={delivered};STDIN=-1;TEXT=中🦊{stderr}", hex(ARG));
+                let exact_log = completed && self.log == expected_log;
+                let visible = completed && self.view == View::Log && get(self.text) == lines(&expected_log);
+                let focus_kept = output_focus && unsafe { GetFocus() } == self.text;
+                let expected_status = if code == 0 { "完成。" } else { "指令未成功。详情见「输出」。" };
+                let status = get(self.status) == expected_status;
+                let rank = expected.history_id.as_deref()
+                    .and_then(|id| self.app_history.order().action((plugins::SHORTCUTS, id)));
+                let history_ok = if code == 0 { rank == Some(0) }
+                    else { rank.is_none() && self.app_history.json()? == mru };
+                Self::record_smoke(format_args!(
+                    "quick command literal: surface={surface:?} code={code} use_input={} refused={refused} accepted={accepted} started_once={started} completed={completed} exact_log={exact_log} visible={visible} focus_kept={focus_kept} status={status} history_ok={history_ok}",
+                    expected.use_input
+                ));
+                if !(accepted && exact_log && visible && focus_kept && status && history_ok) { return Ok(false); }
             }
             Ok(true)
         })();
-        let _ = std::fs::remove_dir_all(root);
-        outcome
+        if let Some(job) = &self.busy {
+            job.cancel.store(true, Ordering::Relaxed);
+            let _ = self.pump_test_reply();
+        }
+        let idle = self.busy.is_none();
+        self.config = config;
+        self.config_revision = revision;
+        self.settings = settings;
+        self.registry = registry;
+        self.app_history = history;
+        self.log = log;
+        set(self.search, &search);
+        self.switch(view);
+        self.launcher_history_dirty = dirty;
+        if idle { let _ = std::fs::remove_dir_all(root); }
+        outcome.map(|ok| ok && idle)
     }
     fn record_smoke(args: std::fmt::Arguments<'_>) {
         use std::io::Write;
@@ -9074,10 +9559,13 @@ impl App {
                         painted_icon(self, Some(row)) == (2, true, true) && native_label(self, row, CODE)
                     });
                     let wide_capture = capture(self, "QingDock-title-vs-list-fixture.bmp");
-                    send(self.search, EM_SETSEL, 2, 2);
-                    self.dispatch_native_message(&MSG { hwnd: self.search, message: WM_CHAR,
-                        wParam: b'c' as usize, lParam: 1, ..unsafe { std::mem::zeroed() } });
-                    pump(self);
+                    let narrow_query = |app: &mut Self| {
+                        send(app.search, EM_SETSEL, 2, 2);
+                        app.dispatch_native_message(&MSG { hwnd: app.search, message: WM_CHAR,
+                            wParam: b'c' as usize, lParam: 1, ..unsafe { std::mem::zeroed() } });
+                        pump(app);
+                    };
+                    narrow_query(self);
                     let narrowed = get(self.search) == "vsc" && self.items.len() == 1
                         && app_row(self, &code_path) == Some(0) && app_row(self, &rival_path).is_none();
                     let narrow_icon = painted_icon(self, Some(0)) == (3, true, true) && native_label(self, 0, CODE);
@@ -9089,6 +9577,56 @@ impl App {
                     ));
                     hit_paint &= two_matches && placeholder && loaded && wide_icon && narrowed && narrow_icon
                         && cache_retained && wide_capture && narrow_capture;
+
+                    // A warm layout switch must paint from the existing cached
+                    // HICON immediately, without allowing any new worker request.
+                    let paints_code = |app: &Self, row, phase: &str| {
+                        let path = app_row(app, &code_path) == Some(row);
+                        let cached = handle.is_some() && app.icons.get(&code_path) == handle;
+                        let label = native_label(app, row, CODE);
+                        let (pixel, diagnostics) = app.results.smoke_icon_diagnostics(row, FIXTURE_COLOR, handle);
+                        Self::record_smoke(format_args!(
+                            "result icon detail: phase={phase} row={row} path={path} cached={cached} label={label} {diagnostics}"
+                        ));
+                        path && cached && label && pixel
+                    };
+                    let switch_layout = |app: &mut Self, mode, phase: &str| {
+                        send(app.search, EM_SETSEL, 1, 3);
+                        let range = app.search_selection();
+                        let first = app.results.first_visible();
+                        app.settings.result_layout = mode;
+                        app.layout();
+                        let native = match mode {
+                            ResultLayout::List => LV_VIEW_DETAILS,
+                            ResultLayout::Grouped => LV_VIEW_TILE,
+                        };
+                        let pixels = paints_code(app, 0, phase);
+                        let mode_ready = app.results.mode() == mode && app.results.native_view() == native as isize;
+                        let candidates = get(app.search) == "vsc" && app.items.len() == 1;
+                        let selected = app.selected_row() == 0;
+                        let viewport = app.results.first_visible() == first && app.results.visible_bounds(0).is_some();
+                        let range_kept = range == (1, 3) && app.search_selection() == range;
+                        let focus = unsafe { GetFocus() == app.search };
+                        Self::record_smoke(format_args!(
+                            "result icon layout: phase={phase} mode_ready={mode_ready} candidates={candidates} selected={selected} viewport={viewport} range_kept={range_kept} focus={focus}"
+                        ));
+                        mode_ready && candidates && pixels && selected && viewport && range_kept && focus
+                    };
+                    let grouped_warm = switch_layout(self, ResultLayout::Grouped, "grouped_warm");
+                    set(self.search, "vs");
+                    pump(self);
+                    let wide_pixels = paints_code(self, 1, "grouped_vs");
+                    let grouped_wide = self.items.len() == 2 && app_row(self, &rival_path) == Some(0)
+                        && wide_pixels;
+                    narrow_query(self);
+                    let narrow_pixels = paints_code(self, 0, "grouped_vsc");
+                    let grouped_narrow = get(self.search) == "vsc" && self.items.len() == 1
+                        && narrow_pixels;
+                    let list_warm = switch_layout(self, ResultLayout::List, "list_warm");
+                    Self::record_smoke(format_args!(
+                        "result icon reflow: grouped_warm={grouped_warm} grouped_vs={grouped_wide} grouped_vsc={grouped_narrow} list_warm={list_warm}"
+                    ));
+                    hit_paint &= grouped_warm && grouped_wide && grouped_narrow && list_warm;
                 } else {
                     set(self.search, "vsc");
                     pump(self);
@@ -10900,6 +11438,7 @@ impl App {
                 && !root.join("plugins-enabled.json").exists();
             Self::record_smoke(format_args!("plugin rescan: selected_kept={stays} diagnostic={detail} repaired_and_disabled={repaired} disabled_details={disabled} settings_untouched={isolated} hidden_skipped={hidden_skipped}"));
             let imported = self.exercise_plugin_import(&root)?;
+            if self.plugin_import_job.is_some() { return Some(false); }
             let visibility = self.exercise_plugin_visibility(&root)?;
             Some(stays && detail && repaired && disabled && isolated && hidden_skipped && imported && visibility)
         })().unwrap_or(false);
@@ -10908,16 +11447,35 @@ impl App {
         self.registry = registry;
         self.rebuild();
         self.refresh_plugin_details();
-        let _ = std::fs::remove_dir_all(root);
+        // Never remove an owned fixture while its worker still has the paths.
+        if self.plugin_import_job.is_none() {
+            let _ = std::fs::remove_dir_all(root);
+        }
         done
+    }
+
+    fn wait_plugin_import_done(&mut self, timeout_ms: u64) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        while self.plugin_import_job.is_some() && std::time::Instant::now() < deadline {
+            let mut msg: MSG = unsafe { std::mem::zeroed() };
+            let mut pumped = false;
+            while unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                pumped = true;
+                self.dispatch_native_message(&msg);
+            }
+            if self.plugin_import_job.is_some() && !pumped {
+                thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        self.plugin_import_job.is_none()
     }
 
     fn exercise_plugin_import(&mut self, root: &Path) -> Option<bool> {
         let wake = |app: &mut Self| app.dispatch_native_message(&MSG {
             hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
         });
-        let press_enter = |app: &mut Self, hwnd| app.dispatch_native_message(&MSG {
-            hwnd, message: WM_KEYDOWN, wParam: VK_RETURN as usize, lParam: 1,
+        let press_key = |app: &mut Self, hwnd, vk: u16| app.dispatch_native_message(&MSG {
+            hwnd, message: WM_KEYDOWN, wParam: vk as usize, lParam: 1,
             ..unsafe { std::mem::zeroed() }
         });
 
@@ -10930,22 +11488,25 @@ impl App {
                 && refresh_rect.right <= import_rect.left
         };
 
-        // 1. Cancel picker via keyboard Enter: zero filesystem/catalog/execution side effects.
+        // 1. Cancel picker via keyboard Enter: synchronous cancel, zero worker/filesystem/exec side effects.
         let before_rev = self.catalog_revision;
         let before_jobs = self.next;
         unsafe { SetFocus(self.plugin_import_button); }
         self.plugin_import_fixture = Some(None);
-        press_enter(self, self.plugin_import_button);
+        press_key(self, self.plugin_import_button, VK_RETURN);
         let canceled = get(self.status).contains("已取消")
+            && self.plugin_import_job.is_none()
             && self.catalog_revision == before_rev
             && self.next == before_jobs
             && unsafe { GetFocus() == self.plugin_import_button }
             && !root.join(plugin_import::STAGING_DIR_NAME).exists();
 
-        // 2. Valid local plugin folder via keyboard Enter: installed, selected, default disabled, no exec.
+        // 2. Gated busy background import on View::Plugins: UI remains responsive, duplicate blocked,
+        // concurrent rescan works, unique receipt updates list/focus cleanly with default disabled.
         let incoming = root.join("incoming");
         let valid_src = incoming.join("smoke-imported-pkg");
         std::fs::create_dir_all(valid_src.join("bin")).ok()?;
+        let script = "Set-Content 'NEVER_RUN.txt' 'bad'\n";
         let manifest = r#"{
   "ApiVersion": 1,
   "Id": "example.smoke-import",
@@ -10963,19 +11524,45 @@ impl App {
   ]
 }"#;
         std::fs::write(valid_src.join("plugin.json"), manifest).ok()?;
-        std::fs::write(valid_src.join("bin/tool.ps1"), "Set-Content 'NEVER_RUN.txt' 'bad'\n").ok()?;
+        std::fs::write(valid_src.join("bin/tool.ps1"), script).ok()?;
 
+        let gate = PluginImportTestGate::new();
+        self.plugin_import_test_gate = Some(Arc::clone(&gate));
         self.plugin_import_fixture = Some(Some(valid_src.clone()));
-        press_enter(self, self.plugin_import_button);
+        press_key(self, self.plugin_import_button, VK_RETURN);
+        let busy_started = self.plugin_import_job.is_some()
+            && get(self.status) == PLUGIN_IMPORT_BUSY
+            && unsafe { GetFocus() == self.plugin_import_button }
+            && gate.wait_entered(2000);
+        let active_id = self.plugin_import_job.as_ref().map(|j| j.id);
+        // Duplicate click while worker is busy must be blocked without consuming picker fixture or spawning a second job.
+        self.plugin_import_fixture = Some(Some(valid_src.clone()));
+        send(self.plugin_import_button, BM_CLICK, 0, 0);
+        wake(self);
+        let dup_in_flight_blocked = busy_started
+            && self.plugin_import_job.as_ref().map(|j| j.id) == active_id
+            && self.plugin_import_fixture.take().is_some()
+            && get(self.status) == PLUGIN_IMPORT_BUSY;
+        // Concurrent rescan while worker is busy must be handled immediately without losing job state.
+        let rescan_during_busy = self.event(Event::Command(SAVE, 0)).is_ok()
+            && get(self.status).contains("后台仍在导入插件")
+            && self.plugin_import_job.as_ref().map(|j| j.id) == active_id;
+        gate.release();
+        let completed_on_plugins = self.wait_plugin_import_done(4000);
         let installed_dir = root.join("plugins/smoke-imported-pkg");
         let url = HostInput::text("https://example.invalid/smoke").ok()?;
-        let imported_ok = installed_dir.join("plugin.json").is_file()
+        let imported_ok = completed_on_plugins
+            && dup_in_flight_blocked
+            && rescan_during_busy
+            && get(self.status).contains("已导入插件")
+            && installed_dir.join("plugin.json").is_file()
             && installed_dir.join("bin/tool.ps1").is_file()
             && !root.join(plugin_import::STAGING_DIR_NAME).exists()
             && !root.join("plugins-enabled.json").exists()
             && !installed_dir.join("NEVER_RUN.txt").exists()
             && !valid_src.join("NEVER_RUN.txt").exists()
             && self.next == before_jobs
+            && unsafe { GetFocus() == self.plugin_import_button }
             && self.registry.packages.iter().any(|p| p.id == "example.smoke-import" && !p.enabled)
             && matches!(self.items.get(self.selected_row() as usize),
                 Some((_, Action::PluginToggle(id))) if id == "example.smoke-import")
@@ -10984,15 +11571,33 @@ impl App {
             && self.registry.query_pick(&url, &[])
                 .iter().all(|h| h.plugin != "example.smoke-import");
 
-        // 3. Duplicate folder (BM_CLICK) must be rejected without overwriting existing files.
+        // Stale/duplicate receipt with the already-consumed job ID must be ignored.
+        let status_before_dup = get(self.status);
+        let rev_before_dup = self.catalog_revision;
+        if let Some(old_id) = active_id {
+            self.bridge.send(Worker::PluginImportDone {
+                id: old_id,
+                result: Err("stale duplicate receipt must be ignored".into()),
+                import_us: 0,
+            });
+            let mut msg: MSG = unsafe { std::mem::zeroed() };
+            while unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                self.dispatch_native_message(&msg);
+            }
+        }
+        let unique_receipt = get(self.status) == status_before_dup
+            && self.catalog_revision == rev_before_dup;
+
+        // 3. Duplicate folder (BM_CLICK -> background worker) rejected without overwriting existing files.
         std::fs::write(installed_dir.join("sentinel.txt"), "keep-me").ok()?;
         self.plugin_import_fixture = Some(Some(valid_src.clone()));
         send(self.plugin_import_button, BM_CLICK, 0, 0);
         wake(self);
-        let dup_folder_blocked = get(self.status).contains("同名")
+        let dup_folder_blocked = self.wait_plugin_import_done(4000)
+            && get(self.status).contains("同名")
             && std::fs::read_to_string(installed_dir.join("sentinel.txt")).ok().as_deref() == Some("keep-me");
 
-        // 4. Duplicate plugin ID in a different folder must be rejected without creating target dir.
+        // 4. Duplicate plugin ID in a different folder rejected without creating target dir.
         let dup_id_src = incoming.join("smoke-imported-pkg-copy");
         std::fs::create_dir_all(dup_id_src.join("bin")).ok()?;
         std::fs::write(dup_id_src.join("plugin.json"), manifest).ok()?;
@@ -11000,16 +11605,18 @@ impl App {
         self.plugin_import_fixture = Some(Some(dup_id_src));
         send(self.plugin_import_button, BM_CLICK, 0, 0);
         wake(self);
-        let dup_id_blocked = get(self.status).contains("相同插件 ID")
+        let dup_id_blocked = self.wait_plugin_import_done(4000)
+            && get(self.status).contains("相同插件 ID")
             && !root.join("plugins/smoke-imported-pkg-copy").exists();
 
-        // 5. Missing plugin.json and archive path must fail cleanly without leaving staging.
+        // 5. Missing plugin.json and archive path fail cleanly without leaving staging.
         let empty_src = incoming.join("no-manifest-dir");
         std::fs::create_dir_all(&empty_src).ok()?;
-        self.plugin_import_fixture = Some(Some(empty_src));
+        self.plugin_import_fixture = Some(Some(empty_src.clone()));
         send(self.plugin_import_button, BM_CLICK, 0, 0);
         wake(self);
-        let missing_manifest_blocked = get(self.status).contains("plugin.json")
+        let missing_manifest_blocked = self.wait_plugin_import_done(4000)
+            && get(self.status).contains("plugin.json")
             && !root.join("plugins/no-manifest-dir").exists();
 
         let archive_src = incoming.join("not-supported.zip");
@@ -11017,21 +11624,484 @@ impl App {
         self.plugin_import_fixture = Some(Some(archive_src));
         send(self.plugin_import_button, BM_CLICK, 0, 0);
         wake(self);
-        let archive_blocked = get(self.status).contains("压缩包")
+        let archive_blocked = self.wait_plugin_import_done(4000)
+            && get(self.status).contains("压缩包")
             && !root.join(plugin_import::STAGING_DIR_NAME).exists();
 
-        // Clean up the synthetic imported folder so subsequent visibility smoke starts clean.
-        let _ = std::fs::remove_dir_all(&installed_dir);
-        let _ = std::fs::remove_dir_all(&incoming);
+        // 6. Gated busy worker while user toggles another plugin and leaves View::Plugins via Esc -> Home:
+        // must not hijack view, steal focus, overwrite Home status, or lose concurrent toggle;
+        // re-entering View::Plugins displays the final result (both success and failure).
+        // Save Settings-origin return state from `exercise_plugin_management` and enter via the real
+        // direct-from-Home `NAV_PLUGINS` route so `Esc` targets `View::Home` rather than `View::Settings`.
+        let saved_return_to_settings = self.plugins_return_to_settings;
+        let saved_home_layout = self.settings_home_layout.take();
+        let saved_search = get(self.search);
+        let saved_launcher_draft = self.launcher_draft.take();
+        self.switch(View::Home);
+        set(self.search, "");
+        wake(self);
+        self.status("");
+        send(self.h, WM_COMMAND, NAV_PLUGINS as usize, 0);
+        wake(self);
+        let away_entered_direct = self.view == View::Plugins && get(self.nav[0]) == "‹ 返回搜索";
+
+        let away_src = incoming.join("smoke-away-pkg");
+        std::fs::create_dir_all(away_src.join("bin")).ok()?;
+        let away_manifest = manifest.replace("example.smoke-import", "example.smoke-away");
+        std::fs::write(away_src.join("plugin.json"), &away_manifest).ok()?;
+        std::fs::write(away_src.join("bin/tool.ps1"), script).ok()?;
+        let gate_away = PluginImportTestGate::new();
+        self.plugin_import_test_gate = Some(Arc::clone(&gate_away));
+        self.plugin_import_fixture = Some(Some(away_src.clone()));
+        unsafe { SetFocus(self.plugin_import_button); }
+        send(self.plugin_import_button, BM_CLICK, 0, 0);
+        wake(self);
+        let away_started = self.plugin_import_job.is_some() && gate_away.wait_entered(2000);
+        // Concurrent atomic toggle of another plugin while import worker is in flight.
+        let toggle_during_busy = away_started && self.toggle_plugin(plugins::SHORTCUTS).is_ok();
+        // Press Esc on the actual focused control while worker is busy to leave View::Plugins to View::Home.
+        let esc_target = unsafe { GetFocus() };
+        press_key(self, esc_target, VK_ESCAPE);
+        let esc_home = self.view == View::Home;
+        let esc_focus = unsafe { GetFocus() == self.search };
+        // Flush EN_CHANGE query rebuild before setting the Home status sentinel.
+        set(self.search, "away-keep");
+        wake(self);
+        let query_ready = get(self.search) == "away-keep";
+        self.status("主页保持状态");
+        gate_away.release();
+        let away_done = self.wait_plugin_import_done(4000);
+        let still_home = self.view == View::Home;
+        let focus_kept = unsafe { GetFocus() == self.search };
+        let query_kept = get(self.search) == "away-keep";
+        let status_kept = get(self.status) == "主页保持状态";
+        let pending_set = self.plugin_import_pending.is_some();
+        let not_in_launcher = self.registry.query_input(Surface::Launcher, &url, false)
+            .iter().all(|h| h.plugin != "example.smoke-away");
+        let not_in_panel = self.registry.query_pick(&url, &[])
+            .iter().all(|h| h.plugin != "example.smoke-away");
+        set(self.search, "");
+        wake(self);
+        self.status("");
+        send(self.h, WM_COMMAND, NAV_PLUGINS as usize, 0);
+        wake(self);
+        let reentered = self.view == View::Plugins;
+        let pending_cleared = self.plugin_import_pending.is_none();
+        let status_final = get(self.status).contains("已导入插件")
+            && get(self.status).contains("默认已停用");
+        let pkg_disabled = self.registry.packages.iter()
+            .any(|p| p.id == "example.smoke-away" && !p.enabled);
+        let toggle_kept = self.registry.packages.iter()
+            .any(|p| p.id == plugins::SHORTCUTS && !p.enabled);
+        let selected = matches!(self.items.get(self.selected_row() as usize),
+            Some((_, Action::PluginToggle(id))) if id == "example.smoke-away");
+        let clean = !root.join(plugin_import::STAGING_DIR_NAME).exists()
+            && !root.join("plugins/smoke-away-pkg/NEVER_RUN.txt").exists();
+        Self::record_smoke(format_args!(
+            "plugin import away ok: direct={away_entered_direct} started={away_started} toggled={toggle_during_busy} esc_home={esc_home} esc_focus={esc_focus} query_ready={query_ready} done={away_done} still_home={still_home} focus_kept={focus_kept} query_kept={query_kept} status_kept={status_kept} pending_set={pending_set} not_in_launcher={not_in_launcher} not_in_panel={not_in_panel} reentered={reentered} pending_cleared={pending_cleared} status_final={status_final} pkg_disabled={pkg_disabled} toggle_kept={toggle_kept} selected={selected} clean={clean}"
+        ));
+        let away_reenter_ok = away_entered_direct && away_started && toggle_during_busy
+            && esc_home && esc_focus && query_ready && away_done && still_home && focus_kept
+            && query_kept && status_kept && pending_set && not_in_launcher && not_in_panel
+            && reentered && pending_cleared && status_final && pkg_disabled && toggle_kept
+            && selected && clean;
+        let _ = std::fs::remove_dir_all(root.join("plugins/smoke-away-pkg"));
+        let _ = std::fs::remove_file(root.join("plugins-enabled.json"));
         self.rescan_plugins();
 
+        // 6b. Failure while user left View::Plugins: Home stays untouched, error shown on re-enter.
+        let fail_entered_direct = self.view == View::Plugins && get(self.nav[0]) == "‹ 返回搜索";
+        let gate_fail = PluginImportTestGate::new();
+        self.plugin_import_test_gate = Some(Arc::clone(&gate_fail));
+        self.plugin_import_fixture = Some(Some(empty_src));
+        unsafe { SetFocus(self.plugin_import_button); }
+        send(self.plugin_import_button, BM_CLICK, 0, 0);
+        wake(self);
+        let fail_away_started = self.plugin_import_job.is_some() && gate_fail.wait_entered(2000);
+        let fail_esc_target = unsafe { GetFocus() };
+        press_key(self, fail_esc_target, VK_ESCAPE);
+        let fail_esc_home = self.view == View::Home;
+        let fail_esc_focus = unsafe { GetFocus() == self.search };
+        wake(self);
+        self.status("主页错误隔离");
+        gate_fail.release();
+        let fail_away_done = self.wait_plugin_import_done(4000);
+        let fail_still_home = self.view == View::Home;
+        let fail_focus_kept = unsafe { GetFocus() == self.search };
+        let fail_status_kept = get(self.status) == "主页错误隔离";
+        let fail_pending_set = self.plugin_import_pending.is_some();
+        self.status("");
+        send(self.h, WM_COMMAND, NAV_PLUGINS as usize, 0);
+        wake(self);
+        let fail_reentered = self.view == View::Plugins;
+        let fail_pending_cleared = self.plugin_import_pending.is_none();
+        let fail_err_shown = get(self.status).contains("plugin.json");
+        Self::record_smoke(format_args!(
+            "plugin import away fail: direct={fail_entered_direct} started={fail_away_started} esc_home={fail_esc_home} esc_focus={fail_esc_focus} done={fail_away_done} still_home={fail_still_home} focus_kept={fail_focus_kept} status_kept={fail_status_kept} pending_set={fail_pending_set} reentered={fail_reentered} pending_cleared={fail_pending_cleared} err_shown={fail_err_shown}"
+        ));
+        let away_fail_ok = fail_entered_direct && fail_away_started && fail_esc_home
+            && fail_esc_focus && fail_away_done && fail_still_home && fail_focus_kept
+            && fail_status_kept && fail_pending_set && fail_reentered && fail_pending_cleared
+            && fail_err_shown;
+
+        // Restore Settings-origin return context for trailing `exercise_plugin_management` checks.
+        self.plugins_return_to_settings = saved_return_to_settings;
+        self.settings_home_layout = saved_home_layout;
+        self.launcher_draft = saved_launcher_draft;
+        set(self.search, &saved_search);
+        wake(self);
+        self.render();
+
+        // Clean up step 2 install while keeping `incoming` so the comparable timing check reuses `valid_src` and `manifest`.
+        let _ = std::fs::remove_dir_all(&installed_dir);
+        self.rescan_plugins();
+
+        // 7. Comparable non-gating timing measurement: small (2 files) vs near-limit (256 files, ~32 MiB).
+        // Separates synchronous UI thread blocking (`ui_kick_ms` + `ui_finish_ms`) from background worker work (`bg_import_ms`).
+        const BENCH_SAMPLES: usize = 3;
+        const BENCH_LARGE_FILES: usize = 256;
+        const BENCH_LARGE_BYTES: u64 = 32 * 1024 * 1024 - 1024;
+        let small_bytes = manifest.len() as u64 + script.len() as u64;
+        let large_src = incoming.join("smoke-large-pkg");
+        std::fs::create_dir_all(large_src.join("bin")).ok()?;
+        std::fs::create_dir_all(large_src.join("assets")).ok()?;
+        std::fs::write(large_src.join("plugin.json"), manifest).ok()?;
+        std::fs::write(large_src.join("bin/tool.ps1"), script).ok()?;
+        let payload_files = BENCH_LARGE_FILES - 2;
+        let payload_budget = BENCH_LARGE_BYTES.saturating_sub(small_bytes);
+        let per_file = payload_budget / payload_files as u64;
+        let extra = payload_budget % payload_files as u64;
+        let zeros = [0u8; 64 * 1024];
+        for idx in 0..payload_files {
+            use std::io::Write;
+            let mut rem = per_file + u64::from((idx as u64) < extra);
+            let mut file = std::fs::File::create(large_src.join(format!("assets/p{idx:03}.bin"))).ok()?;
+            while rem > 0 {
+                let n = rem.min(zeros.len() as u64) as usize;
+                file.write_all(&zeros[..n]).ok()?;
+                rem -= n as u64;
+            }
+        }
+        let fmt_ms = |vals: &[u64]| -> String {
+            let parts: Vec<String> = vals.iter().map(|&us| format!("{:.1}", us as f64 / 1000.0)).collect();
+            format!("[{}]", parts.join(","))
+        };
+        let (mut s_kick, mut s_bg, mut s_fin) = (Vec::with_capacity(BENCH_SAMPLES), Vec::with_capacity(BENCH_SAMPLES), Vec::with_capacity(BENCH_SAMPLES));
+        let (mut l_kick, mut l_bg, mut l_fin) = (Vec::with_capacity(BENCH_SAMPLES), Vec::with_capacity(BENCH_SAMPLES), Vec::with_capacity(BENCH_SAMPLES));
+        let mut bench_ok = true;
+        for (kind, folder, src, files, bytes, is_large) in [
+            ("small", "smoke-imported-pkg", &valid_src, 2usize, small_bytes, false),
+            ("near_limit", "smoke-large-pkg", &large_src, BENCH_LARGE_FILES, BENCH_LARGE_BYTES, true),
+        ] {
+            let target_dir = root.join("plugins").join(folder);
+            for sample in 1..=BENCH_SAMPLES {
+                let _ = std::fs::remove_dir_all(&target_dir);
+                unsafe { SetFocus(self.plugin_import_button); }
+                self.plugin_import_fixture = Some(Some(src.clone()));
+                let started = std::time::Instant::now();
+                send(self.plugin_import_button, BM_CLICK, 0, 0);
+                wake(self);
+                let kick_us = started.elapsed().as_micros() as u64;
+                let done = self.wait_plugin_import_done(10_000);
+                let wall_us = started.elapsed().as_micros() as u64;
+                let timings = self.plugin_import_last_bench.take();
+                let (bg_us, fin_us) = timings.unwrap_or((0, 0));
+                let sample_ok = done
+                    && timings.is_some()
+                    && target_dir.join("plugin.json").is_file()
+                    && target_dir.join("bin/tool.ps1").is_file()
+                    && (!is_large || (target_dir.join("assets/p000.bin").is_file() && target_dir.join("assets/p253.bin").is_file()))
+                    && !root.join(plugin_import::STAGING_DIR_NAME).exists()
+                    && !root.join("plugins-enabled.json").exists()
+                    && !target_dir.join("NEVER_RUN.txt").exists()
+                    && !src.join("NEVER_RUN.txt").exists()
+                    && self.next == before_jobs
+                    && self.busy.is_none()
+                    && self.registry.packages.iter().any(|p| p.id == "example.smoke-import" && !p.enabled)
+                    && unsafe { GetFocus() == self.plugin_import_button }
+                    && !self.plugin_import_open;
+                bench_ok &= sample_ok;
+                if is_large {
+                    l_kick.push(kick_us); l_bg.push(bg_us); l_fin.push(fin_us);
+                } else {
+                    s_kick.push(kick_us); s_bg.push(bg_us); s_fin.push(fin_us);
+                }
+                Self::record_smoke(format_args!(
+                    "plugin import async bench: kind={kind} sample={sample}/{BENCH_SAMPLES} files={files} bytes={bytes} picker_mode=fixture ui_kick_ms={:.1} bg_import_ms={:.1} ui_finish_ms={:.1} total_wall_ms={:.1} ok={sample_ok}",
+                    kick_us as f64 / 1000.0, bg_us as f64 / 1000.0, fin_us as f64 / 1000.0, wall_us as f64 / 1000.0
+                ));
+                let _ = std::fs::remove_dir_all(&target_dir);
+                self.rescan_plugins();
+            }
+        }
+        Self::record_smoke(format_args!(
+            "plugin import async bench summary: samples={BENCH_SAMPLES} small_ui_kick_ms={} small_bg_import_ms={} small_ui_finish_ms={} near_limit_ui_kick_ms={} near_limit_bg_import_ms={} near_limit_ui_finish_ms={} ok={bench_ok}",
+            fmt_ms(&s_kick), fmt_ms(&s_bg), fmt_ms(&s_fin), fmt_ms(&l_kick), fmt_ms(&l_bg), fmt_ms(&l_fin)
+        ));
+
+        let normal_external_base = self
+            .registry
+            .packages
+            .iter()
+            .filter(|p| p.root.is_some())
+            .count();
+
+        // 8. Loaded-registry comparison: 64 pre-installed disabled synthetic v1 packages vs normal load
+        // for the same near-limit import, observing `ui_finish_ms` and scanned package count without timing gates.
+        const LOAD_INSTALLED: usize = 64;
+        const LOAD_SAMPLES: usize = 2;
+        let load_script = "Set-Content 'NEVER_RUN_LOAD.txt' 'bad'\n";
+        let mut load_dirs = Vec::with_capacity(LOAD_INSTALLED);
+        for idx in 0..LOAD_INSTALLED {
+            let folder = format!("smoke-load-{idx:02}");
+            let dir = root.join("plugins").join(&folder);
+            std::fs::create_dir_all(&dir).ok()?;
+            let load_manifest = format!(
+                r#"{{
+  "ApiVersion": 1,
+  "Id": "example.smoke-load-{idx:02}",
+  "Name": "负载测试包 {idx:02}",
+  "Version": "1.0.0",
+  "Description": "Synthetic disabled load package.",
+  "Actions": [
+    {{
+      "Id": "noop",
+      "Title": "负载动作 {idx:02}",
+      "Surfaces": ["Launcher"],
+      "Match": [{{"Kind": "Keyword", "Value": "loadpkg{idx:02}"}}],
+      "Run": {{"Kind": "Process", "Path": "tool.ps1"}}
+    }}
+  ]
+}}"#
+            );
+            std::fs::write(dir.join("plugin.json"), load_manifest).ok()?;
+            std::fs::write(dir.join("tool.ps1"), load_script).ok()?;
+            load_dirs.push(dir);
+        }
+        self.rescan_plugins();
+        let pre_load_external = self
+            .registry
+            .packages
+            .iter()
+            .filter(|p| p.root.is_some())
+            .count();
+        let pre_load_ok = self.registry.errors.is_empty()
+            && pre_load_external == normal_external_base + LOAD_INSTALLED
+            && self
+                .registry
+                .packages
+                .iter()
+                .filter(|p| p.id.starts_with("example.smoke-load-") && !p.enabled)
+                .count()
+                == LOAD_INSTALLED
+            && !root.join("plugins-enabled.json").exists();
+
+        let (mut load_kick, mut load_bg, mut load_fin) = (
+            Vec::with_capacity(LOAD_SAMPLES),
+            Vec::with_capacity(LOAD_SAMPLES),
+            Vec::with_capacity(LOAD_SAMPLES),
+        );
+        let mut load_samples_ok = pre_load_ok;
+        let load_target_dir = root.join("plugins/smoke-large-pkg");
+        for sample in 1..=LOAD_SAMPLES {
+            let _ = std::fs::remove_dir_all(&load_target_dir);
+            unsafe { SetFocus(self.plugin_import_button); }
+            self.plugin_import_fixture = Some(Some(large_src.clone()));
+            let started = std::time::Instant::now();
+            send(self.plugin_import_button, BM_CLICK, 0, 0);
+            wake(self);
+            let kick_us = started.elapsed().as_micros() as u64;
+            let done = self.wait_plugin_import_done(10_000);
+            let wall_us = started.elapsed().as_micros() as u64;
+            let timings = self.plugin_import_last_bench.take();
+            let (bg_us, fin_us) = timings.unwrap_or((0, 0));
+            let scanned_total = self.registry.packages.len();
+            let scanned_external = self
+                .registry
+                .packages
+                .iter()
+                .filter(|p| p.root.is_some())
+                .count();
+            let all_disabled = self
+                .registry
+                .packages
+                .iter()
+                .filter(|p| p.id.starts_with("example.smoke-load-") && !p.enabled)
+                .count()
+                == LOAD_INSTALLED
+                && self
+                    .registry
+                    .packages
+                    .iter()
+                    .any(|p| p.id == "example.smoke-import" && !p.enabled)
+                && self
+                    .registry
+                    .query_input(Surface::Launcher, &url, false)
+                    .iter()
+                    .all(|h| h.plugin != "example.smoke-import" && !h.plugin.starts_with("example.smoke-load-"))
+                && self
+                    .registry
+                    .query_pick(&url, &[])
+                    .iter()
+                    .all(|h| h.plugin != "example.smoke-import" && !h.plugin.starts_with("example.smoke-load-"));
+            let no_load_exec = self.next == before_jobs
+                && self.busy.is_none()
+                && !load_target_dir.join("NEVER_RUN.txt").exists()
+                && !large_src.join("NEVER_RUN.txt").exists()
+                && load_dirs.iter().all(|dir| !dir.join("NEVER_RUN_LOAD.txt").exists());
+            let sample_ok = done
+                && timings.is_some()
+                && self.registry.errors.is_empty()
+                && scanned_external == pre_load_external + 1
+                && load_target_dir.join("plugin.json").is_file()
+                && load_target_dir.join("bin/tool.ps1").is_file()
+                && load_target_dir.join("assets/p000.bin").is_file()
+                && load_target_dir.join("assets/p253.bin").is_file()
+                && !root.join(plugin_import::STAGING_DIR_NAME).exists()
+                && !root.join("plugins-enabled.json").exists()
+                && all_disabled
+                && no_load_exec
+                && matches!(
+                    self.items.get(self.selected_row() as usize),
+                    Some((_, Action::PluginToggle(id))) if id == "example.smoke-import"
+                )
+                && self.view == View::Plugins
+                && (!saved_return_to_settings || get(self.nav[0]) == "‹ 返回设置")
+                && unsafe { GetFocus() == self.plugin_import_button }
+                && !self.plugin_import_open;
+            load_samples_ok &= sample_ok;
+            load_kick.push(kick_us);
+            load_bg.push(bg_us);
+            load_fin.push(fin_us);
+            Self::record_smoke(format_args!(
+                "plugin import load bench: load=64_pkgs sample={sample}/{LOAD_SAMPLES} scanned_total={scanned_total} scanned_external={scanned_external} files={BENCH_LARGE_FILES} bytes={BENCH_LARGE_BYTES} picker_mode=fixture ui_kick_ms={:.1} bg_import_ms={:.1} ui_finish_ms={:.1} total_wall_ms={:.1} ok={sample_ok}",
+                kick_us as f64 / 1000.0,
+                bg_us as f64 / 1000.0,
+                fin_us as f64 / 1000.0,
+                wall_us as f64 / 1000.0
+            ));
+            let _ = std::fs::remove_dir_all(&load_target_dir);
+            self.rescan_plugins();
+        }
+        for dir in &load_dirs {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        self.plugin_import_pending = None;
+        self.rescan_plugins();
+        let load_cleanup_ok = self.registry.errors.is_empty()
+            && self
+                .registry
+                .packages
+                .iter()
+                .filter(|p| p.root.is_some())
+                .count()
+                == normal_external_base
+            && self
+                .registry
+                .packages
+                .iter()
+                .all(|p| !p.id.starts_with("example.smoke-load-") && p.id != "example.smoke-import")
+            && !root.join(plugin_import::STAGING_DIR_NAME).exists()
+            && !root.join("plugins-enabled.json").exists();
+        let load_bench_ok = load_samples_ok && load_cleanup_ok;
+        Self::record_smoke(format_args!(
+            "plugin import load bench summary: normal_ext={} normal_near_limit_ui_finish_ms={} loaded_ext={} loaded_ui_kick_ms={} loaded_bg_import_ms={} loaded_ui_finish_ms={} pre_load={pre_load_ok} cleanup={load_cleanup_ok} ok={load_bench_ok}",
+            normal_external_base + 1,
+            fmt_ms(&l_fin),
+            pre_load_external + 1,
+            fmt_ms(&load_kick),
+            fmt_ms(&load_bg),
+            fmt_ms(&load_fin),
+        ));
+
+        let shutdown = self.exercise_plugin_import_shutdown(root, &valid_src, &installed_dir);
+        if self.plugin_import_job.is_none() {
+            let _ = std::fs::remove_dir_all(&incoming);
+        }
         let no_exec = self.next == before_jobs && self.busy.is_none();
         Self::record_smoke(format_args!(
-            "plugin import: button={button_ready} geometry={geometry} canceled={canceled} imported_disabled={imported_ok} dup_folder={dup_folder_blocked} dup_id={dup_id_blocked} missing_manifest={missing_manifest_blocked} archive={archive_blocked} no_exec={no_exec}"
+            "plugin import: button={button_ready} geometry={geometry} canceled={canceled} imported_disabled={imported_ok} unique_receipt={unique_receipt} dup_folder={dup_folder_blocked} dup_id={dup_id_blocked} missing_manifest={missing_manifest_blocked} archive={archive_blocked} away_ok={away_reenter_ok} away_fail={away_fail_ok} bench={bench_ok} load_bench={load_bench_ok} shutdown={shutdown} no_exec={no_exec}"
         ));
-        Some(button_ready && geometry && canceled && imported_ok && dup_folder_blocked
-            && dup_id_blocked && missing_manifest_blocked && archive_blocked && no_exec)
+        Some(button_ready && geometry && canceled && imported_ok && unique_receipt && dup_folder_blocked
+            && dup_id_blocked && missing_manifest_blocked && archive_blocked && away_reenter_ok
+            && away_fail_ok && bench_ok && load_bench_ok && shutdown && no_exec)
     }
+
+    // This sends the real end-session message only to the isolated smoke
+    // window. Escape is a navigation action and is tested independently.
+    fn exercise_plugin_import_shutdown(&mut self, root: &Path, source: &Path, target: &Path) -> bool {
+        let staging = root.join(plugin_import::STAGING_DIR_NAME);
+        let enabled = root.join("plugins-enabled.json");
+        if !self.test || self.quit || self.view != View::Plugins || self.plugin_import_job.is_some()
+            || self.plugin_import_pending.is_some() || target.exists() || staging.exists() || enabled.exists()
+        {
+            Self::record_smoke(format_args!("plugin import shutdown: bad_fixture_state"));
+            return false;
+        }
+
+        let gate = PluginImportTestGate::new();
+        self.plugin_import_test_gate = Some(Arc::clone(&gate));
+        self.plugin_import_fixture = Some(Some(source.to_path_buf()));
+        unsafe { SetFocus(self.plugin_import_button); }
+        send(self.plugin_import_button, BM_CLICK, 0, 0);
+        let wake = |app: &mut Self| app.dispatch_native_message(&MSG {
+            hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+        });
+        wake(self);
+        let Some((id, cancel)) = self.plugin_import_job.as_ref()
+            .map(|job| (job.id, Arc::clone(&job.cancel))) else
+        {
+            gate.release();
+            self.plugin_import_test_gate = None;
+            self.plugin_import_fixture = None;
+            Self::record_smoke(format_args!("plugin import shutdown: worker_not_started"));
+            return false;
+        };
+        let entered = gate.wait_entered(2000) && !cancel.load(Ordering::Relaxed);
+        let status = get(self.status);
+        let revision = self.catalog_revision;
+        let next = self.next;
+        let focus = unsafe { GetFocus() };
+        send(self.h, WM_ENDSESSION, 1, 0);
+        wake(self);
+        let shutdown = self.quit;
+        let signaled = cancel.load(Ordering::Relaxed);
+        gate.release();
+
+        // A real shutdown stops the UI pump. Observe the worker's actual
+        // receipt without clearing quit or substituting a fabricated result.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        let mut deferred = Vec::new();
+        let mut receipt = false;
+        let mut canceled = false;
+        while deferred.len() < 64 {
+            let Some(remaining) = until.checked_duration_since(std::time::Instant::now()) else { break; };
+            match self.rx.recv_timeout(remaining) {
+                Ok(Worker::PluginImportDone { id: received, result, import_us }) if received == id => {
+                    receipt = true;
+                    canceled = result.as_ref().err().is_some_and(|reason| reason == "导入已取消。");
+                    self.finish_plugin_import(received, result, import_us);
+                    break;
+                }
+                Ok(other) => deferred.push(other),
+                Err(_) => break,
+            }
+        }
+        let no_ui = self.quit && self.view == View::Plugins && self.plugin_import_job.is_none()
+            && self.plugin_import_pending.is_none() && self.plugin_import_last_bench.is_none()
+            && self.catalog_revision == revision && get(self.status) == status
+            && focus == self.plugin_import_button && unsafe { GetFocus() } == focus;
+        let no_install = !target.exists() && !staging.exists() && !enabled.exists()
+            && self.registry.packages.iter().all(|p| p.id != "example.smoke-import");
+        let no_exec = self.busy.is_none() && self.next == next && !source.join("NEVER_RUN.txt").exists();
+        if receipt { self.quit = false; }
+        for event in deferred { self.bridge.send(event); }
+        Self::record_smoke(format_args!(
+            "plugin import shutdown: entered={entered} quit={shutdown} signaled={signaled} receipt={receipt} canceled={canceled} no_ui={no_ui} no_install={no_install} no_exec={no_exec}"
+        ));
+        entered && shutdown && signaled && receipt && canceled && no_ui && no_install && no_exec
+    }
+
     fn exercise_plugin_visibility(&mut self, root: &Path) -> Option<bool> {
         const SAMPLE: &str = "example.url-inspect";
         const ENABLED: &str = r#"{"example.url-inspect":true}"#;
@@ -15415,10 +16485,10 @@ impl App {
         let transcript = self.exercise_long_transcript();
         let command = self.exercise_command_workflow().unwrap_or(false);
         Self::record_smoke(format_args!("legacy: ai={ai}, recovery={recovery}, transcript={transcript}, command={command}"));
-        let reopen = Self::exercise_reopen_workflow();
         // Keep the search clear fixture's own theme, rows and input changes
         // separate from the preceding native pointer scenarios.
         let home_clear = self.exercise_home_search_clear();
+        let reopen = Self::exercise_reopen_workflow();
         navigation && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && selection_whitespace && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && command && reopen
     }
 }
@@ -15432,6 +16502,9 @@ impl Drop for App {
             }
             if let Some(j) = &self.busy {
                 j.cancel.store(true, Ordering::Relaxed);
+            }
+            if let Some(job) = &self.plugin_import_job {
+                job.cancel.store(true, Ordering::Relaxed);
             }
             if !self.home_help_tip.is_null() { DestroyWindow(self.home_help_tip); }
             if !self.tooltip.is_null() { DestroyWindow(self.tooltip); }

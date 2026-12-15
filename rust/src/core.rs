@@ -748,12 +748,23 @@ pub fn decode_reply_with_completion(
     let mut has_text = false;
     let mut add = |s: &str| -> Res<()> {
         if s.is_empty() { return Ok(()); }
-        if out.len() + s.len() > MAX_ANSWER {
-            return Err("回答超出上限，已保留接收的文本。".into());
+        let room = MAX_ANSWER - out.len();
+        let overflow = s.len() > room;
+        let mut end = s.len().min(room);
+        // Keep the contiguous prefix that fits instead of dropping the whole
+        // event. Never split a UTF-8 character or treat capped output as complete.
+        while !s.is_char_boundary(end) { end -= 1; }
+        let accepted = &s[..end];
+        if !accepted.is_empty() {
+            has_text |= !accepted.trim().is_empty();
+            out.push_str(accepted);
+            delta(accepted)?;
         }
-        has_text |= !s.trim().is_empty();
-        out.push_str(s);
-        delta(s)
+        if overflow {
+            Err("回答超出上限，已保留接收的文本。".into())
+        } else {
+            Ok(())
+        }
     };
     let mut finish = None;
     let mut positive = false;
@@ -1106,6 +1117,49 @@ data: [DONE]
         let json = br#"{"choices":[{"message":{"content":"partial"},"finish_reason":"length"}]}"#;
         assert!(decode_reply(&json[..], false, |_| Ok(())).unwrap_err().contains("输出上限"));
     }
+    #[test]
+    fn answer_cap_keeps_the_longest_utf8_prefix_and_reports_incomplete() {
+        let ascii = "x".repeat(MAX_ANSWER);
+        let oversized = format!("{ascii}尾");
+        let event = |part: &str| {
+            let data = serde_json::json!({"choices":[{"delta":{"content":part}}]});
+            format!("data: {data}\n\n")
+        };
+        for (first, next, expected_x, suffix, calls, complete) in [
+            (ascii.as_str(), "", MAX_ANSWER, "", 1, true),
+            (oversized.as_str(), "", MAX_ANSWER, "", 1, false),
+            (&ascii[..MAX_ANSWER - 4], "a🦊z", MAX_ANSWER - 4, "a", 2, false),
+            (&ascii[..MAX_ANSWER - 1], "é", MAX_ANSWER - 1, "", 1, false),
+            (ascii.as_str(), "z", MAX_ANSWER, "", 1, false),
+        ] {
+            let wire = format!("{}{}data: [DONE]\n\n", event(first), event(next));
+            let mut visible = String::new();
+            let mut observed = 0;
+            let result = decode_reply_with_completion(wire.as_bytes(), true, |part| {
+                observed += 1;
+                visible.push_str(part);
+                Ok(())
+            });
+            assert_eq!(observed, calls);
+            assert_eq!(visible.len(), expected_x + suffix.len());
+            assert!(visible.starts_with(&ascii[..expected_x]) && visible.ends_with(suffix));
+            if complete {
+                let reply = result.unwrap();
+                assert!(reply.complete_for_history && reply.text == visible);
+            } else {
+                assert!(matches!(result, Err(error) if error.contains("回答超出上限")));
+            }
+        }
+        let oversized = event(&oversized);
+        assert!(matches!(
+            decode_reply_with_completion(oversized.as_bytes(), true, |part| {
+                assert_eq!(part.len(), MAX_ANSWER);
+                Err("fixture cancellation".into())
+            }),
+            Err(error) if error == "fixture cancellation"
+        ));
+    }
+
     #[test]
     fn partial_error_or_disconnect_keeps_only_visible_fragments() {
         let visible = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n";
