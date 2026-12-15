@@ -9557,6 +9557,132 @@ impl App {
         verdict == Some(true)
     }
 
+    fn observe_reply_refresh_cost(&mut self) {
+        use std::time::{Duration, Instant};
+        if !self.test || std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+            || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        { return; }
+        if self.view != View::Home || self.busy.is_some() || self.output_pending {
+            Self::record_smoke(format_args!("reply refresh profile: omitted=not_quiescent"));
+            return;
+        }
+        const WARM: usize = 2;
+        const SAMPLES: usize = 20;
+        const PREFIX: &str = "输入：合成提问\n\n回答：\n";
+        const ROW: &str = "A QingDock fixture paragraph with ordinary words, numbers 123 and mixed text 选区 🦊。\n\
+            The next line is long enough to wrap naturally and still carries 可见文本 🦊.\r\n";
+        const DELTA: &str = "  新一帧 Native Edit 🦊\n";
+        let row_units = lines(ROW).encode_utf16().count();
+        let restore_visibility = unsafe { IsWindowVisible(self.h) } != 0;
+        self.switch(View::Home);
+        let old_conv = std::mem::take(&mut self.conv);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let wake = |app: &mut Self| app.dispatch_native_message(&MSG {
+            hwnd: app.h, message: WORK_MSG, ..unsafe { std::mem::zeroed() }
+        });
+        Self::record_smoke(format_args!(
+            "reply refresh profile: span=sync_refresh_output warm_frames={WARM} samples_per_case={SAMPLES} budget_ms=4000"
+        ));
+        for (name, view, target_units, parked, hidden) in [
+            ("quick-small-tail", View::Quick, 5_000, false, false),
+            ("quick-medium-tail", View::Quick, 53_000, false, false),
+            ("answer-medium-tail", View::Answer, 53_000, false, false),
+            ("answer-medium-selection", View::Answer, 53_000, true, false),
+            ("answer-medium-hidden-tail", View::Answer, 53_000, false, true),
+            ("quick-large-tail", View::Quick, 140_000, false, false),
+        ] {
+            if Instant::now() >= deadline {
+                Self::record_smoke(format_args!("reply refresh case: case={name} omitted=budget"));
+                continue;
+            }
+            self.switch(View::Home);
+            self.conv = Conversation::default();
+            self.conv.last = ROW.repeat(target_units / row_units);
+            self.conv.text = format!("{PREFIX}{}", self.conv.last);
+            self.switch(view);
+            self.reveal();
+            let Ok((id, _)) = self.begin(Job::Assistant, String::new(), None) else { break; };
+            self.refresh_output(true);
+            let mut rect = RECT::default();
+            let measured_geometry = unsafe { GetClientRect(self.text, &mut rect) } != 0;
+            let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+            let dpi = unsafe { GetDpiForWindow(self.text) };
+            if parked {
+                send(self.text, EM_LINESCROLL, 0, -30);
+                if let Some(first) = self.output_first_char() {
+                    send(self.text, EM_SETSEL, first, (first + 5) as isize);
+                }
+            }
+            if hidden { self.dismiss(); }
+            let first = self.output_first_char();
+            let selection = edit_selection(self.text);
+            let (focus, foreground) = unsafe { (GetFocus(), GetForegroundWindow()) };
+            let setup = measured_geometry && width > 0 && height > 0 && dpi > 0
+                && first.is_some_and(|offset| offset > 0)
+                && if parked { selection.0 < selection.1 && !self.output_at_bottom() }
+                    else { selection.0 == selection.1 && self.output_at_bottom() };
+            let expected_surface = |app: &Self| unsafe {
+                (IsWindowVisible(app.h) != 0) == !hidden
+                    && (IsWindowVisible(app.text) != 0) == !hidden
+                    && (hidden || GetForegroundWindow() == app.h
+                        && GetFocus() == if view == View::Answer { app.edit } else { app.text })
+                    && GetFocus() == focus && GetForegroundWindow() == foreground
+            };
+            let payload_bytes = |app: &Self| if view == View::Quick { app.conv.last.len() } else { app.conv.text.len() };
+            let before_bytes = payload_bytes(self);
+            let before_units = unsafe { GetWindowTextLengthW(self.text) };
+            let mut samples = Vec::with_capacity(SAMPLES);
+            let mut frames = 0;
+            let mut timer_ok = setup && expected_surface(self);
+            let mut viewport_ok = timer_ok;
+            while frames < WARM + SAMPLES && timer_ok && viewport_ok && Instant::now() < deadline {
+                if self.bridge.tx.send(Worker::Chunk(id, DELTA.into())).is_err() { break; }
+                wake(self);
+                // Worker armed this ordinary output frame. Disarm its timer
+                // outside the stopwatch so unrelated queued events and timer
+                // waiting cannot be counted as the native refresh itself.
+                timer_ok = self.output_pending && self.view == view
+                    && self.busy.as_ref().is_some_and(|job| job.id == id && !job.is_stale());
+                if !timer_ok { break; }
+                timer_ok = unsafe { KillTimer(self.h, OUTPUT_TIMER) } != 0;
+                if !timer_ok { break; }
+                self.output_pending = false;
+                let start = Instant::now();
+                self.refresh_output(false);
+                let elapsed = start.elapsed().as_micros();
+                if frames >= WARM { samples.push(elapsed); }
+                frames += 1;
+                viewport_ok = expected_surface(self)
+                    && if parked { self.output_first_char() == first && edit_selection(self.text) == selection }
+                        else {
+                            let (start, end) = edit_selection(self.text);
+                            start == end && self.output_at_bottom()
+                        };
+            }
+            let after_units = unsafe { GetWindowTextLengthW(self.text) };
+            let after_bytes = payload_bytes(self);
+            let expected = if view == View::Quick { &self.conv.last } else { &self.conv.text };
+            let exact = after_bytes == before_bytes + frames * DELTA.len() && get(self.text) == lines(expected);
+            let n = samples.len();
+            samples.sort_unstable();
+            let median = (n > 0).then(|| (samples[(n - 1) / 2] + samples[n / 2]) / 2);
+            let p95 = (n > 0).then(|| samples[(n * 95).div_ceil(100) - 1]);
+            let max = samples.last();
+            let valid = n == SAMPLES && exact && timer_ok && viewport_ok;
+            Self::record_smoke(format_args!(
+                "reply refresh case: case={name} valid={valid} n={n} frames={frames} raw_utf8={before_bytes}..{after_bytes} native_utf16={before_units}..{after_units} width={width} height={height} dpi={dpi} timer={timer_ok} viewport={viewport_ok} exact={exact} p50_us={median:?} p95_us={p95:?} max_us={max:?}"
+            ));
+            if self.bridge.tx.send(Worker::Done(id, Ok(self.conv.last.clone()), true)).is_ok() { wake(self); }
+            // No real worker was ever spawned, including for invalid samples.
+            self.flush_output();
+            self.busy = None;
+        }
+        self.switch(View::Home);
+        self.conv = old_conv;
+        if restore_visibility { self.reveal(); } else { self.dismiss(); }
+    }
+
     fn exercise_reply_save(&mut self) -> bool {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
         if !self.test || self.busy.is_some() { return false; }
@@ -18661,6 +18787,7 @@ exit $Code
         // Keep the search clear fixture's own theme, rows and input changes
         // separate from the preceding native pointer scenarios.
         let home_clear = self.exercise_home_search_clear();
+        self.observe_reply_refresh_cost();
         let reopen = Self::exercise_reopen_workflow();
         navigation && resources && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && home_translation && side_button && selection_whitespace && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && reply_save && command && reopen
     }
