@@ -162,6 +162,8 @@ mod native {
         full_title: bool,
         icon_color: Option<u32>,
         icon: bool,
+        // ImageList_Draw success, DC clip membership, and observed COLORREF.
+        icon_sample: Option<(bool, bool, u32)>,
     }
 
     thread_local! {
@@ -219,7 +221,7 @@ mod native {
         }
 
         unsafe fn draw(&self, hwnd: HWND, row: usize, dc: HDC, rect: RECT, dpi: u32, font: usize,
-                       centered: bool, accent: u32, icon_center: Option<(i32, i32)>) -> bool {
+                       centered: bool, accent: u32) -> bool {
             let width = rect.right - rect.left;
             let key = (width, font, dpi);
             let mut cache = self.line.borrow_mut();
@@ -252,11 +254,6 @@ mod native {
                 probe.spans = probe.spans.max(count);
                 probe.full_title |= text_drawn && line.text == self.text
                     && line.height <= rect.bottom - rect.top;
-                if let (true, Some((x, y)), Some(color)) =
-                    (probe.row == Some(row), icon_center, probe.icon_color)
-                {
-                    probe.icon |= GetPixel(dc, x, y) == color;
-                }
                 MARK_SMOKE.with(|state| state.set(Some(probe)));
             }
             true
@@ -466,15 +463,43 @@ mod native {
             self.smoke_painted_title(None, None).0
         }
 
-        pub fn smoke_painted_title(&self, row: Option<usize>, icon_color: Option<u32>) -> (usize, bool, bool) {
+        fn smoke_title_probe(&self, row: Option<usize>, icon_color: Option<u32>) -> Option<TitlePaintProbe> {
             MARK_SMOKE.with(|probe| probe.set(Some(TitlePaintProbe {
-                owner: self.h, row, spans: 0, full_title: false, icon_color, icon: false,
+                owner: self.h, row, spans: 0, full_title: false, icon_color, icon: false, icon_sample: None,
             })));
             // Inspect the live native paint DC, independently of screen presentation.
             unsafe { RedrawWindow(self.h, null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW); }
-            MARK_SMOKE.with(|probe| probe.take().map_or((0, false, false), |sample| {
+            MARK_SMOKE.with(Cell::take)
+        }
+
+        pub fn smoke_painted_title(&self, row: Option<usize>, icon_color: Option<u32>) -> (usize, bool, bool) {
+            self.smoke_title_probe(row, icon_color).map_or((0, false, false), |sample| {
                 (sample.spans, sample.full_title, sample.icon)
-            }))
+            })
+        }
+
+        pub fn smoke_icon_diagnostics(&self, row: usize, color: u32, cached: Option<HICON>) -> (bool, String) {
+            let native = self.native_view();
+            let kind = if native == LV_VIEW_TILE as isize { LVSIL_NORMAL } else { LVSIL_SMALL };
+            let installed = send(self.h, LVM_GETIMAGELIST, kind as usize, 0) as HIMAGELIST;
+            let atlas = unsafe {
+                let (mut w, mut h) = (0, 0);
+                (installed != 0 && ImageList_GetIconSize(installed, &mut w, &mut h) != 0)
+                    .then(|| (w, h, ImageList_GetImageCount(installed)))
+            };
+            let attached = installed != 0 && installed == self.images;
+            let image = item_image(self.h, row, None);
+            let bound = cached.zip(self.copied_icons.get(row).and_then(Cell::get))
+                .is_some_and(|(handle, slot)| slot.handle == handle as usize && image == Some(slot.index));
+            let visible = self.visible_bounds(row).is_some();
+            let (spans, title, pixel, draw) = self.smoke_title_probe(Some(row), Some(color))
+                .map_or((0, false, false, None), |sample| {
+                    (sample.spans, sample.full_title, sample.icon, sample.icon_sample)
+                });
+            (pixel, format!(
+                "native={native} visible={visible} image={image:?} placeholder={} bound={bound} attached={attached} atlas={atlas:?} spans={spans} title={title} pixel={pixel} draw_clip_color={draw:?}",
+                self.placeholder
+            ))
         }
 
         pub fn reset<'a>(&mut self, labels: impl IntoIterator<Item = &'a str>, selected: Option<usize>) {
@@ -951,7 +976,18 @@ mod native {
             if let Some(image) = item_image(hwnd, row, appearance) {
                 let x = rect.left + (rect.right - rect.left - width) / 2;
                 let y = top.unwrap_or(rect.top + (rect.bottom - rect.top - height) / 2);
-                ImageList_Draw(images, image, dc, x, y, ILD_TRANSPARENT);
+                let drawn = ImageList_Draw(images, image, dc, x, y, ILD_TRANSPARENT) != 0;
+                MARK_SMOKE.with(|state| {
+                    let Some(mut probe) = state.get() else { return; };
+                    let Some(expected) = probe.icon_color.filter(|_| probe.owner == hwnd && probe.row == Some(row)) else { return; };
+                    if !probe.icon {
+                        let (cx, cy) = (x + width / 2, y + height / 2);
+                        let pixel = GetPixel(dc, cx, cy);
+                        probe.icon_sample = Some((drawn, PtVisible(dc, cx, cy) != 0, pixel));
+                        probe.icon = drawn && pixel == expected;
+                        state.set(Some(probe));
+                    }
+                });
             }
         }
         height
@@ -984,9 +1020,7 @@ mod native {
         if font != 0 { SelectObject(dc, font as _); }
         SetBkMode(dc, TRANSPARENT as i32);
         SetTextColor(dc, p.text);
-        let icon_center = (icon.left < icon.right && icon.top < icon.bottom)
-            .then(|| (icon.left + (icon.right - icon.left) / 2, icon.top + (icon.bottom - icon.top) / 2));
-        let drawn = marks.draw(hwnd, row, dc, label, dpi, font as usize, false, p.accent, icon_center);
+        let drawn = marks.draw(hwnd, row, dc, label, dpi, font as usize, false, p.accent);
         if drawn && selected {
             let mid = (rect.top + rect.bottom) / 2;
             launcher_theme::fill(dc, &RECT {
@@ -1074,9 +1108,7 @@ mod native {
         };
         if text.right > text.left && text.bottom > text.top
             && !palette.zip(marks).is_some_and(|(p, marks)| {
-                let icon_center = (icon_height > 0)
-                    .then(|| (rect.left + (rect.right - rect.left) / 2, icon_top + icon_height / 2));
-                marks.draw(hwnd, row, dc, text, dpi, font as usize, true, p.accent, icon_center)
+                marks.draw(hwnd, row, dc, text, dpi, font as usize, true, p.accent)
             })
         {
             let mut label = [0u16; 1024];

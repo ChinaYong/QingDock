@@ -9095,12 +9095,17 @@ impl App {
 
                     // A warm layout switch must paint from the existing cached
                     // HICON immediately, without allowing any new worker request.
-                    let paints_code = |app: &Self, row| {
-                        app_row(app, &code_path) == Some(row) && handle.is_some()
-                            && app.icons.get(&code_path) == handle && native_label(app, row, CODE)
-                            && painted_icon(app, Some(row)).2
+                    let paints_code = |app: &Self, row, phase: &str| {
+                        let path = app_row(app, &code_path) == Some(row);
+                        let cached = handle.is_some() && app.icons.get(&code_path) == handle;
+                        let label = native_label(app, row, CODE);
+                        let (pixel, diagnostics) = app.results.smoke_icon_diagnostics(row, FIXTURE_COLOR, handle);
+                        Self::record_smoke(format_args!(
+                            "result icon detail: phase={phase} row={row} path={path} cached={cached} label={label} {diagnostics}"
+                        ));
+                        path && cached && label && pixel
                     };
-                    let switch_layout = |app: &mut Self, mode| {
+                    let switch_layout = |app: &mut Self, mode, phase: &str| {
                         send(app.search, EM_SETSEL, 1, 3);
                         let range = app.search_selection();
                         let first = app.results.first_visible();
@@ -9110,22 +9115,29 @@ impl App {
                             ResultLayout::List => LV_VIEW_DETAILS,
                             ResultLayout::Grouped => LV_VIEW_TILE,
                         };
-                        app.results.mode() == mode && app.results.native_view() == native as isize
-                            && get(app.search) == "vsc" && app.items.len() == 1
-                            && paints_code(app, 0) && app.selected_row() == 0
-                            && app.results.first_visible() == first && app.results.visible_bounds(0).is_some()
-                            && range == (1, 3) && app.search_selection() == range
-                            && unsafe { GetFocus() == app.search }
+                        let pixels = paints_code(app, 0, phase);
+                        let mode_ready = app.results.mode() == mode && app.results.native_view() == native as isize;
+                        let candidates = get(app.search) == "vsc" && app.items.len() == 1;
+                        let selected = app.selected_row() == 0;
+                        let viewport = app.results.first_visible() == first && app.results.visible_bounds(0).is_some();
+                        let range_kept = range == (1, 3) && app.search_selection() == range;
+                        let focus = unsafe { GetFocus() == app.search };
+                        Self::record_smoke(format_args!(
+                            "result icon layout: phase={phase} mode_ready={mode_ready} candidates={candidates} selected={selected} viewport={viewport} range_kept={range_kept} focus={focus}"
+                        ));
+                        mode_ready && candidates && pixels && selected && viewport && range_kept && focus
                     };
-                    let grouped_warm = switch_layout(self, ResultLayout::Grouped);
+                    let grouped_warm = switch_layout(self, ResultLayout::Grouped, "grouped_warm");
                     set(self.search, "vs");
                     pump(self);
+                    let wide_pixels = paints_code(self, 1, "grouped_vs");
                     let grouped_wide = self.items.len() == 2 && app_row(self, &rival_path) == Some(0)
-                        && paints_code(self, 1);
+                        && wide_pixels;
                     narrow_query(self);
+                    let narrow_pixels = paints_code(self, 0, "grouped_vsc");
                     let grouped_narrow = get(self.search) == "vsc" && self.items.len() == 1
-                        && paints_code(self, 0);
-                    let list_warm = switch_layout(self, ResultLayout::List);
+                        && narrow_pixels;
+                    let list_warm = switch_layout(self, ResultLayout::List, "list_warm");
                     Self::record_smoke(format_args!(
                         "result icon reflow: grouped_warm={grouped_warm} grouped_vs={grouped_wide} grouped_vsc={grouped_narrow} list_warm={list_warm}"
                     ));
