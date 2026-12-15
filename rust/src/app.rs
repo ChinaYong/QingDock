@@ -13746,7 +13746,7 @@ impl App {
         Self::record_smoke(format_args!("object copy: starts={starts}, completes={completes}, exact_path={pasted}"));
         self.switch(View::Home);
         let mixed = self.exercise_native_mixed_object_copy();
-        let stems = self.exercise_native_file_stems();
+        let stems = !self.object_copy_busy && self.exercise_native_file_stems();
         starts && completes && pasted && mixed && stems
     }
 
@@ -13754,7 +13754,9 @@ impl App {
     // applications or external clipboard owners are inspected by this case.
     fn exercise_native_mixed_object_copy(&mut self) -> bool {
         use plugins::ObjectCopy::{FileNames, FilePaths, FileStems};
-        use windows_sys::Win32::System::DataExchange::GetClipboardOwner;
+        use windows_sys::Win32::{
+            System::DataExchange::GetClipboardOwner, UI::Controls::{LVIR_ICON, LVM_GETITEMRECT},
+        };
         struct FixtureWindow(HWND);
         impl Drop for FixtureWindow {
             fn drop(&mut self) { unsafe { DestroyWindow(self.0); } }
@@ -13768,7 +13770,9 @@ impl App {
         let Ok(history) = self.app_history.json() else { return false; };
         let next = self.next;
         let old_auto = std::mem::replace(&mut self.settings.auto_translate, false);
-        let old_grid = std::mem::replace(&mut self.settings.panel_grid, false);
+        // The real passive grid route consumes pointer messages without
+        // forwarding them to the same-thread native child for activation.
+        let old_grid = std::mem::replace(&mut self.settings.panel_grid, true);
         let prior = (std::mem::take(&mut self.selection_input), self.selection_error.take(),
             std::mem::replace(&mut self.selection_object, HostInput::None), std::mem::take(&mut self.selection_item_kinds));
         unsafe {
@@ -13792,20 +13796,25 @@ impl App {
             let gap = unsafe { GetDoubleClickTime() }.saturating_add(20);
             let mut tick = 12_000_u32;
             let visible_point = |app: &Self, index| unsafe {
+                let window = app.pick_grid.as_ref()?.window;
                 let bounds = app.row_bounds(index)?;
-                let window = app.active_results();
                 let mut client = RECT::default();
-                if IsWindowVisible(window) == 0 || GetClientRect(window, &mut client) == 0 {
+                let mut icon = RECT { left: LVIR_ICON as i32, ..RECT::default() };
+                if GetParent(window) != app.h || IsWindowVisible(window) == 0
+                    || GetClientRect(window, &mut client) == 0
+                    || send(window, LVM_GETITEMRECT, index, &mut icon as *mut RECT as isize) == 0
+                {
                     return None;
                 }
-                let (left, top) = (bounds.left.max(client.left), bounds.top.max(client.top));
-                let (right, bottom) = (bounds.right.min(client.right), bounds.bottom.min(client.bottom));
+                let (left, top) = (icon.left.max(bounds.left).max(client.left), icon.top.max(bounds.top).max(client.top));
+                let (right, bottom) = (icon.right.min(bounds.right).min(client.right), icon.bottom.min(bounds.bottom).min(client.bottom));
                 (left < right && top < bottom).then(|| (left + (right - left) / 2, top + (bottom - top) / 2))
             };
             let native_hit = |app: &Self, index, point: (i32, i32)| {
                 let lparam = ((point.1 as u16 as u32) << 16 | point.0 as u16 as u32) as i32 as isize;
-                app.pick_hit(&MSG { hwnd: app.active_results(), message: WM_LBUTTONDOWN,
-                    lParam: lparam, ..unsafe { std::mem::zeroed() } })
+                let mouse = MSG { hwnd: app.active_results(), message: WM_LBUTTONDOWN,
+                    lParam: lparam, ..unsafe { std::mem::zeroed() } };
+                app.grid_owns_pointer(&mouse) && app.pick_hit(&mouse)
                     == Some(RowKey { session: app.pick_session, generation: app.pick_generation, index })
             };
             let mut click = |app: &mut Self, kind, phase: &str| {
@@ -13814,21 +13823,13 @@ impl App {
                     Self::record_smoke(format_args!("mixed object click: phase={phase} row_missing=true"));
                     return false;
                 };
-                let mut point = visible_point(app, index).filter(|&p| native_hit(app, index, p));
-                let mut scrolled = false;
-                if point.is_none() && app.view == View::Pick && app.pick_grid.is_none() && source_kept() {
-                    // A ListBox can return a valid rectangle outside its
-                    // viewport. Scroll the owned list as a user could, then
-                    // recompute and recheck the actual native hit.
-                    scrolled = send(app.list, LB_SETTOPINDEX, index, 0) >= 0;
-                    app.pump_paste_test(100, |_| true);
-                    point = visible_point(app, index).filter(|&p| native_hit(app, index, p));
-                }
+                let point = visible_point(app, index).filter(|&p| native_hit(app, index, p));
+                let grouped = app.pick_grid.is_some();
                 let before_source = source_kept();
                 let current = app.pick_action_is_current() && app.pick_origin == Some(origin);
                 let Some(point) = point.filter(|_| current && before_source && row(app, kind) == Some(index)) else {
                     Self::record_smoke(format_args!(
-                        "mixed object click: phase={phase} row={index} hittable={} scrolled={scrolled} current={current} source={before_source}",
+                        "mixed object click: phase={phase} row={index} grouped={grouped} hittable={} current={current} source={before_source}",
                         point.is_some()
                     ));
                     return false;
@@ -13844,7 +13845,7 @@ impl App {
                 let started = app.object_copy_busy;
                 if !started || !armed || !up_hit || !same || !down_source {
                     Self::record_smoke(format_args!(
-                        "mixed object click: phase={phase} row={index} scrolled={scrolled} armed={armed} up_hit={up_hit} same={same} down_source={down_source} up_source={} current={} selected={} started={started} stale_status={}",
+                        "mixed object click: phase={phase} row={index} grouped={grouped} armed={armed} up_hit={up_hit} same={same} down_source={down_source} up_source={} current={} selected={} started={started} stale_status={}",
                         source_kept(), app.pick_action_is_current(), app.selected_row(),
                         get(app.status).contains("选区已改变")
                     ));
@@ -13859,7 +13860,8 @@ impl App {
 
             capture(self, ORIGINAL)?;
             self.pump_paste_test(100, |_| true);
-            let menu = source_kept() && self.pick_is_passive() && self.pick_origin == Some(origin)
+            let grouped = self.pick_grid.as_ref().is_some_and(|grid| unsafe { IsWindowVisible(grid.window) != 0 });
+            let menu = grouped && source_kept() && self.pick_is_passive() && self.pick_origin == Some(origin)
                 && self.pick_summary() == "已选中 2 项（1 个文件夹）"
                 && row(self, FilePaths).is_some() && row(self, FileNames).is_some() && row(self, FileStems).is_none();
             let original = ORIGINAL.join("\r\n");
@@ -13867,7 +13869,7 @@ impl App {
             let sequence = host_clipboard::launcher_clipboard_sequence();
             let paths_exact = copied && clipboard_is(self, sequence, &original) && source_kept();
             if !paths_exact {
-                Self::record_smoke(format_args!("mixed object copy: menu={menu} paths_exact={paths_exact}"));
+                Self::record_smoke(format_args!("mixed object copy: grouped={grouped} menu={menu} paths_exact={paths_exact}"));
                 return Some(false);
             }
 
@@ -13897,18 +13899,22 @@ impl App {
             let no_action = self.next == next && self.busy.is_none()
                 && self.app_history.json().is_ok_and(|current| current == history);
             Self::record_smoke(format_args!(
-                "mixed object copy: menu={menu} paths_exact={paths_exact} gate_consumed={consumed} at_commit={at_commit} replaced={replaced} released={released} settled={settled} stale_rejected={stale_rejected} unchanged={unchanged} names_exact={names_exact} no_action_or_recency={no_action}"
+                "mixed object copy: grouped={grouped} menu={menu} paths_exact={paths_exact} gate_consumed={consumed} at_commit={at_commit} replaced={replaced} released={released} settled={settled} stale_rejected={stale_rejected} unchanged={unchanged} names_exact={names_exact} no_action_or_recency={no_action}"
             ));
             Some(menu && paths_exact && consumed && at_commit && replaced && released && settled
                 && stale_rejected && unchanged && names_exact && no_action)
         })();
         self.dismiss();
+        // A real copy can have started even if a pointer assertion failed.
+        // Retire this panel before draining its worker; never clear busy by hand.
+        let drained = self.pump_paste_test(2200, |app| !app.object_copy_busy);
+        if !drained { Self::record_smoke(format_args!("mixed object copy cleanup: receipt not drained")); }
         self.switch(View::Home);
         drop(owned);
         (self.selection_input, self.selection_error, self.selection_object, self.selection_item_kinds) = prior;
         self.settings.auto_translate = old_auto;
         self.settings.panel_grid = old_grid;
-        result == Some(true)
+        result == Some(true) && drained
     }
 
     // Hosted smoke only. Keep the real Win32 row hit and clipboard path while
