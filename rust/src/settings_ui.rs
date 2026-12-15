@@ -608,6 +608,7 @@ struct Editor {
     font: *mut std::ffi::c_void,
     title_font: *mut std::ffi::c_void,
     font_height: i32,
+    viewport_height: i32,
     applied_theme: ThemeChoice,
     custom_checks: bool,
     cat: HWND,
@@ -853,6 +854,7 @@ impl Editor {
             font: null_mut(),
             title_font: null_mut(),
             font_height: 0,
+            viewport_height: 0,
             applied_theme: current.ui_theme,
             custom_checks,
             cat,
@@ -993,6 +995,16 @@ impl Editor {
             let px = |x: i32| x * dpi / 96;
             let mut client: RECT = std::mem::zeroed();
             GetClientRect(self.h, &mut client);
+            let previous_height = std::mem::replace(&mut self.viewport_height, client.bottom);
+            // Keep the same keyboard target visible through a real vertical
+            // shrink, but respect deliberate scrolling away from that target.
+            let keep_visible = if client.bottom < previous_height {
+                let field = GetFocus();
+                (GetParent(field) == self.h && IsWindowVisible(field) != 0 && IsWindowEnabled(field) != 0
+                    && settings_child_rect(self.h, field)
+                        .is_some_and(|r| r.top >= 0 && r.bottom <= previous_height))
+                    .then_some(field)
+            } else { None };
             let match_available = self.mode == Mode::Commands && self.index.is_some();
             let match_open = match_available && self.match_open;
             let extra = if match_open { MATCH_EXTRA_HEIGHT } else { 0 };
@@ -1289,6 +1301,11 @@ impl Editor {
             show(self.list, m.has_items());
             show(self.add, m.has_items());
             show(self.remove, m.has_items());
+            if let Some(field) = keep_visible.filter(|&field| {
+                GetFocus() == field && IsWindowVisible(field) != 0 && IsWindowEnabled(field) != 0
+            }) {
+                make_field_visible(self.h, field);
+            }
         }
     }
     fn fill(&mut self) {
@@ -3443,6 +3460,90 @@ pub(crate) fn smoke_compact_categories(parent: HWND, current: &Settings) -> Resu
     }
     if !matches!(key(&mut panel, VK_ESCAPE).0, Some(Outcome::Cancel)) {
         return Err("escape_back".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn smoke_focused_footer_resize(parent: HWND, current: &Settings) -> Result<(), &'static str> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardState, SetKeyboardState, VK_TAB};
+
+    let mut panel = Panel::open_area(parent, current, Path::new("."), Path::new("."), SettingsArea::Shortcuts)
+        .map_err(|_| "open")?;
+    let h = panel.hwnd();
+    let dpi = unsafe { GetDpiForWindow(h) }.max(96) as i32;
+    let resize = |panel: &mut Panel, height| panel.set_bounds(0, 0, 490 * dpi / 96, height * dpi / 96);
+    let full = |field| unsafe {
+        let mut client = RECT::default();
+        GetClientRect(h, &mut client) != 0 && IsWindowVisible(field) != 0
+            && settings_child_rect(h, field).is_some_and(|r| r.top >= 0 && r.bottom <= client.bottom)
+    };
+    let key = |panel: &mut Panel, vk: u16, reverse| unsafe {
+        let mut saved = [0; 256];
+        if GetKeyboardState(saved.as_mut_ptr()) == 0 { return Err("keyboard state"); }
+        let mut keys = saved;
+        keys[VK_SHIFT as usize] = if reverse { 0x80 } else { 0 };
+        keys[VK_CONTROL as usize] = 0;
+        keys[VK_MENU as usize] = 0;
+        if SetKeyboardState(keys.as_ptr()) == 0 { return Err("keyboard fixture"); }
+        let message = MSG { hwnd: GetFocus(), message: WM_KEYDOWN, wParam: vk as usize,
+            lParam: 1, ..std::mem::zeroed() };
+        if !panel.preprocess(&message) { DispatchMessageW(&message); }
+        if SetKeyboardState(saved.as_ptr()) == 0 { return Err("keyboard restore"); }
+        Ok(panel.take_outcome())
+    };
+    resize(&mut panel, 420);
+    let draft_field = panel.editor.texts[0];
+    let save = panel.editor.save;
+    let field = panel.editor.checks[8];
+    if panel.take_outcome().is_some() || panel.editor.index.is_none()
+        || !full(field) || !full(save) || get(save) != "保存"
+    {
+        return Err("initial footer");
+    }
+    let commands_before = panel.editor.general.shortcuts.clone();
+    let draft = "CI 只读快捷指令草稿 🦊";
+    put(draft_field, draft);
+    unsafe { SetFocus(field); }
+    if unsafe { GetFocus() } != field { return Err("initial focus"); }
+    let mut preceding = field;
+    for _ in 0..8 {
+        preceding = unsafe { GetFocus() };
+        if key(&mut panel, VK_TAB, false)?.is_some() { return Err("Tab action"); }
+        if unsafe { GetFocus() } == save { break; }
+    }
+    if unsafe { GetFocus() } != save || !full(save) { return Err("Tab to Save"); }
+
+    // Resize while the same native HWND owns focus. Before the fix the
+    // 361-DIP minimum form clips this button at 260 DIP with no focus event.
+    resize(&mut panel, 260);
+    if panel.take_outcome().is_some() || unsafe { GetFocus() } != save
+        || !full(save) || get(draft_field) != draft
+    {
+        return Err("same focused Save clipped on shrink");
+    }
+    unsafe { msg(h, WM_VSCROLL, SB_TOP as usize, 0); }
+    resize(&mut panel, 260);
+    if panel.take_outcome().is_some() || unsafe { GetFocus() } != save
+        || unsafe { scroll_info(h, SIF_POS).nPos } != 0 || full(save)
+    {
+        return Err("same-size layout changed manual scroll");
+    }
+    resize(&mut panel, 230);
+    if panel.take_outcome().is_some() || unsafe { GetFocus() } != save
+        || unsafe { scroll_info(h, SIF_POS).nPos } != 0 || full(save)
+    {
+        return Err("shrink changed an already manually scrolled position");
+    }
+    if key(&mut panel, VK_TAB, true)?.is_some() || unsafe { GetFocus() } != preceding
+        || !full(preceding) || key(&mut panel, VK_TAB, false)?.is_some()
+        || unsafe { GetFocus() } != save || !full(save)
+    {
+        return Err("reverse and forward Tab");
+    }
+    if !matches!(key(&mut panel, VK_ESCAPE, false)?, Some(Outcome::Back))
+        || get(draft_field) != draft || panel.editor.general.shortcuts != commands_before
+    {
+        return Err("Escape or uncommitted draft");
     }
     Ok(())
 }
