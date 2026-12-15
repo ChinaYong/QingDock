@@ -9559,6 +9559,7 @@ impl App {
 
     fn observe_reply_refresh_cost(&mut self) {
         use std::time::{Duration, Instant};
+        use windows_sys::Win32::UI::Controls::{EM_GETLIMITTEXT, EM_UNDO};
         if !self.test || std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
             || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
             || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
@@ -9581,19 +9582,25 @@ impl App {
         let wake = |app: &mut Self| app.dispatch_native_message(&MSG {
             hwnd: app.h, message: WORK_MSG, ..unsafe { std::mem::zeroed() }
         });
+        let readonly = |app: &Self| unsafe { GetWindowLongW(app.text, GWL_STYLE) as u32 & ES_READONLY as u32 != 0 };
+        let mut last_baseline = None;
         Self::record_smoke(format_args!(
-            "reply refresh profile: span=sync_refresh_output warm_frames={WARM} samples_per_case={SAMPLES} budget_ms=4000"
+            "reply refresh profile: spans=sync_refresh_output,readonly_native_append warm_frames={WARM} samples_per_case={SAMPLES} budget_ms=4000"
         ));
-        for (name, view, target_units, parked, hidden) in [
-            ("quick-small-tail", View::Quick, 5_000, false, false),
-            ("quick-medium-tail", View::Quick, 53_000, false, false),
-            ("answer-medium-tail", View::Answer, 53_000, false, false),
-            ("answer-medium-selection", View::Answer, 53_000, true, false),
-            ("answer-medium-hidden-tail", View::Answer, 53_000, false, true),
-            ("quick-large-tail", View::Quick, 140_000, false, false),
+        for (name, view, target_units, parked, hidden, append) in [
+            ("quick-medium-tail", View::Quick, 53_000, false, false, false),
+            ("quick-medium-tail", View::Quick, 53_000, false, false, true),
+            ("quick-large-tail", View::Quick, 140_000, false, false, false),
+            ("quick-large-tail", View::Quick, 140_000, false, false, true),
+            ("quick-small-tail", View::Quick, 5_000, false, false, false),
+            ("quick-small-tail", View::Quick, 5_000, false, false, true),
+            ("answer-medium-tail", View::Answer, 53_000, false, false, false),
+            ("answer-medium-selection", View::Answer, 53_000, true, false, false),
+            ("answer-medium-hidden-tail", View::Answer, 53_000, false, true, false),
         ] {
+            let method = if append { "readonly_native_append" } else { "sync_refresh_output" };
             if Instant::now() >= deadline {
-                Self::record_smoke(format_args!("reply refresh case: case={name} omitted=budget"));
+                Self::record_smoke(format_args!("reply refresh case: case={name} method={method} omitted=budget"));
                 continue;
             }
             self.switch(View::Home);
@@ -9632,9 +9639,17 @@ impl App {
             let payload_bytes = |app: &Self| if view == View::Quick { app.conv.last.len() } else { app.conv.text.len() };
             let before_bytes = payload_bytes(self);
             let before_units = unsafe { GetWindowTextLengthW(self.text) };
+            let limit = send(self.text, EM_GETLIMITTEXT, 0, 0);
+            let signature = (name, before_bytes, before_units, width, height, dpi, limit);
+            let matched = !append || last_baseline == Some(signature);
+            let readonly_before = readonly(self);
+            let mut append_preflight = false;
+            let mut append_accepted = None;
+            let mut append_attempts = 0;
+            let mut growth = 0;
             let mut samples = Vec::with_capacity(SAMPLES);
             let mut frames = 0;
-            let mut timer_ok = setup && expected_surface(self);
+            let mut timer_ok = setup && expected_surface(self) && matched && (!append || readonly_before);
             let mut viewport_ok = timer_ok;
             while frames < WARM + SAMPLES && timer_ok && viewport_ok && Instant::now() < deadline {
                 if self.bridge.tx.send(Worker::Chunk(id, DELTA.into())).is_err() { break; }
@@ -9649,8 +9664,26 @@ impl App {
                 if !timer_ok { break; }
                 self.output_pending = false;
                 let start = Instant::now();
-                self.refresh_output(false);
+                if append {
+                    let old = unsafe { GetWindowTextLengthW(self.text) };
+                    let end = old.max(0) as u32;
+                    append_preflight = old > 0 && readonly(self) && self.output_at_bottom()
+                        && edit_selection(self.text) == (end, end);
+                    if append_preflight {
+                        let delta = wide(&lines(DELTA));
+                        send(self.text, EM_SETSEL, end as usize, end as isize);
+                        send(self.text, EM_REPLACESEL, 0, delta.as_ptr() as isize);
+                        append_attempts += 1;
+                        growth = unsafe { GetWindowTextLengthW(self.text) } - old;
+                        let accepted = usize::try_from(growth).ok() == Some(delta.len() - 1);
+                        append_accepted = Some(accepted);
+                        if accepted { send(self.text, EM_SCROLLCARET, 0, 0); }
+                    }
+                } else {
+                    self.refresh_output(false);
+                }
                 let elapsed = start.elapsed().as_micros();
+                if append && (!append_preflight || append_accepted != Some(true)) { break; }
                 if frames >= WARM { samples.push(elapsed); }
                 frames += 1;
                 viewport_ok = expected_surface(self)
@@ -9658,21 +9691,51 @@ impl App {
                         else {
                             let (start, end) = edit_selection(self.text);
                             start == end && self.output_at_bottom()
+                                && (!append || end == unsafe { GetWindowTextLengthW(self.text) }.max(0) as u32)
                         };
             }
             let after_units = unsafe { GetWindowTextLengthW(self.text) };
             let after_bytes = payload_bytes(self);
             let expected = if view == View::Quick { &self.conv.last } else { &self.conv.text };
-            let exact = after_bytes == before_bytes + frames * DELTA.len() && get(self.text) == lines(expected);
+            let actual = get_units(self.text);
+            let exact = after_bytes == before_bytes + frames * DELTA.len()
+                && actual.iter().copied().eq(lines(expected).encode_utf16());
+            let (same_style_limit, no_undo, user_input_blocked) = if append {
+                let same_style_limit = readonly_before && readonly(self) && send(self.text, EM_GETLIMITTEXT, 0, 0) == limit;
+                let no_undo = send(self.text, EM_CANUNDO, 0, 0) == 0;
+                let user_input_blocked = if same_style_limit && no_undo && append_accepted == Some(true) && exact {
+                    let (start, end) = edit_selection(self.text);
+                    send(self.text, EM_SETSEL, 2, 7);
+                    send(self.text, WM_CHAR, 'X' as usize, 0);
+                    let typing_blocked = actual == get_units(self.text);
+                    send(self.text, WM_CLEAR, 0, 0);
+                    let clearing_blocked = actual == get_units(self.text);
+                    send(self.text, EM_UNDO, 0, 0);
+                    let undo_blocked = actual == get_units(self.text) && send(self.text, EM_CANUNDO, 0, 0) == 0;
+                    send(self.text, EM_SETSEL, start as usize, end as isize);
+                    send(self.text, EM_SCROLLCARET, 0, 0);
+                    typing_blocked && clearing_blocked && undo_blocked && readonly(self)
+                        && expected_surface(self) && edit_selection(self.text) == (start, end) && self.output_at_bottom()
+                } else { false };
+                (same_style_limit, no_undo, user_input_blocked)
+            } else { (true, true, true) };
             let n = samples.len();
             samples.sort_unstable();
             let median = (n > 0).then(|| (samples[(n - 1) / 2] + samples[n / 2]) / 2);
             let p95 = (n > 0).then(|| samples[(n * 95).div_ceil(100) - 1]);
             let max = samples.last();
-            let valid = n == SAMPLES && exact && timer_ok && viewport_ok;
+            let valid = n == SAMPLES && exact && timer_ok && viewport_ok
+                && (!append || append_preflight && append_accepted == Some(true)
+                    && same_style_limit && no_undo && user_input_blocked);
+            if !append { last_baseline = valid.then_some(signature); }
             Self::record_smoke(format_args!(
-                "reply refresh case: case={name} valid={valid} n={n} frames={frames} raw_utf8={before_bytes}..{after_bytes} native_utf16={before_units}..{after_units} width={width} height={height} dpi={dpi} timer={timer_ok} viewport={viewport_ok} exact={exact} p50_us={median:?} p95_us={p95:?} max_us={max:?}"
+                "reply refresh case: case={name} method={method} valid={valid} n={n} frames={frames} raw_utf8={before_bytes}..{after_bytes} native_utf16={before_units}..{after_units} width={width} height={height} dpi={dpi} timer={timer_ok} viewport={viewport_ok} exact={exact} p50_us={median:?} p95_us={p95:?} max_us={max:?}"
             ));
+            if append {
+                Self::record_smoke(format_args!(
+                    "reply native append: case={name} paired={matched} limit={limit} readonly_same_limit={same_style_limit} eligible={append_preflight} accepted={append_accepted:?} attempts={append_attempts} last_growth={growth} no_undo={no_undo} input_blocked={user_input_blocked}"
+                ));
+            }
             if self.bridge.tx.send(Worker::Done(id, Ok(self.conv.last.clone()), true)).is_ok() { wake(self); }
             // No real worker was ever spawned, including for invalid samples.
             self.flush_output();
