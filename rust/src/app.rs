@@ -9703,7 +9703,7 @@ impl App {
         embedded && hidden && recalled && tray && back && resume && auto && persistent_mouse_notice
     }
     fn exercise_window_resource_lifetimes(&mut self) -> bool {
-        use windows_sys::Win32::{Graphics::Gdi::GdiFlush, System::Threading::{
+        use windows_sys::Win32::{Graphics::Gdi::{GdiFlush, UpdateWindow}, System::Threading::{
             GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS, GR_USEROBJECTS,
         }};
         if !self.test || std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
