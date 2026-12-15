@@ -3173,6 +3173,25 @@ impl Panel {
         self.editor.general.target_language == value
     }
 
+    pub(crate) fn hotkey_save_fixture_controls(&self) -> Option<([HWND; 3], HWND, HWND)> {
+        let editor = &self.editor;
+        let fields = [editor.texts[0], editor.texts[1], editor.texts[5]];
+        let visible = |child| unsafe {
+            let mut client = RECT::default();
+            IsWindowVisible(child) != 0 && GetClientRect(editor.h, &mut client) != 0
+                && settings_child_rect(editor.h, child).is_some_and(|r|
+                    r.top >= client.top && r.bottom <= client.bottom && r.bottom > r.top)
+        };
+        (editor.area == SettingsArea::Host && editor.mode == Mode::General
+            && fields.into_iter().chain([editor.save, editor.err]).all(visible))
+            .then_some((fields, editor.save, editor.err))
+    }
+
+    pub(crate) fn hotkey_save_fixture_queued(&self) -> bool {
+        EVENTS.with(|events| events.borrow().get(&(self.hwnd() as usize))
+            .is_some_and(|queue| queue.iter().any(|event| matches!(event, Event::Command(SAVE, 0)))))
+    }
+
     pub(crate) fn stage_config_save_fixture(&self) {
         put(self.editor.texts[5], "zh-TW");
         msg(self.editor.save, BM_CLICK, 0, 0);
