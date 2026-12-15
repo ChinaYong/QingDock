@@ -771,6 +771,14 @@ impl Action {
         }
     }
 
+    fn same_launcher_bookmark(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::App(a), Self::App(b)) => a == b,
+            (Self::Registered(a), Self::Registered(b)) => a == b,
+            _ => false,
+        }
+    }
+
     fn same_pick_candidate(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::App(a), Self::App(b)) => a == b,
@@ -868,6 +876,11 @@ struct SelectionRead {
 struct LauncherDraft {
     text: Vec<u16>,
     selection: (u32, u32),
+}
+
+struct LauncherObjectReturn {
+    edit: LauncherDraft,
+    layout: Option<HomeLayoutSnapshot>,
 }
 
 struct PasteTarget {
@@ -1136,7 +1149,7 @@ struct App {
     system_preview: Option<String>,
     system_preview_fixture: Option<SystemPreviewFixture>,
     launcher_object: HostInput,
-    launcher_draft: Option<LauncherDraft>,
+    launcher_draft: Option<LauncherObjectReturn>,
     home_clear_undo: Option<(u64, LauncherDraft)>,
     paste_busy: bool,
     object_copy_busy: bool,
@@ -4083,7 +4096,10 @@ impl App {
         if self.launcher_draft.is_none() {
             let mut text = get_units(self.search);
             text.push(0);
-            self.launcher_draft = Some(LauncherDraft { text, selection: self.search_selection() });
+            self.launcher_draft = Some(LauncherObjectReturn {
+                edit: LauncherDraft { text, selection: self.search_selection() },
+                layout: self.home_layout_snapshot(),
+            });
             send(self.search, 0x1501, 1, wide("筛选针对该对象的动作…").as_ptr() as isize);
             set(self.home_search_clear, "清空筛选");
         }
@@ -4100,7 +4116,7 @@ impl App {
         self.layout();
         self.status(HOME_OBJECT_READY);
     }
-    fn clear_launcher_object(&mut self) -> Option<LauncherDraft> {
+    fn clear_launcher_object(&mut self) -> Option<LauncherObjectReturn> {
         let draft = self.launcher_draft.take()?;
         self.home_clear_undo = None;
         INPUT_EPOCH.with(InputEpoch::invalidate);
@@ -4114,13 +4130,27 @@ impl App {
         Some(draft)
     }
     fn restore_launcher_draft(&mut self) {
-        let Some(draft) = self.clear_launcher_object() else { return; };
+        let Some(LauncherObjectReturn { edit, layout }) = self.clear_launcher_object() else { return; };
+        self.home_keyboard_choice = None;
         self.focus();
-        unsafe { SetWindowTextW(self.search, draft.text.as_ptr()); }
-        let (from, to) = draft.selection;
+        let wrote = unsafe { SetWindowTextW(self.search, edit.text.as_ptr()) } != 0;
+        let (from, to) = edit.selection;
         send(self.search, EM_SETSEL, from as usize, to as isize);
-        self.rebuild();
+        // Do not select the first unrelated result while restoring the original
+        // query and viewport. The object and its old input epoch are gone.
+        self.rebuild_with_selection(RebuildSelection::Restore(None));
         self.layout();
+        let restored_query = wrote && get_units(self.search).as_slice() == &edit.text[..edit.text.len() - 1];
+        if let Some(layout) = layout.filter(|_| restored_query) {
+            if self.restore_home_layout_with(
+                layout, Action::same_launcher_bookmark, Action::same_launcher_bookmark, true,
+            ) {
+                self.status("原选中项已不在结果中，请重新选择。");
+            }
+        } else {
+            self.results.clear_selection();
+            self.refresh_inline_preview();
+        }
     }
     fn refresh_plugin_details(&self) {
         show(self.plugin_settings_button, false);
@@ -5269,27 +5299,37 @@ impl App {
     fn restore_home_layout_by(
         &mut self, snapshot: HomeLayoutSnapshot, selected_matches: impl Fn(&Action, &Action) -> bool,
     ) -> bool {
+        self.restore_home_layout_with(snapshot, selected_matches, Action::same_target, false)
+    }
+
+    fn restore_home_layout_with(
+        &mut self, snapshot: HomeLayoutSnapshot, selected_matches: impl Fn(&Action, &Action) -> bool,
+        anchor_matches: impl Fn(&Action, &Action) -> bool, anchor_after_preview: bool,
+    ) -> bool {
         let find = |target: &Action| {
             self.items
                 .iter()
-                .position(|(_, action)| target.same_target(action))
+                .position(|(_, action)| anchor_matches(target, action))
         };
-        if let Some((row, top)) = snapshot
-            .viewport
-            .as_ref()
-            .and_then(|(action, top)| find(action).map(|i| (i, *top)))
-        {
+        let viewport = snapshot.viewport.as_ref()
+            .and_then(|(action, top)| find(action).map(|i| (i, *top)));
+        if let Some((row, top)) = viewport.filter(|_| !anchor_after_preview) {
             self.results.restore_viewport(row, top);
         }
         let row = snapshot.selected.as_ref().and_then(|target| self.items.iter()
             .position(|(_, action)| selected_matches(target, action)));
         if let Some(row) = row {
-            self.results.select(row, snapshot.selected_visible);
+            self.results.select(row, snapshot.selected_visible && !(anchor_after_preview && viewport.is_some()));
         } else {
             self.results.clear_selection();
         }
         send(self.search, EM_SETSEL, snapshot.search_range.0 as usize, snapshot.search_range.1 as isize);
         self.refresh_inline_preview();
+        if let Some((row, top)) = viewport.filter(|_| anchor_after_preview) {
+            // A restored preview can resize the list. Align the captured
+            // viewport after its geometry, not to an auto-revealed highlight.
+            self.results.restore_viewport(row, top);
+        }
         self.request_visible_icons();
         snapshot.selected.is_some() && row.is_none()
     }
@@ -11026,6 +11066,65 @@ exit $Code
             let combined = passed && report_phase(self, ResultLayout::List, "before_object_paste")
                 && self.exercise_native_launcher_object_paste();
             if !combined { return Some(false); }
+            // The real clipboard case above proves List restoration. In Grouped,
+            // reorder the owned app index while a synthetic image is held, then
+            // replace the selected path with a same-label sibling on the next leg.
+            self.settings.result_layout = ResultLayout::Grouped;
+            self.layout();
+            let before = self.items.iter().position(|(_, action)| action.same_launcher_bookmark(&target))?;
+            if before == 0 { return Some(false); }
+            self.select_row(before);
+            send(self.search, EM_SETSEL, RANGE.0 as usize, RANGE.1 as isize);
+            let metadata = crate::host_input::ImageMetadata::new(32, 16, crate::host_input::ImageFormat::Dib).ok()?;
+            self.apply_launcher_object(HostInput::image(metadata), None);
+            set(self.search, "图片");
+            pump(self);
+            let object_mode = self.launcher_object.kind() == InputKind::Image && !self.items.is_empty()
+                && self.items.iter().all(|(_, action)| matches!(action, Action::Registered(hit) if hit.input_kind == InputKind::Image));
+            replace_index(self, (0..24).rev().map(fixture_app).collect())?;
+            send(self.home_object_clear, BM_CLICK, 0, 0);
+            pump(self);
+            let reordered = self.items.iter().position(|(_, action)| action.same_launcher_bookmark(&target))?;
+            let target_restored = object_mode && reordered != before && chosen(self)
+                && self.results.mode() == ResultLayout::Grouped && self.launcher_object.kind() == InputKind::None
+                && get(self.search) == QUERY && self.search_selection() == RANGE && unsafe { GetFocus() == self.search };
+            let object = HostInput::files(vec![root.join("合成对象🦊.txt")]).ok()?;
+            self.apply_launcher_object(object, None);
+            let replacement_path = root.join("same-label-new-id.lnk");
+            replace_index(self, (0..24).rev().map(|i| {
+                let mut app = fixture_app(i);
+                if i == target_index { app.path = replacement_path.clone(); }
+                app
+            }).collect())?;
+            send(self.home_object_clear, BM_CLICK, 0, 0);
+            pump(self);
+            let cleared_stale = self.launcher_object.kind() == InputKind::None && self.selected_row() == -1
+                && get(self.search) == QUERY && self.search_selection() == RANGE && unsafe { GetFocus() == self.search }
+                && self.items.iter().any(|(name, action)| name == &label
+                    && matches!(action, Action::App(path) if *path == replacement_path))
+                && get(self.status).contains("原选中项已不在结果中");
+            press_enter(self);
+            let stale_enter_quiet = self.result_reflow_opens.as_ref()?.is_empty() && self.busy.is_none()
+                && self.app_history.json().ok()? == history && self.selected_row() == -1;
+            // The object bookmark also refuses a refreshed action with the
+            // same exposed plug-in ID and alias but a changed execution target.
+            let input = HostInput::text("sys").ok()?;
+            let registered_exact = self.registry.query_input(Surface::Launcher, &input, false)
+                .into_iter().find(|hit| hit.id == plugins::SYSTEM_RESOURCE)
+                .is_some_and(|hit| {
+                    let mut revised = hit.clone();
+                    revised.run = Run::ObjectDetails;
+                    let old = Action::Registered(Box::new(hit));
+                    let new = Action::Registered(Box::new(revised));
+                    old.same_launcher_bookmark(&old) && old.same_target(&new) && !old.same_launcher_bookmark(&new)
+                });
+            Self::record_smoke(format_args!(
+                "home object grouped return: reordered={target_restored} same_title_replacement_unselected={cleared_stale} stale_enter_quiet={stale_enter_quiet} registered_exact={registered_exact}"
+            ));
+            replace_index(self, (0..24).map(fixture_app).collect())?;
+            self.settings.result_layout = ResultLayout::List;
+            self.layout();
+            if !target_restored || !cleared_stale || !stale_enter_quiet || !registered_exact { return Some(false); }
             use windows_sys::Win32::UI::Controls::{LVITEMW, LVM_GETITEMTEXTW, LV_VIEW_DETAILS, LV_VIEW_TILE};
             const CODE: &str = "Visual Studio Code";
             const RESOURCE: &str = "资源管理器";
@@ -11356,7 +11455,7 @@ exit $Code
         self.set_launcher_object(object.clone());
         set(self.search, "文件");
         wake(self);
-        let original_draft = self.launcher_draft.as_ref().map(|d| (d.text.clone(), d.selection))?;
+        let original_draft = self.launcher_draft.as_ref().map(|d| (d.edit.text.clone(), d.edit.selection))?;
         let object_actions = self.items.len() > 1;
         self.results.clear_selection();
         send(self.search, EM_SETSEL, 1, 1);
@@ -11366,7 +11465,7 @@ exit $Code
         key(self, grid, WM_KEYUP, VK_SPACE, false);
         let object_kept = object_actions && active(self, ResultLayout::Grouped) && self.selected_row() == -1
             && self.launcher_object == object && get(self.search) == "文件" && self.search_selection() == (1, 1)
-            && self.launcher_draft.as_ref().is_some_and(|d| d.text == original_draft.0 && d.selection == original_draft.1)
+            && self.launcher_draft.as_ref().is_some_and(|d| d.edit.text == original_draft.0 && d.edit.selection == original_draft.1)
             && unsafe { GetFocus() == grid } && input_receipt() == object_input;
 
         std::fs::write(&self.config, &external).ok()?;
@@ -16541,11 +16640,15 @@ exit $Code
         let draft = get_units(self.search);
         let draft_range = self.search_selection();
         let search_rows = self.items.clone();
+        let old_selection = self.selected_row();
+        let old_top = self.results.first_visible();
+        let old_offset = self.results.visible_bounds(old_top).map(|bounds| bounds.top);
         let search_layout = self.results.mode();
         let previous_job = self.next;
         let previous_log = self.log.clone();
         let search_ready = unsafe { GetFocus() == self.search && GetForegroundWindow() == self.h }
             && !draft.is_empty() && draft_range.0 < draft_range.1 && !search_rows.is_empty()
+            && old_selection > 0 && old_offset.is_some()
             && search_rows.iter().all(|(_, action)| matches!(action, Action::App(_)))
             && self.result_reflow_opens.as_ref().is_some_and(Vec::is_empty);
         let image_received = search_ready && paste(self, CF_DIB, dib);
@@ -16598,7 +16701,12 @@ exit $Code
         let restored = escape && self.pump_paste_test(800, |app| app.launcher_object.kind() == InputKind::None)
             && self.view == View::Home && unsafe { IsWindowVisible(self.h) != 0 && GetFocus() == self.search }
             && get_units(self.search) == draft && self.search_selection() == draft_range;
-        let search_resumed = restored && self.results.mode() == search_layout
+        let exact_choice = self.selected_row() == old_selection
+            && self.items.get(old_selection as usize).zip(search_rows.get(old_selection as usize))
+                .is_some_and(|((_, current), (_, old))| current.same_launcher_bookmark(old));
+        let exact_viewport = self.results.first_visible() == old_top
+            && self.results.visible_bounds(old_top).map(|bounds| bounds.top) == old_offset;
+        let search_resumed = restored && exact_choice && exact_viewport && self.results.mode() == search_layout
             && self.settings.result_layout == search_layout && self.items.len() == search_rows.len()
             && self.items.iter().zip(&search_rows).all(|((name, action), (old_name, old_action))| {
                 name == old_name && action.same_target(old_action)
@@ -16610,7 +16718,7 @@ exit $Code
         self.restore_launcher_draft();
         self.log = previous_log;
         Self::record_smoke(format_args!(
-            "combined home: query={search_ready} image={image} filter={filtered} filter_undo={undo_filter} filter_no_match={no_filter_match} files={files} details_selected={details_selected} details={details} returned={returned} escaped={escape} restored={restored} search_resumed={search_resumed} no_launch={no_launch}"
+            "combined home: query={search_ready} image={image} filter={filtered} filter_undo={undo_filter} filter_no_match={no_filter_match} files={files} details_selected={details_selected} details={details} returned={returned} escaped={escape} restored={restored} search_resumed={search_resumed} restored_target={exact_choice} restored_viewport={exact_viewport} no_launch={no_launch}"
         ));
         search_ready && image && files && details && returned && restored && search_resumed && no_launch
     }
