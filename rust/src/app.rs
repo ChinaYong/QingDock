@@ -7456,6 +7456,199 @@ impl App {
         let _ = std::fs::remove_dir_all(root);
         ok
     }
+    fn exercise_hotkey_save_collision(&mut self) -> bool {
+        use windows_sys::Win32::{
+            Foundation::ERROR_HOTKEY_ALREADY_REGISTERED,
+            UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey},
+        };
+
+        if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+            || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        {
+            return true;
+        }
+        if !self.test || self.view != View::Home || self.settings_panel.is_some()
+            || self.busy.is_some() || self.selection_read.is_some() || self.side_test_until.is_some()
+        {
+            Self::record_smoke(format_args!("hotkey save collision: fixture not isolated"));
+            return false;
+        }
+
+        struct Contender(HWND);
+        impl Drop for Contender {
+            fn drop(&mut self) { unsafe { DestroyWindow(self.0); } }
+        }
+        struct Registration<'a> {
+            owner: &'a Contender,
+            id: i32,
+        }
+        impl Registration<'_> {
+            fn release(mut self) -> bool {
+                let released = unsafe { UnregisterHotKey(self.owner.0, self.id) != 0 };
+                if released { self.id = 0; }
+                released
+            }
+        }
+        impl Drop for Registration<'_> {
+            fn drop(&mut self) {
+                if self.id != 0 { unsafe { UnregisterHotKey(self.owner.0, self.id); } }
+            }
+        }
+        impl Contender {
+            fn reserve(&self, id: i32, chord: (u32, u32)) -> Result<Registration<'_>, u32> {
+                if unsafe { RegisterHotKey(self.0, id, chord.0, chord.1) } == 0 {
+                    Err(unsafe { GetLastError() })
+                } else {
+                    Ok(Registration { owner: self, id })
+                }
+            }
+            fn occupied(&self, chord: (u32, u32)) -> bool {
+                self.reserve(2, chord).err() == Some(ERROR_HOTKEY_ALREADY_REGISTERED)
+            }
+            fn available(&self, chord: (u32, u32)) -> bool {
+                self.reserve(2, chord).is_ok_and(Registration::release)
+            }
+        }
+        let window = unsafe { Self::smoke_dialog_window() };
+        if window.is_null() { return false; }
+        let contender = Contender(window);
+        let root = std::env::temp_dir().join(format!("QingDock-HotkeySave-{}", std::process::id()));
+        if std::fs::create_dir(&root).is_err() { return false; }
+        let config = std::mem::replace(&mut self.config, root.join("config.json"));
+        let exe = std::mem::replace(&mut self.exe, root.clone());
+        let revision = self.config_revision.take();
+        let settings = std::mem::take(&mut self.settings);
+        let registry = std::mem::take(&mut self.registry);
+        let pins = std::mem::take(&mut self.pins);
+        let hotkeys = std::mem::take(&mut self.hotkeys);
+        let home = self.settings_home_layout.take();
+        let mouse_issue = self.mouse_registration_issue.take();
+        let side_test_notice = self.side_test_notice.take();
+        let feedback = self.home_feedback.borrow().clone();
+        let mut stage = "baseline";
+        let result = (|| -> Option<bool> {
+            const NEW: [&str; 3] = ["Ctrl+Alt+Shift+F22", "Ctrl+Alt+Shift+F23", "zh-TW"];
+            const CONFLICT: &str = "超级面板的新快捷键被占用或被系统保留；原快捷键未更改。";
+            self.settings = Settings {
+                launcher_hotkey: "Ctrl+Alt+Shift+F20".into(),
+                selection_hotkey: "Ctrl+Alt+Shift+F21".into(),
+                mouse_side_button: "Off".into(),
+                clipboard_fallback: false,
+                auto_translate: false,
+                providers: Vec::new(),
+                presets: Vec::new(),
+                shortcuts: Vec::new(),
+                ..Settings::default()
+            };
+            let old = Hotkeys::desired(&self.settings).ok()?;
+            let baseline = serde_json::to_string_pretty(&self.settings).ok()?;
+            std::fs::write(&self.config, &baseline).ok()?;
+            self.config_revision = Some(ConfigRevision::File(baseline.clone()));
+            if !self.hotkeys.initial(self.h, old) { return None; }
+            let old_messages = [self.hotkeys.fixture_message(0)?, self.hotkeys.fixture_message(1)?];
+            let mut expected = self.settings.clone();
+            expected.launcher_hotkey = NEW[0].into();
+            expected.selection_hotkey = NEW[1].into();
+            expected.target_language = NEW[2].into();
+            let new = Hotkeys::desired(&expected).ok()?;
+            let updated = serde_json::to_string_pretty(&expected).ok()?;
+            let exact = |app: &Self, text: &str| {
+                let expected_revision = ConfigRevision::File(text.into());
+                app.config_revision.as_ref() == Some(&expected_revision)
+                    && ConfigRevision::read(&app.config).is_ok_and(|r| r == expected_revision)
+                    && serde_json::to_string_pretty(&app.settings).is_ok_and(|s| s == text)
+            };
+            let old_held = |app: &Self| {
+                old_messages.into_iter().enumerate().all(|(slot, (id, chord))|
+                    app.hotkeys.fixture_message(slot) == Some((id, chord))
+                    && app.hotkeys.action(id, chord) == Some(slot) && contender.occupied(old[slot]))
+            };
+            stage = "owned reservation";
+            if !old_held(self) || !contender.available(new[0]) { return None; }
+            let blocker = contender.reserve(1, new[1]).ok()?;
+            stage = "visible settings";
+            self.graphical_settings().ok()?;
+            let panel = self.settings_panel.as_ref()?;
+            let editor = panel.hwnd();
+            let (fields, save, error) = panel.hotkey_save_fixture_controls()?;
+            for (field, text) in fields.into_iter().zip(NEW) { set(field, text); }
+            let dispatch = |app: &mut Self, (message, w_param, l_param)| {
+                app.dispatch_native_message(&MSG { hwnd: app.h, message, wParam: w_param, lParam: l_param,
+                    ..unsafe { std::mem::zeroed() } });
+            };
+            let retained_editor = |app: &Self| {
+                app.view == View::Settings
+                    && app.settings_panel.as_ref().is_some_and(|p| p.hwnd() == editor
+                        && p.hotkey_save_fixture_controls() == Some((fields, save, error)))
+                    && fields.into_iter().zip(NEW).all(|(field, text)| get(field) == text)
+                    && get(error) == CONFLICT
+            };
+            send(save, BM_CLICK, 0, 0);
+            dispatch(self, (WM_NULL, 0, 0));
+            let visible_error = retained_editor(self);
+            let unchanged = exact(self, &baseline) && old_held(self);
+            // F22 was staged before attempting the occupied Super Panel chord.
+            let staged_released = contender.available(new[0]) && contender.occupied(new[1]);
+            let recalled = visible_error && unchanged && {
+                self.dismiss();
+                let hidden = unsafe { IsWindowVisible(self.h) == 0 };
+                let (id, chord) = old_messages[0];
+                // Route an owned synthetic message, not a system-wide key press.
+                dispatch(self, (WM_HOTKEY, id, chord));
+                hidden && unsafe { IsWindowVisible(self.h) != 0 } && retained_editor(self)
+            };
+            let released = blocker.release();
+            dispatch(self, (WM_NULL, 0, 0));
+            let explicit_only = released && recalled && retained_editor(self)
+                && exact(self, &baseline) && old_held(self)
+                && new.into_iter().all(|combo| contender.available(combo));
+            if explicit_only {
+                send(save, BM_CLICK, 0, 0);
+                dispatch(self, (WM_NULL, 0, 0));
+            }
+            let saved = explicit_only && self.settings_panel.is_none() && self.view == View::Home
+                && get(self.status) == "配置已保存。" && exact(self, &updated);
+            let new_held = saved && new.into_iter().enumerate().all(|(slot, (mods, key))| {
+                self.hotkeys.fixture_message(slot).is_some_and(|(id, chord)|
+                    chord == ((key << 16) | (mods & 0xf)) as isize
+                        && self.hotkeys.action(id, chord) == Some(slot)
+                        && contender.occupied((mods, key)))
+            });
+            let old_released = saved && old.into_iter().enumerate().all(|(slot, combo)| {
+                let (id, chord) = old_messages[slot];
+                self.hotkeys.action(id, chord).is_none() && contender.available(combo)
+            });
+            Self::record_smoke(format_args!(
+                "hotkey save collision: visible_error={visible_error} unchanged={unchanged} staged_released={staged_released} recalled={recalled} released={released} explicit_only={explicit_only} saved={saved} new_held={new_held} old_released={old_released}"
+            ));
+            Some(visible_error && unchanged && staged_released && recalled
+                && explicit_only && saved && new_held && old_released)
+        })();
+        if result.is_none() {
+            Self::record_smoke(format_args!("hotkey save collision: setup failed at {stage}"));
+        }
+        self.settings_panel = None;
+        self.settings_home_layout = None;
+        self.hotkeys.clear(self.h);
+        self.hotkeys = hotkeys;
+        self.config = config;
+        self.exe = exe;
+        self.config_revision = revision;
+        self.settings = settings;
+        self.registry = registry;
+        self.pins = pins;
+        self.mouse_registration_issue = mouse_issue;
+        self.side_test_notice = side_test_notice;
+        self.invalidate_action_catalog();
+        self.switch(View::Home);
+        self.settings_home_layout = home;
+        self.status(&feedback);
+        self.reveal();
+        let _ = std::fs::remove_dir_all(root);
+        result.unwrap_or(false)
+    }
+
     fn exercise_sys_shortcut_precedence(&mut self) -> bool {
         if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
             || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
@@ -15406,6 +15599,7 @@ impl App {
         Self::record_smoke(format_args!("settings={settings}"));
         let settings_theme = self.exercise_settings_theme_broadcast();
         let config_conflict = self.exercise_config_conflict();
+        let hotkey_collision = self.exercise_hotkey_save_collision();
         let sys_precedence = self.exercise_sys_shortcut_precedence();
         let shortcut_history = self.exercise_shortcut_history();
         let launcher_recency = self.exercise_launcher_recency();
@@ -15419,7 +15613,7 @@ impl App {
         // Keep the search clear fixture's own theme, rows and input changes
         // separate from the preceding native pointer scenarios.
         let home_clear = self.exercise_home_search_clear();
-        navigation && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && selection_whitespace && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && command && reopen
+        navigation && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && selection_whitespace && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && hotkey_collision && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && command && reopen
     }
 }
 impl Drop for App {
