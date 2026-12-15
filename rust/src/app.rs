@@ -5666,6 +5666,7 @@ impl App {
                 let smoke = if self.test { OBJECT_COPY_SMOKE.with(|slot| slot.borrow_mut().take()) } else { None };
                 thread::Builder::new().name("qingdock-copy-object".into()).spawn(move || {
                     let first = Cell::new(true);
+                    let resumed = Cell::new(false);
                     let copied = native::copy_if_unchanged(bridge.hwnd as HWND, &value, sequence, || {
                         if let Some(gate) = smoke.as_ref().filter(|_| !first.replace(false)) {
                             // On the second guard the native lock and clipboard
@@ -5675,12 +5676,13 @@ impl App {
                             {
                                 return false;
                             }
+                            resumed.set(true);
                         }
                         current() && (unsafe { GetForegroundWindow() }) as usize == foreground
                     });
                     if let Some(gate) = smoke {
-                        let _ = gate.rejected_as_stale.send(copied.as_ref().is_err_and(|reason|
-                            reason == "选区已改变，没有复制旧内容。"));
+                        let _ = gate.rejected_as_stale.send(resumed.get()
+                            && copied.as_ref().is_err_and(|reason| reason == "选区已改变，没有复制旧内容。"));
                     }
                     bridge.send(Worker::ObjectCopied(source_session, return_on_ok, copied));
                 }).map_err(|_| "无法开始复制对象。")?;
