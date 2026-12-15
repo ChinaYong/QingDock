@@ -141,6 +141,13 @@ const NAV_CLEAR_SEARCH: u16 = 138;
 const NAV_PLUGIN_HOME_VISIBILITY: u16 = 139;
 const NAV_PLUGIN_PANEL_VISIBILITY: u16 = 140;
 const NAV_PLUGIN_IMPORT: u16 = 141;
+const NAV_HOME_LIST: u16 = 142;
+const NAV_HOME_GROUPED: u16 = 143;
+const HOME_LAYOUT_SAVE_FAILED: &str = "结果布局未更改：";
+const HOME_LAYOUT_CHOICES: [(u16, ResultLayout, &str, &str); 2] = [
+    (NAV_HOME_LIST, ResultLayout::List, "列表布局", "列表布局（当前）"),
+    (NAV_HOME_GROUPED, ResultLayout::Grouped, "聚合布局", "聚合布局（当前）"),
+];
 const HOME_HELP_TITLE: &str = "快捷主页操作帮助";
 const HOME_OBJECT_READY: &str = "已接收对象；按 Esc 或选择「清除对象」可恢复搜索。";
 const HOME_SEARCH_CUE: &str = "输入名称、拼音或指令，也可粘贴图片 / 文件";
@@ -512,6 +519,15 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             launcher_theme::draw_glyph_button(hwnd, &*(l as *const DRAWITEMSTRUCT), glyph as u16);
             return 1;
         }
+        WM_DRAWITEM if matches!(w as u16, NAV_HOME_LIST | NAV_HOME_GROUPED) && l != 0 => {
+            let item = &*(l as *const DRAWITEMSTRUCT);
+            if item.hwndItem == GetDlgItem(hwnd, w as i32) && !item.hwndItem.is_null() {
+                launcher_theme::draw_layout_button(hwnd, item, w == NAV_HOME_GROUPED as usize,
+                    GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) != 0);
+                return 1;
+            }
+            return 0;
+        }
         WM_DRAWITEM if l != 0 && (w == NAV_HOME as usize || w == NAV_INLINE_OPEN as usize
             || w == NAV_CLEAR_INPUT as usize
             || matches!(w as u16, NAV_PLUGIN_IMPORT | NAV_PLUGIN_HOME_VISIBILITY | NAV_PLUGIN_PANEL_VISIBILITY)
@@ -601,6 +617,8 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             home_result_invoke(row)
         }
         WM_COMMAND if w == NAV_CLEAR_SEARCH as usize && l as HWND != GetDlgItem(hwnd, NAV_CLEAR_SEARCH as i32) => return 0,
+        WM_COMMAND if matches!(w as u16, NAV_HOME_LIST | NAV_HOME_GROUPED)
+            && (l == 0 || l as HWND != GetDlgItem(hwnd, i32::from(w as u16))) => return 0,
         WM_COMMAND => Event::Command(w as u16, (w >> 16) as u16),
         WM_ENABLE => {
             URL_MODAL_FOCUS.with(|state| {
@@ -984,6 +1002,7 @@ struct App {
     text: HWND,
     nav: [HWND; 1],
     more: HWND,
+    home_layout_buttons: [HWND; 2],
     home_help: HWND,
     home_empty: HWND,
     home_object_chip: HWND,
@@ -1603,10 +1622,14 @@ impl App {
             0, NAV_CLEAR_INPUT);
         let home_search_clear = ctl(h, "Button", "清空搜索", WS_TABSTOP | BS_OWNERDRAW as u32,
             0, NAV_CLEAR_SEARCH);
+        let home_layout_buttons = HOME_LAYOUT_CHOICES.map(|(id, _, label, _)| {
+            ctl(h, "Button", label, WS_TABSTOP | BS_OWNERDRAW as u32, 0, id)
+        });
         if [title, hint, status, search_label, search, edit, list, text, results.hwnd(), preview_heading, preview_body, preview_open, preview_thumbnail]
             .into_iter()
             .chain(nav)
             .chain([more, home_help, home_empty, home_object_chip, home_object_clear, home_search_clear, plugin_import_button, plugin_settings_button])
+            .chain(home_layout_buttons)
             .chain(buttons)
             .chain(plugin_visibility_buttons)
             .any(|x| x.is_null())
@@ -1625,6 +1648,8 @@ impl App {
             send(tooltip, TTM_ADDTOOLW, 0, &tool as *const TTTOOLINFOW as isize);
             for (control, label) in [
                 (search, "搜索名称、缩写、全拼或双拼；PageUp / PageDown 翻页，Enter 打开"),
+                (home_layout_buttons[0], "切换到列表布局"),
+                (home_layout_buttons[1], "切换到聚合布局"),
                 (home_help, "方向键选择 · Enter 打开 · Ctrl+V 粘贴 · 右键更多 · 窗外收起"),
                 (list, "Enter 执行；右键查看可用操作"),
                 (buttons[5], "固定或取消固定到超级面板；F2 也可切换"),
@@ -1700,6 +1725,7 @@ impl App {
             text,
             nav,
             more,
+            home_layout_buttons,
             home_help,
             home_empty,
             home_object_chip,
@@ -2010,6 +2036,7 @@ impl App {
         .chain([self.more, self.home_help, self.home_empty, self.home_object_chip,
             self.home_object_clear, self.home_search_clear, self.preview_heading, self.preview_body, self.preview_open,
             self.preview_thumbnail, self.plugin_import_button, self.plugin_settings_button])
+        .chain(self.home_layout_buttons)
         .chain(self.plugin_visibility_buttons)
         .chain(self.buttons)
     }
@@ -2085,7 +2112,16 @@ impl App {
             }
             if self.view == View::Home {
                 let more_width = px(80).min(width / 3);
-                let search_width = (width - more_width - px(18)).max(1);
+                let header_width = (width - more_width - px(18)).max(1);
+                let layout_strip = launcher_theme::home_layout_strip_width(header_width, d);
+                let search_width = header_width - layout_strip;
+                if layout_strip != 0 {
+                    let left = gutter + width - more_width - layout_strip;
+                    for (index, button) in self.home_layout_buttons.into_iter().enumerate() {
+                        MoveWindow(button, left + index as i32 * px(32), px(15), px(32), px(41), 1);
+                    }
+                }
+                self.update_home_layout_buttons(layout_strip != 0);
                 let object = self.launcher_draft.is_some();
                 let start = gutter + px(8);
                 let mut summary_width = 0;
@@ -2812,6 +2848,7 @@ impl App {
             show(self.home_empty, false);
             show(self.home_object_chip, false);
             show(self.home_object_clear, false);
+            for button in self.home_layout_buttons { show(button, false); }
             show(self.home_search_clear, false);
             self.show_focused_home_help(false);
             self.refresh_inline_preview();
@@ -4034,6 +4071,16 @@ impl App {
         }
         Ok(())
     }
+    fn append_home_layout_menu(&self, menu: HMENU) -> bool {
+        if self.view != View::Home || unsafe { IsWindowVisible(self.home_layout_buttons[0]) != 0 } {
+            return false;
+        }
+        HOME_LAYOUT_CHOICES.iter().all(|&(id, mode, label, _)| {
+            let flags = if mode == self.settings.result_layout { MF_CHECKED } else { MF_UNCHECKED };
+            unsafe { AppendMenuW(menu, MF_STRING | flags, id as usize, wide(label).as_ptr()) != 0 }
+        })
+    }
+
     fn launcher_menu(&mut self) {
         let stamp = self.action_stamp();
         let session = self.pick_session;
@@ -4050,6 +4097,7 @@ impl App {
                 if app.launcher_object.kind() != InputKind::None {
                     AppendMenuW(menu, MF_STRING, NAV_CLEAR_INPUT as usize, wide("清除输入对象").as_ptr());
                 }
+                app.append_home_layout_menu(menu);
             }
             if app.view == View::Pick {
                 AppendMenuW(menu, MF_STRING, NAV_PLUGINS as usize, wide("本地插件").as_ptr());
@@ -4105,6 +4153,7 @@ impl App {
                 self.refresh_pick();
                 if unsafe { GetForegroundWindow() } == self.h { self.focus(); }
             }
+            Some(id @ (NAV_HOME_LIST | NAV_HOME_GROUPED)) => self.choose_home_layout(id),
             Some(command) if command != NAV_PICK_GRID => enqueue(Event::Command(command, 0)),
             _ => {}
         }
@@ -4723,6 +4772,46 @@ impl App {
         self.save_config_field(|raw| change.update_json(raw))?;
         change.apply(&mut self.settings);
         Ok(())
+    }
+
+    fn update_home_layout_buttons(&self, visible: bool) {
+        unsafe {
+            if !visible && self.home_layout_buttons.contains(&GetFocus()) && GetForegroundWindow() == self.h {
+                SetFocus(self.more);
+            }
+            for (button, (_, mode, label, active_label)) in
+                self.home_layout_buttons.into_iter().zip(HOME_LAYOUT_CHOICES)
+            {
+                let active = self.settings.result_layout == mode;
+                if (GetWindowLongPtrW(button, GWLP_USERDATA) != 0) != active {
+                    SetWindowLongPtrW(button, GWLP_USERDATA, isize::from(active));
+                    set(button, if active { active_label } else { label });
+                }
+                if (GetWindowLongW(button, GWL_STYLE) as u32 & WS_VISIBLE != 0) != visible {
+                    show(button, visible);
+                }
+            }
+        }
+    }
+
+    fn choose_home_layout(&mut self, id: u16) {
+        if self.view != View::Home || unsafe { GetForegroundWindow() != self.h || IsWindowVisible(self.h) == 0 } {
+            return;
+        }
+        let Some(&(_, mode, _, _)) = HOME_LAYOUT_CHOICES.iter().find(|choice| choice.0 == id) else { return; };
+        if self.settings.result_layout == mode { return; }
+        if let Err(error) = self.apply_appearance(AppearanceChange::Layout(mode)) {
+            self.status(&format!("{HOME_LAYOUT_SAVE_FAILED}{error}"));
+            return;
+        }
+        // Keep the same edit/object and ranked actions. Only the native result
+        // geometry changes, so callbacks from the old layout must go stale.
+        HOME_RESULT_ROWS.with(|rows| rows.set(rows.get().wrapping_add(1)));
+        self.home_keyboard_choice = None;
+        self.grouped_arrow_navigation = false;
+        self.layout();
+        let old_error = self.home_feedback.borrow().starts_with(HOME_LAYOUT_SAVE_FAILED);
+        if old_error { self.status(""); }
     }
 
     fn apply_panel_grid_preference(&mut self, grouped: bool) -> Res<()> {
@@ -6374,6 +6463,10 @@ impl App {
                 (LIST, 1) if self.view == View::Pick => self.refresh_pick_pin(),
                 (NAV_MORE, 0) if self.view == View::Home => self.graphical_settings()?,
                 (NAV_MORE, 0) => self.launcher_menu(),
+                (id @ (NAV_HOME_LIST | NAV_HOME_GROUPED), 0) if self.view == View::Home
+                    && self.home_layout_buttons.iter().any(|&button| unsafe {
+                        GetDlgCtrlID(button) == i32::from(id) && IsWindowVisible(button) != 0
+                    }) => self.choose_home_layout(id),
                 (NAV_INLINE_OPEN, 0) if self.test && self.view == View::Home => self.activate()?,
                 (NAV_IMPORT, 0) if self.view == View::Home => {
                     self.launch_paste(host_clipboard::launcher_clipboard_sequence(), false);
@@ -6480,7 +6573,14 @@ impl App {
         self.shortcut_after_ime(m, true)
     }
     fn shortcut_after_ime(&mut self, m: &MSG, check_ime: bool) -> bool {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
         if matches!(m.message, WM_KEYUP | WM_SYSKEYUP) {
+            if m.message == WM_KEYUP && self.view == View::Home
+                && self.home_layout_buttons.contains(&m.hwnd)
+                && matches!(m.wParam as u16, VK_RETURN | VK_SPACE)
+            {
+                return true;
+            }
             if self.suppress_context_keyup.is_none() { return false; }
             return SuppressedContextKeyup::consume_if_matching(
                 &mut self.suppress_context_keyup,
@@ -6554,6 +6654,23 @@ impl App {
                         return true;
                     }
                 }
+            }
+            if self.view == View::Home && f == m.hwnd && plain
+                && self.home_layout_buttons.contains(&f) && matches!(key, VK_RETURN | VK_SPACE)
+            {
+                if m.lParam & (1 << 30) == 0 { send(f, BM_CLICK, 0, 0); }
+                return true;
+            }
+            if self.view == View::Home && f == self.more && f == m.hwnd
+                && IsWindowVisible(self.home_layout_buttons[0]) == 0
+                && (key == VK_APPS || key == VK_F10 && (shift || GetKeyState(VK_SHIFT as i32) < 0))
+                && !ctrl && !alt
+            {
+                self.suppress_context_keyup = Some(SuppressedContextKeyup {
+                    key, view_tag: self.view as u8,
+                });
+                if m.lParam & (1 << 30) == 0 { self.launcher_menu(); }
+                return true;
             }
             if self.view == View::Home && f == self.home_help {
                 if key == VK_ESCAPE && plain {
@@ -9150,8 +9267,9 @@ impl App {
                         && spans == 1 && full_title && stable && screenshot;
                 }
             }
+            let inline_layout = self.exercise_inline_home_layout(&root, &code_path)?;
             let double_pinyin = self.exercise_live_double_pinyin(&root)?;
-            Some(hit_paint && double_pinyin && self.result_reflow_opens.as_ref()?.is_empty())
+            Some(hit_paint && inline_layout && double_pinyin && self.result_reflow_opens.as_ref()?.is_empty())
         })();
         if let Some(icons) = previous_icons {
             self.icons = icons;
@@ -9178,6 +9296,150 @@ impl App {
         resize(self, window.right - window.left);
         let _ = std::fs::remove_dir_all(root);
         observed.unwrap_or(false)
+    }
+
+    fn exercise_inline_home_layout(&mut self, root: &Path, icon_path: &Path) -> Option<bool> {
+        use windows_sys::Win32::UI::{
+            Controls::{LVITEMW, LVM_GETITEMW, LV_VIEW_DETAILS, LV_VIEW_TILE},
+            Input::KeyboardAndMouse::VK_SPACE,
+        };
+        const INITIAL: &str = "{ \"ResultLayout\" : \"List\", \"PanelGrid\":true, \"OtherFixture\":[1,2] }\n";
+        let grouped_config = INITIAL.replace("\"List\"", "\"Grouped\"");
+        let external = format!(" {grouped_config}");
+        let (list, grid) = (self.home_layout_buttons[0], self.home_layout_buttons[1]);
+        let foreground = || unsafe { GetForegroundWindow() };
+        let wake = |app: &mut Self| app.dispatch_native_message(&MSG {
+            hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+        });
+        let key = |app: &mut Self, target, message, vk: u16, repeated| app.dispatch_native_message(&MSG {
+            hwnd: target, message, wParam: vk as usize, lParam: if repeated { 1 << 30 } else { 1 },
+            ..unsafe { std::mem::zeroed() }
+        });
+        let active = |app: &Self, expected| {
+            let native = if expected == ResultLayout::List { LV_VIEW_DETAILS } else { LV_VIEW_TILE };
+            app.settings.result_layout == expected && app.results.mode() == expected
+                && app.results.native_view() == native as isize
+                && HOME_LAYOUT_CHOICES.into_iter().zip(app.home_layout_buttons).all(|((_, mode, off, on), button)| {
+                    let selected = mode == expected;
+                    let label = if selected { on } else { off };
+                    (unsafe { IsWindowVisible(button) != 0
+                        && (GetWindowLongPtrW(button, GWLP_USERDATA) != 0) == selected })
+                        && get(button) == label
+                })
+        };
+        let stored = |app: &Self, expected: &str| std::fs::read_to_string(&app.config).is_ok_and(|s| s == expected);
+        let layout_receipt = || HOME_RESULT_ROWS.with(Cell::get);
+        let input_receipt = || INPUT_EPOCH.with(InputEpoch::current);
+        let row_for = |app: &Self, path: &Path| app.items.iter().position(|(_, item)|
+            matches!(item, Action::App(found) if found == path));
+        let native_icon = |app: &Self, row: usize| {
+            let mut item = LVITEMW { mask: LVIF_IMAGE, iItem: row as i32, iImage: -1,
+                ..unsafe { std::mem::zeroed() } };
+            send(app.results.hwnd(), LVM_GETITEMW, 0, &mut item as *mut LVITEMW as isize) != 0
+                && item.iImage > 0
+        };
+
+        std::fs::write(&self.config, INITIAL).ok()?;
+        self.config_revision = Some(ConfigRevision::File(INITIAL.into()));
+        self.settings.result_layout = ResultLayout::List;
+        self.settings.panel_grid = true;
+        self.apps = (0..40).map(|i| {
+            let label = format!("InlineVSC {i:02}");
+            let path = if i == 10 { icon_path.to_path_buf() } else { root.join(format!("inline-{i:02}.lnk")) };
+            IndexedApp { label, path, search: SearchKey::new("InlineVSC") }
+        }).collect();
+        let icon = self.icons.get(icon_path)?;
+        let (index, catalog, sequence) = (self.index_gen, self.catalog_revision, self.next);
+        let history = self.app_history.json().ok()?;
+        self.switch(View::Home);
+        set(self.search, "inlinevsc");
+        wake(self);
+        let row = row_for(self, icon_path)?;
+        self.select_row(row);
+        self.results.restore_viewport(row, 0);
+        self.focus();
+        send(self.search, EM_SETSEL, 1, 5);
+        let chosen = |app: &Self| row_for(app, icon_path).is_some_and(|r| app.results.selected() == r as isize);
+        let anchor = self.results.first_visible();
+        let ready = foreground() == self.h && active(self, ResultLayout::List) && chosen(self)
+            && anchor > 0 && self.results.visible_bounds(anchor).is_some()
+            && native_icon(self, row) && unsafe { GetFocus() == self.search };
+        let accessible = settings_ui::smoke_accessible_name(list, "列表布局（当前）")
+            && settings_ui::smoke_accessible_name(grid, "聚合布局");
+        let old_geometry = layout_receipt();
+        let old_input = input_receipt();
+        let stale = home_result_invoke(row);
+        send(grid, BM_CLICK, 0, 0);
+        // The real native click enqueues first. A late result from the old
+        // geometry still carries the previous generation even on the same row.
+        enqueue(stale);
+        wake(self);
+        let pointer = ready && active(self, ResultLayout::Grouped) && chosen(self)
+            && self.results.visible_bounds(anchor).is_some() && native_icon(self, row)
+            && self.icons.get(icon_path) == Some(icon) && stored(self, &grouped_config)
+            && get(self.search) == "inlinevsc" && self.search_selection() == (1, 5)
+            && input_receipt() == old_input && layout_receipt() != old_geometry
+            && self.result_reflow_opens.as_ref()?.is_empty();
+        let switched_accessible = settings_ui::smoke_accessible_name(list, "列表布局")
+            && settings_ui::smoke_accessible_name(grid, "聚合布局（当前）");
+
+        let mut tab = self.search;
+        let mut reachable = [false; 2];
+        for _ in 0..24 {
+            tab = unsafe { GetNextDlgTabItem(self.h, tab, 0) };
+            if tab.is_null() || tab == self.search { break; }
+            reachable[0] |= tab == list;
+            reachable[1] |= tab == grid;
+        }
+        unsafe { SetFocus(list); }
+        key(self, list, WM_KEYDOWN, VK_RETURN, false);
+        let keyboard = active(self, ResultLayout::List) && chosen(self) && native_icon(self, row)
+            && unsafe { GetFocus() == list } && stored(self, INITIAL)
+            && self.search_selection() == (1, 5) && reachable == [true; 2];
+        let keyboard_geometry = layout_receipt();
+        key(self, list, WM_KEYDOWN, VK_RETURN, true);
+        key(self, list, WM_KEYUP, VK_RETURN, false);
+        let repeated = layout_receipt() == keyboard_geometry && self.result_reflow_opens.as_ref()?.is_empty();
+
+        let object = HostInput::files(vec![root.join("合成对象🦊.txt")]).ok()?;
+        self.set_launcher_object(object.clone());
+        set(self.search, "文件");
+        wake(self);
+        let original_draft = self.launcher_draft.as_ref().map(|d| (d.text.clone(), d.selection))?;
+        let object_actions = self.items.len() > 1;
+        self.results.clear_selection();
+        send(self.search, EM_SETSEL, 1, 1);
+        unsafe { SetFocus(grid); }
+        let object_input = input_receipt();
+        key(self, grid, WM_KEYDOWN, VK_SPACE, false);
+        key(self, grid, WM_KEYUP, VK_SPACE, false);
+        let object_kept = object_actions && active(self, ResultLayout::Grouped) && self.selected_row() == -1
+            && self.launcher_object == object && get(self.search) == "文件" && self.search_selection() == (1, 1)
+            && self.launcher_draft.as_ref().is_some_and(|d| d.text == original_draft.0 && d.selection == original_draft.1)
+            && unsafe { GetFocus() == grid } && input_receipt() == object_input;
+
+        std::fs::write(&self.config, &external).ok()?;
+        let failed_geometry = layout_receipt();
+        send(grid, BM_CLICK, 0, 0);
+        wake(self);
+        let same = active(self, ResultLayout::Grouped) && stored(self, &external)
+            && layout_receipt() == failed_geometry && !get(self.status).contains(HOME_LAYOUT_SAVE_FAILED);
+        send(list, BM_CLICK, 0, 0);
+        wake(self);
+        let failed = active(self, ResultLayout::Grouped) && stored(self, &external)
+            && self.config_revision.as_ref() == Some(&ConfigRevision::File(grouped_config))
+            && layout_receipt() == failed_geometry && input_receipt() == object_input
+            && get(self.status).contains(SETTINGS_FILE_CONFLICT) && self.selected_row() == -1
+            && self.launcher_object == object;
+        self.restore_launcher_draft();
+        wake(self);
+        let quiet = self.view == View::Home && self.settings.panel_grid && self.index_gen == index
+            && self.catalog_revision == catalog && self.next == sequence && self.busy.is_none()
+            && self.app_history.json().ok()? == history && self.result_reflow_opens.as_ref()?.is_empty();
+        Self::record_smoke(format_args!(
+            "home inline layout: ready={ready} accessible={accessible} pointer={pointer} switched_accessible={switched_accessible} keyboard={keyboard} repeated={repeated} typed_object={object_kept} no_op={same} config_conflict={failed} quiet={quiet}"
+        ));
+        Some(ready && accessible && pointer && switched_accessible && keyboard && repeated && object_kept && same && failed && quiet)
     }
 
     fn exercise_live_double_pinyin(&mut self, root: &Path) -> Option<bool> {
@@ -15332,6 +15594,62 @@ impl App {
             checked && no_open
         } else { true };
 
+        let narrow_layout_menu = if std::env::var_os("QINGDOCK_CI_CAPTURE").is_some()
+            && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+            && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted")
+        {
+            self.reveal();
+            let (saved, shrunk, focused_segment) = unsafe {
+                let segment = self.home_layout_buttons[0];
+                SetFocus(segment);
+                let focused_segment = IsWindowVisible(segment) != 0 && GetFocus() == segment;
+                let mut rect = RECT::default();
+                let read = GetWindowRect(self.h, &mut rect) != 0;
+                let dpi = GetDpiForWindow(self.h).max(96) as i32;
+                let moved = read && SetWindowPos(self.h, null_mut(), 0, 0, 470 * dpi / 96,
+                    rect.bottom - rect.top,
+                    SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING) != 0;
+                (rect, moved, focused_segment)
+            };
+            drain_pending_events(self);
+            let hidden = self.home_layout_buttons.iter().all(|&b| unsafe { IsWindowVisible(b) == 0 });
+            let actual_choices = unsafe {
+                let menu = CreatePopupMenu();
+                if menu.is_null() { false } else {
+                    let listed = self.append_home_layout_menu(menu) && HOME_LAYOUT_CHOICES.iter()
+                        .all(|&(id, mode, _, _)| {
+                            let flags = GetMenuState(menu, id as u32, MF_BYCOMMAND);
+                            flags != u32::MAX && (flags & MF_CHECKED != 0) == (mode == self.settings.result_layout)
+                        });
+                    DestroyMenu(menu);
+                    listed
+                }
+            };
+            let target = self.more;
+            let focused = focused_segment && unsafe { GetFocus() == target && GetForegroundWindow() == self.h };
+            let mut tab = self.search;
+            let mut hidden_not_tabbed = true;
+            for _ in 0..24 {
+                tab = unsafe { GetNextDlgTabItem(self.h, tab, 0) };
+                if tab.is_null() || tab == self.search { break; }
+                hidden_not_tabbed &= !self.home_layout_buttons.contains(&tab);
+            }
+            let opened = shrunk && hidden && actual_choices && focused && hidden_not_tabbed && {
+                let outcome = run_with_menu_smoke(self, "home-layout-narrow", MenuSmokeMode::Escape, |app| {
+                    dispatch_key(app, target, WM_KEYDOWN, VK_APPS);
+                });
+                dispatch_key(self, target, WM_KEYUP, VK_APPS);
+                outcome.menu_seen && outcome.acted && !outcome.watchdog && outcome.trace.track_calls == 1
+            };
+            let restored = !shrunk || unsafe { SetWindowPos(self.h, null_mut(), 0, 0, saved.right - saved.left,
+                saved.bottom - saved.top, SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER) != 0 };
+            drain_pending_events(self);
+            Self::record_smoke(format_args!(
+                "home inline layout narrow: shrunk={shrunk} hidden={hidden} checked_choices={actual_choices} rehomed_focus={focused} hidden_not_tabbed={hidden_not_tabbed} keyboard_popup={opened} restored={restored}"
+            ));
+            shrunk && hidden && actual_choices && focused && hidden_not_tabbed && opened && restored
+        } else { true };
+
         self.settings.result_layout = old_mode;
         self.app_history = old_history;
         self.apps = old_apps;
@@ -15344,7 +15662,7 @@ impl App {
         let observer_removed = unsafe {
             RemoveWindowSubclass(self.h, Some(menu_smoke_owner_proc), MENU_SMOKE_SUBCLASS) != 0
         };
-        layouts_ok && mouse_ok && native_mouse_ok && pin_ok && panel_pin_ok && grid_inputs_ok && fg_loss_ok && ime_ok && observer_removed
+        layouts_ok && mouse_ok && native_mouse_ok && pin_ok && panel_pin_ok && grid_inputs_ok && fg_loss_ok && ime_ok && narrow_layout_menu && observer_removed
     }
 
     fn smoke(&mut self) -> bool {
