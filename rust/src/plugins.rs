@@ -149,11 +149,14 @@ pub enum ObjectCopy {
     FileNames,
     FileStems,
     ImageSize,
+    SelectedText,
 }
 
 impl ObjectCopy {
     pub(crate) fn text(self, input: &HostInput, kinds: &[ShellItemKind]) -> Res<String> {
         match self {
+            Self::SelectedText => input.as_text().filter(|value| !value.trim().is_empty())
+                .map(str::to_owned).ok_or_else(|| "没有内容可复制。".into()),
             Self::ImageSize => input.as_image()
                 .map(|img| format!("{} × {}", img.width(), img.height()))
                 .ok_or_else(|| "当前不是图片。".into()),
@@ -183,6 +186,7 @@ enum Rule {
     Url,
     Any,
     Featured,
+    HomeTranslation,
     Input(InputKind),
     Files(FileRule),
 }
@@ -621,6 +625,20 @@ pub(crate) fn launcher_text_query(raw: &str) -> (&str, bool) {
     (text, command_only)
 }
 
+// Unlike the generic command browser, this entry requires literal raw provenance:
+// one adjacent ASCII >fy, not > fy, >>fy, or a normal search for fy.
+#[cfg(any(windows, test))]
+fn home_translation_body(raw: &str) -> Option<&str> {
+    if raw.contains(['\r', '\n']) { return None; }
+    let raw = raw.trim_start();
+    if !raw.get(..3)?.eq_ignore_ascii_case(">fy") { return None; }
+    let after = raw.get(3..)?;
+    if !after.chars().next().is_some_and(char::is_whitespace) { return None; }
+    let body = after.trim_start();
+    (body.len() <= crate::host_input::MAX_TEXT_BYTES && !body.as_bytes().contains(&0)
+        && !body.trim().is_empty()).then_some(body)
+}
+
 impl Registry {
     #[cfg(any(windows, test))]
     pub(crate) fn preview_shortcut(shortcut: &Shortcut, sample: &str) -> Res<[Option<String>; 2]> {
@@ -714,6 +732,15 @@ impl Registry {
             preview: None,
             run: Run::CopyObject(ObjectCopy::FileStems),
         });
+        s.entries.push(Entry {
+            id: COPY_SELECTION_TEXT.into(),
+            plugin: String::new(),
+            title: "复制所选文本".into(),
+            surfaces: vec![Surface::Selection],
+            rules: vec![(Rule::Input(InputKind::Text), None)],
+            preview: None,
+            run: Run::CopyObject(ObjectCopy::SelectedText),
+        });
         if s.enabled(ANYWHERE) {
             s.entries.push(Entry {
                 id: "core/panel/translate".into(),
@@ -721,6 +748,15 @@ impl Registry {
                 title: format!("翻译 → {}", settings.target_language),
                 surfaces: vec![Surface::Selection],
                 rules: vec![(Rule::Any, None)],
+                preview: None,
+                run: Run::Translation,
+            });
+            s.entries.push(Entry {
+                id: HOME_TRANSLATION.into(),
+                plugin: ANYWHERE.into(),
+                title: format!("翻译 → {}", settings.target_language),
+                surfaces: vec![Surface::Launcher],
+                rules: vec![(Rule::HomeTranslation, None)],
                 preview: None,
                 run: Run::Translation,
             });
@@ -956,7 +992,7 @@ impl Registry {
             entries.push(entry(action, &package.id, root)?);
         }
         let registry = Self { entries, ..Self::default() };
-        Ok(registry.query_with_kinds(hit.surface, input, false, kinds).contains(hit))
+        Ok(registry.query_with_kinds(hit.surface, input, false, kinds, None).contains(hit))
     }
 
     pub fn action_supports(&self, id: &str, surface: Surface) -> bool {
@@ -1003,6 +1039,7 @@ impl Registry {
                         continue;
                     }
                     let label = match rule {
+                        Rule::HomeTranslation => "输入 >fy 加正文并选择动作".into(),
                         Rule::Keyword(word) if entry.needs_url_payload() => format!("关键字 {word} 加网址"),
                         Rule::Keyword(word) => format!("关键字 {word}"),
                         Rule::Regex(_, _) if entry.needs_url_payload() => "正则提取有效网址".into(),
@@ -1058,14 +1095,28 @@ impl Registry {
     }
 
     pub fn query_input(&self, surface: Surface, input: &HostInput, command_only: bool) -> Vec<Match> {
-        self.query_with_kinds(surface, input, command_only, &[])
+        self.query_with_kinds(surface, input, command_only, &[], None)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn query_launcher_input(&self, input: &HostInput, command_only: bool, raw: &str) -> Vec<Match> {
+        let translation_body = if command_only && input.as_text() == Some(launcher_text_query(raw).0) {
+            home_translation_body(raw)
+        } else {
+            None
+        };
+        self.query_with_kinds(Surface::Launcher, input, command_only, &[], translation_body)
     }
 
     pub(crate) fn query_pick(&self, input: &HostInput, kinds: &[ShellItemKind]) -> Vec<Match> {
-        self.query_with_kinds(Surface::Selection, input, false, kinds)
+        self.query_with_kinds(Surface::Selection, input, false, kinds, None)
     }
 
-    fn query_with_kinds(&self, surface: Surface, input: &HostInput, command_only: bool, kinds: &[ShellItemKind]) -> Vec<Match> {
+    fn query_with_kinds(
+        &self, surface: Surface, input: &HostInput, command_only: bool, kinds: &[ShellItemKind],
+        translation_body: Option<&str>,
+    ) -> Vec<Match> {
+        const EXACT_KEYWORD_SCORE: i32 = 160;
         let kind = input.kind();
         let raw = input.as_text().unwrap_or("");
         let t = raw.trim();
@@ -1083,7 +1134,7 @@ impl Registry {
             for r in a.rules_for(surface) {
                 let res = match r {
                     Rule::Keyword(k) if !head.is_empty() && head.eq_ignore_ascii_case(k) => {
-                        Some((160, tail))
+                        Some((EXACT_KEYWORD_SCORE, tail))
                     }
                     Rule::Keyword(k) if !head.is_empty() && tail.is_empty() => {
                         let a = core::rank(k, head).max(core::rank(&a.title, head));
@@ -1114,7 +1165,11 @@ impl Registry {
                         },
                         selection_text,
                     )),
-                    Rule::Input(k) if *k == kind => Some((105, "")),
+                    Rule::HomeTranslation => translation_body.map(|body| (125, body)),
+                    // The generic text copy should not displace an existing text
+                    // action as the initial selection unless explicitly pinned.
+                    Rule::Input(InputKind::Text) if kind == InputKind::Text && !t.is_empty() => Some((64, "")),
+                    Rule::Input(k) if *k == kind && kind != InputKind::Text => Some((105, "")),
                     Rule::Files(rule) => rule.score(input, kinds).map(|score| (score, "")),
                     Rule::Featured if kind == InputKind::None => {
                         Some((if command_only { 65 } else { 30 }, ""))
@@ -1137,7 +1192,7 @@ impl Registry {
                 }
                 result.push(Match {
                     id: a.id.clone(),
-                    score: if matches!(a.run, Run::Translation) {
+                    score: if surface == Surface::Selection && matches!(a.run, Run::Translation) {
                         score + 42
                     } else {
                         score
@@ -1158,6 +1213,11 @@ impl Registry {
                 });
             }
         }
+        // An actually eligible existing exact keyword keeps its established meaning.
+        // Do not treat broad, fuzzy, or currently invisible rules as collisions.
+        if translation_body.is_some() && result.iter().any(|m| m.score == EXACT_KEYWORD_SCORE) {
+            result.retain(|m| m.id != HOME_TRANSLATION);
+        }
         // A legacy sys shortcut overrides only the exact launcher command.
         // Keep this ahead of pin scoring and keep filesystem validation in execution.
         if surface == Surface::Launcher && head.eq_ignore_ascii_case("sys")
@@ -1174,7 +1234,9 @@ impl Registry {
         result
     }
 }
+pub(crate) const HOME_TRANSLATION: &str = "core/home/translate";
 pub(crate) const COPY_FILE_STEMS: &str = "core/object/copy-file-stems";
+pub(crate) const COPY_SELECTION_TEXT: &str = "core/object/copy-selection-text";
 pub(crate) const SYSTEM_RESOURCE: &str = "core/sys";
 pub(crate) const URL_INSPECT: &str = "example.url-inspect/inspect";
 
@@ -1595,6 +1657,53 @@ mod tests {
     }
 
     #[test]
+    fn home_translation_requires_literal_command_and_yields_exact_user_keywords() {
+        let (root, registry) = fixture();
+        let home = |registry: &Registry, raw: &str| {
+            let (query, only) = launcher_text_query(raw);
+            let input = if query.is_empty() { HostInput::None } else { HostInput::text(query).unwrap() };
+            registry.query_launcher_input(&input, only, raw)
+        };
+        for raw in [">fy", ">fy \t", "fy text", "tr text", "hello >fy text", ">fyy text",
+            ">  fy text", ">>fy text", "＞fy text", ">fy\ntext", ">fy x\r\ny"]
+        {
+            assert!(!home(&registry, raw).iter().any(|m| m.id == HOME_TRANSLATION), "{raw:?}");
+        }
+        let fitting = format!(">fy a{}", " ".repeat(crate::host_input::MAX_TEXT_BYTES - 1));
+        assert!(home(&registry, &fitting).iter().any(|m| m.id == HOME_TRANSLATION
+            && m.input.len() == crate::host_input::MAX_TEXT_BYTES));
+        let too_long = fitting + " ";
+        assert_eq!(launcher_text_query(&too_long).0, "fy a");
+        assert!(!home(&registry, &too_long).iter().any(|m| m.id == HOME_TRANSLATION));
+        assert!(home_translation_body(">fy synthetic\0words").is_none());
+
+        let raw = ">FY　\tMiX  内容 🦊  ";
+        let hits = home(&registry, raw);
+        let hit = hits.iter().find(|m| m.id == HOME_TRANSLATION).unwrap();
+        assert_eq!(hit.input, "MiX  内容 🦊  ");
+        assert_eq!(hit.surface, Surface::Launcher);
+        assert_eq!(hit.run, Run::Translation);
+        assert!(hit.preview.is_none());
+        assert!(!registry.query_pick(&HostInput::text(raw).unwrap(), &[]).iter()
+            .any(|m| m.id == HOME_TRANSLATION));
+        let image = HostInput::image(crate::host_input::ImageMetadata::new(
+            2, 1, crate::host_input::ImageFormat::Dib,
+        ).unwrap());
+        assert!(!registry.query_launcher_input(&image, true, raw).iter().any(|m| m.id == HOME_TRANSLATION));
+
+        let mut settings = Settings::default();
+        settings.shortcuts.push(serde_json::from_str(r#"{"Name":"用户 fy","Keyword":"fY","Path":"fixture.exe"}"#).unwrap());
+        let custom = Registry::load(&settings, &root, &root);
+        let hits = home(&custom, raw);
+        assert!(hits.iter().any(|m| matches!(&m.run, Run::Shortcut(s) if s.name == "用户 fy")));
+        assert!(hits.iter().all(|m| m.id != HOME_TRANSLATION));
+        std::fs::write(root.join(VISIBILITY_FILE), r#"{"qingdock.shortcuts":{"HideLauncher":true}}"#).unwrap();
+        let hidden_shortcut = Registry::load(&settings, &root, &root);
+        assert!(home(&hidden_shortcut, raw).iter().any(|m| m.id == HOME_TRANSLATION));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn object_actions_copy_only_explicit_matching_values() {
         use crate::host_input::{ImageFormat, ImageMetadata};
         let image = HostInput::image(ImageMetadata::new(320, 180, ImageFormat::Dib).unwrap());
@@ -1614,10 +1723,46 @@ mod tests {
                 .filter(|m| matches!(m.run, Run::CopyObject(ObjectCopy::ImageSize))).count(), 1);
             assert_eq!(r.query_input(surface, &paths, false).iter()
                 .filter(|m| matches!(m.run, Run::CopyObject(ObjectCopy::FilePaths | ObjectCopy::FileNames))).count(), 2);
-            assert!(!r.query(surface, "text", false).iter().any(|m| matches!(m.run, Run::CopyObject(_))));
+            assert!(!r.query(surface, "text", false).iter().any(|m| {
+                matches!(m.run, Run::CopyObject(kind) if kind != ObjectCopy::SelectedText)
+            }));
         }
     }
 
+    #[test]
+    fn selection_text_copy_is_exact_and_only_offered_for_valid_selected_text() {
+        use crate::host_input::{ImageFormat, ImageMetadata};
+
+        let original = "  indentation 🦊\r\n\t第二行\n尾行  \r\n";
+        let input = HostInput::text(original).unwrap();
+        let root = std::env::temp_dir().join("QingDock-text-copy-catalog-fixture");
+        let mut registry = Registry::load(&Settings::default(), &root, &root);
+        // A normal plugin action should retain its existing default order.
+        registry.entries.push(Entry {
+            id: "fixture/ordinary".into(), plugin: String::new(), title: "测试动作".into(),
+            surfaces: vec![Surface::Selection], rules: vec![(Rule::Any, None)],
+            preview: None, run: Run::ObjectDetails,
+        });
+        let hits = registry.query_pick(&input, &[]);
+        let copies: Vec<_> = hits.iter().filter(|hit| hit.id == COPY_SELECTION_TEXT).collect();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].title, "复制所选文本");
+        assert!(copies[0].input.is_empty() && copies[0].preview.is_none());
+        assert_eq!(copies[0].run, Run::CopyObject(ObjectCopy::SelectedText));
+        assert!(hits.iter().find(|hit| hit.id == "fixture/ordinary").unwrap().score > copies[0].score);
+        assert_eq!(ObjectCopy::SelectedText.text(&input, &[]).as_deref(), Ok(original));
+        assert!(!registry.query_input(Surface::Launcher, &input, false).iter()
+            .any(|hit| hit.id == COPY_SELECTION_TEXT));
+        assert!(HostInput::text("no\0").is_err());
+        for other in [
+            HostInput::None, HostInput::text("").unwrap(), HostInput::text(" \r\n\t　").unwrap(),
+            HostInput::image(ImageMetadata::new(2, 1, ImageFormat::Dib).unwrap()),
+            HostInput::files(vec![root.join("fixture.txt")]).unwrap(),
+        ] {
+            assert!(ObjectCopy::SelectedText.text(&other, &[]).is_err());
+            assert!(!registry.query_pick(&other, &[]).iter().any(|hit| hit.id == COPY_SELECTION_TEXT));
+        }
+    }
     #[test]
     fn pick_requires_a_complete_typed_batch_for_file_stems() {
         use ShellItemKind::{File, Folder, Unknown};
