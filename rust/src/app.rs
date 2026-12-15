@@ -1149,6 +1149,57 @@ fn ai_submission(draft: &mut String, editor: Option<String>, first_selection: bo
     Ok(if first_selection { draft.clone() } else { trimmed.to_owned() })
 }
 
+// Disclosure is visual only; keep the same borrowed absolute path strings for the wire.
+fn external_file_paths(input: &HostInput) -> Res<Vec<&str>> {
+    input.as_files().ok_or("原文件输入已改变。")?.iter()
+        .map(|path| path.to_str().ok_or_else(|| "路径含无法无损传递的字符。".to_owned()))
+        .collect()
+}
+
+fn consent_display(value: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut visible = String::new();
+    let last_non_space = value.trim_end_matches(' ').len();
+    for (offset, ch) in value.char_indices() {
+        if ch.is_control() || (ch != ' ' && ch.is_whitespace())
+            || (ch == ' ' && offset >= last_non_space)
+            || matches!(ch, '&' | '⟦' | '⟧' | '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{180e}'
+                | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+                | '\u{feff}' | '\u{fff9}'..='\u{fffb}')
+        {
+            // Escape the marker delimiters themselves, so a literal spelling
+            // can't be mistaken for a hidden character. Preserve path separators.
+            let _ = write!(visible, "⟦U+{:04X}⟧", ch as u32);
+        } else {
+            visible.push(ch);
+        }
+    }
+    visible
+}
+
+fn external_file_scope(paths: &[&str]) -> String {
+    use std::fmt::Write as _;
+
+    const MAX_ROWS: usize = 4;
+    const MAX_PATH_UNITS: usize = 112;
+    let mut scope = format!("将把选中的全部 {} 项路径传给插件（文件或文件夹）：", paths.len());
+    let mut shown = 0;
+    for (index, path) in paths.iter().enumerate() {
+        if shown == MAX_ROWS { break; }
+        if path.encode_utf16().take(MAX_PATH_UNITS + 1).count() > MAX_PATH_UNITS { continue; }
+        let visible = consent_display(path);
+        // Never turn a long path into what may look like a different complete path.
+        if visible.encode_utf16().count() > MAX_PATH_UNITS { continue; }
+        let _ = write!(scope, "\n{}. {visible}", index + 1);
+        shown += 1;
+    }
+    if shown < paths.len() {
+        let _ = write!(scope, "\n另有 {} 项路径未显示，确认后也会传入。", paths.len() - shown);
+    }
+    scope
+}
+
 fn dialog(h: HWND, msg: &str, title: &str, flags: u32) -> i32 {
     unsafe { MessageBoxW(h, wide(msg).as_ptr(), wide(title).as_ptr(), flags) }
 }
@@ -1201,8 +1252,41 @@ struct OwnedActionSmokeDialog {
     replied: bool,
 }
 
+const FILE_SCOPE_SMOKE_TEXT: &str = concat!(
+    "将把选中的全部 6 项路径传给插件（文件或文件夹）：\n",
+    r"1. C:\QingDock-fixture\资料 一🦊.txt", "\n",
+    r"3. C:\QingDock-fixture\带点目录.png", "\n",
+    r"4. C:\QingDock-fixture\mix⟦U+202E⟧⟦U+0026⟧case.txt", "\n",
+    r"5. C:\QingDock-fixture\another.txt", "\n",
+    "另有 2 项路径未显示，确认后也会传入。\n",
+    "程序以当前 Windows 用户权限运行，可自行访问当前用户有权访问的文件。",
+);
+
+unsafe fn inspect_file_scope_smoke(dialog: HWND) -> (bool, bool) {
+    let default = send(dialog, DM_GETDEFID, 0, 0) as u32;
+    let cancel = GetDlgItem(dialog, IDCANCEL);
+    let default_cancel = default >> 16 == DC_HASDEFID
+        && default & 0xffff == IDCANCEL as u32 && !cancel.is_null() && IsWindowVisible(cancel) != 0;
+    let mut child = GetWindow(dialog, GW_CHILD);
+    for _ in 0..16 {
+        if child.is_null() || GetParent(child) != dialog
+            || GetWindowThreadProcessId(child, null_mut()) != GetCurrentThreadId() { break; }
+        let mut class = [0u16; 16];
+        let n = GetClassNameW(child, class.as_mut_ptr(), class.len() as i32) as usize;
+        if IsWindowVisible(child) != 0
+            && class.get(..n).is_some_and(|name| name.iter().copied().eq("Static".encode_utf16()))
+            && get(child).replace("\r\n", "\n").ends_with(FILE_SCOPE_SMOKE_TEXT)
+        {
+            return (true, default_cancel);
+        }
+        child = GetWindow(child, GW_HWNDNEXT);
+    }
+    (false, default_cancel)
+}
+
 thread_local! {
     static OWNED_ACTION_SMOKE: Cell<Option<OwnedActionSmokeDialog>> = const { Cell::new(None) };
+    static FILE_SCOPE_SMOKE: Cell<Option<(bool, bool)>> = const { Cell::new(None) };
     static SHORTCUT_HISTORY_SMOKE: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -1217,6 +1301,9 @@ unsafe extern "system" fn answer_owned_smoke_dialog(owner: HWND, _: u32, _: usiz
         }
         let button = GetDlgItem(dialog, fixture.choice);
         if button.is_null() { return; }
+        if fixture.title == "example.panel-paste" && FILE_SCOPE_SMOKE.get().is_some() {
+            FILE_SCOPE_SMOKE.set(Some(inspect_file_scope_smoke(dialog)));
+        }
         if fixture.invalidate {
             SendMessageW(owner, WM_ACTIVATEAPP, 0, 0);
         }
@@ -5799,14 +5886,25 @@ impl App {
                     return Err("已有操作在运行，请先等待或取消。".into());
                 }
                 let p = native::plugin_program(&root, &path)?;
-                let consent = match m.input_kind {
-                    InputKind::Image => "它只会收到图片尺寸和格式，不会收到像素或文件。",
-                    InputKind::FileList => "它会收到选中文件的路径，程序可自行访问当前用户有权访问的文件。",
-                    InputKind::Text => "它会收到匹配到的文本。",
-                    InputKind::None => "它不会收到选区内容。",
+                let file_paths = if m.input_kind == InputKind::FileList {
+                    Some(external_file_paths(&frozen)?)
+                } else {
+                    None
                 };
-                let message = format!("执行插件动作「{}」？\n{}\n\n{consent}\n程序以当前 Windows 用户权限运行。",
-                    m.title, p.display());
+                let message = if let Some(paths) = &file_paths {
+                    format!(
+                        "执行插件动作「{}」？\n程序：{}\n\n{}\n程序以当前 Windows 用户权限运行，可自行访问当前用户有权访问的文件。",
+                        consent_display(&m.title), consent_display(&p.to_string_lossy()), external_file_scope(paths),
+                    )
+                } else {
+                    let consent = match m.input_kind {
+                        InputKind::Image => "它只会收到图片尺寸和格式，不会收到像素或文件。",
+                        InputKind::Text => "它会收到匹配到的文本。",
+                        _ => "它不会收到选区内容。",
+                    };
+                    format!("执行插件动作「{}」？\n{}\n\n{consent}\n程序以当前 Windows 用户权限运行。",
+                        m.title, p.display())
+                };
                 if !self.authorize_local_action(&m, &frozen, &kinds, Some((&message, &plugin,
                     MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2)))? { return Ok(()); }
                 if native::plugin_program(&root, &path)? != p {
@@ -5824,10 +5922,7 @@ impl App {
                     invocation["Input"] = serde_json::json!({
                         "Kind":"Image", "Width": img.width(), "Height": img.height(), "Format": format!("{:?}", img.format())
                     });
-                } else if m.input_kind == InputKind::FileList {
-                    let files = typed.as_files().ok_or("原文件输入已改变。")?;
-                    let paths = files.iter().map(|p| p.to_str().ok_or("路径含无法无损传递的字符。"))
-                        .collect::<Result<Vec<_>, _>>()?;
+                } else if let Some(paths) = file_paths {
                     invocation["Input"] = serde_json::json!({ "Kind":"FileList", "Paths":paths });
                 }
                 let payload = serde_json::to_vec(&invocation).map_err(|e| e.to_string())?;
@@ -13563,11 +13658,20 @@ impl App {
             native::save_plugin_state(&root, r#"{"example.panel-paste":true}"#).ok()?;
             self.refresh_registry();
             let report = folder.join("received.json");
-            let paths = [r"C:\QingDock-fixture\资料 一.txt", r"C:\QingDock-fixture\带点目录.png"];
+            let oversized = format!(r"C:\QingDock-fixture\{}.txt", "x".repeat(120));
+            let paths = [
+                r"C:\QingDock-fixture\资料 一🦊.txt",
+                oversized.as_str(),
+                r"C:\QingDock-fixture\带点目录.png",
+                "C:\\QingDock-fixture\\mix\u{202e}&case.txt",
+                r"C:\QingDock-fixture\another.txt",
+                r"C:\QingDock-fixture\hidden.txt",
+            ];
             let files = HostInput::files(paths.map(PathBuf::from).into()).ok()?;
             let summon = |app: &mut Self| -> Option<()> {
                 app.finish_capture(Ok(None), files.clone(), None,
-                    vec![ShellItemKind::File, ShellItemKind::Folder], None);
+                    vec![ShellItemKind::File, ShellItemKind::File, ShellItemKind::Folder,
+                        ShellItemKind::File, ShellItemKind::File, ShellItemKind::File], None);
                 let row = app.items.iter().position(|(_, action)|
                     matches!(action, Action::Registered(hit) if hit.id == "example.panel-paste/probe"))?;
                 app.select_row(row);
@@ -13584,7 +13688,9 @@ impl App {
                 reply(app, choice, invalidate, tick)
             };
             summon(self)?;
+            FILE_SCOPE_SMOKE.set(Some((false, false)));
             let cancelled = click(self, IDCANCEL, false) == Some(false) && self.busy.is_none() && !report.exists();
+            let (scope_exact, default_cancel) = FILE_SCOPE_SMOKE.take()?;
             summon(self)?;
             let stale = click(self, IDOK, true) == Some(false) && self.busy.is_none() && !report.exists();
             summon(self)?;
@@ -13603,9 +13709,11 @@ impl App {
                 .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok());
             let payload = received == Some(json!({"ApiVersion":1,"Action":"probe","Surface":"Selection",
                 "Text":"","Input":{"Kind":"FileList","Paths":paths}}));
-            Self::record_smoke(format_args!("selection process consent: cancel={cancelled} stale={stale} revoked={revoked} rule_changed={rule_changed} launched={launched} payload={payload}"));
+            Self::record_smoke(format_args!(
+                "selection process consent: scope_exact={scope_exact} default_cancel={default_cancel} cancel={cancelled} stale={stale} revoked={revoked} rule_changed={rule_changed} launched={launched} payload={payload}"
+            ));
             let home = self.exercise_launcher_object_consent(&root, &files).unwrap_or(false);
-            Some(cancelled && stale && revoked && rule_changed && launched && payload && home)
+            Some(scope_exact && default_cancel && cancelled && stale && revoked && rule_changed && launched && payload && home)
         })();
         self.config = config;
         self.exe = exe;
@@ -15590,6 +15698,41 @@ pub fn run(test: bool, tray_start: bool) -> bool {
 #[cfg(test)]
 mod tray_callback_tests {
     use super::*;
+
+    #[test]
+    fn external_file_scope_escapes_meta_text_and_discloses_all_omissions() {
+        let literal = consent_display("报告⟦U+202E⟧🦊\u{202e}\u{061c}\n\r\t\u{0085}\u{2028}\u{2029}& ");
+        assert_eq!(literal, concat!(
+            "报告⟦U+27E6⟧U+202E⟦U+27E7⟧🦊⟦U+202E⟧⟦U+061C⟧",
+            "⟦U+000A⟧⟦U+000D⟧⟦U+0009⟧⟦U+0085⟧⟦U+2028⟧⟦U+2029⟧⟦U+0026⟧⟦U+0020⟧",
+        ));
+        let escaped_oversized = format!(r"C:\fixture\{}.txt", "\u{202e}".repeat(14));
+        let raw_oversized = format!(r"C:\fixture\{}.txt", "🦊".repeat(60));
+        let short = [r"C:\fixture\带空格 名称.txt", r"C:\fixture\b.txt", r"C:\fixture\c.txt",
+            r"C:\fixture\d.txt", r"C:\fixture\shown-no.txt"];
+        let scope = external_file_scope(&[
+            short[0], &escaped_oversized, &raw_oversized, short[1], short[2], short[3], short[4],
+        ]);
+        assert_eq!(scope.lines().collect::<Vec<_>>(), [
+            "将把选中的全部 7 项路径传给插件（文件或文件夹）：",
+            r"1. C:\fixture\带空格 名称.txt", r"4. C:\fixture\b.txt", r"5. C:\fixture\c.txt",
+            r"6. C:\fixture\d.txt", "另有 3 项路径未显示，确认后也会传入。",
+        ]);
+        let all_hidden = external_file_scope(&[&raw_oversized]);
+        assert_eq!(all_hidden.lines().count(), 2);
+        assert!(all_hidden.ends_with("另有 1 项路径未显示，确认后也会传入。"));
+    }
+
+    #[test]
+    fn external_file_scope_rejects_a_path_the_wire_cannot_preserve() {
+        use std::os::windows::ffi::OsStringExt;
+
+        let mut units = r"C:\fixture\".encode_utf16().collect::<Vec<_>>();
+        units.push(0xd800);
+        let path = PathBuf::from(std::ffi::OsString::from_wide(&units));
+        let frozen = HostInput::files(vec![path]).unwrap();
+        assert!(external_file_paths(&frozen).is_err());
+    }
 
     #[test]
     fn first_selection_keeps_exact_lines_without_overwriting_an_edit() {
