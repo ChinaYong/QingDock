@@ -1316,10 +1316,12 @@ fn read_plain_clipboard(owner: HWND) -> Option<Option<Vec<u8>>> {
 
 // Failure-only smoke diagnostic. Never fetches text, searches other controls,
 // or counts as evidence that the original selection read was successful.
-pub(crate) fn smoke_edit_capabilities(source_id: usize, fixture_pid: u32) -> Res<i32> {
+pub(crate) fn smoke_edit_capabilities(source_id: usize, fixture_pid: u32, focused_id: usize) -> Res<i32> {
     let source = source_id as HWND;
-    if source.is_null() || fixture_pid == 0 || pid(source) != fixture_pid
-        || !same_capture_focus(source, source) || UIA_BUSY.load(Ordering::Acquire)
+    let focused = focused_id as HWND;
+    if source.is_null() || focused.is_null() || fixture_pid == 0
+        || pid(source) != fixture_pid || pid(focused) != fixture_pid
+        || !same_capture_focus(source, focused) || UIA_BUSY.load(Ordering::Acquire)
     {
         return Err("source_or_lease".into());
     }
@@ -1334,7 +1336,7 @@ pub(crate) fn smoke_edit_capabilities(source_id: usize, fixture_pid: u32) -> Res
             let el = u.GetFocusedElement().map_err(failure("focus"))?;
             let hwnd = el.CurrentNativeWindowHandle().map_err(failure("hwnd"))?.0;
             let role = el.CurrentControlType().map_err(failure("role"))?;
-            if (!hwnd.is_null() && hwnd != source) || role != UIA_EditControlTypeId {
+            if (!hwnd.is_null() && hwnd != source && hwnd != focused) || role != UIA_EditControlTypeId {
                 return Err("not_fixture_edit".into());
             }
             let _ = focused_path(&u, source, &el).map_err(|_| "ancestry_or_password")?;

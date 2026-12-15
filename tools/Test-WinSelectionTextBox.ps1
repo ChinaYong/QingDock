@@ -11,6 +11,9 @@ Add-Type -TypeDefinition @'
 using System.Runtime.InteropServices;
 public static class QingDockSelectionFixture {
     [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(uint pid);
+    [DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern System.IntPtr GetFocus();
+    [DllImport("user32.dll")] public static extern bool IsChild(System.IntPtr parent, System.IntPtr child);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     public static extern bool SetPropW(System.IntPtr hwnd, string key, System.IntPtr value);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
@@ -90,8 +93,14 @@ $timer.Add_Tick({
             $stage = 5
             [Console]::WriteLine("WPF selection fixture exception: $($_.Exception.GetType().Name)")
         }
+        $foreground = [QingDockSelectionFixture]::GetForegroundWindow() -eq $handle
+        $focus = [QingDockSelectionFixture]::GetFocus()
+        $nativeFocus = if ($focus -eq [IntPtr]::Zero) { 'none' }
+            elseif ($focus -eq $handle) { 'root' }
+            elseif ([QingDockSelectionFixture]::IsChild($handle, $focus)) { 'owned_child' }
+            else { 'other' }
         $published = [QingDockSelectionFixture]::SetPropW($handle, $replyKey, [IntPtr](16 * $command + $stage))
-        [Console]::WriteLine("WPF selection fixture: command=$command stage=$stage published=$published")
+        [Console]::WriteLine("WPF selection fixture: command=$command stage=$stage published=$published foreground=$foreground native_focus=$nativeFocus")
     }
 })
 try {

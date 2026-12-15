@@ -12946,11 +12946,43 @@ impl App {
                     let grant = ready && owned_source() && AllowSetForegroundWindow(fixture_pid) != 0;
                     let (submitted, acknowledged, stage) = request(app, command);
                     let selected = acknowledged && stage == 1;
-                    // A WPF TextBox is a windowless UIA element. Its actual
-                    // Win32 focus belongs to the fixture's top-level HWND.
-                    let source_focused = || owned_source() && GetForegroundWindow() == source
-                        && native::focused_window(source) == source;
-                    let focused = selected && app.pump_paste_test(500, |_| source_focused());
+                    let launcher = app.h;
+                    let sample_focus = || {
+                        let owned = owned_source();
+                        let foreground = GetForegroundWindow();
+                        let foreground_kind = if foreground == source { "source" }
+                            else if foreground == launcher { "launcher" }
+                            else if foreground.is_null() { "none" }
+                            else { "other" };
+                        let mut info: GUITHREADINFO = std::mem::zeroed();
+                        info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+                        let source_thread = if owned { GetWindowThreadProcessId(source, null_mut()) } else { 0 };
+                        let hwnd = if source_thread != 0 && GetGUIThreadInfo(source_thread, &mut info) != 0 {
+                            info.hwndFocus
+                        } else { null_mut() };
+                        let mut process = 0;
+                        let focus_kind = if hwnd.is_null() { "none" }
+                            else if hwnd == source { "root" }
+                            else if GetWindowThreadProcessId(hwnd, &mut process) != 0
+                                && process == fixture_pid && GetAncestor(hwnd, GA_ROOT) == source
+                                && IsChild(source, hwnd) != 0
+                            { "owned_child" } else { "other" };
+                        let verified = owned && foreground == source
+                            && matches!(focus_kind, "root" | "owned_child")
+                            && native::focused_window(source) == hwnd;
+                        (foreground_kind, focus_kind, if verified { hwnd as usize } else { 0 })
+                    };
+                    // Acknowledge the TextBox's logical selection separately
+                    // from the actual foreground. Only the current foreground
+                    // launcher may offer a one-time handoff to its visible fixture.
+                    let handoff = selected && owned_source() && GetForegroundWindow() == launcher
+                        && IsWindowVisible(source) != 0 && SetForegroundWindow(source) != 0;
+                    let mut expected_focus = 0;
+                    let focused = selected && app.pump_paste_test(500, |_| {
+                        expected_focus = sample_focus().2;
+                        expected_focus != 0
+                    });
+                    let (foreground_before, focus_before, _) = sample_focus();
                     let mut started = false;
                     let settled = focused && !app.settings.clipboard_fallback
                         && mouse::smoke_hold(app.h, source).is_ok_and(|_hold| {
@@ -12960,15 +12992,16 @@ impl App {
                                 {
                                     started = app.selection_read.as_ref().is_some_and(|r|
                                         r.origin.window == source as usize && r.origin.process == fixture_pid
-                                        && r.focused == source as usize
+                                        && r.focused == expected_focus
                                         && r.passive && !r.cancel.load(Ordering::Acquire));
                                 }
                                 started
                             })
                         });
+                    let (foreground_after, focus_after, actual_focus) = sample_focus();
                     let bound = settled && app.pick_is_passive()
                         && app.pick_origin.and_then(PickOrigin::target) == Some(source)
-                        && source_focused();
+                        && expected_focus != 0 && actual_focus == expected_focus;
                     let outcome = match app.selection_error.as_deref() {
                         _ if !settled => "not_captured",
                         None if app.selection_input.is_empty() => "empty",
@@ -12978,23 +13011,23 @@ impl App {
                         Some(_) => "error",
                     };
                     App::record_smoke(format_args!(
-                        "selection direct: case={case} focused={focused} range={range:?} started={started} settled={settled} bound={bound} outcome={outcome} provider=wpf selected={selected} stage={stage} submitted={submitted} ack={acknowledged} grant={grant}"
+                        "selection direct: case={case} focused={focused} range={range:?} started={started} settled={settled} bound={bound} outcome={outcome} provider=wpf selected={selected} stage={stage} submitted={submitted} ack={acknowledged} grant={grant} handoff={handoff} foreground_before={foreground_before} native_focus_before={focus_before} foreground_after={foreground_after} native_focus_after={focus_after}"
                     ));
-                    bound && app.selection_error.is_none()
+                    (bound && app.selection_error.is_none(), expected_focus)
                 };
                 let code_len = INDENTED.encode_utf16().count();
                 let blank_len = BLANK.encode_utf16().count();
                 let seq = GetClipboardSequenceNumber();
-                let uia_cap = direct(self, "code", 1, (0, code_len));
+                let (uia_cap, code_focus) = direct(self, "code", 1, (0, code_len));
                 let uia_no_clip = GetClipboardSequenceNumber() == seq;
                 let uia_len = if uia_cap { self.selection_input.len() } else { 0 };
-                if !uia_cap || self.selection_input != INDENTED {
+                if code_focus != 0 && (!uia_cap || self.selection_input != INDENTED) {
                     // Inspect only capabilities on the same owned control, never text.
                     // A successful diagnostic is not a substitute for capture.
                     let source_id = source as usize;
                     let (tx, rx) = mpsc::channel();
                     let _ = thread::Builder::new().name("smoke-uia-probe".into()).spawn(move || {
-                        let _ = tx.send(native::smoke_edit_capabilities(source_id, fixture_pid));
+                        let _ = tx.send(native::smoke_edit_capabilities(source_id, fixture_pid, code_focus));
                     });
                     let mut stage = None;
                     self.pump_paste_test(900, |_| {
@@ -13013,13 +13046,13 @@ impl App {
 
                 // UIA caret (empty) and pure whitespace stay on quick menu with zero clipboard use.
                 let seq = GetClipboardSequenceNumber();
-                let uia_caret = direct(self, "caret", 2, (0, 0))
+                let uia_caret = direct(self, "caret", 2, (0, 0)).0
                     && is_empty_panel(self) && GetClipboardSequenceNumber() == seq;
                 self.dismiss();
                 self.switch(View::Home);
 
                 let seq = GetClipboardSequenceNumber();
-                let uia_blank = direct(self, "blank", 3, (code_len, code_len + blank_len))
+                let uia_blank = direct(self, "blank", 3, (code_len, code_len + blank_len)).0
                     && is_empty_panel(self) && GetClipboardSequenceNumber() == seq;
                 self.dismiss();
                 self.switch(View::Home);
