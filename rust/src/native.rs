@@ -1314,16 +1314,40 @@ fn read_plain_clipboard(owner: HWND) -> Option<Option<Vec<u8>>> {
     }
 }
 
-// Failure-only smoke diagnostic. Never fetches text, searches other controls,
-// or counts as evidence that the original selection read was successful.
+pub(crate) fn smoke_selection_lease_busy() -> bool {
+    UIA_BUSY.load(Ordering::Acquire)
+}
+
+// Failure-only hosted smoke diagnostic. Never fetches text, searches other controls,
+// acquires the production lease, or counts as evidence that capture succeeded.
 pub(crate) fn smoke_edit_capabilities(source_id: usize, fixture_pid: u32, focused_id: usize) -> Res<i32> {
+    if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+        || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+        || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+    {
+        return Err("not_hosted".into());
+    }
     let source = source_id as HWND;
     let focused = focused_id as HWND;
     if source.is_null() || focused.is_null() || fixture_pid == 0
-        || pid(source) != fixture_pid || pid(focused) != fixture_pid
-        || !same_capture_focus(source, focused) || UIA_BUSY.load(Ordering::Acquire)
+        || fixture_pid == std::process::id() || pid(source) != fixture_pid || pid(focused) != fixture_pid
     {
-        return Err("source_or_lease".into());
+        return Err("source_identity".into());
+    }
+    if unsafe { GetAncestor(source, GA_ROOT) != source
+        || GetAncestor(focused, GA_ROOT) != source
+        || (focused != source && IsChild(source, focused) == 0) }
+    {
+        return Err("native_ancestry".into());
+    }
+    if unsafe { GetForegroundWindow() != source } {
+        return Err("foreground".into());
+    }
+    if focused_window(source) != focused {
+        return Err("native_focus".into());
+    }
+    if smoke_selection_lease_busy() {
+        return Err("provider_lease_busy".into());
     }
     let failure = |step: &'static str| move |e: windows::core::Error| {
         format!("{step}:{:08x}", e.code().0 as u32)
@@ -1339,11 +1363,21 @@ pub(crate) fn smoke_edit_capabilities(source_id: usize, fixture_pid: u32, focuse
             if (!hwnd.is_null() && hwnd != source && hwnd != focused) || role != UIA_EditControlTypeId {
                 return Err("not_fixture_edit".into());
             }
-            let _ = focused_path(&u, source, &el).map_err(|_| "ancestry_or_password")?;
+            let _ = focused_path(&u, source, &el).map_err(|reason| match reason {
+                Selection::Password => "uia_password",
+                _ => "uia_ancestry",
+            })?;
             let pattern: IUIAutomationTextPattern = el.GetCurrentPatternAs(UIA_TextPatternId)
                 .map_err(failure("text_pattern"))?;
+            if !same_capture_focus(source, focused) {
+                return Err("focus_changed_during_probe".into());
+            }
             let ranges = pattern.GetSelection().map_err(failure("get_selection"))?;
-            ranges.Length().map_err(failure("range_count"))
+            let count = ranges.Length().map_err(failure("range_count"))?;
+            if !same_capture_focus(source, focused) {
+                return Err("focus_changed_during_probe".into());
+            }
+            Ok(count)
         })();
         CoUninitialize();
         result
