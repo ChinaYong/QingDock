@@ -9300,7 +9300,7 @@ impl App {
 
     fn exercise_inline_home_layout(&mut self, root: &Path, icon_path: &Path) -> Option<bool> {
         use windows_sys::Win32::UI::{
-            Controls::{LVITEMW, LVM_GETITEMW, LV_VIEW_DETAILS, LV_VIEW_TILE},
+            Controls::{LVIF_IMAGE, LVITEMW, LVM_GETITEMW, LV_VIEW_DETAILS, LV_VIEW_TILE},
             Input::KeyboardAndMouse::VK_SPACE,
         };
         const INITIAL: &str = "{ \"ResultLayout\" : \"List\", \"PanelGrid\":true, \"OtherFixture\":[1,2] }\n";
