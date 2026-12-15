@@ -3040,9 +3040,24 @@ impl Panel {
     }
 
     pub(crate) fn select_appearance_category_fixture(&self) -> bool {
+        self.select_category_fixture(Mode::Appearance)
+    }
+
+    pub(crate) fn select_model_connections_fixture(&self) -> bool {
+        self.editor.area == SettingsArea::Anywhere && self.select_category_fixture(Mode::Providers)
+    }
+
+    pub(crate) fn model_draft_field_fixture(&self) -> Option<HWND> {
+        let editor = &self.editor;
+        let field = editor.texts[2];
+        (editor.area == SettingsArea::Anywhere && editor.mode == Mode::Providers
+            && editor.index.is_some() && unsafe { IsWindowVisible(field) != 0 }).then_some(field)
+    }
+
+    fn select_category_fixture(&self, mode: Mode) -> bool {
         let editor = &self.editor;
         let category = editor.category();
-        let Some(row) = Mode::for_area(editor.area).iter().position(|m| *m == Mode::Appearance) else {
+        let Some(row) = Mode::for_area(editor.area).iter().position(|m| *m == mode) else {
             return false;
         };
         let (id, select, selected) = if editor.rail_mode {

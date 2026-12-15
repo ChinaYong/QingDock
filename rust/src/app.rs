@@ -15262,6 +15262,143 @@ exit $Code
         }) && self.panel_fallback_source == 0 && !mouse::smoke_panel_press(self.h, (0, 0))
     }
 
+    // Runs while the already-owned hosted outside-click companion is alive.
+    // No SendInput, no Explorer tray interaction, no real model or credential.
+    fn exercise_settings_external_recall(
+        &mut self, source: HWND, mut away: impl FnMut(&mut Self) -> bool,
+    ) -> bool {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+        const DRAFT: &str = "fixture/测试🦊-unsaved-v03";
+        const RANGE: (u32, u32) = (10, 12);
+        const CONFIG: &str = "{}\r\n";
+
+        if !self.test || self.settings_panel.is_some() || self.parked_host_settings.is_some()
+            || self.plugin_settings_drafts[0].is_some() || self.busy.is_some()
+        {
+            Self::record_smoke(format_args!("settings external recall: clean_start=false"));
+            return false;
+        }
+        let root = std::env::temp_dir().join(format!("QingDock-recall-{}", std::process::id()));
+        if std::fs::create_dir(&root).is_err() { return false; }
+        let path = root.join("config.json");
+        if std::fs::write(&path, CONFIG).is_err() {
+            let _ = std::fs::remove_dir_all(&root);
+            return false;
+        }
+        let prior_config = std::mem::replace(&mut self.config, path);
+        let prior_revision = self.config_revision.replace(ConfigRevision::File(CONFIG.into()));
+        let prior_layout = self.settings_home_layout.take();
+        let prior_route = self.plugins_return_to_settings;
+        let prior_opens = self.result_reflow_opens.replace(Vec::new());
+        let settings_before = serde_json::to_vec(&self.settings).ok();
+        let history_before = self.app_history.json().ok();
+        let jobs = self.next;
+        let temporary = self.hotkeys.empty();
+        if temporary { self.hotkeys.initial(self.h, [(0x4007, 0x86), (0x4007, 0x87)]); }
+        let mut phase = "hotkey";
+        let passed = (|| -> Option<bool> {
+            let (hotkey_id, packed) = self.hotkeys.fixture_message(0)?;
+            let wake = |app: &mut Self| app.dispatch_native_message(&MSG {
+                hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+            });
+            let deliver = |app: &mut Self, message, w, l| unsafe {
+                if PostMessageW(app.h, message, w, l) == 0 { return false; }
+                let mut received: MSG = std::mem::zeroed();
+                if PeekMessageW(&mut received, app.h, message, message, PM_REMOVE) == 0
+                    || received.hwnd != app.h || received.message != message
+                    || received.wParam != w || received.lParam != l
+                {
+                    return false;
+                }
+                app.dispatch_native_message(&received);
+                true
+            };
+
+            phase = "embedded model editor";
+            self.switch(View::Home);
+            self.reveal_launcher();
+            if unsafe { GetForegroundWindow() != self.h } { return None; }
+            send(self.more, BM_CLICK, 0, 0);
+            wake(self);
+            if self.view != View::Settings || !self.settings_panel.as_ref()?.open_plugins_fixture() { return None; }
+            wake(self);
+            if self.view != View::Plugins { return None; }
+            let row = self.items.iter().position(|(_, action)| matches!(action,
+                Action::PluginToggle(id) if id == plugins::ANYWHERE))?;
+            self.select_row(row);
+            self.refresh_plugin_details();
+            if unsafe { IsWindowVisible(self.plugin_settings_button) == 0 } { return None; }
+            send(self.plugin_settings_button, BM_CLICK, 0, 0);
+            wake(self);
+            if self.builtin_settings_area() != Some(SettingsArea::Anywhere)
+                || !self.settings_panel.as_ref()?.select_model_connections_fixture()
+            {
+                return None;
+            }
+            wake(self);
+            let panel = self.settings_panel.as_ref()?;
+            let editor = panel.hwnd();
+            let field = panel.model_draft_field_fixture()?;
+            set(field, DRAFT);
+            unsafe { SetFocus(field); }
+            send(field, EM_SETSEL, RANGE.0 as usize, RANGE.1 as isize);
+            wake(self);
+
+            let same_editor = |app: &Self| app.view == View::Settings
+                && app.settings_panel.as_ref().is_some_and(|panel|
+                    panel.hwnd() == editor && panel.model_draft_field_fixture() == Some(field))
+                && unsafe { GetParent(editor) == app.h && IsWindowVisible(editor) != 0
+                    && IsWindowEnabled(app.h) != 0 && IsWindowEnabled(field) != 0 };
+            let draft_kept = |app: &Self| same_editor(app)
+                && get_units(field) == DRAFT.encode_utf16().collect::<Vec<_>>() && edit_selection(field) == RANGE;
+            let foreground = |app: &Self| unsafe { GetForegroundWindow() == app.h };
+            let field_focus = || unsafe { GetFocus() == field };
+            let foreign = |app: &Self| same_editor(app) && unsafe { GetForegroundWindow() == source };
+            let ready = draft_kept(self) && foreground(self) && field_focus();
+
+            phase = "native recall";
+            let hot_away = ready && away(self) && foreign(self);
+            let hot_receipt = hot_away && deliver(self, WM_HOTKEY, hotkey_id, packed);
+            let hot_root = hot_receipt && foreground(self);
+            let hot_focus = hot_root && field_focus();
+            let hot_draft = hot_receipt && draft_kept(self);
+            let tray_away = hot_root && same_editor(self) && away(self) && foreign(self);
+            let wrong_icon = tray_away
+                && deliver(self, TRAY_MSG, TRAY_ID as usize + 1, WM_LBUTTONDBLCLK as isize)
+                && foreign(self);
+            // The callback is real, posted to the owned HWND. No shell click or
+            // right-click menu is synthesized in this cross-process case.
+            let tray_receipt = wrong_icon && deliver(self, TRAY_MSG, TRAY_ID as usize, WM_LBUTTONDBLCLK as isize);
+            let tray_root = tray_receipt && foreground(self);
+            let tray_focus = tray_root && field_focus();
+            let tray_draft = tray_receipt && draft_kept(self);
+            let no_save = std::fs::read(&self.config).ok().as_deref() == Some(CONFIG.as_bytes())
+                && self.config_revision.as_ref().is_some_and(|revision|
+                    matches!(revision, ConfigRevision::File(raw) if raw == CONFIG))
+                && settings_before.is_some() && serde_json::to_vec(&self.settings).ok() == settings_before;
+            let quiet = self.busy.is_none() && self.next == jobs && self.app_history.json().ok() == history_before
+                && self.result_reflow_opens.as_ref().is_some_and(Vec::is_empty);
+            Self::record_smoke(format_args!(
+                "settings external recall: ready={ready} hot_away={hot_away} hot_receipt={hot_receipt} hot_root={hot_root} hot_focus={hot_focus} hot_draft={hot_draft} tray_away={tray_away} wrong_icon={wrong_icon} tray_receipt={tray_receipt} tray_root={tray_root} tray_focus={tray_focus} tray_draft={tray_draft} no_save={no_save} no_execution={quiet}"
+            ));
+            Some(ready && hot_away && hot_receipt && hot_focus && hot_draft && tray_away && wrong_icon
+                && tray_receipt && tray_focus && tray_draft && no_save && quiet)
+        })();
+        if passed.is_none() { Self::record_smoke(format_args!("settings external recall: stopped at {phase}")); }
+
+        if temporary { self.hotkeys.clear(self.h); }
+        if self.builtin_settings_area().is_some() { self.detach_builtin_settings(false); }
+        self.settings_panel = None;
+        self.switch(View::Home);
+        self.settings_home_layout = prior_layout;
+        self.plugins_return_to_settings = prior_route;
+        self.result_reflow_opens = prior_opens;
+        self.config = prior_config;
+        self.config_revision = prior_revision;
+        let _ = std::fs::remove_dir_all(&root);
+        passed == Some(true)
+    }
+
     fn exercise_cross_process_outside_click(&mut self) -> bool {
         if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
             || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
@@ -15404,6 +15541,20 @@ exit $Code
                 return Err("original click or dismissal missing");
             }
 
+            // Keep the outside-click proof and hook lifetime independent.
+            // The source won a real click; refresh its prior reciprocal grant
+            // before recalling the embedded settings for the new fixture.
+            mouse::uninstall();
+            hook_installed = false;
+            if !belongs_to_fixture(source) || !focus_source(self, false)
+                || !self.exercise_settings_external_recall(source, |app| {
+                    belongs_to_fixture(source) && unsafe {
+                        GetForegroundWindow() == app.h && AllowSetForegroundWindow(child.id()) != 0
+                    } && focus_source(app, false)
+                })
+            {
+                return Err("embedded settings recall acceptance failed");
+            }
             Ok(())
         })();
         if let Err(reason) = result {
