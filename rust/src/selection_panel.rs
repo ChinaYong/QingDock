@@ -1048,4 +1048,37 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn captured_code_preserves_indentation_crlf_and_hides_raw_text_in_summary() {
+        let code = "  if ok {\r\n    run()\r\n";
+        let validated = validate_captured_text(Ok(Some(code.into()))).unwrap();
+        assert_eq!(validated.as_deref(), Some(code));
+
+        let view = build_view(&PanelSnapshot {
+            text: validated.as_deref().unwrap(),
+            object: &HostInput::None,
+            file_kinds: &[],
+            error: None,
+            has_items: true,
+        });
+        assert_eq!(view.state, PanelState::Ready);
+        assert_eq!(view.title, format!("已选中 {} 个字符", code.chars().count()));
+        assert!(!view.title.contains("if ok") && !view.title.contains("run()"));
+        assert!(view.show_copy_button);
+
+        for blank in ["", "   ", "  \r\n\t "] {
+            assert_eq!(validate_captured_text(Ok(Some(blank.into()))), Ok(None));
+            let empty_view = build_view(&PanelSnapshot {
+                text: blank,
+                object: &HostInput::None,
+                file_kinds: &[],
+                error: None,
+                has_items: true,
+            });
+            assert_eq!(empty_view.state, PanelState::NoInput);
+            assert_eq!(empty_view.title, "快捷菜单");
+            assert!(!empty_view.show_copy_button);
+        }
+    }
 }

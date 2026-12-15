@@ -1130,6 +1130,25 @@ fn show(h: HWND, v: bool) {
 fn lines(s: &str) -> String {
     s.replace("\r\n", "\n").replace('\n', "\r\n")
 }
+
+// Win32's multiline edit renders LF as CRLF. Keep the frozen selection when
+// its rendering is unchanged; never auto-send modified or truncated content.
+fn ai_submission(draft: &mut String, editor: Option<String>, first_selection: bool) -> Res<String> {
+    if let Some(current) = editor {
+        if !first_selection {
+            *draft = current;
+        } else if current != lines(draft) {
+            *draft = current;
+            return Err("选区内容已改变，请确认后再发送。".into());
+        }
+    }
+    let trimmed = draft.trim();
+    if trimmed.is_empty() {
+        return Err("请输入内容后再发送。".into());
+    }
+    Ok(if first_selection { draft.clone() } else { trimmed.to_owned() })
+}
+
 fn dialog(h: HWND, msg: &str, title: &str, flags: u32) -> i32 {
     unsafe { MessageBoxW(h, wide(msg).as_ptr(), wide(title).as_ptr(), flags) }
 }
@@ -3229,7 +3248,7 @@ impl App {
             } else if query.is_empty() {
                 Some(HostInput::None)
             } else {
-                HostInput::text(query).ok()
+                HostInput::text(if launcher { query } else { &input }).ok()
             };
             let kind = payload.as_ref().map_or(InputKind::Text, HostInput::kind);
             rank_by_use = launcher && !query.is_empty() && kind == InputKind::Text;
@@ -5160,23 +5179,24 @@ impl App {
         Ok(())
     }
     fn send_ai(&mut self) -> Res<()> {
-        self.send_ai_with_credit(None)
+        self.send_ai_with_credit(None, false)
     }
 
-    fn send_ai_with_credit(&mut self, launcher_use: Option<RegisteredId>) -> Res<()> {
+    fn send_ai_with_credit(
+        &mut self,
+        launcher_use: Option<RegisteredId>,
+        preserve_whitespace: bool,
+    ) -> Res<()> {
         if !self.registry.enabled(plugins::ANYWHERE) {
             return Err("请先启用 AI Anywhere 插件。".into());
         }
-        self.remember();
+        let editor = (self.view == View::Answer).then(|| get(self.edit));
         let preset = self
             .conv
             .preset
             .as_ref()
             .ok_or("先从启动器或选区选一个 AI 预设。")?;
-        let input = self.conv.draft.trim().to_string();
-        if input.is_empty() {
-            return Err("请输入内容后再发送。".into());
-        }
+        let input = ai_submission(&mut self.conv.draft, editor, preserve_whitespace)?;
         if self.conv.text.len() >= MAX_TRANSCRIPT_BEFORE_SEND {
             return Err(
                 "本会话过长，未发送。请保存全文，再从「会话」新建；原文和草稿仍在。".into(),
@@ -5452,7 +5472,7 @@ impl App {
         }
         if self.selection_object.kind() != InputKind::None {
             Ok(self.selection_object.clone())
-        } else if self.selection_input.is_empty() {
+        } else if self.selection_input.trim().is_empty() {
             Ok(HostInput::None)
         } else {
             HostInput::text(&self.selection_input).map_err(|e| e.to_string())
@@ -5703,7 +5723,7 @@ impl App {
                     }
                     self.switch(if quick { View::Quick } else { View::Answer });
                     if send_now {
-                        if let Err(e) = self.send_ai_with_credit(launcher_use) {
+                        if let Err(e) = self.send_ai_with_credit(launcher_use, m.surface == Surface::Selection) {
                             // If the request never started, don't present a previous answer as the new quick result.
                             if quick {
                                 self.switch(View::Answer);
@@ -12089,6 +12109,34 @@ impl App {
         }
     }
 
+    // A dialog hosts a normal UIA tree. STATIC is a text control, not a
+    // reliable container for the focused Edit's raw ancestry.
+    unsafe fn smoke_dialog_window() -> HWND {
+        #[repr(C, align(4))]
+        struct Template {
+            header: DLGTEMPLATE,
+            menu_class_title: [u16; 3],
+        }
+        unsafe extern "system" fn dialog_proc(_: HWND, _: u32, _: WPARAM, _: LPARAM) -> isize {
+            0
+        }
+        let template = Template {
+            header: DLGTEMPLATE {
+                style: WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                dwExtendedStyle: WS_EX_TOOLWINDOW,
+                cdit: 0,
+                x: 64,
+                y: 64,
+                cx: 240,
+                cy: 85,
+            },
+            menu_class_title: [0; 3],
+        };
+        CreateDialogIndirectParamW(
+            GetModuleHandleW(null()), &template.header, null_mut(), Some(dialog_proc), 0,
+        )
+    }
+
     fn exercise_side_button_selection(&mut self) -> bool {
         const TEXT: &str = "QingDock 选中文本 🦊";
         unsafe fn fixture(text: &str) -> Option<(HWND, HWND)> {
@@ -12118,30 +12166,7 @@ impl App {
         unsafe fn focus_dialog(text: &str) -> Option<(HWND, HWND)> {
             // Use the native dialog manager's WM_ACTIVATE handling to save and
             // restore the child focus. The fixture never assigns focus on return.
-            #[repr(C, align(4))]
-            struct Template {
-                header: DLGTEMPLATE,
-                menu_class_title: [u16; 3],
-            }
-            unsafe extern "system" fn dialog_proc(_: HWND, _: u32, _: WPARAM, _: LPARAM) -> isize {
-                0
-            }
-            let template = Template {
-                header: DLGTEMPLATE {
-                    style: WS_POPUP | WS_CAPTION | WS_SYSMENU,
-                    dwExtendedStyle: WS_EX_TOOLWINDOW,
-                    cdit: 0,
-                    x: 64,
-                    y: 64,
-                    cx: 240,
-                    cy: 85,
-                },
-                menu_class_title: [0; 3],
-            };
-            let window = CreateDialogIndirectParamW(
-                GetModuleHandleW(null()), &template.header, null_mut(), Some(dialog_proc), 0,
-            );
-            fixture_edit(window, text)
+            fixture_edit(App::smoke_dialog_window(), text)
         }
         unsafe fn foreground(window: HWND, edit: HWND, all: bool) -> bool {
             ShowWindow(window, SW_SHOW);
@@ -12769,6 +12794,339 @@ impl App {
             }
         };
         self.settings.auto_translate = saved;
+        self.reveal();
+        result
+    }
+
+    fn exercise_selection_whitespace(&mut self) -> bool {
+        use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
+        const INDENTED: &str = "  if ok {\r\n    run()\r\n";
+        const BLANK: &str = "  \r\n\t ";
+        let ready_key = wide("QingDockCI.SelectionReady");
+        let request_key = wide("QingDockCI.SelectionRequest");
+        let reply_key = wide("QingDockCI.SelectionReply");
+        if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+            || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        {
+            Self::record_smoke(format_args!("selection whitespace: skipped outside hosted CI"));
+            return true;
+        }
+        let identity = std::env::var("QINGDOCK_CI_UIA_WINDOW").ok().and_then(|v| {
+            let (pid, hwnd) = v.split_once(':')?;
+            Some((pid.parse::<u32>().ok()?, hwnd.parse::<usize>().ok()? as HWND))
+        });
+        let Some((fixture_pid, source)) = identity else {
+            Self::record_smoke(format_args!("selection whitespace: missing WPF fixture"));
+            return false;
+        };
+        let title = format!("QingDock WPF selection fixture {fixture_pid}");
+        let owned_source = || unsafe {
+            let mut process = 0;
+            !source.is_null() && fixture_pid != std::process::id()
+                && GetWindowThreadProcessId(source, &mut process) != 0 && process == fixture_pid
+                && GetAncestor(source, GA_ROOT) == source && get(source) == title
+        };
+        if !owned_source() {
+            Self::record_smoke(format_args!("selection whitespace: unverified WPF fixture"));
+            return false;
+        }
+        if self.busy.is_some() || self.selection_read.is_some() {
+            Self::record_smoke(format_args!("selection whitespace: fixture entered busy"));
+            return false;
+        }
+        unsafe fn multiline_fixture(text: &str) -> Option<(HWND, HWND)> {
+            let inst = GetModuleHandleW(null());
+            let win = App::smoke_dialog_window();
+            if win.is_null() { return None; }
+            let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE as u32
+                | ES_AUTOVSCROLL as u32 | ES_AUTOHSCROLL as u32 | ES_WANTRETURN as u32;
+            let edit = CreateWindowExW(
+                WS_EX_CLIENTEDGE, wide("Edit").as_ptr(), wide(text).as_ptr(),
+                style, 12, 12, 340, 96, win, 1usize as HMENU, inst, null(),
+            );
+            if edit.is_null() { DestroyWindow(win); return None; }
+            Some((win, edit))
+        }
+        unsafe fn focus_edit(win: HWND, edit: HWND, all: bool) -> bool {
+            ShowWindow(win, SW_SHOW);
+            SetWindowPos(win, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            SetForegroundWindow(win);
+            SetFocus(edit);
+            send(edit, EM_SETSEL, 0, if all { -1 } else { 0 });
+            GetForegroundWindow() == win && GetFocus() == edit
+        }
+        let is_empty_panel = |app: &Self| {
+            app.view == View::Pick && app.selection_error.is_none() && app.selection_input.is_empty()
+                && get(app.title) == "快捷菜单"
+                && !app.items.iter().any(|(_, a)| matches!(a, Action::Registered(h)
+                    if matches!(h.run, Run::Translation | Run::Preset(_) | Run::Shortcut(_))))
+        };
+        let verify_dispatch = |app: &mut Self, expected: &str| -> (bool, bool, bool, bool) {
+            let summary = get(app.title) == format!("已选中 {} 个字符", expected.chars().count())
+                && !get(app.title).contains("if ok") && !get(app.title).contains("run()");
+            let frozen = app.view == View::Pick && app.selection_error.is_none()
+                && app.selection_input == expected
+                && app.pick_input().ok() == HostInput::text(expected).ok();
+            let has = |pred: fn(&Run) -> bool| app.items.iter().any(|(_, a)| {
+                matches!(a, Action::Registered(h) if pred(&h.run) && h.input == expected)
+            });
+            let row = app.items.iter().position(|(_, a)| matches!(a, Action::Registered(h)
+                if matches!(&h.run, Run::Shortcut(s) if s.keyword == "wsfix") && h.input == expected));
+            let actions = has(|r| matches!(r, Run::Translation)) && has(|r| matches!(r, Run::Preset(_))) && row.is_some();
+            let mut dispatched = false;
+            if let Some(row) = row {
+                app.select_row(row);
+                let before = app.next;
+                SHORTCUT_HISTORY_SMOKE.set(true);
+                let ok = app.activate().is_ok();
+                SHORTCUT_HISTORY_SMOKE.set(false);
+                dispatched = ok && app.next > before
+                    && app.busy.as_ref().is_some_and(|job| job.input == expected);
+                app.busy = None;
+            }
+            app.dismiss();
+            app.switch(View::Home);
+            (summary, frozen, actions, dispatched)
+        };
+
+        let root = std::env::temp_dir().join(format!("QingDock-SelectionWs-{}", std::process::id()));
+        if std::fs::create_dir(&root).is_err() { return false; }
+        let old_config = std::mem::replace(&mut self.config, root.join("config.json"));
+        let old_exe = std::mem::replace(&mut self.exe, root.clone());
+        let old_revision = self.config_revision.take();
+        let old_settings = std::mem::take(&mut self.settings);
+        let old_registry = std::mem::take(&mut self.registry);
+        let old_log = std::mem::take(&mut self.log);
+
+        let result = unsafe {
+            let mut win_handle = null_mut();
+            let verdict = (|| -> Option<bool> {
+                std::fs::write(&self.config, r#"{
+                    "LauncherHotkey":"Ctrl+Alt+Shift+F20","SelectionHotkey":"Ctrl+Alt+Shift+F21",
+                    "MouseSideButton":"Off","AutoTranslate":false,"ClipboardFallback":false,"PanelGrid":false,
+                    "Providers":[{"Id":"local","Url":"http://127.0.0.1:1/v1/chat/completions","Model":"fixture"}],
+                    "Presets":[{"Name":"Whitespace Preset","Keyword":"wsp","Provider":"local"}],
+                    "Shortcuts":[{"Name":"Whitespace Fixture","Keyword":"wsfix","Path":"fixture.exe","UseInput":true,"Confirm":false}]
+                }"#).ok()?;
+                std::fs::write(root.join("fixture.exe"), b"not an executable").ok()?;
+                let revision = ConfigRevision::read(&self.config).ok()?;
+                self.settings = revision.settings().ok()?;
+                self.config_revision = Some(revision);
+                self.refresh_registry();
+
+                // Path 1: the owned companion exposes WPF TextBox's real TextPattern.
+                self.settings.clipboard_fallback = false;
+                self.switch(View::Home);
+                self.reveal();
+                let foreground_before = GetForegroundWindow() == self.h;
+                let grant_before = AllowSetForegroundWindow(fixture_pid) != 0;
+                // The companion sets Ready on its own DispatcherTimer tick, not
+                // merely on creating the HWND. Never send a command to a dead UI.
+                let ready = self.pump_paste_test(800, |_| {
+                    owned_source() && GetPropW(source, ready_key.as_ptr()) as usize == 1
+                });
+                Self::record_smoke(format_args!(
+                    "selection fixture: transport=properties ready={ready} foreground_before={foreground_before} grant_before={grant_before}"
+                ));
+                let request = |app: &mut App, command: usize| {
+                    let submitted = ready && owned_source()
+                        && SetPropW(source, request_key.as_ptr(), command as *mut std::ffi::c_void) != 0;
+                    let mut stage = 0;
+                    let acknowledged = submitted && app.pump_paste_test(1200, |_| {
+                        if !owned_source() { return false; }
+                        let reply = GetPropW(source, reply_key.as_ptr()) as usize;
+                        if reply / 16 != command { return false; }
+                        stage = reply % 16;
+                        true
+                    });
+                    (submitted, acknowledged, stage)
+                };
+                let direct = |app: &mut App, case: &str, command: usize, range: (usize, usize)| {
+                    let grant = ready && owned_source() && AllowSetForegroundWindow(fixture_pid) != 0;
+                    let (submitted, acknowledged, stage) = request(app, command);
+                    let selected = acknowledged && stage == 1;
+                    let launcher = app.h;
+                    let sample_focus = || {
+                        let owned = owned_source();
+                        let foreground = GetForegroundWindow();
+                        let foreground_kind = if foreground == source { "source" }
+                            else if foreground == launcher { "launcher" }
+                            else if foreground.is_null() { "none" }
+                            else { "other" };
+                        let mut info: GUITHREADINFO = std::mem::zeroed();
+                        info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+                        let source_thread = if owned { GetWindowThreadProcessId(source, null_mut()) } else { 0 };
+                        let hwnd = if source_thread != 0 && GetGUIThreadInfo(source_thread, &mut info) != 0 {
+                            info.hwndFocus
+                        } else { null_mut() };
+                        let mut process = 0;
+                        let focus_kind = if hwnd.is_null() { "none" }
+                            else if hwnd == source { "root" }
+                            else if GetWindowThreadProcessId(hwnd, &mut process) != 0
+                                && process == fixture_pid && GetAncestor(hwnd, GA_ROOT) == source
+                                && IsChild(source, hwnd) != 0
+                            { "owned_child" } else { "other" };
+                        let verified = owned && foreground == source
+                            && matches!(focus_kind, "root" | "owned_child")
+                            && native::focused_window(source) == hwnd;
+                        (foreground_kind, focus_kind, if verified { hwnd as usize } else { 0 })
+                    };
+                    // Acknowledge the TextBox's logical selection separately
+                    // from the actual foreground. Only the current foreground
+                    // launcher may offer a one-time handoff to its visible fixture.
+                    let handoff = selected && owned_source() && GetForegroundWindow() == launcher
+                        && IsWindowVisible(source) != 0 && SetForegroundWindow(source) != 0;
+                    let mut expected_focus = 0;
+                    let focused = selected && app.pump_paste_test(500, |_| {
+                        expected_focus = sample_focus().2;
+                        expected_focus != 0
+                    });
+                    let (foreground_before, focus_before, _) = sample_focus();
+                    let mut started = false;
+                    let settled = focused && !app.settings.clipboard_fallback
+                        && mouse::smoke_hold(app.h, source).is_ok_and(|_hold| {
+                            app.pump_mouse_fixture_until(2500, |app, msg| {
+                                if msg.hwnd == app.h && msg.message == mouse::CAPTURE
+                                    && msg.wParam == source as usize
+                                {
+                                    started = app.selection_read.as_ref().is_some_and(|r|
+                                        r.origin.window == source as usize && r.origin.process == fixture_pid
+                                        && r.focused == expected_focus
+                                        && r.passive && !r.cancel.load(Ordering::Acquire));
+                                }
+                                started
+                            })
+                        });
+                    let (foreground_after, focus_after, actual_focus) = sample_focus();
+                    let bound = settled && app.pick_is_passive()
+                        && app.pick_origin.and_then(PickOrigin::target) == Some(source)
+                        && expected_focus != 0 && actual_focus == expected_focus;
+                    let outcome = match app.selection_error.as_deref() {
+                        _ if !settled => "not_captured",
+                        None if app.selection_input.is_empty() => "empty",
+                        None => "text",
+                        Some("没有可读选区。") => "unreadable",
+                        Some("上次选区读取尚未结束。") => "busy",
+                        Some(_) => "error",
+                    };
+                    App::record_smoke(format_args!(
+                        "selection direct: case={case} focused={focused} range={range:?} started={started} settled={settled} bound={bound} outcome={outcome} provider=wpf selected={selected} stage={stage} submitted={submitted} ack={acknowledged} grant={grant} handoff={handoff} foreground_before={foreground_before} native_focus_before={focus_before} foreground_after={foreground_after} native_focus_after={focus_after}"
+                    ));
+                    (bound && app.selection_error.is_none(), expected_focus)
+                };
+                let code_len = INDENTED.encode_utf16().count();
+                let blank_len = BLANK.encode_utf16().count();
+                let seq = GetClipboardSequenceNumber();
+                let (uia_cap, code_focus) = direct(self, "code", 1, (0, code_len));
+                let uia_no_clip = GetClipboardSequenceNumber() == seq;
+                let uia_len = if uia_cap { self.selection_input.len() } else { 0 };
+                if code_focus != 0 && (!uia_cap || self.selection_input != INDENTED) {
+                    // Inspect only capabilities on the same owned control, never text.
+                    // A successful diagnostic is not a substitute for capture.
+                    let source_id = source as usize;
+                    let (tx, rx) = mpsc::channel();
+                    let _ = thread::Builder::new().name("smoke-uia-probe".into()).spawn(move || {
+                        let _ = tx.send(native::smoke_edit_capabilities(source_id, fixture_pid, code_focus));
+                    });
+                    let mut stage = None;
+                    self.pump_paste_test(900, |_| {
+                        stage = rx.try_recv().ok();
+                        stage.is_some()
+                    });
+                    Self::record_smoke(format_args!("selection direct probe: {stage:?}"));
+                }
+                let (uia_sum, uia_frz, uia_act, uia_dsp) = if uia_cap {
+                    verify_dispatch(self, INDENTED)
+                } else {
+                    self.dismiss();
+                    self.switch(View::Home);
+                    (false, false, false, false)
+                };
+
+                // UIA caret (empty) and pure whitespace stay on quick menu with zero clipboard use.
+                let seq = GetClipboardSequenceNumber();
+                let uia_caret = direct(self, "caret", 2, (0, 0)).0
+                    && is_empty_panel(self) && GetClipboardSequenceNumber() == seq;
+                self.dismiss();
+                self.switch(View::Home);
+
+                let seq = GetClipboardSequenceNumber();
+                let uia_blank = direct(self, "blank", 3, (code_len, code_len + blank_len)).0
+                    && is_empty_panel(self) && GetClipboardSequenceNumber() == seq;
+                self.dismiss();
+                self.switch(View::Home);
+                let (hide_submitted, hide_ack, hide_stage) = request(self, 4);
+                let hidden = hide_ack && hide_stage == 1 && owned_source() && IsWindowVisible(source) == 0;
+                Self::record_smoke(format_args!(
+                    "selection fixture: hide_submitted={hide_submitted} hide_ack={hide_ack} hide_stage={hide_stage} hidden={hidden}"
+                ));
+
+                // Path 2: Genuine WM_COPY fallback with UIA stalled (hosted CI, non-destructive).
+                let (win, edit) = multiline_fixture(INDENTED)?;
+                win_handle = win;
+                let seeded = get(edit) == INDENTED;
+                let fallback = if seeded && focus_edit(win, edit, true) {
+                    if let Some((cap_res, cap_seq, cap_restored)) = native::smoke_stalled_fallback_capture(win, self.h) {
+                        let cap_exact = cap_res.as_ref().is_ok_and(|v| v.as_deref() == Some(INDENTED));
+                        let (mut fb_sum, mut fb_frz, mut fb_act, mut fb_dsp) = (false, false, false, false);
+                        if let Ok(Some(captured)) = cap_res {
+                            if focus_edit(win, edit, true) {
+                                self.pump_paste_test(10, |_| false);
+                                if let Some(origin) = PickOrigin::read(win) {
+                                    self.finish_capture(Ok(Some(captured)), HostInput::None, None, Vec::new(), Some((origin, true)));
+                                    (fb_sum, fb_frz, fb_act, fb_dsp) = verify_dispatch(self, INDENTED);
+                                }
+                            }
+                        }
+                        set(edit, BLANK);
+                        let (blank_ok, blank_seq, blank_restored) = if focus_edit(win, edit, true) {
+                            native::smoke_stalled_fallback_capture(win, self.h).map_or((false, false, false), |(res, seq_chg, rest)| {
+                                let ui = res.as_ref().is_ok_and(Option::is_none) && {
+                                    self.pump_paste_test(10, |_| false);
+                                    PickOrigin::read(win).is_some_and(|origin| {
+                                        self.finish_capture(res, HostInput::None, None, Vec::new(), Some((origin, true)));
+                                        let empty = is_empty_panel(self);
+                                        self.dismiss();
+                                        self.switch(View::Home);
+                                        empty
+                                    })
+                                };
+                                (ui, seq_chg, rest)
+                            })
+                        } else { (false, false, false) };
+                        Self::record_smoke(format_args!(
+                            "selection whitespace fallback: exact={cap_exact} seq={cap_seq} restored={cap_restored} sum={fb_sum} frz={fb_frz} act={fb_act} dsp={fb_dsp} blank={blank_ok} blank_seq={blank_seq} blank_restored={blank_restored}"
+                        ));
+                        cap_exact && cap_seq && cap_restored && fb_sum && fb_frz && fb_act && fb_dsp
+                            && blank_ok && blank_seq && blank_restored
+                    } else {
+                        Self::record_smoke(format_args!("selection whitespace fallback: skipped hosted=true"));
+                        false
+                    }
+                } else { false };
+
+                Self::record_smoke(format_args!(
+                    "selection whitespace UIA: seeded={seeded} cap={uia_cap} no_clip={uia_no_clip} len={uia_len} sum={uia_sum} frz={uia_frz} act={uia_act} dsp={uia_dsp} caret={uia_caret} blank={uia_blank} fallback={fallback}"
+                ));
+                Some(seeded && uia_cap && uia_no_clip && uia_sum && uia_frz && uia_act && uia_dsp
+                    && uia_caret && uia_blank && hidden && fallback)
+            })();
+            if !win_handle.is_null() { DestroyWindow(win_handle); }
+            verdict == Some(true)
+        };
+
+        SHORTCUT_HISTORY_SMOKE.set(false);
+        self.busy = None;
+        self.dismiss();
+        self.config = old_config;
+        self.exe = old_exe;
+        self.config_revision = old_revision;
+        self.settings = old_settings;
+        self.registry = old_registry;
+        self.log = old_log;
+        let _ = std::fs::remove_dir_all(&root);
+        self.switch(View::Home);
         self.reveal();
         result
     }
@@ -15007,6 +15365,7 @@ impl App {
         let url_candidates = self.exercise_url_candidates();
         let translation_completion = self.exercise_selection_translation();
         let side_button = self.exercise_side_button_selection();
+        let selection_whitespace = self.exercise_selection_whitespace();
         let first_outside_click = self.exercise_cross_process_outside_click();
         let async_paste = self.exercise_delayed_launcher_paste();
         let panel_execution = self.exercise_panel_execution();
@@ -15060,7 +15419,7 @@ impl App {
         // Keep the search clear fixture's own theme, rows and input changes
         // separate from the preceding native pointer scenarios.
         let home_clear = self.exercise_home_search_clear();
-        navigation && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && command && reopen
+        navigation && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && selection_whitespace && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && command && reopen
     }
 }
 impl Drop for App {
@@ -15231,6 +15590,23 @@ pub fn run(test: bool, tray_start: bool) -> bool {
 #[cfg(test)]
 mod tray_callback_tests {
     use super::*;
+
+    #[test]
+    fn first_selection_keeps_exact_lines_without_overwriting_an_edit() {
+        for original in ["  if ok {\n    run()\n", "  if ok {\r\n    run()\r\n"] {
+            for editor in [None, Some(lines(original))] {
+                let mut draft = original.to_owned();
+                assert_eq!(ai_submission(&mut draft, editor, true).unwrap(), original);
+                assert_eq!(draft, original);
+            }
+        }
+        let mut draft = "  selected\n".to_owned();
+        let edit = "   my own edit\r\n".to_owned();
+        assert!(ai_submission(&mut draft, Some(edit.clone()), true).is_err());
+        assert_eq!(draft, edit);
+        assert_eq!(ai_submission(&mut draft, Some("  typed\r\n".into()), false).unwrap(), "typed");
+        assert!(ai_submission(&mut draft, Some(" \t ".into()), false).is_err());
+    }
 
     const WATCHDOG_MSG: u32 = TRAY_WAKE_MSG + 1;
 

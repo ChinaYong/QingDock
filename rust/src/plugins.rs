@@ -636,7 +636,7 @@ impl Registry {
         let (query, command_only) = launcher_text_query(sample);
         let text = |value: &str| HostInput::text(value).map_err(|error| error.to_string());
         let home = if query.is_empty() { HostInput::None } else { text(query)? };
-        let selection = text(sample.trim())?;
+        let selection = text(sample)?;
         Ok([
             registry.query_input(Surface::Launcher, &home, command_only).pop().map(|hit| hit.input),
             registry.query_pick(&selection, &[]).pop().map(|hit| hit.input),
@@ -1067,7 +1067,9 @@ impl Registry {
 
     fn query_with_kinds(&self, surface: Surface, input: &HostInput, command_only: bool, kinds: &[ShellItemKind]) -> Vec<Match> {
         let kind = input.kind();
-        let t = input.as_text().unwrap_or("").trim();
+        let raw = input.as_text().unwrap_or("");
+        let t = raw.trim();
+        let selection_text = if surface == Surface::Selection { raw } else { t };
         let (head, tail) = core::split_command(t);
         let mut result = vec![];
         for a in &self.entries {
@@ -1093,7 +1095,7 @@ impl Registry {
                                 .filter(|x| !x.as_str().trim().is_empty())
                                 .map(|x| (130, x.as_str()))
                         } else {
-                            Some((130, t))
+                            Some((130, selection_text))
                         }
                     }),
                     Rule::Url if !t.is_empty() && !t.chars().any(char::is_whitespace) => {
@@ -1110,7 +1112,7 @@ impl Registry {
                         } else {
                             25
                         },
-                        t,
+                        selection_text,
                     )),
                     Rule::Input(k) if *k == kind => Some((105, "")),
                     Rule::Files(rule) => rule.score(input, kinds).map(|score| (score, "")),
@@ -2002,5 +2004,74 @@ mod tests {
         .unwrap();
         assert_eq!(j["Text"], "hello\n; 'test'");
         assert_eq!(j["Surface"], "Selection");
+    }
+
+    #[test]
+    fn selection_preserves_leading_indentation_and_trailing_crlf_without_changing_matching() {
+        let (root, _) = fixture();
+        let dir = root.join("plugins/code-any");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join("plugin.json"),
+            r#"{
+                "ApiVersion":1,"Id":"fixture.code-any","Name":"Code fixture","Version":"1",
+                "Actions":[
+                    {"Id":"any","Title":"Code Any","Surfaces":["Selection"],"Match":[{"Kind":"AnyText"}],"Run":{"Kind":"Process","Path":"probe.exe"}},
+                    {"Id":"regex","Title":"Code Regex","Surfaces":["Selection"],"Match":[{"Kind":"Regex","Value":"if ok"}],"Run":{"Kind":"Process","Path":"probe.exe"}}
+                ]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("plugins-enabled.json"),
+            r#"{"example.url-inspect":true,"fixture.code-any":true}"#,
+        )
+        .unwrap();
+        let registry = Registry::load(&Settings::default(), &root, &root);
+
+        let indented = "  if ok {\r\n    run()\r\n";
+        let input = HostInput::text(indented).unwrap();
+        let hits = registry.query_pick(&input, &[]);
+        assert_eq!(
+            hits.iter().find(|m| matches!(m.run, Run::Translation)).unwrap().input,
+            indented
+        );
+        assert_eq!(
+            hits.iter().find(|m| matches!(m.run, Run::Preset(_))).unwrap().input,
+            indented
+        );
+        assert_eq!(
+            hits.iter().find(|m| matches!(m.run, Run::Shortcut(_))).unwrap().input,
+            indented
+        );
+        let ext_any = hits.iter().find(|m| m.id == "fixture.code-any/any").unwrap();
+        let ext_regex = hits.iter().find(|m| m.id == "fixture.code-any/regex").unwrap();
+        assert_eq!(ext_any.input, indented);
+        assert_eq!(ext_regex.input, indented);
+        assert!(Registry::external_match_is_current(ext_any, &input, &[], &root).unwrap());
+        assert!(Registry::external_match_is_current(ext_regex, &input, &[], &root).unwrap());
+        assert!(!hits.iter().any(|m| m.id == URL_INSPECT));
+
+        // Padded URL and capture regex keep existing matching and clean extracted payloads.
+        for padded in [
+            "  https://example.invalid/a?x=1\r\n",
+            "  链接：https://example.invalid/a?x=1\r\n",
+        ] {
+            let url_hits = registry.query_pick(&HostInput::text(padded).unwrap(), &[]);
+            let url_hit = url_hits.iter().find(|m| m.id == URL_INSPECT).unwrap();
+            assert_eq!(url_hit.input, "https://example.invalid/a?x=1");
+        }
+
+        // Whitespace-only input never activates text actions even if passed directly as Text.
+        let blank_text = HostInput::text("  \r\n\t ").unwrap();
+        assert!(registry.query_pick(&blank_text, &[]).is_empty());
+
+        // Shortcut preview reflects the same Selection whitespace preservation.
+        let shortcut = Settings::default().shortcuts.into_iter().next().unwrap();
+        let [home_preview, panel_preview] = Registry::preview_shortcut(&shortcut, indented).unwrap();
+        assert_eq!(home_preview, None);
+        assert_eq!(panel_preview.as_deref(), Some(indented));
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
