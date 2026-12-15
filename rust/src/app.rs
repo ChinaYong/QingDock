@@ -1296,9 +1296,17 @@ struct OwnedActionSmokeDialog {
     replied: bool,
 }
 
+// One-shot rendezvous for the hosted object-copy smoke, just before commit.
+struct ObjectCopySmokeGate {
+    reached: Sender<()>,
+    release: Receiver<()>,
+    rejected_as_stale: Sender<bool>,
+}
+
 thread_local! {
     static OWNED_ACTION_SMOKE: Cell<Option<OwnedActionSmokeDialog>> = const { Cell::new(None) };
     static SHORTCUT_HISTORY_SMOKE: Cell<bool> = const { Cell::new(false) };
+    static OBJECT_COPY_SMOKE: RefCell<Option<ObjectCopySmokeGate>> = const { RefCell::new(None) };
 }
 
 unsafe extern "system" fn answer_owned_smoke_dialog(owner: HWND, _: u32, _: usize, _: u32) {
@@ -5896,36 +5904,51 @@ impl App {
                 } else {
                     (&self.launcher_object, &[][..])
                 };
-                let foreground = if kind == plugins::ObjectCopy::FileStems {
+                let foreground = if from_pick {
                     let foreground = unsafe { GetForegroundWindow() } as usize;
-                    if !from_pick || has_pending_pick_change(&self.hotkeys)
-                        || !self.pick_action_is_current()
+                    if has_pending_pick_change(&self.hotkeys) || !self.pick_action_is_current()
                         || (foreground != self.h as usize && foreground != self.panel_fallback_source)
                         || foreground == 0
                     {
                         return Err("选区已改变，没有复制旧内容。".into());
                     }
-                    Some(foreground)
-                } else if m.surface == Surface::Launcher {
-                    Some(self.h as usize)
+                    foreground
                 } else {
-                    None
+                    if kind == plugins::ObjectCopy::FileStems {
+                        return Err("选区已改变，没有复制旧内容。".into());
+                    }
+                    self.h as usize
                 };
                 let value = kind.text(object, kinds)?;
                 if self.object_copy_busy { return Err("上一次复制尚未完成。".into()); }
-                let current = foreground.map(|window| (window, INPUT_EPOCH.with(InputEpoch::guard)));
+                let current = INPUT_EPOCH.with(InputEpoch::guard);
                 let sequence = host_clipboard::launcher_clipboard_sequence();
                 let source_session = (self.view == View::Pick).then_some(self.pick_session);
                 let return_on_ok = self.view == View::Pick && self.pick_origin.is_some();
                 // Clipboard ownership changes can notify the previous owner;
                 // do not wait for that other application's window on the UI thread.
                 let bridge = self.bridge.clone();
+                let smoke = if self.test { OBJECT_COPY_SMOKE.with(|slot| slot.borrow_mut().take()) } else { None };
                 thread::Builder::new().name("qingdock-copy-object".into()).spawn(move || {
+                    let first = Cell::new(true);
+                    let resumed = Cell::new(false);
                     let copied = native::copy_if_unchanged(bridge.hwnd as HWND, &value, sequence, || {
-                        current.as_ref().is_none_or(|(window, active)| {
-                            active() && (unsafe { GetForegroundWindow() }) as usize == *window
-                        })
+                        if let Some(gate) = smoke.as_ref().filter(|_| !first.replace(false)) {
+                            // On the second guard the native lock and clipboard
+                            // sequence are valid, but no formats have been changed.
+                            if gate.reached.send(()).is_err()
+                                || gate.release.recv_timeout(std::time::Duration::from_secs(2)).is_err()
+                            {
+                                return false;
+                            }
+                            resumed.set(true);
+                        }
+                        current() && (unsafe { GetForegroundWindow() }) as usize == foreground
                     });
+                    if let Some(gate) = smoke {
+                        let _ = gate.rejected_as_stale.send(resumed.get()
+                            && copied.as_ref().is_err_and(|reason| reason == "选区已改变，没有复制旧内容。"));
+                    }
                     bridge.send(Worker::ObjectCopied(source_session, return_on_ok, copied));
                 }).map_err(|_| "无法开始复制对象。")?;
                 self.object_copy_busy = true;
@@ -10240,6 +10263,169 @@ exit $Code
         Self::record_smoke(format_args!("navigation: embedded={embedded}, hidden={hidden}, recalled={recalled}, tray={tray}, back={back}, resume={resume}, auto={auto}, persistent_mouse_notice={persistent_mouse_notice}"));
         embedded && hidden && recalled && tray && back && resume && auto && persistent_mouse_notice
     }
+    fn exercise_window_resource_lifetimes(&mut self) -> bool {
+        use windows_sys::Win32::{Graphics::Gdi::{GdiFlush, UpdateWindow}, System::Threading::{
+            GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS, GR_USEROBJECTS,
+        }};
+        if !self.test || std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+            || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        {
+            return true;
+        }
+        if self.view != View::Home || self.busy.is_some() || self.selection_read.is_some()
+            || self.scroll_fixture_icons
+        {
+            Self::record_smoke(format_args!("window resources: fixture state not idle"));
+            return false;
+        }
+        struct Source(HWND);
+        impl Drop for Source {
+            fn drop(&mut self) { unsafe { DestroyWindow(self.0); } }
+        }
+        let source = unsafe { Self::smoke_dialog_window() };
+        if source.is_null() { return false; }
+        let owned = Source(source);
+        let Some(origin) = PickOrigin::read(source) else { return false; };
+        let edit = unsafe { ctl(source, "Edit", "owned lifecycle fixture", WS_VISIBLE | WS_TABSTOP, 0, 1) };
+        if edit.is_null() || unsafe { MoveWindow(edit, 8, 8, 260, 36, 1) } == 0 { return false; }
+        let Ok(history) = self.app_history.json() else { return false; };
+        let old_apps = std::mem::take(&mut self.apps);
+        let (old_layout, old_grid, old_auto) =
+            (self.settings.result_layout, self.settings.panel_grid, self.settings.auto_translate);
+        let (query, range) = (get(self.search), self.search_selection());
+        let prior_selection = (
+            std::mem::take(&mut self.selection_input),
+            self.selection_error.take(),
+            std::mem::replace(&mut self.selection_object, HostInput::None),
+            std::mem::take(&mut self.selection_item_kinds),
+        );
+        let (shown, next) = (unsafe { IsWindowVisible(self.h) != 0 }, self.next);
+        const NAME: &str = "LifecycleFixture";
+        self.apps.push(IndexedApp { label: NAME.into(), search: SearchKey::new(NAME),
+            path: PathBuf::from(r"C:\Fixture\LifecycleFixture.lnk") });
+        self.settings.auto_translate = false;
+        self.dismiss();
+        set(self.search, NAME);
+        unsafe { ShowWindow(source, SW_SHOW); }
+        let started = std::time::Instant::now();
+
+        let count = |app: &mut Self| unsafe {
+            // Compare the same hidden phase only, after flushing batched GDI
+            // work. Neither a working set nor allocator reserve is a handle count.
+            let hidden_home_before = app.view == View::Home && IsWindowVisible(app.h) == 0;
+            app.pump_paste_test(0, |_| true);
+            let flushed = GdiFlush() != 0;
+            let hidden_home_after = app.view == View::Home && IsWindowVisible(app.h) == 0;
+            let process = GetCurrentProcess();
+            let gdi = GetGuiResources(process, GR_GDIOBJECTS);
+            let user = GetGuiResources(process, GR_USEROBJECTS);
+            if !flushed || !hidden_home_before || !hidden_home_after || gdi == 0 || user == 0 {
+                Self::record_smoke(format_args!(
+                    "window resource count unavailable: flushed={flushed} hidden_home_before={hidden_home_before} hidden_home_after={hidden_home_after} user={user} gdi={gdi}"
+                ));
+                return None;
+            }
+            Some((user, gdi))
+        };
+        let cycle = |app: &mut Self, grouped: bool| unsafe {
+            app.settings.result_layout = if grouped { ResultLayout::Grouped } else { ResultLayout::List };
+            app.settings.panel_grid = grouped;
+            app.switch(View::Home);
+            // This fixture measures allocation on real show/hide paths,
+            // independent of whether Windows grants launcher activation.
+            app.reveal_launcher();
+            UpdateWindow(app.h);
+            UpdateWindow(app.results.hwnd());
+            let launcher_visible = IsWindowVisible(app.h) != 0;
+            let launcher_focus = GetForegroundWindow() == app.h && GetFocus() == app.search;
+            let launcher_input = app.view == View::Home && get(app.search) == NAME;
+            let launcher_layout = app.results.mode() == app.settings.result_layout;
+            let launcher_selection = app.selected_row() == 0;
+            let launcher = launcher_visible && launcher_input && launcher_layout && launcher_selection;
+            app.dismiss();
+            let launcher_hidden = IsWindowVisible(app.h) == 0;
+            SetForegroundWindow(source);
+            SetFocus(edit);
+            let source_focused = GetForegroundWindow() == source && GetFocus() == edit;
+            app.finish_capture(Ok(Some("sample English selection".into())), HostInput::None,
+                None, Vec::new(), Some((origin, true)));
+            UpdateWindow(app.h);
+            let grid = app.pick_grid.as_ref().map(|grid| grid.window);
+            UpdateWindow(grid.unwrap_or(app.list));
+            let panel = app.view == View::Pick && app.pick_is_passive()
+                && IsWindowVisible(app.h) != 0 && app.panel_fallback_source == source as usize
+                && if grouped {
+                    grid.is_some_and(|window| IsWindowVisible(window) != 0)
+                } else { grid.is_none() && IsWindowVisible(app.list) != 0 };
+            let focus_kept = source_focused && GetForegroundWindow() == source && GetFocus() == edit;
+            app.dismiss();
+            let retired = grid.is_none_or(|window| IsWindow(window) == 0) && app.pick_grid.is_none();
+            // Probe immediately, before a queued visibility tick could clean up.
+            // If the timer wrongly survived, kill only that owned timer and fail.
+            let timer_off = KillTimer(app.h, PICK_VISIBILITY_TIMER) == 0;
+            let watch_off = !mouse::smoke_panel_press(app.h, (0, 0)) && app.panel_fallback_source == 0;
+            let panel_hidden = IsWindowVisible(app.h) == 0 && app.pick_origin.is_none()
+                && GetForegroundWindow() == source && GetFocus() == edit;
+            app.switch(View::Home);
+            // Restoring the saved launcher placement can show the window.
+            // Park Home after the panel's own retirement was verified above.
+            app.dismiss();
+            let passed = launcher && launcher_hidden && panel && focus_kept && retired
+                && timer_off && watch_off && panel_hidden;
+            if !passed {
+                Self::record_smoke(format_args!(
+                    "window resource lifecycle: grouped={grouped} launcher={launcher} launcher_visible={launcher_visible} launcher_focus={launcher_focus} launcher_input={launcher_input} launcher_layout={launcher_layout} launcher_selection={launcher_selection} launcher_hidden={launcher_hidden} panel={panel} focus_kept={focus_kept} retired={retired} timer_off={timer_off} watch_off={watch_off} panel_hidden={panel_hidden}"
+                ));
+            }
+            passed
+        };
+        let mut rounds = 0;
+        let mut lifecycle = true;
+        let mut counts = [None; 3];
+        // Warm both layouts before sampling. Each measured block contains
+        // three List and three Grouped cycles, and ends with the same layout.
+        for (phase, length) in [4, 6, 6].into_iter().enumerate() {
+            for index in 0..length {
+                lifecycle = cycle(self, index % 2 == 1);
+                if !lifecycle { break; }
+                rounds += 1;
+            }
+            counts[phase] = count(self);
+            if !lifecycle { break; }
+        }
+        let stable = match counts {
+            [Some((u, g)), Some((u1, g1)), Some((u2, g2))] => {
+                // Permit up to two aggregate warm Windows/UI-cache handles,
+                // far less than leaking one object per lifecycle in a block.
+                u1.max(u2) <= u.saturating_add(2) && g1.max(g2) <= g.saturating_add(2)
+            }
+            _ => false,
+        };
+        let no_actions = self.next == next && self.busy.is_none()
+            && self.app_history.json().is_ok_and(|current| current == history);
+        Self::record_smoke(format_args!(
+            "window resources: rounds={rounds} lifecycle={lifecycle} counts_user_gdi={counts:?} stable={stable} no_actions_or_recency={no_actions} elapsed_ms={}",
+            started.elapsed().as_millis()
+        ));
+
+        self.dismiss();
+        drop(owned);
+        // Leaving the panel does not clear its prior payload. Restore it
+        // before the next smoke scenario enters Pick without a new capture.
+        (self.selection_input, self.selection_error, self.selection_object, self.selection_item_kinds) =
+            prior_selection;
+        self.apps = old_apps;
+        self.settings.result_layout = old_layout;
+        self.settings.panel_grid = old_grid;
+        self.settings.auto_translate = old_auto;
+        set(self.search, &query);
+        self.switch(View::Home);
+        send(self.search, EM_SETSEL, range.0 as usize, range.1 as isize);
+        if shown { self.reveal(); }
+        lifecycle && rounds == 16 && stable && no_actions
+    }
+
     fn exercise_short_preview_layout(&mut self) -> bool {
         let compact = |app: &App, layout: ResultLayout| unsafe {
             let mut results: RECT = std::mem::zeroed();
@@ -14800,8 +14986,176 @@ exit $Code
         };
         Self::record_smoke(format_args!("object copy: starts={starts}, completes={completes}, exact_path={pasted}"));
         self.switch(View::Home);
-        let stems = self.exercise_native_file_stems();
-        starts && completes && pasted && stems
+        let mixed = self.exercise_native_mixed_object_copy();
+        let stems = !self.object_copy_busy && self.exercise_native_file_stems();
+        starts && completes && pasted && mixed && stems
+    }
+
+    // Called only by the hosted clipboard fixture above. No real files,
+    // applications or external clipboard owners are inspected by this case.
+    fn exercise_native_mixed_object_copy(&mut self) -> bool {
+        use plugins::ObjectCopy::{FileNames, FilePaths, FileStems};
+        use windows_sys::Win32::{
+            System::DataExchange::GetClipboardOwner, UI::Controls::{LVIR_ICON, LVM_GETITEMRECT},
+        };
+        struct FixtureWindow(HWND);
+        impl Drop for FixtureWindow {
+            fn drop(&mut self) { unsafe { DestroyWindow(self.0); } }
+        }
+        let source = unsafe { Self::smoke_dialog_window() };
+        if source.is_null() { return false; }
+        let owned = FixtureWindow(source);
+        let Some(origin) = PickOrigin::read(source) else { return false; };
+        let edit = unsafe { ctl(source, "Edit", "Owned mixed selection", WS_VISIBLE | WS_TABSTOP, 0, 1) };
+        if edit.is_null() || unsafe { MoveWindow(edit, 8, 8, 260, 30, 1) } == 0 { return false; }
+        let Ok(history) = self.app_history.json() else { return false; };
+        let next = self.next;
+        let old_auto = std::mem::replace(&mut self.settings.auto_translate, false);
+        // The real passive grid route consumes pointer messages without
+        // forwarding them to the same-thread native child for activation.
+        let old_grid = std::mem::replace(&mut self.settings.panel_grid, true);
+        let prior = (std::mem::take(&mut self.selection_input), self.selection_error.take(),
+            std::mem::replace(&mut self.selection_object, HostInput::None), std::mem::take(&mut self.selection_item_kinds));
+        unsafe {
+            ShowWindow(source, SW_SHOW);
+            SetForegroundWindow(source);
+            SetFocus(edit);
+        }
+        let source_kept = || unsafe { GetForegroundWindow() == source && GetFocus() == edit };
+        let result = (|| -> Option<bool> {
+            const ORIGINAL: [&str; 2] = [r"C:\QingDock-fixture\图 🦊.TXT", r"C:\QingDock-fixture\归档.png"];
+            const REPLACEMENT: [&str; 2] = [r"C:\QingDock-fixture\替代 🦊.TXT", r"C:\QingDock-fixture\另一个.png"];
+            let capture = |app: &mut Self, paths: [&str; 2]| -> Option<()> {
+                let input = HostInput::files(paths.map(PathBuf::from).into()).ok()?;
+                app.finish_capture(Ok(None), input, None, vec![ShellItemKind::File, ShellItemKind::Folder],
+                    Some((origin, true)));
+                Some(())
+            };
+            let row = |app: &Self, kind| app.items.iter().position(|(_, action)| {
+                matches!(action, Action::Registered(hit) if hit.run == Run::CopyObject(kind))
+            });
+            let gap = unsafe { GetDoubleClickTime() }.saturating_add(20);
+            let mut tick = 12_000_u32;
+            let visible_point = |app: &Self, index| unsafe {
+                let window = app.pick_grid.as_ref()?.window;
+                let bounds = app.row_bounds(index)?;
+                let mut client = RECT::default();
+                let mut icon = RECT { left: LVIR_ICON as i32, ..RECT::default() };
+                if GetParent(window) != app.h || IsWindowVisible(window) == 0
+                    || GetClientRect(window, &mut client) == 0
+                    || send(window, LVM_GETITEMRECT, index, &mut icon as *mut RECT as isize) == 0
+                {
+                    return None;
+                }
+                let (left, top) = (icon.left.max(bounds.left).max(client.left), icon.top.max(bounds.top).max(client.top));
+                let (right, bottom) = (icon.right.min(bounds.right).min(client.right), icon.bottom.min(bounds.bottom).min(client.bottom));
+                (left < right && top < bottom).then(|| (left + (right - left) / 2, top + (bottom - top) / 2))
+            };
+            let native_hit = |app: &Self, index, point: (i32, i32)| {
+                let lparam = ((point.1 as u16 as u32) << 16 | point.0 as u16 as u32) as i32 as isize;
+                let mouse = MSG { hwnd: app.active_results(), message: WM_LBUTTONDOWN,
+                    lParam: lparam, ..unsafe { std::mem::zeroed() } };
+                app.grid_owns_pointer(&mouse) && app.pick_hit(&mouse)
+                    == Some(RowKey { session: app.pick_session, generation: app.pick_generation, index })
+            };
+            let mut click = |app: &mut Self, kind, phase: &str| {
+                app.pump_paste_test(100, |_| true);
+                let Some(index) = row(app, kind) else {
+                    Self::record_smoke(format_args!("mixed object click: phase={phase} row_missing=true"));
+                    return false;
+                };
+                let point = visible_point(app, index).filter(|&p| native_hit(app, index, p));
+                let grouped = app.pick_grid.is_some();
+                let before_source = source_kept();
+                let current = app.pick_action_is_current() && app.pick_origin == Some(origin);
+                let Some(point) = point.filter(|_| current && before_source && row(app, kind) == Some(index)) else {
+                    Self::record_smoke(format_args!(
+                        "mixed object click: phase={phase} row={index} grouped={grouped} hittable={} current={current} source={before_source}",
+                        point.is_some()
+                    ));
+                    return false;
+                };
+                let (session, generation) = (app.pick_session, app.pick_generation);
+                tick = tick.wrapping_add(gap);
+                app.send_pick_mouse_fixture(WM_LBUTTONDOWN, point, tick);
+                let armed = app.pick_click.is_pressed();
+                let up_hit = native_hit(app, index, point);
+                let same = app.pick_session == session && app.pick_generation == generation;
+                let down_source = source_kept();
+                app.send_pick_mouse_fixture(WM_LBUTTONUP, point, tick.wrapping_add(5));
+                let started = app.object_copy_busy;
+                if !started || !armed || !up_hit || !same || !down_source {
+                    Self::record_smoke(format_args!(
+                        "mixed object click: phase={phase} row={index} grouped={grouped} armed={armed} up_hit={up_hit} same={same} down_source={down_source} up_source={} current={} selected={} started={started} stale_status={}",
+                        source_kept(), app.pick_action_is_current(), app.selected_row(),
+                        get(app.status).contains("选区已改变")
+                    ));
+                }
+                started && armed && up_hit && same && down_source
+            };
+            let clipboard_is = |app: &Self, sequence, expected: &str| {
+                sequence != 0 && unsafe { GetClipboardOwner() == app.h }
+                    && matches!(host_clipboard::read_launcher_clipboard(sequence, true),
+                        Some(LauncherClipboard::Text(units)) if units.iter().copied().eq(expected.encode_utf16()))
+            };
+
+            capture(self, ORIGINAL)?;
+            self.pump_paste_test(100, |_| true);
+            let grouped = self.pick_grid.as_ref().is_some_and(|grid| unsafe { IsWindowVisible(grid.window) != 0 });
+            let menu = grouped && source_kept() && self.pick_is_passive() && self.pick_origin == Some(origin)
+                && self.pick_summary() == "已选中 2 项（1 个文件夹）"
+                && row(self, FilePaths).is_some() && row(self, FileNames).is_some() && row(self, FileStems).is_none();
+            let original = ORIGINAL.join("\r\n");
+            let copied = click(self, FilePaths, "paths") && self.pump_paste_test(1500, |app| !app.object_copy_busy);
+            let sequence = host_clipboard::launcher_clipboard_sequence();
+            let paths_exact = copied && clipboard_is(self, sequence, &original) && source_kept();
+            if !paths_exact {
+                Self::record_smoke(format_args!("mixed object copy: grouped={grouped} menu={menu} paths_exact={paths_exact}"));
+                return Some(false);
+            }
+
+            let (reached, arrival) = mpsc::channel();
+            let (release, unblock) = mpsc::channel();
+            let (rejected_as_stale, rejected) = mpsc::channel();
+            OBJECT_COPY_SMOKE.with(|slot| *slot.borrow_mut() =
+                Some(ObjectCopySmokeGate { reached, release: unblock, rejected_as_stale }));
+            let start = click(self, FileNames, "revoked_names");
+            let consumed = OBJECT_COPY_SMOKE.with(|slot| slot.borrow_mut().take().is_none());
+            let at_commit = start && self.pump_paste_test(1500, |_| arrival.try_recv().is_ok());
+            let session = self.pick_session;
+            // Replace only the captured payload. While native clipboard is
+            // locked do not access it or move focus; release even on failure.
+            let replaced = at_commit && capture(self, REPLACEMENT).is_some()
+                && self.pick_session != session && self.pick_origin == Some(origin) && source_kept();
+            let replacement_status = get(self.status);
+            let released = release.send(()).is_ok();
+            let settled = self.pump_paste_test(1500, |app| !app.object_copy_busy);
+            let stale_rejected = rejected.try_recv() == Ok(true);
+            let unchanged = host_clipboard::launcher_clipboard_sequence() == sequence
+                && clipboard_is(self, sequence, &original) && source_kept()
+                && get(self.status) == replacement_status;
+            let fresh = click(self, FileNames, "fresh_names") && self.pump_paste_test(1500, |app| !app.object_copy_busy);
+            let names_exact = fresh && clipboard_is(self, host_clipboard::launcher_clipboard_sequence(),
+                "替代 🦊.TXT\r\n另一个.png") && source_kept();
+            let no_action = self.next == next && self.busy.is_none()
+                && self.app_history.json().is_ok_and(|current| current == history);
+            Self::record_smoke(format_args!(
+                "mixed object copy: grouped={grouped} menu={menu} paths_exact={paths_exact} gate_consumed={consumed} at_commit={at_commit} replaced={replaced} released={released} settled={settled} stale_rejected={stale_rejected} unchanged={unchanged} names_exact={names_exact} no_action_or_recency={no_action}"
+            ));
+            Some(menu && paths_exact && consumed && at_commit && replaced && released && settled
+                && stale_rejected && unchanged && names_exact && no_action)
+        })();
+        self.dismiss();
+        // A real copy can have started even if a pointer assertion failed.
+        // Retire this panel before draining its worker; never clear busy by hand.
+        let drained = self.pump_paste_test(2200, |app| !app.object_copy_busy);
+        if !drained { Self::record_smoke(format_args!("mixed object copy cleanup: receipt not drained")); }
+        self.switch(View::Home);
+        drop(owned);
+        (self.selection_input, self.selection_error, self.selection_object, self.selection_item_kinds) = prior;
+        self.settings.auto_translate = old_auto;
+        self.settings.panel_grid = old_grid;
+        result == Some(true) && drained
     }
 
     // Hosted smoke only. Keep the real Win32 row hit and clipboard path while
@@ -16427,6 +16781,7 @@ exit $Code
 
     fn smoke(&mut self) -> bool {
         let navigation = self.exercise_navigation();
+        let resources = self.exercise_window_resource_lifetimes();
         let launcher = self.exercise_launcher();
         let home_help = self.exercise_home_help();
         let result_reflow = self.exercise_v03_result_reflow();
@@ -16480,7 +16835,9 @@ exit $Code
         self.reveal();
         let categories = settings_ui::smoke_compact_categories(self.h, &self.settings);
         Self::record_smoke(format_args!("settings compact category notifications: {categories:?}"));
-        let settings = settings_ui::smoke(self.h, &self.settings) && categories.is_ok();
+        let footer = settings_ui::smoke_focused_footer_resize(self.h, &self.settings);
+        Self::record_smoke(format_args!("settings focused footer resize: {footer:?}"));
+        let settings = settings_ui::smoke(self.h, &self.settings) && categories.is_ok() && footer.is_ok();
         Self::record_smoke(format_args!("settings={settings}"));
         let settings_theme = self.exercise_settings_theme_broadcast();
         let config_conflict = self.exercise_config_conflict();
@@ -16497,7 +16854,7 @@ exit $Code
         // separate from the preceding native pointer scenarios.
         let home_clear = self.exercise_home_search_clear();
         let reopen = Self::exercise_reopen_workflow();
-        navigation && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && selection_whitespace && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && command && reopen
+        navigation && resources && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && selection_whitespace && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && command && reopen
     }
 }
 impl Drop for App {
