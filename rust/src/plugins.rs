@@ -632,7 +632,8 @@ fn home_translation_body(raw: &str) -> Option<&str> {
     let after = raw.get(3..)?;
     if !after.chars().next().is_some_and(char::is_whitespace) { return None; }
     let body = after.trim_start();
-    (!body.trim().is_empty()).then_some(body)
+    (body.len() <= crate::host_input::MAX_TEXT_BYTES && !body.as_bytes().contains(&0)
+        && !body.trim().is_empty()).then_some(body)
 }
 
 impl Registry {
@@ -1652,6 +1653,14 @@ mod tests {
         {
             assert!(!home(&registry, raw).iter().any(|m| m.id == HOME_TRANSLATION), "{raw:?}");
         }
+        let fitting = format!(">fy a{}", " ".repeat(crate::host_input::MAX_TEXT_BYTES - 1));
+        assert!(home(&registry, &fitting).iter().any(|m| m.id == HOME_TRANSLATION
+            && m.input.len() == crate::host_input::MAX_TEXT_BYTES));
+        let too_long = fitting + " ";
+        assert_eq!(launcher_text_query(&too_long).0, "fy a");
+        assert!(!home(&registry, &too_long).iter().any(|m| m.id == HOME_TRANSLATION));
+        assert!(home_translation_body(">fy synthetic\0words").is_none());
+
         let raw = ">FY　\tMiX  内容 🦊  ";
         let hits = home(&registry, raw);
         let hit = hits.iter().find(|m| m.id == HOME_TRANSLATION).unwrap();
