@@ -770,6 +770,10 @@ struct HomeLayoutSnapshot {
     selected_visible: bool,
     viewport: Option<(Action, i32)>,
 }
+struct CommandHomeReturn {
+    query: Vec<u16>,
+    layout: HomeLayoutSnapshot,
+}
 type Item = (String, Action);
 struct IndexedApp {
     label: String,
@@ -1124,6 +1128,7 @@ struct App {
     view: View,
     settings_panel: Option<settings_ui::Panel>,
     settings_home_layout: Option<HomeLayoutSnapshot>,
+    command_home_return: Option<CommandHomeReturn>,
     plugins_return_to_settings: bool,
     parked_host_settings: Option<settings_ui::Panel>,
     plugin_settings_drafts: [Option<settings_ui::Panel>; 2],
@@ -2007,6 +2012,7 @@ impl App {
             view: View::Home,
             settings_panel: None,
             settings_home_layout: None,
+            command_home_return: None,
             plugins_return_to_settings: false,
             parked_host_settings: None,
             plugin_settings_drafts: [None, None],
@@ -3010,6 +3016,8 @@ impl App {
     }
     fn switch(&mut self, v: View) {
         let previous = self.view;
+        // A different output must not inherit the previous command's Back context.
+        self.command_home_return = None;
         if previous == View::Home && v == View::Plugins {
             self.settings_home_layout = self.home_layout_snapshot();
         }
@@ -5092,6 +5100,12 @@ impl App {
     }
 
     fn restore_home_layout(&mut self, snapshot: HomeLayoutSnapshot) -> bool {
+        self.restore_home_layout_by(snapshot, Action::same_target)
+    }
+
+    fn restore_home_layout_by(
+        &mut self, snapshot: HomeLayoutSnapshot, selected_matches: impl Fn(&Action, &Action) -> bool,
+    ) -> bool {
         let find = |target: &Action| {
             self.items
                 .iter()
@@ -5104,7 +5118,8 @@ impl App {
         {
             self.results.restore_viewport(row, top);
         }
-        let row = snapshot.selected.as_ref().and_then(find);
+        let row = snapshot.selected.as_ref().and_then(|target| self.items.iter()
+            .position(|(_, action)| selected_matches(target, action)));
         if let Some(row) = row {
             self.results.select(row, snapshot.selected_visible);
         } else {
@@ -5559,6 +5574,7 @@ impl App {
         kinds: Vec<ShellItemKind>, source: Option<(PickOrigin, bool)>,
     ) {
         self.remember();
+        self.command_home_return = None;
         self.view = View::Pick;
         self.pick_origin = source.map(|(origin, _)| origin).filter(|origin| origin.window != self.h as usize);
         let passive = self.pick_origin.is_some() && source.is_some_and(|(_, passive)| passive);
@@ -6322,6 +6338,14 @@ impl App {
                 let message = format!("执行本地指令「{}」？\n{}\n\n{input_notice}", s.name, p.display());
                 let prompt = s.confirm.then_some((message.as_str(), "确认执行",
                     MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONQUESTION));
+                let home_return = if m.surface == Surface::Launcher
+                    && self.action_window_is_current(Surface::Launcher)
+                    && self.launcher_object.kind() == InputKind::None
+                {
+                    self.home_layout_snapshot().map(|layout| CommandHomeReturn {
+                        query: get_units(self.search), layout,
+                    })
+                } else { None };
                 if !self.authorize_local_action(&m, &frozen, &kinds, prompt)? { return Ok(()); }
                 if m.surface == Surface::Selection
                     && native::script_path(&s, &self.exe, self.config.parent().ok_or("配置目录不存在。")?)? != p
@@ -6334,6 +6358,7 @@ impl App {
                 let (id, stop) = self.begin_registered_process(v.clone(), launcher_use)?;
                 self.log = "正在运行……".into();
                 self.switch(View::Log);
+                self.command_home_return = home_return;
                 if self.test && SHORTCUT_HISTORY_SMOKE.get() {
                     // The hosted fixture supplies the receipt for this real activation.
                     return Ok(());
@@ -6767,6 +6792,7 @@ impl App {
             _ => false,
         };
         if changed {
+            self.command_home_return = None;
             self.view = View::Answer;
             self.render();
             self.focus();
@@ -6993,8 +7019,19 @@ impl App {
                     self.graphical_settings()?;
                 }
                 (NAV_HOME, 0) if self.focus_for_pick_action() => {
+                    let command = if self.view == View::Log { self.command_home_return.take() } else { None };
                     self.switch(View::Home);
                     self.reveal();
+                    if let Some(saved) = command.filter(|saved|
+                        self.action_window_is_current(Surface::Launcher) && self.launcher_object.kind() == InputKind::None
+                            && get_units(self.search) == saved.query)
+                    {
+                        // The same alias may now describe a different script.
+                        // Restore only the exact formerly selected action.
+                        let removed = self.restore_home_layout_by(saved.layout, |original, candidate|
+                            matches!((original, candidate), (Action::Registered(a), Action::Registered(b)) if a == b));
+                        if removed { self.status("原选中项已不在结果中，请重新选择。"); }
+                    }
                 }
                 (NAV_ANSWER, 0) if self.view == View::Quick => self.expand_quick_answer(),
                 (NAV_ANSWER, 0) if self.focus_for_pick_action() => self.switch(View::Answer),
@@ -9303,6 +9340,8 @@ impl App {
         const FAIL: &str = "ciqfail";
         const ARG: &str = "固定 参数🦊";
         const RAW: &str = "  中文🦊  \r\n\t下一行\n末尾 \r\n  ";
+        const BACK_QUERY: &str = "ciqread 中文🦊  正文  ";
+        const BACK_RANGE: (u32, u32) = (8, 12);
         let root = std::env::temp_dir().join(format!("QingDock-CommandSmoke-{}", native::new_shortcut_history_id()?));
         std::fs::create_dir(&root).map_err(|e| e.to_string())?;
         let config = std::mem::replace(&mut self.config, root.join("config.json"));
@@ -9314,6 +9353,10 @@ impl App {
         let log = std::mem::take(&mut self.log);
         let search = get(self.search);
         let view = self.view;
+        let apps = std::mem::take(&mut self.apps);
+        let index_gen = self.index_gen;
+        self.index_gen = self.index_gen.wrapping_add(1);
+        let old_opens = self.result_reflow_opens.replace(Vec::new());
         let outcome = (|| -> Res<bool> {
             // Fixed test program: never parse, interpolate into code, or execute the payload.
             let script = r#"param([string] $Literal, [int] $Code)
@@ -9341,7 +9384,12 @@ exit $Code
                 })
             };
             let run = command(KEY, 0, true)?;
-            let fail = command(FAIL, 7, false)?;
+            let mut fail = command(FAIL, 7, false)?;
+            // A deliberate secondary Launcher result. The existing Pick
+            // matcher and the fixed test script's failure remain unchanged.
+            fail.matchers.push(serde_json::from_value(serde_json::json!({
+                "Kind": "Regex", "Value": "^ciqread\\s+(.+)$", "Capture": 1, "Surfaces": ["Launcher"],
+            })).map_err(|e| e.to_string())?);
             self.settings.shortcuts = vec![run.clone(), fail.clone()];
             native::save_json(&root, "config.json", &serde_json::to_string(&self.settings).map_err(|e| e.to_string())?)?;
             self.config_revision = Some(ConfigRevision::read(&self.config)?);
@@ -9360,11 +9408,17 @@ exit $Code
                 let replied = OWNED_ACTION_SMOKE.take().is_some_and(|f| f.replied);
                 handled && replied
             };
-            for (surface, query, payload, expected, code) in [
-                (Surface::Launcher, ">   ciqread   中文🦊  正文  ", "中文🦊  正文", &run, 0),
-                (Surface::Selection, RAW, RAW, &run, 0),
-                (Surface::Selection, RAW, RAW, &fail, 7),
+            for (surface, query, payload, expected, code, back_layout) in [
+                (Surface::Launcher, ">   ciqread   中文🦊  正文  ", "中文🦊  正文", &run, 0, None),
+                (Surface::Selection, RAW, RAW, &run, 0, None),
+                (Surface::Selection, RAW, RAW, &fail, 7, None),
+                (Surface::Launcher, BACK_QUERY, "中文🦊  正文", &fail, 7, Some(ResultLayout::List)),
+                (Surface::Launcher, BACK_QUERY, "中文🦊  正文", &fail, 7, Some(ResultLayout::Grouped)),
             ] {
+                if let Some(layout) = back_layout {
+                    self.settings.result_layout = layout;
+                    self.apps.clear();
+                }
                 let target = match surface {
                     Surface::Launcher => {
                         self.switch(View::Home);
@@ -9390,11 +9444,24 @@ exit $Code
                     return Ok(false);
                 };
                 self.select_row(row);
+                let before_rows = HOME_RESULT_ROWS.with(Cell::get);
+                if back_layout.is_some() {
+                    send(self.search, EM_SETSEL, BACK_RANGE.0 as usize, BACK_RANGE.1 as isize);
+                    let range_set = self.search_selection() == BACK_RANGE;
+                    if row == 0 || !range_set {
+                        Self::record_smoke(format_args!(
+                            "quick command Back: layout={back_layout:?} nonfirst={} range={range_set}",
+                            row != 0,
+                        ));
+                        return Ok(false);
+                    }
+                }
                 let before = self.next;
                 let mru = self.app_history.json()?;
                 let refused = surface != Surface::Launcher
                     || (confirm(self, target, IDCANCEL) && self.next == before && self.busy.is_none()
-                        && self.view == View::Home && self.app_history.json()? == mru);
+                        && self.view == View::Home && self.command_home_return.is_none()
+                        && self.app_history.json()? == mru);
                 if !refused {
                     Self::record_smoke(format_args!("quick command literal: surface={surface:?} code={code} refused=false"));
                     return Ok(false);
@@ -9403,6 +9470,16 @@ exit $Code
                 let started = self.view == View::Log && self.next == before + 1
                     && self.busy.as_ref().is_some_and(|job| job.kind == Job::Script);
                 let output_focus = unsafe { GetFocus() } == self.text;
+                let reflow_path = root.join("back-reflow-only.lnk");
+                if back_layout.is_some() && started {
+                    // Same generation, real receipt while Log is showing. On
+                    // Back the result set must be rebuilt, not the old row reused.
+                    self.bridge.send(Worker::IndexReady(self.index_gen, vec![IndexedApp {
+                        label: BACK_QUERY.trim().into(),
+                        search: SearchKey::new(BACK_QUERY.trim()),
+                        path: reflow_path.clone(),
+                    }]));
+                }
                 let completed = started && self.pump_test_reply() && self.next == before + 1;
                 let delivered = if expected.use_input { hex(payload) } else { "ABSENT".into() };
                 let stderr = if code == 0 { "" } else { "\n[stderr]\nqc-fixture-stderr" };
@@ -9421,6 +9498,36 @@ exit $Code
                     expected.use_input
                 ));
                 if !(accepted && exact_log && visible && focus_kept && status && history_ok) { return Ok(false); }
+
+                if let Some(layout) = back_layout {
+                    let indexed = self.apps.iter().any(|a| a.path == reflow_path);
+                    let owned_back = unsafe { GetForegroundWindow() == self.h && IsWindowVisible(self.nav[0]) != 0 }
+                        && get(self.nav[0]) == "‹ 返回搜索";
+                    if owned_back {
+                        send(self.nav[0], BM_CLICK, 0, 0);
+                        self.dispatch_native_message(&MSG {
+                            hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+                        });
+                    }
+                    let rebuilt = indexed && HOME_RESULT_ROWS.with(Cell::get) != before_rows
+                        && self.items.iter().any(|(_, a)| matches!(a, Action::App(path) if path == &reflow_path));
+                    let draft = get_units(self.search) == query.encode_utf16().collect::<Vec<_>>()
+                        && self.search_selection() == BACK_RANGE;
+                    let selected = self.selected_row() > 0 && matches!(
+                        self.items.get(self.selected_row() as usize),
+                        Some((_, Action::Registered(hit))) if hit.surface == Surface::Launcher
+                            && hit.input == payload && matches!(&hit.run, Run::Shortcut(s) if s == expected)
+                    );
+                    let focused = self.view == View::Home && self.results.mode() == layout
+                        && unsafe { GetForegroundWindow() == self.h && GetFocus() == self.search };
+                    let quiet = self.next == before + 1 && self.busy.is_none()
+                        && self.log == expected_log && self.app_history.json()? == mru && self.command_home_return.is_none()
+                        && self.result_reflow_opens.as_ref().is_some_and(Vec::is_empty);
+                    Self::record_smoke(format_args!(
+                        "quick command Back: layout={layout:?} native_back={owned_back} rebuilt={rebuilt} exact_draft={draft} exact_nonfirst={selected} focus={focused} no_rerun={quiet}"
+                    ));
+                    if !(owned_back && rebuilt && draft && selected && focused && quiet) { return Ok(false); }
+                }
             }
             Ok(true)
         })();
@@ -9435,6 +9542,9 @@ exit $Code
         self.registry = registry;
         self.app_history = history;
         self.log = log;
+        self.apps = apps;
+        self.index_gen = index_gen;
+        self.result_reflow_opens = old_opens;
         set(self.search, &search);
         self.switch(view);
         self.launcher_history_dirty = dirty;
