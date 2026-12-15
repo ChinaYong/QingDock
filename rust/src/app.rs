@@ -1156,12 +1156,18 @@ fn external_file_paths(input: &HostInput) -> Res<Vec<&str>> {
         .collect()
 }
 
-fn consent_display(value: &str) -> String {
+const CONSENT_ACTION_UNITS: usize = 160;
+const CONSENT_PROGRAM_UNITS: usize = 224;
+const CONSENT_IDENTITY_MORE: &str = " ⟦后续省略⟧";
+
+fn consent_display(value: &str, max_units: usize) -> (String, bool) {
     use std::fmt::Write as _;
 
     let mut visible = String::new();
+    let mut units = 0;
     let last_non_space = value.trim_end_matches(' ').len();
     for (offset, ch) in value.char_indices() {
+        let boundary = visible.len();
         if ch.is_control() || (ch != ' ' && ch.is_whitespace())
             || (ch == ' ' && offset >= last_non_space)
             || matches!(ch, '&' | '⟦' | '⟧' | '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{180e}'
@@ -1171,11 +1177,26 @@ fn consent_display(value: &str) -> String {
             // Escape the marker delimiters themselves, so a literal spelling
             // can't be mistaken for a hidden character. Preserve path separators.
             let _ = write!(visible, "⟦U+{:04X}⟧", ch as u32);
+            units += visible[boundary..].encode_utf16().count();
         } else {
             visible.push(ch);
+            units += ch.len_utf16();
+        }
+        if units > max_units {
+            visible.truncate(boundary);
+            return (visible, true);
         }
     }
-    visible
+    (visible, false)
+}
+
+fn consent_identity(value: &str, max_units: usize) -> String {
+    let (visible, incomplete) = consent_display(value, max_units);
+    if !incomplete { return visible; }
+    // Reserve the notice without splitting a Unicode scalar or an escape marker.
+    let (mut prefix, _) = consent_display(value, max_units - CONSENT_IDENTITY_MORE.encode_utf16().count());
+    prefix.push_str(CONSENT_IDENTITY_MORE);
+    prefix
 }
 
 fn external_file_scope(paths: &[&str]) -> String {
@@ -1187,10 +1208,9 @@ fn external_file_scope(paths: &[&str]) -> String {
     let mut shown = 0;
     for (index, path) in paths.iter().enumerate() {
         if shown == MAX_ROWS { break; }
-        if path.encode_utf16().take(MAX_PATH_UNITS + 1).count() > MAX_PATH_UNITS { continue; }
-        let visible = consent_display(path);
+        let (visible, incomplete) = consent_display(path, MAX_PATH_UNITS);
         // Never turn a long path into what may look like a different complete path.
-        if visible.encode_utf16().count() > MAX_PATH_UNITS { continue; }
+        if incomplete { continue; }
         let _ = write!(scope, "\n{}. {visible}", index + 1);
         shown += 1;
     }
@@ -5894,7 +5914,9 @@ impl App {
                 let message = if let Some(paths) = &file_paths {
                     format!(
                         "执行插件动作「{}」？\n程序：{}\n\n{}\n程序以当前 Windows 用户权限运行，可自行访问当前用户有权访问的文件。",
-                        consent_display(&m.title), consent_display(&p.to_string_lossy()), external_file_scope(paths),
+                        consent_identity(&m.title, CONSENT_ACTION_UNITS),
+                        consent_identity(&p.to_string_lossy(), CONSENT_PROGRAM_UNITS),
+                        external_file_scope(paths),
                     )
                 } else {
                     let consent = match m.input_kind {
@@ -13709,9 +13731,8 @@ impl App {
                 .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok());
             let payload = received == Some(json!({"ApiVersion":1,"Action":"probe","Surface":"Selection",
                 "Text":"","Input":{"Kind":"FileList","Paths":paths}}));
-            Self::record_smoke(format_args!(
-                "selection process consent: scope_exact={scope_exact} default_cancel={default_cancel} cancel={cancelled} stale={stale} revoked={revoked} rule_changed={rule_changed} launched={launched} payload={payload}"
-            ));
+            Self::record_smoke(format_args!("selection process consent: cancel={cancelled} stale={stale} revoked={revoked} rule_changed={rule_changed} launched={launched} payload={payload}"));
+            Self::record_smoke(format_args!("selection process disclosure: scope_exact={scope_exact} default_cancel={default_cancel}"));
             let home = self.exercise_launcher_object_consent(&root, &files).unwrap_or(false);
             Some(scope_exact && default_cancel && cancelled && stale && revoked && rule_changed && launched && payload && home)
         })();
@@ -15701,7 +15722,8 @@ mod tray_callback_tests {
 
     #[test]
     fn external_file_scope_escapes_meta_text_and_discloses_all_omissions() {
-        let literal = consent_display("报告⟦U+202E⟧🦊\u{202e}\u{061c}\n\r\t\u{0085}\u{2028}\u{2029}& ");
+        let (literal, incomplete) = consent_display("报告⟦U+202E⟧🦊\u{202e}\u{061c}\n\r\t\u{0085}\u{2028}\u{2029}& ", 112);
+        assert!(!incomplete);
         assert_eq!(literal, concat!(
             "报告⟦U+27E6⟧U+202E⟦U+27E7⟧🦊⟦U+202E⟧⟦U+061C⟧",
             "⟦U+000A⟧⟦U+000D⟧⟦U+0009⟧⟦U+0085⟧⟦U+2028⟧⟦U+2029⟧⟦U+0026⟧⟦U+0020⟧",
@@ -15721,6 +15743,23 @@ mod tray_callback_tests {
         let all_hidden = external_file_scope(&[&raw_oversized]);
         assert_eq!(all_hidden.lines().count(), 2);
         assert!(all_hidden.ends_with("另有 1 项路径未显示，确认后也会传入。"));
+    }
+
+    #[test]
+    fn external_file_identity_marks_incomplete_titles_and_program_paths() {
+        for (width, prefix, char_at_limit) in [
+            (CONSENT_ACTION_UNITS, "动作 ".to_owned(), '\u{202e}'),
+            (CONSENT_PROGRAM_UNITS, r"C:\fixture\".to_owned(), '🦊'),
+        ] {
+            let margin = CONSENT_IDENTITY_MORE.encode_utf16().count() + prefix.encode_utf16().count() + 1;
+            let prefix = prefix + &"x".repeat(width - margin);
+            let original = format!("{prefix}{char_at_limit}{}.exe", "tail".repeat(5));
+            let expected = format!("{prefix}{CONSENT_IDENTITY_MORE}");
+            let shown = consent_identity(&original, width);
+            assert_eq!(shown, expected);
+            assert!(shown.encode_utf16().count() <= width);
+        }
+        assert_eq!(consent_identity("动作 🦊", CONSENT_ACTION_UNITS), "动作 🦊");
     }
 
     #[test]
