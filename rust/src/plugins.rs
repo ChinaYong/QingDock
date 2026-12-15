@@ -122,6 +122,8 @@ pub enum Run {
     System,
     OpenSettings,
     OpenConversation,
+    // A Selection NoInput template; only the host may bind its retained receipt.
+    ReopenProcessOutput { receipt: Option<u64> },
     ObjectDetails,
     RevealLocalFile,
     CopyObject(ObjectCopy),
@@ -694,6 +696,7 @@ impl Registry {
             run: Run::System,
         });
         for (id, title, run) in [
+            ("core/panel/process-output", "重开快捷指令输出", Run::ReopenProcessOutput { receipt: None }),
             ("core/panel/conversation", "打开 AI 对话", Run::OpenConversation),
             ("core/panel/settings", "打开设置", Run::OpenSettings),
         ] {
@@ -1916,7 +1919,7 @@ mod tests {
         }"#).unwrap();
         r.entries.push(entry(&parsed.actions[0], &parsed.id, &root).unwrap());
         let empty = r.query_input(Surface::Selection, &HostInput::None, false);
-        for id in ["core/sys", "core/panel/conversation", "core/panel/settings", "example.no-input/open"] {
+        for id in ["core/sys", "core/panel/process-output", "core/panel/conversation", "core/panel/settings", "example.no-input/open"] {
             assert!(empty.iter().any(|m| m.id == id && m.input.is_empty()), "{id}");
         }
         assert!(!empty.iter().any(|m| matches!(m.run, Run::Translation)));

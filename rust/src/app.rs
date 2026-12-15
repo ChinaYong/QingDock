@@ -865,6 +865,9 @@ impl Action {
             (Self::App(a), Self::App(b)) => a == b,
             (Self::Registered(a), Self::Registered(b)) => {
                 a.id == b.id && a.surface == b.surface && a.input_kind == b.input_kind && a.input == b.input
+                    && (!matches!((&a.run, &b.run),
+                        (Run::ReopenProcessOutput { .. }, _) | (_, Run::ReopenProcessOutput { .. }))
+                        || a.run == b.run)
             }
             (Self::PluginToggle(a), Self::PluginToggle(b)) => a == b,
             (Self::PluginIssues, Self::PluginIssues) => true,
@@ -3847,7 +3850,12 @@ impl App {
                 matches.retain(|hit| hit.title.to_lowercase().contains(&filter));
                 filtered_out = had_compatible && matches.is_empty();
             }
-            for m in matches {
+            for mut m in matches {
+                if let Run::ReopenProcessOutput { receipt } = &mut m.run {
+                    let Some(id) = self.terminal_process_output_id()
+                        .filter(|_| self.selection_read.is_none()) else { continue; };
+                    *receipt = Some(id);
+                }
                 if launcher && kind == InputKind::None && !only {
                     continue;
                 }
@@ -5961,6 +5969,33 @@ impl App {
         self.process_output.as_ref().filter(|output| self.log_process == Some(output.id))
     }
 
+    fn terminal_process_output_id(&self) -> Option<u64> {
+        let output = self.process_output.as_ref()?;
+        // Cancel also sets a status before Done; it is not a terminal receipt.
+        (!output.status.is_empty() && !output.text.trim().is_empty()
+            && !self.busy.as_ref().is_some_and(|job| job.kind == Job::Script && job.id == output.id))
+            .then_some(output.id)
+    }
+
+    fn reopen_pick_process_output(&mut self, id: Option<u64>) {
+        let Some(id) = id else { return; };
+        let stamp = self.action_stamp();
+        let session = self.pick_session;
+        let is_current = |app: &Self| {
+            stamp == app.action_stamp() && session == app.pick_session
+                && app.pick_action_is_current() && !has_pending_pick_change(&app.hotkeys)
+                && matches!(app.pick_input(), Ok(HostInput::None))
+                && app.terminal_process_output_id() == Some(id)
+        };
+        // The panel advertised this exact receipt. A menu command must not
+        // resolve a replacement by asking for the latest output at release.
+        if is_current(self) && self.focus_for_pick_action()
+            && unsafe { GetForegroundWindow() == self.h } && is_current(self)
+        {
+            self.switch_with_log(View::Log, Some(id));
+        }
+    }
+
     fn log_text(&self) -> &str {
         self.current_process_output().map_or(self.log.as_str(), |output| output.text.as_str())
     }
@@ -6682,6 +6717,7 @@ impl App {
             }
             Run::OpenSettings => self.graphical_settings()?,
             Run::OpenConversation => self.switch(View::Answer),
+            Run::ReopenProcessOutput { receipt } => self.reopen_pick_process_output(receipt),
             Run::Translation => self.translate_text(input)?,
             Run::Preset(cfg) => {
                 if let Some(url) = cfg.web_url.as_ref() {
@@ -10561,11 +10597,13 @@ exit $Code
             command(self, NAV_HOME);
             let hidden_back = self.view == View::Home && self.command_home_return.is_none()
                 && get(self.search) == format!("{FAIL} receipt fixture") && self.next == hidden;
+            let panel_reopen = self.exercise_pick_process_output();
             Self::record_smoke(format_args!(
                 "process output ownership: wrong_id={wrong_id} duplicate_ignored={duplicate_ignored} home_unchanged={home_kept} success_history={success_history} success_reopened={success_reopened} newer_utility_unchanged={utility_kept} unrelated_cancel_blocked={unrelated_cannot_cancel} failure_reopened={failure_reopened} same_owner_menu={same_owner} hidden_kept={hidden_kept} hidden_recalled={hidden_recalled} back={hidden_back}"
             ));
             Ok(wrong_id && duplicate_ignored && home_kept && success_history && success_reopened && utility_kept
-                && unrelated_cannot_cancel && failure_reopened && same_owner && hidden_kept && hidden_recalled && hidden_back)
+                && unrelated_cannot_cancel && failure_reopened && same_owner && hidden_kept && hidden_recalled && hidden_back
+                && panel_reopen)
         })();
         if let Some(job) = &self.busy {
             job.cancel.store(true, Ordering::Relaxed);
@@ -10594,6 +10632,130 @@ exit $Code
         if idle { let _ = std::fs::remove_dir_all(root); }
         outcome.map(|ok| ok && idle)
     }
+    fn exercise_pick_process_output(&mut self) -> bool {
+        use crate::host_input::{ImageFormat, ImageMetadata};
+
+        if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+            || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        {
+            return true;
+        }
+        if self.view != View::Home || self.busy.is_some() || self.selection_read.is_some() {
+            return false;
+        }
+        let Some(original) = self.process_output.take() else { return false; };
+        let old_grid = self.settings.panel_grid;
+        let old_status = get(self.status);
+        let recent = self.app_history.json();
+        let dirty = self.launcher_history_dirty;
+        let next = self.next;
+        let owned_pending = original.id.wrapping_add(1);
+        let row = |app: &Self, id: Option<u64>| app.items.iter().position(|(label, action)| {
+            matches!(action, Action::Registered(hit)
+                if matches!(&hit.run, Run::ReopenProcessOutput { receipt } if id.is_none() || *receipt == id)
+                    && hit.surface == Surface::Selection && hit.input_kind == InputKind::None
+                    && hit.input.is_empty() && label.ends_with("重开快捷指令输出"))
+        });
+        let empty = |app: &mut Self| app.capture_done(Ok(String::new()));
+        let enter = |app: &mut Self, selected: usize| {
+            let target = app.active_results();
+            if unsafe { (GetForegroundWindow() != app.h || GetFocus() != target) || IsWindowVisible(target) == 0 } {
+                return false;
+            }
+            app.select_row(selected);
+            app.dispatch_native_message(&MSG {
+                hwnd: target, message: WM_KEYDOWN, wParam: VK_RETURN as usize, lParam: 1,
+                ..unsafe { std::mem::zeroed() }
+            });
+            true
+        };
+        let passed = (|| -> Option<bool> {
+            let seed = |id, text: &str, status: &str| ProcessOutput {
+                id, text: text.into(), status: status.into(),
+            };
+            self.settings.panel_grid = false;
+            empty(self);
+            let absent = get(self.title) == "快捷菜单" && row(self, None).is_none();
+            self.process_output = Some(seed(owned_pending, "合成进行中", ""));
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.busy = Some(Active {
+                id: owned_pending, kind: Job::Script, automatic: None, cancel: cancel.clone(),
+                input: String::new(), stale: false, launcher_use: None,
+            });
+            empty(self);
+            let running = row(self, None).is_none();
+            cancel.store(true, Ordering::Relaxed);
+            self.process_output.as_mut()?.status = "正在取消；尚未收到终态".into();
+            empty(self);
+            let cancel_pending = row(self, None).is_none();
+            self.busy = None;
+            self.process_output = Some(seed(owned_pending, " \r\n\t", "完成。"));
+            empty(self);
+            let blank = row(self, None).is_none();
+
+            self.process_output = Some(seed(original.id, &original.text, &original.status));
+            self.capture_done(Err(EXPLORER_SELECTION_UNAVAILABLE.into()));
+            let unavailable = get(self.title) == "未能读取选区" && get(self.hint) == "文件选区不明，重选后呼出"
+                && self.items.is_empty() && self.pick_input().is_err()
+                && unsafe { IsWindowVisible(self.list) == 0 && IsWindowVisible(self.buttons[1]) == 0 };
+            self.capture_done(Ok("自有合成文字".into()));
+            let mut typed = row(self, None).is_none();
+            self.capture_done_object(HostInput::image(ImageMetadata::new(14, 10, ImageFormat::Png).ok()?));
+            typed &= row(self, None).is_none();
+            self.capture_done_object(HostInput::files(vec![PathBuf::from(r"C:\QingDock-fixture\only-path.txt")]).ok()?);
+            typed &= row(self, None).is_none();
+            self.switch(View::Home);
+            let home = row(self, None).is_none();
+
+            empty(self);
+            let shown_for = row(self, Some(original.id))?;
+            let generation = self.pick_generation;
+            self.process_output = Some(seed(owned_pending, "另一个合成输出", "完成。"));
+            let stale = enter(self, shown_for) && self.view == View::Pick && self.log_process.is_none()
+                && self.pick_generation == generation && row(self, Some(original.id)) == Some(shown_for);
+            self.rebuild();
+            let changed = self.pick_generation != generation && row(self, Some(owned_pending)).is_some();
+
+            self.process_output = Some(seed(original.id, &original.text, &original.status));
+            let mut modes = [false; 2];
+            for (index, grouped) in [false, true].into_iter().enumerate() {
+                self.settings.panel_grid = grouped;
+                empty(self);
+                let displayed = get(self.title) == "快捷菜单" && self.pick_grid.is_some() == grouped
+                    && matches!(self.pick_input(), Ok(HostInput::None))
+                    && unsafe { IsWindowVisible(self.text) == 0 && IsWindowVisible(self.edit) == 0 };
+                if let Some(row) = row(self, Some(original.id)) {
+                    modes[index] = displayed && enter(self, row) && self.owns_process_log(original.id)
+                        && get(self.text) == lines(&original.text) && self.export_text() == Some(original.text.as_str())
+                        && get(self.status) == original.status && !self.can_cancel_in_view()
+                        && self.command_home_return.is_none() && unsafe {
+                            GetForegroundWindow() == self.h && GetFocus() == self.text
+                                && GetWindowLongW(self.text, GWL_STYLE) as u32 & ES_READONLY as u32 != 0
+                        };
+                }
+                self.switch(View::Home);
+            }
+            let quiet = self.next == next && self.busy.is_none() && self.app_history.json() == recent
+                && self.launcher_history_dirty == dirty;
+            let [list, grouped] = modes;
+            Self::record_smoke(format_args!(
+                "panel reopen output: absent={absent} running={running} cancel_pending={cancel_pending} blank={blank} unavailable={unavailable} typed={typed} launcher={home} stale_rejected={stale} changed_rows={changed} list={list} grouped={grouped} no_rerun={quiet}"
+            ));
+            Some(absent && running && cancel_pending && blank && unavailable && typed
+                && home && stale && changed && list && grouped && quiet)
+        })();
+        if self.busy.as_ref().is_some_and(|job| job.id == owned_pending && self.next == next) {
+            self.busy = None;
+        }
+        self.settings.panel_grid = old_grid;
+        self.process_output = Some(original);
+        self.switch(View::Home);
+        set(self.status, &old_status);
+        self.layout();
+        passed == Some(true)
+    }
+
     fn record_smoke(args: std::fmt::Arguments<'_>) {
         use std::io::Write;
         let Some(path) = std::env::var_os("QINGDOCK_CI_CAPTURE") else { return };
