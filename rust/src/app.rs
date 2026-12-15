@@ -10660,10 +10660,17 @@ exit $Code
         let empty = |app: &mut Self| app.capture_done(Ok(String::new()));
         let enter = |app: &mut Self, selected: usize| {
             let target = app.active_results();
-            if unsafe { (GetForegroundWindow() != app.h || GetFocus() != target) || IsWindowVisible(target) == 0 } {
+            if unsafe { GetForegroundWindow() != app.h || GetFocus() != target || IsWindowVisible(target) == 0 }
+                || app.ime_blocks_focus(target)
+            {
                 return false;
             }
             app.select_row(selected);
+            if app.selected_row() != selected as isize
+                || app.pick_grid.as_ref().is_some_and(|grid| !grid.selected(selected))
+            {
+                return false;
+            }
             app.dispatch_native_message(&MSG {
                 hwnd: target, message: WM_KEYDOWN, wParam: VK_RETURN as usize, lParam: 1,
                 ..unsafe { std::mem::zeroed() }
@@ -10709,13 +10716,32 @@ exit $Code
             let home = row(self, None).is_none();
 
             empty(self);
+            // Opening Pick can enqueue a layout notification that legitimately
+            // retires pointer geometry without replacing the advertised row.
+            self.dispatch_native_message(&MSG {
+                hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+            });
             let shown_for = row(self, Some(original.id))?;
             let generation = self.pick_generation;
             self.process_output = Some(seed(owned_pending, "另一个合成输出", "完成。"));
-            let stale = enter(self, shown_for) && self.view == View::Pick && self.log_process.is_none()
-                && self.pick_generation == generation && row(self, Some(original.id)) == Some(shown_for);
+            let stale_scope = self.pick_action_is_current() && !has_pending_pick_change(&self.hotkeys)
+                && matches!(self.pick_input(), Ok(HostInput::None));
+            let replacement_ready = self.terminal_process_output_id() == Some(owned_pending)
+                && row(self, Some(owned_pending)).is_none()
+                && row(self, Some(original.id)) == Some(shown_for);
+            let stale_enter = enter(self, shown_for);
+            let stayed_pick = self.view == View::Pick && self.log_process.is_none()
+                && unsafe { IsWindowVisible(self.h) != 0 && IsWindowVisible(self.text) == 0 };
+            let old_row_kept = row(self, Some(original.id)) == Some(shown_for);
+            let stale = stale_scope && replacement_ready && stale_enter && stayed_pick && old_row_kept;
+            let before_rebuild = self.pick_generation;
             self.rebuild();
-            let changed = self.pick_generation != generation && row(self, Some(owned_pending)).is_some();
+            let changed = self.pick_generation != before_rebuild && row(self, Some(owned_pending)).is_some()
+                && row(self, Some(original.id)).is_none();
+            Self::record_smoke(format_args!(
+                "panel reopen stale: source_current={stale_scope} exact_replacement={replacement_ready} native_enter={stale_enter} stayed_pick={stayed_pick} old_row_kept={old_row_kept} layout_pumped={} rebuild_replaced={changed}",
+                before_rebuild != generation
+            ));
 
             self.process_output = Some(seed(original.id, &original.text, &original.status));
             let mut modes = [false; 2];
