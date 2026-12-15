@@ -727,6 +727,14 @@ struct TranslationOutput {
     status: String,
 }
 
+// Only the latest native process result is retained. Utility reports use
+// App::log independently; neither is a history or written to settings.
+struct ProcessOutput {
+    id: u64,
+    text: String,
+    status: String,
+}
+
 #[derive(Clone)]
 enum Action {
     App(PathBuf),
@@ -1153,6 +1161,8 @@ struct App {
     selection_error: Option<String>,
     selection_item_kinds: Vec<ShellItemKind>,
     log: String,
+    process_output: Option<ProcessOutput>,
+    log_process: Option<u64>,
     translation_output: TranslationOutput,
     conv: Conversation,
     recent: Recent,
@@ -2037,6 +2047,8 @@ impl App {
             selection_error: None,
             selection_item_kinds: Vec::new(),
             log: String::new(),
+            process_output: None,
+            log_process: None,
             translation_output: TranslationOutput::default(),
             conv: Conversation::default(),
             recent: Recent::default(),
@@ -3015,7 +3027,12 @@ impl App {
         }
     }
     fn switch(&mut self, v: View) {
+        self.switch_with_log(v, None);
+    }
+
+    fn switch_with_log(&mut self, v: View, process: Option<u64>) {
         let previous = self.view;
+        self.log_process = process;
         // A different output must not inherit the previous command's Back context.
         self.command_home_return = None;
         if previous == View::Home && v == View::Plugins {
@@ -3201,7 +3218,8 @@ impl App {
             }
             View::Log => {
                 set(self.hint, "本地指令输出");
-                set(self.text, &lines(&self.log));
+                set(self.text, &lines(self.log_text()));
+                set(self.status, self.current_process_output().map_or("", |output| output.status.as_str()));
                 set(self.buttons[1], "复制输出");
             }
             View::Translation => {
@@ -3378,7 +3396,7 @@ impl App {
                 quick = self.conv.quick_display();
                 &quick
             }
-            View::Log => &self.log,
+            View::Log => self.log_text(),
             View::Translation => &self.translation_output.text,
             View::Home | View::Pick | View::Plugins | View::Settings => return,
         };
@@ -4118,9 +4136,12 @@ impl App {
         self.app_history = history;
         Ok(())
     }
-    fn save_completed_use(&mut self) {
+    fn persist_completed_use(&mut self) -> Res<()> {
         self.launcher_history_dirty = true;
-        if let Err(error) = self.persist_app_history(&self.app_history) {
+        self.persist_app_history(&self.app_history)
+    }
+    fn save_completed_use(&mut self) {
+        if let Err(error) = self.persist_completed_use() {
             self.status(&format!("操作已完成；最近使用未保存：{error}"));
         }
     }
@@ -4135,14 +4156,20 @@ impl App {
             && self.registry.supports_launcher_text(hit))
             .then(|| (plugin.into(), action.into()))
     }
-    fn complete_registered_use(&mut self, id: Option<RegisteredId>, succeeded: bool) {
+    fn record_registered_use(&mut self, id: Option<RegisteredId>, succeeded: bool) -> Res<()> {
         let id = id.filter(|(plugin, action)| match plugin.as_str() {
             plugins::SHORTCUTS => self.registry.shortcut_history_eligible(action),
             launcher_history::PRESET_HISTORY => self.preset_history_eligible(action),
             _ => true,
         });
         if self.app_history.complete_action(id, succeeded) {
-            self.save_completed_use();
+            self.persist_completed_use()?;
+        }
+        Ok(())
+    }
+    fn complete_registered_use(&mut self, id: Option<RegisteredId>, succeeded: bool) {
+        if let Err(error) = self.record_registered_use(id, succeeded) {
+            self.status(&format!("操作已完成；最近使用未保存：{error}"));
         }
     }
     fn open_app(&mut self, path: PathBuf, admin: bool) -> Res<()> {
@@ -5575,6 +5602,7 @@ impl App {
     ) {
         self.remember();
         self.command_home_return = None;
+        self.log_process = None;
         self.view = View::Pick;
         self.pick_origin = source.map(|(origin, _)| origin).filter(|origin| origin.window != self.h as usize);
         let passive = self.pick_origin.is_some() && source.is_some_and(|(_, passive)| passive);
@@ -5601,9 +5629,25 @@ impl App {
     fn capture_done_object(&mut self, input: HostInput) {
         self.finish_capture(Ok(None), input, None, Vec::new(), None);
     }
+    fn current_process_output(&self) -> Option<&ProcessOutput> {
+        self.process_output.as_ref().filter(|output| self.log_process == Some(output.id))
+    }
+
+    fn log_text(&self) -> &str {
+        self.current_process_output().map_or(self.log.as_str(), |output| output.text.as_str())
+    }
+
+    fn owns_process_log(&self, id: u64) -> bool {
+        self.view == View::Log && self.log_process == Some(id)
+    }
+
     fn can_cancel_in_view(&self) -> bool {
         self.busy.as_ref().is_some_and(|job| {
-            !job.is_stale() && (job.kind == Job::Translation) == (self.view == View::Translation)
+            !job.is_stale() && if job.kind == Job::Script {
+                self.owns_process_log(job.id)
+            } else {
+                (job.kind == Job::Translation) == (self.view == View::Translation)
+            }
         })
     }
 
@@ -5630,6 +5674,9 @@ impl App {
             stale: false,
             launcher_use: None,
         });
+        if kind == Job::Script {
+            self.process_output = Some(ProcessOutput { id: self.next, text: String::new(), status: String::new() });
+        }
         if self.view == View::Pick {
             self.refresh_pick();
         } else {
@@ -5644,6 +5691,34 @@ impl App {
             active.launcher_use = launcher_use;
         }
         Ok(worker)
+    }
+
+    fn open_running_process(&mut self, id: u64, text: String) {
+        let Some(output) = self.process_output.as_mut().filter(|output| output.id == id) else { return; };
+        output.text = text;
+        self.switch_with_log(View::Log, Some(id));
+    }
+
+    fn finish_process(&mut self, job: Active, result: Res<String>) {
+        if job.is_stale() { return; }
+        let succeeded = result.is_ok() && !job.cancel.load(Ordering::Relaxed);
+        let (text, mut status) = match result {
+            Ok(text) => (text, "完成。".to_owned()),
+            Err(reason) => (reason, "指令未成功。详情见「输出」。".to_owned()),
+        };
+        if let Err(error) = self.record_registered_use(job.launcher_use, succeeded) {
+            status = format!("操作已完成；最近使用未保存：{error}");
+        }
+        let Some(output) = self.process_output.as_mut().filter(|output| output.id == job.id) else { return; };
+        output.text = text;
+        output.status = status;
+        // The same output may be hidden. Update its controls without showing
+        // or focusing the window, and never touch a different document.
+        if self.owns_process_log(job.id) {
+            show(self.buttons[3], false);
+            self.update_output();
+            if let Some(output) = self.current_process_output() { self.status(&output.status); }
+        }
     }
 
     fn ask(
@@ -6013,8 +6088,7 @@ impl App {
                 return Err(error);
             }
         };
-        self.log = format!("正在运行「{}」……", launch.title);
-        self.switch(View::Log);
+        self.open_running_process(id, format!("正在运行「{}」……", launch.title));
         let bridge = self.bridge.clone();
         thread::spawn(move || {
             bridge.send(Worker::Done(id, native::collect_process(child, Some(payload), &stop), false));
@@ -6356,8 +6430,7 @@ impl App {
                     .filter(|id| self.registry.shortcut_history_eligible(id))
                     .map(|id| (plugins::SHORTCUTS.into(), id.clone()));
                 let (id, stop) = self.begin_registered_process(v.clone(), launcher_use)?;
-                self.log = "正在运行……".into();
-                self.switch(View::Log);
+                self.open_running_process(id, "正在运行……".into());
                 self.command_home_return = home_return;
                 if self.test && SHORTCUT_HISTORY_SMOKE.get() {
                     // The hosted fixture supplies the receipt for this real activation.
@@ -6442,8 +6515,7 @@ impl App {
                     .filter_map(|p| p.token_env.clone())
                     .collect::<Vec<_>>();
                 let (id, stop) = self.begin_registered_process(String::new(), launcher_use)?;
-                self.log = format!("正在运行「{}」……", m.title);
-                self.switch(View::Log);
+                self.open_running_process(id, format!("正在运行「{}」……", m.title));
                 let b = self.bridge.clone();
                 thread::spawn(move || {
                     b.send(Worker::Done(
@@ -6551,6 +6623,11 @@ impl App {
                     if self.busy.as_ref().is_none_or(|j| j.id != id) {
                         continue;
                     }
+                    if self.busy.as_ref().is_some_and(|j| j.kind == Job::Script) {
+                        let job = self.busy.take().unwrap();
+                        self.finish_process(job, v);
+                        continue;
+                    }
                     self.flush_output();
                     let j = self.busy.take().unwrap();
                     if self.view == View::Pick {
@@ -6586,46 +6663,24 @@ impl App {
                     };
                     match v {
                         Ok(s) => {
-                            if j.kind == Job::Assistant {
-                                self.conv.received(j.input, s);
-                            } else {
-                                self.log = s;
-                                if self.view == View::Log { self.update_output(); }
-                            }
+                            self.conv.received(j.input, s);
                             if self.view != View::Translation { self.status("完成。"); }
-                            self.complete_registered_use(j.launcher_use, !j.cancel.load(Ordering::Relaxed)
-                                && (j.kind != Job::Assistant || complete_answer));
+                            self.complete_registered_use(j.launcher_use,
+                                !j.cancel.load(Ordering::Relaxed) && complete_answer);
                         }
                         Err(e) => {
-                            if j.kind == Job::Assistant {
-                                self.conv.mark_incomplete(e.clone());
-                                // On the conversation page the live editor owns its draft.
-                                // When elsewhere, switching away already saved the text.
-                                if self.view == View::Answer { self.remember(); }
-                                if self.conv.draft.is_empty() {
-                                    self.conv.draft = j.input;
-                                    if self.view == View::Answer {
-                                        set(self.edit, &lines(&self.conv.draft));
-                                    }
-                                }
-                                if matches!(self.view, View::Answer | View::Quick) { self.update_output(); }
-                            }
-                            match j.kind {
-                                Job::Script => {
-                                    self.log = e.clone();
-                                    if self.view == View::Log {
-                                        self.update_output();
-                                    }
-                                }
-                                _ => {}
-                            }
-                            if self.view != View::Translation {
-                                if j.kind == Job::Script {
-                                    self.status("指令未成功。详情见「输出」。");
-                                } else {
-                                    self.status(&e);
+                            self.conv.mark_incomplete(e.clone());
+                            // The live editor owns a newer draft. On another
+                            // page switching away already saved its text.
+                            if self.view == View::Answer { self.remember(); }
+                            if self.conv.draft.is_empty() {
+                                self.conv.draft = j.input;
+                                if self.view == View::Answer {
+                                    set(self.edit, &lines(&self.conv.draft));
                                 }
                             }
+                            if matches!(self.view, View::Answer | View::Quick) { self.update_output(); }
+                            if self.view != View::Translation { self.status(&e); }
                         }
                     }
                     if self.view == View::Quick { self.update_quick_action(); }
@@ -6651,7 +6706,7 @@ impl App {
             View::Pick => unreachable!("selection uses the frozen clipboard action"),
             View::Answer => &self.conv.last,
             View::Quick => self.quick_copy_text(false)?,
-            View::Log => &self.log,
+            View::Log => self.log_text(),
             View::Translation => &self.translation_output.text,
             View::Home | View::Plugins | View::Settings => "",
         };
@@ -6675,7 +6730,7 @@ impl App {
         match self.view {
             View::Answer => Some(&self.conv.text),
             View::Quick => Some(&self.conv.last),
-            View::Log => Some(&self.log),
+            View::Log => Some(self.log_text()),
             View::Translation => Some(&self.translation_output.text),
             View::Home | View::Pick | View::Plugins | View::Settings => None,
         }
@@ -6793,6 +6848,7 @@ impl App {
         };
         if changed {
             self.command_home_return = None;
+            self.log_process = None;
             self.view = View::Answer;
             self.render();
             self.focus();
@@ -7035,7 +7091,12 @@ impl App {
                 }
                 (NAV_ANSWER, 0) if self.view == View::Quick => self.expand_quick_answer(),
                 (NAV_ANSWER, 0) if self.focus_for_pick_action() => self.switch(View::Answer),
-                (NAV_LOG, 0) if self.focus_for_pick_action() => self.switch(View::Log),
+                (NAV_LOG, 0) if self.focus_for_pick_action() => {
+                    let process = self.process_output.as_ref().map(|output| output.id);
+                    if !process.is_some_and(|id| self.owns_process_log(id)) {
+                        self.switch_with_log(View::Log, process);
+                    }
+                }
                 (NAV_TRANSLATION, 0) if self.view != View::Pick
                     && !self.translation_output.status.is_empty() => self.switch(View::Translation),
                 (NAV_PLUGINS, 0) if self.view != View::Plugins && self.focus_for_pick_action() => {
@@ -7067,6 +7128,10 @@ impl App {
                         const NOTICE: &str = "正在取消；网络阻塞时会等到本次读取超时。";
                         if j.kind == Job::Translation {
                             self.translation_output.status = NOTICE.into();
+                        } else if j.kind == Job::Script {
+                            if let Some(output) = self.process_output.as_mut().filter(|output| output.id == j.id) {
+                                output.status = NOTICE.into();
+                            }
                         }
                         self.status(NOTICE);
                     }
@@ -8347,6 +8412,7 @@ impl App {
         let history = std::mem::take(&mut self.app_history);
         let history_dirty = self.launcher_history_dirty;
         let log = std::mem::take(&mut self.log);
+        let process = self.process_output.take();
 
         let result = (|| -> Option<bool> {
             self.settings.launcher_hotkey = "Ctrl+Alt+Shift+F20".into();
@@ -8519,7 +8585,8 @@ impl App {
                 }
                 let expected = format!("退出码：0\n\nINPUT=[{payload}]");
                 let exact_output = completed && started && app.view == View::Log
-                    && app.log == expected && get(app.text) == lines(&expected);
+                    && app.current_process_output().is_some_and(|output| output.text == expected)
+                    && get(app.text) == lines(&expected);
                 Self::record_smoke(format_args!(
                     "shortcut setup run: surface={surface:?} matched=true accepted={accepted} started_once={started} completed={completed} exact_output={exact_output}"
                 ));
@@ -8563,6 +8630,7 @@ impl App {
         self.pins = pins;
         self.app_history = history;
         self.log = log;
+        self.process_output = process;
         set(self.search, "");
         self.switch(View::Home);
         self.launcher_history_dirty = history_dirty;
@@ -8591,6 +8659,7 @@ impl App {
         let revision = self.config_revision.take();
         let settings = std::mem::take(&mut self.settings);
         let registry = std::mem::take(&mut self.registry);
+        let process = self.process_output.take();
         let history = std::mem::take(&mut self.app_history);
         let conversation = std::mem::take(&mut self.conv);
         let apps = std::mem::take(&mut self.apps);
@@ -8916,6 +8985,7 @@ impl App {
         self.registry = registry;
         self.app_history = history;
         self.conv = conversation;
+        self.process_output = process;
         self.apps = apps;
         set(self.search, "");
         self.switch(View::Home);
@@ -8933,6 +9003,7 @@ impl App {
         ));
         let old_apps = std::mem::take(&mut self.apps);
         let old_search = get(self.search);
+        let old_process = self.process_output.take();
         let weaker = root.join("weaker.lnk");
         let exact = root.join("exact.lnk");
         let unrelated = root.join("unrelated.lnk");
@@ -8991,12 +9062,15 @@ impl App {
             let no_match = self.items.is_empty() && self.app_history.json().ok()? == before;
 
             let completion = |app: &mut App, result: Res<String>, cancel: bool| -> Option<bool> {
-                let (id, _) = app.begin_registered_process(String::new(), Some(("example.mru-fixture".into(), "run".into()))).ok()?;
+                let (id, stop) = app.begin_registered_process(String::new(), Some(("example.mru-fixture".into(), "run".into()))).ok()?;
                 if cancel {
+                    app.open_running_process(id, "合成运行中".into());
                     app.dispatch_native_message(&MSG {
                         hwnd: app.h, message: WM_COMMAND, wParam: CANCEL as usize,
                         ..unsafe { std::mem::zeroed() }
                     });
+                    if !stop.load(Ordering::Relaxed) { return None; }
+                    app.switch(View::Home);
                 }
                 app.bridge.tx.send(Worker::Done(id, result, false)).ok()?;
                 app.dispatch_native_message(&MSG {
@@ -9018,6 +9092,7 @@ impl App {
         self.apps = old_apps;
         self.registry = old_registry;
         self.app_history = old_history;
+        self.process_output = old_process;
         self.settings.result_layout = old_layout;
         set(self.search, &old_search);
         self.switch(View::Home);
@@ -9351,12 +9426,16 @@ impl App {
         let history = self.app_history.clone();
         let dirty = self.launcher_history_dirty;
         let log = std::mem::take(&mut self.log);
+        let process = self.process_output.take();
+        let selection = (std::mem::take(&mut self.selection_input), self.selection_error.take(),
+            std::mem::replace(&mut self.selection_object, HostInput::None), std::mem::take(&mut self.selection_item_kinds));
         let search = get(self.search);
         let view = self.view;
         let apps = std::mem::take(&mut self.apps);
         let index_gen = self.index_gen;
         self.index_gen = self.index_gen.wrapping_add(1);
         let old_opens = self.result_reflow_opens.replace(Vec::new());
+        let held_fixture = Cell::new(None);
         let outcome = (|| -> Res<bool> {
             // Fixed test program: never parse, interpolate into code, or execute the payload.
             let script = r#"param([string] $Literal, [int] $Code)
@@ -9484,7 +9563,8 @@ exit $Code
                 let delivered = if expected.use_input { hex(payload) } else { "ABSENT".into() };
                 let stderr = if code == 0 { "" } else { "\n[stderr]\nqc-fixture-stderr" };
                 let expected_log = format!("退出码：{code}\n\nARG={};INPUT={delivered};STDIN=-1;TEXT=中🦊{stderr}", hex(ARG));
-                let exact_log = completed && self.log == expected_log;
+                let exact_log = completed
+                    && self.current_process_output().is_some_and(|output| output.text == expected_log);
                 let visible = completed && self.view == View::Log && get(self.text) == lines(&expected_log);
                 let focus_kept = output_focus && unsafe { GetFocus() } == self.text;
                 let expected_status = if code == 0 { "完成。" } else { "指令未成功。详情见「输出」。" };
@@ -9521,7 +9601,8 @@ exit $Code
                     let focused = self.view == View::Home && self.results.mode() == layout
                         && unsafe { GetForegroundWindow() == self.h && GetFocus() == self.search };
                     let quiet = self.next == before + 1 && self.busy.is_none()
-                        && self.log == expected_log && self.app_history.json()? == mru && self.command_home_return.is_none()
+                        && self.process_output.as_ref().is_some_and(|output| output.text == expected_log)
+                        && self.app_history.json()? == mru && self.command_home_return.is_none()
                         && self.result_reflow_opens.as_ref().is_some_and(Vec::is_empty);
                     Self::record_smoke(format_args!(
                         "quick command Back: layout={layout:?} native_back={owned_back} rebuilt={rebuilt} exact_draft={draft} exact_nonfirst={selected} focus={focused} no_rerun={quiet}"
@@ -9529,11 +9610,144 @@ exit $Code
                     if !(owned_back && rebuilt && draft && selected && focused && quiet) { return Ok(false); }
                 }
             }
-            Ok(true)
+            // Real shortcut activation and consent, but no additional child:
+            // hold its receipt at the same existing owned smoke boundary.
+            let begin_held = |app: &mut Self, shortcut: &core::Shortcut| -> Option<u64> {
+                app.switch(View::Home);
+                app.reveal();
+                set(app.search, &format!("{} receipt fixture", shortcut.keyword));
+                app.dispatch_native_message(&MSG {
+                    hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+                });
+                let row = app.items.iter().position(|(_, action)| matches!(action, Action::Registered(hit)
+                    if matches!(&hit.run, Run::Shortcut(s) if s == shortcut)))?;
+                app.select_row(row);
+                let next = app.next;
+                SHORTCUT_HISTORY_SMOKE.set(true);
+                let target = app.search;
+                let accepted = confirm(app, target, IDOK);
+                SHORTCUT_HISTORY_SMOKE.set(false);
+                let active = app.busy.as_ref()?;
+                if active.id == next + 1 { held_fixture.set(Some(active.id)); }
+                (accepted && active.id == next + 1 && app.owns_process_log(active.id)
+                    && app.command_home_return.is_some() && app.can_cancel_in_view()).then_some(active.id)
+            };
+            let command = |app: &mut Self, id| {
+                send(app.h, WM_COMMAND, id as usize, 0);
+                app.dispatch_native_message(&MSG {
+                    hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+                });
+            };
+            let receipt = |app: &mut Self, id, result| -> Res<()> {
+                app.bridge.tx.send(Worker::Done(id, result, false)).map_err(|e| e.to_string())?;
+                app.dispatch_native_message(&MSG {
+                    hwnd: app.h, message: WORK_MSG, ..unsafe { std::mem::zeroed() }
+                });
+                if held_fixture.get() == Some(id) && app.busy.is_none() { held_fixture.set(None); }
+                Ok(())
+            };
+
+            self.app_history = AppHistory::default();
+            let Some(success) = begin_held(self, &run) else { return Ok(false); };
+            command(self, NAV_HOME);
+            let home = "保留查询🦊";
+            set(self.search, home);
+            self.dispatch_native_message(&MSG {
+                hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+            });
+            send(self.search, EM_SETSEL, 4, 6);
+            self.status("主页面自己的提示");
+            let home_rows = HOME_RESULT_ROWS.with(Cell::get);
+            let home_history = self.app_history.json()?;
+            receipt(self, success + 100, Ok("不匹配的工作回执".into()))?;
+            let wrong_id = self.busy.as_ref().is_some_and(|job| job.id == success)
+                && self.app_history.json()? == home_history;
+            const SUCCESS: &str = "退出码：0\n\n完整输出🦊";
+            receipt(self, success, Ok(SUCCESS.into()))?;
+            let accepted_history = self.app_history.json()?;
+            let success_history = run.history_id.as_deref().is_some_and(|id|
+                self.app_history.order().action((plugins::SHORTCUTS, id)) == Some(0))
+                && accepted_history != home_history && self.launcher_history_dirty;
+            self.launcher_history_dirty = false;
+            receipt(self, success, Ok("重复的工作回执".into()))?;
+            let duplicate_ignored = !self.launcher_history_dirty && self.app_history.json()? == accepted_history;
+            let home_kept = self.view == View::Home && get(self.search) == home
+                && self.search_selection() == (4, 6) && get(self.status) == "主页面自己的提示"
+                && HOME_RESULT_ROWS.with(Cell::get) == home_rows
+                && unsafe { GetForegroundWindow() == self.h && GetFocus() == self.search };
+            command(self, NAV_LOG);
+            let success_reopened = self.owns_process_log(success) && self.export_text() == Some(SUCCESS)
+                && get(self.text) == lines(SUCCESS) && get(self.status) == "完成。"
+                && self.next == success && self.busy.is_none() && self.command_home_return.is_none();
+
+            let Some(failure) = begin_held(self, &fail) else { return Ok(false); };
+            const FILE: &str = r"C:\QingDock-fixture\own-utility-report.txt";
+            self.capture_done_object(HostInput::files(vec![PathBuf::from(FILE)]).map_err(|e| e.to_string())?);
+            let Some(row) = self.items.iter().position(|(_, action)| matches!(action,
+                Action::Registered(hit) if matches!(hit.run, Run::ObjectDetails))) else { return Ok(false); };
+            self.select_row(row);
+            let result = self.active_results();
+            let opened_utility = self.exercise_key(VK_RETURN, result, false)
+                && self.view == View::Log && self.log_process.is_none()
+                && self.export_text() == Some(FILE) && self.command_home_return.is_none();
+            send(self.text, EM_SETSEL, 3, 12);
+            self.status("对象报告自己的提示");
+            let before_failure = self.app_history.json()?;
+            command(self, CANCEL);
+            let unrelated_cannot_cancel = !self.can_cancel_in_view()
+                && self.busy.as_ref().is_some_and(|job| job.id == failure && !job.cancel.load(Ordering::Relaxed))
+                && unsafe { IsWindowVisible(self.buttons[3]) == 0 };
+            const FAILURE: &str = "退出码：7\n\nstdout 合成\n[stderr]\n失败详情🦊";
+            receipt(self, failure, Err(FAILURE.into()))?;
+            let utility_kept = opened_utility && self.view == View::Log && self.log_process.is_none()
+                && self.export_text() == Some(FILE) && get(self.text) == FILE && self.log == FILE
+                && edit_selection(self.text) == (3, 12) && get(self.status) == "对象报告自己的提示"
+                && unsafe { GetForegroundWindow() == self.h && GetFocus() == self.text };
+            command(self, NAV_LOG);
+            let failure_reopened = self.owns_process_log(failure) && self.export_text() == Some(FAILURE)
+                && get(self.text) == lines(FAILURE) && get(self.status) == "指令未成功。详情见「输出」。"
+                && self.next == failure && self.busy.is_none() && self.command_home_return.is_none()
+                && self.app_history.json()? == before_failure;
+
+            let Some(hidden) = begin_held(self, &fail) else { return Ok(false); };
+            let pending = get_units(self.text);
+            send(self.text, EM_SETSEL, 1, 4);
+            let from_more = edit_selection(self.text) == (1, 4) && unsafe {
+                IsWindowVisible(self.more) != 0 && GetForegroundWindow() == self.h && GetFocus() == self.text
+            };
+            command(self, NAV_LOG);
+            let same_owner = from_more && self.owns_process_log(hidden)
+                && self.command_home_return.is_some() && self.can_cancel_in_view()
+                && self.next == hidden && get_units(self.text) == pending && edit_selection(self.text) == (1, 4)
+                && unsafe { GetForegroundWindow() == self.h && GetFocus() == self.text };
+            let escaped = self.exercise_key(VK_ESCAPE, self.text, false)
+                && self.owns_process_log(hidden) && unsafe { IsWindowVisible(self.h) == 0 };
+            let prior_foreground = unsafe { GetForegroundWindow() };
+            receipt(self, hidden, Err(FAILURE.into()))?;
+            let hidden_kept = escaped && self.owns_process_log(hidden) && self.command_home_return.is_some()
+                && unsafe { IsWindowVisible(self.h) == 0 && GetForegroundWindow() == prior_foreground };
+            self.reveal_launcher();
+            let hidden_recalled = hidden_kept && self.owns_process_log(hidden) && self.command_home_return.is_some()
+                && get(self.text) == lines(FAILURE) && get(self.status) == "指令未成功。详情见「输出」。"
+                && unsafe { IsWindowVisible(self.h) != 0 && GetFocus() == self.text }
+                && self.next == hidden && self.busy.is_none() && self.app_history.json()? == before_failure;
+            command(self, NAV_HOME);
+            let hidden_back = self.view == View::Home && self.command_home_return.is_none()
+                && get(self.search) == format!("{FAIL} receipt fixture") && self.next == hidden;
+            Self::record_smoke(format_args!(
+                "process output ownership: wrong_id={wrong_id} duplicate_ignored={duplicate_ignored} home_unchanged={home_kept} success_history={success_history} success_reopened={success_reopened} newer_utility_unchanged={utility_kept} unrelated_cancel_blocked={unrelated_cannot_cancel} failure_reopened={failure_reopened} same_owner_menu={same_owner} hidden_kept={hidden_kept} hidden_recalled={hidden_recalled} back={hidden_back}"
+            ));
+            Ok(wrong_id && duplicate_ignored && home_kept && success_history && success_reopened && utility_kept
+                && unrelated_cannot_cancel && failure_reopened && same_owner && hidden_kept && hidden_recalled && hidden_back)
         })();
         if let Some(job) = &self.busy {
             job.cancel.store(true, Ordering::Relaxed);
-            let _ = self.pump_test_reply();
+            if held_fixture.get() == Some(job.id) {
+                self.bridge.send(Worker::Done(job.id, Err("合成工作已取消".into()), false));
+                self.workers();
+            } else {
+                let _ = self.pump_test_reply();
+            }
         }
         let idle = self.busy.is_none();
         self.config = config;
@@ -9542,6 +9756,8 @@ exit $Code
         self.registry = registry;
         self.app_history = history;
         self.log = log;
+        self.process_output = process;
+        (self.selection_input, self.selection_error, self.selection_object, self.selection_item_kinds) = selection;
         self.apps = apps;
         self.index_gen = index_gen;
         self.result_reflow_opens = old_opens;
@@ -13271,7 +13487,7 @@ exit $Code
             Ok(fixture) => fixture,
             Err(_) => { self.registry = saved_registry; return false; }
         };
-        let saved_log = std::mem::replace(&mut self.log, SCRIPT.into());
+        let saved_process = self.process_output.replace(ProcessOutput { id: 0, text: SCRIPT.into(), status: String::new() });
         let saved_output = std::mem::take(&mut self.translation_output);
         self.settings.translation_provider = provider.id.clone();
         self.settings.providers.push(provider);
@@ -13332,7 +13548,7 @@ exit $Code
                 && get(self.title) == "快捷指令输出" && get(self.text) == "新脚本输出"
         });
         self.switch(View::Home);
-        self.log = saved_log;
+        self.process_output = saved_process;
         self.translation_output = saved_output;
         self.settings = saved_settings;
         self.registry = saved_registry;
@@ -15124,6 +15340,7 @@ exit $Code
         let old_settings = std::mem::take(&mut self.settings);
         let old_registry = std::mem::take(&mut self.registry);
         let old_log = std::mem::take(&mut self.log);
+        let old_process = self.process_output.take();
 
         let result = unsafe {
             let mut win_handle = null_mut();
@@ -15359,6 +15576,7 @@ exit $Code
         self.settings = old_settings;
         self.registry = old_registry;
         self.log = old_log;
+        self.process_output = old_process;
         let _ = std::fs::remove_dir_all(&root);
         self.switch(View::Home);
         self.reveal();
