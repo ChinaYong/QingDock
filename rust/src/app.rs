@@ -13791,13 +13791,65 @@ impl App {
             });
             let gap = unsafe { GetDoubleClickTime() }.saturating_add(20);
             let mut tick = 12_000_u32;
-            let mut click = |app: &mut Self, kind| {
-                let Some(bounds) = row(app, kind).and_then(|index| app.row_bounds(index)) else { return false; };
-                let point = (bounds.left + 15, (bounds.top + bounds.bottom) / 2);
+            let visible_point = |app: &Self, index| unsafe {
+                let bounds = app.row_bounds(index)?;
+                let window = app.active_results();
+                let mut client = RECT::default();
+                if IsWindowVisible(window) == 0 || GetClientRect(window, &mut client) == 0 {
+                    return None;
+                }
+                let (left, top) = (bounds.left.max(client.left), bounds.top.max(client.top));
+                let (right, bottom) = (bounds.right.min(client.right), bounds.bottom.min(client.bottom));
+                (left < right && top < bottom).then(|| (left + (right - left) / 2, top + (bottom - top) / 2))
+            };
+            let native_hit = |app: &Self, index, point: (i32, i32)| {
+                let lparam = ((point.1 as u16 as u32) << 16 | point.0 as u16 as u32) as i32 as isize;
+                app.pick_hit(&MSG { hwnd: app.active_results(), message: WM_LBUTTONDOWN,
+                    lParam: lparam, ..unsafe { std::mem::zeroed() } })
+                    == Some(RowKey { session: app.pick_session, generation: app.pick_generation, index })
+            };
+            let mut click = |app: &mut Self, kind, phase: &str| {
+                app.pump_paste_test(100, |_| true);
+                let Some(index) = row(app, kind) else {
+                    Self::record_smoke(format_args!("mixed object click: phase={phase} row_missing=true"));
+                    return false;
+                };
+                let mut point = visible_point(app, index).filter(|&p| native_hit(app, index, p));
+                let mut scrolled = false;
+                if point.is_none() && app.view == View::Pick && app.pick_grid.is_none() && source_kept() {
+                    // A ListBox can return a valid rectangle outside its
+                    // viewport. Scroll the owned list as a user could, then
+                    // recompute and recheck the actual native hit.
+                    scrolled = send(app.list, LB_SETTOPINDEX, index, 0) >= 0;
+                    app.pump_paste_test(100, |_| true);
+                    point = visible_point(app, index).filter(|&p| native_hit(app, index, p));
+                }
+                let before_source = source_kept();
+                let current = app.pick_action_is_current() && app.pick_origin == Some(origin);
+                let Some(point) = point.filter(|_| current && before_source && row(app, kind) == Some(index)) else {
+                    Self::record_smoke(format_args!(
+                        "mixed object click: phase={phase} row={index} hittable={} scrolled={scrolled} current={current} source={before_source}",
+                        point.is_some()
+                    ));
+                    return false;
+                };
+                let (session, generation) = (app.pick_session, app.pick_generation);
                 tick = tick.wrapping_add(gap);
                 app.send_pick_mouse_fixture(WM_LBUTTONDOWN, point, tick);
+                let armed = app.pick_click.is_pressed();
+                let up_hit = native_hit(app, index, point);
+                let same = app.pick_session == session && app.pick_generation == generation;
+                let down_source = source_kept();
                 app.send_pick_mouse_fixture(WM_LBUTTONUP, point, tick.wrapping_add(5));
-                app.object_copy_busy
+                let started = app.object_copy_busy;
+                if !started || !armed || !up_hit || !same || !down_source {
+                    Self::record_smoke(format_args!(
+                        "mixed object click: phase={phase} row={index} scrolled={scrolled} armed={armed} up_hit={up_hit} same={same} down_source={down_source} up_source={} current={} selected={} started={started} stale_status={}",
+                        source_kept(), app.pick_action_is_current(), app.selected_row(),
+                        get(app.status).contains("选区已改变")
+                    ));
+                }
+                started && armed && up_hit && same && down_source
             };
             let clipboard_is = |app: &Self, sequence, expected: &str| {
                 sequence != 0 && unsafe { GetClipboardOwner() == app.h }
@@ -13811,7 +13863,7 @@ impl App {
                 && self.pick_summary() == "已选中 2 项（1 个文件夹）"
                 && row(self, FilePaths).is_some() && row(self, FileNames).is_some() && row(self, FileStems).is_none();
             let original = ORIGINAL.join("\r\n");
-            let copied = click(self, FilePaths) && self.pump_paste_test(1500, |app| !app.object_copy_busy);
+            let copied = click(self, FilePaths, "paths") && self.pump_paste_test(1500, |app| !app.object_copy_busy);
             let sequence = host_clipboard::launcher_clipboard_sequence();
             let paths_exact = copied && clipboard_is(self, sequence, &original) && source_kept();
             if !paths_exact {
@@ -13824,7 +13876,7 @@ impl App {
             let (rejected_as_stale, rejected) = mpsc::channel();
             OBJECT_COPY_SMOKE.with(|slot| *slot.borrow_mut() =
                 Some(ObjectCopySmokeGate { reached, release: unblock, rejected_as_stale }));
-            let start = click(self, FileNames);
+            let start = click(self, FileNames, "revoked_names");
             let consumed = OBJECT_COPY_SMOKE.with(|slot| slot.borrow_mut().take().is_none());
             let at_commit = start && self.pump_paste_test(1500, |_| arrival.try_recv().is_ok());
             let session = self.pick_session;
@@ -13839,7 +13891,7 @@ impl App {
             let unchanged = host_clipboard::launcher_clipboard_sequence() == sequence
                 && clipboard_is(self, sequence, &original) && source_kept()
                 && get(self.status) == replacement_status;
-            let fresh = click(self, FileNames) && self.pump_paste_test(1500, |app| !app.object_copy_busy);
+            let fresh = click(self, FileNames, "fresh_names") && self.pump_paste_test(1500, |app| !app.object_copy_busy);
             let names_exact = fresh && clipboard_is(self, host_clipboard::launcher_clipboard_sequence(),
                 "替代 🦊.TXT\r\n另一个.png") && source_kept();
             let no_action = self.next == next && self.busy.is_none()
