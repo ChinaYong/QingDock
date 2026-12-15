@@ -9733,6 +9733,12 @@ impl App {
         let (old_layout, old_grid, old_auto) =
             (self.settings.result_layout, self.settings.panel_grid, self.settings.auto_translate);
         let (query, range) = (get(self.search), self.search_selection());
+        let prior_selection = (
+            std::mem::take(&mut self.selection_input),
+            self.selection_error.take(),
+            std::mem::replace(&mut self.selection_object, HostInput::None),
+            std::mem::take(&mut self.selection_item_kinds),
+        );
         let (shown, next) = (unsafe { IsWindowVisible(self.h) != 0 }, self.next);
         const NAME: &str = "LifecycleFixture";
         self.apps.push(IndexedApp { label: NAME.into(), search: SearchKey::new(NAME),
@@ -9844,6 +9850,10 @@ impl App {
 
         self.dismiss();
         drop(owned);
+        // Leaving the panel does not clear its prior payload. Restore it
+        // before the next smoke scenario enters Pick without a new capture.
+        (self.selection_input, self.selection_error, self.selection_object, self.selection_item_kinds) =
+            prior_selection;
         self.apps = old_apps;
         self.settings.result_layout = old_layout;
         self.settings.panel_grid = old_grid;
