@@ -7553,12 +7553,15 @@ impl App {
             expected.target_language = NEW[2].into();
             let new = Hotkeys::desired(&expected).ok()?;
             let updated = serde_json::to_string_pretty(&expected).ok()?;
-            let exact = |app: &Self, text: &str| {
+            let configuration = |app: &Self, text: &str| {
                 let expected_revision = ConfigRevision::File(text.into());
-                app.config_revision.as_ref() == Some(&expected_revision)
-                    && ConfigRevision::read(&app.config).is_ok_and(|r| r == expected_revision)
-                    && serde_json::to_string_pretty(&app.settings).is_ok_and(|s| s == text)
+                [
+                    app.config_revision.as_ref() == Some(&expected_revision),
+                    ConfigRevision::read(&app.config).is_ok_and(|r| r == expected_revision),
+                    serde_json::to_string_pretty(&app.settings).is_ok_and(|s| s == text),
+                ]
             };
+            let exact = |app: &Self, text: &str| configuration(app, text) == [true; 3];
             let old_held = |app: &Self| {
                 old_messages.into_iter().enumerate().all(|(slot, (id, chord))|
                     app.hotkeys.fixture_message(slot) == Some((id, chord))
@@ -7568,6 +7571,7 @@ impl App {
             if !old_held(self) || !contender.available(new[0]) { return None; }
             let blocker = contender.reserve(1, new[1]).ok()?;
             stage = "visible settings";
+            let home_had_selection = self.home_layout_snapshot().is_some_and(|s| s.selected.is_some());
             self.graphical_settings().ok()?;
             let panel = self.settings_panel.as_ref()?;
             let editor = panel.hwnd();
@@ -7603,24 +7607,54 @@ impl App {
             let explicit_only = released && recalled && retained_editor(self)
                 && exact(self, &baseline) && old_held(self)
                 && new.into_iter().all(|combo| contender.available(combo));
+            let foreground_before_retry = unsafe { GetForegroundWindow() == self.h };
+            let save_button_ready = unsafe {
+                IsWindowVisible(save) != 0
+                    && windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(save) != 0
+            };
+            let mut retry_queued = false;
             if explicit_only {
                 send(save, BM_CLICK, 0, 0);
+                retry_queued = self.settings_panel.as_ref().is_some_and(|p|
+                    p.hwnd() == editor && p.hotkey_save_fixture_queued());
                 dispatch(self, (WM_NULL, 0, 0));
             }
-            let saved = explicit_only && self.settings_panel.is_none() && self.view == View::Home
-                && get(self.status) == "配置已保存。" && exact(self, &updated);
-            let new_held = saved && new.into_iter().enumerate().all(|(slot, (mods, key))| {
+            let panel_closed = self.settings_panel.is_none();
+            let home = self.view == View::Home;
+            let status = match get(self.status).as_str() {
+                "配置已保存。" => "saved",
+                "配置已保存。原选中项已不在结果中，请重新选择。" => "saved_selection_removed",
+                "" => "empty",
+                _ => "other",
+            };
+            let editor_notice = self.settings_panel.as_ref().filter(|p| p.hwnd() == editor)
+                .map_or("closed", |_| match get(error).as_str() {
+                    CONFLICT => "prior_conflict",
+                    SETTINGS_FILE_CONFLICT => "disk_conflict",
+                    "" => "empty",
+                    _ => "other",
+                });
+            let [revision_updated, disk_updated, memory_updated] = configuration(self, &updated);
+            // Read each OS state even if the editor/status/file gate is red.
+            let new_native = new.map(|combo| contender.occupied(combo));
+            let old_native_released = old.map(|combo| contender.available(combo));
+            let new_routed = [0, 1].map(|slot| {
+                let (mods, key) = new[slot];
                 self.hotkeys.fixture_message(slot).is_some_and(|(id, chord)|
                     chord == ((key << 16) | (mods & 0xf)) as isize
-                        && self.hotkeys.action(id, chord) == Some(slot)
-                        && contender.occupied((mods, key)))
+                        && self.hotkeys.action(id, chord) == Some(slot))
             });
-            let old_released = saved && old.into_iter().enumerate().all(|(slot, combo)| {
-                let (id, chord) = old_messages[slot];
-                self.hotkeys.action(id, chord).is_none() && contender.available(combo)
-            });
+            let old_routes_gone = old_messages.map(|(id, chord)| self.hotkeys.action(id, chord).is_none());
+            let saved = explicit_only && retry_queued && panel_closed && home
+                && matches!(status, "saved" | "saved_selection_removed")
+                && revision_updated && disk_updated && memory_updated;
+            let new_held = new_native == [true; 2] && new_routed == [true; 2];
+            let old_released = old_native_released == [true; 2] && old_routes_gone == [true; 2];
             Self::record_smoke(format_args!(
                 "hotkey save collision: visible_error={visible_error} unchanged={unchanged} staged_released={staged_released} recalled={recalled} released={released} explicit_only={explicit_only} saved={saved} new_held={new_held} old_released={old_released}"
+            ));
+            Self::record_smoke(format_args!(
+                "hotkey retry receipt: foreground={foreground_before_retry} save_ready={save_button_ready} command_queued={retry_queued} panel_closed={panel_closed} home={home} status={status} prior_home_selection={home_had_selection} editor_notice={editor_notice} revision={revision_updated} disk={disk_updated} memory={memory_updated} new_native={new_native:?} new_routes={new_routed:?} old_released={old_native_released:?} old_routes_gone={old_routes_gone:?}"
             ));
             Some(visible_error && unchanged && staged_released && recalled
                 && explicit_only && saved && new_held && old_released)

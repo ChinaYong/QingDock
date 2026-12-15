@@ -3187,6 +3187,11 @@ impl Panel {
             .then_some((fields, editor.save, editor.err))
     }
 
+    pub(crate) fn hotkey_save_fixture_queued(&self) -> bool {
+        EVENTS.with(|events| events.borrow().get(&(self.hwnd() as usize))
+            .is_some_and(|queue| queue.iter().any(|event| matches!(event, Event::Command(SAVE, 0)))))
+    }
+
     pub(crate) fn stage_config_save_fixture(&self) {
         put(self.editor.texts[5], "zh-TW");
         msg(self.editor.save, BM_CLICK, 0, 0);
