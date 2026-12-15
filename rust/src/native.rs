@@ -826,8 +826,12 @@ fn clipboard_change(
         ClipChange::OriginalApp
     }
 }
+fn non_blank_selection(text: String) -> Option<String> {
+    (!text.trim().is_empty()).then_some(text)
+}
+
 // Call while holding the clipboard open to prevent interleaving restoration with another write.
-fn read_and_restore_text(prev: &[(u32, Vec<u8>)]) -> Res<String> {
+fn read_and_restore_text(prev: &[(u32, Vec<u8>)]) -> Res<Option<String>> {
     let new = read_format(13, (core::MAX_TEXT + 1) * 2, true);
     put_formats(prev)?;
     let data = new?;
@@ -838,11 +842,7 @@ fn read_and_restore_text(prev: &[(u32, Vec<u8>)]) -> Res<String> {
             .take_while(|&c| c != 0)
             .collect::<Vec<_>>(),
     );
-    if text.trim().is_empty() {
-        Err("没有找到可处理的文本。".into())
-    } else {
-        Ok(text.trim().into())
-    }
+    Ok(non_blank_selection(text))
 }
 
 enum Selection {
@@ -898,11 +898,9 @@ unsafe fn text_pattern_selection(el: &IUIAutomationElement) -> Selection {
         };
         text.push_str(&part.to_string());
     }
-    let selected = text.trim();
-    if selected.is_empty() {
-        Selection::Empty
-    } else {
-        Selection::Found(selected.into())
+    match non_blank_selection(text) {
+        Some(selected) => Selection::Found(selected),
+        None => Selection::Empty,
     }
 }
 
@@ -1232,11 +1230,13 @@ fn selection_with_lease(
             if !same_capture_focus(source, focused) {
                 return Err("前台窗口或输入位置已切换，已恢复原剪贴板。".into());
             }
-            return Ok(Some(text));
+            return Ok(text);
         }
     }
     Err("没有复制到文本。".into())
 }
+
+static STALLED_UIA: AtomicBool = AtomicBool::new(true);
 
 // This exercises real native copying only on a GitHub-hosted test desktop,
 // with a synthetic edit and synthetic clipboard data. It is not a user diagnostic.
@@ -1247,11 +1247,10 @@ pub fn smoke_busy_provider(source: HWND, edit: HWND, owner: HWND, fixture: &str)
         return (true, "skipped outside hosted fixture".into());
     }
     use windows_sys::Win32::UI::Controls::EM_SETSEL;
-    static STALLED: AtomicBool = AtomicBool::new(true);
     let value = wide("轻坞 CI 剪贴板 🦊").into_iter()
         .flat_map(u16::to_le_bytes).collect::<Vec<_>>();
     let cancel = AtomicBool::new(false);
-    let capture = |allowed| selection_with_lease(source as usize, owner as usize, allowed, None, &STALLED, &cancel);
+    let capture = |allowed| selection_with_lease(source as usize, owner as usize, allowed, None, &STALLED_UIA, &cancel);
     {
         let Ok(_c) = clip(owner) else { return (false, "fixture clipboard open failed".into()); };
         if put_formats(&[(13, value.clone())]).is_err() {
@@ -1290,16 +1289,102 @@ pub fn smoke_busy_provider(source: HWND, edit: HWND, owner: HWND, fixture: &str)
         if restored { EmptyClipboard(); }
         restored
     };
-    let lease_held = STALLED.load(Ordering::SeqCst);
+    let lease_held = STALLED_UIA.load(Ordering::SeqCst);
     // The only possible error text here is from this isolated synthetic fixture.
     let reason = copy_result.err().unwrap_or_default();
     (off && empty && password_blocked && canceled_request && canceled_before_copy && copied && restored && lease_held,
      format!("off={off} empty={empty} password={password_blocked} canceled_request={canceled_request} canceled_before_copy={canceled_before_copy} copied={copied} restored={restored} lease={lease_held} copy_error={reason}"))
 }
 
+fn read_plain_clipboard(owner: HWND) -> Option<Option<Vec<u8>>> {
+    let _c = clip(owner).ok()?;
+    let mut format = unsafe { EnumClipboardFormats(0) };
+    let mut any_format = false;
+    while format != 0 {
+        if !matches!(format, 1 | 7 | 13 | 16) {
+            return None;
+        }
+        any_format = true;
+        format = unsafe { EnumClipboardFormats(format) };
+    }
+    if any_format {
+        Some(Some(read_format(13, 1_048_576, false).ok()?))
+    } else {
+        Some(None)
+    }
+}
+
+// Failure-only smoke diagnostic. Never fetches text, searches other controls,
+// or counts as evidence that the original selection read was successful.
+pub(crate) fn smoke_edit_capabilities(source_id: usize, fixture_pid: u32, focused_id: usize) -> Res<i32> {
+    let source = source_id as HWND;
+    let focused = focused_id as HWND;
+    if source.is_null() || focused.is_null() || fixture_pid == 0
+        || pid(source) != fixture_pid || pid(focused) != fixture_pid
+        || !same_capture_focus(source, focused) || UIA_BUSY.load(Ordering::Acquire)
+    {
+        return Err("source_or_lease".into());
+    }
+    let failure = |step: &'static str| move |e: windows::core::Error| {
+        format!("{step}:{:08x}", e.code().0 as u32)
+    };
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().map_err(failure("init"))?;
+        let result = (|| -> Res<i32> {
+            let u: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+                .map_err(failure("automation"))?;
+            let el = u.GetFocusedElement().map_err(failure("focus"))?;
+            let hwnd = el.CurrentNativeWindowHandle().map_err(failure("hwnd"))?.0;
+            let role = el.CurrentControlType().map_err(failure("role"))?;
+            if (!hwnd.is_null() && hwnd != source && hwnd != focused) || role != UIA_EditControlTypeId {
+                return Err("not_fixture_edit".into());
+            }
+            let _ = focused_path(&u, source, &el).map_err(|_| "ancestry_or_password")?;
+            let pattern: IUIAutomationTextPattern = el.GetCurrentPatternAs(UIA_TextPatternId)
+                .map_err(failure("text_pattern"))?;
+            let ranges = pattern.GetSelection().map_err(failure("get_selection"))?;
+            ranges.Length().map_err(failure("range_count"))
+        })();
+        CoUninitialize();
+        result
+    }
+}
+
+// Exercises real WM_COPY fallback with UIA stalled on the isolated hosted runner.
+// Never seeds or empties the clipboard itself; selection_with_lease restores the
+// exact pre-test plain-text/empty state and refuses non-text or concurrent writers.
+pub(crate) fn smoke_stalled_fallback_capture(
+    source: HWND,
+    owner: HWND,
+) -> Option<(Res<Option<String>>, bool, bool)> {
+    if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+        || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+        || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+    {
+        return None;
+    }
+    let before = read_plain_clipboard(owner)?;
+    let seq_before = unsafe { GetClipboardSequenceNumber() };
+    let cancel = AtomicBool::new(false);
+    let result = selection_with_lease(source as usize, owner as usize, true, None, &STALLED_UIA, &cancel);
+    let seq_changed = unsafe { GetClipboardSequenceNumber() != seq_before };
+    let restored = read_plain_clipboard(owner) == Some(before) && STALLED_UIA.load(Ordering::SeqCst);
+    Some((result, seq_changed, restored))
+}
+
 #[cfg(test)]
 mod plugin_process_tests {
     use super::*;
+    #[test]
+    fn non_blank_selection_preserves_indentation_and_rejects_whitespace_only() {
+        let indented = "  if ok {\r\n    run()\r\n";
+        assert_eq!(non_blank_selection(indented.into()).as_deref(), Some(indented));
+        assert_eq!(non_blank_selection("\tline\n".into()).as_deref(), Some("\tline\n"));
+        for blank in ["", " ", "  \r\n\t ", "\u{3000}\n"] {
+            assert_eq!(non_blank_selection(blank.into()), None);
+        }
+    }
+
     #[test]
     fn clipboard_sequence_prevents_overwriting_a_newer_writer() {
         assert!(matches!(
@@ -1352,15 +1437,22 @@ mod plugin_process_tests {
             };
             let original = "原剪贴板 Unicode 🦊";
             let fixture = "划词结果 sample Ω";
+            let indented = "  if ok {\r\n    run()\r\n";
             {
                 let _locked = clip(h).expect("open isolated runner clipboard");
-                put_formats(&[(13, encode(fixture))]).unwrap();
-                assert_eq!(
-                    read_and_restore_text(&[(13, encode(original))]).unwrap(),
-                    fixture
-                );
-                let saved = read_format(13, 4096, false).unwrap();
-                assert!(saved.starts_with(&encode(original)));
+                for (raw, expected) in [
+                    (fixture, Some(fixture)),
+                    (indented, Some(indented)),
+                    ("  \r\n\t ", None),
+                ] {
+                    put_formats(&[(13, encode(raw))]).unwrap();
+                    assert_eq!(
+                        read_and_restore_text(&[(13, encode(original))]).unwrap().as_deref(),
+                        expected
+                    );
+                    let saved = read_format(13, 4096, false).unwrap();
+                    assert!(saved.starts_with(&encode(original)));
+                }
                 EmptyClipboard();
             }
             DestroyWindow(h);
