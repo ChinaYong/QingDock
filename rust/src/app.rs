@@ -1130,6 +1130,25 @@ fn show(h: HWND, v: bool) {
 fn lines(s: &str) -> String {
     s.replace("\r\n", "\n").replace('\n', "\r\n")
 }
+
+// Win32's multiline edit renders LF as CRLF. Keep the frozen selection when
+// its rendering is unchanged; never auto-send modified or truncated content.
+fn ai_submission(draft: &mut String, editor: Option<String>, first_selection: bool) -> Res<String> {
+    if let Some(current) = editor {
+        if !first_selection {
+            *draft = current;
+        } else if current != lines(draft) {
+            *draft = current;
+            return Err("选区内容已改变，请确认后再发送。".into());
+        }
+    }
+    let trimmed = draft.trim();
+    if trimmed.is_empty() {
+        return Err("请输入内容后再发送。".into());
+    }
+    Ok(if first_selection { draft.clone() } else { trimmed.to_owned() })
+}
+
 fn dialog(h: HWND, msg: &str, title: &str, flags: u32) -> i32 {
     unsafe { MessageBoxW(h, wide(msg).as_ptr(), wide(title).as_ptr(), flags) }
 }
@@ -5171,24 +5190,13 @@ impl App {
         if !self.registry.enabled(plugins::ANYWHERE) {
             return Err("请先启用 AI Anywhere 插件。".into());
         }
-        self.remember();
+        let editor = (self.view == View::Answer).then(|| get(self.edit));
         let preset = self
             .conv
             .preset
             .as_ref()
             .ok_or("先从启动器或选区选一个 AI 预设。")?;
-        let input = if preserve_whitespace {
-            if self.conv.draft.trim().is_empty() {
-                return Err("请输入内容后再发送。".into());
-            }
-            self.conv.draft.clone()
-        } else {
-            let trimmed = self.conv.draft.trim().to_string();
-            if trimmed.is_empty() {
-                return Err("请输入内容后再发送。".into());
-            }
-            trimmed
-        };
+        let input = ai_submission(&mut self.conv.draft, editor, preserve_whitespace)?;
         if self.conv.text.len() >= MAX_TRANSCRIPT_BEFORE_SEND {
             return Err(
                 "本会话过长，未发送。请保存全文，再从「会话」新建；原文和草稿仍在。".into(),
@@ -12101,6 +12109,34 @@ impl App {
         }
     }
 
+    // A dialog hosts a normal UIA tree. STATIC is a text control, not a
+    // reliable container for the focused Edit's raw ancestry.
+    unsafe fn smoke_dialog_window() -> HWND {
+        #[repr(C, align(4))]
+        struct Template {
+            header: DLGTEMPLATE,
+            menu_class_title: [u16; 3],
+        }
+        unsafe extern "system" fn dialog_proc(_: HWND, _: u32, _: WPARAM, _: LPARAM) -> isize {
+            0
+        }
+        let template = Template {
+            header: DLGTEMPLATE {
+                style: WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                dwExtendedStyle: WS_EX_TOOLWINDOW,
+                cdit: 0,
+                x: 64,
+                y: 64,
+                cx: 240,
+                cy: 85,
+            },
+            menu_class_title: [0; 3],
+        };
+        CreateDialogIndirectParamW(
+            GetModuleHandleW(null()), &template.header, null_mut(), Some(dialog_proc), 0,
+        )
+    }
+
     fn exercise_side_button_selection(&mut self) -> bool {
         const TEXT: &str = "QingDock 选中文本 🦊";
         unsafe fn fixture(text: &str) -> Option<(HWND, HWND)> {
@@ -12130,30 +12166,7 @@ impl App {
         unsafe fn focus_dialog(text: &str) -> Option<(HWND, HWND)> {
             // Use the native dialog manager's WM_ACTIVATE handling to save and
             // restore the child focus. The fixture never assigns focus on return.
-            #[repr(C, align(4))]
-            struct Template {
-                header: DLGTEMPLATE,
-                menu_class_title: [u16; 3],
-            }
-            unsafe extern "system" fn dialog_proc(_: HWND, _: u32, _: WPARAM, _: LPARAM) -> isize {
-                0
-            }
-            let template = Template {
-                header: DLGTEMPLATE {
-                    style: WS_POPUP | WS_CAPTION | WS_SYSMENU,
-                    dwExtendedStyle: WS_EX_TOOLWINDOW,
-                    cdit: 0,
-                    x: 64,
-                    y: 64,
-                    cx: 240,
-                    cy: 85,
-                },
-                menu_class_title: [0; 3],
-            };
-            let window = CreateDialogIndirectParamW(
-                GetModuleHandleW(null()), &template.header, null_mut(), Some(dialog_proc), 0,
-            );
-            fixture_edit(window, text)
+            fixture_edit(App::smoke_dialog_window(), text)
         }
         unsafe fn foreground(window: HWND, edit: HWND, all: bool) -> bool {
             ShowWindow(window, SW_SHOW);
@@ -12795,10 +12808,7 @@ impl App {
         }
         unsafe fn multiline_fixture(text: &str) -> Option<(HWND, HWND)> {
             let inst = GetModuleHandleW(null());
-            let win = CreateWindowExW(
-                WS_EX_TOOLWINDOW, wide("Static").as_ptr(), wide("QingDock multiline fixture").as_ptr(),
-                WS_OVERLAPPEDWINDOW, 120, 120, 400, 180, null_mut(), null_mut(), inst, null(),
-            );
+            let win = App::smoke_dialog_window();
             if win.is_null() { return None; }
             let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE as u32
                 | ES_AUTOVSCROLL as u32 | ES_AUTOHSCROLL as u32 | ES_WANTRETURN as u32;
@@ -12852,7 +12862,6 @@ impl App {
         };
 
         let root = std::env::temp_dir().join(format!("QingDock-SelectionWs-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
         if std::fs::create_dir(&root).is_err() { return false; }
         let old_config = std::mem::replace(&mut self.config, root.join("config.json"));
         let old_exe = std::mem::replace(&mut self.exe, root.clone());
@@ -12885,27 +12894,75 @@ impl App {
                 self.settings.clipboard_fallback = false;
                 self.dismiss();
                 self.switch(View::Home);
+                let direct = |app: &mut App, case: &str, end: u32| {
+                    let focused = focus_edit(win, edit, end != 0);
+                    let range = edit_selection(edit);
+                    let mut started = false;
+                    let settled = focused && range == (0, end) && !app.settings.clipboard_fallback
+                        && mouse::smoke_hold(app.h, win).is_ok_and(|_hold| {
+                            app.pump_mouse_fixture_until(2500, |app, msg| {
+                                if msg.hwnd == app.h && msg.message == mouse::CAPTURE
+                                    && msg.wParam == win as usize
+                                {
+                                    started = app.selection_read.as_ref().is_some_and(|r|
+                                        r.origin.window == win as usize && r.focused == edit as usize
+                                        && r.passive && !r.cancel.load(Ordering::Acquire));
+                                }
+                                started
+                            })
+                        });
+                    let bound = settled && app.pick_is_passive()
+                        && app.pick_origin.and_then(PickOrigin::target) == Some(win)
+                        && GetForegroundWindow() == win && GetFocus() == edit;
+                    let outcome = match app.selection_error.as_deref() {
+                        None if app.selection_input.is_empty() => "empty",
+                        None => "text",
+                        Some("没有可读选区。") => "unreadable",
+                        Some("上次选区读取尚未结束。") => "busy",
+                        Some(_) => "error",
+                    };
+                    App::record_smoke(format_args!(
+                        "selection direct: case={case} focused={focused} range={range:?} started={started} settled={settled} bound={bound} outcome={outcome}"
+                    ));
+                    bound && app.selection_error.is_none()
+                };
                 let seq = GetClipboardSequenceNumber();
-                let uia_cap = seeded && focus_edit(win, edit, true)
-                    && mouse::smoke_hold(self.h, win).is_ok_and(|_| self.pump_mouse_fixture(2500));
+                let uia_cap = seeded && direct(self, "code", INDENTED.encode_utf16().count() as u32);
                 let uia_no_clip = GetClipboardSequenceNumber() == seq;
                 let uia_len = self.selection_input.len();
+                if !uia_cap || self.selection_input != INDENTED {
+                    // Inspect only capabilities on the same owned control, never text.
+                    // A successful diagnostic is not a substitute for capture.
+                    let ids = (win as usize, edit as usize);
+                    let (tx, rx) = mpsc::channel();
+                    let _ = thread::Builder::new().name("smoke-uia-probe".into()).spawn(move || {
+                        let _ = tx.send(native::smoke_edit_capabilities(ids.0, ids.1));
+                    });
+                    let mut stage = None;
+                    self.pump_paste_test(900, |_| {
+                        stage = rx.try_recv().ok();
+                        stage.is_some()
+                    });
+                    Self::record_smoke(format_args!("selection direct probe: {stage:?}"));
+                }
                 let (uia_sum, uia_frz, uia_act, uia_dsp) = if uia_cap {
                     verify_dispatch(self, INDENTED)
-                } else { (false, false, false, false) };
+                } else {
+                    self.dismiss();
+                    self.switch(View::Home);
+                    (false, false, false, false)
+                };
 
                 // UIA caret (empty) and pure whitespace stay on quick menu with zero clipboard use.
                 let seq = GetClipboardSequenceNumber();
-                let uia_caret = focus_edit(win, edit, false)
-                    && mouse::smoke_hold(self.h, win).is_ok_and(|_| self.pump_mouse_fixture(2500))
+                let uia_caret = direct(self, "caret", 0)
                     && is_empty_panel(self) && GetClipboardSequenceNumber() == seq;
                 self.dismiss();
                 self.switch(View::Home);
 
                 set(edit, BLANK);
                 let seq = GetClipboardSequenceNumber();
-                let uia_blank = get(edit) == BLANK && focus_edit(win, edit, true)
-                    && mouse::smoke_hold(self.h, win).is_ok_and(|_| self.pump_mouse_fixture(2500))
+                let uia_blank = get(edit) == BLANK && direct(self, "blank", BLANK.encode_utf16().count() as u32)
                     && is_empty_panel(self) && GetClipboardSequenceNumber() == seq;
                 self.dismiss();
                 self.switch(View::Home);
@@ -12947,8 +13004,11 @@ impl App {
                         cap_exact && cap_seq && cap_restored && fb_sum && fb_frz && fb_act && fb_dsp
                             && blank_ok && blank_seq && blank_restored
                     } else {
-                        Self::record_smoke(format_args!("selection whitespace fallback: skipped (non-hosted or non-text clipboard)"));
-                        true
+                        let hosted = std::env::var_os("QINGDOCK_CI_CAPTURE").is_some()
+                            && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+                            && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted");
+                        Self::record_smoke(format_args!("selection whitespace fallback: skipped hosted={hosted}"));
+                        !hosted
                     }
                 } else { false };
 
@@ -15436,6 +15496,23 @@ pub fn run(test: bool, tray_start: bool) -> bool {
 #[cfg(test)]
 mod tray_callback_tests {
     use super::*;
+
+    #[test]
+    fn first_selection_keeps_exact_lines_without_overwriting_an_edit() {
+        for original in ["  if ok {\n    run()\n", "  if ok {\r\n    run()\r\n"] {
+            for editor in [None, Some(lines(original))] {
+                let mut draft = original.to_owned();
+                assert_eq!(ai_submission(&mut draft, editor, true).unwrap(), original);
+                assert_eq!(draft, original);
+            }
+        }
+        let mut draft = "  selected\n".to_owned();
+        let edit = "   my own edit\r\n".to_owned();
+        assert!(ai_submission(&mut draft, Some(edit.clone()), true).is_err());
+        assert_eq!(draft, edit);
+        assert_eq!(ai_submission(&mut draft, Some("  typed\r\n".into()), false).unwrap(), "typed");
+        assert!(ai_submission(&mut draft, Some(" \t ".into()), false).is_err());
+    }
 
     const WATCHDOG_MSG: u32 = TRAY_WAKE_MSG + 1;
 
