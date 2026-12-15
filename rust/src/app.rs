@@ -9746,15 +9746,16 @@ impl App {
         let count = |app: &mut Self| unsafe {
             // Compare the same hidden phase only, after flushing batched GDI
             // work. Neither a working set nor allocator reserve is a handle count.
+            let hidden_home_before = app.view == View::Home && IsWindowVisible(app.h) == 0;
             app.pump_paste_test(0, |_| true);
             let flushed = GdiFlush() != 0;
-            let hidden = IsWindowVisible(app.h) == 0;
+            let hidden_home_after = app.view == View::Home && IsWindowVisible(app.h) == 0;
             let process = GetCurrentProcess();
             let gdi = GetGuiResources(process, GR_GDIOBJECTS);
             let user = GetGuiResources(process, GR_USEROBJECTS);
-            if !flushed || !hidden || gdi == 0 || user == 0 {
+            if !flushed || !hidden_home_before || !hidden_home_after || gdi == 0 || user == 0 {
                 Self::record_smoke(format_args!(
-                    "window resource count unavailable: flushed={flushed} hidden={hidden} user={user} gdi={gdi}"
+                    "window resource count unavailable: flushed={flushed} hidden_home_before={hidden_home_before} hidden_home_after={hidden_home_after} user={user} gdi={gdi}"
                 ));
                 return None;
             }
@@ -9800,6 +9801,9 @@ impl App {
             let panel_hidden = IsWindowVisible(app.h) == 0 && app.pick_origin.is_none()
                 && GetForegroundWindow() == source && GetFocus() == edit;
             app.switch(View::Home);
+            // Restoring the saved launcher placement can show the window.
+            // Park Home after the panel's own retirement was verified above.
+            app.dismiss();
             let passed = launcher && launcher_hidden && panel && focus_kept && retired
                 && timer_off && watch_off && panel_hidden;
             if !passed {
