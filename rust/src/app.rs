@@ -4014,16 +4014,58 @@ impl App {
     }
     fn update_home_title_marks(&self, query: &str) {
         let titles = self.items.iter().map(|(label, action)| {
-            let title = match action {
-                Action::Registered(hit) => hit.title.as_str(),
+            let (title, pinned, compact) = match action {
+                Action::Registered(hit) => {
+                    let trusted = (hit.plugin.is_empty()
+                        || matches!(hit.plugin.as_str(), plugins::ANYWHERE | plugins::SHORTCUTS))
+                        && !matches!(hit.run, Run::External { .. } | Run::ExternalWindow { .. });
+                    (hit.title.as_str(), self.pins.pinned(hit.surface, &hit.id), trusted)
+                }
                 Action::App(path) if self.app_history.launcher.contains(path) =>
-                    label.strip_prefix("★  ").unwrap_or(label),
-                Action::App(_) => label,
-                _ => "",
+                    (label.strip_prefix("★  ").unwrap_or(label), true, false),
+                Action::App(_) => (label.as_str(), false, false),
+                _ => ("", false, false),
             };
-            (label.as_str(), title)
-        });
-        self.results.update_title_marks(titles, query);
+            (label.as_str(), title, pinned, compact)
+        }).collect::<Vec<_>>();
+        if titles.iter().all(|(_, _, _, compact)| !compact) {
+            self.results.update_title_marks(titles.into_iter().map(|(label, title, _, _)| (label, title, None)), query);
+            return;
+        }
+
+        // A short title can also collide with a different row's retained full
+        // label, not just its underlying name. Normalize visual spacing and case
+        // for this conservative decision only; leave every actual label intact.
+        let key = |value: &str| {
+            let mut normalized = String::new();
+            for word in value.split_whitespace() {
+                if !normalized.is_empty() { normalized.push(' '); }
+                normalized.extend(word.chars().flat_map(char::to_lowercase));
+            }
+            normalized
+        };
+        let mut owners = std::collections::HashMap::<String, Option<usize>>::new();
+        for (row, &(label, title, pinned, _)) in titles.iter().enumerate() {
+            let unpinned = if pinned { label.strip_prefix("★  ") } else { None };
+            for value in [Some(title), (label != title).then_some(label), unpinned].into_iter().flatten() {
+                let name = key(value);
+                if !name.is_empty() {
+                    // Canonical, full and unpinned labels of the same row count once.
+                    owners.entry(name).and_modify(|owner| {
+                        if *owner != Some(row) { *owner = None; }
+                    }).or_insert(Some(row));
+                }
+            }
+        }
+        self.results.update_title_marks(titles.into_iter().enumerate().map(|(row, (label, title, pinned, compact))| {
+            let unique = |name: &str| !owners.get(name).is_some_and(|owner| *owner != Some(row));
+            let compact = compact.then(|| {
+                let name = key(title);
+                (!name.is_empty() && unique(&name) && (!pinned || unique(&format!("★ {name}"))))
+                    .then_some(pinned)
+            }).flatten();
+            (label, title, compact)
+        }), query);
     }
 
     fn object_label(input: &HostInput) -> String {
@@ -11657,7 +11699,10 @@ exit $Code
             }
             let inline_layout = self.exercise_inline_home_layout(&root, &code_path)?;
             let double_pinyin = self.exercise_live_double_pinyin(&root)?;
-            Some(hit_paint && inline_layout && double_pinyin && self.result_reflow_opens.as_ref()?.is_empty())
+            resize(self, 980 * dpi / 96);
+            let compact_titles = self.exercise_grouped_action_titles(&root)?;
+            Some(hit_paint && inline_layout && double_pinyin && compact_titles
+                && self.result_reflow_opens.as_ref()?.is_empty())
         })();
         if let Some(icons) = previous_icons {
             self.icons = icons;
@@ -11684,6 +11729,118 @@ exit $Code
         resize(self, window.right - window.left);
         let _ = std::fs::remove_dir_all(root);
         observed.unwrap_or(false)
+    }
+
+    fn exercise_grouped_action_titles(&mut self, root: &Path) -> Option<bool> {
+        // Caller already owns an isolated hosted Home fixture and restores its
+        // registry, history, pins, settings and bounds after these checks.
+        use windows_sys::Win32::UI::Controls::{LVITEMW, LVM_GETITEMTEXTW, LV_VIEW_TILE};
+
+        const PIN: &str = "qingdock.anywhere/ctwrite";
+        const OTHER: &str = "qingdock.anywhere/ctdigest";
+        const DUPLICATE: &str = "qingdock.anywhere/ctdup";
+        const APP_DUPLICATE: &str = "qingdock.anywhere/ctapp";
+        const EXTERNAL: &str = "fixture.compact/report";
+        const FULL_LABEL_DUPLICATE: &str = "qingdock.anywhere/ctfull";
+        const FULL_LABEL_EXTERNAL: &str = "fixture.compact/sort";
+        let preset = |keyword: &str, name: &str| core::Preset {
+            history_id: None, keyword: keyword.into(), name: name.into(), system_prompt: String::new(),
+            provider: None, web_url: None, quick_reply: false,
+        };
+        self.settings.presets = vec![
+            preset("ctwrite", "润色"), preset("ctdigest", "提要"),
+            preset("ctdup", "资源"), preset("ctapp", "找资源"),
+            preset("ctfull", "云 · 整理资源"),
+        ];
+        let package = root.join("plugins/compact-owned");
+        std::fs::create_dir_all(&package).ok()?;
+        std::fs::write(package.join("plugin.json"), r#"{"ApiVersion":1,"Id":"fixture.compact","Name":"云","Version":"1",
+            "Actions":[{"Id":"report","Title":"资源","Surfaces":["Launcher"],"Match":[{"Kind":"AnyText"}],
+                        "Run":{"Kind":"Process","Path":"not-installed.exe"}},
+                       {"Id":"sort","Title":"整理资源","Surfaces":["Launcher"],"Match":[{"Kind":"AnyText"}],
+                        "Run":{"Kind":"Process","Path":"not-installed.exe"}}]}"#).ok()?;
+        std::fs::write(root.join("plugins-enabled.json"), r#"{"fixture.compact":true}"#).ok()?;
+        self.registry = Registry::load(&self.settings, root, root);
+        self.pins = Pins::default();
+        self.pins.toggle(Surface::Launcher, PIN);
+        self.apps = vec![IndexedApp {
+            label: "找资源".into(), path: root.join("owned-title-only.lnk"), search: SearchKey::new("找资源"),
+        }];
+        self.settings.result_layout = ResultLayout::Grouped;
+        set(self.search, "资源");
+        self.render();
+        self.focus();
+
+        let row = |app: &App, key: &str| app.items.iter().position(|(_, action)|
+            matches!(action, Action::Registered(hit) if hit.id == key));
+        let name_kept = |app: &App, index: usize, expected: &str| {
+            let mut native = [0u16; 256];
+            let text = LVITEMW {
+                pszText: native.as_mut_ptr(), cchTextMax: native.len() as i32,
+                ..unsafe { std::mem::zeroed() }
+            };
+            let length = send(app.results.hwnd(), LVM_GETITEMTEXTW, index, &text as *const _ as isize);
+            let mut tip = [0u16; 256];
+            let mut notice = NMLVGETINFOTIPW {
+                hdr: NMHDR { hwndFrom: app.results.hwnd(), idFrom: RESULTS as usize, code: LVN_GETINFOTIPW },
+                pszText: tip.as_mut_ptr(), cchTextMax: tip.len() as i32, iItem: index as i32,
+                ..unsafe { std::mem::zeroed() }
+            };
+            send(app.h, WM_NOTIFY, RESULTS as usize, &mut notice as *mut _ as isize);
+            let expected = expected.encode_utf16().collect::<Vec<_>>();
+            length == expected.len() as isize && native[..expected.len()] == expected[..]
+                && tip.iter().copied().take_while(|unit| *unit != 0).eq(expected)
+        };
+        let system = row(self, plugins::SYSTEM_RESOURCE)?;
+        self.select_row(system);
+        self.refresh_inline_preview();
+        send(self.search, EM_SETSEL, 1, 2);
+        let query = get_units(self.search);
+        let next = self.next;
+        let history = self.app_history.json().ok()?;
+        let snapshot = self.items.clone();
+        let mut all = self.registry.errors.is_empty();
+        for theme in [launcher_theme::ThemeChoice::Light, launcher_theme::ThemeChoice::Dark] {
+            self.settings.ui_theme = theme;
+            self.refresh_theme();
+            let system_title = self.results.smoke_painted_caption(system, "系统资源速览") == (true, 1);
+            let pinned = row(self, PIN).is_some_and(|i| self.results.smoke_painted_caption(i, "★  润色") == (true, 0));
+            let distinct = row(self, OTHER).is_some_and(|i| self.results.smoke_painted_caption(i, "提要") == (true, 0));
+            let kept = [PIN, OTHER, DUPLICATE, APP_DUPLICATE, EXTERNAL,
+                FULL_LABEL_DUPLICATE, FULL_LABEL_EXTERNAL, plugins::SYSTEM_RESOURCE].into_iter().all(|key| {
+                row(self, key).is_some_and(|i| name_kept(self, i, &snapshot[i].0))
+            });
+            let full_fallback = [DUPLICATE, APP_DUPLICATE, EXTERNAL].into_iter().all(|key| {
+                row(self, key).is_some_and(|i| self.results.smoke_compact_caption_used(i) == Some(false))
+            });
+            // The preset's canonical name differs from the external name,
+            // but would visually match the external full label after compaction.
+            let full_label_collision = row(self, FULL_LABEL_DUPLICATE).zip(row(self, FULL_LABEL_EXTERNAL))
+                .is_some_and(|(a, b)| {
+                    matches!(&snapshot[a].1, Action::Registered(hit) if hit.title == "云 · 整理资源")
+                        && matches!(&snapshot[b].1, Action::Registered(hit) if hit.title == "整理资源")
+                        && snapshot[b].0 == "云  ·  整理资源"
+                        && self.results.smoke_compact_caption_used(a) == Some(false)
+                        && self.results.smoke_compact_caption_used(b) == Some(false)
+                });
+            let stable = unsafe { GetFocus() == self.search } && self.selected_row() == system as isize
+                && self.results.native_view() == LV_VIEW_TILE as isize && self.search_selection() == (1, 2)
+                && get_units(self.search) == query && self.items.len() == snapshot.len()
+                && self.items.iter().zip(&snapshot).all(|(a, b)| a.0 == b.0 && a.1.same_launcher_bookmark(&b.1));
+            Self::record_smoke(format_args!(
+                "grouped action captions: theme={theme:?} system_mark={system_title} pinned={pinned} distinct={distinct} native_and_tip={kept} collision_and_external_fallback={full_fallback} full_label_collision={full_label_collision} stable={stable}"
+            ));
+            all &= system_title && pinned && distinct && kept && full_fallback && full_label_collision && stable;
+        }
+        self.settings.result_layout = ResultLayout::List;
+        self.layout();
+        let list_full = self.results.smoke_painted_caption(system, &snapshot[system].0) == (true, 1)
+            && name_kept(self, system, &snapshot[system].0) && self.selected_row() == system as isize
+            && self.search_selection() == (1, 2) && unsafe { GetFocus() == self.search };
+        let quiet = self.next == next && self.busy.is_none() && self.app_history.json().ok().as_ref() == Some(&history)
+            && self.result_reflow_opens.as_ref().is_some_and(Vec::is_empty);
+        Self::record_smoke(format_args!("grouped action captions: list_full={list_full} no_execution={quiet}"));
+        Some(all && list_full && quiet)
     }
 
     fn exercise_inline_home_layout(&mut self, root: &Path, icon_path: &Path) -> Option<bool> {

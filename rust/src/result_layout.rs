@@ -154,12 +154,27 @@ mod native {
         marks: Vec<(i32, i32)>,
     }
 
+    struct TitleProjections {
+        full: Option<MarkedTitle>,
+        compact: Option<MarkedTitle>,
+    }
+
+    impl TitleProjections {
+        fn same_as(&self, other: &Self) -> bool {
+            fn same(a: &Option<MarkedTitle>, b: &Option<MarkedTitle>) -> bool {
+                a.as_ref().map(|m| (&m.text, &m.spans)) == b.as_ref().map(|m| (&m.text, &m.spans))
+            }
+            same(&self.full, &other.full) && same(&self.compact, &other.compact)
+        }
+    }
+
     #[derive(Clone, Copy)]
     struct TitlePaintProbe {
         owner: HWND,
         row: Option<usize>,
         spans: usize,
         full_title: bool,
+        used_compact: Option<bool>,
         icon_color: Option<u32>,
         icon: bool,
         // ImageList_Draw success, DC clip membership, and observed COLORREF.
@@ -167,15 +182,21 @@ mod native {
     }
 
     thread_local! {
-        static TITLE_MARKS: RefCell<Option<(HWND, Vec<Option<MarkedTitle>>)>> = const { RefCell::new(None) };
+        static TITLE_MARKS: RefCell<Option<(HWND, Vec<TitleProjections>)>> = const { RefCell::new(None) };
         static MARK_SMOKE: Cell<Option<TitlePaintProbe>> = const { Cell::new(None) };
+        static CAPTION_SMOKE: RefCell<Option<(Vec<u16>, bool)>> = const { RefCell::new(None) };
     }
 
     impl MarkedTitle {
-        fn new(label: &str, title: &str, query: &str) -> Option<Self> {
+        fn new(label: &str, title: &str, query: &str, compact: bool) -> Option<Self> {
             let prefix = label.strip_suffix(title)?;
+            if !title_markable(label) { return None; }
             let mut spans = title_hits(title, query);
-            if spans.is_empty() || spans.len() > 12 || !title_markable(label) { return None; }
+            if spans.len() > 12 {
+                if !compact { return None; }
+                spans.clear();
+            }
+            if spans.is_empty() && !compact { return None; }
             let offset = prefix.encode_utf16().count();
             for span in &mut spans {
                 span.start += offset;
@@ -221,7 +242,7 @@ mod native {
         }
 
         unsafe fn draw(&self, hwnd: HWND, row: usize, dc: HDC, rect: RECT, dpi: u32, font: usize,
-                       centered: bool, accent: u32) -> bool {
+                       centered: bool, accent: Option<u32>, compact: bool) -> bool {
             let width = rect.right - rect.left;
             let key = (width, font, dpi);
             let mut cache = self.line.borrow_mut();
@@ -240,21 +261,31 @@ mod native {
             let probe = MARK_SMOKE.with(Cell::get)
                 .filter(|probe| probe.owner == hwnd && probe.row.is_none_or(|target| target == row));
             let mut count = 0;
-            for &(from, to) in &line.marks {
-                let mark = RECT { left: left + from, right: (left + to).min(rect.right),
-                                  top: y - 1, bottom: y + 1 };
-                if y > rect.top && mark.left < mark.right {
-                    launcher_theme::fill(dc, &mark, accent);
-                    if probe.is_some() && GetPixel(dc, mark.left + (mark.right - mark.left) / 2, y) == accent {
-                        count += 1;
+            if let Some(accent) = accent {
+                for &(from, to) in &line.marks {
+                    let mark = RECT { left: left + from, right: (left + to).min(rect.right),
+                                      top: y - 1, bottom: y + 1 };
+                    if y > rect.top && mark.left < mark.right {
+                        launcher_theme::fill(dc, &mark, accent);
+                        if probe.is_some() && GetPixel(dc, mark.left + (mark.right - mark.left) / 2, y) == accent {
+                            count += 1;
+                        }
                     }
                 }
             }
             if let Some(mut probe) = probe {
+                let full = text_drawn && line.text == self.text && line.height <= rect.bottom - rect.top;
                 probe.spans = probe.spans.max(count);
-                probe.full_title |= text_drawn && line.text == self.text
-                    && line.height <= rect.bottom - rect.top;
+                probe.full_title |= full;
+                if text_drawn { probe.used_compact = Some(compact); }
                 MARK_SMOKE.with(|state| state.set(Some(probe)));
+                if full {
+                    CAPTION_SMOKE.with(|state| {
+                        if let Some((expected, seen)) = state.borrow_mut().as_mut() {
+                            *seen |= expected.as_slice() == line.text.as_slice();
+                        }
+                    });
+                }
             }
             true
         }
@@ -447,12 +478,24 @@ mod native {
         }
 
         pub fn update_title_marks<'a>(
-            &self, titles: impl IntoIterator<Item = (&'a str, &'a str)>, query: &str,
+            &self, titles: impl IntoIterator<Item = (&'a str, &'a str, Option<bool>)>, query: &str,
         ) {
-            let mut next = Vec::new();
-            if !query.trim().is_empty() {
-                next.extend(titles.into_iter().map(|(label, title)| MarkedTitle::new(label, title, query)));
-                if next.len() != self.count || next.iter().all(Option::is_none) { next.clear(); }
+            let has_query = !query.trim().is_empty();
+            let mut next: Vec<_> = titles.into_iter().map(|(label, title, compact)| {
+                let full = has_query.then(|| MarkedTitle::new(label, title, query, false)).flatten();
+                // Broad matches may have no marks; the compact caption still
+                // keeps the actual action name ahead of any ellipsis.
+                let compact = compact.and_then(|pinned| {
+                    if pinned {
+                        MarkedTitle::new(&format!("★  {title}"), title, query, true)
+                    } else {
+                        MarkedTitle::new(title, title, query, true)
+                    }
+                });
+                TitleProjections { full, compact }
+            }).collect();
+            if next.len() != self.count || next.iter().all(|p| p.full.is_none() && p.compact.is_none()) {
+                next.clear();
             }
             let changed = TITLE_MARKS.with(|state| {
                 let mut state = state.borrow_mut();
@@ -465,8 +508,7 @@ mod native {
                 }
                 if state.as_ref().is_some_and(|(owner, old)| *owner == self.h
                     && old.len() == next.len()
-                    && old.iter().zip(&next).all(|(x, y)| x.as_ref().map(|m| (&m.text, &m.spans))
-                        == y.as_ref().map(|m| (&m.text, &m.spans))))
+                    && old.iter().zip(&next).all(|(x, y)| x.same_as(y)))
                 {
                     return false;
                 }
@@ -486,7 +528,8 @@ mod native {
 
         fn smoke_title_probe(&self, row: Option<usize>, icon_color: Option<u32>) -> Option<TitlePaintProbe> {
             MARK_SMOKE.with(|probe| probe.set(Some(TitlePaintProbe {
-                owner: self.h, row, spans: 0, full_title: false, icon_color, icon: false, icon_sample: None,
+                owner: self.h, row, spans: 0, full_title: false, used_compact: None,
+                icon_color, icon: false, icon_sample: None,
             })));
             // Inspect the live native paint DC, independently of screen presentation.
             unsafe { RedrawWindow(self.h, null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW); }
@@ -497,6 +540,17 @@ mod native {
             self.smoke_title_probe(row, icon_color).map_or((0, false, false), |sample| {
                 (sample.spans, sample.full_title, sample.icon)
             })
+        }
+
+        pub fn smoke_painted_caption(&self, row: usize, expected: &str) -> (bool, usize) {
+            CAPTION_SMOKE.with(|state| *state.borrow_mut() = Some((expected.encode_utf16().collect(), false)));
+            let spans = self.smoke_title_probe(Some(row), None).map_or(0, |probe| probe.spans);
+            let seen = CAPTION_SMOKE.with(|state| state.borrow_mut().take().is_some_and(|(_, seen)| seen));
+            (seen, spans)
+        }
+
+        pub fn smoke_compact_caption_used(&self, row: usize) -> Option<bool> {
+            self.smoke_title_probe(Some(row), None).and_then(|probe| probe.used_compact)
         }
 
         pub fn smoke_icon_diagnostics(&self, row: usize, color: u32, cached: Option<HICON>) -> (bool, String) {
@@ -947,11 +1001,13 @@ mod native {
                 let view = send(hwnd, LVM_GETVIEW, 0, 0);
                 let drawn = TITLE_MARKS.with(|state| {
                     let state = state.borrow();
-                    let marks = state.as_ref().filter(|(owner, _)| *owner == hwnd)
-                        .and_then(|(_, titles)| titles.get(row)).and_then(Option::as_ref);
+                    let titles = state.as_ref().filter(|(owner, _)| *owner == hwnd)
+                        .and_then(|(_, titles)| titles.get(row));
+                    let marks = titles.and_then(|title| title.full.as_ref());
                     if view == LV_VIEW_TILE as isize {
                         item_bounds(hwnd, row).is_some_and(|rect| {
-                            draw_grouped_item(hwnd, row, item.hdc, rect, palette, marks)
+                            let compact = titles.and_then(|title| title.compact.as_ref());
+                            draw_grouped_item(hwnd, row, item.hdc, rect, palette, marks, compact)
                         })
                     } else if view == LV_VIEW_DETAILS as isize {
                         palette.zip(marks).is_some_and(|(p, marks)| {
@@ -1046,7 +1102,7 @@ mod native {
         if font != 0 { SelectObject(dc, font as _); }
         SetBkMode(dc, TRANSPARENT as i32);
         SetTextColor(dc, p.text);
-        let drawn = marks.draw(hwnd, row, dc, label, dpi, font as usize, false, p.accent);
+        let drawn = marks.draw(hwnd, row, dc, label, dpi, font as usize, false, Some(p.accent), false);
         if drawn && selected {
             let mid = (rect.top + rect.bottom) / 2;
             launcher_theme::fill(dc, &RECT {
@@ -1072,6 +1128,7 @@ mod native {
         rect: RECT,
         palette: Option<launcher_theme::Palette>,
         marks: Option<&MarkedTitle>,
+        compact: Option<&MarkedTitle>,
     ) -> bool {
         let dpi = GetDpiForWindow(hwnd);
         let px = |n| result_px(n, dpi);
@@ -1132,9 +1189,11 @@ mod native {
             top: icon_top + icon_height + px(5),
             bottom: card.bottom - px(4),
         };
+        let caption = compact.map(|title| (title, palette.map(|p| p.accent)))
+            .or_else(|| palette.zip(marks).map(|(p, title)| (title, Some(p.accent))));
         if text.right > text.left && text.bottom > text.top
-            && !palette.zip(marks).is_some_and(|(p, marks)| {
-                marks.draw(hwnd, row, dc, text, dpi, font as usize, true, p.accent)
+            && !caption.is_some_and(|(title, accent)| {
+                title.draw(hwnd, row, dc, text, dpi, font as usize, true, accent, compact.is_some())
             })
         {
             let mut label = [0u16; 1024];
