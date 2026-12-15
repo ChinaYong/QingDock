@@ -12004,10 +12004,14 @@ impl App {
     }
 
     fn pump_mouse_fixture(&mut self, timeout_ms: u32) -> bool {
-        self.pump_mouse_fixture_until(timeout_ms, |_, _| true)
+        self.pump_mouse_fixture_until(timeout_ms, |_, _, _| true)
     }
 
-    fn pump_mouse_fixture_until(&mut self, timeout_ms: u32, mut ready: impl FnMut(&Self, &MSG) -> bool) -> bool {
+    fn pump_mouse_fixture_until(
+        &mut self,
+        timeout_ms: u32,
+        mut ready: impl FnMut(&Self, &MSG, std::time::Instant) -> bool,
+    ) -> bool {
         const DEADLINE: usize = 902;
         unsafe {
             let timer = SetTimer(self.h, DEADLINE, timeout_ms, None);
@@ -12022,8 +12026,9 @@ impl App {
                     break false;
                 }
                 // No manually calling capture_done and no hotkey to unblock it.
+                let dispatched_at = std::time::Instant::now();
                 self.dispatch_native_message(&message);
-                if ready(self, &message) && self.view == View::Pick && self.selection_read.is_none()
+                if ready(self, &message, dispatched_at) && self.view == View::Pick && self.selection_read.is_none()
                     && self.pick_retry_focus.is_none() && IsWindowVisible(self.h) != 0
                 {
                     break true;
@@ -12305,7 +12310,7 @@ impl App {
                             passive: bool| {
                     let mut gesture = false;
                     let mut read_started = false;
-                    let completed = app.pump_mouse_fixture_until(2500, |app, msg| {
+                    let completed = app.pump_mouse_fixture_until(2500, |app, msg, _| {
                         if msg.hwnd == app.h && msg.message == trigger.0 && msg.wParam == trigger.1
                             && trigger.2.is_none_or(|packed| msg.lParam == packed)
                         {
@@ -12545,7 +12550,7 @@ impl App {
                     let mut capture_message = false;
                     let mut read_started = false;
                     let completed = hold.is_some_and(|_hold| {
-                        self.pump_mouse_fixture_until(2500, |app, message| {
+                        self.pump_mouse_fixture_until(2500, |app, message, _| {
                             if message.hwnd == app.h && message.message == mouse::CAPTURE
                                 && message.wParam == a as usize
                             {
@@ -12799,6 +12804,7 @@ impl App {
     }
 
     fn exercise_selection_whitespace(&mut self) -> bool {
+        use std::time::Instant;
         use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
         const INDENTED: &str = "  if ok {\r\n    run()\r\n";
         const BLANK: &str = "  \r\n\t ";
@@ -12944,7 +12950,9 @@ impl App {
                 };
                 let direct = |app: &mut App, case: &str, command: usize, range: (usize, usize)| {
                     let grant = ready && owned_source() && AllowSetForegroundWindow(fixture_pid) != 0;
+                    let requested_at = Instant::now();
                     let (submitted, acknowledged, stage) = request(app, command);
+                    let ack_ms = requested_at.elapsed().as_millis();
                     let selected = acknowledged && stage == 1;
                     let launcher = app.h;
                     let sample_focus = || {
@@ -12984,16 +12992,26 @@ impl App {
                     });
                     let (foreground_before, focus_before, _) = sample_focus();
                     let mut started = false;
+                    let mut capture_at = None;
+                    let mut receipt = None;
                     let settled = focused && !app.settings.clipboard_fallback
                         && mouse::smoke_hold(app.h, source).is_ok_and(|_hold| {
-                            app.pump_mouse_fixture_until(2500, |app, msg| {
+                            app.pump_mouse_fixture_until(2500, |app, msg, dispatched_at| {
                                 if msg.hwnd == app.h && msg.message == mouse::CAPTURE
                                     && msg.wParam == source as usize
                                 {
+                                    capture_at = Some(dispatched_at);
                                     started = app.selection_read.as_ref().is_some_and(|r|
                                         r.origin.window == source as usize && r.origin.process == fixture_pid
                                         && r.focused == expected_focus
                                         && r.passive && !r.cancel.load(Ordering::Acquire));
+                                }
+                                if started && receipt.is_none() && msg.hwnd == app.h
+                                    && msg.message == WORK_MSG && app.selection_read.is_none()
+                                {
+                                    // The exact pending read has been consumed by the real
+                                    // worker dispatch, even if no panel can be shown.
+                                    receipt = Some((dispatched_at, Instant::now(), native::smoke_selection_lease_busy()));
                                 }
                                 started
                             })
@@ -13010,31 +13028,48 @@ impl App {
                         Some("上次选区读取尚未结束。") => "busy",
                         Some(_) => "error",
                     };
+                    let receipt_dispatch_ms = capture_at.zip(receipt)
+                        .map(|(capture, (arrival, _, _))| arrival.duration_since(capture).as_millis());
+                    let receipt_handled_ms = capture_at.zip(receipt)
+                        .map(|(capture, (_, handled, _))| handled.duration_since(capture).as_millis());
+                    let lease_after_receipt = receipt.map(|(_, _, busy)| busy);
+                    let dispatch_seen = capture_at.is_some();
                     App::record_smoke(format_args!(
-                        "selection direct: case={case} focused={focused} range={range:?} started={started} settled={settled} bound={bound} outcome={outcome} provider=wpf selected={selected} stage={stage} submitted={submitted} ack={acknowledged} grant={grant} handoff={handoff} foreground_before={foreground_before} native_focus_before={focus_before} foreground_after={foreground_after} native_focus_after={focus_after}"
+                        "selection direct: case={case} focused={focused} range={range:?} started={started} settled={settled} bound={bound} outcome={outcome} provider=wpf selected={selected} stage={stage} submitted={submitted} ack={acknowledged} grant={grant} handoff={handoff} foreground_before={foreground_before} native_focus_before={focus_before} foreground_after={foreground_after} native_focus_after={focus_after} ack_ms={ack_ms} dispatch_seen={dispatch_seen} receipt_dispatch_ms={receipt_dispatch_ms:?} receipt_handled_ms={receipt_handled_ms:?} lease_after_receipt={lease_after_receipt:?}"
                     ));
-                    (bound && app.selection_error.is_none(), expected_focus)
+                    (bound && app.selection_error.is_none(), expected_focus, receipt.map(|(_, handled, _)| handled))
                 };
                 let code_len = INDENTED.encode_utf16().count();
                 let blank_len = BLANK.encode_utf16().count();
                 let seq = GetClipboardSequenceNumber();
-                let (uia_cap, code_focus) = direct(self, "code", 1, (0, code_len));
+                let (uia_cap, code_focus, code_receipt_at) = direct(self, "code", 1, (0, code_len));
                 let uia_no_clip = GetClipboardSequenceNumber() == seq;
                 let uia_len = if uia_cap { self.selection_input.len() } else { 0 };
                 if code_focus != 0 && (!uia_cap || self.selection_input != INDENTED) {
                     // Inspect only capabilities on the same owned control, never text.
                     // A successful diagnostic is not a substitute for capture.
                     let source_id = source as usize;
+                    let probe_at = Instant::now();
+                    let after_receipt_ms = code_receipt_at.map(|at| at.elapsed().as_millis());
                     let (tx, rx) = mpsc::channel();
-                    let _ = thread::Builder::new().name("smoke-uia-probe".into()).spawn(move || {
+                    let spawned = thread::Builder::new().name("smoke-uia-probe".into()).spawn(move || {
                         let _ = tx.send(native::smoke_edit_capabilities(source_id, fixture_pid, code_focus));
+                    }).is_ok();
+                    let mut result = None;
+                    let mut disconnected = false;
+                    let received = spawned && self.pump_paste_test(900, |_| match rx.try_recv() {
+                        Ok(value) => { result = Some(value); true }
+                        Err(mpsc::TryRecvError::Disconnected) => { disconnected = true; true }
+                        Err(mpsc::TryRecvError::Empty) => false,
                     });
-                    let mut stage = None;
-                    self.pump_paste_test(900, |_| {
-                        stage = rx.try_recv().ok();
-                        stage.is_some()
-                    });
-                    Self::record_smoke(format_args!("selection direct probe: {stage:?}"));
+                    let probe = if !spawned { "spawn_failed" }
+                        else if !received { "timeout" }
+                        else if disconnected { "disconnected" }
+                        else { "completed" };
+                    let probe_ms = probe_at.elapsed().as_millis();
+                    Self::record_smoke(format_args!(
+                        "selection direct probe: probe={probe} elapsed_ms={probe_ms} after_receipt_ms={after_receipt_ms:?} result={result:?}"
+                    ));
                 }
                 let (uia_sum, uia_frz, uia_act, uia_dsp) = if uia_cap {
                     verify_dispatch(self, INDENTED)
