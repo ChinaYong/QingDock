@@ -12802,7 +12802,9 @@ impl App {
         use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
         const INDENTED: &str = "  if ok {\r\n    run()\r\n";
         const BLANK: &str = "  \r\n\t ";
-        const FIXTURE_SELECTION: u32 = WM_APP + 0x539;
+        let ready_key = wide("QingDockCI.SelectionReady");
+        let request_key = wide("QingDockCI.SelectionRequest");
+        let reply_key = wide("QingDockCI.SelectionReply");
         if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
             || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
             || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
@@ -12917,25 +12919,33 @@ impl App {
                 self.settings.clipboard_fallback = false;
                 self.switch(View::Home);
                 self.reveal();
-                AllowSetForegroundWindow(fixture_pid);
-                self.dismiss();
-                let direct = |app: &mut App, case: &str, command: usize, range: (usize, usize)| {
+                let foreground_before = GetForegroundWindow() == self.h;
+                let grant_before = AllowSetForegroundWindow(fixture_pid) != 0;
+                // The companion sets Ready on its own DispatcherTimer tick, not
+                // merely on creating the HWND. Never send a command to a dead UI.
+                let ready = self.pump_paste_test(800, |_| {
+                    owned_source() && GetPropW(source, ready_key.as_ptr()) as usize == 1
+                });
+                Self::record_smoke(format_args!(
+                    "selection fixture: transport=properties ready={ready} foreground_before={foreground_before} grant_before={grant_before}"
+                ));
+                let request = |app: &mut App, command: usize| {
+                    let submitted = ready && owned_source()
+                        && SetPropW(source, request_key.as_ptr(), command as *mut std::ffi::c_void) != 0;
                     let mut stage = 0;
-                    if owned_source() { AllowSetForegroundWindow(fixture_pid); }
-                    // Let both GUI threads pump during the foreground handoff.
-                    // Synchronous queries only read the result of this command.
-                    let posted = owned_source() && PostMessageW(source, FIXTURE_SELECTION, command, 0) != 0;
-                    let selected = posted && app.pump_paste_test(1000, |_| {
-                        let mut reply = 0;
-                        if !owned_source() || SendMessageTimeoutW(source, FIXTURE_SELECTION, 0, 1,
-                            SMTO_ABORTIFHUNG | SMTO_BLOCK, 50, &mut reply) == 0
-                            || reply / 16 != command
-                        {
-                            return false;
-                        }
+                    let acknowledged = submitted && app.pump_paste_test(1200, |_| {
+                        if !owned_source() { return false; }
+                        let reply = GetPropW(source, reply_key.as_ptr()) as usize;
+                        if reply / 16 != command { return false; }
                         stage = reply % 16;
                         true
-                    }) && stage == 1;
+                    });
+                    (submitted, acknowledged, stage)
+                };
+                let direct = |app: &mut App, case: &str, command: usize, range: (usize, usize)| {
+                    let grant = ready && owned_source() && AllowSetForegroundWindow(fixture_pid) != 0;
+                    let (submitted, acknowledged, stage) = request(app, command);
+                    let selected = acknowledged && stage == 1;
                     // A WPF TextBox is a windowless UIA element. Its actual
                     // Win32 focus belongs to the fixture's top-level HWND.
                     let source_focused = || owned_source() && GetForegroundWindow() == source
@@ -12960,6 +12970,7 @@ impl App {
                         && app.pick_origin.and_then(PickOrigin::target) == Some(source)
                         && source_focused();
                     let outcome = match app.selection_error.as_deref() {
+                        _ if !settled => "not_captured",
                         None if app.selection_input.is_empty() => "empty",
                         None => "text",
                         Some("没有可读选区。") => "unreadable",
@@ -12967,7 +12978,7 @@ impl App {
                         Some(_) => "error",
                     };
                     App::record_smoke(format_args!(
-                        "selection direct: case={case} focused={focused} range={range:?} started={started} settled={settled} bound={bound} outcome={outcome} provider=wpf selected={selected} stage={stage}"
+                        "selection direct: case={case} focused={focused} range={range:?} started={started} settled={settled} bound={bound} outcome={outcome} provider=wpf selected={selected} stage={stage} submitted={submitted} ack={acknowledged} grant={grant}"
                     ));
                     bound && app.selection_error.is_none()
                 };
@@ -12976,7 +12987,7 @@ impl App {
                 let seq = GetClipboardSequenceNumber();
                 let uia_cap = direct(self, "code", 1, (0, code_len));
                 let uia_no_clip = GetClipboardSequenceNumber() == seq;
-                let uia_len = self.selection_input.len();
+                let uia_len = if uia_cap { self.selection_input.len() } else { 0 };
                 if !uia_cap || self.selection_input != INDENTED {
                     // Inspect only capabilities on the same owned control, never text.
                     // A successful diagnostic is not a substitute for capture.
@@ -13012,7 +13023,11 @@ impl App {
                     && is_empty_panel(self) && GetClipboardSequenceNumber() == seq;
                 self.dismiss();
                 self.switch(View::Home);
-                if owned_source() { PostMessageW(source, FIXTURE_SELECTION, 0, 0); }
+                let (hide_submitted, hide_ack, hide_stage) = request(self, 4);
+                let hidden = hide_ack && hide_stage == 1 && owned_source() && IsWindowVisible(source) == 0;
+                Self::record_smoke(format_args!(
+                    "selection fixture: hide_submitted={hide_submitted} hide_ack={hide_ack} hide_stage={hide_stage} hidden={hidden}"
+                ));
 
                 // Path 2: Genuine WM_COPY fallback with UIA stalled (hosted CI, non-destructive).
                 let (win, edit) = multiline_fixture(INDENTED)?;
@@ -13062,7 +13077,7 @@ impl App {
                     "selection whitespace UIA: seeded={seeded} cap={uia_cap} no_clip={uia_no_clip} len={uia_len} sum={uia_sum} frz={uia_frz} act={uia_act} dsp={uia_dsp} caret={uia_caret} blank={uia_blank} fallback={fallback}"
                 ));
                 Some(seeded && uia_cap && uia_no_clip && uia_sum && uia_frz && uia_act && uia_dsp
-                    && uia_caret && uia_blank && fallback)
+                    && uia_caret && uia_blank && hidden && fallback)
             })();
             if !win_handle.is_null() { DestroyWindow(win_handle); }
             verdict == Some(true)

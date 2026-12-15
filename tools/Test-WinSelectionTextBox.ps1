@@ -11,6 +11,10 @@ Add-Type -TypeDefinition @'
 using System.Runtime.InteropServices;
 public static class QingDockSelectionFixture {
     [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(uint pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    public static extern bool SetPropW(System.IntPtr hwnd, string key, System.IntPtr value);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    public static extern System.IntPtr RemovePropW(System.IntPtr hwnd, string key);
 }
 '@
 
@@ -30,10 +34,17 @@ $edit.Text = $buffer
 $window.Content = $edit
 
 $handle = [System.Windows.Interop.WindowInteropHelper]::new($window).EnsureHandle()
-$source = [System.Windows.Interop.HwndSource]::FromHwnd($handle)
+$readyKey = 'QingDockCI.SelectionReady'
+$requestKey = 'QingDockCI.SelectionRequest'
+$replyKey = 'QingDockCI.SelectionReply'
+function Clear-FixtureTransport {
+    foreach ($key in @($readyKey, $requestKey, $replyKey)) {
+        [void][QingDockSelectionFixture]::RemovePropW($handle, $key)
+    }
+}
 function Set-FixtureSelection([int] $Command) {
     switch ($Command) {
-        0 { $window.Hide(); return 1 }
+        4 { $window.Hide(); return 1 }
         1 { $start = 0; $expected = $code }
         2 { $start = 0; $expected = '' }
         3 { $start = $code.Length; $expected = $blank }
@@ -53,20 +64,7 @@ function Set-FixtureSelection([int] $Command) {
     return 1
 }
 
-$script:fixtureReply = 0
-$hook = [System.Windows.Interop.HwndSourceHook] {
-    param([IntPtr] $hwnd, [int] $message, [IntPtr] $wParam, [IntPtr] $lParam, [ref] $handled)
-    if ($message -ne 0x8539) { return [IntPtr]::Zero }  # WM_APP + 0x539
-    $handled.Value = $true
-    if ($lParam.ToInt64() -eq 1) { return [IntPtr] $script:fixtureReply }
-    $command = $wParam.ToInt32()
-    if ($command -ge 0 -and $command -le 3) {
-        # Tag each result so the requester cannot reuse an old acknowledgement.
-        $script:fixtureReply = 16 * $command + (Set-FixtureSelection $command)
-    }
-    return [IntPtr]::Zero
-}
-$source.AddHook($hook)
+$script:fixtureReady = $false
 
 $process = $null
 $timer = [System.Windows.Threading.DispatcherTimer]::new()
@@ -75,7 +73,25 @@ $clock = [Diagnostics.Stopwatch]::new()
 $timer.Add_Tick({
     if ($process.HasExited -or $clock.ElapsedMilliseconds -ge 45000) {
         $timer.Stop()
+        Clear-FixtureTransport
         $window.Dispatcher.BeginInvokeShutdown([System.Windows.Threading.DispatcherPriority]::Normal)
+        return
+    }
+    if (-not $script:fixtureReady) {
+        $script:fixtureReady = [QingDockSelectionFixture]::SetPropW($handle, $readyKey, [IntPtr]1)
+        if (-not $script:fixtureReady) { return }
+    }
+    # The request is a bounded fixture command, never text or an external HWND.
+    $command = [QingDockSelectionFixture]::RemovePropW($handle, $requestKey).ToInt64()
+    if ($command -ge 1 -and $command -le 4) {
+        try {
+            $stage = Set-FixtureSelection ([int]$command)
+        } catch {
+            $stage = 5
+            [Console]::WriteLine("WPF selection fixture exception: $($_.Exception.GetType().Name)")
+        }
+        $published = [QingDockSelectionFixture]::SetPropW($handle, $replyKey, [IntPtr](16 * $command + $stage))
+        [Console]::WriteLine("WPF selection fixture: command=$command stage=$stage published=$published")
     }
 })
 try {
@@ -89,6 +105,7 @@ try {
     if ($process.ExitCode -ne 0) { throw "QingDock smoke test failed: $($process.ExitCode)" }
 } finally {
     $timer.Stop()
+    Clear-FixtureTransport
     if ($null -ne $process -and -not $process.HasExited) {
         Stop-Process -Id $process.Id -Force
     }
