@@ -12802,6 +12802,33 @@ impl App {
         use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
         const INDENTED: &str = "  if ok {\r\n    run()\r\n";
         const BLANK: &str = "  \r\n\t ";
+        const FIXTURE_SELECTION: u32 = WM_APP + 0x539;
+        if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+            || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        {
+            Self::record_smoke(format_args!("selection whitespace: skipped outside hosted CI"));
+            return true;
+        }
+        let identity = std::env::var("QINGDOCK_CI_UIA_WINDOW").ok().and_then(|v| {
+            let (pid, hwnd) = v.split_once(':')?;
+            Some((pid.parse::<u32>().ok()?, hwnd.parse::<usize>().ok()? as HWND))
+        });
+        let Some((fixture_pid, source)) = identity else {
+            Self::record_smoke(format_args!("selection whitespace: missing WPF fixture"));
+            return false;
+        };
+        let title = format!("QingDock WPF selection fixture {fixture_pid}");
+        let owned_source = || unsafe {
+            let mut process = 0;
+            !source.is_null() && fixture_pid != std::process::id()
+                && GetWindowThreadProcessId(source, &mut process) != 0 && process == fixture_pid
+                && GetAncestor(source, GA_ROOT) == source && get(source) == title
+        };
+        if !owned_source() {
+            Self::record_smoke(format_args!("selection whitespace: unverified WPF fixture"));
+            return false;
+        }
         if self.busy.is_some() || self.selection_read.is_some() {
             Self::record_smoke(format_args!("selection whitespace: fixture entered busy"));
             return false;
@@ -12886,34 +12913,52 @@ impl App {
                 self.config_revision = Some(revision);
                 self.refresh_registry();
 
-                let (win, edit) = multiline_fixture(INDENTED)?;
-                win_handle = win;
-                let seeded = get(edit) == INDENTED;
-
-                // Path 1: Genuine UIA GetSelection (clipboard_fallback = false).
+                // Path 1: the owned companion exposes WPF TextBox's real TextPattern.
                 self.settings.clipboard_fallback = false;
-                self.dismiss();
                 self.switch(View::Home);
-                let direct = |app: &mut App, case: &str, end: u32| {
-                    let focused = focus_edit(win, edit, end != 0);
-                    let range = edit_selection(edit);
+                self.reveal();
+                AllowSetForegroundWindow(fixture_pid);
+                self.dismiss();
+                let direct = |app: &mut App, case: &str, command: usize, range: (usize, usize)| {
+                    let mut stage = 0;
+                    if owned_source() { AllowSetForegroundWindow(fixture_pid); }
+                    // Let both GUI threads pump during the foreground handoff.
+                    // Synchronous queries only read the result of this command.
+                    let posted = owned_source() && PostMessageW(source, FIXTURE_SELECTION, command, 0) != 0;
+                    let selected = posted && app.pump_paste_test(1000, |_| {
+                        let mut reply = 0;
+                        if !owned_source() || SendMessageTimeoutW(source, FIXTURE_SELECTION, 0, 1,
+                            SMTO_ABORTIFHUNG | SMTO_BLOCK, 50, &mut reply) == 0
+                            || reply / 16 != command
+                        {
+                            return false;
+                        }
+                        stage = reply % 16;
+                        true
+                    }) && stage == 1;
+                    // A WPF TextBox is a windowless UIA element. Its actual
+                    // Win32 focus belongs to the fixture's top-level HWND.
+                    let source_focused = || owned_source() && GetForegroundWindow() == source
+                        && native::focused_window(source) == source;
+                    let focused = selected && app.pump_paste_test(500, |_| source_focused());
                     let mut started = false;
-                    let settled = focused && range == (0, end) && !app.settings.clipboard_fallback
-                        && mouse::smoke_hold(app.h, win).is_ok_and(|_hold| {
+                    let settled = focused && !app.settings.clipboard_fallback
+                        && mouse::smoke_hold(app.h, source).is_ok_and(|_hold| {
                             app.pump_mouse_fixture_until(2500, |app, msg| {
                                 if msg.hwnd == app.h && msg.message == mouse::CAPTURE
-                                    && msg.wParam == win as usize
+                                    && msg.wParam == source as usize
                                 {
                                     started = app.selection_read.as_ref().is_some_and(|r|
-                                        r.origin.window == win as usize && r.focused == edit as usize
+                                        r.origin.window == source as usize && r.origin.process == fixture_pid
+                                        && r.focused == source as usize
                                         && r.passive && !r.cancel.load(Ordering::Acquire));
                                 }
                                 started
                             })
                         });
                     let bound = settled && app.pick_is_passive()
-                        && app.pick_origin.and_then(PickOrigin::target) == Some(win)
-                        && GetForegroundWindow() == win && GetFocus() == edit;
+                        && app.pick_origin.and_then(PickOrigin::target) == Some(source)
+                        && source_focused();
                     let outcome = match app.selection_error.as_deref() {
                         None if app.selection_input.is_empty() => "empty",
                         None => "text",
@@ -12922,21 +12967,23 @@ impl App {
                         Some(_) => "error",
                     };
                     App::record_smoke(format_args!(
-                        "selection direct: case={case} focused={focused} range={range:?} started={started} settled={settled} bound={bound} outcome={outcome}"
+                        "selection direct: case={case} focused={focused} range={range:?} started={started} settled={settled} bound={bound} outcome={outcome} provider=wpf selected={selected} stage={stage}"
                     ));
                     bound && app.selection_error.is_none()
                 };
+                let code_len = INDENTED.encode_utf16().count();
+                let blank_len = BLANK.encode_utf16().count();
                 let seq = GetClipboardSequenceNumber();
-                let uia_cap = seeded && direct(self, "code", INDENTED.encode_utf16().count() as u32);
+                let uia_cap = direct(self, "code", 1, (0, code_len));
                 let uia_no_clip = GetClipboardSequenceNumber() == seq;
                 let uia_len = self.selection_input.len();
                 if !uia_cap || self.selection_input != INDENTED {
                     // Inspect only capabilities on the same owned control, never text.
                     // A successful diagnostic is not a substitute for capture.
-                    let ids = (win as usize, edit as usize);
+                    let source_id = source as usize;
                     let (tx, rx) = mpsc::channel();
                     let _ = thread::Builder::new().name("smoke-uia-probe".into()).spawn(move || {
-                        let _ = tx.send(native::smoke_edit_capabilities(ids.0, ids.1));
+                        let _ = tx.send(native::smoke_edit_capabilities(source_id, fixture_pid));
                     });
                     let mut stage = None;
                     self.pump_paste_test(900, |_| {
@@ -12955,21 +13002,23 @@ impl App {
 
                 // UIA caret (empty) and pure whitespace stay on quick menu with zero clipboard use.
                 let seq = GetClipboardSequenceNumber();
-                let uia_caret = direct(self, "caret", 0)
+                let uia_caret = direct(self, "caret", 2, (0, 0))
                     && is_empty_panel(self) && GetClipboardSequenceNumber() == seq;
                 self.dismiss();
                 self.switch(View::Home);
 
-                set(edit, BLANK);
                 let seq = GetClipboardSequenceNumber();
-                let uia_blank = get(edit) == BLANK && direct(self, "blank", BLANK.encode_utf16().count() as u32)
+                let uia_blank = direct(self, "blank", 3, (code_len, code_len + blank_len))
                     && is_empty_panel(self) && GetClipboardSequenceNumber() == seq;
                 self.dismiss();
                 self.switch(View::Home);
+                if owned_source() { PostMessageW(source, FIXTURE_SELECTION, 0, 0); }
 
                 // Path 2: Genuine WM_COPY fallback with UIA stalled (hosted CI, non-destructive).
-                set(edit, INDENTED);
-                let fallback = if focus_edit(win, edit, true) {
+                let (win, edit) = multiline_fixture(INDENTED)?;
+                win_handle = win;
+                let seeded = get(edit) == INDENTED;
+                let fallback = if seeded && focus_edit(win, edit, true) {
                     if let Some((cap_res, cap_seq, cap_restored)) = native::smoke_stalled_fallback_capture(win, self.h) {
                         let cap_exact = cap_res.as_ref().is_ok_and(|v| v.as_deref() == Some(INDENTED));
                         let (mut fb_sum, mut fb_frz, mut fb_act, mut fb_dsp) = (false, false, false, false);
@@ -13004,11 +13053,8 @@ impl App {
                         cap_exact && cap_seq && cap_restored && fb_sum && fb_frz && fb_act && fb_dsp
                             && blank_ok && blank_seq && blank_restored
                     } else {
-                        let hosted = std::env::var_os("QINGDOCK_CI_CAPTURE").is_some()
-                            && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
-                            && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted");
-                        Self::record_smoke(format_args!("selection whitespace fallback: skipped hosted={hosted}"));
-                        !hosted
+                        Self::record_smoke(format_args!("selection whitespace fallback: skipped hosted=true"));
+                        false
                     }
                 } else { false };
 

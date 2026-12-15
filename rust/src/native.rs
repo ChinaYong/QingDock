@@ -1316,11 +1316,10 @@ fn read_plain_clipboard(owner: HWND) -> Option<Option<Vec<u8>>> {
 
 // Failure-only smoke diagnostic. Never fetches text, searches other controls,
 // or counts as evidence that the original selection read was successful.
-pub(crate) fn smoke_edit_capabilities(source_id: usize, edit_id: usize) -> Res<i32> {
+pub(crate) fn smoke_edit_capabilities(source_id: usize, fixture_pid: u32) -> Res<i32> {
     let source = source_id as HWND;
-    let edit = edit_id as HWND;
-    if edit.is_null() || pid(edit) != std::process::id() || !same_capture_focus(source, edit)
-        || standard_edit_password(edit) != Some(false) || UIA_BUSY.load(Ordering::Acquire)
+    if source.is_null() || fixture_pid == 0 || pid(source) != fixture_pid
+        || !same_capture_focus(source, source) || UIA_BUSY.load(Ordering::Acquire)
     {
         return Err("source_or_lease".into());
     }
@@ -1333,8 +1332,10 @@ pub(crate) fn smoke_edit_capabilities(source_id: usize, edit_id: usize) -> Res<i
             let u: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
                 .map_err(failure("automation"))?;
             let el = u.GetFocusedElement().map_err(failure("focus"))?;
-            if el.CurrentNativeWindowHandle().map_err(failure("hwnd"))?.0 != edit {
-                return Err("not_fixture".into());
+            let hwnd = el.CurrentNativeWindowHandle().map_err(failure("hwnd"))?.0;
+            let role = el.CurrentControlType().map_err(failure("role"))?;
+            if (!hwnd.is_null() && hwnd != source) || role != UIA_EditControlTypeId {
+                return Err("not_fixture_edit".into());
             }
             let _ = focused_path(&u, source, &el).map_err(|_| "ancestry_or_password")?;
             let pattern: IUIAutomationTextPattern = el.GetCurrentPatternAs(UIA_TextPatternId)

@@ -29,18 +29,15 @@ jobs:
       - name: Build release
         run: cargo build --locked --release --bins --examples --manifest-path rust/Cargo.toml
       - name: Verify keyboard-to-result-to-follow-up flow on Windows
+        timeout-minutes: 2
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path dist -Force | Out-Null
           $env:QINGDOCK_CI_CAPTURE = Join-Path $PWD 'dist/QingDock-launcher-fixture.bmp'
           $path = 'rust/target/release/qingdock.exe'
-          $p = Start-Process $path -ArgumentList '--smoke-test' -PassThru
-          if (-not $p.WaitForExit(45000)) {
-            Stop-Process -Id $p.Id -Force
-            throw 'QingDock smoke test timed out'
-          }
+          powershell.exe -NoLogo -NoProfile -NonInteractive -STA -File tools/Test-WinSelectionTextBox.ps1 -Executable $path
           if (Test-Path 'dist/QingDock-smoke.log') { Get-Content 'dist/QingDock-smoke.log' }
-          if ($p.ExitCode -ne 0) { throw "QingDock smoke test failed: $($p.ExitCode)" }
+          if ($LASTEXITCODE -ne 0) { throw "QingDock smoke test failed: $LASTEXITCODE" }
       - name: Retain window diagnostics on failure
         if: failure()
         uses: actions/upload-artifact@v4
