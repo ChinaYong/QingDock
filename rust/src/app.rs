@@ -105,6 +105,9 @@ const SIDE_TEST_RECEIVED: &str = "已收到长按，未读选区或剪贴板。"
 const SIDE_TEST_TIMEOUT: &str = "未收到长按。请检查侧键、长按时长和按键冲突。";
 const SIDE_TEST_CANCELED: &str = "已取消侧键测试。";
 const OUTPUT_FRAME_MS: u32 = 33;
+// Only the native read-only append optimization uses these bounds.
+const REPLY_APPEND_UNITS: usize = 160_000;
+const REPLY_APPEND_BYTES_PER_FRAME: usize = 32_768;
 const CLIPBOARD_READING: &str = "正在读取剪贴板…";
 const SELECTION_START_FAILED: &str = "读取未启动，请重试。";
 const SELECTION_RETRY_LATER: &str = "上次读取未完成，稍后重试。";
@@ -722,6 +725,18 @@ enum Job {
     Assistant,
     Script,
 }
+// A snapshot of a canonical projection last committed to the native Edit.
+// Only accepted chunks from the matching job extend the certified boundary.
+#[derive(Clone, Copy)]
+struct ReplyProjection {
+    job: u64,
+    view: View,
+    shown_bytes: usize,
+    verified_bytes: usize,
+    units: usize,
+    revision: u64,
+}
+
 #[derive(Default)]
 struct TranslationOutput {
     text: String,
@@ -1193,6 +1208,9 @@ struct App {
     next: u64,
     selection_read: Option<SelectionRead>,
     output_pending: bool,
+    reply_append_ready: bool,
+    reply_projection: Option<ReplyProjection>,
+    reply_append_failed: Option<u64>,
     quit: bool,
     test: bool,
     result_reflow_opens: Option<Vec<(PathBuf, bool)>>,
@@ -1232,6 +1250,28 @@ unsafe extern "system" fn pick_grid_proc(
     }
 }
 
+thread_local! {
+    static OUTPUT_EDIT_REVISION: Cell<u64> = const { Cell::new(0) };
+}
+
+// Invalidate the append permit even for a same-length native text replacement.
+// This subclass only observes writes to the owned output Edit and never
+// changes message behavior or reads its contents.
+unsafe extern "system" fn output_edit_proc(
+    window: HWND, message: u32, w: WPARAM, l: LPARAM, id: usize, _: usize,
+) -> LRESULT {
+    use windows_sys::Win32::UI::Controls::{EM_FMTLINES, EM_SETHANDLE, EM_SETREADONLY, EM_UNDO};
+    if matches!(message, WM_SETTEXT | EM_REPLACESEL | EM_SETHANDLE | EM_FMTLINES | EM_SETREADONLY
+        | WM_CHAR | WM_CLEAR | WM_CUT | WM_PASTE | WM_UNDO | EM_UNDO | WM_NCDESTROY)
+    {
+        OUTPUT_EDIT_REVISION.with(|revision| revision.set(revision.get().wrapping_add(1)));
+    }
+    if message == WM_NCDESTROY {
+        RemoveWindowSubclass(window, Some(output_edit_proc), id);
+    }
+    DefSubclassProc(window, message, w, l)
+}
+
 fn set(h: HWND, s: &str) {
     unsafe {
         SetWindowTextW(h, wide(s).as_ptr());
@@ -1259,6 +1299,18 @@ fn show(h: HWND, v: bool) {
 }
 fn lines(s: &str) -> String {
     s.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
+fn reply_append_delta(value: &str, shown: usize) -> Option<&str> {
+    let suffix = value.get(shown..)?;
+    // A bare CR can combine with a LF in the following frame. Let the
+    // existing whole-buffer conversion handle that boundary (and NUL).
+    if suffix.is_empty() || suffix.len() > REPLY_APPEND_BYTES_PER_FRAME
+        || shown.checked_sub(1).is_some_and(|index| value.as_bytes()[index] == b'\r')
+        || suffix.as_bytes().iter().enumerate().any(|(i, byte)| *byte == 0
+            || *byte == b'\r' && suffix.as_bytes().get(i + 1) != Some(&b'\n'))
+    { return None; }
+    Some(suffix)
 }
 
 // Win32's multiline edit renders LF as CRLF. Keep the frozen selection when
@@ -1843,6 +1895,16 @@ impl App {
             WS_EX_CLIENTEDGE,
             103,
         );
+        // Keep the control read-only. This is a bounded capacity for
+        // programmatic append, not an input or transcript limit.
+        use windows_sys::Win32::UI::Controls::EM_GETLIMITTEXT;
+        let reply_append_ready = !text.is_null()
+            && GetWindowLongW(text, GWL_STYLE) as u32 & ES_READONLY as u32 != 0
+            && SetWindowSubclass(text, Some(output_edit_proc), 1, 0) != 0
+            && {
+                send(text, EM_LIMITTEXT, REPLY_APPEND_UNITS, 0);
+                send(text, EM_GETLIMITTEXT, 0, 0) == REPLY_APPEND_UNITS as isize
+            };
         send(
             search,
             0x1501,
@@ -2083,6 +2145,9 @@ impl App {
             next: 0,
             selection_read: None,
             output_pending: false,
+            reply_append_ready,
+            reply_projection: None,
+            reply_append_failed: None,
             quit: false,
             test,
             result_reflow_opens: None,
@@ -2592,6 +2657,7 @@ impl App {
         }
     }
     fn reveal(&mut self) {
+        self.reply_projection = None;
         self.suppress_context_keyup = None;
         if self.view == View::Pick {
             self.reveal_pick();
@@ -3086,6 +3152,7 @@ impl App {
         }
     }
     fn render(&mut self) {
+        self.reply_projection = None;
         let view = self.view;
         unsafe { DragAcceptFiles(self.h, i32::from(view == View::Home)); }
         if view != View::Pick {
@@ -3278,17 +3345,16 @@ impl App {
             self.update_output();
         }
     }
-    fn flush_output(&mut self) {
+    fn flush_output(&mut self) -> bool {
         if !self.output_pending {
-            return;
+            return false;
         }
         self.output_pending = false;
         unsafe {
             KillTimer(self.h, OUTPUT_TIMER);
         }
-        if !self.busy.as_ref().is_some_and(Active::is_stale) {
-            self.update_output();
-        }
+        if self.busy.as_ref().is_some_and(Active::is_stale) { return false; }
+        self.refresh_output(false)
     }
     fn output_first_char(&self) -> Option<usize> {
         use windows_sys::Win32::UI::Controls::EM_LINEINDEX;
@@ -3396,7 +3462,20 @@ impl App {
     fn update_output(&mut self) {
         self.refresh_output(false);
     }
-    fn refresh_output(&mut self, follow_new_request: bool) {
+    fn reply_append_job(&self) -> Option<u64> {
+        use windows_sys::Win32::UI::Controls::EM_GETLIMITTEXT;
+        let job = self.busy.as_ref().filter(|job| job.kind == Job::Assistant && !job.is_stale()
+            && !job.cancel.load(Ordering::Relaxed) && self.reply_append_failed != Some(job.id))?;
+        (self.reply_append_ready && matches!(self.view, View::Quick | View::Answer) && !self.conv.incomplete()
+            && unsafe {
+                GetForegroundWindow() == self.h && IsWindowVisible(self.text) != 0
+                    && GetWindowLongW(self.text, GWL_STYLE) as u32 & ES_READONLY as u32 != 0
+            } && send(self.text, EM_GETLIMITTEXT, 0, 0) == REPLY_APPEND_UNITS as isize).then_some(job.id)
+    }
+
+    fn refresh_output(&mut self, follow_new_request: bool) -> bool {
+        let saved = self.reply_projection.take();
+        let job = self.reply_append_job();
         let quick;
         let value: &str = match self.view {
             View::Answer => &self.conv.text,
@@ -3406,21 +3485,68 @@ impl App {
             }
             View::Log => self.log_text(),
             View::Translation => &self.translation_output.text,
-            View::Home | View::Pick | View::Plugins | View::Settings => return,
+            View::Home | View::Pick | View::Plugins | View::Settings => return false,
         };
-        let mut start = 0u32;
-        let mut end = 0u32;
-        send(self.text, EM_GETSEL, (&mut start as *mut u32) as usize,
-            (&mut end as *mut u32) as isize);
+        let (start, end) = edit_selection(self.text);
         let first_line = send(self.text, EM_GETFIRSTVISIBLELINE, 0, 0);
         // Scrolling with a wheel or thumb need not move keyboard focus away
         // from the question field. Use the actual viewport and selection.
         let follow = follow_new_request || (start == end && self.output_at_bottom());
-        set(self.text, &lines(value));
+        let old_revision = OUTPUT_EDIT_REVISION.with(Cell::get);
+        let mut append_failed = None;
+        if let Some(saved) = saved.filter(|saved| {
+            !follow_new_request && follow && job == Some(saved.job) && self.view == saved.view
+                && usize::try_from(end).ok() == Some(saved.units) && saved.revision == old_revision
+                && saved.verified_bytes == value.len() && saved.shown_bytes < saved.verified_bytes
+                && unsafe { GetWindowTextLengthW(self.text) } == saved.units as i32
+        }) {
+            if let Some(delta) = reply_append_delta(value, saved.shown_bytes) {
+                let encoded = wide(&lines(delta));
+                let units = saved.units + encoded.len() - 1;
+                if units <= REPLY_APPEND_UNITS {
+                    // The native caret is already collapsed at this exact end.
+                    // FALSE keeps the update out of the user's undo buffer.
+                    send(self.text, EM_REPLACESEL, 0, encoded.as_ptr() as isize);
+                    let revision = OUTPUT_EDIT_REVISION.with(Cell::get);
+                    if revision == old_revision.wrapping_add(1)
+                        && unsafe { GetWindowTextLengthW(self.text) } == units as i32
+                        && edit_selection(self.text) == (units as u32, units as u32)
+                    {
+                        send(self.text, EM_SCROLLCARET, 0, 0);
+                        if self.output_at_bottom() {
+                            self.reply_projection = Some(ReplyProjection {
+                                shown_bytes: saved.verified_bytes, units, revision, ..saved
+                            });
+                            return true;
+                        }
+                    }
+                    // Unsupported or incomplete insertion: recover immediately
+                    // from canonical text, and don't retry in this live job.
+                    append_failed = Some(saved.job);
+                }
+            }
+        }
+
+        let encoded = wide(&lines(value));
+        let can_seed = follow && job.is_some() && encoded.len() <= REPLY_APPEND_UNITS + 1
+            && !encoded[..encoded.len() - 1].contains(&0);
+        let units = encoded.len() - 1;
+        let raw_len = value.len();
+        if let Some(failed) = append_failed { self.reply_append_failed = Some(failed); }
+        let revision_before_set = OUTPUT_EDIT_REVISION.with(Cell::get);
+        let wrote = unsafe { SetWindowTextW(self.text, encoded.as_ptr()) } != 0;
         if follow {
             let end = unsafe { GetWindowTextLengthW(self.text) }.max(0) as usize;
             send(self.text, EM_SETSEL, end, end as isize);
             send(self.text, EM_SCROLLCARET, 0, 0);
+            let revision = OUTPUT_EDIT_REVISION.with(Cell::get);
+            if let Some(job) = job.filter(|id| self.reply_append_failed != Some(*id) && can_seed
+                && wrote && end == units && revision == revision_before_set.wrapping_add(1))
+            {
+                self.reply_projection = Some(ReplyProjection {
+                    job, view: self.view, shown_bytes: raw_len, verified_bytes: raw_len, units, revision,
+                });
+            }
         } else {
             send(self.text, EM_SETSEL, start as usize, end as isize);
             let now = send(self.text, EM_GETFIRSTVISIBLELINE, 0, 0);
@@ -3429,7 +3555,9 @@ impl App {
         if self.view == View::Pick {
             self.refresh_pick();
         }
+        false
     }
+
     fn update_home_search_clear(&self) {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
         unsafe {
@@ -5365,6 +5493,7 @@ impl App {
     }
 
     fn dismiss(&mut self) {
+        self.reply_projection = None;
         if let Some(panel) = &mut self.settings_panel { panel.abandon_catalog(); }
         self.home_clear_undo = None;
         self.show_focused_home_help(false);
@@ -5383,6 +5512,7 @@ impl App {
     }
 
     fn hide_after_open(&mut self) {
+        self.reply_projection = None;
         self.home_clear_undo = None;
         if self.view == View::Pick {
             self.dismiss();
@@ -5672,6 +5802,8 @@ impl App {
             }
         }
         self.next += 1;
+        self.reply_projection = None;
+        self.reply_append_failed = None;
         let stop = Arc::new(AtomicBool::new(false));
         self.busy = Some(Active {
             id: self.next,
@@ -6621,6 +6753,14 @@ impl App {
                             }
                         }
                         Job::Assistant => {
+                            let previous = if self.view == View::Quick { self.conv.last.len() }
+                                else { self.conv.text.len() };
+                            self.reply_projection = self.reply_projection.take()
+                                .filter(|saved| saved.job == id && saved.view == self.view && saved.verified_bytes == previous)
+                                .map(|mut saved| {
+                                    saved.verified_bytes = previous + s.len();
+                                    saved
+                                });
                             self.conv.text.push_str(&s);
                             self.conv.last.push_str(&s);
                             if matches!(self.view, View::Answer | View::Quick) {
@@ -6638,6 +6778,12 @@ impl App {
                         let job = self.busy.take().unwrap();
                         self.finish_process(job, v);
                         continue;
+                    }
+                    if self.assistant_reply_in_flight() {
+                        // A terminal wake is not an ordinary live append even
+                        // though the job is still installed during this flush.
+                        self.reply_projection = None;
+                        self.reply_append_failed = Some(id);
                     }
                     self.flush_output();
                     let j = self.busy.take().unwrap();
@@ -7057,7 +7203,7 @@ impl App {
                     self.url_commit_ready = true;
                 }
             }
-            Event::OutputFrame => self.flush_output(),
+            Event::OutputFrame => { self.flush_output(); },
             Event::Hide => self.dismiss_and_return(),
             Event::ForegroundLost => self.external_focus_changed(),
             Event::Shutdown => {
@@ -9555,6 +9701,195 @@ impl App {
         self.conv = previous_conv;
         self.switch(previous_view);
         verdict == Some(true)
+    }
+
+    fn exercise_reply_append(&mut self) -> bool {
+        use std::time::Instant;
+        if !self.test || std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+            || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        { return true; }
+        if self.view != View::Home || self.busy.is_some() || self.output_pending { return false; }
+        const PREFIX: &str = "输入：合成提问\n\n回答：\n";
+        const ROW: &str = "A QingDock playback fixture: some ordinary words, numerals 123 and 中文 🦊.\n\
+            A longer second line makes the native read-only Edit wrap; here is mixed text 中文 🐈.\r\n";
+        const DELTA: &str = "  新一帧 🦊\r\n继续\n";
+        let visible = unsafe { IsWindowVisible(self.h) } != 0;
+        let old_conv = std::mem::take(&mut self.conv);
+        let wake = |app: &mut Self| app.dispatch_native_message(&MSG {
+            hwnd: app.h, message: WORK_MSG, ..unsafe { std::mem::zeroed() }
+        });
+        let seed = |app: &mut Self, text: String| {
+            app.switch(View::Home);
+            app.conv = Conversation::default();
+            app.conv.text = format!("{PREFIX}{text}");
+            app.conv.last = text;
+            app.switch(View::Quick);
+            app.reveal();
+            let _ = app.begin(Job::Assistant, "合成提问".into(), None).ok()?;
+            app.refresh_output(true);
+            app.busy.as_ref().map(|job| job.id)
+        };
+        let queue = |app: &mut Self, id, s: &str| {
+            if app.bridge.tx.send(Worker::Chunk(id, s.into())).is_err() { return false; }
+            wake(app);
+            app.output_pending && app.busy.as_ref().is_some_and(|job| job.id == id)
+        };
+        let frame = |app: &mut Self, id, s: &str| queue(app, id, s).then(|| app.flush_output());
+        let exact = |app: &Self| {
+            let quick;
+            let value = if app.view == View::Quick { quick = app.conv.quick_display(); quick.as_ref() }
+                else { app.conv.text.as_str() };
+            get_units(app.text).iter().copied().eq(lines(value).encode_utf16())
+        };
+        let tail = |app: &Self| {
+            let n = unsafe { GetWindowTextLengthW(app.text) }.max(0) as u32;
+            app.output_at_bottom() && edit_selection(app.text) == (n, n)
+        };
+        let scroll_tail = |app: &Self| {
+            let n = unsafe { GetWindowTextLengthW(app.text) }.max(0) as usize;
+            send(app.text, EM_SETSEL, n, n as isize);
+            send(app.text, EM_SCROLLCARET, 0, 0);
+        };
+        let finish = |app: &mut Self, id| {
+            let text = app.conv.last.clone();
+            if app.bridge.tx.send(Worker::Done(id, Ok(text), true)).is_err() { return false; }
+            wake(app);
+            app.busy.is_none() && !app.output_pending && app.reply_projection.is_none()
+        };
+        let history = self.app_history.json();
+        let tested = (|| -> Option<bool> {
+            const WARM: usize = 2;
+            const TIMED: usize = 12;
+            let row_units = lines(ROW).encode_utf16().count();
+            let mut paired_ok = true;
+            for units in [53_000, 140_000] {
+                let mut baseline = None;
+                for force_full in [true, false] {
+                    let id = seed(self, ROW.repeat(units / row_units))?;
+                    let mut rect = RECT::default();
+                    let measured = unsafe { GetClientRect(self.text, &mut rect) } != 0;
+                    let before = unsafe { GetWindowTextLengthW(self.text) };
+                    let signature = (before, rect.right - rect.left, rect.bottom - rect.top,
+                        unsafe { GetDpiForWindow(self.text) });
+                    let same = force_full || baseline == Some(signature);
+                    if force_full { baseline = Some(signature); }
+                    let mut micros = Vec::with_capacity(TIMED);
+                    let mut fast = 0;
+                    let mut follow = tail(self);
+                    for i in 0..WARM + TIMED {
+                        if !queue(self, id, DELTA) { return Some(false); }
+                        if force_full { self.reply_projection = None; }
+                        let start = Instant::now();
+                        if self.flush_output() { fast += 1; }
+                        let elapsed = start.elapsed().as_micros();
+                        if i >= WARM { micros.push(elapsed); }
+                        follow &= tail(self) && unsafe { GetFocus() == self.text && GetForegroundWindow() == self.h };
+                    }
+                    micros.sort_unstable();
+                    let p50 = (micros[TIMED / 2 - 1] + micros[TIMED / 2]) / 2;
+                    let p95 = micros[(TIMED * 95).div_ceil(100) - 1];
+                    let preserved = exact(self);
+                    let paired = measured && same && follow && preserved && fast == if force_full { 0 } else { WARM + TIMED };
+                    Self::record_smoke(format_args!(
+                        "reply append paired: target={units} units_before={before} units_after={} width={} height={} dpi={} force_full={force_full} fast={fast} n={TIMED} exact={preserved} follow={follow} paired={paired} p50_us={p50} p95_us={p95}",
+                        unsafe { GetWindowTextLengthW(self.text) }, signature.1, signature.2, signature.3,
+                    ));
+                    let complete = finish(self, id);
+                    paired_ok &= paired && complete;
+                    if !complete { return Some(false); }
+                }
+            }
+
+            let id = seed(self, ROW.repeat(85))?;
+            let initial = frame(self, id, DELTA) == Some(true) && exact(self);
+            let mut replaced = get(self.text);
+            replaced.replace_range(..1, "Z");
+            set(self.text, &replaced); // Same native length, different content.
+            scroll_tail(self);
+            let native_replace = frame(self, id, DELTA) == Some(false) && exact(self)
+                && frame(self, id, DELTA) == Some(true) && exact(self);
+            self.conv.last.replace_range(..1, "C");
+            self.conv.text.replace_range(PREFIX.len()..PREFIX.len() + 1, "C");
+            self.render(); // A whole-document render, not a Worker delta.
+            scroll_tail(self);
+            let model_replace = frame(self, id, DELTA) == Some(false) && exact(self)
+                && frame(self, id, DELTA) == Some(true) && exact(self);
+
+            send(self.text, EM_LINESCROLL, 0, -30);
+            let anchor = self.output_first_char()?;
+            send(self.text, EM_SETSEL, anchor, (anchor + 5) as isize);
+            let range = edit_selection(self.text);
+            let reading = !self.output_at_bottom() && range.0 < range.1
+                && frame(self, id, DELTA) == Some(false) && exact(self)
+                && self.output_first_char() == Some(anchor) && edit_selection(self.text) == range;
+            scroll_tail(self);
+            self.dismiss();
+            let foreground = unsafe { GetForegroundWindow() };
+            let hidden = frame(self, id, DELTA) == Some(false) && exact(self)
+                && unsafe { IsWindowVisible(self.h) == 0 && GetForegroundWindow() == foreground };
+            self.reveal();
+            self.refresh_output(true);
+            let resumed = frame(self, id, DELTA) == Some(true) && exact(self) && tail(self);
+            self.expand_quick_answer();
+            let expand = self.view == View::Answer && frame(self, id, DELTA) == Some(false) && exact(self)
+                && frame(self, id, DELTA) == Some(true) && exact(self) && tail(self);
+            let split_crlf = frame(self, id, "\r") == Some(false) && exact(self)
+                && frame(self, id, "\n🦊\r\n") == Some(false) && exact(self)
+                && frame(self, id, DELTA) == Some(true) && exact(self);
+
+            // On the same owned Edit, model a native insertion that silently
+            // refuses the message. WM_SETTEXT continues through the subclass.
+            unsafe extern "system" fn reject_append(
+                hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, _: usize,
+            ) -> LRESULT {
+                if msg == EM_REPLACESEL { return 0; }
+                DefSubclassProc(hwnd, msg, w, l)
+            }
+            let installed = unsafe { SetWindowSubclass(self.text, Some(reject_append), 2, 0) } != 0;
+            let failed = frame(self, id, DELTA) == Some(false) && exact(self) && self.reply_append_failed == Some(id);
+            if installed { unsafe { RemoveWindowSubclass(self.text, Some(reject_append), 2); } }
+            let fallback = installed && failed && frame(self, id, DELTA) == Some(false) && exact(self);
+            let terminal = queue(self, id, DELTA) && finish(self, id) && exact(self);
+
+            let near = REPLY_APPEND_UNITS - 4;
+            let seed_text = ROW.repeat(near / row_units) + &"x".repeat(near % row_units);
+            let next = seed(self, seed_text)?;
+            let eligible = self.reply_projection.is_some_and(|saved| saved.job == next && saved.units == near);
+            let overflow_frame = frame(self, next, DELTA) == Some(false)
+                && unsafe { GetWindowTextLengthW(self.text) as usize > REPLY_APPEND_UNITS } && exact(self);
+            let overflow_done = finish(self, next);
+            let overflow = next != id && eligible && overflow_frame && overflow_done;
+
+            let canceled = seed(self, ROW.repeat(85))?;
+            let fresh = self.reply_append_failed.is_none() && frame(self, canceled, DELTA) == Some(true) && exact(self);
+            if !queue(self, canceled, DELTA) { return Some(false); }
+            send(self.h, WM_COMMAND, CANCEL as usize, 0);
+            self.dispatch_native_message(&MSG { hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } });
+            let pending_cancel = self.busy.as_ref().is_some_and(|job| job.cancel.load(Ordering::Relaxed))
+                && !self.flush_output() && exact(self);
+            let cancelled = finish(self, canceled) && self.conv.incomplete() && exact(self);
+
+            let nul_id = seed(self, ROW.repeat(85))?;
+            let nul = frame(self, nul_id, " 测试\0尾部") == Some(false) && self.reply_projection.is_none()
+                && frame(self, nul_id, DELTA) == Some(false) && self.reply_projection.is_none()
+                && lines(&self.conv.last).split_once('\0').is_some_and(|(prefix, _)| get(self.text) == prefix);
+            let nul_done = finish(self, nul_id);
+            Self::record_smoke(format_args!(
+                "reply append safety: initial={initial} native_replace={native_replace} model_replace={model_replace} reading={reading} hidden={hidden} resumed={resumed} expand={expand} split_crlf={split_crlf} fallback={fallback} terminal={terminal} overflow={overflow} fresh={fresh} pending_cancel={pending_cancel} cancelled={cancelled} embedded_nul={nul}"
+            ));
+            Some(paired_ok && initial && native_replace && model_replace && reading && hidden && resumed && expand
+                && split_crlf && fallback && terminal && overflow && fresh && pending_cancel && cancelled
+                && nul && nul_done && self.app_history.json() == history)
+        })();
+        self.reply_projection = None;
+        self.flush_output();
+        self.busy = None;
+        self.reply_append_failed = None;
+        self.switch(View::Home);
+        self.conv = old_conv;
+        if visible { self.reveal(); } else { self.dismiss(); }
+        tested == Some(true)
     }
 
     fn exercise_reply_save(&mut self) -> bool {
@@ -18661,8 +18996,9 @@ exit $Code
         // Keep the search clear fixture's own theme, rows and input changes
         // separate from the preceding native pointer scenarios.
         let home_clear = self.exercise_home_search_clear();
+        let reply_append = self.exercise_reply_append();
         let reopen = Self::exercise_reopen_workflow();
-        navigation && resources && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && home_translation && side_button && selection_whitespace && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && reply_save && command && reopen
+        navigation && resources && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && home_translation && side_button && selection_whitespace && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && reply_save && command && reply_append && reopen
     }
 }
 impl Drop for App {
