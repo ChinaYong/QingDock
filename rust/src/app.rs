@@ -3300,8 +3300,9 @@ impl App {
         let quick = self.conv.quick_display();
         let base = self.conv.text.strip_suffix(quick.as_ref())
             .map(|prefix| lines(prefix).encode_utf16().count());
-        let first = self.output_first_char();
         let (start, end) = edit_selection(self.text);
+        let follow = start == end && !self.conv.incomplete() && self.output_at_bottom();
+        let first = if follow { None } else { self.output_first_char() };
         let read_selection = start < end && !self.conv.incomplete();
         self.switch(View::Answer);
         let Some(base) = base else { return; };
@@ -3314,8 +3315,12 @@ impl App {
             }
             send(self.text, EM_SETSEL, base + start as usize, end as isize);
         }
-        // Restoring the selection or focus can scroll the control.
-        if let Some(first) = first {
+        // Answer has a shorter viewport. Holding Quick's old first line at
+        // the tail would leave the new bottom offscreen and stop stream follow.
+        // Scroll to the actual native bottom without moving the mapped caret.
+        if follow {
+            send(self.text, WM_VSCROLL, SB_BOTTOM as usize, 0);
+        } else if let Some(first) = first {
             let target = send(self.text, EM_LINEFROMCHAR, base + first, 0);
             let current = send(self.text, EM_GETFIRSTVISIBLELINE, 0, 0);
             if target >= 0 && target != current {
@@ -9395,6 +9400,98 @@ impl App {
         Self::record_smoke(format_args!("stream viewport: at_tail={at_tail} held={held} selection={selection} returned={returned} follows={follows}"));
         at_tail && held && selection && returned && follows
     }
+    fn exercise_quick_expand_tail(&mut self) -> bool {
+        if !self.test || self.busy.is_some() { return false; }
+        const PREFIX: &str = "较早的对话 🦊\r\n提问：\n一段选区\n\n回答：\n\n";
+        let previous_view = self.view;
+        self.switch(View::Home);
+        let previous_conv = std::mem::take(&mut self.conv);
+        let previous_history = self.app_history.json();
+        self.conv.text = PREFIX.into();
+        self.switch(View::Quick);
+        self.reveal();
+        let verdict = (|| -> Option<bool> {
+            let (id, _) = self.begin(Job::Assistant, String::new(), None).ok()?;
+            let native = |app: &mut Self, message, w_param| app.dispatch_native_message(&MSG {
+                hwnd: app.h, message, wParam: w_param, ..unsafe { std::mem::zeroed() }
+            });
+            let chunk = |app: &mut Self, marker: &str, count: usize| -> bool {
+                let value = (0..count).map(|i| format!("{marker} {i:03} 🦊\n")).collect();
+                let accepted = app.bridge.tx.send(Worker::Chunk(id, value)).is_ok();
+                if accepted {
+                    native(app, WORK_MSG, 0);
+                    native(app, WM_TIMER, OUTPUT_TIMER);
+                }
+                accepted
+            };
+            let extent = |app: &Self| {
+                let mut rect = RECT::default();
+                (unsafe { GetClientRect(app.text, &mut rect) } != 0)
+                    .then_some((rect.right - rect.left, rect.bottom - rect.top))
+            };
+            let expand = |app: &mut Self| {
+                let owned = unsafe { GetForegroundWindow() == app.h && GetFocus() == app.text };
+                if owned { app.exercise_key(VK_RETURN, app.text, false); }
+                owned && app.view == View::Answer
+            };
+            let prefix_units = u32::try_from(lines(PREFIX).encode_utf16().count()).ok()?;
+            let seen = chunk(self, "跟读原有行", 140);
+            let quick_at_tail = self.output_at_bottom() && self.output_first_char()? > 50;
+            // A mouse/scrollbar reader can be at tail with the old caret
+            // parked earlier. Expanding retains the collapsed UTF-16 caret.
+            send(self.text, EM_SETSEL, 2, 2);
+            send(self.text, WM_VSCROLL, SB_BOTTOM as usize, 0);
+            let parked = self.output_at_bottom() && edit_selection(self.text) == (2, 2);
+            let quick_extent = extent(self)?;
+            let expanded = expand(self);
+            let answer_extent = extent(self)?;
+            let shorter = answer_extent.0 == quick_extent.0 && answer_extent.1 < quick_extent.1;
+            let caret = edit_selection(self.text) == (prefix_units + 2, prefix_units + 2);
+            let expanded_tail = expanded && self.output_at_bottom() && caret
+                && unsafe { GetFocus() == self.edit };
+            let before_delta = self.output_first_char()?;
+            let delta = chunk(self, "继续收到", 27);
+            let later_tail = delta && self.output_at_bottom() && self.output_first_char()? > before_delta
+                && get(self.text).ends_with("继续收到 026 🦊\r\n")
+                && self.busy.as_ref().is_some_and(|job| job.id == id)
+                && unsafe { GetFocus() == self.edit };
+
+            let complete = self.conv.last.clone();
+            self.bridge.tx.send(Worker::Done(id, Ok(complete.clone()), true)).ok()?;
+            native(self, WORK_MSG, 0);
+            let terminal = self.busy.is_none() && self.output_at_bottom() && self.conv.last == complete
+                && self.next == id && self.app_history.json() == previous_history;
+
+            // Even at tail, a real selection opts out. Keep its exact
+            // surrogate-pair selection, text focus, and first visible line.
+            self.switch(View::Quick);
+            let quick_utf16 = get_units(self.text);
+            let end = u32::try_from(quick_utf16.len()).ok()?;
+            let emoji = end.checked_sub(4)?; // 🦊 before the final CRLF.
+            send(self.text, EM_SETSEL, emoji as usize, (emoji + 2) as isize);
+            send(self.text, WM_VSCROLL, SB_BOTTOM as usize, 0);
+            let selected_tail = self.output_at_bottom() && edit_selection(self.text) == (emoji, emoji + 2);
+            let first = self.output_first_char()?;
+            let opened_selected = expand(self);
+            let reading_kept = opened_selected && self.output_first_char() == Some(prefix_units as usize + first)
+                && edit_selection(self.text) == (prefix_units + emoji, prefix_units + emoji + 2)
+                && unsafe { GetFocus() == self.text };
+            let selection_kept = get_units(self.text).get((prefix_units + emoji) as usize..(prefix_units + emoji + 2) as usize)
+                == Some(&[0xd83e, 0xdd8a][..]);
+            Self::record_smoke(format_args!(
+                "quick expand live tail: seen={seen} native_tail={quick_at_tail} parked_caret={parked} expanded={expanded} shorter={shorter} tail={expanded_tail} mapped_caret={caret} subsequent_delta={later_tail} terminal={terminal} selected_tail={selected_tail} reading_kept={reading_kept} selected_emoji={selection_kept}"
+            ));
+            Some(seen && quick_at_tail && parked && expanded_tail && shorter && later_tail && terminal
+                && selected_tail && reading_kept && selection_kept)
+        })();
+        self.flush_output();
+        self.busy = None;
+        self.switch(View::Home);
+        self.conv = previous_conv;
+        self.switch(previous_view);
+        verdict == Some(true)
+    }
+
     fn exercise_long_transcript(&mut self) -> bool {
         self.switch(View::Answer);
         self.conv.text = format!("起始锚点{}末尾锚点", "x".repeat(MAX_TRANSCRIPT_BEFORE_SEND));
@@ -18351,7 +18448,7 @@ exit $Code
         let launcher_recency = self.exercise_launcher_recency();
         let ai = self.exercise_ai_workflow();
         let recovery = ai && self.exercise_failed_ai_navigation();
-        let reading_position = self.exercise_output_reading_position();
+        let reading_position = self.exercise_output_reading_position() && self.exercise_quick_expand_tail();
         let transcript = self.exercise_long_transcript();
         let command = self.exercise_command_workflow().unwrap_or(false);
         Self::record_smoke(format_args!("legacy: ai={ai}, recovery={recovery}, transcript={transcript}, command={command}"));
