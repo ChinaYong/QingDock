@@ -7284,8 +7284,10 @@ impl App {
                 && matches!(self.view, View::Home | View::Pick)
                 && (f == self.active_results() || f == self.search || f == self.edit)
             {
-                if let Err(e) = self.toggle_pin() {
-                    self.status(&e);
+                // Windows sends more keydowns while F2 is held. Consume them
+                // here, but only change the selected action on a fresh press.
+                if m.lParam & (1 << 30) == 0 {
+                    if let Err(e) = self.toggle_pin() { self.status(&e); }
                 }
                 return true;
             }
@@ -9605,11 +9607,134 @@ exit $Code
             Self::record_smoke(format_args!("plugin pin targets: panel_only={pinned} eligibility_kept={no_forced_match} selected={preserved} unpin_no_execute={removed}"));
             pinned && no_forced_match && preserved && removed
         } else { false };
+        let held_key = if self.test && std::env::var_os("QINGDOCK_CI_CAPTURE").is_some()
+            && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+            && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted")
+        {
+            let mode = self.settings.result_layout;
+            let feedback = self.home_feedback.borrow().clone();
+            // Drain the fixture's queued EN_CHANGE before measuring exact rows.
+            self.dispatch_native_message(&MSG {
+                hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+            });
+            let mut ok = true;
+            for layout in [ResultLayout::List, ResultLayout::Grouped] {
+                self.settings.result_layout = layout;
+                self.layout();
+                self.reveal();
+                let focus = if layout == ResultLayout::List { self.search } else { self.results.hwnd() };
+                ok &= self.exercise_held_pin_key(focus, Surface::Launcher, "qingdock.anywhere/rw", "qingdock.anywhere/ask");
+            }
+            self.settings.result_layout = mode;
+            self.layout();
+            self.focus();
+            self.status(&feedback);
+            ok
+        } else { true };
         self.pins = original;
         set(self.search, "");
         self.rebuild();
-        passed
+        passed && held_key
     }
+
+    // Use owned Win32 keyboard messages, not physical keystrokes. App::test
+    // keeps pin changes in memory and prevents touching the user's pin file.
+    fn exercise_held_pin_key(&mut self, focus: HWND, surface: Surface, a: &str, b: &str) -> bool {
+        if !self.test || unsafe {
+            GetForegroundWindow() != self.h || GetAncestor(focus, GA_ROOT) != self.h
+                || IsWindowVisible(focus) == 0
+        } {
+            Self::record_smoke(format_args!("held F2 pin: surface={surface:?} owned_focus=false"));
+            return false;
+        }
+        let view = self.view;
+        unsafe { SetFocus(focus); }
+        let owned_focus = |app: &Self| app.view == view && unsafe {
+            GetFocus() == focus && GetForegroundWindow() == app.h
+        };
+        let choose = |app: &Self, id: &str| {
+            let row = app.items.iter().position(|(_, action)|
+                matches!(action, Action::Registered(hit) if hit.surface == surface && hit.id == id));
+            if let Some(row) = row { app.select_row(row); }
+            row.is_some()
+        };
+        let selected = |app: &Self, id: &str, pinned: bool| {
+            matches!(app.items.get(app.selected_row() as usize), Some((label, Action::Registered(hit)))
+                if hit.surface == surface && hit.id == id && label.starts_with('★') == pinned)
+                && app.pins.pinned(surface, id) == pinned
+        };
+        if !owned_focus(self) || !choose(self, a) || !selected(self, a, false) || self.pins.pinned(surface, b) {
+            Self::record_smoke(format_args!("held F2 pin: surface={surface:?} eligible_start=false"));
+            return false;
+        }
+
+        if view == View::Home { send(self.search, EM_SETSEL, 3, 8); }
+        let query = (get(self.search), self.search_selection());
+        let before_pins = serde_json::to_vec(&self.pins).ok();
+        let before_history = self.app_history.json().ok();
+        let next = self.next;
+        let prior_opens = self.result_reflow_opens.replace(Vec::new());
+        let receipt = |app: &Self| (
+            serde_json::to_vec(&app.pins).ok(),
+            app.items.iter().map(|(label, _)| label.clone()).collect::<Vec<_>>(),
+            app.selected_row(), get(app.status), app.action_stamp(),
+            HOME_RESULT_ROWS.with(Cell::get), app.pick_generation,
+        );
+        const PREVIOUS: isize = 1 << 30;
+        const RELEASE: isize = PREVIOUS | (1 << 31) | 1;
+        let key = |app: &mut Self, message: u32, l_param: isize| {
+            app.dispatch_native_message(&MSG {
+                hwnd: focus, message, wParam: VK_F2 as usize, lParam: l_param,
+                ..unsafe { std::mem::zeroed() }
+            });
+        };
+        let ime = if focus == self.search {
+            let before = receipt(self);
+            send(focus, WM_IME_NOTIFY, IMN_OPENCANDIDATE, 1);
+            key(self, WM_KEYDOWN, 1);
+            key(self, WM_KEYUP, RELEASE);
+            send(focus, WM_IME_NOTIFY, IMN_CLOSECANDIDATE, 1);
+            receipt(self) == before
+        } else { true };
+        key(self, WM_KEYDOWN, 1);
+        let first = selected(self, a, true) && !self.pins.pinned(surface, b);
+        let after_a = receipt(self);
+        let mut repeats = true;
+        for count in [1, 4] {
+            key(self, WM_KEYDOWN, PREVIOUS | count);
+            repeats &= receipt(self) == after_a;
+        }
+        let moved = choose(self, b) && selected(self, b, false);
+        let after_move = receipt(self);
+        key(self, WM_KEYDOWN, PREVIOUS | 1);
+        let moved_repeat = receipt(self) == after_move && self.pins.pinned(surface, a) && selected(self, b, false);
+        key(self, WM_KEYUP, RELEASE);
+        let release = receipt(self) == after_move;
+
+        key(self, WM_KEYDOWN, 1);
+        let fresh_b = selected(self, b, true) && self.pins.pinned(surface, a);
+        key(self, WM_KEYUP, RELEASE);
+        let returned = choose(self, a);
+        key(self, WM_KEYDOWN, 1);
+        let unpinned_a = selected(self, a, false) && self.pins.pinned(surface, b);
+        key(self, WM_KEYUP, RELEASE);
+        let cleanup_target = choose(self, b);
+        key(self, WM_KEYDOWN, 1);
+        key(self, WM_KEYUP, RELEASE);
+        let restored = cleanup_target && selected(self, b, false)
+            && before_pins.is_some() && serde_json::to_vec(&self.pins).ok() == before_pins;
+        let kept = owned_focus(self) && (get(self.search), self.search_selection()) == query;
+        let quiet = self.next == next && self.busy.is_none() && self.app_history.json().ok() == before_history
+            && self.result_reflow_opens.as_ref().is_some_and(Vec::is_empty);
+        self.result_reflow_opens = prior_opens;
+        Self::record_smoke(format_args!(
+            "held F2 pin: surface={surface:?} home_layout={:?} ime={ime} first={first} repeats={repeats} moved={moved} moved_repeat={moved_repeat} release={release} fresh_b={fresh_b} unpinned_a={unpinned_a} restored={restored} kept={kept} no_execution={quiet}",
+            self.settings.result_layout,
+        ));
+        ime && first && repeats && moved && moved_repeat && release && fresh_b && returned
+            && unpinned_a && restored && kept && quiet
+    }
+
     fn exercise_v03_result_reflow(&mut self) -> bool {
         // Uses live settings and window geometry on the owned hosted window.
         if !self.test
@@ -17330,6 +17455,7 @@ exit $Code
             dispatch_key(self, list, WM_KEYDOWN, VK_F2);
             let keyboard = !self.pins.pinned(Surface::Selection, id)
                 && get(self.buttons[5]) == "固定";
+            let held_key = !hosted || self.exercise_held_pin_key(list, Surface::Selection, id, other_id);
             let no_run = self.view == View::Pick && self.busy.is_none();
             let stale = run_with_menu_smoke(self, "panel-pin-stale",
                 MenuSmokeMode::SelectPanelPin { invalidate: true }, right_click);
@@ -17339,7 +17465,7 @@ exit $Code
             Self::record_smoke(format_args!(
                 "panel action pin: cancel={cancel_ok} right_click_only_target={pinned} f2_unpins={keyboard} stale_rejected={stale_rejected} no_execution={no_run}"
             ));
-            Some(cancel_ok && pinned && keyboard && stale_rejected && no_run)
+            Some(cancel_ok && pinned && keyboard && held_key && stale_rejected && no_run)
         })().unwrap_or(false);
         self.pins = saved_pins;
 
