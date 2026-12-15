@@ -7053,10 +7053,11 @@ impl App {
         if std::fs::create_dir(&root).is_err() { return false; }
         let config = std::mem::replace(&mut self.config, root.join("config.json"));
         let history = self.app_history.clone();
-        let ok = [Surface::Launcher, Surface::Selection].into_iter().all(|surface| {
-            self.app_history = history.clone();
-            self.exercise_quick_answer(surface, &root)
-        });
+        let ok = [(Surface::Launcher, false), (Surface::Selection, false), (Surface::Selection, true)]
+            .into_iter().all(|(surface, length_limited)| {
+                self.app_history = history.clone();
+                self.exercise_quick_answer(surface, &root, length_limited)
+            });
         self.app_history = history;
         self.launcher_history_dirty = true;
         self.config = config;
@@ -7064,15 +7065,16 @@ impl App {
         ok
     }
 
-    fn exercise_quick_answer(&mut self, surface: Surface, root: &Path) -> bool {
+    fn exercise_quick_answer(&mut self, surface: Surface, root: &Path, length_limited: bool) -> bool {
         let selected_source = surface == Surface::Selection;
         let question = if selected_source { "  if ok {\r\n\t示例🦊\n  }\r\n" } else { smoke::QUESTION };
         let mut answer: String = (0..96).map(|i| format!("回复第 {i:02} 行 🦊\n")).collect();
         if selected_source {
-            answer.push_str(&"  合成正文 🦊 abcdefghijklmnopqrstuvwxyz 0123456789  \n".repeat(1024));
+            let repeat = if length_limited { 192 } else { 1024 };
+            answer.push_str(&"  合成正文 🦊 abcdefghijklmnopqrstuvwxyz 0123456789  \n".repeat(repeat));
         }
-        answer.push_str("最后一行要能检查。");
-        let fake = if selected_source { smoke::selection_loopback(question, &answer) }
+        answer.push_str(if length_limited { "只到这一段为止 🦊" } else { "最后一行要能检查。" });
+        let fake = if selected_source { smoke::selection_loopback(question, &answer, length_limited) }
             else { smoke::loopback(question, &answer) };
         let Ok((provider, worker)) = fake else {
             Self::record_smoke(format_args!("AI fixture: loopback_bind=false"));
@@ -7125,6 +7127,7 @@ impl App {
             .send(Worker::Chunk(legacy_id, "陈旧译文".into()));
         self.bridge
             .send(Worker::Done(legacy_id, Ok("过时工作".into()), false));
+        let history_before_request = self.app_history.json();
         let started = self.exercise_key(VK_RETURN, target, false);
         let cancelled = legacy_stop.load(Ordering::Relaxed);
         let quick = self.view == View::Quick;
@@ -7134,6 +7137,59 @@ impl App {
         let display = lines(&answer);
         let answer_units: Vec<_> = display.encode_utf16().collect();
         let quick_units = get_units(self.text);
+        // Exercise the real Copy button, but never write to a real user's clipboard.
+        let hosted = std::env::var_os("QINGDOCK_CI_CAPTURE").is_some()
+            && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+            && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted");
+        let click_copy = |app: &mut Self| {
+            if !hosted { return None; }
+            let before = host_clipboard::launcher_clipboard_sequence();
+            send(app.buttons[1], BM_CLICK, 0, 0);
+            app.dispatch_native_message(&MSG { hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } });
+            let current = host_clipboard::launcher_clipboard_sequence();
+            Some(current != before && native::smoke_copied_answer_matches(app.h, current, &display))
+        };
+        if length_limited {
+            const NOTICE: &str = "［回答未完成，已保留收到的正文］";
+            let partial = reply && self.conv.incomplete()
+                && self.conv.incomplete_reason().is_some_and(|reason| reason.contains("模型输出上限"));
+            let partial_display = format!("{display}\r\n\r\n{NOTICE}");
+            let quick_partial = partial && get(self.text) == partial_display
+                && get(self.status).contains("模型输出上限")
+                && get(self.buttons[0]) == "编辑后重试" && get(self.buttons[1]) == "复制已收到内容"
+                && self.quick_copy_text(false) == Ok(answer.as_str());
+            let blocked = self.quick_copy_text(true).is_err() && unsafe {
+                IsWindowVisible(self.h) != 0 && IsWindowVisible(self.buttons[4]) == 0
+                    && windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(self.buttons[4]) == 0
+            };
+            let blocked = blocked && (!hosted || {
+                let sequence = host_clipboard::launcher_clipboard_sequence();
+                self.event(Event::Command(SESSION, 0)).is_err()
+                    && host_clipboard::launcher_clipboard_sequence() == sequence
+                    && unsafe { IsWindowVisible(self.h) != 0 }
+            });
+            let quick_copy = if quick_partial { click_copy(self) } else { None };
+            let copied_part = |app: &Self| get(app.status).contains("已复制收到的部分")
+                && get(app.status).contains("模型输出上限");
+            let quick_copy_ok = !hosted || (quick_copy == Some(true) && copied_part(self));
+            let expanded = quick_partial && self.exercise_key(VK_RETURN, self.text, false)
+                && self.view == View::Answer && get(self.text).ends_with(&partial_display)
+                && get(self.status).contains("模型输出上限") && get(self.buttons[1]) == "复制部分"
+                && get(self.edit) == lines(question) && unsafe { GetFocus() == self.edit };
+            let expanded_copy = if expanded { click_copy(self) } else { None };
+            let expanded_copy_ok = !hosted || (expanded_copy == Some(true) && copied_part(self));
+            let no_mru = history_before_request.as_ref().is_ok_and(|before|
+                self.app_history.json().is_ok_and(|after| &after == before));
+            let no_history = self.conv.request("仅检查未发送的测试草稿").len() == 1;
+            let no_new_request = self.next == legacy_id + 1 && self.busy.is_none();
+            let server = worker.finish(false);
+            Self::record_smoke(format_args!(
+                "AI selected length: partial={partial} displayed={quick_partial} copy_and_dismiss_blocked={blocked} quick_copy={quick_copy:?} quick_copy_ok={quick_copy_ok} expanded={expanded} expanded_copy={expanded_copy:?} expanded_copy_ok={expanded_copy_ok} no_mru={no_mru} no_history={no_history} no_new_request={no_new_request} server={}/{}/{:?}",
+                server.stage, server.state, server.os_error
+            ));
+            return quick_partial && blocked && quick_copy_ok && expanded && expanded_copy_ok
+                && no_mru && no_history && no_new_request && server.state == "served";
+        }
         let quick_text = reply && quick_units == answer_units;
         let complete_copy = self.quick_copy_text(true) == Ok(answer.as_str())
             && get(self.buttons[1]) == "复制全文" && get(self.buttons[4]) == "复制并收起"
@@ -7149,18 +7205,6 @@ impl App {
                 client.stage, client.os_error, server.stage, server.state, server.os_error));
             return false;
         }
-        // Exercise the real Copy button, but never write to a real user's clipboard.
-        let hosted = std::env::var_os("QINGDOCK_CI_CAPTURE").is_some()
-            && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
-            && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted");
-        let click_copy = |app: &mut Self| {
-            if !hosted { return None; }
-            let before = host_clipboard::launcher_clipboard_sequence();
-            send(app.buttons[1], BM_CLICK, 0, 0);
-            app.dispatch_native_message(&MSG { hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } });
-            let current = host_clipboard::launcher_clipboard_sequence();
-            Some(current != before && native::smoke_copied_answer_matches(app.h, current, &display))
-        };
         let clipboard_copy = click_copy(self);
         let visible_line = |app: &Self| -> Option<String> {
             let units = get_units(app.text);

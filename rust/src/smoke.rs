@@ -97,36 +97,44 @@ impl LoopbackProbe {
 }
 
 pub fn loopback(question: &'static str, answer: &str) -> Res<(Provider, LoopbackProbe)> {
-    start_loopback(vec![(question, answer.into()), (CONTINUED, SECOND.into())], false)
+    start_loopback(vec![(question, answer.into()), (CONTINUED, SECOND.into())], Fixture::Regular)
 }
 
-pub fn selection_loopback(question: &'static str, answer: &str) -> Res<(Provider, LoopbackProbe)> {
-    start_loopback(vec![(question, answer.into())], true)
+pub fn selection_loopback(question: &'static str, answer: &str, length_limited: bool) -> Res<(Provider, LoopbackProbe)> {
+    start_loopback(vec![(question, answer.into())], Fixture::Selection { length_limited })
 }
 
 pub fn translation_loopback() -> Res<(Provider, LoopbackProbe)> {
-    start_loopback(vec![(QUESTION, FIRST.into())], false)
+    start_loopback(vec![(QUESTION, FIRST.into())], Fixture::Regular)
 }
 
-fn start_loopback(exchanges: Vec<(&'static str, String)>, selection: bool) -> Res<(Provider, LoopbackProbe)> {
+#[derive(Clone, Copy)]
+enum Fixture {
+    Regular,
+    Selection { length_limited: bool },
+}
+
+fn start_loopback(exchanges: Vec<(&'static str, String)>, fixture: Fixture) -> Res<(Provider, LoopbackProbe)> {
     let server = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     server.set_nonblocking(true).map_err(|e| e.to_string())?;
     let address = server.local_addr().map_err(|e| e.to_string())?;
     let provider = Provider {
-        id: if selection { format!("smoke-selection-{}", address.port()) } else { "smoke-loopback".into() },
+        id: if matches!(fixture, Fixture::Selection { .. }) { format!("smoke-selection-{}", address.port()) }
+            else { "smoke-loopback".into() },
         url: format!("http://{address}/v1/chat/completions"),
         model: "qingdock-smoke".into(),
         token_env: None,
     };
     let stage = Arc::new(AtomicU8::new(0));
     let worker_stage = stage.clone();
-    let worker = thread::spawn(move || serve_exchanges(server, &worker_stage, &exchanges, selection));
+    let worker = thread::spawn(move || serve_exchanges(server, &worker_stage, &exchanges, fixture));
     Ok((provider, LoopbackProbe { stage, worker }))
 }
 
 fn serve_exchanges(
-    server: TcpListener, stage: &AtomicU8, exchanges: &[(&str, String)], selection: bool,
+    server: TcpListener, stage: &AtomicU8, exchanges: &[(&str, String)], fixture: Fixture,
 ) -> Result<(), Failure> {
+    let selection = matches!(fixture, Fixture::Selection { .. });
     let end = Instant::now() + Duration::from_secs(9);
     for (i, &(ask, ref answer)) in exchanges.iter().enumerate() {
         let offset = i as u8 * 3;
@@ -215,6 +223,9 @@ fn serve_exchanges(
             chunks += 1;
         }
         if selection && chunks < 3 { return Err(fail("selection_fixture_too_short")); }
+        if matches!(fixture, Fixture::Selection { length_limited: true }) {
+            body.push_str("data: {\"choices\":[{\"finish_reason\":\"length\"}]}\n\n");
+        }
         body.push_str("data: [DONE]\n\n");
         write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).map_err(|e|io_fail("response_write", e))?;
     }
