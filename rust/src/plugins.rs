@@ -149,11 +149,14 @@ pub enum ObjectCopy {
     FileNames,
     FileStems,
     ImageSize,
+    SelectedText,
 }
 
 impl ObjectCopy {
     pub(crate) fn text(self, input: &HostInput, kinds: &[ShellItemKind]) -> Res<String> {
         match self {
+            Self::SelectedText => input.as_text().filter(|value| !value.trim().is_empty())
+                .map(str::to_owned).ok_or_else(|| "没有内容可复制。".into()),
             Self::ImageSize => input.as_image()
                 .map(|img| format!("{} × {}", img.width(), img.height()))
                 .ok_or_else(|| "当前不是图片。".into()),
@@ -714,6 +717,15 @@ impl Registry {
             preview: None,
             run: Run::CopyObject(ObjectCopy::FileStems),
         });
+        s.entries.push(Entry {
+            id: COPY_SELECTION_TEXT.into(),
+            plugin: String::new(),
+            title: "复制所选文本".into(),
+            surfaces: vec![Surface::Selection],
+            rules: vec![(Rule::Input(InputKind::Text), None)],
+            preview: None,
+            run: Run::CopyObject(ObjectCopy::SelectedText),
+        });
         if s.enabled(ANYWHERE) {
             s.entries.push(Entry {
                 id: "core/panel/translate".into(),
@@ -1114,7 +1126,10 @@ impl Registry {
                         },
                         selection_text,
                     )),
-                    Rule::Input(k) if *k == kind => Some((105, "")),
+                    // The generic text copy should not displace an existing text
+                    // action as the initial selection unless explicitly pinned.
+                    Rule::Input(InputKind::Text) if kind == InputKind::Text && !t.is_empty() => Some((64, "")),
+                    Rule::Input(k) if *k == kind && kind != InputKind::Text => Some((105, "")),
                     Rule::Files(rule) => rule.score(input, kinds).map(|score| (score, "")),
                     Rule::Featured if kind == InputKind::None => {
                         Some((if command_only { 65 } else { 30 }, ""))
@@ -1175,6 +1190,7 @@ impl Registry {
     }
 }
 pub(crate) const COPY_FILE_STEMS: &str = "core/object/copy-file-stems";
+pub(crate) const COPY_SELECTION_TEXT: &str = "core/object/copy-selection-text";
 pub(crate) const SYSTEM_RESOURCE: &str = "core/sys";
 pub(crate) const URL_INSPECT: &str = "example.url-inspect/inspect";
 
@@ -1614,10 +1630,46 @@ mod tests {
                 .filter(|m| matches!(m.run, Run::CopyObject(ObjectCopy::ImageSize))).count(), 1);
             assert_eq!(r.query_input(surface, &paths, false).iter()
                 .filter(|m| matches!(m.run, Run::CopyObject(ObjectCopy::FilePaths | ObjectCopy::FileNames))).count(), 2);
-            assert!(!r.query(surface, "text", false).iter().any(|m| matches!(m.run, Run::CopyObject(_))));
+            assert!(!r.query(surface, "text", false).iter().any(|m| {
+                matches!(m.run, Run::CopyObject(kind) if kind != ObjectCopy::SelectedText)
+            }));
         }
     }
 
+    #[test]
+    fn selection_text_copy_is_exact_and_only_offered_for_valid_selected_text() {
+        use crate::host_input::{ImageFormat, ImageMetadata};
+
+        let original = "  indentation 🦊\r\n\t第二行\n尾行  \r\n";
+        let input = HostInput::text(original).unwrap();
+        let root = std::env::temp_dir().join("QingDock-text-copy-catalog-fixture");
+        let mut registry = Registry::load(&Settings::default(), &root, &root);
+        // A normal plugin action should retain its existing default order.
+        registry.entries.push(Entry {
+            id: "fixture/ordinary".into(), plugin: String::new(), title: "测试动作".into(),
+            surfaces: vec![Surface::Selection], rules: vec![(Rule::Any, None)],
+            preview: None, run: Run::ObjectDetails,
+        });
+        let hits = registry.query_pick(&input, &[]);
+        let copies: Vec<_> = hits.iter().filter(|hit| hit.id == COPY_SELECTION_TEXT).collect();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].title, "复制所选文本");
+        assert!(copies[0].input.is_empty() && copies[0].preview.is_none());
+        assert_eq!(copies[0].run, Run::CopyObject(ObjectCopy::SelectedText));
+        assert!(hits.iter().find(|hit| hit.id == "fixture/ordinary").unwrap().score > copies[0].score);
+        assert_eq!(ObjectCopy::SelectedText.text(&input, &[]).as_deref(), Ok(original));
+        assert!(!registry.query_input(Surface::Launcher, &input, false).iter()
+            .any(|hit| hit.id == COPY_SELECTION_TEXT));
+        assert!(HostInput::text("no\0").is_err());
+        for other in [
+            HostInput::None, HostInput::text("").unwrap(), HostInput::text(" \r\n\t　").unwrap(),
+            HostInput::image(ImageMetadata::new(2, 1, ImageFormat::Dib).unwrap()),
+            HostInput::files(vec![root.join("fixture.txt")]).unwrap(),
+        ] {
+            assert!(ObjectCopy::SelectedText.text(&other, &[]).is_err());
+            assert!(!registry.query_pick(&other, &[]).iter().any(|hit| hit.id == COPY_SELECTION_TEXT));
+        }
+    }
     #[test]
     fn pick_requires_a_complete_typed_batch_for_file_stems() {
         use ShellItemKind::{File, Folder, Unknown};
