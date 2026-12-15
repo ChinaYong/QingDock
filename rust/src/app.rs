@@ -14003,13 +14003,21 @@ exit $Code
                     let submitted = ready && owned_source()
                         && SetPropW(source, request_key.as_ptr(), command as *mut std::ffi::c_void) != 0;
                     let mut stage = 0;
-                    let acknowledged = submitted && app.pump_paste_test(1200, |_| {
+                    // Ready only proves the dispatcher is pumping. The first
+                    // command also initializes the WPF window, focus and edit.
+                    let ack_budget_ms = if command == 1 { 3000 } else { 1200 };
+                    let ack_started = std::time::Instant::now();
+                    let acknowledged = submitted && app.pump_paste_test(ack_budget_ms, |_| {
                         if !owned_source() { return false; }
                         let reply = GetPropW(source, reply_key.as_ptr()) as usize;
                         if reply / 16 != command { return false; }
                         stage = reply % 16;
                         true
                     });
+                    Self::record_smoke(format_args!(
+                        "selection fixture ACK: command={command} submitted={submitted} ack={acknowledged} stage={stage} elapsed_ms={} budget_ms={ack_budget_ms}",
+                        ack_started.elapsed().as_millis()
+                    ));
                     (submitted, acknowledged, stage)
                 };
                 let direct = |app: &mut App, case: &str, command: usize, range: (usize, usize)| {

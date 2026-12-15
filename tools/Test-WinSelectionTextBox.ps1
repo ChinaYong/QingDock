@@ -87,6 +87,7 @@ $timer.Add_Tick({
     # The request is a bounded fixture command, never text or an external HWND.
     $command = [QingDockSelectionFixture]::RemovePropW($handle, $requestKey).ToInt64()
     if ($command -ge 1 -and $command -le 4) {
+        $handlingStart = $clock.ElapsedMilliseconds
         try {
             $stage = Set-FixtureSelection ([int]$command)
         } catch {
@@ -100,7 +101,8 @@ $timer.Add_Tick({
             elseif ([QingDockSelectionFixture]::IsChild($handle, $focus)) { 'owned_child' }
             else { 'other' }
         $published = [QingDockSelectionFixture]::SetPropW($handle, $replyKey, [IntPtr](16 * $command + $stage))
-        [Console]::WriteLine("WPF selection fixture: command=$command stage=$stage published=$published foreground=$foreground native_focus=$nativeFocus")
+        $handlingMs = $clock.ElapsedMilliseconds - $handlingStart
+        [Console]::WriteLine("WPF selection fixture: command=$command stage=$stage published=$published foreground=$foreground native_focus=$nativeFocus handling_ms=$handlingMs")
     }
 })
 try {
