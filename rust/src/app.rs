@@ -9074,10 +9074,13 @@ impl App {
                         painted_icon(self, Some(row)) == (2, true, true) && native_label(self, row, CODE)
                     });
                     let wide_capture = capture(self, "QingDock-title-vs-list-fixture.bmp");
-                    send(self.search, EM_SETSEL, 2, 2);
-                    self.dispatch_native_message(&MSG { hwnd: self.search, message: WM_CHAR,
-                        wParam: b'c' as usize, lParam: 1, ..unsafe { std::mem::zeroed() } });
-                    pump(self);
+                    let narrow_query = |app: &mut Self| {
+                        send(app.search, EM_SETSEL, 2, 2);
+                        app.dispatch_native_message(&MSG { hwnd: app.search, message: WM_CHAR,
+                            wParam: b'c' as usize, lParam: 1, ..unsafe { std::mem::zeroed() } });
+                        pump(app);
+                    };
+                    narrow_query(self);
                     let narrowed = get(self.search) == "vsc" && self.items.len() == 1
                         && app_row(self, &code_path) == Some(0) && app_row(self, &rival_path).is_none();
                     let narrow_icon = painted_icon(self, Some(0)) == (3, true, true) && native_label(self, 0, CODE);
@@ -9089,6 +9092,44 @@ impl App {
                     ));
                     hit_paint &= two_matches && placeholder && loaded && wide_icon && narrowed && narrow_icon
                         && cache_retained && wide_capture && narrow_capture;
+
+                    // A warm layout switch must paint from the existing cached
+                    // HICON immediately, without allowing any new worker request.
+                    let paints_code = |app: &Self, row| {
+                        app_row(app, &code_path) == Some(row) && handle.is_some()
+                            && app.icons.get(&code_path) == handle && native_label(app, row, CODE)
+                            && painted_icon(app, Some(row)).2
+                    };
+                    let switch_layout = |app: &mut Self, mode| {
+                        send(app.search, EM_SETSEL, 1, 3);
+                        let range = app.search_selection();
+                        let first = app.results.first_visible();
+                        app.settings.result_layout = mode;
+                        app.layout();
+                        let native = match mode {
+                            ResultLayout::List => LV_VIEW_DETAILS,
+                            ResultLayout::Grouped => LV_VIEW_TILE,
+                        };
+                        app.results.mode() == mode && app.results.native_view() == native as isize
+                            && get(app.search) == "vsc" && app.items.len() == 1
+                            && paints_code(app, 0) && app.selected_row() == 0
+                            && app.results.first_visible() == first && app.results.visible_bounds(0).is_some()
+                            && range == (1, 3) && app.search_selection() == range
+                            && unsafe { GetFocus() == app.search }
+                    };
+                    let grouped_warm = switch_layout(self, ResultLayout::Grouped);
+                    set(self.search, "vs");
+                    pump(self);
+                    let grouped_wide = self.items.len() == 2 && app_row(self, &rival_path) == Some(0)
+                        && paints_code(self, 1);
+                    narrow_query(self);
+                    let grouped_narrow = get(self.search) == "vsc" && self.items.len() == 1
+                        && paints_code(self, 0);
+                    let list_warm = switch_layout(self, ResultLayout::List);
+                    Self::record_smoke(format_args!(
+                        "result icon reflow: grouped_warm={grouped_warm} grouped_vs={grouped_wide} grouped_vsc={grouped_narrow} list_warm={list_warm}"
+                    ));
+                    hit_paint &= grouped_warm && grouped_wide && grouped_narrow && list_warm;
                 } else {
                     set(self.search, "vsc");
                     pump(self);

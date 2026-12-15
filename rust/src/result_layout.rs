@@ -219,7 +219,7 @@ mod native {
         }
 
         unsafe fn draw(&self, hwnd: HWND, row: usize, dc: HDC, rect: RECT, dpi: u32, font: usize,
-                       centered: bool, accent: u32) -> bool {
+                       centered: bool, accent: u32, icon_center: Option<(i32, i32)>) -> bool {
             let width = rect.right - rect.left;
             let key = (width, font, dpi);
             let mut cache = self.line.borrow_mut();
@@ -252,6 +252,11 @@ mod native {
                 probe.spans = probe.spans.max(count);
                 probe.full_title |= text_drawn && line.text == self.text
                     && line.height <= rect.bottom - rect.top;
+                if let (true, Some((x, y)), Some(color)) =
+                    (probe.row == Some(row), icon_center, probe.icon_color)
+                {
+                    probe.icon |= GetPixel(dc, x, y) == color;
+                }
                 MARK_SMOKE.with(|state| state.set(Some(probe)));
             }
             true
@@ -979,20 +984,9 @@ mod native {
         if font != 0 { SelectObject(dc, font as _); }
         SetBkMode(dc, TRANSPARENT as i32);
         SetTextColor(dc, p.text);
-        let drawn = marks.draw(hwnd, row, dc, label, dpi, font as usize, false, p.accent);
-        if drawn && icon.left < icon.right && icon.top < icon.bottom {
-            MARK_SMOKE.with(|state| {
-                let Some(mut probe) = state.get() else { return; };
-                if probe.owner == hwnd && probe.row == Some(row) {
-                    if let Some(color) = probe.icon_color {
-                        let x = icon.left + (icon.right - icon.left) / 2;
-                        let y = icon.top + (icon.bottom - icon.top) / 2;
-                        probe.icon |= GetPixel(dc, x, y) == color;
-                        state.set(Some(probe));
-                    }
-                }
-            });
-        }
+        let icon_center = (icon.left < icon.right && icon.top < icon.bottom)
+            .then(|| (icon.left + (icon.right - icon.left) / 2, icon.top + (icon.bottom - icon.top) / 2));
+        let drawn = marks.draw(hwnd, row, dc, label, dpi, font as usize, false, p.accent, icon_center);
         if drawn && selected {
             let mid = (rect.top + rect.bottom) / 2;
             launcher_theme::fill(dc, &RECT {
@@ -1062,8 +1056,9 @@ mod native {
             SetDCBrushColor(dc, outline);
             FrameRect(dc, &card, GetStockObject(DC_BRUSH) as HBRUSH);
         }
+        let icon_top = rect.top + px(12);
         let icon_height = draw_item_icon(
-            hwnd, row, dc, LVSIL_NORMAL, rect, Some(rect.top + px(12)), appearance.as_ref(),
+            hwnd, row, dc, LVSIL_NORMAL, rect, Some(icon_top), appearance.as_ref(),
         );
         let font = send(hwnd, WM_GETFONT, 0, 0);
         if font != 0 {
@@ -1074,12 +1069,14 @@ mod native {
         let mut text = RECT {
             left: card.left + px(3),
             right: card.right - px(3),
-            top: rect.top + px(12) + icon_height + px(5),
+            top: icon_top + icon_height + px(5),
             bottom: card.bottom - px(4),
         };
         if text.right > text.left && text.bottom > text.top
             && !palette.zip(marks).is_some_and(|(p, marks)| {
-                marks.draw(hwnd, row, dc, text, dpi, font as usize, true, p.accent)
+                let icon_center = (icon_height > 0)
+                    .then(|| (rect.left + (rect.right - rect.left) / 2, icon_top + icon_height / 2));
+                marks.draw(hwnd, row, dc, text, dpi, font as usize, true, p.accent, icon_center)
             })
         {
             let mut label = [0u16; 1024];
