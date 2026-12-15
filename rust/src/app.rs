@@ -112,6 +112,7 @@ const EXPLORER_SELECTION_UNAVAILABLE: &str = "文件选区不明，重选后呼�
 // Bound in-memory conversation growth without silently discarding a transcript.
 const MAX_TRANSCRIPT_BEFORE_SEND: usize = 500_000;
 const ANSWER_COPY_PENDING: &str = "回答还在生成，可先阅读或复制选中的文字。";
+const REPLY_SAVE_PENDING: &str = "回答还在生成，暂不能保存。";
 const SS_NOPREFIX_CODE: u32 = 0x0080;
 const SS_CENTERIMAGE_CODE: u32 = 0x0200;
 const SEARCH: u16 = 100;
@@ -1445,6 +1446,7 @@ thread_local! {
     static FILE_SCOPE_SMOKE: Cell<Option<(bool, bool)>> = const { Cell::new(None) };
     static SHORTCUT_HISTORY_SMOKE: Cell<bool> = const { Cell::new(false) };
     static OBJECT_COPY_SMOKE: RefCell<Option<ObjectCopySmokeGate>> = const { RefCell::new(None) };
+    static REPLY_SAVE_SMOKE_PICKER: RefCell<Option<(HWND, usize, String)>> = const { RefCell::new(None) };
 }
 
 unsafe extern "system" fn answer_owned_smoke_dialog(owner: HWND, _: u32, _: usize, _: u32) {
@@ -3168,7 +3170,7 @@ impl App {
                 self.buttons[0],
                 (!matches!(view, View::Log | View::Translation)) as i32,
             );
-            for button in [self.buttons[1], self.buttons[4]] {
+            for button in [self.buttons[1], self.buttons[2], self.buttons[4]] {
                 windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(button, 1);
             }
         }
@@ -3257,10 +3259,11 @@ impl App {
             }
             View::Settings => {}
         }
-        if matches!(view, View::Quick | View::Answer)
-            && !self.busy.as_ref().is_some_and(|job| job.kind == Job::Assistant)
-        {
-            set(self.status, self.conv.incomplete_reason().unwrap_or(""));
+        if matches!(view, View::Quick | View::Answer) {
+            self.update_reply_save_action();
+            if !self.assistant_reply_in_flight() {
+                set(self.status, self.conv.incomplete_reason().unwrap_or(""));
+            }
         }
         self.layout();
     }
@@ -5688,6 +5691,9 @@ impl App {
             show(self.buttons[3], self.can_cancel_in_view());
         }
         if self.view == View::Quick { self.update_quick_action(); }
+        if kind == Job::Assistant && matches!(self.view, View::Quick | View::Answer) {
+            self.update_reply_save_action();
+        }
         Ok((self.next, stop))
     }
     fn begin_registered_process(&mut self, input: String, launcher_use: Option<RegisteredId>) -> Res<(u64, Arc<AtomicBool>)> {
@@ -6692,6 +6698,9 @@ impl App {
                     if self.view == View::Answer && j.kind == Job::Assistant {
                         self.update_answer_copy_action();
                     }
+                    if j.kind == Job::Assistant && matches!(self.view, View::Quick | View::Answer) {
+                        self.update_reply_save_action();
+                    }
                 }
             }
         }
@@ -6740,12 +6749,69 @@ impl App {
             View::Home | View::Pick | View::Plugins | View::Settings => None,
         }
     }
-    fn save(&self) -> Res<()> {
-        let Some(s) = self.export_text() else {
-            return Ok(());
+    fn reply_export(&self) -> Result<(&str, Option<&str>), &'static str> {
+        if self.assistant_reply_in_flight() {
+            return Err(REPLY_SAVE_PENDING);
+        }
+        let incomplete = self.conv.incomplete_reason();
+        let text = if incomplete.is_some() { self.conv.last.as_str() }
+            else { self.export_text().unwrap_or("") };
+        if text.trim().is_empty() {
+            return Err("没有结果可保存。");
+        }
+        Ok((text, incomplete))
+    }
+
+    fn update_reply_save_action(&self) {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+        let (label, enabled) = match self.reply_export() {
+            Ok((_, None)) => ("保存", true),
+            Ok((_, Some(_))) => ("保存已收到内容", true),
+            Err(REPLY_SAVE_PENDING) => ("回答生成中", false),
+            Err(_) => ("无正文可保存", false),
         };
-        if s.trim().is_empty() {
-            return Err("没有结果可保存。".into());
+        set(self.buttons[2], label);
+        unsafe { EnableWindow(self.buttons[2], i32::from(enabled)); }
+    }
+
+    fn save(&self) -> Res<()> {
+        let (text, incomplete) = if matches!(self.view, View::Answer | View::Quick) {
+            match self.reply_export() {
+                Ok(export) => export,
+                Err(error) => return Err(if error == REPLY_SAVE_PENDING {
+                    error.to_owned()
+                } else {
+                    format!("{error}{}", self.conv.incomplete_reason().unwrap_or(""))
+                }),
+            }
+        } else {
+            let Some(text) = self.export_text() else { return Ok(()); };
+            if text.trim().is_empty() { return Err("没有结果可保存。".into()); }
+            (text, None)
+        };
+        if self.save_to_file(text)? {
+            if let Some(reason) = incomplete {
+                self.status(&format!("已保存收到的部分。{reason}"));
+            } else {
+                self.status("已保存。");
+            }
+        }
+        Ok(())
+    }
+
+    fn save_to_file(&self, text: &str) -> Res<bool> {
+        // The owned smoke verifies the native command crosses the picker
+        // boundary only for allowed exact bytes, without any dialog or file.
+        if self.test && REPLY_SAVE_SMOKE_PICKER.with(|fixture| {
+            let mut fixture = fixture.borrow_mut();
+            let Some((owner, calls, saved)) = fixture.as_mut() else { return false; };
+            if *owner != self.h { return false; }
+            *calls += 1;
+            saved.clear();
+            saved.push_str(text);
+            true
+        }) {
+            return Ok(true);
         }
         let mut path = wide("QingDock-result.txt");
         path.resize(4096, 0);
@@ -6767,10 +6833,9 @@ impl App {
             let name = std::ffi::OsString::from_wide(
                 &path[..path.iter().position(|x| *x == 0).unwrap_or(path.len())],
             );
-            std::fs::write(name, s).map_err(|e| e.to_string())?;
-            self.status("已保存。");
+            std::fs::write(name, text).map_err(|e| e.to_string())?;
         }
-        Ok(())
+        Ok(picked)
     }
     fn tray(&self, create: bool) {
         unsafe {
@@ -9490,6 +9555,146 @@ impl App {
         self.conv = previous_conv;
         self.switch(previous_view);
         verdict == Some(true)
+    }
+
+    fn exercise_reply_save(&mut self) -> bool {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+        if !self.test || self.busy.is_some() { return false; }
+        const TRANSCRIPT: &str = "较早的回答\n\n输入：合成提问\n\n回答：\n";
+        const BODY: &str = "  保存🦊\r\n原样\n  ";
+        const LOG: &str = "本地合成输出\r\n  ";
+        const TRANSLATION: &str = "本地合成译文\n  ";
+        let view = self.view;
+        self.switch(View::Home);
+        let old_conv = std::mem::take(&mut self.conv);
+        let old_log = std::mem::replace(&mut self.log, LOG.into());
+        let old_translation = std::mem::replace(&mut self.translation_output,
+            TranslationOutput { text: TRANSLATION.into(), status: String::new() });
+        REPLY_SAVE_SMOKE_PICKER.with(|fixture| *fixture.borrow_mut() = Some((self.h, 0, String::new())));
+        let observed = || REPLY_SAVE_SMOKE_PICKER.with(|fixture| {
+            let mut fixture = fixture.borrow_mut();
+            let (_, calls, saved) = fixture.as_mut().unwrap();
+            (std::mem::take(calls), std::mem::take(saved))
+        });
+        let wake = |app: &mut Self, msg, w_param| app.dispatch_native_message(&MSG {
+            hwnd: app.h, message: msg, wParam: w_param, ..unsafe { std::mem::zeroed() }
+        });
+        let command = |app: &mut Self, id| {
+            send(app.h, WM_COMMAND, usize::from(id), 0);
+            wake(app, WM_NULL, 0);
+        };
+        let button = |app: &Self, expected: &str, enabled: bool| {
+            get(app.buttons[2]) == expected && unsafe {
+                IsWindowVisible(app.buttons[2]) != 0 && (IsWindowEnabled(app.buttons[2]) != 0) == enabled
+            }
+        };
+        let blocked = |app: &mut Self| {
+            let focus = unsafe { GetFocus() };
+            let range = edit_selection(app.text);
+            let editor = get(app.edit);
+            send(app.buttons[2], BM_CLICK, 0, 0);
+            wake(app, WM_NULL, 0);
+            let disabled_click = observed() == (0, String::new());
+            command(app, SAVE);
+            let direct = observed() == (0, String::new()) && get(app.status) == REPLY_SAVE_PENDING;
+            disabled_click && direct
+                && unsafe { GetFocus() == focus } && edit_selection(app.text) == range && get(app.edit) == editor
+        };
+        let history = self.app_history.json();
+        let tested = (|| -> Option<bool> {
+            let mut all = true;
+            for view in [View::Quick, View::Answer] {
+                for receipt in ["complete", "partial", "blank"] {
+                    self.switch(View::Home);
+                    self.conv = Conversation::default();
+                    self.conv.text = TRANSCRIPT.into();
+                    self.switch(view);
+                    self.reveal();
+                    let (id, stop) = self.begin(Job::Assistant, "合成提问".into(), None).ok()?;
+                    self.conv.begin_answer();
+                    let before_body = button(self, "回答生成中", false);
+                    let body = if receipt == "blank" { " \t\n" } else { BODY };
+                    self.bridge.tx.send(Worker::Chunk(id, body.into())).ok()?;
+                    wake(self, WORK_MSG, 0);
+                    wake(self, WM_TIMER, OUTPUT_TIMER);
+                    let still_pending = button(self, "回答生成中", false);
+                    let before_done = blocked(self);
+                    let other_roles = if view == View::Quick && receipt == "complete" {
+                        self.switch(View::Log);
+                        let log_enabled = button(self, "保存", true);
+                        command(self, SAVE);
+                        let log = log_enabled && observed() == (1, LOG.to_owned());
+                        self.switch(View::Translation);
+                        let translation_enabled = button(self, "保存", true);
+                        command(self, SAVE);
+                        let translation = translation_enabled && observed() == (1, TRANSLATION.to_owned());
+                        self.switch(View::Plugins);
+                        let plugins = button(self, "刷新插件", true);
+                        self.switch(view);
+                        log && translation && plugins && button(self, "回答生成中", false)
+                    } else { true };
+                    let cancel_wait = if receipt == "partial" {
+                        command(self, CANCEL);
+                        let locked = stop.load(Ordering::Relaxed) && self.assistant_reply_in_flight()
+                            && button(self, "回答生成中", false);
+                        let refused = blocked(self);
+                        locked && refused
+                    } else { true };
+                    let result = if receipt == "blank" { Err("合成空结果。".into()) } else { Ok(body.into()) };
+                    self.bridge.tx.send(Worker::Done(id, result, receipt != "blank")).ok()?;
+                    wake(self, WORK_MSG, 0);
+                    let terminal = self.busy.is_none() && self.next == id && self.app_history.json() == history;
+                    let saved = match receipt {
+                        "complete" => {
+                            let enabled = button(self, "保存", true);
+                            send(self.buttons[2], BM_CLICK, 0, 0);
+                            wake(self, WM_NULL, 0);
+                            let expected = if view == View::Answer { format!("{TRANSCRIPT}{BODY}") } else { BODY.to_owned() };
+                            enabled && observed() == (1, expected) && get(self.status) == "已保存。"
+                        }
+                        "partial" => {
+                            let enabled = button(self, "保存已收到内容", true);
+                            let notice = get(self.text).contains("回答未完成");
+                            command(self, SAVE);
+                            enabled && notice && get(self.text).contains("回答未完成") && observed() == (1, BODY.to_owned())
+                                && get(self.status) == "已保存收到的部分。已取消，已保留收到的正文。"
+                        }
+                        _ => {
+                            let disabled = button(self, "无正文可保存", false);
+                            let notice = get(self.text).contains("本次未生成正文");
+                            command(self, SAVE);
+                            disabled && notice && observed() == (0, String::new())
+                                && get(self.status) == "没有结果可保存。合成空结果。"
+                        }
+                    };
+                    // Other kinds of worker do not make a finished reply unfinished.
+                    let other_job = if view == View::Answer && receipt == "complete" {
+                        let (translation_id, _) = self.begin(Job::Translation, String::new(), None).ok()?;
+                        let enabled = button(self, "保存", true);
+                        command(self, SAVE);
+                        let exact = observed() == (1, format!("{TRANSCRIPT}{BODY}"));
+                        self.bridge.tx.send(Worker::Done(translation_id, Ok(TRANSLATION.into()), false)).ok()?;
+                        wake(self, WORK_MSG, 0);
+                        enabled && exact && self.busy.is_none()
+                    } else { true };
+                    Self::record_smoke(format_args!(
+                        "reply save: view={view:?} receipt={receipt} before_body={before_body} still_pending={still_pending} before_done={before_done} cancel_wait={cancel_wait} terminal={terminal} export={saved} other_roles={other_roles} other_job={other_job}"
+                    ));
+                    all &= before_body && still_pending && before_done && cancel_wait && terminal
+                        && saved && other_roles && other_job;
+                }
+            }
+            Some(all)
+        })();
+        REPLY_SAVE_SMOKE_PICKER.with(|fixture| *fixture.borrow_mut() = None);
+        self.flush_output();
+        self.busy = None;
+        self.switch(View::Home);
+        self.conv = old_conv;
+        self.log = old_log;
+        self.translation_output = old_translation;
+        self.switch(view);
+        tested == Some(true)
     }
 
     fn exercise_long_transcript(&mut self) -> bool {
@@ -18450,13 +18655,14 @@ exit $Code
         let recovery = ai && self.exercise_failed_ai_navigation();
         let reading_position = self.exercise_output_reading_position() && self.exercise_quick_expand_tail();
         let transcript = self.exercise_long_transcript();
+        let reply_save = self.exercise_reply_save();
         let command = self.exercise_command_workflow().unwrap_or(false);
         Self::record_smoke(format_args!("legacy: ai={ai}, recovery={recovery}, transcript={transcript}, command={command}"));
         // Keep the search clear fixture's own theme, rows and input changes
         // separate from the preceding native pointer scenarios.
         let home_clear = self.exercise_home_search_clear();
         let reopen = Self::exercise_reopen_workflow();
-        navigation && resources && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && home_translation && side_button && selection_whitespace && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && command && reopen
+        navigation && resources && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && home_translation && side_button && selection_whitespace && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && reply_save && command && reopen
     }
 }
 impl Drop for App {
