@@ -8445,6 +8445,184 @@ impl App {
         let _ = std::fs::remove_dir_all(root);
         ok
     }
+    fn observe_first_normal_startup() {
+        use std::{fs, process::{Child, Command}, time::{Duration, Instant}};
+        use windows_sys::Win32::UI::{Controls::LVM_GETITEMCOUNT, Input::KeyboardAndMouse::IsWindowEnabled};
+
+        if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+            || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        {
+            return;
+        }
+
+        struct Fixture { root: PathBuf, child: Option<Child>, finish_attempted: bool }
+        impl Fixture {
+            fn finish(&mut self) -> bool {
+                self.finish_attempted = true;
+                let Some(child) = &mut self.child else { return true; };
+                if !child.try_wait().is_ok_and(|status| status.is_some()) {
+                    // Child retains the exact Windows process handle, not a name/PID lookup.
+                    let _ = child.kill();
+                    let until = Instant::now() + Duration::from_millis(500);
+                    loop {
+                        if child.try_wait().is_ok_and(|status| status.is_some()) { break; }
+                        if Instant::now() >= until { return false; }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                self.child = None;
+                true
+            }
+        }
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                if !self.finish_attempted { let _ = self.finish(); }
+                if self.child.is_none() { let _ = fs::remove_dir_all(&self.root); }
+            }
+        }
+
+        let class = wide(MAIN_WINDOW_CLASS);
+        if unsafe { !FindWindowW(class.as_ptr(), null()).is_null() } {
+            Self::record_smoke(format_args!("first normal startup: unavailable=existing_resident"));
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("QingDock-startup-fixture-{}", std::process::id()));
+        if fs::create_dir(&root).is_err() {
+            Self::record_smoke(format_args!("first normal startup: unavailable=fixture_directory"));
+            return;
+        }
+        let mut fixture = Fixture { root, child: None, finish_attempted: false };
+        let root = fixture.root.clone();
+        let mut unavailable = "portable_setup";
+        let observed = (|| -> Option<()> {
+            let exe = root.join("QingDock.exe");
+            fs::copy(std::env::current_exe().ok()?, &exe).ok()?;
+            fs::write(root.join("portable.flag"), "").ok()?;
+            let roaming = root.join("roaming");
+            let program_data = root.join("program-data");
+            let local = root.join("local");
+            for dir in [&roaming, &program_data] {
+                fs::create_dir_all(dir.join("Microsoft/Windows/Start Menu/Programs")).ok()?;
+            }
+            fs::create_dir(&local).ok()?;
+
+            // The sole recent application can appear in blank Home only once the
+            // actual application-index worker publishes this exact configured path.
+            let data = root.join("owned-startup-fixture.txt");
+            fs::write(&data, "Synthetic file; never opened by this probe.").ok()?;
+            let marker = crate::local_launch::LocalLaunchEntry::new("QingDock startup fixture", data).ok()?;
+            let recent = marker.path().to_owned();
+            let config = serde_json::json!({
+                "LocalLaunch": [marker], "Providers": [], "Presets": [], "Shortcuts": [],
+                "AutoTranslate": false, "ClipboardFallback": false, "MouseSideButton": "Off",
+                "LauncherHotkey": "Ctrl+Shift+F22", "SelectionHotkey": "Ctrl+Shift+F23",
+            }).to_string();
+            core::Settings::parse(&config).ok()?;
+            fs::write(root.join("config.json"), config).ok()?;
+            fs::write(root.join("app-history.json"), serde_json::json!({"recent":[recent]}).to_string()).ok()?;
+
+            unavailable = "spawn";
+            let started = Instant::now();
+            fixture.child = Some(Command::new(&exe).current_dir(&root)
+                .env("APPDATA", roaming).env("PROGRAMDATA", program_data).env("LOCALAPPDATA", local)
+                .spawn().ok()?);
+            let spawn_us = started.elapsed().as_micros();
+            let child = fixture.child.as_mut()?;
+            let pid = child.id();
+            let owns = |window: HWND| {
+                let mut actual = 0;
+                !window.is_null() && unsafe {
+                    GetWindowThreadProcessId(window, &mut actual) != 0 && actual == pid
+                }
+            };
+            let control = |owner: HWND, id: u16, expected: &str| unsafe {
+                let hwnd = GetDlgItem(owner, i32::from(id));
+                if !owns(hwnd) || GetParent(hwnd) != owner { return None; }
+                let mut class = [0u16; 32];
+                let length = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
+                (length > 0 && String::from_utf16_lossy(&class[..length as usize]).eq_ignore_ascii_case(expected))
+                    .then_some(hwnd)
+            };
+            let mut root_window = None;
+            let mut visible = None;
+            let mut focused_edit = None;
+            let mut indexed = None;
+            let mut rows_at_first_focus = None;
+            let mut watched_root: HWND = null_mut();
+            let mut stop = "observation_budget";
+            let until = started + Duration::from_secs(3);
+            while Instant::now() < until {
+                if !child.try_wait().is_ok_and(|status| status.is_none()) {
+                    stop = "child_exited";
+                    break;
+                }
+                let owner = unsafe { FindWindowW(class.as_ptr(), null()) };
+                if owns(owner) {
+                    if watched_root.is_null() { watched_root = owner; }
+                    if watched_root != owner { stop = "root_changed"; break; }
+                    let now = started.elapsed().as_micros();
+                    root_window.get_or_insert(now);
+                    if unsafe { IsWindowVisible(owner) != 0 } {
+                        visible.get_or_insert(now);
+                        if let Some(edit) = control(owner, SEARCH, "Edit").filter(|&edit| unsafe {
+                            IsWindowVisible(edit) != 0 && IsWindowEnabled(edit) != 0
+                                && GetWindowLongW(edit, GWL_STYLE) as u32 & ES_READONLY as u32 == 0
+                        }) {
+                            let first_focus = focused_edit.is_none() && unsafe { GetForegroundWindow() == owner }
+                                && native::focused_window(owner) == edit && unsafe { GetForegroundWindow() == owner };
+                            if first_focus { focused_edit = Some(started.elapsed().as_micros()); }
+                            if let Some(results) = (first_focus || indexed.is_none())
+                                .then(|| control(owner, RESULTS, "SysListView32")).flatten()
+                            {
+                                let mut count = 0;
+                                // Scalar only, no pointers into another process.
+                                let read = unsafe { SendMessageTimeoutW(results, LVM_GETITEMCOUNT, 0, 0,
+                                    SMTO_ABORTIFHUNG | SMTO_BLOCK, 20, &mut count) } != 0;
+                                if read && owns(owner) && owns(results) && unsafe { GetParent(results) == owner } {
+                                    let one_visible = count == 1 && unsafe { IsWindowVisible(results) != 0 };
+                                    if first_focus && (count == 0 || one_visible) { rows_at_first_focus = Some(count); }
+                                    if one_visible {
+                                        indexed.get_or_insert(started.elapsed().as_micros());
+                                    } else if count > 1 {
+                                        stop = "unexpected_recent_count";
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if focused_edit.is_some() && indexed.is_some() {
+                            stop = "complete";
+                            break;
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            if stop == "observation_budget" {
+                stop = if root_window.is_none() { "owned_root_unobserved" }
+                    else if visible.is_none() { "visible_root_unobserved" }
+                    else if focused_edit.is_none() { "focused_edit_unobserved" }
+                    else { "indexed_recent_unobserved" };
+            }
+            let order = match (focused_edit, indexed, rows_at_first_focus) {
+                (Some(focus), Some(index), _) if index < focus => "index_seen_before_focus",
+                (Some(_), Some(_), Some(0)) => "zero_at_first_focus_then_one",
+                (Some(_), Some(_), Some(1)) => "one_by_first_focus_probe",
+                _ => "not_distinguished",
+            };
+            let reaped = fixture.finish();
+            Self::record_smoke(format_args!(
+                "first normal startup: spawn_return_us={spawn_us} root_seen_us={root_window:?} root_visible_us={visible:?} focused_edit_us={focused_edit:?} one_indexed_recent_us={indexed:?} recent_at_first_focus_probe={rows_at_first_focus:?} observed_order={order} poll_target_ms=5 stop={stop} reaped={reaped}"
+            ));
+            Some(())
+        })();
+        if observed.is_none() {
+            let reaped = fixture.finish();
+            Self::record_smoke(format_args!("first normal startup: unavailable={unavailable} reaped={reaped}"));
+        }
+    }
+
     fn exercise_ai_workflow(&mut self) -> bool {
         let root = std::env::temp_dir().join(format!("QingDock-QuickAnswer-{}", std::process::id()));
         if std::fs::create_dir(&root).is_err() { return false; }
@@ -19860,6 +20038,7 @@ exit $Code
         let home_clear = self.exercise_home_search_clear();
         let reply_append = self.exercise_reply_append();
         let reopen = Self::exercise_reopen_workflow();
+        if reopen { Self::observe_first_normal_startup(); }
         navigation && resources && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && home_translation && side_button && selection_whitespace && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && reply_save && command && reply_append && reopen
     }
 }
