@@ -322,7 +322,7 @@ mod win {
     }
 
     #[derive(Clone, Copy)]
-    enum ButtonIcon { Glyph(u16), Layout { grouped: bool } }
+    enum ButtonIcon { Glyph(u16), Layout { grouped: bool }, SettingsSliders }
 
     /// Native Button HWNDs keep their keyboard/notification behavior; only
     /// the paint is replaced, including a system-color fallback.
@@ -340,6 +340,10 @@ mod win {
         draw_button(owner, item, palette(), active, Some(ButtonIcon::Layout { grouped }));
     }
 
+    pub unsafe fn draw_home_settings(owner: HWND, item: &DRAWITEMSTRUCT) {
+        draw_button(owner, item, palette(), false, Some(ButtonIcon::SettingsSliders));
+    }
+
     unsafe fn draw_button(
         owner: HWND, item: &DRAWITEMSTRUCT, p: Option<Palette>, primary: bool, icon: Option<ButtonIcon>,
     ) {
@@ -351,15 +355,16 @@ mod win {
         let pressed = item.itemState & ODS_SELECTED != 0;
         let focused = item.itemState & ODS_FOCUS != 0;
         let disabled = item.itemState & ODS_DISABLED != 0;
+        let sliders = matches!(icon, Some(ButtonIcon::SettingsSliders));
         let layout_active = primary && matches!(icon, Some(ButtonIcon::Layout { .. }));
         let text_color = if let Some(p) = p {
             fill(dc, &rc, p.background);
             let mut outer = rc;
             InflateRect(&mut outer, -1, -1);
-            rounded(dc, &outer, px(8), if focused || primary { p.accent } else { p.outline });
+            rounded(dc, &outer, px(if sliders { 10 } else { 8 }), if focused || primary { p.accent } else { p.outline });
             InflateRect(&mut outer, -1, -1);
-            rounded(dc, &outer, px(7), if pressed || primary { p.selection } else { p.surface });
-            if disabled { p.muted } else { p.text }
+            rounded(dc, &outer, px(if sliders { 9 } else { 7 }), if pressed || primary { p.selection } else { p.surface });
+            if disabled || sliders { p.muted } else { p.text }
         } else {
             let mut frame = rc;
             let mut flags = DFCS_BUTTONPUSH;
@@ -374,20 +379,32 @@ mod win {
                 GetSysColor(if disabled { COLOR_GRAYTEXT } else { COLOR_BTNTEXT })
             }
         };
-        if let Some(ButtonIcon::Layout { grouped }) = icon {
-            let x = (rc.left + rc.right - px(16)) / 2;
-            let y = (rc.top + rc.bottom - px(16)) / 2;
+        if matches!(icon, Some(ButtonIcon::Layout { .. } | ButtonIcon::SettingsSliders)) {
+            let side = if sliders { 20 } else { 16 };
+            let x = (rc.left + rc.right - px(side)) / 2;
+            let y = (rc.top + rc.bottom - px(side)) / 2;
             let mark = |left, top, width, height| {
                 fill(dc, &RECT { left: x + px(left), top: y + px(top),
                     right: x + px(left + width), bottom: y + px(top + height) }, text_color);
             };
-            if grouped {
-                for (left, top) in [(0, 0), (9, 0), (0, 9), (9, 9)] { mark(left, top, 7, 7); }
-            } else {
-                for top in [1, 7, 13] {
-                    mark(0, top, 2, 2);
-                    mark(5, top, 11, 2);
+            match icon {
+                Some(ButtonIcon::SettingsSliders) => {
+                    // v03's three vertical tracks with independent offset knobs.
+                    for (left, knob) in [(1, 11), (7, 6), (13, 13)] {
+                        mark(left + 2, 2, 2, 16);
+                        mark(left, knob, 6, 2);
+                    }
                 }
+                Some(ButtonIcon::Layout { grouped: true }) => {
+                    for (left, top) in [(0, 0), (9, 0), (0, 9), (9, 9)] { mark(left, top, 7, 7); }
+                }
+                Some(ButtonIcon::Layout { grouped: false }) => {
+                    for top in [1, 7, 13] {
+                        mark(0, top, 2, 2);
+                        mark(5, top, 11, 2);
+                    }
+                }
+                _ => unreachable!(),
             }
         } else {
             let f = SendMessageW(item.hwndItem, WM_GETFONT, 0, 0);
@@ -412,6 +429,55 @@ mod win {
             DrawFocusRect(dc, &focus);
         }
         RestoreDC(dc, saved);
+    }
+
+    // Smoke-only: probe the actual HWND's parent owner-draw route in an owned
+    // memory DC. This is not a screen capture or compositor/presentation test.
+    pub fn smoke_home_settings_paint(owner: HWND, button: HWND) -> bool {
+        unsafe {
+            let mut rc = RECT::default();
+            if GetDlgCtrlID(button) <= 0 || GetParent(button) != owner || GetClientRect(button, &mut rc) == 0
+                || !(24..=256).contains(&rc.right) || !(24..=256).contains(&rc.bottom)
+            { return false; }
+            let dc = CreateCompatibleDC(null_mut());
+            if dc.is_null() { return false; }
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: 40, biWidth: rc.right, biHeight: -rc.bottom, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB,
+                    ..std::mem::zeroed()
+                },
+                ..std::mem::zeroed()
+            };
+            let mut bits = null_mut();
+            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if bitmap.is_null() || bits.is_null() {
+                if !bitmap.is_null() { DeleteObject(bitmap); }
+                DeleteDC(dc);
+                return false;
+            }
+            let old = SelectObject(dc, bitmap);
+            let drawn = if old.is_null() || old as isize == -1 {
+                false
+            } else {
+                let id = GetDlgCtrlID(button) as u32;
+                let item = DRAWITEMSTRUCT { CtlID: id, hwndItem: button, hDC: dc, rcItem: rc, ..std::mem::zeroed() };
+                let sent = SendMessageW(owner, WM_DRAWITEM, id as usize, (&item as *const DRAWITEMSTRUCT) as isize) == 1;
+                let dpi = GetDpiForWindow(owner).max(96) as i32;
+                let px = |n| n * dpi / 96;
+                let left = (rc.right - px(20)) / 2;
+                let top = (rc.bottom - px(20)) / 2;
+                let ink = palette().map_or_else(|| GetSysColor(COLOR_BTNTEXT), |p| p.muted);
+                // The knobs sit at different heights and are wider than their tracks.
+                let marks = [(1, 11), (7, 6), (13, 13), (3, 3), (9, 3), (15, 3)];
+                let paint = sent && marks.into_iter().all(|(x, y)| GetPixel(dc, left + px(x), top + px(y)) == ink)
+                    && GetPixel(dc, left + px(1), top + px(3)) != ink;
+                SelectObject(dc, old);
+                paint
+            };
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            drawn
+        }
     }
 
     /// Development-only capture of this window (not the desktop or other apps).
