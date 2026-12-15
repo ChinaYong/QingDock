@@ -9702,6 +9702,144 @@ impl App {
         Self::record_smoke(format_args!("navigation: embedded={embedded}, hidden={hidden}, recalled={recalled}, tray={tray}, back={back}, resume={resume}, auto={auto}, persistent_mouse_notice={persistent_mouse_notice}"));
         embedded && hidden && recalled && tray && back && resume && auto && persistent_mouse_notice
     }
+    fn exercise_window_resource_lifetimes(&mut self) -> bool {
+        use windows_sys::Win32::{Graphics::Gdi::GdiFlush, System::Threading::{
+            GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS, GR_USEROBJECTS,
+        }};
+        if !self.test || std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+            || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        {
+            return true;
+        }
+        if self.view != View::Home || self.busy.is_some() || self.selection_read.is_some()
+            || self.scroll_fixture_icons
+        {
+            Self::record_smoke(format_args!("window resources: fixture state not idle"));
+            return false;
+        }
+        struct Source(HWND);
+        impl Drop for Source {
+            fn drop(&mut self) { unsafe { DestroyWindow(self.0); } }
+        }
+        let source = unsafe { Self::smoke_dialog_window() };
+        if source.is_null() { return false; }
+        let owned = Source(source);
+        let Some(origin) = PickOrigin::read(source) else { return false; };
+        let edit = unsafe { ctl(source, "Edit", "owned lifecycle fixture", WS_VISIBLE | WS_TABSTOP, 0, 1) };
+        if edit.is_null() || unsafe { MoveWindow(edit, 8, 8, 260, 36, 1) } == 0 { return false; }
+        let Ok(history) = self.app_history.json() else { return false; };
+        let old_apps = std::mem::take(&mut self.apps);
+        let (old_layout, old_grid, old_auto) =
+            (self.settings.result_layout, self.settings.panel_grid, self.settings.auto_translate);
+        let (query, range) = (get(self.search), self.search_selection());
+        let (shown, next) = (unsafe { IsWindowVisible(self.h) != 0 }, self.next);
+        const NAME: &str = "LifecycleFixture";
+        self.apps.push(IndexedApp { label: NAME.into(), search: SearchKey::new(NAME),
+            path: PathBuf::from(r"C:\Fixture\LifecycleFixture.lnk") });
+        self.settings.auto_translate = false;
+        self.dismiss();
+        set(self.search, NAME);
+        unsafe { ShowWindow(source, SW_SHOW); }
+        let started = std::time::Instant::now();
+
+        let count = |app: &mut Self| unsafe {
+            // Compare the same hidden phase only, after flushing batched GDI
+            // work. Neither a working set nor allocator reserve is a handle count.
+            app.pump_paste_test(0, |_| true);
+            if GdiFlush() == 0 || IsWindowVisible(app.h) != 0 { return None; }
+            let process = GetCurrentProcess();
+            let gdi = GetGuiResources(process, GR_GDIOBJECTS);
+            let user = GetGuiResources(process, GR_USEROBJECTS);
+            (gdi > 0 && user > 0).then_some((user, gdi))
+        };
+        let cycle = |app: &mut Self, grouped: bool| unsafe {
+            app.settings.result_layout = if grouped { ResultLayout::Grouped } else { ResultLayout::List };
+            app.settings.panel_grid = grouped;
+            app.switch(View::Home);
+            app.launcher_hotkey();
+            UpdateWindow(app.h);
+            UpdateWindow(app.results.hwnd());
+            let launcher = IsWindowVisible(app.h) != 0 && GetForegroundWindow() == app.h
+                && GetFocus() == app.search && get(app.search) == NAME
+                && app.results.mode() == app.settings.result_layout && app.selected_row() == 0;
+            app.launcher_hotkey();
+            let launcher_hidden = IsWindowVisible(app.h) == 0;
+            if !launcher || !launcher_hidden { app.dismiss(); }
+            SetForegroundWindow(source);
+            SetFocus(edit);
+            let source_focused = GetForegroundWindow() == source && GetFocus() == edit;
+            app.finish_capture(Ok(Some("sample English selection".into())), HostInput::None,
+                None, Vec::new(), Some((origin, true)));
+            UpdateWindow(app.h);
+            let grid = app.pick_grid.as_ref().map(|grid| grid.window);
+            UpdateWindow(grid.unwrap_or(app.list));
+            let panel = app.view == View::Pick && app.pick_is_passive()
+                && IsWindowVisible(app.h) != 0 && app.panel_fallback_source == source as usize
+                && if grouped {
+                    grid.is_some_and(|window| IsWindowVisible(window) != 0)
+                } else { grid.is_none() && IsWindowVisible(app.list) != 0 };
+            let focus_kept = source_focused && GetForegroundWindow() == source && GetFocus() == edit;
+            app.dismiss();
+            let retired = grid.is_none_or(|window| IsWindow(window) == 0) && app.pick_grid.is_none();
+            // Probe immediately, before a queued visibility tick could clean up.
+            // If the timer wrongly survived, kill only that owned timer and fail.
+            let timer_off = KillTimer(app.h, PICK_VISIBILITY_TIMER) == 0;
+            let watch_off = !mouse::smoke_panel_press(app.h, (0, 0)) && app.panel_fallback_source == 0;
+            let panel_hidden = IsWindowVisible(app.h) == 0 && app.pick_origin.is_none()
+                && GetForegroundWindow() == source && GetFocus() == edit;
+            app.switch(View::Home);
+            let passed = launcher && launcher_hidden && panel && focus_kept && retired
+                && timer_off && watch_off && panel_hidden;
+            if !passed {
+                Self::record_smoke(format_args!(
+                    "window resource lifecycle: grouped={grouped} launcher={launcher} launcher_hidden={launcher_hidden} panel={panel} focus_kept={focus_kept} retired={retired} timer_off={timer_off} watch_off={watch_off} panel_hidden={panel_hidden}"
+                ));
+            }
+            passed
+        };
+        let mut rounds = 0;
+        let mut lifecycle = true;
+        let mut counts = [None; 3];
+        // Warm both layouts before sampling. Each measured block contains
+        // three List and three Grouped cycles, and ends with the same layout.
+        for (phase, length) in [4, 6, 6].into_iter().enumerate() {
+            for index in 0..length {
+                lifecycle = cycle(self, index % 2 == 1);
+                if !lifecycle { break; }
+                rounds += 1;
+            }
+            counts[phase] = count(self);
+            if !lifecycle { break; }
+        }
+        let stable = match counts {
+            [Some((u, g)), Some((u1, g1)), Some((u2, g2))] => {
+                // Permit up to two aggregate warm Windows/UI-cache handles,
+                // far less than leaking one object per lifecycle in a block.
+                u1.max(u2) <= u.saturating_add(2) && g1.max(g2) <= g.saturating_add(2)
+            }
+            _ => false,
+        };
+        let no_actions = self.next == next && self.busy.is_none()
+            && self.app_history.json().is_ok_and(|current| current == history);
+        Self::record_smoke(format_args!(
+            "window resources: rounds={rounds} lifecycle={lifecycle} counts_user_gdi={counts:?} stable={stable} no_actions_or_recency={no_actions} elapsed_ms={}",
+            started.elapsed().as_millis()
+        ));
+
+        self.dismiss();
+        drop(owned);
+        self.apps = old_apps;
+        self.settings.result_layout = old_layout;
+        self.settings.panel_grid = old_grid;
+        self.settings.auto_translate = old_auto;
+        set(self.search, &query);
+        self.switch(View::Home);
+        send(self.search, EM_SETSEL, range.0 as usize, range.1 as isize);
+        if shown { self.reveal(); }
+        lifecycle && rounds == 16 && stable && no_actions
+    }
+
     fn exercise_short_preview_layout(&mut self) -> bool {
         let compact = |app: &App, layout: ResultLayout| unsafe {
             let mut results: RECT = std::mem::zeroed();
@@ -15349,6 +15487,7 @@ impl App {
 
     fn smoke(&mut self) -> bool {
         let navigation = self.exercise_navigation();
+        let resources = self.exercise_window_resource_lifetimes();
         let launcher = self.exercise_launcher();
         let home_help = self.exercise_home_help();
         let result_reflow = self.exercise_v03_result_reflow();
@@ -15419,7 +15558,7 @@ impl App {
         // Keep the search clear fixture's own theme, rows and input changes
         // separate from the preceding native pointer scenarios.
         let home_clear = self.exercise_home_search_clear();
-        navigation && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && selection_whitespace && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && command && reopen
+        navigation && resources && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && selection_whitespace && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && command && reopen
     }
 }
 impl Drop for App {
