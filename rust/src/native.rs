@@ -7,8 +7,8 @@ use std::{
     process::{Child, Command, Stdio},
     ptr::{null, null_mut},
     sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        mpsc, Arc,
     },
     thread,
     time::{Duration, Instant},
@@ -854,6 +854,108 @@ enum Selection {
     Busy,
 }
 
+// Only the first owned WPF smoke capture supplies this observer. It records
+// stages of calls already made by that request, never their data or raw errors.
+macro_rules! smoke_uia_codes {
+    ($name:ident { $($value:ident),+ $(,)? }) => {
+        #[derive(Clone, Copy)]
+        #[repr(u8)]
+        enum $name { $($value),+ }
+        impl $name {
+            fn name(value: u8) -> &'static str {
+                match value { $(v if v == Self::$value as u8 => stringify!($value),)+ _ => "Invalid" }
+            }
+        }
+    };
+}
+
+smoke_uia_codes!(SmokeUiaStage {
+    Unseen, Admission, DispatchThread, NativeFocusBefore, ComInit, Automation,
+    UiaFocus, Ancestry, TextPattern, GetSelection, ReadRanges, UiaFocusRecheck,
+    ComCleanup, NativeFocusAfter,
+});
+smoke_uia_codes!(SmokeUiaOutcome {
+    NoReceipt, LeaseBusy, SpawnFailed, Timeout, Disconnected, FocusChanged,
+    Found, Empty, Password, Unsupported, Unknown,
+});
+
+impl SmokeUiaOutcome {
+    fn selected(selected: &Selection) -> Self {
+        match selected {
+            Selection::Found(_) => Self::Found,
+            Selection::Empty => Self::Empty,
+            Selection::Password => Self::Password,
+            Selection::Unsupported => Self::Unsupported,
+            Selection::Unknown => Self::Unknown,
+            Selection::Busy => Self::LeaseBusy,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SmokeUiaTrace {
+    // During dispatch only the caller writes here, then only its UIA worker.
+    // Low byte: most recent stage, next two: provider candidate phase/class.
+    worker: AtomicU32,
+    // One waiter snapshot: elapsed milliseconds, worker state, waiter class.
+    receipt: AtomicU64,
+}
+
+impl SmokeUiaTrace {
+    fn mark(trace: Option<&Self>, phase: SmokeUiaStage) {
+        if let Some(trace) = trace {
+            let worker = trace.worker.load(Ordering::Relaxed);
+            trace.worker.store((worker & !0xff) | phase as u32, Ordering::Release);
+        }
+    }
+
+    fn candidate(&self, outcome: SmokeUiaOutcome) {
+        let phase = self.worker.load(Ordering::Relaxed) & 0xff;
+        self.worker.store(((outcome as u32) << 16) | (phase << 8) | phase, Ordering::Release);
+    }
+
+    fn receive(&self, outcome: SmokeUiaOutcome, waited: Option<Duration>) {
+        let worker = self.worker.load(Ordering::Acquire);
+        // The encoded wait is 0 when no wait was started, otherwise ms + 1.
+        let elapsed = waited.map_or(0, |time| time.as_millis().min(u16::MAX as u128 - 1) as u64 + 1);
+        self.receipt.store((elapsed << 32) | (u64::from(worker) << 8) | outcome as u64, Ordering::Release);
+    }
+
+    pub(crate) fn has_receipt(&self) -> bool {
+        self.receipt.load(Ordering::Acquire) != 0
+    }
+
+    pub(crate) fn summary(&self) -> String {
+        let receipt = self.receipt.load(Ordering::Acquire);
+        let worker = if receipt == 0 { self.worker.load(Ordering::Acquire) }
+            else { (receipt as u32) >> 8 };
+        let elapsed_ms = (receipt >> 32).checked_sub(1);
+        format!("wait={} elapsed_ms={elapsed_ms:?} phase={} candidate={} candidate_phase={}",
+            SmokeUiaOutcome::name(receipt as u8), SmokeUiaStage::name(worker as u8),
+            SmokeUiaOutcome::name((worker >> 16) as u8), SmokeUiaStage::name((worker >> 8) as u8))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn smoke_uia_receipt_keeps_wait_phase_if_the_worker_later_completes() {
+    let trace = SmokeUiaTrace::default();
+    SmokeUiaTrace::mark(Some(&trace), SmokeUiaStage::ReadRanges);
+    trace.receive(SmokeUiaOutcome::Timeout, Some(Duration::from_millis(650)));
+    trace.candidate(SmokeUiaOutcome::Found);
+    SmokeUiaTrace::mark(Some(&trace), SmokeUiaStage::ComCleanup);
+    assert_eq!(trace.summary(),
+        "wait=Timeout elapsed_ms=Some(650) phase=ReadRanges candidate=NoReceipt candidate_phase=Unseen");
+
+    let finished = SmokeUiaTrace::default();
+    SmokeUiaTrace::mark(Some(&finished), SmokeUiaStage::UiaFocus);
+    finished.candidate(SmokeUiaOutcome::Unknown);
+    SmokeUiaTrace::mark(Some(&finished), SmokeUiaStage::ComCleanup);
+    finished.receive(SmokeUiaOutcome::Disconnected, Some(Duration::ZERO));
+    assert_eq!(finished.summary(),
+        "wait=Disconnected elapsed_ms=Some(0) phase=ComCleanup candidate=Unknown candidate_phase=UiaFocus");
+}
+
 fn scoped_text_selection(candidates: impl IntoIterator<Item = (bool, Selection)>) -> Selection {
     let mut empty = false;
     let mut unknown = false;
@@ -876,14 +978,17 @@ fn scoped_text_selection(candidates: impl IntoIterator<Item = (bool, Selection)>
     }
 }
 
-unsafe fn text_pattern_selection(el: &IUIAutomationElement) -> Selection {
+unsafe fn text_pattern_selection(el: &IUIAutomationElement, trace: Option<&SmokeUiaTrace>) -> Selection {
+    SmokeUiaTrace::mark(trace, SmokeUiaStage::TextPattern);
     let Ok(pattern): Result<IUIAutomationTextPattern, _> = el.GetCurrentPatternAs(UIA_TextPatternId)
     else {
         return Selection::Unsupported;
     };
+    SmokeUiaTrace::mark(trace, SmokeUiaStage::GetSelection);
     let Ok(ranges) = pattern.GetSelection() else {
         return Selection::Unknown;
     };
+    SmokeUiaTrace::mark(trace, SmokeUiaStage::ReadRanges);
     let Ok(count) = ranges.Length() else {
         return Selection::Unknown;
     };
@@ -942,15 +1047,20 @@ unsafe fn focused_path(
     Err(Selection::Unknown)
 }
 
-fn accessibility(source: HWND) -> Selection {
+fn accessibility(source: HWND, trace: Option<&SmokeUiaTrace>) -> Selection {
     unsafe {
+        SmokeUiaTrace::mark(trace, SmokeUiaStage::ComInit);
         if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+            if let Some(trace) = trace { trace.candidate(SmokeUiaOutcome::Unknown); }
             return Selection::Unknown;
         }
         let res = (|| -> Option<Selection> {
+            SmokeUiaTrace::mark(trace, SmokeUiaStage::Automation);
             let u: IUIAutomation =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+            SmokeUiaTrace::mark(trace, SmokeUiaStage::UiaFocus);
             let focused = u.GetFocusedElement().ok()?;
+            SmokeUiaTrace::mark(trace, SmokeUiaStage::Ancestry);
             let path = match focused_path(&u, source, &focused) {
                 Ok(path) => path,
                 Err(result) => return Some(result),
@@ -960,9 +1070,10 @@ fn accessibility(source: HWND) -> Selection {
                     return (true, Selection::Unknown);
                 };
                 let at_text_boundary = role == UIA_EditControlTypeId || role == UIA_DocumentControlTypeId;
-                (at_text_boundary, text_pattern_selection(element))
+                (at_text_boundary, text_pattern_selection(element, trace))
             }));
             if matches!(selected, Selection::Found(_)) {
+                SmokeUiaTrace::mark(trace, SmokeUiaStage::UiaFocusRecheck);
                 let current = u.GetFocusedElement().ok()?;
                 if !u.CompareElements(&focused, &current).ok()?.as_bool() {
                     return None;
@@ -970,6 +1081,10 @@ fn accessibility(source: HWND) -> Selection {
             }
             Some(selected)
         })();
+        if let Some(trace) = trace {
+            trace.candidate(res.as_ref().map_or(SmokeUiaOutcome::Unknown, SmokeUiaOutcome::selected));
+            SmokeUiaTrace::mark(Some(trace), SmokeUiaStage::ComCleanup);
+        }
         CoUninitialize();
         res.unwrap_or(Selection::Unknown)
     }
@@ -1078,17 +1193,24 @@ fn request_accessibility(
     source_id: usize,
     focused_id: usize,
     lease: &'static AtomicBool,
+    trace: Option<Arc<SmokeUiaTrace>>,
 ) -> Res<Selection> {
     if lease.swap(true, Ordering::SeqCst) {
         // Do not queue another UIA request or clear the outstanding lease.
+        if let Some(trace) = &trace { trace.receive(SmokeUiaOutcome::LeaseBusy, None); }
         return Ok(Selection::Busy);
     }
+    SmokeUiaTrace::mark(trace.as_deref(), SmokeUiaStage::DispatchThread);
+    let worker_trace = trace.clone();
     let (tx, rx) = mpsc::channel();
     if thread::Builder::new().name("qingdock-uia".into()).spawn(move || {
+        let trace = worker_trace.as_deref();
+        SmokeUiaTrace::mark(trace, SmokeUiaStage::NativeFocusBefore);
         let source = source_id as HWND;
         let focused = focused_id as HWND;
         let result = if same_capture_focus(source, focused) {
-            let selected = accessibility(source);
+            let selected = accessibility(source, trace);
+            SmokeUiaTrace::mark(trace, SmokeUiaStage::NativeFocusAfter);
             same_capture_focus(source, focused).then_some(selected)
         } else {
             None
@@ -1097,9 +1219,21 @@ fn request_accessibility(
         let _ = tx.send(result);
     }).is_err() {
         lease.store(false, Ordering::SeqCst);
+        if let Some(trace) = &trace { trace.receive(SmokeUiaOutcome::SpawnFailed, None); }
         return Err("无法开始读取选区。可手动复制并粘贴。".into());
     }
-    match rx.recv_timeout(Duration::from_millis(650)) {
+    let start = trace.as_ref().map(|_| Instant::now());
+    let result = rx.recv_timeout(Duration::from_millis(650));
+    if let Some(trace) = &trace {
+        let outcome = match &result {
+            Ok(Some(selected)) => SmokeUiaOutcome::selected(selected),
+            Ok(None) => SmokeUiaOutcome::FocusChanged,
+            Err(mpsc::RecvTimeoutError::Timeout) => SmokeUiaOutcome::Timeout,
+            Err(mpsc::RecvTimeoutError::Disconnected) => SmokeUiaOutcome::Disconnected,
+        };
+        trace.receive(outcome, start.map(|start| start.elapsed()));
+    }
+    match result {
         Ok(Some(selected)) => Ok(selected),
         Ok(None) => Err("读取过程中前台窗口或输入位置已改变。".into()),
         Err(_) => Ok(Selection::Unknown),
@@ -1112,7 +1246,13 @@ pub fn selection(
     fallback: bool,
     cancel: &AtomicBool,
 ) -> Res<Option<String>> {
-    selection_with_lease(source_id, owner_id, fallback, None, &UIA_BUSY, cancel)
+    selection_with_lease(source_id, owner_id, fallback, None, &UIA_BUSY, cancel, None)
+}
+
+pub(crate) fn selection_with_smoke_trace(
+    source_id: usize, owner_id: usize, fallback: bool, cancel: &AtomicBool, trace: Arc<SmokeUiaTrace>,
+) -> Res<Option<String>> {
+    selection_with_lease(source_id, owner_id, fallback, None, &UIA_BUSY, cancel, Some(trace))
 }
 
 pub(crate) fn selection_at_focus(
@@ -1121,7 +1261,7 @@ pub(crate) fn selection_at_focus(
     focused: usize,
     cancel: &AtomicBool,
 ) -> Res<Option<String>> {
-    selection_with_lease(source_id, owner_id, false, Some(focused), &UIA_BUSY, cancel)
+    selection_with_lease(source_id, owner_id, false, Some(focused), &UIA_BUSY, cancel, None)
 }
 
 fn selection_with_lease(
@@ -1131,7 +1271,9 @@ fn selection_with_lease(
     expected_focus: Option<usize>,
     lease: &'static AtomicBool,
     cancel: &AtomicBool,
+    trace: Option<Arc<SmokeUiaTrace>>,
 ) -> Res<Option<String>> {
+    SmokeUiaTrace::mark(trace.as_deref(), SmokeUiaStage::Admission);
     selection_still_requested(cancel)?;
     let source = source_id as HWND;
     let owner = owner_id as HWND;
@@ -1147,7 +1289,7 @@ fn selection_with_lease(
     if standard_edit_password(focused) == Some(true) {
         return Err("不读取密码字段。".into());
     }
-    let selected = request_accessibility(source_id, focused as usize, lease)?;
+    let selected = request_accessibility(source_id, focused as usize, lease, trace)?;
     selection_still_requested(cancel)?;
     if !same_capture_focus(source, focused) {
         return Err("前台窗口或输入位置已改变。".into());
@@ -1250,7 +1392,7 @@ pub fn smoke_busy_provider(source: HWND, edit: HWND, owner: HWND, fixture: &str)
     let value = wide("轻坞 CI 剪贴板 🦊").into_iter()
         .flat_map(u16::to_le_bytes).collect::<Vec<_>>();
     let cancel = AtomicBool::new(false);
-    let capture = |allowed| selection_with_lease(source as usize, owner as usize, allowed, None, &STALLED_UIA, &cancel);
+    let capture = |allowed| selection_with_lease(source as usize, owner as usize, allowed, None, &STALLED_UIA, &cancel, None);
     {
         let Ok(_c) = clip(owner) else { return (false, "fixture clipboard open failed".into()); };
         if put_formats(&[(13, value.clone())]).is_err() {
@@ -1385,7 +1527,7 @@ pub(crate) fn smoke_stalled_fallback_capture(
     let before = read_plain_clipboard(owner)?;
     let seq_before = unsafe { GetClipboardSequenceNumber() };
     let cancel = AtomicBool::new(false);
-    let result = selection_with_lease(source as usize, owner as usize, true, None, &STALLED_UIA, &cancel);
+    let result = selection_with_lease(source as usize, owner as usize, true, None, &STALLED_UIA, &cancel, None);
     let seq_changed = unsafe { GetClipboardSequenceNumber() != seq_before };
     let restored = read_plain_clipboard(owner) == Some(before) && STALLED_UIA.load(Ordering::SeqCst);
     Some((result, seq_changed, restored))
