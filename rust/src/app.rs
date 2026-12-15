@@ -1201,9 +1201,17 @@ struct OwnedActionSmokeDialog {
     replied: bool,
 }
 
+// One-shot rendezvous for the hosted object-copy smoke, just before commit.
+struct ObjectCopySmokeGate {
+    reached: Sender<()>,
+    release: Receiver<()>,
+    rejected_as_stale: Sender<bool>,
+}
+
 thread_local! {
     static OWNED_ACTION_SMOKE: Cell<Option<OwnedActionSmokeDialog>> = const { Cell::new(None) };
     static SHORTCUT_HISTORY_SMOKE: Cell<bool> = const { Cell::new(false) };
+    static OBJECT_COPY_SMOKE: RefCell<Option<ObjectCopySmokeGate>> = const { RefCell::new(None) };
 }
 
 unsafe extern "system" fn answer_owned_smoke_dialog(owner: HWND, _: u32, _: usize, _: u32) {
@@ -5631,36 +5639,49 @@ impl App {
                 } else {
                     (&self.launcher_object, &[][..])
                 };
-                let foreground = if kind == plugins::ObjectCopy::FileStems {
+                let foreground = if from_pick {
                     let foreground = unsafe { GetForegroundWindow() } as usize;
-                    if !from_pick || has_pending_pick_change(&self.hotkeys)
-                        || !self.pick_action_is_current()
+                    if has_pending_pick_change(&self.hotkeys) || !self.pick_action_is_current()
                         || (foreground != self.h as usize && foreground != self.panel_fallback_source)
                         || foreground == 0
                     {
                         return Err("选区已改变，没有复制旧内容。".into());
                     }
-                    Some(foreground)
-                } else if m.surface == Surface::Launcher {
-                    Some(self.h as usize)
+                    foreground
                 } else {
-                    None
+                    if kind == plugins::ObjectCopy::FileStems {
+                        return Err("选区已改变，没有复制旧内容。".into());
+                    }
+                    self.h as usize
                 };
                 let value = kind.text(object, kinds)?;
                 if self.object_copy_busy { return Err("上一次复制尚未完成。".into()); }
-                let current = foreground.map(|window| (window, INPUT_EPOCH.with(InputEpoch::guard)));
+                let current = INPUT_EPOCH.with(InputEpoch::guard);
                 let sequence = host_clipboard::launcher_clipboard_sequence();
                 let source_session = (self.view == View::Pick).then_some(self.pick_session);
                 let return_on_ok = self.view == View::Pick && self.pick_origin.is_some();
                 // Clipboard ownership changes can notify the previous owner;
                 // do not wait for that other application's window on the UI thread.
                 let bridge = self.bridge.clone();
+                let smoke = if self.test { OBJECT_COPY_SMOKE.with(|slot| slot.borrow_mut().take()) } else { None };
                 thread::Builder::new().name("qingdock-copy-object".into()).spawn(move || {
+                    let first = Cell::new(true);
                     let copied = native::copy_if_unchanged(bridge.hwnd as HWND, &value, sequence, || {
-                        current.as_ref().is_none_or(|(window, active)| {
-                            active() && (unsafe { GetForegroundWindow() }) as usize == *window
-                        })
+                        if let Some(gate) = smoke.as_ref().filter(|_| !first.replace(false)) {
+                            // On the second guard the native lock and clipboard
+                            // sequence are valid, but no formats have been changed.
+                            if gate.reached.send(()).is_err()
+                                || gate.release.recv_timeout(std::time::Duration::from_secs(2)).is_err()
+                            {
+                                return false;
+                            }
+                        }
+                        current() && (unsafe { GetForegroundWindow() }) as usize == foreground
                     });
+                    if let Some(gate) = smoke {
+                        let _ = gate.rejected_as_stale.send(copied.as_ref().is_err_and(|reason|
+                            reason == "选区已改变，没有复制旧内容。"));
+                    }
                     bridge.send(Worker::ObjectCopied(source_session, return_on_ok, copied));
                 }).map_err(|_| "无法开始复制对象。")?;
                 self.object_copy_busy = true;
@@ -13722,8 +13743,118 @@ impl App {
         };
         Self::record_smoke(format_args!("object copy: starts={starts}, completes={completes}, exact_path={pasted}"));
         self.switch(View::Home);
+        let mixed = self.exercise_native_mixed_object_copy();
         let stems = self.exercise_native_file_stems();
-        starts && completes && pasted && stems
+        starts && completes && pasted && mixed && stems
+    }
+
+    // Called only by the hosted clipboard fixture above. No real files,
+    // applications or external clipboard owners are inspected by this case.
+    fn exercise_native_mixed_object_copy(&mut self) -> bool {
+        use plugins::ObjectCopy::{FileNames, FilePaths, FileStems};
+        use windows_sys::Win32::System::DataExchange::GetClipboardOwner;
+        struct FixtureWindow(HWND);
+        impl Drop for FixtureWindow {
+            fn drop(&mut self) { unsafe { DestroyWindow(self.0); } }
+        }
+        let source = unsafe { Self::smoke_dialog_window() };
+        if source.is_null() { return false; }
+        let owned = FixtureWindow(source);
+        let Some(origin) = PickOrigin::read(source) else { return false; };
+        let edit = unsafe { ctl(source, "Edit", "Owned mixed selection", WS_VISIBLE | WS_TABSTOP, 0, 1) };
+        if edit.is_null() || unsafe { MoveWindow(edit, 8, 8, 260, 30, 1) } == 0 { return false; }
+        let Ok(history) = self.app_history.json() else { return false; };
+        let next = self.next;
+        let old_auto = std::mem::replace(&mut self.settings.auto_translate, false);
+        let old_grid = std::mem::replace(&mut self.settings.panel_grid, false);
+        let prior = (std::mem::take(&mut self.selection_input), self.selection_error.take(),
+            std::mem::replace(&mut self.selection_object, HostInput::None), std::mem::take(&mut self.selection_item_kinds));
+        unsafe {
+            ShowWindow(source, SW_SHOW);
+            SetForegroundWindow(source);
+            SetFocus(edit);
+        }
+        let source_kept = || unsafe { GetForegroundWindow() == source && GetFocus() == edit };
+        let result = (|| -> Option<bool> {
+            const ORIGINAL: [&str; 2] = [r"C:\QingDock-fixture\图 🦊.TXT", r"C:\QingDock-fixture\归档.png"];
+            const REPLACEMENT: [&str; 2] = [r"C:\QingDock-fixture\替代 🦊.TXT", r"C:\QingDock-fixture\另一个.png"];
+            let capture = |app: &mut Self, paths: [&str; 2]| -> Option<()> {
+                let input = HostInput::files(paths.map(PathBuf::from).into()).ok()?;
+                app.finish_capture(Ok(None), input, None, vec![ShellItemKind::File, ShellItemKind::Folder],
+                    Some((origin, true)));
+                Some(())
+            };
+            let row = |app: &Self, kind| app.items.iter().position(|(_, action)| {
+                matches!(action, Action::Registered(hit) if hit.run == Run::CopyObject(kind))
+            });
+            let gap = unsafe { GetDoubleClickTime() }.saturating_add(20);
+            let mut tick = 12_000_u32;
+            let mut click = |app: &mut Self, kind| {
+                let Some(bounds) = row(app, kind).and_then(|index| app.row_bounds(index)) else { return false; };
+                let point = (bounds.left + 15, (bounds.top + bounds.bottom) / 2);
+                tick = tick.wrapping_add(gap);
+                app.send_pick_mouse_fixture(WM_LBUTTONDOWN, point, tick);
+                app.send_pick_mouse_fixture(WM_LBUTTONUP, point, tick.wrapping_add(5));
+                app.object_copy_busy
+            };
+            let clipboard_is = |app: &Self, sequence, expected: &str| {
+                sequence != 0 && unsafe { GetClipboardOwner() == app.h }
+                    && matches!(host_clipboard::read_launcher_clipboard(sequence, true),
+                        Some(LauncherClipboard::Text(units)) if units.iter().copied().eq(expected.encode_utf16()))
+            };
+
+            capture(self, ORIGINAL)?;
+            self.pump_paste_test(100, |_| true);
+            let menu = source_kept() && self.pick_is_passive() && self.pick_origin == Some(origin)
+                && self.pick_summary() == "已选中 2 项（1 个文件夹）"
+                && row(self, FilePaths).is_some() && row(self, FileNames).is_some() && row(self, FileStems).is_none();
+            let original = ORIGINAL.join("\r\n");
+            let copied = click(self, FilePaths) && self.pump_paste_test(1500, |app| !app.object_copy_busy);
+            let sequence = host_clipboard::launcher_clipboard_sequence();
+            let paths_exact = copied && clipboard_is(self, sequence, &original) && source_kept();
+            if !paths_exact {
+                Self::record_smoke(format_args!("mixed object copy: menu={menu} paths_exact={paths_exact}"));
+                return Some(false);
+            }
+
+            let (reached, arrival) = mpsc::channel();
+            let (release, unblock) = mpsc::channel();
+            let (rejected_as_stale, rejected) = mpsc::channel();
+            OBJECT_COPY_SMOKE.with(|slot| *slot.borrow_mut() =
+                Some(ObjectCopySmokeGate { reached, release: unblock, rejected_as_stale }));
+            let start = click(self, FileNames);
+            let consumed = OBJECT_COPY_SMOKE.with(|slot| slot.borrow_mut().take().is_none());
+            let at_commit = start && self.pump_paste_test(1500, |_| arrival.try_recv().is_ok());
+            let session = self.pick_session;
+            // Replace only the captured payload. While native clipboard is
+            // locked do not access it or move focus; release even on failure.
+            let replaced = at_commit && capture(self, REPLACEMENT).is_some()
+                && self.pick_session != session && self.pick_origin == Some(origin) && source_kept();
+            let replacement_status = get(self.status);
+            let released = release.send(()).is_ok();
+            let settled = self.pump_paste_test(1500, |app| !app.object_copy_busy);
+            let stale_rejected = rejected.try_recv() == Ok(true);
+            let unchanged = host_clipboard::launcher_clipboard_sequence() == sequence
+                && clipboard_is(self, sequence, &original) && source_kept()
+                && get(self.status) == replacement_status;
+            let fresh = click(self, FileNames) && self.pump_paste_test(1500, |app| !app.object_copy_busy);
+            let names_exact = fresh && clipboard_is(self, host_clipboard::launcher_clipboard_sequence(),
+                "替代 🦊.TXT\r\n另一个.png") && source_kept();
+            let no_action = self.next == next && self.busy.is_none()
+                && self.app_history.json().is_ok_and(|current| current == history);
+            Self::record_smoke(format_args!(
+                "mixed object copy: menu={menu} paths_exact={paths_exact} gate_consumed={consumed} at_commit={at_commit} replaced={replaced} released={released} settled={settled} stale_rejected={stale_rejected} unchanged={unchanged} names_exact={names_exact} no_action_or_recency={no_action}"
+            ));
+            Some(menu && paths_exact && consumed && at_commit && replaced && released && settled
+                && stale_rejected && unchanged && names_exact && no_action)
+        })();
+        self.dismiss();
+        self.switch(View::Home);
+        drop(owned);
+        (self.selection_input, self.selection_error, self.selection_object, self.selection_item_kinds) = prior;
+        self.settings.auto_translate = old_auto;
+        self.settings.panel_grid = old_grid;
+        result == Some(true)
     }
 
     // Hosted smoke only. Keep the real Win32 row hit and clipboard path while
