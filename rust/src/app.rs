@@ -206,6 +206,9 @@ enum Event {
 thread_local! {static TASKBAR_CREATED:Cell<u32>=const{Cell::new(0)};}
 thread_local! {static EVENTS:RefCell<VecDeque<Event>>=const{RefCell::new(VecDeque::new())};}
 thread_local! {static INPUT_EPOCH: InputEpoch = InputEpoch::default();}
+thread_local! {
+    static WPF_SMOKE_UIA: RefCell<Option<(usize, u32, Arc<native::SmokeUiaTrace>)>> = const { RefCell::new(None) };
+}
 thread_local! {static HOME_RESULT_ROWS: Cell<u64> = const { Cell::new(0) };}
 
 fn home_result_invoke(row: usize) -> Event {
@@ -5502,6 +5505,18 @@ impl App {
         self.selection_read = Some(SelectionRead { request, origin, focused, passive, cancel: cancel.clone() });
         let b = self.bridge.clone();
         let fallback = self.settings.clipboard_fallback;
+        let smoke_trace = if self.test && passive && !fallback {
+            WPF_SMOKE_UIA.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                if slot.as_ref().is_some_and(|(window, pid, _)| *window == source && *pid == origin.process) {
+                    slot.take().map(|(_, _, trace)| trace)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
         if thread::Builder::new().name("qingdock-selection".into()).spawn(move || {
             use crate::explorer_selection::ExplorerFiles;
             if cancel.load(Ordering::Acquire) || native::focused_window(source as HWND) as usize != focused {
@@ -5520,9 +5535,13 @@ impl App {
                         .and_then(|text| text.filter(|text| !text.trim().is_empty()).map(Some)
                             .ok_or_else(|| "无法确认选区。".into())),
                 ),
-                ExplorerFiles::NotExplorer => Worker::Selected(
-                    request, mouse_anchor, native::selection(source, b.hwnd, fallback, &cancel),
-                ),
+                ExplorerFiles::NotExplorer => {
+                    let result = match smoke_trace {
+                        Some(trace) => native::selection_with_smoke_trace(source, b.hwnd, fallback, &cancel, trace),
+                        None => native::selection(source, b.hwnd, fallback, &cancel),
+                    };
+                    Worker::Selected(request, mouse_anchor, result)
+                }
             };
             b.send(selected);
         }).is_err() {
@@ -15142,7 +15161,16 @@ exit $Code
                 let code_len = INDENTED.encode_utf16().count();
                 let blank_len = BLANK.encode_utf16().count();
                 let seq = GetClipboardSequenceNumber();
+                // Arm only the first capture of the already verified owned WPF
+                // fixture. The real worker consumes this, not the later probe.
+                let trace = Arc::new(native::SmokeUiaTrace::default());
+                WPF_SMOKE_UIA.with(|slot| *slot.borrow_mut() = Some((source as usize, fixture_pid, trace.clone())));
                 let (uia_cap, code_focus) = direct(self, "code", 1, (0, code_len));
+                let attached = WPF_SMOKE_UIA.with(|slot| slot.borrow_mut().take().is_none());
+                let observed = attached && trace.has_receipt();
+                Self::record_smoke(format_args!(
+                    "selection direct actual worker: attached={attached} observed={observed} {}", trace.summary()
+                ));
                 let uia_no_clip = GetClipboardSequenceNumber() == seq;
                 let uia_len = if uia_cap { self.selection_input.len() } else { 0 };
                 if code_focus != 0 && (!uia_cap || self.selection_input != INDENTED) {
@@ -15233,7 +15261,7 @@ exit $Code
                 Self::record_smoke(format_args!(
                     "selection whitespace UIA: seeded={seeded} cap={uia_cap} no_clip={uia_no_clip} len={uia_len} sum={uia_sum} frz={uia_frz} act={uia_act} dsp={uia_dsp} caret={uia_caret} blank={uia_blank} fallback={fallback}"
                 ));
-                Some(seeded && uia_cap && uia_no_clip && uia_sum && uia_frz && uia_act && uia_dsp
+                Some(observed && seeded && uia_cap && uia_no_clip && uia_sum && uia_frz && uia_act && uia_dsp
                     && uia_caret && uia_blank && hidden && fallback)
             })();
             if !win_handle.is_null() { DestroyWindow(win_handle); }
