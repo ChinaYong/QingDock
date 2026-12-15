@@ -7065,13 +7065,16 @@ impl App {
     }
 
     fn exercise_quick_answer(&mut self, surface: Surface, root: &Path) -> bool {
-        let question = match surface {
-            Surface::Launcher => smoke::QUESTION,
-            Surface::Selection => "这是从原窗口选中的合成文字。",
-        };
+        let selected_source = surface == Surface::Selection;
+        let question = if selected_source { "  if ok {\r\n\t示例🦊\n  }\r\n" } else { smoke::QUESTION };
         let mut answer: String = (0..96).map(|i| format!("回复第 {i:02} 行 🦊\n")).collect();
+        if selected_source {
+            answer.push_str(&"  合成正文 🦊 abcdefghijklmnopqrstuvwxyz 0123456789  \n".repeat(1024));
+        }
         answer.push_str("最后一行要能检查。");
-        let Ok((provider, worker)) = smoke::loopback(question, &answer) else {
+        let fake = if selected_source { smoke::selection_loopback(question, &answer) }
+            else { smoke::loopback(question, &answer) };
+        let Ok((provider, worker)) = fake else {
             Self::record_smoke(format_args!("AI fixture: loopback_bind=false"));
             return false;
         };
@@ -7086,6 +7089,7 @@ impl App {
         preset.history_id = Some(history_id.clone());
         preset.provider = Some(provider.id.clone());
         preset.quick_reply = true;
+        if selected_source { preset.system_prompt.clear(); }
         self.settings.providers.retain(|p| p.id != provider.id);
         self.settings.providers.push(provider);
         self.settings.presets.retain(|p| p.keyword != "rw");
@@ -7127,12 +7131,16 @@ impl App {
         let first_done = started && cancelled && quick && self.pump_test_reply();
         let credited = self.app_history.order().action((launcher_history::PRESET_HISTORY, &history_id)) == Some(0);
         let reply = first_done && self.conv.last == answer;
-        let quick_text = reply && get(self.text) == lines(&answer);
+        let display = lines(&answer);
+        let answer_units: Vec<_> = display.encode_utf16().collect();
+        let quick_units = get_units(self.text);
+        let quick_text = reply && quick_units == answer_units;
         let complete_copy = self.quick_copy_text(true) == Ok(answer.as_str())
             && get(self.buttons[1]) == "复制全文" && get(self.buttons[4]) == "复制并收起"
             && unsafe { IsWindowVisible(self.buttons[4]) != 0 };
         Self::record_smoke(format_args!(
-            "AI fixture first: surface={surface:?} key={started} stale_cancelled={cancelled} quick={quick} completed={first_done} reply={reply} displayed={quick_text} preset_mru={credited}"
+            "AI fixture first: surface={surface:?} key={started} stale_cancelled={cancelled} quick={quick} completed={first_done} reply={reply} displayed={quick_text} preset_mru={credited} quick_units={} expected_units={}",
+            quick_units.len(), answer_units.len()
         ));
         if !quick_text || !complete_copy || !credited {
             let client = smoke::client_trace(&get(self.status));
@@ -7141,20 +7149,19 @@ impl App {
                 client.stage, client.os_error, server.stage, server.state, server.os_error));
             return false;
         }
-        // Write and read the synthetic reply only on the isolated hosted clipboard.
-        let clipboard_copy = if std::env::var_os("QINGDOCK_CI_CAPTURE").is_some()
+        // Exercise the real Copy button, but never write to a real user's clipboard.
+        let hosted = std::env::var_os("QINGDOCK_CI_CAPTURE").is_some()
             && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
-            && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted")
-        {
+            && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted");
+        let click_copy = |app: &mut Self| {
+            if !hosted { return None; }
             let before = host_clipboard::launcher_clipboard_sequence();
-            send(self.buttons[1], BM_CLICK, 0, 0);
-            self.dispatch_native_message(&MSG { hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } });
+            send(app.buttons[1], BM_CLICK, 0, 0);
+            app.dispatch_native_message(&MSG { hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } });
             let current = host_clipboard::launcher_clipboard_sequence();
-            Some(current != before && matches!(host_clipboard::read_launcher_clipboard(current, true),
-                Some(LauncherClipboard::Text(units)) if units == lines(&answer).encode_utf16().collect::<Vec<_>>()))
-        } else {
-            None
+            Some(current != before && native::smoke_copied_answer_matches(app.h, current, &display))
         };
+        let clipboard_copy = click_copy(self);
         let visible_line = |app: &Self| -> Option<String> {
             let units = get_units(app.text);
             let line = units.get(app.output_first_char()?..)?
@@ -7168,7 +7175,7 @@ impl App {
         let first = send(self.text, EM_GETFIRSTVISIBLELINE, 0, 0);
         send(self.text, EM_LINESCROLL, 0, 16 - first);
         let reading = visible_line(self).as_deref() == Some("回复第 16 行 🦊");
-        let read_selection = surface == Surface::Selection;
+        let read_selection = selected_source;
         if read_selection {
             let Some(first) = self.output_first_char() else { return false; };
             let emoji = first + "回复第 16 行 ".encode_utf16().count();
@@ -7181,7 +7188,6 @@ impl App {
         let opened = repeated && self.exercise_key(VK_RETURN, self.text, false) && self.view == View::Answer;
         let same_position = opened && visible_line(self).as_deref() == Some("回复第 16 行 🦊");
         let output = get_units(self.text);
-        let answer_units: Vec<_> = lines(&answer).encode_utf16().collect();
         let (start, end) = edit_selection(self.text);
         let selection_kept = output.strip_suffix(answer_units.as_slice()).is_some_and(|prefix| {
             let base = prefix.len();
@@ -7196,6 +7202,17 @@ impl App {
         ));
         if !(clipboard_copy.unwrap_or(true) && tail && reading && same_position && selection_kept && full) {
             return false;
+        }
+        if selected_source {
+            let expanded_copy = click_copy(self);
+            let server = worker.finish(true);
+            let large = (45_000..=70_000).contains(&answer_units.len());
+            let no_new_request = self.next == requests && self.busy.is_none();
+            Self::record_smoke(format_args!(
+                "AI selected long: units={} quick_copy={clipboard_copy:?} expanded_copy={expanded_copy:?} no_new_request={no_new_request} server={}/{}/{:?}",
+                answer_units.len(), server.stage, server.state, server.os_error
+            ));
+            return large && expanded_copy.unwrap_or(true) && no_new_request && server.state == "served";
         }
         self.app_history.complete_action(Some((String::new(), plugins::SYSTEM_RESOURCE.into())), true);
         let history_before_followup = self.app_history.json();

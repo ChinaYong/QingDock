@@ -97,30 +97,36 @@ impl LoopbackProbe {
 }
 
 pub fn loopback(question: &'static str, answer: &str) -> Res<(Provider, LoopbackProbe)> {
-    start_loopback(vec![(question, answer.into()), (CONTINUED, SECOND.into())])
+    start_loopback(vec![(question, answer.into()), (CONTINUED, SECOND.into())], false)
+}
+
+pub fn selection_loopback(question: &'static str, answer: &str) -> Res<(Provider, LoopbackProbe)> {
+    start_loopback(vec![(question, answer.into())], true)
 }
 
 pub fn translation_loopback() -> Res<(Provider, LoopbackProbe)> {
-    start_loopback(vec![(QUESTION, FIRST.into())])
+    start_loopback(vec![(QUESTION, FIRST.into())], false)
 }
 
-fn start_loopback(exchanges: Vec<(&'static str, String)>) -> Res<(Provider, LoopbackProbe)> {
+fn start_loopback(exchanges: Vec<(&'static str, String)>, selection: bool) -> Res<(Provider, LoopbackProbe)> {
     let server = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     server.set_nonblocking(true).map_err(|e| e.to_string())?;
     let address = server.local_addr().map_err(|e| e.to_string())?;
     let provider = Provider {
-        id: "smoke-loopback".into(),
+        id: if selection { format!("smoke-selection-{}", address.port()) } else { "smoke-loopback".into() },
         url: format!("http://{address}/v1/chat/completions"),
         model: "qingdock-smoke".into(),
         token_env: None,
     };
     let stage = Arc::new(AtomicU8::new(0));
     let worker_stage = stage.clone();
-    let worker = thread::spawn(move || serve_exchanges(server, &worker_stage, &exchanges));
+    let worker = thread::spawn(move || serve_exchanges(server, &worker_stage, &exchanges, selection));
     Ok((provider, LoopbackProbe { stage, worker }))
 }
 
-fn serve_exchanges(server: TcpListener, stage: &AtomicU8, exchanges: &[(&str, String)]) -> Result<(), Failure> {
+fn serve_exchanges(
+    server: TcpListener, stage: &AtomicU8, exchanges: &[(&str, String)], selection: bool,
+) -> Result<(), Failure> {
     let end = Instant::now() + Duration::from_secs(9);
     for (i, &(ask, ref answer)) in exchanges.iter().enumerate() {
         let offset = i as u8 * 3;
@@ -163,7 +169,11 @@ fn serve_exchanges(server: TcpListener, stage: &AtomicU8, exchanges: &[(&str, St
             if n == 0 || header == "\r\n" {
                 break;
             }
-            if let Some(s) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+            let header_name = header.to_ascii_lowercase();
+            if selection && header_name.starts_with("authorization:") {
+                return Err(fail("unexpected_authorization"));
+            }
+            if let Some(s) = header_name.strip_prefix("content-length:") {
                 length = s.trim().parse().map_err(|_| fail("content_length"))?;
             }
         }
@@ -174,6 +184,11 @@ fn serve_exchanges(server: TcpListener, stage: &AtomicU8, exchanges: &[(&str, St
         reader.read_exact(&mut bytes).map_err(|e| io_fail("request_body_io", e))?;
         let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| fail("request_json"))?;
         let messages = value["messages"].as_array().ok_or_else(|| fail("request_messages"))?;
+        if selection && (value["stream"].as_bool() != Some(true) || messages.len() != 1
+            || messages[0]["role"].as_str() != Some("user"))
+        {
+            return Err(fail("selected_request_shape"));
+        }
         if messages.last().and_then(|m| m["content"].as_str()) != Some(ask) {
             return Err(fail("prompt_mismatch"));
         }
@@ -187,8 +202,20 @@ fn serve_exchanges(server: TcpListener, stage: &AtomicU8, exchanges: &[(&str, St
             }
         }
         stage.store(offset + 2, Ordering::Relaxed);
-        let data = serde_json::json!({"choices":[{"delta":{"content":answer}}]});
-        let body = format!("data: {data}\n\ndata: [DONE]\n\n");
+        let mut body = String::new();
+        let mut remaining = answer.as_str();
+        let mut chunks = 0;
+        while !remaining.is_empty() {
+            let mut end = if selection { remaining.len().min(4096) } else { remaining.len() };
+            while !remaining.is_char_boundary(end) { end -= 1; }
+            let (chunk, rest) = remaining.split_at(end);
+            let data = serde_json::json!({"choices":[{"delta":{"content":chunk}}]});
+            body.push_str(&format!("data: {data}\n\n"));
+            remaining = rest;
+            chunks += 1;
+        }
+        if selection && chunks < 3 { return Err(fail("selection_fixture_too_short")); }
+        body.push_str("data: [DONE]\n\n");
         write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).map_err(|e|io_fail("response_write", e))?;
     }
     stage.store(6, Ordering::Relaxed);
