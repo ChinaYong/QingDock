@@ -3229,7 +3229,7 @@ impl App {
             } else if query.is_empty() {
                 Some(HostInput::None)
             } else {
-                HostInput::text(query).ok()
+                HostInput::text(if launcher { query } else { &input }).ok()
             };
             let kind = payload.as_ref().map_or(InputKind::Text, HostInput::kind);
             rank_by_use = launcher && !query.is_empty() && kind == InputKind::Text;
@@ -5160,10 +5160,14 @@ impl App {
         Ok(())
     }
     fn send_ai(&mut self) -> Res<()> {
-        self.send_ai_with_credit(None)
+        self.send_ai_with_credit(None, false)
     }
 
-    fn send_ai_with_credit(&mut self, launcher_use: Option<RegisteredId>) -> Res<()> {
+    fn send_ai_with_credit(
+        &mut self,
+        launcher_use: Option<RegisteredId>,
+        preserve_whitespace: bool,
+    ) -> Res<()> {
         if !self.registry.enabled(plugins::ANYWHERE) {
             return Err("请先启用 AI Anywhere 插件。".into());
         }
@@ -5173,10 +5177,18 @@ impl App {
             .preset
             .as_ref()
             .ok_or("先从启动器或选区选一个 AI 预设。")?;
-        let input = self.conv.draft.trim().to_string();
-        if input.is_empty() {
-            return Err("请输入内容后再发送。".into());
-        }
+        let input = if preserve_whitespace {
+            if self.conv.draft.trim().is_empty() {
+                return Err("请输入内容后再发送。".into());
+            }
+            self.conv.draft.clone()
+        } else {
+            let trimmed = self.conv.draft.trim().to_string();
+            if trimmed.is_empty() {
+                return Err("请输入内容后再发送。".into());
+            }
+            trimmed
+        };
         if self.conv.text.len() >= MAX_TRANSCRIPT_BEFORE_SEND {
             return Err(
                 "本会话过长，未发送。请保存全文，再从「会话」新建；原文和草稿仍在。".into(),
@@ -5452,7 +5464,7 @@ impl App {
         }
         if self.selection_object.kind() != InputKind::None {
             Ok(self.selection_object.clone())
-        } else if self.selection_input.is_empty() {
+        } else if self.selection_input.trim().is_empty() {
             Ok(HostInput::None)
         } else {
             HostInput::text(&self.selection_input).map_err(|e| e.to_string())
@@ -5703,7 +5715,7 @@ impl App {
                     }
                     self.switch(if quick { View::Quick } else { View::Answer });
                     if send_now {
-                        if let Err(e) = self.send_ai_with_credit(launcher_use) {
+                        if let Err(e) = self.send_ai_with_credit(launcher_use, m.surface == Surface::Selection) {
                             // If the request never started, don't present a previous answer as the new quick result.
                             if quick {
                                 self.switch(View::Answer);
@@ -12773,6 +12785,198 @@ impl App {
         result
     }
 
+    fn exercise_selection_whitespace(&mut self) -> bool {
+        use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
+        const INDENTED: &str = "  if ok {\r\n    run()\r\n";
+        const BLANK: &str = "  \r\n\t ";
+        if self.busy.is_some() || self.selection_read.is_some() {
+            Self::record_smoke(format_args!("selection whitespace: fixture entered busy"));
+            return false;
+        }
+        unsafe fn multiline_fixture(text: &str) -> Option<(HWND, HWND)> {
+            let inst = GetModuleHandleW(null());
+            let win = CreateWindowExW(
+                WS_EX_TOOLWINDOW, wide("Static").as_ptr(), wide("QingDock multiline fixture").as_ptr(),
+                WS_OVERLAPPEDWINDOW, 120, 120, 400, 180, null_mut(), null_mut(), inst, null(),
+            );
+            if win.is_null() { return None; }
+            let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE as u32
+                | ES_AUTOVSCROLL as u32 | ES_AUTOHSCROLL as u32 | ES_WANTRETURN as u32;
+            let edit = CreateWindowExW(
+                WS_EX_CLIENTEDGE, wide("Edit").as_ptr(), wide(text).as_ptr(),
+                style, 12, 12, 340, 96, win, 1usize as HMENU, inst, null(),
+            );
+            if edit.is_null() { DestroyWindow(win); return None; }
+            Some((win, edit))
+        }
+        unsafe fn focus_edit(win: HWND, edit: HWND, all: bool) -> bool {
+            ShowWindow(win, SW_SHOW);
+            SetWindowPos(win, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            SetForegroundWindow(win);
+            SetFocus(edit);
+            send(edit, EM_SETSEL, 0, if all { -1 } else { 0 });
+            GetForegroundWindow() == win && GetFocus() == edit
+        }
+        let is_empty_panel = |app: &Self| {
+            app.view == View::Pick && app.selection_error.is_none() && app.selection_input.is_empty()
+                && get(app.title) == "快捷菜单"
+                && !app.items.iter().any(|(_, a)| matches!(a, Action::Registered(h)
+                    if matches!(h.run, Run::Translation | Run::Preset(_) | Run::Shortcut(_))))
+        };
+        let verify_dispatch = |app: &mut Self, expected: &str| -> (bool, bool, bool, bool) {
+            let summary = get(app.title) == format!("已选中 {} 个字符", expected.chars().count())
+                && !get(app.title).contains("if ok") && !get(app.title).contains("run()");
+            let frozen = app.view == View::Pick && app.selection_error.is_none()
+                && app.selection_input == expected
+                && app.pick_input().ok() == HostInput::text(expected).ok();
+            let has = |pred: fn(&Run) -> bool| app.items.iter().any(|(_, a)| {
+                matches!(a, Action::Registered(h) if pred(&h.run) && h.input == expected)
+            });
+            let row = app.items.iter().position(|(_, a)| matches!(a, Action::Registered(h)
+                if matches!(&h.run, Run::Shortcut(s) if s.keyword == "wsfix") && h.input == expected));
+            let actions = has(|r| matches!(r, Run::Translation)) && has(|r| matches!(r, Run::Preset(_))) && row.is_some();
+            let mut dispatched = false;
+            if let Some(row) = row {
+                app.select_row(row);
+                let before = app.next;
+                SHORTCUT_HISTORY_SMOKE.set(true);
+                let ok = app.activate().is_ok();
+                SHORTCUT_HISTORY_SMOKE.set(false);
+                dispatched = ok && app.next > before
+                    && app.busy.as_ref().is_some_and(|job| job.input == expected);
+                app.busy = None;
+            }
+            app.dismiss();
+            app.switch(View::Home);
+            (summary, frozen, actions, dispatched)
+        };
+
+        let root = std::env::temp_dir().join(format!("QingDock-SelectionWs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        if std::fs::create_dir(&root).is_err() { return false; }
+        let old_config = std::mem::replace(&mut self.config, root.join("config.json"));
+        let old_exe = std::mem::replace(&mut self.exe, root.clone());
+        let old_revision = self.config_revision.take();
+        let old_settings = std::mem::take(&mut self.settings);
+        let old_registry = std::mem::take(&mut self.registry);
+        let old_log = std::mem::take(&mut self.log);
+
+        let result = unsafe {
+            let mut win_handle = null_mut();
+            let verdict = (|| -> Option<bool> {
+                std::fs::write(&self.config, r#"{
+                    "LauncherHotkey":"Ctrl+Alt+Shift+F20","SelectionHotkey":"Ctrl+Alt+Shift+F21",
+                    "MouseSideButton":"Off","AutoTranslate":false,"ClipboardFallback":false,"PanelGrid":false,
+                    "Providers":[{"Id":"local","Url":"http://127.0.0.1:1/v1/chat/completions","Model":"fixture"}],
+                    "Presets":[{"Name":"Whitespace Preset","Keyword":"wsp","Provider":"local"}],
+                    "Shortcuts":[{"Name":"Whitespace Fixture","Keyword":"wsfix","Path":"fixture.exe","UseInput":true,"Confirm":false}]
+                }"#).ok()?;
+                std::fs::write(root.join("fixture.exe"), b"not an executable").ok()?;
+                let revision = ConfigRevision::read(&self.config).ok()?;
+                self.settings = revision.settings().ok()?;
+                self.config_revision = Some(revision);
+                self.refresh_registry();
+
+                let (win, edit) = multiline_fixture(INDENTED)?;
+                win_handle = win;
+                let seeded = get(edit) == INDENTED;
+
+                // Path 1: Genuine UIA GetSelection (clipboard_fallback = false).
+                self.settings.clipboard_fallback = false;
+                self.dismiss();
+                self.switch(View::Home);
+                let seq = GetClipboardSequenceNumber();
+                let uia_cap = seeded && focus_edit(win, edit, true)
+                    && mouse::smoke_hold(self.h, win).is_ok_and(|_| self.pump_mouse_fixture(2500));
+                let uia_no_clip = GetClipboardSequenceNumber() == seq;
+                let uia_len = self.selection_input.len();
+                let (uia_sum, uia_frz, uia_act, uia_dsp) = if uia_cap {
+                    verify_dispatch(self, INDENTED)
+                } else { (false, false, false, false) };
+
+                // UIA caret (empty) and pure whitespace stay on quick menu with zero clipboard use.
+                let seq = GetClipboardSequenceNumber();
+                let uia_caret = focus_edit(win, edit, false)
+                    && mouse::smoke_hold(self.h, win).is_ok_and(|_| self.pump_mouse_fixture(2500))
+                    && is_empty_panel(self) && GetClipboardSequenceNumber() == seq;
+                self.dismiss();
+                self.switch(View::Home);
+
+                set(edit, BLANK);
+                let seq = GetClipboardSequenceNumber();
+                let uia_blank = get(edit) == BLANK && focus_edit(win, edit, true)
+                    && mouse::smoke_hold(self.h, win).is_ok_and(|_| self.pump_mouse_fixture(2500))
+                    && is_empty_panel(self) && GetClipboardSequenceNumber() == seq;
+                self.dismiss();
+                self.switch(View::Home);
+
+                // Path 2: Genuine WM_COPY fallback with UIA stalled (hosted CI, non-destructive).
+                set(edit, INDENTED);
+                let fallback = if focus_edit(win, edit, true) {
+                    if let Some((cap_res, cap_seq, cap_restored)) = native::smoke_stalled_fallback_capture(win, self.h) {
+                        let cap_exact = cap_res.as_ref().is_ok_and(|v| v.as_deref() == Some(INDENTED));
+                        let (mut fb_sum, mut fb_frz, mut fb_act, mut fb_dsp) = (false, false, false, false);
+                        if let Ok(Some(captured)) = cap_res {
+                            if focus_edit(win, edit, true) {
+                                self.pump_paste_test(10, |_| false);
+                                if let Some(origin) = PickOrigin::read(win) {
+                                    self.finish_capture(Ok(Some(captured)), HostInput::None, None, Vec::new(), Some((origin, true)));
+                                    (fb_sum, fb_frz, fb_act, fb_dsp) = verify_dispatch(self, INDENTED);
+                                }
+                            }
+                        }
+                        set(edit, BLANK);
+                        let (blank_ok, blank_seq, blank_restored) = if focus_edit(win, edit, true) {
+                            native::smoke_stalled_fallback_capture(win, self.h).map_or((false, false, false), |(res, seq_chg, rest)| {
+                                let ui = res.as_ref().is_ok_and(Option::is_none) && {
+                                    self.pump_paste_test(10, |_| false);
+                                    PickOrigin::read(win).is_some_and(|origin| {
+                                        self.finish_capture(res, HostInput::None, None, Vec::new(), Some((origin, true)));
+                                        let empty = is_empty_panel(self);
+                                        self.dismiss();
+                                        self.switch(View::Home);
+                                        empty
+                                    })
+                                };
+                                (ui, seq_chg, rest)
+                            })
+                        } else { (false, false, false) };
+                        Self::record_smoke(format_args!(
+                            "selection whitespace fallback: exact={cap_exact} seq={cap_seq} restored={cap_restored} sum={fb_sum} frz={fb_frz} act={fb_act} dsp={fb_dsp} blank={blank_ok} blank_seq={blank_seq} blank_restored={blank_restored}"
+                        ));
+                        cap_exact && cap_seq && cap_restored && fb_sum && fb_frz && fb_act && fb_dsp
+                            && blank_ok && blank_seq && blank_restored
+                    } else {
+                        Self::record_smoke(format_args!("selection whitespace fallback: skipped (non-hosted or non-text clipboard)"));
+                        true
+                    }
+                } else { false };
+
+                Self::record_smoke(format_args!(
+                    "selection whitespace UIA: seeded={seeded} cap={uia_cap} no_clip={uia_no_clip} len={uia_len} sum={uia_sum} frz={uia_frz} act={uia_act} dsp={uia_dsp} caret={uia_caret} blank={uia_blank} fallback={fallback}"
+                ));
+                Some(seeded && uia_cap && uia_no_clip && uia_sum && uia_frz && uia_act && uia_dsp
+                    && uia_caret && uia_blank && fallback)
+            })();
+            if !win_handle.is_null() { DestroyWindow(win_handle); }
+            verdict == Some(true)
+        };
+
+        SHORTCUT_HISTORY_SMOKE.set(false);
+        self.busy = None;
+        self.dismiss();
+        self.config = old_config;
+        self.exe = old_exe;
+        self.config_revision = old_revision;
+        self.settings = old_settings;
+        self.registry = old_registry;
+        self.log = old_log;
+        let _ = std::fs::remove_dir_all(&root);
+        self.switch(View::Home);
+        self.reveal();
+        result
+    }
+
     fn pick_exit_is_clean(&self) -> bool {
         (unsafe {
             IsWindowVisible(self.h) == 0
@@ -15007,6 +15211,7 @@ impl App {
         let url_candidates = self.exercise_url_candidates();
         let translation_completion = self.exercise_selection_translation();
         let side_button = self.exercise_side_button_selection();
+        let selection_whitespace = self.exercise_selection_whitespace();
         let first_outside_click = self.exercise_cross_process_outside_click();
         let async_paste = self.exercise_delayed_launcher_paste();
         let panel_execution = self.exercise_panel_execution();
@@ -15060,7 +15265,7 @@ impl App {
         // Keep the search clear fixture's own theme, rows and input changes
         // separate from the preceding native pointer scenarios.
         let home_clear = self.exercise_home_search_clear();
-        navigation && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && command && reopen
+        navigation && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && selection_whitespace && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && command && reopen
     }
 }
 impl Drop for App {
