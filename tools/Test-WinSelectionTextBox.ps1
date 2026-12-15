@@ -74,7 +74,8 @@ $timer = [System.Windows.Threading.DispatcherTimer]::new()
 $timer.Interval = [TimeSpan]::FromMilliseconds(50)
 $clock = [Diagnostics.Stopwatch]::new()
 $timer.Add_Tick({
-    if ($process.HasExited -or $clock.ElapsedMilliseconds -ge 45000) {
+    # Keep an owned deadline below the 120-second hosted CI step.
+    if ($process.HasExited -or $clock.ElapsedMilliseconds -ge 75000) {
         $timer.Stop()
         Clear-FixtureTransport
         $window.Dispatcher.BeginInvokeShutdown([System.Windows.Threading.DispatcherPriority]::Normal)
