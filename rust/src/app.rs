@@ -8456,61 +8456,148 @@ impl App {
             && self.export_text() == Some(before.as_str())
     }
     fn exercise_command_workflow(&mut self) -> Res<bool> {
-        let root = std::env::temp_dir().join(format!("QingDock app smoke {}", std::process::id()));
+        if !self.test || self.busy.is_some() { return Ok(false); }
+        const KEY: &str = "ciqread";
+        const FAIL: &str = "ciqfail";
+        const ARG: &str = "固定 参数🦊";
+        const RAW: &str = "  中文🦊  \r\n\t下一行\n末尾 \r\n  ";
+        let root = std::env::temp_dir().join(format!("QingDock-CommandSmoke-{}", native::new_shortcut_history_id()?));
         std::fs::create_dir(&root).map_err(|e| e.to_string())?;
-        let outcome = (|| {
-            std::fs::write(
-                root.join("read context.cmd"),
-                b"@echo off\r\necho INPUT=[%QINGDOCK_INPUT%]\r\n",
-            )
-            .map_err(|e| e.to_string())?;
-            let command: core::Shortcut = serde_json::from_str(
-                r#"{"Name":"CI capture","Keyword":"ciread","Path":"read context.cmd","UseInput":true,"Confirm":false,"Match":[{"Kind":"Regex","Value":"^ticket: ([a-z ]+)$","Capture":1}]}"#,
-            )
-            .map_err(|e| e.to_string())?;
-            self.config = root.join("config.json");
-            self.settings.shortcuts.push(command);
+        let config = std::mem::replace(&mut self.config, root.join("config.json"));
+        let revision = self.config_revision.take();
+        let settings = self.settings.clone();
+        let registry = std::mem::take(&mut self.registry);
+        let history = self.app_history.clone();
+        let dirty = self.launcher_history_dirty;
+        let log = std::mem::take(&mut self.log);
+        let search = get(self.search);
+        let view = self.view;
+        let outcome = (|| -> Res<bool> {
+            // Fixed test program: never parse, interpolate into code, or execute the payload.
+            let script = r#"param([string] $Literal, [int] $Code)
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+function As-Hex([string] $Value) {
+    [BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes($Value)).Replace('-', '')
+}
+$value = [Environment]::GetEnvironmentVariable('QINGDOCK_INPUT', [EnvironmentVariableTarget]::Process)
+$receipt = if ($null -eq $value) { 'ABSENT' } else { As-Hex $value }
+$stdin = [Console]::OpenStandardInput().ReadByte()
+$text = [string][char]0x4e2d + [char]::ConvertFromUtf32(0x1f98a)
+[Console]::Write(('ARG={0};INPUT={1};STDIN={2};TEXT={3}' -f (As-Hex $Literal), $receipt, $stdin, $text))
+if ($Code -ne 0) { [Console]::Error.Write('qc-fixture-stderr') }
+exit $Code
+"#;
+            let file = "read literal context.ps1";
+            std::fs::write(root.join(file), script).map_err(|e| e.to_string())?;
+            let command = |keyword: &str, code: u8, use_input| -> Res<core::Shortcut> {
+                Ok(core::Shortcut {
+                    history_id: Some(native::new_shortcut_history_id()?),
+                    name: format!("合成快捷指令 {keyword}"),
+                    keyword: keyword.into(), path: file.into(),
+                    args: vec![ARG.into(), code.to_string()], use_input, confirm: true,
+                    matchers: vec![],
+                })
+            };
+            let run = command(KEY, 0, true)?;
+            let fail = command(FAIL, 7, false)?;
+            self.settings.shortcuts = vec![run.clone(), fail.clone()];
             native::save_json(&root, "config.json", &serde_json::to_string(&self.settings).map_err(|e| e.to_string())?)?;
             self.config_revision = Some(ConfigRevision::read(&self.config)?);
             self.registry = Registry::load(&self.settings, &root, &root);
-            for (surface, selection, expected) in [
-                (
-                    Surface::Launcher,
-                    "ticket: launcher context",
-                    "INPUT=[launcher context]",
-                ),
-                (
-                    Surface::Selection,
-                    "ticket: selected context",
-                    "INPUT=[selected context]",
-                ),
+            let hex = |s: &str| -> String { s.bytes().map(|b| format!("{b:02X}")).collect() };
+            let confirm = |app: &mut Self, target, choice| {
+                if unsafe { GetForegroundWindow() != app.h || IsWindowVisible(target) == 0 } {
+                    return false;
+                }
+                OWNED_ACTION_SMOKE.set(Some(OwnedActionSmokeDialog {
+                    title: "确认执行", choice, invalidate: false, replied: false,
+                }));
+                let timer = unsafe { SetTimer(app.h, OWNED_ACTION_SMOKE_TIMER, 25, Some(answer_owned_smoke_dialog)) };
+                let handled = timer != 0 && app.exercise_key(VK_RETURN, target, false);
+                if timer != 0 { unsafe { KillTimer(app.h, OWNED_ACTION_SMOKE_TIMER); } }
+                let replied = OWNED_ACTION_SMOKE.take().is_some_and(|f| f.replied);
+                handled && replied
+            };
+            for (surface, query, payload, expected, code) in [
+                (Surface::Launcher, ">   ciqread   中文🦊  正文  ", "中文🦊  正文", &run, 0),
+                (Surface::Selection, RAW, RAW, &run, 0),
+                (Surface::Selection, RAW, RAW, &fail, 7),
             ] {
-                match surface {
+                let target = match surface {
                     Surface::Launcher => {
                         self.switch(View::Home);
-                        set(self.search, selection);
-                        self.rebuild();
+                        self.reveal();
+                        set(self.search, query);
+                        self.dispatch_native_message(&MSG {
+                            hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+                        });
+                        self.search
                     }
-                    Surface::Selection => self.capture_done(Ok(selection.to_string())),
-                }
-                let Some(position) = self.items.iter().position(
-                    |(_, a)| matches!(a, Action::Registered(m) if m.surface == surface && matches!(&m.run, Run::Shortcut(s) if s.keyword == "ciread")),
-                ) else {
-                    return Err("command not found on expected surface".into());
+                    Surface::Selection => {
+                        self.capture_done(Ok(query.to_owned()));
+                        self.active_results()
+                    }
                 };
-                self.select_row(position);
-                self.activate()?;
-                if self.view != View::Log
-                    || !self.pump_test_reply()
-                    || !get(self.text).contains(expected)
-                {
-                    return Err(format!("unexpected display: {}", get(self.text)));
+                let row = self.items.iter().position(|(_, action)| {
+                    matches!(action, Action::Registered(hit)
+                        if hit.surface == surface && hit.input == payload
+                            && matches!(&hit.run, Run::Shortcut(s) if s == expected))
+                });
+                let Some(row) = row else {
+                    Self::record_smoke(format_args!("quick command literal: surface={surface:?} code={code} matched=false"));
+                    return Ok(false);
+                };
+                self.select_row(row);
+                let before = self.next;
+                let mru = self.app_history.json()?;
+                let refused = surface != Surface::Launcher
+                    || (confirm(self, target, IDCANCEL) && self.next == before && self.busy.is_none()
+                        && self.view == View::Home && self.app_history.json()? == mru);
+                if !refused {
+                    Self::record_smoke(format_args!("quick command literal: surface={surface:?} code={code} refused=false"));
+                    return Ok(false);
                 }
+                let accepted = confirm(self, target, IDOK);
+                let started = self.view == View::Log && self.next == before + 1
+                    && self.busy.as_ref().is_some_and(|job| job.kind == Job::Script);
+                let output_focus = unsafe { GetFocus() } == self.text;
+                let completed = started && self.pump_test_reply() && self.next == before + 1;
+                let delivered = if expected.use_input { hex(payload) } else { "ABSENT".into() };
+                let stderr = if code == 0 { "" } else { "\n[stderr]\nqc-fixture-stderr" };
+                let expected_log = format!("退出码：{code}\n\nARG={};INPUT={delivered};STDIN=-1;TEXT=中🦊{stderr}", hex(ARG));
+                let exact_log = completed && self.log == expected_log;
+                let visible = completed && self.view == View::Log && get(self.text) == lines(&expected_log);
+                let focus_kept = output_focus && unsafe { GetFocus() } == self.text;
+                let expected_status = if code == 0 { "完成。" } else { "指令未成功。详情见「输出」。" };
+                let status = get(self.status) == expected_status;
+                let rank = expected.history_id.as_deref()
+                    .and_then(|id| self.app_history.order().action((plugins::SHORTCUTS, id)));
+                let history_ok = if code == 0 { rank == Some(0) }
+                    else { rank.is_none() && self.app_history.json()? == mru };
+                Self::record_smoke(format_args!(
+                    "quick command literal: surface={surface:?} code={code} use_input={} refused={refused} accepted={accepted} started_once={started} completed={completed} exact_log={exact_log} visible={visible} focus_kept={focus_kept} status={status} history_ok={history_ok}",
+                    expected.use_input
+                ));
+                if !(accepted && exact_log && visible && focus_kept && status && history_ok) { return Ok(false); }
             }
             Ok(true)
         })();
-        let _ = std::fs::remove_dir_all(root);
-        outcome
+        if let Some(job) = &self.busy {
+            job.cancel.store(true, Ordering::Relaxed);
+            let _ = self.pump_test_reply();
+        }
+        let idle = self.busy.is_none();
+        self.config = config;
+        self.config_revision = revision;
+        self.settings = settings;
+        self.registry = registry;
+        self.app_history = history;
+        self.log = log;
+        set(self.search, &search);
+        self.switch(view);
+        self.launcher_history_dirty = dirty;
+        if idle { let _ = std::fs::remove_dir_all(root); }
+        outcome.map(|ok| ok && idle)
     }
     fn record_smoke(args: std::fmt::Arguments<'_>) {
         use std::io::Write;
