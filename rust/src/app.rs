@@ -7345,6 +7345,8 @@ impl App {
     }
     fn exercise_failed_ai_navigation(&mut self) -> bool {
         let Some(preset) = self.conv.preset.clone() else { return false; };
+        // Leave the preceding fixture's live editor before resetting its conversation.
+        if self.view == View::Answer { self.switch(View::Home); }
         self.conv.clear_for(preset);
         let prompt = "合成测试提问";
         let partial = "已收到的部分正文";
