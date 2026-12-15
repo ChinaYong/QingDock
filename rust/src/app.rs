@@ -1256,6 +1256,7 @@ enum MenuSmokeMode {
     SelectLauncherPin,
     SelectPanelPin { invalidate: bool },
     SelectPickGrid,
+    SelectHomeLayout(u16),
     FailAction,
     WatchdogOnly,
 }
@@ -1296,6 +1297,9 @@ struct MenuSmokeTrace {
     track_returned: Option<(u128, i32)>,
     menu_loop_entered: Option<u128>,
     menu_initialized: Option<u128>,
+    layout_menu: Option<usize>,
+    layout_entry: Option<u16>,
+    layout_enter: Option<u16>,
     first_tick: Option<u128>,
     popup: Option<(u128, usize)>,
     timeout: Option<MenuWatchdogTimeout>,
@@ -1375,13 +1379,29 @@ unsafe extern "system" fn menu_smoke_owner_proc(
         if same_menu { SendMessageW(hwnd, WM_CANCELMODE, 0, 0); }
         return 0;
     }
-    if matches!(msg, WM_ENTERMENULOOP | WM_INITMENUPOPUP | WM_CANCELMODE) {
+    if matches!(msg, WM_ENTERMENULOOP | WM_INITMENUPOPUP | WM_MENUSELECT | WM_CANCELMODE) {
         MENU_SMOKE.with(|slot| {
             if let Some(mut fixture) = slot.get() {
                 let elapsed = fixture.started.elapsed().as_millis();
                 match msg {
                     WM_ENTERMENULOOP => { fixture.trace.menu_loop_entered.get_or_insert(elapsed); }
-                    WM_INITMENUPOPUP => { fixture.trace.menu_initialized.get_or_insert(elapsed); }
+                    WM_INITMENUPOPUP => {
+                        fixture.trace.menu_initialized.get_or_insert(elapsed);
+                        if matches!(fixture.mode, MenuSmokeMode::SelectHomeLayout(_)) && w != 0
+                            && fixture.trace.track_entered.is_some() && fixture.trace.track_returned.is_none()
+                        {
+                            fixture.trace.layout_menu.get_or_insert(w);
+                        }
+                    }
+                    WM_MENUSELECT => {
+                        if matches!(fixture.mode, MenuSmokeMode::SelectHomeLayout(_)) {
+                            let flags = (w >> 16) as u32 & 0xffff;
+                            fixture.trace.layout_entry = (fixture.trace.layout_menu == Some(l as usize)
+                                && fixture.trace.track_returned.is_none() && flags & MF_HILITE != 0
+                                && flags & (MF_POPUP | MF_DISABLED | MF_GRAYED | MF_SEPARATOR | MF_MOUSESELECT) == 0)
+                                .then_some(w as u16);
+                        }
+                    }
                     _ => fixture.trace.cancel_dispatched = Some(elapsed),
                 }
                 slot.set(Some(fixture));
@@ -1491,6 +1511,23 @@ unsafe extern "system" fn answer_menu_smoke(owner: HWND, _: u32, _: usize, _: u3
                     let target = if target.is_null() { owner } else { target };
                     fixture.acted = PostMessageW(target, WM_KEYDOWN, VK_DOWN as usize, 0) != 0
                         && PostMessageW(target, WM_KEYDOWN, VK_RETURN as usize, 0) != 0;
+                }
+                MenuSmokeMode::SelectHomeLayout(command) => {
+                    let focus = GetFocus();
+                    let target = if focus.is_null() { owner } else { focus };
+                    let foreground = GetForegroundWindow();
+                    let owned = menu_count == 1 && (foreground == owner || foreground == menu)
+                        && (target == menu || GetAncestor(target, GA_ROOT) == owner);
+                    if owned && fixture.stage > 0 && fixture.trace.layout_entry == Some(command) {
+                        // Never send Enter to a guessed row: unrelated commands
+                        // such as Paste may be next in the currently open menu.
+                        fixture.acted = PostMessageW(target, WM_KEYDOWN, VK_RETURN as usize, 0) != 0;
+                        if fixture.acted { fixture.trace.layout_enter = Some(command); }
+                    } else if owned && fixture.trace.layout_menu.is_some() && fixture.stage < 6
+                        && PostMessageW(target, WM_KEYDOWN, VK_DOWN as usize, 0) != 0
+                    {
+                        fixture.stage += 1;
+                    }
                 }
                 MenuSmokeMode::FailAction => {
                     // Simulate a failing dismissal (acted stays false) so the monotonic
@@ -15641,13 +15678,87 @@ impl App {
                 dispatch_key(self, target, WM_KEYUP, VK_APPS);
                 outcome.menu_seen && outcome.acted && !outcome.watchdog && outcome.trace.track_calls == 1
             };
+            let before_mode = self.settings.result_layout;
+            let (mode, command) = if before_mode == ResultLayout::List {
+                (ResultLayout::Grouped, NAV_HOME_GROUPED)
+            } else {
+                (ResultLayout::List, NAV_HOME_LIST)
+            };
+            let panel_grid = self.settings.panel_grid;
+            let root = std::env::temp_dir().join(format!("QingDock-HomeLayoutMenu-{}", std::process::id()));
+            let selected = opened && self.launcher_object.kind() == InputKind::None
+                && std::fs::create_dir(&root).is_ok() && {
+                let config = root.join("config.json");
+                let initial = format!(
+                    "{{ \"ResultLayout\" : \"{before_mode:?}\", \"PanelGrid\":{panel_grid}, \"OtherFixture\":[1,2] }}\n"
+                );
+                let expected = initial.replace(&format!("\"{before_mode:?}\""), &format!("\"{mode:?}\""));
+                let seeded = std::fs::write(&config, &initial).is_ok();
+                let accepted = seeded && {
+                    let old_config = std::mem::replace(&mut self.config, config.clone());
+                    let old_revision = self.config_revision.replace(ConfigRevision::File(initial));
+                    let old_opens = self.result_reflow_opens.replace(Vec::new());
+                    send(self.search, EM_SETSEL, 2, 6);
+                    unsafe { SetFocus(target); }
+                    let range = self.search_selection();
+                    let query = get_units(self.search);
+                    let row = self.selected_row();
+                    let selected_action = self.items.get(row as usize).map(|(_, action)| action.clone());
+                    let input = INPUT_EPOCH.with(InputEpoch::current);
+                    let geometry = HOME_RESULT_ROWS.with(Cell::get);
+                    let (index, catalog, next) = (self.index_gen, self.catalog_revision, self.next);
+                    let history = self.app_history.json().ok();
+                    let outcome = run_with_menu_smoke(
+                        self, "home-layout-narrow-select", MenuSmokeMode::SelectHomeLayout(command), |app| {
+                            dispatch_key(app, target, WM_KEYDOWN, VK_APPS);
+                        });
+                    dispatch_key(self, target, WM_KEYUP, VK_APPS);
+                    let command_exact = outcome.menu_seen && outcome.acted && !outcome.watchdog
+                        && outcome.trace.track_calls == 1 && outcome.trace.layout_enter == Some(command)
+                        && outcome.trace.track_returned.is_some_and(|(_, id)| id == i32::from(command));
+                    let exact_save = std::fs::read_to_string(&config).is_ok_and(|s| s == expected)
+                        && self.config_revision.as_ref() == Some(&ConfigRevision::File(expected));
+                    let selection_kept = match (selected_action.as_ref(), self.items.get(self.selected_row() as usize)) {
+                        (Some(old), Some((_, current))) => old.same_target(current),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    let retained = range == (2, 6) && self.search_selection() == range
+                        && get_units(self.search) == query && self.selected_row() == row && selection_kept
+                        && unsafe { GetFocus() == target && GetForegroundWindow() == self.h }
+                        && INPUT_EPOCH.with(InputEpoch::current) == input;
+                    let applied = self.view == View::Home && self.settings.result_layout == mode
+                        && self.results.mode() == mode && self.settings.panel_grid == panel_grid
+                        && HOME_RESULT_ROWS.with(Cell::get) != geometry;
+                    let quiet = self.result_reflow_opens.as_ref().is_some_and(Vec::is_empty)
+                        && self.busy.is_none() && self.next == next && self.index_gen == index
+                        && self.catalog_revision == catalog && history.is_some() && self.app_history.json().ok() == history;
+                    Self::record_smoke(format_args!(
+                        "home inline narrow choice: command_exact={command_exact} saved={exact_save} retained={retained} applied={applied} quiet={quiet}"
+                    ));
+                    self.result_reflow_opens = old_opens;
+                    self.config = old_config;
+                    self.config_revision = old_revision;
+                    command_exact && exact_save && retained && applied && quiet
+                };
+                let _ = std::fs::remove_dir_all(root);
+                accepted
+            };
             let restored = !shrunk || unsafe { SetWindowPos(self.h, null_mut(), 0, 0, saved.right - saved.left,
                 saved.bottom - saved.top, SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER) != 0 };
             drain_pending_events(self);
+            let restored_buttons = selected && HOME_LAYOUT_CHOICES.into_iter().zip(self.home_layout_buttons)
+                .all(|((_, choice, off, on), button)| {
+                    let current = choice == mode;
+                    let label = if current { on } else { off };
+                    get(button) == label && unsafe { IsWindowVisible(button) != 0
+                        && (GetWindowLongPtrW(button, GWLP_USERDATA) != 0) == current }
+                });
             Self::record_smoke(format_args!(
-                "home inline layout narrow: shrunk={shrunk} hidden={hidden} checked_choices={actual_choices} rehomed_focus={focused} hidden_not_tabbed={hidden_not_tabbed} keyboard_popup={opened} restored={restored}"
+                "home inline layout narrow: shrunk={shrunk} hidden={hidden} checked_choices={actual_choices} rehomed_focus={focused} hidden_not_tabbed={hidden_not_tabbed} keyboard_popup={opened} keyboard_selection={selected} restored={restored} restored_buttons={restored_buttons}"
             ));
-            shrunk && hidden && actual_choices && focused && hidden_not_tabbed && opened && restored
+            shrunk && hidden && actual_choices && focused && hidden_not_tabbed
+                && opened && selected && restored && restored_buttons
         } else { true };
 
         self.settings.result_layout = old_mode;
