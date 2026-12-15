@@ -13,6 +13,7 @@ pub const QUESTION: &str = "一段仅用于 Windows 自动验收的文本。";
 pub const CONTINUED: &str = "请继续。";
 pub const FIRST: &str = "完整答案第一段。\n\n最后一行要能检查。";
 pub const SECOND: &str = "已在原会话续答。";
+pub const HOME_TRANSLATION_INPUT: &str = "MiX  中文🦊   尾部  ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClientTrace {
@@ -97,30 +98,39 @@ impl LoopbackProbe {
 }
 
 pub fn loopback(question: &'static str, answer: &str) -> Res<(Provider, LoopbackProbe)> {
-    start_loopback(vec![(question, answer.into()), (CONTINUED, SECOND.into())])
+    start_loopback(vec![(question, answer.into()), (CONTINUED, SECOND.into())], None)
 }
 
 pub fn translation_loopback() -> Res<(Provider, LoopbackProbe)> {
-    start_loopback(vec![(QUESTION, FIRST.into())])
+    start_loopback(vec![(QUESTION, FIRST.into())], None)
 }
 
-fn start_loopback(exchanges: Vec<(&'static str, String)>) -> Res<(Provider, LoopbackProbe)> {
+pub fn home_translation_loopback() -> Res<(Provider, LoopbackProbe)> {
+    start_loopback(vec![(HOME_TRANSLATION_INPUT, FIRST.into())],
+        Some("把用户内容翻译为 ja-JP。保留结构和专有名词，只输出译文。"))
+}
+
+const HOME_TRANSLATION_MODEL: &str = "qingdock-smoke-home-translation";
+
+fn start_loopback(exchanges: Vec<(&'static str, String)>, translation_system: Option<&'static str>) -> Res<(Provider, LoopbackProbe)> {
     let server = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     server.set_nonblocking(true).map_err(|e| e.to_string())?;
     let address = server.local_addr().map_err(|e| e.to_string())?;
     let provider = Provider {
-        id: "smoke-loopback".into(),
+        id: if translation_system.is_some() { "smoke-home-translation" } else { "smoke-loopback" }.into(),
         url: format!("http://{address}/v1/chat/completions"),
-        model: "qingdock-smoke".into(),
+        model: if translation_system.is_some() { HOME_TRANSLATION_MODEL } else { "qingdock-smoke" }.into(),
         token_env: None,
     };
     let stage = Arc::new(AtomicU8::new(0));
     let worker_stage = stage.clone();
-    let worker = thread::spawn(move || serve_exchanges(server, &worker_stage, &exchanges));
+    let worker = thread::spawn(move || serve_exchanges(server, &worker_stage, &exchanges, translation_system));
     Ok((provider, LoopbackProbe { stage, worker }))
 }
 
-fn serve_exchanges(server: TcpListener, stage: &AtomicU8, exchanges: &[(&str, String)]) -> Result<(), Failure> {
+fn serve_exchanges(
+    server: TcpListener, stage: &AtomicU8, exchanges: &[(&str, String)], translation_system: Option<&str>,
+) -> Result<(), Failure> {
     let end = Instant::now() + Duration::from_secs(9);
     for (i, &(ask, ref answer)) in exchanges.iter().enumerate() {
         let offset = i as u8 * 3;
@@ -163,7 +173,11 @@ fn serve_exchanges(server: TcpListener, stage: &AtomicU8, exchanges: &[(&str, St
             if n == 0 || header == "\r\n" {
                 break;
             }
-            if let Some(s) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+            let lower = header.to_ascii_lowercase();
+            if translation_system.is_some() && lower.starts_with("authorization:") {
+                return Err(fail("unexpected_auth_header"));
+            }
+            if let Some(s) = lower.strip_prefix("content-length:") {
                 length = s.trim().parse().map_err(|_| fail("content_length"))?;
             }
         }
@@ -176,6 +190,15 @@ fn serve_exchanges(server: TcpListener, stage: &AtomicU8, exchanges: &[(&str, St
         let messages = value["messages"].as_array().ok_or_else(|| fail("request_messages"))?;
         if messages.last().and_then(|m| m["content"].as_str()) != Some(ask) {
             return Err(fail("prompt_mismatch"));
+        }
+        if let Some(system) = translation_system {
+            if value["model"].as_str() != Some(HOME_TRANSLATION_MODEL)
+                || value["stream"].as_bool() != Some(true) || messages.len() != 2
+                || messages[0]["role"].as_str() != Some("system") || messages[0]["content"].as_str() != Some(system)
+                || messages[1]["role"].as_str() != Some("user")
+            {
+                return Err(fail("unexpected_translation_request"));
+            }
         }
         if let Some((previous_ask, previous_answer)) = i.checked_sub(1).and_then(|j| exchanges.get(j)) {
             if !messages.windows(3).any(|turns| {
@@ -190,6 +213,17 @@ fn serve_exchanges(server: TcpListener, stage: &AtomicU8, exchanges: &[(&str, St
         let data = serde_json::json!({"choices":[{"delta":{"content":answer}}]});
         let body = format!("data: {data}\n\ndata: [DONE]\n\n");
         write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).map_err(|e|io_fail("response_write", e))?;
+    }
+    if translation_system.is_some() {
+        let end = Instant::now() + Duration::from_millis(120);
+        loop {
+            match server.accept() {
+                Ok(_) => return Err(fail("extra_translation_request")),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() >= end => break,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(8)),
+                Err(e) => return Err(io_fail("translation_extra_accept", e)),
+            }
+        }
     }
     stage.store(6, Ordering::Relaxed);
     Ok(())

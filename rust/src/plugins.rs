@@ -183,6 +183,7 @@ enum Rule {
     Url,
     Any,
     Featured,
+    HomeTranslation,
     Input(InputKind),
     Files(FileRule),
 }
@@ -621,6 +622,19 @@ pub(crate) fn launcher_text_query(raw: &str) -> (&str, bool) {
     (text, command_only)
 }
 
+// Unlike the generic command browser, this entry requires literal raw provenance:
+// one adjacent ASCII >fy, not > fy, >>fy, or a normal search for fy.
+#[cfg(any(windows, test))]
+fn home_translation_body(raw: &str) -> Option<&str> {
+    if raw.contains(['\r', '\n']) { return None; }
+    let raw = raw.trim_start();
+    if !raw.get(..3)?.eq_ignore_ascii_case(">fy") { return None; }
+    let after = raw.get(3..)?;
+    if !after.chars().next().is_some_and(char::is_whitespace) { return None; }
+    let body = after.trim_start();
+    (!body.trim().is_empty()).then_some(body)
+}
+
 impl Registry {
     #[cfg(any(windows, test))]
     pub(crate) fn preview_shortcut(shortcut: &Shortcut, sample: &str) -> Res<[Option<String>; 2]> {
@@ -721,6 +735,15 @@ impl Registry {
                 title: format!("翻译 → {}", settings.target_language),
                 surfaces: vec![Surface::Selection],
                 rules: vec![(Rule::Any, None)],
+                preview: None,
+                run: Run::Translation,
+            });
+            s.entries.push(Entry {
+                id: HOME_TRANSLATION.into(),
+                plugin: ANYWHERE.into(),
+                title: format!("翻译 → {}", settings.target_language),
+                surfaces: vec![Surface::Launcher],
+                rules: vec![(Rule::HomeTranslation, None)],
                 preview: None,
                 run: Run::Translation,
             });
@@ -956,7 +979,7 @@ impl Registry {
             entries.push(entry(action, &package.id, root)?);
         }
         let registry = Self { entries, ..Self::default() };
-        Ok(registry.query_with_kinds(hit.surface, input, false, kinds).contains(hit))
+        Ok(registry.query_with_kinds(hit.surface, input, false, kinds, None).contains(hit))
     }
 
     pub fn action_supports(&self, id: &str, surface: Surface) -> bool {
@@ -1003,6 +1026,7 @@ impl Registry {
                         continue;
                     }
                     let label = match rule {
+                        Rule::HomeTranslation => "输入 >fy 加正文并选择动作".into(),
                         Rule::Keyword(word) if entry.needs_url_payload() => format!("关键字 {word} 加网址"),
                         Rule::Keyword(word) => format!("关键字 {word}"),
                         Rule::Regex(_, _) if entry.needs_url_payload() => "正则提取有效网址".into(),
@@ -1058,14 +1082,28 @@ impl Registry {
     }
 
     pub fn query_input(&self, surface: Surface, input: &HostInput, command_only: bool) -> Vec<Match> {
-        self.query_with_kinds(surface, input, command_only, &[])
+        self.query_with_kinds(surface, input, command_only, &[], None)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn query_launcher_input(&self, input: &HostInput, command_only: bool, raw: &str) -> Vec<Match> {
+        let translation_body = if command_only && input.as_text() == Some(launcher_text_query(raw).0) {
+            home_translation_body(raw)
+        } else {
+            None
+        };
+        self.query_with_kinds(Surface::Launcher, input, command_only, &[], translation_body)
     }
 
     pub(crate) fn query_pick(&self, input: &HostInput, kinds: &[ShellItemKind]) -> Vec<Match> {
-        self.query_with_kinds(Surface::Selection, input, false, kinds)
+        self.query_with_kinds(Surface::Selection, input, false, kinds, None)
     }
 
-    fn query_with_kinds(&self, surface: Surface, input: &HostInput, command_only: bool, kinds: &[ShellItemKind]) -> Vec<Match> {
+    fn query_with_kinds(
+        &self, surface: Surface, input: &HostInput, command_only: bool, kinds: &[ShellItemKind],
+        translation_body: Option<&str>,
+    ) -> Vec<Match> {
+        const EXACT_KEYWORD_SCORE: i32 = 160;
         let kind = input.kind();
         let raw = input.as_text().unwrap_or("");
         let t = raw.trim();
@@ -1083,7 +1121,7 @@ impl Registry {
             for r in a.rules_for(surface) {
                 let res = match r {
                     Rule::Keyword(k) if !head.is_empty() && head.eq_ignore_ascii_case(k) => {
-                        Some((160, tail))
+                        Some((EXACT_KEYWORD_SCORE, tail))
                     }
                     Rule::Keyword(k) if !head.is_empty() && tail.is_empty() => {
                         let a = core::rank(k, head).max(core::rank(&a.title, head));
@@ -1114,6 +1152,7 @@ impl Registry {
                         },
                         selection_text,
                     )),
+                    Rule::HomeTranslation => translation_body.map(|body| (125, body)),
                     Rule::Input(k) if *k == kind => Some((105, "")),
                     Rule::Files(rule) => rule.score(input, kinds).map(|score| (score, "")),
                     Rule::Featured if kind == InputKind::None => {
@@ -1137,7 +1176,7 @@ impl Registry {
                 }
                 result.push(Match {
                     id: a.id.clone(),
-                    score: if matches!(a.run, Run::Translation) {
+                    score: if surface == Surface::Selection && matches!(a.run, Run::Translation) {
                         score + 42
                     } else {
                         score
@@ -1158,6 +1197,11 @@ impl Registry {
                 });
             }
         }
+        // An actually eligible existing exact keyword keeps its established meaning.
+        // Do not treat broad, fuzzy, or currently invisible rules as collisions.
+        if translation_body.is_some() && result.iter().any(|m| m.score == EXACT_KEYWORD_SCORE) {
+            result.retain(|m| m.id != HOME_TRANSLATION);
+        }
         // A legacy sys shortcut overrides only the exact launcher command.
         // Keep this ahead of pin scoring and keep filesystem validation in execution.
         if surface == Surface::Launcher && head.eq_ignore_ascii_case("sys")
@@ -1174,6 +1218,7 @@ impl Registry {
         result
     }
 }
+pub(crate) const HOME_TRANSLATION: &str = "core/home/translate";
 pub(crate) const COPY_FILE_STEMS: &str = "core/object/copy-file-stems";
 pub(crate) const SYSTEM_RESOURCE: &str = "core/sys";
 pub(crate) const URL_INSPECT: &str = "example.url-inspect/inspect";
@@ -1591,6 +1636,45 @@ mod tests {
         assert!([home, pick].into_iter().all(|surface|
             enabled.query_input(surface, &url, false).iter().any(|hit| hit.plugin == sample_id)
         ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn home_translation_requires_literal_command_and_yields_exact_user_keywords() {
+        let (root, registry) = fixture();
+        let home = |registry: &Registry, raw: &str| {
+            let (query, only) = launcher_text_query(raw);
+            let input = if query.is_empty() { HostInput::None } else { HostInput::text(query).unwrap() };
+            registry.query_launcher_input(&input, only, raw)
+        };
+        for raw in [">fy", ">fy \t", "fy text", "tr text", "hello >fy text", ">fyy text",
+            ">  fy text", ">>fy text", "＞fy text", ">fy\ntext", ">fy x\r\ny"]
+        {
+            assert!(!home(&registry, raw).iter().any(|m| m.id == HOME_TRANSLATION), "{raw:?}");
+        }
+        let raw = ">FY　\tMiX  内容 🦊  ";
+        let hits = home(&registry, raw);
+        let hit = hits.iter().find(|m| m.id == HOME_TRANSLATION).unwrap();
+        assert_eq!(hit.input, "MiX  内容 🦊  ");
+        assert_eq!(hit.surface, Surface::Launcher);
+        assert_eq!(hit.run, Run::Translation);
+        assert!(hit.preview.is_none());
+        assert!(!registry.query_pick(&HostInput::text(raw).unwrap(), &[]).iter()
+            .any(|m| m.id == HOME_TRANSLATION));
+        let image = HostInput::image(crate::host_input::ImageMetadata::new(
+            2, 1, crate::host_input::ImageFormat::Dib,
+        ).unwrap());
+        assert!(!registry.query_launcher_input(&image, true, raw).iter().any(|m| m.id == HOME_TRANSLATION));
+
+        let mut settings = Settings::default();
+        settings.shortcuts.push(serde_json::from_str(r#"{"Name":"用户 fy","Keyword":"fY","Path":"fixture.exe"}"#).unwrap());
+        let custom = Registry::load(&settings, &root, &root);
+        let hits = home(&custom, raw);
+        assert!(hits.iter().any(|m| matches!(&m.run, Run::Shortcut(s) if s.name == "用户 fy")));
+        assert!(hits.iter().all(|m| m.id != HOME_TRANSLATION));
+        std::fs::write(root.join(VISIBILITY_FILE), r#"{"qingdock.shortcuts":{"HideLauncher":true}}"#).unwrap();
+        let hidden_shortcut = Registry::load(&settings, &root, &root);
+        assert!(home(&hidden_shortcut, raw).iter().any(|m| m.id == HOME_TRANSLATION));
         std::fs::remove_dir_all(root).unwrap();
     }
 

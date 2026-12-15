@@ -3254,7 +3254,8 @@ impl App {
             rank_by_use = launcher && !query.is_empty() && kind == InputKind::Text;
             let object = matches!(kind, InputKind::Image | InputKind::FileList);
             let mut matches = payload.as_ref().map(|data| {
-                if launcher { self.registry.query_input(surface, data, only) }
+                if launcher && !home_object { self.registry.query_launcher_input(data, only, &input) }
+                else if launcher { self.registry.query_input(surface, data, only) }
                 else { self.registry.query_pick(data, &self.selection_item_kinds) }
             }).unwrap_or_default();
             if home_object && !query.is_empty() {
@@ -5162,7 +5163,37 @@ impl App {
         });
         Ok(())
     }
-    fn translate_selection(&mut self, input: String) -> Res<()> {
+    fn translate_home(&mut self, hit: &plugins::Match, pending_paste: bool) -> Res<()> {
+        let changed = || "正文或候选项已改变，请重新选择翻译动作。".to_owned();
+        let stamp = self.action_stamp();
+        let raw = get(self.search);
+        let current = |app: &Self| {
+            app.action_source_is_current(Surface::Launcher) && app.items_view == Some(View::Home)
+                && app.launcher_object.kind() == InputKind::None
+                && !pending_paste && !app.paste_busy && !has_pending_session_event_since(0)
+                && !app.ime_blocks_focus(app.search) && app.action_stamp() == stamp
+                && get(app.search) == raw
+        };
+        if !current(self) || hit.plugin != plugins::ANYWHERE || hit.surface != Surface::Launcher
+            || !matches!(hit.run, Run::Translation) || !self.registry.enabled(plugins::ANYWHERE)
+        {
+            return Err(changed());
+        }
+        let (query, only) = plugins::launcher_text_query(&raw);
+        let input = HostInput::text(query).map_err(|_| changed())?;
+        if !self.registry.query_launcher_input(&input, only, &raw).contains(hit) {
+            return Err(changed());
+        }
+        self.require_plugin_visible(plugins::ANYWHERE, Surface::Launcher)?;
+        let user = self.config.parent().ok_or_else(changed)?;
+        if !Registry::enabled_on_disk(user, plugins::ANYWHERE, true)? {
+            return Err("AI Anywhere 已停用，请刷新插件。".into());
+        }
+        if !current(self) { return Err(changed()); }
+        self.translate_text(hit.input.clone())
+    }
+
+    fn translate_text(&mut self, input: String) -> Res<()> {
         if input.trim().is_empty() { return Err("没有选中的文本。".into()); }
         let cfg = self.settings.translation();
         let provider = self.settings.provider(cfg.provider.as_deref().unwrap_or(""))?;
@@ -5563,6 +5594,9 @@ impl App {
         {
             return Err("输入对象正在改变，请重新选择。".into());
         }
+        // Retain the pending clipboard state for guarded text actions before
+        // clearing the generic paste target.
+        let home_paste_pending = self.paste_target.is_some() || self.paste_busy;
         self.paste_target = None;
         if self.view == View::Quick {
             self.expand_quick_answer();
@@ -5600,6 +5634,9 @@ impl App {
         };
         if m.id == plugins::URL_INSPECT {
             return self.authorize_url(m.as_ref());
+        }
+        if m.id == plugins::HOME_TRANSLATION {
+            return self.translate_home(&m, home_paste_pending);
         }
         self.require_plugin_visible(&m.plugin, m.surface)?;
         let opens_ui = match &m.run {
@@ -5690,7 +5727,7 @@ impl App {
             }
             Run::OpenSettings => self.graphical_settings()?,
             Run::OpenConversation => self.switch(View::Answer),
-            Run::Translation => self.translate_selection(input)?,
+            Run::Translation => self.translate_text(input)?,
             Run::Preset(cfg) => {
                 if let Some(url) = cfg.web_url.as_ref() {
                     let url = url::Url::parse(url).map_err(|_| "网页地址无效。")?;
@@ -6728,6 +6765,13 @@ impl App {
             {
                 // A held key must not reopen a quick result or launch another action.
                 if m.lParam & (1 << 30) == 0 {
+                    if self.view == View::Home && f == self.search
+                        && matches!(self.items.get(self.selected_row() as usize), Some((_, Action::Registered(hit)))
+                            if hit.id == plugins::HOME_TRANSLATION)
+                    {
+                        self.status("按 Tab 移到翻译动作后按 Enter，也可以双击候选项。");
+                        return true;
+                    }
                     if self.view == View::Home && f == self.search && self.needs_explicit_preset_choice() {
                         self.status("按 Tab 移到结果，再按 Enter。也可点击或输入预设关键字。");
                         return true;
@@ -11232,6 +11276,109 @@ impl App {
         dormant && completed && served && script_preserved && completed_copy && cancelled_copy && isolated
     }
 
+    fn exercise_home_translation(&mut self) -> bool {
+        let root = std::env::temp_dir().join(format!("QingDock-HomeTranslationSmoke-{}", std::process::id()));
+        if std::fs::create_dir(&root).is_err() { return false; }
+        let (provider, probe) = match smoke::home_translation_loopback() {
+            Ok(fixture) => fixture,
+            Err(_) => { let _ = std::fs::remove_dir(&root); return false; }
+        };
+        let saved_config = std::mem::replace(&mut self.config, root.join("config.json"));
+        let saved_registry = std::mem::take(&mut self.registry);
+        let saved_settings = self.settings.clone();
+        let saved_output = std::mem::take(&mut self.translation_output);
+        self.settings.translation_provider = provider.id.clone();
+        self.settings.providers = vec![provider];
+        self.settings.target_language = "ja-JP".into();
+        self.registry = Registry::load(&self.settings, &root, &root);
+        self.switch(View::Home);
+        self.reveal();
+        let saved_query = get(self.search);
+        let history = self.app_history.json();
+        let next = self.next;
+        let saved_conversation = (self.conv.text.clone(), self.conv.last.clone());
+        let row = |app: &Self| app.items.iter().position(|(_, action)|
+            matches!(action, Action::Registered(hit) if hit.id == plugins::HOME_TRANSLATION));
+        let type_query = |app: &mut Self, query: &str| {
+            set(app.search, query);
+            app.pump_paste_test(100, |_| true);
+            row(app)
+        };
+        let dormant = |app: &Self| app.view == View::Home && app.busy.is_none()
+            && app.next == next && probe.awaiting_first_request();
+        let result = (|| -> Option<bool> {
+            let old = type_query(self, ">fy stale Synthetic input")?;
+            self.select_row(old);
+            let ticket = home_result_invoke(old);
+            let ready = dormant(self);
+            let query = format!(">fy {}", smoke::HOME_TRANSLATION_INPUT);
+            let current = type_query(self, &query)?;
+            let same_row = old == current;
+            self.select_row(current);
+            let direct_stale = self.event(ticket).is_ok() && dormant(self);
+            let current_payload = matches!(self.items.get(current), Some((_, Action::Registered(hit)))
+                if hit.id == plugins::HOME_TRANSLATION && hit.input == smoke::HOME_TRANSLATION_INPUT);
+            let search_enter = self.exercise_key(VK_RETURN, self.search, false)
+                && get(self.status).contains("按 Tab") && dormant(self);
+
+            let old_ime = ime_state_for(self.search);
+            update_ime_state(self.search, ImeUiState::on_start_composition);
+            let ime = self.activate().is_err() && dormant(self);
+            update_ime_state(self.search, |state| *state = old_ime);
+            let was_busy = std::mem::replace(&mut self.paste_busy, true);
+            let pending = self.activate().is_err() && dormant(self);
+            self.paste_busy = was_busy;
+
+            let enabled = root.join("plugins-enabled.json");
+            std::fs::write(&enabled, r#"{"qingdock.anywhere":false}"#).ok()?;
+            let disabled = self.activate().is_err() && dormant(self);
+            std::fs::remove_file(enabled).ok()?;
+            let visibility = root.join(plugins::VISIBILITY_FILE);
+            std::fs::write(&visibility, r#"{"qingdock.anywhere":{"HideLauncher":true}}"#).ok()?;
+            let hidden = self.activate().is_err() && dormant(self);
+            std::fs::remove_file(visibility).ok()?;
+
+            let object = HostInput::files(vec![root.join("unused-not-opened.txt")]).ok()?;
+            self.apply_launcher_object(object, None);
+            let object = type_query(self, &query).is_none() && self.launcher_object.kind() == InputKind::FileList
+                && dormant(self);
+            self.restore_launcher_draft();
+            let current = type_query(self, &query)?;
+            self.select_row(current);
+            let pre_authorized = ready && same_row && direct_stale && current_payload && search_enter
+                && ime && pending && disabled && hidden && object && dormant(self);
+            Self::record_smoke(format_args!(
+                "home translation admission: ready={ready} same_row={same_row} stale={direct_stale} current_payload={current_payload} search_enter={search_enter} ime={ime} pending={pending} disabled={disabled} hidden={hidden} object={object}"
+            ));
+            if !pre_authorized { return Some(false); }
+            let opened = self.exercise_key(VK_RETURN, self.results.hwnd(), false)
+                && self.view == View::Translation && self.next == next + 1;
+            let completed = opened && self.pump_test_reply() && self.busy.is_none()
+                && get(self.title) == "翻译结果" && get(self.text) == lines(smoke::FIRST)
+                && self.translation_output.text == smoke::FIRST;
+            let isolated = self.conv.text == saved_conversation.0 && self.conv.last == saved_conversation.1
+                && matches!((&history, self.app_history.json()), (Ok(before), Ok(after)) if *before == after)
+                && self.next == next + 1;
+            Self::record_smoke(format_args!(
+                "home translation output: opened={opened} completed={completed} isolated={isolated}"
+            ));
+            Some(completed && isolated)
+        })();
+        let served = probe.finish(result == Some(true));
+        let exact_wire = served.state == "served";
+        self.switch(View::Home);
+        self.restore_launcher_draft();
+        self.settings = saved_settings;
+        self.config = saved_config;
+        self.registry = saved_registry;
+        self.translation_output = saved_output;
+        set(self.search, &saved_query);
+        self.rebuild();
+        let _ = std::fs::remove_dir_all(root);
+        Self::record_smoke(format_args!("home translation wire: exact={exact_wire} stage={} state={}", served.stage, served.state));
+        result == Some(true) && exact_wire
+    }
+
     fn exercise_url_launch(&mut self, invalidate: bool) -> bool {
         let Some(row) = self.items.iter().position(|(_, action)|
             matches!(action, Action::Registered(hit) if hit.id == plugins::URL_INSPECT))
@@ -15364,6 +15511,7 @@ impl App {
             && self.exercise_pristine_plugin_reload() == Some(true);
         let url_candidates = self.exercise_url_candidates();
         let translation_completion = self.exercise_selection_translation();
+        let home_translation = self.exercise_home_translation();
         let side_button = self.exercise_side_button_selection();
         let selection_whitespace = self.exercise_selection_whitespace();
         let first_outside_click = self.exercise_cross_process_outside_click();
@@ -15419,7 +15567,7 @@ impl App {
         // Keep the search clear fixture's own theme, rows and input changes
         // separate from the preceding native pointer scenarios.
         let home_clear = self.exercise_home_search_clear();
-        navigation && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && side_button && selection_whitespace && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && command && reopen
+        navigation && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && home_translation && side_button && selection_whitespace && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && command && reopen
     }
 }
 impl Drop for App {
