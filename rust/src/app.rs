@@ -185,6 +185,7 @@ enum Event {
     ResultsScrolled,
     PreviewChange,
     HomeResultInvoke { row: usize, input: u64, rows: u64 },
+    HomePreviewInvoke(isize),
     PickVisibilityTick,
     PickLayoutRefresh,
     PickPress(usize, Option<(i32, i32)>),
@@ -211,6 +212,85 @@ thread_local! {static TASKBAR_CREATED:Cell<u32>=const{Cell::new(0)};}
 thread_local! {static EVENTS:RefCell<VecDeque<Event>>=const{RefCell::new(VecDeque::new())};}
 thread_local! {static INPUT_EPOCH: InputEpoch = InputEpoch::default();}
 thread_local! {static HOME_RESULT_ROWS: Cell<u64> = const { Cell::new(0) };}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HomePreviewPressSource {
+    Pointer,
+    Space,
+}
+
+thread_local! {
+    static HOME_PREVIEW_PRESS: Cell<Option<(HWND, HomePreviewPressSource, isize)>> = const { Cell::new(None) };
+    static HOME_PREVIEW_RELEASE: Cell<Option<(HWND, isize)>> = const { Cell::new(None) };
+}
+
+fn home_preview_token(button: HWND) -> isize {
+    unsafe { GetWindowLongPtrW(button, GWLP_USERDATA) }
+}
+
+// Let the native button own capture, focus, and BN_CLICKED. Keep the token
+// from the actual press through its synchronous release notification, even if
+// the button sends WM_CAPTURECHANGED while handling that release.
+unsafe extern "system" fn home_preview_button_proc(
+    hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, id: usize, _: usize,
+) -> LRESULT {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
+    use HomePreviewPressSource::{Pointer, Space};
+
+    let delegated = HOME_PREVIEW_RELEASE.with(Cell::get).is_some_and(|(button, _)| button == hwnd);
+    let take = |source| HOME_PREVIEW_PRESS.with(|press| {
+        match press.get() {
+            Some((button, owner, token)) if button == hwnd && owner == source => {
+                press.set(None);
+                token
+            }
+            _ => 0,
+        }
+    });
+    let scope = match msg {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if !delegated => {
+            HOME_PREVIEW_PRESS.with(|press| press.set(Some((hwnd, Pointer, home_preview_token(hwnd)))));
+            None
+        }
+        WM_KEYDOWN if w == VK_SPACE as usize && !delegated => {
+            // The Button handles Space itself. Repeats may repaint it but
+            // never arm another candidate or mint another receipt.
+            if l & (1 << 30) != 0 {
+                Some(0)
+            } else {
+                let plain = GetFocus() == hwnd && [VK_SHIFT, VK_CONTROL, VK_MENU]
+                    .into_iter().all(|key| GetKeyState(key as i32) >= 0);
+                let token = if plain { home_preview_token(hwnd) } else { 0 };
+                HOME_PREVIEW_PRESS.with(|press| press.set(Some((hwnd, Space, token))));
+                Some(token)
+            }
+        }
+        WM_LBUTTONUP if !delegated => Some(take(Pointer)),
+        WM_KEYUP if w == VK_SPACE as usize && !delegated => Some(take(Space)),
+        WM_SYSKEYUP if w == VK_SPACE as usize && !delegated => {
+            take(Space);
+            Some(0)
+        }
+        BM_CLICK if !delegated => Some(home_preview_token(hwnd)),
+        WM_CAPTURECHANGED | WM_CANCELMODE | WM_KILLFOCUS | WM_NCDESTROY => {
+            HOME_PREVIEW_PRESS.with(|press| {
+                if press.get().is_some_and(|(button, _, _)| button == hwnd) { press.set(None); }
+            });
+            if msg == WM_NCDESTROY { RemoveWindowSubclass(hwnd, Some(home_preview_button_proc), id); }
+            None
+        }
+        _ => None,
+    };
+    if let Some(token) = scope {
+        return HOME_PREVIEW_RELEASE.with(|release| {
+            let previous = release.replace(Some((hwnd, token)));
+            let result = DefSubclassProc(hwnd, msg, w, l);
+            release.set(previous);
+            result
+        });
+    }
+    DefSubclassProc(hwnd, msg, w, l)
+}
 
 fn home_result_invoke(row: usize) -> Event {
     Event::HomeResultInvoke {
@@ -616,10 +696,11 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             {
                 return 0;
             }
-            let row = send(GetDlgItem(hwnd, RESULTS as i32), LVM_GETNEXTITEM, usize::MAX,
-                LVNI_SELECTED as isize);
-            let Ok(row) = usize::try_from(row) else { return 0; };
-            home_result_invoke(row)
+            let button = l as HWND;
+            let token = HOME_PREVIEW_RELEASE.with(Cell::get)
+                .filter(|(owner, _)| *owner == button)
+                .map_or_else(|| home_preview_token(button), |(_, token)| token);
+            Event::HomePreviewInvoke(token)
         }
         WM_COMMAND if w == NAV_CLEAR_SEARCH as usize && l as HWND != GetDlgItem(hwnd, NAV_CLEAR_SEARCH as i32) => return 0,
         WM_COMMAND if matches!(w as u16, NAV_HOME_LIST | NAV_HOME_GROUPED)
@@ -805,6 +886,13 @@ struct HomeLayoutSnapshot {
 struct CommandHomeReturn {
     query: Vec<u16>,
     layout: HomeLayoutSnapshot,
+}
+
+struct HomePreviewAction {
+    row: usize,
+    rows: u64,
+    stamp: ActionStamp,
+    target: plugins::Match,
 }
 type Item = (String, Action);
 struct IndexedApp {
@@ -1146,6 +1234,8 @@ struct App {
     preview_open: HWND,
     preview_thumbnail: HWND,
     preview_shown: bool,
+    preview_action: Option<HomePreviewAction>,
+    preview_generation: Cell<isize>,
     system_preview: Option<String>,
     system_preview_fixture: Option<SystemPreviewFixture>,
     launcher_object: HostInput,
@@ -1933,6 +2023,9 @@ impl App {
         let preview_heading = ctl(h, "Static", "", 0, 0, 0);
         let preview_body = ctl(h, "Static", "", SS_NOPREFIX_CODE, 0, 0);
         let preview_open = ctl(h, "Button", "进入应用", WS_TABSTOP | BS_OWNERDRAW as u32, 0, NAV_INLINE_OPEN);
+        if !preview_open.is_null() && SetWindowSubclass(preview_open, Some(home_preview_button_proc), 1, 0) == 0 {
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(preview_open, 0);
+        }
         let preview_thumbnail = ctl(h, "Static", "本地图片缩略图", 0x000d, 0, NAV_THUMBNAIL);
         let buttons = [
             (DO, "执行"),
@@ -2080,6 +2173,8 @@ impl App {
             preview_open,
             preview_thumbnail,
             preview_shown: false,
+            preview_action: None,
+            preview_generation: Cell::new(0),
             system_preview: None,
             system_preview_fixture: None,
             launcher_object: HostInput::None,
@@ -3959,13 +4054,15 @@ impl App {
     }
 
     fn refresh_inline_preview(&mut self) {
-        let selected = if self.view == View::Home {
-            usize::try_from(self.results.selected()).ok()
-                .and_then(|index| self.items.get(index))
-                .map(|(_, action)| action)
+        let selected = if self.view == View::Home && self.items_view == Some(View::Home) {
+            usize::try_from(self.results.selected()).ok().and_then(|row| {
+                match self.items.get(row) {
+                    Some((_, Action::Registered(hit))) if hit.surface == Surface::Launcher => Some((row, hit.as_ref())),
+                    _ => None,
+                }
+            })
         } else { None };
-        let system_selected = self.items_view == Some(View::Home)
-            && matches!(selected, Some(Action::Registered(m)) if m.id == plugins::SYSTEM_RESOURCE
+        let system_selected = matches!(selected, Some((_, m)) if m.id == plugins::SYSTEM_RESOURCE
                 && m.plugin.is_empty() && m.surface == Surface::Launcher && matches!(m.run, Run::System))
             && unsafe { IsWindowVisible(self.h) != 0 && IsIconic(self.h) == 0 };
         if !system_selected {
@@ -3976,24 +4073,36 @@ impl App {
         let candidate = if let Some(body) = &self.system_preview {
             Some(("系统资源速览".to_owned(), body.clone(), "进入"))
         } else {
-            selected.and_then(|action| match action {
-                Action::Registered(m) => {
-                    if let Some(p) = &m.preview {
-                        let button = if matches!(m.run, Run::ExternalWindow { .. }) { "进入应用" } else { "执行操作" };
-                        Some((p.heading.clone(), p.lines.join("\r\n"), button))
-                    } else if matches!(m.run, Run::ObjectDetails) {
-                        let head = Self::object_label(&self.launcher_object);
-                        let body = if let Some(paths) = self.launcher_object.as_files() {
-                            paths.iter().take(3).map(|p| {
-                                p.file_name().unwrap_or(p.as_os_str()).to_string_lossy()
-                            }).collect::<Vec<_>>().join("\r\n")
-                        } else { Self::object_details(&self.launcher_object) };
-                        Some((head, body, "查看详情"))
-                    } else { None }
-                }
-                _ => None,
+            selected.and_then(|(_, m)| {
+                if let Some(p) = &m.preview {
+                    let button = if matches!(m.run, Run::ExternalWindow { .. }) { "进入应用" } else { "执行操作" };
+                    Some((p.heading.clone(), p.lines.join("\r\n"), button))
+                } else if matches!(m.run, Run::ObjectDetails) {
+                    let head = Self::object_label(&self.launcher_object);
+                    let body = if let Some(paths) = self.launcher_object.as_files() {
+                        paths.iter().take(3).map(|p| {
+                            p.file_name().unwrap_or(p.as_os_str()).to_string_lossy()
+                        }).collect::<Vec<_>>().join("\r\n")
+                    } else { Self::object_details(&self.launcher_object) };
+                    Some((head, body, "查看详情"))
+                } else { None }
             })
         };
+        let shown_action = selected.filter(|_| candidate.is_some());
+        let stamp = self.action_stamp();
+        let rows = HOME_RESULT_ROWS.with(Cell::get);
+        let unchanged = match (&self.preview_action, shown_action) {
+            (Some(saved), Some((row, target))) => saved.row == row && saved.rows == rows
+                && saved.stamp == stamp && &saved.target == target,
+            (None, None) => true,
+            _ => false,
+        };
+        if !unchanged {
+            self.retire_preview_token();
+            self.preview_action = shown_action.map(|(row, target)| HomePreviewAction {
+                row, rows, stamp, target: target.clone(),
+            });
+        }
         let resized = self.preview_shown != candidate.is_some();
         self.preview_shown = candidate.is_some();
         if let Some((head, body, button)) = candidate {
@@ -4003,9 +4112,47 @@ impl App {
         }
         if self.view != View::Home { self.show_inline_preview(false, false); }
         else if resized { self.layout(); }
+        else { self.publish_preview_token(); }
+    }
+
+    fn retire_preview_token(&self) {
+        if home_preview_token(self.preview_open) != 0 {
+            unsafe { SetWindowLongPtrW(self.preview_open, GWLP_USERDATA, 0); }
+        }
+    }
+
+    fn publish_preview_token(&self) {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+        if self.preview_action.is_some() && self.view == View::Home && home_preview_token(self.preview_open) == 0
+            && unsafe { IsIconic(self.h) == 0 && IsWindowVisible(self.preview_open) != 0
+                && IsWindowEnabled(self.preview_open) != 0 }
+        {
+            let token = self.preview_generation.get().wrapping_add(1).max(1);
+            self.preview_generation.set(token);
+            unsafe { SetWindowLongPtrW(self.preview_open, GWLP_USERDATA, token); }
+        }
+    }
+
+    fn invoke_home_preview(&mut self, token: isize) -> Res<()> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+        let Some(displayed) = self.preview_action.as_ref() else { return Ok(()); };
+        if token == 0 || token != home_preview_token(self.preview_open) || self.view != View::Home
+            || self.items_view != Some(View::Home) || !self.preview_shown
+            || !self.action_source_is_current(Surface::Launcher)
+            || self.paste_busy || self.paste_target.is_some() || has_pending_session_event_since(0)
+            || self.ime_blocks_focus(self.search) || self.action_stamp() != displayed.stamp
+            || HOME_RESULT_ROWS.with(Cell::get) != displayed.rows || self.selected_row() != displayed.row as isize
+            || unsafe { GetParent(self.preview_open) != self.h || IsIconic(self.h) != 0
+                || IsWindowVisible(self.preview_open) == 0
+                || IsWindowEnabled(self.preview_open) == 0 }
+            || !matches!(self.items.get(displayed.row),
+                Some((_, Action::Registered(current))) if current.as_ref() == &displayed.target)
+        { return Ok(()); }
+        self.activate()
     }
 
     fn show_inline_preview(&self, visible: bool, thumbnail: bool) {
+        if !visible { self.retire_preview_token(); }
         if !visible && self.view == View::Home
             && unsafe { GetForegroundWindow() == self.h && GetFocus() == self.preview_open }
         {
@@ -4019,6 +4166,7 @@ impl App {
                 show(control, shown);
             }
         }
+        if visible { self.publish_preview_token(); }
     }
 
     fn launch_paste(&mut self, sequence: u32, include_text: bool) {
@@ -5533,6 +5681,7 @@ impl App {
     }
 
     fn dismiss(&mut self) {
+        self.retire_preview_token();
         self.reply_projection = None;
         if let Some(panel) = &mut self.settings_panel { panel.abandon_catalog(); }
         self.home_clear_undo = None;
@@ -5552,6 +5701,7 @@ impl App {
     }
 
     fn hide_after_open(&mut self) {
+        self.retire_preview_token();
         self.reply_projection = None;
         self.home_clear_undo = None;
         if self.view == View::Pick {
@@ -7177,6 +7327,7 @@ impl App {
             Event::ResultsScrolled => self.request_visible_icons(),
             Event::PreviewChange if self.view == View::Home => self.refresh_inline_preview(),
             Event::PreviewChange => {},
+            Event::HomePreviewInvoke(token) => self.invoke_home_preview(token)?,
             Event::HomeResultInvoke { row, input, rows } => {
                 if self.view == View::Home && self.items_view == Some(View::Home)
                     && self.selected_row() == row as isize
@@ -7309,7 +7460,6 @@ impl App {
                     && self.home_layout_buttons.iter().any(|&button| unsafe {
                         GetDlgCtrlID(button) == i32::from(id) && IsWindowVisible(button) != 0
                     }) => self.choose_home_layout(id),
-                (NAV_INLINE_OPEN, 0) if self.test && self.view == View::Home => self.activate()?,
                 (NAV_IMPORT, 0) if self.view == View::Home => {
                     self.launch_paste(host_clipboard::launcher_clipboard_sequence(), false);
                 }
@@ -12447,6 +12597,143 @@ exit $Code
         resize(self, (original.right - original.left, original.bottom - original.top), false) && passed
     }
 
+    fn exercise_home_preview_witness(&mut self) -> bool {
+        use crate::host_input::{ImageFormat, ImageMetadata};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
+        if !self.test || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+            || std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+        { return true; }
+        if self.view != View::Home || self.object_copy_busy { return false; }
+        let Some(replacement) = ImageMetadata::new(61, 37, ImageFormat::Dib).ok() else { return false; };
+        let replacement = HostInput::image(replacement);
+        let object = self.launcher_object.clone();
+        let thumbnail = INLINE_THUMBNAIL.with(|stored| stored.borrow_mut().take());
+        let layout = self.settings.result_layout;
+        let previous_log = self.log.clone();
+        let next = self.next;
+        let history = self.app_history.json();
+        let wake = |app: &mut Self| app.dispatch_native_message(&MSG {
+            hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+        });
+        let queued = |token| EVENTS.with(|events| events.borrow().iter()
+            .any(|event| matches!(event, Event::HomePreviewInvoke(receipt) if *receipt == token)));
+        let details = |app: &Self| app.items.iter().position(|(_, action)| matches!(action,
+            Action::Registered(hit) if hit.id == "core/object/image" && matches!(hit.run, Run::ObjectDetails)));
+        let checks = (|| -> Option<bool> {
+            let a = details(self)?;
+            let b = self.items.iter().position(|(_, action)| matches!(action, Action::Registered(hit)
+                if hit.id == "core/object/copy-size"))?;
+            self.select_row(a);
+            wake(self);
+            let old_status = get(self.status);
+            let old_token = home_preview_token(self.preview_open);
+            // Keep this wrong target non-executing even if the stale guard
+            // regresses: the existing busy check stops its clipboard worker.
+            self.object_copy_busy = true;
+            self.select_row(b); // LVN_ITEMCHANGED is queued, not pumped yet.
+            let still_advertised = old_token != 0 && self.selected_row() == b as isize
+                && get(self.preview_open) == "查看详情" && unsafe { IsWindowVisible(self.preview_open) != 0 }
+                && home_preview_token(self.preview_open) == old_token;
+            send(self.preview_open, BM_CLICK, 0, 0);
+            let stale_receipt = queued(old_token);
+            wake(self);
+            let stale_blocked = still_advertised && stale_receipt && self.view == View::Home
+                && get(self.status) == old_status && !self.preview_shown;
+            self.object_copy_busy = false;
+
+            self.select_row(a);
+            wake(self);
+            let press_token = home_preview_token(self.preview_open);
+            let mut rect = RECT::default();
+            if unsafe { GetClientRect(self.preview_open, &mut rect) } == 0 { return None; }
+            let xy = (((rect.bottom / 2) as u16 as u32) << 16 | (rect.right / 2) as u16 as u32) as i32 as isize;
+            send(self.preview_open, WM_LBUTTONDOWN, 1, xy);
+            let armed = press_token != 0
+                && HOME_PREVIEW_PRESS.with(Cell::get)
+                    == Some((self.preview_open, HomePreviewPressSource::Pointer, press_token));
+            // Same button and same registered details row, but the object
+            // replaced during this press has a new input epoch.
+            self.apply_launcher_object(replacement.clone(), None);
+            wake(self);
+            let refreshed_token = home_preview_token(self.preview_open);
+            let same_row_changed_object = self.selected_row() == a as isize && refreshed_token != 0
+                && refreshed_token != press_token && self.launcher_object == replacement;
+            send(self.preview_open, WM_LBUTTONUP, 0, xy);
+            let held_receipt = queued(press_token);
+            wake(self);
+            let held_blocked = armed && same_row_changed_object && held_receipt
+                && self.view == View::Home && self.log == previous_log;
+            send(self.preview_open, WM_LBUTTONDOWN, 1, xy);
+            send(self.preview_open, WM_LBUTTONUP, 0, xy);
+            let fresh_receipt = queued(refreshed_token);
+            wake(self);
+            let fresh_pointer = fresh_receipt && self.view == View::Log && get(self.text).contains("61 × 37");
+
+            self.switch(View::Home);
+            let space_row = details(self)?;
+            self.select_row(space_row);
+            wake(self);
+            unsafe { SetFocus(self.preview_open); }
+            let space_token = home_preview_token(self.preview_open);
+            let space_log = self.log.clone();
+            send(self.preview_open, WM_KEYDOWN, VK_SPACE as usize, 1);
+            let space_armed = space_token != 0 && unsafe { GetFocus() == self.preview_open }
+                && HOME_PREVIEW_PRESS.with(Cell::get)
+                    == Some((self.preview_open, HomePreviewPressSource::Space, space_token));
+            self.apply_launcher_object(object.clone(), None);
+            wake(self);
+            let refreshed_space = home_preview_token(self.preview_open);
+            send(self.preview_open, WM_KEYDOWN, VK_SPACE as usize, (1 << 30) | 1);
+            let repeat_kept = HOME_PREVIEW_PRESS.with(Cell::get)
+                == Some((self.preview_open, HomePreviewPressSource::Space, space_token))
+                && !queued(refreshed_space);
+            const KEY_UP: isize = 0xC000_0001u32 as i32 as isize;
+            send(self.preview_open, WM_KEYUP, VK_SPACE as usize, KEY_UP);
+            let space_stale_receipt = queued(space_token);
+            wake(self);
+            let stale_space_blocked = space_armed && repeat_kept && refreshed_space != 0
+                && refreshed_space != space_token && self.selected_row() == space_row as isize
+                && space_stale_receipt && self.view == View::Home && self.log == space_log;
+            send(self.preview_open, WM_KEYDOWN, VK_SPACE as usize, 1);
+            send(self.preview_open, WM_KEYUP, VK_SPACE as usize, KEY_UP);
+            let fresh_space_receipt = queued(refreshed_space);
+            wake(self);
+            let original_label = Self::object_label(&object);
+            let fresh_space = fresh_space_receipt && self.view == View::Log
+                && get(self.text).contains(original_label.as_str());
+
+            self.switch(View::Home);
+            self.apply_launcher_object(replacement.clone(), None);
+            wake(self);
+            let mut fresh_layouts = true;
+            for mode in [ResultLayout::List, ResultLayout::Grouped] {
+                self.switch(View::Home);
+                self.settings.result_layout = mode;
+                self.layout();
+                let row = details(self)?;
+                self.select_row(row);
+                wake(self);
+                let shown = self.results.mode() == mode && home_preview_token(self.preview_open) != 0;
+                send(self.preview_open, BM_CLICK, 0, 0);
+                wake(self);
+                fresh_layouts &= shown && self.view == View::Log && get(self.text).contains("61 × 37");
+            }
+            let quiet = self.next == next && self.app_history.json() == history
+                && self.busy.is_none() && !self.object_copy_busy;
+            Self::record_smoke(format_args!(
+                "home preview identity: stale_frame={still_advertised} stale_notify={stale_receipt} stale_blocked={stale_blocked} press_armed={armed} same_row_changed={same_row_changed_object} held_notify={held_receipt} held_blocked={held_blocked} fresh_notify={fresh_receipt} fresh_pointer={fresh_pointer} space_armed={space_armed} space_repeat_kept={repeat_kept} stale_space_notify={space_stale_receipt} stale_space_blocked={stale_space_blocked} fresh_space_notify={fresh_space_receipt} fresh_space={fresh_space} fresh_both_layouts={fresh_layouts} quiet={quiet}"
+            ));
+            Some(stale_blocked && held_blocked && fresh_pointer && stale_space_blocked && fresh_space && fresh_layouts && quiet)
+        })();
+        self.switch(View::Home);
+        self.settings.result_layout = layout;
+        self.apply_launcher_object(object, thumbnail);
+        self.log = previous_log;
+        wake(self);
+        checks == Some(true)
+    }
+
     fn exercise_typed_input(&mut self) -> bool {
         use crate::host_input::{ImageFormat, ImageMetadata};
         self.switch(View::Home);
@@ -12472,8 +12759,10 @@ exit $Code
         let room = self.exercise_object_preview_room();
         let image_chip = get(self.home_object_chip) == "图片 · 320 × 180"
             && unsafe { IsWindowVisible(self.home_object_chip) != 0 };
-        let opens = self.event(Event::Command(NAV_INLINE_OPEN, 0)).is_ok()
-            && self.view == View::Log && get(self.text).contains("320");
+        let witness = self.exercise_home_preview_witness();
+        send(self.preview_open, BM_CLICK, 0, 0);
+        self.dispatch_native_message(&MSG { hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } });
+        let opens = self.view == View::Log && get(self.text).contains("320");
         self.switch(View::Home);
         let Ok(replacement) = HostInput::files(vec![PathBuf::from(r"C:\QingDock-fixture\目录")])
             else { return false; };
@@ -12553,7 +12842,7 @@ exit $Code
             && !get(self.title).contains("other.txt") && get(self.edit).is_empty();
         self.switch(View::Home);
         Self::record_smoke(format_args!("typed input: image={image_match}, inline={preview}, image_chip={image_chip}, opens={opens}, file_chip={file_chip}, keyboard_clear={keyboard_clear}, clears={clears}, files={panel_match}, folder_summary={folder_label}, mixed_summary={group_label}"));
-        image_match && preview && compact && room && image_chip && opens && file_chip && clears
+        image_match && preview && compact && room && image_chip && witness && opens && file_chip && clears
             && panel_match && folder_label && group_label
     }
     fn exercise_native_file_drop(&mut self) -> bool {
@@ -12624,8 +12913,9 @@ exit $Code
             && self.launcher_object.as_files().is_some_and(|f| f == [PathBuf::from(one), PathBuf::from(two)])
             && self.preview_shown && get(self.preview_body).contains("第二份.txt") && !locate(self);
         let room = self.exercise_object_preview_room();
-        let details = self.event(Event::Command(NAV_INLINE_OPEN, 0)).is_ok()
-            && self.view == View::Log && get(self.text).contains(one) && get(self.text).contains(two);
+        send(self.preview_open, BM_CLICK, 0, 0);
+        self.dispatch_native_message(&MSG { hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } });
+        let details = self.view == View::Log && get(self.text).contains(one) && get(self.text).contains(two);
         // A drop queued as the launcher switches pages must be consumed but ignored.
         let ignored = !accepted(self) && dispatch_drop(self, owner, &[two], false)
             && self.view == View::Log && get(self.text).contains(one)
