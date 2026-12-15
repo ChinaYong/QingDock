@@ -9747,25 +9747,36 @@ impl App {
             // Compare the same hidden phase only, after flushing batched GDI
             // work. Neither a working set nor allocator reserve is a handle count.
             app.pump_paste_test(0, |_| true);
-            if GdiFlush() == 0 || IsWindowVisible(app.h) != 0 { return None; }
+            let flushed = GdiFlush() != 0;
+            let hidden = IsWindowVisible(app.h) == 0;
             let process = GetCurrentProcess();
             let gdi = GetGuiResources(process, GR_GDIOBJECTS);
             let user = GetGuiResources(process, GR_USEROBJECTS);
-            (gdi > 0 && user > 0).then_some((user, gdi))
+            if !flushed || !hidden || gdi == 0 || user == 0 {
+                Self::record_smoke(format_args!(
+                    "window resource count unavailable: flushed={flushed} hidden={hidden} user={user} gdi={gdi}"
+                ));
+                return None;
+            }
+            Some((user, gdi))
         };
         let cycle = |app: &mut Self, grouped: bool| unsafe {
             app.settings.result_layout = if grouped { ResultLayout::Grouped } else { ResultLayout::List };
             app.settings.panel_grid = grouped;
             app.switch(View::Home);
-            app.launcher_hotkey();
+            // This fixture measures allocation on real show/hide paths,
+            // independent of whether Windows grants launcher activation.
+            app.reveal_launcher();
             UpdateWindow(app.h);
             UpdateWindow(app.results.hwnd());
-            let launcher = IsWindowVisible(app.h) != 0 && GetForegroundWindow() == app.h
-                && GetFocus() == app.search && get(app.search) == NAME
-                && app.results.mode() == app.settings.result_layout && app.selected_row() == 0;
-            app.launcher_hotkey();
+            let launcher_visible = IsWindowVisible(app.h) != 0;
+            let launcher_focus = GetForegroundWindow() == app.h && GetFocus() == app.search;
+            let launcher_input = app.view == View::Home && get(app.search) == NAME;
+            let launcher_layout = app.results.mode() == app.settings.result_layout;
+            let launcher_selection = app.selected_row() == 0;
+            let launcher = launcher_visible && launcher_input && launcher_layout && launcher_selection;
+            app.dismiss();
             let launcher_hidden = IsWindowVisible(app.h) == 0;
-            if !launcher || !launcher_hidden { app.dismiss(); }
             SetForegroundWindow(source);
             SetFocus(edit);
             let source_focused = GetForegroundWindow() == source && GetFocus() == edit;
@@ -9793,7 +9804,7 @@ impl App {
                 && timer_off && watch_off && panel_hidden;
             if !passed {
                 Self::record_smoke(format_args!(
-                    "window resource lifecycle: grouped={grouped} launcher={launcher} launcher_hidden={launcher_hidden} panel={panel} focus_kept={focus_kept} retired={retired} timer_off={timer_off} watch_off={watch_off} panel_hidden={panel_hidden}"
+                    "window resource lifecycle: grouped={grouped} launcher={launcher} launcher_visible={launcher_visible} launcher_focus={launcher_focus} launcher_input={launcher_input} launcher_layout={launcher_layout} launcher_selection={launcher_selection} launcher_hidden={launcher_hidden} panel={panel} focus_kept={focus_kept} retired={retired} timer_off={timer_off} watch_off={watch_off} panel_hidden={panel_hidden}"
                 ));
             }
             passed
