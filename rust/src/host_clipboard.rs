@@ -172,6 +172,8 @@ fn png_crc(data: &[u8]) -> u32 {
 pub use win32::{
     launcher_clipboard_sequence, read_launcher_clipboard, read_question_clipboard_text, take_shell_drop, LauncherClipboard,
 };
+#[cfg(windows)]
+pub(crate) use win32::{read_home_vision_clipboard, HomeVisionClipboard};
 
 #[cfg(windows)]
 mod win32 {
@@ -369,6 +371,35 @@ mod win32 {
                     .map(LauncherClipboard::Text)
             },
         )
+    }
+
+    // Only the explicit Home image-paste route uses this payload. It cannot
+    // return text, paths, a thumbnail or transferable Clipboard handles.
+    pub(crate) enum HomeVisionClipboard {
+        Png(Vec<u8>),
+        PlainDib(Vec<u8>),
+    }
+
+    pub(crate) fn read_home_vision_clipboard(expected: u32, current: impl Fn() -> bool) -> Option<HomeVisionClipboard> {
+        const LIMIT: usize = 8 * 1024 * 1024;
+        if !current() { return None; }
+        with_current_clipboard(expected, launcher_clipboard_sequence, Clipboard::open, |clip| {
+            if !current() { return None; }
+            let png = unsafe { RegisterClipboardFormatW(CF_PNG_NAME.as_ptr()) };
+            let data = if available(png) {
+                // If an explicitly offered PNG cannot be read, do not silently
+                // substitute a different image representation.
+                clip.with_data(png, LIMIT, false, |bytes| Some(HomeVisionClipboard::Png(bytes.to_vec())))?
+            } else {
+                // Existing order proof: never ask for an OS-synthesized bitmap
+                // if the first actual family member was CF_BITMAP.
+                let dib = clip.first_dib_format()?;
+                clip.with_data(dib, LIMIT, false, |bytes| Some(HomeVisionClipboard::PlainDib(bytes.to_vec())))?
+            };
+            // Stricter than ordinary paste: never attach across a sequence
+            // transition, even when delayed rendering may have caused it.
+            (current() && launcher_clipboard_sequence() == expected).then_some(data)
+        })
     }
 
     // This is a deliberate text paste, not a selection probe. Do not even

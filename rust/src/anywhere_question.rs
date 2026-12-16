@@ -4,6 +4,10 @@ use crate::{
     core::{self, Preset, Provider, QuestionContext, Res, TextDispatchMode, Turn},
     host_input::MAX_TEXT_BYTES,
 };
+#[cfg(windows)]
+use crate::{anywhere_vision::PreparedVision, anywhere_wic::NormalizedPng, core::{Settings, VisionTarget}};
+#[cfg(windows)]
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DocumentId(u64);
@@ -38,6 +42,19 @@ pub(crate) struct PreparedSend {
     pub(crate) turns: Vec<Turn>,
 }
 
+#[cfg(windows)]
+pub(crate) struct PreparedVisionSend {
+    pub(crate) owner: DraftStamp,
+    pub(crate) request: PreparedVision,
+}
+
+#[cfg(windows)]
+struct VisionDraft {
+    preset: Preset,
+    target: VisionTarget,
+    png: Arc<NormalizedPng>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReplyPhase {
     Draft,
@@ -57,6 +74,8 @@ pub(crate) struct Document {
     plugin_local: bool,
     provider: Option<Provider>,
     text_preset: Option<(PresetTextSource, Preset)>,
+    #[cfg(windows)]
+    vision: Option<VisionDraft>,
     preview: bool,
     phase: ReplyPhase,
     sent: bool,
@@ -70,6 +89,8 @@ impl Document {
         if let Some(p) = &provider { p.endpoint()?; }
         Ok(Self {
             id, revision: 0, background: text, source, plugin_local: false, provider, text_preset: None, preview: false,
+            #[cfg(windows)]
+            vision: None,
             phase: ReplyPhase::Draft, sent: false, answer: String::new(), notice: None,
         })
     }
@@ -94,12 +115,71 @@ impl Document {
         Ok(doc)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn from_home_vision(
+        id: DocumentId, exact_question: String, preset: Preset, target: VisionTarget, png: Arc<NormalizedPng>,
+    ) -> Res<Self> {
+        if preset.web_url.is_some() || !preset.text_dispatch.is_some_and(|p| p.question_image)
+            || preset.provider.as_deref().is_none_or(|id| !id.eq_ignore_ascii_case(&target.provider().id))
+        {
+            return Err("此预设不接受主页图片。".into());
+        }
+        let mut doc = Self::new(id, exact_question, QuestionContext::Clipboard, Some(target.provider().clone()))?;
+        doc.vision = Some(VisionDraft { preset, target, png });
+        Ok(doc)
+    }
+
+    pub(crate) fn is_vision(&self) -> bool {
+        #[cfg(windows)]
+        { self.vision.is_some() }
+        #[cfg(not(windows))]
+        { false }
+    }
+
+    pub(crate) fn has_fixed_preset(&self) -> bool { self.text_preset.is_some() || self.is_vision() }
+
+    #[cfg(windows)]
+    pub(crate) fn vision_preset(&self) -> Option<(&Preset, &VisionTarget)> {
+        self.vision.as_ref().map(|vision| (&vision.preset, &vision.target))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn vision_size(&self) -> Option<(u32, u32)> {
+        self.vision.as_ref().map(|vision| {
+            let img = vision.png.metadata();
+            (img.width(), img.height())
+        })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn prepare_vision_send(
+        &self, expected: DraftStamp, raw_question: &str, live: &Settings, disk: &Settings, direct: bool,
+    ) -> Res<PreparedVisionSend> {
+        let vision = self.vision.as_ref().ok_or("图片提问已关闭。")?;
+        if self.stamp() != expected || !self.can_send() || self.preview
+            || (direct && (self.sent || self.phase != ReplyPhase::Draft
+                || !vision.preset.text_dispatch.is_some_and(|p| p.mode == TextDispatchMode::Direct)))
+            || live.question_image_target(&vision.preset).as_ref() != Some(&vision.target)
+            || disk.question_image_target(&vision.preset).as_ref() != Some(&vision.target)
+        {
+            return Err("图片提问、连接或预设已改变。没有发送。".into());
+        }
+        let question = if raw_question == self.background.replace("\r\n", "\n").replace('\n', "\r\n") {
+            self.background.clone()
+        } else {
+            raw_question.to_owned()
+        };
+        let system = (!vision.preset.system_prompt.is_empty()).then(|| vision.preset.system_prompt.clone());
+        let request = PreparedVision::for_explicit_send(&vision.target, live, disk, question, system, vision.png.clone())?;
+        Ok(PreparedVisionSend { owner: expected, request })
+    }
+
     pub(crate) fn text_preset(&self) -> Option<(PresetTextSource, &Preset)> {
         self.text_preset.as_ref().map(|(from, preset)| (*from, preset))
     }
 
     pub(crate) fn initial_question(&self) -> &str {
-        if self.text_preset().is_some_and(|(from, _)| from == PresetTextSource::Home) { &self.background } else { "" }
+        if self.is_vision() || self.text_preset().is_some_and(|(from, _)| from == PresetTextSource::Home) { &self.background } else { "" }
     }
 
     pub(crate) fn plugin_local(&self) -> bool { self.plugin_local }
@@ -111,7 +191,7 @@ impl Document {
     pub(crate) fn notice(&self) -> Option<&str> { self.notice.as_deref() }
     pub(crate) fn preview_open(&self) -> bool { self.preview }
     pub(crate) fn terminal_is_partial(&self) -> bool { self.phase == ReplyPhase::Partial }
-    pub(crate) fn can_replace(&self) -> bool { self.text_preset.is_none() && !self.sent && self.phase == ReplyPhase::Draft }
+    pub(crate) fn can_replace(&self) -> bool { !self.has_fixed_preset() && !self.sent && self.phase == ReplyPhase::Draft }
     pub(crate) fn can_copy_context(&self) -> bool { self.can_replace() && !self.preview }
     pub(crate) fn can_send(&self) -> bool {
         self.provider.is_some() && matches!(self.phase, ReplyPhase::Draft | ReplyPhase::Partial)
@@ -132,7 +212,7 @@ impl Document {
     }
 
     pub(crate) fn change_preview(&mut self, open: bool) -> bool {
-        if self.pending().is_some() || self.preview == open { return false; }
+        if self.is_vision() || self.pending().is_some() || self.preview == open { return false; }
         self.preview = open;
         self.advance();
         true
@@ -146,7 +226,7 @@ impl Document {
         Ok(true)
     }
     pub(crate) fn change_model(&mut self, expected: DraftStamp, next: Provider, disk: Option<&Provider>) -> Res<bool> {
-        if expected != self.stamp() || !self.can_send() || self.text_preset.is_some() { return Ok(false); }
+        if expected != self.stamp() || !self.can_send() || self.has_fixed_preset() { return Ok(false); }
         if self.provider.as_ref() == Some(&next) { return Ok(false); }
         if disk != Some(&next) { return Err("模型连接已改变，未切换。".into()); }
         next.endpoint()?;
@@ -165,7 +245,7 @@ impl Document {
     }
     pub(crate) fn prepare_send(&self, expected: DraftStamp, raw_question: &str, live: Option<&Provider>,
                                disk: Option<&Provider>) -> Res<PreparedSend> {
-        if expected != self.stamp() || !matches!(self.phase, ReplyPhase::Draft | ReplyPhase::Partial) {
+        if self.is_vision() || expected != self.stamp() || !matches!(self.phase, ReplyPhase::Draft | ReplyPhase::Partial) {
             return Err("提问或状态已改变，未发送。".into());
         }
         let configured = self.provider.as_ref().ok_or("未连接模型。可复制问题和背景，到网页提问。")?;
@@ -321,7 +401,7 @@ mod tests {
         let mut next = 0;
         let profile = |mode| Preset { history_id: None, name: "文字预设".into(), keyword: "fixture-preset".into(),
             system_prompt: "合成预设提示".into(), provider: Some(provider.id.clone()), web_url: None, quick_reply: true,
-            text_dispatch: Some(core::TextDispatch { mode, home: true, super_panel: true }) };
+            text_dispatch: Some(core::TextDispatch { mode, home: true, super_panel: true, question_image: false }) };
         let direct = Document::from_text_preset(DocumentId::allocate(&mut next).unwrap(),
             BACKGROUND.into(), PresetTextSource::SuperPanel, profile(TextDispatchMode::Direct), provider.clone()).unwrap();
         let ready = direct.prepare_preset_direct().unwrap();

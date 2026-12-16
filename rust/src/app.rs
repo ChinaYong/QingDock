@@ -1,5 +1,7 @@
 #[path = "anywhere_integration.rs"]
 mod anywhere_integration;
+#[path = "home_vision_acquire.rs"]
+mod home_vision_acquire;
 use crate::anywhere_question::ReplyOwner;
 use crate::anywhere_question_window::QuestionWindow;
 use crate::{
@@ -207,6 +209,7 @@ enum Event {
     HomePreviewInvoke(isize),
     PickVisibilityTick,
     QuestionPasteTick,
+    HomeVisionPasteTick,
     CopyQuestion { token: isize, sequence: u32 },
     PickLayoutRefresh,
     PickPress(usize, Option<(i32, i32)>),
@@ -524,10 +527,21 @@ thread_local! {
 unsafe extern "system" fn launcher_edit_proc(
     hwnd: HWND, message: u32, w: WPARAM, l: LPARAM, _id: usize, parent: usize,
 ) -> LRESULT {
+    if message == WM_KILLFOCUS {
+        home_vision_acquire::SEARCH_FOCUS.with(|epoch| epoch.set(epoch.get().wrapping_add(1)));
+    }
     if let Some(handled) = track_ime_subclass(hwnd, message, w, l) {
         return handled;
     }
+    if message == WM_NCDESTROY {
+        home_vision_acquire::VISION_EDIT.with(|owner| {
+            if owner.get() == hwnd as usize { owner.set(0); }
+        });
+    }
     if message == WM_PASTE {
+        // A raw/programmatic WM_PASTE received in question mode must not
+        // become an ordinary launcher paste after that draft is retired.
+        if home_vision_acquire::VISION_EDIT.with(|owner| owner.get() == hwnd as usize) { return 0; }
         enqueue(Event::LauncherPaste(host_clipboard::launcher_clipboard_sequence()));
         PostMessageW(parent as HWND, WM_NULL, 0, 0);
         return 0;
@@ -815,6 +829,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         WM_TIMER if w == OUTPUT_TIMER => Event::OutputFrame,
         WM_TIMER if w == PICK_VISIBILITY_TIMER => Event::PickVisibilityTick,
         WM_TIMER if w == QUESTION_PASTE_TIMER => Event::QuestionPasteTick,
+        WM_TIMER if w == home_vision_acquire::TIMER => Event::HomeVisionPasteTick,
         WM_TIMER if w == SIDE_TEST_TIMER => Event::SideTestTick,
         mouse::PANEL_PRESS => Event::PickPress(w, mouse::decode_capture_point(l)),
         mouse::CAPTURE => Event::MouseCapture(w, mouse::decode_capture_point(l)),
@@ -910,6 +925,7 @@ enum SaveOutput {
 enum Action {
     App(PathBuf),
     Registered(Box<plugins::Match>),
+    Vision(Box<home_vision_acquire::VisionCandidate>),
     PluginToggle(String),
     PluginIssues,
 }
@@ -917,6 +933,7 @@ impl Action {
     fn same_target(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::App(a), Self::App(b)) => a == b,
+            (Self::Vision(a), Self::Vision(b)) => a == b,
             (Self::Registered(a), Self::Registered(b)) => {
                 a.plugin == b.plugin && a.id == b.id && a.surface == b.surface
             }
@@ -929,6 +946,7 @@ impl Action {
     fn same_launcher_bookmark(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::App(a), Self::App(b)) => a == b,
+            (Self::Vision(a), Self::Vision(b)) => a == b,
             (Self::Registered(a), Self::Registered(b)) => a == b,
             _ => false,
         }
@@ -1068,11 +1086,16 @@ struct PasteTarget {
     selection: (u32, u32),
     editor: Option<String>,
 }
+enum QuestionWire {
+    Text { provider: Provider, messages: Vec<Turn>, automatic: Option<TranslationPermit>, attachment: bool },
+    Vision(crate::anywhere_vision::PreparedVision),
+}
 enum Worker {
     LocalFileRevealed(Res<()>),
     ObjectCopied(Option<u64>, bool, Res<()>),
     ClipboardPaste(Option<LauncherClipboard>),
     QuestionPaste(Option<String>),
+    HomeVisionPasted(u64, Option<crate::anywhere_wic::NormalizedPng>),
     AnywhereQuestionPaste(u64, Option<String>),
     Selected(u64, Option<(i32, i32)>, Res<Option<String>>),
     SelectedObject(u64, Option<(i32, i32)>, Box<HostInput>, Vec<ShellItemKind>),
@@ -1441,6 +1464,7 @@ struct App {
     system_preview_fixture: Option<SystemPreviewFixture>,
     launcher_object: HostInput,
     launcher_draft: Option<LauncherObjectReturn>,
+    home_vision: home_vision_acquire::State,
     home_clear_undo: Option<(u64, LauncherDraft)>,
     paste_busy: bool,
     object_copy_busy: bool,
@@ -2609,6 +2633,7 @@ impl App {
             system_preview_fixture: None,
             launcher_object: HostInput::None,
             launcher_draft: None,
+            home_vision: home_vision_acquire::State::default(),
             home_clear_undo: None,
             paste_busy: false,
             object_copy_busy: false,
@@ -3025,7 +3050,7 @@ impl App {
                     }
                 }
                 self.update_home_layout_buttons(layout_strip != 0);
-                let object = self.launcher_draft.is_some();
+                let object = self.launcher_draft.is_some() || self.home_vision_active();
                 let start = gutter + px(8);
                 let mut summary_width = 0;
                 if object {
@@ -3697,6 +3722,7 @@ impl App {
     }
 
     fn switch_with_log(&mut self, v: View, process: Option<u64>) {
+        if v != View::Home { self.retire_home_vision(false); }
         self.home_text_preset_press = None;
         self.direct_preset_enter = None;
         self.cancel_question_paste();
@@ -4253,7 +4279,9 @@ impl App {
             {
                 self.focus();
             }
-            let label = if filtered_out {
+            let label = if let Some(message) = self.home_vision_empty_message() {
+                message
+            } else if filtered_out {
                 "没有符合筛选条件的动作"
             } else if self.launcher_object.kind() != InputKind::None {
                 "没有适用于此对象的动作"
@@ -4266,12 +4294,11 @@ impl App {
             };
             set(self.home_empty, label);
         } else {
-            let label = match self.launcher_object.kind() {
-                InputKind::Image => "图片动作",
-                InputKind::FileList => "文件动作",
-                _ if blank => "最近使用",
-                _ => "匹配结果",
-            };
+            let label = if self.home_vision_active() { "图片预设 · 问题＋一张图片" }
+                else { match self.launcher_object.kind() {
+                    InputKind::Image => "图片动作", InputKind::FileList => "文件动作",
+                    _ if blank => "最近使用", _ => "匹配结果",
+                } };
             set(self.hint, label);
         }
         launcher_theme::set_home_empty_glyph(self.h, glyph);
@@ -4317,6 +4344,9 @@ impl App {
                     ),
                 ));
             }
+        } else if self.home_vision_active() {
+            // The question is not a query for an app/keyword/external action.
+            rows = self.home_vision_rows();
         } else if matches!(self.view, View::Home | View::Pick) {
             let launcher = self.view == View::Home;
             let input = if launcher {
@@ -4447,6 +4477,7 @@ impl App {
             self.invalidate_pick_click();
         }
         let (selected, removed) = match selection {
+            RebuildSelection::First if self.home_vision_active() => (None, false),
             RebuildSelection::First => (Some(0), false),
             RebuildSelection::Restore(previous) => {
                 let selected = previous.and_then(|old| next.iter().position(|(_, action)| old.same_target(action)));
@@ -4615,6 +4646,7 @@ impl App {
     fn update_home_selected_hint(&self) {
         if self.view == View::Home && self.items_view == Some(View::Home) && !self.items.is_empty() {
             let line = self.selected_direct_text_line().unwrap_or_else(|| {
+                if self.home_vision_active() { return "图片预设 · 问题＋一张图片".into(); }
                 match self.launcher_object.kind() {
                     InputKind::Image => "图片动作", InputKind::FileList => "文件动作",
                     _ if get(self.search).trim().is_empty() => "最近使用", _ => "匹配结果",
@@ -4742,6 +4774,8 @@ impl App {
     }
 
     fn launch_paste(&mut self, sequence: u32, include_text: bool) {
+        // Unscoped/posted WM_PASTE cannot authorize a vision attachment.
+        if self.home_vision_active() { return; }
         self.launch_clipboard_paste(sequence, PasteTarget {
             selection: self.search_selection(),
             editor: include_text.then(|| get(self.search)),
@@ -5385,9 +5419,16 @@ impl App {
             }
             AppendMenuW(menu, MF_STRING, NAV_HOME as usize, wide(app.back_caption()).as_ptr());
             if app.view == View::Home {
-                AppendMenuW(menu, MF_STRING, NAV_IMPORT as usize, wide("粘贴图片或文件").as_ptr());
-                if app.launcher_object.kind() != InputKind::None {
-                    AppendMenuW(menu, MF_STRING, NAV_CLEAR_INPUT as usize, wide("清除输入对象").as_ptr());
+                if app.home_vision_active() {
+                    AppendMenuW(menu, MF_STRING, home_vision_acquire::PASTE as usize, wide("粘贴提问图片").as_ptr());
+                    AppendMenuW(menu, MF_STRING, home_vision_acquire::EXIT_MODE as usize, wide("退出图片提问").as_ptr());
+                } else {
+                    AppendMenuW(menu, MF_STRING, NAV_IMPORT as usize, wide("粘贴图片或文件").as_ptr());
+                    if app.launcher_object.kind() != InputKind::None {
+                        AppendMenuW(menu, MF_STRING, NAV_CLEAR_INPUT as usize, wide("清除输入对象").as_ptr());
+                    } else if app.show_home_vision_menu() {
+                        AppendMenuW(menu, MF_STRING, home_vision_acquire::OPEN as usize, wide("问题＋图片…").as_ptr());
+                    }
                 }
                 app.append_home_layout_menu(menu);
             }
@@ -5450,6 +5491,9 @@ impl App {
                 if unsafe { GetForegroundWindow() } == self.h { self.focus(); }
             }
             Some(id @ (NAV_HOME_LIST | NAV_HOME_GROUPED)) => self.choose_home_layout(id),
+            Some(id @ (home_vision_acquire::OPEN | home_vision_acquire::PASTE | home_vision_acquire::EXIT_MODE)) => {
+                if let Err(error) = self.home_vision_menu_choice(id, stamp) { self.status(&error); }
+            }
             Some(command) if command != NAV_PICK_GRID => enqueue(Event::Command(command, 0)),
             _ => {}
         }
@@ -6548,6 +6592,7 @@ impl App {
     }
 
     fn dismiss(&mut self) {
+        self.retire_home_vision(false);
         self.home_text_preset_press = None;
         self.direct_preset_enter = None;
         self.cancel_question_paste();
@@ -6572,6 +6617,7 @@ impl App {
     }
 
     fn hide_after_open(&mut self) {
+        self.retire_home_vision(false);
         self.retire_preview_token();
         self.reply_projection = None;
         self.home_clear_undo = None;
@@ -6836,6 +6882,7 @@ impl App {
         &mut self, result: Res<Option<String>>, object: HostInput, anchor: Option<(i32, i32)>,
         kinds: Vec<ShellItemKind>, source: Option<(PickOrigin, bool)>,
     ) {
+        self.retire_home_vision(false);
         self.cancel_question_paste();
         self.remember();
         self.retire_selection_question();
@@ -7407,24 +7454,35 @@ impl App {
     fn spawn_question_worker(&self, kind: Job, p: Provider, messages: Vec<Turn>,
                              automatic: Option<TranslationPermit>, selection_attachment: bool,
                              id: u64, stop: Arc<AtomicBool>) {
+        self.spawn_question_wire(kind, QuestionWire::Text {
+            provider: p, messages, automatic, attachment: selection_attachment,
+        }, id, stop);
+    }
+    fn spawn_vision_question_worker(&self, request: crate::anywhere_vision::PreparedVision, id: u64, stop: Arc<AtomicBool>) {
+        self.spawn_question_wire(Job::Assistant, QuestionWire::Vision(request), id, stop);
+    }
+    fn spawn_question_wire(&self, kind: Job, payload: QuestionWire, id: u64, stop: Arc<AtomicBool>) {
         let b = self.bridge.clone();
         let credential_scope = self.config.parent().unwrap_or(&self.exe).to_path_buf();
         thread::spawn(move || {
             let mut pending = String::new();
             let mut flush = std::time::Instant::now();
-            let result = network::ask_scoped(
-                &p, &credential_scope, &messages, &stop, automatic.as_ref(), selection_attachment, |s| {
-                    if stop.load(Ordering::Relaxed) {
-                        return Err("已取消；保留已收到的文本。".into());
-                    }
-                    pending.push_str(s);
-                    if flush.elapsed() >= std::time::Duration::from_millis(65) || pending.len() > 4096 {
-                        b.send(Worker::Chunk(id, std::mem::take(&mut pending)));
-                        flush = std::time::Instant::now();
-                    }
-                    Ok(())
-                },
-            );
+            let mut delta = |s: &str| -> Res<()> {
+                if stop.load(Ordering::Relaxed) {
+                    return Err("已取消；保留已收到的文本。".into());
+                }
+                pending.push_str(s);
+                if flush.elapsed() >= std::time::Duration::from_millis(65) || pending.len() > 4096 {
+                    b.send(Worker::Chunk(id, std::mem::take(&mut pending)));
+                    flush = std::time::Instant::now();
+                }
+                Ok(())
+            };
+            let result = match payload {
+                QuestionWire::Text { provider, messages, automatic, attachment } =>
+                    network::ask_scoped(&provider, &credential_scope, &messages, &stop, automatic.as_ref(), attachment, &mut delta),
+                QuestionWire::Vision(request) => network::ask_vision_scoped(&credential_scope, request, &stop, &mut delta),
+            };
             if !pending.is_empty() {
                 b.send(Worker::Chunk(id, pending));
             }
@@ -8590,6 +8648,7 @@ impl App {
     }
 
     fn activate(&mut self) -> Res<()> {
+        if self.home_vision_active() { return Ok(()); }
         if self.view == View::Home && self.launcher_object.kind() != InputKind::None
             && (self.paste_target.is_some() || has_pending_session_event_since(0))
         {
@@ -8630,7 +8689,7 @@ impl App {
                 return self.open_app(p, false);
             }
             Action::PluginToggle(id) => return self.toggle_plugin(&id),
-            Action::PluginIssues => return Ok(()),
+            Action::PluginIssues | Action::Vision(_) => return Ok(()),
             Action::Registered(m) => m,
         };
         if m.id == plugins::URL_INSPECT {
@@ -8930,6 +8989,7 @@ impl App {
                     }
                 }
                 Worker::ClipboardPaste(result) => self.finish_clipboard_paste(result),
+                Worker::HomeVisionPasted(id, result) => self.finish_home_vision_paste(id, result),
                 Worker::QuestionPaste(result) => {
                     if let Err(error) = self.finish_question_paste(result) { self.status(&error); }
                 }
@@ -9495,6 +9555,7 @@ impl App {
             }
             Event::PickVisibilityTick => self.check_pick_visibility(),
             Event::QuestionPasteTick => self.question_paste_tick(),
+            Event::HomeVisionPasteTick => self.home_vision_paste_tick(),
             Event::CopyQuestion { token, sequence } => self.copy_question_context(token, sequence)?,
             Event::PickLayoutRefresh if self.view == View::Pick => self.refresh_pick(),
             Event::PickLayoutRefresh => {}
@@ -9503,6 +9564,9 @@ impl App {
                 if self.side_test_until.is_some_and(|until| std::time::Instant::now() >= until) {
                     self.finish_side_test(SIDE_TEST_TIMEOUT);
                 }
+            }
+            Event::Dropped(_) if self.home_vision_active() => {
+                self.status("图片提问只接收明确粘贴的图片，不接收拖放。");
             }
             Event::Dropped(input) if self.view == View::Home => {
                 if let Some(input) = input { self.set_launcher_object(input); self.focus(); }
@@ -9605,6 +9669,7 @@ impl App {
                     }
                 }
                 (SEARCH, EN_CHANGE_CODE) if self.view == View::Home => {
+                    if self.home_vision_active() { self.home_vision_question_changed(); }
                     if self.question_paste.as_ref().is_some_and(|p| matches!(p.purpose, QuestionPastePurpose::Home)) {
                         self.cancel_question_paste();
                     }
@@ -9630,6 +9695,7 @@ impl App {
                 (NAV_IMPORT, 0) if self.view == View::Home => {
                     self.launch_paste(host_clipboard::launcher_clipboard_sequence(), false);
                 }
+                (NAV_CLEAR_INPUT, 0) if self.home_vision_active() => self.retire_home_vision(true),
                 (NAV_CLEAR_INPUT, 0) if self.view == View::Home => self.restore_launcher_draft(),
                 (NAV_CLEAR_SEARCH, 0) => self.clear_home_search(),
                 (NAV_OPEN_CURRENT, 0) => {
@@ -9689,7 +9755,10 @@ impl App {
                 (NAV_SETTINGS, 0) if self.focus_for_pick_action() => self.graphical_settings()?,
                 (NAV_SIDE_TEST, 0) if self.focus_for_pick_action() => self.toggle_side_test()?,
                 (NAV_CONFIG_FILE, 0) => self.open_config()?,
-                (NAV_RELOAD, 0) => self.reload(true),
+                (NAV_RELOAD, 0) => {
+                    self.retire_home_vision(false);
+                    self.reload(true);
+                }
                 (COPY, 0) if self.view == View::Plugins => {
                     let p = self.plugin_dir();
                     std::fs::create_dir_all(&p).map_err(|e| e.to_string())?;
@@ -9799,6 +9868,7 @@ impl App {
 
     fn shortcut_after_ime(&mut self, m: &MSG, check_ime: bool) -> bool {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
+        if self.home_vision_enter_message(m) { return true; }
         if matches!(m.message, WM_KEYUP | WM_SYSKEYUP) {
             if m.wParam == usize::from(VK_RETURN) {
                 if let Some(pressed) = self.direct_preset_enter.take() {
@@ -9828,10 +9898,27 @@ impl App {
                 unsafe { GetForegroundWindow() == self.h && GetAncestor(m.hwnd, GA_ROOT) == self.h },
             );
         }
+        if self.home_vision_active() && m.message == WM_KEYDOWN && m.hwnd == self.search
+            && m.wParam == b'V' as usize
+        {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LWIN, VK_RWIN};
+            if unsafe {
+                GetFocus() == self.search && GetForegroundWindow() == self.h
+                    && GetKeyState(VK_CONTROL as i32) < 0 && GetKeyState(VK_MENU as i32) >= 0
+                    && GetKeyState(VK_SHIFT as i32) >= 0
+                    && GetKeyState(VK_LWIN as i32) >= 0 && GetKeyState(VK_RWIN as i32) >= 0
+            } {
+                if self.ime_blocks_focus(self.search) { return false; }
+                if m.lParam & (1 << 30) == 0 {
+                    if let Err(error) = self.start_home_vision_paste() { self.status(&error); }
+                }
+                return true;
+            }
+        }
         // A Home search shortcut, never a registered system hotkey. Queue-local
         // modifiers describe this key message; Right Alt may be AltGr.
         if matches!(m.message, WM_KEYDOWN | WM_SYSKEYDOWN) && m.wParam == b'V' as usize
-            && self.view == View::Home && m.hwnd == self.search
+            && self.view == View::Home && !self.home_vision_active() && m.hwnd == self.search
         {
             use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LMENU, VK_LWIN, VK_RMENU, VK_RWIN};
             if unsafe {
@@ -10004,6 +10091,10 @@ impl App {
                 return true;
             }
             if key == VK_ESCAPE {
+                if self.home_vision_active() {
+                    if m.lParam & (1 << 30) == 0 { self.retire_home_vision(true); }
+                    return true;
+                }
                 if self.view == View::Answer && self.selection_question.is_some() {
                     if m.lParam & (1 << 30) == 0 {
                         if self.question_preview_is_open() {
@@ -10410,6 +10501,7 @@ impl App {
             self.direct_preset_enter = None;
         }
         let typed_home_click = self.home_text_preset_release(message);
+        let vision_home_click = self.home_vision_pointer_release(message);
         let in_quick_settings = self.quick_settings.as_ref().is_some_and(|window| window.frame.owns(message.hwnd));
         let in_anywhere = self.anywhere_question.as_ref().is_some_and(|window| window.owns(message.hwnd));
         if !in_quick_settings && !in_anywhere && message.hwnd == self.search && matches!(message.message, WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION) {
@@ -10502,6 +10594,9 @@ impl App {
                     self.status(&error);
                 }
             }
+        }
+        if let Some(activation) = vision_home_click {
+            if let Err(error) = self.open_home_vision_preset(activation) { self.status(&error); }
         }
         if let Some((stamp, rows, row, hit)) = typed_home_click {
             if self.view == View::Home && self.action_stamp() == stamp && self.selected_row() == row as isize

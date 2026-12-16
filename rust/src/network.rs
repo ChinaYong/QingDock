@@ -1,5 +1,6 @@
 use crate::{
     action_session::{send_if_current, TranslationPermit},
+    anywhere_vision::PreparedVision,
     core::{self, Provider, Res, Turn},
     credentials,
     native::wide,
@@ -102,6 +103,28 @@ pub fn ask_scoped(
     ask_inner(provider, saved_key, turns, cancel, auto, require_remote_key, on_delta)
 }
 
+/// Only the future explicit Anywhere job broker calls this. The typed,
+/// one-shot body was bound to the exact current/disk connection at approval.
+pub(crate) fn ask_vision_scoped(
+    scope: &Path, prepared: PreparedVision, cancel: &AtomicBool, on_delta: impl FnMut(&str) -> Res<()>,
+) -> Res<core::Reply> {
+    if cancel.load(Ordering::Acquire) { return Err("本次发送已取消。".into()); }
+    let saved_key = credentials::read(&credentials::target(scope, prepared.provider())?)?;
+    ask_vision_inner(prepared, saved_key, cancel, on_delta)
+}
+
+fn ask_vision_inner(
+    prepared: PreparedVision, saved_key: Option<String>, cancel: &AtomicBool, on_delta: impl FnMut(&str) -> Res<()>,
+) -> Res<core::Reply> {
+    if cancel.load(Ordering::Acquire) { return Err("本次发送已取消。".into()); }
+    let (provider, body) = prepared.into_wire()?;
+    let url = provider.endpoint()?;
+    let mut reply = ask_wire(&provider, saved_key, url, body, cancel, DispatchPolicy::Vision, on_delta)?;
+    // Detached one-shot media must not become an ordinary chat transcript.
+    reply.complete_for_history = false;
+    Ok(reply)
+}
+
 fn resolve_token(
     saved_key: Option<String>,
     token_env: Option<&str>,
@@ -124,6 +147,27 @@ fn ask_inner(
     on_delta: impl FnMut(&str) -> Res<()>,
 ) -> Res<core::Reply> {
     let url = provider.endpoint()?;
+    let body = serde_json::to_vec(
+        &serde_json::json!({"model":provider.model,"stream":true,"messages":turns}),
+    ).map_err(|e| e.to_string())?;
+    ask_wire(provider, saved_key, url, body, cancel, DispatchPolicy::Text { auto, require_remote_key }, on_delta)
+}
+
+enum DispatchPolicy<'a> {
+    Text { auto: Option<&'a TranslationPermit>, require_remote_key: bool },
+    Vision,
+}
+
+// Native HTTP is private to the module: no out-of-module caller can supply
+// arbitrary JSON/media or reuse the typed vision preparation as a text turn.
+fn ask_wire(
+    provider: &Provider, saved_key: Option<String>, url: url::Url, body: Vec<u8>,
+    cancel: &AtomicBool, policy: DispatchPolicy<'_>, on_delta: impl FnMut(&str) -> Res<()>,
+) -> Res<core::Reply> {
+    let (auto, require_remote_key, vision) = match policy {
+        DispatchPolicy::Text { auto, require_remote_key } => (auto, require_remote_key, false),
+        DispatchPolicy::Vision => (None, true, true),
+    };
     let host = match url.host().unwrap() {
         url::Host::Ipv6(ip) => ip.to_string(),
         h => h.to_string(),
@@ -138,10 +182,6 @@ fn ask_inner(
     let host = wide(&host);
     let path = wide(&path);
     let method = wide("POST");
-    let body = serde_json::to_vec(
-        &serde_json::json!({"model":provider.model,"stream":true,"messages":turns}),
-    )
-    .map_err(|e| e.to_string())?;
     let mut header =
         "Content-Type: application/json\r\nAccept: text/event-stream, application/json\r\n"
             .to_owned();
@@ -149,7 +189,8 @@ fn ask_inner(
         std::env::var(var).map_err(|_| format!("未找到密钥环境变量 {var}。"))
     })?;
     if require_remote_key && !provider.is_local() && token.is_none() {
-        return Err("发送选区前，请先为当前模型连接配置 API 密钥。".into());
+        return Err((if vision { "发送图片前，请先为当前模型连接配置 API 密钥。" }
+            else { "发送选区前，请先为当前模型连接配置 API 密钥。" }).into());
     }
     if let Some(token) = token {
         let token = token.trim();
@@ -195,7 +236,8 @@ fn ask_inner(
             ),
             "无法创建请求",
         )?;
-        let disable = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS;
+        let disable = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS
+            | (if vision { WINHTTP_DISABLE_AUTHENTICATION } else { 0 });
         check(
             WinHttpSetOption(
                 req.0,
@@ -499,6 +541,104 @@ mod tests {
         assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
             "a single user request must not open a second connection");
         (answer.map(|reply| reply.text), visible)
+    }
+
+    #[test]
+    fn one_owned_vision_request_carries_exact_png_and_question_without_auth_or_history() {
+        use crate::{
+            anywhere_question::{Document, DocumentId},
+            anywhere_vision::fixture_profile,
+            anywhere_wic::{normalize_png, PNG_FIXTURE},
+            core::{TextDispatch, TextDispatchMode},
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut config = fixture_profile(&format!("http://{}/v1/chat/completions", listener.local_addr().unwrap()));
+        let question = "  >图像不是关键字 你好🦊\r\n\t保持尾空格  ";
+        let system = "看图，不要改写。\r\n ";
+        config.presets[0].system_prompt = system.into();
+        config.presets[0].text_dispatch = Some(TextDispatch {
+            mode: TextDispatchMode::Compose, home: false, super_panel: false, question_image: true,
+        });
+        let preset = config.presets[0].clone();
+        let target = config.question_image_target(&preset).unwrap();
+        let mut next_doc = 0;
+        let mut prepare = |image| {
+            let id = DocumentId::allocate(&mut next_doc).unwrap();
+            let mut doc = Document::from_home_vision(id, question.into(), preset.clone(), target.clone(),
+                std::sync::Arc::new(image)).unwrap();
+            assert_eq!(doc.initial_question(), question);
+            assert!(!doc.change_preview(true) && !doc.can_copy_context() && !doc.can_replace());
+            assert!(doc.prepare_vision_send(doc.stamp(), question, &config, &config, true).is_err());
+            doc.prepare_vision_send(doc.stamp(), question, &config, &config, false).unwrap().request
+        };
+        let cancelled_image = normalize_png(PNG_FIXTURE.to_vec()).unwrap();
+        assert!(ask_vision_inner(prepare(cancelled_image), None, &AtomicBool::new(true), |_| Ok(())).is_err());
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        let image = normalize_png(PNG_FIXTURE.to_vec()).unwrap();
+        let original = image.fixture_bytes().to_vec(); // exact compressed object that will move into the request
+        let prepared = prepare(image);
+        let server = thread::spawn(move || {
+            let start = Instant::now();
+            let socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock
+                        && start.elapsed() < Duration::from_secs(8) => thread::sleep(Duration::from_millis(20)),
+                    Err(error) => panic!("vision fixture accept: {error}"),
+                }
+            };
+            let mut reader = fixture_reader(socket, Duration::from_secs(4));
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("POST /v1/chat/completions "));
+            let mut n = 0;
+            loop {
+                line.clear();
+                let count = reader.read_line(&mut line).unwrap();
+                if count == 0 || line == "\r\n" { break; }
+                if let Some((name, value)) = line.split_once(':') {
+                    assert!(!name.eq_ignore_ascii_case("authorization"));
+                    assert!(!name.eq_ignore_ascii_case("cookie"));
+                    if name.eq_ignore_ascii_case("content-length") { n = value.trim().parse::<usize>().unwrap(); }
+                }
+            }
+            assert!((1..4096).contains(&n));
+            let mut data = vec![0u8; n];
+            reader.read_exact(&mut data).unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&data).unwrap();
+            let url = body["messages"][1]["content"][1]["image_url"]["url"].as_str().unwrap();
+            let encoded = url.strip_prefix("data:image/png;base64,").unwrap();
+            // Independent little fixture decoder (streaming bits, not the
+            // serializer's three-byte encoder); check the exact owned bytes.
+            let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut decoded = Vec::new();
+            let (mut bits, mut acc) = (0, 0u16);
+            for byte in encoded.bytes().take_while(|&b| b != b'=') {
+                acc = (acc << 6) | alphabet.iter().position(|&c| c == byte).unwrap() as u16;
+                bits += 6;
+                if bits >= 8 { bits -= 8; decoded.push((acc >> bits) as u8); }
+            }
+            assert_eq!(decoded, original);
+            assert_eq!(body, serde_json::json!({"model":"ordinary-fixture-name","stream":true,"messages":[
+                {"role":"system","content":system},
+                {"role":"user","content":[
+                    {"type":"text","text":question},
+                    {"type":"image_url","image_url":{"url":url}}
+                ]}
+            ]}));
+            let reply = "data: {\"choices\":[{\"delta\":{\"content\":\"图像回答\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            write!(reader.get_mut(), "HTTP/1.1 200 Fixture\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+            listener
+        });
+        let mut ink = String::new();
+        let result = ask_vision_inner(prepared, None, &AtomicBool::new(false), |part| { ink.push_str(part); Ok(()) });
+        let listener = server.join().unwrap();
+        let reply = result.unwrap();
+        assert_eq!(reply.text, "图像回答");
+        assert_eq!(ink, reply.text);
+        assert!(!reply.complete_for_history);
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
     }
 
     #[test]

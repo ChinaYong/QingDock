@@ -3,7 +3,7 @@
 //! grant itself access to a model configuration.
 use super::*;
 use crate::{
-    anywhere_question::{Document, DocumentId, PreparedSend, PresetTextSource, ReplyOwner},
+    anywhere_question::{Document, DocumentId, DraftStamp, PreparedSend, PreparedVisionSend, PresetTextSource, ReplyOwner},
     anywhere_question_window::{Action as QuestionAction, QuestionWindow, Receipt, SettingsReceipt},
     plugin_frame::FrameEvent,
 };
@@ -30,6 +30,55 @@ struct TextPresetActivation {
 
 const TEXT_PRESET_CONFIRM: &str = "发送此文字预设？";
 const TEXT_PRESET_SMOKE_TIMER: usize = 930;
+const VISION_CONFIRM: &str = "确认发送图片提问";
+
+fn exact_vision_identity(value: &str, max_units: usize) -> Res<&str> {
+    // Image consent may show an abbreviated preview of the *input*, but
+    // never a clipped, escaped, blank, or visually hidden destination.
+    if value.is_empty() || value.trim() != value || value.encode_utf16().take(max_units + 1).count() > max_units
+        || value.chars().any(|ch| matches!(ch,
+            '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+            | '\u{ffa0}' | '\u{fff0}'..='\u{fff8}' | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}'))
+    {
+        return Err("图片连接的模型名、连接名或主机无法完整、清楚地显示。没有发送。".into());
+    }
+    let (visible, clipped) = consent_display(value, max_units);
+    if clipped || visible != value {
+        return Err("图片连接的模型名、连接名或主机含不明确的字符。没有发送。".into());
+    }
+    Ok(value)
+}
+
+fn vision_send_notice(provider: &Provider, preset: &core::Preset, question: &str, size: (u32, u32)) -> Res<String> {
+    let endpoint = provider.endpoint()?;
+    let host = match endpoint.host().ok_or("无法确认模型主机。")? {
+        url::Host::Ipv6(ip) => format!("[{ip}]"),
+        host => host.to_string(),
+    };
+    let port = endpoint.port().map_or_else(String::new, |port| format!(":{port}"));
+    let origin = format!("{}://{host}{port}", endpoint.scheme());
+    let origin = exact_vision_identity(&origin, 96)?;
+    let model = exact_vision_identity(&provider.model, 96)?;
+    let alias = exact_vision_identity(&provider.id, 48)?;
+    let instructions = if preset.system_prompt.is_empty() { "无".into() }
+        else { consent_identity(&preset.system_prompt, 160) };
+    Ok(format!(
+        "发送这个图片提问？\n\n模型：{model}\n连接：{alias}\n目标主机：{origin}\n预设：{}\n\n发送 1 张 PNG（{}×{}）、完整问题和预设指令。\n问题预览：{}\n预设指令预览：{}\n\n点「确定」才发送。",
+        consent_identity(&preset.name, 96), size.0, size.1, consent_identity(question, 220), instructions,
+    ))
+}
+
+fn confirm_vision_send(owner: HWND, notice: &str) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SPACE};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_DEFBUTTON2, MB_ICONQUESTION, MB_OKCANCEL};
+    // Pointer input must not open a modal into an independently held
+    // activation key either. Keyboard Send normally reached us on keyup.
+    [VK_RETURN, VK_SPACE].into_iter().all(|key| unsafe {
+        GetKeyState(i32::from(key)) >= 0 && GetAsyncKeyState(i32::from(key)) >= 0
+    }) && unsafe { MessageBoxW(owner, wide(notice).as_ptr(), wide(VISION_CONFIRM).as_ptr(),
+        MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) } == IDOK
+}
 
 struct TextPresetConfirmSmoke {
     expected: String,
@@ -100,6 +149,10 @@ impl App {
     }
 
     fn require_detached_document_scope(&self, doc: &Document) -> Res<()> {
+        if let Some((preset, target)) = doc.vision_preset() {
+            self.checked_vision_configuration(preset, target)?;
+            return Ok(());
+        }
         if let Some((source, preset)) = doc.text_preset() {
             let surface = match source { PresetTextSource::Home => Surface::Launcher, PresetTextSource::SuperPanel => Surface::Selection };
             let fixed = doc.provider().ok_or("模型连接已经改变。")?;
@@ -345,6 +398,93 @@ impl App {
         Ok(true)
     }
 
+    fn checked_vision_configuration(&self, preset: &core::Preset, selected: &core::VisionTarget) -> Res<Settings> {
+        self.require_anywhere_use_enabled()?;
+        self.require_plugin_visible(plugins::ANYWHERE, Surface::Launcher)?;
+        let disk = ConfigRevision::read(&self.config)?.settings()?;
+        if self.settings.question_image_target(preset).as_ref() != Some(selected)
+            || disk.question_image_target(preset).as_ref() != Some(selected)
+        {
+            return Err("图片预设或模型连接已改变。没有发送。".into());
+        }
+        Ok(disk)
+    }
+
+    pub(super) fn open_home_vision_preset(&mut self, claim: home_vision_acquire::Activation) -> Res<()> {
+        let changed = || "当前问题、图片或预设已改变。没有发送。".to_owned();
+        let current_host = |app: &Self| unsafe {
+            GetForegroundWindow() == app.h && IsWindowVisible(app.h) != 0
+        };
+        if !current_host(self) || unsafe { GetFocus() } != self.results.hwnd()
+            || !Self::text_preset_plain_modifiers() { return Err(changed()); }
+        if self.user_job_active() || self.anywhere_paste.is_some() {
+            return Err("已有操作在运行。请完成或取消后再试。".into());
+        }
+        if self.anywhere_question.as_ref().is_some_and(|w| w.document().is_some()) {
+            return Err("AI Anywhere 已有提问，未替换它。".into());
+        }
+        let (question, image) = self.home_vision_source(&claim).ok_or_else(changed)?;
+        let preset = &claim.candidate.preset;
+        let target = &claim.candidate.target;
+        let direct = preset.text_dispatch.is_some_and(|policy| policy.mode == core::TextDispatchMode::Direct);
+        let mut disk = self.checked_vision_configuration(preset, target)?;
+        if direct {
+            let size = image.metadata();
+            let notice = vision_send_notice(target.provider(), preset, &question, (size.width(), size.height()))?;
+            if !confirm_vision_send(self.h, &notice) { return Ok(()); }
+            if !current_host(self) || unsafe { GetFocus() } != self.results.hwnd()
+                || !Self::text_preset_plain_modifiers() || self.home_vision_source(&claim).is_none()
+            {
+                return Err(changed());
+            }
+            disk = self.checked_vision_configuration(preset, target)?;
+        }
+        let id = DocumentId::allocate(&mut self.next_anywhere_document)?;
+        let doc = Document::from_home_vision(id, question.clone(), preset.clone(), target.clone(), image)?;
+        let prepared = if direct {
+            Some(doc.prepare_vision_send(doc.stamp(), &question, &self.settings, &disk, true)?)
+        } else { None };
+        self.ensure_anywhere_frame()?;
+        if !current_host(self) || self.home_vision_source(&claim).is_none() {
+            return Err(changed());
+        }
+        let window = self.anywhere_question.as_ref().ok_or_else(changed)?;
+        window.reveal();
+        if !window.foreground() || self.home_vision_source(&claim).is_none()
+            || self.checked_vision_configuration(preset, target).is_err()
+        {
+            window.abandon_unopened();
+            return Err(changed());
+        }
+        {
+            let window = self.anywhere_question.as_mut().ok_or_else(changed)?;
+            window.park_settings(&self.settings);
+            if let Err(error) = window.show_document(doc) {
+                window.abandon_unopened();
+                return Err(error);
+            }
+        }
+        let shown_question = question.replace("\r\n", "\n").replace('\n', "\r\n");
+        let same = self.anywhere_question.as_ref().is_some_and(|w|
+            w.foreground() && unsafe { GetFocus() == w.editor() }
+                && w.raw_question().as_deref().ok() == Some(shown_question.as_str())
+                && w.document().is_some_and(|doc| doc.stamp().document_id() == id));
+        if !same || self.home_vision_source(&claim).is_none() || self.checked_vision_configuration(preset, target).is_err() {
+            self.retire_detached_question();
+            return Err(changed());
+        }
+        if let Some(prepared) = prepared {
+            if let Err(error) = self.start_detached_vision_request(prepared) {
+                self.retire_detached_question();
+                return Err(error);
+            }
+        }
+        // Only now consume Home's owned draft. An unsuccessful activation
+        // still leaves the original question and frozen attachment in Home.
+        self.hide_after_open();
+        Ok(())
+    }
+
     pub(super) fn open_detached_anywhere_settings_from_management(&mut self) -> Res<()> {
         // The Host command must be a currently visible control in the Plugin
         // catalog. Opening settings does not execute or enable the plugin.
@@ -568,7 +708,7 @@ impl App {
                 let sequence = receipt.clipboard_sequence.ok_or("剪贴板已改变，没有复制。")?;
                 if self.paste_busy || self.object_copy_busy { return Err("其他剪贴板操作仍在进行。".into()); }
                 native::copy_if_unchanged(window.hwnd(), content, sequence,
-                    || (doc.text_preset().is_none() || self.require_detached_document_scope(doc).is_ok())
+                    || (!doc.has_fixed_preset() || self.require_detached_document_scope(doc).is_ok())
                         && window.current(receipt) && !self.quit && !self.paste_busy && !self.object_copy_busy
                         && doc.exportable_answer() == Some(content) && !has_pending_session_event_since(0))?;
                 window.status("已复制回答。");
@@ -589,7 +729,26 @@ impl App {
         let raw = window.raw_question()?;
         let disk = ConfigRevision::read(&self.config).and_then(|revision| revision.settings())
             .map_err(|_| "无法验证模型配置，未发送。")?;
-        let prepared = doc.prepare_send(receipt.draft.ok_or("提问已关闭。")?, &raw, self.settings.provider(&provider.id).ok().as_ref(),
+        let stamp = receipt.draft.ok_or("提问已关闭。")?;
+        if let Some((preset, target)) = doc.vision_preset() {
+            let changed = "窗口或问题已改变，未发送。";
+            let current = || -> bool {
+                !self.quit && !self.user_job_active() && self.anywhere_paste.is_none()
+                    && window.current(receipt) && doc.stamp() == stamp
+                    && window.raw_question().as_ref() == Ok(&raw) && !has_pending_session_event_since(0)
+                    && !EVENTS.with(|events| events.borrow().iter().any(|event| matches!(event, Event::Tray(_))))
+            };
+            let prepared = doc.prepare_vision_send(stamp, &raw, &self.settings, &disk, false)?;
+            let size = doc.vision_size().ok_or(changed)?;
+            let notice = vision_send_notice(target.provider(), preset, prepared.request.question(), size)?;
+            if !current() { return Err(changed.into()); }
+            if !confirm_vision_send(window.hwnd(), &notice) { return Ok(()); }
+            if !current() { return Err(changed.into()); }
+            self.checked_vision_configuration(preset, target)?;
+            if !current() { return Err(changed.into()); }
+            return self.start_detached_vision_request(prepared);
+        }
+        let prepared = doc.prepare_send(stamp, &raw, self.settings.provider(&provider.id).ok().as_ref(),
             disk.provider(&provider.id).ok().as_ref())?;
         if !window.current(receipt) || window.raw_question()? != raw
             || has_pending_session_event_since(0) || self.quit { return Err("窗口或问题已改变，未发送。".into()); }
@@ -600,20 +759,33 @@ impl App {
         self.start_detached_request(prepared, None)
     }
 
-    fn start_detached_request(&mut self, prepared: PreparedSend, launcher_use: Option<RegisteredId>) -> Res<()> {
+    fn begin_detached_reply(
+        &mut self, draft: DraftStamp, name: &str, launcher_use: Option<RegisteredId>,
+    ) -> Res<(u64, Arc<AtomicBool>)> {
         let request = self.next.checked_add(1).ok_or("本次启动已用尽请求编号。")?;
-        let owner = ReplyOwner { document: prepared.owner.document_id(), request };
+        let owner = ReplyOwner { document: draft.document_id(), request };
         let (id, stop) = self.begin_targeted(Job::Assistant, String::new(), None, Some(owner))?;
         let window = self.anywhere_question.as_mut().unwrap();
-        if id != request || window.document_mut().and_then(|d| d.begin(prepared.owner, id)) != Some(owner) {
+        if id != request || window.document_mut().and_then(|d| d.begin(draft, id)) != Some(owner) {
             self.busy.take();
             return Err("提问已改变，未发送。".into());
         }
         if let Some(active) = &mut self.busy { active.launcher_use = launcher_use; }
         window.changed();
         window.render_new_output();
-        window.status(&format!("连接 {}……", consent_identity(&prepared.provider.id, 24)));
+        window.status(&format!("连接 {}……", consent_identity(name, 24)));
+        Ok((id, stop))
+    }
+
+    fn start_detached_request(&mut self, prepared: PreparedSend, launcher_use: Option<RegisteredId>) -> Res<()> {
+        let (id, stop) = self.begin_detached_reply(prepared.owner, &prepared.provider.id, launcher_use)?;
         self.spawn_question_worker(Job::Assistant, prepared.provider, prepared.turns, None, true, id, stop);
+        Ok(())
+    }
+
+    fn start_detached_vision_request(&mut self, prepared: PreparedVisionSend) -> Res<()> {
+        let (id, stop) = self.begin_detached_reply(prepared.owner, &prepared.request.provider().id, None)?;
+        self.spawn_vision_question_worker(prepared.request, id, stop);
         Ok(())
     }
 
@@ -736,7 +908,7 @@ impl App {
     fn detached_question_models(&mut self, receipt: Receipt) -> Res<()> {
         if self.anywhere_paste.is_some() { return Err("请先结束背景读取。".into()); }
         let window = self.anywhere_question.as_ref().filter(|w| w.current(receipt)).ok_or("提问已改变。")?;
-        let Some(doc) = window.document().filter(|d| d.can_send()) else { return Ok(()); };
+        let Some(doc) = window.document().filter(|d| d.can_send() && !d.has_fixed_preset()) else { return Ok(()); };
         let original = doc.provider().cloned();
         let options = self.settings.providers.iter().filter_map(|provider|
             Self::question_model_host(provider).ok().map(|host| (provider, host))).collect::<Vec<_>>();
@@ -1236,7 +1408,7 @@ impl App {
             let preset = |keyword: &str, prompt: &str, mode, home, super_panel| core::Preset {
                 name: keyword.into(), keyword: keyword.into(), system_prompt: prompt.into(), history_id: None,
                 provider: Some(provider.id.clone()), web_url: None, quick_reply: true,
-                text_dispatch: Some(core::TextDispatch { mode, home, super_panel }),
+                text_dispatch: Some(core::TextDispatch { mode, home, super_panel, question_image: false }),
             };
             self.config = profile.0.join("config.json");
             self.settings.providers = vec![provider.clone()];
@@ -1403,5 +1575,38 @@ impl App {
         self.switch(View::Home);
         self.reveal();
         result
+    }
+}
+
+
+#[cfg(test)]
+mod image_consent_tests {
+    use super::*;
+
+    #[test]
+    fn vision_consent_shows_complete_origin_model_and_alias_or_refuses() {
+        let mut profile = Settings::default();
+        let mut provider = profile.providers.remove(0);
+        let preset = profile.presets.remove(0);
+        provider.url = "http://[::1]:4567/private/synthetic?secret=not-disclosed".into();
+        provider.id = "自建连接".into();
+        provider.model = "vision/model-精确".into();
+        let notice = vision_send_notice(&provider, &preset, "完整问题", (12, 14)).unwrap();
+        assert!(notice.contains("模型：vision/model-精确\n连接：自建连接\n目标主机：http://[::1]:4567\n"));
+        assert!(notice.contains("1 张 PNG（12×14）"));
+        assert!(!notice.contains("synthetic") && !notice.contains("secret") && !notice.contains("not-disclosed"));
+
+        for invalid in ["safe\n不同的目标", "model\u{202e}", "model\u{e0001}", "model ", "model&hidden"] {
+            provider.model = invalid.into();
+            assert!(vision_send_notice(&provider, &preset, "正文", (1, 1)).is_err());
+        }
+        provider.model = "m".repeat(97);
+        assert!(vision_send_notice(&provider, &preset, "正文", (1, 1)).is_err());
+        provider.model = "model".into();
+        provider.id = "a".repeat(49);
+        assert!(vision_send_notice(&provider, &preset, "正文", (1, 1)).is_err());
+        provider.id = "local".into();
+        provider.url = format!("https://{}.{}.example/ignored", "a".repeat(50), "b".repeat(50));
+        assert!(vision_send_notice(&provider, &preset, "正文", (1, 1)).is_err());
     }
 }

@@ -2544,7 +2544,7 @@ mod text_preset_dispatch_tests {
         let preset = core::Preset { history_id: None, keyword: "dispatch-fixture".into(),
             name: "合成文字预设".into(), system_prompt: String::new(), provider: Some(provider),
             web_url: None, quick_reply: true, text_dispatch: Some(core::TextDispatch {
-                mode: core::TextDispatchMode::Compose, home: true, super_panel: false,
+                mode: core::TextDispatchMode::Compose, home: true, super_panel: false, question_image: false,
             }) };
         settings.presets.push(preset.clone());
         let empty = std::env::temp_dir().join("QingDock-CI-Empty");

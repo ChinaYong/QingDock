@@ -44,6 +44,53 @@ impl Provider {
         self.endpoint().is_ok_and(|u| local(&u))
     }
 }
+/// A separately opted-in wire profile, not consent to send any input.
+/// The first production-facing contract accepts normalized PNG only.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) enum VisionMode { OpenAiChatPng }
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub(crate) struct VisionConnection {
+    pub(crate) provider_id: String,
+    pub(crate) endpoint: String,
+    pub(crate) model: String,
+    pub(crate) mode: VisionMode,
+}
+
+impl VisionConnection {
+    pub(crate) fn for_provider(provider: &Provider) -> Res<Self> {
+        let endpoint = provider.endpoint()?;
+        if provider.id.is_empty() || provider.id.len() > 128 || provider.url.len() > 4096
+            || provider.model.len() > 1024 || provider.model.contains('\0') || provider.url.contains('\\')
+            || provider.url.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+            || endpoint.query().is_some()
+        {
+            return Err("图片输入需要有效的模型连接，地址不能带查询参数。".into());
+        }
+        Ok(Self { provider_id: provider.id.clone(), endpoint: provider.url.clone(), model: provider.model.clone(),
+            mode: VisionMode::OpenAiChatPng })
+    }
+
+    pub(crate) fn matches_provider(&self, provider: &Provider) -> bool {
+        Self::for_provider(provider).as_ref() == Ok(self)
+    }
+}
+
+/// Exact runtime connection witness. It must agree again at explicit Send;
+/// a moved endpoint or changed model cannot inherit the old opt-in.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct VisionTarget {
+    provider: Provider,
+    declaration: VisionConnection,
+}
+
+impl VisionTarget {
+    pub(crate) fn provider(&self) -> &Provider { &self.provider }
+    pub(crate) fn declaration(&self) -> &VisionConnection { &self.declaration }
+    pub(crate) fn into_provider(self) -> Provider { self.provider }
+}
+
 pub(crate) fn local(u: &Url) -> bool {
     use url::Host;
     match u.host() {
@@ -131,7 +178,13 @@ pub(crate) struct TextDispatch {
     pub(crate) mode: TextDispatchMode,
     pub(crate) home: bool,
     pub(crate) super_panel: bool,
+    /// Independent Home question-plus-image opt-in; Home and SuperPanel
+    /// above continue to mean the original text-only entry scopes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) question_image: bool,
 }
+
+fn is_false(value: &bool) -> bool { !*value }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
@@ -203,6 +256,8 @@ pub struct Settings {
     pub translation_provider: String,
     pub target_language: String,
     pub providers: Vec<Provider>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) vision_connections: Vec<VisionConnection>,
     pub presets: Vec<Preset>,
     pub shortcuts: Vec<Shortcut>,
 }
@@ -222,6 +277,7 @@ impl SettingsArea {
             next.panel_grid = current.panel_grid;
             next.double_pinyin = current.double_pinyin;
             next.providers.clone_from(&current.providers);
+            next.vision_connections.clone_from(&current.vision_connections);
             next.presets.clone_from(&current.presets);
             next.shortcuts.clone_from(&current.shortcuts);
             return next;
@@ -231,6 +287,7 @@ impl SettingsArea {
             Self::Anywhere => {
                 next.providers.clone_from(&draft.providers);
                 next.presets.clone_from(&draft.presets);
+                next.vision_connections.clone_from(&draft.vision_connections);
             }
             Self::Shortcuts => next.shortcuts.clone_from(&draft.shortcuts),
             Self::Host => unreachable!(),
@@ -412,6 +469,7 @@ impl Default for Settings {
                 model: "qwen2.5:3b".into(),
                 token_env: None,
             }],
+            vision_connections: Vec::new(),
             presets: vec![
                 preset("翻译", "tr", "将文本翻译为简体中文，只输出译文。"),
                 preset("润色", "rw", "润色文本，保持原意与事实，只输出完整改写。"),
@@ -587,6 +645,62 @@ impl Settings {
             .cloned()
             .ok_or_else(|| format!("未找到模型连接「{id}」。"))
     }
+    pub(crate) fn vision_target(&self, id: &str) -> Option<VisionTarget> {
+        if self.vision_connections.len() > 64 || id.is_empty() || id.len() > 128 { return None; }
+        let mut providers = self.providers.iter().filter(|p| p.id.eq_ignore_ascii_case(id));
+        let provider = providers.next()?;
+        if providers.next().is_some() { return None; }
+        let mut claims = self.vision_connections.iter().filter(|c| c.provider_id.eq_ignore_ascii_case(id));
+        let declaration = claims.next()?;
+        if claims.next().is_some() || !declaration.matches_provider(provider) { return None; }
+        Some(VisionTarget { provider: provider.clone(), declaration: declaration.clone() })
+    }
+
+    /// The editor passes an exact user-checked declaration, never a stale
+    /// checkbox value. Changing or revoking it clears dependent image opt-ins.
+    #[cfg(any(windows, test))]
+    pub(crate) fn stage_vision_connection(&mut self, prior: &Provider, next: &Provider,
+                                          declaration: Option<VisionConnection>) -> Res<()> {
+        if declaration.as_ref().is_some_and(|mark| !mark.matches_provider(next)) {
+            return Err("连接或模型已经改变，请重新勾选图片输入。".into());
+        }
+        let is_edited_id = |id: &str| id.eq_ignore_ascii_case(&prior.id) || id.eq_ignore_ascii_case(&next.id);
+        let current: Vec<_> = self.vision_connections.iter().filter(|mark| is_edited_id(&mark.provider_id)).collect();
+        if prior == next && current.len() == usize::from(declaration.is_some())
+            && current.first().copied() == declaration.as_ref()
+        {
+            return Ok(());
+        }
+        if self.vision_connections.len() - current.len() + usize::from(declaration.is_some()) > 64 {
+            return Err("最多可为 64 个模型连接标记图片输入。".into());
+        }
+        if !current.is_empty() || declaration.is_some() || prior != next {
+            self.revoke_vision_connection(&prior.id);
+            if !prior.id.eq_ignore_ascii_case(&next.id) { self.revoke_vision_connection(&next.id); }
+        }
+        self.vision_connections.extend(declaration);
+        Ok(())
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn revoke_vision_connection(&mut self, id: &str) {
+        self.vision_connections.retain(|mark| !mark.provider_id.eq_ignore_ascii_case(id));
+        for preset in &mut self.presets {
+            if preset.provider.as_deref().is_some_and(|provider| provider.eq_ignore_ascii_case(id)) {
+                if let Some(policy) = &mut preset.text_dispatch { policy.question_image = false; }
+            }
+        }
+    }
+
+    pub(crate) fn question_image_target(&self, preset: &Preset) -> Option<VisionTarget> {
+        if preset.web_url.is_some() || !preset.text_dispatch.is_some_and(|policy| policy.question_image)
+            || !self.presets.contains(preset)
+        {
+            return None;
+        }
+        self.vision_target(preset.provider.as_deref()?)
+    }
+
     pub fn translation(&self) -> Preset {
         Preset {
             history_id: None,
@@ -603,6 +717,78 @@ impl Settings {
         }
     }
 }
+#[cfg(test)]
+#[test]
+fn vision_mark_is_explicit_exact_and_preserved_by_ordinary_settings_areas() {
+    let initial = Settings::default();
+    let id = initial.providers[0].id.as_str();
+    assert!(initial.vision_target(id).is_none());
+    assert!(!serde_json::to_string(&initial).unwrap().contains("VisionConnections"));
+    let mut staged = initial.clone();
+    staged.vision_connections.push(VisionConnection {
+        provider_id: id.into(), endpoint: initial.providers[0].url.clone(), model: initial.providers[0].model.clone(),
+        mode: VisionMode::OpenAiChatPng,
+    });
+    let parsed = Settings::parse(&serde_json::to_string(&staged).unwrap()).unwrap();
+    assert!(parsed.vision_target(id).is_some_and(|target| target.provider() == &initial.providers[0]));
+    for area in [SettingsArea::Host, SettingsArea::Shortcuts] {
+        assert_eq!(area.merge(&parsed, &initial).vision_connections, parsed.vision_connections);
+    }
+    assert!(SettingsArea::Anywhere.merge(&parsed, &initial).vision_connections.is_empty());
+    let mut changed = parsed.clone();
+    changed.providers[0].model.push_str("-changed");
+    assert!(changed.vision_target(id).is_none());
+    changed = parsed.clone();
+    changed.providers[0].url.push_str("?key=fixture");
+    changed.vision_connections[0].endpoint = changed.providers[0].url.clone();
+    assert!(changed.vision_target(id).is_none());
+    changed = parsed;
+    changed.vision_connections.push(changed.vision_connections[0].clone());
+    assert!(changed.vision_target(id).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn vision_connection_change_revokes_image_only_and_new_mark_does_not_reenable_presets() {
+    let mut settings = Settings::default();
+    let initial = settings.providers[0].clone();
+    let text_only = TextDispatch { mode: TextDispatchMode::Compose, home: false, super_panel: true, question_image: false };
+    assert!(!serde_json::to_string(&text_only).unwrap().contains("QuestionImage"));
+    let legacy: TextDispatch = serde_json::from_str(r#"{"Mode":"Compose","Home":true,"SuperPanel":false}"#).unwrap();
+    assert!(!legacy.question_image);
+
+    let exact = VisionConnection::for_provider(&initial).unwrap();
+    settings.stage_vision_connection(&initial, &initial, Some(exact.clone())).unwrap();
+    settings.presets[0].text_dispatch = Some(TextDispatch {
+        home: false, super_panel: false, question_image: true, ..text_only
+    });
+    settings.presets[1].text_dispatch = Some(text_only);
+    let uid = settings.presets[0].clone();
+    let first = settings.question_image_target(&uid).unwrap();
+    assert_eq!(first.declaration(), &exact);
+    assert!(settings.question_image_target(&settings.presets[1]).is_none());
+    let mut stale = uid.clone();
+    stale.system_prompt.push_str(" changed");
+    assert!(settings.question_image_target(&stale).is_none());
+
+    let mut remapped = initial.clone();
+    remapped.id = initial.id.to_ascii_uppercase();
+    remapped.model.push_str("-new");
+    assert!(settings.stage_vision_connection(&initial, &remapped, Some(exact)).is_err());
+    settings.stage_vision_connection(&initial, &remapped, None).unwrap();
+    settings.providers[0] = remapped.clone();
+    let policy = settings.presets[0].text_dispatch.unwrap();
+    assert!(!policy.question_image && !policy.home && !policy.super_panel && policy.mode == TextDispatchMode::Compose);
+    assert_eq!(settings.presets[1].text_dispatch, Some(text_only));
+    settings.stage_vision_connection(&remapped, &remapped, Some(VisionConnection::for_provider(&remapped).unwrap())).unwrap();
+    assert!(settings.question_image_target(&settings.presets[0]).is_none());
+    settings.presets[0].text_dispatch = Some(TextDispatch { question_image: true, ..policy });
+    assert!(settings.question_image_target(&settings.presets[0]).is_some());
+    settings.revoke_vision_connection(&remapped.id);
+    assert!(settings.vision_connections.is_empty() && !settings.presets[0].text_dispatch.unwrap().question_image);
+    assert_eq!(settings.presets[1].text_dispatch, Some(text_only));
+}
+
 // Only configured API connections apply. A web preset never lends an endpoint.
 pub(crate) fn selection_question_provider(settings: &Settings, preferred: Option<&Preset>) -> Option<Provider> {
     let resolve = |preset: &Preset| {

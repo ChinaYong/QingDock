@@ -69,6 +69,10 @@ mod quick_workbench;
 #[cfg(any(windows, test))]
 mod anywhere_question;
 #[cfg(windows)]
+mod anywhere_wic;
+#[cfg(windows)]
+mod anywhere_vision;
+#[cfg(windows)]
 mod anywhere_question_window;
 #[cfg(windows)]
 mod smoke;

@@ -1,5 +1,6 @@
 use crate::{
-    core::{self, AppearanceChange, Preset, Provider, Res, Settings, SettingsArea, Shortcut, TextDispatch, TextDispatchMode},
+    core::{self, AppearanceChange, Preset, Provider, Res, Settings, SettingsArea, Shortcut,
+        TextDispatch, TextDispatchMode, VisionConnection},
     credentials::{self, Changes},
     launcher_theme::{self, Palette, ThemeChoice},
     local_launch::{LocalLaunchEntries, LocalLaunchEntry, MAX_LOCAL_ENTRIES},
@@ -78,7 +79,8 @@ const EDIT_READ_LIMIT: usize = 25_000;
 const SHORTCUT_FIND_LIMIT: usize = 128;
 const MATCH_SAMPLE_LIMIT: usize = 512;
 const MATCH_EXTRA_HEIGHT: i32 = 168;
-const DISPATCH_EXTRA_HEIGHT: i32 = 108;
+const DISPATCH_EXTRA_HEIGHT: i32 = 136;
+const VISION_EXTRA_HEIGHT: i32 = 32;
 const CHECK_SUBCLASS: usize = 1;
 const RAIL_AT: i32 = 640;
 const EDGE: i32 = 16;
@@ -94,6 +96,10 @@ const FILE_EXTENSIONS_FIELD: usize = 9;
 const DISPATCH_MODE_FIELD: usize = 6;
 const DISPATCH_HOME_FIELD: usize = 7;
 const DISPATCH_PICK_FIELD: usize = 8;
+const DISPATCH_IMAGE_FIELD: usize = 9;
+const PROVIDER_VISION_FIELD: usize = 6;
+const PRESET_IMAGE_CHECK: u16 = 220 + DISPATCH_IMAGE_FIELD as u16;
+const PROVIDER_VISION_CHECK: u16 = 220 + PROVIDER_VISION_FIELD as u16;
 const FIELD_COUNT: usize = 10;
 const ON_SEL: u16 = 1;
 const DISPATCH_CHOICES: [(Option<TextDispatchMode>, &str); 3] = [
@@ -223,9 +229,10 @@ fn fields(m: Mode) -> &'static [Field] {
                     field("官方网页 HTTPS 地址"),
                     large("系统提示词", 103),
                     check("旧版预设：优先显示快速结果"),
-                    field("文字使用方式"),
-                    check("显示在主页"),
-                    check("显示在超级面板"),
+                    field("预设使用方式"),
+                    check("主页纯文字"),
+                    check("超级面板选中文字"),
+                    check("主页问题＋图片"),
                 ]
             }
         }
@@ -266,6 +273,7 @@ fn fields(m: Mode) -> &'static [Field] {
                     field("API 密钥"),
                     field("密钥环境变量（可选）"),
                     check("移除已保存密钥（保存后生效）"),
+                    check("此地址和模型支持图片输入（OpenAI 兼容）"),
                 ]
             }
         }
@@ -564,7 +572,10 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
     let event = match m {
         WM_COMMAND if (matches!(w as u16, CAT | PRESET_PROVIDER | PRESET_TEXT_DISPATCH | FETCH_MODELS | MODEL_CATALOG | TEMPLATE_SHORTCUT | FIND_SHORTCUT | LIVE_THEME | LIVE_LAYOUT | LIVE_DOUBLE_PINYIN)
             || (matches!(w as u16, LIST | ADD | REMOVE | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK)
-                && crate::plugin_frame::is_plugin_frame(GetAncestor(h, GA_ROOT))))
+                && crate::plugin_frame::is_plugin_frame(GetAncestor(h, GA_ROOT)))
+            || (matches!(w as u16, PROVIDER_VISION_CHECK | PRESET_IMAGE_CHECK)
+                && crate::plugin_frame::identity(GetAncestor(h, GA_ROOT))
+                    .is_some_and(|frame| frame.is_kind(crate::plugin_frame::Kind::Anywhere))))
             && (l == 0 || GetDlgItem(h, i32::from(w as u16)) != l as HWND) => return 0,
         WM_COMMAND => Event::Command(w as u16, (w >> 16) as u16),
         WM_CLOSE => Event::Close,
@@ -725,6 +736,7 @@ struct Editor {
     password: HWND,
     credentials: Changes,
     original_targets: BTreeSet<String>,
+    vision_draft: Option<(VisionConnection, Option<String>)>,
     config_dir: PathBuf,
     exe_dir: PathBuf,
     labels: [HWND; FIELD_COUNT],
@@ -1034,6 +1046,7 @@ impl Editor {
             } else {
                 BTreeSet::new()
             },
+            vision_draft: None,
             config_dir: config_dir.into(),
             exe_dir: exe_dir.into(),
             labels,
@@ -1168,7 +1181,8 @@ impl Editor {
             let match_open = match_available && self.match_open;
             let dispatch_visible = self.mode == Mode::Agents && self.index.is_some();
             let dispatch_extra = if dispatch_visible { DISPATCH_EXTRA_HEIGHT } else { 0 };
-            let extra = if match_open { MATCH_EXTRA_HEIGHT } else { dispatch_extra };
+            let vision_extra = if m == Mode::Providers && self.index.is_some() { VISION_EXTRA_HEIGHT } else { 0 };
+            let extra = if match_open { MATCH_EXTRA_HEIGHT } else { dispatch_extra + vision_extra };
             let height = px(MIN_FORM_HEIGHT + extra).max(client.bottom);
             let previous = scroll_info(self.h, SIF_POS).nPos;
             let scroll = SCROLLINFO {
@@ -1293,7 +1307,7 @@ impl Editor {
             let tag = if compact { 124 } else { 144 };
             let form_top = if short { 66 } else if compact { 76 } else { 88 };
             let action_y = if compact { h - 92 } else { h - 112 };
-            let err_y = (if compact { h - 64 } else { h - 76 }) + dispatch_extra;
+            let err_y = (if compact { h - 64 } else { h - 76 }) + dispatch_extra + vision_extra;
             let inline_script = w - left - tag >= 328;
             let rect = |hw: HWND, x: i32, y: i32, ww: i32, hh: i32| {
                 MoveWindow(hw, px(x), px(y) - offset, px(ww.max(1)), px(hh.max(1)), 1)
@@ -1520,6 +1534,8 @@ impl Editor {
         put(self.password, "");
         msg(self.password, EM_EMPTYUNDOBUFFER, 0, 0);
         self.flag(REMOVE_PASSWORD_FIELD, false);
+        self.vision_draft = None;
+        self.flag(PROVIDER_VISION_FIELD, false);
         put(self.heading, self.mode.label());
         put(self.hint, self.mode.hint());
         put(self.empty, self.mode.empty());
@@ -1641,6 +1657,9 @@ impl Editor {
                     v.model.clone(),
                 ]);
                 put(self.texts[ENV_FIELD], v.token_env.as_deref().unwrap_or_default());
+                self.vision_draft = self.general.vision_target(&v.id)
+                    .map(|target| (target.declaration().clone(), v.token_env.clone()));
+                self.flag(PROVIDER_VISION_FIELD, self.vision_draft.is_some());
                 let cue = credentials::target(&self.config_dir, v)
                     .ok()
                     .map(|target| match self.credentials.lookup(&target) {
@@ -1690,7 +1709,7 @@ impl Editor {
         let mut values = Vec::new();
         for (i, field) in fields(self.mode).iter().enumerate() {
             let value = if self.mode == Mode::Agents && self.dispatch_index == 0
-                && matches!(i, DISPATCH_HOME_FIELD | DISPATCH_PICK_FIELD)
+                && matches!(i, DISPATCH_HOME_FIELD | DISPATCH_PICK_FIELD | DISPATCH_IMAGE_FIELD)
             {
                 PluginFieldValue::Choice(0)
             } else if field.check {
@@ -1731,7 +1750,8 @@ impl Editor {
     fn pristine_plugin(&self, current: &Settings) -> bool {
         let staged_matches = match self.area {
             SettingsArea::Anywhere => self.general.presets == current.presets
-                && self.general.providers == current.providers,
+                && self.general.providers == current.providers
+                && self.general.vision_connections == current.vision_connections,
             SettingsArea::Shortcuts => self.general.shortcuts == current.shortcuts,
             SettingsArea::Host => return false,
         };
@@ -1792,6 +1812,43 @@ impl Editor {
         }
     }
 
+    fn invalidate_provider_vision_if_changed(&mut self) {
+        let draft = self.provider_draft();
+        if self.vision_draft.as_ref().is_some_and(|(mark, token_env)|
+            !mark.matches_provider(&draft) || token_env.as_deref() != draft.token_env.as_deref())
+        {
+            self.vision_draft = None;
+            self.flag(PROVIDER_VISION_FIELD, false);
+            put(self.catalog_status, "连接或模型已改变。新目标确认兼容后请重新勾选图片输入。");
+        }
+    }
+
+    fn check_provider_vision(&mut self) -> Res<()> {
+        let button = self.checks[PROVIDER_VISION_FIELD];
+        if unsafe { GetFocus() != button || IsWindowVisible(button) == 0 || IsWindowEnabled(button) == 0 } {
+            self.flag(PROVIDER_VISION_FIELD, self.vision_draft.is_some());
+            return Ok(());
+        }
+        if !self.checked(PROVIDER_VISION_FIELD) {
+            self.vision_draft = None;
+            put(self.catalog_status, "保存后停用图片输入，相关预设需重新勾选。");
+            return Ok(());
+        }
+        let draft = self.provider_draft();
+        match VisionConnection::for_provider(&draft) {
+            Ok(mark) => {
+                self.vision_draft = Some((mark, draft.token_env));
+                put(self.catalog_status, "保存后允许此地址和模型接收 PNG；请选择需要的预设。");
+                Ok(())
+            }
+            Err(error) => {
+                self.vision_draft = None;
+                self.flag(PROVIDER_VISION_FIELD, false);
+                Err(error)
+            }
+        }
+    }
+
     fn fill_dispatch_picker(&mut self, policy: Option<TextDispatch>) {
         self.dispatch_drop = None;
         let mode = policy.map(|p| p.mode);
@@ -1799,6 +1856,7 @@ impl Editor {
         msg(self.dispatch_picker, CB_SETCURSEL, self.dispatch_index, 0);
         self.flag(DISPATCH_HOME_FIELD, policy.is_some_and(|p| p.home));
         self.flag(DISPATCH_PICK_FIELD, policy.is_some_and(|p| p.super_panel));
+        self.flag(DISPATCH_IMAGE_FIELD, policy.is_some_and(|p| p.question_image));
     }
 
     fn dispatch_choice(&self) -> Option<Option<TextDispatchMode>> {
@@ -1819,19 +1877,24 @@ impl Editor {
         let provider = self.provider_choices.get(self.provider_index).and_then(Option::as_deref);
         let api = self.one(3).is_empty() && self.dispatch_provider_ready(provider);
         let enabled = self.dispatch_index != 0;
+        let available = enabled && api && provider.and_then(|id| self.general.vision_target(id)).is_some();
+        if !available { self.flag(DISPATCH_IMAGE_FIELD, false); }
         unsafe {
             // An incompatible draft remains editable so the user can explicitly
             // return it to Legacy, rather than silently losing a staged policy.
             EnableWindow(self.dispatch_picker, (api || enabled) as i32);
             EnableWindow(self.checks[DISPATCH_HOME_FIELD], enabled as i32);
             EnableWindow(self.checks[DISPATCH_PICK_FIELD], enabled as i32);
+            EnableWindow(self.checks[DISPATCH_IMAGE_FIELD], available as i32);
         }
         let help = if !api {
             "仅用于配置有效的 API 预设。网页预设请选择「保持原行为」。"
         } else if !enabled {
             "沿用原来的预设行为。另选一种方式后，可以指定显示入口。"
-        } else if !self.checked(DISPATCH_HOME_FIELD) && !self.checked(DISPATCH_PICK_FIELD) {
-            "两个入口都关闭时，这条文字预设不会显示。"
+        } else if !available {
+            "图片需先在当前模型连接里勾选支持。纯文字入口可照常选择。"
+        } else if !self.checked(DISPATCH_HOME_FIELD) && !self.checked(DISPATCH_PICK_FIELD) && !self.checked(DISPATCH_IMAGE_FIELD) {
+            "三种输入都未勾选时，这条预设不会显示。"
         } else if self.dispatch_index == 1 {
             "明确选择预设后打开草稿，点「发送」才连接模型。"
         } else {
@@ -2170,12 +2233,16 @@ impl Editor {
                         return Err("只接受不带账号密码的 HTTPS 地址。".into());
                     }
                 }
-                let mode = self.dispatch_choice().ok_or("请确认文字使用方式后再继续。")?;
+                let mode = self.dispatch_choice().ok_or("请确认预设使用方式后再继续。")?;
                 if mode.is_some() && (web.is_some() || !self.dispatch_provider_ready(provider.as_deref())) {
                     return Err("打开草稿或直接发送需要有效的 API 连接且不填写网页地址，也可选择「保持原行为」。".into());
                 }
+                let question_image = mode.is_some() && self.checked(DISPATCH_IMAGE_FIELD);
+                if question_image && provider.as_deref().and_then(|id| self.general.vision_target(id)).is_none() {
+                    return Err("请先在此预设的模型连接里明确启用图片输入。".into());
+                }
                 let text_dispatch = mode.map(|mode| TextDispatch {
-                    mode, home: self.checked(DISPATCH_HOME_FIELD), super_panel: self.checked(DISPATCH_PICK_FIELD),
+                    mode, home: self.checked(DISPATCH_HOME_FIELD), super_panel: self.checked(DISPATCH_PICK_FIELD), question_image,
                 });
                 let raw_prompt = plugin_edit_units(self.text_at(AGENT_PROMPT_FIELD))
                     .ok_or("请先完成系统提示词输入；过长的提示词不能在此编辑。")?;
@@ -2271,6 +2338,12 @@ impl Editor {
                         self.credentials.set(target, password);
                     }
                 }
+                let prior = self.general.providers[i].clone();
+                let mark = self.vision_draft.as_ref().filter(|(decl, token_env)|
+                    self.checked(PROVIDER_VISION_FIELD) && decl.matches_provider(&v)
+                        && token_env.as_deref() == v.token_env.as_deref())
+                    .map(|(decl, _)| decl.clone());
+                self.general.stage_vision_connection(&prior, &v, mark)?;
                 self.general.providers[i] = v;
             }
             _ => {}
@@ -2502,6 +2575,7 @@ impl Editor {
             }
             Mode::Providers => {
                 let provider = self.general.providers.remove(i);
+                self.general.revoke_vision_connection(&provider.id);
                 if let Ok(target) = credentials::target(&self.config_dir, &provider) {
                     self.credentials.discard(&target);
                     if self.original_targets.contains(&target) {
@@ -2683,14 +2757,21 @@ impl Editor {
                 }
             }
             Event::Command(PRESET_PROVIDER, code) if self.mode == Mode::Agents => {
+                let before = self.provider_choices.get(self.provider_index).cloned();
                 self.provider_notification(code);
+                if before.as_ref() != self.provider_choices.get(self.provider_index) {
+                    // Remapping a preset never copies the image grant to a new connection.
+                    self.flag(DISPATCH_IMAGE_FIELD, false);
+                }
                 if self.index.is_some() { self.refresh_dispatch_controls(); }
             }
             Event::Command(PRESET_TEXT_DISPATCH, code) if self.mode == Mode::Agents && self.index.is_some() => {
                 self.dispatch_notification(code);
             }
-            Event::Command(203, EDIT_CHANGED) | Event::Command(227 | 228, 0)
+            Event::Command(203, EDIT_CHANGED) | Event::Command(227 | 228 | PRESET_IMAGE_CHECK, 0)
                 if self.mode == Mode::Agents && self.index.is_some() => self.refresh_dispatch_controls(),
+            Event::Command(PROVIDER_VISION_CHECK, 0) if self.mode == Mode::Providers && self.index.is_some() =>
+                self.check_provider_vision()?,
             Event::Command(FETCH_MODELS, 0) if self.mode == Mode::Providers && self.catalog_read.is_none()
                 && unsafe { IsWindowVisible(self.fetch_models) } != 0 =>
             {
@@ -2710,9 +2791,13 @@ impl Editor {
             Event::Command(200 | 201, EDIT_CHANGED) if self.mode == Mode::Providers => {
                 self.clear_catalog();
                 self.catalog_password_target = None;
+                self.invalidate_provider_vision_if_changed();
             }
-            Event::Command(202 | 204, EDIT_CHANGED) | Event::Command(225, 0)
-                if self.mode == Mode::Providers => self.clear_catalog(),
+            Event::Command(202 | 204, EDIT_CHANGED) if self.mode == Mode::Providers => {
+                self.clear_catalog();
+                self.invalidate_provider_vision_if_changed();
+            }
+            Event::Command(225, 0) if self.mode == Mode::Providers => self.clear_catalog(),
             Event::Command(ADD, 0) => self.add_item()?,
             Event::Command(TEMPLATE_SHORTCUT, 0) => self.add_shortcut_from_template()?,
             Event::Command(FIND_SHORTCUT, 0) => self.find_next_shortcut()?,
@@ -2749,7 +2834,7 @@ impl Editor {
                                 format!("预设「{}」的模型连接「{id}」不存在，请重新选择。", a.name)
                             })?;
                             if a.text_dispatch.is_some() && provider.endpoint().is_err() {
-                                return Err(format!("预设「{}」的文字使用方式需要有效的 API 连接。", a.name));
+                                return Err(format!("预设「{}」的使用方式需要有效的 API 连接。", a.name));
                             }
                         }
                     }
@@ -3187,9 +3272,11 @@ impl Panel {
             && self.editor.plugin_fields_unchanged()
     }
 
-    pub(crate) fn anywhere_draft_unchanged(&self, providers: &[Provider], presets: &[Preset]) -> bool {
+    pub(crate) fn anywhere_draft_unchanged(&self, providers: &[Provider], presets: &[Preset],
+                                           vision_connections: &[VisionConnection]) -> bool {
         self.area() == SettingsArea::Anywhere && self.editor.general.providers == providers
-            && self.editor.general.presets == presets && self.editor.credentials.is_empty()
+            && self.editor.general.presets == presets && self.editor.general.vision_connections == vision_connections
+            && self.editor.credentials.is_empty()
             && self.editor.plugin_fields_unchanged()
     }
 
@@ -4441,6 +4528,42 @@ fn exercise_shortcut_template(parent: HWND, dpi: i32, report: impl FnOnce(std::f
         && blank_refused && moved && duplicate_refused && restored && original_exact && saved
 }
 
+fn exercise_vision_policy(parent: HWND, dpi: i32, report: &impl Fn(std::fmt::Arguments<'_>)) -> bool {
+    let initial = Settings::default();
+    let Ok(mut panel) = Panel::open_area(parent, &initial, Path::new("."), Path::new("."), SettingsArea::Anywhere) else {
+        return false;
+    };
+    panel.set_bounds(0, 0, 560 * dpi / 96, 520 * dpi / 96);
+    let provider_mode = panel.select_category_fixture(Mode::Providers) && panel.take_outcome().is_none()
+        && panel.editor.mode == Mode::Providers && panel.editor.index == Some(0);
+    let checkbox = panel.editor.checks[PROVIDER_VISION_FIELD];
+    unsafe { SetFocus(checkbox); }
+    let provider_focus = unsafe { GetFocus() == checkbox && IsWindowVisible(checkbox) != 0 };
+    msg(checkbox, BM_CLICK, 0, 0);
+    let marked = panel.take_outcome().is_none() && provider_focus
+        && panel.editor.vision_draft.is_some() && panel.editor.general.vision_connections.is_empty();
+    let preset_mode = panel.select_category_fixture(Mode::Agents) && panel.take_outcome().is_none()
+        && panel.editor.mode == Mode::Agents && panel.editor.index == Some(0);
+    let preset = panel.editor.dispatch_picker;
+    msg(preset, CB_SETCURSEL, 1, 0); // Compose, not a request
+    msg(panel.hwnd(), WM_COMMAND, PRESET_TEXT_DISPATCH as usize | (CBN_SELCHANGE as usize) << 16, preset as isize);
+    let image = panel.editor.checks[DISPATCH_IMAGE_FIELD];
+    let offered = panel.take_outcome().is_none() && panel.editor.dispatch_choice() == Some(Some(TextDispatchMode::Compose))
+        && unsafe { IsWindowVisible(image) != 0 && IsWindowEnabled(image) != 0 }
+        && !panel.editor.checked(DISPATCH_HOME_FIELD) && !panel.editor.checked(DISPATCH_PICK_FIELD);
+    unsafe { SetFocus(image); }
+    msg(image, BM_CLICK, 0, 0);
+    let image_checked = panel.take_outcome().is_none() && panel.editor.checked(DISPATCH_IMAGE_FIELD);
+    msg(panel.editor.save, BM_CLICK, 0, 0);
+    let staged = matches!(panel.take_outcome(), Some(Outcome::Save(draft))
+        if draft.settings.presets[0].text_dispatch == Some(TextDispatch {
+            mode: TextDispatchMode::Compose, home: false, super_panel: false, question_image: true,
+        }) && draft.settings.question_image_target(&draft.settings.presets[0]).is_some()
+        && draft.settings.presets[1..] == initial.presets[1..] && draft.settings.providers == initial.providers);
+    report(format_args!("preset image settings: provider={provider_mode} focus={provider_focus} marked={marked} preset={preset_mode} offered={offered} checked={image_checked} staged={staged}"));
+    provider_mode && marked && preset_mode && offered && image_checked && staged
+}
+
 pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Arguments<'_>)) -> bool {
     let Ok(mut panel) = Panel::open(parent, current, Path::new("."), Path::new(".")) else {
         return false;
@@ -4562,7 +4685,7 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
     let mode = ui.dispatch_picker;
     let legacy_dispatch = ui.dispatch_choice() == Some(None)
         && unsafe { IsWindowVisible(mode) != 0 && IsWindowEnabled(ui.checks[DISPATCH_HOME_FIELD]) == 0 }
-        && get(ui.dispatch_label) == "文字使用方式"
+        && get(ui.dispatch_label) == "预设使用方式"
         && ui.pristine_plugin(&anywhere_seed);
     msg(mode, CB_SETCURSEL, 1, 0); // Compose
     msg(ui.h, WM_COMMAND, PRESET_TEXT_DISPATCH as usize | (CBN_SELCHANGE as usize) << 16, mode as isize);
@@ -4580,8 +4703,8 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
         msg(ui.list, LB_SETCURSEL, row, 0);
         ui.event(Event::Command(LIST, ON_SEL)).is_ok() && ui.index == Some(row)
     };
-    let compose_policy = Some(TextDispatch { mode: TextDispatchMode::Compose, home: false, super_panel: true });
-    let direct_policy = Some(TextDispatch { mode: TextDispatchMode::Direct, home: true, super_panel: false });
+    let compose_policy = Some(TextDispatch { mode: TextDispatchMode::Compose, home: false, super_panel: true, question_image: false });
+    let direct_policy = Some(TextDispatch { mode: TextDispatchMode::Direct, home: true, super_panel: false, question_image: false });
     let separate_dispatch = choose_row(ui, 1)
         && ui.general.presets[0].text_dispatch == compose_policy && ui.dispatch_choice() == Some(None);
     msg(mode, CB_SETCURSEL, 2, 0); // Direct
@@ -4628,7 +4751,8 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
             || GetNextDlgTabItem(ui.h, ui.fetch_models, 0) != ui.password
             || GetNextDlgTabItem(ui.h, ui.password, 1) != ui.fetch_models
             || GetNextDlgTabItem(ui.h, ui.password, 0) != ui.texts[4]
-            || GetNextDlgTabItem(ui.h, ui.checks[5], 0) != ui.save }
+            || GetNextDlgTabItem(ui.h, ui.checks[REMOVE_PASSWORD_FIELD], 0) != ui.checks[PROVIDER_VISION_FIELD]
+            || GetNextDlgTabItem(ui.h, ui.checks[PROVIDER_VISION_FIELD], 0) != ui.save }
     {
         return false;
     }
@@ -4650,6 +4774,7 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
     let anywhere_saved = matches!(anywhere.take_outcome(), Some(Outcome::Save(_)));
     report(format_args!("preset text settings save: exact_form={form_ok} staged_save={anywhere_saved}"));
     drop(anywhere);
+    let vision_controls = exercise_vision_policy(parent, dpi, &report);
     let mut legacy = Settings::default();
     legacy.providers.clear();
     legacy.presets.truncate(1);
@@ -4773,7 +4898,7 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
         hwnd: canceled.hwnd(), message: WM_KEYDOWN, wParam: VK_ESCAPE as usize,
         ..unsafe { std::mem::zeroed() }
     };
-    dispatch_ok && form_ok && anywhere_saved && missing_kept && web_only
+    dispatch_ok && form_ok && anywhere_saved && vision_controls && missing_kept && web_only
         && saved_appearance && saved && wide_navigation && wide_form && local_saved
         && canceled.preprocess(&escape)
         && matches!(canceled.take_outcome(), Some(Outcome::Cancel))
