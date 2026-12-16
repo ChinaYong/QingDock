@@ -70,6 +70,15 @@ impl VisionSource {
         matches!(self, Self::SuperPanelPngDirect | Self::SuperPanelJpegDirect)
     }
 
+    pub(crate) fn permits_jpeg_downsample(self, preset: &Preset) -> bool {
+        preset.web_url.is_none() && preset.text_dispatch.is_some_and(|policy| policy.super_panel_jpeg_downsample
+            && match self {
+                Self::SuperPanelJpeg => policy.mode == TextDispatchMode::Compose && policy.super_panel_jpeg,
+                Self::SuperPanelJpegDirect => policy.mode == TextDispatchMode::Direct && policy.super_panel_jpeg_direct,
+                _ => false,
+            })
+    }
+
     pub(crate) fn enabled_in_preview(self) -> bool {
         match self {
             Self::SuperPanelPngDirect => core::EXPLORER_DIRECT_PNG_PREVIEW_READY,
@@ -169,7 +178,8 @@ impl Document {
     pub(crate) fn from_home_vision(
         id: DocumentId, exact_question: String, preset: Preset, target: VisionTarget, png: Arc<NormalizedPng>,
     ) -> Res<Self> {
-        if preset.web_url.is_some() || !preset.text_dispatch.is_some_and(|p| p.question_image)
+        if png.scaled_jpeg_original().is_some() || preset.web_url.is_some()
+            || !preset.text_dispatch.is_some_and(|p| p.question_image)
             || preset.provider.as_deref().is_none_or(|id| !id.eq_ignore_ascii_case(&target.provider().id))
         {
             return Err("此预设不接受主页图片。".into());
@@ -208,6 +218,7 @@ impl Document {
             VisionSource::Home => false,
         });
         if !allowed || preset.web_url.is_some() || (source.is_panel_direct() && local_basename.is_some())
+            || (png.scaled_jpeg_original().is_some() && !source.permits_jpeg_downsample(&preset))
             || preset.provider.as_deref().is_none_or(|id| !id.eq_ignore_ascii_case(&target.provider().id))
         {
             return Err("此预设不接受该超级面板图片操作。".into());
@@ -314,6 +325,18 @@ impl Document {
             && matches!(vision.source, VisionSource::Home | VisionSource::SuperPanelPng | VisionSource::SuperPanelJpeg)
             && vision.preset.text_dispatch.is_some_and(|policy| policy.mode == TextDispatchMode::Compose))
             .then_some(&vision.png)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn scaled_jpeg_original(&self) -> Option<(u32, u32)> {
+        self.vision.as_ref()?.png.scaled_jpeg_original()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn scaled_jpeg_scope(&self) -> Option<String> {
+        let (original_w, original_h) = self.scaled_jpeg_original()?;
+        let (w, h) = self.vision_size()?;
+        Some(format!("JPEG 原图（方向校正后）：{original_w}×{original_h}；发送缩小后 PNG：{w}×{h}"))
     }
 
     #[cfg(windows)]
@@ -593,7 +616,7 @@ mod tests {
         let mut next = 0;
         let profile = |mode| Preset { history_id: None, name: "文字预设".into(), keyword: "fixture-preset".into(),
             system_prompt: "合成预设提示".into(), provider: Some(provider.id.clone()), web_url: None, quick_reply: true,
-            text_dispatch: Some(core::TextDispatch { mode, home: true, super_panel: true, question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false, super_panel_png_direct: false, super_panel_jpeg: false, super_panel_jpeg_direct: false }) };
+            text_dispatch: Some(core::TextDispatch { mode, home: true, super_panel: true, question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false, super_panel_png_direct: false, super_panel_jpeg: false, super_panel_jpeg_direct: false, super_panel_jpeg_downsample: false }) };
         let direct = Document::from_text_preset(DocumentId::allocate(&mut next).unwrap(),
             BACKGROUND.into(), PresetTextSource::SuperPanel, profile(TextDispatchMode::Direct), provider.clone()).unwrap();
         let ready = direct.prepare_preset_direct().unwrap();

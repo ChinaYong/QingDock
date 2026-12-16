@@ -50,23 +50,23 @@ use windows_sys::Win32::{
 pub(crate) const FILE_TEXT_READ_WINDOW: Duration = Duration::from_millis(850);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FileReadKind { Utf8Text, Png, Jpeg }
+pub(crate) enum FileReadKind { Utf8Text, Png, Jpeg { allow_downsample: bool } }
 
 impl FileReadKind {
     pub(crate) fn window(self) -> Duration {
-        match self { Self::Utf8Text => FILE_TEXT_READ_WINDOW, Self::Png | Self::Jpeg => Duration::from_millis(2600) }
+        match self { Self::Utf8Text => FILE_TEXT_READ_WINDOW, Self::Png | Self::Jpeg { .. } => Duration::from_millis(2600) }
     }
 
     fn max_bytes(self) -> usize {
         match self { Self::Utf8Text => MAX_FILE_BYTES, Self::Png => MAX_ENCODED_PNG_INPUT,
-            Self::Jpeg => MAX_ENCODED_JPEG_INPUT }
+            Self::Jpeg { .. } => MAX_ENCODED_JPEG_INPUT }
     }
 
     fn matches_extension(self, extension: &str) -> bool {
         match self {
             Self::Utf8Text => extension.eq_ignore_ascii_case("txt") || extension.eq_ignore_ascii_case("md"),
             Self::Png => extension.eq_ignore_ascii_case("png"),
-            Self::Jpeg => extension.eq_ignore_ascii_case("jpg") || extension.eq_ignore_ascii_case("jpeg"),
+            Self::Jpeg { .. } => extension.eq_ignore_ascii_case("jpg") || extension.eq_ignore_ascii_case("jpeg"),
         }
     }
 }
@@ -222,7 +222,7 @@ pub(super) fn read_from_verified_view(
         return Err(match window.kind {
             FileReadKind::Utf8Text => "选中文件超过 48 KiB，未使用其正文。",
             FileReadKind::Png => "所选 PNG 超过 8 MiB，未使用图片。",
-            FileReadKind::Jpeg => "所选 JPEG 超过 8 MiB，未使用图片。",
+            FileReadKind::Jpeg { .. } => "所选 JPEG 超过 8 MiB，未使用图片。",
         }.into());
     }
     check()?;
@@ -330,7 +330,7 @@ fn owned_handle_reads_only_the_selected_exact_text() {
 
     let jpeg = Path::new(dos).join("exact.JpEg");
     fs::write(&jpeg, crate::anywhere_wic::JPEG_FIXTURE).unwrap();
-    let jpeg_window = ReadWindow { authorized_at: Instant::now(), cancel: &cancel, kind: FileReadKind::Jpeg };
+    let jpeg_window = ReadWindow { authorized_at: Instant::now(), cancel: &cancel, kind: FileReadKind::Jpeg { allow_downsample: false } };
     checks.set(0);
     let jpeg_bytes = read_from_verified_view(&jpeg, &jpeg_window, || true, attest).unwrap();
     assert_eq!(jpeg_bytes.as_slice(), crate::anywhere_wic::JPEG_FIXTURE);

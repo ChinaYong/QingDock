@@ -186,6 +186,8 @@ pub(crate) const EXPLORER_DIRECT_PNG_PREVIEW_READY: bool = true;
 pub(crate) const EXPLORER_JPEG_COMPOSE_PREVIEW_READY: bool = true;
 #[cfg(windows)]
 pub(crate) const EXPLORER_DIRECT_JPEG_PREVIEW_READY: bool = true;
+#[cfg(windows)]
+pub(crate) const EXPLORER_LARGE_JPEG_PREVIEW_READY: bool = false;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) enum TextDispatchMode { Direct, Compose }
@@ -220,6 +222,9 @@ pub(crate) struct TextDispatch {
     /// Separate from both JPEG Compose and PNG Direct.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) super_panel_jpeg_direct: bool,
+    /// Only with the current exact JPEG scope; existing grants do not include it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) super_panel_jpeg_downsample: bool,
 }
 
 fn is_false(value: &bool) -> bool { !*value }
@@ -731,6 +736,7 @@ impl Settings {
                     policy.super_panel_png_direct = false;
                     policy.super_panel_jpeg = false;
                     policy.super_panel_jpeg_direct = false;
+                    policy.super_panel_jpeg_downsample = false;
                 }
             }
         }
@@ -893,7 +899,7 @@ fn vision_mark_is_explicit_exact_and_preserved_by_ordinary_settings_areas() {
 fn vision_connection_change_revokes_image_only_and_new_mark_does_not_reenable_presets() {
     let mut settings = Settings::default();
     let initial = settings.providers[0].clone();
-    let text_only = TextDispatch { mode: TextDispatchMode::Compose, home: false, super_panel: true, question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false, super_panel_png_direct: false, super_panel_jpeg: false, super_panel_jpeg_direct: false };
+    let text_only = TextDispatch { mode: TextDispatchMode::Compose, home: false, super_panel: true, question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false, super_panel_png_direct: false, super_panel_jpeg: false, super_panel_jpeg_direct: false, super_panel_jpeg_downsample: false };
     assert!(!serde_json::to_string(&text_only).unwrap().contains("QuestionImage"));
     let legacy: TextDispatch = serde_json::from_str(r#"{"Mode":"Compose","Home":true,"SuperPanel":false}"#).unwrap();
     assert!(!legacy.question_image);
@@ -979,7 +985,8 @@ fn selected_jpeg_grant_is_independent_and_compose_only() {
     let png_only: TextDispatch = serde_json::from_str(
         r#"{"Mode":"Compose","Home":false,"SuperPanel":false,"SuperPanelPng":true}"#,
     ).unwrap();
-    assert!(!png_only.super_panel_jpeg && !serde_json::to_string(&png_only).unwrap().contains("SuperPanelJpeg"));
+    assert!(!png_only.super_panel_jpeg && !png_only.super_panel_jpeg_downsample
+        && !serde_json::to_string(&png_only).unwrap().contains("SuperPanelJpeg"));
     settings.stage_vision_connection(&provider, &provider, Some(VisionConnection::for_provider(&provider).unwrap())).unwrap();
     settings.presets[0].text_dispatch = Some(png_only);
     assert!(settings.super_panel_jpeg_target(&settings.presets[0]).is_none());

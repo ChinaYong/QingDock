@@ -39,7 +39,7 @@ impl ImageFile {
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Candidate {
     Text { profile: Profile, format: Format },
-    Vision { kind: ImageFile, preset: core::Preset, target: core::VisionTarget, direct: bool },
+    Vision { kind: ImageFile, preset: core::Preset, target: core::VisionTarget, direct: bool, allow_downsample: bool },
 }
 
 impl Candidate {
@@ -47,7 +47,7 @@ impl Candidate {
         match self {
             Self::Text { .. } => FileReadKind::Utf8Text,
             Self::Vision { kind: ImageFile::Png, .. } => FileReadKind::Png,
-            Self::Vision { kind: ImageFile::Jpeg, .. } => FileReadKind::Jpeg,
+            Self::Vision { kind: ImageFile::Jpeg, allow_downsample, .. } => FileReadKind::Jpeg { allow_downsample: *allow_downsample },
         }
     }
 
@@ -66,9 +66,16 @@ impl Candidate {
                 }
                 app.checked_file_body_profile(profile).map(|_| ())
             }
-            Self::Vision { kind, preset, target, direct } => {
+            Self::Vision { kind, preset, target, direct, allow_downsample } => {
+                let source = kind.source(*direct);
                 anywhere_integration::attachment_destination(target.provider())?;
-                app.checked_vision_configuration(preset, target, kind.source(*direct)).map(|_| ())
+                // checked_vision_configuration binds the complete preset in
+                // memory and on disk. It includes this separately saved grant.
+                app.checked_vision_configuration(preset, target, source)?;
+                if *allow_downsample != (core::EXPLORER_LARGE_JPEG_PREVIEW_READY && source.permits_jpeg_downsample(preset)) {
+                    return Err(STALE.into());
+                }
+                Ok(())
             }
         }
     }
@@ -142,7 +149,8 @@ impl App {
                 })?;
                 if direct { anywhere_integration::validate_direct_file_identity(preset, target.provider()).ok()?; }
                 else { anywhere_integration::attachment_destination(target.provider()).ok()?; }
-                (kind.label(direct), Candidate::Vision { kind, preset: preset.clone(), target, direct })
+                let allow_downsample = core::EXPLORER_LARGE_JPEG_PREVIEW_READY && kind.source(direct).permits_jpeg_downsample(preset);
+                (kind.label(direct), Candidate::Vision { kind, preset: preset.clone(), target, direct, allow_downsample })
             };
             let title = format!("{scope} · {} [{}]", consent_identity(&preset.name, 80),
                 consent_identity(&preset.keyword, 36));
@@ -279,10 +287,12 @@ impl App {
                 Document::from_panel_file(draft, profile.clone(), *format, local_basename, body)?,
             (Candidate::Text { profile, format }, FileAttachment::Text(body)) =>
                 Document::from_direct_panel_file(draft, profile.clone(), *format, body)?,
-            (Candidate::Vision { kind: kind @ ImageFile::Png, preset, target, direct }, FileAttachment::Png(png))
-            | (Candidate::Vision { kind: kind @ ImageFile::Jpeg, preset, target, direct }, FileAttachment::Jpeg(png)) =>
+            (Candidate::Vision { kind: kind @ ImageFile::Png, preset, target, direct, allow_downsample }, FileAttachment::Png(png))
+            | (Candidate::Vision { kind: kind @ ImageFile::Jpeg, preset, target, direct, allow_downsample }, FileAttachment::Jpeg(png)) => {
+                if png.scaled_jpeg_original().is_some() && !*allow_downsample { return Err(STALE.into()); }
                 Document::from_panel_image(draft, preset.clone(), target.clone(), local_basename,
-                    Arc::new(png), kind.source(*direct))?,
+                    Arc::new(png), kind.source(*direct))?
+            }
             _ => return Err(STALE.into()),
         };
         let direct = document.is_direct_file();

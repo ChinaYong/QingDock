@@ -908,11 +908,15 @@ impl QuestionWindow {
             if let Some(source) = doc.vision_source().filter(|source|
                 matches!(source, VisionSource::SuperPanelPng | VisionSource::SuperPanelJpeg))
             {
-                let scope = if source == VisionSource::SuperPanelJpeg {
-                    format!("本次读取的 1 张 JPEG（{width}×{height}，已转 PNG）")
-                } else { format!("本次读取的 1 张 PNG（{width}×{height}）") };
-                let notice = doc.vision_local_basename().map_or_else(|| scope.clone(), |name| format!("{scope} · {name}"));
-                set(self.hint, &notice);
+                if let Some((ow, oh)) = doc.scaled_jpeg_original() {
+                    set(self.hint, &format!("原图 {ow}×{oh} → 缩小 PNG {width}×{height}"));
+                } else {
+                    let scope = if source == VisionSource::SuperPanelJpeg {
+                        format!("本次读取的 1 张 JPEG（{width}×{height}，已转 PNG）")
+                    } else { format!("本次读取的 1 张 PNG（{width}×{height}）") };
+                    let notice = doc.vision_local_basename().map_or_else(|| scope.clone(), |name| format!("{scope} · {name}"));
+                    set(self.hint, &notice);
+                }
             } else {
                 set(self.hint, &format!("1 张 PNG（{width}×{height}）＋问题、预设指令。发送前确认模型和地址。"));
             }

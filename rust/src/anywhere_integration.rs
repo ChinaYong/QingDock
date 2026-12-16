@@ -76,7 +76,7 @@ pub(crate) fn validate_direct_file_identity(preset: &core::Preset, provider: &Pr
 }
 
 fn vision_send_notice(provider: &Provider, preset: &core::Preset, question: &str,
-                      size: (u32, u32), source: VisionSource) -> Res<String> {
+                      size: (u32, u32), source: VisionSource, scale_scope: Option<&str>) -> Res<String> {
     let (origin, model, alias) = attachment_destination(provider)?;
     let instructions = if preset.system_prompt.is_empty() { "无".into() }
         else { consent_identity(&preset.system_prompt, 160) };
@@ -85,8 +85,9 @@ fn vision_send_notice(provider: &Provider, preset: &core::Preset, question: &str
         VisionSource::SuperPanelJpeg => "由本地 JPEG 转换，不会另附文件名、路径或原始元数据。",
         _ => "",
     };
+    let scaled = scale_scope.map_or_else(String::new, |scope| format!("\n{scope}。"));
     Ok(format!(
-        "发送这个图片提问？\n\n模型：{model}\n连接：{alias}\n目标主机：{origin}\n预设：{}\n\n发送 1 张 PNG（{}×{}）、完整问题和预设指令。{file_scope}\n问题预览：{}\n预设指令预览：{}\n\n点「确定」才发送。",
+        "发送这个图片提问？\n\n模型：{model}\n连接：{alias}\n目标主机：{origin}\n预设：{}\n\n发送 1 张 PNG（{}×{}）、完整问题和预设指令。{file_scope}{scaled}\n问题预览：{}\n预设指令预览：{}\n\n点「确定」才发送。",
         consent_identity(&preset.name, 96), size.0, size.1, consent_identity(question, 220), instructions,
     ))
 }
@@ -170,7 +171,15 @@ impl App {
         Ok(())
     }
 
+    fn require_scaled_jpeg_enabled(doc: &Document) -> Res<()> {
+        if doc.scaled_jpeg_original().is_some() && !core::EXPLORER_LARGE_JPEG_PREVIEW_READY {
+            return Err("当前版本未启用大尺寸 JPEG，未发送。".into());
+        }
+        Ok(())
+    }
+
     fn require_detached_document_scope(&self, doc: &Document) -> Res<()> {
+        Self::require_scaled_jpeg_enabled(doc)?;
         if let Some(profile) = doc.file_profile() {
             self.checked_file_body_profile(profile)?;
             return Ok(());
@@ -478,7 +487,7 @@ impl App {
         let mut disk = self.checked_vision_configuration(preset, target, VisionSource::Home)?;
         if direct {
             let size = image.metadata();
-            let notice = vision_send_notice(target.provider(), preset, &question, (size.width(), size.height()), VisionSource::Home)?;
+            let notice = vision_send_notice(target.provider(), preset, &question, (size.width(), size.height()), VisionSource::Home, None)?;
             if !confirm_attachment_send(self.h, VISION_CONFIRM, &notice) { return Ok(()); }
             if !current_host(self) || unsafe { GetFocus() } != self.results.hwnd()
                 || !Self::text_preset_plain_modifiers() || self.home_vision_source(&claim).is_none()
@@ -861,9 +870,11 @@ impl App {
                     && window.raw_question().as_ref() == Ok(&raw) && !has_pending_session_event_since(0)
                     && !EVENTS.with(|events| events.borrow().iter().any(|event| matches!(event, Event::Tray(_))))
             };
+            Self::require_scaled_jpeg_enabled(doc)?;
             let prepared = doc.prepare_vision_send(stamp, &raw, &self.settings, &disk, false)?;
             let size = doc.vision_size().ok_or(changed)?;
-            let notice = vision_send_notice(target.provider(), preset, prepared.request.question(), size, source)?;
+            let scope = doc.scaled_jpeg_scope();
+            let notice = vision_send_notice(target.provider(), preset, prepared.request.question(), size, source, scope.as_deref())?;
             if !current() { return Err(changed.into()); }
             if !confirm_attachment_send(window.hwnd(), VISION_CONFIRM, &notice) { return Ok(()); }
             if !current() { return Err(changed.into()); }
@@ -884,6 +895,7 @@ impl App {
 
     pub(super) fn direct_file_disclosure(&self, doc: &Document) -> Res<String> {
         if !doc.direct_file_waiting() { return Err("文件确认不存在。".into()); }
+        Self::require_scaled_jpeg_enabled(doc)?;
         if let Some(profile) = doc.file_profile() {
             let (origin, model, alias) = attachment_destination(profile.provider())?;
             let name = exact_attachment_identity(&profile.preset().name, 80)?;
@@ -899,7 +911,8 @@ impl App {
             Some(VisionSource::SuperPanelJpegDirect) => ("从本地 JPEG 转换后的 PNG", "文件名、路径、原始元数据、剪贴板或聊天记录"),
             _ => return Err("图片确认不存在。".into()),
         };
-        Ok(format!("预设：{name}\n模型：{model}\n连接：{alias}\n目标主机：{origin}\n\n发送 1 张{image_scope}（{w}×{h}）和保存的预设指令。\n固定问题：{DIRECT_IMAGE_INSTRUCTION}\n不会另附{withheld}。"))
+        let scaled = doc.scaled_jpeg_scope().map_or_else(String::new, |scope| format!("\n{scope}。"));
+        Ok(format!("预设：{name}\n模型：{model}\n连接：{alias}\n目标主机：{origin}\n\n发送 1 张{image_scope}（{w}×{h}）和保存的预设指令。{scaled}\n固定问题：{DIRECT_IMAGE_INSTRUCTION}\n不会另附{withheld}。"))
     }
 
     fn confirm_direct_file_send(&mut self, receipt: Receipt) -> Res<()> {
@@ -908,6 +921,7 @@ impl App {
             let window = app.anywhere_question.as_ref().filter(|w|
                 w.current(receipt) && !w.direct_confirmation_lost()).ok_or(changed)?;
             let doc = window.document().filter(|doc| doc.direct_file_waiting()).ok_or(changed)?;
+            Self::require_scaled_jpeg_enabled(doc)?;
             if app.quit || app.user_job_active() || app.anywhere_paste.is_some()
                 || has_pending_session_event_since(0)
             { return Err(changed.into()); }
@@ -1574,7 +1588,7 @@ impl App {
             text_dispatch: Some(core::TextDispatch { mode: core::TextDispatchMode::Direct, home: false,
                 super_panel: false, question_image: false, super_panel_file_body: false,
                 super_panel_file_direct: !is_image, super_panel_png: false, super_panel_png_direct: png,
-                super_panel_jpeg: false, super_panel_jpeg_direct: jpeg }),
+                super_panel_jpeg: false, super_panel_jpeg_direct: jpeg, super_panel_jpeg_downsample: false }),
         };
         self.settings.providers = vec![provider.clone()];
         self.settings.presets = vec![preset.clone()];
@@ -1801,7 +1815,7 @@ impl App {
             let preset = |keyword: &str, prompt: &str, mode, home, super_panel| core::Preset {
                 name: keyword.into(), keyword: keyword.into(), system_prompt: prompt.into(), history_id: None,
                 provider: Some(provider.id.clone()), web_url: None, quick_reply: true,
-                text_dispatch: Some(core::TextDispatch { mode, home, super_panel, question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false, super_panel_png_direct: false, super_panel_jpeg: false, super_panel_jpeg_direct: false }),
+                text_dispatch: Some(core::TextDispatch { mode, home, super_panel, question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false, super_panel_png_direct: false, super_panel_jpeg: false, super_panel_jpeg_direct: false, super_panel_jpeg_downsample: false }),
             };
             self.config = profile.0.join("config.json");
             self.settings.providers = vec![provider.clone()];
@@ -1993,22 +2007,22 @@ mod image_consent_tests {
         provider.url = "http://[::1]:4567/private/synthetic?secret=not-disclosed".into();
         provider.id = "自建连接".into();
         provider.model = "vision/model-精确".into();
-        let notice = vision_send_notice(&provider, &preset, "完整问题", (12, 14), VisionSource::SuperPanelPng).unwrap();
+        let notice = vision_send_notice(&provider, &preset, "完整问题", (12, 14), VisionSource::SuperPanelPng, None).unwrap();
         assert!(notice.contains("模型：vision/model-精确\n连接：自建连接\n目标主机：http://[::1]:4567\n"));
         assert!(notice.contains("1 张 PNG（12×14）") && notice.contains("不会另附文件名或路径。"));
         assert!(!notice.contains("synthetic") && !notice.contains("secret") && !notice.contains("not-disclosed"));
 
         for invalid in ["safe\n不同的目标", "model\u{202e}", "model\u{e0001}", "model ", "model&hidden"] {
             provider.model = invalid.into();
-            assert!(vision_send_notice(&provider, &preset, "正文", (1, 1), VisionSource::Home).is_err());
+            assert!(vision_send_notice(&provider, &preset, "正文", (1, 1), VisionSource::Home, None).is_err());
         }
         provider.model = "m".repeat(97);
-        assert!(vision_send_notice(&provider, &preset, "正文", (1, 1), VisionSource::Home).is_err());
+        assert!(vision_send_notice(&provider, &preset, "正文", (1, 1), VisionSource::Home, None).is_err());
         provider.model = "model".into();
         provider.id = "a".repeat(49);
-        assert!(vision_send_notice(&provider, &preset, "正文", (1, 1), VisionSource::Home).is_err());
+        assert!(vision_send_notice(&provider, &preset, "正文", (1, 1), VisionSource::Home, None).is_err());
         provider.id = "local".into();
         provider.url = format!("https://{}.{}.example/ignored", "a".repeat(50), "b".repeat(50));
-        assert!(vision_send_notice(&provider, &preset, "正文", (1, 1), VisionSource::Home).is_err());
+        assert!(vision_send_notice(&provider, &preset, "正文", (1, 1), VisionSource::Home, None).is_err());
     }
 }

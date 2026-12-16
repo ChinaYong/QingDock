@@ -13,14 +13,16 @@ use crate::{
 };
 use std::ptr::null;
 use windows::{
+    core::Interface,
     Win32::{
         Foundation::{HGLOBAL, S_OK},
         Graphics::Imaging::{
             CLSID_WICImagingFactory, CLSID_WICJpegDecoder, CLSID_WICPngDecoder, CLSID_WICPngEncoder,
             GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
-            GUID_WICPixelFormat32bppBGRA, IWICBitmapDecoder, IWICBitmapEncoder, IWICImagingFactory,
+            GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGRA, GUID_WICPixelFormat8bppGray,
+            IWICBitmapDecoder, IWICBitmapEncoder, IWICBitmapSourceTransform, IWICImagingFactory,
             IWICPalette, IWICStream,
-            WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapPaletteTypeCustom,
+            WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapPaletteTypeCustom, WICBitmapTransformRotate0,
             WICDecodeMetadataCacheOnDemand,
         },
         System::{
@@ -58,11 +60,14 @@ pub(crate) enum MediaError {
 pub(crate) struct NormalizedPng {
     metadata: ImageMetadata,
     bytes: Vec<u8>,
+    // Local disclosure only; present solely when a JPEG was actually scaled.
+    scaled_jpeg_original: Option<(u32, u32)>,
 }
 
 impl NormalizedPng {
     pub(crate) fn metadata(&self) -> ImageMetadata { self.metadata }
     pub(crate) fn encoded(&self) -> &[u8] { &self.bytes }
+    pub(crate) fn scaled_jpeg_original(&self) -> Option<(u32, u32)> { self.scaled_jpeg_original }
     #[cfg(test)]
     pub(crate) fn into_encoded(self) -> Vec<u8> { self.bytes }
     #[cfg(test)]
@@ -103,16 +108,23 @@ pub(crate) fn normalize_png(encoded: Vec<u8>) -> Result<NormalizedPng, MediaErro
     drop(encoded); // the decoder and its borrowed stream have already gone away.
     let bytes = encode(&factory, &raster)?;
     if !bytes.starts_with(PNG_SIGNATURE) || !png_envelope_is_single(&bytes) { return Err(MediaError::Encode); }
-    Ok(NormalizedPng { metadata: raster.metadata, bytes })
+    Ok(NormalizedPng { metadata: raster.metadata, bytes, scaled_jpeg_original: None })
 }
 
 /// Only for the explicitly authorized Explorer JPEG source. Preflight the
 /// length-delimited JPEG envelope before creating any decoder; WIC still
 /// validates/decodes the whole raster. This is not a general JPEG decoder.
-pub(crate) fn normalize_jpeg(mut encoded: Vec<u8>) -> Result<NormalizedPng, MediaError> {
+pub(crate) fn normalize_jpeg(encoded: Vec<u8>) -> Result<NormalizedPng, MediaError> {
+    normalize_jpeg_for_scope(encoded, false)
+}
+
+pub(crate) fn normalize_jpeg_for_scope(mut encoded: Vec<u8>, allow_downsample: bool) -> Result<NormalizedPng, MediaError> {
     if encoded.is_empty() || encoded.len() > MAX_ENCODED_JPEG_INPUT { return Err(MediaError::InputLimit); }
     let JpegEnvelope { size, exif } = jpeg_envelope(&encoded).ok_or(MediaError::UnsupportedContainer)?;
-    if !raster_fits(size.0, size.1) { return Err(MediaError::RasterLimit); }
+    let scaled = !raster_fits(size.0, size.1);
+    if scaled && (!allow_downsample || size.0 == 0 || size.1 == 0 || size.0 > 6_000 || size.1 > 6_000
+        || u64::from(size.0) * u64::from(size.1) > 16_000_000)
+    { return Err(MediaError::RasterLimit); }
     let orientation = if let Some((segment, orientation)) = exif {
         // WIC sees no source EXIF (including thumbnails or GPS) and cannot
         // apply this transform itself. Apply it once to the decoded raster.
@@ -122,12 +134,67 @@ pub(crate) fn normalize_jpeg(mut encoded: Vec<u8>) -> Result<NormalizedPng, Medi
     let _apartment = Apartment::enter()?;
     let factory: IWICImagingFactory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
         .map_err(|_| MediaError::NativeUnavailable)?;
-    let raster = decode_frame(&factory, &encoded, Some(size))?;
+    let raster = if scaled { decode_scaled_jpeg(&factory, &encoded, size)? }
+        else { decode_frame(&factory, &encoded, Some(size))? };
     drop(encoded);
     let raster = orient_primary_raster(raster, orientation)?;
     let bytes = encode(&factory, &raster)?;
     if !bytes.starts_with(PNG_SIGNATURE) || !png_envelope_is_single(&bytes) { return Err(MediaError::Encode); }
-    Ok(NormalizedPng { metadata: raster.metadata, bytes })
+    let scaled_jpeg_original = scaled.then(|| if orientation.swaps_axes() { (size.1, size.0) } else { size });
+    Ok(NormalizedPng { metadata: raster.metadata, bytes, scaled_jpeg_original })
+}
+
+fn decode_scaled_jpeg(factory: &IWICImagingFactory, encoded: &[u8], size: (u32, u32)) -> Result<Raster, MediaError> {
+    // Exact native JPEG divisors only, no crop/upscale, no fallback to a
+    // source-sized application buffer. Codec-internal memory is not measured.
+    let wanted = [2u32, 4, 8].into_iter()
+        .map(|n| (size.0.div_ceil(n), size.1.div_ceil(n)))
+        .find(|&(w, h)| raster_fits(w, h) && w < size.0 && h < size.1)
+        .ok_or(MediaError::RasterLimit)?;
+    unsafe {
+        let stream = factory.CreateStream().map_err(|_| MediaError::NativeUnavailable)?;
+        stream.InitializeFromMemory(encoded).map_err(|_| MediaError::Decode)?;
+        let decoder: IWICBitmapDecoder = CoCreateInstance(&CLSID_WICJpegDecoder, None, CLSCTX_INPROC_SERVER)
+            .map_err(|_| MediaError::NativeUnavailable)?;
+        decoder.Initialize(&stream, WICDecodeMetadataCacheOnDemand).map_err(|_| MediaError::Decode)?;
+        if decoder.GetContainerFormat().ok() != Some(GUID_ContainerFormatJpeg)
+            || decoder.GetFrameCount().ok() != Some(1)
+        { return Err(MediaError::Decode); }
+        let frame = decoder.GetFrame(0).map_err(|_| MediaError::Decode)?;
+        let (mut w, mut h) = (0, 0);
+        frame.GetSize(&mut w, &mut h).map_err(|_| MediaError::Decode)?;
+        if (w, h) != size { return Err(MediaError::Decode); }
+        let scale: IWICBitmapSourceTransform = frame.cast().map_err(|_| MediaError::NativeUnavailable)?;
+        if !scale.DoesSupportTransform(WICBitmapTransformRotate0).map_err(|_| MediaError::Decode)?.as_bool() {
+            return Err(MediaError::Decode);
+        }
+        let (mut w, mut h) = wanted;
+        scale.GetClosestSize(&mut w, &mut h).map_err(|_| MediaError::Decode)?;
+        if (w, h) != wanted || !raster_fits(w, h) { return Err(MediaError::RasterLimit); }
+        let frame_format = frame.GetPixelFormat().map_err(|_| MediaError::Decode)?;
+        let components = if frame_format == GUID_WICPixelFormat8bppGray { 1 }
+            else if frame_format == GUID_WICPixelFormat24bppBGR { 3 }
+            else { return Err(MediaError::UnsupportedContainer); };
+        // Request the exact native format. The JPEG transform can report
+        // a different output GUID if seeded with BGRA instead.
+        let mut negotiated = frame_format;
+        scale.GetClosestPixelFormat(&mut negotiated).map_err(|_| MediaError::Decode)?;
+        if negotiated != frame_format { return Err(MediaError::Decode); }
+        let native_stride = w.checked_mul(components).ok_or(MediaError::RasterLimit)?;
+        let count = native_stride.checked_mul(h).ok_or(MediaError::RasterLimit)?;
+        let mut native = vec![0u8; count as usize];
+        scale.CopyPixels(null(), w, h, &negotiated, WICBitmapTransformRotate0, native_stride, &mut native)
+            .map_err(|_| MediaError::Decode)?;
+        let stride = w * 4;
+        let mut pixels = Vec::with_capacity((stride * h) as usize);
+        for sample in native.chunks_exact(components as usize) {
+            if components == 1 { pixels.extend_from_slice(&[sample[0]; 3]); }
+            else { pixels.extend_from_slice(sample); }
+            pixels.push(255);
+        }
+        let metadata = ImageMetadata::new(w, h, ImageFormat::Png).map_err(|_| MediaError::RasterLimit)?;
+        Ok(Raster { metadata, stride, pixels })
+    }
 }
 
 fn raster_fits(width: u32, height: u32) -> bool {
@@ -139,6 +206,10 @@ fn raster_fits(width: u32, height: u32) -> bool {
 enum Orientation { Normal, FlipX, Rotate180, FlipY, Transpose, Rotate90, Transverse, Rotate270 }
 
 impl Orientation {
+    fn swaps_axes(self) -> bool {
+        matches!(self, Self::Transpose | Self::Rotate90 | Self::Transverse | Self::Rotate270)
+    }
+
     fn from_exif(value: u16) -> Option<Self> {
         Some(match value {
             1 => Self::Normal, 2 => Self::FlipX, 3 => Self::Rotate180, 4 => Self::FlipY,
@@ -154,9 +225,7 @@ impl Orientation {
 fn orient_primary_raster(raster: Raster, orientation: Orientation) -> Result<Raster, MediaError> {
     if orientation == Orientation::Normal { return Ok(raster); }
     let (source_w, source_h) = (raster.metadata.width(), raster.metadata.height());
-    let swapped = matches!(orientation, Orientation::Transpose | Orientation::Rotate90
-        | Orientation::Transverse | Orientation::Rotate270);
-    let (width, height) = if swapped { (source_h, source_w) } else { (source_w, source_h) };
+    let (width, height) = if orientation.swaps_axes() { (source_h, source_w) } else { (source_w, source_h) };
     if !raster_fits(width, height) { return Err(MediaError::RasterLimit); }
     let metadata = ImageMetadata::new(width, height, ImageFormat::Png).map_err(|_| MediaError::RasterLimit)?;
     let stride = width * 4;
@@ -346,7 +415,7 @@ pub(crate) fn normalize_plain_dib(encoded: Vec<u8>) -> Result<NormalizedPng, Med
         .map_err(|_| MediaError::NativeUnavailable)?;
     let bytes = encode(&factory, &raster)?;
     if !bytes.starts_with(PNG_SIGNATURE) || !png_envelope_is_single(&bytes) { return Err(MediaError::Encode); }
-    Ok(NormalizedPng { metadata: raster.metadata, bytes })
+    Ok(NormalizedPng { metadata: raster.metadata, bytes, scaled_jpeg_original: None })
 }
 
 fn plain_dib_raster(bytes: &[u8]) -> Result<Raster, MediaError> {
@@ -616,143 +685,6 @@ pub(crate) const JPEG_FIXTURE: &[u8] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::{
-        core::Interface,
-        Win32::Graphics::Imaging::{
-            GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat8bppGray,
-            IWICBitmapSourceTransform, WICBitmapTransformRotate0,
-        },
-    };
-
-    #[derive(Debug, Default)]
-    struct ScaledJpegTrace {
-        stage: &'static str,
-        hresult: Option<String>,
-        source: Option<(u32, u32)>,
-        frame: Option<(u32, u32)>,
-        wanted: Option<(u32, u32)>,
-        closest: Option<(u32, u32)>,
-        frame_format: Option<windows::core::GUID>,
-        negotiated_format: Option<windows::core::GUID>,
-        stride_bytes: Option<(u32, u32)>,
-    }
-
-    impl ScaledJpegTrace {
-        fn call<T>(&mut self, stage: &'static str, result: windows::core::Result<T>,
-                   kind: MediaError) -> Result<T, MediaError> {
-            self.stage = stage;
-            result.map_err(|error| {
-                self.hresult = Some(format!("0x{:08X}", error.code().0 as u32));
-                kind
-            })
-        }
-    }
-
-    fn probe_scaled_jpeg(encoded: Vec<u8>) -> Result<((u32, u32), Raster, NormalizedPng), MediaError> {
-        probe_scaled_jpeg_traced(encoded, &mut ScaledJpegTrace::default())
-    }
-
-    // Capability proof only. No production caller can bypass the current
-    // source raster limit. Do not infer WIC-internal allocation behavior.
-    fn probe_scaled_jpeg_traced(mut encoded: Vec<u8>, trace: &mut ScaledJpegTrace)
-        -> Result<((u32, u32), Raster, NormalizedPng), MediaError>
-    {
-        trace.stage = "jpeg_input";
-        if encoded.is_empty() || encoded.len() > MAX_ENCODED_JPEG_INPUT { return Err(MediaError::InputLimit); }
-        trace.stage = "jpeg_envelope";
-        let JpegEnvelope { size, exif } = jpeg_envelope(&encoded).ok_or(MediaError::UnsupportedContainer)?;
-        trace.stage = "jpeg_source_limit";
-        trace.source = Some(size);
-        if size.0 == 0 || size.1 == 0 || size.0 > 6_000 || size.1 > 6_000
-            || u64::from(size.0) * u64::from(size.1) > 16_000_000 || raster_fits(size.0, size.1)
-        {
-            return Err(MediaError::RasterLimit);
-        }
-        // Ask only for a documented exact native divisor. No cropping, no
-        // upscale, no full-raster path if the codec recommends another size.
-        let wanted = [2u32, 4, 8].into_iter()
-            .map(|n| (size.0.div_ceil(n), size.1.div_ceil(n)))
-            .find(|&(w, h)| raster_fits(w, h) && w < size.0 && h < size.1)
-            .ok_or(MediaError::RasterLimit)?;
-        trace.wanted = Some(wanted);
-        let orientation = if let Some((segment, orientation)) = exif {
-            drop(encoded.drain(segment));
-            orientation
-        } else { Orientation::Normal };
-        trace.stage = "com_apartment";
-        let _apartment = Apartment::enter()?;
-        let factory: IWICImagingFactory = trace.call("wic_factory",
-            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }, MediaError::NativeUnavailable)?;
-        let raster = unsafe {
-            let stream = trace.call("jpeg_stream_create", factory.CreateStream(), MediaError::NativeUnavailable)?;
-            trace.call("jpeg_stream_memory", stream.InitializeFromMemory(&encoded), MediaError::Decode)?;
-            let decoder: IWICBitmapDecoder = trace.call("jpeg_decoder_create",
-                CoCreateInstance(&CLSID_WICJpegDecoder, None, CLSCTX_INPROC_SERVER), MediaError::NativeUnavailable)?;
-            trace.call("jpeg_initialize", decoder.Initialize(&stream, WICDecodeMetadataCacheOnDemand), MediaError::Decode)?;
-            if trace.call("jpeg_container", decoder.GetContainerFormat(), MediaError::Decode)? != GUID_ContainerFormatJpeg {
-                return Err(MediaError::Decode);
-            }
-            if trace.call("jpeg_frame_count", decoder.GetFrameCount(), MediaError::Decode)? != 1 { return Err(MediaError::Decode); }
-            let frame = trace.call("jpeg_frame_open", decoder.GetFrame(0), MediaError::Decode)?;
-            let (mut w, mut h) = (0, 0);
-            trace.call("jpeg_frame_size", frame.GetSize(&mut w, &mut h), MediaError::Decode)?;
-            trace.frame = Some((w, h));
-            if (w, h) != size { return Err(MediaError::Decode); }
-            let scale: IWICBitmapSourceTransform = trace.call("jpeg_transform_query", frame.cast(), MediaError::NativeUnavailable)?;
-            if !trace.call("jpeg_rotate0", scale.DoesSupportTransform(WICBitmapTransformRotate0), MediaError::Decode)?.as_bool() {
-                return Err(MediaError::Decode);
-            }
-            let (mut w, mut h) = wanted;
-            trace.call("jpeg_closest_size", scale.GetClosestSize(&mut w, &mut h), MediaError::Decode)?;
-            trace.closest = Some((w, h));
-            if (w, h) != wanted || !raster_fits(w, h) { return Err(MediaError::RasterLimit); }
-            let frame_format = trace.call("jpeg_frame_format", frame.GetPixelFormat(), MediaError::Decode)?;
-            trace.frame_format = Some(frame_format);
-            trace.stage = "jpeg_format_allowlist";
-            let components = if frame_format == GUID_WICPixelFormat8bppGray { 1 }
-                else if frame_format == GUID_WICPixelFormat24bppBGR { 3 }
-                else { return Err(MediaError::UnsupportedContainer); };
-            // Ask for the exact whitelisted native format, not transparent BGRA
-            // that a JPEG transform can independently offer. No broad conversion.
-            let mut negotiated = frame_format;
-            trace.call("jpeg_closest_format", scale.GetClosestPixelFormat(&mut negotiated), MediaError::Decode)?;
-            trace.negotiated_format = Some(negotiated);
-            if frame_format != negotiated { return Err(MediaError::Decode); }
-            trace.stage = "jpeg_stride";
-            let native_stride = w.checked_mul(components).ok_or(MediaError::RasterLimit)?;
-            let count = native_stride.checked_mul(h).ok_or(MediaError::RasterLimit)?;
-            trace.stride_bytes = Some((native_stride, count));
-            let mut native = vec![0u8; count as usize];
-            trace.call("jpeg_scaled_copy_pixels",
-                scale.CopyPixels(null(), w, h, &negotiated, WICBitmapTransformRotate0, native_stride, &mut native),
-                MediaError::Decode)?;
-            trace.stage = "jpeg_raster";
-            let stride = w * 4;
-            let mut pixels = Vec::with_capacity((stride * h) as usize);
-            for sample in native.chunks_exact(components as usize) {
-                if components == 1 { pixels.extend_from_slice(&[sample[0]; 3]); }
-                else { pixels.extend_from_slice(sample); }
-                pixels.push(255);
-            }
-            let metadata = ImageMetadata::new(w, h, ImageFormat::Png).map_err(|_| MediaError::RasterLimit)?;
-            Raster { metadata, stride, pixels }
-        };
-        drop(encoded); // all borrowing WIC decoder interfaces are already released.
-        let copied = (raster.metadata.width(), raster.metadata.height());
-        trace.stage = "jpeg_orient";
-        let raster = orient_primary_raster(raster, orientation)?;
-        trace.stage = "png_encode";
-        let bytes = encode(&factory, &raster)?;
-        trace.stage = "png_envelope";
-        if !bytes.starts_with(PNG_SIGNATURE) || !png_envelope_is_single(&bytes) { return Err(MediaError::Encode); }
-        // Read back the newly written, bounded PNG only; never call the
-        // ordinary full-frame decoder on the large JPEG.
-        let normalized = NormalizedPng { metadata: raster.metadata, bytes };
-        drop(raster);
-        trace.stage = "png_readback";
-        let checked = decode(&factory, normalized.encoded())?;
-        Ok((copied, checked, normalized))
-    }
 
     // Tiny in-memory baseline fixture: gray luma quadrants or two color bands.
     // One scan, only DC differences and EOBs; no source-sized raster.
@@ -831,9 +763,12 @@ mod tests {
         let encoded = scaled_jpeg_fixture();
         assert!(encoded.len() < 160_000);
         assert!(matches!(normalize_jpeg(encoded.clone()), Err(MediaError::RasterLimit)));
-        let (copied, raster, png) = probe_scaled_jpeg(encoded.clone()).unwrap();
-        assert_eq!(copied, (1000, 840)); // 1/2 would exceed the existing output cap.
-        assert_eq!((png.metadata().width(), png.metadata().height()), (840, 1000));
+        let png = normalize_jpeg_for_scope(encoded.clone(), true).unwrap();
+        assert_eq!(png.scaled_jpeg_original(), Some((3360, 4000)));
+        assert_eq!((png.metadata().width(), png.metadata().height()), (840, 1000)); // native /4 then EXIF
+        let _apt = Apartment::enter().unwrap();
+        let factory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.unwrap();
+        let raster = decode(&factory, png.encoded()).unwrap(); // decode the bounded new PNG only
         assert_eq!((raster.metadata.width(), raster.metadata.height(), raster.stride), (840, 1000, 3360));
         assert_eq!(raster.pixels.len(), 840 * 1000 * 4);
         // The four safe interior points check that the full source, not a
@@ -846,24 +781,48 @@ mod tests {
         let mut over_limit = encoded;
         let sof = over_limit.windows(2).position(|w| w == [0xff, 0xc0]).unwrap();
         over_limit[sof + 7..sof + 9].copy_from_slice(&5000u16.to_be_bytes()); // 16.8 MP
-        assert!(matches!(probe_scaled_jpeg(over_limit), Err(MediaError::RasterLimit)));
+        assert!(matches!(normalize_jpeg_for_scope(over_limit, true), Err(MediaError::RasterLimit)));
+
+        // Immutable local provenance cannot be reinterpreted by a legacy
+        // JPEG preset or by a preset that only opted into PNG/Home images.
+        use crate::{anywhere_question::{Document, DocumentId, VisionSource}, anywhere_vision::fixture_profile};
+        let image = std::sync::Arc::new(png);
+        let mut settings = fixture_profile("http://127.0.0.1:1/v1/chat/completions");
+        settings.presets[0].text_dispatch = serde_json::from_value(serde_json::json!({
+            "Mode": "Compose", "Home": false, "SuperPanel": false, "SuperPanelJpeg": true,
+            "SuperPanelPng": true, "QuestionImage": true,
+        })).unwrap();
+        let mut next = 0;
+        let target = settings.super_panel_jpeg_target(&settings.presets[0]).unwrap();
+        assert!(Document::from_panel_image(DocumentId::allocate(&mut next).unwrap(), settings.presets[0].clone(),
+            target.clone(), None, image.clone(), VisionSource::SuperPanelJpeg).is_err());
+        settings.presets[0].text_dispatch.as_mut().unwrap().super_panel_jpeg_downsample = true;
+        let preset = settings.presets[0].clone();
+        assert!(Document::from_home_vision(DocumentId::allocate(&mut next).unwrap(), "图".into(),
+            preset.clone(), target.clone(), image.clone()).is_err());
+        assert!(Document::from_panel_png(DocumentId::allocate(&mut next).unwrap(), preset.clone(),
+            target.clone(), None, image.clone()).is_err());
+        let doc = Document::from_panel_image(DocumentId::allocate(&mut next).unwrap(), preset,
+            target, None, image, VisionSource::SuperPanelJpeg).unwrap();
+        assert_eq!(doc.scaled_jpeg_scope().as_deref(), Some("JPEG 原图（方向校正后）：3360×4000；发送缩小后 PNG：840×1000"));
+        let mut disk = settings.clone();
+        disk.presets[0].text_dispatch.as_mut().unwrap().super_panel_jpeg_downsample = false;
+        assert!(doc.prepare_vision_send(doc.stamp(), "图", &settings, &disk, false).is_err());
     }
 
     #[test]
     fn native_large_color_jpeg_preserves_bgr_channels_at_bounded_divisor() {
         let encoded = scaled_jpeg_baseline_fixture(true);
         assert!(encoded.len() < 450_000);
-        let mut trace = ScaledJpegTrace::default();
-        let (copied, raster, png) = probe_scaled_jpeg_traced(encoded, &mut trace)
-            .unwrap_or_else(|error| panic!("owned scaled color JPEG failed: {error:?}; {trace:?}"));
-        assert_eq!(copied, (1008, 756));
-        assert_eq!(trace.frame_format, Some(GUID_WICPixelFormat24bppBGR), "{trace:?}");
-        assert_eq!(trace.negotiated_format, Some(GUID_WICPixelFormat24bppBGR), "{trace:?}");
-        assert_eq!(trace.stride_bytes, Some((1008 * 3, 1008 * 3 * 756)), "{trace:?}");
+        let png = normalize_jpeg_for_scope(encoded, true).unwrap();
+        assert_eq!(png.scaled_jpeg_original(), Some((3024, 4032)));
+        let _apt = Apartment::enter().unwrap();
+        let factory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.unwrap();
+        let raster = decode(&factory, png.encoded()).unwrap();
         assert_eq!((png.metadata().width(), png.metadata().height()), (756, 1008));
         assert_eq!((raster.metadata.width(), raster.metadata.height(), raster.stride), (756, 1008, 3024));
         // Opposite Cb/Cr bands become top/bottom with EXIF 6. Since the
-        // native probe accepts only Gray8 or BGR24, these colors also
+        // native scaled decoder accepts only Gray8 or BGR24, these colors also
         // distinguish the BGR24 path and detect red/blue swaps.
         for (y, bgr) in [(250, [43u8, 107, 201]), (750, [220, 144, 61])] {
             let at = y * raster.stride as usize + 378 * 4;
@@ -886,6 +845,9 @@ mod tests {
         let mut exif = b"Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x01\0\0\0\0\0\0\0".to_vec();
         exif.extend_from_slice(b"fixture-only-source-metadata");
         let one = normalize_jpeg(JPEG_FIXTURE.to_vec()).unwrap();
+        let allowed = normalize_jpeg_for_scope(JPEG_FIXTURE.to_vec(), true).unwrap();
+        assert!(allowed.scaled_jpeg_original().is_none()); // fitting images never silently scale.
+        assert_eq!(one.encoded(), allowed.encoded());
         let with = normalize_jpeg(metadata_jpeg(0xe1, &exif)).unwrap();
         assert_eq!((one.metadata().width(), one.metadata().height()), (3, 2));
         let thumb = draft_thumbnail(&with).unwrap();
