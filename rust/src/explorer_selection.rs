@@ -151,8 +151,14 @@ fn file_path(units: &[u16]) -> Option<PathBuf> {
 }
 
 fn active_shell_view(root: HWND, focus: ViewFocus) -> Option<(IShellBrowser, IShellView, HWND)> {
+    active_shell_view_while(root, focus, || true)
+}
+
+fn active_shell_view_while(root: HWND, focus: ViewFocus, current: impl Fn() -> bool) -> Option<(IShellBrowser, IShellView, HWND)> {
+    if !current() { return None; }
     unsafe {
         let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL).ok()?;
+        if !current() { return None; }
         let count = windows.Count().ok()?;
         if !(1..=MAX_SHELL_WINDOWS).contains(&count) {
             return None;
@@ -161,7 +167,7 @@ fn active_shell_view(root: HWND, focus: ViewFocus) -> Option<(IShellBrowser, ISh
         let mut other_visible = None;
         let mut ambiguous = false;
         for n in 0..count {
-            if view_focus(root) != Some(focus) {
+            if !current() || view_focus(root) != Some(focus) {
                 return None;
             }
             let Ok(window) = windows.Item(&index_variant(n)) else { continue };
@@ -171,6 +177,7 @@ fn active_shell_view(root: HWND, focus: ViewFocus) -> Option<(IShellBrowser, ISh
             if hwnd.is_null() || (hwnd != root && GetAncestor(hwnd, GA_ROOT) != root) {
                 continue;
             }
+            if !current() { return None; }
             let provider = window.cast::<IServiceProvider>().ok()?;
             let browser: IShellBrowser = provider.QueryService(&SID_STopLevelBrowser).ok()?;
             let view = browser.QueryActiveShellView().ok()?;
@@ -183,6 +190,7 @@ fn active_shell_view(root: HWND, focus: ViewFocus) -> Option<(IShellBrowser, ISh
                 ambiguous = true;
             }
         }
+        if !current() { return None; }
         focused.or_else(|| if ambiguous { None } else { other_visible })
     }
 }
@@ -214,11 +222,16 @@ fn confirmed_empty_after_selection_error(
 }
 
 fn selection(view: &IShellView) -> Option<ExplorerFiles> {
+    exact_or_general_selection(view, false)
+}
+
+fn exact_or_general_selection(view: &IShellView, single_file_scope: bool) -> Option<ExplorerFiles> {
     unsafe {
         let view = view.cast::<IFolderView2>().ok()?;
         // false: do not substitute the open folder when nothing is selected.
         let items = match view.GetSelection(false) {
             Ok(items) => items,
+            Err(_) if single_file_scope => return None,
             Err(error) => {
                 // Explorer can return ERROR_NOT_FOUND for an empty focused view.
                 // Confirm zero on this same view without losing the count HRESULT.
@@ -230,6 +243,7 @@ fn selection(view: &IShellView) -> Option<ExplorerFiles> {
             }
         };
         let count = items.GetCount().ok()?;
+        if single_file_scope && count != 1 { return None; }
         let mut batch_units = 0;
         let batch = shell_selection(count as usize, |n| {
             let item = items.GetItemAt(n as u32).ok()?;
@@ -286,6 +300,70 @@ pub fn capture(root: HWND, expected_focus: usize) -> ExplorerFiles {
         Some(selected)
     })();
     result.unwrap_or(ExplorerFiles::Unavailable)
+}
+
+#[path = "anywhere_file_reader.rs"]
+mod anywhere_file_reader;
+
+pub(crate) use anywhere_file_reader::FILE_TEXT_READ_WINDOW;
+
+/// The action worker supplies this from its original exact passive Explorer
+/// snapshot, never from the selected path or a generic clipboard.
+pub(crate) struct ExplorerReadSource {
+    pub(crate) root: usize,
+    pub(crate) focus: usize,
+    pub(crate) process: u32,
+    pub(crate) thread: u32,
+}
+
+pub(crate) fn read_explicit_file_text(
+    source: ExplorerReadSource, frozen: &HostInput, kinds: &[ShellItemKind],
+    authorized_at: std::time::Instant, cancel: &std::sync::atomic::AtomicBool,
+    still_current: impl Fn() -> bool,
+) -> crate::core::Res<crate::anywhere_file_text::Utf8Text> {
+    use crate::core::Res;
+    use windows::core::IUnknown;
+
+    let changed = "无法确认原资源管理器的文件选区，未使用文件正文。";
+    let budget = anywhere_file_reader::ReadWindow { authorized_at, cancel };
+    budget.check()?;
+    if !still_current() { return Err(changed.into()); }
+    let original = crate::anywhere_file_text::candidate(frozen, kinds).ok_or(changed)?;
+    let root = source.root as HWND;
+    let focus = view_focus(root).filter(|focus| focus.hwnd as usize == source.focus
+        && focus.process == source.process && focus.thread == source.thread
+        && is_file_explorer(root) && crate::native::is_standard_text_edit(focus.hwnd) == Some(false))
+        .ok_or(changed)?;
+    budget.check()?;
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok().map_err(|_| changed)?;
+    let _apartment = Apartment;
+    let candidate = active_shell_view_while(root, focus, || budget.check().is_ok() && still_current());
+    budget.check()?;
+    let (browser, view, view_hwnd) = candidate.ok_or(changed)?;
+    let view_id = view.cast::<IUnknown>().map_err(|_| changed)?;
+    let same_focus = || still_current() && view_focus(root) == Some(focus)
+        && visible_view(root, view_hwnd, focus) && owns_focus(view_hwnd, focus);
+    let same_view = || -> Res<()> {
+        budget.check()?;
+        if !same_focus() { return Err(changed.into()); }
+        let live = unsafe { browser.QueryActiveShellView() }.map_err(|_| changed)?;
+        let live_id = live.cast::<IUnknown>().map_err(|_| changed)?;
+        if live_id.as_raw() != view_id.as_raw()
+            || unsafe { live.GetWindow() }.map_err(|_| changed)? != ComHwnd(view_hwnd) || !same_focus()
+        {
+            return Err(changed.into());
+        }
+        budget.check()
+    };
+    let same_selection = || -> Res<()> {
+        same_view()?;
+        let Some(ExplorerFiles::Files { input, kinds: now }) = exact_or_general_selection(&view, true) else { return Err(changed.into()); };
+        let fresh = crate::anywhere_file_text::candidate(&input, &now).ok_or(changed)?;
+        // Raw OsStr equality, not Path comparison with normalized components.
+        if fresh.path().as_os_str() != original.path().as_os_str() { return Err(changed.into()); }
+        same_view()
+    };
+    anywhere_file_reader::read_from_verified_view(original.path(), &budget, same_focus, same_selection)
 }
 
 #[cfg(test)]

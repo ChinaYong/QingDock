@@ -2,6 +2,8 @@
 mod anywhere_integration;
 #[path = "home_vision_acquire.rs"]
 mod home_vision_acquire;
+#[path = "pick_file_question.rs"]
+mod pick_file_question;
 use crate::anywhere_question::ReplyOwner;
 use crate::anywhere_question_window::QuestionWindow;
 use crate::{
@@ -210,6 +212,7 @@ enum Event {
     PickVisibilityTick,
     QuestionPasteTick,
     HomeVisionPasteTick,
+    PickFileBodyTick,
     CopyQuestion { token: isize, sequence: u32 },
     PickLayoutRefresh,
     PickPress(usize, Option<(i32, i32)>),
@@ -830,6 +833,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         WM_TIMER if w == PICK_VISIBILITY_TIMER => Event::PickVisibilityTick,
         WM_TIMER if w == QUESTION_PASTE_TIMER => Event::QuestionPasteTick,
         WM_TIMER if w == home_vision_acquire::TIMER => Event::HomeVisionPasteTick,
+        WM_TIMER if w == pick_file_question::TIMER => Event::PickFileBodyTick,
         WM_TIMER if w == SIDE_TEST_TIMER => Event::SideTestTick,
         mouse::PANEL_PRESS => Event::PickPress(w, mouse::decode_capture_point(l)),
         mouse::CAPTURE => Event::MouseCapture(w, mouse::decode_capture_point(l)),
@@ -926,6 +930,7 @@ enum Action {
     App(PathBuf),
     Registered(Box<plugins::Match>),
     Vision(Box<home_vision_acquire::VisionCandidate>),
+    FileBody(Box<pick_file_question::Candidate>),
     PluginToggle(String),
     PluginIssues,
 }
@@ -934,6 +939,7 @@ impl Action {
         match (self, other) {
             (Self::App(a), Self::App(b)) => a == b,
             (Self::Vision(a), Self::Vision(b)) => a == b,
+            (Self::FileBody(a), Self::FileBody(b)) => a == b,
             (Self::Registered(a), Self::Registered(b)) => {
                 a.plugin == b.plugin && a.id == b.id && a.surface == b.surface
             }
@@ -955,6 +961,7 @@ impl Action {
     fn same_pick_candidate(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::App(a), Self::App(b)) => a == b,
+            (Self::FileBody(a), Self::FileBody(b)) => a == b,
             (Self::Registered(a), Self::Registered(b)) => {
                 a.id == b.id && a.surface == b.surface && a.input_kind == b.input_kind && a.input == b.input
                     && (!matches!((&a.run, &b.run),
@@ -1097,6 +1104,7 @@ enum Worker {
     QuestionPaste(Option<String>),
     HomeVisionPasted(u64, Option<crate::anywhere_wic::NormalizedPng>),
     AnywhereQuestionPaste(u64, Option<String>),
+    AnywhereFileBody(u64, Res<crate::anywhere_file_text::Utf8Text>),
     Selected(u64, Option<(i32, i32)>, Res<Option<String>>),
     SelectedObject(u64, Option<(i32, i32)>, Box<HostInput>, Vec<ShellItemKind>),
     IndexReady(u64, Vec<IndexedApp>),
@@ -1465,6 +1473,7 @@ struct App {
     launcher_object: HostInput,
     launcher_draft: Option<LauncherObjectReturn>,
     home_vision: home_vision_acquire::State,
+    pick_file_body: pick_file_question::State,
     home_clear_undo: Option<(u64, LauncherDraft)>,
     paste_busy: bool,
     object_copy_busy: bool,
@@ -2634,6 +2643,7 @@ impl App {
             launcher_object: HostInput::None,
             launcher_draft: None,
             home_vision: home_vision_acquire::State::default(),
+            pick_file_body: pick_file_question::State::default(),
             home_clear_undo: None,
             paste_busy: false,
             object_copy_busy: false,
@@ -4417,6 +4427,9 @@ impl App {
                     self.pins.adjust(&m),
                     (label, Action::Registered(Box::new(m))),
                 ));
+            }
+            if !launcher && kind == InputKind::FileList {
+                if let Some(input) = &payload { rows.extend(self.pick_file_body_rows(input)); }
             }
             if (!object && launcher && !only) || (!launcher && kind == InputKind::None) {
                 let existing = |paths: &[PathBuf], target: &PathBuf| paths.iter().position(|p| p == target);
@@ -8689,7 +8702,7 @@ impl App {
                 return self.open_app(p, false);
             }
             Action::PluginToggle(id) => return self.toggle_plugin(&id),
-            Action::PluginIssues | Action::Vision(_) => return Ok(()),
+            Action::PluginIssues | Action::Vision(_) | Action::FileBody(_) => return Ok(()),
             Action::Registered(m) => m,
         };
         if m.id == plugins::URL_INSPECT {
@@ -8999,6 +9012,9 @@ impl App {
                             if window.foreground() { window.status(&error); }
                         }
                     }
+                }
+                Worker::AnywhereFileBody(id, result) => {
+                    if let Err(error) = self.finish_pick_file_body(id, result) { self.status(&error); }
                 }
                 Worker::Selected(request, anchor, result) => {
                     if let Some((origin, passive, focus)) = self.capture_origin_for_reply(request) {
@@ -9556,6 +9572,7 @@ impl App {
             Event::PickVisibilityTick => self.check_pick_visibility(),
             Event::QuestionPasteTick => self.question_paste_tick(),
             Event::HomeVisionPasteTick => self.home_vision_paste_tick(),
+            Event::PickFileBodyTick => self.pick_file_body_tick(),
             Event::CopyQuestion { token, sequence } => self.copy_question_context(token, sequence)?,
             Event::PickLayoutRefresh if self.view == View::Pick => self.refresh_pick(),
             Event::PickLayoutRefresh => {}
@@ -10296,6 +10313,7 @@ impl App {
     }
 
     fn invalidate_pick_click(&mut self) {
+        self.revoke_pick_file_body();
         self.pick_generation = self.pick_generation.wrapping_add(1);
         self.pick_click.cancel();
         self.pick_context_click.cancel();
@@ -10616,8 +10634,11 @@ impl App {
                 } else {
                     let already_selected = self.selected_row() == row.index as isize;
                     self.select_row(row.index);
-                    let result = match self.activate_text_preset(Surface::Selection, true, already_selected) {
-                        Ok(false) => self.activate(), other => other.map(|_| ()),
+                    let result = match self.start_pick_file_body(row) {
+                        Ok(false) => match self.activate_text_preset(Surface::Selection, true, already_selected) {
+                            Ok(false) => self.activate(), other => other.map(|_| ()),
+                        },
+                        outcome => outcome.map(|_| ()),
                     };
                     if let Err(error) = result { self.status(&error); }
                 }

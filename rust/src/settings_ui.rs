@@ -80,6 +80,9 @@ const SHORTCUT_FIND_LIMIT: usize = 128;
 const MATCH_SAMPLE_LIMIT: usize = 512;
 const MATCH_EXTRA_HEIGHT: i32 = 168;
 const DISPATCH_EXTRA_HEIGHT: i32 = 136;
+const FILE_BODY_EXTRA_HEIGHT: i32 = 28;
+// Turn on only when the production Super Panel native read + send are shipped.
+const SUPER_PANEL_FILE_BODY_ROUTE_READY: bool = false;
 const VISION_EXTRA_HEIGHT: i32 = 32;
 const CHECK_SUBCLASS: usize = 1;
 const RAIL_AT: i32 = 640;
@@ -100,7 +103,9 @@ const DISPATCH_IMAGE_FIELD: usize = 9;
 const PROVIDER_VISION_FIELD: usize = 6;
 const PRESET_IMAGE_CHECK: u16 = 220 + DISPATCH_IMAGE_FIELD as u16;
 const PROVIDER_VISION_CHECK: u16 = 220 + PROVIDER_VISION_FIELD as u16;
-const FIELD_COUNT: usize = 10;
+const DISPATCH_FILE_BODY_FIELD: usize = 10;
+const PRESET_FILE_BODY_CHECK: u16 = 220 + DISPATCH_FILE_BODY_FIELD as u16;
+const FIELD_COUNT: usize = 11;
 const ON_SEL: u16 = 1;
 const DISPATCH_CHOICES: [(Option<TextDispatchMode>, &str); 3] = [
     (None, "保持原行为"),
@@ -233,6 +238,7 @@ fn fields(m: Mode) -> &'static [Field] {
                     check("主页纯文字"),
                     check("超级面板选中文字"),
                     check("主页问题＋图片"),
+                    check("超级面板文件正文（.txt / .md）"),
                 ]
             }
         }
@@ -573,7 +579,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
         WM_COMMAND if (matches!(w as u16, CAT | PRESET_PROVIDER | PRESET_TEXT_DISPATCH | FETCH_MODELS | MODEL_CATALOG | TEMPLATE_SHORTCUT | FIND_SHORTCUT | LIVE_THEME | LIVE_LAYOUT | LIVE_DOUBLE_PINYIN)
             || (matches!(w as u16, LIST | ADD | REMOVE | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK)
                 && crate::plugin_frame::is_plugin_frame(GetAncestor(h, GA_ROOT)))
-            || (matches!(w as u16, PROVIDER_VISION_CHECK | PRESET_IMAGE_CHECK)
+            || (matches!(w as u16, PROVIDER_VISION_CHECK | PRESET_IMAGE_CHECK | PRESET_FILE_BODY_CHECK)
                 && crate::plugin_frame::identity(GetAncestor(h, GA_ROOT))
                     .is_some_and(|frame| frame.is_kind(crate::plugin_frame::Kind::Anywhere))))
             && (l == 0 || GetDlgItem(h, i32::from(w as u16)) != l as HWND) => return 0,
@@ -753,6 +759,7 @@ struct Editor {
     dispatch_label: HWND,
     dispatch_help: HWND,
     dispatch_index: usize,
+    offer_file_body: bool,
     dispatch_drop: Option<bool>,
     fetch_models: HWND,
     model_catalog: HWND,
@@ -1063,6 +1070,7 @@ impl Editor {
             dispatch_label,
             dispatch_help,
             dispatch_index: 0,
+            offer_file_body: SUPER_PANEL_FILE_BODY_ROUTE_READY,
             dispatch_drop: None,
             fetch_models,
             model_catalog,
@@ -1180,7 +1188,9 @@ impl Editor {
             let match_available = self.mode == Mode::Commands && self.index.is_some();
             let match_open = match_available && self.match_open;
             let dispatch_visible = self.mode == Mode::Agents && self.index.is_some();
-            let dispatch_extra = if dispatch_visible { DISPATCH_EXTRA_HEIGHT } else { 0 };
+            let dispatch_extra = if dispatch_visible {
+                DISPATCH_EXTRA_HEIGHT + if self.offer_file_body { FILE_BODY_EXTRA_HEIGHT } else { 0 }
+            } else { 0 };
             let vision_extra = if self.mode == Mode::Providers && self.index.is_some() { VISION_EXTRA_HEIGHT } else { 0 };
             let extra = if match_open { MATCH_EXTRA_HEIGHT } else { dispatch_extra + vision_extra };
             let height = px(MIN_FORM_HEIGHT + extra).max(client.bottom);
@@ -1405,7 +1415,8 @@ impl Editor {
                 let is_dispatch = m == Mode::Agents && i == DISPATCH_MODE_FIELD;
                 let f = fields(m)
                     .get(i)
-                    .filter(|_| !m.has_items() || self.index.is_some());
+                    .filter(|_| !m.has_items() || self.index.is_some())
+                    .filter(|_| m != Mode::Agents || i != DISPATCH_FILE_BODY_FIELD || self.offer_file_body);
                 let paragraph = self.paragraph(i);
                 let active_label = if m == Mode::Appearance && i < self.appearance_labels.len() {
                     self.appearance_labels[i]
@@ -1708,8 +1719,9 @@ impl Editor {
         }
         let mut values = Vec::new();
         for (i, field) in fields(self.mode).iter().enumerate() {
+            if self.mode == Mode::Agents && i == DISPATCH_FILE_BODY_FIELD && !self.offer_file_body { continue; }
             let value = if self.mode == Mode::Agents && self.dispatch_index == 0
-                && matches!(i, DISPATCH_HOME_FIELD | DISPATCH_PICK_FIELD | DISPATCH_IMAGE_FIELD)
+                && matches!(i, DISPATCH_HOME_FIELD | DISPATCH_PICK_FIELD | DISPATCH_IMAGE_FIELD | DISPATCH_FILE_BODY_FIELD)
             {
                 PluginFieldValue::Choice(0)
             } else if field.check {
@@ -1857,6 +1869,7 @@ impl Editor {
         self.flag(DISPATCH_HOME_FIELD, policy.is_some_and(|p| p.home));
         self.flag(DISPATCH_PICK_FIELD, policy.is_some_and(|p| p.super_panel));
         self.flag(DISPATCH_IMAGE_FIELD, policy.is_some_and(|p| p.question_image));
+        self.flag(DISPATCH_FILE_BODY_FIELD, policy.is_some_and(|p| p.super_panel_file_body));
     }
 
     fn dispatch_choice(&self) -> Option<Option<TextDispatchMode>> {
@@ -1873,12 +1886,20 @@ impl Editor {
         provider.and_then(|id| self.general.provider(id).ok()).is_some_and(|p| p.endpoint().is_ok())
     }
 
+    fn file_dispatch_provider_ready(&self, provider: Option<&str>) -> bool {
+        provider.and_then(|id| self.general.provider(id).ok()).is_some_and(|p| p.accepts_file_body_dispatch())
+    }
+
     fn refresh_dispatch_controls(&self) {
         let provider = self.provider_choices.get(self.provider_index).and_then(Option::as_deref);
         let api = self.one(3).is_empty() && self.dispatch_provider_ready(provider);
         let enabled = self.dispatch_index != 0;
         let available = enabled && api && provider.and_then(|id| self.general.vision_target(id)).is_some();
         if !available { self.flag(DISPATCH_IMAGE_FIELD, false); }
+        let file_available = self.offer_file_body && self.dispatch_index == 1 && api
+            && self.file_dispatch_provider_ready(provider);
+        // A dormant control must not silently alter a staged/imported setting.
+        if self.offer_file_body && !file_available { self.flag(DISPATCH_FILE_BODY_FIELD, false); }
         unsafe {
             // An incompatible draft remains editable so the user can explicitly
             // return it to Legacy, rather than silently losing a staged policy.
@@ -1886,15 +1907,20 @@ impl Editor {
             EnableWindow(self.checks[DISPATCH_HOME_FIELD], enabled as i32);
             EnableWindow(self.checks[DISPATCH_PICK_FIELD], enabled as i32);
             EnableWindow(self.checks[DISPATCH_IMAGE_FIELD], available as i32);
+            EnableWindow(self.checks[DISPATCH_FILE_BODY_FIELD], file_available as i32);
         }
         let help = if !api {
             "仅用于配置有效的 API 预设。网页预设请选择「保持原行为」。"
         } else if !enabled {
             "沿用原来的预设行为。另选一种方式后，可以指定显示入口。"
+        } else if file_available && self.checked(DISPATCH_FILE_BODY_FIELD) {
+            "只处理一个本地 UTF-8 .txt / .md（48 KiB 内）。先开草稿，再确认发送。"
+        } else if self.offer_file_body && self.dispatch_index == 2 {
+            "文件正文暂只支持「打开草稿」，不直接发送。"
         } else if !available {
-            "图片需先在当前模型连接里勾选支持。纯文字入口可照常选择。"
+            "图片需先在当前模型连接里勾选支持。无需图片也能设置其他输入。"
         } else if !self.checked(DISPATCH_HOME_FIELD) && !self.checked(DISPATCH_PICK_FIELD) && !self.checked(DISPATCH_IMAGE_FIELD) {
-            "三种输入都未勾选时，这条预设不会显示。"
+            "未勾选可用输入时，这条预设不会显示。"
         } else if self.dispatch_index == 1 {
             "明确选择预设后打开草稿，点「发送」才连接模型。"
         } else {
@@ -2241,8 +2267,19 @@ impl Editor {
                 if question_image && provider.as_deref().and_then(|id| self.general.vision_target(id)).is_none() {
                     return Err("请先在此预设的模型连接里明确启用图片输入。".into());
                 }
+                let previous = &self.general.presets[i];
+                let super_panel_file_body = if self.offer_file_body {
+                    mode == Some(TextDispatchMode::Compose) && self.checked(DISPATCH_FILE_BODY_FIELD)
+                } else {
+                    previous.provider == provider && previous.text_dispatch
+                        .is_some_and(|prior| Some(prior.mode) == mode && prior.super_panel_file_body)
+                };
+                if self.offer_file_body && super_panel_file_body && !self.file_dispatch_provider_ready(provider.as_deref()) {
+                    return Err("文件正文需要明确的 API 连接，地址不能带查询参数。".into());
+                }
                 let text_dispatch = mode.map(|mode| TextDispatch {
-                    mode, home: self.checked(DISPATCH_HOME_FIELD), super_panel: self.checked(DISPATCH_PICK_FIELD), question_image,
+                    mode, home: self.checked(DISPATCH_HOME_FIELD), super_panel: self.checked(DISPATCH_PICK_FIELD),
+                    question_image, super_panel_file_body,
                 });
                 let raw_prompt = plugin_edit_units(self.text_at(AGENT_PROMPT_FIELD))
                     .ok_or("请先完成系统提示词输入；过长的提示词不能在此编辑。")?;
@@ -2344,6 +2381,10 @@ impl Editor {
                         && token_env.as_deref() == v.token_env.as_deref())
                     .map(|(decl, _)| decl.clone());
                 self.general.stage_vision_connection(&prior, &v, mark)?;
+                if prior != v {
+                    self.general.revoke_file_body_presets(&prior.id);
+                    if !prior.id.eq_ignore_ascii_case(&v.id) { self.general.revoke_file_body_presets(&v.id); }
+                }
                 self.general.providers[i] = v;
             }
             _ => {}
@@ -2576,6 +2617,7 @@ impl Editor {
             Mode::Providers => {
                 let provider = self.general.providers.remove(i);
                 self.general.revoke_vision_connection(&provider.id);
+                self.general.revoke_file_body_presets(&provider.id);
                 if let Ok(target) = credentials::target(&self.config_dir, &provider) {
                     self.credentials.discard(&target);
                     if self.original_targets.contains(&target) {
@@ -2760,15 +2802,16 @@ impl Editor {
                 let before = self.provider_choices.get(self.provider_index).cloned();
                 self.provider_notification(code);
                 if before.as_ref() != self.provider_choices.get(self.provider_index) {
-                    // Remapping a preset never copies the image grant to a new connection.
+                    // Remapping doesn't copy opted-in attachments to a new connection.
                     self.flag(DISPATCH_IMAGE_FIELD, false);
+                    self.flag(DISPATCH_FILE_BODY_FIELD, false);
                 }
                 if self.index.is_some() { self.refresh_dispatch_controls(); }
             }
             Event::Command(PRESET_TEXT_DISPATCH, code) if self.mode == Mode::Agents && self.index.is_some() => {
                 self.dispatch_notification(code);
             }
-            Event::Command(203, EDIT_CHANGED) | Event::Command(227 | 228 | PRESET_IMAGE_CHECK, 0)
+            Event::Command(203, EDIT_CHANGED) | Event::Command(227 | 228 | PRESET_IMAGE_CHECK | PRESET_FILE_BODY_CHECK, 0)
                 if self.mode == Mode::Agents && self.index.is_some() => self.refresh_dispatch_controls(),
             Event::Command(PROVIDER_VISION_CHECK, 0) if self.mode == Mode::Providers && self.index.is_some() =>
                 self.check_provider_vision()?,
@@ -4558,10 +4601,52 @@ fn exercise_vision_policy(parent: HWND, dpi: i32, report: &impl Fn(std::fmt::Arg
     let staged = matches!(panel.take_outcome(), Some(Outcome::Save(draft))
         if draft.settings.presets[0].text_dispatch == Some(TextDispatch {
             mode: TextDispatchMode::Compose, home: false, super_panel: false, question_image: true,
+            super_panel_file_body: false,
         }) && draft.settings.question_image_target(&draft.settings.presets[0]).is_some()
         && draft.settings.presets[1..] == initial.presets[1..] && draft.settings.providers == initial.providers);
     report(format_args!("preset image settings: provider={provider_mode} focus={provider_focus} marked={marked} preset={preset_mode} offered={offered} checked={image_checked} staged={staged}"));
     provider_mode && marked && preset_mode && offered && image_checked && staged
+}
+
+fn exercise_file_body_policy(parent: HWND, dpi: i32, report: &impl Fn(std::fmt::Arguments<'_>)) -> bool {
+    let initial = Settings::default();
+    let Ok(mut panel) = Panel::open_area(parent, &initial, Path::new("."), Path::new("."), SettingsArea::Anywhere) else {
+        return false;
+    };
+    let file = panel.editor.checks[DISPATCH_FILE_BODY_FIELD];
+    panel.editor.offer_file_body = false;
+    panel.set_bounds(0, 0, 560 * dpi / 96, 540 * dpi / 96);
+    let dormant = unsafe { IsWindowVisible(file) == 0 };
+    // Owned fixture only: real users do not see the control until the complete
+    // native file selection/send route is ready. No file or network is used here.
+    panel.editor.offer_file_body = true;
+    panel.editor.layout();
+    let choice = panel.editor.dispatch_picker;
+    let choose = |panel: &mut Panel, row, mode| {
+        msg(choice, CB_SETCURSEL, row, 0);
+        msg(panel.hwnd(), WM_COMMAND, PRESET_TEXT_DISPATCH as usize | (CBN_SELCHANGE as usize) << 16, choice as isize);
+        panel.take_outcome().is_none() && panel.editor.dispatch_choice() == Some(Some(mode))
+    };
+    let offered = choose(&mut panel, 1, TextDispatchMode::Compose)
+        && unsafe { IsWindowVisible(file) != 0 && IsWindowEnabled(file) != 0 };
+    unsafe { SetFocus(file); }
+    msg(file, BM_CLICK, 0, 0);
+    let checked = panel.take_outcome().is_none() && panel.editor.checked(DISPATCH_FILE_BODY_FIELD)
+        && panel.editor.general.presets[0].text_dispatch.is_none();
+    let direct_disabled = choose(&mut panel, 2, TextDispatchMode::Direct)
+        && unsafe { IsWindowEnabled(file) == 0 } && !panel.editor.checked(DISPATCH_FILE_BODY_FIELD);
+    let recheck = choose(&mut panel, 1, TextDispatchMode::Compose) && !panel.editor.checked(DISPATCH_FILE_BODY_FIELD);
+    unsafe { SetFocus(file); }
+    msg(file, BM_CLICK, 0, 0);
+    msg(panel.editor.save, BM_CLICK, 0, 0);
+    let staged = matches!(panel.take_outcome(), Some(Outcome::Save(draft))
+        if draft.settings.presets[0].text_dispatch == Some(TextDispatch {
+            mode: TextDispatchMode::Compose, home: false, super_panel: false, question_image: false,
+            super_panel_file_body: true,
+        }) && draft.settings.super_panel_file_body_provider(&draft.settings.presets[0]).is_some()
+        && draft.settings.presets[1..] == initial.presets[1..] && draft.settings.providers == initial.providers);
+    report(format_args!("preset file settings: dormant={dormant} compose={offered} checked={checked} direct_disabled={direct_disabled} requires_recheck={recheck} staged={staged}"));
+    dormant && offered && checked && direct_disabled && recheck && staged
 }
 
 pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Arguments<'_>)) -> bool {
@@ -4703,8 +4788,10 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
         msg(ui.list, LB_SETCURSEL, row, 0);
         ui.event(Event::Command(LIST, ON_SEL)).is_ok() && ui.index == Some(row)
     };
-    let compose_policy = Some(TextDispatch { mode: TextDispatchMode::Compose, home: false, super_panel: true, question_image: false });
-    let direct_policy = Some(TextDispatch { mode: TextDispatchMode::Direct, home: true, super_panel: false, question_image: false });
+    let compose_policy = Some(TextDispatch { mode: TextDispatchMode::Compose, home: false, super_panel: true,
+        question_image: false, super_panel_file_body: false });
+    let direct_policy = Some(TextDispatch { mode: TextDispatchMode::Direct, home: true, super_panel: false,
+        question_image: false, super_panel_file_body: false });
     let separate_dispatch = choose_row(ui, 1)
         && ui.general.presets[0].text_dispatch == compose_policy && ui.dispatch_choice() == Some(None);
     msg(mode, CB_SETCURSEL, 2, 0); // Direct
@@ -4775,6 +4862,7 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
     report(format_args!("preset text settings save: exact_form={form_ok} staged_save={anywhere_saved}"));
     drop(anywhere);
     let vision_controls = exercise_vision_policy(parent, dpi, &report);
+    let file_body_controls = exercise_file_body_policy(parent, dpi, &report);
     let mut legacy = Settings::default();
     legacy.providers.clear();
     legacy.presets.truncate(1);
@@ -4898,7 +4986,7 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
         hwnd: canceled.hwnd(), message: WM_KEYDOWN, wParam: VK_ESCAPE as usize,
         ..unsafe { std::mem::zeroed() }
     };
-    dispatch_ok && form_ok && anywhere_saved && vision_controls && missing_kept && web_only
+    dispatch_ok && form_ok && anywhere_saved && vision_controls && file_body_controls && missing_kept && web_only
         && saved_appearance && saved && wide_navigation && wide_form && local_saved
         && canceled.preprocess(&escape)
         && matches!(canceled.take_outcome(), Some(Outcome::Cancel))

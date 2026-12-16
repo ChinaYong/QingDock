@@ -40,6 +40,14 @@ impl Provider {
         Ok(u)
     }
 
+    /// Shared minimum configuration gate for the native file-body toggle.
+    /// One invocation still needs the real source, read, and Send witnesses.
+    pub(crate) fn accepts_file_body_dispatch(&self) -> bool {
+        self.url.len() <= 4096 && !self.url.contains('\\')
+            && !self.url.chars().any(|c| c.is_control() || c.is_whitespace())
+            && self.endpoint().is_ok_and(|url| url.query().is_none())
+    }
+
     pub fn is_local(&self) -> bool {
         self.endpoint().is_ok_and(|u| local(&u))
     }
@@ -182,6 +190,10 @@ pub(crate) struct TextDispatch {
     /// above continue to mean the original text-only entry scopes.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) question_image: bool,
+    /// A separate opt-in for reading one selected UTF-8 .txt/.md body.
+    /// None of the text or image scopes imply this permission.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) super_panel_file_body: bool,
 }
 
 fn is_false(value: &bool) -> bool { !*value }
@@ -692,6 +704,29 @@ impl Settings {
         }
     }
 
+    /// Resolve parameters only; this is neither native file proof nor consent.
+    pub(crate) fn super_panel_file_body_provider(&self, preset: &Preset) -> Option<Provider> {
+        let policy = preset.text_dispatch?;
+        if !policy.super_panel_file_body || preset.web_url.is_some() || !self.presets.contains(preset)
+            || policy.mode != TextDispatchMode::Compose
+        {
+            return None;
+        }
+        let id = preset.provider.as_deref()?;
+        let mut providers = self.providers.iter().filter(|candidate| candidate.id.eq_ignore_ascii_case(id));
+        let provider = providers.next()?;
+        (providers.next().is_none() && provider.accepts_file_body_dispatch()).then(|| provider.clone())
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn revoke_file_body_presets(&mut self, provider_id: &str) {
+        for preset in &mut self.presets {
+            if preset.provider.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(provider_id)) {
+                if let Some(policy) = &mut preset.text_dispatch { policy.super_panel_file_body = false; }
+            }
+        }
+    }
+
     pub(crate) fn question_image_target(&self, preset: &Preset) -> Option<VisionTarget> {
         if preset.web_url.is_some() || !preset.text_dispatch.is_some_and(|policy| policy.question_image)
             || !self.presets.contains(preset)
@@ -752,7 +787,7 @@ fn vision_mark_is_explicit_exact_and_preserved_by_ordinary_settings_areas() {
 fn vision_connection_change_revokes_image_only_and_new_mark_does_not_reenable_presets() {
     let mut settings = Settings::default();
     let initial = settings.providers[0].clone();
-    let text_only = TextDispatch { mode: TextDispatchMode::Compose, home: false, super_panel: true, question_image: false };
+    let text_only = TextDispatch { mode: TextDispatchMode::Compose, home: false, super_panel: true, question_image: false, super_panel_file_body: false };
     assert!(!serde_json::to_string(&text_only).unwrap().contains("QuestionImage"));
     let legacy: TextDispatch = serde_json::from_str(r#"{"Mode":"Compose","Home":true,"SuperPanel":false}"#).unwrap();
     assert!(!legacy.question_image);
@@ -787,6 +822,38 @@ fn vision_connection_change_revokes_image_only_and_new_mark_does_not_reenable_pr
     settings.revoke_vision_connection(&remapped.id);
     assert!(settings.vision_connections.is_empty() && !settings.presets[0].text_dispatch.unwrap().question_image);
     assert_eq!(settings.presets[1].text_dispatch, Some(text_only));
+}
+
+#[cfg(test)]
+#[test]
+fn file_body_opt_in_roundtrips_and_is_independent_of_existing_platform_inputs() {
+    let mut s = Settings::default();
+    let mut old: TextDispatch = serde_json::from_str(r#"{"Mode":"Compose","Home":false,"SuperPanel":false}"#).unwrap();
+    assert!(!old.super_panel_file_body);
+    assert!(!serde_json::to_string(&old).unwrap().contains("SuperPanelFileBody"));
+    old.super_panel_file_body = true;
+    s.presets[0].text_dispatch = Some(old);
+    let reloaded = Settings::parse(&serde_json::to_string(&s).unwrap()).unwrap();
+    let file_only = reloaded.presets[0].text_dispatch.unwrap();
+    assert!(file_only.super_panel_file_body && !file_only.home && !file_only.super_panel && !file_only.question_image);
+    assert_eq!(reloaded.super_panel_file_body_provider(&s.presets[0]).as_ref(), Some(&s.providers[0]));
+    let mut direct = reloaded.clone();
+    direct.presets[0].text_dispatch = Some(TextDispatch { mode: TextDispatchMode::Direct, ..file_only });
+    assert!(direct.super_panel_file_body_provider(&direct.presets[0]).is_none());
+    let mut stale = s.presets[0].clone();
+    stale.keyword.push_str("-edited");
+    assert!(s.super_panel_file_body_provider(&stale).is_none());
+    let mut ambiguous = reloaded.clone();
+    ambiguous.providers.push(s.providers[0].clone());
+    assert!(ambiguous.super_panel_file_body_provider(&s.presets[0]).is_none());
+    let mut web = s.clone();
+    web.presets[0].web_url = Some("https://example.invalid/".into());
+    assert!(web.super_panel_file_body_provider(&web.presets[0]).is_none());
+    s.presets[0].text_dispatch = Some(TextDispatch { question_image: true, home: true, super_panel: true, ..file_only });
+    s.revoke_file_body_presets("LOCAL");
+    let still = s.presets[0].text_dispatch.unwrap();
+    assert!(!still.super_panel_file_body && still.question_image && still.home && still.super_panel);
+    assert!(s.super_panel_file_body_provider(&s.presets[0]).is_none());
 }
 
 // Only configured API connections apply. A web preset never lends an endpoint.

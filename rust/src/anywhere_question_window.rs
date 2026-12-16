@@ -113,7 +113,7 @@ struct UiSlot {
     ime: ImeUiState,
     output_revision: u64,
     press: Option<(Press, Receipt)>,
-    vision_enter: Option<Receipt>,
+    attachment_enter: Option<Receipt>,
     release: Option<Receipt>,
     queued: Option<Receipt>,
 }
@@ -202,18 +202,18 @@ unsafe extern "system" fn edit_events(
         WM_IME_STARTCOMPOSITION => { with_slot(owner, |s| {
             s.ime.on_start_composition();
             s.revision = s.revision.wrapping_add(1);
-            s.vision_enter = None;
+            s.attachment_enter = None;
         }); }
         WM_IME_ENDCOMPOSITION => { with_slot(owner, |s| s.ime.on_end_composition()); }
         WM_IME_NOTIFY if w == 0x0005 => { with_slot(owner, |s| {
             s.ime.on_open_candidate(l as u32);
-            s.vision_enter = None;
+            s.attachment_enter = None;
         }); }
         WM_IME_NOTIFY if w == 0x0004 => { with_slot(owner, |s| s.ime.on_close_candidate(l as u32)); }
         WM_KILLFOCUS | WM_IME_SETCONTEXT if msg == WM_KILLFOCUS || w == 0 => {
             with_slot(owner, |s| {
                 s.ime.reset();
-                if s.vision_enter.is_some_and(|r| r.focus == hwnd) { s.vision_enter = None; }
+                if s.attachment_enter.is_some_and(|r| r.focus == hwnd) { s.attachment_enter = None; }
             });
         }
         WM_NCDESTROY => { RemoveWindowSubclass(hwnd, Some(edit_events), id); }
@@ -256,7 +256,7 @@ unsafe extern "system" fn button_events(
             with_slot(owner, |s| {
                 if s.press.is_some_and(|(_, r)| r.focus == hwnd) { s.press = None; }
                 if matches!(msg, WM_KILLFOCUS | WM_CANCELMODE)
-                    && s.vision_enter.is_some_and(|r| r.focus == hwnd) { s.vision_enter = None; }
+                    && s.attachment_enter.is_some_and(|r| r.focus == hwnd) { s.attachment_enter = None; }
             });
             None
         }
@@ -362,7 +362,7 @@ impl QuestionWindow {
             return Err("无法创建 AI Anywhere 提问控件。".into());
         }
         UI.with(|slots| slots.borrow_mut().push(UiSlot { hwnd: h, wake, edit, doc: None, page: Page::Use, page_epoch: 0,
-            revision: 0, ime: ImeUiState::default(), output_revision: 0, press: None, vision_enter: None,
+            revision: 0, ime: ImeUiState::default(), output_revision: 0, press: None, attachment_enter: None,
             release: None, queued: None }));
         let mut s = Self { settings: None, page: Page::Use, frame, title, hint, question_label, edit, output, status, buttons,
             font: null_mut(), dpi: 0, document: None, output_before_preview: None,
@@ -395,7 +395,7 @@ impl QuestionWindow {
             slot.page = page;
             slot.page_epoch = slot.page_epoch.wrapping_add(1);
             slot.press = None;
-            slot.vision_enter = None;
+            slot.attachment_enter = None;
             slot.queued = None;
             slot.release = None;
         });
@@ -560,6 +560,7 @@ impl QuestionWindow {
         }
         let preset_text = doc.text_preset().is_some();
         let vision = doc.is_vision();
+        let file = doc.file_profile().is_some();
         set(self.edit, &display_lines(doc.initial_question()));
         self.document = Some(doc);
         self.output_before_preview = None;
@@ -568,6 +569,7 @@ impl QuestionWindow {
         set(self.output, "");
         self.changed();
         self.status(if vision { "发送包含问题、一张图片和预设指令。打开草稿不会发送。" }
+            else if file { "已保留本次操作读取的正文。可先预览；填写问题并确认发送才会联网。" }
             else if preset_text { "可继续修改问题；打开草稿不会请求模型。" }
             else { "填写问题再选择操作；「复制问题和背景」会替换系统剪贴板，不会发送。" });
         unsafe { SetFocus(self.edit); }
@@ -599,7 +601,7 @@ impl QuestionWindow {
             if s.doc != stamp {
                 s.doc = stamp;
                 s.press = None;
-                s.vision_enter = None;
+                s.attachment_enter = None;
                 s.queued = None;
             }
         });
@@ -634,6 +636,8 @@ impl QuestionWindow {
         };
         let title = if let Some((preset, _)) = doc.vision_preset() {
             format!("图片提问　·　{}", consent_identity(&preset.name, 36))
+        } else if let Some(profile) = doc.file_profile() {
+            format!("文件正文草稿　·　{}", consent_identity(&profile.preset().name, 36))
         } else if let Some((_, preset)) = doc.text_preset() {
             format!("AI Anywhere　·　{}", consent_identity(&preset.name, 36))
         } else {
@@ -643,6 +647,10 @@ impl QuestionWindow {
         set(self.title, &title);
         if let Some((width, height)) = doc.vision_size() {
             set(self.hint, &format!("1 张 PNG（{width}×{height}）＋问题、预设指令。发送前确认模型和地址。"));
+        } else if let Some((format, bytes)) = doc.file_summary() {
+            let scope = format!("本次读取的 {} 正文（{bytes} 字节）", format.label());
+            let notice = doc.file_local_basename().map_or_else(|| scope.clone(), |name| format!("{scope} · {name}"));
+            set(self.hint, &notice);
         } else {
             let target = doc.provider().and_then(|p| {
                 let endpoint = p.endpoint().ok()?;
@@ -655,16 +663,20 @@ impl QuestionWindow {
             set(self.hint, &format!("{source} · {} 个字符　｜　{target}", doc.context().chars().count()));
         }
         set(self.buttons[Action::Send.index()], if doc.is_vision() { "发送（含图片）" }
+            else if doc.file_profile().is_some() { "发送（含正文）" }
             else if let Some((from, _)) = doc.text_preset() {
             match from { PresetTextSource::Home => "发送", PresetTextSource::SuperPanel => "发送（含选中文字）" }
         } else if doc.provider().is_some() {
             if doc.source() == QuestionContext::Selection { "发送（含选区）" } else { "发送（含背景）" }
         } else { "未连接模型" });
-        set(self.buttons[Action::Preview.index()], if doc.preview_open() { "收起原文" } else { "看原文" });
+        set(self.buttons[Action::Preview.index()], if doc.file_profile().is_some() {
+            if doc.preview_open() { "收起文件正文" } else { "预览文件正文" }
+        } else if doc.preview_open() { "收起原文" } else { "看原文" });
         set(self.buttons[Action::CopyReply.index()], if doc.terminal_is_partial() { "复制已收到的部分" } else { "复制回答" });
         set(self.buttons[Action::SaveReply.index()], if doc.terminal_is_partial() { "保存已收到的部分" } else { "保存回答" });
         for (action, enabled) in [
-            (Action::Send, doc.can_send()), (Action::CopyContext, doc.can_copy_context()),
+            (Action::Send, doc.can_send() && !(doc.file_profile().is_some() && doc.preview_open())),
+            (Action::CopyContext, doc.can_copy_context()),
             (Action::Preview, !doc.is_vision() && doc.pending().is_none()), (Action::Replace, doc.can_replace()),
             (Action::Model, !doc.has_fixed_preset() && doc.can_send()), (Action::CopyReply, doc.exportable_answer().is_some()),
             (Action::SaveReply, doc.exportable_answer().is_some()), (Action::Cancel, doc.can_cancel()),
@@ -770,11 +782,11 @@ impl QuestionWindow {
                 }
             }
         }
-        let vision_enter = self.document.as_ref().is_some_and(Document::is_vision) && !self.settings_open()
+        let attachment_enter = self.document.as_ref().is_some_and(Document::confirm_attachment_send) && !self.settings_open()
             && event.wParam == usize::from(VK_RETURN)
             && [self.edit, self.action_control(Action::Send)].contains(&event.hwnd);
-        if vision_enter && event.message == WM_KEYUP {
-            let held = with_slot(self.hwnd(), |slot| slot.vision_enter.take()).flatten();
+        if attachment_enter && event.message == WM_KEYUP {
+            let held = with_slot(self.hwnd(), |slot| slot.attachment_enter.take()).flatten();
             if let Some(receipt) = held {
                 let modifiers = unsafe {
                     if event.hwnd == self.edit {
@@ -806,7 +818,7 @@ impl QuestionWindow {
                     if ctrl_only {
                         if !repeated {
                             let receipt = capture(self.hwnd(), self.edit, Action::Send);
-                            if vision_enter { with_slot(self.hwnd(), |slot| slot.vision_enter = receipt); }
+                            if attachment_enter { with_slot(self.hwnd(), |slot| slot.attachment_enter = receipt); }
                             else if let Some(receipt) = receipt { queue(receipt); }
                         }
                         return true;
@@ -816,7 +828,7 @@ impl QuestionWindow {
                 if let Some(i) = self.buttons.iter().position(|&button| button == event.hwnd).filter(|_| unsafe { plain() }) {
                     if !repeated {
                         let receipt = capture(self.hwnd(), event.hwnd, Action::ROWS[i].0);
-                        if vision_enter { with_slot(self.hwnd(), |slot| slot.vision_enter = receipt); }
+                        if attachment_enter { with_slot(self.hwnd(), |slot| slot.attachment_enter = receipt); }
                         else if let Some(receipt) = receipt { queue(receipt); }
                     }
                     return true;

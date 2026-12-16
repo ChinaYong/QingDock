@@ -1,6 +1,7 @@
 //! Temporary AI Anywhere document. Its receipts do not identify an HWND,
 //! a Recent conversation, or the launcher's mutable selection.
 use crate::{
+    anywhere_file_text::{Format as FileFormat, Profile as FileProfile, Utf8Text},
     core::{self, Preset, Provider, QuestionContext, Res, TextDispatchMode, Turn},
     host_input::MAX_TEXT_BYTES,
 };
@@ -48,6 +49,13 @@ pub(crate) struct PreparedVisionSend {
     pub(crate) request: PreparedVision,
 }
 
+struct FileDraft {
+    profile: FileProfile,
+    format: FileFormat,
+    local_basename: Option<String>, // Presentation only; never included in the prepared turns.
+    body: Utf8Text,
+}
+
 #[cfg(windows)]
 struct VisionDraft {
     preset: Preset,
@@ -74,6 +82,7 @@ pub(crate) struct Document {
     plugin_local: bool,
     provider: Option<Provider>,
     text_preset: Option<(PresetTextSource, Preset)>,
+    file_body: Option<FileDraft>,
     #[cfg(windows)]
     vision: Option<VisionDraft>,
     preview: bool,
@@ -86,9 +95,14 @@ pub(crate) struct Document {
 impl Document {
     pub(crate) fn new(id: DocumentId, text: String, source: QuestionContext, provider: Option<Provider>) -> Res<Self> {
         validate_background(&text)?;
+        Self::with_background(id, text, source, provider)
+    }
+
+    fn with_background(id: DocumentId, text: String, source: QuestionContext, provider: Option<Provider>) -> Res<Self> {
         if let Some(p) = &provider { p.endpoint()?; }
         Ok(Self {
-            id, revision: 0, background: text, source, plugin_local: false, provider, text_preset: None, preview: false,
+            id, revision: 0, background: text, source, plugin_local: false, provider, text_preset: None,
+            file_body: None, preview: false,
             #[cfg(windows)]
             vision: None,
             phase: ReplyPhase::Draft, sent: false, answer: String::new(), notice: None,
@@ -136,7 +150,44 @@ impl Document {
         { false }
     }
 
-    pub(crate) fn has_fixed_preset(&self) -> bool { self.text_preset.is_some() || self.is_vision() }
+
+    pub(crate) fn from_panel_file(
+        id: DocumentId, profile: FileProfile, format: FileFormat, local_basename: Option<String>, body: Utf8Text,
+    ) -> Res<Self> {
+        // No Direct gesture in this release slice. This constructor receives
+        // verified owned bytes, never a path to reopen at Send.
+        if !profile.is_compose() { return Err("此版本的文件正文仅支持打开草稿。".into()); }
+        let mut doc = Self::with_background(id, String::new(), QuestionContext::Selection, Some(profile.provider().clone()))?;
+        doc.file_body = Some(FileDraft { profile, format, local_basename, body });
+        Ok(doc)
+    }
+
+    pub(crate) fn file_profile(&self) -> Option<&FileProfile> {
+        self.file_body.as_ref().map(|file| &file.profile)
+    }
+
+    pub(crate) fn file_summary(&self) -> Option<(FileFormat, usize)> {
+        self.file_body.as_ref().map(|file| (file.format, file.body.body().len()))
+    }
+
+    pub(crate) fn file_local_basename(&self) -> Option<&str> {
+        self.file_body.as_ref()?.local_basename.as_deref()
+    }
+
+    pub(crate) fn confirm_attachment_send(&self) -> bool { self.is_vision() || self.file_body.is_some() }
+
+    pub(crate) fn has_fixed_preset(&self) -> bool { self.text_preset.is_some() || self.confirm_attachment_send() }
+
+    pub(crate) fn prepare_file_send(&self, expected: DraftStamp, raw_question: &str,
+                                    live: Option<&FileProfile>, disk: Option<&FileProfile>) -> Res<PreparedSend> {
+        let file = self.file_body.as_ref().ok_or("文件草稿已关闭。")?;
+        if self.stamp() != expected || !self.can_send() || self.preview {
+            return Err("文件草稿或状态已改变，未发送。".into());
+        }
+        if raw_question.trim().is_empty() { return Err("请先填写要带着文件问的问题。".into()); }
+        let prepared = file.profile.prepare_after_compose_send(live, disk, raw_question, &file.body)?;
+        Ok(PreparedSend { owner: expected, provider: prepared.provider, turns: prepared.turns })
+    }
 
     #[cfg(windows)]
     pub(crate) fn vision_preset(&self) -> Option<(&Preset, &VisionTarget)> {
@@ -185,7 +236,9 @@ impl Document {
     pub(crate) fn plugin_local(&self) -> bool { self.plugin_local }
     pub(crate) fn stamp(&self) -> DraftStamp { DraftStamp { document: self.id, revision: self.revision } }
     pub(crate) fn source(&self) -> QuestionContext { self.source }
-    pub(crate) fn context(&self) -> &str { &self.background }
+    pub(crate) fn context(&self) -> &str {
+        self.file_body.as_ref().map_or(self.background.as_str(), |file| file.body.body())
+    }
     pub(crate) fn provider(&self) -> Option<&Provider> { self.provider.as_ref() }
     pub(crate) fn answer(&self) -> &str { &self.answer }
     pub(crate) fn notice(&self) -> Option<&str> { self.notice.as_deref() }
@@ -204,7 +257,7 @@ impl Document {
         matches!(self.phase, ReplyPhase::Receiving { cancelled: false, .. })
     }
     pub(crate) fn display(&self) -> &str {
-        if self.preview { &self.background } else { &self.answer }
+        if self.preview { self.context() } else { &self.answer }
     }
     pub(crate) fn answer_available(&self) -> bool { !self.preview && !self.answer.trim().is_empty() }
     pub(crate) fn exportable_answer(&self) -> Option<&str> {
@@ -245,7 +298,7 @@ impl Document {
     }
     pub(crate) fn prepare_send(&self, expected: DraftStamp, raw_question: &str, live: Option<&Provider>,
                                disk: Option<&Provider>) -> Res<PreparedSend> {
-        if self.is_vision() || expected != self.stamp() || !matches!(self.phase, ReplyPhase::Draft | ReplyPhase::Partial) {
+        if self.confirm_attachment_send() || expected != self.stamp() || !matches!(self.phase, ReplyPhase::Draft | ReplyPhase::Partial) {
             return Err("提问或状态已改变，未发送。".into());
         }
         let configured = self.provider.as_ref().ok_or("未连接模型。可复制问题和背景，到网页提问。")?;
@@ -401,7 +454,7 @@ mod tests {
         let mut next = 0;
         let profile = |mode| Preset { history_id: None, name: "文字预设".into(), keyword: "fixture-preset".into(),
             system_prompt: "合成预设提示".into(), provider: Some(provider.id.clone()), web_url: None, quick_reply: true,
-            text_dispatch: Some(core::TextDispatch { mode, home: true, super_panel: true, question_image: false }) };
+            text_dispatch: Some(core::TextDispatch { mode, home: true, super_panel: true, question_image: false, super_panel_file_body: false }) };
         let direct = Document::from_text_preset(DocumentId::allocate(&mut next).unwrap(),
             BACKGROUND.into(), PresetTextSource::SuperPanel, profile(TextDispatchMode::Direct), provider.clone()).unwrap();
         let ready = direct.prepare_preset_direct().unwrap();
@@ -419,6 +472,48 @@ mod tests {
         let mut changed = provider.clone();
         changed.model = "not-authorized".into();
         assert!(compose.prepare_send(compose.stamp(), QUESTION, Some(&provider), Some(&changed)).is_err());
+    }
+
+    #[test]
+    fn file_draft_preserves_exact_local_body_and_requires_deliberate_compose_send() {
+        use crate::anywhere_file_text::FileContentRule;
+
+        let provider = connection();
+        let mut preset = core::Settings::default().presets.remove(0);
+        preset.provider = Some(provider.id.clone());
+        preset.text_dispatch = serde_json::from_value(serde_json::json!({
+            "Mode": "Compose", "Home": false, "SuperPanel": false, "SuperPanelFileBody": true,
+        })).unwrap();
+        let profile = FileProfile::checked(FileContentRule::SingleUtf8Text, &preset, &provider).unwrap();
+        let raw = "\u{feff}\t原文 🐈\r\n非统一换行\n  ";
+        let mut next = 0;
+        let mut doc = Document::from_panel_file(DocumentId::allocate(&mut next).unwrap(), profile.clone(),
+            FileFormat::Markdown, Some("只在本地见到的标签.md".into()), Utf8Text::from_bytes(raw.as_bytes().to_vec()).unwrap()).unwrap();
+        let stamp = doc.stamp();
+        assert_eq!(doc.initial_question(), "");
+        assert_eq!(doc.context(), raw);
+        assert!(doc.confirm_attachment_send());
+        assert!(!doc.can_replace() && !doc.can_copy_context() && doc.pending().is_none());
+        assert!(doc.prepare_preset_direct().is_err());
+        assert!(doc.prepare_send(stamp, QUESTION, Some(&provider), Some(&provider)).is_err());
+        assert!(doc.prepare_file_send(stamp, " \t", Some(&profile), Some(&profile)).is_err());
+        assert!(doc.prepare_file_send(stamp, QUESTION, Some(&profile), None).is_err());
+        assert!(doc.change_preview(true));
+        assert_eq!(doc.display(), raw);
+        assert!(doc.exportable_answer().is_none());
+        assert!(doc.prepare_file_send(doc.stamp(), QUESTION, Some(&profile), Some(&profile)).is_err());
+        assert!(doc.change_preview(false));
+
+        assert!(doc.prepare_file_send(stamp, QUESTION, Some(&profile), Some(&profile)).is_err());
+        let plan = doc.prepare_file_send(doc.stamp(), QUESTION, Some(&profile), Some(&profile)).unwrap();
+        assert_eq!(plan.turns.len(), 2);
+        assert!(plan.turns[1].content.contains(QUESTION) && plan.turns[1].content.ends_with(raw));
+        assert_eq!(doc.file_local_basename(), Some("只在本地见到的标签.md"));
+        assert!(plan.turns.iter().all(|turn| !turn.content.contains("只在本地见到的标签.md")));
+        let reply = doc.begin(plan.owner, 18).unwrap();
+        assert!(doc.finish(reply, Ok("合成回答".into())));
+        assert_eq!(doc.exportable_answer(), Some("合成回答"));
+        assert!(doc.prepare_file_send(doc.stamp(), QUESTION, Some(&profile), Some(&profile)).is_err());
     }
 
     #[test]

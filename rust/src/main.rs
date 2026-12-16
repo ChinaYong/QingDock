@@ -37,6 +37,8 @@ mod selection_panel;
 #[cfg(any(windows, test))]
 mod host_input;
 #[cfg(any(windows, test))]
+mod anywhere_file_text;
+#[cfg(any(windows, test))]
 mod image_thumbnail;
 #[cfg(any(windows, test))]
 mod local_launch;

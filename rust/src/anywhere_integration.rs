@@ -5,6 +5,7 @@ use super::*;
 use crate::{
     anywhere_question::{Document, DocumentId, DraftStamp, PreparedSend, PreparedVisionSend, PresetTextSource, ReplyOwner},
     anywhere_question_window::{Action as QuestionAction, QuestionWindow, Receipt, SettingsReceipt},
+    anywhere_file_text::{FileContentRule, Profile as FileProfile},
     plugin_frame::FrameEvent,
 };
 
@@ -31,8 +32,9 @@ struct TextPresetActivation {
 const TEXT_PRESET_CONFIRM: &str = "发送此文字预设？";
 const TEXT_PRESET_SMOKE_TIMER: usize = 930;
 const VISION_CONFIRM: &str = "确认发送图片提问";
+const FILE_BODY_CONFIRM: &str = "确认发送文件正文";
 
-fn exact_vision_identity(value: &str, max_units: usize) -> Res<&str> {
+pub(super) fn exact_attachment_identity(value: &str, max_units: usize) -> Res<&str> {
     // Image consent may show an abbreviated preview of the *input*, but
     // never a clipped, escaped, blank, or visually hidden destination.
     if value.is_empty() || value.trim() != value || value.encode_utf16().take(max_units + 1).count() > max_units
@@ -41,16 +43,16 @@ fn exact_vision_identity(value: &str, max_units: usize) -> Res<&str> {
             | '\u{ffa0}' | '\u{fff0}'..='\u{fff8}' | '\u{1bca0}'..='\u{1bca3}'
             | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}'))
     {
-        return Err("图片连接的模型名、连接名或主机无法完整、清楚地显示。没有发送。".into());
+        return Err("附件连接的模型名、连接名或主机无法完整、清楚地显示。没有发送。".into());
     }
     let (visible, clipped) = consent_display(value, max_units);
     if clipped || visible != value {
-        return Err("图片连接的模型名、连接名或主机含不明确的字符。没有发送。".into());
+        return Err("附件连接的模型名、连接名或主机含不明确的字符。没有发送。".into());
     }
     Ok(value)
 }
 
-fn vision_send_notice(provider: &Provider, preset: &core::Preset, question: &str, size: (u32, u32)) -> Res<String> {
+pub(super) fn attachment_destination(provider: &Provider) -> Res<(String, &str, &str)> {
     let endpoint = provider.endpoint()?;
     let host = match endpoint.host().ok_or("无法确认模型主机。")? {
         url::Host::Ipv6(ip) => format!("[{ip}]"),
@@ -58,9 +60,14 @@ fn vision_send_notice(provider: &Provider, preset: &core::Preset, question: &str
     };
     let port = endpoint.port().map_or_else(String::new, |port| format!(":{port}"));
     let origin = format!("{}://{host}{port}", endpoint.scheme());
-    let origin = exact_vision_identity(&origin, 96)?;
-    let model = exact_vision_identity(&provider.model, 96)?;
-    let alias = exact_vision_identity(&provider.id, 48)?;
+    exact_attachment_identity(&origin, 96)?;
+    let model = exact_attachment_identity(&provider.model, 96)?;
+    let alias = exact_attachment_identity(&provider.id, 48)?;
+    Ok((origin, model, alias))
+}
+
+fn vision_send_notice(provider: &Provider, preset: &core::Preset, question: &str, size: (u32, u32)) -> Res<String> {
+    let (origin, model, alias) = attachment_destination(provider)?;
     let instructions = if preset.system_prompt.is_empty() { "无".into() }
         else { consent_identity(&preset.system_prompt, 160) };
     Ok(format!(
@@ -69,14 +76,14 @@ fn vision_send_notice(provider: &Provider, preset: &core::Preset, question: &str
     ))
 }
 
-fn confirm_vision_send(owner: HWND, notice: &str) -> bool {
+fn confirm_attachment_send(owner: HWND, title: &str, notice: &str) -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SPACE};
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_DEFBUTTON2, MB_ICONQUESTION, MB_OKCANCEL};
     // Pointer input must not open a modal into an independently held
     // activation key either. Keyboard Send normally reached us on keyup.
     [VK_RETURN, VK_SPACE].into_iter().all(|key| unsafe {
         GetKeyState(i32::from(key)) >= 0 && GetAsyncKeyState(i32::from(key)) >= 0
-    }) && unsafe { MessageBoxW(owner, wide(notice).as_ptr(), wide(VISION_CONFIRM).as_ptr(),
+    }) && unsafe { MessageBoxW(owner, wide(notice).as_ptr(), wide(title).as_ptr(),
         MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) } == IDOK
 }
 
@@ -149,6 +156,10 @@ impl App {
     }
 
     fn require_detached_document_scope(&self, doc: &Document) -> Res<()> {
+        if let Some(profile) = doc.file_profile() {
+            self.checked_file_body_profile(profile)?;
+            return Ok(());
+        }
         if let Some((preset, target)) = doc.vision_preset() {
             self.checked_vision_configuration(preset, target)?;
             return Ok(());
@@ -168,7 +179,7 @@ impl App {
         }
     }
 
-    fn ensure_anywhere_frame(&mut self) -> Res<()> {
+    pub(super) fn ensure_anywhere_frame(&mut self) -> Res<()> {
         if self.anywhere_question.is_none() {
             self.anywhere_question = Some(QuestionWindow::create(self.h, self.icon)?);
         }
@@ -398,6 +409,22 @@ impl App {
         Ok(true)
     }
 
+    pub(super) fn checked_file_body_profile(&self, claimed: &FileProfile) -> Res<(FileProfile, FileProfile)> {
+        self.require_anywhere_use_enabled()?;
+        self.require_plugin_visible(plugins::ANYWHERE, Surface::Selection)?;
+        let changed = "文件正文预设或模型连接已改变。没有发送。";
+        let profile = |settings: &Settings| -> Option<FileProfile> {
+            let provider = settings.super_panel_file_body_provider(claimed.preset())?;
+            FileProfile::checked(FileContentRule::SingleUtf8Text, claimed.preset(), &provider)
+                .filter(|candidate| candidate.is_compose() && candidate == claimed)
+        };
+        let live = profile(&self.settings).ok_or(changed)?;
+        let disk = ConfigRevision::read(&self.config)?.settings()?;
+        let disk = profile(&disk).ok_or(changed)?;
+        attachment_destination(claimed.provider())?;
+        Ok((live, disk))
+    }
+
     fn checked_vision_configuration(&self, preset: &core::Preset, selected: &core::VisionTarget) -> Res<Settings> {
         self.require_anywhere_use_enabled()?;
         self.require_plugin_visible(plugins::ANYWHERE, Surface::Launcher)?;
@@ -431,7 +458,7 @@ impl App {
         if direct {
             let size = image.metadata();
             let notice = vision_send_notice(target.provider(), preset, &question, (size.width(), size.height()))?;
-            if !confirm_vision_send(self.h, &notice) { return Ok(()); }
+            if !confirm_attachment_send(self.h, VISION_CONFIRM, &notice) { return Ok(()); }
             if !current_host(self) || unsafe { GetFocus() } != self.results.hwnd()
                 || !Self::text_preset_plain_modifiers() || self.home_vision_source(&claim).is_none()
             {
@@ -727,9 +754,41 @@ impl App {
         let doc = window.document().ok_or("提问已关闭。")?;
         let provider = doc.provider().ok_or("未连接模型，可手动复制到网页。")?;
         let raw = window.raw_question()?;
+        let stamp = receipt.draft.ok_or("提问已关闭。")?;
+        if let Some(profile) = doc.file_profile() {
+            let changed = "窗口或文件草稿已改变，未发送。";
+            let current = || -> bool {
+                !self.quit && !self.user_job_active() && self.anywhere_paste.is_none()
+                    && window.current(receipt) && doc.stamp() == stamp
+                    && window.raw_question().as_ref() == Ok(&raw) && !has_pending_session_event_since(0)
+                    && !EVENTS.with(|events| events.borrow().iter().any(|event| matches!(event, Event::Tray(_))))
+            };
+            let (live, disk) = self.checked_file_body_profile(profile)?;
+            let prepared = doc.prepare_file_send(stamp, &raw, Some(&live), Some(&disk))?;
+            let (format, body_bytes) = doc.file_summary().ok_or(changed)?;
+            let (origin, model, alias) = attachment_destination(profile.provider())?;
+            let notice = format!(
+                "发送这个文件提问？
+
+模型：{model}
+连接：{alias}
+目标主机：{origin}
+预设：{}
+
+发送填写的问题、预设提示词及 1 个 {} 文件的完整 UTF-8 正文（{} 字节）。不会另附文件名或路径。
+
+点「确定」才发送。",
+                consent_identity(&profile.preset().name, 96), format.label(), body_bytes,
+            );
+            if !current() { return Err(changed.into()); }
+            if !confirm_attachment_send(window.hwnd(), FILE_BODY_CONFIRM, &notice) { return Ok(()); }
+            if !current() { return Err(changed.into()); }
+            self.checked_file_body_profile(profile)?;
+            if !current() { return Err(changed.into()); }
+            return self.start_detached_request(prepared, None);
+        }
         let disk = ConfigRevision::read(&self.config).and_then(|revision| revision.settings())
             .map_err(|_| "无法验证模型配置，未发送。")?;
-        let stamp = receipt.draft.ok_or("提问已关闭。")?;
         if let Some((preset, target)) = doc.vision_preset() {
             let changed = "窗口或问题已改变，未发送。";
             let current = || -> bool {
@@ -742,7 +801,7 @@ impl App {
             let size = doc.vision_size().ok_or(changed)?;
             let notice = vision_send_notice(target.provider(), preset, prepared.request.question(), size)?;
             if !current() { return Err(changed.into()); }
-            if !confirm_vision_send(window.hwnd(), &notice) { return Ok(()); }
+            if !confirm_attachment_send(window.hwnd(), VISION_CONFIRM, &notice) { return Ok(()); }
             if !current() { return Err(changed.into()); }
             self.checked_vision_configuration(preset, target)?;
             if !current() { return Err(changed.into()); }
@@ -1408,7 +1467,7 @@ impl App {
             let preset = |keyword: &str, prompt: &str, mode, home, super_panel| core::Preset {
                 name: keyword.into(), keyword: keyword.into(), system_prompt: prompt.into(), history_id: None,
                 provider: Some(provider.id.clone()), web_url: None, quick_reply: true,
-                text_dispatch: Some(core::TextDispatch { mode, home, super_panel, question_image: false }),
+                text_dispatch: Some(core::TextDispatch { mode, home, super_panel, question_image: false, super_panel_file_body: false }),
             };
             self.config = profile.0.join("config.json");
             self.settings.providers = vec![provider.clone()];
