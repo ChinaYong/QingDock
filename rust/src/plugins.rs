@@ -122,6 +122,7 @@ pub enum Run {
     System,
     OpenSettings,
     OpenConversation,
+    AskAboutSelection,
     // A Selection NoInput template; only the host may bind its retained receipt.
     ReopenProcessOutput { receipt: Option<u64> },
     ObjectDetails,
@@ -745,6 +746,13 @@ impl Registry {
             run: Run::CopyObject(ObjectCopy::SelectedText),
         });
         if s.enabled(ANYWHERE) {
+            if core::selection_question_preset(settings, None).is_some() {
+                s.entries.push(Entry {
+                    id: ASK_ABOUT_SELECTION.into(), plugin: ANYWHERE.into(), title: "带上选区提问…".into(),
+                    surfaces: vec![Surface::Selection], rules: vec![(Rule::Input(InputKind::Text), None)],
+                    preview: None, run: Run::AskAboutSelection,
+                });
+            }
             s.entries.push(Entry {
                 id: "core/panel/translate".into(),
                 plugin: ANYWHERE.into(),
@@ -1171,7 +1179,10 @@ impl Registry {
                     Rule::HomeTranslation => translation_body.map(|body| (125, body)),
                     // The generic text copy should not displace an existing text
                     // action as the initial selection unless explicitly pinned.
-                    Rule::Input(InputKind::Text) if kind == InputKind::Text && !t.is_empty() => Some((64, "")),
+                    Rule::Input(InputKind::Text) if kind == InputKind::Text && !t.is_empty() => {
+                        let score = if matches!(a.run, Run::AskAboutSelection) { 63 } else { 64 };
+                        Some((score, ""))
+                    }
                     Rule::Input(k) if *k == kind && kind != InputKind::Text => Some((105, "")),
                     Rule::Files(rule) => rule.score(input, kinds).map(|score| (score, "")),
                     Rule::Featured if kind == InputKind::None => {
@@ -1238,6 +1249,7 @@ impl Registry {
     }
 }
 pub(crate) const HOME_TRANSLATION: &str = "core/home/translate";
+pub(crate) const ASK_ABOUT_SELECTION: &str = "core/panel/ask-about-selection";
 pub(crate) const COPY_FILE_STEMS: &str = "core/object/copy-file-stems";
 pub(crate) const COPY_SELECTION_TEXT: &str = "core/object/copy-selection-text";
 pub(crate) const SYSTEM_RESOURCE: &str = "core/sys";

@@ -1022,6 +1022,16 @@ impl Bridge {
         }
     }
 }
+// This composer owns one explicit selection question, never a Recent session.
+struct SelectionQuestion {
+    parked: Conversation,
+    text: String,
+    provider: Provider,
+    connection_host: String,
+    request: Option<u64>,
+    answered: bool,
+}
+
 struct Active {
     id: u64,
     kind: Job,
@@ -1303,6 +1313,7 @@ struct App {
     log_process: Option<u64>,
     translation_output: TranslationOutput,
     conv: Conversation,
+    selection_question: Option<SelectionQuestion>,
     recent: Recent,
     items: Vec<Item>,
     settings: Settings,
@@ -2360,6 +2371,7 @@ impl App {
             log_process: None,
             translation_output: TranslationOutput::default(),
             conv: Conversation::default(),
+            selection_question: None,
             recent: Recent::default(),
             items: vec![],
             settings: Settings::default(),
@@ -3393,6 +3405,7 @@ impl App {
         self.grouped_arrow_navigation = false;
         self.suppress_context_keyup = None;
         self.remember();
+        if previous == View::Answer && v != View::Answer { self.retire_selection_question(); }
         self.view = v;
         self.render();
         self.focus();
@@ -3502,7 +3515,7 @@ impl App {
         set(self.buttons[2], "保存");
         show(self.buttons[2], action_view);
         show(self.buttons[3], action_view && !matches!(view, View::Pick | View::Plugins) && self.can_cancel_in_view());
-        show(self.buttons[4], matches!(view, View::Answer | View::Quick));
+        show(self.buttons[4], view == View::Quick || (view == View::Answer && self.selection_question.is_none()));
         show(self.buttons[5], view == View::Pick);
         unsafe {
             windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
@@ -3533,13 +3546,17 @@ impl App {
                     .as_ref()
                     .map(|p| p.name.as_str())
                     .unwrap_or("未选择预设");
-                set(
-                    self.hint,
-                    &format!("AI 对话  ·  {title}  ｜  Ctrl+Enter 发送"),
-                );
+                if let Some(question) = &self.selection_question {
+                    set(self.hint, &format!("已附带 {} 个字符  ·  {} @ {}",
+                        question.text.chars().count(), consent_identity(&question.provider.model, 28),
+                        consent_identity(&question.connection_host, 38)));
+                } else {
+                    set(self.hint, &format!("AI 对话  ·  {title}  ｜  Ctrl+Enter 发送"));
+                }
                 set(self.edit, &lines(&self.conv.draft));
                 set(self.text, &lines(&self.conv.text));
                 set(self.buttons[0], "发送 / 追问");
+                self.update_selection_question_action();
                 self.update_answer_copy_action();
                 set(self.buttons[4], "会话");
             }
@@ -6172,6 +6189,7 @@ impl App {
         kinds: Vec<ShellItemKind>, source: Option<(PickOrigin, bool)>,
     ) {
         self.remember();
+        self.retire_selection_question();
         self.command_home_return = None;
         self.log_process = None;
         self.view = View::Pick;
@@ -6331,6 +6349,7 @@ impl App {
         input: String,
         messages: Vec<Turn>,
         automatic: Option<TranslationPermit>,
+        selection_attachment: bool,
     ) -> Res<()> {
         let (id, stop) = self.begin(kind, input, automatic.clone())?;
         let b = self.bridge.clone();
@@ -6339,17 +6358,19 @@ impl App {
         thread::spawn(move || {
             let mut pending = String::new();
             let mut flush = std::time::Instant::now();
-            let result = network::ask_scoped(&p, &credential_scope, &messages, &stop, automatic.as_ref(), |s| {
-                if stop.load(Ordering::Relaxed) {
-                    return Err("已取消；保留已收到的文本。".into());
-                }
-                pending.push_str(s);
-                if flush.elapsed() >= std::time::Duration::from_millis(65) || pending.len() > 4096 {
-                    b.send(Worker::Chunk(id, std::mem::take(&mut pending)));
-                    flush = std::time::Instant::now();
-                }
-                Ok(())
-            });
+            let result = network::ask_scoped(
+                &p, &credential_scope, &messages, &stop, automatic.as_ref(), selection_attachment, |s| {
+                    if stop.load(Ordering::Relaxed) {
+                        return Err("已取消；保留已收到的文本。".into());
+                    }
+                    pending.push_str(s);
+                    if flush.elapsed() >= std::time::Duration::from_millis(65) || pending.len() > 4096 {
+                        b.send(Worker::Chunk(id, std::mem::take(&mut pending)));
+                        flush = std::time::Instant::now();
+                    }
+                    Ok(())
+                },
+            );
             if !pending.is_empty() {
                 b.send(Worker::Chunk(id, pending));
             }
@@ -6406,14 +6427,131 @@ impl App {
             Turn::new("user", &input),
         ];
         let status = format!("连接 {}……", provider.id);
-        self.ask(Job::Translation, provider, String::new(), turns, None)?;
+        self.ask(Job::Translation, provider, String::new(), turns, None, false)?;
         self.translation_output = TranslationOutput { text: String::new(), status };
         self.switch(View::Translation);
         self.refresh_output(true);
         Ok(())
     }
+    fn require_selection_question_plugin(&self) -> Res<()> {
+        self.require_plugin_visible(plugins::ANYWHERE, Surface::Selection)?;
+        let user = self.config.parent().ok_or("找不到配置目录。")?;
+        if !self.registry.enabled(plugins::ANYWHERE)
+            || !Registry::enabled_on_disk(user, plugins::ANYWHERE, true)?
+        {
+            return Err("AI Anywhere 已停用，请重新选择。".into());
+        }
+        Ok(())
+    }
+
+    fn open_selection_question(&mut self, hit: &plugins::Match) -> Res<()> {
+        let changed = || "选区或动作已改变，请重新选择。".to_owned();
+        let stamp = self.action_stamp();
+        let session = self.pick_session;
+        let current = |app: &Self| {
+            app.pick_session == session && app.action_stamp() == stamp
+                && app.pick_action_is_current() && !has_pending_pick_change(&app.hotkeys)
+                && matches!(app.items.get(app.selected_row() as usize),
+                    Some((_, Action::Registered(row))) if row.as_ref() == hit)
+        };
+        if !current(self) { return Err(changed()); }
+        if self.user_job_active() { return Err("请等当前操作完成，或先取消它。".into()); }
+        self.require_selection_question_plugin()?;
+        let input = self.pick_input()?;
+        let text = input.as_text().filter(|value| !value.trim().is_empty()).ok_or_else(changed)?;
+        let (preset, provider) = core::selection_question_preset(&self.settings, self.conv.preset.as_ref())
+            .ok_or("请先在 AI Anywhere 设置中配置 API 预设。")?;
+        let connection_host = provider.endpoint()?.host_str().ok_or("模型地址缺少主机。")?.to_owned();
+        if !self.focus_for_pick_action() || unsafe { GetForegroundWindow() != self.h } || !current(self) {
+            return Err(changed());
+        }
+
+        let parked = std::mem::take(&mut self.conv);
+        let prompt = format!("采用「{}」的连接 {}。点击「发送（含选区）」才发送原文。",
+            consent_identity(&preset.name, 24), consent_identity(&provider.id, 24));
+        self.conv.clear_for(preset);
+        self.selection_question = Some(SelectionQuestion {
+            parked, text: text.into(), provider, connection_host, request: None, answered: false,
+        });
+        self.switch(View::Answer);
+        self.status(&prompt);
+        Ok(())
+    }
+
+    fn retire_selection_question(&mut self) {
+        let Some(question) = self.selection_question.take() else { return; };
+        if let Some(job) = self.busy.as_mut().filter(|job| Some(job.id) == question.request) {
+            job.stale = true;
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        if self.output_pending {
+            self.output_pending = false;
+            unsafe { KillTimer(self.h, OUTPUT_TIMER); }
+        }
+        self.reply_projection = None;
+        self.conv = question.parked;
+        set(self.status, "");
+    }
+
+    fn update_selection_question_action(&self) {
+        let Some(question) = &self.selection_question else { return; };
+        let (caption, enabled) = if question.request.is_some() { ("回答生成中", false) }
+            else if question.answered { ("本次已完成", false) }
+            else { ("发送（含选区）", true) };
+        set(self.buttons[0], caption);
+        unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(self.buttons[0], i32::from(enabled)); }
+    }
+
+    fn send_selection_question(&mut self) -> Res<()> {
+        let focused = || unsafe {
+            GetForegroundWindow() == self.h && IsWindowVisible(self.h) != 0
+                && matches!(GetFocus(), focus if focus == self.edit || focus == self.buttons[0])
+        };
+        if self.view != View::Answer || !focused() || self.ime_blocks_focus(self.edit)
+            || has_pending_session_event_since(0) || self.quit
+        {
+            return Err("请在选区提问页结束输入法组字后，再确认发送。".into());
+        }
+        let question = self.selection_question.as_ref().ok_or("没有附带选区。")?;
+        if question.request.is_some() || question.answered || self.user_job_active() {
+            return Ok(());
+        }
+        let preset = self.conv.preset.as_ref().ok_or("没有可用的提问预设。")?;
+        let raw_question = get(self.edit);
+        let content = core::selection_question_payload(&raw_question, &question.text)?;
+        self.require_selection_question_plugin()?;
+        let disk = ConfigRevision::read(&self.config).and_then(|revision| revision.settings())
+            .map_err(|_| "无法验证当前模型配置，未发送。")?;
+        if !self.settings.presets.contains(preset) || !disk.presets.contains(preset)
+            || self.settings.provider(&question.provider.id).ok().as_ref() != Some(&question.provider)
+            || disk.provider(&question.provider.id).ok().as_ref() != Some(&question.provider)
+        {
+            return Err("模型连接或预设已改变，未发送。请返回后重新选择。".into());
+        }
+        question.provider.endpoint()?;
+        let provider = question.provider.clone();
+        // The preset only identifies the connection. A specialized preset
+        // must not silently turn a custom question into translation/polishing.
+        let turns = vec![Turn::new("user", &content)];
+        if !focused() || self.ime_blocks_focus(self.edit) || has_pending_session_event_since(0)
+            || get(self.edit) != raw_question
+        {
+            return Err("输入或窗口已改变，请再次确认发送。".into());
+        }
+        // Store neither the attached payload nor an ordinary chat turn in Active/Recent.
+        self.ask(Job::Assistant, provider, String::new(), turns, None, true)?;
+        self.selection_question.as_mut().unwrap().request = Some(self.next);
+        self.conv.text.clear();
+        self.conv.begin_answer();
+        self.update_selection_question_action();
+        self.update_answer_copy_action();
+        self.refresh_output(true);
+        Ok(())
+    }
+
     fn send_ai(&mut self) -> Res<()> {
-        self.send_ai_with_credit(None, false)
+        if self.selection_question.is_some() { self.send_selection_question() }
+        else { self.send_ai_with_credit(None, false) }
     }
 
     fn send_ai_with_credit(
@@ -6441,7 +6579,7 @@ impl App {
             .provider(preset.provider.as_deref().unwrap_or(""))?;
         p.endpoint()?;
         let messages = self.conv.request(&input);
-        self.ask(Job::Assistant, p, input.clone(), messages, None)?;
+        self.ask(Job::Assistant, p, input.clone(), messages, None, false)?;
         if let Some(active) = &mut self.busy {
             active.launcher_use = launcher_use;
         }
@@ -6900,6 +7038,9 @@ impl App {
         if m.id == plugins::HOME_TRANSLATION {
             return self.translate_home(&m, home_paste_pending);
         }
+        if m.id == plugins::ASK_ABOUT_SELECTION && matches!(m.run, Run::AskAboutSelection) {
+            return self.open_selection_question(&m);
+        }
         self.require_plugin_visible(&m.plugin, m.surface)?;
         let opens_ui = match &m.run {
             Run::ObjectDetails | Run::System | Run::OpenSettings | Run::OpenConversation
@@ -6957,6 +7098,7 @@ impl App {
             }
             Run::OpenSettings => self.graphical_settings()?,
             Run::OpenConversation => self.switch(View::Answer),
+            Run::AskAboutSelection => return Err("选区动作不可用，请重新选择。".into()),
             Run::ReopenProcessOutput { receipt } => self.reopen_pick_process_output(receipt),
             Run::Translation => self.translate_text(input)?,
             Run::Preset(cfg) => {
@@ -7292,6 +7434,29 @@ impl App {
                     } else {
                         v
                     };
+                    if let Some(question) = self.selection_question.as_mut().filter(|q| q.request == Some(id)) {
+                        question.request = None;
+                        match v {
+                            Ok(answer) => {
+                                question.answered = true;
+                                if self.conv.last != answer {
+                                    self.conv.last = answer;
+                                    self.conv.text.clone_from(&self.conv.last);
+                                    self.update_output();
+                                }
+                                self.status("完成。可复制回答；返回后不保留本次选区与问题。");
+                            }
+                            Err(error) => {
+                                self.conv.mark_incomplete(error.clone());
+                                self.update_output();
+                                self.status(&error);
+                            }
+                        }
+                        self.update_selection_question_action();
+                        self.update_answer_copy_action();
+                        self.update_reply_save_action();
+                        continue;
+                    }
                     match v {
                         Ok(s) => {
                             self.conv.received(j.input, s);
@@ -7472,6 +7637,7 @@ impl App {
         }
     }
     fn sessions_menu(&mut self) -> Res<()> {
+        if self.selection_question.is_some() { return Ok(()); }
         if self.busy.is_some() {
             return Err("会话正在生成结果，请先等完成或取消。".into());
         }
@@ -8045,6 +8211,10 @@ impl App {
                 return true;
             }
             if key == VK_ESCAPE {
+                if self.view == View::Answer && self.selection_question.is_some() {
+                    if m.lParam & (1 << 30) == 0 { self.switch(View::Home); }
+                    return true;
+                }
                 if self.view == View::Plugins {
                     if m.lParam & (1 << 30) == 0 {
                         if let Err(e) = self.event(Event::Command(NAV_HOME, 0)) { self.status(&e); }
@@ -8143,11 +8313,24 @@ impl App {
                 if plain_arrow { self.note_home_keyboard_choice(before); }
                 return true;
             }
+            if key == VK_RETURN && self.view == View::Answer && self.selection_question.is_some() {
+                // Read-only output never submits. In the question field only
+                // Ctrl+Enter sends; a regular Enter stays a native newline.
+                if f == self.text { return true; }
+                if m.hwnd == f && ((f == self.edit && ctrl && !shift && !alt)
+                    || (f == self.buttons[0] && plain))
+                {
+                    if m.lParam & (1 << 30) == 0 {
+                        if let Err(error) = self.send_selection_question() { self.status(&error); }
+                    }
+                    return true;
+                }
+            }
             if key == VK_RETURN
                 && ((self.view == View::Home && f == self.search)
                     || (self.view == View::Quick && f == self.text)
                     || f == self.active_results()
-                    || (self.view == View::Answer
+                    || (self.view == View::Answer && self.selection_question.is_none()
                         && f == self.edit
                         && GetAsyncKeyState(VK_CONTROL as i32) < 0))
             {
@@ -15091,6 +15274,69 @@ exit $Code
             && restored && builtin && isolated)
     }
 
+    fn exercise_selection_question(&mut self) -> bool {
+        if self.busy.is_some() { return false; }
+        const CONTEXT: &str = "  选中🦊\r\n\t下一行\n末尾  ";
+        const PARKED: &str = "不应被覆盖的普通草稿 🦊";
+        self.switch(View::Home);
+        self.reveal();
+        self.dispatch_native_message(&MSG { hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } });
+        let settings = self.settings.clone();
+        let registry = std::mem::take(&mut self.registry);
+        let conversation = std::mem::take(&mut self.conv);
+        let recent = self.recent.list().count();
+        let before = self.next;
+        let provider = Provider { id: "selection-question-smoke".into(),
+            url: "http://127.0.0.1:1/chat/completions".into(), model: "fixture".into(), token_env: None };
+        let preset = core::Preset { history_id: None, name: "合成提问".into(), keyword: "q-test".into(),
+            system_prompt: String::new(), provider: Some(provider.id.clone()), web_url: None, quick_reply: false };
+        self.settings.providers = vec![provider.clone()];
+        self.settings.presets = vec![preset.clone()];
+        self.settings.auto_translate = false;
+        let empty = std::env::temp_dir().join("QingDock-CI-Empty");
+        self.registry = Registry::load(&self.settings, &empty, &empty);
+        self.conv.clear_for(preset);
+        self.conv.draft = PARKED.into();
+        self.capture_done(Ok(CONTEXT.into()));
+        self.dispatch_native_message(&MSG { hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } });
+        let row = self.items.iter().position(|(_, action)| matches!(action, Action::Registered(hit)
+            if hit.id == plugins::ASK_ABOUT_SELECTION));
+        let opened = row.is_some_and(|row| {
+            self.select_row(row);
+            self.exercise_key(VK_RETURN, self.active_results(), false) && self.view == View::Answer
+                && get(self.edit).is_empty() && get(self.hint).contains(&provider.model)
+                && get(self.hint).contains("127.0.0.1") && get(self.status).contains(&provider.id)
+                && unsafe { GetFocus() == self.edit }
+                && get(self.buttons[0]) == "发送（含选区）"
+                && self.selection_question.as_ref().is_some_and(|q| q.text == CONTEXT && q.parked.draft == PARKED)
+        });
+        // No valid Send is attempted. The empty native editor must not begin
+        // a job; a synthetic receipt then proves Back protects the parked draft.
+        self.dispatch_native_message(&MSG { hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } });
+        let blank = opened && self.activate().is_err() && self.next == before && self.busy.is_none();
+        let mut stale = false;
+        if blank {
+            set(self.edit, "这是独立的临时问题");
+            if let Ok((id, stop)) = self.begin(Job::Assistant, String::new(), None) {
+                if let Some(question) = &mut self.selection_question { question.request = Some(id); }
+                let back = self.event(Event::Command(NAV_HOME, 0)).is_ok();
+                self.bridge.send(Worker::Chunk(id, "stale chunk".into()));
+                self.bridge.send(Worker::Done(id, Ok("stale answer".into()), true));
+                self.workers();
+                stale = back && stop.load(Ordering::Relaxed) && self.view == View::Home && self.busy.is_none()
+                    && self.selection_question.is_none() && self.conv.draft == PARKED && self.conv.text.is_empty();
+            }
+        }
+        self.switch(View::Home);
+        self.settings = settings;
+        self.registry = registry;
+        self.conv = conversation;
+        self.rebuild();
+        let isolated = self.recent.list().count() == recent;
+        Self::record_smoke(format_args!("AI selection question: composed={opened} no_send={blank} parked_after_late={stale} isolated={isolated}"));
+        opened && blank && stale && isolated
+    }
+
     fn exercise_selection_translation(&mut self) -> bool {
         fn click(app: &mut App, button: HWND) {
             send(button, BM_CLICK, 0, 0);
@@ -20256,13 +20502,14 @@ exit $Code
         let transcript = self.exercise_long_transcript();
         let reply_save = self.exercise_reply_save();
         let command = self.exercise_command_workflow().unwrap_or(false);
+        let selection_question = self.exercise_selection_question();
         Self::record_smoke(format_args!("legacy: ai={ai}, recovery={recovery}, transcript={transcript}, command={command}"));
         // Keep the search clear fixture's own theme, rows and input changes
         // separate from the preceding native pointer scenarios.
         let home_clear = self.exercise_home_search_clear();
         let reply_append = self.exercise_reply_append();
         let reopen = Self::exercise_reopen_workflow();
-        navigation && resources && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && home_translation && side_button && selection_whitespace && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && reply_save && command && reply_append && reopen
+        navigation && resources && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && home_translation && side_button && selection_whitespace && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && reply_save && command && selection_question && reply_append && reopen
     }
 }
 impl Drop for App {

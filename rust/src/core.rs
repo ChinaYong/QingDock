@@ -576,6 +576,37 @@ impl Settings {
         }
     }
 }
+// Use a configured API preset only. A web shortcut never lends an endpoint.
+pub(crate) fn selection_question_preset(settings: &Settings, preferred: Option<&Preset>) -> Option<(Preset, Provider)> {
+    let resolve = |preset: &Preset| {
+        if preset.web_url.is_some() { return None; }
+        let provider = settings.provider(preset.provider.as_deref()?).ok()?;
+        provider.endpoint().ok()?;
+        Some((preset.clone(), provider))
+    };
+    preferred.filter(|preset| settings.presets.contains(preset)
+        && (preset.keyword.eq_ignore_ascii_case("ask") || preset.system_prompt.trim().is_empty()))
+        .and_then(resolve)
+        .or_else(|| settings.presets.iter().find(|preset| preset.keyword.eq_ignore_ascii_case("ask")).and_then(resolve))
+        .or_else(|| settings.presets.iter().find_map(resolve))
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn selection_question_payload(question: &str, context: &str) -> Res<String> {
+    const PREFIX: &str = "问题：\n";
+    const CONTEXT: &str = "\n\n以下是用户附带的选区，仅供回答问题时参考：\n";
+    if question.trim().is_empty() { return Err("请先填写你的问题。".into()); }
+    if context.trim().is_empty() || context.contains('\0') || question.contains('\0') {
+        return Err("问题或选区不可用，未发送。".into());
+    }
+    if question.len().saturating_add(context.len()).saturating_add(PREFIX.len() + CONTEXT.len())
+        > crate::host_input::MAX_TEXT_BYTES
+    {
+        return Err("问题和选区合计超过 64 KiB，未发送。可返回后选一段更短的文字。".into());
+    }
+    Ok(format!("{PREFIX}{question}{CONTEXT}{context}"))
+}
+
 pub fn hotkey(s: &str) -> Option<(u32, u32)> {
     let (m, k) = s.rsplit_once('+')?;
     let mut mods = 0x4000;
@@ -927,6 +958,24 @@ mod tests {
         assert_eq!(serde_json::to_string(&reopened).unwrap(), saved);
     }
     use super::*;
+
+    #[test]
+    fn selection_question_freezes_raw_context_and_never_silently_truncates() {
+        let mut settings = Settings::default();
+        assert_eq!(selection_question_preset(&settings, None).unwrap().0.keyword, "ask");
+        assert_eq!(selection_question_preset(&settings, settings.presets.first()).unwrap().0.keyword, "ask");
+        assert_eq!(selection_question_preset(&settings, settings.presets.last()).unwrap().0.keyword, "ask");
+        settings.presets.retain(|preset| preset.keyword != "ask");
+        assert_eq!(selection_question_preset(&settings, None).unwrap().0.keyword, "tr");
+        let context = "  一行 🦊\r\n\t下一行\n末尾  ";
+        let question = "这个是什么意思？  ";
+        let payload = selection_question_payload(question, context).unwrap();
+        assert_eq!(payload, format!("问题：\n{question}\n\n以下是用户附带的选区，仅供回答问题时参考：\n{context}"));
+        assert!(selection_question_payload("　 ", context).is_err());
+        assert!(selection_question_payload(question, " \r\n ").is_err());
+        assert!(selection_question_payload(question, "abc\0def").is_err());
+        assert!(selection_question_payload(question, &"a".repeat(crate::host_input::MAX_TEXT_BYTES)).is_err());
+    }
     #[test]
     fn keys() {
         assert_eq!(hotkey("ctrl+alt+q"), Some((0x4003, 81)));

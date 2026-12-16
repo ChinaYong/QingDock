@@ -95,10 +95,11 @@ pub fn ask_scoped(
     turns: &[Turn],
     cancel: &AtomicBool,
     auto: Option<&TranslationPermit>,
+    require_remote_key: bool,
     on_delta: impl FnMut(&str) -> Res<()>,
 ) -> Res<core::Reply> {
     let saved_key = credentials::read(&credentials::target(scope, provider)?)?;
-    ask_inner(provider, saved_key, turns, cancel, auto, on_delta)
+    ask_inner(provider, saved_key, turns, cancel, auto, require_remote_key, on_delta)
 }
 
 fn resolve_token(
@@ -119,6 +120,7 @@ fn ask_inner(
     turns: &[Turn],
     cancel: &AtomicBool,
     auto: Option<&TranslationPermit>,
+    require_remote_key: bool,
     on_delta: impl FnMut(&str) -> Res<()>,
 ) -> Res<core::Reply> {
     let url = provider.endpoint()?;
@@ -146,6 +148,9 @@ fn ask_inner(
     let token = resolve_token(saved_key, provider.token_env.as_deref(), |var| {
         std::env::var(var).map_err(|_| format!("未找到密钥环境变量 {var}。"))
     })?;
+    if require_remote_key && !provider.is_local() && token.is_none() {
+        return Err("发送选区前，请先为当前模型连接配置 API 密钥。".into());
+    }
     if let Some(token) = token {
         let token = token.trim();
         credentials::validate_header(token)?;
@@ -487,6 +492,7 @@ mod tests {
             &[Turn::new("user", "你好")],
             &AtomicBool::new(false),
             None,
+            false,
             |part| { visible.push_str(part); Ok(()) },
         );
         let listener = thread.join().unwrap();
