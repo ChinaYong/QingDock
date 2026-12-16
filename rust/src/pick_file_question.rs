@@ -17,17 +17,20 @@ const STALE: &str = "原文件选区、动作或窗口已改变，未打开草�
 pub(super) enum Candidate {
     Text { profile: Profile, format: Format },
     Png { preset: core::Preset, target: core::VisionTarget, direct: bool },
+    Jpeg { preset: core::Preset, target: core::VisionTarget },
 }
 
 impl Candidate {
     fn read_kind(&self) -> FileReadKind {
-        match self { Self::Text { .. } => FileReadKind::Utf8Text, Self::Png { .. } => FileReadKind::Png }
+        match self { Self::Text { .. } => FileReadKind::Utf8Text, Self::Png { .. } => FileReadKind::Png,
+            Self::Jpeg { .. } => FileReadKind::Jpeg }
     }
 
     fn is_direct(&self) -> bool {
         match self {
             Self::Text { profile, .. } => !profile.is_compose(),
             Self::Png { direct, .. } => *direct,
+            Self::Jpeg { .. } => false,
         }
     }
 
@@ -46,6 +49,13 @@ impl Candidate {
                 let source = if *direct { VisionSource::SuperPanelPngDirect } else { VisionSource::SuperPanelPng };
                 anywhere_integration::attachment_destination(target.provider())?;
                 app.checked_vision_configuration(preset, target, source).map(|_| ())
+            }
+            Self::Jpeg { preset, target } => {
+                if !core::EXPLORER_JPEG_COMPOSE_PREVIEW_READY {
+                    return Err("当前版本未启用 JPEG 草稿。".into());
+                }
+                anywhere_integration::attachment_destination(target.provider())?;
+                app.checked_vision_configuration(preset, target, VisionSource::SuperPanelJpeg).map(|_| ())
             }
         }
     }
@@ -89,7 +99,9 @@ impl App {
             || self.passive_explorer_file_source().is_none() { return Vec::new(); }
         let file = anywhere_file_text::candidate(input, &self.selection_item_kinds);
         let png = explorer_selection::png_file_candidate(input, &self.selection_item_kinds).is_some();
-        if file.is_none() && !png { return Vec::new(); }
+        let jpeg = core::EXPLORER_JPEG_COMPOSE_PREVIEW_READY
+            && explorer_selection::jpeg_file_candidate(input, &self.selection_item_kinds).is_some();
+        if file.is_none() && !png && !jpeg { return Vec::new(); }
         let mut rows: Vec<_> = self.settings.presets.iter().filter_map(|preset| {
             let (scope, candidate) = if let Some(file) = &file {
                 let provider = self.settings.super_panel_file_body_provider(preset)
@@ -104,6 +116,10 @@ impl App {
                     "直发文件正文 · 先确认"
                 };
                 (scope, Candidate::Text { profile, format: file.format() })
+            } else if jpeg {
+                let target = self.settings.super_panel_jpeg_target(preset)?;
+                anywhere_integration::attachment_destination(target.provider()).ok()?;
+                ("JPEG 图片草稿", Candidate::Jpeg { preset: preset.clone(), target })
             } else {
                 let (target, direct, label) = if let Some(target) = self.settings.super_panel_png_target(preset) {
                     (target, false, "PNG 图片草稿")
@@ -254,6 +270,8 @@ impl App {
                 Document::from_panel_png(draft, preset.clone(), target.clone(), local_basename, Arc::new(png))?,
             (Candidate::Png { preset, target, direct: true }, FileAttachment::Png(png)) =>
                 Document::from_direct_panel_png(draft, preset.clone(), target.clone(), Arc::new(png))?,
+            (Candidate::Jpeg { preset, target }, FileAttachment::Jpeg(png)) =>
+                Document::from_panel_jpeg(draft, preset.clone(), target.clone(), local_basename, Arc::new(png))?,
             _ => return Err(STALE.into()),
         };
         let direct = document.is_direct_file();

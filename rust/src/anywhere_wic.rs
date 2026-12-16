@@ -1,4 +1,4 @@
-//! Bounded single-image PNG normalization for explicitly prepared Anywhere
+//! Bounded single-image normalization to PNG for explicitly prepared Anywhere
 //! requests. No file, Clipboard, preset or request sender is called here.
 //! Do not use path, Explorer kind, suffix, MIME or thumbnail as a decode proof.
 //! Call with bytes already deliberately acquired by an authorized, bounded
@@ -16,7 +16,8 @@ use windows::{
     Win32::{
         Foundation::{HGLOBAL, S_OK},
         Graphics::Imaging::{
-            CLSID_WICImagingFactory, CLSID_WICPngDecoder, CLSID_WICPngEncoder, GUID_ContainerFormatPng,
+            CLSID_WICImagingFactory, CLSID_WICJpegDecoder, CLSID_WICPngDecoder, CLSID_WICPngEncoder,
+            GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
             GUID_WICPixelFormat32bppBGRA, IWICBitmapDecoder, IWICBitmapEncoder, IWICImagingFactory,
             IWICPalette, IWICStream,
             WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapPaletteTypeCustom,
@@ -33,6 +34,7 @@ use windows::{
 };
 
 pub(crate) const MAX_ENCODED_PNG_INPUT: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_ENCODED_JPEG_INPUT: usize = MAX_ENCODED_PNG_INPUT;
 const MAX_INPUT: usize = MAX_ENCODED_PNG_INPUT;
 const MAX_OUTPUT: usize = 4 * 1024 * 1024;
 const MAX_AXIS: u32 = 4_096;
@@ -102,6 +104,152 @@ pub(crate) fn normalize_png(encoded: Vec<u8>) -> Result<NormalizedPng, MediaErro
     let bytes = encode(&factory, &raster)?;
     if !bytes.starts_with(PNG_SIGNATURE) || !png_envelope_is_single(&bytes) { return Err(MediaError::Encode); }
     Ok(NormalizedPng { metadata: raster.metadata, bytes })
+}
+
+/// Only for the explicitly authorized Explorer JPEG source. Preflight the
+/// length-delimited JPEG envelope before creating any decoder; WIC still
+/// validates/decodes the whole raster. This is not a general JPEG decoder.
+pub(crate) fn normalize_jpeg(mut encoded: Vec<u8>) -> Result<NormalizedPng, MediaError> {
+    if encoded.is_empty() || encoded.len() > MAX_ENCODED_JPEG_INPUT { return Err(MediaError::InputLimit); }
+    let (size, exif) = jpeg_envelope(&encoded).ok_or(MediaError::UnsupportedContainer)?;
+    if !raster_fits(size.0, size.1) { return Err(MediaError::RasterLimit); }
+    if let Some(exif) = exif {
+        // Do not give the native decoder EXIF (including maker data/GPS). Only
+        // a verified upright primary frame can be normalized in this slice.
+        encoded.drain(exif);
+    }
+    let _apartment = Apartment::enter()?;
+    let factory: IWICImagingFactory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+        .map_err(|_| MediaError::NativeUnavailable)?;
+    let raster = decode_frame(&factory, &encoded, Some(size))?;
+    drop(encoded);
+    let bytes = encode(&factory, &raster)?;
+    if !bytes.starts_with(PNG_SIGNATURE) || !png_envelope_is_single(&bytes) { return Err(MediaError::Encode); }
+    Ok(NormalizedPng { metadata: raster.metadata, bytes })
+}
+
+fn raster_fits(width: u32, height: u32) -> bool {
+    width != 0 && height != 0 && width <= MAX_AXIS && height <= MAX_AXIS
+        && u64::from(width) * u64::from(height) <= MAX_PIXELS
+}
+
+// Only the primary TIFF IFD's inline SHORT Orientation, never any offset
+// value, GPS data, nested IFD or embedded thumbnail. Reject a linked IFD
+// (e.g. EXIF thumbnail), duplicate/unsorted entries and malformed orientation.
+fn plain_exif_is_upright(payload: &[u8]) -> bool {
+    let Some(tiff) = payload.strip_prefix(b"Exif\0\0") else { return false; };
+    let be = match tiff.get(..4) {
+        Some(b"II*\0") => false,
+        Some(b"MM\0*") => true,
+        _ => return false,
+    };
+    let word = |bytes: &[u8]| -> Option<u16> {
+        let value = bytes.try_into().ok()?;
+        Some(if be { u16::from_be_bytes(value) } else { u16::from_le_bytes(value) })
+    };
+    let long = |bytes: &[u8]| -> Option<u32> {
+        let value = bytes.try_into().ok()?;
+        Some(if be { u32::from_be_bytes(value) } else { u32::from_le_bytes(value) })
+    };
+    let Some(ifd) = tiff.get(4..8).and_then(long).map(|n| n as usize)
+        .filter(|&n| n >= 8 && n % 2 == 0).and_then(|n| tiff.get(n..)) else { return false; };
+    let Some(count) = ifd.get(..2).and_then(word).map(usize::from).filter(|&n| n > 0 && n <= 256)
+        else { return false; };
+    let Some(entries) = ifd.get(2..2 + count * 12) else { return false; };
+    if ifd.get(2 + count * 12..6 + count * 12).and_then(long) != Some(0) { return false; }
+    let mut previous = None;
+    for entry in entries.chunks_exact(12) {
+        let tag = word(&entry[..2]).unwrap_or(0);
+        if previous.is_some_and(|last| last >= tag) || matches!(tag, 0x014a | 0x0201 | 0x0202) { return false; }
+        previous = Some(tag);
+        if tag == 0x0112 && (word(&entry[2..4]) != Some(3) || long(&entry[4..8]) != Some(1)
+            || word(&entry[8..10]) != Some(1) || entry[10..12] != [0, 0])
+        { return false; }
+    }
+    true
+}
+
+// ITU-T T.81 Annex B: distinguish marker-segment lengths from byte-stuffed
+// entropy. Keep one 8-bit baseline frame, one all-component scan, one actual
+// EOI at EOF. No progressive/other coding modes, MPF, ICC, XMP, JFXX, CMYK,
+// conflicting APP markers, or linked/declared thumbnails. Native validation
+// remains authoritative for table codes and actual decoded pixels.
+fn jpeg_envelope(bytes: &[u8]) -> Option<((u32, u32), Option<std::ops::Range<usize>>)> {
+    if !bytes.starts_with(&[0xff, 0xd8]) { return None; }
+    let mut cursor = 2;
+    let mut frame = None;
+    let mut exif = None;
+    let mut jfif = false;
+    let mut restart = None;
+    for _ in 0..256 {
+        let begin = cursor;
+        if bytes.get(cursor) != Some(&0xff) { return None; }
+        while bytes.get(cursor) == Some(&0xff) { cursor += 1; }
+        let marker = *bytes.get(cursor)?;
+        cursor += 1;
+        let len = usize::from(u16::from_be_bytes(bytes.get(cursor..cursor + 2)?.try_into().ok()?));
+        if len < 2 { return None; }
+        let end = cursor.checked_add(len)?;
+        let segment = bytes.get(cursor + 2..end)?;
+        cursor = end;
+        match marker {
+            0xe0 if !jfif && frame.is_none() && segment.len() == 14
+                && segment.starts_with(b"JFIF\0\x01") && segment[6] <= 2
+                && segment[7] <= 2 && segment[12..14] == [0, 0] => { jfif = true; }
+            0xe1 if exif.is_none() && frame.is_none() && plain_exif_is_upright(segment) => {
+                exif = Some(begin..end);
+            }
+            0xdb | 0xc4 if !segment.is_empty() => {} // quantization/Huffman tables
+            0xdd if restart.is_none() && segment.len() == 2 => {
+                restart = Some(u16::from_be_bytes(segment.try_into().ok()?));
+            }
+            0xc0 if frame.is_none() && segment.len() >= 6 && segment[0] == 8 => {
+                let height = u32::from(u16::from_be_bytes([segment[1], segment[2]]));
+                let width = u32::from(u16::from_be_bytes([segment[3], segment[4]]));
+                let components = usize::from(segment[5]);
+                if !matches!(components, 1 | 3) || segment.len() != 6 + 3 * components { return None; }
+                let mut ids = [0u8; 3];
+                for (i, part) in segment[6..].chunks_exact(3).enumerate() {
+                    if ids[..i].contains(&part[0]) || !(1..=4).contains(&(part[1] >> 4))
+                        || !(1..=4).contains(&(part[1] & 15)) || part[2] > 3
+                    { return None; }
+                    ids[i] = part[0];
+                }
+                frame = Some(((width, height), ids, components));
+            }
+            0xda => {
+                let (size, ids, components) = frame?;
+                if segment.len() != 4 + 2 * components || usize::from(segment[0]) != components
+                    || segment[1 + 2 * components..] != [0, 63, 0]
+                { return None; }
+                for (i, part) in segment[1..1 + 2 * components].chunks_exact(2).enumerate() {
+                    if part[0] != ids[i] || part[1] >> 4 > 1 || part[1] & 15 > 1 { return None; }
+                }
+                let mut data = false;
+                let mut next_restart = 0xd0;
+                while let Some(&byte) = bytes.get(cursor) {
+                    cursor += 1;
+                    if byte != 0xff { data = true; continue; }
+                    let fill = bytes.get(cursor) == Some(&0xff);
+                    while bytes.get(cursor) == Some(&0xff) { cursor += 1; }
+                    let marker = *bytes.get(cursor)?;
+                    cursor += 1;
+                    match marker {
+                        0 if !fill => { data = true; }
+                        0xd0..=0xd7 if restart.unwrap_or(0) > 0 && data && marker == next_restart => {
+                            next_restart = 0xd0 + ((next_restart - 0xd0 + 1) % 8);
+                            data = false;
+                        }
+                        0xd9 if data && cursor == bytes.len() => return Some((size, exif)),
+                        _ => return None,
+                    }
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// Decode only the immutable normalized image already owned by the draft.
@@ -269,6 +417,10 @@ fn png_envelope_is_single(bytes: &[u8]) -> bool {
 }
 
 fn decode(factory: &IWICImagingFactory, encoded: &[u8]) -> Result<Raster, MediaError> {
+    decode_frame(factory, encoded, None)
+}
+
+fn decode_frame(factory: &IWICImagingFactory, encoded: &[u8], jpeg_size: Option<(u32, u32)>) -> Result<Raster, MediaError> {
     unsafe {
         // InitializeFromMemory borrows this slice. All native objects are local,
         // released in reverse order before return, and receive read-only access.
@@ -276,10 +428,12 @@ fn decode(factory: &IWICImagingFactory, encoded: &[u8]) -> Result<Raster, MediaE
         source.InitializeFromMemory(encoded).map_err(|_| MediaError::Decode)?;
         // Select Microsoft's exact decoder, never arbitrate across installed
         // third-party decoders for attacker-controlled signatures.
-        let decoder: IWICBitmapDecoder = CoCreateInstance(&CLSID_WICPngDecoder, None, CLSCTX_INPROC_SERVER)
+        let (codec, container) = if jpeg_size.is_some() { (&CLSID_WICJpegDecoder, GUID_ContainerFormatJpeg) }
+            else { (&CLSID_WICPngDecoder, GUID_ContainerFormatPng) };
+        let decoder: IWICBitmapDecoder = CoCreateInstance(codec, None, CLSCTX_INPROC_SERVER)
             .map_err(|_| MediaError::NativeUnavailable)?;
         decoder.Initialize(&source, WICDecodeMetadataCacheOnDemand).map_err(|_| MediaError::Decode)?;
-        if decoder.GetContainerFormat().ok() != Some(GUID_ContainerFormatPng)
+        if decoder.GetContainerFormat().ok() != Some(container)
             || decoder.GetFrameCount().ok() != Some(1)
         {
             return Err(MediaError::Decode);
@@ -287,11 +441,8 @@ fn decode(factory: &IWICImagingFactory, encoded: &[u8]) -> Result<Raster, MediaE
         let frame = decoder.GetFrame(0).map_err(|_| MediaError::Decode)?;
         let (mut width, mut height) = (0, 0);
         frame.GetSize(&mut width, &mut height).map_err(|_| MediaError::Decode)?;
-        if width == 0 || height == 0 || width > MAX_AXIS || height > MAX_AXIS
-            || u64::from(width) * u64::from(height) > MAX_PIXELS
-        {
-            return Err(MediaError::RasterLimit);
-        }
+        if jpeg_size.is_some_and(|size| size != (width, height)) { return Err(MediaError::Decode); }
+        if !raster_fits(width, height) { return Err(MediaError::RasterLimit); }
         let metadata = ImageMetadata::new(width, height, ImageFormat::Png).map_err(|_| MediaError::RasterLimit)?;
         let format = GUID_WICPixelFormat32bppBGRA;
         let converter = factory.CreateFormatConverter().map_err(|_| MediaError::NativeUnavailable)?;
@@ -305,6 +456,9 @@ fn decode(factory: &IWICImagingFactory, encoded: &[u8]) -> Result<Raster, MediaE
         let mut pixels = vec![0u8; (stride * height) as usize];
         // Decode the entire validated frame, not a thumb or header probe.
         converter.CopyPixels(null(), stride, &mut pixels).map_err(|_| MediaError::Decode)?;
+        if jpeg_size.is_some() && pixels.chunks_exact(4).any(|pixel| pixel[3] != 255) {
+            return Err(MediaError::Decode);
+        }
         Ok(Raster { metadata, stride, pixels })
     }
 }
@@ -380,9 +534,73 @@ pub(crate) const PNG_FIXTURE: &[u8] = &[
     0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
 ];
 
+// Owned baseline 3×2 grayscale JPEG, encoded independently of Windows/WIC.
+#[cfg(test)]
+pub(crate) const JPEG_FIXTURE: &[u8] = &[
+    0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01,
+    0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x43,
+    0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x02, 0x02, 0x03, 0x02, 0x02, 0x02, 0x02, 0x02, 0x04, 0x03,
+    0x03, 0x02, 0x03, 0x05, 0x04, 0x05, 0x05, 0x05, 0x04, 0x04, 0x04, 0x05,
+    0x06, 0x07, 0x06, 0x05, 0x05, 0x07, 0x06, 0x04, 0x04, 0x06, 0x09, 0x06,
+    0x07, 0x08, 0x08, 0x08, 0x08, 0x08, 0x05, 0x06, 0x09, 0x0a, 0x09, 0x08,
+    0x0a, 0x07, 0x08, 0x08, 0x08, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x02,
+    0x00, 0x03, 0x01, 0x01, 0x11, 0x00, 0xff, 0xc4, 0x00, 0x14, 0x00, 0x01,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x08, 0xff, 0xc4, 0x00, 0x1e, 0x10, 0x00, 0x00, 0x07,
+    0x01, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x11, 0x00, 0x21, 0x31,
+    0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0x70, 0x62,
+    0xfa, 0x0d, 0xf7, 0x27, 0xa5, 0x3d, 0xce, 0x32, 0xcb, 0xbd, 0xbf, 0x34,
+    0xcf, 0x21, 0xec, 0x96, 0x36, 0x71, 0x10, 0x35, 0xf9, 0x25, 0xa3, 0xa3,
+    0xa2, 0xdb, 0x84, 0xcb, 0xc1, 0x04, 0x9b, 0x35, 0x40, 0xc4, 0x49, 0x24,
+    0xc3, 0xa3, 0xc2, 0x90, 0xa0, 0x1e, 0xfe, 0x79, 0xff, 0xd9,
+];
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn metadata_jpeg(marker: u8, payload: &[u8]) -> Vec<u8> {
+        let mut fixture = JPEG_FIXTURE[..20].to_vec(); // after the JFIF segment
+        fixture.extend_from_slice(&[0xff, marker]);
+        fixture.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+        fixture.extend_from_slice(payload);
+        fixture.extend_from_slice(&JPEG_FIXTURE[20..]);
+        fixture
+    }
+
+    #[test]
+    fn native_baseline_jpeg_converts_single_upright_image_and_refuses_ambiguous_input() {
+        let mut exif = b"Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x01\0\0\0\0\0\0\0".to_vec();
+        exif.extend_from_slice(b"fixture-only-source-metadata");
+        let one = normalize_jpeg(JPEG_FIXTURE.to_vec()).unwrap();
+        let with = normalize_jpeg(metadata_jpeg(0xe1, &exif)).unwrap();
+        assert_eq!((one.metadata().width(), one.metadata().height()), (3, 2));
+        let thumb = draft_thumbnail(&with).unwrap();
+        assert_eq!((thumb.width, thumb.height), (3, 2));
+        assert_eq!(draft_thumbnail(&one).unwrap().pixels, thumb.pixels);
+        assert!(thumb.pixels.chunks_exact(4).all(|pixel| pixel[0] == pixel[1] && pixel[1] == pixel[2] && pixel[3] == 255));
+        assert!(thumb.pixels.chunks_exact(4).any(|pixel| pixel[0] != thumb.pixels[0]));
+        assert!(with.encoded().starts_with(PNG_SIGNATURE));
+        assert!(!with.encoded().windows(b"fixture-only-source-metadata".len()).any(|w| w == b"fixture-only-source-metadata"));
+
+        let duplicated = {
+            let mut jpeg = metadata_jpeg(0xe1, &exif);
+            let len = exif.len() + 4;
+            jpeg.extend_from_within(20..20 + len);
+            jpeg[20..].rotate_right(len);
+            jpeg
+        };
+        exif[24] = 6; // valid inline orientation; rotating is not supported in this slice.
+        for rejected in [metadata_jpeg(0xe1, &exif), duplicated, metadata_jpeg(0xe2, b"MPF\0"),
+            [JPEG_FIXTURE, JPEG_FIXTURE].concat(), [JPEG_FIXTURE, &[0][..]].concat(), PNG_FIXTURE.to_vec()]
+        {
+            assert!(matches!(normalize_jpeg(rejected), Err(MediaError::UnsupportedContainer)));
+        }
+    }
+
     #[test]
     fn native_png_preserves_full_pixels_but_drops_original_metadata() {
         let image = normalize_png(PNG_FIXTURE.to_vec()).unwrap();

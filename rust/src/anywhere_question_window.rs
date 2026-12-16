@@ -688,7 +688,7 @@ impl QuestionWindow {
         }
         let preset_text = doc.text_preset().is_some();
         let vision = doc.is_vision();
-        let file_png = doc.vision_source() == Some(VisionSource::SuperPanelPng);
+        let attached = doc.vision_source();
         let file = doc.file_profile().is_some();
         let direct = doc.is_direct_file();
         set(self.edit, &display_lines(doc.initial_question()));
@@ -698,7 +698,8 @@ impl QuestionWindow {
         self.append_refused = None;
         set(self.output, "");
         self.changed();
-        self.status(if file_png { "已保留本次读取的一张 PNG。填写问题并确认发送才会联网。" }
+        self.status(if attached == Some(VisionSource::SuperPanelPng) { "已保留本次读取的一张 PNG。填写问题并确认发送才会联网。" }
+            else if attached == Some(VisionSource::SuperPanelJpeg) { "已将本次读取的 JPEG 转为 PNG。可先预览，确认发送才会联网。" }
             else if vision { "发送包含问题、一张图片和预设指令。打开草稿不会发送。" }
             else if file { "已保留本次操作读取的正文。可先预览；填写问题并确认发送才会联网。" }
             else if preset_text { "可继续修改问题；打开草稿不会请求模型。" }
@@ -886,6 +887,7 @@ impl QuestionWindow {
         let title = if let Some((preset, _)) = doc.vision_preset() {
             let kind = match doc.vision_source() {
                 Some(VisionSource::SuperPanelPng) => "PNG 图片草稿",
+                Some(VisionSource::SuperPanelJpeg) => "JPEG 图片草稿",
                 Some(VisionSource::SuperPanelPngDirect) => "PNG 直发回答",
                 _ => "图片提问",
             };
@@ -900,8 +902,12 @@ impl QuestionWindow {
         };
         set(self.title, &title);
         if let Some((width, height)) = doc.vision_size() {
-            if doc.vision_source() == Some(VisionSource::SuperPanelPng) {
-                let scope = format!("本次读取的 1 张 PNG（{width}×{height}）");
+            if let Some(source) = doc.vision_source().filter(|source|
+                matches!(source, VisionSource::SuperPanelPng | VisionSource::SuperPanelJpeg))
+            {
+                let scope = if source == VisionSource::SuperPanelJpeg {
+                    format!("本次读取的 1 张 JPEG（{width}×{height}，已转 PNG）")
+                } else { format!("本次读取的 1 张 PNG（{width}×{height}）") };
                 let notice = doc.vision_local_basename().map_or_else(|| scope.clone(), |name| format!("{scope} · {name}"));
                 set(self.hint, &notice);
             } else {

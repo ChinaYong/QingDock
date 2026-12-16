@@ -80,7 +80,11 @@ fn vision_send_notice(provider: &Provider, preset: &core::Preset, question: &str
     let (origin, model, alias) = attachment_destination(provider)?;
     let instructions = if preset.system_prompt.is_empty() { "无".into() }
         else { consent_identity(&preset.system_prompt, 160) };
-    let file_scope = if source == VisionSource::SuperPanelPng { "不会另附文件名或路径。" } else { "" };
+    let file_scope = match source {
+        VisionSource::SuperPanelPng => "不会另附文件名或路径。",
+        VisionSource::SuperPanelJpeg => "由本地 JPEG 转换，不会另附文件名、路径或原始元数据。",
+        _ => "",
+    };
     Ok(format!(
         "发送这个图片提问？\n\n模型：{model}\n连接：{alias}\n目标主机：{origin}\n预设：{}\n\n发送 1 张 PNG（{}×{}）、完整问题和预设指令。{file_scope}\n问题预览：{}\n预设指令预览：{}\n\n点「确定」才发送。",
         consent_identity(&preset.name, 96), size.0, size.1, consent_identity(question, 220), instructions,
@@ -444,7 +448,10 @@ impl App {
         self.require_anywhere_use_enabled()?;
         let surface = match source {
             VisionSource::Home => Surface::Launcher,
-            VisionSource::SuperPanelPng | VisionSource::SuperPanelPngDirect => Surface::Selection,
+            VisionSource::SuperPanelJpeg if !core::EXPLORER_JPEG_COMPOSE_PREVIEW_READY =>
+                return Err("当前版本未启用 JPEG 草稿。".into()),
+            VisionSource::SuperPanelPng | VisionSource::SuperPanelPngDirect | VisionSource::SuperPanelJpeg =>
+                Surface::Selection,
         };
         self.require_plugin_visible(plugins::ANYWHERE, surface)?;
         let disk = ConfigRevision::read(&self.config)?.settings()?;
@@ -1563,7 +1570,7 @@ impl App {
             history_id: None, provider: Some(provider.id.clone()), web_url: None, quick_reply: true,
             text_dispatch: Some(core::TextDispatch { mode: core::TextDispatchMode::Direct, home: false,
                 super_panel: false, question_image: false, super_panel_file_body: false,
-                super_panel_file_direct: !png, super_panel_png: false, super_panel_png_direct: png }),
+                super_panel_file_direct: !png, super_panel_png: false, super_panel_png_direct: png, super_panel_jpeg: false }),
         };
         self.settings.providers = vec![provider.clone()];
         self.settings.presets = vec![preset.clone()];
@@ -1780,7 +1787,7 @@ impl App {
             let preset = |keyword: &str, prompt: &str, mode, home, super_panel| core::Preset {
                 name: keyword.into(), keyword: keyword.into(), system_prompt: prompt.into(), history_id: None,
                 provider: Some(provider.id.clone()), web_url: None, quick_reply: true,
-                text_dispatch: Some(core::TextDispatch { mode, home, super_panel, question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false, super_panel_png_direct: false }),
+                text_dispatch: Some(core::TextDispatch { mode, home, super_panel, question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false, super_panel_png_direct: false, super_panel_jpeg: false }),
             };
             self.config = profile.0.join("config.json");
             self.settings.providers = vec![provider.clone()];

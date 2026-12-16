@@ -181,6 +181,9 @@ pub(crate) fn decode_catalog(body: &[u8], bearer: Option<&str>) -> Res<ModelCata
 pub(crate) const EXPLORER_DIRECT_FILE_PREVIEW_READY: bool = true;
 #[cfg(windows)]
 pub(crate) const EXPLORER_DIRECT_PNG_PREVIEW_READY: bool = true;
+// Enable row and Settings together only after native JPEG validation.
+#[cfg(windows)]
+pub(crate) const EXPLORER_JPEG_COMPOSE_PREVIEW_READY: bool = false;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) enum TextDispatchMode { Direct, Compose }
@@ -209,6 +212,9 @@ pub(crate) struct TextDispatch {
     /// Independent, separately confirmed passive Explorer PNG Direct opt-in.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) super_panel_png_direct: bool,
+    /// Independent Compose-only grant for one explicitly chosen Explorer JPEG.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) super_panel_jpeg: bool,
 }
 
 fn is_false(value: &bool) -> bool { !*value }
@@ -718,6 +724,7 @@ impl Settings {
                     policy.question_image = false;
                     policy.super_panel_png = false;
                     policy.super_panel_png_direct = false;
+                    policy.super_panel_jpeg = false;
                 }
             }
         }
@@ -775,6 +782,17 @@ impl Settings {
     pub(crate) fn super_panel_png_target(&self, preset: &Preset) -> Option<VisionTarget> {
         let policy = preset.text_dispatch?;
         if !policy.super_panel_png || policy.mode != TextDispatchMode::Compose
+            || preset.web_url.is_some() || !self.presets.contains(preset)
+        {
+            return None;
+        }
+        self.vision_target(preset.provider.as_deref()?)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn super_panel_jpeg_target(&self, preset: &Preset) -> Option<VisionTarget> {
+        let policy = preset.text_dispatch?;
+        if !policy.super_panel_jpeg || policy.mode != TextDispatchMode::Compose
             || preset.web_url.is_some() || !self.presets.contains(preset)
         {
             return None;
@@ -853,7 +871,7 @@ fn vision_mark_is_explicit_exact_and_preserved_by_ordinary_settings_areas() {
 fn vision_connection_change_revokes_image_only_and_new_mark_does_not_reenable_presets() {
     let mut settings = Settings::default();
     let initial = settings.providers[0].clone();
-    let text_only = TextDispatch { mode: TextDispatchMode::Compose, home: false, super_panel: true, question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false, super_panel_png_direct: false };
+    let text_only = TextDispatch { mode: TextDispatchMode::Compose, home: false, super_panel: true, question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false, super_panel_png_direct: false, super_panel_jpeg: false };
     assert!(!serde_json::to_string(&text_only).unwrap().contains("QuestionImage"));
     let legacy: TextDispatch = serde_json::from_str(r#"{"Mode":"Compose","Home":true,"SuperPanel":false}"#).unwrap();
     assert!(!legacy.question_image);
@@ -929,6 +947,32 @@ fn selected_png_needs_its_own_saved_compose_opt_in_and_current_vision_declaratio
     changed.revoke_vision_connection(&provider.id);
     assert!(!changed.presets[0].text_dispatch.unwrap().super_panel_png);
     assert!(changed.super_panel_png_target(&changed.presets[0]).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn selected_jpeg_grant_is_independent_and_compose_only() {
+    let mut settings = Settings::default();
+    let provider = settings.providers[0].clone();
+    let png_only: TextDispatch = serde_json::from_str(
+        r#"{"Mode":"Compose","Home":false,"SuperPanel":false,"SuperPanelPng":true}"#,
+    ).unwrap();
+    assert!(!png_only.super_panel_jpeg && !serde_json::to_string(&png_only).unwrap().contains("SuperPanelJpeg"));
+    settings.stage_vision_connection(&provider, &provider, Some(VisionConnection::for_provider(&provider).unwrap())).unwrap();
+    settings.presets[0].text_dispatch = Some(png_only);
+    assert!(settings.super_panel_jpeg_target(&settings.presets[0]).is_none());
+
+    let jpeg_only = TextDispatch { super_panel_jpeg: true, super_panel_png: false, ..png_only };
+    settings.presets[0].text_dispatch = Some(jpeg_only);
+    let mut disk = Settings::parse(&serde_json::to_string(&settings).unwrap()).unwrap();
+    let preset = &settings.presets[0];
+    assert!(disk.super_panel_jpeg_target(preset).is_some());
+    assert!(disk.super_panel_jpeg_target(preset) == settings.vision_target(&provider.id));
+    assert!(disk.super_panel_png_target(preset).is_none());
+    disk.presets[0].text_dispatch = Some(TextDispatch { mode: TextDispatchMode::Direct, ..jpeg_only });
+    assert!(disk.super_panel_jpeg_target(&disk.presets[0]).is_none());
+    settings.revoke_vision_connection(&provider.id);
+    assert!(!settings.presets[0].text_dispatch.unwrap().super_panel_jpeg);
 }
 
 #[cfg(test)]

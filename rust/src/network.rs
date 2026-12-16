@@ -577,7 +577,7 @@ mod tests {
             mode: if panel_direct { TextDispatchMode::Direct } else { TextDispatchMode::Compose },
             home: false, super_panel: false, question_image: !panel_direct,
             super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false,
-            super_panel_png_direct: panel_direct,
+            super_panel_png_direct: panel_direct, super_panel_jpeg: false,
         });
         let preset = config.presets[0].clone();
         let target = (if panel_direct { config.super_panel_direct_png_target(&preset) }
