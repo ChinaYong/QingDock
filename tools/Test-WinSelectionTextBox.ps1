@@ -18,7 +18,9 @@ using System.Threading;
 using System.Windows.Automation;
 public static class QingDockSelectionFixture {
     private static int warmState;
+    private static string warmPhase = "worker_start";
     public static int WarmState { get { return Volatile.Read(ref warmState); } }
+    public static string WarmPhase { get { return Volatile.Read(ref warmPhase); } }
 
     public static void StartOwnedUiaWarmup(IntPtr hwnd, int pid, string editId) {
         // UIA can call back into WPF on its dispatcher. Use a separate MTA
@@ -26,20 +28,25 @@ public static class QingDockSelectionFixture {
         var worker = new Thread(() => {
             int stage = -1;
             try {
+                Volatile.Write(ref warmPhase, "native_owner");
                 uint windowPid;
                 if (GetWindowThreadProcessId(hwnd, out windowPid) == 0 || windowPid != (uint)pid) return;
+                Volatile.Write(ref warmPhase, "from_handle");
                 var root = AutomationElement.FromHandle(hwnd);
+                Volatile.Write(ref warmPhase, "root_identity");
                 if (root == null || root.Current.ProcessId != pid
                     || root.Current.NativeWindowHandle != unchecked((int)hwnd.ToInt64())) return;
+                Volatile.Write(ref warmPhase, "find_owned_edit");
                 var edit = root.FindFirst(TreeScope.Descendants,
                     new PropertyCondition(AutomationElement.AutomationIdProperty, editId));
+                stage = -2;
+                Volatile.Write(ref warmPhase, "edit_identity");
+                if (edit == null || edit.Current.ProcessId != pid || edit.Current.ControlType != ControlType.Edit) return;
+                Volatile.Write(ref warmPhase, "text_pattern");
                 object pattern;
-                if (edit == null || edit.Current.ProcessId != pid || edit.Current.ControlType != ControlType.Edit
-                    || !edit.TryGetCurrentPattern(TextPattern.Pattern, out pattern)) {
-                    stage = -2;
-                    return;
-                }
+                if (!edit.TryGetCurrentPattern(TextPattern.Pattern, out pattern)) return;
                 // Only the owned element's focus state, no text or ranges.
+                Volatile.Write(ref warmPhase, "edit_focus");
                 stage = edit.Current.HasKeyboardFocus ? 2 : 1;
             } catch (Exception) {
                 stage = -3;
@@ -121,11 +128,13 @@ function Initialize-OwnedWpfProvider {
         $window.UpdateLayout()
         [void]$edit.Focus()
         $frame = [System.Windows.Threading.DispatcherFrame]::new()
+        # Only fixture startup gets extra headroom for a slow hosted UIA service.
+        $warmBudgetMs = 8000
         $warmClock = [Diagnostics.Stopwatch]::StartNew()
         $poll = [System.Windows.Threading.DispatcherTimer]::new()
         $poll.Interval = [TimeSpan]::FromMilliseconds(25)
         $poll.Add_Tick({
-            if ([QingDockSelectionFixture]::WarmState -ne 0 -or $warmClock.ElapsedMilliseconds -ge 4000) {
+            if ([QingDockSelectionFixture]::WarmState -ne 0 -or $warmClock.ElapsedMilliseconds -ge $warmBudgetMs) {
                 $frame.Continue = $false
             }
         }.GetNewClosure())
@@ -138,8 +147,9 @@ function Initialize-OwnedWpfProvider {
         }
         $stage = [QingDockSelectionFixture]::WarmState
         $elapsed = $warmClock.ElapsedMilliseconds
-        [Console]::WriteLine("WPF provider preflight: stage=$stage elapsed_ms=$elapsed budget_ms=4000")
-        if ($stage -lt 1 -or $elapsed -ge 4000) {
+        $phase = [QingDockSelectionFixture]::WarmPhase
+        [Console]::WriteLine("WPF provider preflight: stage=$stage phase=$phase elapsed_ms=$elapsed budget_ms=$warmBudgetMs")
+        if ($stage -lt 1 -or $elapsed -ge $warmBudgetMs) {
             throw 'The owned WPF UI Automation provider did not become ready.'
         }
     } finally {
@@ -155,7 +165,7 @@ $timer.Interval = [TimeSpan]::FromMilliseconds(50)
 $clock = [Diagnostics.Stopwatch]::new()
 $timer.Add_Tick({
     # Allow for variable hosted runner speed in the cumulative native tests.
-    # Leave 25 seconds of the 120-second CI step for wrapper setup and cleanup.
+    # Leave 25 seconds of the 120-second CI step for the wrapper, including its separate 8-second preflight.
     if ($process.HasExited -or $clock.ElapsedMilliseconds -ge 95000) {
         $timer.Stop()
         Clear-FixtureTransport
