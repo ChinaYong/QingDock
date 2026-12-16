@@ -21357,8 +21357,12 @@ exit $Code
                 && self.pump_paste_test(1500, |app| !app.object_copy_busy)
                 && clipboard_is(self, host_clipboard::launcher_clipboard_sequence(), LEGACY) && remains_open(self);
             // Reuse the owned Edit and the footer's exact owned clipboard
-            // value. Only the categorised broker failure is synthetic.
+            // value. Only the categorised broker failure is synthetic. The
+            // test App skips reload; admit the real hosted configuration revision.
+            let prior_revision = self.config_revision.take();
+            if legacy { self.config_revision = ConfigRevision::read(&self.config).ok(); }
             let recovery = legacy && (|| -> Option<bool> {
+                let revision_seeded = self.config_revision.is_some();
                 let package = self.registry.packages.iter().position(|p| p.id == plugins::ANYWHERE && p.enabled)?;
                 if self.anywhere_question.as_ref().is_some_and(|w| w.document().is_some()) { return None; }
                 unsafe { SetForegroundWindow(source); SetFocus(edit); }
@@ -21392,10 +21396,11 @@ exit $Code
                             && doc.context() == LEGACY && doc.initial_question().is_empty() && doc.pending().is_none()));
                 if release { self.retire_detached_question(); }
                 Self::record_smoke(format_args!(
-                    "panel clipboard recovery: ordinary_absent={ordinary_absent} disabled_absent={disabled_absent} before={before} down_no_read={down} release={release} exact_local_draft={draft}"
+                    "panel clipboard recovery: revision_seeded={revision_seeded} ordinary_absent={ordinary_absent} disabled_absent={disabled_absent} before={before} down_no_read={down} release={release} exact_local_draft={draft}"
                 ));
                 Some(ordinary_absent && disabled_absent && down && release && draft)
             })() == Some(true);
+            self.config_revision = prior_revision;
             let no_recency_or_job = self.next == next && self.busy.is_none()
                 && self.app_history.json().is_ok_and(|current| current == history);
             Self::record_smoke(format_args!(
