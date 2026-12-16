@@ -86,13 +86,25 @@ pub(crate) fn home_layout_strip_width(search_width: i32, dpi: u32) -> i32 {
     if search_width >= strip + search_and_object { strip } else { 0 }
 }
 
+// Keep decoration below the content heading and above the unchanged native text.
+#[cfg(any(windows, test))]
+fn home_empty_badge(left: i32, width: i32, content_top: i32, label_top: i32, dpi: u32) -> Option<[i32; 4]> {
+    let px = |dip: i32| dip * dpi.max(96) as i32 / 96;
+    let side = px(44);
+    let bottom = label_top - px(12);
+    let top = bottom - side;
+    if width < side + px(16) || top < content_top + px(4) { return None; }
+    let x = left + (width - side) / 2;
+    Some([x, top, x + side, bottom])
+}
+
 #[cfg(windows)]
 mod win {
-    use super::{resolve_palette, Palette, ThemeChoice};
+    use super::{home_empty_badge, resolve_palette, rgb, Palette, ThemeChoice};
     use crate::native::wide;
     use std::{cell::{Cell, RefCell}, ptr::{null, null_mut}};
     use windows_sys::Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
             Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_ROUND},
             Gdi::*,
@@ -115,8 +127,20 @@ mod win {
             }
         }
     }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum HomeEmptyGlyph { Recent, NoMatches }
+    type HomeEmptyBounds = [i32; 4];
+
+    #[derive(Clone, Copy)]
+    struct HomeEmptyBadge {
+        owner: HWND,
+        bounds: Option<HomeEmptyBounds>,
+        glyph: Option<HomeEmptyGlyph>,
+    }
+
     thread_local! {
         static ACTIVE: Cell<Option<Palette>> = const { Cell::new(None) };
+        static HOME_EMPTY_BADGE: Cell<Option<HomeEmptyBadge>> = const { Cell::new(None) };
         static BODY: RefCell<Option<Brushes>> = const { RefCell::new(None) };
         static SEARCH: Cell<(RECT, HWND)> = const { Cell::new((RECT { left: 0, top: 0, right: 0, bottom: 0 }, null_mut())) };
         static PRIMARY_STATIC: Cell<HWND> = const { Cell::new(null_mut()) };
@@ -208,6 +232,80 @@ mod win {
         FillRect(dc, rect, GetStockObject(DC_BRUSH) as HBRUSH);
     }
 
+    fn badge_rect([left, top, right, bottom]: HomeEmptyBounds) -> RECT {
+        RECT { left, top, right, bottom }
+    }
+
+    fn update_home_empty(owner: HWND, change: impl FnOnce(&mut HomeEmptyBadge)) {
+        let (before, after) = HOME_EMPTY_BADGE.with(|cache| {
+            let mut state = cache.get().filter(|s| s.owner == owner)
+                .unwrap_or(HomeEmptyBadge { owner, bounds: None, glyph: None });
+            let before = state.bounds.zip(state.glyph);
+            change(&mut state);
+            let after = state.bounds.zip(state.glyph);
+            cache.set(Some(state));
+            (before, after)
+        });
+        if before != after {
+            if let Some((bounds, _)) = before {
+                unsafe { InvalidateRect(owner, &badge_rect(bounds), 1); }
+            }
+            if let Some((bounds, _)) = after.filter(|&(bounds, _)| Some(bounds) != before.map(|b| b.0)) {
+                unsafe { InvalidateRect(owner, &badge_rect(bounds), 1); }
+            }
+        }
+    }
+
+    pub(crate) fn set_home_empty_glyph(owner: HWND, glyph: Option<HomeEmptyGlyph>) {
+        update_home_empty(owner, |state| state.glyph = glyph);
+    }
+
+    pub(crate) fn layout_home_empty_badge(owner: HWND, left: i32, width: i32, content_top: i32, label_top: i32, dpi: u32) {
+        let bounds = home_empty_badge(left, width, content_top, label_top, dpi);
+        update_home_empty(owner, |state| state.bounds = bounds);
+    }
+
+    fn home_empty_fill(p: Palette) -> u32 {
+        if p.dark { rgb(22, 30, 45) } else { rgb(235, 240, 247) }
+    }
+
+    unsafe fn draw_home_empty(hwnd: HWND, dc: HDC, dpi: i32, p: Palette) {
+        let Some((bounds, glyph)) = HOME_EMPTY_BADGE.with(Cell::get).filter(|s| s.owner == hwnd)
+            .and_then(|s| s.bounds.zip(s.glyph)) else { return; };
+        let rect = badge_rect(bounds);
+        if RectVisible(dc, &rect) == 0 { return; }
+
+        let px = |n| n * dpi / 96;
+        let badge = home_empty_fill(p);
+        rounded(dc, &rect, px(22), badge);
+        let x = (rect.left + rect.right - px(26)) / 2;
+        let y = (rect.top + rect.bottom - px(26)) / 2;
+        let point = |a, b| POINT { x: x + px(a), y: y + px(b) };
+        SelectObject(dc, GetStockObject(NULL_PEN));
+        SelectObject(dc, GetStockObject(DC_BRUSH));
+        let ring = |outer: [i32; 4], inner: [i32; 4]| {
+            for ([a, b, c, d], color) in [(outer, p.muted), (inner, badge)] {
+                SetDCBrushColor(dc, color);
+                Ellipse(dc, x + px(a), y + px(b), x + px(c), y + px(d));
+            }
+        };
+        match glyph {
+            HomeEmptyGlyph::Recent => {
+                ring([2, 2, 24, 24], [4, 4, 22, 22]);
+                fill(dc, &RECT { left: x + px(12), top: y + px(6),
+                    right: x + px(14), bottom: y + px(14) }, p.muted);
+                let hand = [point(12, 13), point(14, 12), point(19, 15), point(18, 17)];
+                Polygon(dc, hand.as_ptr(), hand.len() as i32);
+            }
+            HomeEmptyGlyph::NoMatches => {
+                ring([3, 3, 20, 20], [5, 5, 18, 18]);
+                SetDCBrushColor(dc, p.muted);
+                let handle = [point(15, 17), point(17, 15), point(24, 22), point(22, 24)];
+                Polygon(dc, handle.as_ptr(), handle.len() as i32);
+            }
+        }
+    }
+
     pub unsafe fn color(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
         let p = palette()?;
         if w == 0 { return None; }
@@ -225,10 +323,13 @@ mod win {
                 FillRect(dc, &client, base);
                 let saved = SaveDC(dc);
                 if saved != 0 {
-                    let corner = (12 * GetDpiForWindow(hwnd).max(96) / 96) as i32;
+                    let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+                    let corner = 12 * dpi / 96;
                     rounded(dc, &frame, corner, p.outline);
                     frame.left += 1; frame.right -= 1; frame.top += 1; frame.bottom -= 1;
                     rounded(dc, &frame, corner, p.surface);
+                    // With a contrast theme the normal system erase path remains text-only.
+                    draw_home_empty(hwnd, dc, dpi, p);
                     RestoreDC(dc, saved);
                 }
                 return Some(1);
@@ -322,7 +423,7 @@ mod win {
     }
 
     #[derive(Clone, Copy)]
-    enum ButtonIcon { Glyph(u16), Layout { grouped: bool } }
+    enum ButtonIcon { Glyph(u16), Layout { grouped: bool }, SettingsSliders }
 
     /// Native Button HWNDs keep their keyboard/notification behavior; only
     /// the paint is replaced, including a system-color fallback.
@@ -340,6 +441,10 @@ mod win {
         draw_button(owner, item, palette(), active, Some(ButtonIcon::Layout { grouped }));
     }
 
+    pub unsafe fn draw_home_settings(owner: HWND, item: &DRAWITEMSTRUCT) {
+        draw_button(owner, item, palette(), false, Some(ButtonIcon::SettingsSliders));
+    }
+
     unsafe fn draw_button(
         owner: HWND, item: &DRAWITEMSTRUCT, p: Option<Palette>, primary: bool, icon: Option<ButtonIcon>,
     ) {
@@ -351,15 +456,16 @@ mod win {
         let pressed = item.itemState & ODS_SELECTED != 0;
         let focused = item.itemState & ODS_FOCUS != 0;
         let disabled = item.itemState & ODS_DISABLED != 0;
+        let sliders = matches!(icon, Some(ButtonIcon::SettingsSliders));
         let layout_active = primary && matches!(icon, Some(ButtonIcon::Layout { .. }));
         let text_color = if let Some(p) = p {
             fill(dc, &rc, p.background);
             let mut outer = rc;
             InflateRect(&mut outer, -1, -1);
-            rounded(dc, &outer, px(8), if focused || primary { p.accent } else { p.outline });
+            rounded(dc, &outer, px(if sliders { 10 } else { 8 }), if focused || primary { p.accent } else { p.outline });
             InflateRect(&mut outer, -1, -1);
-            rounded(dc, &outer, px(7), if pressed || primary { p.selection } else { p.surface });
-            if disabled { p.muted } else { p.text }
+            rounded(dc, &outer, px(if sliders { 9 } else { 7 }), if pressed || primary { p.selection } else { p.surface });
+            if disabled || sliders { p.muted } else { p.text }
         } else {
             let mut frame = rc;
             let mut flags = DFCS_BUTTONPUSH;
@@ -374,20 +480,32 @@ mod win {
                 GetSysColor(if disabled { COLOR_GRAYTEXT } else { COLOR_BTNTEXT })
             }
         };
-        if let Some(ButtonIcon::Layout { grouped }) = icon {
-            let x = (rc.left + rc.right - px(16)) / 2;
-            let y = (rc.top + rc.bottom - px(16)) / 2;
+        if matches!(icon, Some(ButtonIcon::Layout { .. } | ButtonIcon::SettingsSliders)) {
+            let side = if sliders { 20 } else { 16 };
+            let x = (rc.left + rc.right - px(side)) / 2;
+            let y = (rc.top + rc.bottom - px(side)) / 2;
             let mark = |left, top, width, height| {
                 fill(dc, &RECT { left: x + px(left), top: y + px(top),
                     right: x + px(left + width), bottom: y + px(top + height) }, text_color);
             };
-            if grouped {
-                for (left, top) in [(0, 0), (9, 0), (0, 9), (9, 9)] { mark(left, top, 7, 7); }
-            } else {
-                for top in [1, 7, 13] {
-                    mark(0, top, 2, 2);
-                    mark(5, top, 11, 2);
+            match icon {
+                Some(ButtonIcon::SettingsSliders) => {
+                    // v03's three vertical tracks with independent offset knobs.
+                    for (left, knob) in [(1, 11), (7, 6), (13, 13)] {
+                        mark(left + 2, 2, 2, 16);
+                        mark(left, knob, 6, 2);
+                    }
                 }
+                Some(ButtonIcon::Layout { grouped: true }) => {
+                    for (left, top) in [(0, 0), (9, 0), (0, 9), (9, 9)] { mark(left, top, 7, 7); }
+                }
+                Some(ButtonIcon::Layout { grouped: false }) => {
+                    for top in [1, 7, 13] {
+                        mark(0, top, 2, 2);
+                        mark(5, top, 11, 2);
+                    }
+                }
+                _ => unreachable!(),
             }
         } else {
             let f = SendMessageW(item.hwndItem, WM_GETFONT, 0, 0);
@@ -412,6 +530,94 @@ mod win {
             DrawFocusRect(dc, &focus);
         }
         RestoreDC(dc, saved);
+    }
+
+    // Owned smoke paint only: no PrintWindow, desktop pixels or presentation claims.
+    unsafe fn with_fixture_dc(w: i32, h: i32, paint: impl FnOnce(HDC) -> bool) -> bool {
+        if !(1..=4096).contains(&w) || !(1..=4096).contains(&h) { return false; }
+        let dc = CreateCompatibleDC(null_mut());
+        if dc.is_null() { return false; }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: 40, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB,
+                ..std::mem::zeroed()
+            },
+            ..std::mem::zeroed()
+        };
+        let mut bits = null_mut();
+        let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if bitmap.is_null() || bits.is_null() {
+            if !bitmap.is_null() { DeleteObject(bitmap); }
+            DeleteDC(dc);
+            return false;
+        }
+        let old = SelectObject(dc, bitmap);
+        let drawn = if old.is_null() || old as isize == -1 {
+            false
+        } else {
+            let result = paint(dc);
+            SelectObject(dc, old);
+            result
+        };
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        drawn
+    }
+
+    pub(crate) fn smoke_home_empty_paint(owner: HWND, expected: Option<HomeEmptyGlyph>) -> bool {
+        let Some(state) = HOME_EMPTY_BADGE.with(Cell::get).filter(|s| s.owner == owner) else { return false; };
+        if state.glyph != expected { return false; }
+        let Some(bounds) = state.bounds else { return expected.is_none(); };
+        unsafe {
+            let mut rc = RECT::default();
+            if GetClientRect(owner, &mut rc) == 0 { return false; }
+            with_fixture_dc(rc.right, rc.bottom, |dc| {
+                if SendMessageW(owner, WM_ERASEBKGND, dc as usize, 0) == 0 { return false; }
+                let p = palette();
+                let rect = badge_rect(bounds);
+                let x_mid = (rect.left + rect.right) / 2;
+                let y_mid = (rect.top + rect.bottom) / 2;
+                let (Some(glyph), Some(p)) = (expected, p) else {
+                    let background = p.map_or_else(|| GetSysColor(COLOR_WINDOW), |p| p.background);
+                    return GetPixel(dc, x_mid, y_mid) == background;
+                };
+                let dpi = GetDpiForWindow(owner).max(96) as i32;
+                let px = |n| n * dpi / 96;
+                let x = (rect.left + rect.right - px(26)) / 2;
+                let y = (rect.top + rect.bottom - px(26)) / 2;
+                let pixel = |a, b| GetPixel(dc, x + px(a), y + px(b));
+                let badge = home_empty_fill(p);
+                let (shape, alternate) = match glyph {
+                    HomeEmptyGlyph::Recent => (pixel(13, 8), pixel(22, 22)),
+                    HomeEmptyGlyph::NoMatches => (pixel(22, 22), pixel(13, 8)),
+                };
+                shape == p.muted && alternate == badge && pixel(0, 0) == badge
+                    && GetPixel(dc, x_mid, rect.top - 1) == p.background
+            })
+        }
+    }
+
+    pub fn smoke_home_settings_paint(owner: HWND, button: HWND) -> bool {
+        unsafe {
+            let mut rc = RECT::default();
+            if GetDlgCtrlID(button) <= 0 || GetParent(button) != owner || GetClientRect(button, &mut rc) == 0
+                || !(24..=256).contains(&rc.right) || !(24..=256).contains(&rc.bottom)
+            { return false; }
+            with_fixture_dc(rc.right, rc.bottom, |dc| {
+                let id = GetDlgCtrlID(button) as u32;
+                let item = DRAWITEMSTRUCT { CtlID: id, hwndItem: button, hDC: dc, rcItem: rc, ..std::mem::zeroed() };
+                let sent = SendMessageW(owner, WM_DRAWITEM, id as usize, (&item as *const DRAWITEMSTRUCT) as isize) == 1;
+                let dpi = GetDpiForWindow(owner).max(96) as i32;
+                let px = |n| n * dpi / 96;
+                let left = (rc.right - px(20)) / 2;
+                let top = (rc.bottom - px(20)) / 2;
+                let ink = palette().map_or_else(|| GetSysColor(COLOR_BTNTEXT), |p| p.muted);
+                // The knobs sit at different heights and are wider than their tracks.
+                let marks = [(1, 11), (7, 6), (13, 13), (3, 3), (9, 3), (15, 3)];
+                sent && marks.into_iter().all(|(x, y)| GetPixel(dc, left + px(x), top + px(y)) == ink)
+                    && GetPixel(dc, left + px(1), top + px(3)) != ink
+            })
+        }
     }
 
     /// Development-only capture of this window (not the desktop or other apps).
@@ -520,6 +726,22 @@ mod tests {
             assert_eq!(home_layout_strip_width(room + strip - 1, dpi), 0);
             assert_eq!(home_layout_strip_width(room + strip, dpi), strip);
             assert_eq!(search_clear_widths(room - object, dpi), (px(72), px(28)));
+        }
+    }
+
+    #[test]
+    fn empty_art_yields_to_existing_text_and_content_at_each_scale() {
+        for dpi in [96, 120, 144, 192] {
+            let px = |dip: i32| dip * dpi as i32 / 96;
+            let top = px(96);
+            let label = top + px(4) + px(44) + px(12);
+            let minimum_width = px(44) + px(16);
+            let left = px(16);
+            let x = left + (minimum_width - px(44)) / 2;
+            assert_eq!(home_empty_badge(left, minimum_width, top, label, dpi),
+                Some([x, top + px(4), x + px(44), label - px(12)]));
+            assert_eq!(home_empty_badge(left, minimum_width - 1, top, label, dpi), None);
+            assert_eq!(home_empty_badge(left, minimum_width, top, label - 1, dpi), None);
         }
     }
 

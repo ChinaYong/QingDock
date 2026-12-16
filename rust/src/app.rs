@@ -130,8 +130,11 @@ const NAV_RELOAD: u16 = 115;
 const NAV_PLUGINS: u16 = 116;
 const NAV_CONFIG_FILE: u16 = 117;
 const NAV_MORE: u16 = 118;
-const HOME_MORE_TOOLTIP: &str = "打开设置；右键打开轻坞菜单";
+const HOME_SETTINGS_NAME: &str = "设置";
+const HOME_SETTINGS_DIP: i32 = 40;
+const HOME_MORE_TOOLTIP: &str = "左键打开设置；右键打开轻坞菜单";
 const PICK_MORE_TOOLTIP: &str = "打开面板菜单；点击窗外收起";
+const MORE_TOOLTIP: &str = "打开轻坞菜单";
 const NAV_OPEN_CURRENT: u16 = 119;
 const NAV_INLINE_OPEN: u16 = 128;
 const NAV_IMPORT: u16 = 129;
@@ -626,7 +629,15 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             return 1;
         }
         WM_DRAWITEM if (w == LIST as usize || w == NAV_MORE as usize) && l != 0 => {
-            launcher_theme::draw(hwnd, &*(l as *const DRAWITEMSTRUCT), w == NAV_MORE as usize);
+            let item = &*(l as *const DRAWITEMSTRUCT);
+            let menu = w == NAV_MORE as usize;
+            if menu && !item.hwndItem.is_null() && item.hwndItem == GetDlgItem(hwnd, NAV_MORE as i32)
+                && GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) != 0
+            {
+                launcher_theme::draw_home_settings(hwnd, item);
+            } else {
+                launcher_theme::draw(hwnd, item, menu);
+            }
             return 1;
         }
         WM_ERASEBKGND | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORSTATIC => {
@@ -1254,7 +1265,7 @@ struct App {
     selection_object: HostInput,
     tooltip: HWND,
     _tooltip_text: Vec<Vec<u16>>,
-    more_tooltip_text: [Vec<u16>; 2],
+    more_tooltip_text: [Vec<u16>; 3],
     app_history: AppHistory,
     launcher_history_dirty: bool,
     buttons: [HWND; 6],
@@ -2196,9 +2207,9 @@ impl App {
             CW_USEDEFAULT, CW_USEDEFAULT, h, null_mut(), GetModuleHandleW(null()), null(),
         );
         let mut tooltip_text = Vec::new();
-        let mut more_tooltip_text = [wide(HOME_MORE_TOOLTIP), wide(PICK_MORE_TOOLTIP)];
+        let mut more_tooltip_text = [wide(HOME_MORE_TOOLTIP), wide(PICK_MORE_TOOLTIP), wide(MORE_TOOLTIP)];
         if !tooltip.is_null() {
-            let tool = hover_tool(h, more, more_tooltip_text[0].as_mut_ptr());
+            let tool = hover_tool(h, more, more_tooltip_text[2].as_mut_ptr());
             send(tooltip, TTM_ADDTOOLW, 0, &tool as *const TTTOOLINFOW as isize);
             for (control, label) in [
                 (search, "搜索名称、缩写、全拼或双拼；PageUp / PageDown 翻页，Enter 打开"),
@@ -2431,19 +2442,30 @@ impl App {
     }
 
     fn update_more_control(&self, view: View) {
-        let caption = match view {
-            View::Home => "轻坞 ▾",
-            View::Pick => "菜单",
-            _ => "更多  ⋯",
+        let (caption, tip) = match view {
+            View::Home => (HOME_SETTINGS_NAME, 0),
+            View::Pick => ("菜单", 1),
+            _ => ("更多  ⋯", 2),
         };
         if get(self.more) == caption { return; }
+        // Only Home paints the sliders. Keep the same native Button and
+        // accessibility name, tab stop, notifications and menu routes.
+        unsafe { SetWindowLongPtrW(self.more, GWLP_USERDATA, if view == View::Home { 1 } else { 0 }); }
         set(self.more, caption);
         if !self.tooltip.is_null() {
-            let text = &self.more_tooltip_text[usize::from(view == View::Pick)];
+            let text = &self.more_tooltip_text[tip];
             let tool = hover_tool(self.h, self.more, text.as_ptr().cast_mut());
             send(self.tooltip, TTM_POP, 0, 0);
             send(self.tooltip, TTM_UPDATETIPTEXTW, 0, &tool as *const TTTOOLINFOW as isize);
         }
+    }
+
+    fn smoke_more_tooltip_is(&self, expected: &str) -> bool {
+        let mut text = [0u16; 80];
+        let tool = hover_tool(self.h, self.more, text.as_mut_ptr());
+        send(self.tooltip, TTM_GETTEXTW, text.len(), &tool as *const TTTOOLINFOW as isize);
+        let end = text.iter().position(|&unit| unit == 0).unwrap_or(text.len());
+        text[..end].iter().copied().eq(expected.encode_utf16())
     }
 
     fn position_home_help(&self) {
@@ -2678,7 +2700,7 @@ impl App {
                 return;
             }
             if self.view == View::Home {
-                let more_width = px(80).min(width / 3);
+                let more_width = px(HOME_SETTINGS_DIP).min(width / 3);
                 let header_width = (width - more_width - px(18)).max(1);
                 let layout_strip = launcher_theme::home_layout_strip_width(header_width, d);
                 let search_width = header_width - layout_strip;
@@ -2713,7 +2735,7 @@ impl App {
                 windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
                     self.home_search_clear, i32::from(clear_width > 0));
                 self.update_home_search_clear();
-                MoveWindow(self.more, gutter + width - more_width, px(15), more_width, px(41), 1);
+                MoveWindow(self.more, gutter + width - more_width, px(15), more_width, px(HOME_SETTINGS_DIP), 1);
                 let help_width = px(26).min(width);
                 MoveWindow(self.home_help, gutter + width - help_width, px(67), help_width, px(25), 1);
                 MoveWindow(self.hint, gutter + px(2), px(70),
@@ -2771,8 +2793,9 @@ impl App {
                 };
                 let show_preview = self.preview_shown && with_preview >= row_reserve;
                 let max_results_height = if show_preview { with_preview } else { available };
-                MoveWindow(self.home_empty, gutter, results_top + (max_results_height - px(22)).max(0) / 2,
-                    width, px(22), 1);
+                let label_top = results_top + (max_results_height - px(22)).max(0) / 2;
+                MoveWindow(self.home_empty, gutter, label_top, width, px(22), 1);
+                launcher_theme::layout_home_empty_badge(self.h, gutter, width, results_top, label_top, d);
                 let content_bottom = show_preview.then(|| self.results.short_content_bottom()).flatten();
                 let results_height = content_bottom
                     .map(|bottom| bottom.saturating_add(px(8)).min(max_results_height))
@@ -3389,6 +3412,9 @@ impl App {
         if !matches!(view, View::Home | View::Pick) {
             launcher_theme::search_frame(RECT { left: 0, top: 0, right: 0, bottom: 0 }, self.search);
         }
+        if view != View::Home {
+            launcher_theme::set_home_empty_glyph(self.h, None);
+        }
         launcher_theme::primary_static(if view == View::Pick { self.title } else { null_mut() });
         unsafe {
             for hw in [self.title, self.hint, self.status] {
@@ -3854,7 +3880,9 @@ impl App {
     }
 
     fn update_home_results(&self, blank: bool, empty: bool, filtered_out: bool) {
+        use launcher_theme::HomeEmptyGlyph;
         self.update_home_search_clear();
+        let mut glyph = None;
         if empty {
             self.show_focused_home_help(false);
             let focused = unsafe { GetFocus() };
@@ -3868,8 +3896,10 @@ impl App {
             } else if self.launcher_object.kind() != InputKind::None {
                 "没有适用于此对象的动作"
             } else if blank {
+                glyph = Some(HomeEmptyGlyph::Recent);
                 "还没有最近使用"
             } else {
+                glyph = Some(HomeEmptyGlyph::NoMatches);
                 "没有匹配结果"
             };
             set(self.home_empty, label);
@@ -3882,6 +3912,7 @@ impl App {
             };
             set(self.hint, label);
         }
+        launcher_theme::set_home_empty_glyph(self.h, glyph);
         for (control, visible) in [
             (self.home_empty, empty), (self.hint, !empty),
             (self.home_help, !empty), (self.results.hwnd(), !empty),
@@ -4130,16 +4161,58 @@ impl App {
     }
     fn update_home_title_marks(&self, query: &str) {
         let titles = self.items.iter().map(|(label, action)| {
-            let title = match action {
-                Action::Registered(hit) => hit.title.as_str(),
+            let (title, pinned, compact) = match action {
+                Action::Registered(hit) => {
+                    let trusted = (hit.plugin.is_empty()
+                        || matches!(hit.plugin.as_str(), plugins::ANYWHERE | plugins::SHORTCUTS))
+                        && !matches!(hit.run, Run::External { .. } | Run::ExternalWindow { .. });
+                    (hit.title.as_str(), self.pins.pinned(hit.surface, &hit.id), trusted)
+                }
                 Action::App(path) if self.app_history.launcher.contains(path) =>
-                    label.strip_prefix("★  ").unwrap_or(label),
-                Action::App(_) => label,
-                _ => "",
+                    (label.strip_prefix("★  ").unwrap_or(label), true, false),
+                Action::App(_) => (label.as_str(), false, false),
+                _ => ("", false, false),
             };
-            (label.as_str(), title)
-        });
-        self.results.update_title_marks(titles, query);
+            (label.as_str(), title, pinned, compact)
+        }).collect::<Vec<_>>();
+        if titles.iter().all(|(_, _, _, compact)| !compact) {
+            self.results.update_title_marks(titles.into_iter().map(|(label, title, _, _)| (label, title, None)), query);
+            return;
+        }
+
+        // A short title can also collide with a different row's retained full
+        // label, not just its underlying name. Normalize visual spacing and case
+        // for this conservative decision only; leave every actual label intact.
+        let key = |value: &str| {
+            let mut normalized = String::new();
+            for word in value.split_whitespace() {
+                if !normalized.is_empty() { normalized.push(' '); }
+                normalized.extend(word.chars().flat_map(char::to_lowercase));
+            }
+            normalized
+        };
+        let mut owners = std::collections::HashMap::<String, Option<usize>>::new();
+        for (row, &(label, title, pinned, _)) in titles.iter().enumerate() {
+            let unpinned = if pinned { label.strip_prefix("★  ") } else { None };
+            for value in [Some(title), (label != title).then_some(label), unpinned].into_iter().flatten() {
+                let name = key(value);
+                if !name.is_empty() {
+                    // Canonical, full and unpinned labels of the same row count once.
+                    owners.entry(name).and_modify(|owner| {
+                        if *owner != Some(row) { *owner = None; }
+                    }).or_insert(Some(row));
+                }
+            }
+        }
+        self.results.update_title_marks(titles.into_iter().enumerate().map(|(row, (label, title, pinned, compact))| {
+            let unique = |name: &str| !owners.get(name).is_some_and(|owner| *owner != Some(row));
+            let compact = compact.then(|| {
+                let name = key(title);
+                (!name.is_empty() && unique(&name) && (!pinned || unique(&format!("★ {name}"))))
+                    .then_some(pinned)
+            }).flatten();
+            (label, title, compact)
+        }), query);
     }
 
     fn object_label(input: &HostInput) -> String {
@@ -11794,7 +11867,10 @@ exit $Code
             }
             let inline_layout = self.exercise_inline_home_layout(&root, &code_path)?;
             let double_pinyin = self.exercise_live_double_pinyin(&root)?;
-            Some(hit_paint && inline_layout && double_pinyin && self.result_reflow_opens.as_ref()?.is_empty())
+            resize(self, 980 * dpi / 96);
+            let compact_titles = self.exercise_grouped_action_titles(&root)?;
+            Some(hit_paint && inline_layout && double_pinyin && compact_titles
+                && self.result_reflow_opens.as_ref()?.is_empty())
         })();
         if let Some(icons) = previous_icons {
             self.icons = icons;
@@ -11821,6 +11897,118 @@ exit $Code
         resize(self, window.right - window.left);
         let _ = std::fs::remove_dir_all(root);
         observed.unwrap_or(false)
+    }
+
+    fn exercise_grouped_action_titles(&mut self, root: &Path) -> Option<bool> {
+        // Caller already owns an isolated hosted Home fixture and restores its
+        // registry, history, pins, settings and bounds after these checks.
+        use windows_sys::Win32::UI::Controls::{LVITEMW, LVM_GETITEMTEXTW, LV_VIEW_TILE};
+
+        const PIN: &str = "qingdock.anywhere/ctwrite";
+        const OTHER: &str = "qingdock.anywhere/ctdigest";
+        const DUPLICATE: &str = "qingdock.anywhere/ctdup";
+        const APP_DUPLICATE: &str = "qingdock.anywhere/ctapp";
+        const EXTERNAL: &str = "fixture.compact/report";
+        const FULL_LABEL_DUPLICATE: &str = "qingdock.anywhere/ctfull";
+        const FULL_LABEL_EXTERNAL: &str = "fixture.compact/sort";
+        let preset = |keyword: &str, name: &str| core::Preset {
+            history_id: None, keyword: keyword.into(), name: name.into(), system_prompt: String::new(),
+            provider: None, web_url: None, quick_reply: false,
+        };
+        self.settings.presets = vec![
+            preset("ctwrite", "润色"), preset("ctdigest", "提要"),
+            preset("ctdup", "资源"), preset("ctapp", "找资源"),
+            preset("ctfull", "云 · 整理资源"),
+        ];
+        let package = root.join("plugins/compact-owned");
+        std::fs::create_dir_all(&package).ok()?;
+        std::fs::write(package.join("plugin.json"), r#"{"ApiVersion":1,"Id":"fixture.compact","Name":"云","Version":"1",
+            "Actions":[{"Id":"report","Title":"资源","Surfaces":["Launcher"],"Match":[{"Kind":"AnyText"}],
+                        "Run":{"Kind":"Process","Path":"not-installed.exe"}},
+                       {"Id":"sort","Title":"整理资源","Surfaces":["Launcher"],"Match":[{"Kind":"AnyText"}],
+                        "Run":{"Kind":"Process","Path":"not-installed.exe"}}]}"#).ok()?;
+        std::fs::write(root.join("plugins-enabled.json"), r#"{"fixture.compact":true}"#).ok()?;
+        self.registry = Registry::load(&self.settings, root, root);
+        self.pins = Pins::default();
+        self.pins.toggle(Surface::Launcher, PIN);
+        self.apps = vec![IndexedApp {
+            label: "找资源".into(), path: root.join("owned-title-only.lnk"), search: SearchKey::new("找资源"),
+        }];
+        self.settings.result_layout = ResultLayout::Grouped;
+        set(self.search, "资源");
+        self.render();
+        self.focus();
+
+        let row = |app: &App, key: &str| app.items.iter().position(|(_, action)|
+            matches!(action, Action::Registered(hit) if hit.id == key));
+        let name_kept = |app: &App, index: usize, expected: &str| {
+            let mut native = [0u16; 256];
+            let text = LVITEMW {
+                pszText: native.as_mut_ptr(), cchTextMax: native.len() as i32,
+                ..unsafe { std::mem::zeroed() }
+            };
+            let length = send(app.results.hwnd(), LVM_GETITEMTEXTW, index, &text as *const _ as isize);
+            let mut tip = [0u16; 256];
+            let mut notice = NMLVGETINFOTIPW {
+                hdr: NMHDR { hwndFrom: app.results.hwnd(), idFrom: RESULTS as usize, code: LVN_GETINFOTIPW },
+                pszText: tip.as_mut_ptr(), cchTextMax: tip.len() as i32, iItem: index as i32,
+                ..unsafe { std::mem::zeroed() }
+            };
+            send(app.h, WM_NOTIFY, RESULTS as usize, &mut notice as *mut _ as isize);
+            let expected = expected.encode_utf16().collect::<Vec<_>>();
+            length == expected.len() as isize && native[..expected.len()] == expected[..]
+                && tip.iter().copied().take_while(|unit| *unit != 0).eq(expected)
+        };
+        let system = row(self, plugins::SYSTEM_RESOURCE)?;
+        self.select_row(system);
+        self.refresh_inline_preview();
+        send(self.search, EM_SETSEL, 1, 2);
+        let query = get_units(self.search);
+        let next = self.next;
+        let history = self.app_history.json().ok()?;
+        let snapshot = self.items.clone();
+        let mut all = self.registry.errors.is_empty();
+        for theme in [launcher_theme::ThemeChoice::Light, launcher_theme::ThemeChoice::Dark] {
+            self.settings.ui_theme = theme;
+            self.refresh_theme();
+            let system_title = self.results.smoke_painted_caption(system, "系统资源速览") == (true, 1);
+            let pinned = row(self, PIN).is_some_and(|i| self.results.smoke_painted_caption(i, "★  润色") == (true, 0));
+            let distinct = row(self, OTHER).is_some_and(|i| self.results.smoke_painted_caption(i, "提要") == (true, 0));
+            let kept = [PIN, OTHER, DUPLICATE, APP_DUPLICATE, EXTERNAL,
+                FULL_LABEL_DUPLICATE, FULL_LABEL_EXTERNAL, plugins::SYSTEM_RESOURCE].into_iter().all(|key| {
+                row(self, key).is_some_and(|i| name_kept(self, i, &snapshot[i].0))
+            });
+            let full_fallback = [DUPLICATE, APP_DUPLICATE, EXTERNAL].into_iter().all(|key| {
+                row(self, key).is_some_and(|i| self.results.smoke_compact_caption_used(i) == Some(false))
+            });
+            // The preset's canonical name differs from the external name,
+            // but would visually match the external full label after compaction.
+            let full_label_collision = row(self, FULL_LABEL_DUPLICATE).zip(row(self, FULL_LABEL_EXTERNAL))
+                .is_some_and(|(a, b)| {
+                    matches!(&snapshot[a].1, Action::Registered(hit) if hit.title == "云 · 整理资源")
+                        && matches!(&snapshot[b].1, Action::Registered(hit) if hit.title == "整理资源")
+                        && snapshot[b].0 == "云  ·  整理资源"
+                        && self.results.smoke_compact_caption_used(a) == Some(false)
+                        && self.results.smoke_compact_caption_used(b) == Some(false)
+                });
+            let stable = unsafe { GetFocus() == self.search } && self.selected_row() == system as isize
+                && self.results.native_view() == LV_VIEW_TILE as isize && self.search_selection() == (1, 2)
+                && get_units(self.search) == query && self.items.len() == snapshot.len()
+                && self.items.iter().zip(&snapshot).all(|(a, b)| a.0 == b.0 && a.1.same_launcher_bookmark(&b.1));
+            Self::record_smoke(format_args!(
+                "grouped action captions: theme={theme:?} system_mark={system_title} pinned={pinned} distinct={distinct} native_and_tip={kept} collision_and_external_fallback={full_fallback} full_label_collision={full_label_collision} stable={stable}"
+            ));
+            all &= system_title && pinned && distinct && kept && full_fallback && full_label_collision && stable;
+        }
+        self.settings.result_layout = ResultLayout::List;
+        self.layout();
+        let list_full = self.results.smoke_painted_caption(system, &snapshot[system].0) == (true, 1)
+            && name_kept(self, system, &snapshot[system].0) && self.selected_row() == system as isize
+            && self.search_selection() == (1, 2) && unsafe { GetFocus() == self.search };
+        let quiet = self.next == next && self.busy.is_none() && self.app_history.json().ok().as_ref() == Some(&history)
+            && self.result_reflow_opens.as_ref().is_some_and(Vec::is_empty);
+        Self::record_smoke(format_args!("grouped action captions: list_full={list_full} no_execution={quiet}"));
+        Some(all && list_full && quiet)
     }
 
     fn exercise_inline_home_layout(&mut self, root: &Path, icon_path: &Path) -> Option<bool> {
@@ -12150,13 +12338,19 @@ exit $Code
             self.focus();
             send(self.search, EM_SETSEL, selection.0 as usize, selection.1 as isize);
             let edit = rect(self.search);
-            let geometry = edit.zip(rect(self.home_search_clear)).zip(rect(self.more))
+            let header_settings = rect(self.more);
+            let geometry = edit.zip(rect(self.home_search_clear)).zip(header_settings)
                 .is_some_and(|((edit, clear), settings)| {
                     edit.2 < clear.0 && clear.2 <= settings.0 && clear.1 == edit.1
                         && clear.3 == edit.3 && clear.2 > clear.0
                 });
             let named = visible(self.home_search_clear)
                 && settings_ui::smoke_accessible_name(self.home_search_clear, "清空搜索");
+            let size = HOME_SETTINGS_DIP * unsafe { GetDpiForWindow(self.h) }.max(96) as i32 / 96;
+            let button = visible(self.more) && header_settings.is_some_and(|r| (r.2 - r.0, r.3 - r.1) == (size, size))
+                && settings_ui::smoke_accessible_name(self.more, HOME_SETTINGS_NAME)
+                && self.smoke_more_tooltip_is(HOME_MORE_TOOLTIP);
+            let sliders_drawn = button && launcher_theme::smoke_home_settings_paint(self.h, self.more);
             let native_matches = self.items.len() == 2;
             for _ in 0..8 {
                 if unsafe { GetFocus() } == self.home_search_clear { break; }
@@ -12171,6 +12365,11 @@ exit $Code
             let cleared = get(self.search).is_empty() && !visible(self.home_search_clear)
                 && rect(self.search) == edit && unsafe { GetFocus() == self.search }
                 && matches!(self.items.as_slice(), [(_, Action::App(path))] if *path == recent);
+            let empty_header = cleared && visible(self.more) && rect(self.more) == header_settings;
+            Self::record_smoke(format_args!(
+                "home settings affordance: theme={appearance:?} native_button={button} sliders_painted={sliders_drawn} stable_empty_header={empty_header}"
+            ));
+            ok &= button && sliders_drawn && empty_header;
             let native_after_render = self.home_edit_undo_state();
             let undo_key = ctrl_z(self);
             let undo_text = get_units(self.search) == typed.encode_utf16().collect::<Vec<_>>();
@@ -12254,6 +12453,7 @@ exit $Code
         let previous_apps = std::mem::replace(&mut self.apps, vec![app_a, app_b]);
         let previous_registry = std::mem::take(&mut self.registry);
         let previous_layout = self.settings.result_layout;
+        let previous_theme = self.settings.ui_theme;
         let previous_feedback = self.home_feedback.replace(String::new());
         let previous_mouse_issue = self.mouse_registration_issue.take();
         let previous_search = get(self.search);
@@ -12267,6 +12467,32 @@ exit $Code
 
         self.switch(View::Home);
         self.reveal();
+        use launcher_theme::{HomeEmptyGlyph, ThemeChoice};
+        let empty_art = [ThemeChoice::Light, ThemeChoice::Dark].into_iter().fold(true, |passed, theme| {
+            self.settings.ui_theme = theme;
+            self.refresh_theme();
+            set(self.search, "");
+            self.rebuild();
+            let recent = get(self.home_empty) == "还没有最近使用" && visible(self.home_empty)
+                && !visible(self.results.hwnd()) && unsafe { GetFocus() == self.search }
+                && launcher_theme::smoke_home_empty_paint(self.h, Some(HomeEmptyGlyph::Recent));
+            set(self.search, "absent-qd-home-help");
+            self.rebuild();
+            send(self.search, EM_SETSEL, 2, 5);
+            let no_match = get(self.home_empty) == "没有匹配结果" && visible(self.home_empty)
+                && !visible(self.results.hwnd()) && unsafe { GetFocus() == self.search }
+                && launcher_theme::smoke_home_empty_paint(self.h, Some(HomeEmptyGlyph::NoMatches));
+            let query_kept = self.search_selection() == (2, 5) && get(self.search) == "absent-qd-home-help"
+                && unsafe { GetFocus() == self.search };
+            set(self.search, "QingDockHelpFixture");
+            self.rebuild();
+            let result_hidden_art = !visible(self.home_empty) && visible(self.results.hwnd())
+                && launcher_theme::smoke_home_empty_paint(self.h, None);
+            Self::record_smoke(format_args!("home empty art: theme={theme:?} recent_clock={recent} no_match_magnifier={no_match} query_focus_kept={query_kept} hidden_on_results={result_hidden_art}"));
+            passed && recent && no_match && query_kept && result_hidden_art
+        });
+        self.settings.ui_theme = previous_theme;
+        self.refresh_theme();
         set(self.search, "");
         self.rebuild();
         let recent_empty = get(self.home_empty) == "还没有最近使用" && visible(self.home_empty)
@@ -12399,7 +12625,7 @@ exit $Code
         self.focus();
         Self::record_smoke(format_args!("home help states: recent_empty={recent_empty} no_match_error={no_match} mouse_warning={registration_visible} stale={stale}"));
         Self::record_smoke(format_args!("home native tab empty: skipped_hidden={empty_tab}"));
-        recent_empty && empty_tab && no_match && registration_visible && both_layouts && stale
+        empty_art && recent_empty && empty_tab && no_match && registration_visible && both_layouts && stale
     }
 
     fn exercise_launcher(&mut self) -> bool {
@@ -13835,7 +14061,10 @@ exit $Code
 
             send(self.more, BM_CLICK, 0, 0);
             wake(self);
-            if self.view != View::Settings { return None; }
+            if self.view != View::Settings || get(self.more) != "更多  ⋯"
+                || !self.smoke_more_tooltip_is(MORE_TOOLTIP)
+                || unsafe { GetWindowLongPtrW(self.more, GWLP_USERDATA) } != 0
+            { return None; }
             let host = self.settings_panel.as_ref()?;
             let host_hwnd = host.hwnd();
             if !host.open_plugins_fixture() { return None; }
@@ -16222,13 +16451,6 @@ exit $Code
         }
         let saved = self.settings.auto_translate;
         self.settings.auto_translate = false;
-        let tooltip_is = |app: &Self, expected: &str| {
-            let mut text = [0u16; 80];
-            let tool = hover_tool(app.h, app.more, text.as_mut_ptr());
-            send(app.tooltip, TTM_GETTEXTW, text.len(), &tool as *const TTTOOLINFOW as isize);
-            let end = text.iter().position(|&unit| unit == 0).unwrap_or(text.len());
-            text[..end].iter().copied().eq(expected.encode_utf16())
-        };
         let result = unsafe {
             if let Some((a, a_edit)) = fixture(TEXT) {
                 let result = if let Some((b, b_edit)) = fixture("No selected text in this window") {
@@ -16439,7 +16661,7 @@ exit $Code
                     let old_press = self.panel_press_ticket;
                     let outside = (edit_rect.left - 200, edit_rect.top - 200);
                     let pick_menu_tip = selected && get(self.more) == "菜单"
-                        && tooltip_is(self, PICK_MORE_TOOLTIP) && GetForegroundWindow() == a;
+                        && self.smoke_more_tooltip_is(PICK_MORE_TOOLTIP) && GetForegroundWindow() == a;
                     let menu_restores = selected && self.with_pick_menu(|app| {
                         let suspended = app.panel_fallback_source == 0
                             && !mouse::smoke_panel_press(app.h, outside)
@@ -16459,8 +16681,8 @@ exit $Code
                     };
                     self.launcher_hotkey();
                     let launcher_home = self.view == View::Home && IsWindowVisible(self.h) != 0;
-                    let home_menu_tip = launcher_home && get(self.more) == "轻坞 ▾"
-                        && tooltip_is(self, HOME_MORE_TOOLTIP);
+                    let home_menu_tip = launcher_home && get(self.more) == HOME_SETTINGS_NAME
+                        && self.smoke_more_tooltip_is(HOME_MORE_TOOLTIP);
                     self.dismiss();
                     self.switch(View::Home);
                     let b_focused = foreground(b, b_edit, false);
@@ -17495,7 +17717,8 @@ exit $Code
         if undo_filter { set(self.search, "不会命中的夹具"); }
         let no_filter_match = undo_filter && self.pump_paste_test(800, |app| app.items.is_empty())
             && get(self.home_empty) == "没有符合筛选条件的动作"
-            && self.launcher_object.kind() == InputKind::Image;
+            && self.launcher_object.kind() == InputKind::Image
+            && launcher_theme::smoke_home_empty_paint(self.h, None);
         Self::record_smoke(format_args!(
             "object action filter: pasted={filtered} undo={undo_filter} no_match={no_filter_match}"
         ));
@@ -19622,6 +19845,33 @@ exit $Code
             checked && no_open
         } else { true };
 
+        let home_settings_context = if std::env::var_os("QINGDOCK_CI_CAPTURE").is_some()
+            && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+            && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted")
+        {
+            self.reveal();
+            let mut rect = RECT::default();
+            let ready = self.view == View::Home && get(self.more) == HOME_SETTINGS_NAME && unsafe {
+                GetForegroundWindow() == self.h && IsWindowVisible(self.more) != 0
+                    && GetWindowRect(self.more, &mut rect) != 0
+            };
+            let dismissed = ready && {
+                let x = (rect.left + rect.right) / 2;
+                let y = (rect.top + rect.bottom) / 2;
+                let point = x as u16 as u32 | (y as u16 as u32) << 16;
+                let outcome = run_with_menu_smoke(self, "home-settings-context", MenuSmokeMode::Escape, |app| {
+                    // The actual owned button context notification, not OS mouse injection.
+                    send(app.h, WM_CONTEXTMENU, app.more as usize, point as isize);
+                    drain_pending_events(app);
+                });
+                outcome.menu_seen && outcome.acted && !outcome.watchdog && outcome.trace.track_calls == 1
+                    && outcome.trace.track_returned.is_some_and(|(_, id)| id == 0)
+                    && self.view == View::Home
+            };
+            Self::record_smoke(format_args!("home settings context: owned_button={ready} native_menu_canceled={dismissed}"));
+            ready && dismissed
+        } else { true };
+
         let narrow_layout_menu = if std::env::var_os("QINGDOCK_CI_CAPTURE").is_some()
             && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
             && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted")
@@ -19668,6 +19918,15 @@ exit $Code
                 });
                 dispatch_key(self, target, WM_KEYUP, VK_APPS);
                 outcome.menu_seen && outcome.acted && !outcome.watchdog && outcome.trace.track_calls == 1
+            };
+            let shift_f10 = opened && {
+                let mut sent = false;
+                let outcome = run_with_menu_smoke(self, "home-layout-narrow-shift-f10", MenuSmokeMode::Escape, |app| {
+                    sent = dispatch_shift_f10(app, target, WM_SYSKEYDOWN);
+                });
+                let released = dispatch_shift_f10(self, target, WM_SYSKEYUP);
+                sent && released && outcome.menu_seen && outcome.acted && !outcome.watchdog
+                    && outcome.trace.track_calls == 1 && outcome.trace.track_returned.is_some_and(|(_, id)| id == 0)
             };
             let before_mode = self.settings.result_layout;
             let (mode, command) = if before_mode == ResultLayout::List {
@@ -19761,10 +20020,10 @@ exit $Code
                         && (GetWindowLongPtrW(button, GWLP_USERDATA) != 0) == current }
                 });
             Self::record_smoke(format_args!(
-                "home inline layout narrow: shrunk={shrunk} hidden={hidden} checked_choices={actual_choices} rehomed_focus={focused} hidden_not_tabbed={hidden_not_tabbed} keyboard_popup={opened} keyboard_selection={selected} restored={restored} restored_buttons={restored_buttons}"
+                "home inline layout narrow: shrunk={shrunk} hidden={hidden} checked_choices={actual_choices} rehomed_focus={focused} hidden_not_tabbed={hidden_not_tabbed} keyboard_popup={opened} shift_f10={shift_f10} keyboard_selection={selected} restored={restored} restored_buttons={restored_buttons}"
             ));
             shrunk && hidden && actual_choices && focused && hidden_not_tabbed
-                && opened && selected && narrow_tab && restored && restored_buttons
+                && opened && shift_f10 && selected && narrow_tab && restored && restored_buttons
         } else { true };
 
         self.settings.result_layout = old_mode;
@@ -19779,7 +20038,7 @@ exit $Code
         let observer_removed = unsafe {
             RemoveWindowSubclass(self.h, Some(menu_smoke_owner_proc), MENU_SMOKE_SUBCLASS) != 0
         };
-        layouts_ok && mouse_ok && native_mouse_ok && pin_ok && panel_pin_ok && grid_inputs_ok && fg_loss_ok && ime_ok && narrow_layout_menu && observer_removed
+        layouts_ok && mouse_ok && native_mouse_ok && pin_ok && panel_pin_ok && grid_inputs_ok && fg_loss_ok && ime_ok && home_settings_context && narrow_layout_menu && observer_removed
     }
 
     fn smoke(&mut self) -> bool {

@@ -1363,6 +1363,103 @@ mod tests {
         (root, r)
     }
     #[test]
+    fn portable_profile_copy_preserves_legacy_choices_without_opening_targets() {
+        use crate::launcher_history::{registered_key, AppHistory};
+        use std::{fs, time::{SystemTime, UNIX_EPOCH}};
+
+        const SHORTCUT_ID: &str = "11111111111111111111111111111111";
+        const TARGET: &str = r"C:\QingDock-fixture\viewer.exe";
+        const PACKAGE: &str = "fixture.portable";
+        const ACTION: &str = "fixture.portable/report";
+        // A fixed alpha.19-shaped profile. None of the referenced programs
+        // exists; Registry checks declarations and applicability, not execution.
+        const FILES: &[(&str, &str)] = &[
+            ("config.json", r#"{"PanelGrid":true,"ClipboardFallback":false,"MouseHoldMs":680,
+                "Providers":[],"Presets":[],"Shortcuts":[{"HistoryId":"11111111111111111111111111111111",
+                "Name":"合成指令","Keyword":"oldfixture","Path":"scripts/literal.ps1","Confirm":true}]}"#),
+            ("pinned-actions.json", r#"{"Launcher":["qingdock.shortcuts/oldfixture"],
+                "Selection":["fixture.portable/report"]}"#),
+            ("app-history.json", r#"{"recent":["C:\\QingDock-fixture\\viewer.exe"],
+                "launcher":["C:\\QingDock-fixture\\viewer.exe"],"panel":["C:\\QingDock-fixture\\viewer.exe"],
+                "used":[{"Registered":["qingdock.shortcuts","11111111111111111111111111111111"]},
+                {"App":"C:\\QingDock-fixture\\viewer.exe"}]}"#),
+            ("plugins-enabled.json", r#"{"qingdock.anywhere":false,"fixture.portable":true}"#),
+            ("plugin-visibility.json", r#"{"fixture.portable":{"HideLauncher":true}}"#),
+            ("plugins/fixture/plugin.json", r#"{"ApiVersion":1,"Id":"fixture.portable",
+                "Name":"合成插件","Version":"1","Actions":[{"Id":"report","Title":"合成输出",
+                "Surfaces":["Launcher","Selection"],"Match":[{"Kind":"AnyText"}],
+                "Run":{"Kind":"Process","Path":"not-installed.exe"}}]}"#),
+        ];
+        struct OwnedRoot(PathBuf);
+        impl Drop for OwnedRoot {
+            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        }
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("qingdock-profile-test-{}-{nonce}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let owned = OwnedRoot(root);
+        let old = owned.0.join("old");
+        let new = owned.0.join("new");
+        for dir in [&old, &new] {
+            fs::create_dir_all(dir.join("plugins/fixture")).unwrap();
+            fs::write(dir.join("portable.flag"), "").unwrap();
+        }
+        for &(path, value) in FILES { fs::write(old.join(path), value).unwrap(); }
+        let copy = |path: &str| { fs::copy(old.join(path), new.join(path)).unwrap(); };
+        for &(path, _) in FILES {
+            if !matches!(path, "plugins-enabled.json" | VISIBILITY_FILE) { copy(path); }
+        }
+        let settings_from = |root: &Path| Settings::parse(&fs::read_to_string(root.join("config.json")).unwrap()).unwrap();
+        let settings = settings_from(&new);
+        assert!(settings.panel_grid && !settings.clipboard_fallback);
+        assert_eq!(settings.mouse_hold_ms, 680);
+        assert_eq!(settings.shortcuts[0].path, "scripts/literal.ps1");
+        assert!(settings.shortcuts[0].confirm);
+        assert_eq!(settings.shortcuts[0].history_id.as_deref(), Some(SHORTCUT_ID));
+
+        let text = HostInput::text("oldfixture 合成文字").unwrap();
+        let action_on = |registry: &Registry, surface| registry.query_input(surface, &text, false)
+            .into_iter().any(|hit| hit.id == ACTION);
+        let defaults = Registry::load(&settings, &new, &new);
+        assert!(defaults.enabled(ANYWHERE) && !defaults.enabled(PACKAGE));
+        assert!(!action_on(&defaults, Surface::Launcher) && !action_on(&defaults, Surface::Selection));
+        copy("plugins-enabled.json");
+        let missing_visibility = Registry::load(&settings, &new, &new);
+        assert!(!missing_visibility.enabled(ANYWHERE) && missing_visibility.enabled(PACKAGE));
+        assert!(action_on(&missing_visibility, Surface::Launcher) && action_on(&missing_visibility, Surface::Selection));
+        copy(VISIBILITY_FILE);
+
+        let saved = Registry::load(&settings_from(&old), &old, &old);
+        let restored = Registry::load(&settings, &new, &new);
+        for registry in [&saved, &restored] {
+            assert!(registry.errors.is_empty());
+            assert!(!registry.enabled(ANYWHERE) && registry.enabled(PACKAGE));
+            assert!(!action_on(registry, Surface::Launcher) && action_on(registry, Surface::Selection));
+        }
+        let pins = Pins::load(&new.join("pinned-actions.json")).unwrap();
+        let launcher = restored.query_input(Surface::Launcher, &text, false);
+        let shortcut = launcher.iter().find(|hit| hit.id == "qingdock.shortcuts/oldfixture").unwrap();
+        assert!(pins.pinned(Surface::Launcher, &shortcut.id) && !pins.pinned(Surface::Selection, &shortcut.id));
+        assert!(pins.pinned(Surface::Selection, ACTION) && !pins.pinned(Surface::Launcher, ACTION));
+
+        let history = AppHistory::read(fs::File::open(new.join("app-history.json")).unwrap()).unwrap();
+        let target = Path::new(TARGET);
+        assert_eq!(history.recent, [target.to_path_buf()]);
+        assert_eq!(history.launcher, history.recent);
+        assert_eq!(history.panel, history.recent);
+        let order = history.order();
+        assert_eq!(order.action(registered_key(shortcut).unwrap()), Some(0));
+        assert_eq!(order.app(target), Some(1));
+        for &(path, value) in FILES {
+            assert_eq!(fs::read(old.join(path)).unwrap().as_slice(), value.as_bytes(), "old fixture changed: {path}");
+            assert_eq!(fs::read(new.join(path)).unwrap().as_slice(), value.as_bytes(), "new fixture changed: {path}");
+        }
+        for dir in [&old, &new] {
+            assert!(fs::read(dir.join("portable.flag")).unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn user_visibility_narrows_plugin_rules_and_rechecks_old_matches() {
         let (root, legacy) = fixture();
         let id = "example.url-inspect";
