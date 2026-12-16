@@ -2677,8 +2677,9 @@ impl App {
                 };
                 let show_preview = self.preview_shown && with_preview >= row_reserve;
                 let max_results_height = if show_preview { with_preview } else { available };
-                MoveWindow(self.home_empty, gutter, results_top + (max_results_height - px(22)).max(0) / 2,
-                    width, px(22), 1);
+                let label_top = results_top + (max_results_height - px(22)).max(0) / 2;
+                MoveWindow(self.home_empty, gutter, label_top, width, px(22), 1);
+                launcher_theme::layout_home_empty_badge(self.h, gutter, width, results_top, label_top, d);
                 let content_bottom = show_preview.then(|| self.results.short_content_bottom()).flatten();
                 let results_height = content_bottom
                     .map(|bottom| bottom.saturating_add(px(8)).min(max_results_height))
@@ -3295,6 +3296,9 @@ impl App {
         if !matches!(view, View::Home | View::Pick) {
             launcher_theme::search_frame(RECT { left: 0, top: 0, right: 0, bottom: 0 }, self.search);
         }
+        if view != View::Home {
+            launcher_theme::set_home_empty_glyph(self.h, None);
+        }
         launcher_theme::primary_static(if view == View::Pick { self.title } else { null_mut() });
         unsafe {
             for hw in [self.title, self.hint, self.status] {
@@ -3760,7 +3764,9 @@ impl App {
     }
 
     fn update_home_results(&self, blank: bool, empty: bool, filtered_out: bool) {
+        use launcher_theme::HomeEmptyGlyph;
         self.update_home_search_clear();
+        let mut glyph = None;
         if empty {
             self.show_focused_home_help(false);
             let focused = unsafe { GetFocus() };
@@ -3774,8 +3780,10 @@ impl App {
             } else if self.launcher_object.kind() != InputKind::None {
                 "没有适用于此对象的动作"
             } else if blank {
+                glyph = Some(HomeEmptyGlyph::Recent);
                 "还没有最近使用"
             } else {
+                glyph = Some(HomeEmptyGlyph::NoMatches);
                 "没有匹配结果"
             };
             set(self.home_empty, label);
@@ -3788,6 +3796,7 @@ impl App {
             };
             set(self.hint, label);
         }
+        launcher_theme::set_home_empty_glyph(self.h, glyph);
         for (control, visible) in [
             (self.home_empty, empty), (self.hint, !empty),
             (self.home_help, !empty), (self.results.hwnd(), !empty),
@@ -12307,6 +12316,7 @@ exit $Code
         let previous_apps = std::mem::replace(&mut self.apps, vec![app_a, app_b]);
         let previous_registry = std::mem::take(&mut self.registry);
         let previous_layout = self.settings.result_layout;
+        let previous_theme = self.settings.ui_theme;
         let previous_feedback = self.home_feedback.replace(String::new());
         let previous_mouse_issue = self.mouse_registration_issue.take();
         let previous_search = get(self.search);
@@ -12320,6 +12330,32 @@ exit $Code
 
         self.switch(View::Home);
         self.reveal();
+        use launcher_theme::{HomeEmptyGlyph, ThemeChoice};
+        let empty_art = [ThemeChoice::Light, ThemeChoice::Dark].into_iter().fold(true, |passed, theme| {
+            self.settings.ui_theme = theme;
+            self.refresh_theme();
+            set(self.search, "");
+            self.rebuild();
+            let recent = get(self.home_empty) == "还没有最近使用" && visible(self.home_empty)
+                && !visible(self.results.hwnd()) && unsafe { GetFocus() == self.search }
+                && launcher_theme::smoke_home_empty_paint(self.h, Some(HomeEmptyGlyph::Recent));
+            set(self.search, "absent-qd-home-help");
+            self.rebuild();
+            send(self.search, EM_SETSEL, 2, 5);
+            let no_match = get(self.home_empty) == "没有匹配结果" && visible(self.home_empty)
+                && !visible(self.results.hwnd()) && unsafe { GetFocus() == self.search }
+                && launcher_theme::smoke_home_empty_paint(self.h, Some(HomeEmptyGlyph::NoMatches));
+            let query_kept = self.search_selection() == (2, 5) && get(self.search) == "absent-qd-home-help"
+                && unsafe { GetFocus() == self.search };
+            set(self.search, "QingDockHelpFixture");
+            self.rebuild();
+            let result_hidden_art = !visible(self.home_empty) && visible(self.results.hwnd())
+                && launcher_theme::smoke_home_empty_paint(self.h, None);
+            Self::record_smoke(format_args!("home empty art: theme={theme:?} recent_clock={recent} no_match_magnifier={no_match} query_focus_kept={query_kept} hidden_on_results={result_hidden_art}"));
+            passed && recent && no_match && query_kept && result_hidden_art
+        });
+        self.settings.ui_theme = previous_theme;
+        self.refresh_theme();
         set(self.search, "");
         self.rebuild();
         let recent_empty = get(self.home_empty) == "还没有最近使用" && visible(self.home_empty)
@@ -12452,7 +12488,7 @@ exit $Code
         self.focus();
         Self::record_smoke(format_args!("home help states: recent_empty={recent_empty} no_match_error={no_match} mouse_warning={registration_visible} stale={stale}"));
         Self::record_smoke(format_args!("home native tab empty: skipped_hidden={empty_tab}"));
-        recent_empty && empty_tab && no_match && registration_visible && both_layouts && stale
+        empty_art && recent_empty && empty_tab && no_match && registration_visible && both_layouts && stale
     }
 
     fn exercise_launcher(&mut self) -> bool {
@@ -17338,7 +17374,8 @@ exit $Code
         if undo_filter { set(self.search, "不会命中的夹具"); }
         let no_filter_match = undo_filter && self.pump_paste_test(800, |app| app.items.is_empty())
             && get(self.home_empty) == "没有符合筛选条件的动作"
-            && self.launcher_object.kind() == InputKind::Image;
+            && self.launcher_object.kind() == InputKind::Image
+            && launcher_theme::smoke_home_empty_paint(self.h, None);
         Self::record_smoke(format_args!(
             "object action filter: pasted={filtered} undo={undo_filter} no_match={no_filter_match}"
         ));
