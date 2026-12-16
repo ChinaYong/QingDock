@@ -36,7 +36,7 @@ use windows_sys::Win32::{
                 OFN_PATHMUSTEXIST, OPENFILENAMEW,
             },
             BST_CHECKED, EM_EMPTYUNDOBUFFER, EM_GETPASSWORDCHAR, EM_GETSEL, EM_LIMITTEXT,
-            DRAWITEMSTRUCT, EM_SETSEL, MEASUREITEMSTRUCT, SetScrollInfo, ShowScrollBar,
+            DRAWITEMSTRUCT, EM_SCROLLCARET, EM_SETSEL, MEASUREITEMSTRUCT, SetScrollInfo, ShowScrollBar,
         },
         HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::{
@@ -72,7 +72,7 @@ const LIVE_THEME: u16 = 240;
 const LIVE_LAYOUT: u16 = 241;
 const LIVE_DOUBLE_PINYIN: u16 = 242;
 const MATCH_SAMPLE_LIMIT: usize = 512;
-const MATCH_EXTRA_HEIGHT: i32 = 112;
+const MATCH_EXTRA_HEIGHT: i32 = 168;
 const CHECK_SUBCLASS: usize = 1;
 const RAIL_AT: i32 = 640;
 const EDGE: i32 = 16;
@@ -821,11 +821,15 @@ impl Editor {
         let appearance_labels = appearance_fields.map(|(label, _)| label);
         let appearance = appearance_fields.map(|(_, combo)| combo);
         let match_toggle = win(h, "Button", "测试匹配…", WS_TABSTOP | BS_OWNERDRAW as u32, 0, MATCH_TOGGLE);
-        let match_label = win(h, "Static", "样本文字（仅检查规则）", SS_NOPREFIX, 0, 0);
-        let match_sample = win(h, "Edit", "", WS_TABSTOP | ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, MATCH_SAMPLE);
+        let match_label = win(h, "Static", "样本文字（仅本地；Ctrl+Enter 检查）", SS_NOPREFIX, 0, 0);
+        let match_sample = win(h, "Edit", "",
+            WS_TABSTOP | WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
+            WS_EX_CLIENTEDGE, MATCH_SAMPLE);
         msg(match_sample, EM_LIMITTEXT, MATCH_SAMPLE_LIMIT, 0);
         let match_check = win(h, "Button", "检查", WS_TABSTOP | BS_OWNERDRAW as u32, 0, MATCH_CHECK);
-        let match_result = win(h, "Static", "", SS_NOPREFIX, 0, 0);
+        let match_result = win(h, "Edit", "",
+            WS_TABSTOP | WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | ES_WANTRETURN) as u32,
+            WS_EX_CLIENTEDGE, 0);
         let catalog_status = win(h, "Static", "", SS_NOPREFIX, 0, 0);
         let err = win(h, "Static", "", WS_VISIBLE, 0, 0);
         let save = win(h, "Button", "保存", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, SAVE);
@@ -1157,9 +1161,9 @@ impl Editor {
                 let top = h - 36;
                 rect(self.match_toggle, w - 112, top, 96, 23);
                 rect(self.match_label, EDGE, top + 3, w - 136, 20);
-                rect(self.match_sample, EDGE, top + 27, w - 108, 24);
+                rect(self.match_sample, EDGE, top + 27, w - 108, 52);
                 rect(self.match_check, w - 84, top + 27, 68, 24);
-                rect(self.match_result, EDGE, top + 55, w - EDGE * 2, 47);
+                rect(self.match_result, EDGE, top + 85, w - EDGE * 2, 72);
             } else if match_available {
                 rect(self.match_toggle, w - 282, footer, 98, 28);
             }
@@ -1624,7 +1628,7 @@ impl Editor {
         } else {
             self.match_open = true;
             put(self.match_toggle, "收起测试");
-            put(self.match_result, "输入样本后点「检查」。");
+            put(self.match_result, "输入样本后点「检查」。结果用 JSON 转义显示。");
         }
         self.layout();
         if self.match_open {
@@ -1634,19 +1638,18 @@ impl Editor {
 
     fn check_match_preview(&self) {
         let Some(index) = self.index.filter(|_| self.mode == Mode::Commands && self.match_open) else { return; };
-        let sample = get(self.match_sample);
         let preview = (|| -> Res<String> {
-            if sample.encode_utf16().count() > MATCH_SAMPLE_LIMIT {
-                return Err("样本文字过长。".into());
-            }
+            let (sample, at_limit) = match_sample_text(self.match_sample)?;
             let shortcut = self.read_shortcut(index, false)?;
             let [home, panel] = crate::plugins::Registry::preview_shortcut(&shortcut, &sample)?;
-            Ok(format!("主页：{}\r\n面板：{}",
-                describe_shortcut_match(home, shortcut.use_input),
-                describe_shortcut_match(panel, shortcut.use_input)))
+            Ok(format_shortcut_preview(home.as_deref(), panel.as_deref(), shortcut.use_input,
+                sample.contains(['\r', '\n']), at_limit))
         })();
         let shown = preview.unwrap_or_else(|error| compact_match_text(&error, 72));
         put(self.match_result, &shown);
+        msg(self.match_result, EM_SETSEL, 0, 0);
+        msg(self.match_result, EM_SCROLLCARET, 0, 0);
+        unsafe { make_field_visible(self.h, self.match_result); }
     }
 
     fn provider_draft(&self) -> Provider {
@@ -2317,13 +2320,72 @@ fn compact_match_text(text: &str, limit: usize) -> String {
     shown
 }
 
-fn describe_shortcut_match(input: Option<String>, opt_in: bool) -> String {
+fn match_sample_text(sample: HWND) -> Res<(String, bool)> {
+    // Unlike other Settings fields, the sample must not turn CRLF into LF.
+    let n = unsafe { GetWindowTextLengthW(sample) }.max(0) as usize;
+    if n > MATCH_SAMPLE_LIMIT { return Err("样本文字超过 512 个 UTF-16 码元。".into()); }
+    let mut units = [0u16; MATCH_SAMPLE_LIMIT + 1];
+    let got = unsafe { GetWindowTextW(sample, units.as_mut_ptr(), units.len() as i32) }.max(0) as usize;
+    if got != n { return Err("样本文字已改变，请重新检查。".into()); }
+    let text = String::from_utf16(&units[..got]).map_err(|_| "样本文字含无效的 Unicode。")?;
+    Ok((text, got == MATCH_SAMPLE_LIMIT))
+}
+
+fn shortcut_payload_json(input: &str) -> String {
+    use std::fmt::Write as _;
+    let first = input.len() - input.trim_start_matches(' ').len();
+    let end = input.trim_end_matches(' ').len();
+    let mut encoded = String::with_capacity(input.len() + 2);
+    encoded.push('"');
+    for (i, c) in input.char_indices() {
+        match c {
+            '"' => encoded.push_str("\\\""),
+            '\\' => encoded.push_str("\\\\"),
+            '\r' => encoded.push_str("\\r"),
+            '\n' => encoded.push_str("\\n"),
+            '\t' => encoded.push_str("\\t"),
+            ' ' if i < first || i >= end => encoded.push_str("\\u0020"),
+            c if c.is_control() || (c != ' ' && c.is_whitespace())
+                || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}' | '\u{feff}') =>
+            {
+                let mut units = [0; 2];
+                for unit in c.encode_utf16(&mut units).iter().copied() { let _ = write!(encoded, "\\u{unit:04x}"); }
+            }
+            c => encoded.push(c),
+        }
+    }
+    encoded.push('"');
+    encoded
+}
+
+fn describe_shortcut_match(input: Option<&str>, opt_in: bool) -> String {
     match input {
         None => "未匹配".into(),
         Some(_) if !opt_in => "匹配，未勾选传入".into(),
-        Some(input) if input.is_empty() => "匹配，传入空值".into(),
-        Some(input) => format!("匹配，传入「{}」", compact_match_text(&input, 20)),
+        Some("") => "匹配，传入空值（0 字节）".into(),
+        Some(input) => format!("匹配，传入 {} 个 UTF-8 字节", input.len()),
     }
+}
+
+fn format_shortcut_preview(home: Option<&str>, panel: Option<&str>, opt_in: bool, multiline: bool, at_limit: bool) -> String {
+    let home = home.filter(|_| !multiline);
+    let home_status = if multiline { "多行样本未检查（主页搜索框为单行）".into() }
+        else { describe_shortcut_match(home, opt_in) };
+    let mut result = format!("主页：{home_status}\r\n面板：{}", describe_shortcut_match(panel, opt_in));
+    if at_limit { result.push_str("\r\n已到 512 个 UTF-16 码元上限；只检查框内文字。"); }
+    if opt_in {
+        let fields = [("主页传入", home), ("面板传入", panel)];
+        if fields.iter().any(|(_, input)| input.is_some_and(|s| !s.is_empty())) {
+            result.push_str("\r\n以下为 JSON 转义显示，不会改变实际传入内容。");
+            for (name, input) in fields {
+                if let Some(text) = input.filter(|s| !s.is_empty()) {
+                    result.push_str(&format!("\r\n{name}：\r\n{}", shortcut_payload_json(text)));
+                }
+            }
+        }
+    }
+    result
 }
 
 fn valid_keyword(name: &str, key: &str) -> Res<()> {
@@ -2657,6 +2719,9 @@ impl Panel {
         }
         if e.match_open && focus == e.match_sample && message.hwnd == e.match_sample
             && message.message == WM_KEYDOWN && message.wParam == VK_RETURN as usize
+            && unsafe { GetKeyState(VK_CONTROL as i32) < 0 && GetKeyState(VK_SHIFT as i32) >= 0
+                && GetKeyState(VK_MENU as i32) >= 0 && GetKeyState(VK_LWIN as i32) >= 0
+                && GetKeyState(VK_RWIN as i32) >= 0 }
         {
             if composing(e.match_sample) { return false; }
             if message.lParam & (1 << 30) == 0 {
@@ -2682,8 +2747,8 @@ impl Panel {
             }
             return true;
         }
-        let is_editor = e.texts.contains(&message.hwnd)
-            || e.paragraphs.contains(&message.hwnd) || message.hwnd == e.password || message.hwnd == e.match_sample;
+        let is_editor = e.texts.contains(&message.hwnd) || e.paragraphs.contains(&message.hwnd)
+            || [e.password, e.match_sample, e.match_result].contains(&message.hwnd);
         if is_editor && select_all_edit(message, message.hwnd) {
             return true;
         }
@@ -2949,6 +3014,7 @@ impl Panel {
     }
 
     pub(crate) fn exercise_shortcut_match_preview(&mut self) -> bool {
+        use windows_sys::Win32::UI::{Controls::EM_REPLACESEL, Input::KeyboardAndMouse::{GetKeyboardState, SetKeyboardState}};
         let editor = &self.editor;
         let before = (get(editor.texts[2]), editor.checked(8), editor.general.shortcuts.clone());
         let path = editor.texts[2];
@@ -2963,33 +3029,56 @@ impl Panel {
         msg(toggle, BM_CLICK, 0, 0);
         let opened = self.take_outcome().is_none() && self.editor.match_open
             && unsafe { GetFocus() == sample && IsWindowVisible(sample) != 0 };
-        let run = |panel: &mut Self, value: &str, rules: &str, via_enter| {
+        let run = |panel: &mut Self, value: &str, rules: &str, group: &str, via_enter| {
             put(regex, rules);
-            put(capture, "1");
+            put(capture, group);
             put(sample, value);
             if via_enter {
                 unsafe { SetFocus(sample); }
                 let enter = MSG { hwnd: sample, message: WM_KEYDOWN, wParam: VK_RETURN as usize,
                     ..unsafe { std::mem::zeroed() } };
-                if !panel.preprocess(&enter) { return None; }
+                let mut saved = [0u8; 256];
+                if unsafe { GetKeyboardState(saved.as_mut_ptr()) } == 0 { return None; }
+                let mut keys = saved;
+                for key in [VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN] { keys[key as usize] &= 0x7f; }
+                keys[VK_CONTROL as usize] |= 0x80;
+                if unsafe { SetKeyboardState(keys.as_ptr()) } == 0 { return None; }
+                let consumed = panel.preprocess(&enter);
+                if unsafe { SetKeyboardState(saved.as_ptr()) } == 0 || !consumed { return None; }
             } else {
                 msg(check, BM_CLICK, 0, 0);
             }
             panel.take_outcome().is_none().then(|| get(output))
         };
-        let off = run(self, "票据：中文 样例", "^票据：(.+)$", false).as_deref()
+        let off = run(self, "票据：中文 样例", "^票据：(.+)$", "1", false).as_deref()
             == Some("主页：匹配，未勾选传入\n面板：匹配，未勾选传入");
         msg(opt_in, BM_CLICK, 0, 0);
-        let on = run(self, "票据：中文 样例", "^票据：(.+)$", true).as_deref()
-            == Some("主页：匹配，传入「中文 样例」\n面板：匹配，传入「中文 样例」");
-        let distinct = run(self, &format!("> {keyword} 示例"), "^票据：(.+)$", false).as_deref()
-            == Some("主页：匹配，传入「示例」\n面板：未匹配");
-        let invalid = run(self, "样本", "[", false).is_some_and(|text| text.contains("正则无效"));
-        let empty = run(self, "", "^票据：(.+)$", false).as_deref() == Some("请填写样本文字。");
+        let on = run(self, "票据：中文 样例", "^票据：(.+)$", "1", true).as_deref()
+            == Some("主页：匹配，传入 13 个 UTF-8 字节\n面板：匹配，传入 13 个 UTF-8 字节\n以下为 JSON 转义显示，不会改变实际传入内容。\n主页传入：\n\"中文 样例\"\n面板传入：\n\"中文 样例\"");
+        let distinct = run(self, &format!("> {keyword} 示例"), "^票据：(.+)$", "1", false).as_deref()
+            == Some("主页：匹配，传入 6 个 UTF-8 字节\n面板：未匹配\n以下为 JSON 转义显示，不会改变实际传入内容。\n主页传入：\n\"示例\"");
+        let no_value = run(self, &format!("> {keyword}"), "^票据：(.+)$", "1", false).as_deref()
+            == Some("主页：匹配，传入空值（0 字节）\n面板：未匹配");
+        let body = " 0123456789abcdefghijklmnopqrstuv中文🦊\t\r\n第二行  ";
+        let sample_text = format!(" 票据：{body}");
+        // A no-group rule forwards the raw Panel sample. With a capture
+        // group the production regex still sees its usual trimmed match input.
+        let exact = run(self, &sample_text, "(?s)^票据：(.+)$", "", false).is_some_and(|text| {
+            text.starts_with(&format!("主页：多行样本未检查（主页搜索框为单行）\n面板：匹配，传入 {} 个 UTF-8 字节\n", sample_text.len()))
+                && text.lines().last().and_then(|line| serde_json::from_str::<String>(line).ok()).as_deref() == Some(sample_text.as_str())
+                && text.contains(r"\u0020票据： 0123456789abcdefghijklmnopqrstuv中文🦊\t\r\n第二行\u0020\u0020")
+                && unsafe { GetWindowLongW(output, GWL_STYLE) as u32 & ES_READONLY as u32 != 0 }
+        });
+        msg(sample, EM_SETSEL, 0, 0);
+        let insert = wide("新");
+        msg(sample, EM_REPLACESEL, 1, insert.as_ptr() as isize);
+        let stale = self.take_outcome().is_none() && get(output) == "样本或规则已变更，点「检查」。";
+        let invalid = run(self, "样本", "[", "1", false).is_some_and(|text| text.contains("正则无效"));
+        let empty = run(self, "", "^票据：(.+)$", "1", false).as_deref() == Some("请填写样本文字。");
         msg(toggle, BM_CLICK, 0, 0);
         let closed = self.take_outcome().is_none() && get(sample).is_empty() && !self.editor.match_open;
         // Keep the tested regex, capture group and input opt-in for the real Save.
-        opened && off && on && distinct && invalid && empty && closed
+        opened && off && on && distinct && no_value && exact && stale && invalid && empty && closed
             && get(regex) == "^票据：(.+)$" && get(capture) == "1" && self.editor.checked(7)
             && (get(path), self.editor.checked(8), self.editor.general.shortcuts.clone()) == before
     }
