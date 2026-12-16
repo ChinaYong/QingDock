@@ -17,6 +17,7 @@ use crate::{
     network,
     pick_click::{Gesture as PickClick, RowKey},
     plugin_import,
+    plugin_frame::{self, FrameEvent},
     plugins::{self, Pins, Registry, Run, Surface},
     selection_panel::{self, LayoutRect, PanelLayoutInput, PanelSnapshot, PanelView},
     app_icons, context, launcher_theme, result_layout::{ResultLayout, Results, TileDirection}, settings_ui, smoke,
@@ -1305,6 +1306,34 @@ struct SystemPreviewFixture {
     reads: usize,
 }
 
+struct QuickSettingsWindow {
+    editor: Option<settings_ui::Panel>,
+    baseline: Vec<core::Shortcut>,
+    // Drop the child editor before its native top-level frame.
+    frame: plugin_frame::Frame,
+}
+
+impl QuickSettingsWindow {
+    fn park(&mut self, settings: &Settings) {
+        if let Some(editor) = &mut self.editor {
+            editor.remember_current_focus();
+            editor.park(settings);
+        }
+        self.frame.hide();
+    }
+
+    fn layout(&mut self) {
+        if self.frame.is_visible() && unsafe { IsIconic(self.frame.hwnd()) } == 0 {
+            if let Some(editor) = &mut self.editor {
+                let mut bounds = RECT::default();
+                if unsafe { GetClientRect(self.frame.hwnd(), &mut bounds) } != 0 {
+                    editor.set_bounds(0, 0, bounds.right, bounds.bottom);
+                }
+            }
+        }
+    }
+}
+
 struct App {
     h: HWND,
     font: *mut std::ffi::c_void,
@@ -1378,6 +1407,7 @@ struct App {
     plugins_return_to_settings: bool,
     parked_host_settings: Option<settings_ui::Panel>,
     plugin_settings_drafts: [Option<settings_ui::Panel>; 2],
+    quick_settings: Option<QuickSettingsWindow>,
     shortcut_settings_home: Option<CommandHomeReturn>,
     plugin_import_button: HWND,
     plugin_import_open: bool,
@@ -2466,6 +2496,7 @@ impl App {
             plugins_return_to_settings: false,
             parked_host_settings: None,
             plugin_settings_drafts: [None, None],
+            quick_settings: None,
             shortcut_settings_home: None,
             plugin_import_button,
             plugin_import_open: false,
@@ -5027,11 +5058,10 @@ impl App {
         if !self.home_shortcut_edit_current(&edit, target) { return Err(changed()); }
         let Run::Shortcut(shortcut) = &target.run else { return Err(changed()); };
         let row = self.home_shortcut_index(target).ok_or_else(changed)?;
-        let (slot, _) = Self::builtin_settings_identity(SettingsArea::Shortcuts);
-        if self.plugin_settings_drafts[slot].as_ref().is_some_and(|panel| !panel.pristine_when_parked())
-            || self.parked_host_settings.is_some() || self.builtin_settings_area().is_some()
+        if self.quick_settings.as_ref().is_some_and(|window| window.editor.as_ref()
+            .is_some_and(|panel| !panel.shortcut_draft_unchanged(&window.baseline)))
         {
-            return Err("快捷指令还有未保存的草稿，请先从插件管理处理。".into());
+            return Err("快捷指令窗口还有未保存的草稿，请先处理。".into());
         }
         let revision = ConfigRevision::read(&self.config)?;
         if self.config_revision.as_ref() != Some(&revision) || revision.settings()?.shortcuts != self.settings.shortcuts {
@@ -5042,15 +5072,19 @@ impl App {
         if !Registry::enabled_on_disk(config_dir, plugins::SHORTCUTS, true)? {
             return Err("快捷指令已停用，请重新选择。".into());
         }
-        let mut editor = settings_ui::Panel::open_area(self.h, &self.settings, config_dir, &self.exe, SettingsArea::Shortcuts)?;
-        if !editor.select_initial_shortcut(row, shortcut) || !self.home_shortcut_edit_current(&edit, target) {
+        let h = self.ensure_quick_settings_frame()?;
+        let config_dir = self.config.parent().unwrap_or(&self.exe);
+        let mut editor = settings_ui::Panel::open_area_hidden(h, &self.settings, config_dir, &self.exe, SettingsArea::Shortcuts)?;
+        if !editor.select_initial_shortcut(row, shortcut) || !self.home_shortcut_edit_current(&edit, target)
+            || self.quick_settings.as_ref().is_none_or(|window| window.frame.has_close_pending())
+        {
             return Err(changed());
         }
         self.ensure_config_revision()?;
-        self.plugin_settings_drafts[slot] = None; // Only a proved pristine parked editor can be replaced.
-        self.parked_host_settings = self.settings_panel.replace(editor);
-        self.shortcut_settings_home = Some(edit.home);
-        self.switch(View::Settings);
+        let window = self.quick_settings.as_mut().ok_or_else(changed)?;
+        window.editor = Some(editor); // Only a proved pristine editor can be replaced.
+        window.baseline = self.settings.shortcuts.clone();
+        self.reveal_quick_settings();
         Ok(())
     }
 
@@ -5656,6 +5690,11 @@ impl App {
                 SettingsArea::Shortcuts => "快捷指令设置仍打开。若要放弃，请点「取消」后重新读取。磁盘已改变时无法保存。",
             }.into());
         }
+        if self.quick_settings.as_ref().is_some_and(|window| window.editor.as_ref()
+            .is_some_and(|editor| !editor.shortcut_draft_unchanged(&window.baseline)))
+        {
+            return Some("快捷指令窗口仍有草稿。若要放弃，请在该窗口点「取消」后重新读取。".into());
+        }
         let names: Vec<_> = self.plugin_settings_drafts.iter().flatten()
             .filter(|panel| !panel.pristine_when_parked())
             .map(|panel| match panel.area() {
@@ -5682,6 +5721,10 @@ impl App {
         self.config_revision = Some(revision);
         // Reopen read-only editors from the new file after a successful reload.
         self.plugin_settings_drafts = [None, None];
+        if let Some(window) = &mut self.quick_settings {
+            window.frame.hide();
+            window.editor = None;
+        }
         Ok(())
     }
 
@@ -5858,6 +5901,9 @@ impl App {
         if !self.registry.packages.iter().any(|package| package.id == *id && package.root.is_none()) {
             return Ok(());
         }
+        if area == SettingsArea::Shortcuts {
+            return self.open_quick_settings();
+        }
         let (index, _) = Self::builtin_settings_identity(area);
         let mut editor = match self.plugin_settings_drafts[index].take() {
             Some(editor) => editor,
@@ -5868,6 +5914,102 @@ impl App {
         self.parked_host_settings = self.settings_panel.replace(editor);
         self.switch(View::Settings);
         Ok(())
+    }
+
+    fn ensure_quick_settings_frame(&mut self) -> Res<HWND> {
+        if self.quick_settings.is_none() {
+            let frame = plugin_frame::Frame::create(plugin_frame::Kind::Shortcuts, self.h, self.icon)?;
+            self.quick_settings = Some(QuickSettingsWindow { editor: None, baseline: Vec::new(), frame });
+        }
+        self.quick_settings.as_ref().filter(|window| !window.frame.has_close_pending())
+            .map(|window| window.frame.hwnd()).ok_or("快捷指令窗口正在关闭，请重试。".into())
+    }
+
+    fn open_quick_settings(&mut self) -> Res<()> {
+        let h = self.ensure_quick_settings_frame()?;
+        let window = self.quick_settings.as_mut().ok_or("无法打开快捷指令窗口。")?;
+        let replace_pristine = window.baseline != self.settings.shortcuts && window.editor.as_ref()
+            .is_some_and(|editor| editor.shortcut_draft_unchanged(&window.baseline));
+        if window.editor.is_none() || replace_pristine {
+            let config_dir = self.config.parent().unwrap_or(&self.exe);
+            window.editor = Some(settings_ui::Panel::open_area_hidden(
+                h, &self.settings, config_dir, &self.exe, SettingsArea::Shortcuts)?);
+            window.baseline = self.settings.shortcuts.clone();
+        } else if let Some(editor) = &mut window.editor {
+            editor.resume(&self.settings);
+        }
+        self.reveal_quick_settings();
+        Ok(())
+    }
+
+    fn reveal_quick_settings(&mut self) {
+        let Some(window) = &mut self.quick_settings else { return; };
+        if !window.frame.is_visible() {
+            if let Some(editor) = &window.editor { editor.discard_detached_events(); }
+        }
+        window.frame.reveal();
+        window.layout();
+        if !window.frame.is_foreground() { return; }
+        if let Some(editor) = &window.editor { editor.focus(); }
+        if matches!(self.view, View::Home | View::Pick) {
+            // WM_ACTIVATEAPP does not report the hand-off within this process.
+            self.dismiss();
+        }
+    }
+
+    fn quick_settings_save_current(&self) -> bool {
+        !self.quit && self.quick_settings.as_ref().is_some_and(|window| window.frame.is_foreground()
+            && window.editor.is_some() && window.baseline == self.settings.shortcuts)
+            && !EVENTS.with(|events| events.borrow().iter().any(|event|
+                matches!(event, Event::Shutdown | Event::Command(EXIT, 0))))
+    }
+
+    fn process_quick_settings(&mut self) {
+        loop {
+            let Some(event) = self.quick_settings.as_ref().and_then(|window| window.frame.take_event()) else { break; };
+            let Some(window) = &mut self.quick_settings else { break; };
+            match event {
+                FrameEvent::Layout => window.layout(),
+                FrameEvent::Close => window.park(&self.settings),
+                FrameEvent::Destroyed => { self.quick_settings = None; break; }
+            }
+        }
+        let Some(window) = &mut self.quick_settings else { return; };
+        if !window.frame.is_visible() { return; }
+        let Some(editor) = &mut window.editor else { return; };
+        if !window.frame.is_foreground() {
+            editor.discard_detached_events();
+            return;
+        }
+        let Some(outcome) = editor.take_outcome() else { return; };
+        // An editor dialog can run a nested pump; never commit a queued outcome
+        // after another window took foreground or this frame began to close.
+        if !window.frame.is_foreground() {
+            editor.discard_detached_events();
+            return;
+        }
+        match outcome {
+            settings_ui::Outcome::Back => window.park(&self.settings),
+            settings_ui::Outcome::Cancel => {
+                window.park(&self.settings);
+                window.editor = None;
+            }
+            settings_ui::Outcome::Save(edit) => {
+                let result = self.publish_builtin_settings(SettingsArea::Shortcuts, edit, true);
+                if let Some(window) = &mut self.quick_settings {
+                    if let Some(editor) = &mut window.editor {
+                        match result {
+                            Ok(()) => {
+                                window.baseline = self.settings.shortcuts.clone();
+                                editor.commit_shortcuts(&self.settings);
+                            }
+                            Err(error) => editor.show_error(&error),
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     fn detach_builtin_settings(&mut self, keep_draft: bool) -> Option<SettingsArea> {
@@ -6023,6 +6165,15 @@ impl App {
     }
 
     fn apply_builtin_settings(&mut self, area: SettingsArea, edit: settings_ui::SettingsDraft) -> Res<()> {
+        self.publish_builtin_settings(area, edit, false)?;
+        self.return_to_plugins(false);
+        Ok(())
+    }
+
+    fn publish_builtin_settings(&mut self, area: SettingsArea, edit: settings_ui::SettingsDraft, detached: bool) -> Res<()> {
+        if detached && (area != SettingsArea::Shortcuts || !self.quick_settings_save_current()) {
+            return Err("快捷指令配置已改变，或窗口已离开。草稿保留，未保存。".into());
+        }
         self.ensure_config_revision()?;
         let mut draft = area.merge(&self.settings, &edit.settings);
         match area {
@@ -6036,8 +6187,17 @@ impl App {
         let parent = self.config.parent().ok_or("找不到配置目录。")?;
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         let persist = || {
-            self.ensure_config_revision()?;
-            native::save_json(parent, "config.json", &data)
+            if detached {
+                native::save_json_checked(parent, "config.json", &data, || {
+                    if !self.quick_settings_save_current() {
+                        return Err("快捷指令配置已改变，或窗口已离开。草稿保留，未保存。".into());
+                    }
+                    self.ensure_config_revision()
+                })
+            } else {
+                self.ensure_config_revision()?;
+                native::save_json(parent, "config.json", &data)
+            }
         };
         if area == SettingsArea::Anywhere {
             edit.credentials.commit_with(persist)?;
@@ -6047,7 +6207,22 @@ impl App {
         self.config_revision = Some(ConfigRevision::File(data));
         self.settings = draft;
         self.refresh_registry();
-        self.return_to_plugins(false);
+        if detached && self.view == View::Home {
+            let previous = self.home_layout_snapshot();
+            self.home_keyboard_choice = None;
+            // Catalogue publication never focuses Home or reselects a
+            // replacement command merely because it reused the same keyword.
+            self.rebuild_with_selection(RebuildSelection::Restore(None));
+            if let Some(previous) = previous {
+                if self.restore_home_layout_with(
+                    previous, Action::same_launcher_bookmark, Action::same_launcher_bookmark, true,
+                ) {
+                    self.status("原选中项已改变，请重新选择。");
+                }
+            } else {
+                self.results.clear_selection();
+            }
+        }
         Ok(())
     }
 
@@ -6122,6 +6297,7 @@ impl App {
     }
 
     fn process_settings_outcome(&mut self) {
+        self.process_quick_settings();
         while self.view == View::Settings {
             let area = self.builtin_settings_area();
             let Some(result) = self.settings_panel.as_mut().and_then(|p| p.take_outcome()) else {
@@ -6343,7 +6519,9 @@ impl App {
     }
 
     fn capture_from(&mut self, source: usize, mouse_anchor: Option<(i32, i32)>, passive: bool) {
-        if source == 0 || source == self.h as usize || unsafe { GetForegroundWindow() } as usize != source {
+        if source == 0 || source == self.h as usize || plugin_frame::owns_capture_source(source as HWND)
+            || unsafe { GetForegroundWindow() } as usize != source
+        {
             return;
         }
         if self.view == View::Pick && unsafe { IsWindowVisible(self.h) } != 0 {
@@ -7582,6 +7760,37 @@ impl App {
         if valid && is_current() { Ok(()) } else { Err(invalid()) }
     }
 
+    fn verify_launcher_shortcut(&self, hit: &plugins::Match, stamp: ActionStamp, query: &[u16]) -> Res<()> {
+        let changed = || "当前快捷指令或搜索已改变，请重新选择。".to_owned();
+        let is_current = || stamp == self.action_stamp() && self.action_source_is_current(Surface::Launcher)
+            && self.items_view == Some(View::Home) && self.launcher_object.kind() == InputKind::None
+            && !self.paste_busy && self.paste_target.is_none() && !self.ime_blocks_focus(self.search)
+            && !has_pending_session_event_since(0)
+            && !EVENTS.with(|events| events.borrow().iter().any(|event| matches!(event, Event::Tray(_))))
+            && get_units(self.search).as_slice() == query
+            && matches!(self.items.get(self.selected_row() as usize),
+                Some((_, Action::Registered(current))) if current.as_ref() == hit);
+        if hit.surface != Surface::Launcher || hit.plugin != plugins::SHORTCUTS
+            || !matches!(hit.run, Run::Shortcut(_)) || !is_current()
+        {
+            return Err(changed());
+        }
+        let raw = get(self.search);
+        let (text, command_only) = plugins::launcher_text_query(&raw);
+        let input = if text.is_empty() { HostInput::None }
+            else { HostInput::text(text).map_err(|_| changed())? };
+        if !self.registry.query_launcher_input(&input, command_only, &raw).contains(hit) {
+            return Err(changed());
+        }
+        let user = self.config.parent().ok_or_else(changed)?;
+        self.require_plugin_visible(plugins::SHORTCUTS, Surface::Launcher)?;
+        self.ensure_config_revision()?;
+        if !Registry::enabled_on_disk(user, plugins::SHORTCUTS, true)? || !is_current() {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
     fn authorize_local_action(
         &self, hit: &plugins::Match, input: &HostInput, kinds: &[ShellItemKind],
         prompt: Option<(&str, &str, u32)>,
@@ -7924,6 +8133,11 @@ impl App {
                 if self.user_job_active() {
                     return Err("已有操作在运行，请先等待或取消。".into());
                 }
+                let home = (m.surface == Surface::Launcher).then(|| (self.action_stamp(), get_units(self.search)));
+                if let Some((stamp, query)) = &home {
+                    if home_paste_pending { return Err("仍在读取剪贴板，请稍后重试。".into()); }
+                    self.verify_launcher_shortcut(&m, *stamp, query)?;
+                }
                 let v = input;
                 let p = native::script_path(
                     &s,
@@ -7949,10 +8163,13 @@ impl App {
                     })
                 } else { None };
                 if !self.authorize_local_action(&m, &frozen, &kinds, prompt)? { return Ok(()); }
-                if m.surface == Surface::Selection
+                if (m.surface == Surface::Selection || s.confirm)
                     && native::script_path(&s, &self.exe, self.config.parent().ok_or("配置目录不存在。")?)? != p
                 {
                     return Err("指令程序路径已变化，请重新确认。".into());
+                }
+                if let Some((stamp, query)) = &home {
+                    self.verify_launcher_shortcut(&m, *stamp, query)?;
                 }
                 let launcher_use = s.history_id.as_ref()
                     .filter(|id| self.registry.shortcut_history_eligible(id))
@@ -8604,9 +8821,13 @@ impl App {
             }
         }
     }
-    fn refresh_theme(&self) {
+    fn refresh_theme(&mut self) {
         launcher_theme::enable(self.h, matches!(self.view, View::Home | View::Pick | View::Settings | View::Plugins), self.settings.ui_theme);
         if let Some(panel) = &self.settings_panel { panel.refresh_theme(); }
+        if let Some(editor) = self.quick_settings.as_mut().and_then(|window| window.editor.as_mut()) {
+            editor.set_appearance(AppearanceChange::Theme(self.settings.ui_theme));
+            editor.refresh_theme();
+        }
         self.results.colors();
         if let Some(grid) = &self.pick_grid { self.color_pick_grid(grid.window); }
         // Even if both palettes remain in system mode, the actual
@@ -9447,11 +9668,12 @@ impl App {
     // The production and native smoke paths share this exact message routing.
     // Dialog preprocessing is only for UI interaction, not internal wakeups.
     fn dispatch_native_message(&mut self, message: &MSG) {
-        if message.hwnd == self.search && matches!(message.message, WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION) {
+        let in_quick_settings = self.quick_settings.as_ref().is_some_and(|window| window.frame.owns(message.hwnd));
+        if !in_quick_settings && message.hwnd == self.search && matches!(message.message, WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION) {
             self.home_clear_undo = None;
         }
-        let click = self.filter_pick_click(message);
-        let context_click = self.filter_grid_context_click(message);
+        let click = if in_quick_settings { None } else { self.filter_pick_click(message) };
+        let context_click = if in_quick_settings { None } else { self.filter_grid_context_click(message) };
         // Window procedures release a drop even when its target is inactive.
         let native_drop = message.message == WM_DROPFILES && (message.hwnd == self.h || message.hwnd == self.edit);
         let private_selection = native_drop || message.hwnd == self.h
@@ -9466,7 +9688,9 @@ impl App {
             self.suppress_context_keyup = None;
         }
         let matching_release = matching_menu_key && matches!(message.message, WM_KEYUP | WM_SYSKEYUP);
-        let ime_active = if !private_selection && self.view != View::Settings && matching_release {
+        let ime_active = if in_quick_settings {
+            false
+        } else if !private_selection && self.view != View::Settings && matching_release {
             self.ime_blocks_focus(unsafe { GetFocus() })
         } else if !private_selection && self.view != View::Settings && is_key_trigger {
             let focus = unsafe { GetFocus() };
@@ -9481,7 +9705,10 @@ impl App {
         } else {
             false
         };
-        let consumed = if private_selection {
+        let consumed = if in_quick_settings {
+            self.quick_settings.as_ref().is_some_and(|window| window.frame.is_foreground()
+                && window.editor.as_ref().is_some_and(|editor| editor.preprocess(message)))
+        } else if private_selection {
             false
         } else if self.view == View::Settings && self.builtin_settings_area().is_some()
             && message.hwnd == self.nav[0] && message.message == WM_KEYDOWN
@@ -10257,23 +10484,23 @@ impl App {
 
             let jobs = self.next;
             self.open_builtin_settings_fixture(SettingsArea::Shortcuts)?;
-            self.settings_panel.as_ref()?.stage_sys_shortcut_create_fixture();
+            self.fixture_builtin_panel(SettingsArea::Shortcuts)?.stage_sys_shortcut_create_fixture();
             self.process_settings_outcome();
-            let default_consent = self.settings_panel.as_ref()?.sys_shortcut_default_consent_fixture();
+            let default_consent = self.fixture_builtin_panel(SettingsArea::Shortcuts)?.sys_shortcut_default_consent_fixture();
             if !default_consent {
                 Self::record_smoke(format_args!("shortcut setup: input opt-in or confirmation default is wrong"));
                 return Some(false);
             }
-            self.settings_panel.as_ref()?.stage_sys_shortcut_fixture("fixture.txt");
-            self.settings_panel.as_ref()?.save_sys_shortcut_fixture();
+            self.fixture_builtin_panel(SettingsArea::Shortcuts)?.stage_sys_shortcut_fixture("fixture.txt");
+            self.fixture_builtin_panel(SettingsArea::Shortcuts)?.save_sys_shortcut_fixture();
             self.process_settings_outcome();
-            let invalid = self.settings_panel.as_ref()?.sys_shortcut_invalid_path_fixture()
+            let invalid = self.fixture_builtin_panel(SettingsArea::Shortcuts)?.sys_shortcut_invalid_path_fixture()
                 && std::fs::read_to_string(&self.config).ok()? == initial;
 
-            self.settings_panel.as_ref()?.stage_sys_shortcut_fixture(&format!("\"{}\"", command_path.display()));
-            self.settings_panel.as_ref()?.enable_sys_shortcut_url_fixture();
+            self.fixture_builtin_panel(SettingsArea::Shortcuts)?.stage_sys_shortcut_fixture(&format!("\"{}\"", command_path.display()));
+            self.fixture_builtin_panel(SettingsArea::Shortcuts)?.enable_sys_shortcut_url_fixture();
             let history_before = self.app_history.json().ok()?;
-            let draft_match_preview = self.settings_panel.as_mut()?.exercise_shortcut_match_preview();
+            let draft_match_preview = self.quick_settings.as_mut()?.editor.as_mut()?.exercise_shortcut_match_preview();
             let preview_idle = self.busy.is_none() && self.next == jobs
                 && self.app_history.json().ok()? == history_before
                 && !root.join("app-history.json").exists()
@@ -10281,7 +10508,7 @@ impl App {
             Self::record_smoke(format_args!("shortcut draft match preview={draft_match_preview} no_run_history_or_save={preview_idle}"));
             if !draft_match_preview || !preview_idle { return Some(false); }
 
-            self.settings_panel.as_ref()?.save_sys_shortcut_fixture();
+            self.fixture_builtin_panel(SettingsArea::Shortcuts)?.save_sys_shortcut_fixture();
             self.process_settings_outcome();
             let saved_revision = ConfigRevision::read(&self.config).ok()?;
             let saved_settings = saved_revision.settings().ok()?;
@@ -10289,18 +10516,33 @@ impl App {
                 s.keyword == "SyS" && Path::new(&s.path) == command_path.as_path()
                     && s.use_input && s.confirm
             });
-            let saved = self.view == View::Plugins && self.builtin_settings_area().is_none()
+            let saved = self.view == View::Plugins && self.fixture_builtin_open(SettingsArea::Shortcuts)
                 && self.config_revision.as_ref() == Some(&saved_revision) && saved_row.is_some();
             if !saved { return Some(false); }
             let saved_row = saved_row?;
+            let saved_command = saved_settings.shortcuts.get(saved_row)?;
+            let generated = saved_command.history_id.as_deref().is_some_and(core::valid_shortcut_history_id);
+            let published = self.fixture_builtin_panel(SettingsArea::Shortcuts)
+                .is_some_and(|editor| editor.shortcut_selected(saved_row, saved_command)
+                    && editor.shortcut_draft_unchanged(&saved_settings.shortcuts));
+            if !generated || !published { return Some(false); }
+            self.fixture_builtin_panel(SettingsArea::Shortcuts)?.save_sys_shortcut_fixture();
+            self.process_settings_outcome();
+            let identity_stable = self.config_revision.as_ref() == Some(&saved_revision)
+                && ConfigRevision::read(&self.config).ok().as_ref() == Some(&saved_revision)
+                && self.fixture_builtin_panel(SettingsArea::Shortcuts)
+                    .is_some_and(|editor| editor.shortcut_selected(saved_row, saved_command)
+                        && editor.shortcut_draft_unchanged(&saved_settings.shortcuts));
+            Self::record_smoke(format_args!("detached shortcut Save: generated={generated} published={published} identity_stable={identity_stable}"));
+            if !identity_stable { return Some(false); }
 
             self.settings = saved_settings;
             self.refresh_registry();
             self.open_builtin_settings_fixture(SettingsArea::Shortcuts)?;
-            let requested = self.settings_panel.as_ref()?.select_shortcut_history_row_fixture(saved_row);
+            let requested = self.fixture_builtin_panel(SettingsArea::Shortcuts)?.select_shortcut_history_row_fixture(saved_row);
             self.process_settings_outcome();
-            let binding = self.settings_panel.as_ref()?.reopened_sys_shortcut_fixture(saved_row, &command_path);
-            self.return_to_plugins(false);
+            let binding = self.fixture_builtin_panel(SettingsArea::Shortcuts)?.reopened_sys_shortcut_fixture(saved_row, &command_path);
+            self.fixture_close_quick_settings()?;
             let reopened = requested && binding.is_ok();
             Self::record_smoke(format_args!(
                 "shortcut setup: reopened_binding={reopened} row_requested={requested} fields={binding:?}"
@@ -10445,6 +10687,7 @@ impl App {
 
         self.hotkeys.clear(self.h);
         self.hotkeys = hotkeys;
+        self.quick_settings = None;
         self.settings_panel = None;
         self.config = config;
         self.exe = exe;
@@ -10531,19 +10774,20 @@ impl App {
             };
             let save = |app: &mut App, row, keyword: &str| -> Option<()> {
                 app.open_builtin_settings_fixture(SettingsArea::Shortcuts)?;
-                if !app.settings_panel.as_ref()?.select_shortcut_history_row_fixture(row) {
+                if !app.fixture_builtin_panel(SettingsArea::Shortcuts)?.select_shortcut_history_row_fixture(row) {
                     Self::record_smoke(format_args!("shortcut history: settings category was not applied"));
                     return None;
                 }
                 app.process_settings_outcome();
-                if !app.settings_panel.as_ref()?.stage_shortcut_history_save_fixture(row, keyword) {
+                if !app.fixture_builtin_panel(SettingsArea::Shortcuts)?.stage_shortcut_history_save_fixture(row, keyword) {
                     Self::record_smoke(format_args!("shortcut history: settings row was not applied"));
                     return None;
                 }
                 app.process_settings_outcome();
-                let published = app.builtin_settings_area().is_none() && app.view == View::Plugins;
+                let published = app.fixture_builtin_open(SettingsArea::Shortcuts) && app.view == View::Plugins;
                 let edited_row = app.settings.shortcuts.get(row).is_some_and(|shortcut| shortcut.keyword == keyword);
                 Self::record_smoke(format_args!("shortcut history: settings save row={row} published={published} edited_row={edited_row}"));
+                app.fixture_close_quick_settings()?;
                 (published && edited_row).then_some(())
             };
             let save_anywhere = |app: &mut App, bind_connection| -> Option<String> {
@@ -10630,7 +10874,7 @@ impl App {
             };
             reload(self)?;
             stage = "Home result opens the exact saved shortcut";
-            let parked = self.plugin_settings_drafts[1].take();
+            let parked = self.quick_settings.take();
             let direct = (|| -> Option<bool> {
                 edit(self, "unique argument");
                 let saved = self.settings.shortcuts.get(4)?.clone();
@@ -10658,28 +10902,74 @@ impl App {
                 let opened = observer_removed && menu.menu_seen && menu.acted && !menu.watchdog
                     && menu.trace.layout_enter == Some(menu_id)
                     && menu.trace.track_returned.is_some_and(|(_, command)| command == i32::from(menu_id))
-                    && self.view == View::Settings
-                    && self.settings_panel.as_ref().is_some_and(|panel| panel.shortcut_selected(4, &saved));
+                    && self.view == View::Home && self.fixture_builtin_open(SettingsArea::Shortcuts)
+                    && unsafe { IsWindowVisible(self.h) } == 0
+                    && self.fixture_builtin_panel(SettingsArea::Shortcuts)
+                        .is_some_and(|panel| panel.shortcut_selected(4, &saved));
                 if !opened { return Some(false); }
-                self.settings_panel.as_ref()?.stage_sys_shortcut_fixture("draft-only.exe");
+                self.fixture_builtin_panel(SettingsArea::Shortcuts)?.stage_sys_shortcut_fixture("draft-only.exe");
                 dispatch(self, WM_KEYDOWN, VK_ESCAPE as usize, unsafe { GetFocus() });
-                let returned = self.view == View::Home && self.selected_row() == row as isize
+                let stayed_closed = !self.fixture_builtin_open(SettingsArea::Shortcuts)
+                    && unsafe { IsWindowVisible(self.h) } == 0;
+                // Explicitly recall Home; closing a plugin must not reveal it.
+                self.reveal();
+                let returned = stayed_closed && self.view == View::Home && self.selected_row() == row as isize
                     && get(self.search) == "unique argument" && self.search_selection() == (1, 5)
                     && unsafe { GetFocus() == self.search };
-                let draft = self.plugin_settings_drafts[1].as_ref()?.hwnd();
+                let draft = self.fixture_builtin_panel(SettingsArea::Shortcuts)?.hwnd();
                 let (_, Action::Registered(hit)) = self.items.get(row)? else { return None; };
+                let stale_hit = hit.clone();
                 let witness = self.home_shortcut_edit_witness(row, hit)?;
                 let draft_blocked = self.open_home_shortcut_editor(witness).is_err()
-                    && self.plugin_settings_drafts[1].as_ref()
+                    && self.fixture_builtin_panel(SettingsArea::Shortcuts)
                         .is_some_and(|panel| panel.hwnd() == draft && !panel.pristine_when_parked());
                 let untouched = self.next == before && self.busy.is_none()
                     && std::fs::read_to_string(&self.config).ok()? == initial
                     && !root.join("app-history.json").exists();
                 Self::record_smoke(format_args!("Home edit shortcut: opened={opened} returned={returned} dirty_preserved={draft_blocked} no_write_or_run={untouched}"));
-                Some(opened && returned && draft_blocked && untouched)
+
+                // Change only the program, keeping the visible label and
+                // keyword identical. The previous highlight must go stale.
+                self.open_quick_settings().ok()?;
+                let pane = self.fixture_builtin_panel(SettingsArea::Shortcuts)?;
+                set(pane.builtin_fixture_field(SettingsArea::Shortcuts).ok()?, &saved.name);
+                if !pane.stage_shortcut_history_save_fixture(4, &saved.keyword) { return None; }
+                self.process_settings_outcome();
+                let save_refreshed = self.settings.shortcuts.get(4).is_some_and(|command|
+                    command.path == "draft-only.exe" && command.history_id == saved.history_id)
+                    && self.selected_row() == -1 && unsafe { IsWindowVisible(self.h) } == 0;
+                self.fixture_close_quick_settings()?;
+                self.reveal();
+                let range_preserved = get(self.search) == "unique argument" && self.search_selection() == (1, 5);
+                dispatch(self, WM_KEYDOWN, VK_RETURN as usize, self.search);
+                let no_auto_run = self.selected_row() == -1 && self.next == before && self.busy.is_none();
+                let replacement = self.items.iter().position(|(_, action)|
+                    matches!(action, Action::Registered(hit) if hit.id == stale_hit.id && hit != &stale_hit))?;
+                self.select_row(replacement);
+                let (_, Action::Registered(fresh)) = self.items.get(replacement)? else { return None; };
+                let fresh_current = self.verify_launcher_shortcut(fresh, self.action_stamp(), &get_units(self.search)).is_ok();
+                let current = std::mem::replace(&mut self.items[replacement].1, Action::Registered(stale_hit));
+                OWNED_ACTION_SMOKE.set(Some(OwnedActionSmokeDialog {
+                    title: "确认执行", choice: IDCANCEL, invalidate: false, replied: false,
+                }));
+                let armed = unsafe { SetTimer(self.h, OWNED_ACTION_SMOKE_TIMER, 25, Some(answer_owned_smoke_dialog)) } != 0;
+                let rejected = armed && self.activate().is_err_and(|error| error.contains("当前快捷指令或搜索已改变"));
+                if armed { unsafe { KillTimer(self.h, OWNED_ACTION_SMOKE_TIMER); } }
+                let no_old_consent = OWNED_ACTION_SMOKE.take().is_some_and(|fixture| !fixture.replied);
+                let stale_denied = fresh_current && rejected && no_old_consent
+                    && self.next == before && self.busy.is_none();
+                self.items[replacement].1 = current;
+                Self::record_smoke(format_args!(
+                    "Home shortcut changed: fresh_rows={save_refreshed} range={range_preserved} no_auto_run={no_auto_run} fresh_current={fresh_current} stale_denied={stale_denied}"
+                ));
+                Some(opened && returned && draft_blocked && untouched
+                    && save_refreshed && range_preserved && no_auto_run && stale_denied)
             })();
-            if self.shortcut_settings_home.is_some() { self.return_to_plugins(false); }
-            self.plugin_settings_drafts[1] = parked;
+            self.quick_settings = parked;
+            // This owned fixture exercises a real save. Restore its exact
+            // scratch profile even if a later proof in that leg failed.
+            std::fs::write(&self.config, &initial).ok()?;
+            reload(self)?;
             let direct = direct == Some(true);
             edit(self, "fresh-old");
             let untouched = std::fs::read_to_string(&self.config).ok()? == initial
@@ -10853,6 +11143,7 @@ impl App {
         self.busy = None;
         self.hotkeys.clear(self.h);
         self.hotkeys = hotkeys;
+        self.quick_settings = None;
         self.settings_panel = None;
         self.config = config;
         self.exe = exe;
@@ -14983,6 +15274,30 @@ exit $Code
         drag_ignored && off_row_ignored && single && stale_copy_isolated && mid_press_activates_once && changed_candidate_cancels_press && canceled_flushes && session_replace_blocks_stale_up
     }
 
+    fn fixture_builtin_panel(&self, area: SettingsArea) -> Option<&settings_ui::Panel> {
+        if area == SettingsArea::Shortcuts {
+            self.quick_settings.as_ref()?.editor.as_ref()
+        } else {
+            self.settings_panel.as_ref()
+        }
+    }
+
+    fn fixture_builtin_open(&self, area: SettingsArea) -> bool {
+        if area == SettingsArea::Shortcuts {
+            self.quick_settings.as_ref().is_some_and(|w| w.frame.is_visible() && w.editor.is_some())
+        } else {
+            self.view == View::Settings && self.builtin_settings_area() == Some(area)
+        }
+    }
+
+    fn fixture_close_quick_settings(&mut self) -> Option<()> {
+        let hwnd = self.quick_settings.as_ref()?.frame.hwnd();
+        send(hwnd, WM_CLOSE, 0, 0);
+        self.dispatch_native_message(&MSG { hwnd: self.h, message: WM_NULL,
+            ..unsafe { std::mem::zeroed() } });
+        (!self.fixture_builtin_open(SettingsArea::Shortcuts)).then_some(())
+    }
+
     fn open_builtin_settings_fixture(&mut self, area: SettingsArea) -> Option<()> {
         let (_, id) = Self::builtin_settings_identity(area);
         self.switch(View::Plugins);
@@ -14996,7 +15311,7 @@ exit $Code
         send(self.plugin_settings_button, BM_CLICK, 0, 0);
         self.dispatch_native_message(&MSG { hwnd: self.h, message: WM_NULL,
             ..unsafe { std::mem::zeroed() } });
-        (self.view == View::Settings && self.builtin_settings_area() == Some(area)).then_some(())
+        self.fixture_builtin_open(area).then_some(())
     }
 
     fn plugin_catalog_tab_fixture(&mut self, backwards: bool) -> bool {
@@ -15047,6 +15362,7 @@ exit $Code
 
         if self.builtin_settings_area().is_some() { self.return_to_plugins(false); }
         self.plugin_settings_drafts = [None, None];
+        self.quick_settings = None;
         self.config = previous_config;
         self.config_revision = previous_revision;
         self.settings.ui_theme = original_theme;
@@ -15073,6 +15389,7 @@ exit $Code
                 ..unsafe { std::mem::zeroed() } });
         };
         let pick = |app: &mut Self, area: SettingsArea| {
+            app.reveal();
             let (_, id) = Self::builtin_settings_identity(area);
             let Some(row) = app.items.iter().position(|(_, action)| {
                 matches!(action, Action::PluginToggle(found) if found == id)
@@ -15106,7 +15423,7 @@ exit $Code
                 return None;
             }
             key(app, VK_RETURN);
-            let opened = app.view == View::Settings && app.builtin_settings_area() == Some(area);
+            let opened = app.fixture_builtin_open(area);
             Self::record_smoke(format_args!("builtin settings: area={area:?} phase=enter opened={opened}"));
             opened.then_some(())
         };
@@ -15119,13 +15436,16 @@ exit $Code
             Self::record_smoke(format_args!(
                 "builtin settings: area={area:?} phase={via} catalog={catalog} focus={button_focus} exact_item={exact_item}"
             ));
-            catalog && button_focus && exact_item
+            catalog && exact_item && if area == SettingsArea::Shortcuts {
+                !app.fixture_builtin_open(area)
+            } else { button_focus }
         };
         let before = self.next;
         let mut editors = Vec::new();
+        let mut quick_window_lifetime = false;
         for (area, value) in [(SettingsArea::Anywhere, "预设临时文本"), (SettingsArea::Shortcuts, "指令临时文本")] {
             pick(self, area)?;
-            let panel = self.settings_panel.as_ref()?;
+            let panel = self.fixture_builtin_panel(area)?;
             let field = match panel.builtin_fixture_field(area) {
                 Ok(field) => field,
                 Err(reason) => {
@@ -15137,12 +15457,36 @@ exit $Code
             unsafe { SetFocus(field); }
             send(field, EM_SETSEL, 1, 3);
             editors.push((area, value, panel.hwnd(), field));
+            if area == SettingsArea::Shortcuts {
+                let frame = self.quick_settings.as_ref()?.frame.hwnd();
+                let unowned = unsafe { GetWindow(frame, GW_OWNER).is_null()
+                    && GetAncestor(frame, GA_ROOT) == frame
+                    && GetWindowLongW(frame, GWL_STYLE) as u32 & WS_CHILD == 0
+                    && GetWindowLongW(frame, GWL_EXSTYLE) as u32 & (WS_EX_TOOLWINDOW | WS_EX_APPWINDOW) == WS_EX_APPWINDOW
+                    && GetWindowThreadProcessId(frame, null_mut()) == GetWindowThreadProcessId(self.h, null_mut()) };
+                unsafe { ShowWindow(frame, SW_MINIMIZE); }
+                wake(self);
+                let separate_minimize = unsafe { IsIconic(frame) != 0 && IsWindowVisible(self.h) != 0 && IsIconic(self.h) == 0 };
+                self.reveal_quick_settings();
+                let restored = self.quick_settings.as_ref().is_some_and(|w| w.frame.is_foreground())
+                    && get(field) == value && edit_selection(field) == (1, 3);
+                let capture_epoch = INPUT_EPOCH.with(InputEpoch::current);
+                self.capture_from(frame as usize, None, false);
+                let self_capture_refused = plugin_frame::owns_capture_source(frame)
+                    && unsafe { GetForegroundWindow() } == frame
+                    && self.selection_read.is_none() && self.view == View::Plugins
+                    && INPUT_EPOCH.with(InputEpoch::current) == capture_epoch;
+                quick_window_lifetime = unowned && separate_minimize && restored && self_capture_refused;
+            }
             key(self, VK_ESCAPE);
             if !returned(self, area, "escape") { return Some(false); }
         }
         // Both plugin editors are parked. Use the normal catalog back and
         // host entry controls, then confirm the native appearance controls.
-        let parked = self.plugin_settings_drafts.iter().all(Option::is_some);
+        let parked = self.plugin_settings_drafts[0].is_some()
+            && self.fixture_builtin_panel(SettingsArea::Shortcuts).is_some()
+            && !self.fixture_builtin_open(SettingsArea::Shortcuts);
+        self.reveal();
         let catalog_revision = self.catalog_revision;
         send(self.nav[0], BM_CLICK, 0, 0);
         wake(self);
@@ -15185,7 +15529,7 @@ exit $Code
         for (area, value, window, field) in editors {
             // Activate the currently visible catalog control on the exact item.
             pick(self, area)?;
-            let editor = self.settings_panel.as_ref()?;
+            let editor = self.fixture_builtin_panel(area)?;
             let same_editor = window == editor.hwnd();
             let text_kept = same_editor && get(field) == value;
             let field_focus = same_editor && unsafe { GetFocus() == field };
@@ -15194,21 +15538,25 @@ exit $Code
                 "builtin settings: area={area:?} phase=resume same_editor={same_editor} text_kept={text_kept} field_focus={field_focus} range_kept={range_kept}"
             ));
             drafts_kept &= text_kept && field_focus && range_kept;
-            send(self.nav[0], BM_CLICK, 0, 0);
-            self.dispatch_native_message(&MSG { hwnd: self.h, message: WM_NULL,
-                ..unsafe { std::mem::zeroed() } });
+            if area == SettingsArea::Shortcuts {
+                self.fixture_close_quick_settings()?;
+            } else {
+                send(self.nav[0], BM_CLICK, 0, 0);
+                wake(self);
+            }
             if !returned(self, area, "header_back") { return Some(false); }
         }
         pick(self, SettingsArea::Shortcuts)?;
-        self.settings_panel.as_ref()?.cancel_builtin_fixture();
+        self.fixture_builtin_panel(SettingsArea::Shortcuts)?.cancel_builtin_fixture();
         self.process_settings_outcome();
-        let canceled = returned(self, SettingsArea::Shortcuts, "cancel") && self.plugin_settings_drafts[1].is_none();
+        let canceled = returned(self, SettingsArea::Shortcuts, "cancel")
+            && self.fixture_builtin_panel(SettingsArea::Shortcuts).is_none();
         let no_execution = self.next == before && self.busy.is_none();
         Self::record_smoke(format_args!(
-            "builtin settings: scoped=true keyboard=true exact_return=true drafts_kept={drafts_kept} canceled={canceled} no_execution={no_execution}"
+            "builtin settings: scoped=true keyboard=true exact_return=true drafts_kept={drafts_kept} canceled={canceled} no_execution={no_execution} quick_independent_lifetime={quick_window_lifetime}"
         ));
         Some(parked && theme_committed && appearance_only && pinyin_committed && unchanged_catalog
-            && drafts_kept && canceled && no_execution)
+            && drafts_kept && canceled && no_execution && quick_window_lifetime)
     }
 
     fn exercise_plugin_management(&mut self) -> bool {
@@ -15407,18 +15755,18 @@ exit $Code
                 wake(app);
                 app.view == View::Plugins && app.settings_panel.is_none()
             };
-            let field = |app: &Self, area| app.settings_panel.as_ref()?.builtin_fixture_field(area).ok();
+            let field = |app: &Self, area| app.fixture_builtin_panel(area)?.builtin_fixture_field(area).ok();
 
             self.open_builtin_settings_fixture(SettingsArea::Anywhere)?;
             let saw_preset = get(field(self, SettingsArea::Anywhere)?) == "原预设";
             if !back(self) { return None; }
             self.open_builtin_settings_fixture(SettingsArea::Shortcuts)?;
-            let row_requested = self.settings_panel.as_ref()?.select_shortcut_history_row_fixture(1);
+            let row_requested = self.fixture_builtin_panel(SettingsArea::Shortcuts)?.select_shortcut_history_row_fixture(1);
             wake(self);
             let read_second = row_requested && get(field(self, SettingsArea::Shortcuts)?) == "第二条指令";
-            if !back(self) { return None; }
-            let both_read_only = self.plugin_settings_drafts.iter()
-                .all(|p| p.as_ref().is_some_and(settings_ui::Panel::pristine_when_parked));
+            self.fixture_close_quick_settings()?;
+            let both_read_only = self.plugin_settings_drafts[0].as_ref().is_some_and(settings_ui::Panel::pristine_when_parked)
+                && self.fixture_builtin_panel(SettingsArea::Shortcuts).is_some_and(settings_ui::Panel::pristine_when_parked);
             let mut external = baseline.clone();
             external.presets[0].name = "新预设".into();
             external.shortcuts[0].name = "磁盘指令".into();
@@ -15427,10 +15775,12 @@ exit $Code
             // A rejected activation keeps the current revision and both cached pages.
             let reload_failed = self.apply_disk_reload(|_, _, _| Err("fixture".into())).is_err()
                 && self.settings.presets == baseline.presets
-                && self.plugin_settings_drafts.iter().all(Option::is_some);
+                && self.plugin_settings_drafts[0].is_some()
+                && self.fixture_builtin_panel(SettingsArea::Shortcuts).is_some();
             // Exercise the real disk read, publish, and cache retirement. Omit OS key registration.
             let reloaded = self.apply_disk_reload(|_, _, _| Ok(())).is_ok()
-                && self.plugin_settings_drafts.iter().all(Option::is_none);
+                && self.plugin_settings_drafts.iter().all(Option::is_none)
+                && self.fixture_builtin_panel(SettingsArea::Shortcuts).is_none();
             self.open_builtin_settings_fixture(SettingsArea::Anywhere)?;
             let fresh_preset = get(field(self, SettingsArea::Anywhere)?) == "新预设";
             if !back(self) { return None; }
@@ -15438,7 +15788,8 @@ exit $Code
             let edit = field(self, SettingsArea::Shortcuts)?;
             let fresh_shortcut = get(edit) == "磁盘指令";
             set(edit, "未保存的指令");
-            if !back(self) { return None; }
+            self.fixture_close_quick_settings()?;
+            self.reveal();
             external.shortcuts[0].name = "磁盘更新的指令".into();
             let raw = write(self, &external)?;
             send(self.h, WM_COMMAND, NAV_RELOAD as usize, 0);
@@ -15450,7 +15801,7 @@ exit $Code
                 && std::fs::read_to_string(&self.config).ok()? == raw;
             self.open_builtin_settings_fixture(SettingsArea::Shortcuts)?;
             let edit_kept = get(field(self, SettingsArea::Shortcuts)?) == "未保存的指令";
-            self.settings_panel.as_ref()?.cancel_builtin_fixture();
+            self.fixture_builtin_panel(SettingsArea::Shortcuts)?.cancel_builtin_fixture();
             wake(self);
             let cancel_then_reload = self.view == View::Plugins
                 && self.apply_disk_reload(|_, _, _| Ok(())).is_ok()
@@ -15464,6 +15815,7 @@ exit $Code
         })();
         if self.builtin_settings_area().is_some() { self.return_to_plugins(false); }
         self.plugin_settings_drafts = [None, None];
+        self.quick_settings = None;
         self.settings = old_settings;
         self.registry = registry;
         self.config_revision = revision;
@@ -21816,6 +22168,7 @@ impl Drop for App {
             }
             if !self.home_help_tip.is_null() { DestroyWindow(self.home_help_tip); }
             if !self.tooltip.is_null() { DestroyWindow(self.tooltip); }
+            self.quick_settings = None;
             self.settings_panel = None;
             self.pick_grid = None;
             self.icons.shutdown();

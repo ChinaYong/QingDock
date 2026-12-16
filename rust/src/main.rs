@@ -61,6 +61,8 @@ mod plugins;
 #[cfg(windows)]
 mod settings_ui;
 #[cfg(windows)]
+mod plugin_frame;
+#[cfg(windows)]
 mod smoke;
 #[cfg(windows)]
 mod slow_clipboard_fixture;

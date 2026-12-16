@@ -513,7 +513,9 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
         _ => {}
     }
     let event = match m {
-        WM_COMMAND if matches!(w as u16, CAT | PRESET_PROVIDER | FETCH_MODELS | MODEL_CATALOG | TEMPLATE_SHORTCUT | FIND_SHORTCUT | LIVE_THEME | LIVE_LAYOUT | LIVE_DOUBLE_PINYIN)
+        WM_COMMAND if (matches!(w as u16, CAT | PRESET_PROVIDER | FETCH_MODELS | MODEL_CATALOG | TEMPLATE_SHORTCUT | FIND_SHORTCUT | LIVE_THEME | LIVE_LAYOUT | LIVE_DOUBLE_PINYIN)
+            || (matches!(w as u16, LIST | ADD | REMOVE | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK)
+                && crate::plugin_frame::is_plugin_frame(GetAncestor(h, GA_ROOT))))
             && (l == 0 || GetDlgItem(h, i32::from(w as u16)) != l as HWND) => return 0,
         WM_COMMAND => Event::Command(w as u16, (w >> 16) as u16),
         WM_CLOSE => Event::Close,
@@ -616,6 +618,7 @@ struct ShortcutTemplate {
 
 struct Editor {
     h: HWND,
+    detached: Option<crate::plugin_frame::Identity>,
     font: *mut std::ffi::c_void,
     title_font: *mut std::ffi::c_void,
     font_height: i32,
@@ -890,6 +893,7 @@ impl Editor {
         });
         let mut editor = Self {
             h,
+            detached: crate::plugin_frame::identity(parent),
             font: null_mut(),
             title_font: null_mut(),
             font_height: 0,
@@ -2243,15 +2247,24 @@ impl Editor {
         Ok(())
     }
 
+    fn modal_owner(&self) -> HWND {
+        self.detached.map_or(self.h, |frame| frame.hwnd)
+    }
+
+    fn modal_return_is_current(&self) -> bool {
+        self.detached.is_none_or(crate::plugin_frame::Identity::accepts_ui)
+    }
+
     fn remove_item(&mut self) -> Res<()> {
         let Some(i) = self.index else {
             return Ok(());
         };
         if !(self.mode == Mode::LocalLaunch && self.local_new)
-            && !confirm(self.h, "从本次配置草稿移除这一项？不会删除本地文件。")
+            && !confirm(self.modal_owner(), "从本次配置草稿移除这一项？不会删除本地文件。")
         {
             return Ok(());
         }
+        if !self.modal_return_is_current() { return Ok(()); }
         match self.mode {
             Mode::General | Mode::Appearance => return Ok(()),
             Mode::LocalLaunch => self.remove_local_item(i)?,
@@ -2286,12 +2299,12 @@ impl Editor {
             let filter = wide("本地程序或脚本 (*.exe;*.ps1;*.cmd;*.bat)\0*.exe;*.ps1;*.cmd;*.bat\0所有文件\0*.*\0");
             let mut ofn: OPENFILENAMEW = std::mem::zeroed();
             ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
-            ofn.hwndOwner = self.h;
+            ofn.hwndOwner = self.modal_owner();
             ofn.lpstrFilter = filter.as_ptr();
             ofn.lpstrFile = b.as_mut_ptr();
             ofn.nMaxFile = b.len() as u32;
             ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-            if GetOpenFileNameW(&mut ofn) != 0 {
+            if GetOpenFileNameW(&mut ofn) != 0 && self.modal_return_is_current() {
                 put(
                     self.texts[2],
                     &String::from_utf16_lossy(
@@ -2359,14 +2372,14 @@ impl Editor {
             let ext = wide("ps1");
             let mut ofn: OPENFILENAMEW = std::mem::zeroed();
             ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
-            ofn.hwndOwner = self.h;
+            ofn.hwndOwner = self.modal_owner();
             ofn.lpstrFilter = filter.as_ptr();
             ofn.lpstrFile = name.as_mut_ptr();
             ofn.nMaxFile = name.len() as u32;
             ofn.lpstrInitialDir = dir.as_ptr();
             ofn.lpstrDefExt = ext.as_ptr();
             ofn.Flags = OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-            if GetSaveFileNameW(&mut ofn) == 0 {
+            if GetSaveFileNameW(&mut ofn) == 0 || !self.modal_return_is_current() {
                 return Ok(None);
             }
             let n = name.iter().position(|&c| c == 0).unwrap_or(name.len());
@@ -2878,6 +2891,18 @@ impl Panel {
     pub(crate) fn open_area(
         parent: HWND, current: &Settings, config_dir: &Path, exe_dir: &Path, area: SettingsArea,
     ) -> Res<Self> {
+        Self::open_area_at(parent, current, config_dir, exe_dir, area, true)
+    }
+
+    pub(crate) fn open_area_hidden(
+        parent: HWND, current: &Settings, config_dir: &Path, exe_dir: &Path, area: SettingsArea,
+    ) -> Res<Self> {
+        Self::open_area_at(parent, current, config_dir, exe_dir, area, false)
+    }
+
+    fn open_area_at(
+        parent: HWND, current: &Settings, config_dir: &Path, exe_dir: &Path, area: SettingsArea, visible: bool,
+    ) -> Res<Self> {
         let editor = unsafe { Editor::create(parent, current, config_dir, exe_dir, area) }?;
         let mut panel = Self {
             last_focus: Cell::new(editor.category()),
@@ -2888,7 +2913,7 @@ impl Panel {
         };
         let mut bounds: RECT = unsafe { std::mem::zeroed() };
         unsafe { GetClientRect(parent, &mut bounds); }
-        panel.set_bounds(0, 0, bounds.right, bounds.bottom);
+        panel.position(0, 0, bounds.right, bounds.bottom, visible);
         Ok(panel)
     }
 
@@ -2928,6 +2953,31 @@ impl Panel {
         }
     }
 
+    pub(crate) fn shortcut_draft_unchanged(&self, baseline: &[Shortcut]) -> bool {
+        self.area() == SettingsArea::Shortcuts && self.editor.general.shortcuts == baseline
+            && self.editor.plugin_fields_unchanged()
+    }
+
+    pub(crate) fn commit_shortcuts(&mut self, current: &Settings) {
+        // Publish the repaired identities from disk, not the pre-Save draft.
+        self.editor.general = current.clone();
+        self.editor.shortcut_template = None;
+        self.editor.fill();
+        self.show_error("已保存快捷指令。");
+    }
+
+    pub(crate) fn discard_detached_events(&self) {
+        EVENTS.with(|events| events.borrow_mut().remove(&(self.hwnd() as usize)));
+        let row = self.editor.index.map_or(usize::MAX, |row| row);
+        let current = msg(self.editor.list, LB_GETCURSEL, 0, 0);
+        if current != row as isize { msg(self.editor.list, LB_SETCURSEL, row, 0); }
+    }
+
+    pub(crate) fn remember_current_focus(&self) {
+        let focus = unsafe { GetFocus() };
+        if focus != self.hwnd() && self.owns(focus) { self.last_focus.set(focus); }
+    }
+
     pub(crate) fn pristine_when_parked(&self) -> bool {
         self.pristine_when_parked
     }
@@ -2941,10 +2991,14 @@ impl Panel {
 
     /// Coordinates and sizes are parent-client pixels (already DPI scaled).
     pub fn set_bounds(&mut self, x: i32, y: i32, width: i32, height: i32) {
+        self.position(x, y, width, height, true);
+    }
+
+    fn position(&mut self, x: i32, y: i32, width: i32, height: i32, visible: bool) {
         unsafe {
             SetWindowPos(
                 self.hwnd(), HWND_TOP, x, y, width.max(1), height.max(1),
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                SWP_NOACTIVATE | if visible { SWP_SHOWWINDOW } else { 0 },
             );
         }
         self.editor.layout();
@@ -3654,6 +3708,12 @@ impl Panel {
         while !self.editor.done {
             let event = EVENTS.with(|v| v.borrow_mut().get_mut(&owner).and_then(VecDeque::pop_front));
             let Some(event) = event else { break; };
+            if !self.editor.modal_return_is_current() {
+                // An earlier modal may have lost foreground or queued a close.
+                // Do not dispatch a second editor command on that old receipt.
+                self.discard_detached_events();
+                return None;
+            }
             if let Event::Command(id @ (LIVE_THEME | LIVE_LAYOUT | LIVE_DOUBLE_PINYIN), code) = event {
                 if self.editor.area == SettingsArea::Host {
                     if let Some(change) = self.appearance_notification(id, code) {
