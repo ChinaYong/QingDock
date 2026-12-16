@@ -624,11 +624,45 @@ mod tests {
         },
     };
 
+    #[derive(Debug, Default)]
+    struct ScaledJpegTrace {
+        stage: &'static str,
+        hresult: Option<String>,
+        source: Option<(u32, u32)>,
+        frame: Option<(u32, u32)>,
+        wanted: Option<(u32, u32)>,
+        closest: Option<(u32, u32)>,
+        frame_format: Option<windows::core::GUID>,
+        negotiated_format: Option<windows::core::GUID>,
+        stride_bytes: Option<(u32, u32)>,
+    }
+
+    impl ScaledJpegTrace {
+        fn call<T>(&mut self, stage: &'static str, result: windows::core::Result<T>,
+                   kind: MediaError) -> Result<T, MediaError> {
+            self.stage = stage;
+            result.map_err(|error| {
+                self.hresult = Some(format!("0x{:08X}", error.code().0 as u32));
+                kind
+            })
+        }
+    }
+
+    fn probe_scaled_jpeg(encoded: Vec<u8>) -> Result<((u32, u32), Raster, NormalizedPng), MediaError> {
+        probe_scaled_jpeg_traced(encoded, &mut ScaledJpegTrace::default())
+    }
+
     // Capability proof only. No production caller can bypass the current
     // source raster limit. Do not infer WIC-internal allocation behavior.
-    fn probe_scaled_jpeg(mut encoded: Vec<u8>) -> Result<((u32, u32), Raster, NormalizedPng), MediaError> {
+    fn probe_scaled_jpeg_traced(mut encoded: Vec<u8>, trace: &mut ScaledJpegTrace)
+        -> Result<((u32, u32), Raster, NormalizedPng), MediaError>
+    {
+        trace.stage = "jpeg_input";
         if encoded.is_empty() || encoded.len() > MAX_ENCODED_JPEG_INPUT { return Err(MediaError::InputLimit); }
+        trace.stage = "jpeg_envelope";
         let JpegEnvelope { size, exif } = jpeg_envelope(&encoded).ok_or(MediaError::UnsupportedContainer)?;
+        trace.stage = "jpeg_source_limit";
+        trace.source = Some(size);
         if size.0 == 0 || size.1 == 0 || size.0 > 6_000 || size.1 > 6_000
             || u64::from(size.0) * u64::from(size.1) > 16_000_000 || raster_fits(size.0, size.1)
         {
@@ -640,44 +674,57 @@ mod tests {
             .map(|n| (size.0.div_ceil(n), size.1.div_ceil(n)))
             .find(|&(w, h)| raster_fits(w, h) && w < size.0 && h < size.1)
             .ok_or(MediaError::RasterLimit)?;
+        trace.wanted = Some(wanted);
         let orientation = if let Some((segment, orientation)) = exif {
             drop(encoded.drain(segment));
             orientation
         } else { Orientation::Normal };
+        trace.stage = "com_apartment";
         let _apartment = Apartment::enter()?;
-        let factory: IWICImagingFactory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
-            .map_err(|_| MediaError::NativeUnavailable)?;
+        let factory: IWICImagingFactory = trace.call("wic_factory",
+            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }, MediaError::NativeUnavailable)?;
         let raster = unsafe {
-            let stream = factory.CreateStream().map_err(|_| MediaError::NativeUnavailable)?;
-            stream.InitializeFromMemory(&encoded).map_err(|_| MediaError::Decode)?;
-            let decoder: IWICBitmapDecoder = CoCreateInstance(&CLSID_WICJpegDecoder, None, CLSCTX_INPROC_SERVER)
-                .map_err(|_| MediaError::NativeUnavailable)?;
-            decoder.Initialize(&stream, WICDecodeMetadataCacheOnDemand).map_err(|_| MediaError::Decode)?;
-            if decoder.GetContainerFormat().ok() != Some(GUID_ContainerFormatJpeg)
-                || decoder.GetFrameCount().ok() != Some(1)
-            { return Err(MediaError::Decode); }
-            let frame = decoder.GetFrame(0).map_err(|_| MediaError::Decode)?;
+            let stream = trace.call("jpeg_stream_create", factory.CreateStream(), MediaError::NativeUnavailable)?;
+            trace.call("jpeg_stream_memory", stream.InitializeFromMemory(&encoded), MediaError::Decode)?;
+            let decoder: IWICBitmapDecoder = trace.call("jpeg_decoder_create",
+                CoCreateInstance(&CLSID_WICJpegDecoder, None, CLSCTX_INPROC_SERVER), MediaError::NativeUnavailable)?;
+            trace.call("jpeg_initialize", decoder.Initialize(&stream, WICDecodeMetadataCacheOnDemand), MediaError::Decode)?;
+            if trace.call("jpeg_container", decoder.GetContainerFormat(), MediaError::Decode)? != GUID_ContainerFormatJpeg {
+                return Err(MediaError::Decode);
+            }
+            if trace.call("jpeg_frame_count", decoder.GetFrameCount(), MediaError::Decode)? != 1 { return Err(MediaError::Decode); }
+            let frame = trace.call("jpeg_frame_open", decoder.GetFrame(0), MediaError::Decode)?;
             let (mut w, mut h) = (0, 0);
-            frame.GetSize(&mut w, &mut h).map_err(|_| MediaError::Decode)?;
+            trace.call("jpeg_frame_size", frame.GetSize(&mut w, &mut h), MediaError::Decode)?;
+            trace.frame = Some((w, h));
             if (w, h) != size { return Err(MediaError::Decode); }
-            let scale: IWICBitmapSourceTransform = frame.cast().map_err(|_| MediaError::NativeUnavailable)?;
-            if !scale.DoesSupportTransform(WICBitmapTransformRotate0).map_err(|_| MediaError::Decode)?.as_bool() {
+            let scale: IWICBitmapSourceTransform = trace.call("jpeg_transform_query", frame.cast(), MediaError::NativeUnavailable)?;
+            if !trace.call("jpeg_rotate0", scale.DoesSupportTransform(WICBitmapTransformRotate0), MediaError::Decode)?.as_bool() {
                 return Err(MediaError::Decode);
             }
             let (mut w, mut h) = wanted;
-            scale.GetClosestSize(&mut w, &mut h).map_err(|_| MediaError::Decode)?;
+            trace.call("jpeg_closest_size", scale.GetClosestSize(&mut w, &mut h), MediaError::Decode)?;
+            trace.closest = Some((w, h));
             if (w, h) != wanted || !raster_fits(w, h) { return Err(MediaError::RasterLimit); }
             let mut negotiated = GUID_WICPixelFormat32bppBGRA;
-            scale.GetClosestPixelFormat(&mut negotiated).map_err(|_| MediaError::Decode)?;
-            if frame.GetPixelFormat().ok() != Some(negotiated) { return Err(MediaError::Decode); }
+            trace.call("jpeg_closest_format", scale.GetClosestPixelFormat(&mut negotiated), MediaError::Decode)?;
+            trace.negotiated_format = Some(negotiated);
+            let frame_format = trace.call("jpeg_frame_format", frame.GetPixelFormat(), MediaError::Decode)?;
+            trace.frame_format = Some(frame_format);
+            if frame_format != negotiated { return Err(MediaError::Decode); }
+            trace.stage = "jpeg_format_allowlist";
             let components = if negotiated == GUID_WICPixelFormat8bppGray { 1 }
                 else if negotiated == GUID_WICPixelFormat24bppBGR { 3 }
                 else { return Err(MediaError::UnsupportedContainer); };
+            trace.stage = "jpeg_stride";
             let native_stride = w.checked_mul(components).ok_or(MediaError::RasterLimit)?;
             let count = native_stride.checked_mul(h).ok_or(MediaError::RasterLimit)?;
+            trace.stride_bytes = Some((native_stride, count));
             let mut native = vec![0u8; count as usize];
-            scale.CopyPixels(null(), w, h, &negotiated, WICBitmapTransformRotate0, native_stride, &mut native)
-                .map_err(|_| MediaError::Decode)?;
+            trace.call("jpeg_scaled_copy_pixels",
+                scale.CopyPixels(null(), w, h, &negotiated, WICBitmapTransformRotate0, native_stride, &mut native),
+                MediaError::Decode)?;
+            trace.stage = "jpeg_raster";
             let stride = w * 4;
             let mut pixels = Vec::with_capacity((stride * h) as usize);
             for sample in native.chunks_exact(components as usize) {
@@ -690,13 +737,17 @@ mod tests {
         };
         drop(encoded); // all borrowing WIC decoder interfaces are already released.
         let copied = (raster.metadata.width(), raster.metadata.height());
+        trace.stage = "jpeg_orient";
         let raster = orient_primary_raster(raster, orientation)?;
+        trace.stage = "png_encode";
         let bytes = encode(&factory, &raster)?;
+        trace.stage = "png_envelope";
         if !bytes.starts_with(PNG_SIGNATURE) || !png_envelope_is_single(&bytes) { return Err(MediaError::Encode); }
         // Read back the newly written, bounded PNG only; never call the
         // ordinary full-frame decoder on the large JPEG.
         let normalized = NormalizedPng { metadata: raster.metadata, bytes };
         drop(raster);
+        trace.stage = "png_readback";
         let checked = decode(&factory, normalized.encoded())?;
         Ok((copied, checked, normalized))
     }
@@ -800,7 +851,9 @@ mod tests {
     fn native_large_color_jpeg_preserves_bgr_channels_at_bounded_divisor() {
         let encoded = scaled_jpeg_baseline_fixture(true);
         assert!(encoded.len() < 450_000);
-        let (copied, raster, png) = probe_scaled_jpeg(encoded).unwrap();
+        let mut trace = ScaledJpegTrace::default();
+        let (copied, raster, png) = probe_scaled_jpeg_traced(encoded, &mut trace)
+            .unwrap_or_else(|error| panic!("owned scaled color JPEG failed: {error:?}; {trace:?}"));
         assert_eq!(copied, (1008, 756));
         assert_eq!((png.metadata().width(), png.metadata().height()), (756, 1008));
         assert_eq!((raster.metadata.width(), raster.metadata.height(), raster.stride), (756, 1008, 3024));
