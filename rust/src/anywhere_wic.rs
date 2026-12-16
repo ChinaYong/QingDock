@@ -701,10 +701,11 @@ mod tests {
         Ok((copied, checked, normalized))
     }
 
-    // Tiny in-memory baseline fixture for four solid luma quadrants. One
-    // component/one scan, only DC differences and EOBs; no source-sized
-    // bitmap, native encoder, downloaded image, file or extra dependency.
-    fn scaled_jpeg_fixture() -> Vec<u8> {
+    // Tiny in-memory baseline fixture: gray luma quadrants or two color bands.
+    // One scan, only DC differences and EOBs; no source-sized raster.
+    fn scaled_jpeg_fixture() -> Vec<u8> { scaled_jpeg_baseline_fixture(false) }
+
+    fn scaled_jpeg_baseline_fixture(color: bool) -> Vec<u8> {
         fn segment(bytes: &mut Vec<u8>, marker: u8, payload: &[u8]) {
             bytes.extend_from_slice(&[0xff, marker]);
             bytes.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
@@ -722,35 +723,46 @@ mod tests {
                 }
             }
         }
-        const W: u16 = 4000;
-        const H: u16 = 3360;
+        let (w, h) = if color { (4032u16, 3024u16) } else { (4000, 3360) };
         let mut bytes = JPEG_FIXTURE[..20].to_vec(); // SOI plus standard JFIF header
         segment(&mut bytes, 0xe1, b"Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0");
         let mut quantization = [8u8; 65];
         quantization[0] = 0;
         segment(&mut bytes, 0xdb, &quantization);
-        let [hh, hl] = H.to_be_bytes();
-        let [wh, wl] = W.to_be_bytes();
-        segment(&mut bytes, 0xc0, &[8, hh, hl, wh, wl, 1, 1, 0x11, 0]);
+        let [hh, hl] = h.to_be_bytes();
+        let [wh, wl] = w.to_be_bytes();
+        let components = if color { 3 } else { 1 };
+        // The JFIF Y/Cb/Cr components use equal 1×1 sampling and table 0.
+        let frame = [8, hh, hl, wh, wl, components as u8, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0];
+        segment(&mut bytes, 0xc0, &frame[..6 + 3 * components]);
         let mut huffman = [0u8; 47]; // 17+12 DC entries and 17+1 AC entries
         huffman[4] = 12; // categories 0..11, all four-bit DC codes
         for (i, b) in huffman[17..29].iter_mut().enumerate() { *b = i as u8; }
         huffman[29] = 0x10;
         huffman[30] = 1; // one one-bit AC EOB
         segment(&mut bytes, 0xc4, &huffman);
-        segment(&mut bytes, 0xda, &[1, 1, 0, 0, 63, 0]);
-        let (mut byte, mut used, mut previous) = (0u8, 0, 0i16);
-        for y in 0..H / 8 {
-            for x in 0..W / 8 {
-                let pixel = 32 + if x >= W / 16 { 64 } else { 0 } + if y >= H / 16 { 128 } else { 0 };
-                let dc = pixel - 128; // quantized flat-block DC with Q=8
-                let diff: i16 = dc - previous;
-                previous = dc;
-                let n = diff.unsigned_abs().checked_ilog2().map_or(0, |n| n + 1);
-                bits(&mut bytes, &mut byte, &mut used, n as u16, 4);
-                let amplitude = if diff < 0 { ((1i16 << n) - 1 + diff) as u16 } else { diff as u16 };
-                bits(&mut bytes, &mut byte, &mut used, amplitude, n);
-                bits(&mut bytes, &mut byte, &mut used, 0, 1);
+        if color {
+            segment(&mut bytes, 0xda, &[3, 1, 0, 2, 0, 3, 0, 0, 63, 0]);
+        } else {
+            segment(&mut bytes, 0xda, &[1, 1, 0, 0, 63, 0]);
+        }
+        let (mut byte, mut used, mut previous) = (0u8, 0, [0i16; 3]);
+        for y in 0..h / 8 {
+            for x in 0..w / 8 {
+                let right = x >= w / 16;
+                let samples = if color {
+                    if right { [128, 180, 80] } else { [128, 80, 180] }
+                } else { [32 + if right { 64 } else { 0 } + if y >= h / 16 { 128 } else { 0 }, 0, 0] };
+                for (channel, &pixel) in samples[..components].iter().enumerate() {
+                    let dc = pixel - 128; // quantized flat-block DC with Q=8
+                    let diff: i16 = dc - previous[channel];
+                    previous[channel] = dc;
+                    let n = diff.unsigned_abs().checked_ilog2().map_or(0, |n| n + 1);
+                    bits(&mut bytes, &mut byte, &mut used, n as u16, 4);
+                    let amplitude = if diff < 0 { ((1i16 << n) - 1 + diff) as u16 } else { diff as u16 };
+                    bits(&mut bytes, &mut byte, &mut used, amplitude, n);
+                    bits(&mut bytes, &mut byte, &mut used, 0, 1);
+                }
             }
         }
         if used != 0 {
@@ -782,6 +794,24 @@ mod tests {
         let sof = over_limit.windows(2).position(|w| w == [0xff, 0xc0]).unwrap();
         over_limit[sof + 7..sof + 9].copy_from_slice(&5000u16.to_be_bytes()); // 16.8 MP
         assert!(matches!(probe_scaled_jpeg(over_limit), Err(MediaError::RasterLimit)));
+    }
+
+    #[test]
+    fn native_large_color_jpeg_preserves_bgr_channels_at_bounded_divisor() {
+        let encoded = scaled_jpeg_baseline_fixture(true);
+        assert!(encoded.len() < 450_000);
+        let (copied, raster, png) = probe_scaled_jpeg(encoded).unwrap();
+        assert_eq!(copied, (1008, 756));
+        assert_eq!((png.metadata().width(), png.metadata().height()), (756, 1008));
+        assert_eq!((raster.metadata.width(), raster.metadata.height(), raster.stride), (756, 1008, 3024));
+        // Opposite Cb/Cr bands become top/bottom with EXIF 6. Since the
+        // native probe accepts only Gray8 or BGR24, these colors also
+        // distinguish the BGR24 path and detect red/blue swaps.
+        for (y, bgr) in [(250, [43u8, 107, 201]), (750, [220, 144, 61])] {
+            let at = y * raster.stride as usize + 378 * 4;
+            assert!(raster.pixels[at..at + 3].iter().zip(bgr).all(|(&got, want)| got.abs_diff(want) <= 5));
+            assert_eq!(raster.pixels[at + 3], 255);
+        }
     }
 
     fn metadata_jpeg(marker: u8, payload: &[u8]) -> Vec<u8> {
