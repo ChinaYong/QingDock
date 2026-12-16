@@ -1031,11 +1031,19 @@ impl Bridge {
 }
 // This composer owns one explicit selection question, never a Recent session.
 #[derive(Clone, Copy)]
-enum QuestionPastePurpose { New, Replace }
+enum QuestionPastePurpose { New, Replace, Home }
 
-#[derive(Clone, Copy)]
+struct HomeQuestionPaste {
+    original: plugins::Match,
+    row: usize,
+    rows: u64,
+    query: Vec<u16>,
+    search_range: (u32, u32),
+}
+
 struct QuestionPaste {
     purpose: QuestionPastePurpose,
+    home: Option<HomeQuestionPaste>,
     stamp: ActionStamp,
     expires: std::time::Instant,
 }
@@ -1048,6 +1056,7 @@ struct QuestionPreview {
 
 struct SelectionQuestion {
     parked: Conversation,
+    home_return: Option<CommandHomeReturn>,
     text: String,
     source: core::QuestionContext,
     preview: Option<QuestionPreview>,
@@ -3450,12 +3459,23 @@ impl App {
         self.grouped_arrow_navigation = false;
         self.suppress_context_keyup = None;
         self.remember();
+        let question_home = if previous == View::Answer && v == View::Home {
+            self.selection_question.as_mut().and_then(|q| q.home_return.take())
+        } else { None };
         if previous == View::Answer && v != View::Answer { self.retire_selection_question(); }
         self.view = v;
         self.render();
         self.focus();
         if previous != View::Home && v == View::Home {
             self.restore_settings_home();
+            if let Some(saved) = question_home.filter(|saved|
+                self.action_window_is_current(Surface::Launcher) && self.launcher_object.kind() == InputKind::None
+                    && get_units(self.search) == saved.query)
+            {
+                let removed = self.restore_home_layout_by(saved.layout, |old, current|
+                    matches!((old, current), (Action::Registered(a), Action::Registered(b)) if a == b));
+                if removed { self.status("原选中项已不在结果中，请重新选择。"); }
+            }
         }
     }
     fn back_caption(&self) -> &'static str {
@@ -6533,10 +6553,11 @@ impl App {
             return Err(changed());
         }
 
-        self.compose_question(text.into(), core::QuestionContext::Selection, provider)
+        self.compose_question(text.into(), core::QuestionContext::Selection, provider, None)
     }
 
-    fn compose_question(&mut self, text: String, source: core::QuestionContext, provider: Provider) -> Res<()> {
+    fn compose_question(&mut self, text: String, source: core::QuestionContext, provider: Provider,
+                        home_return: Option<CommandHomeReturn>) -> Res<()> {
         let connection_host = Self::question_model_host(&provider)?;
         self.remember();
         INPUT_EPOCH.with(InputEpoch::invalidate);
@@ -6545,7 +6566,7 @@ impl App {
         let prompt = format!("当前连接：{}。点击「{send_label}」才发送附带文字。",
             consent_identity(&provider.id, 24));
         self.selection_question = Some(SelectionQuestion {
-            parked, text, source, preview: None, provider, connection_host,
+            parked, home_return, text, source, preview: None, provider, connection_host,
             request: None, submitted_once: false, answered: false,
         });
         if self.view == View::Answer {
@@ -6566,18 +6587,51 @@ impl App {
     }
 
     fn question_replacement_pending(&self) -> bool {
-        self.question_paste.is_some_and(|p| matches!(p.purpose, QuestionPastePurpose::Replace))
+        self.question_paste.as_ref().is_some_and(|p| matches!(p.purpose, QuestionPastePurpose::Replace))
     }
 
-    fn question_paste_current(&self, stamp: ActionStamp, purpose: QuestionPastePurpose) -> bool {
+    fn activate_home_result(&mut self) -> Res<()> {
+        if let Some((_, Action::Registered(hit))) = self.items.get(self.selected_row() as usize) {
+            if hit.id == plugins::HOME_CLIPBOARD_QUESTION && matches!(hit.run, Run::AskAboutClipboard) {
+                if self.paste_target.is_some() || self.paste_busy { return Err("仍在读取剪贴板，请稍后重试。".into()); }
+                let Some(witness) = self.home_question_paste_witness(hit) else { return Ok(()); };
+                return self.start_question_paste(QuestionPastePurpose::Home, Some(witness));
+            }
+        }
+        self.activate()
+    }
+
+    fn home_question_paste_witness(&self, hit: &plugins::Match) -> Option<HomeQuestionPaste> {
+        let witness = HomeQuestionPaste {
+            original: hit.clone(), row: usize::try_from(self.selected_row()).ok()?,
+            rows: HOME_RESULT_ROWS.with(Cell::get), query: get_units(self.search), search_range: self.search_selection(),
+        };
+        self.question_paste_current(self.action_stamp(), QuestionPastePurpose::Home, Some(&witness))
+            .then_some(witness)
+    }
+
+    fn question_paste_current(&self, stamp: ActionStamp, purpose: QuestionPastePurpose, home: Option<&HomeQuestionPaste>) -> bool {
+        if stamp != self.action_stamp() || self.user_job_active() || self.quit || has_pending_session_event_since(0) {
+            return false;
+        }
+        if matches!(purpose, QuestionPastePurpose::Home) {
+            let Some(home) = home else { return false; };
+            return self.action_source_is_current(Surface::Launcher) && self.items_view == Some(View::Home)
+                && self.launcher_object.kind() == InputKind::None && self.paste_target.is_none()
+                && !self.ime_blocks_focus(self.search)
+                && unsafe { GetFocus() == self.results.hwnd() && IsWindowVisible(self.results.hwnd()) != 0 }
+                && self.selected_row() == home.row as isize && HOME_RESULT_ROWS.with(Cell::get) == home.rows
+                && get_units(self.search) == home.query && self.search_selection() == home.search_range
+                && matches!(self.items.get(home.row), Some((_, Action::Registered(hit)))
+                    if hit.as_ref() == &home.original && hit.surface == Surface::Launcher
+                        && hit.id == plugins::HOME_CLIPBOARD_QUESTION && matches!(hit.run, Run::AskAboutClipboard));
+        }
         let button = match purpose {
             QuestionPastePurpose::New if self.selection_question.is_none() => self.buttons[5],
             QuestionPastePurpose::Replace if self.question_can_replace() => self.buttons[3],
             _ => return false,
         };
-        self.view == View::Answer && !self.user_job_active() && !self.quit
-            && stamp == self.action_stamp() && !has_pending_session_event_since(0)
-            && !self.ime_blocks_focus(self.edit)
+        self.view == View::Answer && !self.ime_blocks_focus(self.edit)
             && unsafe { IsWindowVisible(self.h) != 0 && GetForegroundWindow() == self.h
                 && IsWindowVisible(button) != 0
                 && windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(button) != 0
@@ -6585,6 +6639,9 @@ impl App {
     }
 
     fn require_question_paste_scope(&self, purpose: QuestionPastePurpose) -> Res<()> {
+        if matches!(purpose, QuestionPastePurpose::Home) {
+            self.ensure_config_revision().map_err(|_| "配置已改变，请刷新设置后重试。")?;
+        }
         if matches!(purpose, QuestionPastePurpose::Replace) {
             let source = self.selection_question.as_ref().ok_or("提问已关闭。")?.source;
             if source != core::QuestionContext::Clipboard { self.require_question_plugin(source)?; }
@@ -6594,7 +6651,7 @@ impl App {
 
     fn toggle_question_replacement(&mut self) -> Res<()> {
         let purpose = QuestionPastePurpose::Replace;
-        if !self.question_paste_current(self.action_stamp(), purpose) { return Ok(()); }
+        if !self.question_paste_current(self.action_stamp(), purpose, None) { return Ok(()); }
         if self.question_replacement_pending() {
             self.cancel_question_paste();
             self.status("已取消，原背景未变。");
@@ -6605,23 +6662,27 @@ impl App {
     }
 
     fn begin_question_paste(&mut self, purpose: QuestionPastePurpose) -> Res<()> {
+        self.start_question_paste(purpose, None)
+    }
+
+    fn start_question_paste(&mut self, purpose: QuestionPastePurpose, home: Option<HomeQuestionPaste>) -> Res<()> {
         let stamp = self.action_stamp();
-        if !self.question_paste_current(stamp, purpose) { return Ok(()); }
+        if !self.question_paste_current(stamp, purpose, home.as_ref()) { return Ok(()); }
         if self.paste_busy { return Err("仍在读取剪贴板，请稍后重试。".into()); }
         self.require_question_paste_scope(purpose)?;
-        if matches!(purpose, QuestionPastePurpose::New)
+        if !matches!(purpose, QuestionPastePurpose::Replace)
             && core::selection_question_provider(&self.settings, self.conv.preset.as_ref()).is_none()
         {
             return Err("请先在 AI Anywhere 设置中配置模型连接。".into());
         }
         let sequence = host_clipboard::launcher_clipboard_sequence();
         if sequence == 0 { return Err("当前没有可读取的剪贴板文字。".into()); }
-        if !self.question_paste_current(stamp, purpose) { return Ok(()); }
+        if !self.question_paste_current(stamp, purpose, home.as_ref()) { return Ok(()); }
         if unsafe { SetTimer(self.h, QUESTION_PASTE_TIMER, QUESTION_PASTE_MS, None) } == 0 {
             return Err("无法开始粘贴背景。".into());
         }
         self.question_paste = Some(QuestionPaste {
-            purpose, stamp, expires: std::time::Instant::now() + std::time::Duration::from_millis(QUESTION_PASTE_MS.into()),
+            purpose, home, stamp, expires: std::time::Instant::now() + std::time::Duration::from_millis(QUESTION_PASTE_MS.into()),
         });
         self.update_selection_question_action();
         self.paste_busy = true;
@@ -6637,21 +6698,25 @@ impl App {
         Ok(())
     }
 
-    fn cancel_question_paste(&mut self) {
-        if self.question_paste.take().is_some() {
-            unsafe { KillTimer(self.h, QUESTION_PASTE_TIMER); }
-            if self.view == View::Answer && get(self.status) == QUESTION_PASTE_READING {
-                set(self.status, "");
-            }
-            self.update_selection_question_action();
-        }
+    fn cancel_question_paste(&mut self) { self.take_question_paste(); }
+
+    fn take_question_paste(&mut self) -> Option<QuestionPaste> {
+        let paste = self.question_paste.take()?;
+        unsafe { KillTimer(self.h, QUESTION_PASTE_TIMER); }
+        let home_owns_status = self.view == View::Home && self.home_feedback.borrow().as_str() == QUESTION_PASTE_READING;
+        if home_owns_status { self.status(""); }
+        if self.view == View::Answer && get(self.status) == QUESTION_PASTE_READING { set(self.status, ""); }
+        self.update_selection_question_action();
+        Some(paste)
     }
 
     fn question_paste_tick(&mut self) {
-        if let Some(paste) = self.question_paste.filter(|p| std::time::Instant::now() >= p.expires) {
+        if let Some(paste) = self.question_paste.as_ref().filter(|p| std::time::Instant::now() >= p.expires) {
+            let current = self.question_paste_current(paste.stamp, paste.purpose, paste.home.as_ref());
+            let purpose = paste.purpose;
             self.cancel_question_paste();
-            if self.question_paste_current(paste.stamp, paste.purpose) {
-                self.status(if matches!(paste.purpose, QuestionPastePurpose::Replace) {
+            if current {
+                self.status(if matches!(purpose, QuestionPastePurpose::Replace) {
                     "剪贴板读取已超时，原背景未变。"
                 } else { "剪贴板读取已超时，没有粘贴。" });
             }
@@ -6660,19 +6725,22 @@ impl App {
 
     fn finish_question_paste(&mut self, result: Option<String>) -> Res<()> {
         self.paste_busy = false;
-        let Some(paste) = self.question_paste else { return Ok(()); };
-        self.cancel_question_paste();
-        if !self.question_paste_current(paste.stamp, paste.purpose) { return Ok(()); }
+        let Some(paste) = self.take_question_paste() else { return Ok(()); };
+        if !self.question_paste_current(paste.stamp, paste.purpose, paste.home.as_ref()) { return Ok(()); }
         if std::time::Instant::now() >= paste.expires { return Err("剪贴板读取已超时，没有更改背景。".into()); }
         self.require_question_paste_scope(paste.purpose)?;
         let text = selection_panel::validate_captured_text(Ok(result))?
             .ok_or("没有读取到有效的剪贴板文字，背景未变。")?;
-        if !self.question_paste_current(paste.stamp, paste.purpose) { return Ok(()); }
+        if !self.question_paste_current(paste.stamp, paste.purpose, paste.home.as_ref()) { return Ok(()); }
         match paste.purpose {
-            QuestionPastePurpose::New => {
+            QuestionPastePurpose::New | QuestionPastePurpose::Home => {
+                let home_return = if let Some(home) = paste.home {
+                    let Some(layout) = self.home_layout_snapshot() else { return Ok(()); };
+                    Some(CommandHomeReturn { query: home.query, layout })
+                } else { None };
                 let provider = core::selection_question_provider(&self.settings, self.conv.preset.as_ref())
                     .ok_or("请先在 AI Anywhere 设置中配置模型连接。")?;
-                self.compose_question(text, core::QuestionContext::Clipboard, provider)
+                self.compose_question(text, core::QuestionContext::Clipboard, provider, home_return)
             }
             QuestionPastePurpose::Replace => {
                 let question = self.selection_question.as_mut().unwrap();
@@ -7436,6 +7504,10 @@ impl App {
         if m.id == plugins::HOME_TRANSLATION {
             return self.translate_home(&m, home_paste_pending);
         }
+        if m.id == plugins::HOME_CLIPBOARD_QUESTION {
+            self.status("按 Tab 移到该动作后按 Enter，也可以双击该动作。");
+            return Ok(());
+        }
         if m.id == plugins::ASK_ABOUT_SELECTION && matches!(m.run, Run::AskAboutSelection) {
             return self.open_selection_question(&m);
         }
@@ -7496,7 +7568,8 @@ impl App {
             }
             Run::OpenSettings => self.graphical_settings()?,
             Run::OpenConversation => self.switch(View::Answer),
-            Run::AskAboutSelection => return Err("选区动作不可用，请重新选择。".into()),
+            Run::AskAboutSelection | Run::AskAboutClipboard =>
+                return Err("提问动作不可用，请重新选择。".into()),
             Run::ReopenProcessOutput { receipt } => self.reopen_pick_process_output(receipt),
             Run::Translation => self.translate_text(input)?,
             Run::Preset(cfg) => {
@@ -8193,7 +8266,7 @@ impl App {
                     && INPUT_EPOCH.with(InputEpoch::current) == input
                     && HOME_RESULT_ROWS.with(Cell::get) == rows
                 {
-                    self.activate()?;
+                    self.activate_home_result()?;
                 }
             }
             Event::PickVisibilityTick => self.check_pick_visibility(),
@@ -8307,6 +8380,9 @@ impl App {
                     }
                 }
                 (SEARCH, EN_CHANGE_CODE) if self.view == View::Home => {
+                    if self.question_paste.as_ref().is_some_and(|p| matches!(p.purpose, QuestionPastePurpose::Home)) {
+                        self.cancel_question_paste();
+                    }
                     if self.paste_target.take().is_some() { self.status("已取消旧粘贴，保留当前输入。"); }
                     self.rebuild_home_edit();
                 },
@@ -8787,18 +8863,23 @@ impl App {
                 if m.lParam & (1 << 30) == 0 {
                     if self.view == View::Home && f == self.search
                         && matches!(self.items.get(self.selected_row() as usize), Some((_, Action::Registered(hit)))
-                            if hit.id == plugins::HOME_TRANSLATION)
+                            if hit.id == plugins::HOME_TRANSLATION || hit.id == plugins::HOME_CLIPBOARD_QUESTION)
                     {
-                        self.status("按 Tab 移到翻译动作后按 Enter，也可以双击候选项。");
+                        let hint = if matches!(&self.items[self.selected_row() as usize].1,
+                            Action::Registered(hit) if hit.id == plugins::HOME_TRANSLATION)
+                        { "按 Tab 移到翻译动作后按 Enter，也可以双击候选项。" }
+                        else { "按 Tab 移到该动作后按 Enter，也可以双击该动作。" };
+                        self.status(hint);
                         return true;
                     }
                     if self.view == View::Home && f == self.search && self.needs_explicit_preset_choice() {
                         self.status("按 Tab 移到结果，再按 Enter。也可点击或输入预设关键字。");
                         return true;
                     }
-                    if let Err(e) = self.activate() {
-                        self.status(&e);
-                    }
+                    let result = if self.view == View::Home && f == self.results.hwnd() && m.hwnd == f && plain {
+                        self.activate_home_result()
+                    } else { self.activate() };
+                    if let Err(e) = result { self.status(&e); }
                 }
                 return true;
             }
@@ -15734,6 +15815,7 @@ exit $Code
         let registry = std::mem::take(&mut self.registry);
         let conversation = std::mem::take(&mut self.conv);
         let recent = self.recent.list().count();
+        let saved_home = (get(self.search), self.search_selection());
         let before = self.next;
         let provider = Provider { id: "selection-question-smoke".into(),
             url: "http://127.0.0.1:1/chat/completions".into(), model: "fixture".into(), token_env: None };
@@ -15818,7 +15900,7 @@ exit $Code
                 unsafe { SetFocus(self.buttons[3]); }
                 let seed = |app: &mut Self| {
                     app.question_paste = Some(QuestionPaste {
-                        purpose: QuestionPastePurpose::Replace, stamp: app.action_stamp(),
+                        purpose: QuestionPastePurpose::Replace, home: None, stamp: app.action_stamp(),
                         expires: std::time::Instant::now() + std::time::Duration::from_secs(2),
                     });
                     app.update_selection_question_action();
@@ -15863,7 +15945,7 @@ exit $Code
             let active = self.next;
             let stamp = self.action_stamp();
             self.question_paste = Some(QuestionPaste {
-                purpose: QuestionPastePurpose::New, stamp,
+                purpose: QuestionPastePurpose::New, home: None, stamp,
                 expires: std::time::Instant::now() + std::time::Duration::from_secs(2),
             });
             let local = self.finish_question_paste(Some(CONTEXT.into())).is_ok() && enabled
@@ -15878,14 +15960,56 @@ exit $Code
                 && self.view == View::Home && self.conv.draft == PARKED && !get(self.text).contains("选中🦊");
             clipboard_preview && returned
         } else { false };
+        let home_background = if pasted {
+            let choose = |app: &mut Self, query: &str| -> Option<plugins::Match> {
+                set(app.search, query);
+                app.dispatch_native_message(&MSG { hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } });
+                let row = app.items.iter().position(|(_, action)| matches!(action, Action::Registered(hit)
+                    if hit.id == plugins::HOME_CLIPBOARD_QUESTION))?;
+                app.select_row(row);
+                match &app.items[row].1 { Action::Registered(hit) => Some(hit.as_ref().clone()), _ => None }
+            };
+            let arm = |app: &mut Self, hit: &plugins::Match| -> Option<()> {
+                unsafe { SetFocus(app.results.hwnd()); }
+                let home = app.home_question_paste_witness(hit)?;
+                app.question_paste = Some(QuestionPaste {
+                    purpose: QuestionPastePurpose::Home, home: Some(home), stamp: app.action_stamp(),
+                    expires: std::time::Instant::now() + std::time::Duration::from_secs(2),
+                });
+                Some(())
+            };
+            (|| -> Option<bool> {
+                let old = choose(self, "clip")?;
+                let active = self.next;
+                let bare_blocked = self.exercise_key(VK_RETURN, self.search, false)
+                    && self.view == View::Home && self.question_paste.is_none() && !self.paste_busy && self.next == active;
+                arm(self, &old)?;
+                let fresh = choose(self, "用剪贴板背景提问")?;
+                let stale_blocked = self.finish_question_paste(Some(CONTEXT.into())).is_ok()
+                    && self.view == View::Home && self.selection_question.is_none();
+                send(self.search, EM_SETSEL, 1, 4);
+                arm(self, &fresh)?;
+                let admitted = self.finish_question_paste(Some(CONTEXT.into())).is_ok()
+                    && self.view == View::Answer && get(self.edit).is_empty()
+                    && self.selection_question.as_ref().is_some_and(|q| q.text == CONTEXT && q.parked.draft == PARKED);
+                let restored = self.exercise_key(VK_ESCAPE, self.edit, false)
+                    && self.view == View::Home && self.conv.draft == PARKED
+                    && get(self.search) == "用剪贴板背景提问" && self.search_selection() == (1, 4)
+                    && unsafe { GetFocus() == self.search }
+                    && matches!(self.items.get(self.selected_row() as usize), Some((_, Action::Registered(hit))) if hit.as_ref() == &fresh);
+                Some(bare_blocked && stale_blocked && admitted && restored && self.next == active && self.busy.is_none())
+            })() == Some(true)
+        } else { false };
         self.switch(View::Home);
         self.settings = settings;
         self.registry = registry;
         self.conv = conversation;
+        set(self.search, &saved_home.0);
         self.rebuild();
+        send(self.search, EM_SETSEL, saved_home.1.0 as usize, saved_home.1.1 as isize);
         let isolated = self.recent.list().count() == recent;
-        Self::record_smoke(format_args!("AI selection question: composed={opened} no_send={blank} parked_after_late={stale} isolated={isolated} model_choice={model} clipboard_background={pasted} selected_preview={selected_preview} replaced_background={replaced_background}"));
-        opened && blank && stale && isolated && model && pasted && selected_preview && replaced_background
+        Self::record_smoke(format_args!("AI selection question: composed={opened} no_send={blank} parked_after_late={stale} isolated={isolated} model_choice={model} clipboard_background={pasted} selected_preview={selected_preview} replaced_background={replaced_background} home_background={home_background}"));
+        opened && blank && stale && isolated && model && pasted && selected_preview && replaced_background && home_background
     }
 
     fn exercise_selection_translation(&mut self) -> bool {

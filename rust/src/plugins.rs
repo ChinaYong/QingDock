@@ -123,6 +123,7 @@ pub enum Run {
     OpenSettings,
     OpenConversation,
     AskAboutSelection,
+    AskAboutClipboard,
     // A Selection NoInput template; only the host may bind its retained receipt.
     ReopenProcessOutput { receipt: Option<u64> },
     ObjectDetails,
@@ -190,6 +191,7 @@ enum Rule {
     Any,
     Featured,
     HomeTranslation,
+    HomeClipboardQuestion,
     Input(InputKind),
     Files(FileRule),
 }
@@ -630,6 +632,11 @@ pub(crate) fn launcher_text_query(raw: &str) -> (&str, bool) {
 
 // Unlike the generic command browser, this entry requires literal raw provenance:
 // one adjacent ASCII >fy, not > fy, >>fy, or a normal search for fy.
+pub(crate) fn home_clipboard_question_keyword(text: &str) -> bool {
+    let text = text.trim();
+    matches!(text, "剪贴板" | "粘贴背景" | "用剪贴板背景提问") || text.eq_ignore_ascii_case("clip")
+}
+
 #[cfg(any(windows, test))]
 fn home_translation_body(raw: &str) -> Option<&str> {
     if raw.contains(['\r', '\n']) { return None; }
@@ -751,6 +758,11 @@ impl Registry {
                     id: ASK_ABOUT_SELECTION.into(), plugin: ANYWHERE.into(), title: "带上选区提问…".into(),
                     surfaces: vec![Surface::Selection], rules: vec![(Rule::Input(InputKind::Text), None)],
                     preview: None, run: Run::AskAboutSelection,
+                });
+                s.entries.push(Entry {
+                    id: HOME_CLIPBOARD_QUESTION.into(), plugin: ANYWHERE.into(), title: "用剪贴板背景提问…".into(),
+                    surfaces: vec![Surface::Launcher], rules: vec![(Rule::HomeClipboardQuestion, None)],
+                    preview: None, run: Run::AskAboutClipboard,
                 });
             }
             s.entries.push(Entry {
@@ -1051,6 +1063,7 @@ impl Registry {
                     }
                     let label = match rule {
                         Rule::HomeTranslation => "输入 >fy 加正文并选择动作".into(),
+                        Rule::HomeClipboardQuestion => "搜索「剪贴板」并选择动作".into(),
                         Rule::Keyword(word) if entry.needs_url_payload() => format!("关键字 {word} 加网址"),
                         Rule::Keyword(word) => format!("关键字 {word}"),
                         Rule::Regex(_, _) if entry.needs_url_payload() => "正则提取有效网址".into(),
@@ -1177,6 +1190,8 @@ impl Registry {
                         selection_text,
                     )),
                     Rule::HomeTranslation => translation_body.map(|body| (125, body)),
+                    Rule::HomeClipboardQuestion if surface == Surface::Launcher && kind == InputKind::Text
+                        && home_clipboard_question_keyword(t) => Some((110, "")),
                     // The generic text copy should not displace an existing text
                     // action as the initial selection unless explicitly pinned.
                     Rule::Input(InputKind::Text) if kind == InputKind::Text && !t.is_empty() => {
@@ -1229,8 +1244,9 @@ impl Registry {
         }
         // An actually eligible existing exact keyword keeps its established meaning.
         // Do not treat broad, fuzzy, or currently invisible rules as collisions.
-        if translation_body.is_some() && result.iter().any(|m| m.score == EXACT_KEYWORD_SCORE) {
-            result.retain(|m| m.id != HOME_TRANSLATION);
+        if result.iter().any(|m| m.score == EXACT_KEYWORD_SCORE) {
+            if translation_body.is_some() { result.retain(|m| m.id != HOME_TRANSLATION); }
+            if surface == Surface::Launcher { result.retain(|m| m.id != HOME_CLIPBOARD_QUESTION); }
         }
         // A legacy sys shortcut overrides only the exact launcher command.
         // Keep this ahead of pin scoring and keep filesystem validation in execution.
@@ -1249,6 +1265,7 @@ impl Registry {
     }
 }
 pub(crate) const HOME_TRANSLATION: &str = "core/home/translate";
+pub(crate) const HOME_CLIPBOARD_QUESTION: &str = "core/home/clipboard-question";
 pub(crate) const ASK_ABOUT_SELECTION: &str = "core/panel/ask-about-selection";
 pub(crate) const COPY_FILE_STEMS: &str = "core/object/copy-file-stems";
 pub(crate) const COPY_SELECTION_TEXT: &str = "core/object/copy-selection-text";
@@ -1776,6 +1793,13 @@ mod tests {
             let input = if query.is_empty() { HostInput::None } else { HostInput::text(query).unwrap() };
             registry.query_launcher_input(&input, only, raw)
         };
+        for raw in ["clip", "剪贴板", "用剪贴板背景提问"] {
+            assert!(home(&registry, raw).iter().any(|m| m.id == HOME_CLIPBOARD_QUESTION && m.input.is_empty()
+                && m.preview.is_none() && matches!(m.run, Run::AskAboutClipboard)));
+        }
+        for raw in ["", "cli", "clipboard text", "剪贴板 文字"] {
+            assert!(!home(&registry, raw).iter().any(|m| m.id == HOME_CLIPBOARD_QUESTION), "{raw:?}");
+        }
         for raw in [">fy", ">fy \t", "fy text", "tr text", "hello >fy text", ">fyy text",
             ">  fy text", ">>fy text", "＞fy text", ">fy\ntext", ">fy x\r\ny"]
         {
