@@ -616,6 +616,173 @@ pub(crate) const JPEG_FIXTURE: &[u8] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::{
+        core::Interface,
+        Win32::Graphics::Imaging::{
+            GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat8bppGray,
+            IWICBitmapSourceTransform, WICBitmapTransformRotate0,
+        },
+    };
+
+    // Capability proof only. No production caller can bypass the current
+    // source raster limit. Do not infer WIC-internal allocation behavior.
+    fn probe_scaled_jpeg(mut encoded: Vec<u8>) -> Result<((u32, u32), Raster, NormalizedPng), MediaError> {
+        if encoded.is_empty() || encoded.len() > MAX_ENCODED_JPEG_INPUT { return Err(MediaError::InputLimit); }
+        let JpegEnvelope { size, exif } = jpeg_envelope(&encoded).ok_or(MediaError::UnsupportedContainer)?;
+        if size.0 == 0 || size.1 == 0 || size.0 > 6_000 || size.1 > 6_000
+            || u64::from(size.0) * u64::from(size.1) > 16_000_000 || raster_fits(size.0, size.1)
+        {
+            return Err(MediaError::RasterLimit);
+        }
+        // Ask only for a documented exact native divisor. No cropping, no
+        // upscale, no full-raster path if the codec recommends another size.
+        let wanted = [2u32, 4, 8].into_iter()
+            .map(|n| (size.0.div_ceil(n), size.1.div_ceil(n)))
+            .find(|&(w, h)| raster_fits(w, h) && w < size.0 && h < size.1)
+            .ok_or(MediaError::RasterLimit)?;
+        let orientation = if let Some((segment, orientation)) = exif {
+            drop(encoded.drain(segment));
+            orientation
+        } else { Orientation::Normal };
+        let _apartment = Apartment::enter()?;
+        let factory: IWICImagingFactory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|_| MediaError::NativeUnavailable)?;
+        let raster = unsafe {
+            let stream = factory.CreateStream().map_err(|_| MediaError::NativeUnavailable)?;
+            stream.InitializeFromMemory(&encoded).map_err(|_| MediaError::Decode)?;
+            let decoder: IWICBitmapDecoder = CoCreateInstance(&CLSID_WICJpegDecoder, None, CLSCTX_INPROC_SERVER)
+                .map_err(|_| MediaError::NativeUnavailable)?;
+            decoder.Initialize(&stream, WICDecodeMetadataCacheOnDemand).map_err(|_| MediaError::Decode)?;
+            if decoder.GetContainerFormat().ok() != Some(GUID_ContainerFormatJpeg)
+                || decoder.GetFrameCount().ok() != Some(1)
+            { return Err(MediaError::Decode); }
+            let frame = decoder.GetFrame(0).map_err(|_| MediaError::Decode)?;
+            let (mut w, mut h) = (0, 0);
+            frame.GetSize(&mut w, &mut h).map_err(|_| MediaError::Decode)?;
+            if (w, h) != size { return Err(MediaError::Decode); }
+            let scale: IWICBitmapSourceTransform = frame.cast().map_err(|_| MediaError::NativeUnavailable)?;
+            if !scale.DoesSupportTransform(WICBitmapTransformRotate0).map_err(|_| MediaError::Decode)?.as_bool() {
+                return Err(MediaError::Decode);
+            }
+            let (mut w, mut h) = wanted;
+            scale.GetClosestSize(&mut w, &mut h).map_err(|_| MediaError::Decode)?;
+            if (w, h) != wanted || !raster_fits(w, h) { return Err(MediaError::RasterLimit); }
+            let mut negotiated = GUID_WICPixelFormat32bppBGRA;
+            scale.GetClosestPixelFormat(&mut negotiated).map_err(|_| MediaError::Decode)?;
+            if frame.GetPixelFormat().ok() != Some(negotiated) { return Err(MediaError::Decode); }
+            let components = if negotiated == GUID_WICPixelFormat8bppGray { 1 }
+                else if negotiated == GUID_WICPixelFormat24bppBGR { 3 }
+                else { return Err(MediaError::UnsupportedContainer); };
+            let native_stride = w.checked_mul(components).ok_or(MediaError::RasterLimit)?;
+            let count = native_stride.checked_mul(h).ok_or(MediaError::RasterLimit)?;
+            let mut native = vec![0u8; count as usize];
+            scale.CopyPixels(null(), w, h, &negotiated, WICBitmapTransformRotate0, native_stride, &mut native)
+                .map_err(|_| MediaError::Decode)?;
+            let stride = w * 4;
+            let mut pixels = Vec::with_capacity((stride * h) as usize);
+            for sample in native.chunks_exact(components as usize) {
+                if components == 1 { pixels.extend_from_slice(&[sample[0]; 3]); }
+                else { pixels.extend_from_slice(sample); }
+                pixels.push(255);
+            }
+            let metadata = ImageMetadata::new(w, h, ImageFormat::Png).map_err(|_| MediaError::RasterLimit)?;
+            Raster { metadata, stride, pixels }
+        };
+        drop(encoded); // all borrowing WIC decoder interfaces are already released.
+        let copied = (raster.metadata.width(), raster.metadata.height());
+        let raster = orient_primary_raster(raster, orientation)?;
+        let bytes = encode(&factory, &raster)?;
+        if !bytes.starts_with(PNG_SIGNATURE) || !png_envelope_is_single(&bytes) { return Err(MediaError::Encode); }
+        // Read back the newly written, bounded PNG only; never call the
+        // ordinary full-frame decoder on the large JPEG.
+        let normalized = NormalizedPng { metadata: raster.metadata, bytes };
+        drop(raster);
+        let checked = decode(&factory, normalized.encoded())?;
+        Ok((copied, checked, normalized))
+    }
+
+    // Tiny in-memory baseline fixture for four solid luma quadrants. One
+    // component/one scan, only DC differences and EOBs; no source-sized
+    // bitmap, native encoder, downloaded image, file or extra dependency.
+    fn scaled_jpeg_fixture() -> Vec<u8> {
+        fn segment(bytes: &mut Vec<u8>, marker: u8, payload: &[u8]) {
+            bytes.extend_from_slice(&[0xff, marker]);
+            bytes.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            bytes.extend_from_slice(payload);
+        }
+        fn bits(bytes: &mut Vec<u8>, byte: &mut u8, used: &mut u32, value: u16, width: u32) {
+            for shift in (0..width).rev() {
+                *byte = (*byte << 1) | ((value >> shift) & 1) as u8;
+                *used += 1;
+                if *used == 8 {
+                    bytes.push(*byte);
+                    if *byte == 0xff { bytes.push(0); }
+                    *byte = 0;
+                    *used = 0;
+                }
+            }
+        }
+        const W: u16 = 4000;
+        const H: u16 = 3360;
+        let mut bytes = JPEG_FIXTURE[..20].to_vec(); // SOI plus standard JFIF header
+        segment(&mut bytes, 0xe1, b"Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0");
+        let mut quantization = [8u8; 65];
+        quantization[0] = 0;
+        segment(&mut bytes, 0xdb, &quantization);
+        let [hh, hl] = H.to_be_bytes();
+        let [wh, wl] = W.to_be_bytes();
+        segment(&mut bytes, 0xc0, &[8, hh, hl, wh, wl, 1, 1, 0x11, 0]);
+        let mut huffman = [0u8; 47]; // 17+12 DC entries and 17+1 AC entries
+        huffman[4] = 12; // categories 0..11, all four-bit DC codes
+        for (i, b) in huffman[17..29].iter_mut().enumerate() { *b = i as u8; }
+        huffman[29] = 0x10;
+        huffman[30] = 1; // one one-bit AC EOB
+        segment(&mut bytes, 0xc4, &huffman);
+        segment(&mut bytes, 0xda, &[1, 1, 0, 0, 63, 0]);
+        let (mut byte, mut used, mut previous) = (0u8, 0, 0i16);
+        for y in 0..H / 8 {
+            for x in 0..W / 8 {
+                let pixel = 32 + if x >= W / 16 { 64 } else { 0 } + if y >= H / 16 { 128 } else { 0 };
+                let dc = pixel - 128; // quantized flat-block DC with Q=8
+                let diff: i16 = dc - previous;
+                previous = dc;
+                let n = diff.unsigned_abs().checked_ilog2().map_or(0, |n| n + 1);
+                bits(&mut bytes, &mut byte, &mut used, n as u16, 4);
+                let amplitude = if diff < 0 { ((1i16 << n) - 1 + diff) as u16 } else { diff as u16 };
+                bits(&mut bytes, &mut byte, &mut used, amplitude, n);
+                bits(&mut bytes, &mut byte, &mut used, 0, 1);
+            }
+        }
+        if used != 0 {
+            let pad = 8 - used;
+            bits(&mut bytes, &mut byte, &mut used, (1 << pad) - 1, pad);
+        }
+        bytes.extend_from_slice(&[0xff, 0xd9]);
+        bytes
+    }
+
+    #[test]
+    fn native_large_baseline_jpeg_decodes_at_a_bounded_divisor_before_orientation() {
+        let encoded = scaled_jpeg_fixture();
+        assert!(encoded.len() < 160_000);
+        assert!(matches!(normalize_jpeg(encoded.clone()), Err(MediaError::RasterLimit)));
+        let (copied, raster, png) = probe_scaled_jpeg(encoded.clone()).unwrap();
+        assert_eq!(copied, (1000, 840)); // 1/2 would exceed the existing output cap.
+        assert_eq!((png.metadata().width(), png.metadata().height()), (840, 1000));
+        assert_eq!((raster.metadata.width(), raster.metadata.height(), raster.stride), (840, 1000, 3360));
+        assert_eq!(raster.pixels.len(), 840 * 1000 * 4);
+        // The four safe interior points check that the full source, not a
+        // thumbnail/crop, was sampled and rotated clockwise exactly once.
+        for (x, y, gray) in [(210, 250, 160u8), (630, 250, 32), (210, 750, 224), (630, 750, 96)] {
+            let at = y * raster.stride as usize + x * 4;
+            assert!(raster.pixels[at..at + 3].iter().all(|&value| value.abs_diff(gray) <= 3));
+            assert_eq!(raster.pixels[at + 3], 255);
+        }
+        let mut over_limit = encoded;
+        let sof = over_limit.windows(2).position(|w| w == [0xff, 0xc0]).unwrap();
+        over_limit[sof + 7..sof + 9].copy_from_slice(&5000u16.to_be_bytes()); // 16.8 MP
+        assert!(matches!(probe_scaled_jpeg(over_limit), Err(MediaError::RasterLimit)));
+    }
 
     fn metadata_jpeg(marker: u8, payload: &[u8]) -> Vec<u8> {
         let mut fixture = JPEG_FIXTURE[..20].to_vec(); // after the JFIF segment
