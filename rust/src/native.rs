@@ -850,8 +850,25 @@ enum Selection {
     Empty,
     Password,
     Unsupported,
+    RangeUnavailable,
+    FocusUnverified,
+    TimedOut,
     Unknown,
     Busy,
+}
+
+// This classification reports only outcomes already known to the original
+// request; it does not query, log or retry the provider.
+fn selection_unavailable(selection: &Selection, fallback: bool) -> &'static str {
+    match selection {
+        Selection::Busy => "上次选区读取尚未结束。",
+        Selection::TimedOut => "读取选区超时。",
+        Selection::Unsupported => "本次未取得文本选区接口。",
+        Selection::RangeUnavailable => "应用未返回可读的选区范围。",
+        Selection::FocusUnverified => "无法确认选区的焦点来源。",
+        _ if fallback => "无法确认选区。未向原应用发送复制。",
+        _ => "没有可读选区。",
+    }
 }
 
 // Only the first owned WPF smoke capture supplies this observer. It records
@@ -886,7 +903,8 @@ impl SmokeUiaOutcome {
             Selection::Empty => Self::Empty,
             Selection::Password => Self::Password,
             Selection::Unsupported => Self::Unsupported,
-            Selection::Unknown => Self::Unknown,
+            Selection::TimedOut => Self::Timeout,
+            Selection::Unknown | Selection::FocusUnverified | Selection::RangeUnavailable => Self::Unknown,
             Selection::Busy => Self::LeaseBusy,
         }
     }
@@ -959,6 +977,7 @@ fn smoke_uia_receipt_keeps_wait_phase_if_the_worker_later_completes() {
 fn scoped_text_selection(candidates: impl IntoIterator<Item = (bool, Selection)>) -> Selection {
     let mut empty = false;
     let mut unknown = false;
+    let mut range_unavailable = false;
     for (at_text_boundary, candidate) in candidates {
         match candidate {
             // An empty passive descendant (e.g., a text run) cannot disprove
@@ -966,11 +985,14 @@ fn scoped_text_selection(candidates: impl IntoIterator<Item = (bool, Selection)>
             Selection::Empty if !at_text_boundary => empty = true,
             Selection::Unsupported if !at_text_boundary => {}
             Selection::Unknown if !at_text_boundary => unknown = true,
+            Selection::RangeUnavailable if !at_text_boundary => range_unavailable = true,
             result => return result,
         }
     }
     if unknown {
         Selection::Unknown
+    } else if range_unavailable {
+        Selection::RangeUnavailable
     } else if empty {
         Selection::Empty
     } else {
@@ -986,11 +1008,11 @@ unsafe fn text_pattern_selection(el: &IUIAutomationElement, trace: Option<&Smoke
     };
     SmokeUiaTrace::mark(trace, SmokeUiaStage::GetSelection);
     let Ok(ranges) = pattern.GetSelection() else {
-        return Selection::Unknown;
+        return Selection::RangeUnavailable;
     };
     SmokeUiaTrace::mark(trace, SmokeUiaStage::ReadRanges);
     let Ok(count) = ranges.Length() else {
-        return Selection::Unknown;
+        return Selection::RangeUnavailable;
     };
     let mut text = String::new();
     for i in 0..count.min(64) {
@@ -999,7 +1021,7 @@ unsafe fn text_pattern_selection(el: &IUIAutomationElement, trace: Option<&Smoke
             break;
         }
         let Ok(part) = ranges.GetElement(i).and_then(|r| r.GetText(limit as i32)) else {
-            return Selection::Unknown;
+            return Selection::RangeUnavailable;
         };
         text.push_str(&part.to_string());
     }
@@ -1059,10 +1081,11 @@ fn accessibility(source: HWND, trace: Option<&SmokeUiaTrace>) -> Selection {
             let u: IUIAutomation =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
             SmokeUiaTrace::mark(trace, SmokeUiaStage::UiaFocus);
-            let focused = u.GetFocusedElement().ok()?;
+            let Ok(focused) = u.GetFocusedElement() else { return Some(Selection::FocusUnverified); };
             SmokeUiaTrace::mark(trace, SmokeUiaStage::Ancestry);
             let path = match focused_path(&u, source, &focused) {
                 Ok(path) => path,
+                Err(Selection::Unknown) => return Some(Selection::FocusUnverified),
                 Err(result) => return Some(result),
             };
             let selected = scoped_text_selection(path.iter().map(|element| {
@@ -1236,7 +1259,8 @@ fn request_accessibility(
     match result {
         Ok(Some(selected)) => Ok(selected),
         Ok(None) => Err("读取过程中前台窗口或输入位置已改变。".into()),
-        Err(_) => Ok(Selection::Unknown),
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok(Selection::TimedOut),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Ok(Selection::Unknown),
     }
 }
 
@@ -1297,16 +1321,15 @@ fn selection_with_lease(
     match selected {
         Selection::Found(text) => return Ok(Some(text)),
         Selection::Password => return Err("不读取密码字段。".into()),
-        Selection::Empty | Selection::Unsupported | Selection::Unknown | Selection::Busy => {}
+        Selection::Empty | Selection::Unsupported | Selection::RangeUnavailable
+        | Selection::FocusUnverified | Selection::TimedOut | Selection::Unknown | Selection::Busy => {}
     }
     let no_selection = matches!(selected, Selection::Empty);
-    let uia_busy = matches!(selected, Selection::Busy);
-    const BUSY: &str = "上次选区读取尚未结束。";
     if !fallback {
         return if no_selection {
             Ok(None)
         } else {
-            Err(if uia_busy { BUSY } else { "没有可读选区。" }.into())
+            Err(selection_unavailable(&selected, false).into())
         };
     }
     // A busy UIA provider does not prevent checking an independently verifiable
@@ -1316,7 +1339,7 @@ fn selection_with_lease(
         EditEvidence::Empty => return Ok(None),
         EditEvidence::Unknown if no_selection => return Ok(None),
         EditEvidence::Unknown => {
-            return Err(if uia_busy { BUSY } else { "无法确认选区。未向原应用发送复制。" }.into());
+            return Err(selection_unavailable(&selected, true).into());
         }
         EditEvidence::Selected => {}
     }
@@ -1833,14 +1856,19 @@ mod selection_tests {
             (false, Selection::Empty),
             (false, Selection::Unknown),
             (false, Selection::Unsupported),
+            (false, Selection::RangeUnavailable),
             (true, Selection::Found("selected in the document".into())),
         ]);
         assert!(matches!(selection, Selection::Found(text) if text == "selected in the document"));
+        let unavailable = scoped_text_selection([
+            (false, Selection::Empty), (false, Selection::RangeUnavailable),
+        ]);
+        assert!(matches!(unavailable, Selection::RangeUnavailable));
     }
 
     #[test]
     fn does_not_probe_an_outer_document_past_the_focused_text_scope() {
-        for candidate in [Selection::Empty, Selection::Unsupported, Selection::Unknown] {
+        for candidate in [Selection::Empty, Selection::Unsupported, Selection::Unknown, Selection::RangeUnavailable] {
             let candidates = std::iter::once((true, candidate))
                 .chain(std::iter::once_with(|| panic!("read past the active text scope")));
             assert!(!matches!(scoped_text_selection(candidates), Selection::Found(_)));
