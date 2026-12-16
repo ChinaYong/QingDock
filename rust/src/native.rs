@@ -13,16 +13,18 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use windows::core::PCWSTR;
+use windows::core::{BSTR, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PCWSTR};
 use windows::Win32::{
     Storage::FileSystem::GetDriveTypeW,
     System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-        COINIT_MULTITHREADED,
+        COINIT_MULTITHREADED, IServiceProvider,
     },
     UI::Accessibility::{
-        CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
-        UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_TextPatternId,
+        CUIAutomation, IAccessible, IUIAutomation, IUIAutomationElement,
+        IUIAutomationLegacyIAccessiblePattern, IUIAutomationTextPattern,
+        UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_LegacyIAccessiblePatternId,
+        UIA_TextPatternId,
     },
 };
 use windows_sys::Win32::{
@@ -1031,37 +1033,52 @@ unsafe fn text_pattern_selection(el: &IUIAutomationElement, trace: Option<&Smoke
     }
 }
 
+fn access_budget_open(deadline: Option<Instant>) -> bool {
+    deadline.is_none_or(|deadline| Instant::now() < deadline)
+}
+
 unsafe fn focused_path(
     automation: &IUIAutomation,
     source: HWND,
     focused: &IUIAutomationElement,
-) -> Result<Vec<IUIAutomationElement>, Selection> {
+    deadline: Option<Instant>,
+) -> Result<(Vec<IUIAutomationElement>, HWND), Selection> {
+    if !access_budget_open(deadline) { return Err(Selection::TimedOut); }
     let root = automation.ElementFromHandle(windows::Win32::Foundation::HWND(source))
         .map_err(|_| Selection::Unknown)?;
+    if !access_budget_open(deadline) { return Err(Selection::TimedOut); }
     let walker = automation.RawViewWalker().map_err(|_| Selection::Unknown)?;
     let mut path = Vec::new();
     let mut current = focused.clone();
+    let mut nearest_window: HWND = null_mut();
     // The focus element may not have a HWND (e.g. a text run inside a web
     // document). Prove it belongs to the captured foreground window before
     // reading a single range. Never search sibling trees, tabs or the pointer.
     for _ in 0..24 {
+        if !access_budget_open(deadline) { return Err(Selection::TimedOut); }
         let hwnd = current.CurrentNativeWindowHandle().map_err(|_| Selection::Unknown)?.0;
         if !hwnd.is_null() && GetAncestor(hwnd, GA_ROOT) != source {
             return Err(Selection::Unknown);
         }
+        if !access_budget_open(deadline) { return Err(Selection::TimedOut); }
         if current.CurrentIsPassword().map_err(|_| Selection::Unknown)?.as_bool() {
             return Err(Selection::Password);
         }
+        if !access_budget_open(deadline) { return Err(Selection::TimedOut); }
         let is_root = automation.CompareElements(&current, &root)
             .map_err(|_| Selection::Unknown)?.as_bool();
+        if nearest_window.is_null() && (!is_root || path.is_empty()) {
+            nearest_window = hwnd;
+        }
         if is_root {
             // Don't read selection from the generic window root unless it
             // actually holds keyboard focus.
             if path.is_empty() {
                 path.push(current);
             }
-            return Ok(path);
+            return Ok((path, nearest_window));
         }
+        if !access_budget_open(deadline) { return Err(Selection::TimedOut); }
         let parent = walker.GetParentElement(&current).map_err(|_| Selection::Unknown)?;
         path.push(current);
         current = parent;
@@ -1069,7 +1086,141 @@ unsafe fn focused_path(
     Err(Selection::Unknown)
 }
 
-fn accessibility(source: HWND, trace: Option<&SmokeUiaTrace>) -> Selection {
+// Same-object UIA -> native MSAA -> IA2 bridge, not MSAA object selection.
+// Interface IDs and the vtable prefix below follow the BSD IA2 IDL:
+// https://github.com/chromium/chromium/blob/d6d648b6dc54c1c78936dc506e5ccebe23cee7a3/third_party/iaccessible2/ia2_api_all.idl#L2576-L2817
+#[repr(transparent)]
+#[derive(Clone)]
+struct Ia2Object(IUnknown);
+unsafe impl Interface for Ia2Object {
+    type Vtable = IUnknown_Vtbl; // Only IUnknown methods are needed on IAccessible2 itself.
+    const IID: GUID = GUID::from_u128(0xe89f726e_c4f4_4c19_bb19_b647d7fa8478);
+}
+
+#[repr(transparent)]
+#[derive(Clone)]
+struct Ia2Text(IUnknown);
+unsafe impl Interface for Ia2Text {
+    type Vtable = Ia2TextVtable;
+    const IID: GUID = GUID::from_u128(0x24fd2ffb_3aad_4a08_8335_a3ad89c0fb4b);
+}
+type Ia2This = *mut c_void;
+
+#[repr(C)]
+struct Ia2TextVtable {
+    base: IUnknown_Vtbl,
+    _add_selection: unsafe extern "system" fn(Ia2This, i32, i32) -> HRESULT,
+    _attributes: unsafe extern "system" fn(Ia2This, i32, *mut i32, *mut i32, *mut BSTR) -> HRESULT,
+    _caret_offset: unsafe extern "system" fn(Ia2This, *mut i32) -> HRESULT,
+    _character_extents: unsafe extern "system" fn(Ia2This, i32, i32, *mut i32, *mut i32, *mut i32, *mut i32) -> HRESULT,
+    selection_count: unsafe extern "system" fn(Ia2This, *mut i32) -> HRESULT,
+    _offset_at_point: unsafe extern "system" fn(Ia2This, i32, i32, i32, *mut i32) -> HRESULT,
+    selection: unsafe extern "system" fn(Ia2This, i32, *mut i32, *mut i32) -> HRESULT,
+    text: unsafe extern "system" fn(Ia2This, i32, i32, *mut BSTR) -> HRESULT,
+}
+
+fn ia2_has_fallback(document: bool, native_focus_matches: bool, selected: &Selection) -> bool {
+    document && native_focus_matches && matches!(selected, Selection::Unsupported | Selection::RangeUnavailable)
+}
+
+fn ia2_range_len(start: i32, end: i32) -> Option<usize> {
+    let len = u32::try_from(end.checked_sub(start)?).ok()? as usize;
+    (start >= 0 && len > 0 && len <= core::MAX_TEXT).then_some(len)
+}
+
+fn exact_ia2_range_text(start: i32, end: i32, text: &[u16]) -> Option<String> {
+    if ia2_range_len(start, end)? != text.len() || text.contains(&0) || text.contains(&0xfffc) {
+        return None;
+    }
+    non_blank_selection(String::from_utf16(text).ok()?)
+}
+
+impl Ia2Text {
+    unsafe fn single_range(&self, deadline: Instant) -> Option<(i32, i32)> {
+        let mut count = 0;
+        if Instant::now() >= deadline || (self.vtable().selection_count)(self.as_raw(), &mut count).0 != 0 || count != 1 {
+            return None;
+        }
+        let (mut start, mut end) = (-1, -1);
+        if Instant::now() >= deadline || (self.vtable().selection)(self.as_raw(), 0, &mut start, &mut end).0 != 0 {
+            return None;
+        }
+        ia2_range_len(start, end).map(|_| (start, end))
+    }
+}
+
+struct Ia2Capture<'a> {
+    automation: &'a IUIAutomation,
+    source: HWND,
+    native_focus: HWND,
+    uia_focus: &'a IUIAutomationElement,
+    document: &'a IUIAutomationElement,
+    deadline: Instant,
+}
+
+impl Ia2Capture<'_> {
+    fn within_budget(&self) -> bool { Instant::now() < self.deadline }
+
+    unsafe fn current_focus(&self) -> Option<IUIAutomationElement> {
+        if !self.within_budget() || !same_capture_focus(self.source, self.native_focus) { return None; }
+        let focus = self.automation.GetFocusedElement().ok()?;
+        (self.within_budget() && self.automation.CompareElements(self.uia_focus, &focus).ok()?.as_bool()
+            && self.within_budget() && same_capture_focus(self.source, self.native_focus)).then_some(focus)
+    }
+
+    unsafe fn current_document(&self) -> Option<()> {
+        let focus = self.current_focus()?;
+        // Re-attest the actual text boundary; a same-window but different
+        // document is not sufficient. Password checks are part of focused_path.
+        let (path, nearest) = focused_path(self.automation, self.source, &focus, Some(self.deadline)).ok()?;
+        if nearest != self.native_focus { return None; }
+        for element in &path {
+            if !self.within_budget() { return None; }
+            let role = element.CurrentControlType().ok()?;
+            if role == UIA_EditControlTypeId { return None; }
+            if role == UIA_DocumentControlTypeId {
+                return (self.within_budget()
+                    && self.automation.CompareElements(self.document, element).ok()?.as_bool()
+                    && self.within_budget() && same_capture_focus(self.source, self.native_focus)).then_some(());
+            }
+        }
+        None
+    }
+
+    unsafe fn read(&self) -> Option<String> {
+        self.current_focus()?;
+        let legacy: IUIAutomationLegacyIAccessiblePattern = self.document
+            .GetCurrentPatternAs(UIA_LegacyIAccessiblePatternId).ok()?;
+        // Nonzero child IDs can name a different object represented by this MSAA server.
+        if !self.within_budget() || legacy.CurrentChildId().ok()? != 0 { return None; }
+        if !self.within_budget() { return None; }
+        let accessible = legacy.GetIAccessible().ok()?; // Windows rejects proxy-only implementations.
+        if !self.within_budget() { return None; }
+        let services: IServiceProvider = accessible.cast().ok()?;
+        if !self.within_budget() { return None; }
+        let object: Ia2Object = services.QueryService(&IAccessible::IID).ok()?;
+        if !self.within_budget() { return None; }
+        let text: Ia2Text = object.cast().ok()?;
+        if !self.within_budget() { return None; }
+        let native_id: IUnknown = accessible.cast().ok()?;
+        if !self.within_budget() { return None; }
+        let text_id: IUnknown = text.cast().ok()?;
+        if native_id.as_raw() != text_id.as_raw() { return None; }
+        let (start, end) = text.single_range(self.deadline)?;
+        self.current_document()?;
+        let mut selected = BSTR::new();
+        if (text.vtable().text)(text.as_raw(), start, end, &mut selected).0 != 0 { return None; }
+        let result = exact_ia2_range_text(start, end, &selected)?;
+        // Nothing from an old receipt is published if the range or document changed.
+        if text.single_range(self.deadline)? != (start, end) { return None; }
+        self.current_document()?;
+        Some(result)
+    }
+}
+
+fn accessibility(
+    source: HWND, native_focus: HWND, ia2_deadline: Option<Instant>, trace: Option<&SmokeUiaTrace>,
+) -> Selection {
     unsafe {
         SmokeUiaTrace::mark(trace, SmokeUiaStage::ComInit);
         if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
@@ -1083,18 +1234,26 @@ fn accessibility(source: HWND, trace: Option<&SmokeUiaTrace>) -> Selection {
             SmokeUiaTrace::mark(trace, SmokeUiaStage::UiaFocus);
             let Ok(focused) = u.GetFocusedElement() else { return Some(Selection::FocusUnverified); };
             SmokeUiaTrace::mark(trace, SmokeUiaStage::Ancestry);
-            let path = match focused_path(&u, source, &focused) {
+            let (path, nearest_window) = match focused_path(&u, source, &focused, None) {
                 Ok(path) => path,
                 Err(Selection::Unknown) => return Some(Selection::FocusUnverified),
                 Err(result) => return Some(result),
             };
+            let mut document = None;
             let selected = scoped_text_selection(path.iter().map(|element| {
                 let Ok(role) = element.CurrentControlType() else {
                     return (true, Selection::Unknown);
                 };
+                if role == UIA_DocumentControlTypeId { document = Some(element); }
                 let at_text_boundary = role == UIA_EditControlTypeId || role == UIA_DocumentControlTypeId;
                 (at_text_boundary, text_pattern_selection(element, trace))
             }));
+            if ia2_has_fallback(document.is_some(), !native_focus.is_null() && nearest_window == native_focus, &selected) {
+                if let Some((deadline, document)) = ia2_deadline.zip(document) {
+                    let capture = Ia2Capture { automation: &u, source, native_focus, uia_focus: &focused, document, deadline };
+                    if let Some(text) = capture.read() { return Some(Selection::Found(text)); }
+                }
+            }
             if matches!(selected, Selection::Found(_)) {
                 SmokeUiaTrace::mark(trace, SmokeUiaStage::UiaFocusRecheck);
                 let current = u.GetFocusedElement().ok()?;
@@ -1211,10 +1370,12 @@ fn send_copy_to_edit(hwnd: HWND, cancel: &AtomicBool) -> Res<bool> {
 }
 
 static UIA_BUSY: AtomicBool = AtomicBool::new(false);
+const UIA_WAIT: Duration = Duration::from_millis(650);
 
 fn request_accessibility(
     source_id: usize,
     focused_id: usize,
+    allow_document_ia2: bool,
     lease: &'static AtomicBool,
     trace: Option<Arc<SmokeUiaTrace>>,
 ) -> Res<Selection> {
@@ -1226,13 +1387,16 @@ fn request_accessibility(
     SmokeUiaTrace::mark(trace.as_deref(), SmokeUiaStage::DispatchThread);
     let worker_trace = trace.clone();
     let (tx, rx) = mpsc::channel();
+    // The alternative range API shares this worker and the original UIA wait,
+    // including time spent on the first API. It gets no restart or new lease.
+    let ia2_deadline = allow_document_ia2.then(|| Instant::now() + UIA_WAIT);
     if thread::Builder::new().name("qingdock-uia".into()).spawn(move || {
         let trace = worker_trace.as_deref();
         SmokeUiaTrace::mark(trace, SmokeUiaStage::NativeFocusBefore);
         let source = source_id as HWND;
         let focused = focused_id as HWND;
         let result = if same_capture_focus(source, focused) {
-            let selected = accessibility(source, trace);
+            let selected = accessibility(source, focused, ia2_deadline, trace);
             SmokeUiaTrace::mark(trace, SmokeUiaStage::NativeFocusAfter);
             same_capture_focus(source, focused).then_some(selected)
         } else {
@@ -1246,7 +1410,7 @@ fn request_accessibility(
         return Err("无法开始读取选区。可手动复制并粘贴。".into());
     }
     let start = trace.as_ref().map(|_| Instant::now());
-    let result = rx.recv_timeout(Duration::from_millis(650));
+    let result = rx.recv_timeout(UIA_WAIT);
     if let Some(trace) = &trace {
         let outcome = match &result {
             Ok(Some(selected)) => SmokeUiaOutcome::selected(selected),
@@ -1313,7 +1477,7 @@ fn selection_with_lease(
     if standard_edit_password(focused) == Some(true) {
         return Err("不读取密码字段。".into());
     }
-    let selected = request_accessibility(source_id, focused as usize, lease, trace)?;
+    let selected = request_accessibility(source_id, focused as usize, expected_focus.is_none(), lease, trace)?;
     selection_still_requested(cancel)?;
     if !same_capture_focus(source, focused) {
         return Err("前台窗口或输入位置已改变。".into());
@@ -1872,6 +2036,30 @@ mod selection_tests {
             let candidates = std::iter::once((true, candidate))
                 .chain(std::iter::once_with(|| panic!("read past the active text scope")));
             assert!(!matches!(scoped_text_selection(candidates), Selection::Found(_)));
+        }
+    }
+
+    #[test]
+    fn ia2_document_fallback_accepts_only_a_positive_exact_range() {
+        for selected in [Selection::Empty, Selection::Password, Selection::FocusUnverified,
+            Selection::TimedOut, Selection::Busy, Selection::Unknown, Selection::Found("old".into())]
+        {
+            assert!(!ia2_has_fallback(true, true, &selected));
+        }
+        assert!(ia2_has_fallback(true, true, &Selection::Unsupported));
+        assert!(ia2_has_fallback(true, true, &Selection::RangeUnavailable));
+        assert!(!ia2_has_fallback(false, true, &Selection::Unsupported));
+        assert!(!ia2_has_fallback(true, false, &Selection::Unsupported));
+
+        let phrase = " 甲🦊\r\n乙 ";
+        let units: Vec<_> = phrase.encode_utf16().collect();
+        let end = units.len() as i32 + 10;
+        assert_eq!(exact_ia2_range_text(10, end, &units).as_deref(), Some(phrase));
+        for (start, end, units) in [(0, 0, &[][..]), (-1, 0, &[b'a' as u16][..]),
+            (0, 1, &[0xfffc][..]), (0, 1, &[0][..]), (0, 1, &[0xd800][..]), (0, 1, &[32][..]),
+            (0, 2, &[b'a' as u16][..]), (0, i32::MAX, &[b'a' as u16][..])]
+        {
+            assert!(exact_ia2_range_text(start, end, units).is_none());
         }
     }
 
