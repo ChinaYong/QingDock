@@ -475,7 +475,10 @@ impl App {
                         let _ = std::fs::remove_dir(&self.0);
                     }
                 }
-                let fixture = smoke::selection_loopback(EXPECTED, "合成请求成功", false).ok()?;
+                // The selection fixture requires three real SSE deltas
+                // of at most 4096 bytes each. A unique tail catches truncation.
+                let expected_answer = "合成请求成功🦊\n".repeat(384) + "完整尾部🧭";
+                let fixture = smoke::selection_loopback(EXPECTED, &expected_answer, false).ok()?;
                 let (provider, probe) = fixture;
                 let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
                 let owned_path = std::env::temp_dir().join(format!("qd-owned-context-{}-{nonce}", std::process::id()));
@@ -511,7 +514,7 @@ impl App {
                     native_key(self, send_button, VK_RETURN);
                     real_result = self.pump_paste_test(3_500, |app| app.busy.is_none())
                         && self.next == blank + 1 && self.anywhere_question.as_ref().is_some_and(|w|
-                            w.document().is_some_and(|d| d.exportable_answer() == Some("合成请求成功")));
+                            w.document().is_some_and(|d| d.exportable_answer() == Some(expected_answer.as_str())));
                 }
                 let attempted = self.next == blank + 1;
                 let server = probe.finish(real_result);
