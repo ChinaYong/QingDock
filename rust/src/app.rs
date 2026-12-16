@@ -120,6 +120,8 @@ const EXPLORER_SELECTION_UNAVAILABLE: &str = "文件选区不明，重选后呼�
 const MAX_TRANSCRIPT_BEFORE_SEND: usize = 500_000;
 const ANSWER_COPY_PENDING: &str = "回答还在生成，可先阅读或复制选中的文字。";
 const REPLY_SAVE_PENDING: &str = "回答还在生成，暂不能保存。";
+const PROCESS_SAVE_PENDING: &str = "指令尚未结束，暂不能保存。";
+const PROCESS_SAVE_CHANGED: &str = "当前输出已改变，未保存。";
 const SS_NOPREFIX_CODE: u32 = 0x0080;
 const SS_CENTERIMAGE_CODE: u32 = 0x0200;
 const SEARCH: u16 = 100;
@@ -850,6 +852,12 @@ struct ProcessOutput {
     id: u64,
     text: String,
     status: String,
+}
+
+#[derive(Clone, Copy)]
+enum SaveOutput {
+    Result,
+    Process { id: u64, stamp: ActionStamp },
 }
 
 #[derive(Clone)]
@@ -1677,7 +1685,8 @@ thread_local! {
     static FILE_SCOPE_SMOKE: Cell<Option<(bool, bool)>> = const { Cell::new(None) };
     static SHORTCUT_HISTORY_SMOKE: Cell<bool> = const { Cell::new(false) };
     static OBJECT_COPY_SMOKE: RefCell<Option<ObjectCopySmokeGate>> = const { RefCell::new(None) };
-    static REPLY_SAVE_SMOKE_PICKER: RefCell<Option<(HWND, usize, String)>> = const { RefCell::new(None) };
+    // owner, opens, accepted bytes, and a queued Back on the next picker return
+    static REPLY_SAVE_SMOKE_PICKER: RefCell<Option<(HWND, usize, String, bool)>> = const { RefCell::new(None) };
 }
 
 unsafe extern "system" fn answer_owned_smoke_dialog(owner: HWND, _: u32, _: usize, _: u32) {
@@ -3661,6 +3670,7 @@ impl App {
                 set(self.text, &lines(self.log_text()));
                 set(self.status, self.current_process_output().map_or("", |output| output.status.as_str()));
                 set(self.buttons[1], "复制输出");
+                self.update_process_save_action();
             }
             View::Translation => {
                 set(self.hint, "选区翻译 · 可滚动和复制");
@@ -6425,6 +6435,7 @@ impl App {
         // or focusing the window, and never touch a different document.
         if self.owns_process_log(job.id) {
             show(self.buttons[3], false);
+            self.update_process_save_action();
             self.update_output();
             if let Some(output) = self.current_process_output() { self.status(&output.status); }
         }
@@ -8021,6 +8032,38 @@ impl App {
         }
         Ok(())
     }
+    fn process_output_for_save(&self, id: u64) -> Result<&ProcessOutput, &'static str> {
+        if !self.owns_process_log(id) { return Err(PROCESS_SAVE_CHANGED); }
+        let output = self.current_process_output().ok_or(PROCESS_SAVE_CHANGED)?;
+        if self.busy.as_ref().is_some_and(|job| job.kind == Job::Script && job.id == id) {
+            return Err(PROCESS_SAVE_PENDING);
+        }
+        if self.terminal_process_output_id() != Some(id) {
+            return Err("没有指令输出可保存。");
+        }
+        Ok(output)
+    }
+
+    fn update_process_save_action(&self) {
+        // For reports without a process receipt, keep the ordinary Save role.
+        let Some(id) = self.log_process else { return; };
+        let (label, enabled) = match self.process_output_for_save(id) {
+            Ok(_) => ("保存输出", true),
+            Err(PROCESS_SAVE_PENDING) => ("指令未结束", false),
+            Err(_) => ("无输出可保存", false),
+        };
+        set(self.buttons[2], label);
+        unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(self.buttons[2], i32::from(enabled)); }
+    }
+
+    fn process_save_current(&self, id: u64, stamp: ActionStamp) -> bool {
+        !self.quit && self.selection_read.is_none() && stamp == self.action_stamp()
+            && self.process_output_for_save(id).is_ok()
+            && !has_pending_session_event_since(0)
+            && !EVENTS.with(|queue| queue.borrow().iter().any(|event| matches!(event, Event::Tray(_))))
+            && unsafe { GetForegroundWindow() == self.h && IsWindowVisible(self.text) != 0 }
+    }
+
     fn export_text(&self) -> Option<&str> {
         match self.view {
             View::Answer => Some(&self.conv.text),
@@ -8058,6 +8101,19 @@ impl App {
     }
 
     fn save(&self) -> Res<()> {
+        if let Some(id) = self.log_process.filter(|&id| self.owns_process_log(id)) {
+            let output = self.process_output_for_save(id)?;
+            let stamp = self.action_stamp();
+            if !self.process_save_current(id, stamp) { return Err(PROCESS_SAVE_CHANGED.into()); }
+            if self.save_to_file(&output.text, SaveOutput::Process { id, stamp })? {
+                if output.status == "完成。" {
+                    self.status("已保存输出。");
+                } else {
+                    self.status(&format!("{}已保存输出。", output.status));
+                }
+            }
+            return Ok(());
+        }
         let (text, incomplete) = if matches!(self.view, View::Answer | View::Quick) {
             match self.reply_export() {
                 Ok(export) => export,
@@ -8072,7 +8128,7 @@ impl App {
             if text.trim().is_empty() { return Err("没有结果可保存。".into()); }
             (text, None)
         };
-        if self.save_to_file(text)? {
+        if self.save_to_file(text, SaveOutput::Result)? {
             if let Some(reason) = incomplete {
                 self.status(&format!("已保存收到的部分。{reason}"));
             } else {
@@ -8082,23 +8138,35 @@ impl App {
         Ok(())
     }
 
-    fn save_to_file(&self, text: &str) -> Res<bool> {
-        // The owned smoke verifies the native command crosses the picker
-        // boundary only for allowed exact bytes, without any dialog or file.
-        if self.test && REPLY_SAVE_SMOKE_PICKER.with(|fixture| {
-            let mut fixture = fixture.borrow_mut();
-            let Some((owner, calls, saved)) = fixture.as_mut() else { return false; };
-            if *owner != self.h { return false; }
-            *calls += 1;
-            saved.clear();
-            saved.push_str(text);
-            true
-        }) {
-            return Ok(true);
+    fn save_to_file(&self, text: &str, output: SaveOutput) -> Res<bool> {
+        let commit_is_current = || match output {
+            SaveOutput::Result => true,
+            SaveOutput::Process { id, stamp } => self.process_save_current(id, stamp),
+        };
+        // The owned smoke stands in for the picker, never the post-picker check.
+        if self.test {
+            let fixture_return = REPLY_SAVE_SMOKE_PICKER.with(|fixture| {
+                let mut fixture = fixture.borrow_mut();
+                let (owner, calls, saved, back) = fixture.as_mut()?;
+                if *owner != self.h { return None; }
+                *calls += 1;
+                saved.clear();
+                Some(std::mem::take(back))
+            });
+            if let Some(back) = fixture_return {
+                if back { enqueue(Event::Command(NAV_HOME, 0)); }
+                if !commit_is_current() { return Ok(false); }
+                REPLY_SAVE_SMOKE_PICKER.with(|fixture| {
+                    if let Some((_, _, saved, _)) = fixture.borrow_mut().as_mut() { saved.push_str(text); }
+                });
+                return Ok(true);
+            }
         }
-        let mut path = wide("QingDock-result.txt");
+        let process = matches!(output, SaveOutput::Process { .. });
+        let mut path = wide(if process { "QingDock-output.txt" } else { "QingDock-result.txt" });
         path.resize(4096, 0);
-        let filter = wide("文本文件 (*.txt)\0*.txt\0所有文件\0*.*\0");
+        let filter = wide(if process { "文本文件 (*.txt)\0*.txt\0" }
+            else { "文本文件 (*.txt)\0*.txt\0所有文件\0*.*\0" });
         let suffix = wide("txt");
         let picked = unsafe {
             let mut ofn: OPENFILENAMEW = std::mem::zeroed();
@@ -8113,10 +8181,17 @@ impl App {
         };
         if picked {
             use std::os::windows::ffi::OsStringExt;
-            let name = std::ffi::OsString::from_wide(
+            let name = PathBuf::from(std::ffi::OsString::from_wide(
                 &path[..path.iter().position(|x| *x == 0).unwrap_or(path.len())],
-            );
-            std::fs::write(name, text).map_err(|e| e.to_string())?;
+            ));
+            // Never append or change the filename after the native overwrite prompt.
+            if process && !name.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("txt")) {
+                return Err("请选择扩展名为 .txt 的文件。".into());
+            }
+            // The modal loop can queue navigation without processing it in App yet.
+            if !commit_is_current() { return Ok(false); }
+            // Save the canonical UTF-8 output without adding a BOM or changing line endings.
+            std::fs::write(name, text.as_bytes()).map_err(|e| e.to_string())?;
         }
         Ok(picked)
     }
@@ -11148,15 +11223,17 @@ impl App {
         const LOG: &str = "本地合成输出\r\n  ";
         const TRANSLATION: &str = "本地合成译文\n  ";
         let view = self.view;
+        let old_log_process = self.log_process;
+        let old_process = self.process_output.take();
         self.switch(View::Home);
         let old_conv = std::mem::take(&mut self.conv);
         let old_log = std::mem::replace(&mut self.log, LOG.into());
         let old_translation = std::mem::replace(&mut self.translation_output,
             TranslationOutput { text: TRANSLATION.into(), status: String::new() });
-        REPLY_SAVE_SMOKE_PICKER.with(|fixture| *fixture.borrow_mut() = Some((self.h, 0, String::new())));
+        REPLY_SAVE_SMOKE_PICKER.with(|fixture| *fixture.borrow_mut() = Some((self.h, 0, String::new(), false)));
         let observed = || REPLY_SAVE_SMOKE_PICKER.with(|fixture| {
             let mut fixture = fixture.borrow_mut();
-            let (_, calls, saved) = fixture.as_mut().unwrap();
+            let (_, calls, saved, _) = fixture.as_mut().unwrap();
             (std::mem::take(calls), std::mem::take(saved))
         });
         let wake = |app: &mut Self, msg, w_param| app.dispatch_native_message(&MSG {
@@ -11267,7 +11344,35 @@ impl App {
                         && saved && other_roles && other_job;
                 }
             }
-            Some(all)
+            self.switch(View::Home);
+            let (id, stop) = self.begin(Job::Script, String::new(), None).ok()?;
+            self.open_running_process(id, "正在运行……".into());
+            self.reveal();
+            let button_blocked = button(self, "指令未结束", false);
+            send(self.buttons[2], BM_CLICK, 0, 0);
+            wake(self, WM_NULL, 0);
+            let click_blocked = observed() == (0, String::new());
+            command(self, SAVE);
+            let running = button_blocked && click_blocked && observed() == (0, String::new())
+                && get(self.status) == PROCESS_SAVE_PENDING;
+            command(self, CANCEL);
+            command(self, SAVE);
+            let cancel_pending = stop.load(Ordering::Relaxed) && button(self, "指令未结束", false)
+                && observed() == (0, String::new()) && get(self.status) == PROCESS_SAVE_PENDING;
+            self.bridge.tx.send(Worker::Done(id, Err(BODY.into()), false)).ok()?;
+            wake(self, WORK_MSG, 0);
+            let terminal = self.busy.is_none() && button(self, "保存输出", true);
+            send(self.buttons[2], BM_CLICK, 0, 0);
+            wake(self, WM_NULL, 0);
+            let exact = observed() == (1, BODY.to_owned())
+                && get(self.status) == "指令未成功。详情见「输出」。已保存输出。";
+
+            REPLY_SAVE_SMOKE_PICKER.with(|fixture| fixture.borrow_mut().as_mut().unwrap().3 = true);
+            command(self, SAVE);
+            let stale = observed() == (1, String::new()) && self.view == View::Home
+                && self.terminal_process_output_id() == Some(id) && self.next == id;
+            Self::record_smoke(format_args!("process output save: running_blocked={running} cancel_pending={cancel_pending} terminal={terminal} exact={exact} stale_picker={stale}"));
+            Some(all && running && cancel_pending && terminal && exact && stale && self.app_history.json() == history)
         })();
         REPLY_SAVE_SMOKE_PICKER.with(|fixture| *fixture.borrow_mut() = None);
         self.flush_output();
@@ -11275,8 +11380,9 @@ impl App {
         self.switch(View::Home);
         self.conv = old_conv;
         self.log = old_log;
+        self.process_output = old_process;
         self.translation_output = old_translation;
-        self.switch(view);
+        self.switch_with_log(view, old_log_process);
         tested == Some(true)
     }
 
