@@ -280,7 +280,7 @@ fn owned_handle_reads_only_the_selected_exact_text() {
     struct Temp(PathBuf);
     impl Drop for Temp {
         fn drop(&mut self) {
-            for name in ["exact.md", "alias.md", "exact.png"] { let _ = fs::remove_file(self.0.join(name)); }
+            for name in ["exact.md", "alias.md", "exact.png", "exact.JpEg"] { let _ = fs::remove_file(self.0.join(name)); }
             let _ = fs::remove_dir(&self.0);
         }
     }
@@ -327,6 +327,17 @@ fn owned_handle_reads_only_the_selected_exact_text() {
     let png_bytes = read_from_verified_view(&png, &png_window, || true, || Ok(())).unwrap();
     assert_eq!(png_bytes.as_slice(), crate::anywhere_wic::PNG_FIXTURE);
     assert!(read_from_verified_view(&png, &receipt(), || true, || Ok(())).is_err());
+
+    let jpeg = Path::new(dos).join("exact.JpEg");
+    fs::write(&jpeg, crate::anywhere_wic::JPEG_FIXTURE).unwrap();
+    let jpeg_window = ReadWindow { authorized_at: Instant::now(), cancel: &cancel, kind: FileReadKind::Jpeg };
+    checks.set(0);
+    let jpeg_bytes = read_from_verified_view(&jpeg, &jpeg_window, || true, attest).unwrap();
+    assert_eq!(jpeg_bytes.as_slice(), crate::anywhere_wic::JPEG_FIXTURE);
+    assert_eq!(checks.get(), 3);
+    let png_only = ReadWindow { authorized_at: Instant::now(), cancel: &cancel, kind: FileReadKind::Png };
+    assert!(read_from_verified_view(&jpeg, &png_only, || true,
+        || panic!("a PNG receipt must reject the JPEG suffix before native selection attestation")).is_err());
 
     fs::write(&file, vec![b'x'; MAX_FILE_BYTES + 1]).unwrap();
     assert!(read_from_verified_view(&file, &receipt(), || true, || Ok(())).is_err());

@@ -2009,7 +2009,7 @@ impl Editor {
         } else if self.offer_file_body && self.dispatch_index == 2 {
             "文件正文暂只支持「打开草稿」，不直接发送。"
         } else if panel_jpeg_available && self.checked(DISPATCH_PANEL_JPEG_FIELD) {
-            "一次只处理一张常规且方向正常的 JPEG。仅打开本地草稿，确认发送才上传转换后的 PNG。"
+            "支持的 JPEG 会按照片方向校正。仅打开本地草稿；确认发送才上传转换后的 PNG。"
         } else if panel_png_available && self.checked(DISPATCH_PANEL_PNG_FIELD) {
             "一次只处理一个本地文件。打开草稿不联网，确认发送才会上传。"
         } else if file_available && self.checked(DISPATCH_FILE_BODY_FIELD) {
@@ -4839,8 +4839,8 @@ fn exercise_panel_png_policy(parent: HWND, dpi: i32, report: &impl Fn(std::fmt::
     panel.set_bounds(0, 0, 560 * dpi / 96, 570 * dpi / 96);
     let default_off = unsafe { IsWindowVisible(png) != 0 && IsWindowEnabled(png) == 0 }
         && !panel.editor.checked(DISPATCH_PANEL_PNG_FIELD);
-    let jpeg_defaults_off = unsafe { (IsWindowVisible(jpeg) != 0) == core::EXPLORER_JPEG_COMPOSE_PREVIEW_READY
-        && IsWindowEnabled(jpeg) == 0 } && !panel.editor.checked(DISPATCH_PANEL_JPEG_FIELD);
+    let jpeg_defaults_off = unsafe { IsWindowVisible(jpeg) != 0 && IsWindowEnabled(jpeg) == 0 }
+        && !panel.editor.checked(DISPATCH_PANEL_JPEG_FIELD);
     let choice = panel.editor.dispatch_picker;
     let choose = |panel: &mut Panel, row, mode| {
         msg(choice, CB_SETCURSEL, row, 0);
@@ -4848,14 +4848,24 @@ fn exercise_panel_png_policy(parent: HWND, dpi: i32, report: &impl Fn(std::fmt::
         panel.take_outcome().is_none() && panel.editor.dispatch_choice() == Some(Some(mode))
     };
     let no_vision = choose(&mut panel, 1, TextDispatchMode::Compose)
-        && unsafe { IsWindowVisible(png) != 0 && IsWindowEnabled(png) == 0
+        && unsafe { IsWindowVisible(png) != 0 && IsWindowEnabled(png) == 0 && IsWindowEnabled(jpeg) == 0
             && IsWindowEnabled(panel.editor.checks[DISPATCH_FILE_BODY_FIELD]) != 0 };
     let Ok(mark) = VisionConnection::for_provider(&initial.providers[0]) else { return false; };
     panel.editor.general.vision_connections.push(mark); // owned config fixture; no file or network
     panel.editor.refresh_dispatch_controls();
     let vision = unsafe { IsWindowEnabled(png) != 0 } && !panel.editor.checked(DISPATCH_PANEL_PNG_FIELD);
-    let jpeg_compose = unsafe { (IsWindowEnabled(jpeg) != 0) == core::EXPLORER_JPEG_COMPOSE_PREVIEW_READY }
+    let jpeg_compose = unsafe { IsWindowVisible(jpeg) != 0 && IsWindowEnabled(jpeg) != 0 }
         && !panel.editor.checked(DISPATCH_PANEL_JPEG_FIELD);
+    unsafe { SetFocus(jpeg); }
+    msg(jpeg, BM_CLICK, 0, 0);
+    let jpeg_staged = panel.take_outcome().is_none() && panel.editor.checked(DISPATCH_PANEL_JPEG_FIELD)
+        && !panel.editor.checked(DISPATCH_PANEL_PNG_FIELD) && panel.editor.capture().is_ok()
+        && panel.editor.general.presets[0].text_dispatch.is_some_and(|policy|
+            policy.super_panel_jpeg && !policy.super_panel_png && !policy.super_panel_png_direct)
+        && panel.editor.general.super_panel_jpeg_target(&panel.editor.general.presets[0]).is_some();
+    // The fixture only staged a draft. Keep exercising the original PNG
+    // controls with the same baseline and no Settings/config write.
+    panel.editor.general.presets[0] = initial.presets[0].clone();
     unsafe { SetFocus(png); }
     msg(png, BM_CLICK, 0, 0);
     let checked = panel.take_outcome().is_none() && panel.editor.checked(DISPATCH_PANEL_PNG_FIELD);
@@ -4863,6 +4873,7 @@ fn exercise_panel_png_policy(parent: HWND, dpi: i32, report: &impl Fn(std::fmt::
     if core::EXPLORER_DIRECT_PNG_PREVIEW_READY { put(prompt, ""); }
     let direct_disabled = choose(&mut panel, 2, TextDispatchMode::Direct)
         && unsafe { IsWindowEnabled(png) == 0 && IsWindowEnabled(jpeg) == 0 } && !panel.editor.checked(DISPATCH_PANEL_PNG_FIELD)
+        && !panel.editor.checked(DISPATCH_PANEL_JPEG_FIELD)
         && unsafe { IsWindowEnabled(panel.editor.checks[DISPATCH_IMAGE_FIELD]) != 0 };
     let direct_staged = if core::EXPLORER_DIRECT_PNG_PREVIEW_READY {
         put(prompt, "描述这张图片。");
@@ -4895,8 +4906,9 @@ fn exercise_panel_png_policy(parent: HWND, dpi: i32, report: &impl Fn(std::fmt::
             super_panel_jpeg: false,
         }) && draft.settings.super_panel_png_target(&draft.settings.presets[0]).is_some()
         && draft.settings.presets[1..] == initial.presets[1..] && draft.settings.providers == initial.providers);
-    report(format_args!("preset panel PNG settings: default_off={default_off} missing_vision={no_vision} vision={vision} checked={checked} direct_disabled={direct_disabled} direct_staged={direct_staged:?} compose={compose} staged={staged} jpeg_defaults_off={jpeg_defaults_off} jpeg_compose={jpeg_compose}"));
-    default_off && no_vision && vision && checked && jpeg_defaults_off && jpeg_compose && direct_disabled && direct_staged != Some(false) && compose && staged
+    report(format_args!("preset panel PNG settings: default_off={default_off} missing_vision={no_vision} vision={vision} checked={checked} direct_disabled={direct_disabled} direct_staged={direct_staged:?} compose={compose} staged={staged} jpeg_defaults_off={jpeg_defaults_off} jpeg_compose={jpeg_compose} jpeg_staged={jpeg_staged}"));
+    default_off && no_vision && vision && checked && jpeg_defaults_off && jpeg_compose && jpeg_staged
+        && direct_disabled && direct_staged != Some(false) && compose && staged
 }
 
 pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Arguments<'_>)) -> bool {
