@@ -4612,7 +4612,7 @@ impl App {
         }
     }
 
-    fn refresh_inline_preview(&mut self) {
+    fn update_home_selected_hint(&self) {
         if self.view == View::Home && self.items_view == Some(View::Home) && !self.items.is_empty() {
             let line = self.selected_direct_text_line().unwrap_or_else(|| {
                 match self.launcher_object.kind() {
@@ -4622,6 +4622,10 @@ impl App {
             });
             if get(self.hint) != line { set(self.hint, &line); }
         }
+    }
+
+    fn refresh_inline_preview(&mut self) {
+        self.update_home_selected_hint();
         let selected = if self.view == View::Home && self.items_view == Some(View::Home) {
             usize::try_from(self.results.selected()).ok().and_then(|row| {
                 match self.items.get(row) {
@@ -4974,8 +4978,10 @@ impl App {
         else { send(self.list, LB_GETCURSEL, 0, 0) }
     }
     fn select_row(&self, index: usize) {
-        if self.view == View::Home { self.results.select(index, true); }
-        else {
+        if self.view == View::Home {
+            self.results.select(index, true);
+            self.update_home_selected_hint();
+        } else {
             send(self.list, LB_SETCURSEL, index, 0);
             if let Some(grid) = &self.pick_grid { grid.select(index); }
             if self.view == View::Pick { self.refresh_pick_pin(); }

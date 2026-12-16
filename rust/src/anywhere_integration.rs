@@ -28,6 +28,66 @@ struct TextPresetActivation {
     source: PresetHostText,
 }
 
+const TEXT_PRESET_CONFIRM: &str = "发送此文字预设？";
+const TEXT_PRESET_SMOKE_TIMER: usize = 930;
+
+struct TextPresetConfirmSmoke {
+    expected: String,
+    answer: i32,
+    until: std::time::Instant,
+    sent_exact_answer: bool,
+}
+
+thread_local! {
+    static TEXT_PRESET_CONFIRM_SMOKE: RefCell<Option<TextPresetConfirmSmoke>> = const { RefCell::new(None) };
+}
+
+unsafe extern "system" fn observe_text_preset_confirm(owner: HWND, _: u32, _: usize, _: u32) {
+    TEXT_PRESET_CONFIRM_SMOKE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(state) = slot.as_mut() else { KillTimer(owner, TEXT_PRESET_SMOKE_TIMER); return; };
+        let popup = GetWindow(owner, GW_ENABLEDPOPUP);
+        let expired = std::time::Instant::now() >= state.until;
+        if popup.is_null() || popup == owner || GetWindow(popup, GW_OWNER) != owner
+            || GetWindowThreadProcessId(popup, null_mut()) != GetCurrentThreadId()
+            || get(popup) != TEXT_PRESET_CONFIRM
+        {
+            if expired { KillTimer(owner, TEXT_PRESET_SMOKE_TIMER); }
+            return;
+        }
+        let default = send(popup, DM_GETDEFID, 0, 0) as u32;
+        let mut child = GetWindow(popup, GW_CHILD);
+        let mut exact_text = false;
+        for _ in 0..16 {
+            if child.is_null() || GetParent(child) != popup { break; }
+            let mut class = [0u16; 16];
+            let n = GetClassNameW(child, class.as_mut_ptr(), class.len() as i32) as usize;
+            if IsWindowVisible(child) != 0
+                && class.get(..n).is_some_and(|name| name.iter().copied().eq("Static".encode_utf16()))
+                && get(child).replace("\r\n", "\n") == state.expected
+            {
+                exact_text = true;
+                break;
+            }
+            child = GetWindow(child, GW_HWNDNEXT);
+        }
+        let exact = exact_text && GetForegroundWindow() == popup
+            && default >> 16 == DC_HASDEFID && default & 0xffff == IDCANCEL as u32;
+        if !exact && !expired { return; }
+        // Even a mismatched notice is never given OK. Cancel only this exact
+        // native owned dialog and let the fixture fail, not the smoke hang.
+        let choice = if exact && !expired { state.answer } else { IDCANCEL };
+        let button = GetDlgItem(popup, choice);
+        if !button.is_null() && PostMessageW(popup, WM_COMMAND, choice as usize, button as isize) != 0 {
+            state.sent_exact_answer = exact && !expired;
+            KillTimer(owner, TEXT_PRESET_SMOKE_TIMER);
+        } else if expired {
+            PostMessageW(popup, WM_CLOSE, 0, 0);
+            KillTimer(owner, TEXT_PRESET_SMOKE_TIMER);
+        }
+    });
+}
+
 impl App {
     fn require_anywhere_use_enabled(&self) -> Res<()> {
         let user = self.config.parent().ok_or("找不到配置目录。")?;
@@ -79,7 +139,8 @@ impl App {
             Surface::Selection => ("所选文字", "超级面板选区"),
         };
         let destination = format!("{model} @ {host}{port}（{alias}）");
-        let line = format!("直发：预设提示词＋{mode} → {destination}");
+        // Keep the destination useful even when a narrow row clips the last words.
+        let line = format!("{destination} · 直发预设提示词＋{mode}");
         let confirm = format!("发送预设「{}」的提示词和{source}文字（{} 个字符）？\n\n模型：{model}\n连接：{alias}\n地址：{host}{port}\n\n不会发送剪贴板、文件、图片或旧对话。",
             consent_identity(&hit.title, 70), hit.input.chars().count());
         Ok((line, confirm))
@@ -96,18 +157,18 @@ impl App {
         Self::direct_text_notice(hit, &provider).ok().map(|(line, _)| line)
     }
 
-    fn direct_text_line_is_visible(&self, line: &str) -> bool {
+    fn direct_text_line_measure(&self, line: &str) -> Option<(i32, i32, i32, i32)> {
         use windows_sys::Win32::{Foundation::SIZE, Graphics::Gdi::{
             GetDC, GetTextExtentPoint32W, ReleaseDC, SelectObject,
         }};
-        if get(self.hint) != line { return false; }
+        if get(self.hint) != line { return None; }
         unsafe {
-            if GetForegroundWindow() != self.h || IsWindowVisible(self.hint) == 0 { return false; }
+            if GetForegroundWindow() != self.h || IsWindowVisible(self.hint) == 0 { return None; }
             let mut rect = RECT::default();
-            if GetClientRect(self.hint, &mut rect) == 0 { return false; }
+            if GetClientRect(self.hint, &mut rect) == 0 { return None; }
             let font = send(self.hint, WM_GETFONT, 0, 0);
             let dc = GetDC(self.hint);
-            if dc.is_null() { return false; }
+            if dc.is_null() { return None; }
             let previous = if font == 0 { null_mut() } else { SelectObject(dc, font as _) };
             let text = wide(line);
             let mut extent: SIZE = std::mem::zeroed();
@@ -115,10 +176,13 @@ impl App {
                 && GetTextExtentPoint32W(dc, text.as_ptr(), (text.len() - 1) as i32, &mut extent) != 0;
             if !previous.is_null() { SelectObject(dc, previous); }
             ReleaseDC(self.hint, dc);
-            // Leave room for the static's edge/paint insets. If in doubt,
-            // require the native full, readable notice before a network job.
-            measured && extent.cx + 8 <= rect.right - rect.left && extent.cy + 2 <= rect.bottom - rect.top
+            measured.then_some((rect.right - rect.left, rect.bottom - rect.top, extent.cx, extent.cy))
         }
+    }
+
+    fn direct_text_line_is_visible(&self, line: &str) -> bool {
+        // In doubt, require the full native notice before queuing a request.
+        self.direct_text_line_measure(line).is_some_and(|(width, height, cx, cy)| cx + 8 <= width && cy + 2 <= height)
     }
 
     pub(super) fn text_preset_plain_modifiers() -> bool {
@@ -219,7 +283,7 @@ impl App {
             let (line, confirmation) = Self::direct_text_notice(&claim.hit, &provider)?;
             if !already_selected || !self.direct_text_line_is_visible(&line) {
                 let agreed = unsafe { MessageBoxW(self.h, wide(&confirmation).as_ptr(),
-                    wide("发送此文字预设？").as_ptr(), MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) } == IDOK;
+                    wide(TEXT_PRESET_CONFIRM).as_ptr(), MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) } == IDOK;
                 if !agreed { return Ok(true); }
             }
             if !self.text_preset_activation_is_current(&claim) || !Self::text_preset_plain_modifiers()
@@ -1199,9 +1263,12 @@ impl App {
             self.event(home_result_invoke(row)).ok()?;
             let generic_refused = self.next == start && self.anywhere_question.is_none()
                 && probe.as_ref().is_none_or(smoke::LoopbackProbe::awaiting_first_request);
-            let home_notice = self.selected_direct_text_line().is_some_and(|line|
-                line.contains("预设提示词＋主页文字") && line.contains("127.0.0.1")
-                    && self.direct_text_line_is_visible(&line));
+            let home_line = self.selected_direct_text_line()?;
+            let home_notice = home_line.contains("预设提示词＋主页文字") && home_line.contains("127.0.0.1")
+                && get(self.hint) == home_line && unsafe { IsWindowVisible(self.hint) != 0 };
+            let home_fit = self.direct_text_line_is_visible(&home_line);
+            let home_measure = self.direct_text_line_measure(&home_line);
+            Self::record_smoke(format_args!("text preset Home notice: shown={home_notice} exact_fit={home_fit} client_and_text_px={home_measure:?}"));
             let result_list = self.results.hwnd();
             let keydown = key(self, result_list, VK_RETURN) && self.direct_preset_enter.is_some()
                 && self.next == start && self.anywhere_question.is_none();
@@ -1233,12 +1300,49 @@ impl App {
 
             let mut direct = None;
             let mut direct_frame = None;
-            if hosted && exact_match && generic_refused && search_only && home_notice && down_refused && wrong_release
+            let mut fallback = None;
+            if hosted && exact_match && generic_refused && search_only && down_refused && wrong_release
                 && keydown && repeat_refused && moved_focus_refused
             {
-                self.dispatch_native_message(&down);
-                self.dispatch_native_message(&MSG { message: WM_LBUTTONUP, ..down });
-                let invoked = self.next == start + 1;
+                let (_, Action::Registered(hit)) = self.items.get(row)? else { return Some(false); };
+                let (_, expected) = Self::direct_text_notice(hit, &provider).ok()?;
+                let mut geometry = RECT::default();
+                if unsafe { GetWindowRect(self.hint, &mut geometry) } == 0 { return Some(false); }
+                let mut origin = POINT { x: geometry.left, y: geometry.top };
+                if unsafe { ScreenToClient(self.h, &mut origin) } == 0 { return Some(false); }
+                let height = geometry.bottom - geometry.top;
+                let width = geometry.right - geometry.left;
+                let observe = |app: &mut Self, answer| -> bool {
+                    // Resize only our native label, not the list or the
+                    // pointer witness; exercise the actual fit-fallback gate.
+                    unsafe { SetFocus(result_list); }
+                    if unsafe { GetFocus() != result_list
+                        || MoveWindow(app.hint, origin.x, origin.y, 32, height, 1) == 0 }
+                    { return false; }
+                    if app.direct_text_line_is_visible(&home_line) {
+                        unsafe { MoveWindow(app.hint, origin.x, origin.y, width, height, 1); }
+                        return false;
+                    }
+                    TEXT_PRESET_CONFIRM_SMOKE.set(Some(TextPresetConfirmSmoke {
+                        expected: expected.clone(), answer, sent_exact_answer: false,
+                        until: std::time::Instant::now() + std::time::Duration::from_millis(850),
+                    }));
+                    let owner = app.h;
+                    let armed = unsafe { SetTimer(owner, TEXT_PRESET_SMOKE_TIMER, 20, Some(observe_text_preset_confirm)) } != 0;
+                    if armed {
+                        app.dispatch_native_message(&down);
+                        app.dispatch_native_message(&MSG { message: WM_LBUTTONUP, ..down });
+                        unsafe { KillTimer(owner, TEXT_PRESET_SMOKE_TIMER); }
+                    }
+                    unsafe { MoveWindow(app.hint, origin.x, origin.y, width, height, 1); }
+                    TEXT_PRESET_CONFIRM_SMOKE.take().is_some_and(|state| state.sent_exact_answer)
+                };
+                let canceled = observe(self, IDCANCEL) && self.next == start && self.anywhere_question.is_none()
+                    && probe.as_ref().is_some_and(smoke::LoopbackProbe::awaiting_first_request);
+                let approved = canceled && observe(self, IDOK);
+                fallback = Some(canceled && approved);
+                Self::record_smoke(format_args!("text preset owned confirmation: canceled_no_send={canceled} exact_ok={approved}"));
+                let invoked = approved && self.next == start + 1;
                 let result = invoked && self.pump_paste_test(3500, |app| app.busy.is_none())
                     && self.next == start + 1 && self.anywhere_question.as_ref().is_some_and(|w| w.foreground()
                         && w.document().is_some_and(|doc| doc.exportable_answer() == Some(smoke::FIRST)));
@@ -1283,11 +1387,11 @@ impl App {
             }
             let isolated = self.conv.draft == "应保留的旧草稿" && self.conv.last.is_empty() && self.recent.list().count() == original_recent;
             Self::record_smoke(format_args!(
-                "text preset dispatch: exact_match={exact_match} search_only={search_only} generic_refused={generic_refused} home_notice={home_notice} panel_notice={panel_notice} keydown={keydown} repeat_refused={repeat_refused} moved_focus_refused={moved_focus_refused} down_refused={down_refused} wrong_release={wrong_release} direct={direct:?} compose_no_send={draft} composed_send={sent:?} separate_from_chat={isolated}"
+                "text preset dispatch: exact_match={exact_match} search_only={search_only} generic_refused={generic_refused} home_notice={home_notice} panel_notice={panel_notice} keydown={keydown} repeat_refused={repeat_refused} moved_focus_refused={moved_focus_refused} down_refused={down_refused} wrong_release={wrong_release} fallback={fallback:?} direct={direct:?} compose_no_send={draft} composed_send={sent:?} separate_from_chat={isolated}"
             ));
             Some(exact_match && search_only && generic_refused && home_notice && panel_notice && keydown && repeat_refused
                 && moved_focus_refused && down_refused && wrong_release && draft && isolated
-                && (!hosted || (direct == Some(true) && sent == Some(true))))
+                && (!hosted || (fallback == Some(true) && direct == Some(true) && sent == Some(true))))
         })() == Some(true);
         self.retire_detached_question();
         self.anywhere_question = original_window;
