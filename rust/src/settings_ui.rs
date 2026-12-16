@@ -65,12 +65,14 @@ const OPEN_PLUGINS: u16 = 113;
 const PRESET_PROVIDER: u16 = 114;
 const FETCH_MODELS: u16 = 115;
 const MODEL_CATALOG: u16 = 116;
+const TEMPLATE_SHORTCUT: u16 = 117;
 const MODEL_FIELD: usize = 2;
 const EDIT_CHANGED: u16 = 0x0300;
 const PRESET_PROVIDER_FIELD: usize = 2;
 const LIVE_THEME: u16 = 240;
 const LIVE_LAYOUT: u16 = 241;
 const LIVE_DOUBLE_PINYIN: u16 = 242;
+const EDIT_READ_LIMIT: usize = 25_000;
 const MATCH_SAMPLE_LIMIT: usize = 512;
 const MATCH_EXTRA_HEIGHT: i32 = 168;
 const CHECK_SUBCLASS: usize = 1;
@@ -494,7 +496,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
             );
             return 1;
         }
-        WM_DRAWITEM if l != 0 && matches!(w as u16, ADD | REMOVE | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK | OPEN_PLUGINS | FETCH_MODELS) => {
+        WM_DRAWITEM if l != 0 && matches!(w as u16, ADD | REMOVE | TEMPLATE_SHORTCUT | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK | OPEN_PLUGINS | FETCH_MODELS) => {
             launcher_theme::draw_settings_button(
                 h, &*(l as *const DRAWITEMSTRUCT), chrome_palette(h), w == SAVE as usize,
             );
@@ -507,7 +509,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
         _ => {}
     }
     let event = match m {
-        WM_COMMAND if matches!(w as u16, CAT | PRESET_PROVIDER | FETCH_MODELS | MODEL_CATALOG | LIVE_THEME | LIVE_LAYOUT | LIVE_DOUBLE_PINYIN)
+        WM_COMMAND if matches!(w as u16, CAT | PRESET_PROVIDER | FETCH_MODELS | MODEL_CATALOG | TEMPLATE_SHORTCUT | LIVE_THEME | LIVE_LAYOUT | LIVE_DOUBLE_PINYIN)
             && (l == 0 || GetDlgItem(h, i32::from(w as u16)) != l as HWND) => return 0,
         WM_COMMAND => Event::Command(w as u16, (w >> 16) as u16),
         WM_CLOSE => Event::Close,
@@ -545,7 +547,7 @@ fn put(h: HWND, v: &str) {
 }
 fn get(h: HWND) -> String {
     unsafe {
-        let l = GetWindowTextLengthW(h).clamp(0, 25000);
+        let l = GetWindowTextLengthW(h).clamp(0, EDIT_READ_LIMIT as i32);
         let mut b = vec![0u16; l as usize + 1];
         let n = GetWindowTextW(h, b.as_mut_ptr(), l + 1).max(0);
         String::from_utf16_lossy(&b[..n as usize]).replace("\r\n", "\n")
@@ -603,6 +605,11 @@ enum PluginFieldValue {
     Choice(isize),
 }
 
+struct ShortcutTemplate {
+    row: usize,
+    original_keyword: String,
+}
+
 struct Editor {
     h: HWND,
     font: *mut std::ffi::c_void,
@@ -624,6 +631,7 @@ struct Editor {
     err: HWND,
     add: HWND,
     remove: HWND,
+    template_shortcut: HWND,
     save: HWND,
     cancel: HWND,
     browse: HWND,
@@ -666,6 +674,7 @@ struct Editor {
     index: Option<usize>,
     loaded_plugin_fields: Option<Vec<PluginFieldValue>>,
     local_new: bool,
+    shortcut_template: Option<ShortcutTemplate>,
     accept: bool,
     done: bool,
 }
@@ -751,6 +760,11 @@ impl Editor {
             WS_VISIBLE | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX, 0, 0);
         let add = win(h, "Button", "添加", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, ADD);
         let remove = win(h, "Button", "移除", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, REMOVE);
+        let template_shortcut = if area == SettingsArea::Shortcuts {
+            win(h, "Button", "用此指令新建", WS_TABSTOP | BS_OWNERDRAW as u32, 0, TEMPLATE_SHORTCUT)
+        } else {
+            null_mut()
+        };
         let mut paragraphs = [null_mut(); 2];
         let mut paragraph_labels = [null_mut(); 2];
         let mut password = null_mut();
@@ -846,6 +860,7 @@ impl Editor {
             .chain(appearance_labels)
             .chain([match_toggle, match_label, match_sample, match_check, match_result])
             .any(|v| v.is_null())
+            || (area == SettingsArea::Shortcuts && template_shortcut.is_null())
         {
             DestroyWindow(h);
             return Err("无法初始化全部设置控件。".into());
@@ -874,6 +889,7 @@ impl Editor {
             err,
             add,
             remove,
+            template_shortcut,
             save,
             cancel,
             browse,
@@ -920,6 +936,7 @@ impl Editor {
             index: None,
             loaded_plugin_fields: None,
             local_new: false,
+            shortcut_template: None,
             accept: false,
             done: false,
         };
@@ -1110,6 +1127,9 @@ impl Editor {
                 {
                     msg(h, WM_SETFONT, self.font as usize, 1);
                 }
+                if !self.template_shortcut.is_null() {
+                    msg(self.template_shortcut, WM_SETFONT, self.font as usize, 1);
+                }
                 let title_font = CreateFontW(
                     -px(20), 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET as u32,
                     0, 0, 5, 0, wide("Microsoft YaHei UI").as_ptr(),
@@ -1142,7 +1162,12 @@ impl Editor {
             rect(self.heading, content, 12, plugins_x - content - 8, 26);
             rect(self.plugins, plugins_x, 12, 96, 26);
             rect(self.hint, content, 42, w - content - EDGE, if short { 22 } else { 32 });
-            rect(self.list, content, form_top, collection, action_y - form_top - 8);
+            let list_bottom = if m == Mode::Commands { action_y - 34 } else { action_y };
+            rect(self.list, content, form_top, collection, list_bottom - form_top - 8);
+            if m == Mode::Commands {
+                rect(self.template_shortcut, content, list_bottom, collection, 28);
+                show(self.template_shortcut, true);
+            }
             let add_width = ((collection - 6) / 2).max(28);
             rect(self.add, content, action_y, add_width, 28);
             rect(self.remove, content + add_width + 6, action_y, add_width, 28);
@@ -1335,7 +1360,8 @@ impl Editor {
                 .general
                 .shortcuts
                 .iter()
-                .map(|v| format!("{}   [{}]", v.name, v.keyword))
+                .map(|v| if v.keyword.is_empty() { "新指令（未保存）".into() }
+                    else { format!("{}   [{}]", v.name, v.keyword) })
                 .collect(),
             Mode::Providers => self
                 .general
@@ -1419,7 +1445,7 @@ impl Editor {
                     v.name.clone(),
                     v.keyword.clone(),
                     v.path.clone(),
-                    v.args.join("\n"),
+                    shortcut_args_text(&v.args, self.shortcut_template.as_ref().is_some_and(|draft| draft.row == i)),
                     regex,
                     capture,
                 ]);
@@ -1450,6 +1476,9 @@ impl Editor {
         }
         unsafe {
             EnableWindow(self.remove, self.index.is_some() as i32);
+            if !self.template_shortcut.is_null() {
+                EnableWindow(self.template_shortcut, (self.index.is_some() && self.shortcut_template.is_none()) as i32);
+            }
         }
         self.layout();
         self.loaded_plugin_fields = self.plugin_field_values();
@@ -1490,7 +1519,7 @@ impl Editor {
             } else {
                 let control = self.text_at(i);
                 let len = edit_length(control)?;
-                if len > 25_000 || composing(control) { return None; }
+                if len > EDIT_READ_LIMIT || composing(control) { return None; }
                 let mut raw = vec![0; len + 1];
                 if len != 0 && unsafe {
                     GetWindowTextW(control, raw.as_mut_ptr(), raw.len() as i32)
@@ -1503,6 +1532,11 @@ impl Editor {
             values.push(value);
         }
         Some(values)
+    }
+
+    fn plugin_fields_unchanged(&self) -> bool {
+        self.loaded_plugin_fields.as_ref().is_some_and(|loaded|
+            self.plugin_field_values().as_ref() == Some(loaded))
     }
 
     fn pristine_plugin(&self, current: &Settings) -> bool {
@@ -1595,18 +1629,31 @@ impl Editor {
         let name = self.one(0);
         let keyword = self.one(1);
         valid_keyword(&name, &keyword)?;
-        let path = self.one(2);
-        let path = unquote_windows_path(&path);
+        let template = self.shortcut_template.as_ref().is_some_and(|draft| draft.row == index);
+        if template && [self.text_at(2), self.text_at(3)].into_iter().any(|field|
+            edit_length(field).is_none_or(|len| len > EDIT_READ_LIMIT))
+        {
+            return Err("新指令的路径或参数超过设置框支持的长度。".into());
+        }
+        let raw_path = self.val(2);
+        let path = unquote_windows_path(raw_path.trim());
         if require_path && (path.is_empty() || !extension_ok(path)) {
             return Err("请选择 .ps1、.exe、.cmd 或 .bat 文件。".into());
         }
         let current = &self.general.shortcuts[index];
+        let preserve_literal = self.shortcut_template.is_some();
+        let args = self.val(3);
         Ok(Shortcut {
             history_id: current.history_id.clone(),
             name,
             keyword,
-            path: path.to_owned(),
-            args: self.val(3).lines().map(str::to_owned).collect(),
+            path: if preserve_literal && raw_path == current.path { current.path.clone() } else { path.to_owned() },
+            // While a template is staged, unchanged text retains the exact argument structure.
+            args: if preserve_literal && args == shortcut_args_text(&current.args, template) {
+                current.args.clone()
+            } else {
+                args.lines().map(str::to_owned).collect()
+            },
             use_input: self.checked(7),
             confirm: self.checked(8),
             matchers: merge_simple(&current.matchers, &self.one(4), &self.one(5), self.checked(6))?,
@@ -1859,7 +1906,17 @@ impl Editor {
                 };
             }
             (Mode::Commands, Some(i)) => {
-                self.general.shortcuts[i] = self.read_shortcut(i, true)?;
+                // Leave a pristine neighbouring record exactly as loaded. The
+                // simple editor can normalize whitespace or rewrite its rules.
+                if !self.shortcut_template.as_ref().is_some_and(|draft| draft.row != i)
+                    || !self.plugin_fields_unchanged()
+                {
+                    self.general.shortcuts[i] = self.read_shortcut(i, true)?;
+                    if self.shortcut_template.is_some() {
+                        // A failed Save can leave a newly staged row visible.
+                        self.loaded_plugin_fields = self.plugin_field_values();
+                    }
+                }
             }
             (Mode::LocalLaunch, Some(i)) => {
                 let name = self.one(0);
@@ -2000,6 +2057,54 @@ impl Editor {
         }
         Ok(())
     }
+    fn add_shortcut_from_template(&mut self) -> Res<()> {
+        if self.mode != Mode::Commands || self.shortcut_template.is_some()
+            || unsafe { IsWindowVisible(self.template_shortcut) == 0 || IsWindowEnabled(self.template_shortcut) == 0 }
+        {
+            return Ok(());
+        }
+        let Some(source_row) = self.index else { return Ok(()); };
+        let Some(source) = self.general.shortcuts.get(source_row) else { return Ok(()); };
+        if !self.plugin_fields_unchanged() {
+            return Err("请先保存或恢复这条指令的修改，再新建。".into());
+        }
+        // One native line per argument cannot honestly display a stored embedded newline.
+        let projected_args = shortcut_args_text(&source.args, true);
+        let native_units = projected_args.encode_utf16().count() + projected_args.bytes().filter(|&b| b == b'\n').count();
+        if native_units > EDIT_READ_LIMIT || source.path.contains(['\r', '\n', '\0']) || !extension_ok(&source.path)
+            || source.args.iter().any(|argument| argument.contains(['\r', '\n', '\0']))
+            || self.val(2) != source.path || self.val(3) != shortcut_args_text(&source.args, false)
+        {
+            return Err("无法原样显示这条指令的路径或参数。请用「添加」新建。".into());
+        }
+        let row = self.general.shortcuts.len();
+        let draft = Shortcut {
+            history_id: None,
+            name: "新指令".into(),
+            keyword: String::new(),
+            path: source.path.clone(),
+            args: source.args.clone(),
+            use_input: false,
+            confirm: true,
+            matchers: vec![],
+        };
+        let original_keyword = source.keyword.to_lowercase();
+        self.general.shortcuts.push(draft);
+        self.shortcut_template = Some(ShortcutTemplate { row, original_keyword });
+        self.index = Some(row);
+        self.fill();
+        if self.val(2) != self.general.shortcuts[row].path || self.val(3) != projected_args {
+            self.general.shortcuts.pop();
+            self.shortcut_template = None;
+            self.index = Some(source_row);
+            self.fill();
+            return Err("无法原样显示这条指令的路径或参数。请用「添加」新建。".into());
+        }
+        put(self.err, "已新建草稿。请填写新的关键字，再保存。");
+        unsafe { SetFocus(self.texts[1]); }
+        Ok(())
+    }
+
     fn remove_local_item(&mut self, i: usize) -> Res<()> {
         if self.local_new && i == self.general.local_launch.len() {
             self.local_new = false;
@@ -2027,6 +2132,12 @@ impl Editor {
             }
             Mode::Commands => {
                 self.general.shortcuts.remove(i);
+                if self.shortcut_template.as_ref().is_some_and(|draft| draft.row == i) {
+                    self.shortcut_template = None;
+                    put(self.err, "");
+                } else if let Some(draft) = &mut self.shortcut_template {
+                    draft.row -= usize::from(i < draft.row);
+                }
             }
             Mode::Providers => {
                 let provider = self.general.providers.remove(i);
@@ -2233,6 +2344,7 @@ impl Editor {
             Event::Command(202 | 204, EDIT_CHANGED) | Event::Command(225, 0)
                 if self.mode == Mode::Providers => self.clear_catalog(),
             Event::Command(ADD, 0) => self.add_item()?,
+            Event::Command(TEMPLATE_SHORTCUT, 0) => self.add_shortcut_from_template()?,
             Event::Command(REMOVE, 0) => self.remove_item()?,
             Event::Command(BROWSE, 0) => self.browse(),
             Event::Command(SCRIPT_EDITOR, 0) => self.author_script()?,
@@ -2245,6 +2357,15 @@ impl Editor {
             Event::Command(SAVE, 0) => {
                 if self.mode == Mode::Providers { self.clear_catalog(); }
                 self.capture()?;
+                if let Some(template) = &self.shortcut_template {
+                    let draft = self.general.shortcuts.get(template.row).ok_or("新指令草稿已失效，请重新新建。")?;
+                    valid_keyword(&draft.name, &draft.keyword)?;
+                    if draft.keyword.to_lowercase() == template.original_keyword
+                        || crate::plugins::shortcut_template_keyword_conflicts(&self.general, template.row)
+                    {
+                        return Err("新指令的关键字已被使用，请换一个。".into());
+                    }
+                }
                 let json = serde_json::to_string(&self.general).map_err(|e| e.to_string())?;
                 self.general = Settings::parse(&json)?;
                 if self.area == SettingsArea::Anywhere {
@@ -2386,6 +2507,14 @@ fn format_shortcut_preview(home: Option<&str>, panel: Option<&str>, opt_in: bool
         }
     }
     result
+}
+
+fn shortcut_args_text(args: &[String], template: bool) -> String {
+    let mut text = args.join("\n");
+    // The terminating empty line makes a last empty argument (including a
+    // single empty argument) visible and distinct from no arguments in the draft.
+    if template && args.last().is_some_and(String::is_empty) { text.push('\n'); }
+    text
 }
 
 fn valid_keyword(name: &str, key: &str) -> Res<()> {
@@ -3669,6 +3798,68 @@ pub(crate) fn smoke_focused_footer_resize(parent: HWND, current: &Settings) -> R
     Ok(())
 }
 
+fn exercise_shortcut_template(parent: HWND, dpi: i32) -> bool {
+    let mut seed = Settings::default();
+    seed.shortcuts = vec![Shortcut {
+        history_id: Some("3".repeat(32)),
+        name: "CI 模板原件".into(),
+        keyword: "qdoc-original".into(),
+        path: r"C:\QingDock-CI\静态 参数.ps1".into(),
+        args: vec![" 中文 🦊 ".into(), String::new(), String::new()],
+        use_input: true,
+        confirm: false,
+        matchers: serde_json::from_str(r#"[
+            {"Kind":"Regex","Value":" ^literal note$ "},
+            {"Kind":"Regex","Value":"^note","Surfaces":["Selection"]},
+            {"Kind":"Keyword","Value":"QdocAlias","Surfaces":["Launcher"]},
+            {"Kind":"Url","Surfaces":["Selection"]}
+        ]"#).expect("owned fixture rules"),
+    }];
+    let source = &seed.shortcuts[0];
+    let Ok(mut panel) = Panel::open_area(parent, &seed, Path::new("."), Path::new("."), SettingsArea::Shortcuts)
+        else { return false; };
+    panel.set_bounds(0, 0, 490 * dpi / 96, 361 * dpi / 96);
+    let button = panel.editor.template_shortcut;
+    let (name, key, save) = (panel.editor.texts[0], panel.editor.texts[1], panel.editor.save);
+    let native_button = unsafe {
+        IsWindowVisible(button) != 0 && IsWindowEnabled(button) != 0
+            && GetWindowLongW(button, GWL_STYLE) as u32 & WS_TABSTOP != 0
+    };
+    put(name, "未保存原件");
+    msg(button, BM_CLICK, 0, 0);
+    let dirty_untouched = panel.take_outcome().is_none()
+        && panel.editor.general.shortcuts == seed.shortcuts && get(name) == "未保存原件";
+    put(name, &source.name);
+    msg(button, BM_CLICK, 0, 0);
+    let staged = panel.take_outcome().is_none()
+        && panel.editor.shortcut_template.as_ref().is_some_and(|draft| draft.row == 1)
+        && panel.editor.index == Some(1) && get(key).is_empty()
+        && unsafe { GetFocus() == key && IsWindowEnabled(button) == 0 }
+        && panel.editor.general.shortcuts.get(1).is_some_and(|draft|
+            draft.history_id.is_none() && draft.matchers.is_empty() && draft.confirm && !draft.use_input
+                && draft.path == source.path && draft.args == source.args)
+        && !panel.editor.checked(7) && panel.editor.checked(8);
+    msg(save, BM_CLICK, 0, 0);
+    let blank_refused = panel.take_outcome().is_none() && get(panel.editor.err).contains("关键字");
+    put(key, "qDOCalIAS");
+    panel.select_shortcut_history_row_fixture(0);
+    let moved = panel.take_outcome().is_none() && panel.editor.index == Some(0);
+    msg(save, BM_CLICK, 0, 0);
+    let duplicate_refused = panel.take_outcome().is_none()
+        && get(panel.editor.err) == "新指令的关键字已被使用，请换一个。"
+        && panel.editor.general.shortcuts.first() == Some(source);
+    panel.select_shortcut_history_row_fixture(1);
+    let restored = panel.take_outcome().is_none() && get(key) == "qDOCalIAS";
+    put(key, "qdoc-copy");
+    msg(save, BM_CLICK, 0, 0);
+    let saved = matches!(panel.take_outcome(), Some(Outcome::Save(draft))
+        if draft.settings.shortcuts.first() == Some(source)
+            && draft.settings.shortcuts.get(1).is_some_and(|item|
+                item.keyword == "qdoc-copy" && item.path == source.path && item.args == source.args
+                    && item.confirm && !item.use_input && item.history_id.is_none() && item.matchers.is_empty()));
+    native_button && dirty_untouched && staged && blank_refused && moved && duplicate_refused && restored && saved
+}
+
 pub fn smoke(parent: HWND, current: &Settings) -> bool {
     let Ok(mut panel) = Panel::open(parent, current, Path::new("."), Path::new(".")) else {
         return false;
@@ -3776,6 +3967,7 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
                 && GetWindowLongW(ui.text_at(3), GWL_STYLE) & ES_MULTILINE as i32 != 0
         };
     drop(commands);
+    if !exercise_shortcut_template(parent, dpi) { return false; }
 
     let Ok(mut anywhere) = Panel::open_area(parent, current, Path::new("."), Path::new("."), SettingsArea::Anywhere) else {
         return false;

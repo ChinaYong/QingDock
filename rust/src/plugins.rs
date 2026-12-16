@@ -592,6 +592,26 @@ fn builtin_entry(plugin: &str, title: String, keyword: &str, run: Run, featured:
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn shortcut_template_keyword_conflicts(settings: &Settings, row: usize) -> bool {
+    let Some(draft) = settings.shortcuts.get(row) else { return true; };
+    let keyword = draft.keyword.as_str();
+    let folded = keyword.to_lowercase();
+    // Settings::parse uses Unicode-lowercased primary keys. The actual host
+    // Keyword rule uses ASCII-insensitive equality; never treat fuzzy matches
+    // or matches from a Selection-only rule as duplicate launcher triggers.
+    keyword.eq_ignore_ascii_case("sys")
+        || settings.presets.iter().any(|preset| preset.keyword.to_lowercase() == folded)
+        || settings.shortcuts.iter().enumerate().any(|(other, shortcut)| {
+            other != row && (shortcut.keyword.to_lowercase() == folded
+                || shortcut.matchers.iter().take(12).any(|rule| {
+                    rule.kind == RuleKind::Keyword
+                        && rule.surfaces.as_ref().is_none_or(|surfaces| surfaces.contains(&Surface::Launcher))
+                        && rule.value.as_deref().is_some_and(|value| value.len() <= 80 && keyword.eq_ignore_ascii_case(value))
+                }))
+        })
+}
+
 fn shortcut_entry(v: &Shortcut, history_id: Option<String>, errors: &mut Vec<String>) -> Entry {
     let mut shortcut = v.clone();
     shortcut.history_id = history_id;
