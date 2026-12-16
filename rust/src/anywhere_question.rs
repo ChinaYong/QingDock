@@ -1,0 +1,268 @@
+//! Temporary AI Anywhere document. Its receipts do not identify an HWND,
+//! a Recent conversation, or the launcher's mutable selection.
+use crate::{
+    core::{self, Provider, QuestionContext, Res, Turn},
+    host_input::MAX_TEXT_BYTES,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DocumentId(u64);
+
+impl DocumentId {
+    // Allocations belong to one UI broker; close/reopen must not reset it.
+    pub(crate) fn allocate(counter: &mut u64) -> Res<Self> {
+        *counter = counter.checked_add(1).ok_or("临时提问编号已用尽。")?;
+        Ok(Self(*counter))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DraftStamp {
+    document: DocumentId,
+    revision: u64,
+}
+
+impl DraftStamp {
+    pub(crate) fn document_id(self) -> DocumentId { self.document }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReplyOwner {
+    pub(crate) document: DocumentId,
+    pub(crate) request: u64,
+}
+
+pub(crate) struct PreparedSend {
+    pub(crate) owner: DraftStamp,
+    pub(crate) provider: Provider,
+    pub(crate) turns: Vec<Turn>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplyPhase {
+    Draft,
+    Receiving { job: u64, cancelled: bool },
+    Partial,
+    Complete,
+}
+
+pub(crate) struct Document {
+    id: DocumentId,
+    revision: u64,
+    background: String,
+    source: QuestionContext,
+    provider: Option<Provider>,
+    preview: bool,
+    phase: ReplyPhase,
+    sent: bool,
+    answer: String,
+    notice: Option<String>,
+}
+
+impl Document {
+    pub(crate) fn new(id: DocumentId, text: String, source: QuestionContext, provider: Option<Provider>) -> Res<Self> {
+        validate_background(&text)?;
+        if let Some(p) = &provider { p.endpoint()?; }
+        Ok(Self {
+            id, revision: 0, background: text, source, provider, preview: false,
+            phase: ReplyPhase::Draft, sent: false, answer: String::new(), notice: None,
+        })
+    }
+    pub(crate) fn stamp(&self) -> DraftStamp { DraftStamp { document: self.id, revision: self.revision } }
+    pub(crate) fn source(&self) -> QuestionContext { self.source }
+    pub(crate) fn context(&self) -> &str { &self.background }
+    pub(crate) fn provider(&self) -> Option<&Provider> { self.provider.as_ref() }
+    pub(crate) fn answer(&self) -> &str { &self.answer }
+    pub(crate) fn notice(&self) -> Option<&str> { self.notice.as_deref() }
+    pub(crate) fn preview_open(&self) -> bool { self.preview }
+    pub(crate) fn terminal_is_partial(&self) -> bool { self.phase == ReplyPhase::Partial }
+    pub(crate) fn can_replace(&self) -> bool { !self.sent && self.phase == ReplyPhase::Draft }
+    pub(crate) fn can_copy_context(&self) -> bool { self.can_replace() && !self.preview }
+    pub(crate) fn can_send(&self) -> bool {
+        self.provider.is_some() && matches!(self.phase, ReplyPhase::Draft | ReplyPhase::Partial)
+    }
+    pub(crate) fn pending(&self) -> Option<ReplyOwner> {
+        let ReplyPhase::Receiving { job, .. } = self.phase else { return None; };
+        Some(ReplyOwner { document: self.id, request: job })
+    }
+    pub(crate) fn can_cancel(&self) -> bool {
+        matches!(self.phase, ReplyPhase::Receiving { cancelled: false, .. })
+    }
+    pub(crate) fn display(&self) -> &str {
+        if self.preview { &self.background } else { &self.answer }
+    }
+    pub(crate) fn answer_available(&self) -> bool { !self.preview && !self.answer.trim().is_empty() }
+    pub(crate) fn exportable_answer(&self) -> Option<&str> {
+        (self.answer_available() && self.pending().is_none()).then_some(self.answer.as_str())
+    }
+
+    pub(crate) fn change_preview(&mut self, open: bool) -> bool {
+        if self.pending().is_some() || self.preview == open { return false; }
+        self.preview = open;
+        self.advance();
+        true
+    }
+    pub(crate) fn replace(&mut self, expected: DraftStamp, text: String) -> Res<bool> {
+        if expected != self.stamp() || !self.can_replace() { return Ok(false); }
+        validate_background(&text)?;
+        self.background = text;
+        self.source = QuestionContext::Clipboard;
+        self.advance();
+        Ok(true)
+    }
+    pub(crate) fn change_model(&mut self, expected: DraftStamp, next: Provider, disk: Option<&Provider>) -> Res<bool> {
+        if expected != self.stamp() || !self.can_send() { return Ok(false); }
+        if self.provider.as_ref() == Some(&next) { return Ok(false); }
+        if disk != Some(&next) { return Err("模型连接已改变，未切换。".into()); }
+        next.endpoint()?;
+        self.provider = Some(next);
+        self.answer.clear();
+        self.notice = None;
+        self.advance();
+        Ok(true)
+    }
+    pub(crate) fn for_clipboard(&self, expected: DraftStamp, exact_question: &str) -> Res<String> {
+        if expected != self.stamp() || !self.can_copy_context() {
+            return Err("提问或背景已改变，未复制。".into());
+        }
+        core::selection_question_payload(exact_question, &self.background, self.source)
+            .map_err(|error| error.replace("未发送", "未复制"))
+    }
+    pub(crate) fn prepare_send(&self, expected: DraftStamp, raw_question: &str, live: Option<&Provider>,
+                               disk: Option<&Provider>) -> Res<PreparedSend> {
+        if expected != self.stamp() || !matches!(self.phase, ReplyPhase::Draft | ReplyPhase::Partial) {
+            return Err("提问或状态已改变，未发送。".into());
+        }
+        let configured = self.provider.as_ref().ok_or("未连接模型。可复制问题和背景，到网页提问。")?;
+        if live != Some(configured) || disk != Some(configured) {
+            return Err("模型连接已改变，未发送。请重新选择模型或重开提问。".into());
+        }
+        configured.endpoint()?;
+        let input = core::selection_question_payload(raw_question, &self.background, self.source)?;
+        Ok(PreparedSend { owner: expected, provider: configured.clone(), turns: vec![Turn::new("user", &input)] })
+    }
+    pub(crate) fn begin(&mut self, expected: DraftStamp, request: u64) -> Option<ReplyOwner> {
+        if expected != self.stamp() || !self.can_send() { return None; }
+        self.sent = true;
+        self.preview = false;
+        self.answer.clear();
+        self.notice = None;
+        self.phase = ReplyPhase::Receiving { job: request, cancelled: false };
+        self.advance();
+        self.pending()
+    }
+
+    pub(crate) fn chunk(&mut self, owner: ReplyOwner, chunk: &str) -> bool {
+        if self.pending() != Some(owner) || !self.can_cancel() || chunk.contains('\0')
+            || self.answer.len().saturating_add(chunk.len()) > core::MAX_ANSWER
+        {
+            return false;
+        }
+        self.answer.push_str(chunk);
+        true
+    }
+    pub(crate) fn cancel(&mut self, owner: ReplyOwner) -> bool {
+        if self.pending() != Some(owner) || !self.can_cancel() { return false; }
+        self.phase = ReplyPhase::Receiving { job: owner.request, cancelled: true };
+        self.notice = Some("正在取消；已收到的回答会保留。".into());
+        self.advance();
+        true
+    }
+    pub(crate) fn finish(&mut self, owner: ReplyOwner, result: Res<String>) -> bool {
+        if self.pending() != Some(owner) { return false; }
+        let cancelled = !self.can_cancel();
+        let result = if cancelled {
+            Err(if self.answer.trim().is_empty() { "已取消，未收到回答正文。" }
+                else { "已取消，已保留收到的正文。" }.into())
+        } else {
+            result.and_then(|text| {
+                if text.contains('\0') || text.len() > core::MAX_ANSWER {
+                    Err("回答超过可显示范围或包含无效字符，已保留收到的部分。".into())
+                } else { Ok(text) }
+            })
+        };
+        match result {
+            Ok(text) => {
+                self.answer = text;
+                self.notice = Some("完成。此提问不会加入普通对话。".into());
+                self.phase = ReplyPhase::Complete;
+            }
+            Err(error) => {
+                self.notice = Some(error);
+                self.phase = ReplyPhase::Partial;
+            }
+        }
+        self.advance();
+        true
+    }
+    fn advance(&mut self) { self.revision = self.revision.wrapping_add(1); }
+}
+
+fn validate_background(text: &str) -> Res<()> {
+    if text.trim().is_empty() || text.contains('\0') || text.len() > MAX_TEXT_BYTES {
+        return Err("没有可用的文字背景；请使用不超过 64 KiB 的非空文字。".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const QUESTION: &str = "  为什么？\r\n\t🦊  ";
+    const BACKGROUND: &str = "\t原文 🐈\r\n下一行\n  ";
+
+    fn connection() -> Provider {
+        Provider { id: "synthetic".into(), url: "http://127.0.0.1:1/v1/chat/completions".into(),
+            model: "fixture".into(), token_env: None }
+    }
+
+    #[test]
+    fn local_question_exports_exact_text_without_provider_and_refuses_stale_context() {
+        let mut counter = 0;
+        let id = DocumentId::allocate(&mut counter).unwrap();
+        let mut doc = Document::new(id, BACKGROUND.into(), QuestionContext::Selection, None).unwrap();
+        let initial = doc.stamp();
+        let expected = format!("问题：\n{QUESTION}\n\n以下是用户附带的选区，仅供回答问题时参考：\n{BACKGROUND}");
+        assert_eq!(doc.for_clipboard(initial, QUESTION).unwrap(), expected);
+        assert!(doc.for_clipboard(initial, " \n\t").is_err());
+        assert!(doc.prepare_send(initial, QUESTION, None, None).is_err());
+        assert!(doc.change_preview(true));
+        assert!(doc.for_clipboard(initial, QUESTION).is_err());
+        assert!(doc.for_clipboard(doc.stamp(), QUESTION).is_err());
+        assert!(doc.change_preview(false));
+        assert!(doc.replace(doc.stamp(), "\t更新\n  ".into()).unwrap());
+        assert!(doc.for_clipboard(initial, QUESTION).is_err());
+        assert!(doc.for_clipboard(doc.stamp(), QUESTION).unwrap().ends_with("\t更新\n  "));
+    }
+
+    #[test]
+    fn exact_provider_send_cancel_and_retired_reply_are_independent() {
+        let provider = connection();
+        let mut count = 0;
+        let mut doc = Document::new(DocumentId::allocate(&mut count).unwrap(), BACKGROUND.into(),
+            QuestionContext::Clipboard, Some(provider.clone())).unwrap();
+        let mut different = provider.clone();
+        different.model = "changed".into();
+        assert!(doc.prepare_send(doc.stamp(), QUESTION, Some(&provider), Some(&different)).is_err());
+        let ready = doc.prepare_send(doc.stamp(), QUESTION, Some(&provider), Some(&provider)).unwrap();
+        assert_eq!(ready.turns.len(), 1);
+        let reply = doc.begin(ready.owner, 12).unwrap();
+        assert!(doc.chunk(reply, "收到的片段"));
+        assert!(doc.cancel(reply));
+        assert!(!doc.chunk(reply, "迟到片段"));
+        assert!(doc.exportable_answer().is_none());
+        assert!(doc.finish(reply, Ok("不接受取消后的完成".into())));
+        assert_eq!(doc.exportable_answer(), Some("收到的片段"));
+        assert!(!doc.can_copy_context());
+        assert!(doc.can_send());
+
+        let mut other = Document::new(DocumentId::allocate(&mut count).unwrap(), BACKGROUND.into(),
+            QuestionContext::Selection, Some(provider)).unwrap();
+        let current = other.begin(other.stamp(), reply.request).unwrap();
+        assert!(!other.chunk(reply, "旧问题"));
+        assert!(!other.finish(reply, Ok("旧回答".into())));
+        assert!(other.finish(current, Ok("当前回答".into())));
+        assert_eq!(other.exportable_answer(), Some("当前回答"));
+    }
+}

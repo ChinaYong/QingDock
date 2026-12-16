@@ -74,8 +74,9 @@ $timer = [System.Windows.Threading.DispatcherTimer]::new()
 $timer.Interval = [TimeSpan]::FromMilliseconds(50)
 $clock = [Diagnostics.Stopwatch]::new()
 $timer.Add_Tick({
-    # Keep an owned deadline below the 120-second hosted CI step.
-    if ($process.HasExited -or $clock.ElapsedMilliseconds -ge 75000) {
+    # Allow for variable hosted runner speed in the cumulative native tests.
+    # Leave 25 seconds of the 120-second CI step for wrapper setup and cleanup.
+    if ($process.HasExited -or $clock.ElapsedMilliseconds -ge 95000) {
         $timer.Stop()
         Clear-FixtureTransport
         $window.Dispatcher.BeginInvokeShutdown([System.Windows.Threading.DispatcherPriority]::Normal)

@@ -63,6 +63,12 @@ mod settings_ui;
 #[cfg(windows)]
 mod plugin_frame;
 #[cfg(windows)]
+mod quick_output;
+#[cfg(any(windows, test))]
+mod anywhere_question;
+#[cfg(windows)]
+mod anywhere_question_window;
+#[cfg(windows)]
 mod smoke;
 #[cfg(windows)]
 mod slow_clipboard_fixture;

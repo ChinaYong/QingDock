@@ -1,0 +1,640 @@
+//! Native temporary question surface. The App owns the existing job and
+//! clipboard brokers; this window only issues narrowly scoped receipts.
+use crate::{
+    app::{append_native_reply_tail, consent_identity, native_reply_write, reply_output_at_bottom,
+        NativeReplyAppend, REPLY_APPEND_UNITS},
+    anywhere_question::{Document, DraftStamp, ReplyOwner},
+    core::{self, QuestionContext, Res},
+    host_clipboard, keyboard_menu::ImeUiState,
+    native::{self, wide},
+    plugin_frame::{Frame, FrameEvent, Kind},
+};
+use std::{cell::RefCell, ptr::{null, null_mut}};
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+    Graphics::Gdi::{CreateFontW, DeleteObject, DEFAULT_CHARSET, HFONT},
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{
+        Controls::{EM_GETFIRSTVISIBLELINE, EM_GETLIMITTEXT, EM_GETSEL, EM_LIMITTEXT, EM_LINESCROLL,
+            EM_SCROLLCARET, EM_SETSEL},
+        HiDpi::GetDpiForWindow,
+        Input::{
+            Ime::{ImmGetCandidateListCountW, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR},
+            KeyboardAndMouse::{EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, SetFocus,
+                VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT, VK_SPACE},
+        },
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        WindowsAndMessaging::*,
+    },
+};
+
+const EDIT: u16 = 3010;
+const EDIT_CHANGE: u16 = 0x0300;
+const SS_NOPREFIX: u32 = 0x0080;
+const CONTENT_SUBCLASS: usize = 11;
+const EDIT_SUBCLASS: usize = 12;
+const BUTTON_SUBCLASS: usize = 13;
+const OUTPUT_SUBCLASS: usize = 14;
+
+#[repr(u16)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Action {
+    Send = 3020,
+    CopyContext,
+    Preview,
+    Replace,
+    Model,
+    CopyReply,
+    SaveReply,
+    Cancel,
+    Back,
+}
+
+impl Action {
+    const ROWS: [(Self, &'static str); 9] = [
+        (Self::Send, "发送（含背景）"),
+        (Self::CopyContext, "复制问题和背景"),
+        (Self::Preview, "看原文"),
+        (Self::Replace, "贴新背景"),
+        (Self::Model, "模型 ▾"),
+        (Self::CopyReply, "复制回答"),
+        (Self::SaveReply, "保存回答"),
+        (Self::Cancel, "取消生成"),
+        (Self::Back, "返回"),
+    ];
+    fn from_id(id: u16) -> Option<Self> {
+        Self::ROWS.iter().find_map(|&(action, _)| (action as u16 == id).then_some(action))
+    }
+    fn index(self) -> usize { self as usize - Self::Send as usize }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Receipt {
+    pub(crate) action: Action,
+    pub(crate) draft: DraftStamp,
+    editor_revision: u64,
+    focus: HWND,
+    hwnd: HWND,
+    pub(crate) clipboard_sequence: Option<u32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Press { Pointer, Space }
+
+struct UiSlot {
+    hwnd: HWND,
+    edit: HWND,
+    wake: HWND,
+    doc: Option<DraftStamp>,
+    revision: u64,
+    ime: ImeUiState,
+    output_revision: u64,
+    press: Option<(Press, Receipt)>,
+    release: Option<Receipt>,
+    queued: Option<Receipt>,
+}
+
+thread_local! { static UI: RefCell<Vec<UiSlot>> = const { RefCell::new(Vec::new()) }; }
+
+fn with_slot<T>(owner: HWND, f: impl FnOnce(&mut UiSlot) -> T) -> Option<T> {
+    UI.with(|slots| slots.borrow_mut().iter_mut().find(|s| s.hwnd == owner).map(f))
+}
+
+fn ime_active(owner: HWND) -> bool {
+    let Some((tracked, edit)) = with_slot(owner, |s| (s.ime, s.edit)) else { return true; };
+    unsafe {
+        let context = ImmGetContext(edit);
+        if context.is_null() { return tracked.is_active(); }
+        let composition = ImmGetCompositionStringW(context, GCS_COMPSTR, null_mut(), 0) > 0;
+        let mut count = 0;
+        let candidates = ImmGetCandidateListCountW(context, &mut count) > 0 || count > 0;
+        ImmReleaseContext(edit, context);
+        tracked.is_active() || composition || candidates
+    }
+}
+
+fn capture(owner: HWND, focus: HWND, action: Action) -> Option<Receipt> {
+    if !crate::plugin_frame::identity(owner).is_some_and(|window| window.accepts_ui())
+        || ime_active(owner)
+        || unsafe { IsWindowVisible(focus) == 0 || IsWindowEnabled(focus) == 0 }
+    { return None; }
+    let (draft, editor_revision) = with_slot(owner, |s| s.doc.map(|doc| (doc, s.revision)))??;
+    let clipboard_sequence = matches!(action, Action::CopyContext | Action::CopyReply | Action::Replace)
+        .then(host_clipboard::launcher_clipboard_sequence);
+    Some(Receipt { action, draft, editor_revision, focus, hwnd: owner, clipboard_sequence })
+}
+
+fn queue(stamp: Receipt) {
+    if let Some(wake) = with_slot(stamp.hwnd, |s| {
+        if s.doc != Some(stamp.draft) || s.revision != stamp.editor_revision { return None; }
+        // Do not overwrite a prior pending command. Each consumed action
+        // needs its own fresh native press or a nonrepeated key down.
+        if s.queued.is_some() { return None; }
+        s.queued = Some(stamp);
+        Some(s.wake)
+    }).flatten() {
+        unsafe { PostMessageW(wake, WM_NULL, 0, 0); }
+    }
+}
+
+unsafe extern "system" fn frame_controls(
+    hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, id: usize, _: usize,
+) -> LRESULT {
+    if msg == WM_COMMAND && w >> 16 == usize::from(EDIT_CHANGE)
+        && w as u16 == EDIT && l as HWND == GetDlgItem(hwnd, i32::from(EDIT))
+    {
+        with_slot(hwnd, |s| s.revision = s.revision.wrapping_add(1));
+        return 0;
+    }
+    if msg == WM_COMMAND && w >> 16 == 0 && Action::from_id(w as u16).is_some() {
+        let control = l as HWND;
+        if !control.is_null() && GetDlgItem(hwnd, i32::from(w as u16)) == control && GetFocus() == control {
+            let release = with_slot(hwnd, |s| s.release).flatten();
+            if let Some(receipt) = release.filter(|r| r.focus == control && r.action as u16 == w as u16) {
+                queue(receipt);
+            }
+        }
+        return 0;
+    }
+    if msg == WM_NCDESTROY { RemoveWindowSubclass(hwnd, Some(frame_controls), id); }
+    DefSubclassProc(hwnd, msg, w, l)
+}
+
+unsafe extern "system" fn edit_events(
+    hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, id: usize, owner: usize,
+) -> LRESULT {
+    let owner = owner as HWND;
+    // A multiline Edit may not send EN_CHANGE for WM_SETTEXT.
+    match msg {
+        WM_SETTEXT => { with_slot(owner, |s| s.revision = s.revision.wrapping_add(1)); }
+        WM_IME_STARTCOMPOSITION => { with_slot(owner, |s| {
+            s.ime.on_start_composition();
+            s.revision = s.revision.wrapping_add(1);
+        }); }
+        WM_IME_ENDCOMPOSITION => { with_slot(owner, |s| s.ime.on_end_composition()); }
+        WM_IME_NOTIFY if w == 0x0005 => { with_slot(owner, |s| s.ime.on_open_candidate(l as u32)); }
+        WM_IME_NOTIFY if w == 0x0004 => { with_slot(owner, |s| s.ime.on_close_candidate(l as u32)); }
+        WM_KILLFOCUS | WM_IME_SETCONTEXT if msg == WM_KILLFOCUS || w == 0 => {
+            with_slot(owner, |s| s.ime.reset());
+        }
+        WM_NCDESTROY => { RemoveWindowSubclass(hwnd, Some(edit_events), id); }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, msg, w, l)
+}
+
+unsafe fn plain() -> bool {
+    [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN].into_iter().all(|k| GetKeyState(i32::from(k)) >= 0)
+}
+
+unsafe extern "system" fn button_events(
+    hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, id: usize, owner: usize,
+) -> LRESULT {
+    let owner = owner as HWND;
+    let Some(action) = Action::from_id(GetDlgCtrlID(hwnd) as u16) else {
+        return DefSubclassProc(hwnd, msg, w, l);
+    };
+    let already = with_slot(owner, |s| s.release.is_some()).unwrap_or(false);
+    let keep = |kind| {
+        let at = capture(owner, hwnd, action);
+        with_slot(owner, |s| s.press = at.map(|r| (kind, r)));
+    };
+    let take = |kind| with_slot(owner, |s| s.press.take()).flatten()
+        .filter(|(source, stamp)| *source == kind && stamp.focus == hwnd).map(|(_, stamp)| stamp);
+    let release = match msg {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if !already => { keep(Press::Pointer); None }
+        WM_LBUTTONUP if !already => take(Press::Pointer),
+        WM_KEYDOWN if w == usize::from(VK_SPACE) && !already => {
+            if l & (1 << 30) != 0 { return 0; }
+            if plain() { keep(Press::Space); }
+            None
+        }
+        WM_KEYUP if w == usize::from(VK_SPACE) && !already => {
+            let press = take(Press::Space);
+            if plain() { press } else { None }
+        }
+        WM_KILLFOCUS | WM_CAPTURECHANGED | WM_CANCELMODE => {
+            with_slot(owner, |s| {
+                if s.press.is_some_and(|(_, r)| r.focus == hwnd) { s.press = None; }
+            });
+            None
+        }
+        WM_NCDESTROY => { RemoveWindowSubclass(hwnd, Some(button_events), id); None }
+        _ => None,
+    };
+    if let Some(receipt) = release {
+        with_slot(owner, |s| s.release = Some(receipt));
+        let result = DefSubclassProc(hwnd, msg, w, l);
+        with_slot(owner, |s| s.release = None);
+        result
+    } else {
+        DefSubclassProc(hwnd, msg, w, l)
+    }
+}
+
+unsafe extern "system" fn observe_output(
+    hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, id: usize, owner: usize,
+) -> LRESULT {
+    if native_reply_write(msg) {
+        with_slot(owner as HWND, |s| s.output_revision = s.output_revision.wrapping_add(1));
+    }
+    if msg == WM_NCDESTROY { RemoveWindowSubclass(hwnd, Some(observe_output), id); }
+    DefSubclassProc(hwnd, msg, w, l)
+}
+
+struct OutputProjection {
+    owner: ReplyOwner,
+    shown_bytes: usize,
+    units: usize,
+    revision: u64,
+}
+
+struct PreviewRestore {
+    output_range: (u32, u32),
+    first_line: isize,
+}
+
+pub(crate) struct QuestionWindow {
+    frame: Frame,
+    title: HWND,
+    hint: HWND,
+    question_label: HWND,
+    edit: HWND,
+    output: HWND,
+    status: HWND,
+    buttons: [HWND; 9],
+    font: HFONT,
+    dpi: u32,
+    document: Option<Document>,
+    output_before_preview: Option<PreviewRestore>,
+    output_projection: Option<OutputProjection>,
+    append_refused: Option<ReplyOwner>,
+    appended_last_frame: bool,
+}
+
+impl QuestionWindow {
+    pub(crate) fn create(wake: HWND, icon: HICON) -> Res<Self> {
+        let frame = Frame::create(Kind::Anywhere, wake, icon)?;
+        let h = frame.hwnd();
+        let (title, hint, question_label, edit, output, status, buttons) = unsafe {
+            let static_text = |text| control(h, "Static", text, 0, SS_NOPREFIX, 0);
+            (
+                static_text("临时提问"),
+                static_text(""),
+                static_text("问题（Ctrl+Enter 发送）"),
+                control(h, "Edit", "", EDIT, WS_TABSTOP | WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
+                    WS_EX_CLIENTEDGE),
+                control(h, "Edit", "", 0, WS_TABSTOP | WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY) as u32,
+                    WS_EX_CLIENTEDGE),
+                static_text(""),
+                Action::ROWS.map(|(action, text)| control(h, "Button", text, action as u16, WS_TABSTOP, 0)),
+            )
+        };
+        if [title, hint, question_label, edit, output, status].into_iter().chain(buttons).any(|w| w.is_null()) {
+            return Err("无法创建 AI Anywhere 提问控件。".into());
+        }
+        UI.with(|slots| slots.borrow_mut().push(UiSlot { hwnd: h, wake, edit, doc: None,
+            revision: 0, ime: ImeUiState::default(), output_revision: 0, press: None, release: None, queued: None }));
+        let mut s = Self { frame, title, hint, question_label, edit, output, status, buttons,
+            font: null_mut(), dpi: 0, document: None, output_before_preview: None,
+            output_projection: None, append_refused: None, appended_last_frame: false };
+        let subclasses = unsafe { SetWindowSubclass(h, Some(frame_controls), CONTENT_SUBCLASS, 0) != 0
+            && SetWindowSubclass(edit, Some(edit_events), EDIT_SUBCLASS, h as usize) != 0
+            && SetWindowSubclass(output, Some(observe_output), OUTPUT_SUBCLASS, h as usize) != 0
+            && buttons.into_iter().all(|b| SetWindowSubclass(b, Some(button_events), BUTTON_SUBCLASS, h as usize) != 0) };
+        if !subclasses { return Err("无法保护 AI Anywhere 控件。".into()); }
+        send(edit, EM_LIMITTEXT, core::MAX_TEXT, 0);
+        send(output, EM_LIMITTEXT, REPLY_APPEND_UNITS, 0);
+        s.layout();
+        Ok(s)
+    }
+
+    pub(crate) fn owns(&self, h: HWND) -> bool { self.frame.owns(h) }
+    pub(crate) fn hwnd(&self) -> HWND { self.frame.hwnd() }
+    pub(crate) fn document(&self) -> Option<&Document> { self.document.as_ref() }
+    pub(crate) fn document_mut(&mut self) -> Option<&mut Document> { self.document.as_mut() }
+    pub(crate) fn take_frame_event(&self) -> Option<FrameEvent> { self.frame.take_event() }
+    pub(crate) fn reveal(&self) { self.frame.reveal(); }
+    pub(crate) fn foreground(&self) -> bool { self.frame.is_foreground() }
+    pub(crate) fn alive_document(&self) -> bool { self.document.is_some() && !self.frame.has_close_pending() }
+    pub(crate) fn abandon_unopened(&self) { if self.document.is_none() { self.frame.hide(); } }
+    pub(crate) fn action_control(&self, action: Action) -> HWND { self.buttons[action.index()] }
+    pub(crate) fn editor(&self) -> HWND { self.edit }
+    pub(crate) fn output(&self) -> HWND { self.output }
+    pub(crate) fn appended_last_frame(&self) -> bool { self.appended_last_frame }
+    pub(crate) fn focus_editor_on_recall(&self) {
+        if self.document().is_some_and(|doc| !doc.preview_open() && doc.pending().is_none()) {
+            self.focus_edit_preserving_range();
+        }
+    }
+
+    fn focus_edit_preserving_range(&self) {
+        let can_focus = || self.foreground() && self.frame.owns(self.edit)
+            && unsafe { IsWindowVisible(self.edit) != 0 && IsWindowEnabled(self.edit) != 0 }
+            && !ime_active(self.hwnd());
+        if !can_focus() || unsafe { GetFocus() == self.edit } { return; }
+        let range = selection(self.edit);
+        unsafe { SetFocus(self.edit); }
+        // Native focus can select all. Reapply the current UTF-16 range only
+        // on this exact foreground editor, not a sibling or the host.
+        if can_focus() && unsafe { GetFocus() == self.edit } {
+            send(self.edit, EM_SETSEL, range.0 as usize, range.1 as isize);
+        }
+    }
+    pub(crate) fn show_document(&mut self, doc: Document) -> Res<()> {
+        if !self.foreground() || self.document.is_some() {
+            return Err("AI Anywhere 已有临时提问，或未获得前台。未导入新背景。".into());
+        }
+        self.document = Some(doc);
+        self.output_before_preview = None;
+        self.output_projection = None;
+        self.append_refused = None;
+        set(self.edit, "");
+        set(self.output, "");
+        self.changed();
+        self.status("填写问题再选择操作；「复制问题和背景」会替换系统剪贴板，不会发送。");
+        unsafe { SetFocus(self.edit); }
+        Ok(())
+    }
+    pub(crate) fn close(&mut self) -> Option<ReplyOwner> {
+        let job = self.document.take().and_then(|d| d.pending());
+        self.output_before_preview = None;
+        self.output_projection = None;
+        self.append_refused = None;
+        self.changed();
+        if self.frame.owns(self.edit) {
+            set(self.edit, "");
+            set(self.output, "");
+        }
+        self.frame.hide();
+        job
+    }
+    pub(crate) fn status(&self, value: &str) { set(self.status, value); }
+
+    pub(crate) fn changed(&self) {
+        let stamp = self.document.as_ref().map(Document::stamp);
+        with_slot(self.hwnd(), |s| {
+            if s.doc != stamp {
+                s.doc = stamp;
+                s.press = None;
+                s.queued = None;
+            }
+        });
+        let Some(doc) = &self.document else { return; };
+        let source = match doc.source() {
+            QuestionContext::Selection => "选区",
+            QuestionContext::Clipboard => "剪贴板背景",
+        };
+        let title = doc.provider().map_or_else(|| "临时提问".to_owned(), |p|
+            format!("临时提问　·　{}", consent_identity(&p.id, 28)));
+        set(self.title, &title);
+        let target = doc.provider().and_then(|p| {
+            let endpoint = p.endpoint().ok()?;
+            let host = endpoint.host_str()?;
+            let port = endpoint.port().map_or_else(String::new, |number| format!(":{number}"));
+            Some(format!("{} @ {}", consent_identity(&p.model, 28),
+                consent_identity(&format!("{host}{port}"), 38)))
+        }).unwrap_or_else(|| "本地模式 · 可以复制到网页".into());
+        set(self.hint, &format!("{source} · {} 个字符　｜　{target}", doc.context().chars().count()));
+        set(self.buttons[Action::Send.index()], if doc.provider().is_some() {
+            if doc.source() == QuestionContext::Selection { "发送（含选区）" } else { "发送（含背景）" }
+        } else { "未连接模型" });
+        set(self.buttons[Action::Preview.index()], if doc.preview_open() { "收起原文" } else { "看原文" });
+        set(self.buttons[Action::CopyReply.index()], if doc.terminal_is_partial() { "复制已收到的部分" } else { "复制回答" });
+        set(self.buttons[Action::SaveReply.index()], if doc.terminal_is_partial() { "保存已收到的部分" } else { "保存回答" });
+        for (action, enabled) in [
+            (Action::Send, doc.can_send()), (Action::CopyContext, doc.can_copy_context()),
+            (Action::Preview, doc.pending().is_none()), (Action::Replace, doc.can_replace()),
+            (Action::Model, doc.can_send()), (Action::CopyReply, doc.exportable_answer().is_some()),
+            (Action::SaveReply, doc.exportable_answer().is_some()), (Action::Cancel, doc.can_cancel()),
+            (Action::Back, true),
+        ] {
+            unsafe { EnableWindow(self.buttons[action.index()], i32::from(enabled)); }
+        }
+    }
+
+    pub(crate) fn preview(&mut self) -> bool {
+        let Some(doc) = self.document.as_mut() else { return false; };
+        let open = !doc.preview_open();
+        if !doc.change_preview(open) { return false; }
+        self.output_projection = None;
+        if open {
+            self.output_before_preview = Some(PreviewRestore {
+                output_range: selection(self.output),
+                first_line: send(self.output, EM_GETFIRSTVISIBLELINE, 0, 0),
+            });
+        }
+        self.render_output();
+        if open {
+            send(self.output, EM_SETSEL, 0, 0);
+            send(self.output, EM_SCROLLCARET, 0, 0);
+        } else if let Some(saved) = self.output_before_preview.take() {
+            send(self.output, EM_SETSEL, saved.output_range.0 as usize, saved.output_range.1 as isize);
+            let actual = send(self.output, EM_GETFIRSTVISIBLELINE, 0, 0);
+            if actual >= 0 && saved.first_line >= 0 { send(self.output, EM_LINESCROLL, 0, saved.first_line - actual); }
+            self.focus_edit_preserving_range();
+        }
+        self.changed();
+        true
+    }
+
+    pub(crate) fn render_output(&mut self) { self.refresh_output(false); }
+    pub(crate) fn render_new_output(&mut self) { self.refresh_output(true); }
+
+    fn refresh_output(&mut self, follow_new_request: bool) {
+        self.appended_last_frame = false;
+        let saved = self.output_projection.take();
+        let Some(doc) = &self.document else { return; };
+        let value = doc.display();
+        let range = selection(self.output);
+        let first = send(self.output, EM_GETFIRSTVISIBLELINE, 0, 0);
+        let follows = !doc.preview_open()
+            && (follow_new_request || (range.0 == range.1 && reply_output_at_bottom(self.output)));
+        let hwnd = self.hwnd();
+        let revision = || with_slot(hwnd, |s| s.output_revision).unwrap_or_default();
+        let old = revision();
+        let owner = doc.pending().filter(|&job| {
+            doc.can_cancel() && self.append_refused != Some(job) && self.frame.is_foreground()
+                && unsafe { IsWindowVisible(self.output) != 0 && GetWindowLongW(self.output, GWL_STYLE) as u32
+                    & ES_READONLY as u32 != 0 }
+                && send(self.output, EM_GETLIMITTEXT, 0, 0) == REPLY_APPEND_UNITS as isize
+        });
+
+        if let Some(saved) = saved.filter(|s| {
+            !follow_new_request && follows && owner == Some(s.owner)
+                && range == (s.units as u32, s.units as u32) && s.revision == old
+                && unsafe { GetWindowTextLengthW(self.output) } == s.units as i32
+        }) {
+            match append_native_reply_tail(self.output, value, saved.shown_bytes, saved.units, old, revision) {
+                NativeReplyAppend::Appended { units, revision } => {
+                    self.output_projection = Some(OutputProjection {
+                        owner: saved.owner, shown_bytes: value.len(), units, revision,
+                    });
+                    self.appended_last_frame = true;
+                    return;
+                }
+                NativeReplyAppend::Refused => self.append_refused = Some(saved.owner),
+                NativeReplyAppend::Unavailable => {}
+            }
+        }
+
+        let encoded = wide(&display_lines(value));
+        let units = encoded.len() - 1;
+        let previous = revision();
+        let wrote = unsafe { SetWindowTextW(self.output, encoded.as_ptr()) } != 0;
+        if follows {
+            let end = unsafe { GetWindowTextLengthW(self.output) }.max(0) as usize;
+            send(self.output, EM_SETSEL, end, end as isize);
+            send(self.output, EM_SCROLLCARET, 0, 0);
+            let current = revision();
+            if let Some(owner) = owner.filter(|&id| self.append_refused != Some(id) && wrote
+                && units <= REPLY_APPEND_UNITS && end == units && current == previous.wrapping_add(1)
+                && !encoded[..units].contains(&0))
+            {
+                self.output_projection = Some(OutputProjection { owner, shown_bytes: value.len(), units, revision: current });
+            }
+        } else {
+            send(self.output, EM_SETSEL, range.0 as usize, range.1 as isize);
+            let now = send(self.output, EM_GETFIRSTVISIBLELINE, 0, 0);
+            if now >= 0 && first >= 0 { send(self.output, EM_LINESCROLL, 0, first - now); }
+        }
+    }
+
+    pub(crate) fn preprocess(&self, event: &MSG) -> bool {
+        if !self.owns(event.hwnd) || !self.foreground() { return false; }
+        if event.message == WM_KEYDOWN && event.hwnd == unsafe { GetFocus() } && !ime_active(self.hwnd()) {
+            let repeated = event.lParam & (1 << 30) != 0;
+            let key = event.wParam as u16;
+            if key == VK_ESCAPE && unsafe { plain() } {
+                if !repeated {
+                    if let Some(receipt) = capture(self.hwnd(), event.hwnd, Action::Back) { queue(receipt); }
+                }
+                return true;
+            }
+            if key == VK_RETURN {
+                if event.hwnd == self.edit {
+                    let ctrl_only = unsafe { GetKeyState(i32::from(VK_CONTROL)) < 0 &&
+                        [VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN].into_iter().all(|k| GetKeyState(i32::from(k)) >= 0) };
+                    if ctrl_only {
+                        if !repeated {
+                            if let Some(receipt) = capture(self.hwnd(), self.edit, Action::Send) { queue(receipt); }
+                        }
+                        return true;
+                    }
+                    return false; // plain Enter stays a native multiline newline
+                }
+                if let Some(i) = self.buttons.iter().position(|&button| button == event.hwnd).filter(|_| unsafe { plain() }) {
+                    if !repeated {
+                        if let Some(receipt) = capture(self.hwnd(), event.hwnd, Action::ROWS[i].0) { queue(receipt); }
+                    }
+                    return true;
+                }
+                if event.hwnd == self.output { return true; }
+            }
+        }
+        // Keep normal native edit and IME behavior; only Tab needs the
+        // dialog manager (native Button Space stays in its subclass).
+        event.message == WM_KEYDOWN && event.wParam == usize::from(
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_TAB)
+            && !ime_active(self.hwnd()) && unsafe { IsDialogMessageW(self.hwnd(), event) != 0 }
+    }
+    pub(crate) fn take_action(&self) -> Option<Receipt> {
+        with_slot(self.hwnd(), |s| s.queued.take()).flatten().filter(|r| self.current(*r))
+    }
+    pub(crate) fn current(&self, receipt: Receipt) -> bool {
+        receipt.hwnd == self.hwnd() && self.document().is_some_and(|d| d.stamp() == receipt.draft)
+            && self.frame.is_foreground() && !ime_active(self.hwnd())
+            && with_slot(self.hwnd(), |s| s.revision == receipt.editor_revision).unwrap_or(false)
+            && self.frame.owns(receipt.focus)
+            && unsafe { GetFocus() == receipt.focus && IsWindowVisible(receipt.focus) != 0
+                && IsWindowEnabled(receipt.focus) != 0 }
+    }
+    pub(crate) fn raw_question(&self) -> Res<String> {
+        let n = unsafe { GetWindowTextLengthW(self.edit) };
+        if n < 0 || n as usize > core::MAX_TEXT { return Err("问题过长。".into()); }
+        let mut text = vec![0; n as usize + 1];
+        let read = unsafe { GetWindowTextW(self.edit, text.as_mut_ptr(), n + 1) };
+        if read != n { return Err("问题已改变。".into()); }
+        String::from_utf16(&text[..read as usize]).map_err(|_| "问题包含无效字符。".into())
+    }
+    pub(crate) fn copy_context(&self, receipt: Receipt, allow_source: impl FnOnce(QuestionContext) -> Res<()>,
+                               no_other_clipboard_work: impl Fn() -> bool) -> Res<()> {
+        if receipt.action != Action::CopyContext || !self.current(receipt) || !no_other_clipboard_work() { return Ok(()); }
+        let Some(doc) = self.document() else { return Ok(()); };
+        let question = self.raw_question()?;
+        let text = doc.for_clipboard(receipt.draft, &question)?;
+        allow_source(doc.source())?;
+        let sequence = receipt.clipboard_sequence.ok_or("剪贴板状态已改变，未复制。")?;
+        native::copy_if_unchanged(self.hwnd(), &text, sequence, || {
+            self.current(receipt) && no_other_clipboard_work() && self.raw_question().as_ref() == Ok(&question)
+        })?;
+        self.status("已复制问题和背景。可手动粘贴到网页，未发送。");
+        Ok(())
+    }
+    pub(crate) fn layout(&mut self) {
+        let h = self.hwnd();
+        let mut bounds = RECT::default();
+        if unsafe { GetClientRect(h, &mut bounds) } == 0 { return; }
+        let dpi = unsafe { GetDpiForWindow(h) }.max(96);
+        let px = |n: i32| n * dpi as i32 / 96;
+        if dpi != self.dpi {
+            let font = unsafe { CreateFontW(-px(15), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32,
+                0, 0, 5, 0, wide("Microsoft YaHei UI").as_ptr()) };
+            if !font.is_null() {
+                for window in [self.title, self.hint, self.question_label, self.edit, self.output, self.status]
+                    .into_iter().chain(self.buttons)
+                {
+                    send(window, WM_SETFONT, font as usize, 1);
+                }
+                if !self.font.is_null() { unsafe { DeleteObject(self.font); } }
+                self.font = font;
+                self.dpi = dpi;
+            }
+        }
+        let gutter = px(20);
+        let width = (bounds.right - 2 * gutter).max(1);
+        let bottom = bounds.bottom.max(px(282));
+        let move_to = |c, x, y, w, height| unsafe { MoveWindow(c, x, y, w, height, 1); };
+        move_to(self.title, gutter, px(16), width, px(24));
+        move_to(self.hint, gutter, px(48), width, px(24));
+        move_to(self.question_label, gutter, px(76), width, px(22));
+        move_to(self.edit, gutter, px(102), width, px(72));
+        move_to(self.output, gutter, px(186), width, (bottom - px(298)).max(px(24)));
+        let step = (width / 5).max(1);
+        for (index, child) in self.buttons.into_iter().enumerate() {
+            let y = bottom - if index < 5 { px(107) } else { px(70) };
+            move_to(child, gutter + step * (index % 5) as i32, y, (step - px(6)).max(1), px(30));
+        }
+        move_to(self.status, gutter, bottom - px(30), width, px(24));
+    }
+}
+impl Drop for QuestionWindow {
+    fn drop(&mut self) {
+        UI.with(|slots| slots.borrow_mut().retain(|s| s.hwnd != self.hwnd()));
+        if !self.font.is_null() {
+            if self.frame.is_visible() || self.frame.owns(self.edit) {
+                for window in [self.title, self.hint, self.question_label, self.edit, self.output, self.status]
+                    .into_iter().chain(self.buttons)
+                {
+                    send(window, WM_SETFONT, 0, 0);
+                }
+            }
+            unsafe { DeleteObject(self.font); }
+        }
+    }
+}
+
+unsafe fn control(owner: HWND, class: &str, text: &str, id: u16, style: u32, ex: u32) -> HWND {
+    CreateWindowExW(ex, wide(class).as_ptr(), wide(text).as_ptr(), WS_CHILD | WS_VISIBLE | style,
+        0, 0, 0, 0, owner, id as usize as HMENU, GetModuleHandleW(null()), null())
+}
+fn send(h: HWND, op: u32, w: WPARAM, l: LPARAM) -> LRESULT { unsafe { SendMessageW(h, op, w, l) } }
+fn set(h: HWND, text: &str) { unsafe { SetWindowTextW(h, wide(text).as_ptr()); } }
+fn selection(h: HWND) -> (u32, u32) {
+    let mut first = 0;
+    let mut last = 0;
+    send(h, EM_GETSEL, (&mut first as *mut u32) as usize, (&mut last as *mut u32) as isize);
+    (first, last)
+}
+// Only presentation uses Windows line endings. Outbound content never does.
+fn display_lines(s: &str) -> String { s.replace("\r\n", "\n").replace('\n', "\r\n") }
