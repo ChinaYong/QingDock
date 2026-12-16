@@ -280,9 +280,45 @@ impl Drop for Chrome {
         }
     }
 }
+struct DetachedEditorFocus {
+    child: HWND,
+    parking: bool,
+}
+
 thread_local! {
     static EVENTS: RefCell<BTreeMap<usize, VecDeque<Event>>> = const { RefCell::new(BTreeMap::new()) };
     static CHROME: RefCell<BTreeMap<usize, Chrome>> = const { RefCell::new(BTreeMap::new()) };
+    static DETACHED_EDITOR_FOCUS: RefCell<BTreeMap<usize, DetachedEditorFocus>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+const DETACHED_EDITOR_FOCUS_SUBCLASS: usize = 1;
+
+unsafe extern "system" fn detached_editor_focus_proc(
+    child: HWND, message: u32, w: WPARAM, l: LPARAM, id: usize, editor: usize,
+) -> LRESULT {
+    if message == WM_NCDESTROY {
+        RemoveWindowSubclass(child, Some(detached_editor_focus_proc), id);
+        DETACHED_EDITOR_FOCUS.with(|states| {
+            if let Some(state) = states.borrow_mut().get_mut(&editor).filter(|state| state.child == child) {
+                state.child = null_mut();
+            }
+        });
+    }
+    let result = DefSubclassProc(child, message, w, l);
+    if message == WM_SETFOCUS && GetFocus() == child && GetParent(child) == editor as HWND
+        && IsWindowVisible(child) != 0 && IsWindowEnabled(child) != 0
+        && crate::plugin_frame::identity(GetAncestor(child, GA_ROOT))
+            .is_some_and(crate::plugin_frame::Identity::accepts_ui)
+    {
+        // WM_SETFOCUS is synchronous even when clicking a child, tabbing, or
+        // external activation later removes native focus before the app pump.
+        DETACHED_EDITOR_FOCUS.with(|states| {
+            if let Some(state) = states.borrow_mut().get_mut(&editor).filter(|state| !state.parking) {
+                state.child = child;
+            }
+        });
+    }
+    result
 }
 fn chrome_palette(h: HWND) -> Option<Palette> {
     CHROME.with(|state| {
@@ -527,7 +563,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
 }
 fn win(h: HWND, tag: &str, title: &str, style: u32, ex: u32, id: u16) -> HWND {
     unsafe {
-        CreateWindowExW(
+        let child = CreateWindowExW(
             ex,
             wide(tag).as_ptr(),
             wide(title).as_ptr(),
@@ -540,7 +576,17 @@ fn win(h: HWND, tag: &str, title: &str, style: u32, ex: u32, id: u16) -> HWND {
             id as usize as HMENU,
             GetModuleHandleW(null()),
             null_mut(),
-        )
+        );
+        if !child.is_null() && style & WS_TABSTOP != 0
+            && DETACHED_EDITOR_FOCUS.with(|states| states.borrow().contains_key(&(h as usize)))
+            && SetWindowSubclass(child, Some(detached_editor_focus_proc), DETACHED_EDITOR_FOCUS_SUBCLASS, h as usize) == 0
+        {
+            // A required child without its focus receipt is an incomplete
+            // detached editor. Let the existing initialization check roll back.
+            DestroyWindow(child);
+            return null_mut();
+        }
+        child
     }
 }
 fn msg(h: HWND, m: u32, w: usize, l: isize) -> isize {
@@ -691,6 +737,7 @@ struct Editor {
 impl Drop for Editor {
     fn drop(&mut self) {
         unsafe {
+            DETACHED_EDITOR_FOCUS.with(|states| states.borrow_mut().remove(&(self.h as usize)));
             // Keep paint brushes alive until Win32 destroys all child HWNDs.
             DestroyWindow(self.h);
             CHROME.with(|c| c.borrow_mut().remove(&(self.h as usize)));
@@ -739,6 +786,11 @@ impl Editor {
         );
         if h.is_null() {
             return Err("无法打开设置。".into());
+        }
+        let detached = crate::plugin_frame::identity(parent);
+        if detached.is_some() && area == SettingsArea::Shortcuts {
+            DETACHED_EDITOR_FOCUS.with(|states| states.borrow_mut().insert(h as usize,
+                DetachedEditorFocus { child: null_mut(), parking: true }));
         }
         let cat = win(
             h,
@@ -885,6 +937,7 @@ impl Editor {
                 && [template_shortcut, shortcut_find_label, shortcut_find_edit, shortcut_find_next]
                     .iter().any(|field| field.is_null()))
         {
+            DETACHED_EDITOR_FOCUS.with(|states| states.borrow_mut().remove(&(h as usize)));
             DestroyWindow(h);
             return Err("无法初始化全部设置控件。".into());
         }
@@ -893,7 +946,7 @@ impl Editor {
         });
         let mut editor = Self {
             h,
-            detached: crate::plugin_frame::identity(parent),
+            detached,
             font: null_mut(),
             title_font: null_mut(),
             font_height: 0,
@@ -2973,19 +3026,51 @@ impl Panel {
         if current != row as isize { msg(self.editor.list, LB_SETCURSEL, row, 0); }
     }
 
-    pub(crate) fn remember_detached_focus(&self, focus: HWND) {
-        if self.editor.detached.is_some() && focus != self.hwnd() && self.owns(focus) {
-            self.last_focus.set(focus);
-        }
+    fn detached_focus_bookmark(&self) -> HWND {
+        DETACHED_EDITOR_FOCUS.with(|states| states.borrow().get(&(self.hwnd() as usize))
+            .map_or(null_mut(), |state| state.child))
     }
 
-    pub(crate) fn restore_detached_focus(&self) {
+    pub(crate) fn hold_detached_focus(&self) {
+        DETACHED_EDITOR_FOCUS.with(|states| {
+            if let Some(state) = states.borrow_mut().get_mut(&(self.hwnd() as usize)) {
+                state.parking = true;
+            }
+        });
+    }
+
+    pub(crate) fn restore_detached_focus(&self) -> bool {
+        let mut restored = null_mut();
         if self.editor.detached.is_some_and(crate::plugin_frame::Identity::accepts_ui) {
-            let field = self.remembered_focus();
-            if unsafe { IsWindowVisible(field) != 0 && IsWindowEnabled(field) != 0 && GetFocus() != field } {
-                unsafe { SetFocus(field); }
+            let saved = self.detached_focus_bookmark();
+            let field = if self.owns(saved) && unsafe { IsWindowVisible(saved) != 0 && IsWindowEnabled(saved) != 0 } {
+                saved
+            } else {
+                self.remembered_focus()
+            };
+            if unsafe { IsWindowVisible(field) != 0 && IsWindowEnabled(field) != 0 } {
+                if unsafe { GetFocus() } != field { unsafe { SetFocus(field); } }
+                if unsafe { GetFocus() } == field { restored = field; }
             }
         }
+        DETACHED_EDITOR_FOCUS.with(|states| {
+            if let Some(state) = states.borrow_mut().get_mut(&(self.hwnd() as usize)) {
+                state.parking = false;
+                if !restored.is_null() { state.child = restored; }
+            }
+        });
+        !restored.is_null()
+    }
+
+    pub(crate) fn detached_focus_fixture(&self, field: HWND) -> (bool, &'static str) {
+        let focus = unsafe { GetFocus() };
+        let role = if focus == field { "field" }
+            else if focus == self.editor.category() { "category" }
+            else if focus == self.editor.list { "list" }
+            else if self.owns(focus) { "editor_other" }
+            else if self.editor.detached.is_some_and(|frame| frame.hwnd == focus) { "frame" }
+            else { "outside" };
+        (self.detached_focus_bookmark() == field, role)
     }
 
     pub(crate) fn pristine_when_parked(&self) -> bool {

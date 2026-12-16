@@ -1314,20 +1314,9 @@ struct QuickSettingsWindow {
 }
 
 impl QuickSettingsWindow {
-    fn remember_focus(&self) {
-        let parked = self.frame.take_parked_focus();
-        if let Some(editor) = &self.editor {
-            editor.remember_detached_focus(parked);
-            // Prefer the actual live child if the frame is still active.
-            if self.frame.is_foreground() {
-                editor.remember_detached_focus(unsafe { GetFocus() });
-            }
-        }
-    }
-
     fn park(&mut self, settings: &Settings) {
-        self.remember_focus();
         if let Some(editor) = &mut self.editor {
+            editor.hold_detached_focus();
             editor.park(settings);
         }
         self.frame.hide();
@@ -5093,7 +5082,6 @@ impl App {
         }
         self.ensure_config_revision()?;
         let window = self.quick_settings.as_mut().ok_or_else(changed)?;
-        let _ = window.frame.take_parked_focus();
         window.editor = Some(editor); // Only a proved pristine editor can be replaced.
         window.baseline = self.settings.shortcuts.clone();
         self.reveal_quick_settings();
@@ -5944,7 +5932,6 @@ impl App {
             .is_some_and(|editor| editor.shortcut_draft_unchanged(&window.baseline));
         if window.editor.is_none() || replace_pristine {
             let config_dir = self.config.parent().unwrap_or(&self.exe);
-            let _ = window.frame.take_parked_focus();
             window.editor = Some(settings_ui::Panel::open_area_hidden(
                 h, &self.settings, config_dir, &self.exe, SettingsArea::Shortcuts)?);
             window.baseline = self.settings.shortcuts.clone();
@@ -5955,20 +5942,21 @@ impl App {
         Ok(())
     }
 
-    fn reveal_quick_settings(&mut self) {
-        let Some(window) = &mut self.quick_settings else { return; };
-        if !window.frame.is_visible() {
-            if let Some(editor) = &window.editor { editor.discard_detached_events(); }
+    fn reveal_quick_settings(&mut self) -> bool {
+        let Some(window) = &mut self.quick_settings else { return false; };
+        if let Some(editor) = &window.editor {
+            editor.hold_detached_focus();
+            if !window.frame.is_visible() { editor.discard_detached_events(); }
         }
-        window.remember_focus();
         window.frame.reveal();
         window.layout();
-        if !window.frame.is_foreground() { return; }
-        if let Some(editor) = &window.editor { editor.restore_detached_focus(); }
+        let restored = window.editor.as_ref().is_some_and(|editor| editor.restore_detached_focus());
+        if !window.frame.is_foreground() { return false; }
         if matches!(self.view, View::Home | View::Pick) {
             // WM_ACTIVATEAPP does not report the hand-off within this process.
             self.dismiss();
         }
+        restored
     }
 
     fn quick_settings_save_current(&self) -> bool {
@@ -6007,7 +5995,6 @@ impl App {
             settings_ui::Outcome::Cancel => {
                 window.park(&self.settings);
                 window.editor = None;
-                let _ = window.frame.take_parked_focus();
             }
             settings_ui::Outcome::Save(edit) => {
                 let result = self.publish_builtin_settings(SettingsArea::Shortcuts, edit, true);
@@ -15498,15 +15485,22 @@ exit $Code
                     && GetWindowLongW(frame, GWL_STYLE) as u32 & WS_CHILD == 0
                     && GetWindowLongW(frame, GWL_EXSTYLE) as u32 & (WS_EX_TOOLWINDOW | WS_EX_APPWINDOW) == WS_EX_APPWINDOW
                     && GetWindowThreadProcessId(frame, null_mut()) == GetWindowThreadProcessId(self.h, null_mut()) };
+                let (bookmarked, initial_role) = panel.detached_focus_fixture(field);
+                let initially_focused = unsafe { GetFocus() == field && GetForegroundWindow() == frame };
                 unsafe { ShowWindow(frame, SW_MINIMIZE); }
                 wake(self);
                 let separate_minimize = unsafe { IsIconic(frame) != 0 && IsWindowVisible(self.h) != 0 && IsIconic(self.h) == 0 };
-                self.reveal_quick_settings();
+                let (held, _) = self.fixture_builtin_panel(area)?.detached_focus_fixture(field);
+                let restore_observed = self.reveal_quick_settings();
                 let restored_foreground = self.quick_settings.as_ref().is_some_and(|w| w.frame.is_foreground());
+                let (restored_bookmark, final_role) = self.fixture_builtin_panel(area)?.detached_focus_fixture(field);
                 let restored_focus = unsafe { GetFocus() == field };
                 let restored_text = get(field) == value && edit_selection(field) == (1, 3);
-                let restored = restored_foreground && restored_focus && restored_text;
-                Self::record_smoke(format_args!("quick window restore: foreground={restored_foreground} field_focus={restored_focus} text_and_range={restored_text}"));
+                let restored = initially_focused && bookmarked && held && restore_observed && restored_foreground
+                    && restored_bookmark && restored_focus && restored_text;
+                Self::record_smoke(format_args!(
+                    "quick window restore: initially_focused={initially_focused} initial_role={initial_role} bookmarked={bookmarked} held={held} restore_observed={restore_observed} foreground={restored_foreground} restored_bookmark={restored_bookmark} field_focus={restored_focus} final_role={final_role} text_and_range={restored_text}"
+                ));
                 let capture_epoch = INPUT_EPOCH.with(InputEpoch::current);
                 self.capture_from(frame as usize, None, false);
                 let self_capture_refused = plugin_frame::owns_capture_source(frame)
