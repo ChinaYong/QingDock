@@ -243,7 +243,7 @@ fn budget_cannot_arm_after_cancellation_or_expiry() {
 
 #[test]
 fn owned_handle_reads_only_the_selected_exact_text() {
-    use std::{cell::Cell, fs, path::PathBuf, sync::atomic::AtomicU32};
+    use std::{cell::Cell, fs, path::{Component, PathBuf, Prefix}, sync::atomic::AtomicU32};
 
     struct Temp(PathBuf);
     impl Drop for Temp {
@@ -257,7 +257,15 @@ fn owned_handle_reads_only_the_selected_exact_text() {
         std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     fs::create_dir(&temp).unwrap();
     let temp = Temp(temp);
-    let file = temp.0.join("exact.md");
+    // The hosted TEMP can use an 8.3 alias. Canonicalize only this newly
+    // created fixture directory; the application must still refuse aliases.
+    let canonical = fs::canonicalize(&temp.0).unwrap();
+    assert!(canonical.is_absolute() && matches!(canonical.components().next(),
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimDisk(_))),
+        "owned fixture directory is not an absolute verbatim DOS path");
+    let dos = canonical.to_str().and_then(|path| path.strip_prefix(r"\\?\"))
+        .expect("owned fixture directory has no canonical DOS path");
+    let file = Path::new(dos).join("exact.md");
     let body = "\u{feff}  甲\t\r\n第二行 🦊\n末尾  \r\n";
     fs::write(&file, body).unwrap();
 
@@ -266,7 +274,8 @@ fn owned_handle_reads_only_the_selected_exact_text() {
     let checks = Cell::new(0);
     let attest = || { checks.set(checks.get() + 1); Ok(()) };
     let result = read_from_verified_view(&file, &receipt(), || true, attest);
-    assert_eq!(result.map(|text| text.body().to_owned()).as_deref(), Ok(body));
+    assert_eq!(result.map(|text| text.body().to_owned()).as_deref(), Ok(body),
+        "owned native file read: {} of 3 selection attestations reached", checks.get());
     assert_eq!(checks.get(), 3);
     assert!(read_from_verified_view(&file, &receipt(), || false, || panic!("stale source must not query")).is_err());
     for revoked_at in 1..=3 {
