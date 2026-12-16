@@ -899,9 +899,29 @@ enum Selection {
     Unsupported,
     RangeUnavailable,
     FocusUnverified,
+    DocumentUnreadable(DocumentReadIssue),
     TimedOut,
     Unknown,
     Busy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DocumentReadIssue {
+    FocusUnverified,
+    InterfaceUnavailable,
+    RangeUnverified,
+    EmbeddedObject,
+    BudgetEnded,
+}
+
+const DOCUMENT_INTERFACE_UNAVAILABLE: &str = "未取得同一文档的兼容选区接口。";
+const DOCUMENT_RANGE_UNVERIFIED: &str = "未能核实文档的文字范围。";
+const DOCUMENT_EMBEDDED_OBJECT: &str = "接口返回对象占位符，选区未核实。";
+
+/// These are this broker's fixed outcomes from a normal, initially attested
+/// Document. A protected, unknown or focus-unverified source cannot opt in.
+pub(crate) fn document_failure_allows_manual_recovery(error: &str) -> bool {
+    matches!(error, DOCUMENT_INTERFACE_UNAVAILABLE | DOCUMENT_RANGE_UNVERIFIED | DOCUMENT_EMBEDDED_OBJECT)
 }
 
 // This classification reports only outcomes already known to the original
@@ -913,6 +933,13 @@ fn selection_unavailable(selection: &Selection, fallback: bool) -> &'static str 
         Selection::Unsupported => "本次未取得文本选区接口。",
         Selection::RangeUnavailable => "应用未返回可读的选区范围。",
         Selection::FocusUnverified => "无法确认选区的焦点来源。",
+        Selection::DocumentUnreadable(issue) => match issue {
+            DocumentReadIssue::FocusUnverified => "未能确认同一文档的焦点。",
+            DocumentReadIssue::InterfaceUnavailable => DOCUMENT_INTERFACE_UNAVAILABLE,
+            DocumentReadIssue::RangeUnverified => DOCUMENT_RANGE_UNVERIFIED,
+            DocumentReadIssue::EmbeddedObject => DOCUMENT_EMBEDDED_OBJECT,
+            DocumentReadIssue::BudgetEnded => "读取选区超时。",
+        },
         _ if fallback => "无法确认选区。未向原应用发送复制。",
         _ => "没有可读选区。",
     }
@@ -951,7 +978,8 @@ impl SmokeUiaOutcome {
             Selection::Password => Self::Password,
             Selection::Unsupported => Self::Unsupported,
             Selection::TimedOut => Self::Timeout,
-            Selection::Unknown | Selection::FocusUnverified | Selection::RangeUnavailable => Self::Unknown,
+            Selection::Unknown | Selection::FocusUnverified | Selection::RangeUnavailable
+            | Selection::DocumentUnreadable(_) => Self::Unknown,
             Selection::Busy => Self::LeaseBusy,
         }
     }
@@ -1173,11 +1201,14 @@ fn ia2_range_len(start: i32, end: i32) -> Option<usize> {
     (start >= 0 && len > 0 && len <= core::MAX_TEXT).then_some(len)
 }
 
-fn exact_ia2_range_text(start: i32, end: i32, text: &[u16]) -> Option<String> {
-    if ia2_range_len(start, end)? != text.len() || text.contains(&0) || text.contains(&0xfffc) {
-        return None;
+fn exact_ia2_range_text(start: i32, end: i32, text: &[u16]) -> Result<String, DocumentReadIssue> {
+    use DocumentReadIssue::{EmbeddedObject, RangeUnverified};
+    if ia2_range_len(start, end) != Some(text.len()) || text.contains(&0) {
+        return Err(RangeUnverified);
     }
-    non_blank_selection(String::from_utf16(text).ok()?)
+    let decoded = String::from_utf16(text).map_err(|_| RangeUnverified)?;
+    if decoded.contains('\u{fffc}') { return Err(EmbeddedObject); }
+    non_blank_selection(decoded).ok_or(RangeUnverified)
 }
 
 impl Ia2Text {
@@ -1232,34 +1263,39 @@ impl Ia2Capture<'_> {
         None
     }
 
-    unsafe fn read(&self) -> Option<String> {
-        self.current_focus()?;
+    unsafe fn read(&self) -> Result<String, DocumentReadIssue> {
+        use DocumentReadIssue::{BudgetEnded, FocusUnverified, InterfaceUnavailable, RangeUnverified};
+        let check_budget = || self.within_budget().then_some(()).ok_or(BudgetEnded);
+        self.current_focus().ok_or(FocusUnverified)?;
         let legacy: IUIAutomationLegacyIAccessiblePattern = self.document
-            .GetCurrentPatternAs(UIA_LegacyIAccessiblePatternId).ok()?;
+            .GetCurrentPatternAs(UIA_LegacyIAccessiblePatternId).map_err(|_| InterfaceUnavailable)?;
         // Nonzero child IDs can name a different object represented by this MSAA server.
-        if !self.within_budget() || legacy.CurrentChildId().ok()? != 0 { return None; }
-        if !self.within_budget() { return None; }
-        let accessible = legacy.GetIAccessible().ok()?; // Windows rejects proxy-only implementations.
-        if !self.within_budget() { return None; }
-        let services: IServiceProvider = accessible.cast().ok()?;
-        if !self.within_budget() { return None; }
-        let object: Ia2Object = services.QueryService(&IAccessible::IID).ok()?;
-        if !self.within_budget() { return None; }
-        let text: Ia2Text = object.cast().ok()?;
-        if !self.within_budget() { return None; }
-        let native_id: IUnknown = accessible.cast().ok()?;
-        if !self.within_budget() { return None; }
-        let text_id: IUnknown = text.cast().ok()?;
-        if native_id.as_raw() != text_id.as_raw() { return None; }
-        let (start, end) = text.single_range(self.deadline)?;
-        self.current_document()?;
+        check_budget()?;
+        if legacy.CurrentChildId().map_err(|_| InterfaceUnavailable)? != 0 { return Err(InterfaceUnavailable); }
+        check_budget()?;
+        let accessible = legacy.GetIAccessible().map_err(|_| InterfaceUnavailable)?; // No proxy.
+        check_budget()?;
+        let services: IServiceProvider = accessible.cast().map_err(|_| InterfaceUnavailable)?;
+        check_budget()?;
+        let object: Ia2Object = services.QueryService(&IAccessible::IID).map_err(|_| InterfaceUnavailable)?;
+        check_budget()?;
+        let text: Ia2Text = object.cast().map_err(|_| InterfaceUnavailable)?;
+        check_budget()?;
+        let native_id: IUnknown = accessible.cast().map_err(|_| InterfaceUnavailable)?;
+        check_budget()?;
+        let text_id: IUnknown = text.cast().map_err(|_| InterfaceUnavailable)?;
+        if native_id.as_raw() != text_id.as_raw() { return Err(InterfaceUnavailable); }
+        let (start, end) = text.single_range(self.deadline).ok_or(RangeUnverified)?;
+        self.current_document().ok_or(FocusUnverified)?;
         let mut selected = BSTR::new();
-        if (text.vtable().text)(text.as_raw(), start, end, &mut selected).0 != 0 { return None; }
+        if (text.vtable().text)(text.as_raw(), start, end, &mut selected).0 != 0 {
+            return Err(RangeUnverified);
+        }
         let result = exact_ia2_range_text(start, end, &selected)?;
         // Nothing from an old receipt is published if the range or document changed.
-        if text.single_range(self.deadline)? != (start, end) { return None; }
-        self.current_document()?;
-        Some(result)
+        if text.single_range(self.deadline) != Some((start, end)) { return Err(RangeUnverified); }
+        self.current_document().ok_or(FocusUnverified)?;
+        Ok(result)
     }
 }
 
@@ -1293,10 +1329,21 @@ fn accessibility(
                 let at_text_boundary = role == UIA_EditControlTypeId || role == UIA_DocumentControlTypeId;
                 (at_text_boundary, text_pattern_selection(element, trace))
             }));
-            if ia2_has_fallback(document.is_some(), !native_focus.is_null() && nearest_window == native_focus, &selected) {
-                if let Some((deadline, document)) = ia2_deadline.zip(document) {
+            if let Some((deadline, document)) = ia2_deadline.zip(document) {
+                let native_focus_matches = !native_focus.is_null() && nearest_window == native_focus;
+                if ia2_has_fallback(true, native_focus_matches, &selected) {
                     let capture = Ia2Capture { automation: &u, source, native_focus, uia_focus: &focused, document, deadline };
-                    if let Some(text) = capture.read() { return Some(Selection::Found(text)); }
+                    // This exposes only an outcome of calls already made. Do
+                    // not retry, inspect another document, or identify an app.
+                    return Some(match capture.read() {
+                        Ok(text) => Selection::Found(text),
+                        Err(DocumentReadIssue::BudgetEnded) => selected,
+                        Err(_) if !capture.within_budget() => selected,
+                        Err(issue) => Selection::DocumentUnreadable(issue),
+                    });
+                }
+                if ia2_has_fallback(true, true, &selected) {
+                    return Some(Selection::DocumentUnreadable(DocumentReadIssue::FocusUnverified));
                 }
             }
             if matches!(selected, Selection::Found(_)) {
@@ -1531,7 +1578,8 @@ fn selection_with_lease(
         Selection::Found(text) => return Ok(Some(text)),
         Selection::Password => return Err("不读取密码字段。".into()),
         Selection::Empty | Selection::Unsupported | Selection::RangeUnavailable
-        | Selection::FocusUnverified | Selection::TimedOut | Selection::Unknown | Selection::Busy => {}
+        | Selection::FocusUnverified | Selection::DocumentUnreadable(_) | Selection::TimedOut
+        | Selection::Unknown | Selection::Busy => {}
     }
     let no_selection = matches!(selected, Selection::Empty);
     if !fallback {
@@ -2108,7 +2156,8 @@ mod selection_tests {
     #[test]
     fn ia2_document_fallback_accepts_only_a_positive_exact_range() {
         for selected in [Selection::Empty, Selection::Password, Selection::FocusUnverified,
-            Selection::TimedOut, Selection::Busy, Selection::Unknown, Selection::Found("old".into())]
+            Selection::TimedOut, Selection::Busy, Selection::Unknown, Selection::Found("old".into()),
+            Selection::DocumentUnreadable(DocumentReadIssue::EmbeddedObject)]
         {
             assert!(!ia2_has_fallback(true, true, &selected));
         }
@@ -2117,15 +2166,30 @@ mod selection_tests {
         assert!(!ia2_has_fallback(false, true, &Selection::Unsupported));
         assert!(!ia2_has_fallback(true, false, &Selection::Unsupported));
 
+        let marked = Selection::DocumentUnreadable(DocumentReadIssue::EmbeddedObject);
+        assert_eq!(selection_unavailable(&marked, false), "接口返回对象占位符，选区未核实。");
+        assert_eq!(selection_unavailable(&marked, true), "接口返回对象占位符，选区未核实。");
+        for issue in [DocumentReadIssue::InterfaceUnavailable, DocumentReadIssue::RangeUnverified, DocumentReadIssue::EmbeddedObject] {
+            assert!(document_failure_allows_manual_recovery(selection_unavailable(&Selection::DocumentUnreadable(issue), false)));
+        }
+        for disallowed in [Selection::Empty, Selection::Password, Selection::Unknown, Selection::FocusUnverified,
+            Selection::TimedOut, Selection::Busy, Selection::RangeUnavailable,
+            Selection::DocumentUnreadable(DocumentReadIssue::FocusUnverified)]
+        {
+            assert!(!document_failure_allows_manual_recovery(selection_unavailable(&disallowed, false)));
+        }
         let phrase = " 甲🦊\r\n乙 ";
         let units: Vec<_> = phrase.encode_utf16().collect();
         let end = units.len() as i32 + 10;
-        assert_eq!(exact_ia2_range_text(10, end, &units).as_deref(), Some(phrase));
+        assert_eq!(exact_ia2_range_text(10, end, &units).as_deref(), Ok(phrase));
+        assert_eq!(exact_ia2_range_text(0, 1, &[0xfffc]), Err(DocumentReadIssue::EmbeddedObject));
+        assert_eq!(exact_ia2_range_text(0, 2, &[0xfffc]), Err(DocumentReadIssue::RangeUnverified));
+        assert_eq!(exact_ia2_range_text(0, 2, &[0xfffc, 0xd800]), Err(DocumentReadIssue::RangeUnverified));
         for (start, end, units) in [(0, 0, &[][..]), (-1, 0, &[b'a' as u16][..]),
             (0, 1, &[0xfffc][..]), (0, 1, &[0][..]), (0, 1, &[0xd800][..]), (0, 1, &[32][..]),
             (0, 2, &[b'a' as u16][..]), (0, i32::MAX, &[b'a' as u16][..])]
         {
-            assert!(exact_ia2_range_text(start, end, units).is_none());
+            assert!(exact_ia2_range_text(start, end, units).is_err());
         }
     }
 

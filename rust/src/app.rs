@@ -932,6 +932,7 @@ enum Action {
     Registered(Box<plugins::Match>),
     Vision(Box<home_vision_acquire::VisionCandidate>),
     FileBody(Box<pick_file_question::Candidate>),
+    RecoverClipboardQuestion,
     PluginToggle(String),
     PluginIssues,
 }
@@ -941,6 +942,7 @@ impl Action {
             (Self::App(a), Self::App(b)) => a == b,
             (Self::Vision(a), Self::Vision(b)) => a == b,
             (Self::FileBody(a), Self::FileBody(b)) => a == b,
+            (Self::RecoverClipboardQuestion, Self::RecoverClipboardQuestion) => true,
             (Self::Registered(a), Self::Registered(b)) => {
                 a.plugin == b.plugin && a.id == b.id && a.surface == b.surface
             }
@@ -963,6 +965,7 @@ impl Action {
         match (self, other) {
             (Self::App(a), Self::App(b)) => a == b,
             (Self::FileBody(a), Self::FileBody(b)) => a == b,
+            (Self::RecoverClipboardQuestion, Self::RecoverClipboardQuestion) => true,
             (Self::Registered(a), Self::Registered(b)) => {
                 a.id == b.id && a.surface == b.surface && a.input_kind == b.input_kind && a.input == b.input
                     && (!matches!((&a.run, &b.run),
@@ -1134,7 +1137,14 @@ impl Bridge {
 }
 // This composer owns one explicit selection question, never a Recent session.
 #[derive(Clone, Copy)]
-enum QuestionPastePurpose { New, Replace, Home }
+enum QuestionPastePurpose { New, Replace, Home, PickRecovery(PickClipboardRecovery) }
+
+#[derive(Clone, Copy)]
+struct PickClipboardRecovery {
+    row: RowKey,
+    origin: PickOrigin,
+    focus: usize,
+}
 
 enum HomeQuestionPasteOrigin {
     Result(plugins::Match),
@@ -3489,13 +3499,21 @@ impl App {
         }
     }
     fn pick_view(&self) -> PanelView {
-        selection_panel::build_view(&PanelSnapshot {
+        let mut view = selection_panel::build_view(&PanelSnapshot {
             text: &self.selection_input,
             object: &self.selection_object,
             file_kinds: &self.selection_item_kinds,
             error: self.selection_error.as_deref(),
             has_items: !self.items.is_empty(),
-        })
+        });
+        // The error banner stays unavailable; this one row is an explicit
+        // new Clipboard source, not an action on an unverified selection.
+        if self.pick_is_passive() && self.pick_clipboard_recovery_available()
+            && matches!(self.items.as_slice(), [(_, Action::RecoverClipboardQuestion)])
+        {
+            view.show_list = true;
+        }
+        view
     }
     fn pick_summary(&self) -> String {
         self.pick_view().title
@@ -4431,6 +4449,9 @@ impl App {
             }
             if !launcher && kind == InputKind::FileList {
                 if let Some(input) = &payload { rows.extend(self.pick_file_body_rows(input)); }
+            }
+            if !launcher && self.pick_is_passive() && self.pick_clipboard_recovery_available() {
+                rows.push((100, ("用已复制的文字提问…".into(), Action::RecoverClipboardQuestion)));
             }
             if (!object && launcher && !only) || (!launcher && kind == InputKind::None) {
                 let existing = |paths: &[PathBuf], target: &PathBuf| paths.iter().position(|p| p == target);
@@ -7663,9 +7684,50 @@ impl App {
             .then_some(witness)
     }
 
+    fn pick_clipboard_recovery_available(&self) -> bool {
+        self.view == View::Pick && self.pick_origin.is_some()
+            && self.pick_source_focus.is_some_and(|focus| focus != 0) && self.pick_retry_focus.is_none()
+            && self.selection_read.is_none() && self.selection_object.kind() == InputKind::None
+            && self.selection_input.is_empty() && self.selection_item_kinds.is_empty()
+            && self.selection_error.as_deref().is_some_and(native::document_failure_allows_manual_recovery)
+            && self.registry.enabled(plugins::ANYWHERE)
+            && self.registry.plugin_visible(plugins::ANYWHERE, Surface::Selection)
+            && self.registry.plugin_visible(plugins::ANYWHERE, Surface::Launcher)
+    }
+
+    fn pick_clipboard_recovery_current(&self, claim: PickClipboardRecovery) -> bool {
+        self.pick_clipboard_recovery_available() && self.items_view == Some(View::Pick)
+            && self.items_pick_session == Some(claim.row.session) && self.pick_session == claim.row.session
+            && self.pick_generation == claim.row.generation && self.pick_origin == Some(claim.origin)
+            && self.pick_source_focus == Some(claim.focus) && claim.origin.target().is_some()
+            && self.selected_row() == claim.row.index as isize
+            && self.pick_grid.is_none() && unsafe { IsWindowVisible(self.list) != 0 }
+            && matches!(self.items.as_slice(), [(_, Action::RecoverClipboardQuestion)])
+            && self.action_source_is_current(Surface::Selection)
+            && !has_pending_pick_change(&self.hotkeys) && self.paste_target.is_none()
+            && self.anywhere_paste.is_none()
+            && self.anywhere_question.as_ref().is_none_or(|window| window.document().is_none())
+    }
+
+    // Only the normal passive native same-row release dispatch calls this.
+    // Generic Activate, a selected row, menu commands and keyboard do not.
+    fn start_pick_clipboard_recovery(&mut self, row: RowKey) -> Res<bool> {
+        if !matches!(self.items.get(row.index), Some((_, Action::RecoverClipboardQuestion))) {
+            return Ok(false);
+        }
+        let (Some(origin), Some(focus)) = (self.pick_origin, self.pick_source_focus) else { return Ok(true); };
+        self.start_question_paste(QuestionPastePurpose::PickRecovery(PickClipboardRecovery { row, origin, focus }), None)?;
+        Ok(true)
+    }
+
     fn question_paste_current(&self, stamp: ActionStamp, purpose: QuestionPastePurpose, home: Option<&HomeQuestionPaste>) -> bool {
         if stamp != self.action_stamp() || self.user_job_active() || self.quit || has_pending_session_event_since(0) {
             return false;
+        }
+        if let QuestionPastePurpose::PickRecovery(claim) = purpose {
+            let foreground = unsafe { GetForegroundWindow() };
+            return self.pick_is_passive() && Some(foreground) == claim.origin.target()
+                && capture_focus_matches(foreground, claim.focus) && self.pick_clipboard_recovery_current(claim);
         }
         if matches!(purpose, QuestionPastePurpose::Home) {
             let Some(home) = home else { return false; };
@@ -7706,8 +7768,11 @@ impl App {
     }
 
     fn require_question_paste_scope(&self, purpose: QuestionPastePurpose) -> Res<()> {
-        if matches!(purpose, QuestionPastePurpose::Home) {
+        if matches!(purpose, QuestionPastePurpose::Home | QuestionPastePurpose::PickRecovery(_)) {
             self.ensure_config_revision().map_err(|_| "配置已改变，请刷新设置后重试。")?;
+        }
+        if matches!(purpose, QuestionPastePurpose::PickRecovery(_)) {
+            self.require_question_plugin(core::QuestionContext::Selection)?;
         }
         if matches!(purpose, QuestionPastePurpose::Replace) {
             let source = self.selection_question.as_ref().ok_or("提问已关闭。")?.source;
@@ -7756,7 +7821,8 @@ impl App {
             self.cancel_question_paste();
             return Err("无法开始粘贴背景。".into());
         }
-        self.status(QUESTION_PASTE_READING);
+        // A height-changing Pick status would invalidate the exact clicked row.
+        if !matches!(purpose, QuestionPastePurpose::PickRecovery(_)) { self.status(QUESTION_PASTE_READING); }
         Ok(())
     }
 
@@ -7800,6 +7866,18 @@ impl App {
             .ok_or("没有读取到有效的剪贴板文字，背景未变。")?;
         if !self.question_paste_current(paste.stamp, paste.purpose, paste.home.as_ref()) { return Ok(()); }
         match paste.purpose {
+            QuestionPastePurpose::PickRecovery(claim) => {
+                if !use_owned_window || !self.focus_for_pick_action() { return Ok(()); }
+                // Foreground was deliberately transferred only after the
+                // explicit read. Keep the original row/session and revision;
+                // the more general Clipboard opener still owns the draft.
+                if unsafe { GetForegroundWindow() != self.h } || self.action_stamp() != paste.stamp
+                    || !self.pick_clipboard_recovery_current(claim)
+                { return Err("原面板已改变，没有打开提问。".into()); }
+                self.require_question_paste_scope(paste.purpose)?;
+                let provider = core::selection_question_provider(&self.settings, self.conv.preset.as_ref());
+                self.detached_question_open(text, core::QuestionContext::Clipboard, provider)
+            }
             QuestionPastePurpose::New | QuestionPastePurpose::Home => {
                 let provider = core::selection_question_provider(&self.settings, self.conv.preset.as_ref());
                 if use_owned_window {
@@ -8703,7 +8781,7 @@ impl App {
                 return self.open_app(p, false);
             }
             Action::PluginToggle(id) => return self.toggle_plugin(&id),
-            Action::PluginIssues | Action::Vision(_) | Action::FileBody(_) => return Ok(()),
+            Action::PluginIssues | Action::Vision(_) | Action::FileBody(_) | Action::RecoverClipboardQuestion => return Ok(()),
             Action::Registered(m) => m,
         };
         if m.id == plugins::URL_INSPECT {
@@ -10635,12 +10713,12 @@ impl App {
                 } else {
                     let already_selected = self.selected_row() == row.index as isize;
                     self.select_row(row.index);
-                    let result = match self.start_pick_file_body(row) {
-                        Ok(false) => match self.activate_text_preset(Surface::Selection, true, already_selected) {
-                            Ok(false) => self.activate(), other => other.map(|_| ()),
-                        },
-                        outcome => outcome.map(|_| ()),
-                    };
+                    let result = (|| -> Res<()> {
+                        if !self.start_pick_clipboard_recovery(row)? && !self.start_pick_file_body(row)?
+                            && !self.activate_text_preset(Surface::Selection, true, already_selected)?
+                        { self.activate()?; }
+                        Ok(())
+                    })();
                     if let Err(error) = result { self.status(&error); }
                 }
             }
