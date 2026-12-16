@@ -21356,15 +21356,55 @@ exit $Code
                     || get(app.status) == "已复制到剪贴板。")
                 && self.pump_paste_test(1500, |app| !app.object_copy_busy)
                 && clipboard_is(self, host_clipboard::launcher_clipboard_sequence(), LEGACY) && remains_open(self);
+            // Reuse the owned Edit and the footer's exact owned clipboard
+            // value. Only the categorised broker failure is synthetic.
+            let recovery = legacy && (|| -> Option<bool> {
+                let package = self.registry.packages.iter().position(|p| p.id == plugins::ANYWHERE && p.enabled)?;
+                if self.anywhere_question.as_ref().is_some_and(|w| w.document().is_some()) { return None; }
+                unsafe { SetForegroundWindow(source); SetFocus(edit); }
+                let sequence = host_clipboard::launcher_clipboard_sequence();
+                if !owns_focus() || sequence == 0 || unsafe { GetClipboardOwner() != self.h } { return None; }
+                let failed = |app: &mut Self, error: &str| app.finish_capture_with_focus(Err(error.into()),
+                    HostInput::None, None, Vec::new(), Some((origin, true)), Some(edit as usize));
+                const KNOWN: &str = "未能核实文档的文字范围。";
+                failed(self, "没有可读选区。");
+                let ordinary_absent = self.items.is_empty();
+                self.registry.packages[package].enabled = false;
+                failed(self, KNOWN);
+                let disabled_absent = self.items.is_empty();
+                self.registry.packages[package].enabled = true;
+                failed(self, KNOWN);
+                self.pump_paste_test(100, |_| true);
+                let quiet = |app: &Self| app.question_paste.is_none() && !app.paste_busy && app.next == next
+                    && host_clipboard::launcher_clipboard_sequence() == sequence;
+                let before = matches!(self.items.as_slice(), [(_, Action::RecoverClipboardQuestion)])
+                    && self.pick_is_passive() && unsafe { IsWindowVisible(self.list) != 0 } && owns_focus() && quiet(self);
+                if !before { return Some(false); }
+                let bounds = self.row_bounds(0)?;
+                let point = ((bounds.left + bounds.right) / 2, (bounds.top + bounds.bottom) / 2);
+                self.send_pick_mouse_fixture(WM_LBUTTONDOWN, point, 48_000);
+                let down = self.pick_click.is_pressed() && owns_focus() && quiet(self);
+                self.send_pick_mouse_fixture(WM_LBUTTONUP, point, 48_005);
+                let release = self.paste_busy && self.question_paste.is_some() && self.next == next && owns_focus();
+                let draft = release && self.pump_paste_test(1500, |app| !app.paste_busy)
+                    && quiet(self) && self.busy.is_none() && self.anywhere_question.as_ref().is_some_and(|w|
+                        w.foreground() && w.document().is_some_and(|doc| doc.source() == core::QuestionContext::Clipboard
+                            && doc.context() == LEGACY && doc.initial_question().is_empty() && doc.pending().is_none()));
+                if release { self.retire_detached_question(); }
+                Self::record_smoke(format_args!(
+                    "panel clipboard recovery: ordinary_absent={ordinary_absent} disabled_absent={disabled_absent} before={before} down_no_read={down} release={release} exact_local_draft={draft}"
+                ));
+                Some(ordinary_absent && disabled_absent && down && release && draft)
+            })() == Some(true);
             let no_recency_or_job = self.next == next && self.busy.is_none()
                 && self.app_history.json().is_ok_and(|current| current == history);
             Self::record_smoke(format_args!(
                 "panel text copy: private={private} no_prewrite={no_prewrite} exact={exact} reached={at_commit} stale={stale} fresh={fresh} keyboard={keyboard} footer={legacy} no_recency_or_job={no_recency_or_job}"
             ));
-            Some(private && no_prewrite && exact && stale && fresh && keyboard && legacy && no_recency_or_job)
+            Some(private && no_prewrite && exact && stale && fresh && keyboard && legacy && no_recency_or_job && recovery)
         })();
         self.dismiss();
-        let drained = self.pump_paste_test(2200, |app| !app.object_copy_busy);
+        let drained = self.pump_paste_test(2200, |app| !app.object_copy_busy && !app.paste_busy);
         self.switch(View::Home);
         drop(owned);
         (self.selection_input, self.selection_error, self.selection_object, self.selection_item_kinds) = prior;
