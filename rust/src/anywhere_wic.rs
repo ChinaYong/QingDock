@@ -111,18 +111,20 @@ pub(crate) fn normalize_png(encoded: Vec<u8>) -> Result<NormalizedPng, MediaErro
 /// validates/decodes the whole raster. This is not a general JPEG decoder.
 pub(crate) fn normalize_jpeg(mut encoded: Vec<u8>) -> Result<NormalizedPng, MediaError> {
     if encoded.is_empty() || encoded.len() > MAX_ENCODED_JPEG_INPUT { return Err(MediaError::InputLimit); }
-    let (size, exif) = jpeg_envelope(&encoded).ok_or(MediaError::UnsupportedContainer)?;
+    let JpegEnvelope { size, exif } = jpeg_envelope(&encoded).ok_or(MediaError::UnsupportedContainer)?;
     if !raster_fits(size.0, size.1) { return Err(MediaError::RasterLimit); }
-    if let Some(exif) = exif {
-        // Do not give the native decoder EXIF (including maker data/GPS). Only
-        // a verified upright primary frame can be normalized in this slice.
-        encoded.drain(exif);
-    }
+    let orientation = if let Some((segment, orientation)) = exif {
+        // WIC sees no source EXIF (including thumbnails or GPS) and cannot
+        // apply this transform itself. Apply it once to the decoded raster.
+        drop(encoded.drain(segment));
+        orientation
+    } else { Orientation::Normal };
     let _apartment = Apartment::enter()?;
     let factory: IWICImagingFactory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
         .map_err(|_| MediaError::NativeUnavailable)?;
     let raster = decode_frame(&factory, &encoded, Some(size))?;
     drop(encoded);
+    let raster = orient_primary_raster(raster, orientation)?;
     let bytes = encode(&factory, &raster)?;
     if !bytes.starts_with(PNG_SIGNATURE) || !png_envelope_is_single(&bytes) { return Err(MediaError::Encode); }
     Ok(NormalizedPng { metadata: raster.metadata, bytes })
@@ -133,15 +135,60 @@ fn raster_fits(width: u32, height: u32) -> bool {
         && u64::from(width) * u64::from(height) <= MAX_PIXELS
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Orientation { Normal, FlipX, Rotate180, FlipY, Transpose, Rotate90, Transverse, Rotate270 }
+
+impl Orientation {
+    fn from_exif(value: u16) -> Option<Self> {
+        Some(match value {
+            1 => Self::Normal, 2 => Self::FlipX, 3 => Self::Rotate180, 4 => Self::FlipY,
+            5 => Self::Transpose, 6 => Self::Rotate90, 7 => Self::Transverse, 8 => Self::Rotate270,
+            _ => return None,
+        })
+    }
+}
+
+// CIPA DC-008 Orientation. Raster and output have equal pixel counts; only
+// the last four transforms swap axes. Inverse-map each destination BGRA
+// pixel to the owned primary raster without interpolation or other metadata.
+fn orient_primary_raster(raster: Raster, orientation: Orientation) -> Result<Raster, MediaError> {
+    if orientation == Orientation::Normal { return Ok(raster); }
+    let (source_w, source_h) = (raster.metadata.width(), raster.metadata.height());
+    let swapped = matches!(orientation, Orientation::Transpose | Orientation::Rotate90
+        | Orientation::Transverse | Orientation::Rotate270);
+    let (width, height) = if swapped { (source_h, source_w) } else { (source_w, source_h) };
+    if !raster_fits(width, height) { return Err(MediaError::RasterLimit); }
+    let metadata = ImageMetadata::new(width, height, ImageFormat::Png).map_err(|_| MediaError::RasterLimit)?;
+    let stride = width * 4;
+    let mut pixels = Vec::with_capacity((stride * height) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let (sx, sy) = match orientation {
+                Orientation::Normal => (x, y),
+                Orientation::FlipX => (source_w - 1 - x, y),
+                Orientation::Rotate180 => (source_w - 1 - x, source_h - 1 - y),
+                Orientation::FlipY => (x, source_h - 1 - y),
+                Orientation::Transpose => (y, x),
+                Orientation::Rotate90 => (y, source_h - 1 - x),
+                Orientation::Transverse => (source_w - 1 - y, source_h - 1 - x),
+                Orientation::Rotate270 => (source_w - 1 - y, x),
+            };
+            let at = (sy * raster.stride + sx * 4) as usize;
+            pixels.extend_from_slice(raster.pixels.get(at..at + 4).ok_or(MediaError::Decode)?);
+        }
+    }
+    Ok(Raster { metadata, stride, pixels })
+}
+
 // Only the primary TIFF IFD's inline SHORT Orientation, never any offset
 // value, GPS data, nested IFD or embedded thumbnail. Reject a linked IFD
 // (e.g. EXIF thumbnail), duplicate/unsorted entries and malformed orientation.
-fn plain_exif_is_upright(payload: &[u8]) -> bool {
-    let Some(tiff) = payload.strip_prefix(b"Exif\0\0") else { return false; };
+fn primary_exif_orientation(payload: &[u8]) -> Option<Orientation> {
+    let tiff = payload.strip_prefix(b"Exif\0\0")?;
     let be = match tiff.get(..4) {
         Some(b"II*\0") => false,
         Some(b"MM\0*") => true,
-        _ => return false,
+        _ => return None,
     };
     let word = |bytes: &[u8]| -> Option<u16> {
         let value = bytes.try_into().ok()?;
@@ -151,22 +198,30 @@ fn plain_exif_is_upright(payload: &[u8]) -> bool {
         let value = bytes.try_into().ok()?;
         Some(if be { u32::from_be_bytes(value) } else { u32::from_le_bytes(value) })
     };
-    let Some(ifd) = tiff.get(4..8).and_then(long).map(|n| n as usize)
-        .filter(|&n| n >= 8 && n % 2 == 0).and_then(|n| tiff.get(n..)) else { return false; };
-    let Some(count) = ifd.get(..2).and_then(word).map(usize::from).filter(|&n| n > 0 && n <= 256)
-        else { return false; };
-    let Some(entries) = ifd.get(2..2 + count * 12) else { return false; };
-    if ifd.get(2 + count * 12..6 + count * 12).and_then(long) != Some(0) { return false; }
+    let ifd = tiff.get(4..8).and_then(long).map(|n| n as usize)
+        .filter(|&n| n >= 8 && n % 2 == 0).and_then(|n| tiff.get(n..))?;
+    let count = ifd.get(..2).and_then(word).map(usize::from).filter(|&n| n > 0 && n <= 256)?;
+    let entries = ifd.get(2..2 + count * 12)?;
+    if ifd.get(2 + count * 12..6 + count * 12).and_then(long) != Some(0) { return None; }
     let mut previous = None;
+    let mut orientation = Orientation::Normal;
     for entry in entries.chunks_exact(12) {
-        let tag = word(&entry[..2]).unwrap_or(0);
-        if previous.is_some_and(|last| last >= tag) || matches!(tag, 0x014a | 0x0201 | 0x0202) { return false; }
+        let tag = word(&entry[..2])?;
+        if previous.is_some_and(|last| last >= tag) || matches!(tag, 0x014a | 0x0201 | 0x0202) { return None; }
         previous = Some(tag);
-        if tag == 0x0112 && (word(&entry[2..4]) != Some(3) || long(&entry[4..8]) != Some(1)
-            || word(&entry[8..10]) != Some(1) || entry[10..12] != [0, 0])
-        { return false; }
+        if tag == 0x0112 {
+            if word(&entry[2..4]) != Some(3) || long(&entry[4..8]) != Some(1) || entry[10..12] != [0, 0] {
+                return None;
+            }
+            orientation = Orientation::from_exif(word(&entry[8..10])?)?;
+        }
     }
-    true
+    Some(orientation)
+}
+
+struct JpegEnvelope {
+    size: (u32, u32),
+    exif: Option<(std::ops::Range<usize>, Orientation)>,
 }
 
 // ITU-T T.81 Annex B: distinguish marker-segment lengths from byte-stuffed
@@ -174,7 +229,7 @@ fn plain_exif_is_upright(payload: &[u8]) -> bool {
 // EOI at EOF. No progressive/other coding modes, MPF, ICC, XMP, JFXX, CMYK,
 // conflicting APP markers, or linked/declared thumbnails. Native validation
 // remains authoritative for table codes and actual decoded pixels.
-fn jpeg_envelope(bytes: &[u8]) -> Option<((u32, u32), Option<std::ops::Range<usize>>)> {
+fn jpeg_envelope(bytes: &[u8]) -> Option<JpegEnvelope> {
     if !bytes.starts_with(&[0xff, 0xd8]) { return None; }
     let mut cursor = 2;
     let mut frame = None;
@@ -196,8 +251,8 @@ fn jpeg_envelope(bytes: &[u8]) -> Option<((u32, u32), Option<std::ops::Range<usi
             0xe0 if !jfif && frame.is_none() && segment.len() == 14
                 && segment.starts_with(b"JFIF\0\x01") && segment[6] <= 2
                 && segment[7] <= 2 && segment[12..14] == [0, 0] => { jfif = true; }
-            0xe1 if exif.is_none() && frame.is_none() && plain_exif_is_upright(segment) => {
-                exif = Some(begin..end);
+            0xe1 if exif.is_none() && frame.is_none() => {
+                exif = Some((begin..end, primary_exif_orientation(segment)?));
             }
             0xdb | 0xc4 if !segment.is_empty() => {} // quantization/Huffman tables
             0xdd if restart.is_none() && segment.len() == 2 => {
@@ -240,7 +295,7 @@ fn jpeg_envelope(bytes: &[u8]) -> Option<((u32, u32), Option<std::ops::Range<usi
                             next_restart = 0xd0 + ((next_restart - 0xd0 + 1) % 8);
                             data = false;
                         }
-                        0xd9 if data && cursor == bytes.len() => return Some((size, exif)),
+                        0xd9 if data && cursor == bytes.len() => return Some(JpegEnvelope { size, exif }),
                         _ => return None,
                     }
                 }
@@ -572,7 +627,7 @@ mod tests {
     }
 
     #[test]
-    fn native_baseline_jpeg_converts_single_upright_image_and_refuses_ambiguous_input() {
+    fn native_baseline_jpeg_orients_primary_image_and_refuses_ambiguous_input() {
         let mut exif = b"Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x01\0\0\0\0\0\0\0".to_vec();
         exif.extend_from_slice(b"fixture-only-source-metadata");
         let one = normalize_jpeg(JPEG_FIXTURE.to_vec()).unwrap();
@@ -593,7 +648,22 @@ mod tests {
             jpeg[20..].rotate_right(len);
             jpeg
         };
-        exif[24] = 6; // valid inline orientation; rotating is not supported in this slice.
+        exif[24] = 6;
+        let mirror = b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x02\0\0\0\0\0\0";
+        for (payload, dims, order) in [
+            (exif.as_slice(), (2, 3), [3, 0, 4, 1, 5, 2]), // clockwise LE, D A / E B / F C
+            (mirror.as_slice(), (3, 2), [2, 1, 0, 5, 4, 3]), // mirror BE, C B A / F E D
+        ] {
+            let png = normalize_jpeg(metadata_jpeg(0xe1, payload)).unwrap();
+            assert_eq!((png.metadata().width(), png.metadata().height()), dims);
+            let oriented = draft_thumbnail(&png).unwrap();
+            assert_eq!((oriented.width, oriented.height), dims);
+            let expected = order.into_iter().flat_map(|i| thumb.pixels[i * 4..i * 4 + 4].iter().copied()).collect::<Vec<_>>();
+            assert_eq!(oriented.pixels, expected);
+            assert!(!png.encoded().windows(b"fixture-only-source-metadata".len()).any(|w| w == b"fixture-only-source-metadata"));
+        }
+
+        exif[24] = 9;
         for rejected in [metadata_jpeg(0xe1, &exif), duplicated, metadata_jpeg(0xe2, b"MPF\0"),
             [JPEG_FIXTURE, JPEG_FIXTURE].concat(), [JPEG_FIXTURE, &[0][..]].concat(), PNG_FIXTURE.to_vec()]
         {
