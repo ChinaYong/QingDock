@@ -3,6 +3,7 @@
 use crate::{
     app::{append_native_reply_tail, consent_identity, native_reply_write, paint_owned_thumbnail,
         reply_output_at_bottom, NativeReplyAppend, REPLY_APPEND_UNITS},
+    app::anywhere_ordinary::{OrdinaryPaint, ReplyTarget, WorkspaceBookmark},
     anywhere_question::{Document, DraftStamp, PresetTextSource, ReplyOwner, VisionSource},
     core::{self, AppearanceChange, Preset, Provider, QuestionContext, Res, Settings, SettingsArea, VisionConnection},
     settings_ui::{self, Panel},
@@ -84,17 +85,21 @@ impl Action {
             (Page::Use, Self::PasteNew) => !document,
             (Page::Use, Self::Use) => false,
             (Page::Use, _) => document,
+            (Page::Ordinary, Self::Settings | Self::Back | Self::Send | Self::Preview
+                | Self::CopyReply | Self::SaveReply | Self::Cancel) => true,
+            (Page::Ordinary, _) => false,
         }
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Page { Use, Settings }
+enum Page { Use, Settings, Ordinary }
 
 #[derive(Clone, Copy)]
 pub(crate) struct Receipt {
     pub(crate) action: Action,
     pub(crate) draft: Option<DraftStamp>,
+    pub(crate) ordinary: Option<u64>,
     page_epoch: u64,
     editor_revision: u64,
     focus: HWND,
@@ -120,6 +125,7 @@ struct UiSlot {
     edit: HWND,
     wake: HWND,
     doc: Option<DraftStamp>,
+    ordinary: Option<u64>,
     page: Page,
     page_epoch: u64,
     revision: u64,
@@ -168,7 +174,7 @@ fn capture(owner: HWND, focus: HWND, action: Action, native_down: Option<u32>) -
         || ime_active(owner)
         || unsafe { IsWindowVisible(focus) == 0 || IsWindowEnabled(focus) == 0 }
     { return None; }
-    let (draft, page_epoch, editor_revision, direct_press) = with_slot(owner, |s| {
+    let (draft, ordinary, page_epoch, editor_revision, direct_press) = with_slot(owner, |s| {
         if !action.allowed(s.page, s.doc.is_some()) || s.direct_lost { return None; }
         let direct_press = match (action, s.direct_after) {
             (Action::Send, Some(after)) => {
@@ -179,11 +185,11 @@ fn capture(owner: HWND, focus: HWND, action: Action, native_down: Option<u32>) -
             }
             _ => None,
         };
-        Some((s.doc, s.page_epoch, s.revision, direct_press))
+        Some((s.doc, s.ordinary, s.page_epoch, s.revision, direct_press))
     })??;
     let clipboard_sequence = matches!(action, Action::CopyContext | Action::CopyReply | Action::Replace | Action::PasteNew)
         .then(host_clipboard::launcher_clipboard_sequence);
-    Some(Receipt { action, draft, page_epoch, editor_revision, focus, hwnd: owner, clipboard_sequence, direct_press })
+    Some(Receipt { action, draft, ordinary, page_epoch, editor_revision, focus, hwnd: owner, clipboard_sequence, direct_press })
 }
 
 fn direct_release(stamp: Receipt, native_up: Option<u32>) -> bool {
@@ -203,7 +209,7 @@ fn direct_paint_is_current(s: &UiSlot, stamp: Receipt) -> bool {
 
 fn queue(stamp: Receipt) {
     if let Some(wake) = with_slot(stamp.hwnd, |s| {
-        if s.doc != stamp.draft || s.page_epoch != stamp.page_epoch || s.revision != stamp.editor_revision
+        if s.doc != stamp.draft || s.ordinary != stamp.ordinary || s.page_epoch != stamp.page_epoch || s.revision != stamp.editor_revision
             || s.direct_lost || !direct_paint_is_current(s, stamp)
             || !stamp.action.allowed(s.page, s.doc.is_some()) { return None; }
         // Do not overwrite a prior pending command. Each consumed action
@@ -404,7 +410,7 @@ unsafe extern "system" fn observe_output(
 }
 
 struct OutputProjection {
-    owner: ReplyOwner,
+    owner: ReplyTarget,
     shown_bytes: usize,
     units: usize,
     revision: u64,
@@ -456,10 +462,11 @@ pub(crate) struct QuestionWindow {
     font: HFONT,
     dpi: u32,
     document: Option<Document>,
+    ordinary: Option<OrdinaryPaint>,
     direct_notice: Option<String>,
     output_before_preview: Option<PreviewRestore>,
     output_projection: Option<OutputProjection>,
-    append_refused: Option<ReplyOwner>,
+    append_refused: Option<ReplyTarget>,
     appended_last_frame: bool,
 }
 
@@ -485,14 +492,14 @@ impl QuestionWindow {
         if [title, hint, question_label, edit, output, png_preview_child, status].into_iter().chain(buttons).any(|w| w.is_null()) {
             return Err("无法创建 AI Anywhere 提问控件。".into());
         }
-        UI.with(|slots| slots.borrow_mut().push(UiSlot { hwnd: h, wake, edit, doc: None, page: Page::Use, page_epoch: 0,
+        UI.with(|slots| slots.borrow_mut().push(UiSlot { hwnd: h, wake, edit, doc: None, ordinary: None, page: Page::Use, page_epoch: 0,
             revision: 0, ime: ImeUiState::default(), output_revision: 0,
             png_preview: None, png_focus_epoch: 0, press: None, attachment_enter: None,
             release: None, queued: None, direct_after: None, direct_lost: false,
             direct_input: None, direct_paints: 0, direct_paint: None }));
         let mut s = Self { settings: None, page: Page::Use, frame, title, hint, question_label, edit, output,
             png_preview_child, png_preview_pending: None, status, buttons,
-            font: null_mut(), dpi: 0, document: None, direct_notice: None, output_before_preview: None,
+            font: null_mut(), dpi: 0, document: None, ordinary: None, direct_notice: None, output_before_preview: None,
             output_projection: None, append_refused: None, appended_last_frame: false };
         let subclasses = unsafe { SetWindowSubclass(h, Some(frame_controls), CONTENT_SUBCLASS, 0) != 0
             && SetWindowSubclass(edit, Some(edit_events), EDIT_SUBCLASS, h as usize) != 0
@@ -521,6 +528,7 @@ impl QuestionWindow {
         self.page = page;
         with_slot(self.hwnd(), |slot| {
             slot.page = page;
+            slot.ordinary = if page == Page::Ordinary { self.ordinary_session() } else { None };
             slot.page_epoch = slot.page_epoch.wrapping_add(1);
             slot.press = None;
             slot.attachment_enter = None;
@@ -571,14 +579,16 @@ impl QuestionWindow {
             editor.panel.hold_detached_focus();
             editor.panel.park(current);
         }
-        self.set_page(Page::Use);
+        self.set_page(if self.ordinary.is_some() { Page::Ordinary } else { Page::Use });
     }
 
     pub(crate) fn return_to_use(&mut self, current: &Settings, discard: bool) {
         self.park_settings(current);
         if discard { self.settings = None; }
         if self.document.is_some() { self.focus_editor_on_recall(); }
-        else if self.foreground() {
+        else if self.page == Page::Ordinary {
+            self.focus_ordinary_after_recall();
+        } else if self.foreground() {
             let paste = self.action_control(Action::PasteNew);
             unsafe {
                 SetFocus(if IsWindowEnabled(paste) != 0 { paste } else { self.action_control(Action::Settings) });
@@ -594,7 +604,7 @@ impl QuestionWindow {
                 // Reload must not capture focus. Hide the old Pane before
                 // invalidating its queued callbacks; call the entry to reopen.
                 self.frame.hide();
-                self.set_page(Page::Use);
+                self.set_page(if self.ordinary.is_some() { Page::Ordinary } else { Page::Use });
             }
             self.settings = None;
         }
@@ -663,6 +673,125 @@ impl QuestionWindow {
     pub(crate) fn output(&self) -> HWND { self.output }
     pub(crate) fn ime_fixture(&self) -> Option<ImeProbe> { ime_probe(self.hwnd()) }
     pub(crate) fn appended_last_frame(&self) -> bool { self.appended_last_frame }
+    pub(crate) fn ordinary_session(&self) -> Option<u64> { self.ordinary.as_ref().map(|s| s.session) }
+    pub(crate) fn hide_ordinary_for_recall(&self) { self.frame.hide(); }
+    pub(crate) fn ordinary_is_showing(&self, session: u64) -> bool {
+        self.page == Page::Ordinary && self.ordinary_session() == Some(session)
+    }
+
+    pub(crate) fn focus_ordinary_after_recall(&self) {
+        if !self.foreground() || self.page != Page::Ordinary { return; }
+        if self.ordinary.as_ref().is_some_and(|s| s.quick) {
+            if unsafe { IsWindowVisible(self.output) != 0 && IsWindowEnabled(self.output) != 0 } {
+                let range = selection(self.output);
+                unsafe { SetFocus(self.output); }
+                if self.foreground() && unsafe { GetFocus() == self.output } {
+                    send(self.output, EM_SETSEL, range.0 as usize, range.1 as isize);
+                }
+            }
+        } else {
+            self.focus_edit_preserving_range();
+        }
+    }
+
+    pub(crate) fn show_ordinary(&mut self, paint: OrdinaryPaint, draft: &str, answer: &str,
+                                 bookmark: Option<WorkspaceBookmark>) -> Res<()> {
+        if !self.foreground() || self.document.is_some() || self.settings_open() {
+            return Err("请先完成当前临时提问或离开设置。".into());
+        }
+        let session = paint.session;
+        if self.ordinary_is_showing(session) {
+            self.focus_ordinary_after_recall();
+            return Ok(());
+        }
+        if self.ordinary.is_some() { return Err("请先停放当前草稿。".into()); }
+        self.output_projection = None;
+        self.append_refused = None;
+        self.ordinary = Some(paint);
+        set(self.edit, &display_lines(draft));
+        set(self.output, &display_lines(answer));
+        self.set_page(Page::Ordinary);
+        if let Some(bookmark) = bookmark {
+            for (control, range) in [(self.edit, bookmark.question), (self.output, bookmark.answer)] {
+                send(control, EM_SETSEL, range.0 as usize, range.1 as isize);
+            }
+            let first = send(self.output, EM_GETFIRSTVISIBLELINE, 0, 0);
+            if first >= 0 && bookmark.first_line >= 0 {
+                send(self.output, EM_LINESCROLL, 0, bookmark.first_line - first);
+            }
+        }
+        self.focus_ordinary_after_recall();
+        Ok(())
+    }
+
+    pub(crate) fn park_ordinary(&mut self, current: &Settings) -> Res<Option<(u64, String, WorkspaceBookmark)>> {
+        let Some(session) = self.ordinary_session() else { return Ok(None); };
+        if !self.frame.owns(self.edit) { return Err("提问控件已经关闭。".into()); }
+        let draft = self.raw_question()?;
+        let bookmark = WorkspaceBookmark {
+            question: selection(self.edit), answer: selection(self.output),
+            first_line: send(self.output, EM_GETFIRSTVISIBLELINE, 0, 0),
+        };
+        // Hide/park the actual Settings child before changing the use lane.
+        // Merely setting Page::Use would leave the old child visible.
+        self.park_settings(current);
+        self.ordinary = None;
+        self.output_projection = None;
+        self.append_refused = None;
+        self.set_page(Page::Use);
+        set(self.edit, "");
+        set(self.output, "");
+        Ok(Some((session, draft, bookmark)))
+    }
+
+    pub(crate) fn install_ordinary_status(&mut self, paint: OrdinaryPaint) {
+        if self.ordinary_session() == Some(paint.session) {
+            let layout_changed = self.ordinary.as_ref().is_some_and(|old| old.quick != paint.quick);
+            self.ordinary = Some(paint);
+            if self.page == Page::Ordinary {
+                self.paint_ordinary();
+                if layout_changed { self.layout(); }
+            }
+        }
+    }
+
+    fn paint_ordinary(&self) {
+        let Some(state) = &self.ordinary else { return; };
+        for control in [self.title, self.hint, self.status, self.output] { show(control, true); }
+        show(self.png_preview_child, false);
+        for control in [self.question_label, self.edit] { show(control, !state.quick); }
+        for (action, _) in Action::ROWS {
+            let (visible, enabled) = match action {
+                Action::Use => (true, false),
+                Action::Settings | Action::Back => (true, true),
+                Action::Send => (!state.quick, state.can_send && state.pending.is_none()),
+                Action::Preview => (state.quick, true),
+                Action::CopyReply | Action::SaveReply => (true, state.exportable),
+                Action::Cancel => (state.pending.is_some(), state.pending.is_some() && !state.canceling),
+                _ => (false, false),
+            };
+            let control = self.action_control(action);
+            show(control, visible);
+            unsafe { EnableWindow(control, i32::from(enabled)); }
+        }
+        set(self.title, &state.title);
+        set(self.hint, &state.destination);
+        set(self.status, &state.status);
+        set(self.action_control(Action::Send), "发送");
+        set(self.action_control(Action::Preview), "继续提问");
+        set(self.action_control(Action::CopyReply), if state.partial { "复制已收到的部分" } else { "复制回答" });
+        set(self.action_control(Action::SaveReply), if state.partial { "保存已收到的部分" } else { "保存回答" });
+    }
+
+    pub(crate) fn render_ordinary_answer(&mut self, session: u64, value: &str, follow_new: bool) {
+        if !self.ordinary_is_showing(session) { return; }
+        let owner = self.ordinary.as_ref().and_then(|state|
+            state.pending.filter(|_| !state.canceling)).map(ReplyTarget::Ordinary);
+        Self::refresh_reply_control(self.hwnd(), self.output, self.foreground(), value,
+            follow_new, false, owner, &mut self.output_projection,
+            &mut self.append_refused, &mut self.appended_last_frame);
+    }
+
     pub(crate) fn focus_editor_on_recall(&self) {
         if !self.settings_open() && self.document().is_some_and(|doc| !doc.preview_open() && doc.pending().is_none()) {
             self.focus_edit_preserving_range();
@@ -683,8 +812,8 @@ impl QuestionWindow {
         }
     }
     pub(crate) fn show_document(&mut self, doc: Document) -> Res<()> {
-        if !self.foreground() || self.document.is_some() || self.settings_open() {
-            return Err("AI Anywhere 已有临时提问，或未获得前台。未导入新背景。".into());
+        if !self.foreground() || self.document.is_some() || self.settings_open() || self.ordinary.is_some() {
+            return Err("AI Anywhere 已有提问或普通草稿，或未获得前台。未导入新背景。".into());
         }
         let preset_text = doc.text_preset().is_some();
         let vision = doc.is_vision();
@@ -797,6 +926,7 @@ impl QuestionWindow {
     }
 
     pub(crate) fn retire_document(&mut self) -> Option<ReplyOwner> {
+        if self.ordinary.is_some() { return None; }
         self.clear_png_preview();
         self.clear_direct_confirmation();
         let job = self.document.take().and_then(|d| d.pending());
@@ -818,6 +948,10 @@ impl QuestionWindow {
     pub(crate) fn status(&self, value: &str) { set(self.status, value); }
 
     pub(crate) fn changed(&self) {
+        if self.page == Page::Ordinary {
+            self.paint_ordinary();
+            return;
+        }
         let using = !self.settings_open();
         let stamp = self.document.as_ref().filter(|_| using).map(Document::stamp);
         with_slot(self.hwnd(), |s| {
@@ -1029,38 +1163,50 @@ impl QuestionWindow {
     pub(crate) fn render_new_output(&mut self) { self.refresh_output(true); }
 
     fn refresh_output(&mut self, follow_new_request: bool) {
-        self.appended_last_frame = false;
-        let saved = self.output_projection.take();
-        let Some(doc) = &self.document else { return; };
-        let value = doc.display();
-        let range = selection(self.output);
-        let first = send(self.output, EM_GETFIRSTVISIBLELINE, 0, 0);
-        let follows = !doc.preview_open()
-            && (follow_new_request || (range.0 == range.1 && reply_output_at_bottom(self.output)));
-        let hwnd = self.hwnd();
+        let Some(doc) = &self.document else {
+            self.appended_last_frame = false;
+            self.output_projection = None;
+            return;
+        };
+        let owner = doc.pending().filter(|_| doc.can_cancel()).map(ReplyTarget::Temporary);
+        Self::refresh_reply_control(self.hwnd(), self.output, self.foreground(), doc.display(),
+            follow_new_request, doc.preview_open(), owner, &mut self.output_projection,
+            &mut self.append_refused, &mut self.appended_last_frame);
+    }
+
+    fn refresh_reply_control(hwnd: HWND, output: HWND, foreground: bool, value: &str,
+                             follow_new_request: bool, preview: bool, owner: Option<ReplyTarget>,
+                             projection: &mut Option<OutputProjection>, refused: &mut Option<ReplyTarget>,
+                             appended: &mut bool) {
+        *appended = false;
+        let saved = projection.take();
+        let range = selection(output);
+        let first = send(output, EM_GETFIRSTVISIBLELINE, 0, 0);
+        let follows = !preview
+            && (follow_new_request || (range.0 == range.1 && reply_output_at_bottom(output)));
         let revision = || with_slot(hwnd, |s| s.output_revision).unwrap_or_default();
         let old = revision();
-        let owner = doc.pending().filter(|&job| {
-            doc.can_cancel() && self.append_refused != Some(job) && self.frame.is_foreground()
-                && unsafe { IsWindowVisible(self.output) != 0 && GetWindowLongW(self.output, GWL_STYLE) as u32
+        let owner = owner.filter(|&job| {
+            *refused != Some(job) && foreground
+                && unsafe { IsWindowVisible(output) != 0 && GetWindowLongW(output, GWL_STYLE) as u32
                     & ES_READONLY as u32 != 0 }
-                && send(self.output, EM_GETLIMITTEXT, 0, 0) == REPLY_APPEND_UNITS as isize
+                && send(output, EM_GETLIMITTEXT, 0, 0) == REPLY_APPEND_UNITS as isize
         });
 
         if let Some(saved) = saved.filter(|s| {
             !follow_new_request && follows && owner == Some(s.owner)
                 && range == (s.units as u32, s.units as u32) && s.revision == old
-                && unsafe { GetWindowTextLengthW(self.output) } == s.units as i32
+                && unsafe { GetWindowTextLengthW(output) } == s.units as i32
         }) {
-            match append_native_reply_tail(self.output, value, saved.shown_bytes, saved.units, old, revision) {
+            match append_native_reply_tail(output, value, saved.shown_bytes, saved.units, old, revision) {
                 NativeReplyAppend::Appended { units, revision } => {
-                    self.output_projection = Some(OutputProjection {
+                    *projection = Some(OutputProjection {
                         owner: saved.owner, shown_bytes: value.len(), units, revision,
                     });
-                    self.appended_last_frame = true;
+                    *appended = true;
                     return;
                 }
-                NativeReplyAppend::Refused => self.append_refused = Some(saved.owner),
+                NativeReplyAppend::Refused => *refused = Some(saved.owner),
                 NativeReplyAppend::Unavailable => {}
             }
         }
@@ -1068,22 +1214,22 @@ impl QuestionWindow {
         let encoded = wide(&display_lines(value));
         let units = encoded.len() - 1;
         let previous = revision();
-        let wrote = unsafe { SetWindowTextW(self.output, encoded.as_ptr()) } != 0;
+        let wrote = unsafe { SetWindowTextW(output, encoded.as_ptr()) } != 0;
         if follows {
-            let end = unsafe { GetWindowTextLengthW(self.output) }.max(0) as usize;
-            send(self.output, EM_SETSEL, end, end as isize);
-            send(self.output, EM_SCROLLCARET, 0, 0);
+            let end = unsafe { GetWindowTextLengthW(output) }.max(0) as usize;
+            send(output, EM_SETSEL, end, end as isize);
+            send(output, EM_SCROLLCARET, 0, 0);
             let current = revision();
-            if let Some(owner) = owner.filter(|&id| self.append_refused != Some(id) && wrote
+            if let Some(owner) = owner.filter(|&id| *refused != Some(id) && wrote
                 && units <= REPLY_APPEND_UNITS && end == units && current == previous.wrapping_add(1)
                 && !encoded[..units].contains(&0))
             {
-                self.output_projection = Some(OutputProjection { owner, shown_bytes: value.len(), units, revision: current });
+                *projection = Some(OutputProjection { owner, shown_bytes: value.len(), units, revision: current });
             }
         } else {
-            send(self.output, EM_SETSEL, range.0 as usize, range.1 as isize);
-            let now = send(self.output, EM_GETFIRSTVISIBLELINE, 0, 0);
-            if now >= 0 && first >= 0 { send(self.output, EM_LINESCROLL, 0, first - now); }
+            send(output, EM_SETSEL, range.0 as usize, range.1 as isize);
+            let now = send(output, EM_GETFIRSTVISIBLELINE, 0, 0);
+            if now >= 0 && first >= 0 { send(output, EM_LINESCROLL, 0, first - now); }
         }
     }
 
@@ -1176,7 +1322,7 @@ impl QuestionWindow {
     pub(crate) fn current(&self, receipt: Receipt) -> bool {
         receipt.hwnd == self.hwnd() && self.frame.is_foreground() && !ime_active(self.hwnd())
             && with_slot(self.hwnd(), |s| s.revision == receipt.editor_revision && s.doc == receipt.draft
-                && s.page_epoch == receipt.page_epoch && !s.direct_lost
+                && s.ordinary == receipt.ordinary && s.page_epoch == receipt.page_epoch && !s.direct_lost
                 && direct_paint_is_current(s, receipt)
                 && receipt.action.allowed(s.page, s.doc.is_some())).unwrap_or(false)
             && self.frame.owns(receipt.focus)
@@ -1254,7 +1400,9 @@ impl QuestionWindow {
         move_to(self.question_label, gutter, px(76), width, px(22));
         move_to(self.edit, gutter, px(102), width, px(72));
         let output_height = (bottom - px(298)).max(px(24));
-        move_to(self.output, gutter, px(186), width, output_height);
+        if self.page == Page::Ordinary && self.ordinary.as_ref().is_some_and(|state| state.quick) {
+            move_to(self.output, gutter, px(80), width, (bottom - px(192)).max(px(24)));
+        } else { move_to(self.output, gutter, px(186), width, output_height); }
         move_to(self.png_preview_child, gutter, px(186), width, output_height);
         let step = (width / 5).max(1);
         for (index, child) in self.buttons.into_iter().take(9).enumerate() {

@@ -161,7 +161,7 @@ unsafe extern "system" fn observe_text_preset_confirm(owner: HWND, _: u32, _: us
 }
 
 impl App {
-    fn require_anywhere_use_enabled(&self) -> Res<()> {
+    pub(super) fn require_anywhere_use_enabled(&self) -> Res<()> {
         let user = self.config.parent().ok_or("找不到配置目录。")?;
         if !self.registry.enabled(plugins::ANYWHERE)
             || !Registry::enabled_on_disk(user, plugins::ANYWHERE, true)?
@@ -564,13 +564,13 @@ impl App {
         self.enter_anywhere_settings()
     }
 
-    fn prepare_anywhere_settings(&mut self) -> Res<()> {
+    pub(super) fn prepare_anywhere_settings(&mut self) -> Res<()> {
         let Some(window) = &mut self.anywhere_question else { return Err("无法打开 AI Anywhere。".into()); };
         let config_dir = self.config.parent().ok_or("找不到配置目录。")?;
         window.prepare_settings(&self.settings, config_dir, &self.exe)
     }
 
-    fn enter_anywhere_settings(&mut self) -> Res<()> {
+    pub(super) fn enter_anywhere_settings(&mut self) -> Res<()> {
         let window = self.anywhere_question.as_mut().ok_or("无法打开 AI Anywhere 设置。")?;
         let visible = window.frame_visible();
         let focused = window.enter_settings();
@@ -602,12 +602,14 @@ impl App {
                 if let Some(window) = self.anywhere_question.as_mut().filter(|window| window.settings_current(claim)) {
                     window.return_to_use(&self.settings, discard);
                 }
+                self.sync_ordinary_composer(true, false);
             }
             settings_ui::Outcome::Save(edit) => {
                 let saved = self.publish_anywhere_settings(claim, edit);
                 if let Some(window) = &mut self.anywhere_question {
                     window.settings_result(claim, &self.settings, saved);
                 }
+                self.sync_ordinary_composer(false, false);
             }
             _ => {}
         }
@@ -632,12 +634,14 @@ impl App {
         let doc = if already_open { None } else {
             Some(Document::new(DocumentId::allocate(&mut self.next_anywhere_document)?, text, source, provider)?)
         };
-        let target = self.anywhere_question.as_mut().unwrap();
+        let target = self.anywhere_question.as_ref().unwrap();
         target.reveal();
         if !target.foreground() {
             target.abandon_unopened();
             return Err("Windows 未切到 AI Anywhere，未导入背景。请重试。".into());
         }
+        self.park_ordinary_composer()?;
+        let target = self.anywhere_question.as_mut().unwrap();
         target.park_settings(&self.settings);
         if let Some(doc) = doc {
             target.show_document(doc)?;
@@ -658,7 +662,7 @@ impl App {
 
     fn retire_anywhere_job(&mut self, owner: Option<ReplyOwner>) {
         if let Some(owner) = owner {
-            if let Some(active) = self.busy.as_mut().filter(|job| job.anywhere == Some(owner)) {
+            if let Some(active) = self.busy.as_mut().filter(|job| job.anywhere == Some(ReplyTarget::Temporary(owner))) {
                 active.stale = true;
                 active.cancel.store(true, Ordering::Relaxed);
             }
@@ -666,6 +670,10 @@ impl App {
     }
 
     pub(super) fn retire_detached_question(&mut self) {
+        if self.park_ordinary_composer().is_err() {
+            if let Some(window) = &self.anywhere_question { window.hide_ordinary_for_recall(); }
+            return;
+        }
         self.cancel_detached_question_paste();
         let owner = self.anywhere_question.as_mut().and_then(|window| {
             window.park_settings(&self.settings);
@@ -683,6 +691,7 @@ impl App {
             owner
         });
         self.retire_anywhere_job(owner);
+        self.sync_ordinary_composer(false, false);
     }
 
     pub(super) fn process_detached_question(&mut self) {
@@ -719,6 +728,7 @@ impl App {
     fn apply_detached_question_action(&mut self, receipt: Receipt) -> Res<()> {
         let Some(window) = &self.anywhere_question else { return Ok(()); };
         if self.quit || !window.current(receipt) || has_pending_session_event_since(0) { return Ok(()); }
+        if receipt.ordinary.is_some() { return self.apply_ordinary_action(receipt); }
         // Back/Cancel remain possible even after a plugin is revoked.
         match receipt.action {
             QuestionAction::Back => {
@@ -736,17 +746,20 @@ impl App {
             }
             QuestionAction::Use => {
                 if let Some(window) = &mut self.anywhere_question { window.return_to_use(&self.settings, false); }
+                self.sync_ordinary_composer(true, false);
                 return Ok(());
             }
             QuestionAction::PasteNew => return self.start_detached_question_paste(receipt, true),
             QuestionAction::Cancel => {
                 let owner = window.document().and_then(Document::pending);
-                if let Some(job) = self.busy.as_mut().filter(|j| j.anywhere.is_some() && j.anywhere == owner) {
-                    let window = self.anywhere_question.as_mut().unwrap();
-                    if window.document_mut().is_some_and(|doc| doc.cancel(job.anywhere.unwrap())) {
-                        job.cancel.store(true, Ordering::Relaxed);
-                        window.changed();
-                        window.status("正在取消；已收到的回答会保留。");
+                if let Some(owner) = owner {
+                    if let Some(job) = self.busy.as_mut().filter(|j| j.anywhere == Some(ReplyTarget::Temporary(owner))) {
+                        let window = self.anywhere_question.as_mut().unwrap();
+                        if window.document_mut().is_some_and(|doc| doc.cancel(owner)) {
+                            job.cancel.store(true, Ordering::Relaxed);
+                            window.changed();
+                            window.status("正在取消；已收到的回答会保留。");
+                        }
                     }
                 }
                 return Ok(());
@@ -1156,6 +1169,18 @@ impl App {
         let Some(window) = self.anywhere_question.as_ref().filter(|w| w.current(receipt)) else { return Ok(()); };
         let Some(doc) = window.document() else { return Ok(()); };
         let text = doc.exportable_answer().ok_or("没有可保存的回答。")?;
+        if Self::save_anywhere_text(window.hwnd(), text, || {
+            if !window.current(receipt) || self.quit || has_pending_session_event_since(0) {
+                return Err("提问窗口或回答已改变，未保存。".into());
+            }
+            self.require_detached_document_scope(doc)
+        })? {
+            window.status("已保存回答。");
+        }
+        Ok(())
+    }
+
+    pub(super) fn save_anywhere_text(owner: HWND, text: &str, revalidate: impl FnOnce() -> Res<()>) -> Res<bool> {
         let mut path = wide("QingDock-result.txt");
         path.resize(4096, 0);
         let filter = wide("文本文件 (*.txt)\0*.txt\0\0");
@@ -1163,7 +1188,7 @@ impl App {
         let picked = unsafe {
             let mut ofn: OPENFILENAMEW = std::mem::zeroed();
             ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
-            ofn.hwndOwner = window.hwnd();
+            ofn.hwndOwner = owner;
             ofn.lpstrFilter = filter.as_ptr();
             ofn.lpstrFile = path.as_mut_ptr();
             ofn.nMaxFile = path.len() as u32;
@@ -1171,11 +1196,8 @@ impl App {
             ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
             GetSaveFileNameW(&mut ofn) != 0
         };
-        if !picked { return Ok(()); }
-        if !window.current(receipt) || self.quit || has_pending_session_event_since(0) {
-            return Err("提问窗口或回答已改变，未保存。".into());
-        }
-        self.require_detached_document_scope(doc)?;
+        if !picked { return Ok(false); }
+        revalidate()?;
         use std::os::windows::ffi::OsStringExt;
         let name = PathBuf::from(std::ffi::OsString::from_wide(
             &path[..path.iter().position(|&unit| unit == 0).unwrap_or(path.len())],
@@ -1186,8 +1208,7 @@ impl App {
         // No write is permitted until normal focus and the same document
         // survived the native modal picker.
         std::fs::write(name, text.as_bytes()).map_err(|error| error.to_string())?;
-        window.status("已保存回答。");
-        Ok(())
+        Ok(true)
     }
 }
 

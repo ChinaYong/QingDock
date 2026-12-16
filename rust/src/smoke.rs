@@ -125,6 +125,10 @@ pub fn direct_png_exact_loopback(input: &'static str, system: &'static str, png:
     start_loopback_with_png(vec![(input, FIRST.into())], Fixture::DirectFile { system, png: true }, Some(png))
 }
 
+pub fn ordinary_loopback(system: &'static str) -> Res<(Provider, LoopbackProbe)> {
+    start_loopback(vec![(QUESTION, FIRST.into()), (CONTINUED, SECOND.into())], Fixture::Ordinary { system })
+}
+
 pub fn translation_loopback() -> Res<(Provider, LoopbackProbe)> {
     start_loopback(vec![(QUESTION, FIRST.into())], Fixture::Regular)
 }
@@ -132,6 +136,7 @@ pub fn translation_loopback() -> Res<(Provider, LoopbackProbe)> {
 #[derive(Clone, Copy)]
 enum Fixture {
     Regular,
+    Ordinary { system: &'static str },
     TextPreset { systems: [&'static str; 2] },
     DirectFile { system: &'static str, png: bool },
     Selection { length_limited: bool },
@@ -158,6 +163,7 @@ fn start_loopback_with_png(
     let provider = Provider {
         id: match fixture {
             Fixture::Regular => "smoke-loopback".into(),
+            Fixture::Ordinary { .. } => "smoke-ordinary".into(),
             Fixture::TextPreset { .. } => "smoke-text-preset".into(),
             Fixture::DirectFile { png: true, .. } => "smoke-direct-png".into(),
             Fixture::DirectFile { png: false, .. } => "smoke-direct-file".into(),
@@ -179,6 +185,7 @@ fn serve_exchanges(
     expected_png: Option<&[u8]>,
 ) -> Result<(), Failure> {
     let selection = matches!(fixture, Fixture::Selection { .. });
+    let ordinary_system = match fixture { Fixture::Ordinary { system } => Some(system), _ => None };
     let direct_file = matches!(fixture, Fixture::DirectFile { .. });
     let direct_png = matches!(fixture, Fixture::DirectFile { png: true, .. });
     let preset_systems = match fixture {
@@ -233,8 +240,8 @@ fn serve_exchanges(
                 break;
             }
             let header_name = header.to_ascii_lowercase();
-            if direct_png && header_name.starts_with("cookie:") { return Err(fail("unexpected_cookie")); }
-            if (selection || preset_systems.is_some()) && header_name.starts_with("authorization:") {
+            if (direct_png || ordinary_system.is_some()) && header_name.starts_with("cookie:") { return Err(fail("unexpected_cookie")); }
+            if (selection || preset_systems.is_some() || ordinary_system.is_some()) && header_name.starts_with("authorization:") {
                 return Err(fail("unexpected_authorization"));
             }
             if translation_system.is_some() && header_name.starts_with("authorization:") {
@@ -276,6 +283,14 @@ fn serve_exchanges(
             }
         } else if messages.last().and_then(|m| m["content"].as_str()) != Some(ask) {
             return Err(fail("prompt_mismatch"));
+        }
+        if let Some(system) = ordinary_system {
+            if value["stream"].as_bool() != Some(true) || messages.len() != 2 + 2 * i
+                || messages[0]["role"] != "system" || messages[0]["content"].as_str() != Some(system)
+                || messages.last().and_then(|turn| turn["role"].as_str()) != Some("user")
+            {
+                return Err(fail("ordinary_request_shape"));
+            }
         }
         if let Some(system) = translation_system {
             if value["model"].as_str() != Some(HOME_TRANSLATION_MODEL)

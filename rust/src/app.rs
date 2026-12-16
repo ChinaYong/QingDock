@@ -1,5 +1,8 @@
 #[path = "anywhere_integration.rs"]
 mod anywhere_integration;
+#[path = "anywhere_ordinary.rs"]
+pub(crate) mod anywhere_ordinary;
+use anywhere_ordinary::{OrdinaryLane, ReplyTarget};
 pub(crate) use anywhere_integration::validate_direct_file_identity;
 #[path = "home_vision_acquire.rs"]
 mod home_vision_acquire;
@@ -1234,7 +1237,7 @@ struct SelectionQuestion {
 }
 
 struct Active {
-    anywhere: Option<ReplyOwner>,
+    anywhere: Option<ReplyTarget>,
     id: u64,
     kind: Job,
     automatic: Option<TranslationPermit>,
@@ -1540,6 +1543,7 @@ struct App {
     paste_target: Option<PasteTarget>,
     question_paste: Option<QuestionPaste>,
     anywhere_question: Option<QuestionWindow>,
+    ordinary_anywhere: OrdinaryLane,
     next_anywhere_document: u64,
     anywhere_png_preview: Option<crate::anywhere_question::DraftStamp>,
     detached_return_home: bool,
@@ -2711,6 +2715,7 @@ impl App {
             paste_target: None,
             question_paste: None,
             anywhere_question: None,
+            ordinary_anywhere: OrdinaryLane::default(),
             next_anywhere_document: 0,
             anywhere_png_preview: None,
             detached_return_home: false,
@@ -7430,6 +7435,15 @@ impl App {
     }
     fn begin_targeted(&mut self, kind: Job, input: String, automatic: Option<TranslationPermit>,
                       anywhere: Option<ReplyOwner>) -> Res<(u64, Arc<AtomicBool>)> {
+        self.begin_anywhere_target(kind, input, automatic, anywhere.map(ReplyTarget::Temporary))
+    }
+    fn begin_anywhere_target(&mut self, kind: Job, input: String, automatic: Option<TranslationPermit>,
+                             anywhere: Option<ReplyTarget>) -> Res<(u64, Arc<AtomicBool>)> {
+        if let Some(ReplyTarget::Ordinary(owner)) = anywhere {
+            if kind != Job::Assistant || automatic.is_some() || self.next.checked_add(1) != Some(owner.request) {
+                return Err("AI Anywhere 请求已改变。".into());
+            }
+        }
         if self.user_job_active() || (automatic.is_some() && self.busy.is_some()) {
             return Err("已有操作执行中，可等待或取消。".into());
         }
@@ -9179,7 +9193,10 @@ impl App {
                         continue;
                     };
                     if let Some(owner) = j.anywhere {
-                        self.append_detached_question(owner, &s);
+                        match owner {
+                            ReplyTarget::Temporary(owner) => self.append_detached_question(owner, &s),
+                            ReplyTarget::Ordinary(owner) => self.append_ordinary_answer(owner, &s),
+                        }
                         continue;
                     }
                     match j.kind {
@@ -9214,9 +9231,14 @@ impl App {
                     if let Some(owner) = self.busy.as_ref().and_then(|job| job.anywhere) {
                         let job = self.busy.take().unwrap();
                         if !job.is_stale() {
-                            let success = self.finish_detached_question(owner, v);
-                            if success && complete_answer && job.launcher_use.is_some() {
-                                self.complete_registered_use(job.launcher_use, true);
+                            match owner {
+                                ReplyTarget::Temporary(owner) => {
+                                    let success = self.finish_detached_question(owner, v);
+                                    if success && complete_answer && job.launcher_use.is_some() {
+                                        self.complete_registered_use(job.launcher_use, true);
+                                    }
+                                }
+                                ReplyTarget::Ordinary(owner) => self.finish_ordinary_answer(owner, job, v, complete_answer),
                             }
                         }
                         continue;
@@ -23540,13 +23562,14 @@ exit $Code
         let detached_question = self.exercise_detached_question();
         let text_preset_dispatch = self.exercise_text_preset_dispatch();
         let detached_anywhere_settings = self.exercise_detached_anywhere_settings();
+        let ordinary_anywhere = self.exercise_ordinary_anywhere();
         Self::record_smoke(format_args!("legacy: ai={ai}, recovery={recovery}, transcript={transcript}, command={command}"));
         // Keep the search clear fixture's own theme, rows and input changes
         // separate from the preceding native pointer scenarios.
         let home_clear = self.exercise_home_search_clear();
         let reply_append = self.exercise_reply_append();
         let reopen = Self::exercise_reopen_workflow();
-        navigation && resources && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && home_translation && side_button && selection_whitespace && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && reply_save && command && selection_question && detached_question && text_preset_dispatch && detached_anywhere_settings && reply_append && reopen
+        navigation && resources && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && home_translation && side_button && selection_whitespace && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && reply_save && command && selection_question && detached_question && text_preset_dispatch && detached_anywhere_settings && ordinary_anywhere && reply_append && reopen
     }
 }
 impl Drop for App {

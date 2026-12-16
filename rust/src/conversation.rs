@@ -70,6 +70,32 @@ impl Conversation {
             self.history.drain(..2);
         }
     }
+    #[cfg(windows)]
+    pub(crate) fn begin_ordinary_turn(&mut self, input: &str) {
+        if !self.text.is_empty() { self.text.push_str("\n\n"); }
+        self.text.push_str("输入：");
+        self.text.push_str(input);
+        self.text.push_str("\n\n回答：\n");
+        self.begin_answer();
+        self.draft.clear();
+    }
+    #[cfg(windows)]
+    pub(crate) fn append_ordinary_chunk(&mut self, delta: &str) {
+        self.last.push_str(delta);
+        self.text.push_str(delta);
+    }
+    #[cfg(windows)]
+    pub(crate) fn complete_ordinary_turn(&mut self, input: String, answer: String) {
+        if self.last != answer {
+            // The latest reply is the exact suffix during a live ordinary turn.
+            if let Some(prefix) = self.text.strip_suffix(&self.last) {
+                self.text.truncate(prefix.len());
+                self.text.push_str(&answer);
+            }
+            self.last = answer;
+        }
+        self.received(input, self.last.clone());
+    }
     pub fn same(&self, p: &Preset) -> bool {
         self.preset.as_ref().is_some_and(|a| {
             a.keyword.eq_ignore_ascii_case(&p.keyword)
