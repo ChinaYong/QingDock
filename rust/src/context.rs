@@ -108,14 +108,23 @@ pub fn show(
 }
 
 #[derive(Clone, Copy, Default)]
-pub struct PinMenu {
+pub struct RegisteredMenu {
     // None means no action can match that surface at all.
     pub launcher: Option<bool>,
     pub panel: Option<bool>,
+    pub edit_shortcut: bool,
 }
 
-unsafe fn build_pin_menu(state: PinMenu) -> HMENU {
-    if state.launcher.is_none() && state.panel.is_none() { return null_mut(); }
+pub(crate) const EDIT_SHORTCUT: u16 = 3;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RegisteredMenuAction {
+    Pin(crate::plugins::Surface),
+    EditShortcut,
+}
+
+unsafe fn build_registered_menu(state: RegisteredMenu) -> HMENU {
+    if state.launcher.is_none() && state.panel.is_none() && !state.edit_shortcut { return null_mut(); }
     let menu = CreatePopupMenu();
     if menu.is_null() { return menu; }
     if let Some(pinned) = state.launcher {
@@ -124,33 +133,37 @@ unsafe fn build_pin_menu(state: PinMenu) -> HMENU {
     if let Some(pinned) = state.panel {
         item(menu, 2, if pinned { "取消固定到超级面板" } else { "固定到超级面板" });
     }
+    if state.edit_shortcut {
+        if state.launcher.is_some() || state.panel.is_some() { AppendMenuW(menu, MF_SEPARATOR, 0, null()); }
+        item(menu, usize::from(EDIT_SHORTCUT), "编辑这条指令…");
+    }
     menu
 }
 
-fn pin_target(command: i32, state: PinMenu) -> Option<crate::plugins::Surface> {
+fn registered_target(command: i32, state: RegisteredMenu) -> Option<RegisteredMenuAction> {
     use crate::plugins::Surface;
+    use RegisteredMenuAction::*;
     match command {
-        1 if state.launcher.is_some() => Some(Surface::Launcher),
-        2 if state.panel.is_some() => Some(Surface::Selection),
+        1 if state.launcher.is_some() => Some(Pin(Surface::Launcher)),
+        2 if state.panel.is_some() => Some(Pin(Surface::Selection)),
+        n if n == i32::from(EDIT_SHORTCUT) && state.edit_shortcut => Some(EditShortcut),
         _ => None,
     }
 }
 
-pub fn show_pins(
-    owner: HWND, at: POINT, state: PinMenu, observe_track: Option<fn(Option<i32>)>,
-) -> Option<crate::plugins::Surface> {
+pub fn show_registered(
+    owner: HWND, at: POINT, state: RegisteredMenu, observe_track: Option<fn(Option<i32>)>,
+) -> Option<RegisteredMenuAction> {
     unsafe {
-        let menu = build_pin_menu(state);
+        let menu = build_registered_menu(state);
         if menu.is_null() { return None; }
         if let Some(observe) = observe_track { observe(None); }
-        let command = TrackPopupMenu(
-            menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
-            at.x, at.y, 0, owner, null(),
-        );
+        let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON | if state.edit_shortcut { 0 } else { TPM_NONOTIFY };
+        let command = TrackPopupMenu(menu, flags, at.x, at.y, 0, owner, null());
         if let Some(observe) = observe_track { observe(Some(command)); }
         DestroyMenu(menu);
         PostMessageW(owner, WM_NULL, 0, 0);
-        pin_target(command, state)
+        registered_target(command, state)
     }
 }
 
@@ -259,8 +272,8 @@ mod tests {
     #[test]
     fn registered_pin_menu_only_offers_supported_targets() {
         use crate::plugins::Surface;
-        let state = PinMenu { launcher: None, panel: Some(true) };
-        let menu = unsafe { build_pin_menu(state) };
+        let state = RegisteredMenu { launcher: None, panel: Some(true), edit_shortcut: false };
+        let menu = unsafe { build_registered_menu(state) };
         assert!(!menu.is_null());
         let mut label = [0u16; 64];
         let count = unsafe { GetMenuItemCount(menu) };
@@ -268,9 +281,12 @@ mod tests {
         unsafe { DestroyMenu(menu); }
         assert_eq!(count, 1);
         assert_eq!(String::from_utf16_lossy(&label[..len as usize]), "取消固定到超级面板");
-        assert_eq!(pin_target(0, state), None);
-        assert_eq!(pin_target(1, state), None);
-        assert_eq!(pin_target(2, state), Some(Surface::Selection));
+        assert_eq!(registered_target(0, state), None);
+        assert_eq!(registered_target(1, state), None);
+        assert_eq!(registered_target(2, state), Some(RegisteredMenuAction::Pin(Surface::Selection)));
+        assert_eq!(registered_target(i32::from(EDIT_SHORTCUT), state), None);
+        let editable = RegisteredMenu { edit_shortcut: true, ..state };
+        assert_eq!(registered_target(i32::from(EDIT_SHORTCUT), editable), Some(RegisteredMenuAction::EditShortcut));
     }
 
     #[test]

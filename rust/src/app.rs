@@ -919,6 +919,13 @@ struct CommandHomeReturn {
     layout: HomeLayoutSnapshot,
 }
 
+struct HomeShortcutEdit {
+    stamp: ActionStamp,
+    rows: u64,
+    row: usize,
+    home: CommandHomeReturn,
+}
+
 struct HomePreviewAction {
     row: usize,
     rows: u64,
@@ -1338,6 +1345,7 @@ struct App {
     plugins_return_to_settings: bool,
     parked_host_settings: Option<settings_ui::Panel>,
     plugin_settings_drafts: [Option<settings_ui::Panel>; 2],
+    shortcut_settings_home: Option<CommandHomeReturn>,
     plugin_import_button: HWND,
     plugin_import_open: bool,
     plugin_import_fixture: Option<Option<PathBuf>>,
@@ -2405,6 +2413,7 @@ impl App {
             plugins_return_to_settings: false,
             parked_host_settings: None,
             plugin_settings_drafts: [None, None],
+            shortcut_settings_home: None,
             plugin_import_button,
             plugin_import_open: false,
             plugin_import_fixture: None,
@@ -3493,6 +3502,7 @@ impl App {
     }
     fn back_caption(&self) -> &'static str {
         match self.view {
+            View::Settings if self.shortcut_settings_home.is_some() => "返回搜索",
             View::Settings if self.builtin_settings_area().is_some() => "返回插件",
             View::Plugins if self.plugins_return_to_settings => "返回设置",
             _ => "返回搜索",
@@ -4909,6 +4919,84 @@ impl App {
             }
         }
     }
+    fn home_shortcut_index(&self, target: &plugins::Match) -> Option<usize> {
+        let Run::Shortcut(active) = &target.run else { return None; };
+        if target.surface != Surface::Launcher || target.plugin != plugins::SHORTCUTS
+            || !self.registry.plugin_visible(plugins::SHORTCUTS, Surface::Launcher)
+            || !self.registry.packages.iter().any(|p| p.id == plugins::SHORTCUTS && p.enabled && p.root.is_none())
+        { return None; }
+
+        // A published entry ID is just a keyword alias. Resolve its whole
+        // saved record, including identity; duplicate or stripped IDs never match.
+        let mut exact = self.settings.shortcuts.iter().enumerate().filter(|(_, command)| *command == active);
+        let (index, _) = exact.next()?;
+        if exact.next().is_some() { return None; }
+        let distinct = if let Some(id) = &active.history_id {
+            core::valid_shortcut_history_id(id) && self.settings.shortcuts.iter()
+                .filter(|command| command.history_id.as_ref() == Some(id)).count() == 1
+        } else {
+            // Old saved commands without IDs must also have a unique published alias.
+            let keyword = active.keyword.to_lowercase();
+            self.settings.shortcuts.iter().filter(|command| command.keyword.to_lowercase() == keyword).count() == 1
+        };
+        distinct.then_some(index)
+    }
+
+    fn home_shortcut_edit_witness(&self, row: usize, target: &plugins::Match) -> Option<HomeShortcutEdit> {
+        if self.view != View::Home || self.launcher_object.kind() != InputKind::None
+            || !self.action_source_is_current(Surface::Launcher)
+        { return None; }
+        self.home_shortcut_index(target)?;
+        Some(HomeShortcutEdit {
+            stamp: self.action_stamp(), rows: HOME_RESULT_ROWS.with(Cell::get), row,
+            home: CommandHomeReturn { query: get_units(self.search), layout: self.home_layout_snapshot()? },
+        })
+    }
+
+    fn home_shortcut_edit_current(&self, edit: &HomeShortcutEdit, target: &plugins::Match) -> bool {
+        self.action_source_is_current(Surface::Launcher)
+            && self.items_view == Some(View::Home) && self.launcher_object.kind() == InputKind::None
+            && self.paste_target.is_none() && self.question_paste.is_none()
+            && !self.ime_blocks_focus(self.search) && !has_pending_session_event_since(0)
+            && !EVENTS.with(|events| events.borrow().iter().any(|event| matches!(event, Event::Tray(_))))
+            && self.action_stamp() == edit.stamp && HOME_RESULT_ROWS.with(Cell::get) == edit.rows
+            && get_units(self.search) == edit.home.query && self.selected_row() == edit.row as isize
+            && matches!(self.items.get(edit.row), Some((_, Action::Registered(current))) if current.as_ref() == target)
+    }
+
+    fn open_home_shortcut_editor(&mut self, edit: HomeShortcutEdit) -> Res<()> {
+        let changed = || "当前指令已改变，请从主页重新选择。".to_owned();
+        let Some(Action::Registered(target)) = edit.home.layout.selected.as_ref() else { return Err(changed()); };
+        if !self.home_shortcut_edit_current(&edit, target) { return Err(changed()); }
+        let Run::Shortcut(shortcut) = &target.run else { return Err(changed()); };
+        let row = self.home_shortcut_index(target).ok_or_else(changed)?;
+        let (slot, _) = Self::builtin_settings_identity(SettingsArea::Shortcuts);
+        if self.plugin_settings_drafts[slot].as_ref().is_some_and(|panel| !panel.pristine_when_parked())
+            || self.parked_host_settings.is_some() || self.builtin_settings_area().is_some()
+        {
+            return Err("快捷指令还有未保存的草稿，请先从插件管理处理。".into());
+        }
+        let revision = ConfigRevision::read(&self.config)?;
+        if self.config_revision.as_ref() != Some(&revision) || revision.settings()?.shortcuts != self.settings.shortcuts {
+            return Err(SETTINGS_FILE_CONFLICT.into());
+        }
+        self.require_plugin_visible(plugins::SHORTCUTS, Surface::Launcher)?;
+        let config_dir = self.config.parent().unwrap_or(&self.exe);
+        if !Registry::enabled_on_disk(config_dir, plugins::SHORTCUTS, true)? {
+            return Err("快捷指令已停用，请重新选择。".into());
+        }
+        let mut editor = settings_ui::Panel::open_area(self.h, &self.settings, config_dir, &self.exe, SettingsArea::Shortcuts)?;
+        if !editor.select_initial_shortcut(row, shortcut) || !self.home_shortcut_edit_current(&edit, target) {
+            return Err(changed());
+        }
+        self.ensure_config_revision()?;
+        self.plugin_settings_drafts[slot] = None; // Only a proved pristine parked editor can be replaced.
+        self.parked_host_settings = self.settings_panel.replace(editor);
+        self.shortcut_settings_home = Some(edit.home);
+        self.switch(View::Settings);
+        Ok(())
+    }
+
     fn app_context(&mut self, window: HWND, coordinates: isize, home_hit: Option<(usize, POINT)>) -> Res<()> {
         if window != self.active_results() || !matches!(self.view, View::Home | View::Pick) {
             return Ok(());
@@ -4971,8 +5059,10 @@ impl App {
                     let id = m.id.clone();
                     let slot = |surface| self.registry.action_supports(&id, surface)
                         .then(|| self.pins.pinned(surface, &id));
-                    let targets = context::PinMenu { launcher: slot(Surface::Launcher), panel: slot(Surface::Selection) };
-                    if targets.launcher.is_none() && targets.panel.is_none() {
+                    let edit = self.home_shortcut_edit_witness(selected, m);
+                    let targets = context::RegisteredMenu { launcher: slot(Surface::Launcher),
+                        panel: slot(Surface::Selection), edit_shortcut: edit.is_some() };
+                    if targets.launcher.is_none() && targets.panel.is_none() && !targets.edit_shortcut {
                         return Ok(());
                     }
                     let pick = self.view == View::Pick;
@@ -4981,16 +5071,24 @@ impl App {
                     let session = self.pick_session;
                     let observe = self.test.then_some(observe_menu_track as fn(Option<i32>));
                     // Recheck before the intentional foreground return to the source.
-                    if let Some(surface) = self.with_pick_menu(|app| {
-                        context::show_pins(app.h, pos, targets, observe).filter(|_| {
+                    match self.with_pick_menu(|app| {
+                        context::show_registered(app.h, pos, targets, observe).filter(|_| {
                             same_grid(app) && (!pick || (stamp == app.action_stamp() && session == app.pick_session
                                 && app.pick_pin_is_current()))
                         })
                     }) {
-                        self.change_action_pin(&id, surface)?;
-                        self.restore_home_search_after_menu(home_before, false);
-                    } else {
-                        self.restore_home_search_after_menu(home_before, true);
+                        Some(context::RegisteredMenuAction::Pin(surface)) => {
+                            self.change_action_pin(&id, surface)?;
+                            self.restore_home_search_after_menu(home_before, false);
+                        }
+                        Some(context::RegisteredMenuAction::EditShortcut) => {
+                            if let Some(edit) = edit {
+                                let opened = self.open_home_shortcut_editor(edit);
+                                if opened.is_err() { self.restore_home_search_after_menu(home_before, false); }
+                                opened?;
+                            }
+                        }
+                        None => self.restore_home_search_after_menu(home_before, true),
                     }
                     return Ok(());
                 }
@@ -5719,6 +5817,7 @@ impl App {
         let area = self.builtin_settings_area()?;
         let (index, _) = Self::builtin_settings_identity(area);
         let mut editor = self.settings_panel.take()?;
+        self.shortcut_settings_home = None;
         editor.park(&self.settings);
         if keep_draft { self.plugin_settings_drafts[index] = Some(editor); }
         self.settings_panel = self.parked_host_settings.take();
@@ -5726,7 +5825,21 @@ impl App {
     }
 
     fn return_to_plugins(&mut self, keep_draft: bool) {
+        let direct = self.shortcut_settings_home.take();
         let Some(area) = self.detach_builtin_settings(keep_draft) else { return; };
+        if let Some(saved) = direct.filter(|_| area == SettingsArea::Shortcuts) {
+            // The separately parked host editor keeps its own Home bookmark.
+            let host_home = self.settings_home_layout.take();
+            self.switch(View::Home);
+            self.settings_home_layout = host_home;
+            if self.action_window_is_current(Surface::Launcher) && self.launcher_object.kind() == InputKind::None
+                && get_units(self.search) == saved.query
+                && self.restore_home_layout_by(saved.layout, Action::same_launcher_bookmark)
+            {
+                self.status("原选中项已不在结果中，请重新选择。");
+            }
+            return;
+        }
         let (_, id) = Self::builtin_settings_identity(area);
         self.switch(View::Plugins);
         if let Some(row) = self.items.iter().position(|(_, action)| {
@@ -6290,6 +6403,7 @@ impl App {
         self.retire_selection_question();
         self.command_home_return = None;
         self.log_process = None;
+        if self.shortcut_settings_home.is_some() { self.detach_builtin_settings(true); }
         self.view = View::Pick;
         self.pick_origin = source.map(|(origin, _)| origin).filter(|origin| origin.window != self.h as usize);
         let passive = self.pick_origin.is_some() && source.is_some_and(|(_, passive)| passive);
@@ -8279,6 +8393,7 @@ impl App {
         if changed {
             self.command_home_return = None;
             self.log_process = None;
+            if self.shortcut_settings_home.is_some() { self.detach_builtin_settings(true); }
             self.view = View::Answer;
             self.render();
             self.focus();
@@ -10344,6 +10459,46 @@ impl App {
                 (app.busy.is_none() && completed).then_some(credit)
             };
             reload(self)?;
+            stage = "Home result opens the exact saved shortcut";
+            let parked = self.plugin_settings_drafts[1].take();
+            let direct = (|| -> Option<bool> {
+                edit(self, "unique argument");
+                let saved = self.settings.shortcuts.get(4)?.clone();
+                let row = self.items.iter().position(|(_, item)| matches!(item, Action::Registered(hit)
+                    if matches!(&hit.run, Run::Shortcut(command) if command == &saved)))?;
+                self.select_row(row);
+                send(self.search, EM_SETSEL, 1, 5);
+                let menu_id = context::EDIT_SHORTCUT;
+                let before = self.next;
+                let menu = run_with_menu_smoke(self, "home-edit-shortcut", MenuSmokeMode::SelectHomeLayout(menu_id), |app| {
+                    dispatch(app, WM_KEYDOWN, VK_APPS as usize, app.search);
+                });
+                let opened = menu.menu_seen && menu.acted && !menu.watchdog
+                    && menu.trace.layout_enter == Some(menu_id)
+                    && menu.trace.track_returned.is_some_and(|(_, command)| command == i32::from(menu_id))
+                    && self.view == View::Settings
+                    && self.settings_panel.as_ref().is_some_and(|panel| panel.shortcut_selected(4, &saved));
+                if !opened { return Some(false); }
+                self.settings_panel.as_ref()?.stage_sys_shortcut_fixture("draft-only.exe");
+                dispatch(self, WM_KEYDOWN, VK_ESCAPE as usize, unsafe { GetFocus() });
+                let returned = self.view == View::Home && self.selected_row() == row as isize
+                    && get(self.search) == "unique argument" && self.search_selection() == (1, 5)
+                    && unsafe { GetFocus() == self.search };
+                let draft = self.plugin_settings_drafts[1].as_ref()?.hwnd();
+                let (_, Action::Registered(hit)) = self.items.get(row)? else { return None; };
+                let witness = self.home_shortcut_edit_witness(row, hit)?;
+                let draft_blocked = self.open_home_shortcut_editor(witness).is_err()
+                    && self.plugin_settings_drafts[1].as_ref()
+                        .is_some_and(|panel| panel.hwnd() == draft && !panel.pristine_when_parked());
+                let untouched = self.next == before && self.busy.is_none()
+                    && std::fs::read_to_string(&self.config).ok()? == initial
+                    && !root.join("app-history.json").exists();
+                Self::record_smoke(format_args!("Home edit shortcut: opened={opened} returned={returned} dirty_preserved={draft_blocked} no_write_or_run={untouched}"));
+                Some(opened && returned && draft_blocked && untouched)
+            })();
+            if self.shortcut_settings_home.is_some() { self.return_to_plugins(false); }
+            self.plugin_settings_drafts[1] = parked;
+            let direct = direct == Some(true);
             edit(self, "fresh-old");
             let untouched = std::fs::read_to_string(&self.config).ok()? == initial
                 && !self.registry.shortcut_history_eligible(DUP)
@@ -10505,7 +10660,7 @@ impl App {
             Self::record_smoke(format_args!(
                 "legacy API preset history: legacy_uncredited={legacy_uncredited} save_only={save_only} credited_reply={credited_preset} reopened={preset_reopened} recreated={preset_isolated}"
             ));
-            Some(untouched && canceled && repaired && wrong_id && failed && stopped && interrupted_output && disabled
+            Some(direct && untouched && canceled && repaired && wrong_id && failed && stopped && interrupted_output && disabled
                 && duplicated && renamed && layouts && no_carry
                 && legacy_uncredited && save_only && credited_preset && preset_reopened && preset_isolated)
         })();

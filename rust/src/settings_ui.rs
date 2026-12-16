@@ -2639,6 +2639,23 @@ impl Panel {
         self.editor.area
     }
 
+    pub(crate) fn select_initial_shortcut(&mut self, row: usize, shortcut: &Shortcut) -> bool {
+        if self.area() != SettingsArea::Shortcuts || self.editor.mode != Mode::Commands
+            || self.editor.general.shortcuts.get(row) != Some(shortcut) { return false; }
+        // Only called on a fresh editor, never on an existing draft.
+        self.editor.index = Some(row);
+        self.editor.fill();
+        self.last_focus.set(self.editor.text_at(0));
+        self.shortcut_selected(row, shortcut)
+    }
+
+    pub(crate) fn shortcut_selected(&self, row: usize, shortcut: &Shortcut) -> bool {
+        self.editor.index == Some(row)
+            && msg(self.editor.list, LB_GETCOUNT, 0, 0) == self.editor.general.shortcuts.len() as isize
+            && msg(self.editor.list, LB_GETCURSEL, 0, 0) == row as isize
+            && self.editor.general.shortcuts.get(row) == Some(shortcut)
+    }
+
     pub(crate) fn resume(&mut self, current: &Settings) {
         self.editor.general = self.area().merge(current, &self.editor.general);
         self.editor.applied_theme = current.ui_theme;
