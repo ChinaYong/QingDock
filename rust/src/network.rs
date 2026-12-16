@@ -577,7 +577,7 @@ mod tests {
             mode: if panel_direct { TextDispatchMode::Direct } else { TextDispatchMode::Compose },
             home: false, super_panel: false, question_image: !panel_direct,
             super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false,
-            super_panel_png_direct: panel_direct, super_panel_jpeg: false,
+            super_panel_png_direct: panel_direct, super_panel_jpeg: false, super_panel_jpeg_direct: false,
         });
         let preset = config.presets[0].clone();
         let target = (if panel_direct { config.super_panel_direct_png_target(&preset) }
@@ -589,7 +589,7 @@ mod tests {
             if panel_direct {
                 let doc = Document::from_direct_panel_png(id, preset.clone(), target.clone(), image).unwrap();
                 assert!(doc.direct_file_waiting() && doc.pending().is_none() && doc.vision_local_basename().is_none());
-                return doc.prepare_confirmed_direct_png(doc.stamp(), &config, &config).unwrap().request;
+                return doc.prepare_confirmed_direct_image(doc.stamp(), &config, &config).unwrap().request;
             }
             let mut doc = Document::from_home_vision(id, question.into(), preset.clone(), target.clone(), image).unwrap();
             assert_eq!(doc.initial_question(), question);

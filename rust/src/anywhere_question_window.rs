@@ -838,9 +838,11 @@ impl QuestionWindow {
         show(self.output, composing && !showing_png);
         show(self.png_preview_child, showing_png);
         if let Some(notice) = &self.direct_notice {
-            let title = if self.document.as_ref().and_then(Document::vision_source) == Some(VisionSource::SuperPanelPngDirect) {
-                "确认发送 PNG 图片"
-            } else { "确认发送文件正文" };
+            let title = match self.document.as_ref().and_then(Document::vision_source) {
+                Some(VisionSource::SuperPanelPngDirect) => "确认发送 PNG 图片",
+                Some(VisionSource::SuperPanelJpegDirect) => "确认发送 JPEG 图片",
+                _ => "确认发送文件正文",
+            };
             set(self.title, title);
             set(self.hint, "尚未发送。确认后才会连接所示模型。");
             set(self.output, notice);
@@ -889,6 +891,7 @@ impl QuestionWindow {
                 Some(VisionSource::SuperPanelPng) => "PNG 图片草稿",
                 Some(VisionSource::SuperPanelJpeg) => "JPEG 图片草稿",
                 Some(VisionSource::SuperPanelPngDirect) => "PNG 直发回答",
+                Some(VisionSource::SuperPanelJpegDirect) => "JPEG 直发回答",
                 _ => "图片提问",
             };
             format!("{kind}　·　{}", consent_identity(&preset.name, 36))

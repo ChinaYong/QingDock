@@ -21386,17 +21386,28 @@ exit $Code
             self.settings.panel_grid = false;
             self.capture_done(Ok(KEYBOARD.into()));
             self.pump_paste_test(100, |_| true);
-            let keyboard = if let Some(row) = copy_row(self).filter(|_| self.pick_grid.is_none()
-                && unsafe { GetForegroundWindow() == self.h && GetFocus() == self.list })
-            {
+            let keyboard_row = copy_row(self);
+            let keyboard_list = self.pick_grid.is_none();
+            let keyboard_foreground = keyboard_row.is_some() && keyboard_list
+                && unsafe { GetForegroundWindow() == self.h };
+            let keyboard_focus = keyboard_foreground && unsafe { GetFocus() == self.list };
+            let (started, settled, exact_clipboard, keyboard) = if let Some(row) = keyboard_row.filter(|_| keyboard_focus) {
                 self.select_row(row);
                 self.dispatch_native_message(&MSG {
                     hwnd: self.list, message: WM_KEYDOWN, wParam: VK_RETURN as usize, lParam: 1,
                     ..unsafe { std::mem::zeroed() }
                 });
-                self.object_copy_busy && self.pump_paste_test(1500, |app| !app.object_copy_busy)
-                    && clipboard_is(self, host_clipboard::launcher_clipboard_sequence(), KEYBOARD) && remains_open(self)
-            } else { false };
+                let started = self.object_copy_busy;
+                let settled = started && self.pump_paste_test(1500, |app| !app.object_copy_busy);
+                let exact_clipboard = settled && clipboard_is(self, host_clipboard::launcher_clipboard_sequence(), KEYBOARD);
+                (started, settled, exact_clipboard, exact_clipboard && remains_open(self))
+            } else { (false, false, false, false) };
+            if !keyboard {
+                Self::record_smoke(format_args!(
+                    "panel text copy keyboard refusal: row={} list={keyboard_list} foreground={keyboard_foreground} focus={keyboard_focus} started={started} settled={settled} clipboard_exact={exact_clipboard}",
+                    keyboard_row.is_some()
+                ));
+            }
 
             self.capture_done(Ok(LEGACY.into()));
             let legacy = get(self.buttons[1]) == "复制选中文本" && unsafe {

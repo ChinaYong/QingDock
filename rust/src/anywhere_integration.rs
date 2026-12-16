@@ -3,7 +3,7 @@
 //! grant itself access to a model configuration.
 use super::*;
 use crate::{
-    anywhere_question::{Document, DocumentId, DraftStamp, PreparedSend, PreparedVisionSend, PresetTextSource, ReplyOwner, VisionSource, DIRECT_PNG_INSTRUCTION},
+    anywhere_question::{Document, DocumentId, DraftStamp, PreparedSend, PreparedVisionSend, PresetTextSource, ReplyOwner, VisionSource, DIRECT_IMAGE_INSTRUCTION},
     anywhere_question_window::{Action as QuestionAction, QuestionWindow, Receipt, SettingsReceipt},
     anywhere_file_text::{FileContentRule, Profile as FileProfile},
     plugin_frame::FrameEvent,
@@ -34,7 +34,7 @@ const TEXT_PRESET_SMOKE_TIMER: usize = 930;
 const VISION_CONFIRM: &str = "确认发送图片提问";
 const FILE_BODY_CONFIRM: &str = "确认发送文件正文";
 
-enum DirectFileSend { Text(PreparedSend), Png(PreparedVisionSend) }
+enum DirectFileSend { Text(PreparedSend), Vision(PreparedVisionSend) }
 
 pub(super) fn exact_attachment_identity(value: &str, max_units: usize) -> Res<&str> {
     // Image consent may show an abbreviated preview of the *input*, but
@@ -446,13 +446,8 @@ impl App {
         &self, preset: &core::Preset, selected: &core::VisionTarget, source: VisionSource,
     ) -> Res<Settings> {
         self.require_anywhere_use_enabled()?;
-        let surface = match source {
-            VisionSource::Home => Surface::Launcher,
-            VisionSource::SuperPanelJpeg if !core::EXPLORER_JPEG_COMPOSE_PREVIEW_READY =>
-                return Err("当前版本未启用 JPEG 草稿。".into()),
-            VisionSource::SuperPanelPng | VisionSource::SuperPanelPngDirect | VisionSource::SuperPanelJpeg =>
-                Surface::Selection,
-        };
+        if !source.enabled_in_preview() { return Err("当前版本未启用此图片操作。".into()); }
+        let surface = if source == VisionSource::Home { Surface::Launcher } else { Surface::Selection };
         self.require_plugin_visible(plugins::ANYWHERE, surface)?;
         let disk = ConfigRevision::read(&self.config)?.settings()?;
         if source.configured_target(&self.settings, preset).as_ref() != Some(selected)
@@ -895,11 +890,16 @@ impl App {
             let (format, bytes) = doc.file_summary().ok_or("文件确认不存在。")?;
             return Ok(format!("预设：{name}\n模型：{model}\n连接：{alias}\n目标主机：{origin}\n\n发送保存的预设指令和 1 个 {} 的完整 UTF-8 正文（{bytes} 字节）。\n不会另附文件名、路径、剪贴板或聊天记录。", format.label()));
         }
-        let (preset, target) = doc.vision_preset().ok_or("PNG 确认不存在。")?;
+        let (preset, target) = doc.vision_preset().ok_or("图片确认不存在。")?;
         let (origin, model, alias) = attachment_destination(target.provider())?;
         let name = exact_attachment_identity(&preset.name, 80)?;
-        let (w, h) = doc.vision_size().ok_or("PNG 确认不存在。")?;
-        Ok(format!("预设：{name}\n模型：{model}\n连接：{alias}\n目标主机：{origin}\n\n发送 1 张处理后的 PNG（{w}×{h}）和保存的预设指令。\n固定问题：{DIRECT_PNG_INSTRUCTION}\n不会另附文件名、路径、剪贴板或聊天记录。"))
+        let (w, h) = doc.vision_size().ok_or("图片确认不存在。")?;
+        let (image_scope, withheld) = match doc.vision_source() {
+            Some(VisionSource::SuperPanelPngDirect) => ("处理后的 PNG", "文件名、路径、剪贴板或聊天记录"),
+            Some(VisionSource::SuperPanelJpegDirect) => ("从本地 JPEG 转换后的 PNG", "文件名、路径、原始元数据、剪贴板或聊天记录"),
+            _ => return Err("图片确认不存在。".into()),
+        };
+        Ok(format!("预设：{name}\n模型：{model}\n连接：{alias}\n目标主机：{origin}\n\n发送 1 张{image_scope}（{w}×{h}）和保存的预设指令。\n固定问题：{DIRECT_IMAGE_INSTRUCTION}\n不会另附{withheld}。"))
     }
 
     fn confirm_direct_file_send(&mut self, receipt: Receipt) -> Res<()> {
@@ -916,10 +916,10 @@ impl App {
                 let (live, disk) = app.checked_file_body_profile(profile)?;
                 DirectFileSend::Text(doc.prepare_confirmed_direct_file(stamp, &live, &disk)?)
             } else {
-                if !core::EXPLORER_DIRECT_PNG_PREVIEW_READY { return Err(changed.into()); }
+                let source = doc.vision_source().filter(|source| source.is_panel_direct()).ok_or(changed)?;
                 let (preset, target) = doc.vision_preset().ok_or(changed)?;
-                let disk = app.checked_vision_configuration(preset, target, VisionSource::SuperPanelPngDirect)?;
-                DirectFileSend::Png(doc.prepare_confirmed_direct_png(stamp, &app.settings, &disk)?)
+                let disk = app.checked_vision_configuration(preset, target, source)?;
+                DirectFileSend::Vision(doc.prepare_confirmed_direct_image(stamp, &app.settings, &disk)?)
             };
             if !window.current(receipt) || window.direct_confirmation_lost() || has_pending_session_event_since(0) {
                 return Err(changed.into());
@@ -939,7 +939,7 @@ impl App {
         window.clear_direct_confirmation();
         let sent = match plan {
             DirectFileSend::Text(plan) => self.start_detached_request(plan, None),
-            DirectFileSend::Png(plan) => self.start_detached_vision_request(plan),
+            DirectFileSend::Vision(plan) => self.start_detached_vision_request(plan),
         };
         if let Err(err) = sent {
             self.retire_detached_question();
@@ -1570,7 +1570,7 @@ impl App {
             history_id: None, provider: Some(provider.id.clone()), web_url: None, quick_reply: true,
             text_dispatch: Some(core::TextDispatch { mode: core::TextDispatchMode::Direct, home: false,
                 super_panel: false, question_image: false, super_panel_file_body: false,
-                super_panel_file_direct: !png, super_panel_png: false, super_panel_png_direct: png, super_panel_jpeg: false }),
+                super_panel_file_direct: !png, super_panel_png: false, super_panel_png_direct: png, super_panel_jpeg: false, super_panel_jpeg_direct: false }),
         };
         self.settings.providers = vec![provider.clone()];
         self.settings.presets = vec![preset.clone()];
@@ -1787,7 +1787,7 @@ impl App {
             let preset = |keyword: &str, prompt: &str, mode, home, super_panel| core::Preset {
                 name: keyword.into(), keyword: keyword.into(), system_prompt: prompt.into(), history_id: None,
                 provider: Some(provider.id.clone()), web_url: None, quick_reply: true,
-                text_dispatch: Some(core::TextDispatch { mode, home, super_panel, question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false, super_panel_png_direct: false, super_panel_jpeg: false }),
+                text_dispatch: Some(core::TextDispatch { mode, home, super_panel, question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false, super_panel_png_direct: false, super_panel_jpeg: false, super_panel_jpeg_direct: false }),
             };
             self.config = profile.0.join("config.json");
             self.settings.providers = vec![provider.clone()];

@@ -1203,7 +1203,7 @@ impl Editor {
                 DISPATCH_EXTRA_HEIGHT
                     + if self.offer_file_body { FILE_BODY_EXTRA_HEIGHT } else { 0 }
                     + if self.offer_panel_png { PANEL_PNG_EXTRA_HEIGHT } else { 0 }
-                    + if core::EXPLORER_JPEG_COMPOSE_PREVIEW_READY { 28 } else { 0 }
+                    + if core::EXPLORER_JPEG_COMPOSE_PREVIEW_READY || core::EXPLORER_DIRECT_JPEG_PREVIEW_READY { 28 } else { 0 }
             } else { 0 };
             let vision_extra = if self.mode == Mode::Providers && self.index.is_some() { VISION_EXTRA_HEIGHT } else { 0 };
             let extra = if match_open { MATCH_EXTRA_HEIGHT } else { dispatch_extra + vision_extra };
@@ -1897,7 +1897,10 @@ impl Editor {
             TextDispatchMode::Compose => p.super_panel_png,
             TextDispatchMode::Direct => core::EXPLORER_DIRECT_PNG_PREVIEW_READY && p.super_panel_png_direct,
         }));
-        self.flag(DISPATCH_PANEL_JPEG_FIELD, policy.is_some_and(|p| p.mode == TextDispatchMode::Compose && p.super_panel_jpeg));
+        self.flag(DISPATCH_PANEL_JPEG_FIELD, policy.is_some_and(|p| match p.mode {
+            TextDispatchMode::Compose => p.super_panel_jpeg,
+            TextDispatchMode::Direct => core::EXPLORER_DIRECT_JPEG_PREVIEW_READY && p.super_panel_jpeg_direct,
+        }));
     }
 
     fn dispatch_choice(&self) -> Option<Option<TextDispatchMode>> {
@@ -1929,7 +1932,7 @@ impl Editor {
         match index {
             DISPATCH_FILE_BODY_FIELD => self.offer_file_body,
             DISPATCH_PANEL_PNG_FIELD => self.offer_panel_png,
-            DISPATCH_PANEL_JPEG_FIELD => core::EXPLORER_JPEG_COMPOSE_PREVIEW_READY,
+            DISPATCH_PANEL_JPEG_FIELD => core::EXPLORER_JPEG_COMPOSE_PREVIEW_READY || core::EXPLORER_DIRECT_JPEG_PREVIEW_READY,
             _ => true,
         }
     }
@@ -1967,7 +1970,15 @@ impl Editor {
             });
             if !panel_png_available { self.flag(DISPATCH_PANEL_PNG_FIELD, false); }
         }
-        let panel_jpeg_available = core::EXPLORER_JPEG_COMPOSE_PREVIEW_READY && self.dispatch_index == 1 && available;
+        let direct_jpeg = core::EXPLORER_DIRECT_JPEG_PREVIEW_READY && self.dispatch_index == 2;
+        let panel_jpeg_available = if direct_jpeg {
+            available && !self.one(AGENT_PROMPT_FIELD).is_empty()
+        } else { core::EXPLORER_JPEG_COMPOSE_PREVIEW_READY && self.dispatch_index == 1 && available };
+        if core::EXPLORER_DIRECT_JPEG_PREVIEW_READY {
+            put(self.checks[DISPATCH_PANEL_JPEG_FIELD], if direct_jpeg {
+                "超级面板 JPG/JPEG（直发前确认）"
+            } else { "超级面板 JPG/JPEG 图片（打开草稿）" });
+        }
         if !panel_jpeg_available { self.flag(DISPATCH_PANEL_JPEG_FIELD, false); }
         unsafe {
             // An incompatible draft remains editable so the user can explicitly
@@ -1984,6 +1995,8 @@ impl Editor {
             "仅用于配置有效的 API 预设。网页预设请选择「保持原行为」。"
         } else if !enabled {
             "沿用原来的预设行为。另选一种方式后，可以指定显示入口。"
+        } else if direct_jpeg && self.checked(DISPATCH_PANEL_JPEG_FIELD) {
+            "本地转换 JPEG 后另行确认发送；不会附原始元数据、文件名或路径。"
         } else if direct_png {
             if !available {
                 "PNG 直发需要先为当前模型连接启用图片输入。"
@@ -1991,6 +2004,14 @@ impl Editor {
                 "填写系统提示词后可勾选 PNG 直发。"
             } else {
                 "点击文件动作只在本地读取；另行确认才发送。"
+            }
+        } else if direct_jpeg {
+            if !available {
+                "JPEG 直发需要先为当前模型连接启用图片输入。"
+            } else if !panel_jpeg_available {
+                "填写系统提示词后可勾选 JPEG 直发。"
+            } else {
+                "JPEG 直发需要独立勾选。点击文件动作后只在本地处理，另行确认才发送。"
             }
         } else if direct_file {
             if !direct_connection {
@@ -2427,10 +2448,17 @@ impl Editor {
                     previous.provider == provider && previous.text_dispatch.is_some_and(|prior|
                         prior.mode == TextDispatchMode::Direct && prior.super_panel_png_direct)
                 };
+                let super_panel_jpeg_direct = mode == Some(TextDispatchMode::Direct)
+                    && if core::EXPLORER_DIRECT_JPEG_PREVIEW_READY {
+                        self.checked(DISPATCH_PANEL_JPEG_FIELD)
+                    } else {
+                        previous.provider == provider && previous.text_dispatch.is_some_and(|prior|
+                            prior.mode == TextDispatchMode::Direct && prior.super_panel_jpeg_direct)
+                    };
                 let text_dispatch = mode.map(|mode| TextDispatch {
                     mode, home: self.checked(DISPATCH_HOME_FIELD), super_panel: self.checked(DISPATCH_PICK_FIELD),
                     question_image, super_panel_file_body, super_panel_file_direct, super_panel_png, super_panel_png_direct,
-                    super_panel_jpeg,
+                    super_panel_jpeg, super_panel_jpeg_direct,
                 });
                 let draft = Preset {
                     history_id: previous.history_id.clone().filter(|_| previous.web_url.is_none()),
@@ -2452,6 +2480,11 @@ impl Editor {
                 if direct_png_control && super_panel_png_direct {
                     let target = self.general.super_panel_direct_png_draft_target(&draft)
                         .ok_or("PNG 直发需要合规的非空系统提示词和已启用图片输入的有效连接。")?;
+                    crate::app::validate_direct_file_identity(&draft, target.provider())?;
+                }
+                if core::EXPLORER_DIRECT_JPEG_PREVIEW_READY && super_panel_jpeg_direct {
+                    let target = self.general.super_panel_direct_jpeg_draft_target(&draft)
+                        .ok_or("JPEG 直发需要合规的非空系统提示词和已启用图片输入的有效连接。")?;
                     crate::app::validate_direct_file_identity(&draft, target.provider())?;
                 }
                 self.general.presets[i] = draft;
@@ -2966,8 +2999,8 @@ impl Editor {
                 self.dispatch_notification(code);
             }
             Event::Command(PARAGRAPH_EDIT, EDIT_CHANGED) if self.mode == Mode::Agents && self.index.is_some()
-                && (core::EXPLORER_DIRECT_FILE_PREVIEW_READY || core::EXPLORER_DIRECT_PNG_PREVIEW_READY)
-                && self.dispatch_index == 2 => self.refresh_dispatch_controls(),
+                && (core::EXPLORER_DIRECT_FILE_PREVIEW_READY || core::EXPLORER_DIRECT_PNG_PREVIEW_READY
+                    || core::EXPLORER_DIRECT_JPEG_PREVIEW_READY) && self.dispatch_index == 2 => self.refresh_dispatch_controls(),
             Event::Command(203, EDIT_CHANGED) | Event::Command(227 | 228 | PRESET_IMAGE_CHECK | PRESET_FILE_BODY_CHECK | PRESET_PANEL_PNG_CHECK | PRESET_PANEL_JPEG_CHECK, 0)
                 if self.mode == Mode::Agents && self.index.is_some() => self.refresh_dispatch_controls(),
             Event::Command(PROVIDER_VISION_CHECK, 0) if self.mode == Mode::Providers && self.index.is_some() =>
@@ -4763,6 +4796,7 @@ fn exercise_vision_policy(parent: HWND, dpi: i32, report: &impl Fn(std::fmt::Arg
             super_panel_png: false,
             super_panel_png_direct: false,
             super_panel_jpeg: false,
+            super_panel_jpeg_direct: false,
         }) && draft.settings.question_image_target(&draft.settings.presets[0]).is_some()
         && draft.settings.presets[1..] == initial.presets[1..] && draft.settings.providers == initial.providers);
     report(format_args!("preset image settings: provider={provider_mode} focus={provider_focus} marked={marked} preset={preset_mode} offered={offered} checked={image_checked} staged={staged}"));
@@ -4823,6 +4857,7 @@ fn exercise_file_body_policy(parent: HWND, dpi: i32, report: &impl Fn(std::fmt::
             super_panel_png: false,
             super_panel_png_direct: false,
             super_panel_jpeg: false,
+            super_panel_jpeg_direct: false,
         }) && draft.settings.super_panel_file_body_provider(&draft.settings.presets[0]).is_some()
         && draft.settings.presets[1..] == initial.presets[1..] && draft.settings.providers == initial.providers);
     report(format_args!("preset file settings: default_off={default_off} clean={clean} compose={offered} checked={checked} direct_disabled={direct_disabled} direct_staged={direct_staged} requires_recheck={recheck} staged={staged}"));
@@ -4861,7 +4896,7 @@ fn exercise_panel_png_policy(parent: HWND, dpi: i32, report: &impl Fn(std::fmt::
     let jpeg_staged = panel.take_outcome().is_none() && panel.editor.checked(DISPATCH_PANEL_JPEG_FIELD)
         && !panel.editor.checked(DISPATCH_PANEL_PNG_FIELD) && panel.editor.capture().is_ok()
         && panel.editor.general.presets[0].text_dispatch.is_some_and(|policy|
-            policy.super_panel_jpeg && !policy.super_panel_png && !policy.super_panel_png_direct)
+            policy.super_panel_jpeg && !policy.super_panel_jpeg_direct && !policy.super_panel_png && !policy.super_panel_png_direct)
         && panel.editor.general.super_panel_jpeg_target(&panel.editor.general.presets[0]).is_some();
     // The fixture only staged a draft. Keep exercising the original PNG
     // controls with the same baseline and no Settings/config write.
@@ -4904,6 +4939,7 @@ fn exercise_panel_png_policy(parent: HWND, dpi: i32, report: &impl Fn(std::fmt::
             mode: TextDispatchMode::Compose, home: false, super_panel: false, question_image: false,
             super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: true, super_panel_png_direct: false,
             super_panel_jpeg: false,
+            super_panel_jpeg_direct: false,
         }) && draft.settings.super_panel_png_target(&draft.settings.presets[0]).is_some()
         && draft.settings.presets[1..] == initial.presets[1..] && draft.settings.providers == initial.providers);
     report(format_args!("preset panel PNG settings: default_off={default_off} missing_vision={no_vision} vision={vision} checked={checked} direct_disabled={direct_disabled} direct_staged={direct_staged:?} compose={compose} staged={staged} jpeg_defaults_off={jpeg_defaults_off} jpeg_compose={jpeg_compose} jpeg_staged={jpeg_staged}"));
@@ -5051,9 +5087,9 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
         ui.event(Event::Command(LIST, ON_SEL)).is_ok() && ui.index == Some(row)
     };
     let compose_policy = Some(TextDispatch { mode: TextDispatchMode::Compose, home: false, super_panel: true,
-        question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false, super_panel_png_direct: false, super_panel_jpeg: false });
+        question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false, super_panel_png_direct: false, super_panel_jpeg: false, super_panel_jpeg_direct: false });
     let direct_policy = Some(TextDispatch { mode: TextDispatchMode::Direct, home: true, super_panel: false,
-        question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false, super_panel_png_direct: false, super_panel_jpeg: false });
+        question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false, super_panel_png_direct: false, super_panel_jpeg: false, super_panel_jpeg_direct: false });
     let separate_dispatch = choose_row(ui, 1)
         && ui.general.presets[0].text_dispatch == compose_policy && ui.dispatch_choice() == Some(None);
     msg(mode, CB_SETCURSEL, 2, 0); // Direct

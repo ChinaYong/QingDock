@@ -184,6 +184,8 @@ pub(crate) const EXPLORER_DIRECT_PNG_PREVIEW_READY: bool = true;
 // Windows preview exposes the JPEG row and Settings together; per-preset opt-in stays off by default.
 #[cfg(windows)]
 pub(crate) const EXPLORER_JPEG_COMPOSE_PREVIEW_READY: bool = true;
+#[cfg(windows)]
+pub(crate) const EXPLORER_DIRECT_JPEG_PREVIEW_READY: bool = false;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) enum TextDispatchMode { Direct, Compose }
@@ -215,6 +217,9 @@ pub(crate) struct TextDispatch {
     /// Independent Compose-only grant for one explicitly chosen Explorer JPEG.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) super_panel_jpeg: bool,
+    /// Separate from both JPEG Compose and PNG Direct.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) super_panel_jpeg_direct: bool,
 }
 
 fn is_false(value: &bool) -> bool { !*value }
@@ -725,6 +730,7 @@ impl Settings {
                     policy.super_panel_png = false;
                     policy.super_panel_png_direct = false;
                     policy.super_panel_jpeg = false;
+                    policy.super_panel_jpeg_direct = false;
                 }
             }
         }
@@ -810,8 +816,24 @@ impl Settings {
     /// additionally requires its exact presence in the live and disk settings.
     #[cfg(any(windows, test))]
     pub(crate) fn super_panel_direct_png_draft_target(&self, preset: &Preset) -> Option<VisionTarget> {
+        self.direct_panel_image_draft_target(preset, preset.text_dispatch?.super_panel_png_direct)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn super_panel_direct_jpeg_target(&self, preset: &Preset) -> Option<VisionTarget> {
+        if !self.presets.contains(preset) { return None; }
+        self.super_panel_direct_jpeg_draft_target(preset)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn super_panel_direct_jpeg_draft_target(&self, preset: &Preset) -> Option<VisionTarget> {
+        self.direct_panel_image_draft_target(preset, preset.text_dispatch?.super_panel_jpeg_direct)
+    }
+
+    #[cfg(any(windows, test))]
+    fn direct_panel_image_draft_target(&self, preset: &Preset, opted_in: bool) -> Option<VisionTarget> {
         let policy = preset.text_dispatch?;
-        if !policy.super_panel_png_direct || policy.mode != TextDispatchMode::Direct || preset.web_url.is_some()
+        if !opted_in || policy.mode != TextDispatchMode::Direct || preset.web_url.is_some()
             || preset.system_prompt.trim().is_empty() || preset.system_prompt.contains('\0')
             || preset.system_prompt.len() > crate::host_input::MAX_TEXT_BYTES
         {
@@ -871,7 +893,7 @@ fn vision_mark_is_explicit_exact_and_preserved_by_ordinary_settings_areas() {
 fn vision_connection_change_revokes_image_only_and_new_mark_does_not_reenable_presets() {
     let mut settings = Settings::default();
     let initial = settings.providers[0].clone();
-    let text_only = TextDispatch { mode: TextDispatchMode::Compose, home: false, super_panel: true, question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false, super_panel_png_direct: false, super_panel_jpeg: false };
+    let text_only = TextDispatch { mode: TextDispatchMode::Compose, home: false, super_panel: true, question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false, super_panel_png_direct: false, super_panel_jpeg: false, super_panel_jpeg_direct: false };
     assert!(!serde_json::to_string(&text_only).unwrap().contains("QuestionImage"));
     let legacy: TextDispatch = serde_json::from_str(r#"{"Mode":"Compose","Home":true,"SuperPanel":false}"#).unwrap();
     assert!(!legacy.question_image);

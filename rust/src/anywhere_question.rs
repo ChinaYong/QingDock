@@ -58,20 +58,34 @@ struct FileDraft {
 
 #[cfg(windows)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VisionSource { Home, SuperPanelPng, SuperPanelPngDirect, SuperPanelJpeg }
+pub(crate) enum VisionSource { Home, SuperPanelPng, SuperPanelPngDirect, SuperPanelJpeg, SuperPanelJpegDirect }
 
 /// The fixed user part has no filename, filesystem path, or editor input.
 #[cfg(windows)]
-pub(crate) const DIRECT_PNG_INSTRUCTION: &str = "请按预设指令处理这张图片。";
+pub(crate) const DIRECT_IMAGE_INSTRUCTION: &str = "请按预设指令处理这张图片。";
 
 #[cfg(windows)]
 impl VisionSource {
+    pub(crate) fn is_panel_direct(self) -> bool {
+        matches!(self, Self::SuperPanelPngDirect | Self::SuperPanelJpegDirect)
+    }
+
+    pub(crate) fn enabled_in_preview(self) -> bool {
+        match self {
+            Self::SuperPanelPngDirect => core::EXPLORER_DIRECT_PNG_PREVIEW_READY,
+            Self::SuperPanelJpeg => core::EXPLORER_JPEG_COMPOSE_PREVIEW_READY,
+            Self::SuperPanelJpegDirect => core::EXPLORER_DIRECT_JPEG_PREVIEW_READY,
+            _ => true,
+        }
+    }
+
     pub(crate) fn configured_target(self, settings: &Settings, preset: &Preset) -> Option<VisionTarget> {
         match self {
             Self::Home => settings.question_image_target(preset),
             Self::SuperPanelPng => settings.super_panel_png_target(preset),
             Self::SuperPanelPngDirect => settings.super_panel_direct_png_target(preset),
             Self::SuperPanelJpeg => settings.super_panel_jpeg_target(preset),
+            Self::SuperPanelJpegDirect => settings.super_panel_direct_jpeg_target(preset),
         }
     }
 }
@@ -169,25 +183,18 @@ impl Document {
     pub(crate) fn from_panel_png(
         id: DocumentId, preset: Preset, target: VisionTarget, local_basename: Option<String>, png: Arc<NormalizedPng>,
     ) -> Res<Self> {
-        Self::with_panel_png(id, preset, target, local_basename, png, VisionSource::SuperPanelPng)
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn from_panel_jpeg(
-        id: DocumentId, preset: Preset, target: VisionTarget, local_basename: Option<String>, png: Arc<NormalizedPng>,
-    ) -> Res<Self> {
-        Self::with_panel_png(id, preset, target, local_basename, png, VisionSource::SuperPanelJpeg)
+        Self::from_panel_image(id, preset, target, local_basename, png, VisionSource::SuperPanelPng)
     }
 
     #[cfg(windows)]
     pub(crate) fn from_direct_panel_png(
         id: DocumentId, preset: Preset, target: VisionTarget, png: Arc<NormalizedPng>,
     ) -> Res<Self> {
-        Self::with_panel_png(id, preset, target, None, png, VisionSource::SuperPanelPngDirect)
+        Self::from_panel_image(id, preset, target, None, png, VisionSource::SuperPanelPngDirect)
     }
 
     #[cfg(windows)]
-    fn with_panel_png(
+    pub(crate) fn from_panel_image(
         id: DocumentId, preset: Preset, target: VisionTarget, local_basename: Option<String>,
         png: Arc<NormalizedPng>, source: VisionSource,
     ) -> Res<Self> {
@@ -196,9 +203,11 @@ impl Document {
             VisionSource::SuperPanelPngDirect => policy.super_panel_png_direct && policy.mode == TextDispatchMode::Direct
                 && !preset.system_prompt.trim().is_empty(),
             VisionSource::SuperPanelJpeg => policy.super_panel_jpeg && policy.mode == TextDispatchMode::Compose,
+            VisionSource::SuperPanelJpegDirect => policy.super_panel_jpeg_direct && policy.mode == TextDispatchMode::Direct
+                && !preset.system_prompt.trim().is_empty(),
             VisionSource::Home => false,
         });
-        if !allowed || preset.web_url.is_some()
+        if !allowed || preset.web_url.is_some() || (source.is_panel_direct() && local_basename.is_some())
             || preset.provider.as_deref().is_none_or(|id| !id.eq_ignore_ascii_case(&target.provider().id))
         {
             return Err("此预设不接受该超级面板图片操作。".into());
@@ -252,7 +261,7 @@ impl Document {
     pub(crate) fn is_direct_file(&self) -> bool {
         if self.file_profile().is_some_and(|profile| !profile.is_compose()) { return true; }
         #[cfg(windows)]
-        { self.vision_source() == Some(VisionSource::SuperPanelPngDirect) }
+        { self.vision_source().is_some_and(VisionSource::is_panel_direct) }
         #[cfg(not(windows))]
         { false }
     }
@@ -321,7 +330,7 @@ impl Document {
     ) -> Res<PreparedVisionSend> {
         let vision = self.vision.as_ref().ok_or("图片提问已关闭。")?;
         if self.stamp() != expected || !self.can_send() || self.preview
-            || vision.source == VisionSource::SuperPanelPngDirect
+            || vision.source.is_panel_direct()
             || (direct && (vision.source != VisionSource::Home || self.sent || self.phase != ReplyPhase::Draft
                 || !vision.preset.text_dispatch.is_some_and(|p| p.mode == TextDispatchMode::Direct)))
             || vision.source.configured_target(live, &vision.preset).as_ref() != Some(&vision.target)
@@ -340,18 +349,18 @@ impl Document {
     }
 
     #[cfg(windows)]
-    pub(crate) fn prepare_confirmed_direct_png(&self, expected: DraftStamp, live: &Settings,
+    pub(crate) fn prepare_confirmed_direct_image(&self, expected: DraftStamp, live: &Settings,
                                               disk: &Settings) -> Res<PreparedVisionSend> {
-        let vision = self.vision.as_ref().ok_or("PNG 确认已关闭。")?;
+        let vision = self.vision.as_ref().ok_or("图片确认已关闭。")?;
         if self.stamp() != expected || !self.direct_file_waiting() || self.preview
-            || vision.source != VisionSource::SuperPanelPngDirect
+            || !vision.source.is_panel_direct()
             || vision.source.configured_target(live, &vision.preset).as_ref() != Some(&vision.target)
             || vision.source.configured_target(disk, &vision.preset).as_ref() != Some(&vision.target)
         {
-            return Err("PNG 确认、预设或连接已改变，未发送。".into());
+            return Err("图片确认、预设或连接已改变，未发送。".into());
         }
         let request = PreparedVision::for_explicit_send(&vision.target, live, disk,
-            DIRECT_PNG_INSTRUCTION.into(), Some(vision.preset.system_prompt.clone()), vision.png.clone())?;
+            DIRECT_IMAGE_INSTRUCTION.into(), Some(vision.preset.system_prompt.clone()), vision.png.clone())?;
         Ok(PreparedVisionSend { owner: expected, request })
     }
 
@@ -584,7 +593,7 @@ mod tests {
         let mut next = 0;
         let profile = |mode| Preset { history_id: None, name: "文字预设".into(), keyword: "fixture-preset".into(),
             system_prompt: "合成预设提示".into(), provider: Some(provider.id.clone()), web_url: None, quick_reply: true,
-            text_dispatch: Some(core::TextDispatch { mode, home: true, super_panel: true, question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false, super_panel_png_direct: false, super_panel_jpeg: false }) };
+            text_dispatch: Some(core::TextDispatch { mode, home: true, super_panel: true, question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false, super_panel_png_direct: false, super_panel_jpeg: false, super_panel_jpeg_direct: false }) };
         let direct = Document::from_text_preset(DocumentId::allocate(&mut next).unwrap(),
             BACKGROUND.into(), PresetTextSource::SuperPanel, profile(TextDispatchMode::Direct), provider.clone()).unwrap();
         let ready = direct.prepare_preset_direct().unwrap();
@@ -698,8 +707,8 @@ mod tests {
         let target = settings.super_panel_jpeg_target(&preset).unwrap();
         let image = Arc::new(normalize_jpeg(JPEG_FIXTURE.to_vec()).unwrap());
         let mut next = 0;
-        let doc = Document::from_panel_jpeg(DocumentId::allocate(&mut next).unwrap(), preset, target,
-            Some("本地文件名.jpg".into()), image.clone()).unwrap();
+        let doc = Document::from_panel_image(DocumentId::allocate(&mut next).unwrap(), preset, target,
+            Some("本地文件名.jpg".into()), image.clone(), VisionSource::SuperPanelJpeg).unwrap();
         assert!(doc.pending().is_none() && doc.initial_question().is_empty());
         assert!(doc.vision_preview_image().is_some_and(|preview| Arc::ptr_eq(preview, &image)));
         assert!(doc.prepare_vision_send(doc.stamp(), QUESTION, &settings, &settings, true).is_err());
@@ -723,6 +732,41 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn selected_jpeg_direct_requires_its_exact_separate_grant_and_cannot_use_compose_send() {
+        use crate::{anywhere_vision::fixture_profile, anywhere_wic::{normalize_jpeg, JPEG_FIXTURE}};
+
+        let mut settings = fixture_profile("http://127.0.0.1:1/v1/chat/completions");
+        settings.presets[0].system_prompt = "按预设核对图片。".into();
+        settings.presets[0].text_dispatch = serde_json::from_value(serde_json::json!({
+            "Mode": "Direct", "Home": false, "SuperPanel": false, "SuperPanelJpegDirect": true,
+        })).unwrap();
+        let preset = &settings.presets[0];
+        let target = settings.super_panel_direct_jpeg_target(preset).unwrap();
+        assert!(settings.super_panel_jpeg_target(preset).is_none());
+        assert!(settings.super_panel_direct_png_target(preset).is_none());
+        let image = Arc::new(normalize_jpeg(JPEG_FIXTURE.to_vec()).unwrap());
+        let mut next = 0;
+        let doc = Document::from_panel_image(DocumentId::allocate(&mut next).unwrap(), preset.clone(), target.clone(),
+            None, image.clone(), VisionSource::SuperPanelJpegDirect).unwrap();
+        assert!(doc.direct_file_waiting() && doc.pending().is_none() && doc.vision_preview_image().is_none());
+        assert!(doc.prepare_vision_send(doc.stamp(), QUESTION, &settings, &settings, false).is_err());
+
+        let mut other = settings.clone();
+        let policy = other.presets[0].text_dispatch.as_mut().unwrap();
+        policy.super_panel_jpeg_direct = false;
+        policy.super_panel_png_direct = true;
+        policy.super_panel_jpeg = true;
+        assert!(doc.prepare_confirmed_direct_image(doc.stamp(), &settings, &other).is_err());
+
+        let (_, exact) = PreparedVision::for_explicit_send(&target, &settings, &settings,
+            DIRECT_IMAGE_INSTRUCTION.into(), Some(preset.system_prompt.clone()), image).unwrap().into_wire().unwrap();
+        let plan = doc.prepare_confirmed_direct_image(doc.stamp(), &settings, &settings).unwrap();
+        let (_, wire) = plan.request.into_wire().unwrap();
+        assert_eq!(wire, exact);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn selected_png_direct_uses_only_fixed_text_and_exact_normalized_image_after_confirmation() {
         use crate::{anywhere_vision::fixture_profile, anywhere_wic::{normalize_png, PNG_FIXTURE}};
 
@@ -739,7 +783,7 @@ mod tests {
         assert!(Document::from_panel_png(DocumentId::allocate(&mut next).unwrap(), preset.clone(),
             target.clone(), Some("仅本地.png".into()), image.clone()).is_err());
         let (_, exact_wire) = PreparedVision::for_explicit_send(&target, &settings, &settings,
-            DIRECT_PNG_INSTRUCTION.into(), Some(SYSTEM.into()), image.clone()).unwrap().into_wire().unwrap();
+            DIRECT_IMAGE_INSTRUCTION.into(), Some(SYSTEM.into()), image.clone()).unwrap().into_wire().unwrap();
         let mut doc = Document::from_direct_panel_png(DocumentId::allocate(&mut next).unwrap(), preset.clone(), target, image).unwrap();
         let stamp = doc.stamp();
         assert!(doc.direct_file_waiting() && doc.pending().is_none() && doc.initial_question().is_empty());
@@ -748,9 +792,9 @@ mod tests {
         assert!(doc.prepare_vision_send(stamp, QUESTION, &settings, &settings, true).is_err());
         let mut disk = settings.clone();
         disk.presets[0].text_dispatch.as_mut().unwrap().super_panel_png_direct = false;
-        assert!(doc.prepare_confirmed_direct_png(stamp, &settings, &disk).is_err());
+        assert!(doc.prepare_confirmed_direct_image(stamp, &settings, &disk).is_err());
 
-        let plan = doc.prepare_confirmed_direct_png(stamp, &settings, &settings).unwrap();
+        let plan = doc.prepare_confirmed_direct_image(stamp, &settings, &settings).unwrap();
         let (provider, wire) = plan.request.into_wire().unwrap();
         assert_eq!(provider, settings.providers[0]);
         assert_eq!(wire, exact_wire);
@@ -761,13 +805,13 @@ mod tests {
         assert_eq!(turns[1]["role"], "user");
         let parts = turns[1]["content"].as_array().unwrap();
         assert_eq!(parts.len(), 2);
-        assert_eq!(parts[0], serde_json::json!({"type": "text", "text": DIRECT_PNG_INSTRUCTION}));
+        assert_eq!(parts[0], serde_json::json!({"type": "text", "text": DIRECT_IMAGE_INSTRUCTION}));
         assert_eq!(parts[1]["type"], "image_url");
         assert!(parts[1]["image_url"]["url"].as_str().unwrap().starts_with("data:image/png;base64,"));
         assert!(!String::from_utf8(wire).unwrap().contains("仅本地.png"));
         let owner = doc.begin(plan.owner, 38).unwrap();
         assert!(doc.finish(owner, Err("本地合成失败".into())));
-        assert!(doc.prepare_confirmed_direct_png(doc.stamp(), &settings, &settings).is_err());
+        assert!(doc.prepare_confirmed_direct_image(doc.stamp(), &settings, &settings).is_err());
     }
 
     #[test]
