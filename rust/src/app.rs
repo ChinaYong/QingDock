@@ -10470,10 +10470,22 @@ impl App {
                 send(self.search, EM_SETSEL, 1, 5);
                 let menu_id = context::EDIT_SHORTCUT;
                 let before = self.next;
+                if MENU_SMOKE.with(|state| state.get().is_some())
+                    || unsafe { count_thread_popup_menus().0 != 0
+                        || SetWindowSubclass(self.h, Some(menu_smoke_owner_proc), MENU_SMOKE_SUBCLASS, 0) == 0 }
+                {
+                    Self::record_smoke(format_args!("home shortcut editor: cannot install owned menu observer"));
+                    return Some(false);
+                }
                 let menu = run_with_menu_smoke(self, "home-edit-shortcut", MenuSmokeMode::SelectHomeLayout(menu_id), |app| {
                     dispatch(app, WM_KEYDOWN, VK_APPS as usize, app.search);
                 });
-                let opened = menu.menu_seen && menu.acted && !menu.watchdog
+                // Remove the observer on every fixture outcome before inspecting the receipt.
+                let observer_removed = unsafe {
+                    RemoveWindowSubclass(self.h, Some(menu_smoke_owner_proc), MENU_SMOKE_SUBCLASS) != 0
+                        && count_thread_popup_menus().0 == 0
+                };
+                let opened = observer_removed && menu.menu_seen && menu.acted && !menu.watchdog
                     && menu.trace.layout_enter == Some(menu_id)
                     && menu.trace.track_returned.is_some_and(|(_, command)| command == i32::from(menu_id))
                     && self.view == View::Settings
