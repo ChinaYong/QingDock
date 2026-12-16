@@ -5715,7 +5715,7 @@ impl App {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         native::save_plugin_state(parent, &self.registry.toggled_json(id)?)?;
         if !next && id == plugins::ANYWHERE {
-            self.retire_detached_question();
+            self.revoke_detached_question_use();
             if let Some(j) = &self.busy {
                 if matches!(j.kind, Job::Assistant | Job::Translation) {
                     j.cancel.store(true, Ordering::Relaxed);
@@ -5761,6 +5761,9 @@ impl App {
         {
             return Some("快捷指令窗口仍有草稿。若要放弃，请在该窗口点「取消」后重新读取。".into());
         }
+        if self.anywhere_question.as_ref().is_some_and(QuestionWindow::dirty_settings) {
+            return Some("AI Anywhere 仍有设置草稿。可在它的设置页点「取消」后重新读取。".into());
+        }
         let names: Vec<_> = self.plugin_settings_drafts.iter().flatten()
             .filter(|panel| !panel.pristine_when_parked())
             .map(|panel| match panel.area() {
@@ -5787,6 +5790,7 @@ impl App {
         self.config_revision = Some(revision);
         // Reopen read-only editors from the new file after a successful reload.
         self.plugin_settings_drafts = [None, None];
+        if let Some(window) = &mut self.anywhere_question { window.abandon_clean_settings(); }
         if let Some(window) = &mut self.quick_settings {
             window.frame.hide();
             window.editor = None;
@@ -5970,6 +5974,14 @@ impl App {
         if area == SettingsArea::Shortcuts {
             return self.open_quick_settings();
         }
+        self.open_detached_anywhere_settings_from_management()
+    }
+
+    // The old in-host editor is kept exclusively for its compatibility
+    // smoke cases. There is no production command that creates it.
+    fn open_inline_anywhere_settings_fixture(&mut self) -> Res<()> {
+        if !self.test { return Err("AI Anywhere 设置在独立窗口中。".into()); }
+        let area = SettingsArea::Anywhere;
         let (index, _) = Self::builtin_settings_identity(area);
         let mut editor = match self.plugin_settings_drafts[index].take() {
             Some(editor) => editor,
@@ -6250,9 +6262,17 @@ impl App {
     }
 
     fn publish_builtin_settings(&mut self, area: SettingsArea, edit: settings_ui::SettingsDraft, detached: bool) -> Res<()> {
-        if detached && (area != SettingsArea::Shortcuts || !self.quick_settings_save_current()) {
-            return Err("快捷指令配置已改变，或窗口已离开。草稿保留，未保存。".into());
-        }
+        self.publish_settings_with_guard(area, edit, detached, |app| {
+            if detached && (area != SettingsArea::Shortcuts || !app.quick_settings_save_current()) {
+                return Err("快捷指令配置已改变，或窗口已离开。草稿保留，未保存。".into());
+            }
+            Ok(())
+        })
+    }
+
+    fn publish_settings_with_guard(&mut self, area: SettingsArea, edit: settings_ui::SettingsDraft,
+                                   detached: bool, current: impl Fn(&Self) -> Res<()>) -> Res<()> {
+        current(self)?;
         self.ensure_config_revision()?;
         let mut draft = area.merge(&self.settings, &edit.settings);
         match area {
@@ -6268,9 +6288,7 @@ impl App {
         let persist = || {
             if detached {
                 native::save_json_checked(parent, "config.json", &data, || {
-                    if !self.quick_settings_save_current() {
-                        return Err("快捷指令配置已改变，或窗口已离开。草稿保留，未保存。".into());
-                    }
+                    current(self)?;
                     self.ensure_config_revision()
                 })
             } else {
@@ -9145,6 +9163,7 @@ impl App {
             editor.set_appearance(AppearanceChange::Theme(self.settings.ui_theme));
             editor.refresh_theme();
         }
+        if let Some(window) = &mut self.anywhere_question { window.refresh_settings_theme(&self.settings); }
         self.results.colors();
         if let Some(grid) = &self.pick_grid { self.color_pick_grid(grid.window); }
         // Even if both palettes remain in system mode, the actual
@@ -15774,9 +15793,13 @@ exit $Code
         self.select_row(row);
         self.refresh_plugin_details();
         if unsafe { IsWindowVisible(self.plugin_settings_button) } == 0 { return None; }
-        send(self.plugin_settings_button, BM_CLICK, 0, 0);
-        self.dispatch_native_message(&MSG { hwnd: self.h, message: WM_NULL,
-            ..unsafe { std::mem::zeroed() } });
+        if area == SettingsArea::Anywhere {
+            self.open_inline_anywhere_settings_fixture().ok()?;
+        } else {
+            send(self.plugin_settings_button, BM_CLICK, 0, 0);
+            self.dispatch_native_message(&MSG { hwnd: self.h, message: WM_NULL,
+                ..unsafe { std::mem::zeroed() } });
+        }
         self.fixture_builtin_open(area).then_some(())
     }
 
@@ -15888,7 +15911,13 @@ exit $Code
             if !list_focus || !button_visible || !button_focus || !reverse || !forward_again || !row_kept {
                 return None;
             }
-            key(app, VK_RETURN);
+            if area == SettingsArea::Anywhere {
+                // This legacy test still covers the embedded Host draft path.
+                // The native Anywhere entry is tested separately below.
+                app.open_inline_anywhere_settings_fixture().ok()?;
+            } else {
+                key(app, VK_RETURN);
+            }
             let opened = app.fixture_builtin_open(area);
             Self::record_smoke(format_args!("builtin settings: area={area:?} phase=enter opened={opened}"));
             opened.then_some(())
@@ -18685,7 +18714,7 @@ exit $Code
                 if IsWindowVisible(app.plugin_settings_button) == 0 { return None; }
                 SetFocus(app.plugin_settings_button);
                 if GetFocus() != app.plugin_settings_button { return None; }
-                key(app, VK_RETURN);
+                app.open_inline_anywhere_settings_fixture().ok()?;
                 let panel = app.settings_panel.as_ref()?;
                 let field = panel.builtin_fixture_field(SettingsArea::Anywhere).ok()?;
                 let editor = panel.hwnd();
@@ -19673,7 +19702,7 @@ exit $Code
             self.select_row(row);
             self.refresh_plugin_details();
             if unsafe { IsWindowVisible(self.plugin_settings_button) == 0 } { return None; }
-            send(self.plugin_settings_button, BM_CLICK, 0, 0);
+            self.open_inline_anywhere_settings_fixture().ok()?;
             wake(self);
             if self.builtin_settings_area() != Some(SettingsArea::Anywhere)
                 || !self.settings_panel.as_ref()?.select_model_connections_fixture()
@@ -22631,13 +22660,14 @@ exit $Code
         let command = self.exercise_command_workflow().unwrap_or(false);
         let selection_question = self.exercise_selection_question();
         let detached_question = self.exercise_detached_question();
+        let detached_anywhere_settings = self.exercise_detached_anywhere_settings();
         Self::record_smoke(format_args!("legacy: ai={ai}, recovery={recovery}, transcript={transcript}, command={command}"));
         // Keep the search clear fixture's own theme, rows and input changes
         // separate from the preceding native pointer scenarios.
         let home_clear = self.exercise_home_search_clear();
         let reply_append = self.exercise_reply_append();
         let reopen = Self::exercise_reopen_workflow();
-        navigation && resources && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && home_translation && side_button && selection_whitespace && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && reply_save && command && selection_question && detached_question && reply_append && reopen
+        navigation && resources && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && home_translation && side_button && selection_whitespace && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && reply_save && command && selection_question && detached_question && detached_anywhere_settings && reply_append && reopen
     }
 }
 impl Drop for App {

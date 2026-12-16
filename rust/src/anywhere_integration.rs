@@ -4,18 +4,115 @@
 use super::*;
 use crate::{
     anywhere_question::{Document, DocumentId, ReplyOwner},
-    anywhere_question_window::{Action as QuestionAction, QuestionWindow, Receipt},
+    anywhere_question_window::{Action as QuestionAction, QuestionWindow, Receipt, SettingsReceipt},
     plugin_frame::FrameEvent,
 };
 
 pub(super) struct ContextPaste {
     pub(super) id: u64,
+    new_document: bool,
     receipt: Receipt,
     sequence: u32,
     deadline: std::time::Instant,
 }
 
 impl App {
+    fn require_anywhere_use_enabled(&self) -> Res<()> {
+        let user = self.config.parent().ok_or("找不到配置目录。")?;
+        if !self.registry.enabled(plugins::ANYWHERE)
+            || !Registry::enabled_on_disk(user, plugins::ANYWHERE, true)?
+        {
+            return Err("AI Anywhere 已停用。可在轻坞插件管理中重新启用。".into());
+        }
+        Ok(())
+    }
+
+    fn require_detached_document_scope(&self, doc: &Document) -> Res<()> {
+        if doc.plugin_local() {
+            self.require_anywhere_use_enabled()
+        } else {
+            self.require_question_plugin(doc.source())
+        }
+    }
+
+    fn ensure_anywhere_frame(&mut self) -> Res<()> {
+        if self.anywhere_question.is_none() {
+            self.anywhere_question = Some(QuestionWindow::create(self.h, self.icon)?);
+        }
+        Ok(())
+    }
+
+    pub(super) fn open_detached_anywhere_settings_from_management(&mut self) -> Res<()> {
+        // The Host command must be a currently visible control in the Plugin
+        // catalog. Opening settings does not execute or enable the plugin.
+        if self.quit || self.view != View::Plugins || has_pending_session_event_since(0)
+            || unsafe { GetForegroundWindow() != self.h || GetFocus() != self.plugin_settings_button
+                || IsWindowVisible(self.plugin_settings_button) == 0 }
+            || !matches!(self.items.get(self.selected_row() as usize),
+                Some((_, Action::PluginToggle(id))) if id == plugins::ANYWHERE)
+        {
+            return Ok(());
+        }
+        let stamp = self.action_stamp();
+        self.ensure_anywhere_frame()?;
+        self.prepare_anywhere_settings()?;
+        if self.action_stamp() != stamp || has_pending_session_event_since(0) ||
+            unsafe { GetForegroundWindow() != self.h || GetFocus() != self.plugin_settings_button }
+        {
+            return Err("插件管理的选中项已改变，未打开设置。".into());
+        }
+        self.enter_anywhere_settings()
+    }
+
+    fn prepare_anywhere_settings(&mut self) -> Res<()> {
+        let Some(window) = &mut self.anywhere_question else { return Err("无法打开 AI Anywhere。".into()); };
+        let config_dir = self.config.parent().ok_or("找不到配置目录。")?;
+        window.prepare_settings(&self.settings, config_dir, &self.exe)
+    }
+
+    fn enter_anywhere_settings(&mut self) -> Res<()> {
+        let window = self.anywhere_question.as_mut().ok_or("无法打开 AI Anywhere 设置。")?;
+        let visible = window.frame_visible();
+        let focused = window.enter_settings();
+        if !window.foreground() {
+            if !visible { window.abandon_unopened(); }
+            return Err("Windows 未切换到 AI Anywhere 设置。".into());
+        }
+        self.cancel_detached_question_paste();
+        if focused { Ok(()) } else { Err("AI Anywhere 设置已显示，但未能恢复设置控件的焦点。".into()) }
+    }
+
+    fn publish_anywhere_settings(&mut self, claim: SettingsReceipt, edit: settings_ui::SettingsDraft) -> Res<()> {
+        self.publish_settings_with_guard(SettingsArea::Anywhere, edit, true, |app| {
+            if app.quit || !app.anywhere_question.as_ref().is_some_and(|window|
+                window.settings_save_current(claim, &app.settings))
+                || EVENTS.with(|events| events.borrow().iter().any(|event|
+                    matches!(event, Event::Shutdown | Event::Command(EXIT, 0))))
+            {
+                return Err("模型或预设配置已改变，或已离开设置窗口。保留草稿，未保存。".into());
+            }
+            Ok(())
+        })
+    }
+
+    fn handle_anywhere_settings_outcome(&mut self, claim: SettingsReceipt, outcome: settings_ui::Outcome) {
+        match outcome {
+            settings_ui::Outcome::Back | settings_ui::Outcome::Cancel => {
+                let discard = matches!(outcome, settings_ui::Outcome::Cancel);
+                if let Some(window) = self.anywhere_question.as_mut().filter(|window| window.settings_current(claim)) {
+                    window.return_to_use(&self.settings, discard);
+                }
+            }
+            settings_ui::Outcome::Save(edit) => {
+                let saved = self.publish_anywhere_settings(claim, edit);
+                if let Some(window) = &mut self.anywhere_question {
+                    window.settings_result(claim, &self.settings, saved);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn detached_question_open(
         &mut self, text: String, source: core::QuestionContext, provider: Option<Provider>,
     ) -> Res<()> {
@@ -29,9 +126,7 @@ impl App {
                 && (focus == app.h || IsChild(app.h, focus) != 0) };
         if !current(self) { return Err("原窗口或选区已改变，未打开临时提问。".into()); }
         self.require_question_plugin(source)?;
-        if self.anywhere_question.is_none() {
-            self.anywhere_question = Some(QuestionWindow::create(self.h, self.icon)?);
-        }
+        self.ensure_anywhere_frame()?;
         if !current(self) { return Err("原窗口或选区已改变，未打开临时提问。".into()); }
         let already_open = self.anywhere_question.as_ref().is_some_and(|target| target.document().is_some());
         let doc = if already_open { None } else {
@@ -43,6 +138,7 @@ impl App {
             target.abandon_unopened();
             return Err("Windows 未切到 AI Anywhere，未导入背景。请重试。".into());
         }
+        target.park_settings(&self.settings);
         if let Some(doc) = doc {
             target.show_document(doc)?;
         } else {
@@ -60,14 +156,33 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn retire_detached_question(&mut self) {
-        self.cancel_detached_question_paste();
-        if let Some(owner) = self.anywhere_question.as_mut().and_then(QuestionWindow::close) {
-            if let Some(active) = self.busy.as_mut().filter(|x| x.anywhere == Some(owner)) {
+    fn retire_anywhere_job(&mut self, owner: Option<ReplyOwner>) {
+        if let Some(owner) = owner {
+            if let Some(active) = self.busy.as_mut().filter(|job| job.anywhere == Some(owner)) {
                 active.stale = true;
                 active.cancel.store(true, Ordering::Relaxed);
             }
         }
+    }
+
+    pub(super) fn retire_detached_question(&mut self) {
+        self.cancel_detached_question_paste();
+        let owner = self.anywhere_question.as_mut().and_then(|window| {
+            window.park_settings(&self.settings);
+            window.close()
+        });
+        self.retire_anywhere_job(owner);
+    }
+
+    pub(super) fn revoke_detached_question_use(&mut self) {
+        self.cancel_detached_question_paste();
+        let owner = self.anywhere_question.as_mut().and_then(|window| {
+            window.allow_empty_paste_control(false);
+            let owner = window.retire_document();
+            if !window.settings_open() { window.status("AI Anywhere 已停用，仍可管理设置。"); }
+            owner
+        });
+        self.retire_anywhere_job(owner);
     }
 
     pub(super) fn process_detached_question(&mut self) {
@@ -82,6 +197,12 @@ impl App {
                     break;
                 }
             }
+        }
+        if let Some(window) = &self.anywhere_question {
+            window.allow_empty_paste_control(self.registry.enabled(plugins::ANYWHERE));
+        }
+        if let Some((claim, outcome)) = self.anywhere_question.as_mut().and_then(QuestionWindow::take_settings_outcome) {
+            self.handle_anywhere_settings_outcome(claim, outcome);
         }
         let Some(receipt) = self.anywhere_question.as_ref().and_then(QuestionWindow::take_action) else { return; };
         if let Err(error) = self.apply_detached_question_action(receipt) {
@@ -103,6 +224,15 @@ impl App {
                 self.retire_detached_question();
                 return Ok(());
             }
+            QuestionAction::Settings => {
+                self.prepare_anywhere_settings()?;
+                return self.enter_anywhere_settings();
+            }
+            QuestionAction::Use => {
+                if let Some(window) = &mut self.anywhere_question { window.return_to_use(&self.settings, false); }
+                return Ok(());
+            }
+            QuestionAction::PasteNew => return self.start_detached_question_paste(receipt, true),
             QuestionAction::Cancel => {
                 let owner = window.document().and_then(Document::pending);
                 if let Some(job) = self.busy.as_mut().filter(|j| j.anywhere.is_some() && j.anywhere == owner) {
@@ -118,17 +248,17 @@ impl App {
             _ => {}
         }
         let Some(doc) = window.document() else { return Ok(()); };
-        self.require_question_plugin(doc.source())?;
+        self.require_detached_document_scope(doc)?;
         match receipt.action {
             QuestionAction::CopyContext => window.copy_context(receipt,
-                |source| self.require_question_plugin(source),
+                |_| self.require_detached_document_scope(doc),
                 || !self.paste_busy && !self.object_copy_busy && !self.quit && !has_pending_session_event_since(0)),
             QuestionAction::Send => self.send_detached_question(receipt),
             QuestionAction::Preview => {
                 if let Some(w) = &mut self.anywhere_question { w.preview(); }
                 Ok(())
             }
-            QuestionAction::Replace => self.replace_detached_question_background(receipt),
+            QuestionAction::Replace => self.start_detached_question_paste(receipt, false),
             QuestionAction::Model => self.detached_question_models(receipt),
             QuestionAction::CopyReply => {
                 let content = doc.exportable_answer().ok_or("回答尚未完成，不能整段复制。")?;
@@ -141,7 +271,8 @@ impl App {
                 Ok(())
             }
             QuestionAction::SaveReply => self.save_detached_question_reply(receipt),
-            QuestionAction::Back | QuestionAction::Cancel => unreachable!(),
+            QuestionAction::Back | QuestionAction::Cancel | QuestionAction::Settings
+            | QuestionAction::Use | QuestionAction::PasteNew => unreachable!(),
         }
     }
 
@@ -154,11 +285,11 @@ impl App {
         let raw = window.raw_question()?;
         let disk = ConfigRevision::read(&self.config).and_then(|revision| revision.settings())
             .map_err(|_| "无法验证模型配置，未发送。")?;
-        let prepared = doc.prepare_send(receipt.draft, &raw, self.settings.provider(&provider.id).ok().as_ref(),
+        let prepared = doc.prepare_send(receipt.draft.ok_or("提问已关闭。")?, &raw, self.settings.provider(&provider.id).ok().as_ref(),
             disk.provider(&provider.id).ok().as_ref())?;
         if !window.current(receipt) || window.raw_question()? != raw
             || has_pending_session_event_since(0) || self.quit { return Err("窗口或问题已改变，未发送。".into()); }
-        self.require_question_plugin(doc.source())?;
+        self.require_detached_document_scope(doc)?;
         let request = self.next.checked_add(1).ok_or("本次启动已用尽请求编号。")?;
         let owner = ReplyOwner { document: prepared.owner.document_id(), request };
         let (id, stop) = self.begin_targeted(Job::Assistant, String::new(), None, Some(owner))?;
@@ -193,16 +324,22 @@ impl App {
         }
     }
 
-    fn replace_detached_question_background(&mut self, receipt: Receipt) -> Res<()> {
+    fn start_detached_question_paste(&mut self, receipt: Receipt, new_document: bool) -> Res<()> {
         if self.anywhere_paste.is_some() {
             self.cancel_detached_question_paste();
             if let Some(w) = &self.anywhere_question { w.status("已取消，保留原背景。"); }
             return Ok(());
         }
         if self.paste_busy || self.object_copy_busy { return Err("其他剪贴板操作仍在进行。".into()); }
-        self.require_question_plugin(core::QuestionContext::Clipboard)?;
         let window = self.anywhere_question.as_ref().filter(|w| w.current(receipt)).ok_or("提问已改变。")?;
-        if !window.document().is_some_and(Document::can_replace) { return Ok(()); }
+        if new_document {
+            self.require_anywhere_use_enabled()?;
+            if window.document().is_some() { return Ok(()); }
+        } else {
+            let Some(doc) = window.document().filter(|doc| doc.can_replace()) else { return Ok(()); };
+            self.require_detached_document_scope(doc)?;
+            if !doc.plugin_local() { self.require_question_plugin(core::QuestionContext::Clipboard)?; }
+        }
         let sequence = receipt.clipboard_sequence.filter(|&n| n != 0)
             .ok_or("当前没有可读取的剪贴板文字。")?;
         if host_clipboard::launcher_clipboard_sequence() != sequence {
@@ -213,7 +350,7 @@ impl App {
         if unsafe { SetTimer(self.h, QUESTION_PASTE_TIMER, QUESTION_PASTE_MS, None) } == 0 {
             return Err("无法开始读取剪贴板。".into());
         }
-        self.anywhere_paste = Some(ContextPaste { id, receipt, sequence,
+        self.anywhere_paste = Some(ContextPaste { id, new_document, receipt, sequence,
             deadline: std::time::Instant::now() + std::time::Duration::from_millis(QUESTION_PASTE_MS.into()) });
         self.anywhere_paste_worker = Some(id);
         self.paste_busy = true;
@@ -226,7 +363,10 @@ impl App {
             self.cancel_detached_question_paste();
             return Err("无法开始读取剪贴板。".into());
         }
-        if let Some(w) = &self.anywhere_question { w.status("正在读取剪贴板。再点「贴新背景」可取消。"); }
+        if let Some(w) = &self.anywhere_question {
+            w.status(if new_document { "正在读取剪贴板。再点「粘贴背景…」可取消。" }
+                else { "正在读取剪贴板。再点「贴新背景」可取消。" });
+        }
         Ok(())
     }
 
@@ -254,17 +394,27 @@ impl App {
         if self.quit || std::time::Instant::now() >= paste.deadline
             || host_clipboard::launcher_clipboard_sequence() != paste.sequence
         { return Err("剪贴板或操作已改变，原背景未变。".into()); }
-        let doc = window.document().ok_or("提问已关闭。")?;
-        self.require_question_plugin(doc.source())?;
-        self.require_question_plugin(core::QuestionContext::Clipboard)?;
         let text = selection_panel::validate_captured_text(Ok(result))?
             .ok_or("没有可用的文字，原背景未变。")?;
-        let Some(window) = self.anywhere_question.as_mut().filter(|w| w.current(paste.receipt)) else { return Ok(()); };
-        if let Some(doc) = window.document_mut() {
-            if doc.replace(paste.receipt.draft, text)? {
-                window.changed();
-                window.render_output();
-                window.status("已替换背景；问题和模型未变，未发送。");
+        if paste.new_document {
+            self.require_anywhere_use_enabled()?;
+            if window.document().is_some() { return Ok(()); }
+            let provider = core::selection_question_provider(&self.settings, self.conv.preset.as_ref());
+            let doc = Document::from_plugin_clipboard(DocumentId::allocate(&mut self.next_anywhere_document)?, text, provider)?;
+            if let Some(window) = self.anywhere_question.as_mut().filter(|w| w.current(paste.receipt)) {
+                window.show_document(doc)?;
+            }
+        } else {
+            let doc = window.document().ok_or("提问已关闭。")?;
+            self.require_detached_document_scope(doc)?;
+            if !doc.plugin_local() { self.require_question_plugin(core::QuestionContext::Clipboard)?; }
+            let Some(window) = self.anywhere_question.as_mut().filter(|w| w.current(paste.receipt)) else { return Ok(()); };
+            if let Some(doc) = window.document_mut() {
+                if doc.replace(paste.receipt.draft.ok_or("提问已关闭。")?, text)? {
+                    window.changed();
+                    window.render_output();
+                    window.status("已替换背景；问题和模型未变，未发送。");
+                }
             }
         }
         Ok(())
@@ -298,13 +448,13 @@ impl App {
             .and_then(|i| options.get(i)) else { return Ok(()); };
         let chosen: Provider = (**chosen).clone();
         if !window.current(receipt) || self.quit || has_pending_session_event_since(0) { return Ok(()); }
-        self.require_question_plugin(doc.source())?;
+        self.require_detached_document_scope(doc)?;
         let disk = ConfigRevision::read(&self.config).and_then(|r| r.settings())
             .map_err(|_| "无法验证模型配置，未切换。")?;
         let Some(window) = self.anywhere_question.as_mut().filter(|w| w.current(receipt)) else { return Ok(()); };
         if let Some(doc) = window.document_mut() {
             let matched = disk.provider(&chosen.id).ok();
-            if doc.change_model(receipt.draft, chosen, matched.as_ref())? {
+            if doc.change_model(receipt.draft.ok_or("提问已关闭。")?, chosen, matched.as_ref())? {
                 window.changed();
                 window.render_output();
                 window.status("模型已更换，原问题和背景保留，未发送。");
@@ -336,7 +486,7 @@ impl App {
         if !window.current(receipt) || self.quit || has_pending_session_event_since(0) {
             return Err("提问窗口或回答已改变，未保存。".into());
         }
-        self.require_question_plugin(doc.source())?;
+        self.require_detached_document_scope(doc)?;
         use std::os::windows::ffi::OsStringExt;
         let name = PathBuf::from(std::ffi::OsString::from_wide(
             &path[..path.iter().position(|&unit| unit == 0).unwrap_or(path.len())],
@@ -582,5 +732,139 @@ impl App {
         self.reveal();
         Self::record_smoke(format_args!("detached Anywhere question: native={passed} owned_clipboard={clipboard:?} loopback={served:?} cancel_and_late={cancellation:?}"));
         passed
+    }
+}
+
+impl App {
+    pub(super) fn exercise_detached_anywhere_settings(&mut self) -> bool {
+        struct TempConfig(PathBuf);
+        impl Drop for TempConfig {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(self.0.join("config.json"));
+                let _ = std::fs::remove_dir(&self.0);
+            }
+        }
+        let saved_settings = self.settings.clone();
+        let saved_registry = std::mem::take(&mut self.registry);
+        let saved_path = self.config.clone();
+        let saved_revision = self.config_revision.take();
+        let saved_window = self.anywhere_question.take();
+        let jobs = self.next;
+        let key = |app: &mut Self, target, key: u16| {
+            unsafe { SetFocus(target); }
+            app.dispatch_native_message(&MSG { hwnd: target, message: WM_KEYDOWN, wParam: usize::from(key),
+                lParam: 1, ..unsafe { std::mem::zeroed() } });
+        };
+        let wake = MSG { hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } };
+        let verdict = (|| -> Option<bool> {
+            let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+            let path = std::env::temp_dir().join(format!("qingdock-anywhere-editor-{}-{nonce}", std::process::id()));
+            std::fs::create_dir(&path).ok()?;
+            let owned = TempConfig(path);
+            self.config = owned.0.join("config.json");
+            self.settings.providers = vec![Provider { id: "anywhere-editor-fixture".into(),
+                url: "http://127.0.0.1:1/v1/chat/completions".into(), model: "model-initial".into(), token_env: None }];
+            self.settings.presets.clear();
+            let seed_disk = |app: &mut App| -> Option<()> {
+                std::fs::write(&app.config, serde_json::to_vec_pretty(&app.settings).ok()?).ok()?;
+                app.config_revision = ConfigRevision::read(&app.config).ok();
+                Some(())
+            };
+            seed_disk(self)?;
+            self.registry = Registry::load(&self.settings, &owned.0, &owned.0);
+            self.switch(View::Plugins);
+            self.reveal();
+            self.dispatch_native_message(&wake);
+            let row = self.items.iter().position(|(_, action)| matches!(action,
+                Action::PluginToggle(id) if id == plugins::ANYWHERE))?;
+            self.select_row(row);
+            self.refresh_plugin_details();
+            key(self, self.plugin_settings_button, VK_RETURN);
+            let (frame, panel, settings_button, paste) = {
+                let window = self.anywhere_question.as_ref()?;
+                let panel = window.fixture_anywhere_panel()?;
+                if !window.foreground() || !window.settings_open() || window.document().is_some()
+                    || self.view != View::Plugins || self.settings_panel.is_some() || self.paste_busy { return Some(false); }
+                if !panel.select_model_connections_fixture() { return Some(false); }
+                (window.hwnd(), panel.hwnd(), window.action_control(QuestionAction::Settings),
+                    window.action_control(QuestionAction::PasteNew))
+            };
+            self.dispatch_native_message(&wake);
+            let field = self.anywhere_question.as_ref()?.fixture_anywhere_panel()?.model_draft_field_fixture()?;
+            set(field, "model-unsaved");
+            unsafe { SetFocus(field); }
+            send(field, EM_SETSEL, 1, 5);
+            // A native focus change alone must bookmark the field, before any
+            // keyboard preprocessing could fill in a fallback focus witness.
+            let (bookmarked, _) = self.anywhere_question.as_ref()?.fixture_anywhere_panel()?.detached_focus_fixture(field);
+            let initially_focused = unsafe { GetFocus() == field && GetForegroundWindow() == frame };
+            unsafe { ShowWindow(frame, SW_MINIMIZE); }
+            self.dispatch_native_message(&wake);
+            let minimized = unsafe { IsIconic(frame) != 0 };
+            let (held, _) = self.anywhere_question.as_ref()?.fixture_anywhere_panel()?.detached_focus_fixture(field);
+            let recall = self.enter_anywhere_settings().is_ok();
+            let recalled_field = unsafe { GetForegroundWindow() == frame && GetFocus() == field }
+                && get(field) == "model-unsaved" && edit_selection(field) == (1, 5);
+            let native_recall = initially_focused && bookmarked && minimized && held && recall && recalled_field;
+            Self::record_smoke(format_args!(
+                "Anywhere detached settings focus: initially_focused={initially_focused} bookmarked={bookmarked} minimized={minimized} held={held} restored={recall} field_and_range={recalled_field}"
+            ));
+            key(self, field, VK_ESCAPE);
+            let use_page = self.anywhere_question.as_ref().is_some_and(|w| w.hwnd() == frame && w.foreground()
+                && !w.settings_open() && w.document().is_none() && w.dirty_settings())
+                && unsafe { GetFocus() == paste && IsWindowVisible(paste) != 0 && IsWindowEnabled(paste) != 0 }
+                && !self.paste_busy && self.next == jobs;
+            key(self, settings_button, VK_RETURN);
+            let draft_kept = self.anywhere_question.as_ref().is_some_and(|w| w.hwnd() == frame && w.settings_open()
+                && w.fixture_anywhere_panel().is_some_and(|p| p.hwnd() == panel
+                    && p.model_draft_field_fixture() == Some(field)))
+                && unsafe { GetFocus() == field } && get(field) == "model-unsaved" && edit_selection(field) == (1, 5);
+
+            // Simulate a committed sibling Host field in the shared settings
+            // store: Anywhere can merge without recreating a stale all-fields draft.
+            self.settings.target_language = "ja-JP".into();
+            seed_disk(self)?;
+            self.anywhere_question.as_ref()?.fixture_anywhere_panel()?.stage_anywhere_save_fixture().then_some(())?;
+            self.dispatch_native_message(&wake);
+            let persisted = ConfigRevision::read(&self.config).ok()?.settings().ok()?;
+            let merged = persisted.providers.first().is_some_and(|provider| provider.model == "model-unsaved")
+                && persisted.target_language == "ja-JP"
+                && self.anywhere_question.as_ref().is_some_and(|w| w.settings_open() && !w.dirty_settings())
+                && self.next == jobs && self.busy.is_none();
+            let reloaded_field = self.anywhere_question.as_ref()?.fixture_anywhere_panel()?.model_draft_field_fixture()?;
+            set(reloaded_field, "model-stale-draft");
+            self.settings.providers[0].model = "model-published-by-peer".into();
+            seed_disk(self)?;
+            self.anywhere_question.as_ref()?.fixture_anywhere_panel()?.stage_anywhere_save_fixture().then_some(())?;
+            self.dispatch_native_message(&wake);
+            let rejected = ConfigRevision::read(&self.config).ok()?.settings().ok()?.providers.first()
+                .is_some_and(|p| p.model == "model-published-by-peer")
+                && get(reloaded_field) == "model-stale-draft" && self.explicit_reload_blocker()
+                    .is_some_and(|message| message.contains("AI Anywhere"));
+            // A disabled plugin's management window stays available, but no
+            // use action can import context or read the clipboard.
+            self.reveal();
+            self.refresh_plugin_details();
+            self.toggle_plugin(plugins::ANYWHERE).ok()?;
+            key(self, self.plugin_settings_button, VK_RETURN);
+            let disabled_manage = self.anywhere_question.as_ref().is_some_and(|w| w.foreground()
+                && w.hwnd() == frame && w.settings_open() && w.document().is_none());
+            key(self, reloaded_field, VK_ESCAPE);
+            let disabled_use = unsafe { IsWindowEnabled(paste) == 0 } && !self.paste_busy && self.next == jobs;
+            Self::record_smoke(format_args!(
+                "Anywhere detached settings: use={use_page} draft={draft_kept} merged={merged} rejected_same_area={rejected} disabled_manage={disabled_manage} disabled_use={disabled_use}"
+            ));
+            let _ = std::fs::remove_file(owned.0.join("plugins-enabled.json"));
+            Some(native_recall && use_page && draft_kept && merged && rejected && disabled_manage && disabled_use)
+        })() == Some(true);
+        self.retire_detached_question();
+        self.anywhere_question = saved_window;
+        self.settings = saved_settings;
+        self.registry = saved_registry;
+        self.config = saved_path;
+        self.config_revision = saved_revision;
+        self.switch(View::Home);
+        self.reveal();
+        verdict
     }
 }

@@ -4,12 +4,13 @@ use crate::{
     app::{append_native_reply_tail, consent_identity, native_reply_write, reply_output_at_bottom,
         NativeReplyAppend, REPLY_APPEND_UNITS},
     anywhere_question::{Document, DraftStamp, ReplyOwner},
-    core::{self, QuestionContext, Res},
+    core::{self, AppearanceChange, Preset, Provider, QuestionContext, Res, Settings, SettingsArea},
+    settings_ui::{self, Panel},
     host_clipboard, keyboard_menu::{ImeProbe, ImeUiState},
     native::{self, wide},
     plugin_frame::{Frame, FrameEvent, Kind},
 };
-use std::{cell::RefCell, ptr::{null, null_mut}};
+use std::{cell::RefCell, path::Path, ptr::{null, null_mut}};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Gdi::{CreateFontW, DeleteObject, DEFAULT_CHARSET, HFONT},
@@ -48,10 +49,13 @@ pub(crate) enum Action {
     SaveReply,
     Cancel,
     Back,
+    Settings,
+    Use,
+    PasteNew,
 }
 
 impl Action {
-    const ROWS: [(Self, &'static str); 9] = [
+    const ROWS: [(Self, &'static str); 12] = [
         (Self::Send, "发送（含背景）"),
         (Self::CopyContext, "复制问题和背景"),
         (Self::Preview, "看原文"),
@@ -61,17 +65,34 @@ impl Action {
         (Self::SaveReply, "保存回答"),
         (Self::Cancel, "取消生成"),
         (Self::Back, "返回"),
+        (Self::Settings, "设置"),
+        (Self::Use, "提问"),
+        (Self::PasteNew, "粘贴背景…"),
     ];
     fn from_id(id: u16) -> Option<Self> {
         Self::ROWS.iter().find_map(|&(action, _)| (action as u16 == id).then_some(action))
     }
     fn index(self) -> usize { self as usize - Self::Send as usize }
+    fn allowed(self, page: Page, document: bool) -> bool {
+        match (page, self) {
+            (Page::Settings, Self::Use) => true,
+            (Page::Settings, _) => false,
+            (Page::Use, Self::Settings | Self::Back) => true,
+            (Page::Use, Self::PasteNew) => !document,
+            (Page::Use, Self::Use) => false,
+            (Page::Use, _) => document,
+        }
+    }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page { Use, Settings }
 
 #[derive(Clone, Copy)]
 pub(crate) struct Receipt {
     pub(crate) action: Action,
-    pub(crate) draft: DraftStamp,
+    pub(crate) draft: Option<DraftStamp>,
+    page_epoch: u64,
     editor_revision: u64,
     focus: HWND,
     hwnd: HWND,
@@ -86,6 +107,8 @@ struct UiSlot {
     edit: HWND,
     wake: HWND,
     doc: Option<DraftStamp>,
+    page: Page,
+    page_epoch: u64,
     revision: u64,
     ime: ImeUiState,
     output_revision: u64,
@@ -124,15 +147,17 @@ fn capture(owner: HWND, focus: HWND, action: Action) -> Option<Receipt> {
         || ime_active(owner)
         || unsafe { IsWindowVisible(focus) == 0 || IsWindowEnabled(focus) == 0 }
     { return None; }
-    let (draft, editor_revision) = with_slot(owner, |s| s.doc.map(|doc| (doc, s.revision)))??;
-    let clipboard_sequence = matches!(action, Action::CopyContext | Action::CopyReply | Action::Replace)
+    let (draft, page_epoch, editor_revision) = with_slot(owner, |s|
+        action.allowed(s.page, s.doc.is_some()).then_some((s.doc, s.page_epoch, s.revision)))??;
+    let clipboard_sequence = matches!(action, Action::CopyContext | Action::CopyReply | Action::Replace | Action::PasteNew)
         .then(host_clipboard::launcher_clipboard_sequence);
-    Some(Receipt { action, draft, editor_revision, focus, hwnd: owner, clipboard_sequence })
+    Some(Receipt { action, draft, page_epoch, editor_revision, focus, hwnd: owner, clipboard_sequence })
 }
 
 fn queue(stamp: Receipt) {
     if let Some(wake) = with_slot(stamp.hwnd, |s| {
-        if s.doc != Some(stamp.draft) || s.revision != stamp.editor_revision { return None; }
+        if s.doc != stamp.draft || s.page_epoch != stamp.page_epoch || s.revision != stamp.editor_revision
+            || !stamp.action.allowed(s.page, s.doc.is_some()) { return None; }
         // Do not overwrite a prior pending command. Each consumed action
         // needs its own fresh native press or a nonrepeated key down.
         if s.queued.is_some() { return None; }
@@ -260,7 +285,30 @@ struct PreviewRestore {
     first_line: isize,
 }
 
+struct AnywhereEditor {
+    panel: Panel,
+    providers: Vec<Provider>,
+    presets: Vec<Preset>,
+}
+
+impl AnywhereEditor {
+    fn clean(&self) -> bool { self.panel.anywhere_draft_unchanged(&self.providers, &self.presets) }
+    fn current(&self, settings: &Settings) -> bool {
+        self.providers == settings.providers && self.presets == settings.presets
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SettingsReceipt {
+    frame: crate::plugin_frame::Identity,
+    panel: HWND,
+    mode_epoch: u64,
+}
+
 pub(crate) struct QuestionWindow {
+    // The child editor and its uncloned secret drafts drop before its root.
+    settings: Option<AnywhereEditor>,
+    page: Page,
     frame: Frame,
     title: HWND,
     hint: HWND,
@@ -268,7 +316,7 @@ pub(crate) struct QuestionWindow {
     edit: HWND,
     output: HWND,
     status: HWND,
-    buttons: [HWND; 9],
+    buttons: [HWND; 12],
     font: HFONT,
     dpi: u32,
     document: Option<Document>,
@@ -299,9 +347,9 @@ impl QuestionWindow {
         if [title, hint, question_label, edit, output, status].into_iter().chain(buttons).any(|w| w.is_null()) {
             return Err("无法创建 AI Anywhere 提问控件。".into());
         }
-        UI.with(|slots| slots.borrow_mut().push(UiSlot { hwnd: h, wake, edit, doc: None,
+        UI.with(|slots| slots.borrow_mut().push(UiSlot { hwnd: h, wake, edit, doc: None, page: Page::Use, page_epoch: 0,
             revision: 0, ime: ImeUiState::default(), output_revision: 0, press: None, release: None, queued: None }));
-        let mut s = Self { frame, title, hint, question_label, edit, output, status, buttons,
+        let mut s = Self { settings: None, page: Page::Use, frame, title, hint, question_label, edit, output, status, buttons,
             font: null_mut(), dpi: 0, document: None, output_before_preview: None,
             output_projection: None, append_refused: None, appended_last_frame: false };
         let subclasses = unsafe { SetWindowSubclass(h, Some(frame_controls), CONTENT_SUBCLASS, 0) != 0
@@ -312,6 +360,7 @@ impl QuestionWindow {
         send(edit, EM_LIMITTEXT, core::MAX_TEXT, 0);
         send(output, EM_LIMITTEXT, REPLY_APPEND_UNITS, 0);
         s.layout();
+        s.changed();
         Ok(s)
     }
 
@@ -322,6 +371,145 @@ impl QuestionWindow {
     pub(crate) fn take_frame_event(&self) -> Option<FrameEvent> { self.frame.take_event() }
     pub(crate) fn reveal(&self) { self.frame.reveal(); }
     pub(crate) fn foreground(&self) -> bool { self.frame.is_foreground() }
+    pub(crate) fn frame_visible(&self) -> bool { self.frame.is_visible() }
+    pub(crate) fn fixture_anywhere_panel(&self) -> Option<&Panel> { self.settings.as_ref().map(|editor| &editor.panel) }
+
+    fn set_page(&mut self, page: Page) {
+        self.page = page;
+        with_slot(self.hwnd(), |slot| {
+            slot.page = page;
+            slot.page_epoch = slot.page_epoch.wrapping_add(1);
+            slot.press = None;
+            slot.queued = None;
+            slot.release = None;
+        });
+        self.changed();
+        self.layout();
+    }
+
+    pub(crate) fn settings_open(&self) -> bool { self.page == Page::Settings }
+
+    pub(crate) fn prepare_settings(&mut self, current: &Settings, config: &Path, exe: &Path) -> Res<()> {
+        let rebuild = self.settings.as_ref().is_none_or(|state| state.clean() && !state.current(current));
+        if rebuild {
+            let panel = Panel::open_area_hidden(self.hwnd(), current, config, exe, SettingsArea::Anywhere)?;
+            self.settings = Some(AnywhereEditor {
+                panel, providers: current.providers.clone(), presets: current.presets.clone(),
+            });
+        } else if let Some(editor) = &mut self.settings {
+            editor.panel.resume(current);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn enter_settings(&mut self) -> bool {
+        let Some(editor) = &self.settings else { return false; };
+        // Restoring the frame can focus a default child before returning.
+        // Retain the last actual Settings field until the explicit restore.
+        editor.panel.hold_detached_focus();
+        if !self.foreground() { self.frame.reveal(); }
+        if !self.foreground() {
+            editor.panel.restore_detached_focus(); // Releases the bookmark without moving focus.
+            return false;
+        }
+        if !self.settings_open() {
+            // A hidden panel's old events cannot become a new gesture.
+            editor.panel.discard_detached_events();
+            self.set_page(Page::Settings);
+        }
+        self.settings.as_ref().is_some_and(|edit| edit.panel.restore_detached_focus())
+    }
+
+    pub(crate) fn park_settings(&mut self, current: &Settings) {
+        if !self.settings_open() { return; }
+        if let Some(editor) = &mut self.settings {
+            editor.panel.hold_detached_focus();
+            editor.panel.park(current);
+        }
+        self.set_page(Page::Use);
+    }
+
+    pub(crate) fn return_to_use(&mut self, current: &Settings, discard: bool) {
+        self.park_settings(current);
+        if discard { self.settings = None; }
+        if self.document.is_some() { self.focus_editor_on_recall(); }
+        else if self.foreground() {
+            let paste = self.action_control(Action::PasteNew);
+            unsafe {
+                SetFocus(if IsWindowEnabled(paste) != 0 { paste } else { self.action_control(Action::Settings) });
+            }
+        }
+    }
+
+    pub(crate) fn dirty_settings(&self) -> bool { self.settings.as_ref().is_some_and(|editor| !editor.clean()) }
+
+    pub(crate) fn abandon_clean_settings(&mut self) {
+        if self.settings.as_ref().is_some_and(AnywhereEditor::clean) {
+            if self.settings_open() {
+                // Reload must not capture focus. Hide the old Pane before
+                // invalidating its queued callbacks; call the entry to reopen.
+                self.frame.hide();
+                self.set_page(Page::Use);
+            }
+            self.settings = None;
+        }
+    }
+
+    pub(crate) fn refresh_settings_theme(&mut self, current: &Settings) {
+        if let Some(editor) = &mut self.settings {
+            editor.panel.set_appearance(AppearanceChange::Theme(current.ui_theme));
+            editor.panel.refresh_theme();
+        }
+    }
+
+    fn settings_receipt(&self) -> Option<SettingsReceipt> {
+        let editor = self.settings.as_ref()?;
+        let frame = crate::plugin_frame::identity(self.hwnd())?;
+        let mode_epoch = with_slot(self.hwnd(), |slot| slot.page_epoch)?;
+        let claim = SettingsReceipt { frame, panel: editor.panel.hwnd(), mode_epoch };
+        self.settings_current(claim).then_some(claim)
+    }
+
+    pub(crate) fn settings_current(&self, claim: SettingsReceipt) -> bool {
+        self.settings_open() && claim.frame.hwnd == self.hwnd() && claim.frame.accepts_ui()
+            && with_slot(self.hwnd(), |slot| slot.page_epoch == claim.mode_epoch && slot.queued.is_none()).unwrap_or(false)
+            && self.settings.as_ref().is_some_and(|editor| editor.panel.hwnd() == claim.panel)
+            && unsafe { IsWindowVisible(claim.panel) != 0 && IsWindowEnabled(claim.panel) != 0
+                && (IsChild(claim.panel, GetFocus()) != 0 || GetFocus() == claim.panel) }
+    }
+
+    pub(crate) fn settings_save_current(&self, claim: SettingsReceipt, current: &Settings) -> bool {
+        self.settings_current(claim) && self.settings.as_ref().is_some_and(|editor| editor.current(current))
+    }
+
+    pub(crate) fn take_settings_outcome(&mut self) -> Option<(SettingsReceipt, settings_ui::Outcome)> {
+        let Some(claim) = self.settings_receipt() else {
+            if self.settings_open() {
+                if let Some(editor) = &self.settings { editor.panel.discard_detached_events(); }
+            }
+            return None;
+        };
+        let update = self.settings.as_mut()?.panel.take_outcome();
+        self.settings_current(claim).then_some(update).flatten().map(|outcome| (claim, outcome))
+    }
+
+    pub(crate) fn settings_result(&mut self, claim: SettingsReceipt, current: &Settings, result: Res<()>) {
+        if !self.settings_current(claim) { return; }
+        if let Some(editor) = &mut self.settings {
+            match result {
+                Ok(()) => {
+                    editor.providers = current.providers.clone();
+                    editor.presets = current.presets.clone();
+                    editor.panel.commit_anywhere(current);
+                }
+                Err(error) => editor.panel.show_error(&error),
+            }
+        }
+    }
+
+    pub(crate) fn allow_empty_paste_control(&self, enabled: bool) {
+        unsafe { EnableWindow(self.action_control(Action::PasteNew), i32::from(enabled)); }
+    }
     pub(crate) fn alive_document(&self) -> bool { self.document.is_some() && !self.frame.has_close_pending() }
     pub(crate) fn abandon_unopened(&self) { if self.document.is_none() { self.frame.hide(); } }
     pub(crate) fn action_control(&self, action: Action) -> HWND { self.buttons[action.index()] }
@@ -330,7 +518,7 @@ impl QuestionWindow {
     pub(crate) fn ime_fixture(&self) -> Option<ImeProbe> { ime_probe(self.hwnd()) }
     pub(crate) fn appended_last_frame(&self) -> bool { self.appended_last_frame }
     pub(crate) fn focus_editor_on_recall(&self) {
-        if self.document().is_some_and(|doc| !doc.preview_open() && doc.pending().is_none()) {
+        if !self.settings_open() && self.document().is_some_and(|doc| !doc.preview_open() && doc.pending().is_none()) {
             self.focus_edit_preserving_range();
         }
     }
@@ -349,7 +537,7 @@ impl QuestionWindow {
         }
     }
     pub(crate) fn show_document(&mut self, doc: Document) -> Res<()> {
-        if !self.foreground() || self.document.is_some() {
+        if !self.foreground() || self.document.is_some() || self.settings_open() {
             return Err("AI Anywhere 已有临时提问，或未获得前台。未导入新背景。".into());
         }
         self.document = Some(doc);
@@ -363,7 +551,7 @@ impl QuestionWindow {
         unsafe { SetFocus(self.edit); }
         Ok(())
     }
-    pub(crate) fn close(&mut self) -> Option<ReplyOwner> {
+    pub(crate) fn retire_document(&mut self) -> Option<ReplyOwner> {
         let job = self.document.take().and_then(|d| d.pending());
         self.output_before_preview = None;
         self.output_projection = None;
@@ -373,13 +561,18 @@ impl QuestionWindow {
             set(self.edit, "");
             set(self.output, "");
         }
+        job
+    }
+    pub(crate) fn close(&mut self) -> Option<ReplyOwner> {
+        let job = self.retire_document();
         self.frame.hide();
         job
     }
     pub(crate) fn status(&self, value: &str) { set(self.status, value); }
 
     pub(crate) fn changed(&self) {
-        let stamp = self.document.as_ref().map(Document::stamp);
+        let using = !self.settings_open();
+        let stamp = self.document.as_ref().filter(|_| using).map(Document::stamp);
         with_slot(self.hwnd(), |s| {
             if s.doc != stamp {
                 s.doc = stamp;
@@ -387,7 +580,27 @@ impl QuestionWindow {
                 s.queued = None;
             }
         });
-        let Some(doc) = &self.document else { return; };
+        let composing = using && self.document.is_some();
+        for control in [self.title, self.hint, self.status] { show(control, using); }
+        for control in [self.question_label, self.edit, self.output] { show(control, composing); }
+        for (action, _) in Action::ROWS {
+            let visible = match action {
+                Action::Use | Action::Settings => true,
+                Action::PasteNew => using && !composing,
+                _ => composing,
+            };
+            show(self.action_control(action), visible);
+        }
+        unsafe {
+            EnableWindow(self.action_control(Action::Settings), i32::from(using));
+            EnableWindow(self.action_control(Action::Use), i32::from(!using));
+        }
+        if !using { return; }
+        let Some(doc) = &self.document else {
+            set(self.title, "临时提问");
+            set(self.hint, "先复制需要的文字，再点击「粘贴背景…」，不会发送。");
+            return;
+        };
         let source = match doc.source() {
             QuestionContext::Selection => "选区",
             QuestionContext::Clipboard => "剪贴板背景",
@@ -509,6 +722,13 @@ impl QuestionWindow {
 
     pub(crate) fn preprocess(&self, event: &MSG) -> bool {
         if !self.owns(event.hwnd) || !self.foreground() { return false; }
+        if self.settings_open() {
+            if let Some(editor) = &self.settings {
+                if editor.panel.owns_message(event) {
+                    return editor.panel.preprocess(event);
+                }
+            }
+        }
         if event.message == WM_KEYDOWN && event.hwnd == unsafe { GetFocus() } && !ime_active(self.hwnd()) {
             let repeated = event.lParam & (1 << 30) != 0;
             let key = event.wParam as u16;
@@ -549,9 +769,9 @@ impl QuestionWindow {
         with_slot(self.hwnd(), |s| s.queued.take()).flatten().filter(|r| self.current(*r))
     }
     pub(crate) fn current(&self, receipt: Receipt) -> bool {
-        receipt.hwnd == self.hwnd() && self.document().is_some_and(|d| d.stamp() == receipt.draft)
-            && self.frame.is_foreground() && !ime_active(self.hwnd())
-            && with_slot(self.hwnd(), |s| s.revision == receipt.editor_revision).unwrap_or(false)
+        receipt.hwnd == self.hwnd() && self.frame.is_foreground() && !ime_active(self.hwnd())
+            && with_slot(self.hwnd(), |s| s.revision == receipt.editor_revision && s.doc == receipt.draft
+                && s.page_epoch == receipt.page_epoch && receipt.action.allowed(s.page, s.doc.is_some())).unwrap_or(false)
             && self.frame.owns(receipt.focus)
             && unsafe { GetFocus() == receipt.focus && IsWindowVisible(receipt.focus) != 0
                 && IsWindowEnabled(receipt.focus) != 0 }
@@ -569,7 +789,7 @@ impl QuestionWindow {
         if receipt.action != Action::CopyContext || !self.current(receipt) || !no_other_clipboard_work() { return Ok(()); }
         let Some(doc) = self.document() else { return Ok(()); };
         let question = self.raw_question()?;
-        let text = doc.for_clipboard(receipt.draft, &question)?;
+        let text = doc.for_clipboard(receipt.draft.ok_or("提问已关闭。")?, &question)?;
         allow_source(doc.source())?;
         let sequence = receipt.clipboard_sequence.ok_or("剪贴板状态已改变，未复制。")?;
         native::copy_if_unchanged(self.hwnd(), &text, sequence, || {
@@ -600,15 +820,26 @@ impl QuestionWindow {
         }
         let gutter = px(20);
         let width = (bounds.right - 2 * gutter).max(1);
+        let tabs = px(78);
+        let right = (gutter + width - tabs * 2 - px(8)).max(gutter);
         let bottom = bounds.bottom.max(px(282));
         let move_to = |c, x, y, w, height| unsafe { MoveWindow(c, x, y, w, height, 1); };
-        move_to(self.title, gutter, px(16), width, px(24));
+        move_to(self.title, gutter, px(16), (width - 2 * tabs - px(12)).max(1), px(24));
+        move_to(self.action_control(Action::Use), right, px(12), tabs, px(28));
+        move_to(self.action_control(Action::Settings), right + tabs + px(8), px(12), tabs, px(28));
+        if self.settings_open() {
+            if let Some(editor) = &mut self.settings {
+                editor.panel.set_bounds(0, px(48), bounds.right, (bounds.bottom - px(48)).max(1));
+            }
+            return;
+        }
+        move_to(self.action_control(Action::PasteNew), gutter, px(104), px(210).min(width), px(38));
         move_to(self.hint, gutter, px(48), width, px(24));
         move_to(self.question_label, gutter, px(76), width, px(22));
         move_to(self.edit, gutter, px(102), width, px(72));
         move_to(self.output, gutter, px(186), width, (bottom - px(298)).max(px(24)));
         let step = (width / 5).max(1);
-        for (index, child) in self.buttons.into_iter().enumerate() {
+        for (index, child) in self.buttons.into_iter().take(9).enumerate() {
             let y = bottom - if index < 5 { px(107) } else { px(70) };
             move_to(child, gutter + step * (index % 5) as i32, y, (step - px(6)).max(1), px(30));
         }
@@ -617,6 +848,7 @@ impl QuestionWindow {
 }
 impl Drop for QuestionWindow {
     fn drop(&mut self) {
+        self.settings = None;
         UI.with(|slots| slots.borrow_mut().retain(|s| s.hwnd != self.hwnd()));
         if !self.font.is_null() {
             if self.frame.is_visible() || self.frame.owns(self.edit) {
@@ -634,6 +866,13 @@ impl Drop for QuestionWindow {
 unsafe fn control(owner: HWND, class: &str, text: &str, id: u16, style: u32, ex: u32) -> HWND {
     CreateWindowExW(ex, wide(class).as_ptr(), wide(text).as_ptr(), WS_CHILD | WS_VISIBLE | style,
         0, 0, 0, 0, owner, id as usize as HMENU, GetModuleHandleW(null()), null())
+}
+fn show(h: HWND, visible: bool) {
+    unsafe {
+        if (GetWindowLongW(h, GWL_STYLE) as u32 & WS_VISIBLE != 0) != visible {
+            ShowWindow(h, if visible { SW_SHOWNA } else { SW_HIDE });
+        }
+    }
 }
 fn send(h: HWND, op: u32, w: WPARAM, l: LPARAM) -> LRESULT { unsafe { SendMessageW(h, op, w, l) } }
 fn set(h: HWND, text: &str) { unsafe { SetWindowTextW(h, wide(text).as_ptr()); } }

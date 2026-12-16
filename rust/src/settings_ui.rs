@@ -787,8 +787,12 @@ impl Editor {
         if h.is_null() {
             return Err("无法打开设置。".into());
         }
-        let detached = crate::plugin_frame::identity(parent);
-        if detached.is_some() && area == SettingsArea::Shortcuts {
+        let detached = crate::plugin_frame::identity(parent).filter(|frame| match area {
+            SettingsArea::Shortcuts => frame.is_kind(crate::plugin_frame::Kind::Shortcuts),
+            SettingsArea::Anywhere => frame.is_kind(crate::plugin_frame::Kind::Anywhere),
+            SettingsArea::Host => false,
+        });
+        if detached.is_some() {
             DETACHED_EDITOR_FOCUS.with(|states| states.borrow_mut().insert(h as usize,
                 DetachedEditorFocus { child: null_mut(), parking: true }));
         }
@@ -3011,6 +3015,24 @@ impl Panel {
             && self.editor.plugin_fields_unchanged()
     }
 
+    pub(crate) fn anywhere_draft_unchanged(&self, providers: &[Provider], presets: &[Preset]) -> bool {
+        self.area() == SettingsArea::Anywhere && self.editor.general.providers == providers
+            && self.editor.general.presets == presets && self.editor.credentials.is_empty()
+            && self.editor.plugin_fields_unchanged()
+    }
+
+    pub(crate) fn commit_anywhere(&mut self, current: &Settings) {
+        // After a durable Save, use repaired preset IDs and the new target
+        // set. A reused editor must not replay a previous secret mutation.
+        self.editor.general = current.clone();
+        self.editor.credentials = Changes::default();
+        self.editor.original_targets = current.providers.iter()
+            .filter_map(|provider| credentials::target(&self.editor.config_dir, provider).ok()).collect();
+        put(self.editor.password, "");
+        self.editor.fill();
+        self.show_error("已保存 AI Anywhere 设置。");
+    }
+
     pub(crate) fn commit_shortcuts(&mut self, current: &Settings) {
         // Publish the repaired identities from disk, not the pre-Save draft.
         self.editor.general = current.clone();
@@ -3424,6 +3446,14 @@ impl Panel {
         editor.mode == Mode::Agents
             && msg(editor.provider_picker, CB_GETCURSEL, 0, 0) == editor.provider_index as isize
             && editor.provider_choices.get(editor.provider_index).and_then(Option::as_deref) == Some(expected)
+    }
+
+    pub(crate) fn stage_anywhere_save_fixture(&self) -> bool {
+        if self.editor.area != SettingsArea::Anywhere { return false; }
+        unsafe { SetFocus(self.editor.save); }
+        if unsafe { GetFocus() } != self.editor.save { return false; }
+        msg(self.editor.save, BM_CLICK, 0, 0);
+        true
     }
 
     pub(crate) fn save_preset_history_fixture(&self) -> bool {

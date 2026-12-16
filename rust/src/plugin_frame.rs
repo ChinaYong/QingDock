@@ -69,6 +69,8 @@ pub(crate) fn identity(hwnd: HWND) -> Option<Identity> {
 }
 
 impl Identity {
+    pub(crate) fn is_kind(self, kind: Kind) -> bool { self.kind == kind }
+
     pub(crate) fn accepts_ui(self) -> bool {
         SLOTS.with(|slots| slots.borrow().iter().any(|slot| slot.hwnd == self.hwnd
             && slot.kind == self.kind && slot.generation == self.generation && !slot.destroyed && !slot.closed))

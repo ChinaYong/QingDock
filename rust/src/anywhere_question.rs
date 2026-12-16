@@ -51,6 +51,7 @@ pub(crate) struct Document {
     revision: u64,
     background: String,
     source: QuestionContext,
+    plugin_local: bool,
     provider: Option<Provider>,
     preview: bool,
     phase: ReplyPhase,
@@ -64,10 +65,17 @@ impl Document {
         validate_background(&text)?;
         if let Some(p) = &provider { p.endpoint()?; }
         Ok(Self {
-            id, revision: 0, background: text, source, provider, preview: false,
+            id, revision: 0, background: text, source, plugin_local: false, provider, preview: false,
             phase: ReplyPhase::Draft, sent: false, answer: String::new(), notice: None,
         })
     }
+    pub(crate) fn from_plugin_clipboard(id: DocumentId, text: String, provider: Option<Provider>) -> Res<Self> {
+        let mut doc = Self::new(id, text, QuestionContext::Clipboard, provider)?;
+        doc.plugin_local = true;
+        Ok(doc)
+    }
+
+    pub(crate) fn plugin_local(&self) -> bool { self.plugin_local }
     pub(crate) fn stamp(&self) -> DraftStamp { DraftStamp { document: self.id, revision: self.revision } }
     pub(crate) fn source(&self) -> QuestionContext { self.source }
     pub(crate) fn context(&self) -> &str { &self.background }
