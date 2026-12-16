@@ -15960,6 +15960,9 @@ exit $Code
                 && self.view == View::Home && self.conv.draft == PARKED && !get(self.text).contains("选中🦊");
             clipboard_preview && returned
         } else { false };
+        // App::new(test) skips configuration reload; use the real on-disk revision for this guard.
+        let saved_revision = self.config_revision.take();
+        self.config_revision = ConfigRevision::read(&self.config).ok();
         let home_background = if pasted {
             let choose = |app: &mut Self, query: &str| -> Option<plugins::Match> {
                 set(app.search, query);
@@ -16000,6 +16003,7 @@ exit $Code
                 Some(bare_blocked && stale_blocked && admitted && restored && self.next == active && self.busy.is_none())
             })() == Some(true)
         } else { false };
+        self.config_revision = saved_revision;
         self.switch(View::Home);
         self.settings = settings;
         self.registry = registry;
