@@ -1031,7 +1031,11 @@ impl Bridge {
 }
 // This composer owns one explicit selection question, never a Recent session.
 #[derive(Clone, Copy)]
+enum QuestionPastePurpose { New, Replace }
+
+#[derive(Clone, Copy)]
 struct QuestionPaste {
+    purpose: QuestionPastePurpose,
     stamp: ActionStamp,
     expires: std::time::Instant,
 }
@@ -1050,6 +1054,7 @@ struct SelectionQuestion {
     provider: Provider,
     connection_host: String,
     request: Option<u64>,
+    submitted_once: bool,
     answered: bool,
 }
 
@@ -3554,6 +3559,7 @@ impl App {
         show(self.buttons[1], action_view);
         set(self.buttons[2], "保存");
         show(self.buttons[2], action_view);
+        set(self.buttons[3], "取消");
         show(self.buttons[3], action_view && !matches!(view, View::Pick | View::Plugins) && self.can_cancel_in_view());
         show(self.buttons[4], matches!(view, View::Answer | View::Quick));
         let paste_background = view == View::Answer && self.selection_question.is_none()
@@ -6533,12 +6539,14 @@ impl App {
     fn compose_question(&mut self, text: String, source: core::QuestionContext, provider: Provider) -> Res<()> {
         let connection_host = Self::question_model_host(&provider)?;
         self.remember();
+        INPUT_EPOCH.with(InputEpoch::invalidate);
         let parked = std::mem::take(&mut self.conv);
         let send_label = Self::question_send_label(source);
         let prompt = format!("当前连接：{}。点击「{send_label}」才发送附带文字。",
             consent_identity(&provider.id, 24));
         self.selection_question = Some(SelectionQuestion {
-            parked, text, source, preview: None, provider, connection_host, request: None, answered: false,
+            parked, text, source, preview: None, provider, connection_host,
+            request: None, submitted_once: false, answered: false,
         });
         if self.view == View::Answer {
             // The old native Edit still contains the parked draft. Do not
@@ -6552,33 +6560,70 @@ impl App {
         Ok(())
     }
 
-    fn question_paste_current(&self, stamp: ActionStamp) -> bool {
-        self.view == View::Answer && self.selection_question.is_none() && !self.user_job_active()
-            && !self.quit && stamp == self.action_stamp() && !has_pending_session_event_since(0)
-            && !self.ime_blocks_focus(self.edit)
-            && unsafe { IsWindowVisible(self.h) != 0 && GetForegroundWindow() == self.h
-                && IsWindowVisible(self.buttons[5]) != 0
-                && windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(self.buttons[5]) != 0
-                && GetFocus() == self.buttons[5] }
+    fn question_can_replace(&self) -> bool {
+        self.view == View::Answer && !self.user_job_active()
+            && self.selection_question.as_ref().is_some_and(|q| !q.submitted_once && q.request.is_none())
     }
 
-    fn begin_question_paste(&mut self) -> Res<()> {
+    fn question_replacement_pending(&self) -> bool {
+        self.question_paste.is_some_and(|p| matches!(p.purpose, QuestionPastePurpose::Replace))
+    }
+
+    fn question_paste_current(&self, stamp: ActionStamp, purpose: QuestionPastePurpose) -> bool {
+        let button = match purpose {
+            QuestionPastePurpose::New if self.selection_question.is_none() => self.buttons[5],
+            QuestionPastePurpose::Replace if self.question_can_replace() => self.buttons[3],
+            _ => return false,
+        };
+        self.view == View::Answer && !self.user_job_active() && !self.quit
+            && stamp == self.action_stamp() && !has_pending_session_event_since(0)
+            && !self.ime_blocks_focus(self.edit)
+            && unsafe { IsWindowVisible(self.h) != 0 && GetForegroundWindow() == self.h
+                && IsWindowVisible(button) != 0
+                && windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(button) != 0
+                && GetFocus() == button }
+    }
+
+    fn require_question_paste_scope(&self, purpose: QuestionPastePurpose) -> Res<()> {
+        if matches!(purpose, QuestionPastePurpose::Replace) {
+            let source = self.selection_question.as_ref().ok_or("提问已关闭。")?.source;
+            if source != core::QuestionContext::Clipboard { self.require_question_plugin(source)?; }
+        }
+        self.require_question_plugin(core::QuestionContext::Clipboard)
+    }
+
+    fn toggle_question_replacement(&mut self) -> Res<()> {
+        let purpose = QuestionPastePurpose::Replace;
+        if !self.question_paste_current(self.action_stamp(), purpose) { return Ok(()); }
+        if self.question_replacement_pending() {
+            self.cancel_question_paste();
+            self.status("已取消，原背景未变。");
+            Ok(())
+        } else {
+            self.begin_question_paste(purpose)
+        }
+    }
+
+    fn begin_question_paste(&mut self, purpose: QuestionPastePurpose) -> Res<()> {
         let stamp = self.action_stamp();
-        if !self.question_paste_current(stamp) { return Ok(()); }
+        if !self.question_paste_current(stamp, purpose) { return Ok(()); }
         if self.paste_busy { return Err("仍在读取剪贴板，请稍后重试。".into()); }
-        self.require_question_plugin(core::QuestionContext::Clipboard)?;
-        if core::selection_question_provider(&self.settings, self.conv.preset.as_ref()).is_none() {
+        self.require_question_paste_scope(purpose)?;
+        if matches!(purpose, QuestionPastePurpose::New)
+            && core::selection_question_provider(&self.settings, self.conv.preset.as_ref()).is_none()
+        {
             return Err("请先在 AI Anywhere 设置中配置模型连接。".into());
         }
         let sequence = host_clipboard::launcher_clipboard_sequence();
         if sequence == 0 { return Err("当前没有可读取的剪贴板文字。".into()); }
-        if !self.question_paste_current(stamp) { return Ok(()); }
+        if !self.question_paste_current(stamp, purpose) { return Ok(()); }
         if unsafe { SetTimer(self.h, QUESTION_PASTE_TIMER, QUESTION_PASTE_MS, None) } == 0 {
             return Err("无法开始粘贴背景。".into());
         }
         self.question_paste = Some(QuestionPaste {
-            stamp, expires: std::time::Instant::now() + std::time::Duration::from_millis(QUESTION_PASTE_MS.into()),
+            purpose, stamp, expires: std::time::Instant::now() + std::time::Duration::from_millis(QUESTION_PASTE_MS.into()),
         });
+        self.update_selection_question_action();
         self.paste_busy = true;
         let bridge = self.bridge.clone();
         if thread::Builder::new().name("qingdock-question-paste".into()).spawn(move || {
@@ -6598,13 +6643,18 @@ impl App {
             if self.view == View::Answer && get(self.status) == QUESTION_PASTE_READING {
                 set(self.status, "");
             }
+            self.update_selection_question_action();
         }
     }
 
     fn question_paste_tick(&mut self) {
         if let Some(paste) = self.question_paste.filter(|p| std::time::Instant::now() >= p.expires) {
             self.cancel_question_paste();
-            if self.question_paste_current(paste.stamp) { self.status("剪贴板读取已超时，没有粘贴。"); }
+            if self.question_paste_current(paste.stamp, paste.purpose) {
+                self.status(if matches!(paste.purpose, QuestionPastePurpose::Replace) {
+                    "剪贴板读取已超时，原背景未变。"
+                } else { "剪贴板读取已超时，没有粘贴。" });
+            }
         }
     }
 
@@ -6612,15 +6662,34 @@ impl App {
         self.paste_busy = false;
         let Some(paste) = self.question_paste else { return Ok(()); };
         self.cancel_question_paste();
-        if !self.question_paste_current(paste.stamp) { return Ok(()); }
-        if std::time::Instant::now() >= paste.expires { return Err("剪贴板读取已超时，没有粘贴。".into()); }
-        self.require_question_plugin(core::QuestionContext::Clipboard)?;
+        if !self.question_paste_current(paste.stamp, paste.purpose) { return Ok(()); }
+        if std::time::Instant::now() >= paste.expires { return Err("剪贴板读取已超时，没有更改背景。".into()); }
+        self.require_question_paste_scope(paste.purpose)?;
         let text = selection_panel::validate_captured_text(Ok(result))?
-            .ok_or("没有读取到有效文字。请在原应用复制文字后，再点「粘贴背景」。")?;
-        let provider = core::selection_question_provider(&self.settings, self.conv.preset.as_ref())
-            .ok_or("请先在 AI Anywhere 设置中配置模型连接。")?;
-        if !self.question_paste_current(paste.stamp) { return Ok(()); }
-        self.compose_question(text, core::QuestionContext::Clipboard, provider)
+            .ok_or("没有读取到有效的剪贴板文字，背景未变。")?;
+        if !self.question_paste_current(paste.stamp, paste.purpose) { return Ok(()); }
+        match paste.purpose {
+            QuestionPastePurpose::New => {
+                let provider = core::selection_question_provider(&self.settings, self.conv.preset.as_ref())
+                    .ok_or("请先在 AI Anywhere 设置中配置模型连接。")?;
+                self.compose_question(text, core::QuestionContext::Clipboard, provider)
+            }
+            QuestionPastePurpose::Replace => {
+                let question = self.selection_question.as_mut().unwrap();
+                question.text = text;
+                question.source = core::QuestionContext::Clipboard;
+                INPUT_EPOCH.with(InputEpoch::invalidate);
+                if self.question_preview_is_open() {
+                    self.reply_projection = None;
+                    set(self.text, &lines(self.answer_display_text()));
+                    send(self.text, EM_SETSEL, 0, 0);
+                    send(self.text, EM_SCROLLCARET, 0, 0);
+                }
+                self.update_question_preview_controls();
+                self.status("已换成剪贴板背景。问题和模型未改，尚未发送。");
+                Ok(())
+            }
+        }
     }
 
     fn retire_selection_question(&mut self) {
@@ -6667,6 +6736,7 @@ impl App {
             || self.user_job_active() || has_pending_session_event_since(0)
             || unsafe { GetForegroundWindow() != self.h || GetFocus() != self.buttons[5] || IsWindowVisible(self.h) == 0 }
         { return; }
+        self.cancel_question_paste();
         if self.question_preview_is_open() {
             self.close_question_preview();
             return;
@@ -6685,6 +6755,7 @@ impl App {
 
     fn close_question_preview(&mut self) {
         if !self.question_preview_is_open() { return; }
+        self.cancel_question_paste();
         let Some(saved) = self.selection_question.as_mut().and_then(|question| question.preview.take()) else { return; };
         self.reply_projection = None;
         set(self.text, &lines(&self.conv.text));
@@ -6720,10 +6791,17 @@ impl App {
     fn update_selection_question_action(&self) {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
         let Some(question) = &self.selection_question else { return; };
+        let replacing = self.question_replacement_pending();
         let (caption, enabled) = if question.request.is_some() { ("回答生成中", false) }
             else if question.answered { ("本次已完成", false) }
+            else if replacing { ("粘贴中", false) }
             else { (Self::question_send_label(question.source), true) };
+        let can_replace = self.question_can_replace();
         set(self.buttons[0], caption);
+        set(self.buttons[3], if can_replace {
+            if replacing { "取消更换" } else { "贴新背景" }
+        } else { "取消" });
+        show(self.buttons[3], can_replace || self.can_cancel_in_view());
         set(self.buttons[4], QUESTION_MODEL_BUTTON);
         set(self.buttons[5], if question.preview.is_some() { "收起原文" } else { "看原文" });
         unsafe {
@@ -6734,7 +6812,7 @@ impl App {
     }
 
     fn selection_model_choice_current(&self, stamp: ActionStamp) -> bool {
-        self.view == View::Answer && !self.quit && !self.user_job_active()
+        self.view == View::Answer && !self.quit && !self.user_job_active() && !self.question_replacement_pending()
             && self.selection_question.as_ref().is_some_and(|q| q.request.is_none() && !q.answered)
             && self.action_stamp() == stamp && !self.ime_blocks_focus(self.edit)
             && !has_pending_session_event_since(0)
@@ -6828,6 +6906,9 @@ impl App {
         if question.request.is_some() || question.answered || self.user_job_active() {
             return Ok(());
         }
+        if self.question_replacement_pending() {
+            return Err("正在读取新背景，原背景未变。请等待或取消更换。".into());
+        }
         let raw_question = get(self.edit);
         let content = core::selection_question_payload(&raw_question, &question.text, question.source)?;
         self.require_question_plugin(question.source)?;
@@ -6852,6 +6933,7 @@ impl App {
         self.ask(Job::Assistant, provider, String::new(), turns, None, true)?;
         let question = self.selection_question.as_mut().unwrap();
         question.request = Some(self.next);
+        question.submitted_once = true;
         question.preview = None;
         self.conv.text.clear();
         self.conv.begin_answer();
@@ -8310,7 +8392,7 @@ impl App {
                 (SAVE, 0) => self.save()?,
                 (PIN, 0) if self.view == View::Answer => {
                     if self.selection_question.is_some() { self.toggle_question_preview(); }
-                    else { self.begin_question_paste()?; }
+                    else { self.begin_question_paste(QuestionPastePurpose::New)?; }
                 }
                 (PIN, 0) => self.toggle_pin()?,
                 (SESSION, 0) if self.view == View::Quick => {
@@ -8333,6 +8415,7 @@ impl App {
                         self.status(NOTICE);
                     }
                 }
+                (CANCEL, 0) if self.question_can_replace() => self.toggle_question_replacement()?,
                 (EXIT, 0) => {
                     self.quit = true;
                     if let Some(job) = &self.plugin_import_job {
@@ -8663,7 +8746,7 @@ impl App {
             if key == VK_RETURN && self.view == View::Answer && m.hwnd == f && f == self.buttons[5] && plain {
                 if m.lParam & (1 << 30) == 0 {
                     if self.selection_question.is_some() { self.toggle_question_preview(); }
-                    else if let Err(error) = self.begin_question_paste() { self.status(&error); }
+                    else if let Err(error) = self.begin_question_paste(QuestionPastePurpose::New) { self.status(&error); }
                 }
                 return true;
             }
@@ -8671,6 +8754,12 @@ impl App {
                 // Read-only output never submits. In the question field only
                 // Ctrl+Enter sends; a regular Enter stays a native newline.
                 if f == self.text { return true; }
+                if m.hwnd == f && f == self.buttons[3] && plain && self.question_can_replace() {
+                    if m.lParam & (1 << 30) == 0 {
+                        if let Err(error) = self.toggle_question_replacement() { self.status(&error); }
+                    }
+                    return true;
+                }
                 if m.hwnd == f && f == self.buttons[4] && plain {
                     if m.lParam & (1 << 30) == 0 {
                         if let Err(error) = self.selection_model_menu() { self.status(&error); }
@@ -15680,6 +15769,7 @@ exit $Code
         let mut model = false;
         let mut stale = false;
         let mut selected_preview = false;
+        let mut replaced_background = false;
         if blank {
             const DRAFT: &str = "这是独立的临时问题 🦊";
             set(self.edit, DRAFT);
@@ -15722,6 +15812,31 @@ exit $Code
                 && get(self.hint).contains("127.0.0.1:2") && !get(self.hint).contains("hidden-fixture")
                 && self.selection_question.as_ref().is_some_and(|q| q.text == CONTEXT && q.parked.draft == PARKED
                     && q.provider == alternate);
+            if model {
+                const SECOND: &str = "  第二份背景\t🦊\r\n最后一行\n  ";
+                let seen = self.exercise_key(VK_RETURN, self.buttons[5], false) && get(self.text) == lines(CONTEXT);
+                unsafe { SetFocus(self.buttons[3]); }
+                let seed = |app: &mut Self| {
+                    app.question_paste = Some(QuestionPaste {
+                        purpose: QuestionPastePurpose::Replace, stamp: app.action_stamp(),
+                        expires: std::time::Instant::now() + std::time::Duration::from_secs(2),
+                    });
+                    app.update_selection_question_action();
+                };
+                seed(self);
+                let wait_safe = get(self.text) == lines(CONTEXT)
+                    && unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(self.buttons[0]) == 0 };
+                let kept = self.finish_question_paste(None).is_err() && get(self.text) == lines(CONTEXT);
+                seed(self);
+                let applied = self.finish_question_paste(Some(SECOND.into())).is_ok();
+                replaced_background = seen && wait_safe && kept && applied && self.question_preview_is_open()
+                    && get(self.text) == lines(SECOND) && get(self.hint).contains("剪贴板原文（只读）")
+                    && get(self.edit) == DRAFT && edit_selection(self.edit) == (1, 4)
+                    && self.next == before && self.busy.is_none()
+                    && self.selection_question.as_ref().is_some_and(|q| q.text == SECOND && q.parked.draft == PARKED
+                        && q.provider == alternate && q.source == core::QuestionContext::Clipboard);
+                self.close_question_preview();
+            }
             if let Ok((id, stop)) = self.begin(Job::Assistant, String::new(), None) {
                 if let Some(question) = &mut self.selection_question { question.request = Some(id); }
                 self.update_selection_question_action();
@@ -15748,7 +15863,8 @@ exit $Code
             let active = self.next;
             let stamp = self.action_stamp();
             self.question_paste = Some(QuestionPaste {
-                stamp, expires: std::time::Instant::now() + std::time::Duration::from_secs(2),
+                purpose: QuestionPastePurpose::New, stamp,
+                expires: std::time::Instant::now() + std::time::Duration::from_secs(2),
             });
             let local = self.finish_question_paste(Some(CONTEXT.into())).is_ok() && enabled
                 && self.next == active && self.busy.is_none() && get(self.edit).is_empty()
@@ -15768,8 +15884,8 @@ exit $Code
         self.conv = conversation;
         self.rebuild();
         let isolated = self.recent.list().count() == recent;
-        Self::record_smoke(format_args!("AI selection question: composed={opened} no_send={blank} parked_after_late={stale} isolated={isolated} model_choice={model} clipboard_background={pasted} selected_preview={selected_preview}"));
-        opened && blank && stale && isolated && model && pasted && selected_preview
+        Self::record_smoke(format_args!("AI selection question: composed={opened} no_send={blank} parked_after_late={stale} isolated={isolated} model_choice={model} clipboard_background={pasted} selected_preview={selected_preview} replaced_background={replaced_background}"));
+        opened && blank && stale && isolated && model && pasted && selected_preview && replaced_background
     }
 
     fn exercise_selection_translation(&mut self) -> bool {
