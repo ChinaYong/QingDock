@@ -4901,8 +4901,7 @@ fn exercise_panel_png_policy(parent: HWND, dpi: i32, report: &impl Fn(std::fmt::
     let default_off = unsafe { IsWindowVisible(png) != 0 && IsWindowEnabled(png) == 0 }
         && !panel.editor.checked(DISPATCH_PANEL_PNG_FIELD);
     let jpeg_defaults_off = unsafe { IsWindowVisible(jpeg) != 0 && IsWindowEnabled(jpeg) == 0
-        && (IsWindowVisible(large_jpeg) != 0) == core::EXPLORER_LARGE_JPEG_PREVIEW_READY
-        && IsWindowEnabled(large_jpeg) == 0 }
+        && IsWindowVisible(large_jpeg) != 0 && IsWindowEnabled(large_jpeg) == 0 }
         && !panel.editor.checked(DISPATCH_PANEL_JPEG_FIELD) && !panel.editor.checked(DISPATCH_PANEL_LARGE_JPEG_FIELD);
     let choice = panel.editor.dispatch_picker;
     let choose = |panel: &mut Panel, row, mode| {
@@ -4927,6 +4926,18 @@ fn exercise_panel_png_policy(parent: HWND, dpi: i32, report: &impl Fn(std::fmt::
             policy.super_panel_jpeg && !policy.super_panel_jpeg_direct && !policy.super_panel_jpeg_downsample
                 && !policy.super_panel_png && !policy.super_panel_png_direct)
         && panel.editor.general.super_panel_jpeg_target(&panel.editor.general.presets[0]).is_some();
+    let large_off = unsafe { IsWindowEnabled(large_jpeg) != 0 } && !panel.editor.checked(DISPATCH_PANEL_LARGE_JPEG_FIELD);
+    unsafe { SetFocus(large_jpeg); }
+    msg(large_jpeg, BM_CLICK, 0, 0);
+    let large_staged = panel.take_outcome().is_none() && panel.editor.checked(DISPATCH_PANEL_LARGE_JPEG_FIELD)
+        && panel.editor.capture().is_ok()
+        && panel.editor.general.presets[0].text_dispatch.is_some_and(|policy|
+            policy.super_panel_jpeg && policy.super_panel_jpeg_downsample && !policy.super_panel_png
+                && !policy.super_panel_jpeg_direct);
+    unsafe { SetFocus(jpeg); }
+    msg(jpeg, BM_CLICK, 0, 0);
+    let large_cleared = panel.take_outcome().is_none() && !panel.editor.checked(DISPATCH_PANEL_LARGE_JPEG_FIELD)
+        && unsafe { IsWindowEnabled(large_jpeg) == 0 };
     // The fixture only staged a draft. Keep exercising the original PNG
     // controls with the same baseline and no Settings/config write.
     panel.editor.general.presets[0] = initial.presets[0].clone();
@@ -4937,8 +4948,8 @@ fn exercise_panel_png_policy(parent: HWND, dpi: i32, report: &impl Fn(std::fmt::
     if core::EXPLORER_DIRECT_PNG_PREVIEW_READY { put(prompt, ""); }
     let direct_disabled = choose(&mut panel, 2, TextDispatchMode::Direct)
         && unsafe { IsWindowEnabled(png) == 0 && IsWindowEnabled(jpeg) == 0 } && !panel.editor.checked(DISPATCH_PANEL_PNG_FIELD)
-        && !panel.editor.checked(DISPATCH_PANEL_JPEG_FIELD)
-        && unsafe { IsWindowEnabled(panel.editor.checks[DISPATCH_IMAGE_FIELD]) != 0 };
+        && !panel.editor.checked(DISPATCH_PANEL_JPEG_FIELD) && !panel.editor.checked(DISPATCH_PANEL_LARGE_JPEG_FIELD)
+        && unsafe { IsWindowEnabled(panel.editor.checks[DISPATCH_IMAGE_FIELD]) != 0 && IsWindowEnabled(large_jpeg) == 0 };
     let direct_staged = if core::EXPLORER_DIRECT_PNG_PREVIEW_READY {
         put(prompt, "描述这张图片。");
         msg(panel.hwnd(), WM_COMMAND, PARAGRAPH_EDIT as usize | (EDIT_CHANGED as usize) << 16, prompt as isize);
@@ -4994,10 +5005,10 @@ fn exercise_panel_png_policy(parent: HWND, dpi: i32, report: &impl Fn(std::fmt::
             super_panel_jpeg_downsample: false,
         }) && draft.settings.super_panel_png_target(&draft.settings.presets[0]).is_some()
         && draft.settings.presets[1..] == initial.presets[1..] && draft.settings.providers == initial.providers);
-    report(format_args!("preset panel PNG settings: default_off={default_off} missing_vision={no_vision} vision={vision} checked={checked} direct_disabled={direct_disabled} direct_staged={direct_staged:?} compose={compose} staged={staged} jpeg_defaults_off={jpeg_defaults_off} jpeg_compose={jpeg_compose} jpeg_staged={jpeg_staged} jpeg_direct_offered={jpeg_direct_offered} jpeg_direct_staged={jpeg_direct_staged} png_off={png_off}"));
+    report(format_args!("preset panel PNG settings: default_off={default_off} missing_vision={no_vision} vision={vision} checked={checked} direct_disabled={direct_disabled} direct_staged={direct_staged:?} compose={compose} staged={staged} jpeg_defaults_off={jpeg_defaults_off} jpeg_compose={jpeg_compose} jpeg_staged={jpeg_staged} jpeg_direct_offered={jpeg_direct_offered} jpeg_direct_staged={jpeg_direct_staged} png_off={png_off} large_off={large_off} large_staged={large_staged} large_cleared={large_cleared}"));
     default_off && no_vision && vision && checked && jpeg_defaults_off && jpeg_compose && jpeg_staged
         && direct_disabled && direct_staged != Some(false) && jpeg_direct_offered && png_off
-        && jpeg_direct_staged && compose && staged
+        && jpeg_direct_staged && compose && staged && large_off && large_staged && large_cleared
 }
 
 pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Arguments<'_>)) -> bool {

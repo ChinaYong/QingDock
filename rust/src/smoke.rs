@@ -119,6 +119,12 @@ pub fn direct_png_loopback(input: &'static str, system: &'static str) -> Res<(Pr
     start_loopback(vec![(input, FIRST.into())], Fixture::DirectFile { system, png: true })
 }
 
+// Same one-request PNG peer, with exact frozen bytes in addition to the
+// existing model, literal question, instruction and request-shape checks.
+pub fn direct_png_exact_loopback(input: &'static str, system: &'static str, png: Vec<u8>) -> Res<(Provider, LoopbackProbe)> {
+    start_loopback_with_png(vec![(input, FIRST.into())], Fixture::DirectFile { system, png: true }, Some(png))
+}
+
 pub fn translation_loopback() -> Res<(Provider, LoopbackProbe)> {
     start_loopback(vec![(QUESTION, FIRST.into())], Fixture::Regular)
 }
@@ -140,6 +146,12 @@ pub fn home_translation_loopback() -> Res<(Provider, LoopbackProbe)> {
 const HOME_TRANSLATION_MODEL: &str = "qingdock-smoke-home-translation";
 
 fn start_loopback(exchanges: Vec<(&'static str, String)>, fixture: Fixture) -> Res<(Provider, LoopbackProbe)> {
+    start_loopback_with_png(exchanges, fixture, None)
+}
+
+fn start_loopback_with_png(
+    exchanges: Vec<(&'static str, String)>, fixture: Fixture, expected_png: Option<Vec<u8>>,
+) -> Res<(Provider, LoopbackProbe)> {
     let server = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     server.set_nonblocking(true).map_err(|e| e.to_string())?;
     let address = server.local_addr().map_err(|e| e.to_string())?;
@@ -158,12 +170,13 @@ fn start_loopback(exchanges: Vec<(&'static str, String)>, fixture: Fixture) -> R
     };
     let stage = Arc::new(AtomicU8::new(0));
     let worker_stage = stage.clone();
-    let worker = thread::spawn(move || serve_exchanges(server, &worker_stage, &exchanges, fixture));
+    let worker = thread::spawn(move || serve_exchanges(server, &worker_stage, &exchanges, fixture, expected_png.as_deref()));
     Ok((provider, LoopbackProbe { stage, worker }))
 }
 
 fn serve_exchanges(
     server: TcpListener, stage: &AtomicU8, exchanges: &[(&str, String)], fixture: Fixture,
+    expected_png: Option<&[u8]>,
 ) -> Result<(), Failure> {
     let selection = matches!(fixture, Fixture::Selection { .. });
     let direct_file = matches!(fixture, Fixture::DirectFile { .. });
@@ -231,7 +244,8 @@ fn serve_exchanges(
                 length = s.trim().parse().map_err(|_| fail("content_length"))?;
             }
         }
-        if !(1..=16_000).contains(&length) {
+        let max_length = expected_png.map_or(16_000, |png| png.len().div_ceil(3) * 4 + 4096);
+        if !(1..=max_length).contains(&length) {
             return Err(fail("request_size"));
         }
         let mut bytes = vec![0; length];
@@ -253,7 +267,8 @@ fn serve_exchanges(
             let parts = messages.last().and_then(|m| m["content"].as_array()).ok_or_else(|| fail("direct_png_parts"))?;
             if parts.len() != 2 { return Err(fail("direct_png_parts")); }
             let uri = parts[1]["image_url"]["url"].as_str().ok_or_else(|| fail("direct_png_url"))?;
-            if !uri.strip_prefix("data:image/png;base64,").is_some_and(|body| !body.is_empty())
+            let encoded = uri.strip_prefix("data:image/png;base64,").ok_or_else(|| fail("direct_png_url"))?;
+            if encoded.is_empty() || expected_png.is_some_and(|png| !exact_png_data(encoded, png))
                 || parts[0] != serde_json::json!({"type":"text","text":ask})
                 || parts[1] != serde_json::json!({"type":"image_url","image_url":{"url":uri}})
             {
@@ -322,6 +337,29 @@ fn serve_exchanges(
     Ok(())
 }
 
+
+// Independently decode the test peer's base64 stream and check it against
+// the exact already-frozen PNG. Bound it before iteration; no image decoding.
+fn exact_png_data(input: &str, expected: &[u8]) -> bool {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let encoded = input.trim_end_matches('=');
+    let padding = (3 - expected.len() % 3) % 3;
+    if input.len() != expected.len().div_ceil(3) * 4 || input.len() - encoded.len() != padding {
+        return false;
+    }
+    let (mut bits, mut acc, mut index) = (0, 0u16, 0usize);
+    for symbol in encoded.bytes() {
+        let Some(code) = ALPHABET.iter().position(|&c| c == symbol) else { return false; };
+        acc = (acc << 6) | code as u16;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            if expected.get(index) != Some(&((acc >> bits) as u8)) { return false; }
+            index += 1;
+        }
+    }
+    index == expected.len() && (acc & ((1 << bits) - 1)) == 0
+}
 
 #[cfg(test)]
 mod tests {

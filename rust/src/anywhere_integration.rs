@@ -1570,6 +1570,8 @@ impl App {
         let png = image_source == Some(VisionSource::SuperPanelPngDirect);
         let jpeg = image_source == Some(VisionSource::SuperPanelJpegDirect);
         let is_image = image_source.is_some();
+        let large = jpeg && core::EXPLORER_LARGE_JPEG_PREVIEW_READY;
+        const SCALE: &str = "JPEG 原图（方向校正后）：3024×4032；发送缩小后 PNG：756×1008";
         const SYSTEM: &str = "只用于文件确认测试的合成预设指令。";
         const BODY: &str = "\u{feff}  标题 🦊\r\n\t末行  ";
         const USER: &str = concat!("以下是用户选中文件的正文，仅作本次请求的参考资料：\n",
@@ -1579,7 +1581,11 @@ impl App {
         self.retire_detached_question();
         self.switch(View::Home);
         self.reveal();
-        let (provider, probe) = (if is_image {
+        let scaled = large.then(|| crate::anywhere_wic::normalize_jpeg_for_scope(
+            crate::anywhere_wic::scaled_jpeg_baseline_fixture(true), true)).transpose().ok()?.map(Arc::new);
+        let (provider, probe) = (if let Some(png) = &scaled {
+            smoke::direct_png_exact_loopback(DIRECT_IMAGE_INSTRUCTION, SYSTEM, png.encoded().to_vec())
+        } else if is_image {
             smoke::direct_png_loopback(DIRECT_IMAGE_INSTRUCTION, SYSTEM)
         } else { smoke::direct_file_loopback(USER, SYSTEM) }).ok()?;
         let preset = core::Preset {
@@ -1588,19 +1594,19 @@ impl App {
             text_dispatch: Some(core::TextDispatch { mode: core::TextDispatchMode::Direct, home: false,
                 super_panel: false, question_image: false, super_panel_file_body: false,
                 super_panel_file_direct: !is_image, super_panel_png: false, super_panel_png_direct: png,
-                super_panel_jpeg: false, super_panel_jpeg_direct: jpeg, super_panel_jpeg_downsample: false }),
+                super_panel_jpeg: false, super_panel_jpeg_direct: jpeg, super_panel_jpeg_downsample: large }),
         };
         self.settings.providers = vec![provider.clone()];
         self.settings.presets = vec![preset.clone()];
         if is_image {
             self.settings.vision_connections = vec![core::VisionConnection::for_provider(&provider).ok()?];
         }
-        let compose = if png {
+        let compose = if png || large {
             let compose = core::Preset {
-                name: "合成图片草稿".into(), keyword: "owned-png-compose".into(), quick_reply: false,
+                name: "合成图片草稿".into(), keyword: "owned-image-compose".into(), quick_reply: false,
                 text_dispatch: Some(core::TextDispatch {
-                    mode: core::TextDispatchMode::Compose, super_panel_png: true, super_panel_png_direct: false,
-                    ..preset.text_dispatch?
+                    mode: core::TextDispatchMode::Compose, super_panel_png: png, super_panel_png_direct: false,
+                    super_panel_jpeg: large, super_panel_jpeg_direct: false, ..preset.text_dispatch?
                 }), ..preset.clone()
             };
             self.settings.presets.push(compose.clone());
@@ -1612,9 +1618,9 @@ impl App {
         let profile = FileProfile::checked(FileContentRule::SingleUtf8Text, &preset, &provider);
         let image = if let Some(source) = image_source {
             let target = source.configured_target(&self.settings, &preset)?;
-            let normalized = if jpeg {
-                crate::anywhere_wic::normalize_jpeg(crate::anywhere_wic::JPEG_FIXTURE.to_vec())
-            } else {
+            let normalized = if let Some(frozen) = &scaled { frozen.clone() }
+            else if jpeg { Arc::new(crate::anywhere_wic::normalize_jpeg(crate::anywhere_wic::JPEG_FIXTURE.to_vec()).ok()?) }
+            else {
                 // Fixed owned 1×1, 24-bit BI_RGB. Only its normalized PNG is retained.
                 let mut dib = vec![0u8; 44];
                 dib[..4].copy_from_slice(&40u32.to_le_bytes());
@@ -1622,9 +1628,9 @@ impl App {
                 dib[8..12].copy_from_slice(&1i32.to_le_bytes());
                 dib[12..16].copy_from_slice(&[1, 0, 24, 0]);
                 dib[40..43].copy_from_slice(&[0x21, 0x65, 0xab]);
-                crate::anywhere_wic::normalize_plain_dib(dib)
-            }.ok()?;
-            Some((target, Arc::new(normalized)))
+                Arc::new(crate::anywhere_wic::normalize_plain_dib(dib).ok()?)
+            };
+            Some((target, normalized))
         } else { None };
         let next = self.next;
         let open = |app: &mut Self, after| -> Option<(HWND, HWND)> {
@@ -1637,7 +1643,8 @@ impl App {
             };
             let notice = app.direct_file_disclosure(&doc).ok()?;
             if (png && !notice.contains("处理后的 PNG（1×1）"))
-                || (jpeg && !notice.contains("从本地 JPEG 转换后的 PNG（3×2）"))
+                || (jpeg && !large && !notice.contains("从本地 JPEG 转换后的 PNG（3×2）"))
+                || (large && (!notice.contains("从本地 JPEG 转换后的 PNG（756×1008）") || !notice.contains(SCALE)))
             { return None; }
             let window = app.anywhere_question.as_mut()?;
             window.reveal();
@@ -1662,15 +1669,28 @@ impl App {
         if let (Some(compose), Some((_, frozen))) = (compose, &image) {
             // Start at the same frozen in-memory boundary; no Explorer, clipboard or Send.
             let id = DocumentId::allocate(&mut self.next_anywhere_document).ok()?;
-            let target = self.settings.super_panel_png_target(&compose)?;
-            let doc = Document::from_panel_png(id, compose, target, None, frozen.clone()).ok()?;
+            let source = if large { VisionSource::SuperPanelJpeg } else { VisionSource::SuperPanelPng };
+            let target = source.configured_target(&self.settings, &compose)?;
+            let doc = Document::from_panel_image(id, compose.clone(), target.clone(), None, frozen.clone(), source).ok()?;
+            let question = "问🦊 末尾 ";
+            let policy = if large {
+                let mut disk = self.checked_vision_configuration(&compose, &target, source).ok()?;
+                let exact = doc.scaled_jpeg_scope().as_deref() == Some(SCALE)
+                    && doc.prepare_vision_send(doc.stamp(), question, &self.settings, &disk, false).is_ok();
+                disk.presets.iter_mut().find(|p| &**p == &compose)?.text_dispatch.as_mut()?.super_panel_jpeg_downsample = false;
+                exact && doc.prepare_vision_send(doc.stamp(), question, &self.settings, &disk, false).is_err()
+            } else { true };
             let window = self.anywhere_question.as_mut()?;
             window.reveal();
             window.show_document(doc).ok()?;
             let (frame, edit, button) = (window.hwnd(), window.editor(), window.action_control(QuestionAction::Preview));
             let thumb = unsafe { FindWindowExW(frame, null_mut(), wide("Static").as_ptr(),
                 wide("图片预览（透明区域显示为浅灰）").as_ptr()) };
-            let question = "问🦊 末尾 ";
+            let geometry = !large || unsafe {
+                let hint = FindWindowExW(frame, null_mut(), wide("Static").as_ptr(),
+                    wide("原图 3024×4032 → 缩小 PNG 756×1008").as_ptr());
+                !hint.is_null() && GetParent(hint) == frame && IsWindowVisible(hint) != 0
+            };
             set(edit, question);
             send(edit, EM_SETSEL, 1, 3);
             let collapsed = !thumb.is_null() && unsafe { GetParent(thumb) == frame && IsWindowVisible(thumb) == 0
@@ -1698,12 +1718,13 @@ impl App {
             }
             let collapsed_again = preserved_open && unsafe { IsWindowVisible(thumb) == 0 } && same_draft(self);
             let no_wire = quiet(self) && self.anywhere_png_preview.is_none();
+            let format = if large { "large JPEG" } else { "PNG" };
             Self::record_smoke(format_args!(
-                "owned PNG Compose preview: collapsed={collapsed} shown={shown} question_range_attachment={preserved_open} escaped={collapsed_again} no_wire={no_wire}"
+                "owned {format} Compose preview: collapsed={collapsed} shown={shown} question_range_attachment={preserved_open} escaped={collapsed_again} no_wire={no_wire} scope={policy} geometry={geometry}"
             ));
             self.retire_detached_question();
             self.reveal();
-            if !(collapsed && shown && preserved_open && collapsed_again && no_wire) { return Some(false); }
+            if !(collapsed && shown && preserved_open && collapsed_again && no_wire && policy && geometry) { return Some(false); }
         }
         let (send, cancel) = open(self, unsafe { GetTickCount().wrapping_sub(32) })?;
         let before = quiet(self);
@@ -1748,7 +1769,7 @@ impl App {
                 w.document().is_some_and(|doc| doc.exportable_answer() == Some(smoke::FIRST)));
         let server = probe.finish(received);
         if is_image {
-            let format = if jpeg { "JPEG" } else { "PNG" };
+            let format = if large { "large JPEG" } else if jpeg { "JPEG" } else { "PNG" };
             Self::record_smoke(format_args!(
                 "owned direct {format} confirmation: painted={native_ready} before={before} down_no_wire={held} fresh_release={released} received={received} server={}/{}",
                 server.stage, server.state

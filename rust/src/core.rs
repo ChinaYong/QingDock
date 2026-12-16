@@ -187,7 +187,7 @@ pub(crate) const EXPLORER_JPEG_COMPOSE_PREVIEW_READY: bool = true;
 #[cfg(windows)]
 pub(crate) const EXPLORER_DIRECT_JPEG_PREVIEW_READY: bool = true;
 #[cfg(windows)]
-pub(crate) const EXPLORER_LARGE_JPEG_PREVIEW_READY: bool = false;
+pub(crate) const EXPLORER_LARGE_JPEG_PREVIEW_READY: bool = true;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) enum TextDispatchMode { Direct, Compose }
