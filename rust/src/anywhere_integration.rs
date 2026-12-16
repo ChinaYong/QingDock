@@ -737,6 +737,7 @@ impl App {
 
 impl App {
     pub(super) fn exercise_detached_anywhere_settings(&mut self) -> bool {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
         struct TempConfig(PathBuf);
         impl Drop for TempConfig {
             fn drop(&mut self) {
