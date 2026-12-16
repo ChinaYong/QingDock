@@ -85,7 +85,7 @@ impl Action {
             (Page::Use, Self::PasteNew) => !document,
             (Page::Use, Self::Use) => false,
             (Page::Use, _) => document,
-            (Page::Ordinary, Self::Settings | Self::Back | Self::Send | Self::Preview
+            (Page::Ordinary, Self::Settings | Self::Back | Self::Send | Self::Preview | Self::Model
                 | Self::CopyReply | Self::SaveReply | Self::Cancel) => true,
             (Page::Ordinary, _) => false,
         }
@@ -765,6 +765,7 @@ impl QuestionWindow {
                 Action::Use => (true, false),
                 Action::Settings | Action::Back => (true, true),
                 Action::Send => (!state.quick, state.can_send && state.pending.is_none()),
+                Action::Model => (!state.quick, state.can_choose_model),
                 Action::Preview => (state.quick, true),
                 Action::CopyReply | Action::SaveReply => (true, state.exportable),
                 Action::Cancel => (state.pending.is_some(), state.pending.is_some() && !state.canceling),
@@ -781,6 +782,23 @@ impl QuestionWindow {
         set(self.action_control(Action::Preview), "继续提问");
         set(self.action_control(Action::CopyReply), if state.partial { "复制已收到的部分" } else { "复制回答" });
         set(self.action_control(Action::SaveReply), if state.partial { "保存已收到的部分" } else { "保存回答" });
+    }
+
+    pub(crate) fn invalidate_ordinary_actions(&self, session: u64) {
+        if !self.ordinary_is_showing(session) { return; }
+        with_slot(self.hwnd(), |slot| {
+            slot.page_epoch = slot.page_epoch.wrapping_add(1);
+            slot.press = None;
+            slot.attachment_enter = None;
+            slot.release = None;
+            slot.queued = None;
+        });
+    }
+
+    pub(crate) fn ordinary_model_smoke_receipt(&self) -> Option<Receipt> {
+        let model = self.action_control(Action::Model);
+        if self.page != Page::Ordinary || unsafe { GetFocus() } != model { return None; }
+        capture(self.hwnd(), model, Action::Model, None)
     }
 
     pub(crate) fn render_ordinary_answer(&mut self, session: u64, value: &str, follow_new: bool) {
@@ -1255,9 +1273,10 @@ impl QuestionWindow {
             with_slot(self.hwnd(), |s| s.direct_input = None);
             return true;
         }
-        let attachment_enter = self.document.as_ref().is_some_and(Document::confirm_attachment_send) && !self.settings_open()
-            && event.wParam == usize::from(VK_RETURN)
-            && [self.edit, self.action_control(Action::Send)].contains(&event.hwnd);
+        let attachment_enter = event.wParam == usize::from(VK_RETURN) && (
+            (self.document.as_ref().is_some_and(Document::confirm_attachment_send) && !self.settings_open()
+                && [self.edit, self.action_control(Action::Send)].contains(&event.hwnd))
+            || (self.page == Page::Ordinary && event.hwnd == self.action_control(Action::Model)));
         if attachment_enter && event.message == WM_KEYUP {
             let held = with_slot(self.hwnd(), |slot| slot.attachment_enter.take()).flatten();
             if let Some(receipt) = held {

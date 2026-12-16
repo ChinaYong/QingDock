@@ -5499,6 +5499,7 @@ impl App {
 
     fn launcher_menu(&mut self) {
         let stamp = self.action_stamp();
+        let menu_view = self.view;
         let session = self.pick_session;
         let command = self.with_pick_menu(|app| unsafe {
             let menu = CreatePopupMenu();
@@ -5528,6 +5529,9 @@ impl App {
             let tools = CreatePopupMenu();
             if !tools.is_null() {
                 for (id, name) in [(NAV_ANSWER, "AI 对话"), (NAV_QUICK_RUN, "打开快捷指令"), (NAV_LOG, "快捷指令输出")] {
+                    // The Panel opens ordinary conversation only through its
+                    // confirmed-empty candidate, not an unscoped Tools item.
+                    if id == NAV_ANSWER && app.view == View::Pick { continue; }
                     AppendMenuW(tools, MF_STRING, id as usize, wide(name).as_ptr());
                 }
                 if app.process_output.is_some() || !app.log.trim().is_empty() {
@@ -5584,6 +5588,9 @@ impl App {
             Some(id @ (home_vision_acquire::OPEN | home_vision_acquire::PASTE | home_vision_acquire::EXIT_MODE)) => {
                 if let Err(error) = self.home_vision_menu_choice(id, stamp) { self.status(&error); }
             }
+            Some(NAV_ANSWER) if menu_view == View::Home
+                && (self.view != menu_view || stamp != self.action_stamp()
+                    || has_pending_session_event_since(0) || unsafe { GetForegroundWindow() } != self.h) => {},
             Some(command) if command != NAV_PICK_GRID => enqueue(Event::Command(command, 0)),
             _ => {}
         }
@@ -8918,7 +8925,7 @@ impl App {
                 self.complete_registered_use(launcher_use, succeeded);
             }
             Run::OpenSettings => self.graphical_settings()?,
-            Run::OpenConversation => self.switch(View::Answer),
+            Run::OpenConversation => self.open_ordinary_from_host(Some(&m))?,
             Run::TextPreset(_) => self.status("请移到该文字预设后按 Enter，或点击该动作。"),
             Run::AskAboutSelection | Run::AskAboutClipboard =>
                 return Err("提问动作不可用，请重新选择。".into()),
@@ -9803,7 +9810,17 @@ impl App {
             Event::TaskbarCreated => {}
             Event::Hot(id, combo) if self.hotkeys.action(id, combo) == Some(0) => {
                 INPUT_EPOCH.with(InputEpoch::invalidate);
-                self.launcher_hotkey()
+                if self.view != View::Home && self.selection_question.is_none()
+                    && self.ordinary_has_foreground()
+                {
+                    // The detached editor must not recall a stale host Answer,
+                    // Quick or Settings projection. The normal Home switch
+                    // remembers the Host draft and leaves its job intact.
+                    self.switch(View::Home);
+                    self.reveal_launcher();
+                } else {
+                    self.launcher_hotkey();
+                }
             }
             Event::Hot(id, combo) if self.hotkeys.action(id, combo) == Some(1) => {
                 INPUT_EPOCH.with(InputEpoch::invalidate);
@@ -9902,7 +9919,9 @@ impl App {
                     }
                 }
                 (NAV_ANSWER, 0) if self.view == View::Quick => self.expand_quick_answer(),
-                (NAV_ANSWER, 0) if self.focus_for_pick_action() => self.switch(View::Answer),
+                (NAV_ANSWER, 0) if self.view == View::Home => self.open_ordinary_from_host(None)?,
+                (NAV_ANSWER, 0) if self.view == View::Pick => {},
+                (NAV_ANSWER, 0) => self.switch(View::Answer),
                 (NAV_QUICK_RUN, 0) if self.focus_for_pick_action() && unsafe { GetForegroundWindow() == self.h } => {
                     self.open_quick_workbench()?;
                 }

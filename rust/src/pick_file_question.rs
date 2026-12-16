@@ -309,6 +309,7 @@ impl App {
             window.abandon_unopened();
             return Err(STALE.into());
         }
+        self.park_ordinary_composer()?;
         {
             let window = self.anywhere_question.as_mut().ok_or(STALE)?;
             window.park_settings(&self.settings);

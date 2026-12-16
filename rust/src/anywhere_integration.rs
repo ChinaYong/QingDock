@@ -402,6 +402,7 @@ impl App {
             self.anywhere_question.as_ref().unwrap().abandon_unopened();
             return Err(changed());
         }
+        self.park_ordinary_composer()?;
         {
             let target = self.anywhere_question.as_mut().unwrap();
             target.park_settings(&self.settings);
@@ -513,6 +514,7 @@ impl App {
             window.abandon_unopened();
             return Err(changed());
         }
+        self.park_ordinary_composer()?;
         {
             let window = self.anywhere_question.as_mut().ok_or_else(changed)?;
             window.park_settings(&self.settings);
