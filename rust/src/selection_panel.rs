@@ -170,8 +170,7 @@ pub(crate) fn compact_reason(raw: &str) -> String {
         .trim();
     let base = if trimmed.is_empty() { &cleaned } else { trimmed };
     let compact = match base {
-        "没有可读选区" => "没有可读选区，重选后呼出",
-        "无法确认选区" => "选区未确认，重选后呼出",
+        "没有可读选区" | "无法确认选区" => "可手动复制文字，再到主页粘贴",
         _ => base,
     };
     truncate_chars(compact, MAX_REASON_CHARS)
@@ -598,8 +597,8 @@ mod tests {
         });
         assert_eq!(unavailable.state, PanelState::Unavailable);
         assert_eq!(unavailable.title, "未能读取选区");
-        assert_eq!(unavailable.reason.as_deref(), Some("没有可读选区，重选后呼出"));
-        assert_eq!(unavailable.hint_text(), "没有可读选区，重选后呼出");
+        assert_eq!(unavailable.reason.as_deref(), Some("可手动复制文字，再到主页粘贴"));
+        assert_eq!(unavailable.hint_text(), "可手动复制文字，再到主页粘贴");
         assert!(unavailable.show_hint);
         assert!(!unavailable.show_list);
         assert_ne!(no_input.title, unavailable.title);
@@ -609,10 +608,13 @@ mod tests {
     fn unavailable_reasons_stay_compact_single_line_and_bounded() {
         for (raw, expected) in [
             ("不读取密码字段。", "不读取密码字段"),
-            ("没有可读选区。可手动复制并粘贴。", "没有可读选区，重选后呼出"),
+            ("没有可读选区。可手动复制并粘贴。", "可手动复制文字，再到主页粘贴"),
             ("文件选区不明，重选后呼出。", "文件选区不明，重选后呼出"),
             ("上次选区读取尚未结束。可手动复制并粘贴。", "上次选区读取尚未结束"),
-            ("无法确认选区。未向原应用发送复制，请手动复制并粘贴。", "选区未确认，重选后呼出"),
+            ("无法确认选区。未向原应用发送复制，请手动复制并粘贴。", "可手动复制文字，再到主页粘贴"),
+            ("不读取密码字段。", "不读取密码字段"),
+            ("剪贴板含非纯文本，未自动覆盖。", "剪贴板含非纯文本，未自动覆盖"),
+            ("前台窗口或输入位置已改变。", "前台窗口或输入位置已改变"),
             ("剪贴板含非纯文本，未自动覆盖；请改用手动复制粘贴。", "剪贴板含非纯文本，未自动覆盖"),
             ("没有复制到文本，可手动复制并粘贴。", "没有复制到文本"),
             (" \r\n\t\0 ", "未能读取当前选区"),

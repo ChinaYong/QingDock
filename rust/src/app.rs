@@ -1234,6 +1234,8 @@ struct App {
     pick_generation: u64,
     pick_session: u64,
     pick_origin: Option<PickOrigin>,
+    // Published only for a completed real passive capture with verified native focus.
+    pick_source_focus: Option<usize>,
     pick_retry_focus: Option<usize>,
     text: HWND,
     nav: [HWND; 1],
@@ -1352,6 +1354,10 @@ unsafe fn ctl(parent: HWND, tag: &str, label: &str, style: u32, ex: u32, id: u16
         null_mut(),
     )
 }
+fn capture_focus_matches(source: HWND, focus: usize) -> bool {
+    focus != 0 && native::focused_window(source) as usize == focus
+}
+
 fn pick_grid_control_message(message: u32) -> bool {
     matches!(message, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK
         | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_RBUTTONDBLCLK | WM_MOUSEMOVE
@@ -2286,6 +2292,7 @@ impl App {
             pick_generation: 0,
             pick_session: 0,
             pick_origin: None,
+            pick_source_focus: None,
             pick_retry_focus: None,
             text,
             nav,
@@ -2967,11 +2974,17 @@ impl App {
         })
     }
 
+    fn passive_pick_focus_changed(&self, foreground: HWND) -> bool {
+        self.view == View::Pick && self.pick_is_passive()
+            && self.pick_origin.is_some_and(|origin| origin.window == foreground as usize)
+            && self.pick_source_focus.is_some_and(|focus| !capture_focus_matches(foreground, focus))
+    }
+
     fn reveal_pick(&mut self) {
         unsafe {
             let source = GetForegroundWindow();
             let passive = self.pick_is_passive();
-            if self.pick_retry_source_changed(source)
+            if self.pick_retry_source_changed(source) || self.passive_pick_focus_changed(source)
                 || (passive && self.pick_origin.and_then(PickOrigin::target) != Some(source))
             {
                 self.dismiss();
@@ -2981,7 +2994,7 @@ impl App {
                 SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
             if passive {
                 if shown != 0 && GetForegroundWindow() == source
-                    && !self.pick_retry_source_changed(source)
+                    && !self.pick_retry_source_changed(source) && !self.passive_pick_focus_changed(source)
                 {
                     self.watch_unfocused_pick(source);
                 } else {
@@ -3051,7 +3064,7 @@ impl App {
             return;
         }
         let foreground = unsafe { GetForegroundWindow() };
-        if self.pick_retry_source_changed(foreground) {
+        if self.pick_retry_source_changed(foreground) || self.passive_pick_focus_changed(foreground) {
             self.dismiss();
             return;
         }
@@ -3155,7 +3168,7 @@ impl App {
             return false;
         };
         let foreground = unsafe { GetForegroundWindow() };
-        if foreground != source && foreground != self.h {
+        if (foreground != source && foreground != self.h) || self.passive_pick_focus_changed(foreground) {
             self.dismiss();
             return false;
         }
@@ -3166,7 +3179,9 @@ impl App {
             self.set_pick_passive(false);
             return true;
         }
-        if self.pick_origin.and_then(PickOrigin::target) == Some(foreground) {
+        if self.pick_origin.and_then(PickOrigin::target) == Some(foreground)
+            && !self.passive_pick_focus_changed(foreground)
+        {
             self.watch_unfocused_pick(foreground);
             self.status("未能聚焦轻坞。可用划词快捷键打开面板后重试。");
         } else {
@@ -3194,6 +3209,10 @@ impl App {
         let foreground = unsafe { GetForegroundWindow() };
         if origin.and_then(PickOrigin::target) == Some(foreground) {
             self.set_pick_passive(true);
+            if self.passive_pick_focus_changed(foreground) {
+                self.dismiss();
+                return None;
+            }
             self.watch_unfocused_pick(foreground);
             choice
         } else {
@@ -5872,6 +5891,7 @@ impl App {
         self.pick_session = self.pick_session.wrapping_add(1);
         self.clear_pick_grid();
         self.pick_origin = None;
+        self.pick_source_focus = None;
         self.pick_retry_focus = None;
         self.pick_refresh_pending.set(None);
         self.invalidate_pick_click();
@@ -6019,20 +6039,22 @@ impl App {
         // safely. Keep its single-flight slot occupied until its reply arrives.
         if let Some(pending) = &self.selection_read { pending.cancel.store(true, Ordering::Release); }
     }
-    fn capture_origin_for_reply(&mut self, request: u64) -> Option<(PickOrigin, bool)> {
+    fn capture_origin_for_reply(&mut self, request: u64) -> Option<(PickOrigin, bool, Option<usize>)> {
         if self.selection_read.as_ref()?.request != request { return None; }
         let pending = self.selection_read.take()?;
         (!pending.cancel.load(Ordering::Acquire)
             && unsafe { GetForegroundWindow() } as usize == pending.origin.window
             && pending.origin.target().is_some()
-            && native::focused_window(pending.origin.window as HWND) as usize == pending.focused).then_some((pending.origin, pending.passive))
+            && native::focused_window(pending.origin.window as HWND) as usize == pending.focused)
+            .then_some((pending.origin, pending.passive,
+                (pending.passive && pending.focused != 0).then_some(pending.focused)))
     }
     fn report_capture_start_failure(&mut self, request: u64, anchor: Option<(i32, i32)>) {
-        let Some(source) = self.capture_origin_for_reply(request) else { return; };
+        let Some((origin, passive, _)) = self.capture_origin_for_reply(request) else { return; };
         self.invalidate_pick_session();
         self.paste_target = None;
         self.present_pick_capture(
-            Err(SELECTION_START_FAILED.into()), HostInput::None, anchor, Vec::new(), Some(source),
+            Err(SELECTION_START_FAILED.into()), HostInput::None, anchor, Vec::new(), Some((origin, passive)),
         );
     }
 
@@ -6119,7 +6141,15 @@ impl App {
         &mut self, result: Res<Option<String>>, object: HostInput, anchor: Option<(i32, i32)>,
         kinds: Vec<ShellItemKind>, source: Option<(PickOrigin, bool)>,
     ) {
+        self.finish_capture_with_focus(result, object, anchor, kinds, source, None);
+    }
+
+    fn finish_capture_with_focus(
+        &mut self, result: Res<Option<String>>, object: HostInput, anchor: Option<(i32, i32)>,
+        kinds: Vec<ShellItemKind>, source: Option<(PickOrigin, bool)>, source_focus: Option<usize>,
+    ) {
         self.invalidate_pick_session();
+        self.pick_source_focus = source_focus;
         self.paste_target = None;
         self.discard_selection_read();
         if self
@@ -6460,7 +6490,8 @@ impl App {
                     return false;
                 }
                 foreground == self.h || (!foreground.is_null()
-                    && self.panel_fallback_source == foreground as usize && origin == Some(foreground))
+                    && self.panel_fallback_source == foreground as usize && origin == Some(foreground)
+                    && !self.passive_pick_focus_changed(foreground))
             }
             _ => false,
         }
@@ -6782,6 +6813,9 @@ impl App {
         let current = INPUT_EPOCH.with(InputEpoch::guard);
         let sequence = host_clipboard::launcher_clipboard_sequence();
         let source_session = (self.view == View::Pick).then_some(self.pick_session);
+        let passive_focus = if from_pick && foreground != self.h as usize && self.pick_is_passive() {
+            self.pick_source_focus
+        } else { None };
         // Both ways to copy selected text stay in the panel, like the original footer.
         let return_on_ok = self.view == View::Pick && self.pick_origin.is_some() && kind != SelectedText;
         // Clipboard ownership changes can notify the previous owner. Don't wait
@@ -6803,6 +6837,7 @@ impl App {
                     resumed.set(true);
                 }
                 current() && (unsafe { GetForegroundWindow() }) as usize == foreground
+                    && passive_focus.is_none_or(|focus| capture_focus_matches(foreground as HWND, focus))
             });
             if let Some(gate) = smoke {
                 let _ = gate.rejected_as_stale.send(resumed.get()
@@ -7128,7 +7163,9 @@ impl App {
                         Some(session) => self.view == View::Pick && self.pick_session == session,
                         None => self.view == View::Home,
                     };
-                    if matches_surface {
+                    if matches_surface && self.passive_pick_focus_changed(unsafe { GetForegroundWindow() }) {
+                        self.dismiss();
+                    } else if matches_surface {
                         match result {
                             Ok(()) if return_on_ok && self.view == View::Pick
                                 && !self.pick_click.is_pressed()
@@ -7151,13 +7188,13 @@ impl App {
                 }
                 Worker::ClipboardPaste(result) => self.finish_clipboard_paste(result),
                 Worker::Selected(request, anchor, result) => {
-                    if let Some(source) = self.capture_origin_for_reply(request) {
-                        self.finish_capture(result, HostInput::None, anchor, Vec::new(), Some(source));
+                    if let Some((origin, passive, focus)) = self.capture_origin_for_reply(request) {
+                        self.finish_capture_with_focus(result, HostInput::None, anchor, Vec::new(), Some((origin, passive)), focus);
                     }
                 }
                 Worker::SelectedObject(request, anchor, input, kinds) => {
-                    if let Some(source) = self.capture_origin_for_reply(request) {
-                        self.finish_capture(Ok(None), *input, anchor, kinds, Some(source));
+                    if let Some((origin, passive, focus)) = self.capture_origin_for_reply(request) {
+                        self.finish_capture_with_focus(Ok(None), *input, anchor, kinds, Some((origin, passive)), focus);
                     }
                 }
                 Worker::IndexReady(i, apps) if i == self.index_gen => {
@@ -8382,8 +8419,12 @@ impl App {
                 && row.session == self.pick_session && row.generation == self.pick_generation
                 && row.index < self.items.len() && unsafe { IsWindowVisible(self.h) != 0 }
             {
-                self.select_row(row.index);
-                if let Err(error) = self.activate() { self.status(&error); }
+                if self.passive_pick_focus_changed(unsafe { GetForegroundWindow() }) {
+                    self.dismiss();
+                } else {
+                    self.select_row(row.index);
+                    if let Err(error) = self.activate() { self.status(&error); }
+                }
             }
         }
         if let Some(row) = context_click {
@@ -15956,7 +15997,7 @@ exit $Code
         self.status("无关状态更新");
         self.refresh_pick();
         let error_survives_refresh = get(self.title) == "未能读取选区"
-            && get(self.hint) == "没有可读选区，重选后呼出"
+            && get(self.hint) == "可手动复制文字，再到主页粘贴"
             && self.items.is_empty()
             && unsafe {
                 IsWindowVisible(self.list) == 0 && IsWindowVisible(self.buttons[1]) == 0
@@ -16748,6 +16789,14 @@ exit $Code
                             && self.selection_input.is_empty() && IsWindowVisible(self.edit) == 0
                             && GetForegroundWindow() == b
                     });
+                    let same_root_focus_retired = empty_passive && self.pick_source_focus == Some(b_edit as usize) && {
+                        SetFocus(b);
+                        let blocked = GetForegroundWindow() == b && GetFocus() == b && !self.pick_action_is_current();
+                        self.check_pick_visibility();
+                        blocked && self.pick_exit_is_clean() && self.pick_source_focus.is_none()
+                            && GetForegroundWindow() == b
+                    };
+                    Self::record_smoke(format_args!("passive snapshot focus: same_root_action_blocked_and_hidden={same_root_focus_retired}"));
                     self.dismiss();
                     self.switch(View::Home);
                     let stale = foreground(a, a_edit, true) && mouse::smoke_hold(self.h, a).is_ok_and(|_hold| {
@@ -16810,7 +16859,7 @@ exit $Code
                     Self::record_smoke(format_args!("more menu help: passive_pick={pick_menu_tip} home_restored={home_menu_tip}"));
                     DestroyWindow(b);
                     selected && anchored && edge_anchored && empty && stale && dismiss_returns && launcher_home && no_steal
-                        && keyboard_returns && empty_passive && busy_safe_fallback && gesture_only
+                        && keyboard_returns && empty_passive && same_root_focus_retired && busy_safe_fallback && gesture_only
                         && retry_notice && notice_before && late_text && late_files && start_failure && outside_click && denied_keeps_panel
                         && menu_drops_stale_action && hidden_after_launch && pick_menu_tip && home_menu_tip && settings_handoff
                 } else {
