@@ -6628,7 +6628,7 @@ impl App {
                 || get_units(self.search) != home.query || self.search_selection() != home.search_range
             { return false; }
             let current = self.items.get(home.row as usize).map(|(_, action)| action);
-            match &home.origin {
+            return match &home.origin {
                 HomeQuestionPasteOrigin::Result(original) => {
                     (unsafe { GetFocus() == self.results.hwnd() && IsWindowVisible(self.results.hwnd()) != 0 })
                         && matches!(current, Some(Action::Registered(hit))
@@ -6643,7 +6643,7 @@ impl App {
                             _ => false,
                         }
                 }
-            }
+            };
         }
         let button = match purpose {
             QuestionPastePurpose::New if self.selection_question.is_none() => self.buttons[5],
