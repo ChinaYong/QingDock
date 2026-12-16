@@ -576,19 +576,20 @@ impl Settings {
         }
     }
 }
-// Use a configured API preset only. A web shortcut never lends an endpoint.
-pub(crate) fn selection_question_preset(settings: &Settings, preferred: Option<&Preset>) -> Option<(Preset, Provider)> {
+// Only configured API connections apply. A web preset never lends an endpoint.
+pub(crate) fn selection_question_provider(settings: &Settings, preferred: Option<&Preset>) -> Option<Provider> {
     let resolve = |preset: &Preset| {
         if preset.web_url.is_some() { return None; }
         let provider = settings.provider(preset.provider.as_deref()?).ok()?;
         provider.endpoint().ok()?;
-        Some((preset.clone(), provider))
+        Some(provider)
     };
     preferred.filter(|preset| settings.presets.contains(preset)
         && (preset.keyword.eq_ignore_ascii_case("ask") || preset.system_prompt.trim().is_empty()))
         .and_then(resolve)
         .or_else(|| settings.presets.iter().find(|preset| preset.keyword.eq_ignore_ascii_case("ask")).and_then(resolve))
         .or_else(|| settings.presets.iter().find_map(resolve))
+        .or_else(|| settings.providers.iter().find(|provider| provider.endpoint().is_ok()).cloned())
 }
 
 #[cfg(any(windows, test))]
@@ -962,11 +963,18 @@ mod tests {
     #[test]
     fn selection_question_freezes_raw_context_and_never_silently_truncates() {
         let mut settings = Settings::default();
-        assert_eq!(selection_question_preset(&settings, None).unwrap().0.keyword, "ask");
-        assert_eq!(selection_question_preset(&settings, settings.presets.first()).unwrap().0.keyword, "ask");
-        assert_eq!(selection_question_preset(&settings, settings.presets.last()).unwrap().0.keyword, "ask");
-        settings.presets.retain(|preset| preset.keyword != "ask");
-        assert_eq!(selection_question_preset(&settings, None).unwrap().0.keyword, "tr");
+        let local = settings.providers[0].clone();
+        let mut alternate = local.clone();
+        alternate.id = "configured-ask".into();
+        alternate.model = "Other model".into();
+        settings.providers.push(alternate.clone());
+        settings.presets.iter_mut().find(|preset| preset.keyword == "ask").unwrap().provider
+            = Some(alternate.id.clone());
+        assert_eq!(selection_question_provider(&settings, None), Some(alternate.clone()));
+        assert_eq!(selection_question_provider(&settings, settings.presets.first()), Some(alternate.clone()));
+        assert_eq!(selection_question_provider(&settings, settings.presets.last()), Some(alternate));
+        settings.presets.clear();
+        assert_eq!(selection_question_provider(&settings, None), Some(local));
         let context = "  一行 🦊\r\n\t下一行\n末尾  ";
         let question = "这个是什么意思？  ";
         let payload = selection_question_payload(question, context).unwrap();

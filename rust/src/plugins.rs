@@ -746,7 +746,7 @@ impl Registry {
             run: Run::CopyObject(ObjectCopy::SelectedText),
         });
         if s.enabled(ANYWHERE) {
-            if core::selection_question_preset(settings, None).is_some() {
+            if core::selection_question_provider(settings, None).is_some() {
                 s.entries.push(Entry {
                     id: ASK_ABOUT_SELECTION.into(), plugin: ANYWHERE.into(), title: "带上选区提问…".into(),
                     surfaces: vec![Surface::Selection], rules: vec![(Rule::Input(InputKind::Text), None)],
