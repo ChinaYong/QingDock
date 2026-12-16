@@ -1181,7 +1181,7 @@ impl Editor {
             let match_open = match_available && self.match_open;
             let dispatch_visible = self.mode == Mode::Agents && self.index.is_some();
             let dispatch_extra = if dispatch_visible { DISPATCH_EXTRA_HEIGHT } else { 0 };
-            let vision_extra = if m == Mode::Providers && self.index.is_some() { VISION_EXTRA_HEIGHT } else { 0 };
+            let vision_extra = if self.mode == Mode::Providers && self.index.is_some() { VISION_EXTRA_HEIGHT } else { 0 };
             let extra = if match_open { MATCH_EXTRA_HEIGHT } else { dispatch_extra + vision_extra };
             let height = px(MIN_FORM_HEIGHT + extra).max(client.bottom);
             let previous = scroll_info(self.h, SIF_POS).nPos;
