@@ -1687,7 +1687,7 @@ pub(crate) fn smoke_edit_capabilities(source_id: usize, fixture_pid: u32, focuse
             if (!hwnd.is_null() && hwnd != source && hwnd != focused) || role != UIA_EditControlTypeId {
                 return Err("not_fixture_edit".into());
             }
-            let _ = focused_path(&u, source, &el).map_err(|_| "ancestry_or_password")?;
+            let _ = focused_path(&u, source, &el, None).map_err(|_| "ancestry_or_password")?;
             let pattern: IUIAutomationTextPattern = el.GetCurrentPatternAs(UIA_TextPatternId)
                 .map_err(failure("text_pattern"))?;
             let ranges = pattern.GetSelection().map_err(failure("get_selection"))?;
