@@ -706,16 +706,18 @@ mod tests {
             trace.call("jpeg_closest_size", scale.GetClosestSize(&mut w, &mut h), MediaError::Decode)?;
             trace.closest = Some((w, h));
             if (w, h) != wanted || !raster_fits(w, h) { return Err(MediaError::RasterLimit); }
-            let mut negotiated = GUID_WICPixelFormat32bppBGRA;
-            trace.call("jpeg_closest_format", scale.GetClosestPixelFormat(&mut negotiated), MediaError::Decode)?;
-            trace.negotiated_format = Some(negotiated);
             let frame_format = trace.call("jpeg_frame_format", frame.GetPixelFormat(), MediaError::Decode)?;
             trace.frame_format = Some(frame_format);
-            if frame_format != negotiated { return Err(MediaError::Decode); }
             trace.stage = "jpeg_format_allowlist";
-            let components = if negotiated == GUID_WICPixelFormat8bppGray { 1 }
-                else if negotiated == GUID_WICPixelFormat24bppBGR { 3 }
+            let components = if frame_format == GUID_WICPixelFormat8bppGray { 1 }
+                else if frame_format == GUID_WICPixelFormat24bppBGR { 3 }
                 else { return Err(MediaError::UnsupportedContainer); };
+            // Ask for the exact whitelisted native format, not transparent BGRA
+            // that a JPEG transform can independently offer. No broad conversion.
+            let mut negotiated = frame_format;
+            trace.call("jpeg_closest_format", scale.GetClosestPixelFormat(&mut negotiated), MediaError::Decode)?;
+            trace.negotiated_format = Some(negotiated);
+            if frame_format != negotiated { return Err(MediaError::Decode); }
             trace.stage = "jpeg_stride";
             let native_stride = w.checked_mul(components).ok_or(MediaError::RasterLimit)?;
             let count = native_stride.checked_mul(h).ok_or(MediaError::RasterLimit)?;
@@ -855,6 +857,9 @@ mod tests {
         let (copied, raster, png) = probe_scaled_jpeg_traced(encoded, &mut trace)
             .unwrap_or_else(|error| panic!("owned scaled color JPEG failed: {error:?}; {trace:?}"));
         assert_eq!(copied, (1008, 756));
+        assert_eq!(trace.frame_format, Some(GUID_WICPixelFormat24bppBGR), "{trace:?}");
+        assert_eq!(trace.negotiated_format, Some(GUID_WICPixelFormat24bppBGR), "{trace:?}");
+        assert_eq!(trace.stride_bytes, Some((1008 * 3, 1008 * 3 * 756)), "{trace:?}");
         assert_eq!((png.metadata().width(), png.metadata().height()), (756, 1008));
         assert_eq!((raster.metadata.width(), raster.metadata.height(), raster.stride), (756, 1008, 3024));
         // Opposite Cb/Cr bands become top/bottom with EXIF 6. Since the
