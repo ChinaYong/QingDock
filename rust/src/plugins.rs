@@ -200,6 +200,7 @@ enum Rule {
 enum FileRule {
     Any,
     Stems,
+    ShortcutExtensions(Vec<String>),
     #[cfg(test)]
     Extensions(Vec<String>),
 }
@@ -209,6 +210,7 @@ impl FileRule {
         match self {
             Self::Any => input.as_files().map(|_| 105),
             Self::Stems => file_stems(input, kinds).map(|_| 104),
+            Self::ShortcutExtensions(extensions) => shortcut_paths(input, kinds, extensions).map(|_| 95),
             #[cfg(test)]
             Self::Extensions(extensions) => {
                 let paths = input.as_files()?;
@@ -612,6 +614,49 @@ pub(crate) fn shortcut_template_keyword_conflicts(settings: &Settings, row: usiz
         })
 }
 
+const SHORTCUT_FILE_MAX_COUNT: usize = 4;
+
+fn shortcut_disk_path(path: &Path) -> bool {
+    let Some(raw) = path.to_str() else { return false; };
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let Some(Component::Prefix(prefix)) = path.components().next() else { return false; };
+        let Some(prefix_text) = prefix.as_os_str().to_str() else { return false; };
+        path.is_absolute() && matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+            && !raw[prefix_text.len()..].contains(':')
+            && !path.components().any(|part| matches!(part, Component::ParentDir))
+    }
+    #[cfg(not(windows))]
+    {
+        // Windows is the only host for this selection route. Allow owned POSIX test paths.
+        !raw.contains(':') && path.is_absolute() && !path.components().any(|part| matches!(part, std::path::Component::ParentDir))
+    }
+}
+
+fn shortcut_paths<'a>(input: &'a HostInput, kinds: &[ShellItemKind], extensions: &[String]) -> Option<&'a [PathBuf]> {
+    let paths = input.as_files()?;
+    (!paths.is_empty() && paths.len() <= SHORTCUT_FILE_MAX_COUNT && paths.len() == kinds.len()
+        && paths.iter().zip(kinds).all(|(path, kind)| *kind == ShellItemKind::File
+            && shortcut_disk_path(path)
+            && path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext|
+                extensions.iter().any(|allowed| ext.eq_ignore_ascii_case(allowed)))))
+        .then_some(paths)
+}
+
+#[cfg(any(windows, test))]
+impl Match {
+    pub(crate) fn shortcut_file_paths<'a>(&self, input: &'a HostInput, kinds: &[ShellItemKind]) -> Option<&'a [PathBuf]> {
+        let Some(FileRule::ShortcutExtensions(extensions)) = &self.file_rule else { return None; };
+        if self.surface != Surface::Selection || self.input_kind != InputKind::FileList
+            || self.plugin != SHORTCUTS || !matches!(self.run, Run::Shortcut(_))
+        {
+            return None;
+        }
+        shortcut_paths(input, kinds, extensions)
+    }
+}
+
 fn shortcut_entry(v: &Shortcut, history_id: Option<String>, errors: &mut Vec<String>) -> Entry {
     let mut shortcut = v.clone();
     shortcut.history_id = history_id;
@@ -628,6 +673,14 @@ fn shortcut_entry(v: &Shortcut, history_id: Option<String>, errors: &mut Vec<Str
             .is_none_or(|x| x.contains(&Surface::Selection))
     }) {
         item.rules.retain(|(r, _)| !matches!(r, Rule::Any));
+    }
+    if !v.file_extensions.is_empty() {
+        match core::shortcut_file_extensions(v.file_extensions.iter().map(String::as_str)) {
+            Ok(extensions) if core::supported_file_shortcut(Path::new(&v.path)) => {
+                item.rules.push((Rule::Files(FileRule::ShortcutExtensions(extensions)), Some(vec![Surface::Selection])));
+            }
+            _ => errors.push(format!("快捷指令 {}：面板文件规则仅支持普通后缀及 .ps1 / .exe。", v.name)),
+        }
     }
     for rule in v.matchers.iter().take(12) {
         if matches!(rule.kind, RuleKind::NoInput | RuleKind::Image | RuleKind::Files) {
@@ -773,18 +826,17 @@ impl Registry {
             run: Run::CopyObject(ObjectCopy::SelectedText),
         });
         if s.enabled(ANYWHERE) {
-            if core::selection_question_provider(settings, None).is_some() {
-                s.entries.push(Entry {
-                    id: ASK_ABOUT_SELECTION.into(), plugin: ANYWHERE.into(), title: "带上选区提问…".into(),
-                    surfaces: vec![Surface::Selection], rules: vec![(Rule::Input(InputKind::Text), None)],
-                    preview: None, run: Run::AskAboutSelection,
-                });
-                s.entries.push(Entry {
-                    id: HOME_CLIPBOARD_QUESTION.into(), plugin: ANYWHERE.into(), title: "用剪贴板背景提问…".into(),
-                    surfaces: vec![Surface::Launcher], rules: vec![(Rule::HomeClipboardQuestion, None)],
-                    preview: None, run: Run::AskAboutClipboard,
-                });
-            }
+            // Both composers also support explicit local copy without a provider.
+            s.entries.push(Entry {
+                id: ASK_ABOUT_SELECTION.into(), plugin: ANYWHERE.into(), title: "带上选区提问…".into(),
+                surfaces: vec![Surface::Selection], rules: vec![(Rule::Input(InputKind::Text), None)],
+                preview: None, run: Run::AskAboutSelection,
+            });
+            s.entries.push(Entry {
+                id: HOME_CLIPBOARD_QUESTION.into(), plugin: ANYWHERE.into(), title: "用剪贴板背景提问…".into(),
+                surfaces: vec![Surface::Launcher], rules: vec![(Rule::HomeClipboardQuestion, None)],
+                preview: None, run: Run::AskAboutClipboard,
+            });
             s.entries.push(Entry {
                 id: "core/panel/translate".into(),
                 plugin: ANYWHERE.into(),
@@ -1097,6 +1149,7 @@ impl Registry {
                         Rule::Input(InputKind::Image) => "图片".into(),
                         Rule::Input(InputKind::FileList) | Rule::Files(FileRule::Any) => "文件或文件夹".into(),
                         Rule::Files(FileRule::Stems) => "带扩展名的文件".into(),
+                        Rule::Files(FileRule::ShortcutExtensions(exts)) => exts.join(" / "),
                         #[cfg(test)]
                         Rule::Files(FileRule::Extensions(exts)) => exts.join(" / "),
                     };
@@ -1381,6 +1434,52 @@ mod tests {
         assert!(!catalog.shortcut_history_eligible("11111111111111111111111111111111"));
     }
     use super::*;
+
+    #[test]
+    fn shortcut_files_require_the_entire_owned_batch_and_do_not_change_text() {
+        let settings = Settings::parse(r#"{"Shortcuts":[
+            {"Name":"Typed","Keyword":"typed","Path":"fixture.ps1","Confirm":false,"UseInput":true,
+             "FileExtensions":[".PNG","jpg","png"]},
+            {"Name":"Text only","Keyword":"legacy","Path":"fixture.cmd"}
+        ]}"#).unwrap();
+        assert_eq!(settings.shortcuts[0].file_extensions, ["jpg", "png"]);
+        assert!(settings.shortcuts[1].file_extensions.is_empty());
+        let root = Path::new("synthetic-shortcut-files");
+        let registry = Registry::load(&settings, root, root);
+        let typed = format!("{SHORTCUTS}/typed");
+        let legacy = format!("{SHORTCUTS}/legacy");
+        let local = |name: &str| {
+            let root = if cfg!(windows) { Path::new(r"C:\QingDock-Fixture") } else { Path::new("/qingdock-fixture") };
+            root.join(name)
+        };
+        use ShellItemKind::{File, Folder, Unknown};
+        let ordered = vec![local("次序 & 草稿🦊.PNG"), local("second.jpg")];
+        let input = HostInput::files(ordered.clone()).unwrap();
+        let hits = registry.query_pick(&input, &[File, File]);
+        let hit = hits.iter().find(|m| m.id == typed).unwrap();
+        assert_eq!(hit.shortcut_file_paths(&input, &[File, File]), Some(ordered.as_slice()));
+        assert!(hit.input.is_empty() && hits.iter().all(|m| m.id != legacy));
+        for kinds in [&[][..], &[File][..], &[File, Folder][..], &[Unknown, File][..]] {
+            assert!(registry.query_pick(&input, kinds).iter().all(|m| m.id != typed));
+            assert!(hit.shortcut_file_paths(&input, kinds).is_none());
+        }
+        let wrong = HostInput::files(vec![local("good.png"), local("wrong.pdf")]).unwrap();
+        let too_many = HostInput::files((0..5).map(|i| local(&format!("{i}.png"))).collect()).unwrap();
+        assert!(registry.query_pick(&wrong, &[File, File]).iter().all(|m| m.id != typed));
+        assert!(registry.query_pick(&too_many, &[File; 5]).iter().all(|m| m.id != typed));
+        assert!(registry.query_input(Surface::Launcher, &input, false).iter().all(|m| m.id != typed));
+        assert!(registry.query_pick(&HostInput::None, &[]).iter().all(|m| m.id != typed));
+        let text = HostInput::text(" 中文 原文 ").unwrap();
+        assert!(registry.query_pick(&text, &[]).iter().any(|m| m.id == typed && m.input == " 中文 原文 "));
+        for (script, extensions) in [("fixture.cmd", r#"["png"]"#), ("fixture.exe", r#"["*"]"#), ("fixture.exe", r#"["lnk"]"#)] {
+            assert!(Settings::parse(&format!(r#"{{"Shortcuts":[{{"Name":"Invalid","Keyword":"bad","Path":"{script}","FileExtensions":{extensions}}}]}}"#)).is_err());
+        }
+        #[cfg(windows)]
+        {
+            let network = HostInput::files(vec![PathBuf::from(r"\\example.invalid\fixture\not-local.png")]).unwrap();
+            assert!(registry.query_pick(&network, &[File]).iter().all(|m| m.id != typed));
+        }
+    }
 
     #[test]
     fn draft_preview_uses_runtime_url_priority() {

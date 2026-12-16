@@ -153,6 +153,8 @@ pub struct Shortcut {
     pub confirm: bool,
     #[serde(default, rename = "Match")]
     pub matchers: Vec<crate::plugins::RuleDef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_extensions: Vec<String>,
 }
 pub(crate) fn valid_shortcut_history_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
@@ -432,6 +434,7 @@ impl Default for Settings {
                 use_input: true,
                 confirm: true,
                 matchers: vec![],
+                file_extensions: vec![],
             }],
         }
     }
@@ -526,7 +529,7 @@ impl Settings {
     }
 
     pub fn parse(s: &str) -> Res<Self> {
-        let v: Self = serde_json::from_str(s.trim_start_matches('\u{feff}'))
+        let mut v: Self = serde_json::from_str(s.trim_start_matches('\u{feff}'))
             .map_err(|e| format!("配置无法读取：{e}"))?;
         let mut keys = std::collections::HashSet::new();
         for (name, k) in v
@@ -551,6 +554,12 @@ impl Settings {
         }
         if v.target_language.trim().is_empty() {
             return Err("目标语言不能为空。".into());
+        }
+        for shortcut in &mut v.shortcuts {
+            shortcut.file_extensions = shortcut_file_extensions(shortcut.file_extensions.iter().map(String::as_str))?;
+            if !shortcut.file_extensions.is_empty() && !supported_file_shortcut(std::path::Path::new(&shortcut.path)) {
+                return Err("处理面板选中文件的快捷指令只支持 .ps1 或 .exe。".into());
+            }
         }
         Ok(v)
     }
@@ -645,6 +654,28 @@ pub fn hotkey(s: &str) -> Option<(u32, u32)> {
     };
     Some((mods, code))
 }
+pub(crate) fn shortcut_file_extensions<'a>(values: impl IntoIterator<Item = &'a str>) -> Res<Vec<String>> {
+    let mut result = Vec::new();
+    for (index, value) in values.into_iter().enumerate() {
+        let token = value.strip_prefix('.').unwrap_or(value);
+        if index >= 8 || !(1..=12).contains(&token.len())
+            || !token.bytes().all(|ch| ch.is_ascii_alphanumeric())
+            || ["lnk", "url", "website"].iter().any(|extension| token.eq_ignore_ascii_case(extension))
+        {
+            return Err("最多填写 8 个普通文件后缀（如 png,jpg；不支持快捷方式）。".into());
+        }
+        result.push(token.to_ascii_lowercase());
+    }
+    result.sort_unstable();
+    result.dedup();
+    Ok(result)
+}
+
+pub(crate) fn supported_file_shortcut(path: &std::path::Path) -> bool {
+    path.extension().and_then(|extension| extension.to_str()).is_some_and(|extension|
+        extension.eq_ignore_ascii_case("ps1") || extension.eq_ignore_ascii_case("exe"))
+}
+
 pub fn supported_shortcut(path: &std::path::Path) -> bool {
     path.extension()
         .and_then(|x| x.to_str())

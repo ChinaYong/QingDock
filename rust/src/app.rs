@@ -173,6 +173,7 @@ const CANCEL: u16 = 123;
 const EXIT: u16 = 124;
 const SESSION: u16 = 125;
 const PIN: u16 = 126;
+const COPY_QUESTION: u16 = 144;
 const SESSION_NEW: usize = 700;
 const SESSION_FIRST: usize = 710;
 const TRAY_ID: u32 = 1;
@@ -197,6 +198,7 @@ enum Event {
     HomePreviewInvoke(isize),
     PickVisibilityTick,
     QuestionPasteTick,
+    CopyQuestion { token: isize, sequence: u32 },
     PickLayoutRefresh,
     PickPress(usize, Option<(i32, i32)>),
     SideTestTick,
@@ -241,15 +243,29 @@ fn home_preview_token(button: HWND) -> isize {
     unsafe { GetWindowLongPtrW(button, GWLP_USERDATA) }
 }
 
+// Edits, source replacements and leaving the composer all invalidate a
+// pending press. Zero is reserved for a cancelled native button gesture.
+fn question_copy_token() -> isize {
+    INPUT_EPOCH.with(InputEpoch::current).wrapping_add(1) as isize
+}
+
 // Let the native button own capture, focus, and BN_CLICKED. Keep the token
 // from the actual press through its synchronous release notification, even if
 // the button sends WM_CAPTURECHANGED while handling that release.
 unsafe extern "system" fn home_preview_button_proc(
-    hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, id: usize, _: usize,
+    hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, id: usize, question_edit: usize,
 ) -> LRESULT {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
     use HomePreviewPressSource::{Pointer, Space};
 
+    let press_token = || {
+        if question_edit == 0 { return home_preview_token(hwnd); }
+        if probe_ime(question_edit as HWND).is_active() { return 0; }
+        // This separate button's user data records only the sequence, never the clipboard contents.
+        let sequence = host_clipboard::launcher_clipboard_sequence();
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, sequence as isize);
+        if GetWindowLongPtrW(hwnd, GWLP_USERDATA) as u32 == sequence { question_copy_token() } else { 0 }
+    };
     let delegated = HOME_PREVIEW_RELEASE.with(Cell::get).is_some_and(|(button, _)| button == hwnd);
     let take = |source| HOME_PREVIEW_PRESS.with(|press| {
         match press.get() {
@@ -262,7 +278,7 @@ unsafe extern "system" fn home_preview_button_proc(
     });
     let scope = match msg {
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if !delegated => {
-            HOME_PREVIEW_PRESS.with(|press| press.set(Some((hwnd, Pointer, home_preview_token(hwnd)))));
+            HOME_PREVIEW_PRESS.with(|press| press.set(Some((hwnd, Pointer, press_token()))));
             None
         }
         WM_KEYDOWN if w == VK_SPACE as usize && !delegated => {
@@ -273,7 +289,7 @@ unsafe extern "system" fn home_preview_button_proc(
             } else {
                 let plain = GetFocus() == hwnd && [VK_SHIFT, VK_CONTROL, VK_MENU]
                     .into_iter().all(|key| GetKeyState(key as i32) >= 0);
-                let token = if plain { home_preview_token(hwnd) } else { 0 };
+                let token = if plain { press_token() } else { 0 };
                 HOME_PREVIEW_PRESS.with(|press| press.set(Some((hwnd, Space, token))));
                 Some(token)
             }
@@ -284,7 +300,7 @@ unsafe extern "system" fn home_preview_button_proc(
             take(Space);
             Some(0)
         }
-        BM_CLICK if !delegated => Some(home_preview_token(hwnd)),
+        BM_CLICK if !delegated => Some(press_token()),
         WM_CAPTURECHANGED | WM_CANCELMODE | WM_KILLFOCUS | WM_NCDESTROY => {
             HOME_PREVIEW_PRESS.with(|press| {
                 if press.get().is_some_and(|(button, _, _)| button == hwnd) { press.set(None); }
@@ -520,6 +536,13 @@ unsafe extern "system" fn edit_ime_proc(
         if w != 0 { DragFinish(w as _); }
         return 0;
     }
+    // Multiline Edit can omit EN_CHANGE for WM_SETTEXT. Invalidate any
+    // held or queued context-copy gesture even on a programmatic rewrite.
+    if message == WM_SETTEXT && (HOME_PREVIEW_PRESS.with(Cell::get).is_some()
+        || EVENTS.with(|events| events.borrow().iter().any(|e| matches!(e, Event::CopyQuestion { .. }))))
+    {
+        INPUT_EPOCH.with(InputEpoch::invalidate);
+    }
     if message == WM_PASTE && IsWindowVisible(hwnd) == 0 { return 0; }
     if let Some(handled) = track_ime_subclass(hwnd, message, w, l) {
         return handled;
@@ -627,7 +650,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             return 0;
         }
         WM_DRAWITEM if l != 0 && (w == NAV_HOME as usize || w == NAV_INLINE_OPEN as usize
-            || w == NAV_CLEAR_INPUT as usize
+            || w == NAV_CLEAR_INPUT as usize || w == COPY_QUESTION as usize
             || matches!(w as u16, NAV_PLUGIN_IMPORT | NAV_PLUGIN_HOME_VISIBILITY | NAV_PLUGIN_PANEL_VISIBILITY)
             || (DO as usize..=PIN as usize).contains(&w)) =>
         {
@@ -711,6 +734,15 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             return DefWindowProcW(hwnd, msg, w, l);
         }
         app_icons::ICONS_READY => Event::IconsReady,
+        WM_COMMAND if w == COPY_QUESTION as usize => {
+            let button = l as HWND;
+            let Some((owner, token)) = HOME_PREVIEW_RELEASE.with(Cell::get) else { return 0; };
+            if button.is_null() || owner != button || token == 0
+                || button != GetDlgItem(hwnd, COPY_QUESTION as i32)
+                || IsWindowVisible(button) == 0 || GetFocus() != button
+            { return 0; }
+            Event::CopyQuestion { token, sequence: GetWindowLongPtrW(button, GWLP_USERDATA) as u32 }
+        }
         WM_COMMAND if w == NAV_INLINE_OPEN as usize => {
             if l == 0 || l as HWND != GetDlgItem(hwnd, NAV_INLINE_OPEN as i32)
                 || IsWindowVisible(l as HWND) == 0
@@ -1080,7 +1112,7 @@ struct SelectionQuestion {
     text: String,
     source: core::QuestionContext,
     preview: Option<QuestionPreview>,
-    provider: Provider,
+    provider: Option<Provider>,
     connection_host: String,
     request: Option<u64>,
     submitted_once: bool,
@@ -1338,6 +1370,7 @@ struct App {
     app_history: AppHistory,
     launcher_history_dirty: bool,
     buttons: [HWND; 6],
+    question_copy: HWND,
     view: View,
     settings_panel: Option<settings_ui::Panel>,
     settings_home_layout: Option<HomeLayoutSnapshot>,
@@ -1595,6 +1628,19 @@ fn external_file_scope(paths: &[&str]) -> String {
         let _ = write!(scope, "\n另有 {} 项路径未显示，确认后也会传入。", paths.len() - shown);
     }
     scope
+}
+
+fn shortcut_file_disclosure(paths: &[&str]) -> Res<String> {
+    use std::fmt::Write as _;
+    let mut scope = format!("将把面板捕获的全部 {} 个文件路径传给指令（QINGDOCK_FILES_JSON）：", paths.len());
+    for (index, path) in paths.iter().enumerate() {
+        let (visible, incomplete) = consent_display(path, 160);
+        if incomplete {
+            return Err("有文件路径太长，无法完整显示供确认。未运行指令。".into());
+        }
+        let _ = write!(scope, "\n{}. {visible}", index + 1);
+    }
+    Ok(scope)
 }
 
 fn dialog(h: HWND, msg: &str, title: &str, flags: u32) -> i32 {
@@ -2242,6 +2288,9 @@ impl App {
             (PIN, "固定 / 取消"),
         ]
         .map(|(id, name)| ctl(h, "Button", name, WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, id));
+        // A separate control, never an overloaded Copy Answer command: a
+        // delayed COPY from an ordinary chat must not export attached text.
+        let question_copy = ctl(h, "Button", "复制问题和背景", WS_TABSTOP | BS_OWNERDRAW as u32, 0, COPY_QUESTION);
         let plugin_import_button = ctl(h, "Button", "导入插件", WS_TABSTOP | BS_OWNERDRAW as u32,
             0, NAV_PLUGIN_IMPORT);
         let plugin_settings_button = ctl(h, "Button", "插件设置", WS_TABSTOP | BS_OWNERDRAW as u32,
@@ -2266,17 +2315,19 @@ impl App {
         if [title, hint, status, search_label, search, edit, list, text, results.hwnd(), preview_heading, preview_body, preview_open, preview_thumbnail]
             .into_iter()
             .chain(nav)
-            .chain([more, home_help, home_empty, home_object_chip, home_object_clear, home_search_clear, plugin_import_button, plugin_settings_button])
+            .chain([question_copy, more, home_help, home_empty, home_object_chip, home_object_clear, home_search_clear, plugin_import_button, plugin_settings_button])
             .chain(home_layout_buttons)
             .chain(buttons)
             .chain(plugin_visibility_buttons)
             .any(|x| x.is_null())
+            || SetWindowSubclass(question_copy, Some(home_preview_button_proc), 1, edit as usize) == 0
         {
             return None;
         }
         // Native dialog navigation follows the sibling Z order. Put Home's
         // results right after its search edit without moving the other controls.
         SetWindowPos(results.hwnd(), search, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(question_copy, buttons[0], 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         let tooltip = CreateWindowExW(
             WS_EX_TOPMOST, wide("tooltips_class32").as_ptr(), null(),
             WS_POPUP | TTS_ALWAYSTIP as u32, CW_USEDEFAULT, CW_USEDEFAULT,
@@ -2296,6 +2347,7 @@ impl App {
             send(tooltip, TTM_ADDTOOLW, 0, &tool as *const TTTOOLINFOW as isize);
             for (control, label) in [
                 (search, "搜索名称、缩写、全拼或双拼；PageUp / PageDown 翻页，Enter 打开"),
+                (question_copy, "用问题和完整背景替换剪贴板内容，供手动粘贴；不会打开网页或发送"),
                 (home_layout_buttons[0], "切换到列表布局"),
                 (home_layout_buttons[1], "切换到聚合布局"),
                 (home_help, "方向键选择 · Enter 打开 · Ctrl+V 粘贴 · 右键更多 · 窗外收起"),
@@ -2406,6 +2458,7 @@ impl App {
             app_history,
             launcher_history_dirty: false,
             buttons,
+            question_copy,
             view: View::Home,
             settings_panel: None,
             settings_home_layout: None,
@@ -2709,7 +2762,7 @@ impl App {
         ]
         .into_iter()
         .chain(self.nav)
-        .chain([self.more, self.home_help, self.home_empty, self.home_object_chip,
+        .chain([self.question_copy, self.more, self.home_help, self.home_empty, self.home_object_chip,
             self.home_object_clear, self.home_search_clear, self.preview_heading, self.preview_body, self.preview_open,
             self.preview_thumbnail, self.plugin_import_button, self.plugin_settings_button])
         .chain(self.home_layout_buttons)
@@ -2974,6 +3027,9 @@ impl App {
                 MoveWindow(self.text, gutter, px(top), width, main, 1);
             }
             let step = (width / self.buttons.len() as i32).min(px(115));
+            if self.view == View::Answer {
+                MoveWindow(self.question_copy, gutter + step, h - px(60), (2 * step - px(7)).max(1), px(30), 1);
+            }
             if self.view == View::Plugins {
                 MoveWindow(self.plugin_import_button, gutter + step * 3, h - px(60),
                     (step - px(7)).max(1), px(30), 1);
@@ -3589,6 +3645,7 @@ impl App {
             show(self.status, view != View::Settings && (view != View::Pick || self.pick_has_status()));
         }
         show(self.buttons[0], action_view);
+        if view != View::Answer || self.selection_question.is_none() { show(self.question_copy, false); }
         show(self.search, view == View::Home);
         show(self.edit, view == View::Answer);
         show(self.list, matches!(view, View::Pick | View::Plugins));
@@ -6676,8 +6733,7 @@ impl App {
         self.require_question_plugin(core::QuestionContext::Selection)?;
         let input = self.pick_input()?;
         let text = input.as_text().filter(|value| !value.trim().is_empty()).ok_or_else(changed)?;
-        let provider = core::selection_question_provider(&self.settings, self.conv.preset.as_ref())
-            .ok_or("请先在 AI Anywhere 设置中配置模型连接。")?;
+        let provider = core::selection_question_provider(&self.settings, self.conv.preset.as_ref());
         if !self.focus_for_pick_action() || unsafe { GetForegroundWindow() != self.h } || !current(self) {
             return Err(changed());
         }
@@ -6685,15 +6741,18 @@ impl App {
         self.compose_question(text.into(), core::QuestionContext::Selection, provider, None)
     }
 
-    fn compose_question(&mut self, text: String, source: core::QuestionContext, provider: Provider,
+    fn compose_question(&mut self, text: String, source: core::QuestionContext, provider: Option<Provider>,
                         home_return: Option<CommandHomeReturn>) -> Res<()> {
-        let connection_host = Self::question_model_host(&provider)?;
+        let connection_host = provider.as_ref().map(Self::question_model_host).transpose()?.unwrap_or_default();
         self.remember();
         INPUT_EPOCH.with(InputEpoch::invalidate);
         let parked = std::mem::take(&mut self.conv);
         let send_label = Self::question_send_label(source);
-        let prompt = format!("当前连接：{}。点击「{send_label}」才发送附带文字。",
-            consent_identity(&provider.id, 24));
+        let prompt = match &provider {
+            Some(connection) => format!("复制会替换剪贴板。点击「{send_label}」才发送至 {}。",
+                consent_identity(&connection.id, 24)),
+            None => "无需 API。写好问题后复制到网页；复制会替换剪贴板，不会发送。".into(),
+        };
         self.selection_question = Some(SelectionQuestion {
             parked, home_return, text, source, preview: None, provider, connection_host,
             request: None, submitted_once: false, answered: false,
@@ -6814,11 +6873,6 @@ impl App {
         if !self.question_paste_current(stamp, purpose, home.as_ref()) { return Ok(()); }
         if self.paste_busy { return Err("仍在读取剪贴板，请稍后重试。".into()); }
         self.require_question_paste_scope(purpose)?;
-        if !matches!(purpose, QuestionPastePurpose::Replace)
-            && core::selection_question_provider(&self.settings, self.conv.preset.as_ref()).is_none()
-        {
-            return Err("请先在 AI Anywhere 设置中配置模型连接。".into());
-        }
         let sequence = host_clipboard::launcher_clipboard_sequence();
         if sequence == 0 { return Err("当前没有可读取的剪贴板文字。".into()); }
         if !self.question_paste_current(stamp, purpose, home.as_ref()) { return Ok(()); }
@@ -6882,8 +6936,7 @@ impl App {
                     let Some(layout) = self.home_layout_snapshot() else { return Ok(()); };
                     Some(CommandHomeReturn { query: home.query, layout })
                 } else { None };
-                let provider = core::selection_question_provider(&self.settings, self.conv.preset.as_ref())
-                    .ok_or("请先在 AI Anywhere 设置中配置模型连接。")?;
+                let provider = core::selection_question_provider(&self.settings, self.conv.preset.as_ref());
                 self.compose_question(text, core::QuestionContext::Clipboard, provider, home_return)
             }
             QuestionPastePurpose::Replace => {
@@ -6994,29 +7047,41 @@ impl App {
                 (core::QuestionContext::Selection, true) => "选区原文（只读）",
                 (core::QuestionContext::Clipboard, true) => "剪贴板原文（只读）",
             };
-            set(self.hint, &format!("{label} {} 个字符  ·  {} @ {}",
-                question.text.chars().count(), consent_identity(&question.provider.model, 28),
-                consent_identity(&question.connection_host, 38)));
+            let target = match &question.provider {
+                Some(provider) => format!("{} @ {}", consent_identity(&provider.model, 28),
+                    consent_identity(&question.connection_host, 38)),
+                None => "本地模式 · 可复制到网页提问".into(),
+            };
+            set(self.hint, &format!("{label} {} 个字符  ·  {target}", question.text.chars().count()));
         }
     }
 
     fn update_selection_question_action(&self) {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+        if self.view != View::Answer { return; }
         let Some(question) = &self.selection_question else { return; };
         let replacing = self.question_replacement_pending();
         let (caption, enabled) = if question.request.is_some() { ("回答生成中", false) }
             else if question.answered { ("本次已完成", false) }
             else if replacing { ("粘贴中", false) }
+            else if question.provider.is_none() { ("发送", false) }
             else { (Self::question_send_label(question.source), true) };
         let can_replace = self.question_can_replace();
+        // Before the first request these two slots have no answer to export.
+        let offer_copy = can_replace && !question.answered && question.preview.is_none()
+            && self.conv.last.is_empty() && !self.conv.incomplete();
+        show(self.buttons[1], !offer_copy);
+        show(self.buttons[2], !offer_copy);
+        show(self.question_copy, offer_copy);
         set(self.buttons[0], caption);
         set(self.buttons[3], if can_replace {
             if replacing { "取消更换" } else { "贴新背景" }
         } else { "取消" });
         show(self.buttons[3], can_replace || self.can_cancel_in_view());
-        set(self.buttons[4], QUESTION_MODEL_BUTTON);
+        set(self.buttons[4], if question.provider.is_some() { QUESTION_MODEL_BUTTON } else { "未连接模型" });
         set(self.buttons[5], if question.preview.is_some() { "收起原文" } else { "看原文" });
         unsafe {
+            EnableWindow(self.question_copy, i32::from(offer_copy && !replacing));
             EnableWindow(self.buttons[0], i32::from(enabled));
             EnableWindow(self.buttons[4], i32::from(enabled && !self.user_job_active()));
             EnableWindow(self.buttons[5], i32::from(question.request.is_none() && !self.user_job_active()));
@@ -7025,7 +7090,7 @@ impl App {
 
     fn selection_model_choice_current(&self, stamp: ActionStamp) -> bool {
         self.view == View::Answer && !self.quit && !self.user_job_active() && !self.question_replacement_pending()
-            && self.selection_question.as_ref().is_some_and(|q| q.request.is_none() && !q.answered)
+            && self.selection_question.as_ref().is_some_and(|q| q.provider.is_some() && q.request.is_none() && !q.answered)
             && self.action_stamp() == stamp && !self.ime_blocks_focus(self.edit)
             && !has_pending_session_event_since(0)
             && !EVENTS.with(|events| events.borrow().iter().any(|e| matches!(e, Event::Command(DO, 0))))
@@ -7038,7 +7103,7 @@ impl App {
         if !self.selection_model_choice_current(stamp) { return Ok(()); }
         let question = self.selection_question.as_ref().unwrap();
         self.require_question_plugin(question.source)?;
-        let initial = question.provider.clone();
+        let Some(initial) = question.provider.clone() else { return Ok(()); };
         let source = question.source;
         let options: Vec<_> = self.settings.providers.iter().filter_map(|p| {
             Self::question_model_host(p).ok().map(|host| (p.clone(), host))
@@ -7076,7 +7141,7 @@ impl App {
 
     fn apply_selection_model(&mut self, stamp: ActionStamp, initial: &Provider, picked: &Provider, disk: &Settings) -> Res<()> {
         if !self.selection_model_choice_current(stamp)
-            || self.selection_question.as_ref().is_none_or(|q| &q.provider != initial)
+            || self.selection_question.as_ref().is_none_or(|q| q.provider.as_ref() != Some(initial))
         { return Ok(()); }
         if picked == initial { return Ok(()); }
         if self.settings.provider(&picked.id).ok().as_ref() != Some(picked)
@@ -7086,7 +7151,7 @@ impl App {
         }
         let connection_host = Self::question_model_host(picked)?;
         let question = self.selection_question.as_mut().unwrap();
-        question.provider = picked.clone();
+        question.provider = Some(picked.clone());
         question.connection_host = connection_host;
         let clear_previous = self.conv.incomplete() || !self.conv.last.is_empty();
         if clear_previous {
@@ -7101,6 +7166,38 @@ impl App {
             consent_identity(&picked.id, 24),
             if clear_previous { "已清除上一连接的结果，问题和附带文字不变。" }
             else { "点击「发送」才发送附带文字。" }));
+        Ok(())
+    }
+
+    fn copy_question_context(&self, token: isize, sequence: u32) -> Res<()> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+        let Some(question) = &self.selection_question else { return Ok(()); };
+        let stamp = self.action_stamp();
+        let current = || {
+            token != 0 && token == question_copy_token() && self.action_stamp() == stamp
+                && !self.quit && self.question_can_replace() && !question.answered && question.preview.is_none()
+                && self.selection_read.is_none() && self.question_paste.is_none()
+                && !self.paste_busy && !self.object_copy_busy && !self.ime_blocks_focus(self.edit)
+                && !has_pending_session_event_since(0)
+                && !EVENTS.with(|events| events.borrow().iter().any(|event| matches!(event,
+                    Event::Tray(_) | Event::Command(DO | COPY | SAVE | CANCEL | SESSION | PIN, 0))))
+                && unsafe { GetForegroundWindow() == self.h && GetFocus() == self.question_copy
+                    && IsWindowVisible(self.edit) != 0 && IsWindowVisible(self.question_copy) != 0
+                    && IsWindowEnabled(self.h) != 0 && IsWindowEnabled(self.question_copy) != 0 }
+        };
+        if !current() { return Ok(()); }
+        let units = get_units(self.edit);
+        let raw = String::from_utf16(&units).map_err(|_| "问题含有无效字符，未复制。")?;
+        let text = core::selection_question_payload(&raw, &question.text, question.source)
+            .map_err(|e| e.replace("未发送", "未复制"))?;
+        self.require_question_plugin(question.source)?;
+        // This is the only clipboard operation. Keep raw line endings (no
+        // display formatting) and recheck the gesture before EmptyClipboard.
+        native::copy_if_unchanged(self.h, &text, sequence, || {
+            current() && unsafe { GetWindowTextLengthW(self.edit) } == units.len() as i32
+                && get_units(self.edit) == units
+        })?;
+        self.status("已复制问题和背景，可在网页中粘贴。未发送。");
         Ok(())
     }
 
@@ -7121,18 +7218,19 @@ impl App {
         if self.question_replacement_pending() {
             return Err("正在读取新背景，原背景未变。请等待或取消更换。".into());
         }
+        let provider = question.provider.as_ref().ok_or("未连接模型。可复制问题和背景，到网页提问。")?;
         let raw_question = get(self.edit);
         let content = core::selection_question_payload(&raw_question, &question.text, question.source)?;
         self.require_question_plugin(question.source)?;
         let disk = ConfigRevision::read(&self.config).and_then(|revision| revision.settings())
             .map_err(|_| "无法验证当前模型配置，未发送。")?;
-        if self.settings.provider(&question.provider.id).ok().as_ref() != Some(&question.provider)
-            || disk.provider(&question.provider.id).ok().as_ref() != Some(&question.provider)
+        if self.settings.provider(&provider.id).ok().as_ref() != Some(provider)
+            || disk.provider(&provider.id).ok().as_ref() != Some(provider)
         {
             return Err("模型连接已改变，未发送。请重新选择模型或重开提问。".into());
         }
-        question.provider.endpoint()?;
-        let provider = question.provider.clone();
+        provider.endpoint()?;
+        let provider = provider.clone();
         // Contextual questions use only this configured connection; ordinary
         // preset instructions and conversations do not become part of the request.
         let turns = vec![Turn::new("user", &content)];
@@ -7512,6 +7610,67 @@ impl App {
         Ok(true)
     }
 
+    fn run_file_shortcut(
+        &mut self, hit: &plugins::Match, command: &core::Shortcut,
+        frozen: &HostInput, kinds: &[ShellItemKind],
+    ) -> Res<()> {
+        let paths = hit.shortcut_file_paths(frozen, kinds).ok_or("只能使用面板捕获的本地普通文件。")?;
+        let originals = external_file_paths(frozen)?;
+        let stamp = self.action_stamp();
+        let session = self.pick_session;
+        let origin = self.pick_origin;
+        let verify = |app: &Self| -> Res<()> {
+            if origin.is_none() || app.selection_error.is_some() || kinds != app.selection_item_kinds.as_slice()
+                || !app.selection_object.as_files().is_some_and(|current| current.len() == originals.len()
+                    && current.iter().zip(&originals).all(|(path, original)| path.to_str() == Some(*original)))
+                || app.user_job_active()
+            {
+                return Err("捕获的文件选区或动作已改变，请重新选择。".into());
+            }
+            app.require_plugin_visible(&hit.plugin, Surface::Selection)?;
+            app.verify_pick_launch(stamp, session, origin, hit, frozen, kinds)
+        };
+        verify(self)?;
+        let scope = shortcut_file_disclosure(&originals)?;
+        let json = serde_json::to_string(&serde_json::json!({"Paths": &originals})).map_err(|e| e.to_string())?;
+        if json.encode_utf16().count() > native::SHORTCUT_FILES_JSON_MAX_UNITS {
+            return Err("文件路径超过传入上限。未运行指令。".into());
+        }
+        let root = self.config.parent().ok_or("配置目录不存在。")?;
+        let program = native::script_path(command, &self.exe, root)?;
+        let known_local = || core::supported_file_shortcut(&program)
+            && native::shortcut_files_on_local_drives(paths)
+            && native::shortcut_files_on_local_drives(std::slice::from_ref(&program));
+        if !known_local() {
+            return Err("文件指令仅支持可确认的本地磁盘路径和本地 PS1 / EXE。".into());
+        }
+        let prompt = format!("执行本地指令「{}」？\n程序：{}\n\n{scope}\n不会传入选中文字。程序以当前 Windows 用户权限运行，可自行访问文件。",
+            consent_identity(&command.name, CONSENT_ACTION_UNITS),
+            consent_identity(&program.to_string_lossy(), CONSENT_PROGRAM_UNITS));
+        if dialog(self.h, &prompt, "确认执行文件指令", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK {
+            return Ok(());
+        }
+        if native::script_path(command, &self.exe, root)? != program || !known_local() {
+            return Err("指令程序或磁盘已变化，请重新确认。".into());
+        }
+        let secret_vars = self.settings.providers.iter().filter_map(|provider| provider.token_env.clone()).collect::<Vec<_>>();
+        verify(self)?;
+        // No queue hop between the final frozen-input check and the native spawn.
+        let mut child = native::spawn_file_shortcut(&program, &command.args, &json, &secret_vars)?;
+        let (id, stop) = match self.begin_registered_process(String::new(), None) {
+            Ok(job) => job,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
+        self.open_running_process(id, "正在运行文件指令……".into());
+        let bridge = self.bridge.clone();
+        thread::spawn(move || bridge.send(Worker::Done(id, native::collect_process(child, None, &stop), false)));
+        Ok(())
+    }
+
     fn authorize_launcher_object_action(
         &self, hit: &plugins::Match, input: &HostInput, confirm: impl FnOnce() -> bool,
     ) -> Res<bool> {
@@ -7759,6 +7918,9 @@ impl App {
                 }
             }
             Run::Shortcut(s) => {
+                if m.input_kind == InputKind::FileList {
+                    return self.run_file_shortcut(&m, &s, &frozen, &kinds);
+                }
                 if self.user_job_active() {
                     return Err("已有操作在运行，请先等待或取消。".into());
                 }
@@ -8480,6 +8642,7 @@ impl App {
             }
             Event::PickVisibilityTick => self.check_pick_visibility(),
             Event::QuestionPasteTick => self.question_paste_tick(),
+            Event::CopyQuestion { token, sequence } => self.copy_question_context(token, sequence)?,
             Event::PickLayoutRefresh if self.view == View::Pick => self.refresh_pick(),
             Event::PickLayoutRefresh => {}
             Event::PickPress(ticket, point) => self.dismiss_on_pick_press(ticket, point),
@@ -9064,6 +9227,13 @@ impl App {
                 // Read-only output never submits. In the question field only
                 // Ctrl+Enter sends; a regular Enter stays a native newline.
                 if f == self.text { return true; }
+                if m.hwnd == f && f == self.question_copy {
+                    if plain && m.lParam & (1 << 30) == 0 {
+                        let sequence = host_clipboard::launcher_clipboard_sequence();
+                        if let Err(error) = self.copy_question_context(question_copy_token(), sequence) { self.status(&error); }
+                    }
+                    return true;
+                }
                 if m.hwnd == f && f == self.buttons[3] && plain && self.question_can_replace() {
                     if m.lParam & (1 << 30) == 0 {
                         if let Err(error) = self.toggle_question_replacement() { self.status(&error); }
@@ -11618,6 +11788,7 @@ exit $Code
                     keyword: keyword.into(), path: file.into(),
                     args: vec![ARG.into(), code.to_string()], use_input, confirm: true,
                     matchers: vec![],
+                    file_extensions: vec![],
                 })
             };
             let run = command(KEY, 0, true)?;
@@ -15217,6 +15388,7 @@ exit $Code
                     name: name.into(), keyword: format!("reload-shortcut-{i}"),
                     path: "fixture.ps1".into(), args: vec![], use_input: false, confirm: true,
                     matchers: vec![], history_id: None,
+                    file_extensions: vec![],
                 }
             }).collect();
             let write = |app: &Self, settings: &Settings| {
@@ -16159,7 +16331,7 @@ exit $Code
                 && unsafe { GetFocus() == self.edit }
                 && get(self.buttons[0]) == "发送（含选区）" && get(self.buttons[4]) == QUESTION_MODEL_BUTTON
                 && self.selection_question.as_ref().is_some_and(|q| q.text == CONTEXT && q.parked.draft == PARKED
-                    && q.provider == provider)
+                    && q.provider.as_ref() == Some(&provider))
         });
         // No valid Send is attempted. The empty native editor must not begin
         // a job; a synthetic receipt then proves Back protects the parked draft.
@@ -16210,7 +16382,7 @@ exit $Code
                 && self.conv.last.is_empty() && get(self.edit) == DRAFT && (from, to) == (1, 4)
                 && get(self.hint).contains("127.0.0.1:2") && !get(self.hint).contains("hidden-fixture")
                 && self.selection_question.as_ref().is_some_and(|q| q.text == CONTEXT && q.parked.draft == PARKED
-                    && q.provider == alternate);
+                    && q.provider.as_ref() == Some(&alternate));
             if model {
                 const SECOND: &str = "  第二份背景\t🦊\r\n最后一行\n  ";
                 let seen = self.exercise_key(VK_RETURN, self.buttons[5], false) && get(self.text) == lines(CONTEXT);
@@ -16233,7 +16405,7 @@ exit $Code
                     && get(self.edit) == DRAFT && edit_selection(self.edit) == (1, 4)
                     && self.next == before && self.busy.is_none()
                     && self.selection_question.as_ref().is_some_and(|q| q.text == SECOND && q.parked.draft == PARKED
-                        && q.provider == alternate && q.source == core::QuestionContext::Clipboard);
+                        && q.provider.as_ref() == Some(&alternate) && q.source == core::QuestionContext::Clipboard);
                 self.close_question_preview();
             }
             if let Ok((id, stop)) = self.begin(Job::Assistant, String::new(), None) {
@@ -16280,6 +16452,15 @@ exit $Code
         // App::new(test) skips configuration reload; use the real on-disk revision for this guard.
         let saved_revision = self.config_revision.take();
         self.config_revision = ConfigRevision::read(&self.config).ok();
+        // The same Home entry must remain usable without API or web presets.
+        self.settings.providers.clear();
+        self.settings.presets.clear();
+        self.registry = Registry::load(&self.settings, &empty, &empty);
+        let mut handoff = false;
+        let mut handoff_write = None;
+        let hosted_handoff = self.test && std::env::var_os("QINGDOCK_CI_CAPTURE").is_some()
+            && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+            && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted");
         let home_background = if pasted {
             let choose = |app: &mut Self, query: &str| -> Option<plugins::Match> {
                 set(app.search, query);
@@ -16312,6 +16493,48 @@ exit $Code
                 let admitted = self.finish_question_paste(Some(CONTEXT.into())).is_ok()
                     && self.view == View::Answer && get(self.edit).is_empty()
                     && self.selection_question.as_ref().is_some_and(|q| q.text == CONTEXT && q.parked.draft == PARKED);
+                if admitted {
+                    use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+                    const QUESTION: &str = "  为什么？\r\n\t🦊  ";
+                    let wake = MSG { hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } };
+                    self.dispatch_native_message(&wake);
+                    let token = question_copy_token();
+                    let local_only = unsafe { IsWindowEnabled(self.buttons[0]) == 0
+                        && IsWindowEnabled(self.buttons[4]) == 0 && IsWindowVisible(self.question_copy) != 0 };
+                    let focused = unsafe {
+                        SetFocus(self.question_copy);
+                        GetFocus() == self.question_copy
+                    };
+                    let before_write = if hosted_handoff {
+                        let previous = host_clipboard::launcher_clipboard_sequence();
+                        let blank = self.exercise_key(VK_RETURN, self.question_copy, false)
+                            && get(self.status).contains("请先填写");
+                        Some((previous, blank))
+                    } else { None };
+                    send(self.edit, EM_REPLACESEL, 1, wide(QUESTION).as_ptr() as isize);
+                    self.dispatch_native_message(&wake);
+                    let changed = token != question_copy_token();
+                    // Never touch the local user's clipboard during --smoke-test.
+                    if let Some((previous, blank)) = before_write {
+                        use windows_sys::Win32::System::DataExchange::GetClipboardOwner;
+                        let unchanged = changed
+                            && self.event(Event::CopyQuestion { token, sequence: previous }).is_ok()
+                            && self.exercise_key(VK_RETURN, self.question_copy, true)
+                            && host_clipboard::launcher_clipboard_sequence() == previous;
+                        send(self.question_copy, BM_CLICK, 0, 0);
+                        self.dispatch_native_message(&wake);
+                        let seq = host_clipboard::launcher_clipboard_sequence();
+                        let expected = core::selection_question_payload(QUESTION, CONTEXT, core::QuestionContext::Clipboard).ok()?;
+                        handoff_write = Some(blank && unchanged && seq != previous
+                            && unsafe { GetClipboardOwner() == self.h }
+                            && host_clipboard::read_question_clipboard_text(seq).as_deref() == Some(expected.as_str())
+                            && get(self.status).contains("未发送"));
+                    }
+                    handoff = local_only && focused && changed && get(self.edit) == QUESTION
+                        && handoff_write != Some(false)
+                        && self.selection_question.as_ref().is_some_and(|q| q.provider.is_none() && !q.submitted_once
+                            && q.request.is_none() && q.text == CONTEXT && q.parked.draft == PARKED);
+                }
                 let restored = self.exercise_key(VK_ESCAPE, self.edit, false)
                     && self.view == View::Home && self.conv.draft == PARKED
                     && get(self.search) == "用剪贴板背景提问" && self.search_selection() == (1, 4)
@@ -16388,8 +16611,8 @@ exit $Code
         self.rebuild();
         send(self.search, EM_SETSEL, saved_home.1.0 as usize, saved_home.1.1 as isize);
         let isolated = self.recent.list().count() == recent;
-        Self::record_smoke(format_args!("AI selection question: composed={opened} no_send={blank} parked_after_late={stale} isolated={isolated} model_choice={model} clipboard_background={pasted} selected_preview={selected_preview} replaced_background={replaced_background} home_background={home_background} home_chord={home_chord}"));
-        opened && blank && stale && isolated && model && pasted && selected_preview && replaced_background && home_background && home_chord
+        Self::record_smoke(format_args!("AI selection question: composed={opened} no_send={blank} parked_after_late={stale} isolated={isolated} model_choice={model} clipboard_background={pasted} selected_preview={selected_preview} replaced_background={replaced_background} home_background={home_background} home_chord={home_chord} local_handoff={handoff} clipboard_write={handoff_write:?}"));
+        opened && blank && stale && isolated && model && pasted && selected_preview && replaced_background && home_background && home_chord && handoff
     }
 
     fn exercise_selection_translation(&mut self) -> bool {
@@ -21789,6 +22012,17 @@ mod tray_callback_tests {
             assert!(shown.encode_utf16().count() <= width);
         }
         assert_eq!(consent_identity("动作 🦊", CONSENT_ACTION_UNITS), "动作 🦊");
+    }
+
+    #[test]
+    fn file_shortcut_consent_lists_every_path_or_refuses_the_batch() {
+        let first = r"C:\fixture\一 & 二.png";
+        let second = r"C:\fixture\three.JPG";
+        let message = shortcut_file_disclosure(&[first, second]).unwrap();
+        assert!(message.starts_with("将把面板捕获的全部 2 个文件路径"));
+        assert!(message.ends_with(&format!("\n1. C:\\fixture\\一 ⟦U+0026⟧ 二.png\n2. {second}")));
+        let long = format!(r"C:\fixture\{}.png", "x".repeat(160));
+        assert!(shortcut_file_disclosure(&[first, &long]).is_err());
     }
 
     #[test]

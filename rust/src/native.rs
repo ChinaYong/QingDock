@@ -374,14 +374,27 @@ pub(crate) fn local_plugin_exe(root: &Path, relative: &Path) -> Res<PathBuf> {
         },
         _ => return Err("插件需要本地磁盘路径。".into()),
     };
+    if !is_local_drive(disk) {
+        return Err("插件只从本地磁盘启动。".into());
+    }
+    Ok(path)
+}
+
+fn is_local_drive(disk: u8) -> bool {
     let drive_root = [u16::from(disk), b':' as u16, b'\\' as u16, 0];
     let drive_type = unsafe { GetDriveTypeW(PCWSTR(drive_root.as_ptr())) };
     // DRIVE_REMOVABLE, DRIVE_FIXED, DRIVE_CDROM, DRIVE_RAMDISK. Excludes
     // DRIVE_REMOTE (mapped network drive), UNKNOWN and NO_ROOT_DIR.
-    if !matches!(drive_type, 2 | 3 | 5 | 6) {
-        return Err("插件只从本地磁盘启动。".into());
-    }
-    Ok(path)
+    matches!(drive_type, 2 | 3 | 5 | 6)
+}
+
+pub(crate) fn shortcut_files_on_local_drives(paths: &[PathBuf]) -> bool {
+    // Only a drive-root metadata check, after an explicit action. Never open
+    // these files, follow links, or normalize the captured paths for delivery.
+    paths.iter().all(|path| {
+        matches!(path.components().next(), Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) if is_local_drive(letter)))
+    })
 }
 
 // Targeted metadata stays on the UI thread. The two content fingerprints are
@@ -568,6 +581,14 @@ pub fn execute(
     collect_process(child, stdin, stop)
 }
 
+pub(crate) const SHORTCUT_FILES_JSON_MAX_UNITS: usize = 4096;
+const SHORTCUT_FILES_ENV: &str = "QINGDOCK_FILES_JSON";
+
+enum ProcessInput<'a> {
+    Text(Option<&'a str>),
+    ShortcutFiles(&'a str),
+}
+
 pub(crate) fn spawn_process(
     p: &Path,
     args: &[String],
@@ -575,6 +596,29 @@ pub(crate) fn spawn_process(
     has_stdin: bool,
     secret_env: &[String],
 ) -> Res<Child> {
+    process_command(p, args, ProcessInput::Text(env_input), has_stdin, secret_env)?
+        .spawn().map_err(|e| format!("无法启动指令：{e}"))
+}
+
+pub(crate) fn spawn_file_shortcut(p: &Path, args: &[String], json: &str, secret_env: &[String]) -> Res<Child> {
+    process_command(p, args, ProcessInput::ShortcutFiles(json), false, secret_env)?
+        .spawn().map_err(|e| format!("无法启动指令：{e}"))
+}
+
+fn process_command(
+    p: &Path,
+    args: &[String],
+    input: ProcessInput<'_>,
+    has_stdin: bool,
+    secret_env: &[String],
+) -> Res<Command> {
+    if let ProcessInput::ShortcutFiles(json) = &input {
+        if !core::supported_file_shortcut(p) || has_stdin || json.is_empty()
+            || json.contains('\0') || json.encode_utf16().count() > SHORTCUT_FILES_JSON_MAX_UNITS
+        {
+            return Err("文件输入只能交给本地 PS1 或 EXE，且不得超过传入上限。".into());
+        }
+    }
     let ext = p
         .extension()
         .and_then(|x| x.to_str())
@@ -614,10 +658,12 @@ pub(crate) fn spawn_process(
     for key in secret_env {
         cmd.env_remove(key);
     }
-    if let Some(v) = env_input {
-        cmd.env("QINGDOCK_INPUT", v);
-    } else {
-        cmd.env_remove("QINGDOCK_INPUT");
+    // Absent data must not inherit leftover values of either reserved name.
+    cmd.env_remove("QINGDOCK_INPUT").env_remove(SHORTCUT_FILES_ENV);
+    match input {
+        ProcessInput::Text(Some(value)) => { cmd.env("QINGDOCK_INPUT", value); }
+        ProcessInput::ShortcutFiles(json) => { cmd.env(SHORTCUT_FILES_ENV, json); }
+        ProcessInput::Text(None) => {}
     }
     cmd.current_dir(p.parent().ok_or("指令无父目录。")?)
         .stdin(if has_stdin {
@@ -627,9 +673,8 @@ pub(crate) fn spawn_process(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .creation_flags(0x08000000)
-        .spawn()
-        .map_err(|e| format!("无法启动指令：{e}"))
+        .creation_flags(0x08000000);
+    Ok(cmd)
 }
 
 const PROCESS_CANCELLED: &str = "指令已取消。其另行启动的进程不一定退出。";
@@ -1880,6 +1925,27 @@ mod plugin_process_tests {
         assert!(!error.contains("［未完成的输出］"));
         assert!(error.len() < 151_000);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn file_shortcut_command_keeps_paths_out_of_arguments_and_text_env() {
+        let program = Path::new(r"C:\QingDock-Fixture\never-spawned.exe");
+        let args = vec!["固定 参数".to_owned()];
+        let paths = [r"C:\QingDock-Fixture\照片 & 草稿🦊.png", r"C:\QingDock-Fixture\second.JPG"];
+        let json = serde_json::json!({"Paths": paths}).to_string();
+        fn env<'a>(command: &'a Command, name: &str) -> Option<Option<&'a OsStr>> {
+            command.get_envs().find_map(|(key, value)| (key == OsStr::new(name)).then_some(value))
+        }
+        let files = process_command(program, &args, ProcessInput::ShortcutFiles(&json), false, &["TEST_TOKEN".into()]).unwrap();
+        assert_eq!(files.get_args().collect::<Vec<_>>(), [OsStr::new("固定 参数")]);
+        assert_eq!(env(&files, SHORTCUT_FILES_ENV), Some(Some(OsStr::new(&json))));
+        assert_eq!(env(&files, "QINGDOCK_INPUT"), Some(None));
+        assert_eq!(env(&files, "TEST_TOKEN"), Some(None));
+        let text = process_command(program, &args, ProcessInput::Text(Some("exact")), false, &[]).unwrap();
+        assert_eq!(env(&text, SHORTCUT_FILES_ENV), Some(None));
+        assert_eq!(env(&text, "QINGDOCK_INPUT"), Some(Some(OsStr::new("exact"))));
+        assert!(process_command(&program.with_extension("cmd"), &args, ProcessInput::ShortcutFiles(&json), false, &[]).is_err());
+        assert!(process_command(program, &args, ProcessInput::ShortcutFiles(&json), true, &[]).is_err());
     }
 
     #[test]

@@ -86,7 +86,8 @@ const AGENT_PROMPT_FIELD: usize = 4;
 const COMMAND_ARGUMENTS_FIELD: usize = 3;
 const ENV_FIELD: usize = 4;
 const REMOVE_PASSWORD_FIELD: usize = 5;
-const FIELD_COUNT: usize = 9;
+const FILE_EXTENSIONS_FIELD: usize = 9;
+const FIELD_COUNT: usize = 10;
 const ON_SEL: u16 = 1;
 const THEME_CHOICES: [(ThemeChoice, &str); 3] = [
     (ThemeChoice::Dark, "深色"),
@@ -225,6 +226,7 @@ fn fields(m: Mode) -> &'static [Field] {
                     check("匹配纯网址"),
                     check("传入 QINGDOCK_INPUT"),
                     check("执行前弹确认"),
+                    field("面板文件后缀"),
                 ]
             }
         }
@@ -1162,10 +1164,10 @@ impl Editor {
             rect(self.heading, content, 12, plugins_x - content - 8, 26);
             rect(self.plugins, plugins_x, 12, 96, 26);
             rect(self.hint, content, 42, w - content - EDGE, if short { 22 } else { 32 });
-            let list_bottom = if m == Mode::Commands { action_y - 34 } else { action_y };
+            let list_bottom = if m == Mode::Commands { action_y - 83 } else { action_y };
             rect(self.list, content, form_top, collection, list_bottom - form_top - 8);
             if m == Mode::Commands {
-                rect(self.template_shortcut, content, list_bottom, collection, 28);
+                rect(self.template_shortcut, content, action_y - 34, collection, 28);
                 show(self.template_shortcut, true);
             }
             let add_width = ((collection - 6) / 2).max(28);
@@ -1252,6 +1254,12 @@ impl Editor {
                 show(self.texts[i], standard_edit);
                 show(self.checks[i], f.is_some_and(|f| f.check));
                 if let Some(f) = f {
+                    if m == Mode::Commands && i == FILE_EXTENSIONS_FIELD {
+                        put(active_label, f.name);
+                        rect(active_label, content, list_bottom, collection, 18);
+                        rect(self.texts[i], content, list_bottom + 20, collection, 22);
+                        continue;
+                    }
                     let label = if compact && m == Mode::Commands && i == 5 {
                         "捕获组（选填）"
                     } else {
@@ -1452,6 +1460,8 @@ impl Editor {
                 self.flag(6, url);
                 self.flag(7, v.use_input);
                 self.flag(8, v.confirm);
+                put(self.texts[FILE_EXTENSIONS_FIELD], &v.file_extensions.join(","));
+                msg(self.texts[FILE_EXTENSIONS_FIELD], 0x1501, 0, wide("例如 png,jpg").as_ptr() as isize);
             }
             (Mode::Providers, Some(i)) => {
                 let v = &self.general.providers[i];
@@ -1648,6 +1658,16 @@ impl Editor {
         if require_path && (path.is_empty() || !extension_ok(path)) {
             return Err("请选择 .ps1、.exe、.cmd 或 .bat 文件。".into());
         }
+        let raw_extensions = self.val(FILE_EXTENSIONS_FIELD);
+        if raw_extensions.len() > 192 {
+            return Err("面板文件后缀输入过长。".into());
+        }
+        let file_extensions = core::shortcut_file_extensions(raw_extensions
+            .split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | '，' | '、'))
+            .filter(|part| !part.is_empty()))?;
+        if !file_extensions.is_empty() && !core::supported_file_shortcut(Path::new(path)) {
+            return Err("处理面板选中文件的快捷指令只支持 .ps1 或 .exe。".into());
+        }
         let current = &self.general.shortcuts[index];
         let preserve_literal = self.shortcut_template.is_some();
         let args = self.val(3);
@@ -1665,6 +1685,7 @@ impl Editor {
             use_input: self.checked(7),
             confirm: self.checked(8),
             matchers: merge_simple(&current.matchers, &self.one(4), &self.one(5), self.checked(6))?,
+            file_extensions,
         })
     }
 
@@ -2036,6 +2057,7 @@ impl Editor {
                     use_input: false,
                     confirm: true,
                     matchers: vec![],
+                    file_extensions: vec![],
                 });
                 self.general.shortcuts.len()
             }
@@ -2100,6 +2122,7 @@ impl Editor {
             use_input: false,
             confirm: true,
             matchers: vec![],
+            file_extensions: vec![],
         };
         let original_keyword = source.keyword.to_lowercase();
         self.general.shortcuts.push(draft);
@@ -2207,6 +2230,7 @@ impl Editor {
                 use_input: true,
                 confirm: true,
                 matchers: vec![],
+                file_extensions: vec![],
             };
             if let Ok(found) = crate::native::script_path(&draft, &self.exe_dir, &self.config_dir) {
                 return self.open_as_text(&found);
@@ -3829,6 +3853,7 @@ fn exercise_shortcut_template(parent: HWND, dpi: i32, report: impl FnOnce(std::f
             {"Kind":"Keyword","Value":"QdocAlias","Surfaces":["Launcher"]},
             {"Kind":"Url","Surfaces":["Selection"]}
         ]"#).expect("owned fixture rules"),
+        file_extensions: vec!["png".into()],
     }];
     let source = &seed.shortcuts[0];
     let Ok(mut panel) = Panel::open_area(parent, &seed, Path::new("."), Path::new("."), SettingsArea::Shortcuts)
@@ -3857,7 +3882,8 @@ fn exercise_shortcut_template(parent: HWND, dpi: i32, report: impl FnOnce(std::f
     let stage_focus = unsafe { GetFocus() == key && IsWindowEnabled(button) == 0 };
     let staged_literal = panel.editor.general.shortcuts.get(1).is_some_and(|draft|
         draft.history_id.is_none() && draft.matchers.is_empty() && draft.confirm && !draft.use_input
-            && draft.path == source.path && draft.args == source.args)
+            && draft.path == source.path && draft.args == source.args && draft.file_extensions.is_empty())
+        && get(panel.editor.texts[FILE_EXTENSIONS_FIELD]).is_empty()
         && !panel.editor.checked(7) && panel.editor.checked(8);
     msg(save, BM_CLICK, 0, 0);
     let blank_refused = panel.take_outcome().is_none() && get(panel.editor.err).contains("关键字");
@@ -3877,7 +3903,8 @@ fn exercise_shortcut_template(parent: HWND, dpi: i32, report: impl FnOnce(std::f
         if draft.settings.shortcuts.first() == Some(source)
             && draft.settings.shortcuts.get(1).is_some_and(|item|
                 item.keyword == "qdoc-copy" && item.path == source.path && item.args == source.args
-                    && item.confirm && !item.use_input && item.history_id.is_none() && item.matchers.is_empty()));
+                    && item.confirm && !item.use_input && item.history_id.is_none()
+                    && item.matchers.is_empty() && item.file_extensions.is_empty()));
     report(format_args!(
         "settings shortcut template: foreground={foreground} button={native_button} dirty_refused={dirty_untouched} staged_row={staged_row} stage_focus={stage_focus} staged_literal={staged_literal} blank_refused={blank_refused} moved={moved} duplicate_refused={duplicate_refused} restored={restored} original_exact={original_exact} saved={saved}"
     ));
