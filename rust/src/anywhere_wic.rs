@@ -169,24 +169,67 @@ fn plain_dib_raster(bytes: &[u8]) -> Result<Raster, MediaError> {
     Ok(Raster { metadata, stride, pixels })
 }
 
-// Only the PNG envelope, not an image decoder. Refuse animation even on a
-// WIC version which presents APNG as frame zero. Reject PNG EXIF rather than
-// silently changing displayed orientation when source metadata is dropped.
+// PNG uses the IEEE CRC-32 over the chunk's four type bytes and data.
+const PNG_CRC_TABLE: [u32; 256] = {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < table.len() {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = (crc >> 1) ^ if crc & 1 != 0 { 0xedb8_8320 } else { 0 };
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+fn png_crc(bytes: &[u8]) -> u32 {
+    let mut crc = u32::MAX;
+    for &byte in bytes {
+        crc = (crc >> 8) ^ PNG_CRC_TABLE[usize::from((crc as u8) ^ byte)];
+    }
+    !crc
+}
+
+// Verify the envelope and zlib wrapper header, not the DEFLATE bitstream.
+// WIC still decodes every pixel. Reject animation and PNG EXIF so a single
+// frame cannot silently discard animation or change declared orientation.
 fn png_envelope_is_single(bytes: &[u8]) -> bool {
     let mut at = PNG_SIGNATURE.len();
     let mut idat = false;
+    let mut after_idat = false;
+    let mut idat_bytes = 0usize;
+    let mut zlib_header = [0u8; 2];
     for index in 0..MAX_PNG_CHUNKS {
         let Some(head) = bytes.get(at..at + 8) else { return false; };
         let n = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
         let Some(end) = (at + 12).checked_add(n).filter(|&end| end <= bytes.len()) else { return false; };
+        let crc_at = end - 4;
+        let expected = u32::from_be_bytes([bytes[crc_at], bytes[crc_at + 1], bytes[crc_at + 2], bytes[crc_at + 3]]);
+        if png_crc(&bytes[at + 4..crc_at]) != expected { return false; }
         let tag = &head[4..8];
         if index == 0 && (tag != b"IHDR" || n != 13) { return false; }
         match tag {
             b"IHDR" if index != 0 => return false,
             b"eXIf" | b"acTL" | b"fcTL" | b"fdAT" => return false,
-            b"IDAT" => idat = true,
-            b"IEND" => return idat && n == 0 && end == bytes.len(),
-            _ => {}
+            b"IDAT" => {
+                if after_idat { return false; }
+                idat = true;
+                let take = 2usize.saturating_sub(idat_bytes).min(n);
+                if take != 0 {
+                    zlib_header[idat_bytes..idat_bytes + take].copy_from_slice(&bytes[at + 8..at + 8 + take]);
+                }
+                idat_bytes += n;
+            }
+            b"IEND" => {
+                let [cmf, flg] = zlib_header;
+                return n == 0 && end == bytes.len() && idat_bytes >= 8 && cmf & 0x0f == 8
+                    && cmf >> 4 <= 7 && flg & 0x20 == 0 && u16::from_be_bytes(zlib_header) % 31 == 0;
+            }
+            _ => after_idat |= idat,
         }
         at = end;
     }
@@ -367,11 +410,21 @@ mod tests {
         assert!(matches!(normalize_png(PNG_FIXTURE[..33].to_vec()), Err(MediaError::UnsupportedContainer)));
         let mut animated = PNG_FIXTURE.to_vec();
         animated[37..41].copy_from_slice(b"acTL"); // replace tEXt tag in the fixture.
+        let animation_len = u32::from_be_bytes(animated[33..37].try_into().unwrap()) as usize;
+        let animation_crc_at = 41 + animation_len;
+        let animation_crc = png_crc(&animated[37..animation_crc_at]).to_be_bytes();
+        animated[animation_crc_at..animation_crc_at + 4].copy_from_slice(&animation_crc);
         assert!(matches!(normalize_png(animated), Err(MediaError::UnsupportedContainer)));
-        let mut truncated_pixels = PNG_FIXTURE.to_vec();
-        // Keep the framing, but corrupt the first byte of the IDAT zlib stream.
-        let idat = truncated_pixels.windows(4).position(|part| part == b"IDAT").unwrap() + 4;
-        truncated_pixels[idat] = 0;
-        assert!(matches!(normalize_png(truncated_pixels), Err(MediaError::Decode)));
+        assert_eq!(png_crc(b"123456789"), 0xcbf4_3926);
+        let mut tampered = PNG_FIXTURE.to_vec();
+        let tag = tampered.windows(4).position(|part| part == b"IDAT").unwrap();
+        let n = u32::from_be_bytes(tampered[tag - 4..tag].try_into().unwrap()) as usize;
+        let crc_at = tag + 4 + n;
+        tampered[tag + 4] = 0; // Invalid RFC 1950 CMF; the old PNG CRC also no longer matches.
+        assert!(matches!(normalize_png(tampered.clone()), Err(MediaError::UnsupportedContainer)));
+        let corrected_crc = png_crc(&tampered[tag..crc_at]).to_be_bytes();
+        tampered[crc_at..crc_at + 4].copy_from_slice(&corrected_crc);
+        // A matching chunk CRC cannot make the invalid zlib header acceptable.
+        assert!(matches!(normalize_png(tampered), Err(MediaError::UnsupportedContainer)));
     }
 }
