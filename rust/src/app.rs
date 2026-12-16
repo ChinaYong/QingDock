@@ -965,6 +965,15 @@ struct CommandHomeReturn {
     layout: HomeLayoutSnapshot,
 }
 
+#[derive(PartialEq, Eq)]
+struct DirectPresetEnter {
+    hwnd: HWND,
+    stamp: ActionStamp,
+    row: usize,
+    source: (Surface, u64, u64),
+    hit: plugins::Match,
+}
+
 struct HomeShortcutEdit {
     stamp: ActionStamp,
     rows: u64,
@@ -1398,6 +1407,8 @@ struct App {
     items_pick_session: Option<u64>,
     grouped_arrow_navigation: bool,
     home_keyboard_choice: Option<(u64, u64, isize, String)>,
+    home_text_preset_press: Option<(ActionStamp, u64, usize, plugins::Match)>,
+    direct_preset_enter: Option<DirectPresetEnter>,
     suppress_context_keyup: Option<SuppressedContextKeyup>,
     pick_click: PickClick,
     pick_context_click: PickClick,
@@ -2565,6 +2576,8 @@ impl App {
             items_pick_session: None,
             grouped_arrow_navigation: false,
             home_keyboard_choice: None,
+            home_text_preset_press: None,
+            direct_preset_enter: None,
             suppress_context_keyup: None,
             pick_click: PickClick::default(),
             pick_context_click: PickClick::default(),
@@ -2821,6 +2834,7 @@ impl App {
 
     fn pick_layout_input(&self, dpi: u32) -> PanelLayoutInput {
         let has_hint = self.items.is_empty()
+            || self.pick_contains_direct_text_preset()
             || self.pick_grid_fallback()
             || (self.selection_error.is_some()
                 && self.selection_object.kind() == InputKind::None
@@ -3523,14 +3537,25 @@ impl App {
             && self.selection_error.is_none()
     }
 
+    fn pick_contains_direct_text_preset(&self) -> bool {
+        self.items.iter().any(|(_, action)| matches!(action, Action::Registered(hit)
+            if matches!(&hit.run, Run::TextPreset(preset)
+                if preset.text_dispatch.is_some_and(|policy| policy.mode == core::TextDispatchMode::Direct))))
+    }
+
     fn set_pick_hint(&self) {
         let view = self.pick_view();
-        if self.pick_grid_fallback() {
+        if let Some(line) = self.selected_direct_text_line() {
+            if get(self.hint) != line { set(self.hint, &line); }
+            show(self.hint, true);
+        } else if self.pick_grid_fallback() {
             set(self.hint, "当前无法完整显示四列，已显示列表。");
             show(self.hint, true);
         } else {
-            set(self.hint, view.hint_text());
-            show(self.hint, view.show_hint);
+            let reserved = self.pick_contains_direct_text_preset();
+            let hint = if reserved && !view.show_hint { "选择直发预设可查看发送目标" } else { view.hint_text() };
+            if get(self.hint) != hint { set(self.hint, hint); }
+            show(self.hint, view.show_hint || reserved);
         }
     }
 
@@ -3672,6 +3697,8 @@ impl App {
     }
 
     fn switch_with_log(&mut self, v: View, process: Option<u64>) {
+        self.home_text_preset_press = None;
+        self.direct_preset_enter = None;
         self.cancel_question_paste();
         let previous = self.view;
         self.log_process = process;
@@ -4586,6 +4613,15 @@ impl App {
     }
 
     fn refresh_inline_preview(&mut self) {
+        if self.view == View::Home && self.items_view == Some(View::Home) && !self.items.is_empty() {
+            let line = self.selected_direct_text_line().unwrap_or_else(|| {
+                match self.launcher_object.kind() {
+                    InputKind::Image => "图片动作", InputKind::FileList => "文件动作",
+                    _ if get(self.search).trim().is_empty() => "最近使用", _ => "匹配结果",
+                }.into()
+            });
+            if get(self.hint) != line { set(self.hint, &line); }
+        }
         let selected = if self.view == View::Home && self.items_view == Some(View::Home) {
             usize::try_from(self.results.selected()).ok().and_then(|row| {
                 match self.items.get(row) {
@@ -4946,6 +4982,7 @@ impl App {
         }
     }
     fn refresh_pick_pin(&self) {
+        if self.pick_contains_direct_text_preset() { self.set_pick_hint(); }
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
         let pinned = match self.items.get(self.selected_row() as usize) {
             Some((_, Action::Registered(hit))) if hit.surface == Surface::Selection
@@ -6505,6 +6542,8 @@ impl App {
     }
 
     fn dismiss(&mut self) {
+        self.home_text_preset_press = None;
+        self.direct_preset_enter = None;
         self.cancel_question_paste();
         self.close_question_preview();
         self.retire_preview_token();
@@ -7521,8 +7560,12 @@ impl App {
         self.question_paste.as_ref().is_some_and(|p| matches!(p.purpose, QuestionPastePurpose::Replace))
     }
 
-    fn activate_home_result(&mut self) -> Res<()> {
+    fn activate_home_result(&mut self, typed_preset_key: bool) -> Res<()> {
         if let Some((_, Action::Registered(hit))) = self.items.get(self.selected_row() as usize) {
+            if matches!(hit.run, Run::TextPreset(_)) {
+                if typed_preset_key { self.activate_text_preset(Surface::Launcher, false, true)?; }
+                return Ok(());
+            }
             if hit.id == plugins::HOME_CLIPBOARD_QUESTION && matches!(hit.run, Run::AskAboutClipboard) {
                 if self.paste_target.is_some() || self.paste_busy { return Err("仍在读取剪贴板，请稍后重试。".into()); }
                 let origin = HomeQuestionPasteOrigin::Result(hit.as_ref().clone());
@@ -8654,6 +8697,7 @@ impl App {
             }
             Run::OpenSettings => self.graphical_settings()?,
             Run::OpenConversation => self.switch(View::Answer),
+            Run::TextPreset(_) => self.status("请移到该文字预设后按 Enter，或点击该动作。"),
             Run::AskAboutSelection | Run::AskAboutClipboard =>
                 return Err("提问动作不可用，请重新选择。".into()),
             Run::ReopenProcessOutput { receipt } => self.reopen_pick_process_output(receipt)?,
@@ -8958,7 +9002,10 @@ impl App {
                     if let Some(owner) = self.busy.as_ref().and_then(|job| job.anywhere) {
                         let job = self.busy.take().unwrap();
                         if !job.is_stale() {
-                            self.finish_detached_question(owner, v);
+                            let success = self.finish_detached_question(owner, v);
+                            if success && complete_answer && job.launcher_use.is_some() {
+                                self.complete_registered_use(job.launcher_use, true);
+                            }
                         }
                         continue;
                     }
@@ -9437,7 +9484,7 @@ impl App {
                     && INPUT_EPOCH.with(InputEpoch::current) == input
                     && HOME_RESULT_ROWS.with(Cell::get) == rows
                 {
-                    self.activate_home_result()?;
+                    self.activate_home_result(false)?;
                 }
             }
             Event::PickVisibilityTick => self.check_pick_visibility(),
@@ -9718,9 +9765,49 @@ impl App {
     fn shortcut(&mut self, m: &MSG) -> bool {
         self.shortcut_after_ime(m, true)
     }
+
+    fn direct_preset_enter_candidate(&self, hwnd: HWND) -> Option<DirectPresetEnter> {
+        if !Self::text_preset_plain_modifiers() || hwnd != self.active_results()
+            || unsafe { GetFocus() != hwnd || GetForegroundWindow() != self.h || IsWindowVisible(hwnd) == 0 }
+            || has_pending_session_event_since(0)
+        {
+            return None;
+        }
+        let source = match self.view {
+            View::Home if !self.ime_blocks_focus(self.search) =>
+                (Surface::Launcher, HOME_RESULT_ROWS.with(Cell::get), 0),
+            View::Pick if self.pick_action_is_current() && !has_pending_pick_change(&self.hotkeys) =>
+                (Surface::Selection, self.pick_session, self.pick_generation),
+            _ => return None,
+        };
+        let row = usize::try_from(self.selected_row()).ok()?;
+        let (_, Action::Registered(hit)) = self.items.get(row)? else { return None; };
+        if hit.surface != source.0 || !Self::is_direct_text_preset(hit) { return None; }
+        Some(DirectPresetEnter { hwnd, stamp: self.action_stamp(), row, source, hit: hit.as_ref().clone() })
+    }
+
+    fn is_direct_text_preset(hit: &plugins::Match) -> bool {
+        matches!(&hit.run, Run::TextPreset(preset) if preset.text_dispatch
+            .is_some_and(|policy| policy.mode == core::TextDispatchMode::Direct))
+    }
+
     fn shortcut_after_ime(&mut self, m: &MSG, check_ime: bool) -> bool {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
         if matches!(m.message, WM_KEYUP | WM_SYSKEYUP) {
+            if m.wParam == usize::from(VK_RETURN) {
+                if let Some(pressed) = self.direct_preset_enter.take() {
+                    // Opening a modal on keydown can hand the held Enter to
+                    // its buttons. Only the matching native release may send.
+                    if m.message == WM_KEYUP && unsafe { GetKeyState(VK_RETURN as i32) >= 0 }
+                        && self.direct_preset_enter_candidate(m.hwnd).as_ref() == Some(&pressed)
+                    {
+                        if let Err(error) = self.activate_text_preset(pressed.source.0, false, true) {
+                            self.status(&error);
+                        }
+                    }
+                    return true;
+                }
+            }
             if m.message == WM_KEYUP && self.view == View::Home
                 && self.home_layout_buttons.contains(&m.hwnd)
                 && matches!(m.wParam as u16, VK_RETURN | VK_SPACE)
@@ -9771,6 +9858,7 @@ impl App {
             return false;
         }
         let key = m.wParam as u16;
+        if key != VK_RETURN { self.direct_preset_enter = None; }
         unsafe {
             let f = GetFocus();
             let ctrl = GetAsyncKeyState(VK_CONTROL as i32) < 0;
@@ -10072,6 +10160,14 @@ impl App {
             {
                 // A held key must not reopen a quick result or launch another action.
                 if m.lParam & (1 << 30) == 0 {
+                    self.direct_preset_enter = None;
+                    if f == self.active_results() && matches!(self.view, View::Home | View::Pick)
+                        && matches!(self.items.get(self.selected_row() as usize), Some((_, Action::Registered(hit)))
+                            if Self::is_direct_text_preset(hit))
+                    {
+                        if plain && m.hwnd == f { self.direct_preset_enter = self.direct_preset_enter_candidate(f); }
+                        return true;
+                    }
                     if self.view == View::Home && f == self.search
                         && matches!(self.items.get(self.selected_row() as usize), Some((_, Action::Registered(hit)))
                             if hit.id == plugins::HOME_TRANSLATION || hit.id == plugins::HOME_CLIPBOARD_QUESTION)
@@ -10088,7 +10184,11 @@ impl App {
                         return true;
                     }
                     let result = if self.view == View::Home && f == self.results.hwnd() && m.hwnd == f && plain {
-                        self.activate_home_result()
+                        self.activate_home_result(true)
+                    } else if self.view == View::Pick && f == self.active_results() && m.hwnd == f && plain {
+                        match self.activate_text_preset(Surface::Selection, false, true) {
+                            Ok(false) => self.activate(), other => other.map(|_| ()),
+                        }
                     } else { self.activate() };
                     if let Err(e) = result { self.status(&e); }
                 }
@@ -10251,9 +10351,59 @@ impl App {
         handled
     }
 
+    fn home_text_preset_at_pointer(&self, message: &MSG) -> Option<(ActionStamp, u64, usize, plugins::Match)> {
+        let owner = self.results.hwnd();
+        if self.view != View::Home || self.items_view != Some(View::Home) || message.hwnd != owner
+            || unsafe { GetForegroundWindow() != self.h || GetFocus() != owner }
+        {
+            return None;
+        }
+        let x = message.lParam as u16 as i16 as i32;
+        let y = (message.lParam >> 16) as u16 as i16 as i32;
+        let row = crate::result_layout::hit_item(owner, POINT { x, y })?;
+        let rect = self.results.visible_bounds(row)?;
+        if x < rect.left || x >= rect.right || y < rect.top || y >= rect.bottom
+            || self.selected_row() != row as isize { return None; }
+        let (_, Action::Registered(hit)) = self.items.get(row)? else { return None; };
+        matches!(hit.run, Run::TextPreset(_)).then(|| (self.action_stamp(), HOME_RESULT_ROWS.with(Cell::get),
+            row, hit.as_ref().clone()))
+    }
+
+    fn home_text_preset_release(&mut self, message: &MSG) -> Option<(ActionStamp, u64, usize, plugins::Match)> {
+        match message.message {
+            WM_LBUTTONDBLCLK => {
+                self.home_text_preset_press = self.home_text_preset_at_pointer(message);
+                None // Second down is never permission to send.
+            }
+            WM_LBUTTONUP => {
+                let held = self.home_text_preset_press.take()?;
+                let now = self.home_text_preset_at_pointer(message)?;
+                (held == now).then_some(held)
+            }
+            WM_MOUSEMOVE if self.home_text_preset_press.is_some() => {
+                if self.home_text_preset_at_pointer(message).as_ref() != self.home_text_preset_press.as_ref() {
+                    self.home_text_preset_press = None;
+                }
+                None
+            }
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL | WM_KILLFOCUS
+            | WM_CAPTURECHANGED | WM_CANCELMODE | WM_KEYDOWN | WM_SYSKEYDOWN => {
+                self.home_text_preset_press = None;
+                None
+            }
+            _ => None,
+        }
+    }
+
     // The production and native smoke paths share this exact message routing.
     // Dialog preprocessing is only for UI interaction, not internal wakeups.
     fn dispatch_native_message(&mut self, message: &MSG) {
+        if matches!(message.message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_MBUTTONDOWN
+            | WM_MOUSEWHEEL | WM_KILLFOCUS | WM_CANCELMODE)
+        {
+            self.direct_preset_enter = None;
+        }
+        let typed_home_click = self.home_text_preset_release(message);
         let in_quick_settings = self.quick_settings.as_ref().is_some_and(|window| window.frame.owns(message.hwnd));
         let in_anywhere = self.anywhere_question.as_ref().is_some_and(|window| window.owns(message.hwnd));
         if !in_quick_settings && !in_anywhere && message.hwnd == self.search && matches!(message.message, WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION) {
@@ -10347,6 +10497,14 @@ impl App {
                 }
             }
         }
+        if let Some((stamp, rows, row, hit)) = typed_home_click {
+            if self.view == View::Home && self.action_stamp() == stamp && self.selected_row() == row as isize
+                && HOME_RESULT_ROWS.with(Cell::get) == rows
+                && matches!(self.items.get(row), Some((_, Action::Registered(current))) if current.as_ref() == &hit)
+            {
+                if let Err(error) = self.activate_text_preset(Surface::Launcher, false, true) { self.status(&error); }
+            }
+        }
         if let Some(row) = click {
             if !self.quit && self.view == View::Pick
                 && row.session == self.pick_session && row.generation == self.pick_generation
@@ -10355,8 +10513,12 @@ impl App {
                 if self.passive_pick_focus_changed(unsafe { GetForegroundWindow() }) {
                     self.dismiss();
                 } else {
+                    let already_selected = self.selected_row() == row.index as isize;
                     self.select_row(row.index);
-                    if let Err(error) = self.activate() { self.status(&error); }
+                    let result = match self.activate_text_preset(Surface::Selection, true, already_selected) {
+                        Ok(false) => self.activate(), other => other.map(|_| ()),
+                    };
+                    if let Err(error) = result { self.status(&error); }
                 }
             }
         }
@@ -14322,7 +14484,7 @@ exit $Code
         const FULL_LABEL_EXTERNAL: &str = "fixture.compact/sort";
         let preset = |keyword: &str, name: &str| core::Preset {
             history_id: None, keyword: keyword.into(), name: name.into(), system_prompt: String::new(),
-            provider: None, web_url: None, quick_reply: false,
+            provider: None, web_url: None, quick_reply: false, text_dispatch: None,
         };
         self.settings.presets = vec![
             preset("ctwrite", "润色"), preset("ctdigest", "提要"),
@@ -16645,7 +16807,7 @@ exit $Code
             baseline.presets = vec![core::Preset {
                 name: "原预设".into(), keyword: "reload-preset".into(),
                 web_url: Some("https://example.invalid/".into()), history_id: None,
-                provider: None, system_prompt: String::new(), quick_reply: false,
+                provider: None, system_prompt: String::new(), quick_reply: false, text_dispatch: None,
             }];
             baseline.shortcuts = ["原指令", "第二条指令"].into_iter().enumerate().map(|(i, name)| {
                 core::Shortcut {
@@ -17577,7 +17739,7 @@ exit $Code
         let provider = Provider { id: "selection-question-smoke".into(),
             url: "http://127.0.0.1:1/chat/completions".into(), model: "fixture".into(), token_env: None };
         let preset = core::Preset { history_id: None, name: "合成提问".into(), keyword: "q-test".into(),
-            system_prompt: String::new(), provider: Some(provider.id.clone()), web_url: None, quick_reply: false };
+            system_prompt: String::new(), provider: Some(provider.id.clone()), web_url: None, quick_reply: false, text_dispatch: None };
         let alternate = Provider { id: "fixture-2".into(),
             url: "http://127.0.0.1:2/other?hidden-fixture=1".into(), model: provider.model.clone(), token_env: None };
         self.settings.providers = vec![provider.clone(), alternate.clone()];
@@ -23068,6 +23230,7 @@ exit $Code
         let command = self.exercise_command_workflow().unwrap_or(false);
         let selection_question = self.exercise_selection_question();
         let detached_question = self.exercise_detached_question();
+        let text_preset_dispatch = self.exercise_text_preset_dispatch();
         let detached_anywhere_settings = self.exercise_detached_anywhere_settings();
         Self::record_smoke(format_args!("legacy: ai={ai}, recovery={recovery}, transcript={transcript}, command={command}"));
         // Keep the search clear fixture's own theme, rows and input changes
@@ -23075,7 +23238,7 @@ exit $Code
         let home_clear = self.exercise_home_search_clear();
         let reply_append = self.exercise_reply_append();
         let reopen = Self::exercise_reopen_workflow();
-        navigation && resources && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && home_translation && side_button && selection_whitespace && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && reply_save && command && selection_question && detached_question && detached_anywhere_settings && reply_append && reopen
+        navigation && resources && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && home_translation && side_button && selection_whitespace && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && reply_save && command && selection_question && detached_question && text_preset_dispatch && detached_anywhere_settings && reply_append && reopen
     }
 }
 impl Drop for App {

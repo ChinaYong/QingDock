@@ -131,6 +131,7 @@ pub enum Run {
     CopyObject(ObjectCopy),
     Translation,
     Preset(Preset),
+    TextPreset(Preset),
     Shortcut(Shortcut),
     External {
         plugin: String,
@@ -186,6 +187,7 @@ impl ObjectCopy {
 #[derive(Clone)]
 enum Rule {
     Keyword(String),
+    PresetText(String),
     Regex(Regex, Option<usize>),
     Url,
     Any,
@@ -711,6 +713,14 @@ pub(crate) fn home_clipboard_question_keyword(text: &str) -> bool {
 }
 
 #[cfg(any(windows, test))]
+fn exact_text_preset_body<'a>(raw: &'a str, keyword: &str) -> Option<&'a str> {
+    let marked = raw.strip_prefix('>')?;
+    if keyword.is_empty() || !marked.get(..keyword.len())?.eq_ignore_ascii_case(keyword) { return None; }
+    let tail = marked.get(keyword.len()..)?;
+    if tail.is_empty() { return Some(tail); }
+    tail.chars().next().is_some_and(char::is_whitespace).then(|| tail.trim_start())
+}
+
 fn home_translation_body(raw: &str) -> Option<&str> {
     if raw.contains(['\r', '\n']) { return None; }
     let raw = raw.trim_start();
@@ -856,6 +866,25 @@ impl Registry {
                 run: Run::Translation,
             });
             for p in &settings.presets {
+                if let Some(policy) = p.text_dispatch.filter(|_| p.web_url.is_none()) {
+                    if p.provider.as_deref().and_then(|id| settings.provider(id).ok())
+                        .is_none_or(|provider| provider.endpoint().is_err()) { continue; }
+                    let mut surfaces = Vec::new();
+                    if policy.home { surfaces.push(Surface::Launcher); }
+                    if policy.super_panel { surfaces.push(Surface::Selection); }
+                    if surfaces.is_empty() { continue; }
+                    let verb = match policy.mode {
+                        core::TextDispatchMode::Direct => "直接发送",
+                        core::TextDispatchMode::Compose => "打开草稿",
+                    };
+                    s.entries.push(Entry {
+                        id: format!("{ANYWHERE}/{}", p.keyword.to_lowercase()),
+                        plugin: ANYWHERE.into(), title: format!("{} · {verb}", p.name),
+                        surfaces, rules: vec![(Rule::PresetText(p.keyword.clone()), None)],
+                        preview: None, run: Run::TextPreset(p.clone()),
+                    });
+                    continue;
+                }
                 s.entries.push(builtin_entry(
                     ANYWHERE,
                     p.name.clone(),
@@ -1087,7 +1116,7 @@ impl Registry {
             entries.push(entry(action, &package.id, root)?);
         }
         let registry = Self { entries, ..Self::default() };
-        Ok(registry.query_with_kinds(hit.surface, input, false, kinds, None, false).contains(hit))
+        Ok(registry.query_with_kinds(hit.surface, input, false, kinds, None, None, false).contains(hit))
     }
 
     pub fn action_supports(&self, id: &str, surface: Surface) -> bool {
@@ -1099,7 +1128,7 @@ impl Registry {
         self.entries.iter().any(|entry| {
             entry.id == hit.id && entry.plugin == hit.plugin
                 && entry.rules_for(Surface::Launcher).any(|rule| matches!(rule,
-                    Rule::Keyword(_) | Rule::Regex(..) | Rule::Url | Rule::Any | Rule::Input(InputKind::Text)
+                    Rule::Keyword(_) | Rule::PresetText(_) | Rule::Regex(..) | Rule::Url | Rule::Any | Rule::Input(InputKind::Text)
                 ))
         })
     }
@@ -1142,7 +1171,7 @@ impl Registry {
                         Rule::Regex(_, _) => "符合正则的文字".into(),
                         Rule::Url => "有效网页地址".into(),
                         Rule::Any if entry.needs_url_payload() => "有效网页地址".into(),
-                        Rule::Any | Rule::Input(InputKind::Text) => if surface == Surface::Launcher {
+                        Rule::Any | Rule::PresetText(_) | Rule::Input(InputKind::Text) => if surface == Surface::Launcher {
                             "输入文字".into()
                         } else { "选中文字".into() },
                         Rule::Featured | Rule::Input(InputKind::None) => continue,
@@ -1192,12 +1221,12 @@ impl Registry {
     }
 
     pub fn query_input(&self, surface: Surface, input: &HostInput, command_only: bool) -> Vec<Match> {
-        self.query_with_kinds(surface, input, command_only, &[], None, false)
+        self.query_with_kinds(surface, input, command_only, &[], None, None, false)
     }
 
     #[cfg(any(windows, test))]
     pub(crate) fn query_quick_workbench(&self, input: &HostInput, command_only: bool) -> Vec<Match> {
-        self.query_with_kinds(Surface::Launcher, input, command_only, &[], None, true)
+        self.query_with_kinds(Surface::Launcher, input, command_only, &[], None, None, true)
     }
 
     #[cfg(any(windows, test))]
@@ -1207,16 +1236,18 @@ impl Registry {
         } else {
             None
         };
-        self.query_with_kinds(Surface::Launcher, input, command_only, &[], translation_body, false)
+        let (normalized, explicit_command) = launcher_text_query(raw);
+        let exact_text = (input.as_text() == Some(normalized)).then_some((raw, command_only && explicit_command));
+        self.query_with_kinds(Surface::Launcher, input, command_only, &[], translation_body, exact_text, false)
     }
 
     pub(crate) fn query_pick(&self, input: &HostInput, kinds: &[ShellItemKind]) -> Vec<Match> {
-        self.query_with_kinds(Surface::Selection, input, false, kinds, None, false)
+        self.query_with_kinds(Surface::Selection, input, false, kinds, None, None, false)
     }
 
     fn query_with_kinds(
         &self, surface: Surface, input: &HostInput, command_only: bool, kinds: &[ShellItemKind],
-        translation_body: Option<&str>, shortcuts_only: bool,
+        translation_body: Option<&str>, launcher_exact_text: Option<(&str, bool)>, shortcuts_only: bool,
     ) -> Vec<Match> {
         const EXACT_KEYWORD_SCORE: i32 = 160;
         let kind = input.kind();
@@ -1259,6 +1290,25 @@ impl Registry {
                                 matches!(u.scheme(), "http" | "https") && u.host().is_some()
                             })
                             .map(|_| (135, t))
+                    }
+                    Rule::PresetText(keyword) if kind == InputKind::Text && !t.is_empty() => {
+                        let (exact, explicit_command) = launcher_exact_text.unwrap_or((raw, false));
+                        // Unlike the global command search, only a literal
+                        // adjacent > plus THIS alias is a text locator. Preserve
+                        // quotes, nested markers, whitespace and other aliases.
+                        let body = if surface == Surface::Launcher && explicit_command {
+                            exact_text_preset_body(exact, keyword)
+                        } else { None };
+                        if let Some(body) = body {
+                            (!body.trim().is_empty()).then_some((EXACT_KEYWORD_SCORE, body))
+                        } else {
+                            let score = match surface {
+                                Surface::Selection => 65,
+                                Surface::Launcher if head.eq_ignore_ascii_case(keyword) => EXACT_KEYWORD_SCORE,
+                                Surface::Launcher => 25,
+                            };
+                            Some((score, exact))
+                        }
                     }
                     Rule::Any if !t.is_empty() => Some((
                         if surface == Surface::Selection {
@@ -2479,5 +2529,54 @@ mod tests {
         assert_eq!(panel_preview.as_deref(), Some(indented));
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod text_preset_dispatch_tests {
+    use super::*;
+
+    #[test]
+    fn opted_in_text_dispatch_respects_surfaces_non_text_and_legacy_actions() {
+        let mut settings = Settings::default();
+        settings.providers[0].model = "owned-text-fixture".into();
+        let provider = settings.providers[0].id.clone();
+        let preset = core::Preset { history_id: None, keyword: "dispatch-fixture".into(),
+            name: "合成文字预设".into(), system_prompt: String::new(), provider: Some(provider),
+            web_url: None, quick_reply: true, text_dispatch: Some(core::TextDispatch {
+                mode: core::TextDispatchMode::Compose, home: true, super_panel: false,
+            }) };
+        settings.presets.push(preset.clone());
+        let empty = std::env::temp_dir().join("QingDock-CI-Empty");
+        let registry = Registry::load(&settings, &empty, &empty);
+        let is_opt_in = |hit: &Match| matches!(&hit.run, Run::TextPreset(current) if current == &preset);
+        let text = HostInput::text("dispatch-fixture 保留 🦊").unwrap();
+        let hits = registry.query_launcher_input(&text, true, ">dispatch-fixture 保留 🦊  ");
+        assert!(hits.iter().any(|hit| is_opt_in(hit) && hit.input == "保留 🦊  "));
+        let natural = registry.query_launcher_input(&text, false, "  dispatch-fixture 保留 🦊  ");
+        assert!(natural.iter().any(|hit| is_opt_in(hit) && hit.input == "  dispatch-fixture 保留 🦊  "));
+        let inconsistent = registry.query_launcher_input(&text, true, "dispatch-fixture 保留 🦊  ");
+        assert!(inconsistent.iter().any(|hit| is_opt_in(hit) && hit.input == "dispatch-fixture 保留 🦊  "));
+        for exact in ["> quote 🦊  ", ">>dispatch-fixture 保留 🦊  ",
+            "> dispatch-fixture 保留 🦊  ", "   >dispatch-fixture 保留 🦊  ", ">other-alias 原文  ",
+            ">dispatch-fixture-long 原文  "]
+        {
+            let (normalized, command_only) = launcher_text_query(exact);
+            let input = HostInput::text(normalized).unwrap();
+            let hits = registry.query_launcher_input(&input, command_only, exact);
+            assert!(hits.iter().any(|hit| is_opt_in(hit) && hit.input == exact), "did not preserve {exact:?}");
+        }
+        let phrase = HostInput::text("保留 🦊").unwrap();
+        let hits = registry.query_launcher_input(&phrase, false, "  保留 🦊  ");
+        assert!(hits.iter().any(|hit| is_opt_in(hit) && hit.input == "  保留 🦊  "));
+        assert!(registry.query_pick(&phrase, &[]).iter().all(|hit| !is_opt_in(hit)));
+        assert!(registry.query_input(Surface::Launcher, &HostInput::None, false).iter().all(|hit| !is_opt_in(hit)));
+        assert!(registry.query_launcher_input(&HostInput::text("dispatch-fixture").unwrap(), true, ">dispatch-fixture")
+            .iter().all(|hit| !is_opt_in(hit)));
+        let image = HostInput::image(crate::host_input::ImageMetadata::new(4, 4, crate::host_input::ImageFormat::Png).unwrap());
+        assert!(registry.query_input(Surface::Launcher, &image, false).iter().all(|hit| !is_opt_in(hit)));
+        let files = HostInput::files(vec![empty.join("sample.txt")]).unwrap();
+        assert!(registry.query_pick(&files, &[ShellItemKind::File]).iter().all(|hit| !is_opt_in(hit)));
+        assert!(registry.query_input(Surface::Launcher, &phrase, false).iter().any(|hit| matches!(hit.run, Run::Preset(_))));
     }
 }

@@ -3,7 +3,7 @@
 use crate::{
     app::{append_native_reply_tail, consent_identity, native_reply_write, reply_output_at_bottom,
         NativeReplyAppend, REPLY_APPEND_UNITS},
-    anywhere_question::{Document, DraftStamp, ReplyOwner},
+    anywhere_question::{Document, DraftStamp, PresetTextSource, ReplyOwner},
     core::{self, AppearanceChange, Preset, Provider, QuestionContext, Res, Settings, SettingsArea},
     settings_ui::{self, Panel},
     host_clipboard, keyboard_menu::{ImeProbe, ImeUiState},
@@ -540,14 +540,16 @@ impl QuestionWindow {
         if !self.foreground() || self.document.is_some() || self.settings_open() {
             return Err("AI Anywhere 已有临时提问，或未获得前台。未导入新背景。".into());
         }
+        let preset_text = doc.text_preset().is_some();
+        set(self.edit, &display_lines(doc.initial_question()));
         self.document = Some(doc);
         self.output_before_preview = None;
         self.output_projection = None;
         self.append_refused = None;
-        set(self.edit, "");
         set(self.output, "");
         self.changed();
-        self.status("填写问题再选择操作；「复制问题和背景」会替换系统剪贴板，不会发送。");
+        self.status(if preset_text { "可继续修改问题；打开草稿不会请求模型。" }
+            else { "填写问题再选择操作；「复制问题和背景」会替换系统剪贴板，不会发送。" });
         unsafe { SetFocus(self.edit); }
         Ok(())
     }
@@ -587,6 +589,8 @@ impl QuestionWindow {
             let visible = match action {
                 Action::Use | Action::Settings => true,
                 Action::PasteNew => using && !composing,
+                Action::CopyContext | Action::Replace | Action::Model => composing
+                    && self.document.as_ref().is_some_and(|doc| doc.text_preset().is_none()),
                 _ => composing,
             };
             show(self.action_control(action), visible);
@@ -601,22 +605,30 @@ impl QuestionWindow {
             set(self.hint, "先复制需要的文字，再点击「粘贴背景…」，不会发送。");
             return;
         };
-        let source = match doc.source() {
-            QuestionContext::Selection => "选区",
-            QuestionContext::Clipboard => "剪贴板背景",
+        let source = match doc.text_preset().map(|(from, _)| from) {
+            Some(PresetTextSource::Home) => "主页输入",
+            Some(PresetTextSource::SuperPanel) => "所选文字",
+            None => match doc.source() { QuestionContext::Selection => "选区", QuestionContext::Clipboard => "剪贴板背景" },
         };
-        let title = doc.provider().map_or_else(|| "临时提问".to_owned(), |p|
-            format!("临时提问　·　{}", consent_identity(&p.id, 28)));
+        let title = if let Some((_, preset)) = doc.text_preset() {
+            format!("AI Anywhere　·　{}", consent_identity(&preset.name, 36))
+        } else {
+            doc.provider().map_or_else(|| "临时提问".to_owned(), |p|
+                format!("临时提问　·　{}", consent_identity(&p.id, 28)))
+        };
         set(self.title, &title);
         let target = doc.provider().and_then(|p| {
             let endpoint = p.endpoint().ok()?;
             let host = endpoint.host_str()?;
             let port = endpoint.port().map_or_else(String::new, |number| format!(":{number}"));
-            Some(format!("{} @ {}", consent_identity(&p.model, 28),
-                consent_identity(&format!("{host}{port}"), 38)))
+            let target = format!("{} @ {}", consent_identity(&p.model, 28),
+                consent_identity(&format!("{host}{port}"), 38));
+            Some(if doc.text_preset().is_some() { format!("{} · {target}", consent_identity(&p.id, 24)) } else { target })
         }).unwrap_or_else(|| "本地模式 · 可以复制到网页".into());
         set(self.hint, &format!("{source} · {} 个字符　｜　{target}", doc.context().chars().count()));
-        set(self.buttons[Action::Send.index()], if doc.provider().is_some() {
+        set(self.buttons[Action::Send.index()], if let Some((from, _)) = doc.text_preset() {
+            match from { PresetTextSource::Home => "发送", PresetTextSource::SuperPanel => "发送（含选中文字）" }
+        } else if doc.provider().is_some() {
             if doc.source() == QuestionContext::Selection { "发送（含选区）" } else { "发送（含背景）" }
         } else { "未连接模型" });
         set(self.buttons[Action::Preview.index()], if doc.preview_open() { "收起原文" } else { "看原文" });

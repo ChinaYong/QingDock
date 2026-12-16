@@ -105,6 +105,12 @@ pub fn selection_loopback(question: &'static str, answer: &str, length_limited: 
     start_loopback(vec![(question, answer.into())], Fixture::Selection { length_limited })
 }
 
+pub fn text_preset_loopback(
+    inputs: [&'static str; 2], systems: [&'static str; 2],
+) -> Res<(Provider, LoopbackProbe)> {
+    start_loopback(vec![(inputs[0], FIRST.into()), (inputs[1], SECOND.into())], Fixture::TextPreset { systems })
+}
+
 pub fn translation_loopback() -> Res<(Provider, LoopbackProbe)> {
     start_loopback(vec![(QUESTION, FIRST.into())], Fixture::Regular)
 }
@@ -112,6 +118,7 @@ pub fn translation_loopback() -> Res<(Provider, LoopbackProbe)> {
 #[derive(Clone, Copy)]
 enum Fixture {
     Regular,
+    TextPreset { systems: [&'static str; 2] },
     Selection { length_limited: bool },
     HomeTranslation { system: &'static str },
 }
@@ -130,6 +137,7 @@ fn start_loopback(exchanges: Vec<(&'static str, String)>, fixture: Fixture) -> R
     let provider = Provider {
         id: match fixture {
             Fixture::Regular => "smoke-loopback".into(),
+            Fixture::TextPreset { .. } => "smoke-text-preset".into(),
             Fixture::Selection { .. } => format!("smoke-selection-{}", address.port()),
             Fixture::HomeTranslation { .. } => "smoke-home-translation".into(),
         },
@@ -147,6 +155,7 @@ fn serve_exchanges(
     server: TcpListener, stage: &AtomicU8, exchanges: &[(&str, String)], fixture: Fixture,
 ) -> Result<(), Failure> {
     let selection = matches!(fixture, Fixture::Selection { .. });
+    let preset_systems = match fixture { Fixture::TextPreset { systems } => Some(systems), _ => None };
     let translation_system = match fixture {
         Fixture::HomeTranslation { system } => Some(system),
         _ => None,
@@ -194,7 +203,7 @@ fn serve_exchanges(
                 break;
             }
             let header_name = header.to_ascii_lowercase();
-            if selection && header_name.starts_with("authorization:") {
+            if (selection || preset_systems.is_some()) && header_name.starts_with("authorization:") {
                 return Err(fail("unexpected_authorization"));
             }
             if translation_system.is_some() && header_name.starts_with("authorization:") {
@@ -228,7 +237,14 @@ fn serve_exchanges(
                 return Err(fail("unexpected_translation_request"));
             }
         }
-        if let Some((previous_ask, previous_answer)) = i.checked_sub(1).and_then(|j| exchanges.get(j)) {
+        if let Some(systems) = preset_systems {
+            if value["stream"].as_bool() != Some(true) || messages.len() != 2
+                || messages[0]["role"] != "system" || messages[0]["content"].as_str() != Some(systems[i])
+                || messages[1]["role"] != "user"
+            {
+                return Err(fail("text_preset_request_shape_or_history"));
+            }
+        } else if let Some((previous_ask, previous_answer)) = i.checked_sub(1).and_then(|j| exchanges.get(j)) {
             if !messages.windows(3).any(|turns| {
                 turns[0]["role"] == "user" && turns[0]["content"].as_str() == Some(*previous_ask)
                     && turns[1]["role"] == "assistant" && turns[1]["content"].as_str() == Some(previous_answer.as_str())

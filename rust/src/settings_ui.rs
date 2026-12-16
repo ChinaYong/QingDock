@@ -1,5 +1,5 @@
 use crate::{
-    core::{self, AppearanceChange, Preset, Provider, Res, Settings, SettingsArea, Shortcut},
+    core::{self, AppearanceChange, Preset, Provider, Res, Settings, SettingsArea, Shortcut, TextDispatch, TextDispatchMode},
     credentials::{self, Changes},
     launcher_theme::{self, Palette, ThemeChoice},
     local_launch::{LocalLaunchEntries, LocalLaunchEntry, MAX_LOCAL_ENTRIES},
@@ -67,6 +67,7 @@ const FETCH_MODELS: u16 = 115;
 const MODEL_CATALOG: u16 = 116;
 const TEMPLATE_SHORTCUT: u16 = 117;
 const FIND_SHORTCUT: u16 = 118;
+const PRESET_TEXT_DISPATCH: u16 = 119;
 const MODEL_FIELD: usize = 2;
 const EDIT_CHANGED: u16 = 0x0300;
 const PRESET_PROVIDER_FIELD: usize = 2;
@@ -77,6 +78,7 @@ const EDIT_READ_LIMIT: usize = 25_000;
 const SHORTCUT_FIND_LIMIT: usize = 128;
 const MATCH_SAMPLE_LIMIT: usize = 512;
 const MATCH_EXTRA_HEIGHT: i32 = 168;
+const DISPATCH_EXTRA_HEIGHT: i32 = 108;
 const CHECK_SUBCLASS: usize = 1;
 const RAIL_AT: i32 = 640;
 const EDGE: i32 = 16;
@@ -89,8 +91,16 @@ const COMMAND_ARGUMENTS_FIELD: usize = 3;
 const ENV_FIELD: usize = 4;
 const REMOVE_PASSWORD_FIELD: usize = 5;
 const FILE_EXTENSIONS_FIELD: usize = 9;
+const DISPATCH_MODE_FIELD: usize = 6;
+const DISPATCH_HOME_FIELD: usize = 7;
+const DISPATCH_PICK_FIELD: usize = 8;
 const FIELD_COUNT: usize = 10;
 const ON_SEL: u16 = 1;
+const DISPATCH_CHOICES: [(Option<TextDispatchMode>, &str); 3] = [
+    (None, "保持原行为"),
+    (Some(TextDispatchMode::Compose), "打开草稿"),
+    (Some(TextDispatchMode::Direct), "直接发送"),
+];
 const THEME_CHOICES: [(ThemeChoice, &str); 3] = [
     (ThemeChoice::Dark, "深色"),
     (ThemeChoice::Light, "浅色"),
@@ -212,7 +222,10 @@ fn fields(m: Mode) -> &'static [Field] {
                     field("模型连接"),
                     field("官方网页 HTTPS 地址"),
                     large("系统提示词", 103),
-                    check("优先显示快速结果（完整可滚动）"),
+                    check("旧版预设：优先显示快速结果"),
+                    field("文字使用方式"),
+                    check("显示在主页"),
+                    check("显示在超级面板"),
                 ]
             }
         }
@@ -549,7 +562,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
         _ => {}
     }
     let event = match m {
-        WM_COMMAND if (matches!(w as u16, CAT | PRESET_PROVIDER | FETCH_MODELS | MODEL_CATALOG | TEMPLATE_SHORTCUT | FIND_SHORTCUT | LIVE_THEME | LIVE_LAYOUT | LIVE_DOUBLE_PINYIN)
+        WM_COMMAND if (matches!(w as u16, CAT | PRESET_PROVIDER | PRESET_TEXT_DISPATCH | FETCH_MODELS | MODEL_CATALOG | TEMPLATE_SHORTCUT | FIND_SHORTCUT | LIVE_THEME | LIVE_LAYOUT | LIVE_DOUBLE_PINYIN)
             || (matches!(w as u16, LIST | ADD | REMOVE | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK)
                 && crate::plugin_frame::is_plugin_frame(GetAncestor(h, GA_ROOT))))
             && (l == 0 || GetDlgItem(h, i32::from(w as u16)) != l as HWND) => return 0,
@@ -657,6 +670,17 @@ enum PluginFieldValue {
     Choice(isize),
 }
 
+fn plugin_edit_units(control: HWND) -> Option<Vec<u16>> {
+    let len = edit_length(control)?;
+    if len > EDIT_READ_LIMIT || composing(control) { return None; }
+    let mut raw = vec![0; len + 1];
+    if len != 0 && unsafe { GetWindowTextW(control, raw.as_mut_ptr(), raw.len() as i32) } != len as i32 {
+        return None;
+    }
+    raw.truncate(len);
+    Some(raw)
+}
+
 struct ShortcutTemplate {
     row: usize,
     original_keyword: String,
@@ -713,6 +737,11 @@ struct Editor {
     provider_choices: Vec<Option<String>>,
     provider_index: usize,
     provider_drop: Option<bool>,
+    dispatch_picker: HWND,
+    dispatch_label: HWND,
+    dispatch_help: HWND,
+    dispatch_index: usize,
+    dispatch_drop: Option<bool>,
     fetch_models: HWND,
     model_catalog: HWND,
     catalog_label: HWND,
@@ -852,6 +881,8 @@ impl Editor {
         // Name describes the field, not another row's label or its value.
         let mut provider_picker = null_mut();
         let mut provider_label = null_mut();
+        let mut dispatch_picker = null_mut();
+        let mut dispatch_label = null_mut();
         let mut fetch_models = null_mut();
         let mut model_catalog = null_mut();
         let mut catalog_label = null_mut();
@@ -889,6 +920,11 @@ impl Editor {
                 browse = win(h, "Button", "浏览…", WS_TABSTOP | BS_OWNERDRAW as u32, 0, BROWSE);
                 script_editor = win(h, "Button", "写脚本…", WS_TABSTOP | BS_OWNERDRAW as u32, 0, SCRIPT_EDITOR);
             }
+            if area == SettingsArea::Anywhere && i == DISPATCH_MODE_FIELD {
+                dispatch_label = win(h, "Static", "", SS_NOPREFIX, 0, 0);
+                dispatch_picker = win(h, "ComboBox", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+                    0, PRESET_TEXT_DISPATCH);
+            }
             let check = win(h, "Button", "", WS_TABSTOP | BS_AUTOCHECKBOX as u32, 0, 220 + i as u16);
             (label, edit, check)
         });
@@ -922,6 +958,11 @@ impl Editor {
             WS_TABSTOP | WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | ES_WANTRETURN) as u32,
             WS_EX_CLIENTEDGE, 0);
         let catalog_status = win(h, "Static", "", SS_NOPREFIX, 0, 0);
+        let dispatch_help = if area == SettingsArea::Anywhere {
+            win(h, "Static", "", SS_NOPREFIX, 0, 0)
+        } else {
+            null_mut()
+        };
         let err = win(h, "Static", "", WS_VISIBLE, 0, 0);
         let save = win(h, "Button", "保存", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, SAVE);
         let cancel = win(h, "Button", "取消", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, CANCEL);
@@ -940,6 +981,8 @@ impl Editor {
             || (area == SettingsArea::Shortcuts
                 && [template_shortcut, shortcut_find_label, shortcut_find_edit, shortcut_find_next]
                     .iter().any(|field| field.is_null()))
+            || (area == SettingsArea::Anywhere
+                && [dispatch_picker, dispatch_label, dispatch_help].iter().any(|field| field.is_null()))
         {
             DETACHED_EDITOR_FOCUS.with(|states| states.borrow_mut().remove(&(h as usize)));
             DestroyWindow(h);
@@ -1003,6 +1046,11 @@ impl Editor {
             provider_choices: Vec::new(),
             provider_index: 0,
             provider_drop: None,
+            dispatch_picker,
+            dispatch_label,
+            dispatch_help,
+            dispatch_index: 0,
+            dispatch_drop: None,
             fetch_models,
             model_catalog,
             catalog_label,
@@ -1039,6 +1087,12 @@ impl Editor {
         add_choices(appearance[0], &THEME_CHOICES);
         add_choices(appearance[1], &LAYOUT_CHOICES);
         add_choices(appearance[2], &SHUANGPIN_CHOICES);
+        if area == SettingsArea::Anywhere {
+            add_choices(dispatch_picker, &DISPATCH_CHOICES);
+            if msg(dispatch_picker, CB_GETCOUNT, 0, 0) != DISPATCH_CHOICES.len() as isize {
+                return Err("无法初始化预设的文字使用方式。".into());
+            }
+        }
         editor.layout();
         editor.fill();
         Ok(editor)
@@ -1112,7 +1166,9 @@ impl Editor {
             } else { None };
             let match_available = self.mode == Mode::Commands && self.index.is_some();
             let match_open = match_available && self.match_open;
-            let extra = if match_open { MATCH_EXTRA_HEIGHT } else { 0 };
+            let dispatch_visible = self.mode == Mode::Agents && self.index.is_some();
+            let dispatch_extra = if dispatch_visible { DISPATCH_EXTRA_HEIGHT } else { 0 };
+            let extra = if match_open { MATCH_EXTRA_HEIGHT } else { dispatch_extra };
             let height = px(MIN_FORM_HEIGHT + extra).max(client.bottom);
             let previous = scroll_info(self.h, SIF_POS).nPos;
             let scroll = SCROLLINFO {
@@ -1212,7 +1268,8 @@ impl Editor {
                     msg(h, WM_SETFONT, self.font as usize, 1);
                 }
                 for field in [self.template_shortcut, self.shortcut_find_label, self.shortcut_find_edit,
-                    self.shortcut_find_next].into_iter().filter(|field| !field.is_null())
+                    self.shortcut_find_next, self.dispatch_picker, self.dispatch_label, self.dispatch_help]
+                    .into_iter().filter(|field| !field.is_null())
                 {
                     msg(field, WM_SETFONT, self.font as usize, 1);
                 }
@@ -1236,7 +1293,7 @@ impl Editor {
             let tag = if compact { 124 } else { 144 };
             let form_top = if short { 66 } else if compact { 76 } else { 88 };
             let action_y = if compact { h - 92 } else { h - 112 };
-            let err_y = if compact { h - 64 } else { h - 76 };
+            let err_y = (if compact { h - 64 } else { h - 76 }) + dispatch_extra;
             let inline_script = w - left - tag >= 328;
             let rect = |hw: HWND, x: i32, y: i32, ww: i32, hh: i32| {
                 MoveWindow(hw, px(x), px(y) - offset, px(ww.max(1)), px(hh.max(1)), 1)
@@ -1260,6 +1317,11 @@ impl Editor {
                 }
             } else {
                 rect(self.hint, content, 42, w - content - EDGE, if short { 22 } else { 32 });
+            }
+            if !self.dispatch_picker.is_null() {
+                for field in [self.dispatch_picker, self.dispatch_label, self.dispatch_help] {
+                    show(field, dispatch_visible);
+                }
             }
             let list_bottom = if m == Mode::Commands { action_y - 83 } else { action_y };
             rect(self.list, content, form_top, collection, list_bottom - form_top - 8);
@@ -1326,6 +1388,7 @@ impl Editor {
             for i in 0..FIELD_COUNT {
                 let is_password = m == Mode::Providers && i == PASSWORD_FIELD;
                 let is_provider = m == Mode::Agents && i == PRESET_PROVIDER_FIELD;
+                let is_dispatch = m == Mode::Agents && i == DISPATCH_MODE_FIELD;
                 let f = fields(m)
                     .get(i)
                     .filter(|_| !m.has_items() || self.index.is_some());
@@ -1334,6 +1397,8 @@ impl Editor {
                     self.appearance_labels[i]
                 } else if is_provider {
                     self.provider_label
+                } else if is_dispatch {
+                    self.dispatch_label
                 } else if is_password {
                     self.password_label
                 } else if let Some(j) = paragraph {
@@ -1345,7 +1410,7 @@ impl Editor {
                     show(self.provider_label, is_provider && f.is_some());
                     show(self.provider_picker, is_provider && f.is_some());
                 }
-                let standard_edit = m != Mode::Appearance && !is_password && !is_provider
+                let standard_edit = m != Mode::Appearance && !is_password && !is_provider && !is_dispatch
                     && paragraph.is_none() && f.is_some_and(|f| !f.check);
                 show(self.labels[i], standard_edit);
                 show(self.texts[i], standard_edit);
@@ -1395,6 +1460,8 @@ impl Editor {
                                 self.appearance[i]
                             } else if is_provider {
                                 self.provider_picker
+                            } else if is_dispatch {
+                                self.dispatch_picker
                             } else if is_password {
                                 self.password
                             } else {
@@ -1403,7 +1470,7 @@ impl Editor {
                             left + tag,
                             y,
                             w - left - tag - reserved,
-                            if m == Mode::Appearance || is_provider { 176 } else { row_height },
+                            if m == Mode::Appearance || is_provider || is_dispatch { 176 } else { row_height },
                         );
                         if script {
                             if !inline_script {
@@ -1426,6 +1493,10 @@ impl Editor {
             }
             if password_visible {
                 rect(self.catalog_status, left, y + 3, w - left - EDGE, 42);
+            }
+            if dispatch_visible {
+                rect(self.dispatch_help, left, y + 3, w - left - EDGE, 46);
+                self.refresh_dispatch_controls();
             }
             show(self.browse, m == Mode::Commands && self.index.is_some());
             show(
@@ -1541,7 +1612,9 @@ impl Editor {
                     v.system_prompt.clone(),
                 ]);
                 self.flag(5, v.quick_reply);
+                let policy = v.text_dispatch;
                 self.fill_provider_picker(v.provider.clone());
+                self.fill_dispatch_picker(policy);
             }
             (Mode::Commands, Some(i)) => {
                 let v = &self.general.shortcuts[i];
@@ -1600,8 +1673,9 @@ impl Editor {
 
     fn plugin_field_values_at(&self, selected_list_row: Option<usize>) -> Option<Vec<PluginFieldValue>> {
         if self.area == SettingsArea::Host || self.category_drop.is_some()
-            || self.provider_drop.is_some() || self.catalog_drop.is_some()
-            || [self.cat, self.provider_picker, self.model_catalog].into_iter()
+            || self.provider_drop.is_some() || self.catalog_drop.is_some() || self.dispatch_drop.is_some()
+            || [self.cat, self.provider_picker, self.model_catalog, self.dispatch_picker].into_iter()
+                .filter(|control| !control.is_null())
                 .any(|control| msg(control, CB_GETDROPPEDSTATE, 0, 0) != 0)
             || unsafe { IsWindow(self.list) } == 0
             || msg(self.list, LB_GETCURSEL, 0, 0) != selected_list_row.map_or(-1, |row| row as isize)
@@ -1615,7 +1689,11 @@ impl Editor {
         }
         let mut values = Vec::new();
         for (i, field) in fields(self.mode).iter().enumerate() {
-            let value = if field.check {
+            let value = if self.mode == Mode::Agents && self.dispatch_index == 0
+                && matches!(i, DISPATCH_HOME_FIELD | DISPATCH_PICK_FIELD)
+            {
+                PluginFieldValue::Choice(0)
+            } else if field.check {
                 let control = self.checks[i];
                 if unsafe { IsWindow(control) } == 0 { return None; }
                 let check = msg(control, BM_GETCHECK, 0, 0);
@@ -1630,18 +1708,11 @@ impl Editor {
                     return None;
                 }
                 PluginFieldValue::Choice(row)
+            } else if self.mode == Mode::Agents && i == DISPATCH_MODE_FIELD {
+                self.dispatch_choice()?;
+                PluginFieldValue::Choice(self.dispatch_index as isize)
             } else {
-                let control = self.text_at(i);
-                let len = edit_length(control)?;
-                if len > EDIT_READ_LIMIT || composing(control) { return None; }
-                let mut raw = vec![0; len + 1];
-                if len != 0 && unsafe {
-                    GetWindowTextW(control, raw.as_mut_ptr(), raw.len() as i32)
-                } != len as i32 {
-                    return None;
-                }
-                raw.truncate(len);
-                PluginFieldValue::Text(raw)
+                PluginFieldValue::Text(plugin_edit_units(self.text_at(i))?)
             };
             values.push(value);
         }
@@ -1719,6 +1790,78 @@ impl Editor {
             let index = msg(self.provider_picker, CB_GETCURSEL, 0, 0) as usize;
             if index < self.provider_choices.len() { self.provider_index = index; }
         }
+    }
+
+    fn fill_dispatch_picker(&mut self, policy: Option<TextDispatch>) {
+        self.dispatch_drop = None;
+        let mode = policy.map(|p| p.mode);
+        self.dispatch_index = DISPATCH_CHOICES.iter().position(|(choice, _)| *choice == mode).unwrap_or(0);
+        msg(self.dispatch_picker, CB_SETCURSEL, self.dispatch_index, 0);
+        self.flag(DISPATCH_HOME_FIELD, policy.is_some_and(|p| p.home));
+        self.flag(DISPATCH_PICK_FIELD, policy.is_some_and(|p| p.super_panel));
+    }
+
+    fn dispatch_choice(&self) -> Option<Option<TextDispatchMode>> {
+        if self.dispatch_drop.is_some() || self.dispatch_picker.is_null()
+            || msg(self.dispatch_picker, CB_GETDROPPEDSTATE, 0, 0) != 0
+            || msg(self.dispatch_picker, CB_GETCURSEL, 0, 0) != self.dispatch_index as isize
+        {
+            return None;
+        }
+        DISPATCH_CHOICES.get(self.dispatch_index).map(|(mode, _)| *mode)
+    }
+
+    fn dispatch_provider_ready(&self, provider: Option<&str>) -> bool {
+        provider.and_then(|id| self.general.provider(id).ok()).is_some_and(|p| p.endpoint().is_ok())
+    }
+
+    fn refresh_dispatch_controls(&self) {
+        let provider = self.provider_choices.get(self.provider_index).and_then(Option::as_deref);
+        let api = self.one(3).is_empty() && self.dispatch_provider_ready(provider);
+        let enabled = self.dispatch_index != 0;
+        unsafe {
+            // An incompatible draft remains editable so the user can explicitly
+            // return it to Legacy, rather than silently losing a staged policy.
+            EnableWindow(self.dispatch_picker, (api || enabled) as i32);
+            EnableWindow(self.checks[DISPATCH_HOME_FIELD], enabled as i32);
+            EnableWindow(self.checks[DISPATCH_PICK_FIELD], enabled as i32);
+        }
+        let help = if !api {
+            "仅用于配置有效的 API 预设。网页预设请选择「保持原行为」。"
+        } else if !enabled {
+            "沿用原来的预设行为。另选一种方式后，可以指定显示入口。"
+        } else if !self.checked(DISPATCH_HOME_FIELD) && !self.checked(DISPATCH_PICK_FIELD) {
+            "两个入口都关闭时，这条文字预设不会显示。"
+        } else if self.dispatch_index == 1 {
+            "明确选择预设后打开草稿，点「发送」才连接模型。"
+        } else {
+            "明确选择预设后立即连接模型；仅在搜索框输入不会发送。"
+        };
+        put(self.dispatch_help, help);
+    }
+
+    fn dispatch_notification(&mut self, code: u16) {
+        let apply = match u32::from(code) {
+            CBN_DROPDOWN => { self.dispatch_drop = Some(false); false }
+            CBN_SELENDOK if self.dispatch_drop.is_some() => { self.dispatch_drop = Some(true); false }
+            CBN_SELENDCANCEL if self.dispatch_drop.is_some() => { self.dispatch_drop = Some(false); false }
+            CBN_CLOSEUP => match self.dispatch_drop.take() {
+                Some(true) => true,
+                Some(false) => {
+                    msg(self.dispatch_picker, CB_SETCURSEL, self.dispatch_index, 0);
+                    false
+                }
+                None => false,
+            },
+            CBN_SELCHANGE => self.dispatch_drop.is_none()
+                && msg(self.dispatch_picker, CB_GETDROPPEDSTATE, 0, 0) == 0,
+            _ => false,
+        };
+        if apply {
+            let row = msg(self.dispatch_picker, CB_GETCURSEL, 0, 0) as usize;
+            if row < DISPATCH_CHOICES.len() { self.dispatch_index = row; }
+        }
+        self.refresh_dispatch_controls();
     }
 
     fn values(&self, v: &[String]) {
@@ -2027,14 +2170,33 @@ impl Editor {
                         return Err("只接受不带账号密码的 HTTPS 地址。".into());
                     }
                 }
+                let mode = self.dispatch_choice().ok_or("请确认文字使用方式后再继续。")?;
+                if mode.is_some() && (web.is_some() || !self.dispatch_provider_ready(provider.as_deref())) {
+                    return Err("打开草稿或直接发送需要有效的 API 连接且不填写网页地址，也可选择「保持原行为」。".into());
+                }
+                let text_dispatch = mode.map(|mode| TextDispatch {
+                    mode, home: self.checked(DISPATCH_HOME_FIELD), super_panel: self.checked(DISPATCH_PICK_FIELD),
+                });
+                let raw_prompt = plugin_edit_units(self.text_at(AGENT_PROMPT_FIELD))
+                    .ok_or("请先完成系统提示词输入；过长的提示词不能在此编辑。")?;
+                let system_prompt = if self.loaded_plugin_fields.as_ref()
+                    .and_then(|fields| fields.get(AGENT_PROMPT_FIELD))
+                    .is_some_and(|prior| matches!(prior, PluginFieldValue::Text(raw) if raw == &raw_prompt))
+                {
+                    // A dispatch-only edit must not rewrite untouched newlines.
+                    self.general.presets[i].system_prompt.clone()
+                } else {
+                    String::from_utf16(&raw_prompt).map_err(|_| "系统提示词包含无法识别的字符。")?
+                };
                 self.general.presets[i] = Preset {
                     history_id: self.general.presets[i].history_id.clone()
                         .filter(|_| self.general.presets[i].web_url.is_none()),
                     name,
                     keyword,
                     provider,
+                    text_dispatch,
                     web_url: web,
-                    system_prompt: self.val(4),
+                    system_prompt,
                     quick_reply: self.checked(5),
                 };
             }
@@ -2136,6 +2298,7 @@ impl Editor {
                     provider: None,
                     web_url: None,
                     quick_reply: false,
+                    text_dispatch: None,
                 });
                 self.general.presets.len()
             }
@@ -2521,7 +2684,13 @@ impl Editor {
             }
             Event::Command(PRESET_PROVIDER, code) if self.mode == Mode::Agents => {
                 self.provider_notification(code);
+                if self.index.is_some() { self.refresh_dispatch_controls(); }
             }
+            Event::Command(PRESET_TEXT_DISPATCH, code) if self.mode == Mode::Agents && self.index.is_some() => {
+                self.dispatch_notification(code);
+            }
+            Event::Command(203, EDIT_CHANGED) | Event::Command(227 | 228, 0)
+                if self.mode == Mode::Agents && self.index.is_some() => self.refresh_dispatch_controls(),
             Event::Command(FETCH_MODELS, 0) if self.mode == Mode::Providers && self.catalog_read.is_none()
                 && unsafe { IsWindowVisible(self.fetch_models) } != 0 =>
             {
@@ -2576,8 +2745,11 @@ impl Editor {
                             let Some(id) = a.provider.as_deref() else {
                                 return Err(format!("请为预设「{}」选择模型连接，或填写 HTTPS 网页地址。", a.name));
                             };
-                            if self.general.provider(id).is_err() {
-                                return Err(format!("预设「{}」的模型连接「{id}」不存在，请重新选择。", a.name));
+                            let provider = self.general.provider(id).map_err(|_| {
+                                format!("预设「{}」的模型连接「{id}」不存在，请重新选择。", a.name)
+                            })?;
+                            if a.text_dispatch.is_some() && provider.endpoint().is_err() {
+                                return Err(format!("预设「{}」的文字使用方式需要有效的 API 连接。", a.name));
                             }
                         }
                     }
@@ -3100,6 +3272,14 @@ impl Panel {
     }
 
     pub(crate) fn park(&mut self, current: &Settings) {
+        let editor = &mut self.editor;
+        if !editor.dispatch_picker.is_null()
+            && (editor.dispatch_drop.take().is_some() || msg(editor.dispatch_picker, CB_GETDROPPEDSTATE, 0, 0) != 0)
+        {
+            // A half-open native popup has not committed a new option.
+            msg(editor.dispatch_picker, CB_SHOWDROPDOWN, 0, 0);
+            msg(editor.dispatch_picker, CB_SETCURSEL, editor.dispatch_index, 0);
+        }
         self.pristine_when_parked = self.editor.pristine_plugin(current);
         self.abandon_catalog();
         show(self.hwnd(), false);
@@ -3195,8 +3375,8 @@ impl Panel {
         }
         if message.message == WM_KEYDOWN
             && matches!(message.wParam as u16, VK_ESCAPE | VK_RETURN)
-            && [e.cat, e.provider_picker, e.model_catalog].into_iter().chain(e.appearance)
-                .any(|h| msg(h, CB_GETDROPPEDSTATE, 0, 0) != 0)
+            && [e.cat, e.provider_picker, e.model_catalog, e.dispatch_picker].into_iter().chain(e.appearance)
+                .filter(|h| !h.is_null()).any(|h| msg(h, CB_GETDROPPEDSTATE, 0, 0) != 0)
         {
             // Let the native drop-down accept or cancel the selection.
             return false;
@@ -4261,7 +4441,7 @@ fn exercise_shortcut_template(parent: HWND, dpi: i32, report: impl FnOnce(std::f
         && blank_refused && moved && duplicate_refused && restored && original_exact && saved
 }
 
-pub fn smoke(parent: HWND, current: &Settings, report: impl FnOnce(std::fmt::Arguments<'_>)) -> bool {
+pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Arguments<'_>)) -> bool {
     let Ok(mut panel) = Panel::open(parent, current, Path::new("."), Path::new(".")) else {
         return false;
     };
@@ -4368,14 +4548,62 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl FnOnce(std::fmt::Arg
                 && GetWindowLongW(ui.text_at(3), GWL_STYLE) & ES_MULTILINE as i32 != 0
         };
     drop(commands);
-    if !exercise_shortcut_template(parent, dpi, report) { return false; }
+    if !exercise_shortcut_template(parent, dpi, &report) { return false; }
 
-    let Ok(mut anywhere) = Panel::open_area(parent, current, Path::new("."), Path::new("."), SettingsArea::Anywhere) else {
+    let mut anywhere_seed = Settings::default();
+    let literal_prompt = "CI 第一行\r\n原换行与尾空格  🦊";
+    anywhere_seed.presets[1].system_prompt = literal_prompt.into();
+    let Ok(mut anywhere) = Panel::open_area(parent, &anywhere_seed, Path::new("."), Path::new("."), SettingsArea::Anywhere) else {
         return false;
     };
     anywhere.set_bounds(0, 0, 490 * dpi / 96, 361 * dpi / 96);
     let ui = &mut anywhere.editor;
     if ui.mode != Mode::Agents || ui.index != Some(0) { return false; }
+    let mode = ui.dispatch_picker;
+    let legacy_dispatch = ui.dispatch_choice() == Some(None)
+        && unsafe { IsWindowVisible(mode) != 0 && IsWindowEnabled(ui.checks[DISPATCH_HOME_FIELD]) == 0 }
+        && get(ui.dispatch_label) == "文字使用方式"
+        && ui.pristine_plugin(&anywhere_seed);
+    msg(mode, CB_SETCURSEL, 1, 0); // Compose
+    msg(ui.h, WM_COMMAND, PRESET_TEXT_DISPATCH as usize | (CBN_SELCHANGE as usize) << 16, mode as isize);
+    let no_commit = anywhere.take_outcome().is_none();
+    let ui = &mut anywhere.editor;
+    let composing_dispatch = ui.dispatch_choice() == Some(Some(TextDispatchMode::Compose))
+        && !ui.checked(DISPATCH_HOME_FIELD) && !ui.checked(DISPATCH_PICK_FIELD)
+        && unsafe { IsWindowEnabled(ui.checks[DISPATCH_HOME_FIELD]) != 0
+            && GetNextDlgTabItem(ui.h, mode, 0) == ui.checks[DISPATCH_HOME_FIELD]
+            && GetNextDlgTabItem(ui.h, ui.checks[DISPATCH_HOME_FIELD], 0) == ui.checks[DISPATCH_PICK_FIELD] }
+        && !ui.pristine_plugin(&anywhere_seed)
+        && ui.general.presets == anywhere_seed.presets;
+    ui.flag(DISPATCH_PICK_FIELD, true);
+    let choose_row = |ui: &mut Editor, row| {
+        msg(ui.list, LB_SETCURSEL, row, 0);
+        ui.event(Event::Command(LIST, ON_SEL)).is_ok() && ui.index == Some(row)
+    };
+    let compose_policy = Some(TextDispatch { mode: TextDispatchMode::Compose, home: false, super_panel: true });
+    let direct_policy = Some(TextDispatch { mode: TextDispatchMode::Direct, home: true, super_panel: false });
+    let separate_dispatch = choose_row(ui, 1)
+        && ui.general.presets[0].text_dispatch == compose_policy && ui.dispatch_choice() == Some(None);
+    msg(mode, CB_SETCURSEL, 2, 0); // Direct
+    let direct_edit = ui.event(Event::Command(PRESET_TEXT_DISPATCH, CBN_SELCHANGE as u16)).is_ok();
+    ui.flag(DISPATCH_HOME_FIELD, true);
+    put(ui.texts[3], "https://example.invalid/");
+    let incompatible_kept = ui.capture().is_err() && ui.dispatch_choice() == Some(Some(TextDispatchMode::Direct))
+        && ui.checked(DISPATCH_HOME_FIELD) && ui.general.presets[1] == anywhere_seed.presets[1];
+    put(ui.texts[3], "");
+    let back_to_compose = choose_row(ui, 0) && ui.dispatch_choice() == Some(Some(TextDispatchMode::Compose))
+        && !ui.checked(DISPATCH_HOME_FIELD) && ui.checked(DISPATCH_PICK_FIELD)
+        && ui.general.presets[1].text_dispatch == direct_policy
+        && ui.general.presets[1].system_prompt == literal_prompt;
+    anywhere.park(&anywhere_seed);
+    let draft_parked = !anywhere.pristine_when_parked();
+    anywhere.set_bounds(0, 0, 490 * dpi / 96, 361 * dpi / 96);
+    let ui = &mut anywhere.editor;
+    let dispatch_retained = ui.dispatch_choice() == Some(Some(TextDispatchMode::Compose))
+        && !ui.checked(DISPATCH_HOME_FIELD) && ui.checked(DISPATCH_PICK_FIELD);
+    let dispatch_ok = legacy_dispatch && no_commit && composing_dispatch && separate_dispatch && direct_edit
+        && incompatible_kept && back_to_compose && draft_parked && dispatch_retained;
+    report(format_args!("preset text settings: legacy={legacy_dispatch} no_commit={no_commit} compose={composing_dispatch} separate={separate_dispatch} direct={direct_edit} incompatible_kept={incompatible_kept} row_return={back_to_compose} parked={draft_parked} retained={dispatch_retained}"));
     put(ui.texts[0], "CI 预设");
     put(ui.text_at(4), "CI 只读测试提示词");
     if !exercise_select_all(ui.texts[0]) || !exercise_select_all(ui.text_at(4))
@@ -4411,10 +4639,16 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl FnOnce(std::fmt::Arg
     let form_ok = ui.accept
         && ui.general.presets[0].name == "CI 预设"
         && ui.general.presets[0].system_prompt == "CI 只读测试提示词"
+        && ui.general.presets[0].text_dispatch == compose_policy
+        && ui.general.presets[1].text_dispatch == direct_policy
+        && ui.general.presets[1].system_prompt == literal_prompt
+        && ui.general.presets[2..] == anywhere_seed.presets[2..]
+        && unsafe { IsWindowVisible(ui.dispatch_picker) == 0 }
         && ui.credentials.lookup(&target) == Some(Some("ci-test-key-not-a-real-secret"))
         && serde_json::to_string(&ui.general)
             .is_ok_and(|json| !json.contains("ci-test-key-not-a-real-secret"));
     let anywhere_saved = matches!(anywhere.take_outcome(), Some(Outcome::Save(_)));
+    report(format_args!("preset text settings save: exact_form={form_ok} staged_save={anywhere_saved}"));
     drop(anywhere);
     let mut legacy = Settings::default();
     legacy.providers.clear();
@@ -4434,7 +4668,8 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl FnOnce(std::fmt::Arg
     msg(offline.editor.save, BM_CLICK, 0, 0);
     let web_only = matches!(offline.take_outcome(), Some(Outcome::Save(draft))
         if draft.settings.providers.is_empty() && draft.settings.presets[0].provider.is_none()
-            && draft.settings.presets[0].web_url.as_deref() == Some("https://example.invalid/"));
+            && draft.settings.presets[0].web_url.as_deref() == Some("https://example.invalid/")
+            && draft.settings.presets[0].text_dispatch.is_none());
     drop(offline);
     panel.set_bounds(0, 0, 490 * dpi / 96, 361 * dpi / 96);
     let ui = &mut panel.editor;
@@ -4538,7 +4773,7 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl FnOnce(std::fmt::Arg
         hwnd: canceled.hwnd(), message: WM_KEYDOWN, wParam: VK_ESCAPE as usize,
         ..unsafe { std::mem::zeroed() }
     };
-    form_ok && anywhere_saved && missing_kept && web_only
+    dispatch_ok && form_ok && anywhere_saved && missing_kept && web_only
         && saved_appearance && saved && wide_navigation && wide_form && local_saved
         && canceled.preprocess(&escape)
         && matches!(canceled.take_outcome(), Some(Outcome::Cancel))

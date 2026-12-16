@@ -3,7 +3,7 @@
 //! grant itself access to a model configuration.
 use super::*;
 use crate::{
-    anywhere_question::{Document, DocumentId, ReplyOwner},
+    anywhere_question::{Document, DocumentId, PreparedSend, PresetTextSource, ReplyOwner},
     anywhere_question_window::{Action as QuestionAction, QuestionWindow, Receipt, SettingsReceipt},
     plugin_frame::FrameEvent,
 };
@@ -14,6 +14,18 @@ pub(super) struct ContextPaste {
     receipt: Receipt,
     sequence: u32,
     deadline: std::time::Instant,
+}
+
+enum PresetHostText {
+    Home { query: Vec<u16>, rows: u64 },
+    Pick { input: HostInput, kinds: Vec<ShellItemKind>, session: u64, generation: u64, origin: Option<PickOrigin> },
+}
+
+struct TextPresetActivation {
+    hit: plugins::Match,
+    row: usize,
+    stamp: ActionStamp,
+    source: PresetHostText,
 }
 
 impl App {
@@ -28,6 +40,14 @@ impl App {
     }
 
     fn require_detached_document_scope(&self, doc: &Document) -> Res<()> {
+        if let Some((source, preset)) = doc.text_preset() {
+            let surface = match source { PresetTextSource::Home => Surface::Launcher, PresetTextSource::SuperPanel => Surface::Selection };
+            let fixed = doc.provider().ok_or("模型连接已经改变。")?;
+            if &self.checked_text_preset_provider(preset, surface)? != fixed {
+                return Err("文字预设的模型连接已改变。请重新选择。".into());
+            }
+            return Ok(());
+        }
         if doc.plugin_local() {
             self.require_anywhere_use_enabled()
         } else {
@@ -40,6 +60,225 @@ impl App {
             self.anywhere_question = Some(QuestionWindow::create(self.h, self.icon)?);
         }
         Ok(())
+    }
+
+    fn direct_text_notice(hit: &plugins::Match, provider: &Provider) -> Res<(String, String)> {
+        let endpoint = provider.endpoint()?;
+        let host = match endpoint.host().ok_or("模型地址无法确认。")? {
+            url::Host::Ipv6(ip) => format!("[{ip}]"),
+            host => host.to_string(),
+        };
+        let port = endpoint.port().map_or_else(String::new, |port| format!(":{port}"));
+        let (model, model_cut) = consent_display(&provider.model, 96);
+        let (alias, alias_cut) = consent_display(&provider.id, 64);
+        if model_cut || alias_cut {
+            return Err("模型名或连接名过长，无法明确显示发送目标。可缩短名称或改用打开草稿。".into());
+        }
+        let (mode, source) = match hit.surface {
+            Surface::Launcher => ("主页文字", "主页输入"),
+            Surface::Selection => ("所选文字", "超级面板选区"),
+        };
+        let destination = format!("{model} @ {host}{port}（{alias}）");
+        let line = format!("直发：预设提示词＋{mode} → {destination}");
+        let confirm = format!("发送预设「{}」的提示词和{source}文字（{} 个字符）？\n\n模型：{model}\n连接：{alias}\n地址：{host}{port}\n\n不会发送剪贴板、文件、图片或旧对话。",
+            consent_identity(&hit.title, 70), hit.input.chars().count());
+        Ok((line, confirm))
+    }
+
+    // A candidate disclosure is local and descriptive. No credential read,
+    // configuration disk refresh, or request is allowed while selecting.
+    pub(super) fn selected_direct_text_line(&self) -> Option<String> {
+        let surface = match self.view { View::Home => Surface::Launcher, View::Pick => Surface::Selection, _ => return None };
+        let (_, Action::Registered(hit)) = self.items.get(self.selected_row() as usize)? else { return None; };
+        let Run::TextPreset(preset) = &hit.run else { return None; };
+        if hit.surface != surface || preset.text_dispatch?.mode != core::TextDispatchMode::Direct { return None; }
+        let provider = self.settings.provider(preset.provider.as_deref()?).ok()?;
+        Self::direct_text_notice(hit, &provider).ok().map(|(line, _)| line)
+    }
+
+    fn direct_text_line_is_visible(&self, line: &str) -> bool {
+        use windows_sys::Win32::{Foundation::SIZE, Graphics::Gdi::{
+            GetDC, GetTextExtentPoint32W, ReleaseDC, SelectObject,
+        }};
+        if get(self.hint) != line { return false; }
+        unsafe {
+            if GetForegroundWindow() != self.h || IsWindowVisible(self.hint) == 0 { return false; }
+            let mut rect = RECT::default();
+            if GetClientRect(self.hint, &mut rect) == 0 { return false; }
+            let font = send(self.hint, WM_GETFONT, 0, 0);
+            let dc = GetDC(self.hint);
+            if dc.is_null() { return false; }
+            let previous = if font == 0 { null_mut() } else { SelectObject(dc, font as _) };
+            let text = wide(line);
+            let mut extent: SIZE = std::mem::zeroed();
+            let measured = !previous.is_null()
+                && GetTextExtentPoint32W(dc, text.as_ptr(), (text.len() - 1) as i32, &mut extent) != 0;
+            if !previous.is_null() { SelectObject(dc, previous); }
+            ReleaseDC(self.hint, dc);
+            // Leave room for the static's edge/paint insets. If in doubt,
+            // require the native full, readable notice before a network job.
+            measured && extent.cx + 8 <= rect.right - rect.left && extent.cy + 2 <= rect.bottom - rect.top
+        }
+    }
+
+    pub(super) fn text_preset_plain_modifiers() -> bool {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LWIN, VK_RWIN};
+        unsafe { [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN].into_iter()
+            .all(|key| GetKeyState(i32::from(key)) >= 0) }
+    }
+
+    fn checked_text_preset_provider(&self, preset: &core::Preset, surface: Surface) -> Res<Provider> {
+        self.require_anywhere_use_enabled()?;
+        self.require_plugin_visible(plugins::ANYWHERE, surface)?;
+        let policy = preset.text_dispatch.ok_or("文字预设规则已改变。")?;
+        let applies = match surface { Surface::Launcher => policy.home, Surface::Selection => policy.super_panel };
+        if !applies || preset.web_url.is_some() {
+            return Err("这个预设不接受来自当前入口的文字。".into());
+        }
+        let disk = ConfigRevision::read(&self.config)?.settings()?;
+        if !self.settings.presets.contains(preset) || !disk.presets.contains(preset) {
+            return Err("文字预设已改变。请重新选择。".into());
+        }
+        let id = preset.provider.as_deref().ok_or("请为预设选择模型连接。")?;
+        let provider = self.settings.provider(id)?;
+        if disk.provider(id).as_ref() != Ok(&provider) { return Err("文字预设的模型连接已改变。".into()); }
+        provider.endpoint()?;
+        Ok(provider)
+    }
+
+    fn text_preset_activation_is_current(&self, claim: &TextPresetActivation) -> bool {
+        if self.quit || self.action_stamp() != claim.stamp || has_pending_session_event_since(0)
+            || self.selection_read.is_some() || self.selected_row() != claim.row as isize
+            || !matches!(self.items.get(claim.row), Some((_, Action::Registered(current)))
+                if current.as_ref() == &claim.hit)
+        {
+            return false;
+        }
+        match &claim.source {
+            PresetHostText::Home { query, rows } => {
+                if self.view != View::Home || self.items_view != Some(View::Home)
+                    || self.launcher_object.kind() != InputKind::None || self.paste_busy
+                    || self.paste_target.is_some() || self.ime_blocks_focus(self.search)
+                    || HOME_RESULT_ROWS.with(Cell::get) != *rows || get_units(self.search).as_slice() != query.as_slice()
+                {
+                    return false;
+                }
+                let Ok(exact) = String::from_utf16(query) else { return false; };
+                let (body, command_only) = plugins::launcher_text_query(&exact);
+                let Ok(input) = HostInput::text(body) else { return false; };
+                self.registry.query_launcher_input(&input, command_only, &exact).contains(&claim.hit)
+            }
+            PresetHostText::Pick { input, kinds, session, generation, origin } => {
+                self.view == View::Pick && self.items_pick_session == Some(*session)
+                    && self.pick_session == *session && self.pick_generation == *generation
+                    && self.pick_origin == *origin && !has_pending_pick_change(&self.hotkeys)
+                    && self.pick_input().as_ref() == Ok(input) && &self.selection_item_kinds == kinds
+                    && self.registry.query_pick(input, kinds).contains(&claim.hit)
+            }
+        }
+    }
+
+    /// Only the verified native result receipt or Pick gesture calls here.
+    /// Generic launcher DO, preview/hover and bare Search Enter cannot invoke it.
+    pub(super) fn activate_text_preset(&mut self, surface: Surface, stamped_pick_click: bool,
+                                        already_selected: bool) -> Res<bool> {
+        let Ok(row) = usize::try_from(self.selected_row()) else { return Ok(false); };
+        let Some((_, Action::Registered(hit))) = self.items.get(row) else { return Ok(false); };
+        let Run::TextPreset(preset) = &hit.run else { return Ok(false); };
+        let preset = preset.clone();
+        let policy = preset.text_dispatch.ok_or("文字预设已改变。")?;
+        let hit = hit.as_ref().clone();
+        let changed = || "文字或选中动作已改变。请重新选择。".to_owned();
+        if hit.plugin != plugins::ANYWHERE || hit.surface != surface || hit.input_kind != InputKind::Text
+            || hit.input.trim().is_empty()
+            || (!stamped_pick_click && unsafe { GetFocus() != self.active_results() })
+            || !Self::text_preset_plain_modifiers()
+            || !self.action_source_is_current(surface)
+        {
+            return Err(changed());
+        }
+        if surface == Surface::Selection && !self.focus_for_pick_action() { return Ok(true); }
+        if unsafe { GetForegroundWindow() != self.h } { return Err(changed()); }
+        if self.user_job_active() || self.anywhere_paste.is_some() {
+            return Err("已有操作执行中，可等待或取消。".into());
+        }
+        if self.anywhere_question.as_ref().is_some_and(|window| window.document().is_some()) {
+            return Err("已有 AI Anywhere 提问。请先完成或关闭；它的内容未被替换。".into());
+        }
+        let source = match surface {
+            Surface::Launcher => PresetHostText::Home { query: get_units(self.search), rows: HOME_RESULT_ROWS.with(Cell::get) },
+            Surface::Selection => PresetHostText::Pick { input: self.pick_input()?, kinds: self.selection_item_kinds.clone(),
+                session: self.pick_session, generation: self.pick_generation, origin: self.pick_origin },
+        };
+        let from = match surface { Surface::Launcher => PresetTextSource::Home, Surface::Selection => PresetTextSource::SuperPanel };
+        let claim = TextPresetActivation { hit, row, stamp: self.action_stamp(), source };
+        if !self.text_preset_activation_is_current(&claim) { return Err(changed()); }
+        let provider = self.checked_text_preset_provider(&preset, surface)?;
+        if policy.mode == core::TextDispatchMode::Direct {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{MB_DEFBUTTON2, MB_ICONQUESTION, MB_OKCANCEL};
+            let (line, confirmation) = Self::direct_text_notice(&claim.hit, &provider)?;
+            if !already_selected || !self.direct_text_line_is_visible(&line) {
+                let agreed = unsafe { MessageBoxW(self.h, wide(&confirmation).as_ptr(),
+                    wide("发送此文字预设？").as_ptr(), MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) } == IDOK;
+                if !agreed { return Ok(true); }
+            }
+            if !self.text_preset_activation_is_current(&claim) || !Self::text_preset_plain_modifiers()
+                || unsafe { GetForegroundWindow() != self.h }
+                || self.checked_text_preset_provider(&preset, surface).as_ref() != Ok(&provider)
+            { return Err(changed()); }
+        }
+        if from == PresetTextSource::Home && lines(&claim.hit.input).encode_utf16().count() > core::MAX_TEXT {
+            return Err("主页输入超过编辑器上限，未打开或发送。".into());
+        }
+        let id = DocumentId::allocate(&mut self.next_anywhere_document)?;
+        let doc = Document::from_text_preset(id, claim.hit.input.clone(), from, preset.clone(), provider.clone())?;
+        let staged_send = if policy.mode == core::TextDispatchMode::Direct {
+            Some(doc.prepare_preset_direct()?)
+        } else { None };
+        self.ensure_anywhere_frame()?;
+        if !self.text_preset_activation_is_current(&claim)
+            || unsafe { GetForegroundWindow() != self.h } { return Err(changed()); }
+        let target = self.anywhere_question.as_ref().unwrap();
+        target.reveal();
+        if !target.foreground() || !self.text_preset_activation_is_current(&claim) {
+            target.abandon_unopened();
+            return Err("未能保持当前动作和 AI Anywhere 前台。没有发送。".into());
+        }
+        let still_allowed = self.checked_text_preset_provider(&preset, surface).as_ref() == Ok(&provider);
+        if !still_allowed || !self.text_preset_activation_is_current(&claim) {
+            self.anywhere_question.as_ref().unwrap().abandon_unopened();
+            return Err(changed());
+        }
+        {
+            let target = self.anywhere_question.as_mut().unwrap();
+            target.park_settings(&self.settings);
+            target.show_document(doc)?;
+        }
+        let same_view = self.anywhere_question.as_ref().is_some_and(|window| window.foreground()
+            && unsafe { GetFocus() == window.editor() }
+            && window.document().is_some_and(|doc| doc.stamp().document_id() == id));
+        if !same_view || !self.text_preset_activation_is_current(&claim) {
+            self.retire_detached_question();
+            return Err(changed());
+        }
+        if let Some(prepared) = staged_send {
+            let current_provider = self.checked_text_preset_provider(&preset, surface).as_ref() == Ok(&provider);
+            if !current_provider || !self.text_preset_activation_is_current(&claim)
+                || !self.anywhere_question.as_ref().is_some_and(|window| window.foreground()
+                    && unsafe { GetFocus() == window.editor() }
+                    && window.document().is_some_and(|doc| doc.stamp() == prepared.owner))
+            {
+                self.retire_detached_question();
+                return Err(changed());
+            }
+            let credit = self.registered_launcher_use(&claim.hit);
+            if let Err(error) = self.start_detached_request(prepared, credit) {
+                self.retire_detached_question();
+                return Err(error);
+            }
+        }
+        self.hide_after_open();
+        Ok(true)
     }
 
     pub(super) fn open_detached_anywhere_settings_from_management(&mut self) -> Res<()> {
@@ -265,8 +504,9 @@ impl App {
                 let sequence = receipt.clipboard_sequence.ok_or("剪贴板已改变，没有复制。")?;
                 if self.paste_busy || self.object_copy_busy { return Err("其他剪贴板操作仍在进行。".into()); }
                 native::copy_if_unchanged(window.hwnd(), content, sequence,
-                    || window.current(receipt) && !self.quit && !self.paste_busy && !self.object_copy_busy
-                        && !has_pending_session_event_since(0))?;
+                    || (doc.text_preset().is_none() || self.require_detached_document_scope(doc).is_ok())
+                        && window.current(receipt) && !self.quit && !self.paste_busy && !self.object_copy_busy
+                        && doc.exportable_answer() == Some(content) && !has_pending_session_event_since(0))?;
                 window.status("已复制回答。");
                 Ok(())
             }
@@ -290,6 +530,13 @@ impl App {
         if !window.current(receipt) || window.raw_question()? != raw
             || has_pending_session_event_since(0) || self.quit { return Err("窗口或问题已改变，未发送。".into()); }
         self.require_detached_document_scope(doc)?;
+        if !window.current(receipt) || has_pending_session_event_since(0) {
+            return Err("窗口或问题已改变，未发送。".into());
+        }
+        self.start_detached_request(prepared, None)
+    }
+
+    fn start_detached_request(&mut self, prepared: PreparedSend, launcher_use: Option<RegisteredId>) -> Res<()> {
         let request = self.next.checked_add(1).ok_or("本次启动已用尽请求编号。")?;
         let owner = ReplyOwner { document: prepared.owner.document_id(), request };
         let (id, stop) = self.begin_targeted(Job::Assistant, String::new(), None, Some(owner))?;
@@ -298,6 +545,7 @@ impl App {
             self.busy.take();
             return Err("提问已改变，未发送。".into());
         }
+        if let Some(active) = &mut self.busy { active.launcher_use = launcher_use; }
         window.changed();
         window.render_new_output();
         window.status(&format!("连接 {}……", consent_identity(&prepared.provider.id, 24)));
@@ -313,15 +561,16 @@ impl App {
         }
     }
 
-    pub(super) fn finish_detached_question(&mut self, owner: ReplyOwner, result: Res<String>) {
-        let Some(w) = self.anywhere_question.as_mut().filter(|w| w.alive_document()) else { return; };
-        let Some(doc) = w.document_mut() else { return; };
-        if doc.finish(owner, result) {
-            let notice = doc.notice().unwrap_or("").to_owned();
-            w.changed();
-            w.render_output();
-            w.status(&notice);
-        }
+    pub(super) fn finish_detached_question(&mut self, owner: ReplyOwner, result: Res<String>) -> bool {
+        let Some(w) = self.anywhere_question.as_mut().filter(|w| w.alive_document()) else { return false; };
+        let Some(doc) = w.document_mut() else { return false; };
+        if !doc.finish(owner, result) { return false; }
+        let notice = doc.notice().unwrap_or("").to_owned();
+        let success = !doc.terminal_is_partial() && doc.exportable_answer().is_some();
+        w.changed();
+        w.render_output();
+        w.status(&notice);
+        success
     }
 
     fn start_detached_question_paste(&mut self, receipt: Receipt, new_document: bool) -> Res<()> {
@@ -867,5 +1116,188 @@ impl App {
         self.switch(View::Home);
         self.reveal();
         verdict
+    }
+}
+
+impl App {
+    pub(super) fn exercise_text_preset_dispatch(&mut self) -> bool {
+        if !self.test || self.user_job_active() { return false; }
+        struct Profile(PathBuf);
+        impl Drop for Profile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(self.0.join("config.json"));
+                let _ = std::fs::remove_dir(&self.0);
+            }
+        }
+        const DIRECT_SYSTEM: &str = "仅用于主页预设的合成文字提示。";
+        const COMPOSE_SYSTEM: &str = "仅用于选区预设的合成文字提示。";
+        const HOME_QUERY: &str = ">qd-direct 执行 🦊  ";
+        const DIRECT_BODY: &str = "执行 🦊  ";
+        const PANEL_BODY: &str = "  已选文字 🪶\t\r\n尾行  ";
+        const EXTRA: &str = "请核对措辞。";
+        const COMPOSE_BODY: &str = concat!("问题：\n", "请核对措辞。",
+            "\n\n以下是用户附带的选区，仅供回答问题时参考：\n", "  已选文字 🪶\t\r\n尾行  ");
+        let original_settings = self.settings.clone();
+        let original_registry = std::mem::take(&mut self.registry);
+        let original_config = self.config.clone();
+        let original_revision = self.config_revision.take();
+        let original_window = self.anywhere_question.take();
+        let original_conv = std::mem::take(&mut self.conv);
+        let original_recent = self.recent.list().count();
+        let start = self.next;
+        let hosted = std::env::var_os("QINGDOCK_CI_CAPTURE").is_some()
+            && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+            && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted");
+        let key = |app: &mut App, control, key| -> bool {
+            unsafe { SetFocus(control); }
+            if unsafe { GetFocus() != control } { return false; }
+            app.dispatch_native_message(&MSG { hwnd: control, message: WM_KEYDOWN,
+                wParam: usize::from(key), ..unsafe { std::mem::zeroed() } });
+            true
+        };
+        let wake = MSG { hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } };
+        let result = (|| -> Option<bool> {
+            let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+            let profile = std::env::temp_dir().join(format!("qd-text-preset-{}-{nonce}", std::process::id()));
+            std::fs::create_dir(&profile).ok()?;
+            let profile = Profile(profile);
+            let (provider, probe) = if hosted {
+                let (provider, probe) = smoke::text_preset_loopback([DIRECT_BODY, COMPOSE_BODY],
+                    [DIRECT_SYSTEM, COMPOSE_SYSTEM]).ok()?;
+                (provider, Some(probe))
+            } else {
+                (Provider { id: "text-preset-fixture".into(), url: "http://127.0.0.1:1/v1/chat/completions".into(),
+                    model: "owned-fixture".into(), token_env: None }, None)
+            };
+            let preset = |keyword: &str, prompt: &str, mode, home, super_panel| core::Preset {
+                name: keyword.into(), keyword: keyword.into(), system_prompt: prompt.into(), history_id: None,
+                provider: Some(provider.id.clone()), web_url: None, quick_reply: true,
+                text_dispatch: Some(core::TextDispatch { mode, home, super_panel }),
+            };
+            self.config = profile.0.join("config.json");
+            self.settings.providers = vec![provider.clone()];
+            self.settings.presets = vec![
+                preset("qd-direct", DIRECT_SYSTEM, core::TextDispatchMode::Direct, true, true),
+                preset("qd-compose", COMPOSE_SYSTEM, core::TextDispatchMode::Compose, false, true),
+            ];
+            self.settings.auto_translate = false;
+            std::fs::write(&self.config, serde_json::to_vec(&self.settings).ok()?).ok()?;
+            self.config_revision = ConfigRevision::read(&self.config).ok();
+            self.registry = Registry::load(&self.settings, &profile.0, &profile.0);
+            self.conv.draft = "应保留的旧草稿".into();
+            self.switch(View::Home);
+            self.reveal();
+            set(self.search, HOME_QUERY);
+            self.dispatch_native_message(&wake);
+            let row = self.items.iter().position(|(_, action)| matches!(action, Action::Registered(hit)
+                if matches!(&hit.run, Run::TextPreset(preset) if preset.keyword == "qd-direct")))?;
+            self.select_row(row);
+            let exact_match = matches!(&self.items[row].1, Action::Registered(hit) if hit.input == DIRECT_BODY);
+
+            let search_only = key(self, self.search, VK_RETURN) && self.next == start && self.anywhere_question.is_none();
+            unsafe { SetFocus(self.results.hwnd()); }
+            self.event(home_result_invoke(row)).ok()?;
+            let generic_refused = self.next == start && self.anywhere_question.is_none()
+                && probe.as_ref().is_none_or(smoke::LoopbackProbe::awaiting_first_request);
+            let home_notice = self.selected_direct_text_line().is_some_and(|line|
+                line.contains("预设提示词＋主页文字") && line.contains("127.0.0.1")
+                    && self.direct_text_line_is_visible(&line));
+            let result_list = self.results.hwnd();
+            let keydown = key(self, result_list, VK_RETURN) && self.direct_preset_enter.is_some()
+                && self.next == start && self.anywhere_question.is_none();
+            self.dispatch_native_message(&MSG { hwnd: result_list, message: WM_KEYDOWN,
+                wParam: usize::from(VK_RETURN), lParam: 1 << 30, ..wake });
+            let repeat_refused = self.direct_preset_enter.is_some() && self.next == start;
+            unsafe { SetFocus(self.search); }
+            self.dispatch_native_message(&MSG { hwnd: self.search, message: WM_KEYUP,
+                wParam: usize::from(VK_RETURN), ..wake });
+            let moved_focus_refused = self.direct_preset_enter.is_none() && self.next == start
+                && self.anywhere_question.is_none();
+            unsafe { SetFocus(result_list); }
+            let bounds = self.results.visible_bounds(row)?;
+            let y = bounds.top + (bounds.bottom - bounds.top) / 2;
+            let pointer = |x: i32, y: i32, event| MSG {
+                hwnd: result_list, message: event,
+                lParam: (x as u16 as usize | ((y as u16 as usize) << 16)) as isize,
+                ..unsafe { std::mem::zeroed() }
+            };
+            let down = [bounds.left + 8, bounds.left + (bounds.right - bounds.left) / 2]
+                .into_iter().map(|x| pointer(x, y, WM_LBUTTONDBLCLK))
+                .find(|msg| self.home_text_preset_at_pointer(msg).is_some())?;
+            self.dispatch_native_message(&down);
+            let down_refused = self.home_text_preset_press.is_some()
+                && self.next == start && self.anywhere_question.is_none();
+            self.dispatch_native_message(&pointer(-1, -1, WM_LBUTTONUP));
+            let wrong_release = self.home_text_preset_press.is_none() && self.next == start
+                && self.anywhere_question.is_none();
+
+            let mut direct = None;
+            let mut direct_frame = None;
+            if hosted && exact_match && generic_refused && search_only && home_notice && down_refused && wrong_release
+                && keydown && repeat_refused && moved_focus_refused
+            {
+                self.dispatch_native_message(&down);
+                self.dispatch_native_message(&MSG { message: WM_LBUTTONUP, ..down });
+                let invoked = self.next == start + 1;
+                let result = invoked && self.pump_paste_test(3500, |app| app.busy.is_none())
+                    && self.next == start + 1 && self.anywhere_question.as_ref().is_some_and(|w| w.foreground()
+                        && w.document().is_some_and(|doc| doc.exportable_answer() == Some(smoke::FIRST)));
+                direct = Some(result);
+                if let Some(window) = &self.anywhere_question {
+                    direct_frame = Some(window.hwnd());
+                    let editor = window.editor();
+                    key(self, editor, VK_ESCAPE);
+                }
+            }
+            self.reveal_launcher();
+            let next = self.next;
+            self.capture_done(Ok(PANEL_BODY.into()));
+            self.dispatch_native_message(&wake);
+            let panel_direct = self.items.iter().position(|(_, action)| matches!(action, Action::Registered(hit)
+                if matches!(&hit.run, Run::TextPreset(preset) if preset.keyword == "qd-direct")))?;
+            self.select_row(panel_direct);
+            let panel_notice = self.selected_direct_text_line().is_some_and(|line|
+                line.contains("预设提示词＋所选文字") && line.contains("127.0.0.1")
+                    && get(self.hint) == line && unsafe { IsWindowVisible(self.hint) != 0 });
+            let row = self.items.iter().position(|(_, action)| matches!(action, Action::Registered(hit)
+                if matches!(&hit.run, Run::TextPreset(preset) if preset.keyword == "qd-compose")))?;
+            self.select_row(row);
+            let invoked = key(self, self.active_results(), VK_RETURN);
+            let (frame, edit, button) = self.anywhere_question.as_ref().map(|w|
+                (w.hwnd(), w.editor(), w.action_control(QuestionAction::Send)))?;
+            let draft = invoked && self.next == next && self.busy.is_none() && self.anywhere_question.as_ref().is_some_and(|w|
+                w.foreground() && direct_frame.is_none_or(|previous| previous == frame)
+                    && w.document().is_some_and(|doc| doc.text_preset().is_some_and(|(from, _)| from == PresetTextSource::SuperPanel)
+                        && doc.context() == PANEL_BODY && doc.pending().is_none() && doc.answer().is_empty()));
+            let mut sent = None;
+            if let Some(probe) = probe {
+                let received = draft && direct == Some(true) && {
+                    set(edit, EXTRA);
+                    key(self, button, VK_RETURN) && self.pump_paste_test(3500, |app| app.busy.is_none())
+                        && self.next == start + 2 && self.anywhere_question.as_ref().is_some_and(|w|
+                            w.document().is_some_and(|doc| doc.exportable_answer() == Some(smoke::SECOND)))
+                };
+                let server = probe.finish(received);
+                sent = Some(received && server.state == "served");
+                Self::record_smoke(format_args!("text preset wire: received={received} server={}/{}", server.stage, server.state));
+            }
+            let isolated = self.conv.draft == "应保留的旧草稿" && self.conv.last.is_empty() && self.recent.list().count() == original_recent;
+            Self::record_smoke(format_args!(
+                "text preset dispatch: exact_match={exact_match} search_only={search_only} generic_refused={generic_refused} home_notice={home_notice} panel_notice={panel_notice} keydown={keydown} repeat_refused={repeat_refused} moved_focus_refused={moved_focus_refused} down_refused={down_refused} wrong_release={wrong_release} direct={direct:?} compose_no_send={draft} composed_send={sent:?} separate_from_chat={isolated}"
+            ));
+            Some(exact_match && search_only && generic_refused && home_notice && panel_notice && keydown && repeat_refused
+                && moved_focus_refused && down_refused && wrong_release && draft && isolated
+                && (!hosted || (direct == Some(true) && sent == Some(true))))
+        })() == Some(true);
+        self.retire_detached_question();
+        self.anywhere_question = original_window;
+        self.settings = original_settings;
+        self.registry = original_registry;
+        self.config = original_config;
+        self.config_revision = original_revision;
+        self.conv = original_conv;
+        self.switch(View::Home);
+        self.reveal();
+        result
     }
 }

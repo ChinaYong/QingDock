@@ -164,6 +164,7 @@ mod tests {
             provider: Some("local".into()),
             web_url: None,
             quick_reply: false,
+            text_dispatch: None,
             system_prompt: "规则".into(),
         }
     }

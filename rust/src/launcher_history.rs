@@ -36,7 +36,7 @@ pub(crate) fn registered_key(hit: &Match) -> Option<(&str, &str)> {
         Run::System => Some(("", SYSTEM_RESOURCE)),
         Run::External { action, .. } => Some((&hit.plugin, action)),
         Run::Shortcut(shortcut) => shortcut.history_id.as_deref().map(|id| (crate::plugins::SHORTCUTS, id)),
-        Run::Preset(preset) if preset.web_url.is_none() =>
+        Run::Preset(preset) | Run::TextPreset(preset) if preset.web_url.is_none() =>
             preset.history_id.as_deref().map(|id| (PRESET_HISTORY, id)),
         _ => None,
     }

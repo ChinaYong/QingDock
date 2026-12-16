@@ -121,6 +121,18 @@ pub(crate) fn decode_catalog(body: &[u8], bearer: Option<&str>) -> Res<ModelCata
     Ok(ModelCatalog { models, clipped })
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) enum TextDispatchMode { Direct, Compose }
+
+/// An opted-in Anywhere action is descriptor-only until a native result is chosen.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub(crate) struct TextDispatch {
+    pub(crate) mode: TextDispatchMode,
+    pub(crate) home: bool,
+    pub(crate) super_panel: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct Preset {
@@ -136,6 +148,8 @@ pub struct Preset {
     pub web_url: Option<String>,
     #[serde(default)]
     pub quick_reply: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) text_dispatch: Option<TextDispatch>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
@@ -414,6 +428,7 @@ impl Default for Settings {
                     provider: None,
                     web_url: Some("https://chatgpt.com/".into()),
                     quick_reply: false,
+                    text_dispatch: None,
                 },
                 Preset {
                     history_id: None,
@@ -423,6 +438,7 @@ impl Default for Settings {
                     provider: None,
                     web_url: Some("https://gemini.google.com/".into()),
                     quick_reply: false,
+                    text_dispatch: None,
                 },
             ],
             shortcuts: vec![Shortcut {
@@ -448,6 +464,7 @@ fn preset(n: &str, k: &str, p: &str) -> Preset {
         provider: Some("local".into()),
         web_url: None,
         quick_reply: matches!(k, "tr" | "rw"),
+        text_dispatch: None,
     }
 }
 impl Settings {
@@ -582,6 +599,7 @@ impl Settings {
             provider: Some(self.translation_provider.clone()),
             web_url: None,
             quick_reply: false,
+            text_dispatch: None,
         }
     }
 }

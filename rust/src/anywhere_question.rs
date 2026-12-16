@@ -1,7 +1,7 @@
 //! Temporary AI Anywhere document. Its receipts do not identify an HWND,
 //! a Recent conversation, or the launcher's mutable selection.
 use crate::{
-    core::{self, Provider, QuestionContext, Res, Turn},
+    core::{self, Preset, Provider, QuestionContext, Res, TextDispatchMode, Turn},
     host_input::MAX_TEXT_BYTES,
 };
 
@@ -46,6 +46,9 @@ enum ReplyPhase {
     Complete,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PresetTextSource { Home, SuperPanel }
+
 pub(crate) struct Document {
     id: DocumentId,
     revision: u64,
@@ -53,6 +56,7 @@ pub(crate) struct Document {
     source: QuestionContext,
     plugin_local: bool,
     provider: Option<Provider>,
+    text_preset: Option<(PresetTextSource, Preset)>,
     preview: bool,
     phase: ReplyPhase,
     sent: bool,
@@ -65,7 +69,7 @@ impl Document {
         validate_background(&text)?;
         if let Some(p) = &provider { p.endpoint()?; }
         Ok(Self {
-            id, revision: 0, background: text, source, plugin_local: false, provider, preview: false,
+            id, revision: 0, background: text, source, plugin_local: false, provider, text_preset: None, preview: false,
             phase: ReplyPhase::Draft, sent: false, answer: String::new(), notice: None,
         })
     }
@@ -73,6 +77,29 @@ impl Document {
         let mut doc = Self::new(id, text, QuestionContext::Clipboard, provider)?;
         doc.plugin_local = true;
         Ok(doc)
+    }
+
+    pub(crate) fn from_text_preset(id: DocumentId, body: String, from: PresetTextSource, preset: Preset,
+                                   provider: Provider) -> Res<Self> {
+        let policy = preset.text_dispatch.ok_or("没有可用的文字预设规则。")?;
+        let applies = match from { PresetTextSource::Home => policy.home, PresetTextSource::SuperPanel => policy.super_panel };
+        if !applies || preset.web_url.is_some() || preset.provider.as_ref()
+            .is_none_or(|id| !id.eq_ignore_ascii_case(&provider.id))
+        {
+            return Err("预设或连接不接受此输入。".into());
+        }
+        let source = match from { PresetTextSource::Home => QuestionContext::Clipboard, PresetTextSource::SuperPanel => QuestionContext::Selection };
+        let mut doc = Self::new(id, body, source, Some(provider))?;
+        doc.text_preset = Some((from, preset));
+        Ok(doc)
+    }
+
+    pub(crate) fn text_preset(&self) -> Option<(PresetTextSource, &Preset)> {
+        self.text_preset.as_ref().map(|(from, preset)| (*from, preset))
+    }
+
+    pub(crate) fn initial_question(&self) -> &str {
+        if self.text_preset().is_some_and(|(from, _)| from == PresetTextSource::Home) { &self.background } else { "" }
     }
 
     pub(crate) fn plugin_local(&self) -> bool { self.plugin_local }
@@ -84,7 +111,7 @@ impl Document {
     pub(crate) fn notice(&self) -> Option<&str> { self.notice.as_deref() }
     pub(crate) fn preview_open(&self) -> bool { self.preview }
     pub(crate) fn terminal_is_partial(&self) -> bool { self.phase == ReplyPhase::Partial }
-    pub(crate) fn can_replace(&self) -> bool { !self.sent && self.phase == ReplyPhase::Draft }
+    pub(crate) fn can_replace(&self) -> bool { self.text_preset.is_none() && !self.sent && self.phase == ReplyPhase::Draft }
     pub(crate) fn can_copy_context(&self) -> bool { self.can_replace() && !self.preview }
     pub(crate) fn can_send(&self) -> bool {
         self.provider.is_some() && matches!(self.phase, ReplyPhase::Draft | ReplyPhase::Partial)
@@ -119,7 +146,7 @@ impl Document {
         Ok(true)
     }
     pub(crate) fn change_model(&mut self, expected: DraftStamp, next: Provider, disk: Option<&Provider>) -> Res<bool> {
-        if expected != self.stamp() || !self.can_send() { return Ok(false); }
+        if expected != self.stamp() || !self.can_send() || self.text_preset.is_some() { return Ok(false); }
         if self.provider.as_ref() == Some(&next) { return Ok(false); }
         if disk != Some(&next) { return Err("模型连接已改变，未切换。".into()); }
         next.endpoint()?;
@@ -146,8 +173,52 @@ impl Document {
             return Err("模型连接已改变，未发送。请重新选择模型或重开提问。".into());
         }
         configured.endpoint()?;
+        if let Some((from, preset)) = self.text_preset() {
+            let input = match from {
+                PresetTextSource::Home => {
+                    // A native CRLF round trip must not silently rewrite the original prompt.
+                    if raw_question == self.background.replace("\r\n", "\n").replace('\n', "\r\n") {
+                        self.background.clone()
+                    } else {
+                        raw_question.to_owned()
+                    }
+                }
+                PresetTextSource::SuperPanel if raw_question.trim().is_empty() && !preset.system_prompt.trim().is_empty() =>
+                    self.background.clone(),
+                PresetTextSource::SuperPanel =>
+                    core::selection_question_payload(raw_question, &self.background, QuestionContext::Selection)?,
+            };
+            let turns = Self::preset_turns(preset, &input)?;
+            return Ok(PreparedSend { owner: expected, provider: configured.clone(), turns });
+        }
         let input = core::selection_question_payload(raw_question, &self.background, self.source)?;
         Ok(PreparedSend { owner: expected, provider: configured.clone(), turns: vec![Turn::new("user", &input)] })
+    }
+
+    // This plan is callable only after a separate, current Host activation.
+    // It cannot manufacture a native selection/foreground authorization.
+    pub(crate) fn prepare_preset_direct(&self) -> Res<PreparedSend> {
+        let (_, preset) = self.text_preset().ok_or("预设已失效。")?;
+        if self.phase != ReplyPhase::Draft || self.sent || self.preview
+            || !preset.text_dispatch.is_some_and(|policy| policy.mode == TextDispatchMode::Direct)
+        {
+            return Err("此操作需要在草稿中显式发送。".into());
+        }
+        let provider = self.provider.as_ref().ok_or("请先配置模型连接。")?.clone();
+        let turns = Self::preset_turns(preset, &self.background)?;
+        Ok(PreparedSend { owner: self.stamp(), provider, turns })
+    }
+
+    fn preset_turns(preset: &Preset, input: &str) -> Res<Vec<Turn>> {
+        if input.trim().is_empty() || input.contains('\0') || preset.system_prompt.contains('\0')
+            || input.len().saturating_add(preset.system_prompt.len()) > MAX_TEXT_BYTES
+        {
+            return Err("文字或预设提示词不可用，或合计超过 64 KiB。未发送。".into());
+        }
+        let mut turns = Vec::with_capacity(2);
+        if !preset.system_prompt.is_empty() { turns.push(Turn::new("system", &preset.system_prompt)); }
+        turns.push(Turn::new("user", input));
+        Ok(turns)
     }
     pub(crate) fn begin(&mut self, expected: DraftStamp, request: u64) -> Option<ReplyOwner> {
         if expected != self.stamp() || !self.can_send() { return None; }
@@ -242,6 +313,32 @@ mod tests {
         assert!(doc.replace(doc.stamp(), "\t更新\n  ".into()).unwrap());
         assert!(doc.for_clipboard(initial, QUESTION).is_err());
         assert!(doc.for_clipboard(doc.stamp(), QUESTION).unwrap().ends_with("\t更新\n  "));
+    }
+
+    #[test]
+    fn opted_in_requests_are_one_shot_exact_and_compose_is_not_direct() {
+        let provider = connection();
+        let mut next = 0;
+        let profile = |mode| Preset { history_id: None, name: "文字预设".into(), keyword: "fixture-preset".into(),
+            system_prompt: "合成预设提示".into(), provider: Some(provider.id.clone()), web_url: None, quick_reply: true,
+            text_dispatch: Some(core::TextDispatch { mode, home: true, super_panel: true }) };
+        let direct = Document::from_text_preset(DocumentId::allocate(&mut next).unwrap(),
+            BACKGROUND.into(), PresetTextSource::SuperPanel, profile(TextDispatchMode::Direct), provider.clone()).unwrap();
+        let ready = direct.prepare_preset_direct().unwrap();
+        assert_eq!(ready.turns.iter().map(|part| (part.role, part.content.as_str())).collect::<Vec<_>>(),
+            [("system", "合成预设提示"), ("user", BACKGROUND)]);
+        assert!(!direct.can_replace() && !direct.can_copy_context());
+        let compose = Document::from_text_preset(DocumentId::allocate(&mut next).unwrap(),
+            BACKGROUND.into(), PresetTextSource::Home, profile(TextDispatchMode::Compose), provider.clone()).unwrap();
+        assert_eq!(compose.initial_question(), BACKGROUND);
+        assert!(compose.prepare_preset_direct().is_err());
+        let windows = BACKGROUND.replace("\r\n", "\n").replace('\n', "\r\n");
+        let edited = compose.prepare_send(compose.stamp(), &windows, Some(&provider), Some(&provider)).unwrap();
+        assert_eq!(edited.turns.len(), 2);
+        assert_eq!(edited.turns.last().unwrap().content, BACKGROUND);
+        let mut changed = provider.clone();
+        changed.model = "not-authorized".into();
+        assert!(compose.prepare_send(compose.stamp(), QUESTION, Some(&provider), Some(&changed)).is_err());
     }
 
     #[test]
