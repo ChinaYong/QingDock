@@ -7,7 +7,10 @@
 //! and new compressed output at 4 MiB (at most 5,592,408 base64 bytes).
 //! It normalizes to 8 bits per channel and does not preserve source ICC/DPI;
 //! it does not claim an exact color-managed preview or cancellable WIC calls.
-use crate::host_input::{ImageFormat, ImageMetadata};
+use crate::{
+    host_input::{ImageFormat, ImageMetadata},
+    image_thumbnail::{fitted_size_in, sample_at, Thumbnail},
+};
 use std::ptr::null;
 use windows::{
     Win32::{
@@ -99,6 +102,34 @@ pub(crate) fn normalize_png(encoded: Vec<u8>) -> Result<NormalizedPng, MediaErro
     let bytes = encode(&factory, &raster)?;
     if !bytes.starts_with(PNG_SIGNATURE) || !png_envelope_is_single(&bytes) { return Err(MediaError::Encode); }
     Ok(NormalizedPng { metadata: raster.metadata, bytes })
+}
+
+/// Decode only the immutable normalized image already owned by the draft.
+/// Call on the preview worker, never during paint or normal draft creation.
+pub(crate) fn draft_thumbnail(image: &NormalizedPng) -> Result<Thumbnail, MediaError> {
+    let _apartment = Apartment::enter()?;
+    let factory: IWICImagingFactory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+        .map_err(|_| MediaError::NativeUnavailable)?;
+    let raster = decode(&factory, image.encoded())?;
+    let (source_w, source_h) = (image.metadata.width(), image.metadata.height());
+    if (raster.metadata.width(), raster.metadata.height()) != (source_w, source_h) {
+        return Err(MediaError::Decode);
+    }
+    let (width, height) = fitted_size_in(source_w, source_h, 384, 240);
+    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        let row = sample_at(y, source_h, height) * raster.stride;
+        for x in 0..width {
+            let at = (row + 4 * sample_at(x, source_w, width)) as usize;
+            let alpha = u32::from(raster.pixels[at + 3]);
+            for &channel in &raster.pixels[at..at + 3] {
+                // GDI's opaque blit must not expose invisible source RGB.
+                pixels.push(((u32::from(channel) * alpha + 236 * (255 - alpha) + 127) / 255) as u8);
+            }
+            pixels.push(255);
+        }
+    }
+    Ok(Thumbnail { width, height, pixels })
 }
 
 /// A separately verified native paste may carry a plain packed DIB instead
@@ -362,6 +393,16 @@ mod tests {
         let factory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.unwrap();
         let raster = decode(&factory, &bytes).unwrap();
         assert_eq!(raster.pixels, [51, 34, 17, 68, 187, 170, 239, 255]);
+    }
+
+    #[test]
+    fn preview_uses_normalized_pixels_and_composites_straight_alpha_only_for_display() {
+        let png = normalize_png(PNG_FIXTURE.to_vec()).unwrap();
+        let original = png.encoded().to_vec();
+        let thumbnail = draft_thumbnail(&png).unwrap();
+        assert_eq!((thumbnail.width, thumbnail.height), (2, 1));
+        assert_eq!(thumbnail.pixels, [187, 182, 178, 255, 187, 170, 239, 255]);
+        assert_eq!(png.encoded(), original.as_slice());
     }
 
     #[test]

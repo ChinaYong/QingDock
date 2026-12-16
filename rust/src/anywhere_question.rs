@@ -290,6 +290,15 @@ impl Document {
     }
 
     #[cfg(windows)]
+    pub(crate) fn vision_preview_image(&self) -> Option<&Arc<NormalizedPng>> {
+        let vision = self.vision.as_ref()?;
+        (!self.sent && self.phase == ReplyPhase::Draft
+            && matches!(vision.source, VisionSource::Home | VisionSource::SuperPanelPng)
+            && vision.preset.text_dispatch.is_some_and(|policy| policy.mode == TextDispatchMode::Compose))
+            .then_some(&vision.png)
+    }
+
+    #[cfg(windows)]
     pub(crate) fn vision_size(&self) -> Option<(u32, u32)> {
         self.vision.as_ref().map(|vision| {
             let img = vision.png.metadata();

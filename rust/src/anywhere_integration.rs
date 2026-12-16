@@ -711,8 +711,10 @@ impl App {
         // Back/Cancel remain possible even after a plugin is revoked.
         match receipt.action {
             QuestionAction::Back => {
-                if let Some(window) = self.anywhere_question.as_mut().filter(|w| w.document().is_some_and(Document::preview_open)) {
-                    if window.preview() { return Ok(()); }
+                if let Some(window) = self.anywhere_question.as_mut() {
+                    if window.hide_png_preview()
+                        || (window.document().is_some_and(Document::preview_open) && window.preview())
+                    { return Ok(()); }
                 }
                 self.retire_detached_question();
                 return Ok(());
@@ -750,6 +752,7 @@ impl App {
                 |_| self.require_detached_document_scope(doc),
                 || !self.paste_busy && !self.object_copy_busy && !self.quit && !has_pending_session_event_since(0)),
             QuestionAction::Send => self.send_detached_question(receipt),
+            QuestionAction::Preview if doc.is_vision() => self.toggle_detached_png_preview(receipt),
             QuestionAction::Preview => {
                 if let Some(w) = &mut self.anywhere_question { w.preview(); }
                 Ok(())
@@ -770,6 +773,38 @@ impl App {
             QuestionAction::SaveReply => self.save_detached_question_reply(receipt),
             QuestionAction::Back | QuestionAction::Cancel | QuestionAction::Settings
             | QuestionAction::Use | QuestionAction::PasteNew => unreachable!(),
+        }
+    }
+
+    fn toggle_detached_png_preview(&mut self, receipt: Receipt) -> Res<()> {
+        let Some(window) = self.anywhere_question.as_mut().filter(|w| w.current(receipt)) else { return Ok(()); };
+        if window.hide_png_preview() { return Ok(()); }
+        // Keep this lease across Close, Settings, and replacement until the
+        // actual worker returns. No parallel decodes on repeated clicks.
+        if self.anywhere_png_preview.is_some() { return Err("上次图片预览仍在处理。".into()); }
+        let Some(stamp) = receipt.draft else { return Ok(()); };
+        let Some(image) = window.document().and_then(Document::vision_preview_image).cloned() else { return Ok(()); };
+        let bridge = self.bridge.clone();
+        if std::thread::Builder::new().name("qingdock-png-preview".into()).spawn(move || {
+            let thumbnail = crate::anywhere_wic::draft_thumbnail(&image).ok();
+            bridge.send(Worker::AnywherePngPreview(stamp, thumbnail));
+        }).is_err() {
+            return Err("无法开始生成图片预览。".into());
+        }
+        self.anywhere_png_preview = Some(stamp);
+        window.begin_png_preview(receipt);
+        Ok(())
+    }
+
+    pub(super) fn finish_detached_png_preview(&mut self, stamp: DraftStamp, result: Option<Thumbnail>) {
+        if self.anywhere_png_preview != Some(stamp) { return; }
+        self.anywhere_png_preview = None;
+        let allowed = !self.quit && !has_pending_session_event_since(0)
+            && self.anywhere_question.as_ref().filter(|w| w.png_preview_current(stamp))
+                .and_then(QuestionWindow::document)
+                .is_some_and(|doc| self.require_detached_document_scope(doc).is_ok());
+        if let Some(w) = self.anywhere_question.as_mut() {
+            w.finish_png_preview(stamp, result, allowed && !has_pending_session_event_since(0));
         }
     }
 
@@ -918,6 +953,7 @@ impl App {
             return Err("提问已改变，未发送。".into());
         }
         if let Some(active) = &mut self.busy { active.launcher_use = launcher_use; }
+        window.clear_png_preview();
         window.changed();
         window.render_new_output();
         window.status(&format!("连接 {}……", consent_identity(name, 24)));

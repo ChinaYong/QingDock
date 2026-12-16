@@ -579,6 +579,10 @@ unsafe extern "system" fn edit_ime_proc(
     DefSubclassProc(hwnd, message, w, l)
 }
 unsafe fn paint_thumbnail(item: &DRAWITEMSTRUCT) {
+    INLINE_THUMBNAIL.with(|stored| paint_owned_thumbnail(item, stored.borrow().as_ref()));
+}
+
+pub(crate) unsafe fn paint_owned_thumbnail(item: &DRAWITEMSTRUCT, thumb: Option<&Thumbnail>) {
     use windows_sys::Win32::Graphics::Gdi::{BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
         FillRect, GetSysColorBrush, StretchDIBits, SRCCOPY};
     if let Some(p) = launcher_theme::palette() {
@@ -586,29 +590,72 @@ unsafe fn paint_thumbnail(item: &DRAWITEMSTRUCT) {
     } else {
         FillRect(item.hDC, &item.rcItem, GetSysColorBrush(COLOR_WINDOW));
     }
-    INLINE_THUMBNAIL.with(|stored| {
-        let borrow = stored.borrow();
-        let Some(thumb) = borrow.as_ref() else { return; };
-        let available_w = (item.rcItem.right - item.rcItem.left - 6).max(1);
-        let available_h = (item.rcItem.bottom - item.rcItem.top - 6).max(1);
-        let source_w = thumb.width as i32;
-        let source_h = thumb.height as i32;
-        let scale = (f64::from(available_w) / f64::from(source_w)).min(f64::from(available_h) / f64::from(source_h));
-        let (w, h) = (((f64::from(source_w) * scale) as i32).max(1),
-                      ((f64::from(source_h) * scale) as i32).max(1));
+    let Some(thumb) = thumb else { return; };
+    let available_w = (item.rcItem.right - item.rcItem.left - 6).max(1);
+    let available_h = (item.rcItem.bottom - item.rcItem.top - 6).max(1);
+    let source_w = thumb.width as i32;
+    let source_h = thumb.height as i32;
+    let scale = (f64::from(available_w) / f64::from(source_w)).min(f64::from(available_h) / f64::from(source_h));
+    let (w, h) = (((f64::from(source_w) * scale) as i32).max(1),
+                  ((f64::from(source_h) * scale) as i32).max(1));
+    let mut info: BITMAPINFO = std::mem::zeroed();
+    info.bmiHeader = BITMAPINFOHEADER {
+        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: source_w, biHeight: -source_h,
+        biPlanes: 1, biBitCount: 32, biCompression: BI_RGB,
+        ..std::mem::zeroed()
+    };
+    let x = (item.rcItem.left + item.rcItem.right - w) / 2;
+    let y = (item.rcItem.top + item.rcItem.bottom - h) / 2;
+    StretchDIBits(item.hDC, x, y, w, h, 0, 0, source_w, source_h,
+        thumb.pixels.as_ptr().cast(), &info, DIB_RGB_COLORS, SRCCOPY);
+}
+#[test]
+fn owned_png_draft_preview_paints_gray_color_and_native_letterbox() {
+    use windows_sys::Win32::Graphics::Gdi::{
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CreateCompatibleDC, CreateDIBSection, DeleteDC,
+        DeleteObject, DIB_RGB_COLORS, GetPixel, SelectObject,
+    };
+    let mut dib = vec![0u8; 40];
+    dib[..4].copy_from_slice(&40u32.to_le_bytes());
+    dib[4..8].copy_from_slice(&2i32.to_le_bytes());
+    dib[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+    dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+    dib[14..16].copy_from_slice(&24u16.to_le_bytes());
+    dib.extend_from_slice(&[80, 80, 80, 17, 99, 214, 0, 0]); // gray, RGB color, padding
+    let normalized = crate::anywhere_wic::normalize_plain_dib(dib).unwrap();
+    let thumb = crate::anywhere_wic::draft_thumbnail(&normalized).unwrap();
+    let (gray, color, upper_bar, side_bar) = unsafe {
+        let dc = CreateCompatibleDC(null_mut());
+        assert!(!dc.is_null());
         let mut info: BITMAPINFO = std::mem::zeroed();
         info.bmiHeader = BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: source_w, biHeight: -source_h,
-            biPlanes: 1, biBitCount: 32, biCompression: BI_RGB,
+            biWidth: 88, biHeight: -88, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB,
             ..std::mem::zeroed()
         };
-        let x = (item.rcItem.left + item.rcItem.right - w) / 2;
-        let y = (item.rcItem.top + item.rcItem.bottom - h) / 2;
-        StretchDIBits(item.hDC, x, y, w, h, 0, 0, source_w, source_h,
-            thumb.pixels.as_ptr().cast(), &info, DIB_RGB_COLORS, SRCCOPY);
-    });
+        let mut bits = null_mut();
+        let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        let prior = if bmp.is_null() { null_mut() } else { SelectObject(dc, bmp) };
+        let sampled = if prior.is_null() { None } else {
+            let item = DRAWITEMSTRUCT { hDC: dc, rcItem: RECT { left: 0, top: 0, right: 88, bottom: 88 },
+                ..std::mem::zeroed() };
+            paint_owned_thumbnail(&item, Some(&thumb));
+            let result = (GetPixel(dc, 24, 44), GetPixel(dc, 65, 44), GetPixel(dc, 24, 8), GetPixel(dc, 1, 44));
+            SelectObject(dc, prior);
+            Some(result)
+        };
+        if !bmp.is_null() { DeleteObject(bmp); }
+        DeleteDC(dc);
+        sampled.expect("owned preview bitmap")
+    };
+    assert_eq!((gray, color), (0x0050_5050, 0x0011_63d6));
+    assert_eq!(upper_bar, side_bar);
+    assert_ne!(upper_bar, u32::MAX);
+    assert_ne!(upper_bar, gray);
+    assert_ne!(upper_bar, color);
 }
+
 unsafe fn monitor_work(monitor: windows_sys::Win32::Graphics::Gdi::HMONITOR) -> Option<RECT> {
     let mut info: MONITORINFO = std::mem::zeroed();
     info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
@@ -1109,6 +1156,7 @@ enum Worker {
     HomeVisionPasted(u64, Option<crate::anywhere_wic::NormalizedPng>),
     AnywhereQuestionPaste(u64, Option<String>),
     AnywhereFileBody(u64, Res<crate::explorer_selection::FileAttachment>),
+    AnywherePngPreview(crate::anywhere_question::DraftStamp, Option<Thumbnail>),
     Selected(u64, Option<(i32, i32)>, Res<Option<String>>),
     SelectedObject(u64, Option<(i32, i32)>, Box<HostInput>, Vec<ShellItemKind>),
     IndexReady(u64, Vec<IndexedApp>),
@@ -1493,6 +1541,7 @@ struct App {
     question_paste: Option<QuestionPaste>,
     anywhere_question: Option<QuestionWindow>,
     next_anywhere_document: u64,
+    anywhere_png_preview: Option<crate::anywhere_question::DraftStamp>,
     detached_return_home: bool,
     anywhere_paste: Option<anywhere_integration::ContextPaste>,
     anywhere_paste_seq: u64,
@@ -2663,6 +2712,7 @@ impl App {
             question_paste: None,
             anywhere_question: None,
             next_anywhere_document: 0,
+            anywhere_png_preview: None,
             detached_return_home: false,
             anywhere_paste: None,
             anywhere_paste_seq: 0,
@@ -9095,6 +9145,7 @@ impl App {
                 Worker::AnywhereFileBody(id, result) => {
                     if let Err(error) = self.finish_pick_file_body(id, result) { self.status(&error); }
                 }
+                Worker::AnywherePngPreview(stamp, thumbnail) => self.finish_detached_png_preview(stamp, thumbnail),
                 Worker::Selected(request, anchor, result) => {
                     if let Some((origin, passive, focus)) = self.capture_origin_for_reply(request) {
                         self.finish_capture_with_focus(result, HostInput::None, anchor, Vec::new(), Some((origin, passive)), focus);

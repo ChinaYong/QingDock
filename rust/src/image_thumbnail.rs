@@ -119,19 +119,23 @@ fn read_u32(data: &[u8], at: usize) -> Option<u32> {
 }
 
 fn fitted_size(width: u32, height: u32) -> (u32, u32) {
-    // Source dimensions have already been limited; these products fit in u32.
-    if width <= MAX_THUMBNAIL_WIDTH && height <= MAX_THUMBNAIL_HEIGHT {
+    fitted_size_in(width, height, MAX_THUMBNAIL_WIDTH, MAX_THUMBNAIL_HEIGHT)
+}
+
+pub(crate) fn fitted_size_in(width: u32, height: u32, max_width: u32, max_height: u32) -> (u32, u32) {
+    // Callers already bound source dimensions and extents.
+    if width <= max_width && height <= max_height {
         (width, height)
-    } else if width * MAX_THUMBNAIL_HEIGHT >= height * MAX_THUMBNAIL_WIDTH {
-        let h = (height * MAX_THUMBNAIL_WIDTH + width / 2) / width;
-        (MAX_THUMBNAIL_WIDTH, h.clamp(1, MAX_THUMBNAIL_HEIGHT))
+    } else if width * max_height >= height * max_width {
+        let h = (height * max_width + width / 2) / width;
+        (max_width, h.clamp(1, max_height))
     } else {
-        let w = (width * MAX_THUMBNAIL_HEIGHT + height / 2) / height;
-        (w.clamp(1, MAX_THUMBNAIL_WIDTH), MAX_THUMBNAIL_HEIGHT)
+        let w = (width * max_height + height / 2) / height;
+        (w.clamp(1, max_width), max_height)
     }
 }
 
-fn sample_at(position: u32, source: u32, extent: u32) -> u32 {
+pub(crate) fn sample_at(position: u32, source: u32, extent: u32) -> u32 {
     // Pick the source pixel nearest the center of this thumbnail cell.
     ((position * 2 + 1) * source) / (extent * 2)
 }

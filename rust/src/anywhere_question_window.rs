@@ -1,12 +1,12 @@
 //! Native temporary question surface. The App owns the existing job and
 //! clipboard brokers; this window only issues narrowly scoped receipts.
 use crate::{
-    app::{append_native_reply_tail, consent_identity, native_reply_write, reply_output_at_bottom,
-        NativeReplyAppend, REPLY_APPEND_UNITS},
+    app::{append_native_reply_tail, consent_identity, native_reply_write, paint_owned_thumbnail,
+        reply_output_at_bottom, NativeReplyAppend, REPLY_APPEND_UNITS},
     anywhere_question::{Document, DraftStamp, PresetTextSource, ReplyOwner, VisionSource},
     core::{self, AppearanceChange, Preset, Provider, QuestionContext, Res, Settings, SettingsArea, VisionConnection},
     settings_ui::{self, Panel},
-    host_clipboard, keyboard_menu::{ImeProbe, ImeUiState},
+    host_clipboard, image_thumbnail::Thumbnail, keyboard_menu::{ImeProbe, ImeUiState},
     native::{self, wide},
     plugin_frame::{Frame, FrameEvent, Kind},
 };
@@ -17,7 +17,7 @@ use windows_sys::Win32::{
         RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW},
     System::{LibraryLoader::GetModuleHandleW, SystemInformation::GetTickCount},
     UI::{
-        Controls::{EM_GETFIRSTVISIBLELINE, EM_GETLIMITTEXT, EM_GETSEL, EM_LIMITTEXT, EM_LINESCROLL,
+        Controls::{DRAWITEMSTRUCT, EM_GETFIRSTVISIBLELINE, EM_GETLIMITTEXT, EM_GETSEL, EM_LIMITTEXT, EM_LINESCROLL,
             EM_SCROLLCARET, EM_SETSEL},
         HiDpi::GetDpiForWindow,
         Input::{
@@ -31,8 +31,10 @@ use windows_sys::Win32::{
 };
 
 const EDIT: u16 = 3010;
+const PNG_PREVIEW: u16 = 3011;
 const EDIT_CHANGE: u16 = 0x0300;
 const SS_NOPREFIX: u32 = 0x0080;
+const SS_OWNERDRAW: u32 = 0x000d;
 const CONTENT_SUBCLASS: usize = 11;
 const EDIT_SUBCLASS: usize = 12;
 const BUTTON_SUBCLASS: usize = 13;
@@ -123,6 +125,8 @@ struct UiSlot {
     revision: u64,
     ime: ImeUiState,
     output_revision: u64,
+    png_preview: Option<Thumbnail>,
+    png_focus_epoch: u64,
     press: Option<(Press, Receipt)>,
     attachment_enter: Option<Receipt>,
     release: Option<Receipt>,
@@ -217,6 +221,7 @@ unsafe extern "system" fn frame_controls(
 ) -> LRESULT {
     if msg == WM_ACTIVATE && w as u16 == WA_INACTIVE as u16 {
         let wake = with_slot(hwnd, |s| {
+            s.png_focus_epoch = s.png_focus_epoch.wrapping_add(1);
             if s.direct_after.is_none() { return None; }
             s.direct_lost = true;
             s.direct_paint = None;
@@ -240,6 +245,13 @@ unsafe extern "system" fn frame_controls(
                 s.queued = None;
             }
         });
+    }
+    if msg == WM_DRAWITEM && w == usize::from(PNG_PREVIEW) && l != 0 {
+        let item = &*(l as *const DRAWITEMSTRUCT);
+        if item.hwndItem == GetDlgItem(hwnd, i32::from(PNG_PREVIEW)) && !item.hwndItem.is_null() {
+            with_slot(hwnd, |s| paint_owned_thumbnail(item, s.png_preview.as_ref()));
+            return 1;
+        }
     }
     if msg == WM_COMMAND && w >> 16 == usize::from(EDIT_CHANGE)
         && w as u16 == EDIT && l as HWND == GetDlgItem(hwnd, i32::from(EDIT))
@@ -437,6 +449,8 @@ pub(crate) struct QuestionWindow {
     question_label: HWND,
     edit: HWND,
     output: HWND,
+    png_preview_child: HWND,
+    png_preview_pending: Option<(Receipt, u64)>,
     status: HWND,
     buttons: [HWND; 12],
     font: HFONT,
@@ -453,7 +467,7 @@ impl QuestionWindow {
     pub(crate) fn create(wake: HWND, icon: HICON) -> Res<Self> {
         let frame = Frame::create(Kind::Anywhere, wake, icon)?;
         let h = frame.hwnd();
-        let (title, hint, question_label, edit, output, status, buttons) = unsafe {
+        let (title, hint, question_label, edit, output, png_preview_child, status, buttons) = unsafe {
             let static_text = |text| control(h, "Static", text, 0, SS_NOPREFIX, 0);
             (
                 static_text("临时提问"),
@@ -463,18 +477,21 @@ impl QuestionWindow {
                     WS_EX_CLIENTEDGE),
                 control(h, "Edit", "", 0, WS_TABSTOP | WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY) as u32,
                     WS_EX_CLIENTEDGE),
+                control(h, "Static", "图片预览（透明区域显示为浅灰）", PNG_PREVIEW, SS_OWNERDRAW, 0),
                 static_text(""),
                 Action::ROWS.map(|(action, text)| control(h, "Button", text, action as u16, WS_TABSTOP, 0)),
             )
         };
-        if [title, hint, question_label, edit, output, status].into_iter().chain(buttons).any(|w| w.is_null()) {
+        if [title, hint, question_label, edit, output, png_preview_child, status].into_iter().chain(buttons).any(|w| w.is_null()) {
             return Err("无法创建 AI Anywhere 提问控件。".into());
         }
         UI.with(|slots| slots.borrow_mut().push(UiSlot { hwnd: h, wake, edit, doc: None, page: Page::Use, page_epoch: 0,
-            revision: 0, ime: ImeUiState::default(), output_revision: 0, press: None, attachment_enter: None,
+            revision: 0, ime: ImeUiState::default(), output_revision: 0,
+            png_preview: None, png_focus_epoch: 0, press: None, attachment_enter: None,
             release: None, queued: None, direct_after: None, direct_lost: false,
             direct_input: None, direct_paints: 0, direct_paint: None }));
-        let mut s = Self { settings: None, page: Page::Use, frame, title, hint, question_label, edit, output, status, buttons,
+        let mut s = Self { settings: None, page: Page::Use, frame, title, hint, question_label, edit, output,
+            png_preview_child, png_preview_pending: None, status, buttons,
             font: null_mut(), dpi: 0, document: None, direct_notice: None, output_before_preview: None,
             output_projection: None, append_refused: None, appended_last_frame: false };
         let subclasses = unsafe { SetWindowSubclass(h, Some(frame_controls), CONTENT_SUBCLASS, 0) != 0
@@ -500,6 +517,7 @@ impl QuestionWindow {
     pub(crate) fn fixture_anywhere_panel(&self) -> Option<&Panel> { self.settings.as_ref().map(|editor| &editor.panel) }
 
     fn set_page(&mut self, page: Page) {
+        self.clear_png_preview();
         self.page = page;
         with_slot(self.hwnd(), |slot| {
             slot.page = page;
@@ -778,6 +796,7 @@ impl QuestionWindow {
     }
 
     pub(crate) fn retire_document(&mut self) -> Option<ReplyOwner> {
+        self.clear_png_preview();
         self.clear_direct_confirmation();
         let job = self.document.take().and_then(|d| d.pending());
         self.output_before_preview = None;
@@ -810,9 +829,13 @@ impl QuestionWindow {
         });
         let composing = using && self.document.is_some();
         let direct = self.document.as_ref().is_some_and(Document::is_direct_file);
+        let can_preview_png = self.document.as_ref().and_then(Document::vision_preview_image).is_some();
+        let showing_png = composing && can_preview_png
+            && with_slot(self.hwnd(), |s| s.png_preview.is_some()).unwrap_or(false);
         for control in [self.title, self.hint, self.status] { show(control, using); }
         for control in [self.question_label, self.edit] { show(control, composing && !direct); }
-        show(self.output, composing);
+        show(self.output, composing && !showing_png);
+        show(self.png_preview_child, showing_png);
         if let Some(notice) = &self.direct_notice {
             let title = if self.document.as_ref().and_then(Document::vision_source) == Some(VisionSource::SuperPanelPngDirect) {
                 "确认发送 PNG 图片"
@@ -839,7 +862,8 @@ impl QuestionWindow {
                 Action::CopyContext | Action::Replace | Action::Model => composing
                     && self.document.as_ref().is_some_and(|doc| !doc.has_fixed_preset()),
                 Action::Send => composing && !direct,
-                Action::Preview => composing && !direct && self.document.as_ref().is_some_and(|doc| !doc.is_vision()),
+                Action::Preview => composing && !direct
+                    && (can_preview_png || self.document.as_ref().is_some_and(|doc| !doc.is_vision())),
                 _ => composing,
             };
             show(self.action_control(action), visible);
@@ -905,7 +929,9 @@ impl QuestionWindow {
         } else if doc.provider().is_some() {
             if doc.source() == QuestionContext::Selection { "发送（含选区）" } else { "发送（含背景）" }
         } else { "未连接模型" });
-        set(self.buttons[Action::Preview.index()], if doc.file_profile().is_some() {
+        set(self.buttons[Action::Preview.index()], if can_preview_png {
+            if showing_png { "收起图片" } else if self.png_preview_pending.is_some() { "取消预览" } else { "预览图片" }
+        } else if doc.file_profile().is_some() {
             if doc.preview_open() { "收起文件正文" } else { "预览文件正文" }
         } else if doc.preview_open() { "收起原文" } else { "看原文" });
         set(self.buttons[Action::CopyReply.index()], if doc.terminal_is_partial() { "复制已收到的部分" } else { "复制回答" });
@@ -913,13 +939,52 @@ impl QuestionWindow {
         for (action, enabled) in [
             (Action::Send, doc.can_send() && !(doc.file_profile().is_some() && doc.preview_open())),
             (Action::CopyContext, doc.can_copy_context()),
-            (Action::Preview, !doc.is_vision() && doc.pending().is_none()), (Action::Replace, doc.can_replace()),
+            (Action::Preview, can_preview_png || (!doc.is_vision() && doc.pending().is_none())),
+            (Action::Replace, doc.can_replace()),
             (Action::Model, !doc.has_fixed_preset() && doc.can_send()), (Action::CopyReply, doc.exportable_answer().is_some()),
             (Action::SaveReply, doc.exportable_answer().is_some()), (Action::Cancel, doc.can_cancel()),
             (Action::Back, true),
         ] {
             unsafe { EnableWindow(self.buttons[action.index()], i32::from(enabled)); }
         }
+    }
+
+    pub(crate) fn clear_png_preview(&mut self) -> bool {
+        let pending = self.png_preview_pending.take().is_some();
+        let visible = with_slot(self.hwnd(), |s| s.png_preview.take().is_some()).unwrap_or(false);
+        pending || visible
+    }
+
+    pub(crate) fn hide_png_preview(&mut self) -> bool {
+        if !self.clear_png_preview() { return false; }
+        self.changed();
+        true
+    }
+
+    pub(crate) fn begin_png_preview(&mut self, receipt: Receipt) {
+        self.png_preview_pending = with_slot(self.hwnd(), |s| (receipt, s.png_focus_epoch));
+        self.changed();
+    }
+
+    pub(crate) fn png_preview_current(&self, stamp: DraftStamp) -> bool {
+        self.png_preview_pending.is_some_and(|(receipt, epoch)| receipt.draft == Some(stamp)
+            && self.current(receipt) && with_slot(self.hwnd(), |s| s.png_focus_epoch == epoch).unwrap_or(false)
+            && self.document.as_ref().and_then(Document::vision_preview_image).is_some())
+    }
+
+    pub(crate) fn finish_png_preview(&mut self, stamp: DraftStamp, result: Option<Thumbnail>, show_result: bool) {
+        if !self.png_preview_pending.is_some_and(|(receipt, _)| receipt.draft == Some(stamp)) { return; }
+        let current = show_result && self.png_preview_current(stamp);
+        self.png_preview_pending = None;
+        if current {
+            if let Some(image) = result {
+                with_slot(self.hwnd(), |s| s.png_preview = Some(image));
+                self.layout();
+            } else {
+                self.status("未能生成图片预览。原图未改变，未发送。");
+            }
+        }
+        self.changed();
     }
 
     pub(crate) fn preview(&mut self) -> bool {
@@ -1175,7 +1240,9 @@ impl QuestionWindow {
         move_to(self.hint, gutter, px(48), width, px(24));
         move_to(self.question_label, gutter, px(76), width, px(22));
         move_to(self.edit, gutter, px(102), width, px(72));
-        move_to(self.output, gutter, px(186), width, (bottom - px(298)).max(px(24)));
+        let output_height = (bottom - px(298)).max(px(24));
+        move_to(self.output, gutter, px(186), width, output_height);
+        move_to(self.png_preview_child, gutter, px(186), width, output_height);
         let step = (width / 5).max(1);
         for (index, child) in self.buttons.into_iter().take(9).enumerate() {
             let y = bottom - if index < 5 { px(107) } else { px(70) };
