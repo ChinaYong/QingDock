@@ -545,6 +545,18 @@ mod tests {
 
     #[test]
     fn one_owned_vision_request_carries_exact_png_and_question_without_auth_or_history() {
+        owned_vision_request_peer(false);
+    }
+
+    #[test]
+    fn one_owned_direct_panel_png_request_carries_only_fixed_question_and_exact_png() {
+        // Starts at the prepared Document boundary. The dormant production
+        // flag still prevents native PNG Direct Send; TXT/MD smoke separately
+        // exercises the shared painted/fresh native confirmation receipt.
+        owned_vision_request_peer(true);
+    }
+
+    fn owned_vision_request_peer(panel_direct: bool) {
         use crate::{
             anywhere_question::{Document, DocumentId},
             anywhere_vision::fixture_profile,
@@ -554,20 +566,32 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let mut config = fixture_profile(&format!("http://{}/v1/chat/completions", listener.local_addr().unwrap()));
-        let question = "  >图像不是关键字 你好🦊\r\n\t保持尾空格  ";
-        let system = "看图，不要改写。\r\n ";
+        // Independent literal oracle, not the production fixed-question constant.
+        let (question, system) = if panel_direct {
+            ("请按预设指令处理这张图片。", "合成图片预设 🦊\r\n只核对图像。  ")
+        } else {
+            ("  >图像不是关键字 你好🦊\r\n\t保持尾空格  ", "看图，不要改写。\r\n ")
+        };
         config.presets[0].system_prompt = system.into();
         config.presets[0].text_dispatch = Some(TextDispatch {
-            mode: TextDispatchMode::Compose, home: false, super_panel: false, question_image: true,
-            super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false, super_panel_png_direct: false,
+            mode: if panel_direct { TextDispatchMode::Direct } else { TextDispatchMode::Compose },
+            home: false, super_panel: false, question_image: !panel_direct,
+            super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false,
+            super_panel_png_direct: panel_direct,
         });
         let preset = config.presets[0].clone();
-        let target = config.question_image_target(&preset).unwrap();
+        let target = (if panel_direct { config.super_panel_direct_png_target(&preset) }
+            else { config.question_image_target(&preset) }).unwrap();
         let mut next_doc = 0;
         let mut prepare = |image| {
             let id = DocumentId::allocate(&mut next_doc).unwrap();
-            let mut doc = Document::from_home_vision(id, question.into(), preset.clone(), target.clone(),
-                std::sync::Arc::new(image)).unwrap();
+            let image = std::sync::Arc::new(image);
+            if panel_direct {
+                let doc = Document::from_direct_panel_png(id, preset.clone(), target.clone(), image).unwrap();
+                assert!(doc.direct_file_waiting() && doc.pending().is_none() && doc.vision_local_basename().is_none());
+                return doc.prepare_confirmed_direct_png(doc.stamp(), &config, &config).unwrap().request;
+            }
+            let mut doc = Document::from_home_vision(id, question.into(), preset.clone(), target.clone(), image).unwrap();
             assert_eq!(doc.initial_question(), question);
             assert!(!doc.change_preview(true) && !doc.can_copy_context() && !doc.can_replace());
             assert!(doc.prepare_vision_send(doc.stamp(), question, &config, &config, true).is_err());

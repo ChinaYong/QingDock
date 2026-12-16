@@ -68,6 +68,13 @@ pub(super) fn attachment_destination(provider: &Provider) -> Res<(String, &str, 
     Ok((origin, model, alias))
 }
 
+pub(crate) fn validate_direct_file_identity(preset: &core::Preset, provider: &Provider) -> Res<()> {
+    exact_attachment_identity(&preset.name, 80)
+        .map_err(|_| "文件直发的预设名称必须可完整、清楚地显示（最多 80 个 UTF-16 单元）。".to_owned())?;
+    attachment_destination(provider)?;
+    Ok(())
+}
+
 fn vision_send_notice(provider: &Provider, preset: &core::Preset, question: &str,
                       size: (u32, u32), source: VisionSource) -> Res<String> {
     let (origin, model, alias) = attachment_destination(provider)?;

@@ -784,9 +784,16 @@ impl Settings {
 
     #[cfg(any(windows, test))]
     pub(crate) fn super_panel_direct_png_target(&self, preset: &Preset) -> Option<VisionTarget> {
+        if !self.presets.contains(preset) { return None; }
+        self.super_panel_direct_png_draft_target(preset)
+    }
+
+    /// Validate a prospective Settings row only; the execution path above
+    /// additionally requires its exact presence in the live and disk settings.
+    #[cfg(any(windows, test))]
+    pub(crate) fn super_panel_direct_png_draft_target(&self, preset: &Preset) -> Option<VisionTarget> {
         let policy = preset.text_dispatch?;
-        if !policy.super_panel_png_direct || policy.mode != TextDispatchMode::Direct
-            || preset.web_url.is_some() || !self.presets.contains(preset)
+        if !policy.super_panel_png_direct || policy.mode != TextDispatchMode::Direct || preset.web_url.is_some()
             || preset.system_prompt.trim().is_empty() || preset.system_prompt.contains('\0')
             || preset.system_prompt.len() > crate::host_input::MAX_TEXT_BYTES
         {

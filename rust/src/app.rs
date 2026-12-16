@@ -1,5 +1,6 @@
 #[path = "anywhere_integration.rs"]
 mod anywhere_integration;
+pub(crate) use anywhere_integration::validate_direct_file_identity;
 #[path = "home_vision_acquire.rs"]
 mod home_vision_acquire;
 #[path = "pick_file_question.rs"]

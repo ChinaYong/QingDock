@@ -96,9 +96,11 @@ impl App {
                     .or_else(|| core::EXPLORER_DIRECT_FILE_PREVIEW_READY.then(||
                         self.settings.super_panel_direct_file_provider(preset)).flatten())?;
                 let profile = Profile::checked(FileContentRule::SingleUtf8Text, preset, &provider)?;
-                anywhere_integration::attachment_destination(profile.provider()).ok()?;
-                let scope = if profile.is_compose() { "文件正文草稿" } else {
-                    anywhere_integration::exact_attachment_identity(&preset.name, 80).ok()?;
+                let scope = if profile.is_compose() {
+                    anywhere_integration::attachment_destination(profile.provider()).ok()?;
+                    "文件正文草稿"
+                } else {
+                    anywhere_integration::validate_direct_file_identity(preset, profile.provider()).ok()?;
                     "直发文件正文 · 先确认"
                 };
                 (scope, Candidate::Text { profile, format: file.format() })
@@ -106,11 +108,11 @@ impl App {
                 let (target, direct, label) = if let Some(target) = self.settings.super_panel_png_target(preset) {
                     (target, false, "PNG 图片草稿")
                 } else if core::EXPLORER_DIRECT_PNG_PREVIEW_READY {
-                    anywhere_integration::exact_attachment_identity(&preset.name, 80).ok()?;
                     let target = self.settings.super_panel_direct_png_target(preset)?;
                     (target, true, "直发 PNG 图片 · 先确认")
                 } else { return None; };
-                anywhere_integration::attachment_destination(target.provider()).ok()?;
+                if direct { anywhere_integration::validate_direct_file_identity(preset, target.provider()).ok()?; }
+                else { anywhere_integration::attachment_destination(target.provider()).ok()?; }
                 (label, Candidate::Png { preset: preset.clone(), target, direct })
             };
             let title = format!("{scope} · {} [{}]", consent_identity(&preset.name, 80),
