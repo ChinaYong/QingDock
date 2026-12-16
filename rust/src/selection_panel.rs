@@ -526,13 +526,35 @@ pub(crate) fn plan_grid(
     work_area: (i32, i32),
     font_line_px: i32,
 ) -> Result<GridPlan, GridFallback> {
+    plan_grid_budget(input, state, work_area, font_line_px, GRID_COLUMNS * GRID_MAX_ROWS)
+}
+
+/// One additional built-in question must not displace any existing text action.
+/// A third row still has to fit all normal monitor and native control checks.
+pub(crate) fn plan_grid_with_text_question(
+    input: PanelLayoutInput,
+    state: PanelState,
+    work_area: (i32, i32),
+    font_line_px: i32,
+) -> Result<GridPlan, GridFallback> {
+    let extra = usize::from(state == PanelState::Ready && input.has_copy);
+    plan_grid_budget(input, state, work_area, font_line_px, GRID_COLUMNS * GRID_MAX_ROWS + extra)
+}
+
+fn plan_grid_budget(
+    input: PanelLayoutInput,
+    state: PanelState,
+    work_area: (i32, i32),
+    font_line_px: i32,
+    max_actions: usize,
+) -> Result<GridPlan, GridFallback> {
     if state == PanelState::Unavailable {
         return Err(GridFallback::SelectionUnavailable);
     }
     if input.item_count == 0 {
         return Err(GridFallback::NoActions);
     }
-    if input.item_count > GRID_COLUMNS * GRID_MAX_ROWS {
+    if input.item_count > max_actions {
         return Err(GridFallback::TooManyActions);
     }
     if font_line_px <= 0 {
@@ -855,6 +877,28 @@ mod tests {
                     Err(GridFallback::TooShort));
             }
         }
+    }
+
+    #[test]
+    fn contextual_ninth_text_action_keeps_all_rows_only_if_they_fit() {
+        let nine = PanelLayoutInput {
+            dpi: 96, item_count: 9, has_hint: false, has_copy: true, has_status: true,
+        };
+        let eight = PanelLayoutInput { item_count: 8, ..nine };
+        let plan = plan_grid_with_text_question(nine, PanelState::Ready, (336, 500), 18).unwrap();
+        let layout = compute_pick_layout(nine, None, Some(&plan));
+        assert_eq!(layout.list.height, 3 * plan.slot.1);
+        assert_valid_layout(nine, layout, false, "third text question row");
+        assert!(layout.list.bottom() < layout.copy.y && layout.pin.bottom() < layout.status.y);
+        assert_eq!(plan_grid_with_text_question(eight, PanelState::Ready, (336, 500), 18),
+            plan_grid(eight, PanelState::Ready, (336, 500), 18));
+        assert_eq!(plan_grid(nine, PanelState::Ready, (336, 500), 18), Err(GridFallback::TooManyActions));
+        assert_eq!(plan_grid_with_text_question(nine, PanelState::NoInput, (336, 500), 18),
+            Err(GridFallback::TooManyActions));
+        assert_eq!(plan_grid_with_text_question(PanelLayoutInput { item_count: 10, ..nine },
+            PanelState::Ready, (336, 500), 18), Err(GridFallback::TooManyActions));
+        assert_eq!(plan_grid_with_text_question(nine, PanelState::Ready,
+            (336, plan.min_window_height - 1), 18), Err(GridFallback::TooShort));
     }
 
     #[test]

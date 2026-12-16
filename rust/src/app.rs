@@ -3314,9 +3314,17 @@ impl App {
         let Some(work) = (unsafe { monitor_work(monitor) }) else { return; };
         let view = self.pick_view();
         let input = PanelLayoutInput { has_hint: view.show_hint, ..self.pick_layout_input(dpi) };
-        let Ok(plan) = selection_panel::plan_grid(
-            input, view.state, (work.right - work.left, work.bottom - work.top), line,
-        ) else { return; };
+        let work_area = (work.right - work.left, work.bottom - work.top);
+        let text_question = self.selection_object.kind() == InputKind::None
+            && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(hit)
+                if hit.id == plugins::ASK_ABOUT_SELECTION && hit.surface == Surface::Selection
+                    && matches!(hit.run, Run::AskAboutSelection)));
+        let plan = if text_question {
+            selection_panel::plan_grid_with_text_question(input, view.state, work_area, line)
+        } else {
+            selection_panel::plan_grid(input, view.state, work_area, line)
+        };
+        let Ok(plan) = plan else { return; };
         let labels: Vec<_> = self.items.iter().map(|(title, _)| title.as_str()).collect();
         let Ok(grid) = self.create_pick_grid(plan, dpi, font, &labels) else { return; };
         grid.select(index);
