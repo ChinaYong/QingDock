@@ -8228,7 +8228,8 @@ impl App {
                     if self.paste_target.take().is_some() { self.status("已取消旧粘贴，保留当前输入。"); }
                     self.rebuild_home_edit();
                 },
-                (LIST, LBN_DBLCLK_CODE) if self.view == View::Pick => {}
+                (LIST, LBN_DBLCLK_CODE) if self.view == View::Pick
+                    || self.view == View::Answer && self.selection_question.is_some() => {}
                 (DO, 0) if self.view == View::Answer && self.selection_question.is_some() => {
                     // Ctrl+Enter has its own fresh-key route from the question
                     // Edit. A late generic command cannot submit from it.
@@ -15701,7 +15702,9 @@ exit $Code
                 && get(self.text) == before_preview && edit_selection(self.text) == (0, 2)
                 && edit_selection(self.edit) == (1, 4) && get(self.edit) == DRAFT
                 && unsafe { GetFocus() == self.edit };
-            let queued_send_ignored = self.event(Event::Command(DO, 0)).is_ok() && self.next == before;
+            let queued_send_ignored = self.event(Event::Command(DO, 0)).is_ok()
+                && self.event(Event::Command(LIST, LBN_DBLCLK_CODE)).is_ok()
+                && self.next == before && self.busy.is_none();
             selected_preview = closed_initially && seen && closed && queued_send_ignored;
             unsafe { SetFocus(self.buttons[4]); }
             let stamp = self.action_stamp();
