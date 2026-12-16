@@ -112,7 +112,11 @@ pub fn text_preset_loopback(
 }
 
 pub fn direct_file_loopback(input: &'static str, system: &'static str) -> Res<(Provider, LoopbackProbe)> {
-    start_loopback(vec![(input, FIRST.into())], Fixture::DirectFile { system })
+    start_loopback(vec![(input, FIRST.into())], Fixture::DirectFile { system, png: false })
+}
+
+pub fn direct_png_loopback(input: &'static str, system: &'static str) -> Res<(Provider, LoopbackProbe)> {
+    start_loopback(vec![(input, FIRST.into())], Fixture::DirectFile { system, png: true })
 }
 
 pub fn translation_loopback() -> Res<(Provider, LoopbackProbe)> {
@@ -123,7 +127,7 @@ pub fn translation_loopback() -> Res<(Provider, LoopbackProbe)> {
 enum Fixture {
     Regular,
     TextPreset { systems: [&'static str; 2] },
-    DirectFile { system: &'static str },
+    DirectFile { system: &'static str, png: bool },
     Selection { length_limited: bool },
     HomeTranslation { system: &'static str },
 }
@@ -143,7 +147,8 @@ fn start_loopback(exchanges: Vec<(&'static str, String)>, fixture: Fixture) -> R
         id: match fixture {
             Fixture::Regular => "smoke-loopback".into(),
             Fixture::TextPreset { .. } => "smoke-text-preset".into(),
-            Fixture::DirectFile { .. } => "smoke-direct-file".into(),
+            Fixture::DirectFile { png: true, .. } => "smoke-direct-png".into(),
+            Fixture::DirectFile { png: false, .. } => "smoke-direct-file".into(),
             Fixture::Selection { .. } => format!("smoke-selection-{}", address.port()),
             Fixture::HomeTranslation { .. } => "smoke-home-translation".into(),
         },
@@ -162,9 +167,10 @@ fn serve_exchanges(
 ) -> Result<(), Failure> {
     let selection = matches!(fixture, Fixture::Selection { .. });
     let direct_file = matches!(fixture, Fixture::DirectFile { .. });
+    let direct_png = matches!(fixture, Fixture::DirectFile { png: true, .. });
     let preset_systems = match fixture {
         Fixture::TextPreset { systems } => Some(systems),
-        Fixture::DirectFile { system } => Some([system, ""]),
+        Fixture::DirectFile { system, .. } => Some([system, ""]),
         _ => None,
     };
     let translation_system = match fixture {
@@ -214,6 +220,7 @@ fn serve_exchanges(
                 break;
             }
             let header_name = header.to_ascii_lowercase();
+            if direct_png && header_name.starts_with("cookie:") { return Err(fail("unexpected_cookie")); }
             if (selection || preset_systems.is_some()) && header_name.starts_with("authorization:") {
                 return Err(fail("unexpected_authorization"));
             }
@@ -242,7 +249,17 @@ fn serve_exchanges(
         {
             return Err(fail("direct_file_request_fields"));
         }
-        if messages.last().and_then(|m| m["content"].as_str()) != Some(ask) {
+        if direct_png {
+            let parts = messages.last().and_then(|m| m["content"].as_array()).ok_or_else(|| fail("direct_png_parts"))?;
+            if parts.len() != 2 { return Err(fail("direct_png_parts")); }
+            let uri = parts[1]["image_url"]["url"].as_str().ok_or_else(|| fail("direct_png_url"))?;
+            if !uri.strip_prefix("data:image/png;base64,").is_some_and(|body| !body.is_empty())
+                || parts[0] != serde_json::json!({"type":"text","text":ask})
+                || parts[1] != serde_json::json!({"type":"image_url","image_url":{"url":uri}})
+            {
+                return Err(fail("direct_png_payload"));
+            }
+        } else if messages.last().and_then(|m| m["content"].as_str()) != Some(ask) {
             return Err(fail("prompt_mismatch"));
         }
         if let Some(system) = translation_system {

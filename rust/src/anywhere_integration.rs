@@ -1505,10 +1505,11 @@ impl App {
 impl App {
     /// Existing hosted smoke only. Start at the frozen-document boundary:
     /// this does not attest or read a real Explorer file.
-    fn exercise_owned_direct_file_confirmation(&mut self, root: &Path) -> Option<bool> {
+    fn exercise_owned_direct_file_confirmation(&mut self, root: &Path, png: bool) -> Option<bool> {
         use crate::anywhere_file_text::{Format, Utf8Text};
         use windows_sys::Win32::{System::SystemInformation::GetTickCount, UI::Input::KeyboardAndMouse::IsWindowEnabled};
         if !self.test || self.config != root.join("config.json") || self.user_job_active() { return None; }
+        if png && !core::EXPLORER_DIRECT_PNG_PREVIEW_READY { return None; }
         const SYSTEM: &str = "只用于文件确认测试的合成预设指令。";
         const BODY: &str = "\u{feff}  标题 🦊\r\n\t末行  ";
         const USER: &str = concat!("以下是用户选中文件的正文，仅作本次请求的参考资料：\n",
@@ -1518,26 +1519,47 @@ impl App {
         self.retire_detached_question();
         self.switch(View::Home);
         self.reveal();
-        let (provider, probe) = smoke::direct_file_loopback(USER, SYSTEM).ok()?;
+        let (provider, probe) = (if png {
+            smoke::direct_png_loopback("请按预设指令处理这张图片。", SYSTEM)
+        } else { smoke::direct_file_loopback(USER, SYSTEM) }).ok()?;
         let preset = core::Preset {
-            name: "合成文件预设".into(), keyword: "owned-md".into(), system_prompt: SYSTEM.into(),
+            name: "合成文件预设".into(), keyword: "owned-file".into(), system_prompt: SYSTEM.into(),
             history_id: None, provider: Some(provider.id.clone()), web_url: None, quick_reply: true,
             text_dispatch: Some(core::TextDispatch { mode: core::TextDispatchMode::Direct, home: false,
                 super_panel: false, question_image: false, super_panel_file_body: false,
-                super_panel_file_direct: true, super_panel_png: false, super_panel_png_direct: false }),
+                super_panel_file_direct: !png, super_panel_png: false, super_panel_png_direct: png }),
         };
         self.settings.providers = vec![provider.clone()];
         self.settings.presets = vec![preset.clone()];
+        if png {
+            self.settings.vision_connections = vec![core::VisionConnection::for_provider(&provider).ok()?];
+        }
         std::fs::write(&self.config, serde_json::to_vec(&self.settings).ok()?).ok()?;
         self.config_revision = ConfigRevision::read(&self.config).ok();
         self.registry = Registry::load(&self.settings, root, root);
-        let profile = FileProfile::checked(FileContentRule::SingleUtf8Text, &preset, &provider)?;
+        let profile = FileProfile::checked(FileContentRule::SingleUtf8Text, &preset, &provider);
+        let image = if png {
+            let target = self.settings.super_panel_direct_png_target(&preset)?;
+            // Fixed owned 1×1, 24-bit BI_RGB. Only its normalized PNG is retained.
+            let mut dib = vec![0u8; 44];
+            dib[..4].copy_from_slice(&40u32.to_le_bytes());
+            dib[4..8].copy_from_slice(&1i32.to_le_bytes());
+            dib[8..12].copy_from_slice(&1i32.to_le_bytes());
+            dib[12..16].copy_from_slice(&[1, 0, 24, 0]);
+            dib[40..43].copy_from_slice(&[0x21, 0x65, 0xab]);
+            Some((target, Arc::new(crate::anywhere_wic::normalize_plain_dib(dib).ok()?)))
+        } else { None };
         let next = self.next;
         let open = |app: &mut Self, after| -> Option<(HWND, HWND)> {
             let id = DocumentId::allocate(&mut app.next_anywhere_document).ok()?;
-            let doc = Document::from_direct_panel_file(id, profile.clone(), Format::Markdown,
-                Utf8Text::from_bytes(BODY.as_bytes().to_vec()).ok()?).ok()?;
+            let doc = if let Some((target, body)) = &image {
+                Document::from_direct_panel_png(id, preset.clone(), target.clone(), body.clone()).ok()?
+            } else {
+                Document::from_direct_panel_file(id, profile.clone()?, Format::Markdown,
+                    Utf8Text::from_bytes(BODY.as_bytes().to_vec()).ok()?).ok()?
+            };
             let notice = app.direct_file_disclosure(&doc).ok()?;
+            if png && !notice.contains("处理后的 PNG（1×1）") { return None; }
             let window = app.anywhere_question.as_mut()?;
             window.reveal();
             window.show_direct_file_confirmation(doc, notice, after).ok()?;
@@ -1558,23 +1580,30 @@ impl App {
         let quiet = |app: &Self| app.next == next && app.busy.is_none() && probe.awaiting_first_request();
 
         self.ensure_anywhere_frame().ok()?;
-        let (_, cancel) = open(self, unsafe { GetTickCount().wrapping_sub(32) })?;
+        let (send, cancel) = open(self, unsafe { GetTickCount().wrapping_sub(32) })?;
         let before = quiet(self);
-        let canceled = before && post(cancel, WM_KEYDOWN, 0) && dispatch(self, cancel, WM_KEYDOWN, 0)
-            && quiet(self) && self.anywhere_question.as_ref().is_some_and(|w| w.document().is_none() && !w.frame_visible());
+        let (send, canceled, stale, native_ready) = if png {
+            // TXT/MD already covers Cancel, old queued input, and repeat.
+            unsafe { SetFocus(send); }
+            (send, None, None, before && unsafe { GetFocus() == send })
+        } else {
+            let canceled = before && post(cancel, WM_KEYDOWN, 0) && dispatch(self, cancel, WM_KEYDOWN, 0)
+                && quiet(self) && self.anywhere_question.as_ref().is_some_and(|w| w.document().is_none() && !w.frame_visible());
 
-        // Queue to the reusable child while hidden. Process only after the
-        // disclosure paints and make the target otherwise valid for Send.
-        self.reveal();
-        let old_send = self.anywhere_question.as_ref()?.action_control(QuestionAction::Send);
-        let original_floor = unsafe { GetTickCount().wrapping_sub(32) };
-        let queued = canceled && post(old_send, WM_KEYDOWN, 0) && post(old_send, WM_KEYUP, UP);
-        let (send, _) = open(self, original_floor)?;
-        unsafe { SetFocus(send); }
-        let stale = queued && send == old_send && unsafe { GetFocus() == send }
-            && dispatch(self, send, WM_KEYDOWN, 0) && dispatch(self, send, WM_KEYUP, UP)
-            && quiet(self) && self.anywhere_question.as_ref().is_some_and(|w|
-                w.document().is_some_and(Document::direct_file_waiting));
+            // Queue to the reusable child while hidden. Process only after the
+            // disclosure paints and make the target otherwise valid for Send.
+            self.reveal();
+            let old_send = self.anywhere_question.as_ref()?.action_control(QuestionAction::Send);
+            let original_floor = unsafe { GetTickCount().wrapping_sub(32) };
+            let queued = canceled && post(old_send, WM_KEYDOWN, 0) && post(old_send, WM_KEYUP, UP);
+            let (send, _) = open(self, original_floor)?;
+            unsafe { SetFocus(send); }
+            let stale = queued && send == old_send && unsafe { GetFocus() == send }
+                && dispatch(self, send, WM_KEYDOWN, 0) && dispatch(self, send, WM_KEYUP, UP)
+                && quiet(self) && self.anywhere_question.as_ref().is_some_and(|w|
+                    w.document().is_some_and(Document::direct_file_waiting));
+            (send, Some(canceled), Some(stale), canceled && stale)
+        };
 
         // Native message clocks can share a tick. Wait for a strictly newer
         // tick after the measured paint rather than forging a MSG timestamp.
@@ -1583,9 +1612,9 @@ impl App {
         while unsafe { GetTickCount() == tick } && std::time::Instant::now() < until {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        let held = stale && unsafe { GetTickCount() != tick && GetFocus() == send }
+        let held = native_ready && unsafe { GetTickCount() != tick && GetFocus() == send }
             && post(send, WM_KEYDOWN, 0) && dispatch(self, send, WM_KEYDOWN, 0)
-            && post(send, WM_KEYDOWN, 1 << 30) && dispatch(self, send, WM_KEYDOWN, 1 << 30)
+            && (png || (post(send, WM_KEYDOWN, 1 << 30) && dispatch(self, send, WM_KEYDOWN, 1 << 30)))
             && quiet(self);
         let released = held && post(send, WM_KEYUP, UP) && dispatch(self, send, WM_KEYUP, UP)
             && self.next == next + 1;
@@ -1593,11 +1622,19 @@ impl App {
             && self.next == next + 1 && self.anywhere_question.as_ref().is_some_and(|w|
                 w.document().is_some_and(|doc| doc.exportable_answer() == Some(smoke::FIRST)));
         let server = probe.finish(received);
-        Self::record_smoke(format_args!(
-            "owned direct file confirmation: before={before} cancel_no_wire={canceled} stale_no_wire={stale} held_no_wire={held} fresh_release={released} received={received} server={}/{}",
-            server.stage, server.state
-        ));
-        Some(before && canceled && stale && held && released && received && server.state == "served")
+        if png {
+            Self::record_smoke(format_args!(
+                "owned direct PNG confirmation: painted={native_ready} before={before} down_no_wire={held} fresh_release={released} received={received} server={}/{}",
+                server.stage, server.state
+            ));
+        } else {
+            let (canceled, stale) = (canceled.unwrap_or(false), stale.unwrap_or(false));
+            Self::record_smoke(format_args!(
+                "owned direct file confirmation: before={before} cancel_no_wire={canceled} stale_no_wire={stale} held_no_wire={held} fresh_release={released} received={received} server={}/{}",
+                server.stage, server.state
+            ));
+        }
+        Some(before && native_ready && held && released && received && server.state == "served")
     }
 
     pub(super) fn exercise_text_preset_dispatch(&mut self) -> bool {
@@ -1801,14 +1838,18 @@ impl App {
                 sent = Some(received && server.state == "served");
                 Self::record_smoke(format_args!("text preset wire: received={received} server={}/{}", server.stage, server.state));
             }
-            let file_confirm = if hosted { self.exercise_owned_direct_file_confirmation(&profile.0) } else { None };
+            let file_confirm = if hosted { self.exercise_owned_direct_file_confirmation(&profile.0, false) } else { None };
+            let png_confirm = if hosted && core::EXPLORER_DIRECT_PNG_PREVIEW_READY && file_confirm == Some(true) {
+                self.exercise_owned_direct_file_confirmation(&profile.0, true)
+            } else { None };
             let isolated = self.conv.draft == "应保留的旧草稿" && self.conv.last.is_empty() && self.recent.list().count() == original_recent;
             Self::record_smoke(format_args!(
-                "text preset dispatch: exact_match={exact_match} search_only={search_only} generic_refused={generic_refused} home_notice={home_notice} panel_notice={panel_notice} keydown={keydown} repeat_refused={repeat_refused} moved_focus_refused={moved_focus_refused} down_refused={down_refused} wrong_release={wrong_release} fallback={fallback:?} direct={direct:?} compose_no_send={draft} composed_send={sent:?} separate_from_chat={isolated} file_confirm={file_confirm:?}"
+                "text preset dispatch: exact_match={exact_match} search_only={search_only} generic_refused={generic_refused} home_notice={home_notice} panel_notice={panel_notice} keydown={keydown} repeat_refused={repeat_refused} moved_focus_refused={moved_focus_refused} down_refused={down_refused} wrong_release={wrong_release} fallback={fallback:?} direct={direct:?} compose_no_send={draft} composed_send={sent:?} separate_from_chat={isolated} file_confirm={file_confirm:?} png_confirm={png_confirm:?}"
             ));
             Some(exact_match && search_only && generic_refused && home_notice && panel_notice && keydown && repeat_refused
                 && moved_focus_refused && down_refused && wrong_release && draft && isolated
-                && (!hosted || (fallback == Some(true) && direct == Some(true) && sent == Some(true) && file_confirm == Some(true))))
+                && (!hosted || (fallback == Some(true) && direct == Some(true) && sent == Some(true) && file_confirm == Some(true)
+                    && (!core::EXPLORER_DIRECT_PNG_PREVIEW_READY || png_confirm == Some(true)))))
         })() == Some(true);
         self.retire_detached_question();
         self.anywhere_question = original_window;
