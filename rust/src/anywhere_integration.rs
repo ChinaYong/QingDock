@@ -441,7 +441,7 @@ impl App {
                 // Even with focus, an arbitrary ordinary WM_COMMAND has no
                 // native-button receipt and cannot commit the clipboard.
                 unsafe { SetFocus(copy); }
-                send(frame, WM_COMMAND, usize::from(GetDlgCtrlID(copy) as u16), copy as isize);
+                send(frame, WM_COMMAND, usize::from(unsafe { GetDlgCtrlID(copy) } as u16), copy as isize);
                 self.dispatch_native_message(&wake);
                 let ignored = previous == host_clipboard::launcher_clipboard_sequence();
                 native_key(self, copy, VK_RETURN);
