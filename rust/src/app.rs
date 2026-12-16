@@ -163,7 +163,7 @@ const HOME_LAYOUT_CHOICES: [(u16, ResultLayout, &str, &str); 2] = [
 const HOME_HELP_TITLE: &str = "快捷主页操作帮助";
 const HOME_OBJECT_READY: &str = "已接收对象；按 Esc 或选择「清除对象」可恢复搜索。";
 const HOME_SEARCH_CUE: &str = "输入名称、拼音或指令，也可粘贴图片 / 文件";
-const HOME_HELP_TEXT: &str = "Tab 切换控件，方向键选择结果。\r\nEnter 打开，Ctrl+V 粘贴，右键更多操作。\r\n点击窗外收起。";
+const HOME_HELP_TEXT: &str = "Tab 切换控件，方向键选择结果。\r\nEnter 打开，Ctrl+V 粘贴，右键更多操作。\r\n搜索框 Ctrl+Alt+V：用剪贴板背景提问。\r\n点击窗外收起。";
 const DO: u16 = 120;
 const COPY: u16 = 121;
 const SAVE: u16 = 122;
@@ -1033,9 +1033,14 @@ impl Bridge {
 #[derive(Clone, Copy)]
 enum QuestionPastePurpose { New, Replace, Home }
 
+enum HomeQuestionPasteOrigin {
+    Result(plugins::Match),
+    Search(Option<Action>),
+}
+
 struct HomeQuestionPaste {
-    original: plugins::Match,
-    row: usize,
+    origin: HomeQuestionPasteOrigin,
+    row: isize,
     rows: u64,
     query: Vec<u16>,
     search_range: (u32, u32),
@@ -3472,8 +3477,7 @@ impl App {
                 self.action_window_is_current(Surface::Launcher) && self.launcher_object.kind() == InputKind::None
                     && get_units(self.search) == saved.query)
             {
-                let removed = self.restore_home_layout_by(saved.layout, |old, current|
-                    matches!((old, current), (Action::Registered(a), Action::Registered(b)) if a == b));
+                let removed = self.restore_home_layout_by(saved.layout, Action::same_launcher_bookmark);
                 if removed { self.status("原选中项已不在结果中，请重新选择。"); }
             }
         }
@@ -6594,16 +6598,17 @@ impl App {
         if let Some((_, Action::Registered(hit))) = self.items.get(self.selected_row() as usize) {
             if hit.id == plugins::HOME_CLIPBOARD_QUESTION && matches!(hit.run, Run::AskAboutClipboard) {
                 if self.paste_target.is_some() || self.paste_busy { return Err("仍在读取剪贴板，请稍后重试。".into()); }
-                let Some(witness) = self.home_question_paste_witness(hit) else { return Ok(()); };
+                let origin = HomeQuestionPasteOrigin::Result(hit.as_ref().clone());
+                let Some(witness) = self.home_question_paste_witness(origin) else { return Ok(()); };
                 return self.start_question_paste(QuestionPastePurpose::Home, Some(witness));
             }
         }
         self.activate()
     }
 
-    fn home_question_paste_witness(&self, hit: &plugins::Match) -> Option<HomeQuestionPaste> {
+    fn home_question_paste_witness(&self, origin: HomeQuestionPasteOrigin) -> Option<HomeQuestionPaste> {
         let witness = HomeQuestionPaste {
-            original: hit.clone(), row: usize::try_from(self.selected_row()).ok()?,
+            origin, row: self.selected_row(),
             rows: HOME_RESULT_ROWS.with(Cell::get), query: get_units(self.search), search_range: self.search_selection(),
         };
         self.question_paste_current(self.action_stamp(), QuestionPastePurpose::Home, Some(&witness))
@@ -6616,15 +6621,29 @@ impl App {
         }
         if matches!(purpose, QuestionPastePurpose::Home) {
             let Some(home) = home else { return false; };
-            return self.action_source_is_current(Surface::Launcher) && self.items_view == Some(View::Home)
-                && self.launcher_object.kind() == InputKind::None && self.paste_target.is_none()
-                && !self.ime_blocks_focus(self.search)
-                && unsafe { GetFocus() == self.results.hwnd() && IsWindowVisible(self.results.hwnd()) != 0 }
-                && self.selected_row() == home.row as isize && HOME_RESULT_ROWS.with(Cell::get) == home.rows
-                && get_units(self.search) == home.query && self.search_selection() == home.search_range
-                && matches!(self.items.get(home.row), Some((_, Action::Registered(hit)))
-                    if hit.as_ref() == &home.original && hit.surface == Surface::Launcher
-                        && hit.id == plugins::HOME_CLIPBOARD_QUESTION && matches!(hit.run, Run::AskAboutClipboard));
+            if !self.action_source_is_current(Surface::Launcher) || self.items_view != Some(View::Home)
+                || self.launcher_object.kind() != InputKind::None || self.paste_target.is_some()
+                || self.ime_blocks_focus(self.search)
+                || self.selected_row() != home.row || HOME_RESULT_ROWS.with(Cell::get) != home.rows
+                || get_units(self.search) != home.query || self.search_selection() != home.search_range
+            { return false; }
+            let current = self.items.get(home.row as usize).map(|(_, action)| action);
+            match &home.origin {
+                HomeQuestionPasteOrigin::Result(original) => {
+                    (unsafe { GetFocus() == self.results.hwnd() && IsWindowVisible(self.results.hwnd()) != 0 })
+                        && matches!(current, Some(Action::Registered(hit))
+                            if hit.as_ref() == original && hit.surface == Surface::Launcher
+                                && hit.id == plugins::HOME_CLIPBOARD_QUESTION && matches!(hit.run, Run::AskAboutClipboard))
+                }
+                HomeQuestionPasteOrigin::Search(original) => {
+                    (unsafe { GetFocus() == self.search && IsWindowVisible(self.search) != 0 })
+                        && match (original.as_ref(), current) {
+                            (None, None) => true,
+                            (Some(old), Some(current)) => old.same_launcher_bookmark(current),
+                            _ => false,
+                        }
+                }
+            }
         }
         let button = match purpose {
             QuestionPastePurpose::New if self.selection_question.is_none() => self.buttons[5],
@@ -8555,6 +8574,30 @@ impl App {
                 self.view as u8,
                 unsafe { GetForegroundWindow() == self.h && GetAncestor(m.hwnd, GA_ROOT) == self.h },
             );
+        }
+        // A Home search shortcut, never a registered system hotkey. Queue-local
+        // modifiers describe this key message; Right Alt may be AltGr.
+        if matches!(m.message, WM_KEYDOWN | WM_SYSKEYDOWN) && m.wParam == b'V' as usize
+            && self.view == View::Home && m.hwnd == self.search
+        {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LMENU, VK_RMENU};
+            if unsafe {
+                GetFocus() == self.search && GetForegroundWindow() == self.h
+                    && GetKeyState(VK_CONTROL as i32) < 0 && GetKeyState(VK_LMENU as i32) < 0
+                    && GetKeyState(VK_SHIFT as i32) >= 0 && GetKeyState(VK_RMENU as i32) >= 0
+            } {
+                if self.ime_blocks_focus(self.search) { return false; }
+                if m.lParam & (1 << 30) == 0 {
+                    let selected = self.items.get(self.selected_row() as usize).map(|(_, action)| action.clone());
+                    if let Some(home) = self.home_question_paste_witness(HomeQuestionPasteOrigin::Search(selected)) {
+                        self.grouped_arrow_navigation = false;
+                        if let Err(error) = self.start_question_paste(QuestionPastePurpose::Home, Some(home)) {
+                            self.status(&error);
+                        }
+                    }
+                }
+                return true;
+            }
         }
         if m.message != WM_KEYDOWN && !(m.message == WM_SYSKEYDOWN && m.wParam == VK_F10 as usize) {
             if matches!(
@@ -15974,7 +16017,7 @@ exit $Code
             };
             let arm = |app: &mut Self, hit: &plugins::Match| -> Option<()> {
                 unsafe { SetFocus(app.results.hwnd()); }
-                let home = app.home_question_paste_witness(hit)?;
+                let home = app.home_question_paste_witness(HomeQuestionPasteOrigin::Result(hit.clone()))?;
                 app.question_paste = Some(QuestionPaste {
                     purpose: QuestionPastePurpose::Home, home: Some(home), stamp: app.action_stamp(),
                     expires: std::time::Instant::now() + std::time::Duration::from_secs(2),
@@ -16003,6 +16046,61 @@ exit $Code
                 Some(bare_blocked && stale_blocked && admitted && restored && self.next == active && self.busy.is_none())
             })() == Some(true)
         } else { false };
+        let home_chord = if home_background {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LMENU, VK_RMENU};
+            const QUERY: &str = "QingDockChordFixture🦊";
+            let path = PathBuf::from(r"C:\Fixture\chord-target.lnk");
+            let apps = std::mem::replace(&mut self.apps, vec![
+                IndexedApp { label: QUERY.into(), path: path.clone(), search: SearchKey::new(QUERY) },
+            ]);
+            let chord = (|| -> Option<bool> {
+                set(self.search, QUERY);
+                self.dispatch_native_message(&MSG { hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } });
+                let row = self.items.iter().position(|(_, action)|
+                    matches!(action, Action::App(found) if found == &path))?;
+                self.select_row(row);
+                send(self.search, EM_SETSEL, 1, 5);
+                let active = self.next;
+                // Make any fresh real binding stop at the existing config check,
+                // before even asking Windows for a clipboard sequence number.
+                let revision = self.config_revision.take();
+                let pressed = |app: &mut Self, left: bool, repeated: bool| {
+                    let mut saved = [0u8; 256];
+                    if unsafe { GetKeyboardState(saved.as_mut_ptr()) } == 0 { return None; }
+                    let mut state = saved;
+                    for (key, down) in [(VK_CONTROL, true), (VK_MENU, true), (VK_LMENU, left), (VK_RMENU, !left), (VK_SHIFT, false)] {
+                        state[key as usize] = (state[key as usize] & 0x7f) | (if down { 0x80 } else { 0 });
+                    }
+                    if unsafe { SetKeyboardState(state.as_ptr()) } == 0 { return None; }
+                    let consumed = app.shortcut(&MSG { hwnd: app.search, message: WM_KEYDOWN,
+                        wParam: b'V' as usize, lParam: if repeated { 1 << 30 } else { 0 },
+                        ..unsafe { std::mem::zeroed() } });
+                    (unsafe { SetKeyboardState(saved.as_ptr()) } != 0).then_some(consumed)
+                };
+                self.status("");
+                let altgr = pressed(self, false, false) == Some(false) && self.home_feedback.borrow().is_empty();
+                let repeated = pressed(self, true, true) == Some(true) && self.home_feedback.borrow().is_empty();
+                let dispatched = pressed(self, true, false) == Some(true)
+                    && self.home_feedback.borrow().as_str() == "配置已改变，请刷新设置后重试。";
+                let without_read = self.question_paste.is_none() && !self.paste_busy;
+                self.config_revision = revision;
+
+                let home = self.home_question_paste_witness(HomeQuestionPasteOrigin::Search(Some(Action::App(path.clone()))))?;
+                self.question_paste = Some(QuestionPaste { purpose: QuestionPastePurpose::Home, home: Some(home),
+                    stamp: self.action_stamp(), expires: std::time::Instant::now() + std::time::Duration::from_secs(2) });
+                let receipt = self.finish_question_paste(Some(CONTEXT.into())).is_ok() && self.view == View::Answer
+                    && get(self.edit).is_empty() && self.selection_question.as_ref().is_some_and(|q|
+                        q.text == CONTEXT && q.parked.draft == PARKED && q.source == core::QuestionContext::Clipboard);
+                let restored = self.exercise_key(VK_ESCAPE, self.edit, false) && self.view == View::Home
+                    && get(self.search) == QUERY && self.search_selection() == (1, 5) && self.conv.draft == PARKED
+                    && unsafe { GetFocus() == self.search }
+                    && matches!(self.items.get(self.selected_row() as usize), Some((_, Action::App(found))) if found == &path);
+                Some(altgr && repeated && dispatched && without_read && receipt && restored
+                    && self.next == active && self.busy.is_none())
+            })() == Some(true);
+            self.apps = apps;
+            chord
+        } else { false };
         self.config_revision = saved_revision;
         self.switch(View::Home);
         self.settings = settings;
@@ -16012,8 +16110,8 @@ exit $Code
         self.rebuild();
         send(self.search, EM_SETSEL, saved_home.1.0 as usize, saved_home.1.1 as isize);
         let isolated = self.recent.list().count() == recent;
-        Self::record_smoke(format_args!("AI selection question: composed={opened} no_send={blank} parked_after_late={stale} isolated={isolated} model_choice={model} clipboard_background={pasted} selected_preview={selected_preview} replaced_background={replaced_background} home_background={home_background}"));
-        opened && blank && stale && isolated && model && pasted && selected_preview && replaced_background && home_background
+        Self::record_smoke(format_args!("AI selection question: composed={opened} no_send={blank} parked_after_late={stale} isolated={isolated} model_choice={model} clipboard_background={pasted} selected_preview={selected_preview} replaced_background={replaced_background} home_background={home_background} home_chord={home_chord}"));
+        opened && blank && stale && isolated && model && pasted && selected_preview && replaced_background && home_background && home_chord
     }
 
     fn exercise_selection_translation(&mut self) -> bool {
