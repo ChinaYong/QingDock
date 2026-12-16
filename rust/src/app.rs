@@ -1036,10 +1036,17 @@ struct QuestionPaste {
     expires: std::time::Instant,
 }
 
+#[derive(Clone, Copy)]
+struct QuestionPreview {
+    selection: (u32, u32),
+    first_line: isize,
+}
+
 struct SelectionQuestion {
     parked: Conversation,
     text: String,
     source: core::QuestionContext,
+    preview: Option<QuestionPreview>,
     provider: Provider,
     connection_host: String,
     request: Option<u64>,
@@ -1293,7 +1300,7 @@ struct App {
     tooltip: HWND,
     _tooltip_text: Vec<Vec<u16>>,
     more_tooltip_text: [Vec<u16>; 3],
-    pin_paste_tip_text: [Vec<u16>; 2],
+    pin_paste_tip_text: [Vec<u16>; 3],
     app_history: AppHistory,
     launcher_history_dirty: bool,
     buttons: [HWND; 6],
@@ -2244,6 +2251,7 @@ impl App {
         let mut pin_paste_tip_text = [
             wide("固定或取消固定到超级面板；F2 也可切换"),
             wide("读取剪贴板文字作为单次提问背景，不会自动发送"),
+            wide("查看或收起本次附带的只读原文，不会发送"),
         ];
         if !tooltip.is_null() {
             let tool = hover_tool(h, more, more_tooltip_text[2].as_mut_ptr());
@@ -3553,9 +3561,11 @@ impl App {
         if paste_background {
             unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(self.buttons[5], 1); }
         }
-        show(self.buttons[5], view == View::Pick || paste_background);
-        if (view == View::Pick || paste_background) && !self.tooltip.is_null() {
-            let label = &self.pin_paste_tip_text[usize::from(paste_background)];
+        let preview_background = view == View::Answer && self.selection_question.is_some();
+        show(self.buttons[5], view == View::Pick || paste_background || preview_background);
+        if (view == View::Pick || paste_background || preview_background) && !self.tooltip.is_null() {
+            let tip = if preview_background { 2 } else { usize::from(paste_background) };
+            let label = &self.pin_paste_tip_text[tip];
             let tool = hover_tool(self.h, self.buttons[5], label.as_ptr().cast_mut());
             send(self.tooltip, TTM_UPDATETIPTEXTW, 0, &tool as *const TTTOOLINFOW as isize);
         }
@@ -3595,7 +3605,7 @@ impl App {
                     set(self.hint, &format!("AI 对话  ·  {title}  ｜  Ctrl+Enter 发送"));
                 }
                 set(self.edit, &lines(&self.conv.draft));
-                set(self.text, &lines(&self.conv.text));
+                set(self.text, &lines(self.answer_display_text()));
                 set(self.buttons[0], "发送 / 追问");
                 set(self.buttons[4], "会话");
                 if self.selection_question.is_none() { set(self.buttons[5], "粘贴背景"); }
@@ -3747,7 +3757,9 @@ impl App {
     }
     fn update_answer_copy_action(&self) {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
-        let (label, enabled) = if self.assistant_reply_in_flight() {
+        let (label, enabled) = if self.question_preview_is_open() {
+            ("原文预览", false)
+        } else if self.assistant_reply_in_flight() {
             ("回答生成中", false)
         } else if !self.conv.incomplete() {
             ("复制最近回答", true)
@@ -3798,7 +3810,7 @@ impl App {
         let job = self.busy.as_ref().filter(|job| job.kind == Job::Assistant && !job.is_stale()
             && !job.cancel.load(Ordering::Relaxed) && self.reply_append_failed != Some(job.id))?;
         (self.reply_append_ready && matches!(self.view, View::Quick | View::Answer) && !self.conv.incomplete()
-            && unsafe {
+            && !self.question_preview_is_open() && unsafe {
                 GetForegroundWindow() == self.h && IsWindowVisible(self.text) != 0
                     && GetWindowLongW(self.text, GWL_STYLE) as u32 & ES_READONLY as u32 != 0
             } && send(self.text, EM_GETLIMITTEXT, 0, 0) == REPLY_APPEND_UNITS as isize).then_some(job.id)
@@ -3809,7 +3821,7 @@ impl App {
         let job = self.reply_append_job();
         let quick;
         let value: &str = match self.view {
-            View::Answer => &self.conv.text,
+            View::Answer => self.answer_display_text(),
             View::Quick => {
                 quick = self.conv.quick_display();
                 &quick
@@ -5958,6 +5970,7 @@ impl App {
 
     fn dismiss(&mut self) {
         self.cancel_question_paste();
+        self.close_question_preview();
         self.retire_preview_token();
         self.reply_projection = None;
         if let Some(panel) = &mut self.settings_panel { panel.abandon_catalog(); }
@@ -6525,7 +6538,7 @@ impl App {
         let prompt = format!("当前连接：{}。点击「{send_label}」才发送附带文字。",
             consent_identity(&provider.id, 24));
         self.selection_question = Some(SelectionQuestion {
-            parked, text, source, provider, connection_host, request: None, answered: false,
+            parked, text, source, preview: None, provider, connection_host, request: None, answered: false,
         });
         if self.view == View::Answer {
             // The old native Edit still contains the parked draft. Do not
@@ -6612,6 +6625,7 @@ impl App {
 
     fn retire_selection_question(&mut self) {
         let Some(question) = self.selection_question.take() else { return; };
+        if question.preview.is_some() { set(self.text, ""); }
         if let Some(job) = self.busy.as_mut().filter(|job| Some(job.id) == question.request) {
             job.stale = true;
             job.cancel.store(true, Ordering::Relaxed);
@@ -6638,11 +6652,64 @@ impl App {
         }
     }
 
+    fn question_preview_is_open(&self) -> bool {
+        self.view == View::Answer && self.selection_question.as_ref().is_some_and(|question| question.preview.is_some())
+    }
+
+    fn answer_display_text(&self) -> &str {
+        if let Some(question) = self.selection_question.as_ref().filter(|question| question.preview.is_some()) {
+            &question.text
+        } else { &self.conv.text }
+    }
+
+    fn toggle_question_preview(&mut self) {
+        if self.view != View::Answer || self.selection_question.is_none()
+            || self.user_job_active() || has_pending_session_event_since(0)
+            || unsafe { GetForegroundWindow() != self.h || GetFocus() != self.buttons[5] || IsWindowVisible(self.h) == 0 }
+        { return; }
+        if self.question_preview_is_open() {
+            self.close_question_preview();
+            return;
+        }
+        let saved = QuestionPreview {
+            selection: edit_selection(self.text),
+            first_line: send(self.text, EM_GETFIRSTVISIBLELINE, 0, 0),
+        };
+        self.selection_question.as_mut().unwrap().preview = Some(saved);
+        self.reply_projection = None;
+        set(self.text, &lines(self.answer_display_text()));
+        send(self.text, EM_SETSEL, 0, 0);
+        send(self.text, EM_SCROLLCARET, 0, 0);
+        self.update_question_preview_controls();
+    }
+
+    fn close_question_preview(&mut self) {
+        if !self.question_preview_is_open() { return; }
+        let Some(saved) = self.selection_question.as_mut().and_then(|question| question.preview.take()) else { return; };
+        self.reply_projection = None;
+        set(self.text, &lines(&self.conv.text));
+        send(self.text, EM_SETSEL, saved.selection.0 as usize, saved.selection.1 as isize);
+        let current = send(self.text, EM_GETFIRSTVISIBLELINE, 0, 0);
+        if saved.first_line >= 0 && current >= 0 && saved.first_line != current {
+            send(self.text, EM_LINESCROLL, 0, saved.first_line - current);
+        }
+        self.update_question_preview_controls();
+    }
+
+    fn update_question_preview_controls(&self) {
+        self.update_selection_question_target();
+        self.update_selection_question_action();
+        self.update_answer_copy_action();
+        self.update_reply_save_action();
+    }
+
     fn update_selection_question_target(&self) {
         if let Some(question) = &self.selection_question {
-            let label = match question.source {
-                core::QuestionContext::Selection => "已附带",
-                core::QuestionContext::Clipboard => "剪贴板背景",
+            let label = match (question.source, question.preview.is_some()) {
+                (core::QuestionContext::Selection, false) => "已附带",
+                (core::QuestionContext::Clipboard, false) => "剪贴板背景",
+                (core::QuestionContext::Selection, true) => "选区原文（只读）",
+                (core::QuestionContext::Clipboard, true) => "剪贴板原文（只读）",
             };
             set(self.hint, &format!("{label} {} 个字符  ·  {} @ {}",
                 question.text.chars().count(), consent_identity(&question.provider.model, 28),
@@ -6658,9 +6725,11 @@ impl App {
             else { (Self::question_send_label(question.source), true) };
         set(self.buttons[0], caption);
         set(self.buttons[4], QUESTION_MODEL_BUTTON);
+        set(self.buttons[5], if question.preview.is_some() { "收起原文" } else { "看原文" });
         unsafe {
             EnableWindow(self.buttons[0], i32::from(enabled));
             EnableWindow(self.buttons[4], i32::from(enabled && !self.user_job_active()));
+            EnableWindow(self.buttons[5], i32::from(question.request.is_none() && !self.user_job_active()));
         }
     }
 
@@ -6733,7 +6802,7 @@ impl App {
         if clear_previous {
             self.conv.begin_answer();
             self.conv.text.clear();
-            self.update_output();
+            if !self.question_preview_is_open() { self.update_output(); }
             self.update_answer_copy_action();
             self.update_reply_save_action();
         }
@@ -6781,9 +6850,12 @@ impl App {
         }
         // Store neither the attached payload nor an ordinary chat turn in Active/Recent.
         self.ask(Job::Assistant, provider, String::new(), turns, None, true)?;
-        self.selection_question.as_mut().unwrap().request = Some(self.next);
+        let question = self.selection_question.as_mut().unwrap();
+        question.request = Some(self.next);
+        question.preview = None;
         self.conv.text.clear();
         self.conv.begin_answer();
+        self.update_selection_question_target();
         self.update_selection_question_action();
         self.update_answer_copy_action();
         self.refresh_output(true);
@@ -7744,6 +7816,9 @@ impl App {
             let value = kind.text(&self.pick_input()?, &[])?;
             return self.request_object_copy(kind, value, true);
         }
+        if self.question_preview_is_open() {
+            return Err("请先收起原文，再复制回答。".into());
+        }
         if self.view == View::Answer && self.assistant_reply_in_flight() {
             return Err(ANSWER_COPY_PENDING.into());
         }
@@ -7782,6 +7857,7 @@ impl App {
         }
     }
     fn reply_export(&self) -> Result<(&str, Option<&str>), &'static str> {
+        if self.question_preview_is_open() { return Err("请先收起原文，再保存回答。"); }
         if self.assistant_reply_in_flight() {
             return Err(REPLY_SAVE_PENDING);
         }
@@ -7800,6 +7876,7 @@ impl App {
             Ok((_, None)) => ("保存", true),
             Ok((_, Some(_))) => ("保存已收到内容", true),
             Err(REPLY_SAVE_PENDING) => ("回答生成中", false),
+            Err(_) if self.question_preview_is_open() => ("原文预览", false),
             Err(_) => ("无正文可保存", false),
         };
         set(self.buttons[2], label);
@@ -8152,6 +8229,11 @@ impl App {
                     self.rebuild_home_edit();
                 },
                 (LIST, LBN_DBLCLK_CODE) if self.view == View::Pick => {}
+                (DO, 0) if self.view == View::Answer && self.selection_question.is_some() => {
+                    // Ctrl+Enter has its own fresh-key route from the question
+                    // Edit. A late generic command cannot submit from it.
+                    if unsafe { GetFocus() == self.buttons[0] } { self.send_selection_question()?; }
+                }
                 (LIST, LBN_DBLCLK_CODE) | (DO, 0) => self.activate()?,
                 (LIST, 1) if self.view == View::Plugins => self.refresh_plugin_details(),
                 (LIST, 1) if self.view == View::Pick => self.refresh_pick_pin(),
@@ -8225,8 +8307,10 @@ impl App {
                 (COPY, 0) => self.copy_value()?,
                 (SAVE, 0) if self.view == View::Plugins => self.rescan_plugins(),
                 (SAVE, 0) => self.save()?,
-                (PIN, 0) if self.view == View::Answer && self.selection_question.is_none() =>
-                    self.begin_question_paste()?,
+                (PIN, 0) if self.view == View::Answer => {
+                    if self.selection_question.is_some() { self.toggle_question_preview(); }
+                    else { self.begin_question_paste()?; }
+                }
                 (PIN, 0) => self.toggle_pin()?,
                 (SESSION, 0) if self.view == View::Quick => {
                     self.quick_copy_text(true)?;
@@ -8463,7 +8547,18 @@ impl App {
             }
             if key == VK_ESCAPE {
                 if self.view == View::Answer && self.selection_question.is_some() {
-                    if m.lParam & (1 << 30) == 0 { self.switch(View::Home); }
+                    if m.lParam & (1 << 30) == 0 {
+                        if self.question_preview_is_open() {
+                            self.close_question_preview();
+                            if f == self.text && GetForegroundWindow() == self.h {
+                                let range = edit_selection(self.edit);
+                                SetFocus(self.edit);
+                                if GetFocus() == self.edit {
+                                    send(self.edit, EM_SETSEL, range.0 as usize, range.1 as isize);
+                                }
+                            }
+                        } else { self.switch(View::Home); }
+                    }
                     return true;
                 }
                 if self.view == View::Plugins {
@@ -8564,11 +8659,10 @@ impl App {
                 if plain_arrow { self.note_home_keyboard_choice(before); }
                 return true;
             }
-            if key == VK_RETURN && self.view == View::Answer && self.selection_question.is_none()
-                && m.hwnd == f && f == self.buttons[5] && plain
-            {
+            if key == VK_RETURN && self.view == View::Answer && m.hwnd == f && f == self.buttons[5] && plain {
                 if m.lParam & (1 << 30) == 0 {
-                    if let Err(error) = self.begin_question_paste() { self.status(&error); }
+                    if self.selection_question.is_some() { self.toggle_question_preview(); }
+                    else if let Err(error) = self.begin_question_paste() { self.status(&error); }
                 }
                 return true;
             }
@@ -15584,6 +15678,7 @@ exit $Code
         let blank = opened && self.activate().is_err() && self.next == before && self.busy.is_none();
         let mut model = false;
         let mut stale = false;
+        let mut selected_preview = false;
         if blank {
             const DRAFT: &str = "这是独立的临时问题 🦊";
             set(self.edit, DRAFT);
@@ -15592,6 +15687,22 @@ exit $Code
             self.conv.text.clone_from(&self.conv.last);
             self.conv.mark_incomplete("合成错误".into());
             self.dispatch_native_message(&MSG { hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } });
+            self.update_output();
+            send(self.text, EM_SETSEL, 0, 2);
+            let before_preview = get(self.text);
+            let closed_initially = !self.question_preview_is_open() && !before_preview.contains("选中🦊");
+            let seen = self.exercise_key(VK_RETURN, self.buttons[5], false)
+                && self.question_preview_is_open() && get(self.text) == lines(CONTEXT)
+                && get(self.hint).contains("选区原文（只读）")
+                && self.copy_value().is_err() && self.reply_export().is_err()
+                && self.next == before && self.busy.is_none();
+            let closed = self.exercise_key(VK_ESCAPE, self.text, false)
+                && !self.question_preview_is_open() && self.view == View::Answer
+                && get(self.text) == before_preview && edit_selection(self.text) == (0, 2)
+                && edit_selection(self.edit) == (1, 4) && get(self.edit) == DRAFT
+                && unsafe { GetFocus() == self.edit };
+            let queued_send_ignored = self.event(Event::Command(DO, 0)).is_ok() && self.next == before;
+            selected_preview = closed_initially && seen && closed && queued_send_ignored;
             unsafe { SetFocus(self.buttons[4]); }
             let stamp = self.action_stamp();
             let disk = self.settings.clone();
@@ -15641,9 +15752,12 @@ exit $Code
                 && get(self.hint).contains("剪贴板背景") && get(self.buttons[0]) == "发送（含背景）"
                 && self.selection_question.as_ref().is_some_and(|q| q.source == core::QuestionContext::Clipboard
                     && q.text == CONTEXT && q.parked.draft == PARKED);
+            let clipboard_preview = local && self.exercise_key(VK_RETURN, self.buttons[5], false)
+                && self.question_preview_is_open() && get(self.hint).contains("剪贴板原文（只读）")
+                && get(self.text) == lines(CONTEXT) && self.next == active && self.busy.is_none();
             let returned = self.event(Event::Command(NAV_HOME, 0)).is_ok()
-                && self.view == View::Home && self.conv.draft == PARKED;
-            local && returned
+                && self.view == View::Home && self.conv.draft == PARKED && !get(self.text).contains("选中🦊");
+            clipboard_preview && returned
         } else { false };
         self.switch(View::Home);
         self.settings = settings;
@@ -15651,8 +15765,8 @@ exit $Code
         self.conv = conversation;
         self.rebuild();
         let isolated = self.recent.list().count() == recent;
-        Self::record_smoke(format_args!("AI selection question: composed={opened} no_send={blank} parked_after_late={stale} isolated={isolated} model_choice={model} clipboard_background={pasted}"));
-        opened && blank && stale && isolated && model && pasted
+        Self::record_smoke(format_args!("AI selection question: composed={opened} no_send={blank} parked_after_late={stale} isolated={isolated} model_choice={model} clipboard_background={pasted} selected_preview={selected_preview}"));
+        opened && blank && stale && isolated && model && pasted && selected_preview
     }
 
     fn exercise_selection_translation(&mut self) -> bool {
