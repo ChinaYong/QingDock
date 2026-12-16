@@ -13,8 +13,9 @@ use crate::{
 use std::{cell::RefCell, path::Path, ptr::{null, null_mut}};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
-    Graphics::Gdi::{CreateFontW, DeleteObject, DEFAULT_CHARSET, HFONT},
-    System::LibraryLoader::GetModuleHandleW,
+    Graphics::Gdi::{CreateFontW, DeleteObject, RedrawWindow, DEFAULT_CHARSET, HFONT,
+        RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW},
+    System::{LibraryLoader::GetModuleHandleW, SystemInformation::GetTickCount},
     UI::{
         Controls::{EM_GETFIRSTVISIBLELINE, EM_GETLIMITTEXT, EM_GETSEL, EM_LIMITTEXT, EM_LINESCROLL,
             EM_SCROLLCARET, EM_SETSEL},
@@ -97,10 +98,20 @@ pub(crate) struct Receipt {
     focus: HWND,
     hwnd: HWND,
     pub(crate) clipboard_sequence: Option<u32>,
+    direct_press: Option<DirectPress>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Press { Pointer, Space }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DirectPaint { at: u32, output_revision: u64 }
+
+#[derive(Clone, Copy)]
+struct DirectPress { down: u32, paint: DirectPaint }
+
+#[derive(Clone, Copy)]
+struct DirectInput { message: u32, w: WPARAM, l: LPARAM, time: u32 }
 
 struct UiSlot {
     hwnd: HWND,
@@ -116,6 +127,11 @@ struct UiSlot {
     attachment_enter: Option<Receipt>,
     release: Option<Receipt>,
     queued: Option<Receipt>,
+    direct_after: Option<u32>,
+    direct_lost: bool,
+    direct_input: Option<DirectInput>,
+    direct_paints: u64,
+    direct_paint: Option<DirectPaint>,
 }
 
 thread_local! { static UI: RefCell<Vec<UiSlot>> = const { RefCell::new(Vec::new()) }; }
@@ -143,21 +159,48 @@ fn ime_active(owner: HWND) -> bool {
     ime_probe(owner).is_none_or(ImeProbe::is_active)
 }
 
-fn capture(owner: HWND, focus: HWND, action: Action) -> Option<Receipt> {
+fn capture(owner: HWND, focus: HWND, action: Action, native_down: Option<u32>) -> Option<Receipt> {
     if !crate::plugin_frame::identity(owner).is_some_and(|window| window.accepts_ui())
         || ime_active(owner)
         || unsafe { IsWindowVisible(focus) == 0 || IsWindowEnabled(focus) == 0 }
     { return None; }
-    let (draft, page_epoch, editor_revision) = with_slot(owner, |s|
-        action.allowed(s.page, s.doc.is_some()).then_some((s.doc, s.page_epoch, s.revision)))??;
+    let (draft, page_epoch, editor_revision, direct_press) = with_slot(owner, |s| {
+        if !action.allowed(s.page, s.doc.is_some()) || s.direct_lost { return None; }
+        let direct_press = match (action, s.direct_after) {
+            (Action::Send, Some(after)) => {
+                let paint = s.direct_paint.filter(|paint| paint.output_revision == s.output_revision)?;
+                let down = native_down.filter(|&time| direct_down_is_new(time, after, paint.at))?;
+                if !unsafe { plain() } { return None; }
+                Some(DirectPress { down, paint })
+            }
+            _ => None,
+        };
+        Some((s.doc, s.page_epoch, s.revision, direct_press))
+    })??;
     let clipboard_sequence = matches!(action, Action::CopyContext | Action::CopyReply | Action::Replace | Action::PasteNew)
         .then(host_clipboard::launcher_clipboard_sequence);
-    Some(Receipt { action, draft, page_epoch, editor_revision, focus, hwnd: owner, clipboard_sequence })
+    Some(Receipt { action, draft, page_epoch, editor_revision, focus, hwnd: owner, clipboard_sequence, direct_press })
+}
+
+fn direct_release(stamp: Receipt, native_up: Option<u32>) -> bool {
+    stamp.direct_press.is_none_or(|press|
+        native_up.is_some_and(|time| fresh_message_time(time, press.down)) && unsafe { plain() })
+}
+
+fn direct_paint_is_current(s: &UiSlot, stamp: Receipt) -> bool {
+    if stamp.action != Action::Send { return true; }
+    match (s.direct_after, stamp.direct_press) {
+        (Some(_), Some(press)) => s.direct_paint == Some(press.paint)
+            && press.paint.output_revision == s.output_revision,
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 fn queue(stamp: Receipt) {
     if let Some(wake) = with_slot(stamp.hwnd, |s| {
         if s.doc != stamp.draft || s.page_epoch != stamp.page_epoch || s.revision != stamp.editor_revision
+            || s.direct_lost || !direct_paint_is_current(s, stamp)
             || !stamp.action.allowed(s.page, s.doc.is_some()) { return None; }
         // Do not overwrite a prior pending command. Each consumed action
         // needs its own fresh native press or a nonrepeated key down.
@@ -172,6 +215,32 @@ fn queue(stamp: Receipt) {
 unsafe extern "system" fn frame_controls(
     hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, id: usize, _: usize,
 ) -> LRESULT {
+    if msg == WM_ACTIVATE && w as u16 == WA_INACTIVE as u16 {
+        let wake = with_slot(hwnd, |s| {
+            if s.direct_after.is_none() { return None; }
+            s.direct_lost = true;
+            s.direct_paint = None;
+            s.direct_input = None;
+            s.press = None;
+            s.attachment_enter = None;
+            s.queued = None;
+            Some(s.wake)
+        }).flatten();
+        if let Some(wake) = wake { PostMessageW(wake, WM_NULL, 0, 0); }
+    }
+    if matches!(msg, WM_SIZE | WM_DPICHANGED) {
+        with_slot(hwnd, |s| {
+            if s.direct_after.is_some() {
+                s.page_epoch = s.page_epoch.wrapping_add(1);
+                s.direct_paint = None;
+                s.direct_input = None;
+                s.press = None;
+                s.attachment_enter = None;
+                s.release = None;
+                s.queued = None;
+            }
+        });
+    }
     if msg == WM_COMMAND && w >> 16 == usize::from(EDIT_CHANGE)
         && w as u16 == EDIT && l as HWND == GetDlgItem(hwnd, i32::from(EDIT))
     {
@@ -222,6 +291,28 @@ unsafe extern "system" fn edit_events(
     DefSubclassProc(hwnd, msg, w, l)
 }
 
+fn fresh_message_time(message: u32, not_before: u32) -> bool {
+    // Win32 message and tick clocks wrap; the delay here is at most seconds.
+    message.wrapping_sub(not_before) < (1u32 << 31)
+}
+
+fn direct_down_is_new(down: u32, original_floor: u32, painted: u32) -> bool {
+    down != painted && fresh_message_time(down, painted) && fresh_message_time(down, original_floor)
+}
+
+#[test]
+fn direct_confirmation_requires_a_press_after_both_floors() {
+    assert!(!direct_down_is_new(100, 600, 90));
+    assert!(direct_down_is_new(600, 600, 450));
+    assert!(!direct_down_is_new(600, 450, 710));
+    assert!(!direct_down_is_new(710, 450, 710));
+    assert!(direct_down_is_new(711, 450, 710));
+    assert!(!direct_down_is_new(u32::MAX, u32::MAX - 3, 10));
+    assert!(direct_down_is_new(11, u32::MAX - 3, 10));
+    assert!(!fresh_message_time(10, 11));
+    assert!(fresh_message_time(11, 11)); // Native messages can share one coarse clock tick.
+}
+
 unsafe fn plain() -> bool {
     [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN].into_iter().all(|k| GetKeyState(i32::from(k)) >= 0)
 }
@@ -234,18 +325,29 @@ unsafe extern "system" fn button_events(
         return DefSubclassProc(hwnd, msg, w, l);
     };
     let already = with_slot(owner, |s| s.release.is_some()).unwrap_or(false);
+    let direct = action == Action::Send && with_slot(owner, |s| s.direct_after.is_some()) == Some(true);
+    let native_time = if direct && matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_KEYDOWN | WM_KEYUP) {
+        with_slot(owner, |s| s.direct_input.take()).flatten()
+            .filter(|input| input.message == msg && input.w == w && input.l == l).map(|input| input.time)
+    } else { None };
     let keep = |kind| {
-        let at = capture(owner, hwnd, action);
+        let at = capture(owner, hwnd, action, native_time);
         with_slot(owner, |s| s.press = at.map(|r| (kind, r)));
     };
     let take = |kind| with_slot(owner, |s| s.press.take()).flatten()
-        .filter(|(source, stamp)| *source == kind && stamp.focus == hwnd).map(|(_, stamp)| stamp);
+        .filter(|(source, stamp)| *source == kind && stamp.focus == hwnd && direct_release(*stamp, native_time))
+        .map(|(_, stamp)| stamp);
     let release = match msg {
+        WM_LBUTTONDBLCLK if direct => {
+            with_slot(owner, |s| s.press = None);
+            return 0;
+        }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if !already => { keep(Press::Pointer); None }
         WM_LBUTTONUP if !already => take(Press::Pointer),
         WM_KEYDOWN if w == usize::from(VK_SPACE) && !already => {
             if l & (1 << 30) != 0 { return 0; }
             if plain() { keep(Press::Space); }
+            else if direct { with_slot(owner, |s| s.press = None); }
             None
         }
         WM_KEYUP if w == usize::from(VK_SPACE) && !already => {
@@ -280,7 +382,13 @@ unsafe extern "system" fn observe_output(
         with_slot(owner as HWND, |s| s.output_revision = s.output_revision.wrapping_add(1));
     }
     if msg == WM_NCDESTROY { RemoveWindowSubclass(hwnd, Some(observe_output), id); }
-    DefSubclassProc(hwnd, msg, w, l)
+    let result = DefSubclassProc(hwnd, msg, w, l);
+    if msg == WM_PAINT {
+        with_slot(owner as HWND, |s| {
+            if s.direct_after.is_some() { s.direct_paints = s.direct_paints.wrapping_add(1); }
+        });
+    }
+    result
 }
 
 struct OutputProjection {
@@ -334,6 +442,7 @@ pub(crate) struct QuestionWindow {
     font: HFONT,
     dpi: u32,
     document: Option<Document>,
+    direct_notice: Option<String>,
     output_before_preview: Option<PreviewRestore>,
     output_projection: Option<OutputProjection>,
     append_refused: Option<ReplyOwner>,
@@ -363,9 +472,10 @@ impl QuestionWindow {
         }
         UI.with(|slots| slots.borrow_mut().push(UiSlot { hwnd: h, wake, edit, doc: None, page: Page::Use, page_epoch: 0,
             revision: 0, ime: ImeUiState::default(), output_revision: 0, press: None, attachment_enter: None,
-            release: None, queued: None }));
+            release: None, queued: None, direct_after: None, direct_lost: false,
+            direct_input: None, direct_paints: 0, direct_paint: None }));
         let mut s = Self { settings: None, page: Page::Use, frame, title, hint, question_label, edit, output, status, buttons,
-            font: null_mut(), dpi: 0, document: None, output_before_preview: None,
+            font: null_mut(), dpi: 0, document: None, direct_notice: None, output_before_preview: None,
             output_projection: None, append_refused: None, appended_last_frame: false };
         let subclasses = unsafe { SetWindowSubclass(h, Some(frame_controls), CONTENT_SUBCLASS, 0) != 0
             && SetWindowSubclass(edit, Some(edit_events), EDIT_SUBCLASS, h as usize) != 0
@@ -562,6 +672,7 @@ impl QuestionWindow {
         let vision = doc.is_vision();
         let file_png = doc.vision_source() == Some(VisionSource::SuperPanelPng);
         let file = doc.file_profile().is_some();
+        let direct = doc.is_direct_file();
         set(self.edit, &display_lines(doc.initial_question()));
         self.document = Some(doc);
         self.output_before_preview = None;
@@ -574,10 +685,100 @@ impl QuestionWindow {
             else if file { "已保留本次操作读取的正文。可先预览；填写问题并确认发送才会联网。" }
             else if preset_text { "可继续修改问题；打开草稿不会请求模型。" }
             else { "填写问题再选择操作；「复制问题和背景」会替换系统剪贴板，不会发送。" });
-        unsafe { SetFocus(self.edit); }
+        if !direct { unsafe { SetFocus(self.edit); } }
         Ok(())
     }
+
+    pub(crate) fn show_direct_file_confirmation(&mut self, doc: Document, scope: String, after: u32) -> Res<()> {
+        if !doc.direct_file_waiting() { return Err("不是可确认的文件直发。".into()); }
+        self.show_document(doc)?;
+        self.direct_notice = Some(display_lines(&scope));
+        with_slot(self.hwnd(), |s| { s.direct_after = Some(after); s.direct_lost = false; });
+        self.changed();
+        self.layout();
+        if !self.foreground() || unsafe { GetFocus() != self.action_control(Action::Back) } {
+            return Err("无法打开文件发送确认。".into());
+        }
+        Ok(())
+    }
+
+    fn arm_direct_confirmation(&self) {
+        if !self.foreground()
+            || !with_slot(self.hwnd(), |s| !s.direct_lost && s.direct_after.is_some()
+                && s.direct_paint.is_none()).unwrap_or(false)
+        { return; }
+        let cancel = self.action_control(Action::Back);
+        let send = self.action_control(Action::Send);
+        unsafe { EnableWindow(send, 0); SetFocus(cancel); }
+        if !self.foreground() || unsafe { GetFocus() != cancel } { return; }
+        if !self.direct_scope_is_visible() {
+            self.status("请放大窗口，直到完整显示接收方和发送范围。");
+            return;
+        }
+        self.status("请重新点击确认。按 Esc 或「取消」关闭，不会发送。");
+        let Some(before) = with_slot(self.hwnd(), |s|
+            s.direct_after.map(|after| (after, s.page_epoch, s.output_revision, s.direct_paints))).flatten()
+        else { return; };
+        // Do not arm from invalidation alone. Require this exact read-only
+        // Edit to finish its native WM_PAINT before recording the new floor.
+        if unsafe { RedrawWindow(self.hwnd(), null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN) } == 0
+            || !self.foreground() || unsafe { GetFocus() != cancel } || !self.direct_scope_is_visible()
+        { return; }
+        let at = unsafe { GetTickCount() };
+        let armed = with_slot(self.hwnd(), |s| {
+            if s.direct_lost || s.direct_after != Some(before.0) || s.page_epoch != before.1
+                || s.output_revision != before.2 || s.direct_paints == before.3
+                || s.direct_paint.is_some()
+            { return false; }
+            s.direct_paint = Some(DirectPaint { at, output_revision: before.2 });
+            true
+        }).unwrap_or(false);
+        if armed { unsafe { EnableWindow(send, 1); } }
+    }
+
+    pub(crate) fn direct_confirmation_lost(&self) -> bool {
+        self.direct_notice.is_some() && (!self.foreground()
+            || with_slot(self.hwnd(), |s| s.direct_lost).unwrap_or(true))
+    }
+
+    pub(crate) fn direct_scope_is_visible(&self) -> bool {
+        // Read-only native Edit: verify the full exact text and require its
+        // last line inside the initial viewport before accepting the receipt.
+        let Some(notice) = self.direct_notice.as_deref() else { return false; };
+        let mut client = RECT::default();
+        let px = |n| n * self.dpi.max(96) as i32 / 96;
+        if unsafe { GetClientRect(self.hwnd(), &mut client) == 0 || IsWindowVisible(self.output) == 0 }
+            || client.right < px(256) || client.bottom < px(282)
+            || send(self.output, EM_GETFIRSTVISIBLELINE, 0, 0) != 0
+        { return false; }
+        let expected: Vec<u16> = notice.encode_utf16().collect();
+        let Some(last) = expected.len().checked_sub(1) else { return false; };
+        let mut actual = vec![0; expected.len() + 1];
+        let count = unsafe { GetWindowTextW(self.output, actual.as_mut_ptr(), actual.len() as i32) };
+        if count as usize != expected.len() || actual[..expected.len()] != expected[..] { return false; }
+        let mut rect = RECT::default();
+        send(self.output, 0x00b2 /* EM_GETRECT */, 0, &mut rect as *mut _ as isize);
+        let position = send(self.output, 0x00d6 /* EM_POSFROMCHAR */, last, 0);
+        let y = (position >> 16) as i16 as i32;
+        position != -1 && y >= rect.top && y + 24 * self.dpi.max(96) as i32 / 96 <= rect.bottom
+    }
+
+    pub(crate) fn clear_direct_confirmation(&mut self) {
+        if self.direct_notice.take().is_some() {
+            with_slot(self.hwnd(), |s| {
+                s.direct_after = None;
+                s.direct_lost = false;
+                s.direct_input = None;
+                s.direct_paint = None;
+                s.press = None;
+                s.attachment_enter = None;
+                s.queued = None;
+            });
+        }
+    }
+
     pub(crate) fn retire_document(&mut self) -> Option<ReplyOwner> {
+        self.clear_direct_confirmation();
         let job = self.document.take().and_then(|d| d.pending());
         self.output_before_preview = None;
         self.output_projection = None;
@@ -608,15 +809,34 @@ impl QuestionWindow {
             }
         });
         let composing = using && self.document.is_some();
+        let direct = self.document.as_ref().is_some_and(Document::is_direct_file);
         for control in [self.title, self.hint, self.status] { show(control, using); }
-        for control in [self.question_label, self.edit, self.output] { show(control, composing); }
+        for control in [self.question_label, self.edit] { show(control, composing && !direct); }
+        show(self.output, composing);
+        if let Some(notice) = &self.direct_notice {
+            set(self.title, "确认发送文件正文");
+            set(self.hint, "尚未发送。确认后才会连接所示模型。");
+            set(self.output, notice);
+            for (action, _) in Action::ROWS {
+                show(self.action_control(action), matches!(action, Action::Send | Action::Back));
+            }
+            set(self.action_control(Action::Send), "确认发送");
+            set(self.action_control(Action::Back), "取消");
+            unsafe {
+                EnableWindow(self.action_control(Action::Send), 0);
+                EnableWindow(self.action_control(Action::Back), 1);
+            }
+            return;
+        }
+        set(self.action_control(Action::Back), "返回");
         for (action, _) in Action::ROWS {
             let visible = match action {
                 Action::Use | Action::Settings => true,
                 Action::PasteNew => using && !composing,
                 Action::CopyContext | Action::Replace | Action::Model => composing
                     && self.document.as_ref().is_some_and(|doc| !doc.has_fixed_preset()),
-                Action::Preview => composing && self.document.as_ref().is_some_and(|doc| !doc.is_vision()),
+                Action::Send => composing && !direct,
+                Action::Preview => composing && !direct && self.document.as_ref().is_some_and(|doc| !doc.is_vision()),
                 _ => composing,
             };
             show(self.action_control(action), visible);
@@ -791,6 +1011,19 @@ impl QuestionWindow {
                 }
             }
         }
+        if self.direct_notice.is_some() && event.hwnd == self.action_control(Action::Send)
+            && (matches!(event.message, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK)
+                || (matches!(event.message, WM_KEYDOWN | WM_KEYUP) && event.wParam == usize::from(VK_SPACE)))
+        {
+            // Only the exact dequeued message can witness this button. A
+            // synchronous BM_CLICK/BN_CLICKED carries no independent press.
+            with_slot(self.hwnd(), |s| s.direct_input = Some(DirectInput {
+                message: event.message, w: event.wParam, l: event.lParam, time: event.time,
+            }));
+            unsafe { TranslateMessage(event); DispatchMessageW(event); }
+            with_slot(self.hwnd(), |s| s.direct_input = None);
+            return true;
+        }
         let attachment_enter = self.document.as_ref().is_some_and(Document::confirm_attachment_send) && !self.settings_open()
             && event.wParam == usize::from(VK_RETURN)
             && [self.edit, self.action_control(Action::Send)].contains(&event.hwnd);
@@ -805,6 +1038,7 @@ impl QuestionWindow {
                 };
                 if event.lParam & (3 << 30) == (3 << 30) && unsafe { GetKeyState(i32::from(VK_RETURN)) } >= 0
                     && modifiers && receipt.focus == event.hwnd && self.current(receipt)
+                    && direct_release(receipt, Some(event.time))
                 {
                     queue(receipt);
                 }
@@ -816,7 +1050,7 @@ impl QuestionWindow {
             let key = event.wParam as u16;
             if key == VK_ESCAPE && unsafe { plain() } {
                 if !repeated {
-                    if let Some(receipt) = capture(self.hwnd(), event.hwnd, Action::Back) { queue(receipt); }
+                    if let Some(receipt) = capture(self.hwnd(), event.hwnd, Action::Back, None) { queue(receipt); }
                 }
                 return true;
             }
@@ -826,7 +1060,7 @@ impl QuestionWindow {
                         [VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN].into_iter().all(|k| GetKeyState(i32::from(k)) >= 0) };
                     if ctrl_only {
                         if !repeated {
-                            let receipt = capture(self.hwnd(), self.edit, Action::Send);
+                            let receipt = capture(self.hwnd(), self.edit, Action::Send, Some(event.time));
                             if attachment_enter { with_slot(self.hwnd(), |slot| slot.attachment_enter = receipt); }
                             else if let Some(receipt) = receipt { queue(receipt); }
                         }
@@ -836,7 +1070,7 @@ impl QuestionWindow {
                 }
                 if let Some(i) = self.buttons.iter().position(|&button| button == event.hwnd).filter(|_| unsafe { plain() }) {
                     if !repeated {
-                        let receipt = capture(self.hwnd(), event.hwnd, Action::ROWS[i].0);
+                        let receipt = capture(self.hwnd(), event.hwnd, Action::ROWS[i].0, Some(event.time));
                         if attachment_enter { with_slot(self.hwnd(), |slot| slot.attachment_enter = receipt); }
                         else if let Some(receipt) = receipt { queue(receipt); }
                     }
@@ -857,7 +1091,9 @@ impl QuestionWindow {
     pub(crate) fn current(&self, receipt: Receipt) -> bool {
         receipt.hwnd == self.hwnd() && self.frame.is_foreground() && !ime_active(self.hwnd())
             && with_slot(self.hwnd(), |s| s.revision == receipt.editor_revision && s.doc == receipt.draft
-                && s.page_epoch == receipt.page_epoch && receipt.action.allowed(s.page, s.doc.is_some())).unwrap_or(false)
+                && s.page_epoch == receipt.page_epoch && !s.direct_lost
+                && direct_paint_is_current(s, receipt)
+                && receipt.action.allowed(s.page, s.doc.is_some())).unwrap_or(false)
             && self.frame.owns(receipt.focus)
             && unsafe { GetFocus() == receipt.focus && IsWindowVisible(receipt.focus) != 0
                 && IsWindowEnabled(receipt.focus) != 0 }
@@ -917,6 +1153,15 @@ impl QuestionWindow {
             if let Some(editor) = &mut self.settings {
                 editor.panel.set_bounds(0, px(48), bounds.right, (bounds.bottom - px(48)).max(1));
             }
+            return;
+        }
+        if self.direct_notice.is_some() {
+            move_to(self.hint, gutter, px(48), width, px(24));
+            move_to(self.output, gutter, px(78), width, (bottom - px(172)).max(px(24)));
+            move_to(self.action_control(Action::Send), gutter, bottom - px(74), px(108), px(30));
+            move_to(self.action_control(Action::Back), gutter + px(120), bottom - px(74), px(96), px(30));
+            move_to(self.status, gutter, bottom - px(30), width, px(24));
+            self.arm_direct_confirmation();
             return;
         }
         move_to(self.action_control(Action::PasteNew), gutter, px(104), px(210).min(width), px(38));

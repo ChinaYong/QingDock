@@ -194,6 +194,9 @@ pub(crate) struct TextDispatch {
     /// None of the text or image scopes imply this permission.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) super_panel_file_body: bool,
+    /// Direct file sending is independent of Compose's local draft scope.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) super_panel_file_direct: bool,
     /// One explicitly chosen passive Explorer PNG; never inferred from the
     /// Home image flag or either text scope. Compose only in this release.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -725,11 +728,28 @@ impl Settings {
         (providers.next().is_none() && provider.accepts_file_body_dispatch()).then(|| provider.clone())
     }
 
+    /// Saved exact Direct scope; the caller still must freeze and explicitly confirm the file.
+    pub(crate) fn super_panel_direct_file_provider(&self, preset: &Preset) -> Option<Provider> {
+        let policy = preset.text_dispatch?;
+        if !policy.super_panel_file_direct || policy.mode != TextDispatchMode::Direct
+            || preset.system_prompt.trim().is_empty() || preset.web_url.is_some() || !self.presets.contains(preset)
+        {
+            return None;
+        }
+        let id = preset.provider.as_deref()?;
+        let mut providers = self.providers.iter().filter(|candidate| candidate.id.eq_ignore_ascii_case(id));
+        let provider = providers.next()?;
+        (providers.next().is_none() && provider.accepts_file_body_dispatch()).then(|| provider.clone())
+    }
+
     #[cfg(any(windows, test))]
     pub(crate) fn revoke_file_body_presets(&mut self, provider_id: &str) {
         for preset in &mut self.presets {
             if preset.provider.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(provider_id)) {
-                if let Some(policy) = &mut preset.text_dispatch { policy.super_panel_file_body = false; }
+                if let Some(policy) = &mut preset.text_dispatch {
+                    policy.super_panel_file_body = false;
+                    policy.super_panel_file_direct = false;
+                }
             }
         }
     }
@@ -804,7 +824,7 @@ fn vision_mark_is_explicit_exact_and_preserved_by_ordinary_settings_areas() {
 fn vision_connection_change_revokes_image_only_and_new_mark_does_not_reenable_presets() {
     let mut settings = Settings::default();
     let initial = settings.providers[0].clone();
-    let text_only = TextDispatch { mode: TextDispatchMode::Compose, home: false, super_panel: true, question_image: false, super_panel_file_body: false, super_panel_png: false };
+    let text_only = TextDispatch { mode: TextDispatchMode::Compose, home: false, super_panel: true, question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false };
     assert!(!serde_json::to_string(&text_only).unwrap().contains("QuestionImage"));
     let legacy: TextDispatch = serde_json::from_str(r#"{"Mode":"Compose","Home":true,"SuperPanel":false}"#).unwrap();
     assert!(!legacy.question_image);
@@ -854,6 +874,7 @@ fn selected_png_needs_its_own_saved_compose_opt_in_and_current_vision_declaratio
     assert!(settings.super_panel_png_target(&settings.presets[0]).is_none());
 
     let png = TextDispatch { home: false, super_panel: false, question_image: false, super_panel_file_body: false,
+        super_panel_file_direct: false,
         super_panel_png: true, ..legacy };
     settings.presets[0].text_dispatch = Some(png);
     let cfg = Settings::parse(&serde_json::to_string(&settings).unwrap()).unwrap();

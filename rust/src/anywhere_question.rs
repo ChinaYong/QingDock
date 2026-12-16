@@ -195,9 +195,17 @@ impl Document {
     pub(crate) fn from_panel_file(
         id: DocumentId, profile: FileProfile, format: FileFormat, local_basename: Option<String>, body: Utf8Text,
     ) -> Res<Self> {
-        // No Direct gesture in this release slice. This constructor receives
-        // verified owned bytes, never a path to reopen at Send.
-        if !profile.is_compose() { return Err("此版本的文件正文仅支持打开草稿。".into()); }
+        if !profile.is_compose() { return Err("此文件预设必须单独确认直发。".into()); }
+        Self::with_file_body(id, profile, format, local_basename, body)
+    }
+
+    pub(crate) fn from_direct_panel_file(id: DocumentId, profile: FileProfile, format: FileFormat, body: Utf8Text) -> Res<Self> {
+        if profile.is_compose() { return Err("打开草稿不授权直发。".into()); }
+        Self::with_file_body(id, profile, format, None, body)
+    }
+
+    fn with_file_body(id: DocumentId, profile: FileProfile, format: FileFormat,
+                      local_basename: Option<String>, body: Utf8Text) -> Res<Self> {
         let mut doc = Self::with_background(id, String::new(), QuestionContext::Selection, Some(profile.provider().clone()))?;
         doc.file_body = Some(FileDraft { profile, format, local_basename, body });
         Ok(doc)
@@ -205,6 +213,23 @@ impl Document {
 
     pub(crate) fn file_profile(&self) -> Option<&FileProfile> {
         self.file_body.as_ref().map(|file| &file.profile)
+    }
+
+    pub(crate) fn is_direct_file(&self) -> bool {
+        self.file_profile().is_some_and(|profile| !profile.is_compose())
+    }
+
+    pub(crate) fn direct_file_waiting(&self) -> bool {
+        self.is_direct_file() && !self.sent && self.phase == ReplyPhase::Draft
+    }
+
+    pub(crate) fn prepare_confirmed_direct_file(&self, expected: DraftStamp, live: &FileProfile, disk: &FileProfile) -> Res<PreparedSend> {
+        let file = self.file_body.as_ref().ok_or("文件确认已关闭。")?;
+        if self.stamp() != expected || !self.direct_file_waiting() || self.preview {
+            return Err("文件确认已改变，未发送。".into());
+        }
+        let req = file.profile.prepare_direct(Some(live), Some(disk), &file.body)?;
+        Ok(PreparedSend { owner: expected, provider: req.provider, turns: req.turns })
     }
 
     pub(crate) fn file_summary(&self) -> Option<(FileFormat, usize)> {
@@ -306,7 +331,7 @@ impl Document {
     }
 
     pub(crate) fn change_preview(&mut self, open: bool) -> bool {
-        if self.is_vision() || self.pending().is_some() || self.preview == open { return false; }
+        if self.is_vision() || self.is_direct_file() || self.pending().is_some() || self.preview == open { return false; }
         self.preview = open;
         self.advance();
         true
@@ -495,7 +520,7 @@ mod tests {
         let mut next = 0;
         let profile = |mode| Preset { history_id: None, name: "文字预设".into(), keyword: "fixture-preset".into(),
             system_prompt: "合成预设提示".into(), provider: Some(provider.id.clone()), web_url: None, quick_reply: true,
-            text_dispatch: Some(core::TextDispatch { mode, home: true, super_panel: true, question_image: false, super_panel_file_body: false, super_panel_png: false }) };
+            text_dispatch: Some(core::TextDispatch { mode, home: true, super_panel: true, question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false }) };
         let direct = Document::from_text_preset(DocumentId::allocate(&mut next).unwrap(),
             BACKGROUND.into(), PresetTextSource::SuperPanel, profile(TextDispatchMode::Direct), provider.clone()).unwrap();
         let ready = direct.prepare_preset_direct().unwrap();
@@ -593,6 +618,42 @@ mod tests {
         let uri = topics[1]["content"][1]["image_url"]["url"].as_str().unwrap();
         assert!(uri.starts_with("data:image/png;base64,") && !uri.contains("本地不发送.png"));
         assert!(!String::from_utf8(bytes).unwrap().contains("本地不发送.png"));
+    }
+
+    #[test]
+    fn direct_file_is_one_confirmed_fixed_prompt_without_a_compose_grant() {
+        use crate::anywhere_file_text::FileContentRule;
+        let mut settings = core::Settings::default();
+        let encoded = "\u{feff}一行\r\n二行  ";
+        let policy: core::TextDispatch = serde_json::from_str(
+            r#"{"Mode":"Direct","Home":false,"SuperPanel":false,"SuperPanelFileBody":true}"#).unwrap();
+        settings.presets[0].text_dispatch = Some(policy);
+        assert!(settings.super_panel_direct_file_provider(&settings.presets[0]).is_none());
+        settings.presets[0].text_dispatch = Some(core::TextDispatch {
+            super_panel_file_body: false, super_panel_file_direct: true, ..policy
+        });
+        let preset = &settings.presets[0];
+        let provider = settings.super_panel_direct_file_provider(preset).unwrap();
+        assert!(settings.super_panel_file_body_provider(preset).is_none());
+        let profile = FileProfile::checked(FileContentRule::SingleUtf8Text, preset, &provider).unwrap();
+        let mut count = 0;
+        let mut doc = Document::from_direct_panel_file(DocumentId::allocate(&mut count).unwrap(), profile.clone(),
+            FileFormat::Markdown, Utf8Text::from_bytes(encoded.as_bytes().to_vec()).unwrap()).unwrap();
+        let stamp = doc.stamp();
+        assert!(doc.direct_file_waiting() && doc.pending().is_none());
+        assert!(doc.prepare_file_send(stamp, QUESTION, Some(&profile), Some(&profile)).is_err());
+        assert!(!doc.change_preview(true));
+        let mut changed = settings.clone();
+        changed.presets[0].system_prompt.push_str("改变");
+        let changed = FileProfile::checked(FileContentRule::SingleUtf8Text, &changed.presets[0], &provider).unwrap();
+        assert!(doc.prepare_confirmed_direct_file(stamp, &profile, &changed).is_err());
+        let plan = doc.prepare_confirmed_direct_file(stamp, &profile, &profile).unwrap();
+        assert_eq!(plan.turns.len(), 2);
+        assert_eq!(plan.turns[0].content, preset.system_prompt);
+        assert!(plan.turns[1].content.ends_with(encoded) && !plan.turns[1].content.contains(QUESTION));
+        let owner = doc.begin(plan.owner, 29).unwrap();
+        assert!(doc.finish(owner, Err("本地合成失败".into())));
+        assert!(doc.prepare_confirmed_direct_file(doc.stamp(), &profile, &profile).is_err());
     }
 
     #[test]

@@ -417,9 +417,10 @@ impl App {
         self.require_plugin_visible(plugins::ANYWHERE, Surface::Selection)?;
         let changed = "文件正文预设或模型连接已改变。没有发送。";
         let profile = |settings: &Settings| -> Option<FileProfile> {
-            let provider = settings.super_panel_file_body_provider(claimed.preset())?;
+            let provider = if claimed.is_compose() { settings.super_panel_file_body_provider(claimed.preset())? }
+                else { settings.super_panel_direct_file_provider(claimed.preset())? };
             FileProfile::checked(FileContentRule::SingleUtf8Text, claimed.preset(), &provider)
-                .filter(|candidate| candidate.is_compose() && candidate == claimed)
+                .filter(|candidate| candidate == claimed)
         };
         let live = profile(&self.settings).ok_or(changed)?;
         let disk = ConfigRevision::read(&self.config)?.settings()?;
@@ -662,6 +663,10 @@ impl App {
     }
 
     pub(super) fn process_detached_question(&mut self) {
+        if self.anywhere_question.as_ref().is_some_and(QuestionWindow::direct_confirmation_lost) {
+            self.retire_detached_question();
+            return;
+        }
         loop {
             let Some(event) = self.anywhere_question.as_ref().and_then(QuestionWindow::take_frame_event) else { break; };
             match event {
@@ -724,6 +729,9 @@ impl App {
             _ => {}
         }
         let Some(doc) = window.document() else { return Ok(()); };
+        if receipt.action == QuestionAction::Send && doc.is_direct_file() {
+            return self.confirm_direct_file_send(receipt);
+        }
         self.require_detached_document_scope(doc)?;
         match receipt.action {
             QuestionAction::CopyContext => window.copy_context(receipt,
@@ -823,6 +831,49 @@ impl App {
             return Err("窗口或问题已改变，未发送。".into());
         }
         self.start_detached_request(prepared, None)
+    }
+
+    pub(super) fn direct_file_disclosure(&self, doc: &Document) -> Res<String> {
+        let profile = doc.file_profile().filter(|_| doc.direct_file_waiting()).ok_or("文件确认不存在。")?;
+        let (origin, model, alias) = attachment_destination(profile.provider())?;
+        let name = exact_attachment_identity(&profile.preset().name, 80)?;
+        let (format, bytes) = doc.file_summary().ok_or("文件确认不存在。")?;
+        Ok(format!("预设：{name}\n模型：{model}\n连接：{alias}\n目标主机：{origin}\n\n发送保存的预设指令和 1 个 {} 的完整 UTF-8 正文（{bytes} 字节）。\n不会另附文件名、路径、剪贴板或聊天记录。", format.label()))
+    }
+
+    fn confirm_direct_file_send(&mut self, receipt: Receipt) -> Res<()> {
+        let changed = "确认、文件或模型连接已改变，未发送。";
+        let prepare = |app: &Self| -> Res<PreparedSend> {
+            let window = app.anywhere_question.as_ref().filter(|w|
+                w.current(receipt) && !w.direct_confirmation_lost()).ok_or(changed)?;
+            let doc = window.document().filter(|doc| doc.direct_file_waiting()).ok_or(changed)?;
+            let profile = doc.file_profile().ok_or(changed)?;
+            if app.quit || app.user_job_active() || app.anywhere_paste.is_some()
+                || has_pending_session_event_since(0)
+            { return Err(changed.into()); }
+            let (live, disk) = app.checked_file_body_profile(profile)?;
+            let plan = doc.prepare_confirmed_direct_file(receipt.draft.ok_or(changed)?, &live, &disk)?;
+            if !window.current(receipt) || window.direct_confirmation_lost() || has_pending_session_event_since(0) {
+                return Err(changed.into());
+            }
+            Ok(plan)
+        };
+        let plan = match prepare(self) {
+            Ok(plan) => plan,
+            Err(err) => { self.retire_detached_question(); return Err(err); }
+        };
+        let window = self.anywhere_question.as_mut().ok_or(changed)?;
+        if !window.direct_scope_is_visible() { return Err("请扩大确认窗口，先完整显示接收方和发送范围。".into()); }
+        if !window.current(receipt) || window.direct_confirmation_lost() || has_pending_session_event_since(0) {
+            self.retire_detached_question();
+            return Err(changed.into());
+        }
+        window.clear_direct_confirmation();
+        if let Err(err) = self.start_detached_request(plan, None) {
+            self.retire_detached_question();
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn begin_detached_reply(
@@ -1474,7 +1525,7 @@ impl App {
             let preset = |keyword: &str, prompt: &str, mode, home, super_panel| core::Preset {
                 name: keyword.into(), keyword: keyword.into(), system_prompt: prompt.into(), history_id: None,
                 provider: Some(provider.id.clone()), web_url: None, quick_reply: true,
-                text_dispatch: Some(core::TextDispatch { mode, home, super_panel, question_image: false, super_panel_file_body: false, super_panel_png: false }),
+                text_dispatch: Some(core::TextDispatch { mode, home, super_panel, question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false }),
             };
             self.config = profile.0.join("config.json");
             self.settings.providers = vec![provider.clone()];

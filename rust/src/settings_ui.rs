@@ -2327,6 +2327,9 @@ impl Editor {
                 let text_dispatch = mode.map(|mode| TextDispatch {
                     mode, home: self.checked(DISPATCH_HOME_FIELD), super_panel: self.checked(DISPATCH_PICK_FIELD),
                     question_image, super_panel_file_body, super_panel_png,
+                    // Hidden Direct-file pilot grants cannot be inherited by changing mode or provider.
+                    super_panel_file_direct: mode == TextDispatchMode::Direct && previous.provider == provider
+                        && previous.text_dispatch.is_some_and(|prior| prior.mode == mode && prior.super_panel_file_direct),
                 });
                 let raw_prompt = plugin_edit_units(self.text_at(AGENT_PROMPT_FIELD))
                     .ok_or("请先完成系统提示词输入；过长的提示词不能在此编辑。")?;
@@ -4650,6 +4653,7 @@ fn exercise_vision_policy(parent: HWND, dpi: i32, report: &impl Fn(std::fmt::Arg
         if draft.settings.presets[0].text_dispatch == Some(TextDispatch {
             mode: TextDispatchMode::Compose, home: false, super_panel: false, question_image: true,
             super_panel_file_body: false,
+            super_panel_file_direct: false,
             super_panel_png: false,
         }) && draft.settings.question_image_target(&draft.settings.presets[0]).is_some()
         && draft.settings.presets[1..] == initial.presets[1..] && draft.settings.providers == initial.providers);
@@ -4689,6 +4693,7 @@ fn exercise_file_body_policy(parent: HWND, dpi: i32, report: &impl Fn(std::fmt::
         if draft.settings.presets[0].text_dispatch == Some(TextDispatch {
             mode: TextDispatchMode::Compose, home: false, super_panel: false, question_image: false,
             super_panel_file_body: true,
+            super_panel_file_direct: false,
             super_panel_png: false,
         }) && draft.settings.super_panel_file_body_provider(&draft.settings.presets[0]).is_some()
         && draft.settings.presets[1..] == initial.presets[1..] && draft.settings.providers == initial.providers);
@@ -4731,7 +4736,7 @@ fn exercise_panel_png_policy(parent: HWND, dpi: i32, report: &impl Fn(std::fmt::
     let staged = matches!(panel.take_outcome(), Some(Outcome::Save(draft))
         if draft.settings.presets[0].text_dispatch == Some(TextDispatch {
             mode: TextDispatchMode::Compose, home: false, super_panel: false, question_image: false,
-            super_panel_file_body: false, super_panel_png: true,
+            super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: true,
         }) && draft.settings.super_panel_png_target(&draft.settings.presets[0]).is_some()
         && draft.settings.presets[1..] == initial.presets[1..] && draft.settings.providers == initial.providers);
     report(format_args!("preset panel PNG settings: default_off={default_off} missing_vision={no_vision} vision={vision} checked={checked} direct_disabled={direct_disabled} compose={compose} staged={staged}"));
@@ -4878,9 +4883,9 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
         ui.event(Event::Command(LIST, ON_SEL)).is_ok() && ui.index == Some(row)
     };
     let compose_policy = Some(TextDispatch { mode: TextDispatchMode::Compose, home: false, super_panel: true,
-        question_image: false, super_panel_file_body: false, super_panel_png: false });
+        question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false });
     let direct_policy = Some(TextDispatch { mode: TextDispatchMode::Direct, home: true, super_panel: false,
-        question_image: false, super_panel_file_body: false, super_panel_png: false });
+        question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false });
     let separate_dispatch = choose_row(ui, 1)
         && ui.general.presets[0].text_dispatch == compose_policy && ui.dispatch_choice() == Some(None);
     msg(mode, CB_SETCURSEL, 2, 0); // Direct

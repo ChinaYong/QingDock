@@ -8,8 +8,11 @@ use crate::{
     explorer_selection::{self, ExplorerReadSource, FileAttachment, FileReadKind},
 };
 use std::time::Instant;
+use windows_sys::Win32::System::SystemInformation::GetTickCount;
 
 pub(super) const TIMER: usize = 32;
+// The exact production Direct gesture must pass Windows QA before this is exposed.
+const DIRECT_FILE_PREVIEW_READY: bool = false;
 const STALE: &str = "原文件选区、动作或窗口已改变，未打开草稿。";
 
 #[derive(Clone, PartialEq, Eq)]
@@ -50,6 +53,7 @@ struct Claim {
     origin: PickOrigin,
     focus: usize,
     authorized_at: Instant,
+    independent_press_from: u32,
     cancel: Arc<AtomicBool>,
 }
 
@@ -74,10 +78,12 @@ impl App {
         if file.is_none() && !png { return Vec::new(); }
         let mut rows: Vec<_> = self.settings.presets.iter().filter_map(|preset| {
             let (scope, candidate) = if let Some(file) = &file {
-                let provider = self.settings.super_panel_file_body_provider(preset)?;
-                let profile = Profile::checked(FileContentRule::SingleUtf8Text, preset, &provider).filter(Profile::is_compose)?;
+                let provider = self.settings.super_panel_file_body_provider(preset)
+                    .or_else(|| DIRECT_FILE_PREVIEW_READY.then(|| self.settings.super_panel_direct_file_provider(preset)).flatten())?;
+                let profile = Profile::checked(FileContentRule::SingleUtf8Text, preset, &provider)?;
                 anywhere_integration::attachment_destination(profile.provider()).ok()?;
-                ("文件正文草稿", Candidate::Text { profile, format: file.format() })
+                let scope = if profile.is_compose() { "文件正文草稿" } else { "直发文件正文 · 先确认" };
+                (scope, Candidate::Text { profile, format: file.format() })
             } else {
                 let target = self.settings.super_panel_png_target(preset)?;
                 anywhere_integration::attachment_destination(target.provider()).ok()?;
@@ -134,7 +140,14 @@ impl App {
             return Err("AI Anywhere 已有提问；没有读取文件或替换原草稿。".into());
         }
         let claim = Claim { row, stamp: self.action_stamp(), candidate: candidate.as_ref().clone(),
-            original: self.selection_object.clone(), origin, focus, authorized_at: Instant::now(), cancel: Arc::new(AtomicBool::new(false)) };
+            original: self.selection_object.clone(), origin, focus, authorized_at: Instant::now(),
+            independent_press_from: unsafe { GetTickCount().wrapping_add(GetDoubleClickTime().saturating_add(64)) },
+            cancel: Arc::new(AtomicBool::new(false)) };
+        if matches!(&claim.candidate, Candidate::Text { profile, .. } if !profile.is_compose())
+            && !Self::text_preset_plain_modifiers()
+        {
+            return Err(STALE.into());
+        }
         if !self.file_body_claim_is_current(&claim, true) { return Err(STALE.into()); }
         claim.candidate.checked(self)?;
         if !self.file_body_claim_is_current(&claim, true) { return Err(STALE.into()); }
@@ -206,12 +219,16 @@ impl App {
             .and_then(|name| anywhere_integration::exact_attachment_identity(name, 56).ok())
             .map(str::to_owned);
         let document = match (&claim.candidate, body) {
-            (Candidate::Text { profile, format }, FileAttachment::Text(body)) =>
+            (Candidate::Text { profile, format }, FileAttachment::Text(body)) if profile.is_compose() =>
                 Document::from_panel_file(draft, profile.clone(), *format, local_basename, body)?,
+            (Candidate::Text { profile, format }, FileAttachment::Text(body)) =>
+                Document::from_direct_panel_file(draft, profile.clone(), *format, body)?,
             (Candidate::Png { preset, target }, FileAttachment::Png(png)) =>
                 Document::from_panel_png(draft, preset.clone(), target.clone(), local_basename, Arc::new(png))?,
             _ => return Err(STALE.into()),
         };
+        let direct = document.is_direct_file();
+        let disclosure = direct.then(|| self.direct_file_disclosure(&document)).transpose()?;
         self.ensure_anywhere_frame()?;
         if !self.file_body_claim_is_current(&claim, true) { return Err(STALE.into()); }
         let window = self.anywhere_question.as_ref().ok_or(STALE)?;
@@ -227,13 +244,22 @@ impl App {
         {
             let window = self.anywhere_question.as_mut().ok_or(STALE)?;
             window.park_settings(&self.settings);
-            if let Err(error) = window.show_document(document) {
-                window.abandon_unopened();
+            let shown = if let Some(scope) = disclosure {
+                window.show_direct_file_confirmation(document, scope, claim.independent_press_from)
+            } else {
+                window.show_document(document)
+            };
+            if let Err(error) = shown {
+                let inserted = window.document().is_some_and(|doc| doc.stamp().document_id() == draft);
+                if inserted { self.retire_detached_question(); }
+                else { window.abandon_unopened(); }
                 return Err(error);
             }
         }
         let owns = self.anywhere_question.as_ref().is_some_and(|window| window.foreground()
-            && unsafe { GetFocus() == window.editor() }
+            && unsafe { GetFocus() == if direct {
+                window.action_control(crate::anywhere_question_window::Action::Back)
+            } else { window.editor() } }
             && window.document().is_some_and(|doc| doc.stamp().document_id() == draft));
         if !owns || !self.file_body_claim_is_current(&claim, false) {
             self.retire_detached_question();
