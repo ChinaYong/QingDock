@@ -8580,11 +8580,12 @@ impl App {
         if matches!(m.message, WM_KEYDOWN | WM_SYSKEYDOWN) && m.wParam == b'V' as usize
             && self.view == View::Home && m.hwnd == self.search
         {
-            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LMENU, VK_RMENU};
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LMENU, VK_LWIN, VK_RMENU, VK_RWIN};
             if unsafe {
                 GetFocus() == self.search && GetForegroundWindow() == self.h
                     && GetKeyState(VK_CONTROL as i32) < 0 && GetKeyState(VK_LMENU as i32) < 0
                     && GetKeyState(VK_SHIFT as i32) >= 0 && GetKeyState(VK_RMENU as i32) >= 0
+                    && GetKeyState(VK_LWIN as i32) >= 0 && GetKeyState(VK_RWIN as i32) >= 0
             } {
                 if self.ime_blocks_focus(self.search) { return false; }
                 if m.lParam & (1 << 30) == 0 {
@@ -16047,7 +16048,7 @@ exit $Code
             })() == Some(true)
         } else { false };
         let home_chord = if home_background {
-            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LMENU, VK_RMENU};
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LMENU, VK_LWIN, VK_RMENU, VK_RWIN};
             const QUERY: &str = "QingDockChordFixture🦊";
             let path = PathBuf::from(r"C:\Fixture\chord-target.lnk");
             let apps = std::mem::replace(&mut self.apps, vec![
@@ -16064,11 +16065,13 @@ exit $Code
                 // Make any fresh real binding stop at the existing config check,
                 // before even asking Windows for a clipboard sequence number.
                 let revision = self.config_revision.take();
-                let pressed = |app: &mut Self, left: bool, repeated: bool| {
+                let pressed = |app: &mut Self, left: bool, repeated: bool, win: Option<u16>| {
                     let mut saved = [0u8; 256];
                     if unsafe { GetKeyboardState(saved.as_mut_ptr()) } == 0 { return None; }
                     let mut state = saved;
-                    for (key, down) in [(VK_CONTROL, true), (VK_MENU, true), (VK_LMENU, left), (VK_RMENU, !left), (VK_SHIFT, false)] {
+                    for (key, down) in [(VK_CONTROL, true), (VK_MENU, true), (VK_LMENU, left), (VK_RMENU, !left),
+                        (VK_SHIFT, false), (VK_LWIN, win == Some(VK_LWIN)), (VK_RWIN, win == Some(VK_RWIN))]
+                    {
                         state[key as usize] = (state[key as usize] & 0x7f) | (if down { 0x80 } else { 0 });
                     }
                     if unsafe { SetKeyboardState(state.as_ptr()) } == 0 { return None; }
@@ -16078,9 +16081,11 @@ exit $Code
                     (unsafe { SetKeyboardState(saved.as_ptr()) } != 0).then_some(consumed)
                 };
                 self.status("");
-                let altgr = pressed(self, false, false) == Some(false) && self.home_feedback.borrow().is_empty();
-                let repeated = pressed(self, true, true) == Some(true) && self.home_feedback.borrow().is_empty();
-                let dispatched = pressed(self, true, false) == Some(true)
+                let altgr = pressed(self, false, false, None) == Some(false) && self.home_feedback.borrow().is_empty();
+                let win_passthrough = [VK_LWIN, VK_RWIN].into_iter().all(|key|
+                    pressed(self, true, false, Some(key)) == Some(false) && self.home_feedback.borrow().is_empty());
+                let repeated = pressed(self, true, true, None) == Some(true) && self.home_feedback.borrow().is_empty();
+                let dispatched = pressed(self, true, false, None) == Some(true)
                     && self.home_feedback.borrow().as_str() == "配置已改变，请刷新设置后重试。";
                 let without_read = self.question_paste.is_none() && !self.paste_busy;
                 self.config_revision = revision;
@@ -16095,7 +16100,7 @@ exit $Code
                     && get(self.search) == QUERY && self.search_selection() == (1, 5) && self.conv.draft == PARKED
                     && unsafe { GetFocus() == self.search }
                     && matches!(self.items.get(self.selected_row() as usize), Some((_, Action::App(found))) if found == &path);
-                Some(altgr && repeated && dispatched && without_read && receipt && restored
+                Some(altgr && win_passthrough && repeated && dispatched && without_read && receipt && restored
                     && self.next == active && self.busy.is_none())
             })() == Some(true);
             self.apps = apps;
