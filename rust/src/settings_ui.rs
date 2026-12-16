@@ -4930,7 +4930,29 @@ fn exercise_panel_png_policy(parent: HWND, dpi: i32, report: &impl Fn(std::fmt::
         put(prompt, &initial.presets[0].system_prompt.replace('\n', "\r\n"));
         Some(offered && checked && ambiguous_refused && staged)
     } else { None };
-    let compose = choose(&mut panel, 1, TextDispatchMode::Compose) && !panel.editor.checked(DISPATCH_PANEL_PNG_FIELD);
+    put(prompt, "描述这张图片。");
+    msg(panel.hwnd(), WM_COMMAND, PARAGRAPH_EDIT as usize | (EDIT_CHANGED as usize) << 16, prompt as isize);
+    let jpeg_direct_offered = panel.take_outcome().is_none()
+        && unsafe { IsWindowVisible(jpeg) != 0 && IsWindowEnabled(jpeg) != 0 }
+        && get(jpeg) == "超级面板 JPG/JPEG（直发前确认）"
+        && !panel.editor.checked(DISPATCH_PANEL_JPEG_FIELD);
+    if panel.editor.checked(DISPATCH_PANEL_PNG_FIELD) {
+        unsafe { SetFocus(png); }
+        msg(png, BM_CLICK, 0, 0);
+    }
+    let png_off = panel.take_outcome().is_none() && !panel.editor.checked(DISPATCH_PANEL_PNG_FIELD);
+    unsafe { SetFocus(jpeg); }
+    msg(jpeg, BM_CLICK, 0, 0);
+    let jpeg_direct_staged = panel.take_outcome().is_none() && panel.editor.checked(DISPATCH_PANEL_JPEG_FIELD)
+        && panel.editor.capture().is_ok()
+        && panel.editor.general.presets[0].text_dispatch.is_some_and(|policy| policy.super_panel_jpeg_direct
+            && !policy.super_panel_jpeg && !policy.super_panel_png && !policy.super_panel_png_direct)
+        && panel.editor.general.super_panel_direct_jpeg_target(&panel.editor.general.presets[0]).is_some();
+    panel.editor.general.presets[0] = initial.presets[0].clone();
+    // The same visual checkbox becomes a different grant on mode change.
+    let compose = choose(&mut panel, 1, TextDispatchMode::Compose)
+        && !panel.editor.checked(DISPATCH_PANEL_PNG_FIELD) && !panel.editor.checked(DISPATCH_PANEL_JPEG_FIELD);
+    put(prompt, &initial.presets[0].system_prompt.replace('\n', "\r\n"));
     unsafe { SetFocus(png); }
     msg(png, BM_CLICK, 0, 0);
     msg(panel.editor.save, BM_CLICK, 0, 0);
@@ -4942,9 +4964,10 @@ fn exercise_panel_png_policy(parent: HWND, dpi: i32, report: &impl Fn(std::fmt::
             super_panel_jpeg_direct: false,
         }) && draft.settings.super_panel_png_target(&draft.settings.presets[0]).is_some()
         && draft.settings.presets[1..] == initial.presets[1..] && draft.settings.providers == initial.providers);
-    report(format_args!("preset panel PNG settings: default_off={default_off} missing_vision={no_vision} vision={vision} checked={checked} direct_disabled={direct_disabled} direct_staged={direct_staged:?} compose={compose} staged={staged} jpeg_defaults_off={jpeg_defaults_off} jpeg_compose={jpeg_compose} jpeg_staged={jpeg_staged}"));
+    report(format_args!("preset panel PNG settings: default_off={default_off} missing_vision={no_vision} vision={vision} checked={checked} direct_disabled={direct_disabled} direct_staged={direct_staged:?} compose={compose} staged={staged} jpeg_defaults_off={jpeg_defaults_off} jpeg_compose={jpeg_compose} jpeg_staged={jpeg_staged} jpeg_direct_offered={jpeg_direct_offered} jpeg_direct_staged={jpeg_direct_staged} png_off={png_off}"));
     default_off && no_vision && vision && checked && jpeg_defaults_off && jpeg_compose && jpeg_staged
-        && direct_disabled && direct_staged != Some(false) && compose && staged
+        && direct_disabled && direct_staged != Some(false) && jpeg_direct_offered && png_off
+        && jpeg_direct_staged && compose && staged
 }
 
 pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Arguments<'_>)) -> bool {

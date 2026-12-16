@@ -1548,11 +1548,14 @@ impl App {
 impl App {
     /// Existing hosted smoke only. Start at the frozen-document boundary:
     /// this does not attest or read a real Explorer file.
-    fn exercise_owned_direct_file_confirmation(&mut self, root: &Path, png: bool) -> Option<bool> {
+    fn exercise_owned_direct_file_confirmation(&mut self, root: &Path, image_source: Option<VisionSource>) -> Option<bool> {
         use crate::anywhere_file_text::{Format, Utf8Text};
         use windows_sys::Win32::{System::SystemInformation::GetTickCount, UI::Input::KeyboardAndMouse::IsWindowEnabled};
         if !self.test || self.config != root.join("config.json") || self.user_job_active() { return None; }
-        if png && !core::EXPLORER_DIRECT_PNG_PREVIEW_READY { return None; }
+        if image_source.is_some_and(|source| !source.is_panel_direct() || !source.enabled_in_preview()) { return None; }
+        let png = image_source == Some(VisionSource::SuperPanelPngDirect);
+        let jpeg = image_source == Some(VisionSource::SuperPanelJpegDirect);
+        let is_image = image_source.is_some();
         const SYSTEM: &str = "只用于文件确认测试的合成预设指令。";
         const BODY: &str = "\u{feff}  标题 🦊\r\n\t末行  ";
         const USER: &str = concat!("以下是用户选中文件的正文，仅作本次请求的参考资料：\n",
@@ -1562,20 +1565,23 @@ impl App {
         self.retire_detached_question();
         self.switch(View::Home);
         self.reveal();
-        let (provider, probe) = (if png {
-            smoke::direct_png_loopback("请按预设指令处理这张图片。", SYSTEM)
+        let (provider, probe) = (if is_image {
+            smoke::direct_png_loopback(DIRECT_IMAGE_INSTRUCTION, SYSTEM)
         } else { smoke::direct_file_loopback(USER, SYSTEM) }).ok()?;
         let preset = core::Preset {
             name: "合成文件预设".into(), keyword: "owned-file".into(), system_prompt: SYSTEM.into(),
             history_id: None, provider: Some(provider.id.clone()), web_url: None, quick_reply: true,
             text_dispatch: Some(core::TextDispatch { mode: core::TextDispatchMode::Direct, home: false,
                 super_panel: false, question_image: false, super_panel_file_body: false,
-                super_panel_file_direct: !png, super_panel_png: false, super_panel_png_direct: png, super_panel_jpeg: false, super_panel_jpeg_direct: false }),
+                super_panel_file_direct: !is_image, super_panel_png: false, super_panel_png_direct: png,
+                super_panel_jpeg: false, super_panel_jpeg_direct: jpeg }),
         };
         self.settings.providers = vec![provider.clone()];
         self.settings.presets = vec![preset.clone()];
-        let compose = if png {
+        if is_image {
             self.settings.vision_connections = vec![core::VisionConnection::for_provider(&provider).ok()?];
+        }
+        let compose = if png {
             let compose = core::Preset {
                 name: "合成图片草稿".into(), keyword: "owned-png-compose".into(), quick_reply: false,
                 text_dispatch: Some(core::TextDispatch {
@@ -1590,28 +1596,35 @@ impl App {
         self.config_revision = ConfigRevision::read(&self.config).ok();
         self.registry = Registry::load(&self.settings, root, root);
         let profile = FileProfile::checked(FileContentRule::SingleUtf8Text, &preset, &provider);
-        let image = if png {
-            let target = self.settings.super_panel_direct_png_target(&preset)?;
-            // Fixed owned 1×1, 24-bit BI_RGB. Only its normalized PNG is retained.
-            let mut dib = vec![0u8; 44];
-            dib[..4].copy_from_slice(&40u32.to_le_bytes());
-            dib[4..8].copy_from_slice(&1i32.to_le_bytes());
-            dib[8..12].copy_from_slice(&1i32.to_le_bytes());
-            dib[12..16].copy_from_slice(&[1, 0, 24, 0]);
-            dib[40..43].copy_from_slice(&[0x21, 0x65, 0xab]);
-            Some((target, Arc::new(crate::anywhere_wic::normalize_plain_dib(dib).ok()?)))
+        let image = if let Some(source) = image_source {
+            let target = source.configured_target(&self.settings, &preset)?;
+            let normalized = if jpeg {
+                crate::anywhere_wic::normalize_jpeg(crate::anywhere_wic::JPEG_FIXTURE.to_vec())
+            } else {
+                // Fixed owned 1×1, 24-bit BI_RGB. Only its normalized PNG is retained.
+                let mut dib = vec![0u8; 44];
+                dib[..4].copy_from_slice(&40u32.to_le_bytes());
+                dib[4..8].copy_from_slice(&1i32.to_le_bytes());
+                dib[8..12].copy_from_slice(&1i32.to_le_bytes());
+                dib[12..16].copy_from_slice(&[1, 0, 24, 0]);
+                dib[40..43].copy_from_slice(&[0x21, 0x65, 0xab]);
+                crate::anywhere_wic::normalize_plain_dib(dib)
+            }.ok()?;
+            Some((target, Arc::new(normalized)))
         } else { None };
         let next = self.next;
         let open = |app: &mut Self, after| -> Option<(HWND, HWND)> {
             let id = DocumentId::allocate(&mut app.next_anywhere_document).ok()?;
             let doc = if let Some((target, body)) = &image {
-                Document::from_direct_panel_png(id, preset.clone(), target.clone(), body.clone()).ok()?
+                Document::from_panel_image(id, preset.clone(), target.clone(), None, body.clone(), image_source?).ok()?
             } else {
                 Document::from_direct_panel_file(id, profile.clone()?, Format::Markdown,
                     Utf8Text::from_bytes(BODY.as_bytes().to_vec()).ok()?).ok()?
             };
             let notice = app.direct_file_disclosure(&doc).ok()?;
-            if png && !notice.contains("处理后的 PNG（1×1）") { return None; }
+            if (png && !notice.contains("处理后的 PNG（1×1）"))
+                || (jpeg && !notice.contains("从本地 JPEG 转换后的 PNG（3×2）"))
+            { return None; }
             let window = app.anywhere_question.as_mut()?;
             window.reveal();
             window.show_direct_file_confirmation(doc, notice, after).ok()?;
@@ -1680,7 +1693,7 @@ impl App {
         }
         let (send, cancel) = open(self, unsafe { GetTickCount().wrapping_sub(32) })?;
         let before = quiet(self);
-        let (send, canceled, stale, native_ready) = if png {
+        let (send, canceled, stale, native_ready) = if is_image {
             // TXT/MD already covers Cancel, old queued input, and repeat.
             unsafe { SetFocus(send); }
             (send, None, None, before && unsafe { GetFocus() == send })
@@ -1712,7 +1725,7 @@ impl App {
         }
         let held = native_ready && unsafe { GetTickCount() != tick && GetFocus() == send }
             && post(send, WM_KEYDOWN, 0) && dispatch(self, send, WM_KEYDOWN, 0)
-            && (png || (post(send, WM_KEYDOWN, 1 << 30) && dispatch(self, send, WM_KEYDOWN, 1 << 30)))
+            && (is_image || (post(send, WM_KEYDOWN, 1 << 30) && dispatch(self, send, WM_KEYDOWN, 1 << 30)))
             && quiet(self);
         let released = held && post(send, WM_KEYUP, UP) && dispatch(self, send, WM_KEYUP, UP)
             && self.next == next + 1;
@@ -1720,9 +1733,10 @@ impl App {
             && self.next == next + 1 && self.anywhere_question.as_ref().is_some_and(|w|
                 w.document().is_some_and(|doc| doc.exportable_answer() == Some(smoke::FIRST)));
         let server = probe.finish(received);
-        if png {
+        if is_image {
+            let format = if jpeg { "JPEG" } else { "PNG" };
             Self::record_smoke(format_args!(
-                "owned direct PNG confirmation: painted={native_ready} before={before} down_no_wire={held} fresh_release={released} received={received} server={}/{}",
+                "owned direct {format} confirmation: painted={native_ready} before={before} down_no_wire={held} fresh_release={released} received={received} server={}/{}",
                 server.stage, server.state
             ));
         } else {
@@ -1936,18 +1950,22 @@ impl App {
                 sent = Some(received && server.state == "served");
                 Self::record_smoke(format_args!("text preset wire: received={received} server={}/{}", server.stage, server.state));
             }
-            let file_confirm = if hosted { self.exercise_owned_direct_file_confirmation(&profile.0, false) } else { None };
+            let file_confirm = if hosted { self.exercise_owned_direct_file_confirmation(&profile.0, None) } else { None };
             let png_confirm = if hosted && core::EXPLORER_DIRECT_PNG_PREVIEW_READY && file_confirm == Some(true) {
-                self.exercise_owned_direct_file_confirmation(&profile.0, true)
+                self.exercise_owned_direct_file_confirmation(&profile.0, Some(VisionSource::SuperPanelPngDirect))
+            } else { None };
+            let jpeg_confirm = if hosted && core::EXPLORER_DIRECT_JPEG_PREVIEW_READY && png_confirm == Some(true) {
+                self.exercise_owned_direct_file_confirmation(&profile.0, Some(VisionSource::SuperPanelJpegDirect))
             } else { None };
             let isolated = self.conv.draft == "应保留的旧草稿" && self.conv.last.is_empty() && self.recent.list().count() == original_recent;
             Self::record_smoke(format_args!(
-                "text preset dispatch: exact_match={exact_match} search_only={search_only} generic_refused={generic_refused} home_notice={home_notice} panel_notice={panel_notice} keydown={keydown} repeat_refused={repeat_refused} moved_focus_refused={moved_focus_refused} down_refused={down_refused} wrong_release={wrong_release} fallback={fallback:?} direct={direct:?} compose_no_send={draft} composed_send={sent:?} separate_from_chat={isolated} file_confirm={file_confirm:?} png_confirm={png_confirm:?}"
+                "text preset dispatch: exact_match={exact_match} search_only={search_only} generic_refused={generic_refused} home_notice={home_notice} panel_notice={panel_notice} keydown={keydown} repeat_refused={repeat_refused} moved_focus_refused={moved_focus_refused} down_refused={down_refused} wrong_release={wrong_release} fallback={fallback:?} direct={direct:?} compose_no_send={draft} composed_send={sent:?} separate_from_chat={isolated} file_confirm={file_confirm:?} png_confirm={png_confirm:?} jpeg_confirm={jpeg_confirm:?}"
             ));
             Some(exact_match && search_only && generic_refused && home_notice && panel_notice && keydown && repeat_refused
                 && moved_focus_refused && down_refused && wrong_release && draft && isolated
                 && (!hosted || (fallback == Some(true) && direct == Some(true) && sent == Some(true) && file_confirm == Some(true)
-                    && (!core::EXPLORER_DIRECT_PNG_PREVIEW_READY || png_confirm == Some(true)))))
+                    && (!core::EXPLORER_DIRECT_PNG_PREVIEW_READY || png_confirm == Some(true))
+                    && (!core::EXPLORER_DIRECT_JPEG_PREVIEW_READY || jpeg_confirm == Some(true)))))
         })() == Some(true);
         self.retire_detached_question();
         self.anywhere_question = original_window;
