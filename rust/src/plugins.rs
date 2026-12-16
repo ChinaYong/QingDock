@@ -1087,7 +1087,7 @@ impl Registry {
             entries.push(entry(action, &package.id, root)?);
         }
         let registry = Self { entries, ..Self::default() };
-        Ok(registry.query_with_kinds(hit.surface, input, false, kinds, None).contains(hit))
+        Ok(registry.query_with_kinds(hit.surface, input, false, kinds, None, false).contains(hit))
     }
 
     pub fn action_supports(&self, id: &str, surface: Surface) -> bool {
@@ -1192,7 +1192,12 @@ impl Registry {
     }
 
     pub fn query_input(&self, surface: Surface, input: &HostInput, command_only: bool) -> Vec<Match> {
-        self.query_with_kinds(surface, input, command_only, &[], None)
+        self.query_with_kinds(surface, input, command_only, &[], None, false)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn query_quick_workbench(&self, input: &HostInput, command_only: bool) -> Vec<Match> {
+        self.query_with_kinds(Surface::Launcher, input, command_only, &[], None, true)
     }
 
     #[cfg(any(windows, test))]
@@ -1202,16 +1207,16 @@ impl Registry {
         } else {
             None
         };
-        self.query_with_kinds(Surface::Launcher, input, command_only, &[], translation_body)
+        self.query_with_kinds(Surface::Launcher, input, command_only, &[], translation_body, false)
     }
 
     pub(crate) fn query_pick(&self, input: &HostInput, kinds: &[ShellItemKind]) -> Vec<Match> {
-        self.query_with_kinds(Surface::Selection, input, false, kinds, None)
+        self.query_with_kinds(Surface::Selection, input, false, kinds, None, false)
     }
 
     fn query_with_kinds(
         &self, surface: Surface, input: &HostInput, command_only: bool, kinds: &[ShellItemKind],
-        translation_body: Option<&str>,
+        translation_body: Option<&str>, shortcuts_only: bool,
     ) -> Vec<Match> {
         const EXACT_KEYWORD_SCORE: i32 = 160;
         let kind = input.kind();
@@ -1221,7 +1226,8 @@ impl Registry {
         let (head, tail) = core::split_command(t);
         let mut result = vec![];
         for a in &self.entries {
-            if !self.plugin_visible(&a.plugin, surface) || !a.surfaces.contains(&surface)
+            if (shortcuts_only && (a.plugin != SHORTCUTS || !matches!(a.run, Run::Shortcut(_))))
+                || !self.plugin_visible(&a.plugin, surface) || !a.surfaces.contains(&surface)
                 || (command_only && a.plugin.is_empty())
                 || (matches!(a.run, Run::RevealLocalFile) && crate::local_reveal::candidate(input).is_none())
             {

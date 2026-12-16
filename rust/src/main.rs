@@ -64,6 +64,8 @@ mod settings_ui;
 mod plugin_frame;
 #[cfg(windows)]
 mod quick_output;
+#[cfg(windows)]
+mod quick_workbench;
 #[cfg(any(windows, test))]
 mod anywhere_question;
 #[cfg(windows)]

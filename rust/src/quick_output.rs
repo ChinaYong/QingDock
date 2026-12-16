@@ -16,6 +16,10 @@ const CANCEL_PROCESS: u16 = 103;
 const TAB_OUTPUT: u16 = 104;
 const TAB_SETTINGS: u16 = 105;
 const HOME: u16 = 106;
+const TAB_RUN: u16 = 107;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Page { Run, Output, Settings }
 
 pub(crate) fn header_height(frame: HWND) -> i32 {
     unsafe { 42 * GetDpiForWindow(frame).max(96) as i32 / 96 }
@@ -35,6 +39,7 @@ pub(crate) enum Action {
     Cancel,
     Output,
     Settings,
+    RunPage,
     Home,
 }
 
@@ -69,17 +74,17 @@ struct Slot {
     instance: u64,
     presentation: u64,
     displayed: Option<Presented>,
-    expanded: Option<bool>,
+    page: Option<Page>,
     pending: Option<Request>,
     destroyed: bool,
 }
 
 impl Slot {
     fn permits(&self, action: Action) -> bool {
-        let Some(expanded) = self.expanded else { return false; };
+        let Some(page) = self.page else { return false; };
         match action {
-            Action::Output | Action::Settings | Action::Home => true,
-            _ => expanded && self.displayed.is_some_and(|display| display.permits(action)),
+            Action::Output | Action::Settings | Action::RunPage | Action::Home => true,
+            _ => page == Page::Output && self.displayed.is_some_and(|display| display.permits(action)),
         }
     }
 }
@@ -98,6 +103,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) ->
                 CANCEL_PROCESS => Action::Cancel,
                 TAB_OUTPUT => Action::Output,
                 TAB_SETTINGS => Action::Settings,
+                TAB_RUN => Action::RunPage,
                 HOME => Action::Home,
                 _ => return 0,
             };
@@ -138,6 +144,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) ->
 pub(crate) struct Pane {
     hwnd: HWND,
     instance: u64,
+    run_tab: HWND,
     output_tab: HWND,
     settings_tab: HWND,
     home: HWND,
@@ -176,6 +183,7 @@ impl Pane {
                 ex, wide(class).as_ptr(), wide(title).as_ptr(), WS_CHILD | WS_VISIBLE | flags,
                 0, 0, 1, 1, hwnd, id as usize as _, module, null(),
             );
+            let run_tab = child("Button", "运行", WS_TABSTOP, 0, TAB_RUN);
             let output_tab = child("Button", "输出", WS_TABSTOP, 0, TAB_OUTPUT);
             let settings_tab = child("Button", "设置", WS_TABSTOP, 0, TAB_SETTINGS);
             let home = child("Button", "返回轻坞", WS_TABSTOP, 0, HOME);
@@ -187,7 +195,7 @@ impl Pane {
             let copy = child("Button", "复制输出", WS_TABSTOP, 0, COPY_OUTPUT);
             let save = child("Button", "保存输出", WS_TABSTOP, 0, SAVE_OUTPUT);
             let cancel = child("Button", "取消运行", WS_TABSTOP, 0, CANCEL_PROCESS);
-            let children = [output_tab, settings_tab, home, label, text, state, copy, save, cancel];
+            let children = [run_tab, output_tab, settings_tab, home, label, text, state, copy, save, cancel];
             if children.iter().any(|child| child.is_null()) {
                 DestroyWindow(hwnd);
                 return Err("无法创建快捷指令输出控件。".into());
@@ -205,9 +213,9 @@ impl Pane {
                 instance
             });
             SLOTS.with(|slots| slots.borrow_mut().push(Slot {
-                hwnd, parent, instance, presentation: 0, displayed: None, expanded: None, pending: None, destroyed: false,
+                hwnd, parent, instance, presentation: 0, displayed: None, page: None, pending: None, destroyed: false,
             }));
-            Ok(Self { hwnd, instance, output_tab, settings_tab, home, label, text, state, copy, save, cancel, projected: None })
+            Ok(Self { hwnd, instance, run_tab, output_tab, settings_tab, home, label, text, state, copy, save, cancel, projected: None })
         }
     }
 
@@ -216,10 +224,10 @@ impl Pane {
             slot.hwnd == self.hwnd && slot.instance == self.instance && !slot.destroyed).map(update))
     }
 
-    pub(crate) fn layout(&self, bounds: RECT, expanded: bool) {
+    pub(crate) fn layout(&self, bounds: RECT, page: Page) {
         unsafe {
             let width = (bounds.right - bounds.left).max(1);
-            let height = if expanded { (bounds.bottom - bounds.top).max(1) }
+            let height = if page == Page::Output { (bounds.bottom - bounds.top).max(1) }
                 else { header_height(self.hwnd) };
             let dpi = GetDpiForWindow(self.hwnd).max(96) as i32;
             let px = |dp| dp * dpi / 96;
@@ -228,8 +236,8 @@ impl Pane {
             let button_width = ((width - px(40)) / 3).clamp(1, px(112));
             let body_width = (width - margin * 2).max(1);
             MoveWindow(self.hwnd, bounds.left, bounds.top, width, height, 1);
-            let top_button = ((width - px(40)) / 3).clamp(1, px(96));
-            for (i, field) in [self.output_tab, self.settings_tab, self.home].into_iter().enumerate() {
+            let top_button = ((width - px(48)) / 4).clamp(1, px(98));
+            for (i, field) in [self.run_tab, self.output_tab, self.settings_tab, self.home].into_iter().enumerate() {
                 MoveWindow(field, margin + i as i32 * (top_button + px(8)), px(7), top_button, px(27), 1);
             }
             MoveWindow(self.label, margin, px(39), body_width, px(18), 1);
@@ -241,19 +249,20 @@ impl Pane {
         }
     }
 
-    pub(crate) fn show(&self, expanded: bool) {
+    pub(crate) fn show(&self, page: Page) {
         if !self.update_slot(|slot| {
-            if slot.expanded == Some(expanded) { return false; }
-            slot.expanded = Some(expanded);
+            if slot.page == Some(page) { return false; }
+            slot.page = Some(page);
             slot.presentation = slot.presentation.wrapping_add(1);
             slot.pending = None;
             true
         }).unwrap_or(false) { return; }
         unsafe {
-            SetWindowTextW(self.output_tab, wide(if expanded { "输出（当前）" } else { "输出" }).as_ptr());
-            SetWindowTextW(self.settings_tab, wide(if expanded { "设置" } else { "设置（当前）" }).as_ptr());
+            SetWindowTextW(self.run_tab, wide(if page == Page::Run { "运行（当前）" } else { "运行" }).as_ptr());
+            SetWindowTextW(self.output_tab, wide(if page == Page::Output { "输出（当前）" } else { "输出" }).as_ptr());
+            SetWindowTextW(self.settings_tab, wide(if page == Page::Settings { "设置（当前）" } else { "设置" }).as_ptr());
             for field in [self.label, self.text, self.state, self.copy, self.save, self.cancel] {
-                ShowWindow(field, if expanded { SW_SHOWNA } else { SW_HIDE });
+                ShowWindow(field, if page == Page::Output { SW_SHOWNA } else { SW_HIDE });
             }
             ShowWindow(self.hwnd, SW_SHOWNA);
         }
@@ -262,7 +271,7 @@ impl Pane {
     pub(crate) fn hide(&self) {
         self.update_slot(|slot| {
             slot.presentation = slot.presentation.wrapping_add(1);
-            slot.expanded = None;
+            slot.page = None;
             slot.pending = None;
         });
         unsafe { ShowWindow(self.hwnd, SW_HIDE); }
@@ -317,8 +326,14 @@ impl Pane {
     }
 
     pub(crate) fn is_action_button(&self, button: HWND) -> bool {
-        [self.output_tab, self.settings_tab, self.home, self.copy, self.save, self.cancel].contains(&button)
+        [self.run_tab, self.output_tab, self.settings_tab, self.home, self.copy, self.save, self.cancel].contains(&button)
             && unsafe { GetParent(button) == self.hwnd && IsWindowVisible(button) != 0 && IsWindowEnabled(button) != 0 }
+    }
+
+    pub(crate) fn has_pending_navigation(&self) -> bool {
+        self.update_slot(|slot| slot.pending.is_some_and(|request|
+            matches!(request.action, Action::RunPage | Action::Output | Action::Settings | Action::Home)))
+            .unwrap_or(true)
     }
 
     pub(crate) fn fixture_pending_action(&self) -> Option<(Action, Option<u64>)> {
@@ -335,6 +350,7 @@ impl Pane {
             Action::Save => self.save,
             Action::Cancel => self.cancel,
             Action::Output => self.output_tab,
+            Action::RunPage => self.run_tab,
             Action::Settings => self.settings_tab,
             Action::Home => self.home,
         }

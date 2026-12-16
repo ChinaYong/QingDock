@@ -3555,6 +3555,20 @@ impl Panel {
             && (get(path), self.editor.checked(8), self.editor.general.shortcuts.clone()) == before
     }
 
+    pub(crate) fn quick_workbench_preview_fixture(&mut self) -> bool {
+        if self.area() != SettingsArea::Shortcuts || self.editor.index.is_none() { return false; }
+        let (toggle, sample, check, output) =
+            (self.editor.match_toggle, self.editor.match_sample, self.editor.match_check, self.editor.match_result);
+        let keyword = get(self.editor.texts[1]);
+        msg(toggle, BM_CLICK, 0, 0);
+        let opened = self.take_outcome().is_none() && self.editor.match_open;
+        put(sample, &format!("{keyword} 合成文字"));
+        msg(check, BM_CLICK, 0, 0);
+        let checked = self.take_outcome().is_none() && get(output).starts_with("主页：匹配");
+        msg(toggle, BM_CLICK, 0, 0);
+        opened && checked && self.take_outcome().is_none() && !self.editor.match_open
+    }
+
     pub(crate) fn sys_shortcut_default_consent_fixture(&self) -> bool {
         let editor = &self.editor;
         editor.mode == Mode::Commands && editor.index.is_some()

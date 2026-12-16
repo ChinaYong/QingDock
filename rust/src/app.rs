@@ -4,7 +4,8 @@ use crate::anywhere_question::ReplyOwner;
 use crate::anywhere_question_window::QuestionWindow;
 use crate::{
     action_session::{ActionStamp, Consent, InputEpoch, TranslationPermit},
-    quick_output::{self, Action as QuickOutputAction, Phase as QuickOutputPhase},
+    quick_output::{self, Action as QuickOutputAction, Page as QuickPage, Phase as QuickOutputPhase},
+    quick_workbench::{self, Workbench},
     conversation::{Conversation, Recent},
     core::{self, AppearanceChange, Provider, Res, Settings, SettingsArea, Turn},
     geometry::fit_axis,
@@ -181,6 +182,7 @@ const SESSION: u16 = 125;
 const PIN: u16 = 126;
 const COPY_QUESTION: u16 = 144;
 const NAV_HOST_LOG: u16 = 145;
+const NAV_QUICK_RUN: u16 = 146;
 const SESSION_NEW: usize = 700;
 const SESSION_FIRST: usize = 710;
 const TRAY_ID: u32 = 1;
@@ -384,7 +386,7 @@ fn remove_ime_state(hwnd: HWND) {
     IME_STATES.with(|states| states.borrow_mut().retain(|(id, _)| *id != key));
 }
 
-unsafe fn probe_ime(hwnd: HWND) -> ImeProbe {
+pub(crate) unsafe fn probe_ime(hwnd: HWND) -> ImeProbe {
     if hwnd.is_null() {
         return ImeProbe::default();
     }
@@ -405,7 +407,7 @@ unsafe fn probe_ime(hwnd: HWND) -> ImeProbe {
     }
 }
 
-unsafe fn track_ime_subclass(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
+pub(crate) unsafe fn track_ime_subclass(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
     match message {
         WM_IME_STARTCOMPOSITION => update_ime_state(hwnd, ImeUiState::on_start_composition),
         WM_IME_ENDCOMPOSITION => update_ime_state(hwnd, ImeUiState::on_end_composition),
@@ -443,6 +445,7 @@ fn has_pending_session_event_since(start: usize) -> bool {
                             | NAV_ANSWER
                             | NAV_LOG
                             | NAV_HOST_LOG
+                            | NAV_QUICK_RUN
                             | NAV_TRANSLATION
                             | NAV_PLUGINS
                             | NAV_SETTINGS
@@ -463,7 +466,7 @@ fn has_pending_pick_change(hotkeys: &Hotkeys) -> bool {
         Event::Hot(id, combo) => hotkeys.action(*id, *combo).is_some(),
         Event::ForegroundLost | Event::Hide | Event::Shutdown | Event::Reopen
         | Event::Tray(_) | Event::MouseCapture(..) | Event::PickPress(..)
-        | Event::Command(NAV_HOME | NAV_ANSWER | NAV_LOG | NAV_HOST_LOG | NAV_TRANSLATION | NAV_SETTINGS | NAV_PLUGINS | NAV_RELOAD | EXIT, 0) => true,
+        | Event::Command(NAV_HOME | NAV_ANSWER | NAV_LOG | NAV_HOST_LOG | NAV_QUICK_RUN | NAV_TRANSLATION | NAV_SETTINGS | NAV_PLUGINS | NAV_RELOAD | EXIT, 0) => true,
         _ => false,
     }))
 }
@@ -1318,10 +1321,18 @@ struct SystemPreviewFixture {
     reads: usize,
 }
 
+struct QuickRunPage {
+    controls: Workbench,
+    rows: Vec<plugins::Match>,
+    raw: Vec<u16>,
+    catalog: Option<u64>,
+}
+
 struct QuickSettingsWindow {
     editor: Option<settings_ui::Panel>,
     output: Option<quick_output::Pane>,
-    output_active: bool,
+    run: Option<QuickRunPage>,
+    page: QuickPage,
     baseline: Vec<core::Shortcut>,
     // Drop both children before the unowned native top-level frame.
     frame: plugin_frame::Frame,
@@ -1337,6 +1348,7 @@ impl QuickSettingsWindow {
 
     fn park(&mut self, settings: &Settings) {
         self.park_editor(settings);
+        if let Some(run) = &self.run { run.controls.hide(); }
         if let Some(output) = &self.output { output.hide(); }
         self.frame.hide();
     }
@@ -1346,14 +1358,23 @@ impl QuickSettingsWindow {
         let mut bounds = RECT::default();
         if unsafe { GetClientRect(self.frame.hwnd(), &mut bounds) } == 0 { return; }
         let top = if let Some(output) = &self.output {
-            output.layout(bounds, self.output_active);
-            output.show(self.output_active);
+            output.layout(bounds, self.page);
+            output.show(self.page);
             quick_output::header_height(self.frame.hwnd())
         } else { 0 };
-        if !self.output_active {
-            if let Some(editor) = &mut self.editor {
-                editor.set_bounds(0, top, bounds.right, bounds.bottom - top);
+        match self.page {
+            QuickPage::Settings => {
+                if let Some(editor) = &mut self.editor {
+                    editor.set_bounds(0, top, bounds.right, bounds.bottom - top);
+                }
             }
+            QuickPage::Run => {
+                if let Some(run) = &self.run {
+                    bounds.top = top;
+                    run.controls.show(bounds, unsafe { GetDpiForWindow(self.frame.hwnd()) });
+                }
+            }
+            QuickPage::Output => {}
         }
     }
 }
@@ -1801,6 +1822,14 @@ struct OwnedActionSmokeDialog {
     replied: bool,
 }
 
+#[derive(Clone, Copy)]
+struct QuickRunSmokeDialog {
+    frame: HWND,
+    query: HWND,
+    change_query: bool,
+    default_cancel: bool,
+}
+
 // One-shot rendezvous for the hosted object-copy smoke, just before commit.
 struct ObjectCopySmokeGate {
     reached: Sender<()>,
@@ -1842,6 +1871,7 @@ unsafe fn inspect_file_scope_smoke(dialog: HWND) -> (bool, bool) {
 
 thread_local! {
     static OWNED_ACTION_SMOKE: Cell<Option<OwnedActionSmokeDialog>> = const { Cell::new(None) };
+    static QUICK_RUN_SMOKE: Cell<Option<QuickRunSmokeDialog>> = const { Cell::new(None) };
     static FILE_SCOPE_SMOKE: Cell<Option<(bool, bool)>> = const { Cell::new(None) };
     static SHORTCUT_HISTORY_SMOKE: Cell<bool> = const { Cell::new(false) };
     static OBJECT_COPY_SMOKE: RefCell<Option<ObjectCopySmokeGate>> = const { RefCell::new(None) };
@@ -1862,6 +1892,22 @@ unsafe extern "system" fn answer_owned_smoke_dialog(owner: HWND, _: u32, _: usiz
         if button.is_null() { return; }
         if fixture.title == "example.panel-paste" && FILE_SCOPE_SMOKE.get().is_some() {
             FILE_SCOPE_SMOKE.set(Some(inspect_file_scope_smoke(dialog)));
+        }
+        if fixture.title == "确认执行" {
+            QUICK_RUN_SMOKE.with(|state| {
+                if let Some(mut run) = state.get().filter(|run|
+                    run.frame == owner && IsChild(owner, run.query) != 0
+                        && GetWindowThreadProcessId(run.query, null_mut()) == GetCurrentThreadId())
+                {
+                    let default = send(dialog, DM_GETDEFID, 0, 0) as u32;
+                    let cancel = GetDlgItem(dialog, IDCANCEL);
+                    run.default_cancel = default >> 16 == DC_HASDEFID
+                        && default & 0xffff == IDCANCEL as u32 && !cancel.is_null()
+                        && IsWindowVisible(cancel) != 0;
+                    if run.change_query { set(run.query, "不再是原输入"); }
+                    state.set(Some(run));
+                }
+            });
         }
         if fixture.invalidate {
             SendMessageW(owner, WM_ACTIVATEAPP, 0, 0);
@@ -5307,7 +5353,7 @@ impl App {
             }
             let tools = CreatePopupMenu();
             if !tools.is_null() {
-                for (id, name) in [(NAV_ANSWER, "AI 对话"), (NAV_LOG, "快捷指令输出")] {
+                for (id, name) in [(NAV_ANSWER, "AI 对话"), (NAV_QUICK_RUN, "打开快捷指令"), (NAV_LOG, "快捷指令输出")] {
                     AppendMenuW(tools, MF_STRING, id as usize, wide(name).as_ptr());
                 }
                 if app.process_output.is_some() || !app.log.trim().is_empty() {
@@ -5998,7 +6044,7 @@ impl App {
         if self.quick_settings.is_none() {
             let frame = plugin_frame::Frame::create(plugin_frame::Kind::Shortcuts, self.h, self.icon)?;
             self.quick_settings = Some(QuickSettingsWindow {
-                editor: None, output: None, output_active: false, baseline: Vec::new(), frame,
+                editor: None, output: None, run: None, page: QuickPage::Settings, baseline: Vec::new(), frame,
             });
         }
         self.quick_settings.as_ref().filter(|window| !window.frame.has_close_pending())
@@ -6024,7 +6070,9 @@ impl App {
 
     fn reveal_quick_settings(&mut self) -> bool {
         let Some(window) = &mut self.quick_settings else { return false; };
-        window.output_active = false;
+        let from_quick = window.frame.is_foreground();
+        if let Some(run) = &window.run { run.controls.hide(); }
+        window.page = QuickPage::Settings;
         if let Some(editor) = &window.editor {
             editor.hold_detached_focus();
             if !window.frame.is_visible() { editor.discard_detached_events(); }
@@ -6033,7 +6081,7 @@ impl App {
         window.layout();
         let restored = window.editor.as_ref().is_some_and(|editor| editor.restore_detached_focus());
         if !window.frame.is_foreground() { return false; }
-        if matches!(self.view, View::Home | View::Pick) {
+        if !from_quick && matches!(self.view, View::Home | View::Pick) {
             // WM_ACTIVATEAPP does not report the hand-off within this process.
             self.dismiss();
         }
@@ -6042,7 +6090,8 @@ impl App {
 
     fn quick_settings_save_current(&self) -> bool {
         !self.quit && self.quick_settings.as_ref().is_some_and(|window| window.frame.is_foreground()
-            && !window.output_active && window.editor.is_some() && window.baseline == self.settings.shortcuts)
+            && window.page == QuickPage::Settings && window.editor.is_some()
+            && window.baseline == self.settings.shortcuts)
             && !EVENTS.with(|events| events.borrow().iter().any(|event|
                 matches!(event, Event::Shutdown | Event::Command(EXIT, 0))))
     }
@@ -6065,8 +6114,12 @@ impl App {
                 }
             }
         }
+        if self.quick_settings.as_ref().is_some_and(|window| window.page == QuickPage::Run) {
+            self.process_quick_workbench();
+            return;
+        }
         let Some(window) = &mut self.quick_settings else { return; };
-        if !window.frame.is_visible() || window.output_active { return; }
+        if !window.frame.is_visible() || window.page != QuickPage::Settings { return; }
         let Some(editor) = &mut window.editor else { return; };
         if !window.frame.is_foreground() {
             editor.discard_detached_events();
@@ -6770,6 +6823,191 @@ impl App {
     fn capture_done_object(&mut self, input: HostInput) {
         self.finish_capture(Ok(None), input, None, Vec::new(), None);
     }
+    fn quick_workbench_matches(&self, raw: &[u16]) -> Res<Vec<plugins::Match>> {
+        let raw = String::from_utf16(raw).map_err(|_| "输入包含无法识别的文字。")?;
+        let (text, command_only) = plugins::launcher_text_query(&raw);
+        let input = if text.is_empty() { HostInput::None } else { HostInput::text(text).map_err(|e| e.to_string())? };
+        let mut rows = self.registry.query_quick_workbench(&input, command_only);
+        // A legacy duplicate may have the same visible name and keyword but
+        // a different program. Do not make an indistinguishable row runnable.
+        let identity = |hit: &plugins::Match| match &hit.run {
+            Run::Shortcut(saved) => Self::quick_workbench_label(saved).to_lowercase(),
+            _ => unreachable!("workspace registry queries yield built-in shortcuts only"),
+        };
+        let mut counts = std::collections::BTreeMap::new();
+        for hit in &rows { *counts.entry(identity(hit)).or_insert(0usize) += 1; }
+        rows.retain(|hit| counts.get(&identity(hit)) == Some(&1));
+        rows.truncate(80);
+        Ok(rows)
+    }
+
+    fn quick_workbench_label(saved: &core::Shortcut) -> String {
+        format!("{}  [{}]", consent_identity(&saved.name, CONSENT_ACTION_UNITS), consent_identity(&saved.keyword, 80))
+    }
+
+    fn open_quick_workbench(&mut self) -> Res<()> {
+        self.prepare_quick_output()?;
+        let window = self.quick_settings.as_mut().ok_or("快捷指令窗口已关闭。")?;
+        let from_quick = window.frame.is_foreground();
+        if window.page == QuickPage::Run && from_quick { return Ok(()); }
+        if window.run.is_none() {
+            window.run = Some(QuickRunPage {
+                controls: Workbench::create(window.frame.hwnd())?, rows: Vec::new(), raw: Vec::new(), catalog: None,
+            });
+        }
+        if window.page == QuickPage::Settings { window.park_editor(&self.settings); }
+        window.page = QuickPage::Run;
+        window.frame.reveal();
+        window.layout();
+        if !window.frame.is_foreground() { return Ok(()); }
+        if let Some(run) = &window.run { run.controls.focus_query(); }
+        if !from_quick && matches!(self.view, View::Home | View::Pick) { self.dismiss(); }
+        self.refresh_quick_workbench();
+        Ok(())
+    }
+
+    fn refresh_quick_workbench(&mut self) {
+        let Some(run) = self.quick_settings.as_ref().and_then(|window| window.run.as_ref()) else { return; };
+        let raw = run.controls.query();
+        if run.catalog == Some(self.catalog_revision) && raw.as_ref() == Some(&run.raw)
+            && !run.controls.needs_rows()
+        {
+            run.controls.sync_run();
+            return;
+        }
+        let result = raw.as_ref().ok_or_else(|| "查询超出可读取范围。".to_owned())
+            .and_then(|raw| self.quick_workbench_matches(raw));
+        let (mut rows, mut status) = match result {
+            Ok(rows) => {
+                let status = if rows.is_empty() { "没有可运行的指令；可去「设置」新增或检查规则。".into() }
+                    else { "选中后按 Enter 或点「运行所选指令」。".into() };
+                (rows, status)
+            }
+            Err(error) => (Vec::new(), error),
+        };
+        let labels: Vec<_> = rows.iter().filter_map(|hit| match &hit.run {
+            Run::Shortcut(saved) => Some(Self::quick_workbench_label(saved)),
+            _ => None,
+        }).collect();
+        let Some(run) = self.quick_settings.as_mut().and_then(|window| window.run.as_mut()) else { return; };
+        if !run.controls.publish(&labels, None) {
+            rows.clear();
+            status = "无法显示指令结果，请重新输入。".into();
+        }
+        run.raw = raw.unwrap_or_default();
+        run.catalog = Some(self.catalog_revision);
+        run.rows = rows;
+        run.controls.status(&status);
+    }
+
+    fn process_quick_workbench(&mut self) {
+        if !self.quick_settings.as_ref().is_some_and(|window| window.page == QuickPage::Run && window.frame.is_foreground()) {
+            return;
+        }
+        self.refresh_quick_workbench();
+        let queued = self.quick_settings.as_ref().and_then(|window| window.run.as_ref()?.controls.take_request());
+        if let Some(request) = queued {
+            if let Err(error) = self.run_quick_workbench(request) {
+                if let Some(run) = self.quick_settings.as_ref().filter(|window|
+                    window.page == QuickPage::Run && window.frame.is_foreground()).and_then(|window| window.run.as_ref())
+                {
+                    run.controls.status(&error);
+                }
+            }
+        }
+    }
+
+    fn run_quick_workbench(&mut self, request: quick_workbench::Request) -> Res<()> {
+        let stale = || "窗口、查询或指令已改变，未运行。".to_owned();
+        let window = self.quick_settings.as_ref().filter(|window| window.page == QuickPage::Run).ok_or_else(stale)?;
+        let run = window.run.as_ref().ok_or_else(stale)?;
+        let owner = window.frame.hwnd();
+        let hit = run.rows.get(request.row).cloned().ok_or_else(stale)?;
+        let raw = run.raw.clone();
+        let catalog = self.catalog_revision;
+        let Run::Shortcut(command) = &hit.run else { return Err(stale()); };
+        let command = command.clone();
+        let is_current = |app: &Self| {
+            !app.quit && catalog == app.catalog_revision && !has_pending_session_event_since(0)
+                && !EVENTS.with(|events| events.borrow().iter().any(|event| matches!(event, Event::Tray(_))))
+                && !Self::quick_window_transition_pending(owner)
+                && app.quick_settings.as_ref().is_some_and(|window|
+                    window.page == QuickPage::Run && window.frame.hwnd() == owner && window.frame.is_foreground()
+                        && window.output.as_ref().is_some_and(|pane| !pane.has_pending_navigation())
+                        && window.run.as_ref().is_some_and(|run| run.catalog == Some(catalog)
+                            && run.raw == raw && run.controls.query().as_ref() == Some(&raw)
+                            && run.controls.accepts(request) && run.rows.get(request.row) == Some(&hit)))
+        };
+        let verify = |app: &Self| -> Res<()> {
+            if app.user_job_active() { return Err("已有操作在运行，可去「输出」查看或取消。".into()); }
+            if !is_current(app) || !app.quick_workbench_matches(&raw)?.contains(&hit) { return Err(stale()); }
+            let user = app.config.parent().ok_or_else(stale)?;
+            app.require_plugin_visible(plugins::SHORTCUTS, Surface::Launcher)?;
+            app.ensure_config_revision()?;
+            if !Registry::enabled_on_disk(user, plugins::SHORTCUTS, true)? || !is_current(app) {
+                return Err(stale());
+            }
+            Ok(())
+        };
+        verify(self)?;
+        let user = self.config.parent().ok_or("配置目录不存在。")?;
+        let program = native::script_path(&command, &self.exe, user)?;
+        if command.confirm {
+            let message = Self::quick_text_confirmation(&command, &program, &hit.input);
+            let answer = dialog(owner, &message, "确认执行", MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONQUESTION);
+            if catalog == self.catalog_revision && !has_pending_session_event_since(0)
+                && !Self::quick_window_transition_pending(owner)
+            {
+                if let Some(run) = self.quick_settings.as_ref().filter(|window|
+                    window.page == QuickPage::Run && window.frame.hwnd() == owner && window.frame.is_foreground()
+                        && window.output.as_ref().is_some_and(|pane| !pane.has_pending_navigation()))
+                    .and_then(|window| window.run.as_ref()).filter(|run|
+                        run.raw == raw && run.controls.query().as_ref() == Some(&raw))
+                {
+                    run.controls.restore_dialog_focus(request, owner);
+                }
+            }
+            if answer != IDOK { return Ok(()); }
+        }
+        if native::script_path(&command, &self.exe, user)? != program {
+            return Err("指令程序路径已变化，请重新确认。".into());
+        }
+        verify(self)?;
+        self.start_quick_text_script(command, program, hit.input, None)
+    }
+
+    fn quick_text_confirmation(command: &core::Shortcut, path: &Path, input: &str) -> String {
+        let notice = if !command.use_input {
+            "不会传入搜索或选中文字。"
+        } else if input.is_empty() {
+            "本次匹配未提取到文字，QINGDOCK_INPUT 为空。"
+        } else {
+            "匹配文字将通过 QINGDOCK_INPUT 传给指令。"
+        };
+        format!("执行本地指令「{}」？\n{}\n\n{notice}", command.name, path.display())
+    }
+
+    fn start_quick_text_script(&mut self, command: core::Shortcut, path: PathBuf, input: String,
+        home: Option<CommandHomeReturn>) -> Res<()> {
+        let launcher_use = command.history_id.as_ref()
+            .filter(|id| self.registry.shortcut_history_eligible(id))
+            .map(|id| (plugins::SHORTCUTS.into(), id.clone()));
+        let (id, stop) = self.begin_registered_process(ProcessLane::Quick, input.clone(), launcher_use)?;
+        self.open_running_quick_output(id, "正在运行……", home);
+        if self.test && SHORTCUT_HISTORY_SMOKE.get() { return Ok(()); }
+        let bridge = self.bridge.clone();
+        thread::spawn(move || bridge.send(Worker::Done(id, native::script(&command, &path, &input, &stop), false)));
+        Ok(())
+    }
+
+    fn quick_window_transition_pending(owner: HWND) -> bool {
+        unsafe {
+            let mut message: MSG = std::mem::zeroed();
+            PeekMessageW(&mut message, owner, WM_CLOSE, WM_CLOSE, PM_NOREMOVE | PM_NOYIELD) != 0
+                || PeekMessageW(&mut message, owner, WM_SYSCOMMAND, WM_SYSCOMMAND, PM_NOREMOVE | PM_NOYIELD) != 0
+        }
+    }
+
     fn prepare_quick_output(&mut self) -> Res<()> {
         let owner = self.ensure_quick_settings_frame()?;
         let window = self.quick_settings.as_mut().ok_or("快捷指令窗口已关闭。")?;
@@ -6797,14 +7035,16 @@ impl App {
         self.refresh_quick_output();
         let Some(window) = &mut self.quick_settings else { return false; };
         if window.output.is_none() || window.frame.has_close_pending() { return false; }
-        if window.output_active && window.frame.is_foreground() { return true; }
-        if !window.output_active { window.park_editor(&self.settings); }
-        window.output_active = true;
+        let from_quick = window.frame.is_foreground();
+        if window.page == QuickPage::Output && from_quick { return true; }
+        if window.page == QuickPage::Settings { window.park_editor(&self.settings); }
+        if let Some(run) = &window.run { run.controls.hide(); }
+        window.page = QuickPage::Output;
         window.frame.reveal();
         window.layout();
         if !window.frame.is_foreground() { return false; }
         if let Some(output) = &window.output { output.focus(); }
-        if matches!(self.view, View::Home | View::Pick) { self.dismiss(); }
+        if !from_quick && matches!(self.view, View::Home | View::Pick) { self.dismiss(); }
         true
     }
 
@@ -6830,8 +7070,9 @@ impl App {
         if !self.quick_output_is_current(request) { return Ok(()); }
         match request.action {
             QuickOutputAction::Output => { self.reveal_quick_output(); return Ok(()); }
+            QuickOutputAction::RunPage => return self.open_quick_workbench(),
             QuickOutputAction::Settings => {
-                if self.quick_settings.as_ref().is_some_and(|window| window.output_active) {
+                if self.quick_settings.as_ref().is_some_and(|window| window.page != QuickPage::Settings) {
                     self.open_quick_settings()?;
                 }
                 return Ok(());
@@ -6845,7 +7086,7 @@ impl App {
         }
         let Some(id) = request.job else { return Ok(()); };
         let Some(window) = &self.quick_settings else { return Ok(()); };
-        if !window.output_active { return Ok(()); }
+        if window.page != QuickPage::Output { return Ok(()); }
         let owner = window.frame.hwnd();
         if request.action == QuickOutputAction::Cancel {
             if let Some(job) = self.busy.as_ref().filter(|job| job.id == id && !job.is_stale()
@@ -6865,11 +7106,7 @@ impl App {
         let current = || {
             // A modal picker can return before a queued system Close/Minimize
             // reaches the outer pump. Do not consume or dispatch that request.
-            let transition_pending = unsafe {
-                let mut message: MSG = std::mem::zeroed();
-                PeekMessageW(&mut message, owner, WM_CLOSE, WM_CLOSE, PM_NOREMOVE | PM_NOYIELD) != 0
-                    || PeekMessageW(&mut message, owner, WM_SYSCOMMAND, WM_SYSCOMMAND, PM_NOREMOVE | PM_NOYIELD) != 0
-            };
+            let transition_pending = Self::quick_window_transition_pending(owner);
             !transition_pending && self.quick_output_is_current(request) && self.selection_read.is_none()
                 && self.terminal_process_output_id(ProcessLane::Quick) == Some(id)
         };
@@ -6909,7 +7146,30 @@ impl App {
             }
             return true;
         }
-        if window.output_active && message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE as usize {
+        if window.page == QuickPage::Run && message.wParam == VK_RETURN as usize
+            && matches!(message.message, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYUP)
+        {
+            if let Some(run) = window.run.as_ref().filter(|run| run.controls.owns(message.hwnd)) {
+                use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LWIN, VK_RWIN};
+                let key_up = message.message == WM_KEYUP;
+                let release_bits = 3isize << 30;
+                let plain = message.message != WM_SYSKEYUP
+                    && (!key_up || message.lParam & release_bits == release_bits)
+                    && unsafe {
+                        [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN].into_iter()
+                            .all(|key| GetKeyState(i32::from(key)) >= 0)
+                            && !probe_ime(message.hwnd).is_active()
+                    };
+                if !plain {
+                    run.controls.cancel_enter();
+                    return false;
+                }
+                return run.controls.handle_enter(message.hwnd, key_up, message.lParam & (1 << 30) != 0);
+            }
+        }
+        if window.page != QuickPage::Settings && message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE as usize
+            && !unsafe { probe_ime(message.hwnd) }.is_active()
+        {
             if message.lParam & (1 << 30) == 0 {
                 unsafe { PostMessageW(window.frame.hwnd(), WM_CLOSE, 0, 0); }
             }
@@ -6922,7 +7182,7 @@ impl App {
         {
             return unsafe { IsDialogMessageW(window.frame.hwnd(), message) != 0 };
         }
-        if window.output_active {
+        if window.page != QuickPage::Settings {
             unsafe { IsDialogMessageW(window.frame.hwnd(), message) != 0 }
         } else {
             window.editor.as_ref().is_some_and(|editor| editor.preprocess(message))
@@ -8458,14 +8718,7 @@ impl App {
                     &self.exe,
                     self.config.parent().ok_or("配置目录不存在。")?,
                 )?;
-                let input_notice = if !s.use_input {
-                    "不会传入搜索或选中文字。"
-                } else if v.is_empty() {
-                    "本次匹配未提取到文字，QINGDOCK_INPUT 为空。"
-                } else {
-                    "匹配文字将通过 QINGDOCK_INPUT 传给指令。"
-                };
-                let message = format!("执行本地指令「{}」？\n{}\n\n{input_notice}", s.name, p.display());
+                let message = Self::quick_text_confirmation(&s, &p, &v);
                 let prompt = s.confirm.then_some((message.as_str(), "确认执行",
                     MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONQUESTION));
                 let home_return = if m.surface == Surface::Launcher
@@ -8486,17 +8739,7 @@ impl App {
                 if let Some((stamp, query)) = &home {
                     self.verify_launcher_shortcut(&m, *stamp, query)?;
                 }
-                let launcher_use = s.history_id.as_ref()
-                    .filter(|id| self.registry.shortcut_history_eligible(id))
-                    .map(|id| (plugins::SHORTCUTS.into(), id.clone()));
-                let (id, stop) = self.begin_registered_process(ProcessLane::Quick, v.clone(), launcher_use)?;
-                self.open_running_quick_output(id, "正在运行……", home_return);
-                if self.test && SHORTCUT_HISTORY_SMOKE.get() {
-                    // The hosted fixture supplies the receipt for this real activation.
-                    return Ok(());
-                }
-                let b = self.bridge.clone();
-                thread::spawn(move || b.send(Worker::Done(id, native::script(&s, &p, &v, &stop), false)));
+                self.start_quick_text_script(s, p, v, home_return)?;
             }
             Run::ExternalWindow { plugin, root, path, args } => {
                 let program = native::plugin_window_program(&root, &path)?;
@@ -9371,6 +9614,9 @@ impl App {
                 }
                 (NAV_ANSWER, 0) if self.view == View::Quick => self.expand_quick_answer(),
                 (NAV_ANSWER, 0) if self.focus_for_pick_action() => self.switch(View::Answer),
+                (NAV_QUICK_RUN, 0) if self.focus_for_pick_action() && unsafe { GetForegroundWindow() == self.h } => {
+                    self.open_quick_workbench()?;
+                }
                 (NAV_LOG, 0) if self.focus_for_pick_action() && unsafe { GetForegroundWindow() == self.h } => {
                     self.prepare_quick_output()?;
                     self.reveal_quick_output();
@@ -12393,6 +12639,167 @@ impl App {
             && self.conv.draft == "需要保留的追问草稿"
             && self.export_text() == Some(before.as_str())
     }
+    fn exercise_quick_workbench(&mut self, command: &core::Shortcut) -> bool {
+        const PAYLOAD: &str = "作业🦊  正文";
+        const RECEIPT: &str = "合成运行页输出🦊";
+        let before = self.next;
+        let config = ConfigRevision::read(&self.config).ok();
+        let host = self.h;
+        SHORTCUT_HISTORY_SMOKE.set(true);
+        let observed = (|| -> Option<bool> {
+            let deliver = |app: &mut Self, hwnd: HWND, message, wParam, lParam| {
+                app.dispatch_native_message(&MSG { hwnd, message, wParam, lParam, ..unsafe { std::mem::zeroed() } });
+            };
+            let key = |app: &mut Self, hwnd: HWND, repeated: bool| {
+                deliver(app, hwnd, WM_KEYDOWN, VK_RETURN as usize, 1 | if repeated { 1 << 30 } else { 0 });
+                deliver(app, hwnd, WM_KEYUP, VK_RETURN as usize, 1 | (3isize << 30));
+            };
+            self.switch(View::Home);
+            self.reveal();
+            let home_draft = get_units(self.search);
+            deliver(self, host, WM_COMMAND, NAV_QUICK_RUN as usize, 0);
+            let window = self.quick_settings.as_ref().filter(|w| w.page == QuickPage::Run && w.frame.is_foreground())?;
+            let frame = window.frame.hwnd();
+            let page = window.run.as_ref()?;
+            let (query, results, run_button) = page.controls.fixture_controls();
+            let empty_safe = self.next == before && page.rows.len() == 2
+                && page.rows.iter().all(|hit| matches!(hit.run, Run::Shortcut(_)))
+                && unsafe { GetFocus() == query && IsWindowVisible(self.h) == 0
+                    && windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(run_button) == 0 }
+                && send(results, LB_GETCURSEL, 0, 0) == -1;
+            let raw = format!("{}  {PAYLOAD}  ", command.keyword);
+            set(query, &raw);
+            deliver(self, host, WM_NULL, 0, 0);
+            send(query, EM_SETSEL, 0, 3);
+            update_ime_state(query, ImeUiState::on_start_composition);
+            let composing = unsafe { probe_ime(query) }.is_active();
+            key(self, query, false);
+            let composition_left_alone = composing && self.next == before && self.busy.is_none()
+                && unsafe { GetFocus() == query } && get(query) == raw;
+            update_ime_state(query, ImeUiState::reset);
+            key(self, query, false);
+            let query_enter_only_moves_focus = self.next == before && self.busy.is_none()
+                && unsafe { GetFocus() == results } && get(query) == raw;
+            let select = |app: &mut Self| -> Option<()> {
+                let page = app.quick_settings.as_ref()?.run.as_ref()?;
+                let row = page.rows.iter().position(|hit|
+                    matches!(&hit.run, Run::Shortcut(found) if found == command) && hit.input == PAYLOAD)?;
+                send(results, LB_SETCURSEL, row, 0);
+                send(unsafe { GetParent(results) }, WM_COMMAND,
+                    usize::from(202u16) | (1usize << 16), results as isize);
+                deliver(app, host, WM_NULL, 0, 0);
+                unsafe { SetFocus(results); }
+                (unsafe { GetFocus() } == results && send(results, LB_GETCURSEL, 0, 0) == row as isize).then_some(())
+            };
+            #[derive(Clone, Copy)]
+            enum Gesture { Enter, RepeatOnly, FocusRoundtrip, Button, Forged }
+            let confirm = |app: &mut Self, choice, gesture, change| -> Option<(bool, QuickRunSmokeDialog, bool)> {
+                OWNED_ACTION_SMOKE.set(Some(OwnedActionSmokeDialog {
+                    title: "确认执行", choice, invalidate: false, replied: false,
+                }));
+                QUICK_RUN_SMOKE.set(Some(QuickRunSmokeDialog {
+                    frame, query, change_query: change, default_cancel: false,
+                }));
+                let timer = unsafe { SetTimer(frame, OWNED_ACTION_SMOKE_TIMER, 25, Some(answer_owned_smoke_dialog)) };
+                let mut before_release = timer != 0;
+                if timer != 0 {
+                    if matches!(gesture, Gesture::Button | Gesture::Forged) {
+                        unsafe { SetFocus(run_button); }
+                        before_release &= unsafe { GetFocus() == run_button
+                            && windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(run_button) != 0 };
+                        if before_release {
+                            if matches!(gesture, Gesture::Button) {
+                                send(run_button, BM_CLICK, 0, 0);
+                            } else {
+                                let pane = unsafe { GetParent(run_button) };
+                                let id = unsafe { GetDlgCtrlID(run_button) };
+                                send(pane, WM_COMMAND, id as usize, run_button as isize);
+                            }
+                            deliver(app, host, WM_NULL, 0, 0);
+                        }
+                    } else {
+                        if !matches!(gesture, Gesture::RepeatOnly) {
+                            deliver(app, results, WM_KEYDOWN, VK_RETURN as usize, 1);
+                        }
+                        deliver(app, results, WM_KEYDOWN, VK_RETURN as usize, 1 | (1 << 30));
+                        if matches!(gesture, Gesture::FocusRoundtrip) {
+                            unsafe { SetFocus(query); }
+                            before_release &= unsafe { GetFocus() == query };
+                            unsafe { SetFocus(results); }
+                            before_release &= unsafe { GetFocus() == results };
+                        }
+                        before_release &= !OWNED_ACTION_SMOKE.get().is_some_and(|sample| sample.replied)
+                            && app.next == before && app.busy.is_none();
+                        deliver(app, results, WM_KEYUP, VK_RETURN as usize, 1 | (3isize << 30));
+                    }
+                }
+                if timer != 0 { unsafe { KillTimer(frame, OWNED_ACTION_SMOKE_TIMER); } }
+                let answered = OWNED_ACTION_SMOKE.take().is_some_and(|obs| obs.replied);
+                let sample = QUICK_RUN_SMOKE.take()?;
+                (timer != 0).then_some((answered, sample, before_release))
+            };
+            select(self)?;
+            let (repeat_prompt, _, repeat_quiet) = confirm(self, IDCANCEL, Gesture::RepeatOnly, false)?;
+            let repeat_ignored = repeat_quiet && !repeat_prompt && self.next == before && self.busy.is_none();
+            let (focus_prompt, _, roundtrip) = confirm(self, IDCANCEL, Gesture::FocusRoundtrip, false)?;
+            let moved_focus_denied = roundtrip && !focus_prompt && self.next == before && self.busy.is_none();
+            let (forged_prompt, _, forged_sent) = confirm(self, IDCANCEL, Gesture::Forged, false)?;
+            let forged_ignored = forged_sent && !forged_prompt && self.next == before && self.busy.is_none();
+            let (button_canceled, button_receipt, button_sent) = confirm(self, IDCANCEL, Gesture::Button, false)?;
+            let native_button = button_sent && button_canceled && button_receipt.default_cancel
+                && self.next == before && self.busy.is_none();
+            select(self)?;
+            let (canceled, cancel_receipt, quiet_before_release) = confirm(self, IDCANCEL, Gesture::Enter, false)?;
+            let cancel_restored = quiet_before_release && canceled && cancel_receipt.default_cancel
+                && get(query) == raw && edit_selection(query) == (0, 3)
+                && unsafe { GetForegroundWindow() == frame && GetFocus() == results }
+                && self.next == before && self.busy.is_none();
+            let (stale_confirmed, _, stale_quiet) = confirm(self, IDOK, Gesture::Enter, true)?;
+            let stale_denied = stale_quiet && stale_confirmed && get(query) == "不再是原输入"
+                && self.next == before && self.busy.is_none();
+            set(query, &raw);
+            deliver(self, host, WM_NULL, 0, 0);
+            send(query, EM_SETSEL, 0, 3);
+            select(self)?;
+            let (accepted, _, accepted_quiet) = confirm(self, IDOK, Gesture::Enter, false)?;
+            let exactly_one = accepted_quiet && accepted && self.next == before + 1
+                && self.busy.as_ref().is_some_and(|job| job.id == before + 1
+                    && job.kind == Job::Script(ProcessLane::Quick) && job.input == PAYLOAD)
+                && self.fixture_quick_output(before + 1).is_some_and(|(owner, _, _)| owner == frame);
+            if exactly_one {
+                self.bridge.send(Worker::Done(before + 1, Ok(RECEIPT.into()), false));
+                deliver(self, host, WORK_MSG, 0, 0);
+            }
+            let same_output = exactly_one && self.busy.is_none() && self.fixture_quick_output(before + 1)
+                .is_some_and(|(owner, text, _)| owner == frame && get(text) == RECEIPT);
+            let editing_only = self.fixture_quick_button(QuickOutputAction::Settings)
+                && self.fixture_builtin_open(SettingsArea::Shortcuts)
+                && self.quick_settings.as_mut().and_then(|window| window.editor.as_mut())
+                    .is_some_and(|editor| editor.quick_workbench_preview_fixture())
+                && self.next == before + 1 && self.busy.is_none() && self.config_revision.as_ref() == config.as_ref()
+                && ConfigRevision::read(&self.config).ok() == config;
+            let run_draft_kept = self.fixture_quick_button(QuickOutputAction::RunPage) && get(query) == raw
+                && edit_selection(query) == (0, 3) && unsafe { GetFocus() == query && GetForegroundWindow() == frame }
+                && get_units(self.search) == home_draft && self.next == before + 1;
+            let home = self.fixture_quick_button(QuickOutputAction::Home);
+            Self::record_smoke(format_args!(
+                "quick workbench (synthetic IME state): empty_safe={empty_safe} composition_left_alone={composition_left_alone} query_enter_only_moves_focus={query_enter_only_moves_focus} repeat_ignored={repeat_ignored} moved_focus_denied={moved_focus_denied} forged_ignored={forged_ignored} native_button={native_button} down_and_repeat_quiet={quiet_before_release} default_cancel={} cancel_restored={cancel_restored} stale_denied={stale_denied} exactly_one={exactly_one} output={same_output} editing_only={editing_only} run_draft_kept={run_draft_kept} home={home}",
+                cancel_receipt.default_cancel
+            ));
+            Some(empty_safe && composition_left_alone && query_enter_only_moves_focus && repeat_ignored
+                && moved_focus_denied && forged_ignored && native_button && cancel_restored
+                && stale_denied && exactly_one && same_output && editing_only && run_draft_kept && home)
+        })();
+        SHORTCUT_HISTORY_SMOKE.set(false);
+        if self.busy.as_ref().is_some_and(|job|
+            job.id == before + 1 && job.kind == Job::Script(ProcessLane::Quick))
+        {
+            self.bridge.send(Worker::Done(before + 1, Err("合成运行页测试已结束。".into()), false));
+            self.workers();
+        }
+        observed == Some(true)
+    }
+
     fn exercise_command_workflow(&mut self) -> Res<bool> {
         if !self.test || self.busy.is_some() { return Ok(false); }
         const KEY: &str = "ciqread";
@@ -12799,6 +13206,7 @@ exit $Code
             let hidden_back = returned_home && self.view == View::Home && self.command_home_return.is_none()
                 && get(self.search) == format!("{FAIL} receipt fixture") && self.next == hidden;
             let panel_reopen = self.exercise_pick_process_output();
+            let workbench = self.exercise_quick_workbench(&run);
             Self::record_smoke(format_args!(
                 "process output ownership: wrong_id={wrong_id} duplicate_ignored={duplicate_ignored} home_unchanged={home_kept} success_history={success_history} success_reopened={success_reopened} newer_utility_unchanged={utility_kept} unrelated_cancel_blocked={unrelated_cannot_cancel} failure_reopened={failure_reopened} same_owner_menu={same_owner} hidden_kept={hidden_kept} hidden_recalled={hidden_recalled} back={hidden_back}"
             ));
@@ -12808,7 +13216,7 @@ exit $Code
             Ok(wrong_id && duplicate_ignored && home_kept && success_history && success_reopened && utility_kept
                 && unrelated_cannot_cancel && failure_reopened && same_owner && hidden_kept && hidden_recalled && hidden_back
                 && panel_reopen && header_enter && held_enter_ignored && external_intact && running_save_blocked && saved
-                && stale_picker && copied.unwrap_or(true))
+                && stale_picker && copied.unwrap_or(true) && workbench)
         })();
         if let Some(job) = &self.busy {
             job.cancel.store(true, Ordering::Relaxed);
@@ -15738,7 +16146,7 @@ exit $Code
 
     fn fixture_builtin_open(&self, area: SettingsArea) -> bool {
         if area == SettingsArea::Shortcuts {
-            self.quick_settings.as_ref().is_some_and(|w| w.frame.is_visible() && !w.output_active && w.editor.is_some())
+            self.quick_settings.as_ref().is_some_and(|w| w.frame.is_visible() && w.page == QuickPage::Settings && w.editor.is_some())
         } else {
             self.view == View::Settings && self.builtin_settings_area() == Some(area)
         }
@@ -15753,7 +16161,7 @@ exit $Code
     }
 
     fn fixture_quick_output(&self, id: u64) -> Option<(HWND, HWND, HWND)> {
-        let window = self.quick_settings.as_ref().filter(|window| window.output_active)?;
+        let window = self.quick_settings.as_ref().filter(|window| window.page == QuickPage::Output)?;
         let pane = window.output.as_ref()?;
         if self.quick_process_output.as_ref()?.id != id { return None; }
         let (text, state) = pane.fixture_fields();
