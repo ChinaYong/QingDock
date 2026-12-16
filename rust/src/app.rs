@@ -16816,10 +16816,19 @@ exit $Code
                         let repeat = |app: &mut Self| foreground(a, a_edit, true)
                             && retry_repeat(app, a) && held(app) && only_notice(app);
                         let no_activate = repeat(self);
-                        SetFocus(a);
-                        let child_hides = native::focused_window(a) == a
-                            && GetForegroundWindow() == a
-                            && self.pump_paste_test(500, App::pick_exit_is_clean) && held(self);
+                        // A dialog may redirect root focus back to its Edit. Use
+                        // a genuine different child without leaving the same root.
+                        let other = ctl(a, "Button", "合成焦点切换", WS_VISIBLE | WS_TABSTOP, 0, 470);
+                        let child_hides = if other.is_null() { false } else {
+                            let ready = no_activate && native::focused_window(a) == a_edit
+                                && MoveWindow(other, 12, 58, 160, 24, 1) != 0;
+                            if ready { SetFocus(other); }
+                            let hidden = ready && native::focused_window(a) == other && GetForegroundWindow() == a
+                                && self.pump_paste_test(500, App::pick_exit_is_clean) && held(self)
+                                && native::focused_window(a) == other && GetForegroundWindow() == a;
+                            DestroyWindow(other);
+                            hidden
+                        };
                         let source_hides = repeat(self) && foreground(b, b_edit, false)
                             && self.pump_paste_test(500, App::pick_exit_is_clean) && held(self);
                         let outside_hides = repeat(self) && {
