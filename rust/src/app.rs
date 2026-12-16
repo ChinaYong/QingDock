@@ -16761,7 +16761,7 @@ exit $Code
         let saved = self.settings.auto_translate;
         self.settings.auto_translate = false;
         let result = unsafe {
-            if let Some((a, a_edit)) = fixture(TEXT) {
+            if let Some((a, a_edit)) = focus_dialog(TEXT) {
                 let result = if let Some((b, b_edit)) = fixture("No selected text in this window") {
                     let gesture_only = self.exercise_gesture_test(a, a_edit);
                     self.dismiss();
@@ -16978,7 +16978,7 @@ exit $Code
                         suspended.then_some(())
                     }).is_some()
                         && self.pick_is_passive() && self.panel_fallback_source == a as usize
-                        && GetForegroundWindow() == a;
+                        && GetForegroundWindow() == a && native::focused_window(a) == a_edit;
                     self.dismiss_on_pick_press(old_press, Some(outside));
                     let denied_keeps_panel = menu_restores && !self.focus_pick_if_current(|_| {})
                         && self.pick_is_passive() && self.panel_fallback_source == a as usize
