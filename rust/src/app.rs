@@ -18529,7 +18529,7 @@ exit $Code
     // Called only by the hosted scroll fixture after revealing Home normally.
     fn exercise_edit_focused_wheel(&mut self, layout: ResultLayout) -> bool {
         use windows_sys::Win32::UI::{
-            Controls::{EM_CANUNDO, EM_EMPTYUNDOBUFFER, EM_UNDO, LVM_GETITEMRECT, LVIR_BOUNDS},
+            Controls::{EM_CANUNDO, EM_EMPTYUNDOBUFFER, EM_UNDO, LVM_GETITEMCOUNT, LVM_GETITEMRECT, LVIR_BOUNDS},
             Input::KeyboardAndMouse::{
                 SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
                 KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_PACKET,
@@ -18578,25 +18578,32 @@ exit $Code
         // Observe the original queued target and screen position before normal
         // dispatch. Parent forwarding can otherwise obscure the OS target.
         let tag = 0x5144_7010usize;
-        let inject = |app: &mut Self, inputs: &[INPUT], kind: u32| {
-            if !owns_focus() || unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(),
-                std::mem::size_of::<INPUT>() as i32) } != inputs.len() as u32 { return None; }
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(700);
+        let wait_for = |app: &mut Self, max_ms, finish_on_receipt, matches: &dyn Fn(&MSG) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(max_ms);
             loop {
                 let mut receipt = None;
                 let mut message: MSG = unsafe { std::mem::zeroed() };
                 while unsafe { PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) } != 0 {
-                    if message.message == kind && unsafe { GetMessageExtraInfo() } as usize == tag
-                        && (kind != WM_KEYDOWN || message.wParam == VK_PACKET as usize)
-                    {
+                    if matches(&message) {
                         receipt = Some((message.hwnd, message.pt));
                     }
                     app.dispatch_native_message(&message);
+                    if (finish_on_receipt && receipt.is_some()) || std::time::Instant::now() >= deadline {
+                        return receipt;
+                    }
                 }
                 if receipt.is_some() { return receipt; }
-                if !owns_focus() || std::time::Instant::now() >= deadline { return None; }
-                thread::sleep(std::time::Duration::from_millis(5));
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if !owns_focus() || remaining.is_zero() { return None; }
+                thread::sleep(remaining.min(std::time::Duration::from_millis(5)));
             }
+        };
+        let inject = |app: &mut Self, inputs: &[INPUT], kind: u32| {
+            if !owns_focus() || unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32) } != inputs.len() as u32 { return None; }
+            wait_for(app, 700, false, &|message| message.message == kind
+                && unsafe { GetMessageExtraInfo() } as usize == tag
+                && (kind != WM_KEYDOWN || message.wParam == VK_PACKET as usize))
         };
         let wheel = |app: &mut Self, target, delta: i32| {
             let expected = point(target)?;
@@ -18621,6 +18628,10 @@ exit $Code
         let selection_kept = self.results.selected() == selection;
 
         let original = get(edit);
+        let original_rows = self.items.clone();
+        let original_native = send(results, LVM_GETITEMCOUNT, 0, 0);
+        let history = self.app_history.json().ok();
+        let next = self.next;
         let end = original.encode_utf16().count();
         send(edit, EM_SETSEL, end, end as isize);
         // List and Grouped reuse the same native edit. Give each synthetic
@@ -18634,15 +18645,44 @@ exit $Code
         });
         let typed = inject(self, &keys, WM_KEYDOWN).is_some_and(|(target, _)| target == edit)
             && get(edit) == format!("{original}Z") && owns_focus();
+        let stamps = || (INPUT_EPOCH.with(InputEpoch::current), HOME_RESULT_ROWS.with(Cell::get));
+        let (typed_input, typed_rows) = stamps();
+        let typed_counts = (self.items.len(), send(results, LVM_GETITEMCOUNT, 0, 0));
+        // Legitimate generic actions can still match. The appended Z must
+        // remove all owned app matches, not necessarily every registered row.
+        let typed_filtered = typed_counts.0 < original_rows.len()
+            && typed_counts.1 == typed_counts.0 as isize
+            && self.items.iter().all(|(_, action)| !matches!(action, Action::App(_)));
         let can_undo = typed && send(edit, EM_CANUNDO, 0, 0) != 0;
-        let undo_text = can_undo && send(edit, EM_UNDO, 0, 0) != 0 && get(edit) == original;
+        let started = std::time::Instant::now();
+        // SendMessage(EM_UNDO) from the fixture runs outside the UI dispatcher:
+        // EN_CHANGE may be queued privately until an unrelated Win32 message.
+        // Deliver Undo through the same outer dispatch as real input instead.
+        let undo_posted = can_undo && owns_focus() && unsafe { PostMessageW(edit, EM_UNDO, 0, 0) != 0 };
+        let undo_dispatched = undo_posted && wait_for(self, 100, true, &|message| {
+            message.hwnd == edit && message.message == EM_UNDO && message.wParam == 0 && message.lParam == 0
+        }).is_some();
+        let undo_us = started.elapsed().as_micros();
+        let undo_text = undo_dispatched && get(edit) == original;
         let undo_focus = owns_focus();
-        let undone = undo_text && undo_focus && self.pump_paste_test(100, |app| app.items.len() == 80);
+        let (undo_input, undo_rows) = stamps();
+        let final_counts = (self.items.len(), send(results, LVM_GETITEMCOUNT, 0, 0));
+        let rebuilt = undo_input != typed_input && undo_rows != typed_rows
+            && original_rows.len() == 80 && original_native == 80 && final_counts == (80, 80)
+            && self.items.iter().zip(&original_rows).all(|(current, original)| {
+                current.0 == original.0 && current.1.same_launcher_bookmark(&original.1)
+            });
+        let quiet = history.is_some() && self.app_history.json().ok() == history && self.next == next;
+        let undone = undo_text && undo_focus && typed_filtered && rebuilt && quiet;
+        Self::record_smoke(format_args!(
+            "edit-focused wheel undo dispatch: layout={layout:?} posted={undo_posted} delivered={undo_dispatched} elapsed_us={undo_us} typed_filtered={typed_filtered} typed_counts={typed_counts:?} restored_counts={final_counts:?} input_changed={} rows_changed={} exact_rebuild={rebuilt} quiet={quiet}",
+            undo_input != typed_input, undo_rows != typed_rows
+        ));
         if !undone && get(edit) != original {
             // Clean up the fixture even on failure so the existing scrollbar
             // acceptance still runs against its independent 80-item setup.
             set(edit, &original);
-            self.pump_paste_test(100, |app| app.items.len() == 80);
+            self.dispatch_native_message(&MSG { hwnd: owner, message: WM_NULL, ..unsafe { std::mem::zeroed() } });
         }
         if unsafe { GetForegroundWindow() } == owner {
             unsafe { SetCursorPos(cursor.x, cursor.y); }
