@@ -111,6 +111,10 @@ pub fn text_preset_loopback(
     start_loopback(vec![(inputs[0], FIRST.into()), (inputs[1], SECOND.into())], Fixture::TextPreset { systems })
 }
 
+pub fn direct_file_loopback(input: &'static str, system: &'static str) -> Res<(Provider, LoopbackProbe)> {
+    start_loopback(vec![(input, FIRST.into())], Fixture::DirectFile { system })
+}
+
 pub fn translation_loopback() -> Res<(Provider, LoopbackProbe)> {
     start_loopback(vec![(QUESTION, FIRST.into())], Fixture::Regular)
 }
@@ -119,6 +123,7 @@ pub fn translation_loopback() -> Res<(Provider, LoopbackProbe)> {
 enum Fixture {
     Regular,
     TextPreset { systems: [&'static str; 2] },
+    DirectFile { system: &'static str },
     Selection { length_limited: bool },
     HomeTranslation { system: &'static str },
 }
@@ -138,6 +143,7 @@ fn start_loopback(exchanges: Vec<(&'static str, String)>, fixture: Fixture) -> R
         id: match fixture {
             Fixture::Regular => "smoke-loopback".into(),
             Fixture::TextPreset { .. } => "smoke-text-preset".into(),
+            Fixture::DirectFile { .. } => "smoke-direct-file".into(),
             Fixture::Selection { .. } => format!("smoke-selection-{}", address.port()),
             Fixture::HomeTranslation { .. } => "smoke-home-translation".into(),
         },
@@ -155,7 +161,12 @@ fn serve_exchanges(
     server: TcpListener, stage: &AtomicU8, exchanges: &[(&str, String)], fixture: Fixture,
 ) -> Result<(), Failure> {
     let selection = matches!(fixture, Fixture::Selection { .. });
-    let preset_systems = match fixture { Fixture::TextPreset { systems } => Some(systems), _ => None };
+    let direct_file = matches!(fixture, Fixture::DirectFile { .. });
+    let preset_systems = match fixture {
+        Fixture::TextPreset { systems } => Some(systems),
+        Fixture::DirectFile { system } => Some([system, ""]),
+        _ => None,
+    };
     let translation_system = match fixture {
         Fixture::HomeTranslation { system } => Some(system),
         _ => None,
@@ -225,6 +236,12 @@ fn serve_exchanges(
         {
             return Err(fail("selected_request_shape"));
         }
+        if direct_file && (value["model"] != "qingdock-smoke"
+            || value.as_object().is_none_or(|obj| obj.len() != 3)
+            || messages.iter().any(|turn| turn.as_object().is_none_or(|obj| obj.len() != 2)))
+        {
+            return Err(fail("direct_file_request_fields"));
+        }
         if messages.last().and_then(|m| m["content"].as_str()) != Some(ask) {
             return Err(fail("prompt_mismatch"));
         }
@@ -273,11 +290,11 @@ fn serve_exchanges(
         body.push_str("data: [DONE]\n\n");
         write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).map_err(|e|io_fail("response_write", e))?;
     }
-    if translation_system.is_some() {
+    if translation_system.is_some() || direct_file {
         let end = Instant::now() + Duration::from_millis(120);
         loop {
             match server.accept() {
-                Ok(_) => return Err(fail("extra_translation_request")),
+                Ok(_) => return Err(fail(if direct_file { "extra_direct_file_request" } else { "extra_translation_request" })),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() >= end => break,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(8)),
                 Err(e) => return Err(io_fail("translation_extra_accept", e)),
