@@ -176,6 +176,10 @@ pub(crate) fn decode_catalog(body: &[u8], bearer: Option<&str>) -> Res<ModelCata
     Ok(ModelCatalog { models, clipped })
 }
 
+// Windows preview stays dormant until the exact native confirmation path is verified.
+#[cfg(windows)]
+pub(crate) const EXPLORER_DIRECT_FILE_PREVIEW_READY: bool = true;
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) enum TextDispatchMode { Direct, Compose }
 

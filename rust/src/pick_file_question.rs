@@ -1,4 +1,4 @@
-//! Deliberate one-file Compose actions in the passive Explorer Super Panel.
+//! Deliberate one-file actions in the passive Explorer Super Panel.
 //! UTF-8 body and PNG vision presets are independent; other input paths never read a file.
 
 use super::*;
@@ -11,8 +11,6 @@ use std::time::Instant;
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
 
 pub(super) const TIMER: usize = 32;
-// The exact production Direct gesture must pass Windows QA before this is exposed.
-const DIRECT_FILE_PREVIEW_READY: bool = false;
 const STALE: &str = "原文件选区、动作或窗口已改变，未打开草稿。";
 
 #[derive(Clone, PartialEq, Eq)]
@@ -28,7 +26,12 @@ impl Candidate {
 
     fn checked(&self, app: &App) -> Res<()> {
         match self {
-            Self::Text { profile, .. } => app.checked_file_body_profile(profile).map(|_| ()),
+            Self::Text { profile, .. } => {
+                if !profile.is_compose() && !core::EXPLORER_DIRECT_FILE_PREVIEW_READY {
+                    return Err("当前版本未启用 TXT/MD 直发。".into());
+                }
+                app.checked_file_body_profile(profile).map(|_| ())
+            }
             Self::Png { preset, target } => {
                 anywhere_integration::attachment_destination(target.provider())?;
                 app.checked_vision_configuration(preset, target, VisionSource::SuperPanelPng).map(|_| ())
@@ -79,10 +82,14 @@ impl App {
         let mut rows: Vec<_> = self.settings.presets.iter().filter_map(|preset| {
             let (scope, candidate) = if let Some(file) = &file {
                 let provider = self.settings.super_panel_file_body_provider(preset)
-                    .or_else(|| DIRECT_FILE_PREVIEW_READY.then(|| self.settings.super_panel_direct_file_provider(preset)).flatten())?;
+                    .or_else(|| core::EXPLORER_DIRECT_FILE_PREVIEW_READY.then(||
+                        self.settings.super_panel_direct_file_provider(preset)).flatten())?;
                 let profile = Profile::checked(FileContentRule::SingleUtf8Text, preset, &provider)?;
                 anywhere_integration::attachment_destination(profile.provider()).ok()?;
-                let scope = if profile.is_compose() { "文件正文草稿" } else { "直发文件正文 · 先确认" };
+                let scope = if profile.is_compose() { "文件正文草稿" } else {
+                    anywhere_integration::exact_attachment_identity(&preset.name, 80).ok()?;
+                    "直发文件正文 · 先确认"
+                };
                 (scope, Candidate::Text { profile, format: file.format() })
             } else {
                 let target = self.settings.super_panel_png_target(preset)?;

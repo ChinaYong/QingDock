@@ -76,6 +76,7 @@ const LIVE_THEME: u16 = 240;
 const LIVE_LAYOUT: u16 = 241;
 const LIVE_DOUBLE_PINYIN: u16 = 242;
 const EDIT_READ_LIMIT: usize = 25_000;
+const PARAGRAPH_EDIT: u16 = 260;
 const SHORTCUT_FIND_LIMIT: usize = 128;
 const MATCH_SAMPLE_LIMIT: usize = 512;
 const MATCH_EXTRA_HEIGHT: i32 = 168;
@@ -930,7 +931,7 @@ impl Editor {
                 paragraph_labels[j] = win(h, "Static", "", 0, 0, 0);
                 paragraphs[j] = win(h, "Edit", "",
                     WS_TABSTOP | WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
-                    WS_EX_CLIENTEDGE, 260 + j as u16);
+                    WS_EX_CLIENTEDGE, PARAGRAPH_EDIT + j as u16);
             }
             if i == PRESET_PROVIDER_FIELD {
                 provider_label = win(h, "Static", "", 0, 0, 0);
@@ -1884,7 +1885,10 @@ impl Editor {
         self.flag(DISPATCH_HOME_FIELD, policy.is_some_and(|p| p.home));
         self.flag(DISPATCH_PICK_FIELD, policy.is_some_and(|p| p.super_panel));
         self.flag(DISPATCH_IMAGE_FIELD, policy.is_some_and(|p| p.question_image));
-        self.flag(DISPATCH_FILE_BODY_FIELD, policy.is_some_and(|p| p.super_panel_file_body));
+        self.flag(DISPATCH_FILE_BODY_FIELD, policy.is_some_and(|p| match p.mode {
+            TextDispatchMode::Compose => p.super_panel_file_body,
+            TextDispatchMode::Direct => core::EXPLORER_DIRECT_FILE_PREVIEW_READY && p.super_panel_file_direct,
+        }));
         self.flag(DISPATCH_PANEL_PNG_FIELD, policy.is_some_and(|p| p.super_panel_png));
     }
 
@@ -1906,6 +1910,13 @@ impl Editor {
         provider.and_then(|id| self.general.provider(id).ok()).is_some_and(|p| p.accepts_file_body_dispatch())
     }
 
+    fn direct_file_dispatch_provider(&self, provider: Option<&str>) -> Option<&Provider> {
+        let id = provider?;
+        let mut matches = self.general.providers.iter().filter(|candidate| candidate.id.eq_ignore_ascii_case(id));
+        let candidate = matches.next()?;
+        (matches.next().is_none() && candidate.accepts_file_body_dispatch()).then_some(candidate)
+    }
+
     fn offer_dispatch_field(&self, index: usize) -> bool {
         match index {
             DISPATCH_FILE_BODY_FIELD => self.offer_file_body,
@@ -1920,10 +1931,20 @@ impl Editor {
         let enabled = self.dispatch_index != 0;
         let available = enabled && api && provider.and_then(|id| self.general.vision_target(id)).is_some();
         if !available { self.flag(DISPATCH_IMAGE_FIELD, false); }
-        let file_available = self.offer_file_body && self.dispatch_index == 1 && api
-            && self.file_dispatch_provider_ready(provider);
-        // A dormant control must not silently alter a staged/imported setting.
-        if self.offer_file_body && !file_available { self.flag(DISPATCH_FILE_BODY_FIELD, false); }
+        let direct_file = self.offer_file_body && core::EXPLORER_DIRECT_FILE_PREVIEW_READY && self.dispatch_index == 2;
+        let direct_connection = direct_file && api && self.direct_file_dispatch_provider(provider).is_some();
+        let direct_prompt = direct_connection && !self.one(AGENT_PROMPT_FIELD).is_empty();
+        let file_available = if direct_file { direct_prompt } else {
+            self.offer_file_body && self.dispatch_index == 1 && api && self.file_dispatch_provider_ready(provider)
+        };
+        if self.offer_file_body {
+            put(self.checks[DISPATCH_FILE_BODY_FIELD], if direct_file {
+                "超级面板 TXT/MD（直发前确认）"
+            } else {
+                "超级面板文件正文（TXT/MD）"
+            });
+            if !file_available { self.flag(DISPATCH_FILE_BODY_FIELD, false); }
+        }
         let panel_png_available = self.offer_panel_png && self.dispatch_index == 1 && available;
         if self.offer_panel_png && !panel_png_available { self.flag(DISPATCH_PANEL_PNG_FIELD, false); }
         unsafe {
@@ -1940,6 +1961,14 @@ impl Editor {
             "仅用于配置有效的 API 预设。网页预设请选择「保持原行为」。"
         } else if !enabled {
             "沿用原来的预设行为。另选一种方式后，可以指定显示入口。"
+        } else if direct_file {
+            if !direct_connection {
+                "TXT/MD 直发需要唯一、有效且地址不带查询参数的 API 连接。"
+            } else if !direct_prompt {
+                "填写系统提示词后可勾选 TXT/MD 直发。PNG 仍只支持草稿。"
+            } else {
+                "点击 TXT/MD 动作只在本地读取；另行确认才发送。PNG 仍只支持草稿。"
+            }
         } else if self.dispatch_index == 2 && self.offer_panel_png {
             if self.offer_file_body {
                 "超级面板的 TXT/MD 和 PNG 只支持「打开草稿」，不会直接发送。"
@@ -1985,7 +2014,13 @@ impl Editor {
         };
         if apply {
             let row = msg(self.dispatch_picker, CB_GETCURSEL, 0, 0) as usize;
-            if row < DISPATCH_CHOICES.len() { self.dispatch_index = row; }
+            if row < DISPATCH_CHOICES.len() && row != self.dispatch_index {
+                if core::EXPLORER_DIRECT_FILE_PREVIEW_READY {
+                    // The same control represents a different grant in each mode.
+                    self.flag(DISPATCH_FILE_BODY_FIELD, false);
+                }
+                self.dispatch_index = row;
+            }
         }
         self.refresh_dispatch_controls();
     }
@@ -2324,13 +2359,6 @@ impl Editor {
                     previous.provider == provider && previous.text_dispatch
                         .is_some_and(|prior| prior.mode == TextDispatchMode::Compose && prior.super_panel_png)
                 };
-                let text_dispatch = mode.map(|mode| TextDispatch {
-                    mode, home: self.checked(DISPATCH_HOME_FIELD), super_panel: self.checked(DISPATCH_PICK_FIELD),
-                    question_image, super_panel_file_body, super_panel_png,
-                    // Hidden Direct-file pilot grants cannot be inherited by changing mode or provider.
-                    super_panel_file_direct: mode == TextDispatchMode::Direct && previous.provider == provider
-                        && previous.text_dispatch.is_some_and(|prior| prior.mode == mode && prior.super_panel_file_direct),
-                });
                 let raw_prompt = plugin_edit_units(self.text_at(AGENT_PROMPT_FIELD))
                     .ok_or("请先完成系统提示词输入；过长的提示词不能在此编辑。")?;
                 let system_prompt = if self.loaded_plugin_fields.as_ref()
@@ -2342,9 +2370,19 @@ impl Editor {
                 } else {
                     String::from_utf16(&raw_prompt).map_err(|_| "系统提示词包含无法识别的字符。")?
                 };
-                self.general.presets[i] = Preset {
-                    history_id: self.general.presets[i].history_id.clone()
-                        .filter(|_| self.general.presets[i].web_url.is_none()),
+                let direct_control = self.offer_file_body && core::EXPLORER_DIRECT_FILE_PREVIEW_READY;
+                let super_panel_file_direct = mode == Some(TextDispatchMode::Direct) && if direct_control {
+                    self.checked(DISPATCH_FILE_BODY_FIELD)
+                } else {
+                    previous.provider == provider && previous.text_dispatch
+                        .is_some_and(|prior| prior.mode == TextDispatchMode::Direct && prior.super_panel_file_direct)
+                };
+                let text_dispatch = mode.map(|mode| TextDispatch {
+                    mode, home: self.checked(DISPATCH_HOME_FIELD), super_panel: self.checked(DISPATCH_PICK_FIELD),
+                    question_image, super_panel_file_body, super_panel_file_direct, super_panel_png,
+                });
+                let draft = Preset {
+                    history_id: previous.history_id.clone().filter(|_| previous.web_url.is_none()),
                     name,
                     keyword,
                     provider,
@@ -2353,6 +2391,15 @@ impl Editor {
                     system_prompt,
                     quick_reply: self.checked(5),
                 };
+                if direct_control && super_panel_file_direct {
+                    use crate::anywhere_file_text::{FileContentRule, Profile};
+                    if self.direct_file_dispatch_provider(draft.provider.as_deref())
+                        .and_then(|p| Profile::checked(FileContentRule::SingleUtf8Text, &draft, p)).is_none()
+                    {
+                        return Err("TXT/MD 直发需要合规的非空系统提示词及唯一、有效、不带查询参数的 API 连接。".into());
+                    }
+                }
+                self.general.presets[i] = draft;
             }
             (Mode::Commands, Some(i)) => {
                 // Leave a pristine neighbouring record exactly as loaded. The
@@ -2862,6 +2909,9 @@ impl Editor {
             Event::Command(PRESET_TEXT_DISPATCH, code) if self.mode == Mode::Agents && self.index.is_some() => {
                 self.dispatch_notification(code);
             }
+            Event::Command(PARAGRAPH_EDIT, EDIT_CHANGED) if self.mode == Mode::Agents && self.index.is_some()
+                && core::EXPLORER_DIRECT_FILE_PREVIEW_READY && self.dispatch_index == 2 =>
+                self.refresh_dispatch_controls(),
             Event::Command(203, EDIT_CHANGED) | Event::Command(227 | 228 | PRESET_IMAGE_CHECK | PRESET_FILE_BODY_CHECK | PRESET_PANEL_PNG_CHECK, 0)
                 if self.mode == Mode::Agents && self.index.is_some() => self.refresh_dispatch_controls(),
             Event::Command(PROVIDER_VISION_CHECK, 0) if self.mode == Mode::Providers && self.index.is_some() =>
@@ -4683,8 +4733,26 @@ fn exercise_file_body_policy(parent: HWND, dpi: i32, report: &impl Fn(std::fmt::
     msg(file, BM_CLICK, 0, 0);
     let checked = panel.take_outcome().is_none() && panel.editor.checked(DISPATCH_FILE_BODY_FIELD)
         && panel.editor.general.presets[0].text_dispatch.is_none();
+    let prompt = panel.editor.text_at(AGENT_PROMPT_FIELD);
+    if core::EXPLORER_DIRECT_FILE_PREVIEW_READY { put(prompt, ""); }
     let direct_disabled = choose(&mut panel, 2, TextDispatchMode::Direct)
         && unsafe { IsWindowEnabled(file) == 0 } && !panel.editor.checked(DISPATCH_FILE_BODY_FIELD);
+    let direct_staged = if core::EXPLORER_DIRECT_FILE_PREVIEW_READY {
+        put(prompt, "简述文件内容。");
+        msg(panel.hwnd(), WM_COMMAND, PARAGRAPH_EDIT as usize | (EDIT_CHANGED as usize) << 16, prompt as isize);
+        let offered = panel.take_outcome().is_none() && unsafe { IsWindowEnabled(file) != 0 }
+            && get(file) == "超级面板 TXT/MD（直发前确认）"
+            && !panel.editor.checked(DISPATCH_FILE_BODY_FIELD);
+        unsafe { SetFocus(file); }
+        msg(file, BM_CLICK, 0, 0);
+        let captured = panel.take_outcome().is_none() && panel.editor.capture().is_ok()
+            && panel.editor.general.presets[0].text_dispatch.is_some_and(|policy|
+                policy.super_panel_file_direct && !policy.super_panel_file_body && !policy.super_panel_png)
+            && panel.editor.general.super_panel_direct_file_provider(&panel.editor.general.presets[0]).is_some();
+        panel.editor.general.presets[0] = initial.presets[0].clone();
+        put(prompt, &initial.presets[0].system_prompt.replace('\n', "\r\n"));
+        offered && captured
+    } else { true };
     let recheck = choose(&mut panel, 1, TextDispatchMode::Compose) && !panel.editor.checked(DISPATCH_FILE_BODY_FIELD);
     unsafe { SetFocus(file); }
     msg(file, BM_CLICK, 0, 0);
@@ -4697,8 +4765,8 @@ fn exercise_file_body_policy(parent: HWND, dpi: i32, report: &impl Fn(std::fmt::
             super_panel_png: false,
         }) && draft.settings.super_panel_file_body_provider(&draft.settings.presets[0]).is_some()
         && draft.settings.presets[1..] == initial.presets[1..] && draft.settings.providers == initial.providers);
-    report(format_args!("preset file settings: default_off={default_off} clean={clean} compose={offered} checked={checked} direct_disabled={direct_disabled} requires_recheck={recheck} staged={staged}"));
-    default_off && clean && offered && checked && direct_disabled && recheck && staged
+    report(format_args!("preset file settings: default_off={default_off} clean={clean} compose={offered} checked={checked} direct_disabled={direct_disabled} direct_staged={direct_staged} requires_recheck={recheck} staged={staged}"));
+    default_off && clean && offered && checked && direct_disabled && direct_staged && recheck && staged
 }
 
 fn exercise_panel_png_policy(parent: HWND, dpi: i32, report: &impl Fn(std::fmt::Arguments<'_>)) -> bool {
