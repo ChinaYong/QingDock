@@ -1,5 +1,5 @@
-//! The ordinary AI Anywhere lane borrows App's existing Conversation and worker.
-//! The native frame can only present that exact session, never drive a provider.
+//! The native ordinary AI Anywhere lane owns its draft and reply state.
+//! It shares only the App's existing job broker, not the host conversation.
 use super::*;
 use crate::{anywhere_question_window::{Action as QuestionAction, Receipt}, core::Preset};
 
@@ -32,6 +32,8 @@ pub(crate) struct OrdinaryPaint {
 #[derive(Default)]
 pub(super) struct OrdinaryLane {
     session: u64,
+    conversation: Conversation,
+    recent: Recent,
     bookmark: Option<WorkspaceBookmark>,
     pending: Option<OrdinaryOwner>,
     canceling: bool,
@@ -65,7 +67,7 @@ impl App {
     }
 
     fn ordinary_paint(&self) -> OrdinaryPaint {
-        let configured = self.conv.preset.as_ref().and_then(|preset| {
+        let configured = self.ordinary_anywhere.conversation.preset.as_ref().and_then(|preset| {
             if !self.registry.enabled(plugins::ANYWHERE) || preset.web_url.is_some() { return None; }
             let provider = self.settings.provider(preset.provider.as_deref().unwrap_or("")).ok()?;
             let endpoint = provider.endpoint().ok()?;
@@ -77,7 +79,7 @@ impl App {
         });
         OrdinaryPaint {
             session: self.ordinary_anywhere.session,
-            title: self.conv.preset.as_ref().map_or_else(|| "AI Anywhere".into(),
+            title: self.ordinary_anywhere.conversation.preset.as_ref().map_or_else(|| "AI Anywhere".into(),
                 |preset| format!("AI Anywhere　·　{}", consent_identity(&preset.name, 40))),
             destination: configured.clone().unwrap_or_else(||
                 "未连接模型。可打开设置，或从启动器选择已配置的 AI 预设。".into()),
@@ -86,7 +88,7 @@ impl App {
             can_send: configured.is_some(),
             pending: self.ordinary_anywhere.pending,
             canceling: self.ordinary_anywhere.canceling,
-            partial: self.conv.incomplete(),
+            partial: self.ordinary_anywhere.conversation.incomplete(),
             exportable: self.ordinary_answer().is_ok(),
         }
     }
@@ -95,8 +97,8 @@ impl App {
         if self.ordinary_anywhere.pending.is_some() {
             return Err("回答尚未结束，不能整段复制或保存。".into());
         }
-        if self.conv.last.trim().is_empty() { return Err("没有可以复制或保存的回答。".into()); }
-        Ok(&self.conv.last)
+        if self.ordinary_anywhere.conversation.last.trim().is_empty() { return Err("没有可以复制或保存的回答。".into()); }
+        Ok(&self.ordinary_anywhere.conversation.last)
     }
 
     // Expected callers: exact native preset/ordinary-open proof and this
@@ -108,16 +110,17 @@ impl App {
         }
         if let Some(preset) = &preset { self.ordinary_destination(preset)?; }
         let switching = self.ordinary_anywhere.session == 0
-            || preset.as_ref().is_some_and(|new| self.conv.preset.as_ref() != Some(new));
+            || preset.as_ref().is_some_and(|new| self.ordinary_anywhere.conversation.preset.as_ref() != Some(new));
         if switching {
             if self.ordinary_anywhere.pending.is_some() { return Err("请先等待或取消当前回答。".into()); }
             let session = self.ordinary_anywhere.session.checked_add(1).ok_or("提问会话数量过多。")?;
             self.park_ordinary_composer()?;
+            let OrdinaryLane { mut conversation, mut recent, .. } = std::mem::take(&mut self.ordinary_anywhere);
             if let Some(preset) = preset {
-                // Existing per-preset draft + bounded in-memory context.
-                self.recent.select(&mut self.conv, preset);
+                // Preserve existing bounded draft parking without borrowing the host lane.
+                recent.select(&mut conversation, preset);
             }
-            self.ordinary_anywhere = OrdinaryLane { session, ..OrdinaryLane::default() };
+            self.ordinary_anywhere = OrdinaryLane { session, conversation, recent, ..OrdinaryLane::default() };
         }
         Ok(())
     }
@@ -132,7 +135,7 @@ impl App {
             return Err("Windows 未切到 AI Anywhere。".into());
         }
         window.park_settings(&self.settings);
-        window.show_ordinary(state, &self.conv.draft, &self.conv.last, self.ordinary_anywhere.bookmark)?;
+        window.show_ordinary(state, &self.ordinary_anywhere.conversation.draft, &self.ordinary_anywhere.conversation.last, self.ordinary_anywhere.bookmark)?;
         self.sync_ordinary_composer(false, false);
         Ok(())
     }
@@ -144,7 +147,7 @@ impl App {
         }
         if let Some((session, draft, bookmark)) = window.park_ordinary(&self.settings)? {
             if session != self.ordinary_anywhere.session { return Err("AI Anywhere 会话已切换。".into()); }
-            self.conv.draft = draft;
+            self.ordinary_anywhere.conversation.draft = draft;
             self.ordinary_anywhere.bookmark = Some(bookmark);
         }
         Ok(())
@@ -156,7 +159,7 @@ impl App {
         let paint = self.ordinary_paint();
         let window = self.anywhere_question.as_mut().unwrap();
         window.install_ordinary_status(paint);
-        if render { window.render_ordinary_answer(session, &self.conv.last, follow_new); }
+        if render { window.render_ordinary_answer(session, &self.ordinary_anywhere.conversation.last, follow_new); }
     }
 
     pub(super) fn apply_ordinary_action(&mut self, receipt: Receipt) -> Res<()> {
@@ -184,7 +187,7 @@ impl App {
         match receipt.action {
             QuestionAction::Send => {
                 let raw = self.anywhere_question.as_ref().unwrap().raw_question()?;
-                let preset = self.conv.preset.clone().ok_or("请先选择一个 AI 预设。")?;
+                let preset = self.ordinary_anywhere.conversation.preset.clone().ok_or("请先选择一个 AI 预设。")?;
                 let provider = self.ordinary_destination(&preset)?;
                 let mut typed = String::new();
                 let input = ai_submission(&mut typed, Some(raw.clone()), false)?;
@@ -240,12 +243,12 @@ impl App {
         if session != self.ordinary_anywhere.session || self.ordinary_anywhere.pending.is_some() {
             return Err("AI Anywhere 会话已切换，或仍在生成。".into());
         }
-        if self.conv.text.len() >= MAX_TRANSCRIPT_BEFORE_SEND {
+        if self.ordinary_anywhere.conversation.text.len() >= MAX_TRANSCRIPT_BEFORE_SEND {
             return Err("本次对话过长，未发送；当前草稿和回答仍保留。".into());
         }
         let request = self.next.checked_add(1).ok_or("请求数量过多。")?;
         let owner = OrdinaryOwner { session, request };
-        let messages = self.conv.request(&input);
+        let messages = self.ordinary_anywhere.conversation.request(&input);
         let (id, stop) = self.begin_anywhere_target(Job::Assistant, input.clone(), None,
             Some(ReplyTarget::Ordinary(owner)))?;
         if let Some(active) = &mut self.busy { active.launcher_use = launcher_use; }
@@ -253,7 +256,7 @@ impl App {
         self.ordinary_anywhere.quick = quick;
         self.ordinary_anywhere.status = "正在生成…".into();
         self.ordinary_anywhere.canceling = false;
-        self.conv.begin_ordinary_turn(&input);
+        self.ordinary_anywhere.conversation.begin_ordinary_turn(&input);
         if let Some(window) = self.anywhere_question.as_ref().filter(|w| w.ordinary_is_showing(session)) {
             set(window.editor(), "");
         }
@@ -273,11 +276,11 @@ impl App {
         {
             return;
         }
-        self.conv.append_ordinary_chunk(text);
+        self.ordinary_anywhere.conversation.append_ordinary_chunk(text);
         // Streaming UI work stays on the existing batched Worker callback.
         // Don't repaint buttons, model labels, or layout for every chunk.
         if let Some(window) = &mut self.anywhere_question {
-            window.render_ordinary_answer(owner.session, &self.conv.last, false);
+            window.render_ordinary_answer(owner.session, &self.ordinary_anywhere.conversation.last, false);
         }
     }
 
@@ -293,7 +296,7 @@ impl App {
         self.ordinary_anywhere.canceling = false;
         match result {
             Ok(answer) if !canceled && complete_answer => {
-                self.conv.complete_ordinary_turn(job.input, answer);
+                self.ordinary_anywhere.conversation.complete_ordinary_turn(job.input, answer);
                 self.ordinary_anywhere.status = "完成。".into();
                 if let Err(error) = self.record_registered_use(job.launcher_use, true) {
                     self.ordinary_anywhere.status = format!("回答已完成；最近使用未保存：{error}");
@@ -302,19 +305,19 @@ impl App {
             result => {
                 let error = if canceled { "已取消；仅保留已收到的内容。".into() }
                     else { result.err().unwrap_or_else(|| "本次回答未完整结束。".into()) };
-                self.conv.mark_incomplete(error.clone());
+                self.ordinary_anywhere.conversation.mark_incomplete(error.clone());
                 let native_edit = self.anywhere_question.as_ref()
                     .filter(|w| w.ordinary_session() == Some(owner.session));
                 let safe_draft = match native_edit {
                     Some(window) => match window.raw_question() {
-                        Ok(draft) => { self.conv.draft = draft; true }
+                        Ok(draft) => { self.ordinary_anywhere.conversation.draft = draft; true }
                         Err(_) => false,
                     },
                     None => true,
                 };
-                if safe_draft && self.conv.draft.is_empty() {
-                    self.conv.draft = job.input;
-                    if let Some(window) = native_edit { set(window.editor(), &lines(&self.conv.draft)); }
+                if safe_draft && self.ordinary_anywhere.conversation.draft.is_empty() {
+                    self.ordinary_anywhere.conversation.draft = job.input;
+                    if let Some(window) = native_edit { set(window.editor(), &lines(&self.ordinary_anywhere.conversation.draft)); }
                 }
                 self.ordinary_anywhere.status = error;
             }
@@ -336,7 +339,7 @@ impl App {
                 && self.ordinary_answer().as_ref() == Ok(&content)
                 && !has_pending_session_event_since(0)
         })?;
-        window.status(if self.conv.incomplete() { "已复制收到的部分。" } else { "已复制回答。" });
+        window.status(if self.ordinary_anywhere.conversation.incomplete() { "已复制收到的部分。" } else { "已复制回答。" });
         Ok(())
     }
 
@@ -351,7 +354,7 @@ impl App {
             }
             self.require_anywhere_use_enabled()
         })? {
-            window.status(if self.conv.incomplete() { "已保存收到的部分。" } else { "已保存回答。" });
+            window.status(if self.ordinary_anywhere.conversation.incomplete() { "已保存收到的部分。" } else { "已保存回答。" });
         }
         Ok(())
     }
@@ -387,6 +390,10 @@ impl App {
         };
         let wake = MSG { hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } };
         let start = self.next;
+        const HOST_DRAFT: &str = "宿主未发送🪶\r\n第二行";
+        const HOST_ANSWER: &str = "宿主已收到的回答";
+        self.conv.draft = HOST_DRAFT.into();
+        self.conv.last = HOST_ANSWER.into();
         let passed = (|| -> Option<bool> {
             let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
             let path = std::env::temp_dir().join(format!("qd-ordinary-{}-{nonce}", std::process::id()));
@@ -475,7 +482,7 @@ impl App {
                     let owner = OrdinaryOwner { session, request: self.next + 1 };
                     let (id, stop) = self.begin_anywhere_target(Job::Assistant, "测试取消".into(),
                         None, Some(ReplyTarget::Ordinary(owner))).ok()?;
-                    self.conv.begin_ordinary_turn("测试取消");
+                    self.ordinary_anywhere.conversation.begin_ordinary_turn("测试取消");
                     self.ordinary_anywhere.pending = Some(owner);
                     self.sync_ordinary_composer(true, true);
                     set(edit, "比已提交问题更新的草稿");
@@ -488,16 +495,18 @@ impl App {
                     self.bridge.send(Worker::Chunk(id, "不得回写已退役请求".into()));
                     self.workers();
                     cancellation = Some(stop.load(Ordering::Relaxed) && self.busy.is_none()
-                        && self.ordinary_anywhere.pending.is_none() && self.conv.incomplete()
+                        && self.ordinary_anywhere.pending.is_none() && self.ordinary_anywhere.conversation.incomplete()
                         && self.ordinary_answer().as_deref() == Ok("收到的部分")
                         && get(edit) == "比已提交问题更新的草稿");
                 }
                 Self::record_smoke(format_args!("ordinary Anywhere owned loopback: first={first} second={second} server={}/{}", server.stage, server.state));
             }
+            let host_untouched = self.conv.preset.is_none() && self.conv.draft == HOST_DRAFT
+                && self.conv.last == HOST_ANSWER && self.recent.list().next().is_none();
             Self::record_smoke(format_args!(
-                "ordinary Anywhere: opened={opened} no_request={no_request} settings_preserved={settings_preserved} same_frame_recall={exact_recall} loopback={transport:?} expanded={expansion:?} canceled={cancellation:?}"
+                "ordinary Anywhere: opened={opened} no_request={no_request} settings_preserved={settings_preserved} same_frame_recall={exact_recall} host_untouched={host_untouched} loopback={transport:?} expanded={expansion:?} canceled={cancellation:?}"
             ));
-            Some(opened && no_request && settings_preserved && exact_recall && (!hosted
+            Some(opened && no_request && settings_preserved && exact_recall && host_untouched && (!hosted
                 || (transport == Some(true) && expansion == Some(true) && cancellation == Some(true))))
         })() == Some(true);
         if self.busy.as_ref().is_some_and(|job| matches!(job.anywhere, Some(ReplyTarget::Ordinary(_)))) {

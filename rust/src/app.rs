@@ -5666,6 +5666,7 @@ impl App {
         self.invalidate_action_catalog();
         let user = self.config.parent().unwrap_or(&self.exe);
         self.registry = Registry::load(&self.settings, &self.exe, user);
+        self.sync_ordinary_composer(false, false);
         let invalid_credit = self.busy.as_ref().and_then(|job| job.launcher_use.as_ref())
             .is_some_and(|(plugin, id)| match plugin.as_str() {
                 plugins::SHORTCUTS => !self.registry.shortcut_history_eligible(id),
