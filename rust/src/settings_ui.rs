@@ -1485,12 +1485,16 @@ impl Editor {
     }
 
     fn plugin_field_values(&self) -> Option<Vec<PluginFieldValue>> {
+        self.plugin_field_values_at(self.index)
+    }
+
+    fn plugin_field_values_at(&self, selected_list_row: Option<usize>) -> Option<Vec<PluginFieldValue>> {
         if self.area == SettingsArea::Host || self.category_drop.is_some()
             || self.provider_drop.is_some() || self.catalog_drop.is_some()
             || [self.cat, self.provider_picker, self.model_catalog].into_iter()
                 .any(|control| msg(control, CB_GETDROPPEDSTATE, 0, 0) != 0)
             || unsafe { IsWindow(self.list) } == 0
-            || msg(self.list, LB_GETCURSEL, 0, 0) != self.index.map_or(-1, |row| row as isize)
+            || msg(self.list, LB_GETCURSEL, 0, 0) != selected_list_row.map_or(-1, |row| row as isize)
             // A pending key is always a draft. Never copy its value.
             || edit_length(self.password)? != 0 || composing(self.password)
         {
@@ -1535,8 +1539,12 @@ impl Editor {
     }
 
     fn plugin_fields_unchanged(&self) -> bool {
+        self.plugin_fields_unchanged_at(self.index)
+    }
+
+    fn plugin_fields_unchanged_at(&self, selected_list_row: Option<usize>) -> bool {
         self.loaded_plugin_fields.as_ref().is_some_and(|loaded|
-            self.plugin_field_values().as_ref() == Some(loaded))
+            self.plugin_field_values_at(selected_list_row).as_ref() == Some(loaded))
     }
 
     fn pristine_plugin(&self, current: &Settings) -> bool {
@@ -1844,6 +1852,10 @@ impl Editor {
     }
 
     fn capture(&mut self) -> Res<()> {
+        self.capture_at(self.index)
+    }
+
+    fn capture_at(&mut self, selected_list_row: Option<usize>) -> Res<()> {
         match (self.mode, self.index) {
             (Mode::General, _) => {
                 let launcher = self.one(0);
@@ -1908,13 +1920,14 @@ impl Editor {
             (Mode::Commands, Some(i)) => {
                 // Leave a pristine neighbouring record exactly as loaded. The
                 // simple editor can normalize whitespace or rewrite its rules.
-                if !self.shortcut_template.as_ref().is_some_and(|draft| draft.row != i)
-                    || !self.plugin_fields_unchanged()
-                {
+                let pristine = self.shortcut_template.as_ref().is_some_and(|draft| draft.row != i)
+                    && selected_list_row.is_some_and(|row| row < self.general.shortcuts.len())
+                    && self.plugin_fields_unchanged_at(selected_list_row);
+                if !pristine {
                     self.general.shortcuts[i] = self.read_shortcut(i, true)?;
                     if self.shortcut_template.is_some() {
                         // A failed Save can leave a newly staged row visible.
-                        self.loaded_plugin_fields = self.plugin_field_values();
+                        self.loaded_plugin_fields = self.plugin_field_values_at(selected_list_row);
                     }
                 }
             }
@@ -2308,7 +2321,9 @@ impl Editor {
             Event::Command(LIST, ON_SEL) => {
                 let n = msg(self.list, LB_GETCURSEL, 0, 0);
                 if n >= 0 && self.index != Some(n as usize) {
-                    if let Err(e) = self.capture() {
+                    // The native selection has moved, but these controls still display
+                    // the old row until capture succeeds and fill loads the new one.
+                    if let Err(e) = self.capture_at(Some(n as usize)) {
                         if let Some(i) = self.index {
                             msg(self.list, LB_SETCURSEL, i, 0);
                         }
@@ -3798,7 +3813,7 @@ pub(crate) fn smoke_focused_footer_resize(parent: HWND, current: &Settings) -> R
     Ok(())
 }
 
-fn exercise_shortcut_template(parent: HWND, dpi: i32) -> bool {
+fn exercise_shortcut_template(parent: HWND, dpi: i32, report: impl FnOnce(std::fmt::Arguments<'_>)) -> bool {
     let mut seed = Settings::default();
     seed.shortcuts = vec![Shortcut {
         history_id: Some("3".repeat(32)),
@@ -3817,7 +3832,10 @@ fn exercise_shortcut_template(parent: HWND, dpi: i32) -> bool {
     }];
     let source = &seed.shortcuts[0];
     let Ok(mut panel) = Panel::open_area(parent, &seed, Path::new("."), Path::new("."), SettingsArea::Shortcuts)
-        else { return false; };
+        else {
+            report(format_args!("settings shortcut template: opened=false"));
+            return false;
+        };
     panel.set_bounds(0, 0, 490 * dpi / 96, 361 * dpi / 96);
     let button = panel.editor.template_shortcut;
     let (name, key, save) = (panel.editor.texts[0], panel.editor.texts[1], panel.editor.save);
@@ -3825,19 +3843,21 @@ fn exercise_shortcut_template(parent: HWND, dpi: i32) -> bool {
         IsWindowVisible(button) != 0 && IsWindowEnabled(button) != 0
             && GetWindowLongW(button, GWL_STYLE) as u32 & WS_TABSTOP != 0
     };
+    let foreground = unsafe { GetForegroundWindow() == parent };
     put(name, "未保存原件");
     msg(button, BM_CLICK, 0, 0);
     let dirty_untouched = panel.take_outcome().is_none()
-        && panel.editor.general.shortcuts == seed.shortcuts && get(name) == "未保存原件";
+        && panel.editor.general.shortcuts == seed.shortcuts && get(name) == "未保存原件"
+        && get(panel.editor.err) == "请先保存或恢复这条指令的修改，再新建。";
     put(name, &source.name);
     msg(button, BM_CLICK, 0, 0);
-    let staged = panel.take_outcome().is_none()
+    let staged_row = panel.take_outcome().is_none()
         && panel.editor.shortcut_template.as_ref().is_some_and(|draft| draft.row == 1)
-        && panel.editor.index == Some(1) && get(key).is_empty()
-        && unsafe { GetFocus() == key && IsWindowEnabled(button) == 0 }
-        && panel.editor.general.shortcuts.get(1).is_some_and(|draft|
-            draft.history_id.is_none() && draft.matchers.is_empty() && draft.confirm && !draft.use_input
-                && draft.path == source.path && draft.args == source.args)
+        && panel.editor.index == Some(1) && get(key).is_empty();
+    let stage_focus = unsafe { GetFocus() == key && IsWindowEnabled(button) == 0 };
+    let staged_literal = panel.editor.general.shortcuts.get(1).is_some_and(|draft|
+        draft.history_id.is_none() && draft.matchers.is_empty() && draft.confirm && !draft.use_input
+            && draft.path == source.path && draft.args == source.args)
         && !panel.editor.checked(7) && panel.editor.checked(8);
     msg(save, BM_CLICK, 0, 0);
     let blank_refused = panel.take_outcome().is_none() && get(panel.editor.err).contains("关键字");
@@ -3850,6 +3870,7 @@ fn exercise_shortcut_template(parent: HWND, dpi: i32) -> bool {
         && panel.editor.general.shortcuts.first() == Some(source);
     panel.select_shortcut_history_row_fixture(1);
     let restored = panel.take_outcome().is_none() && get(key) == "qDOCalIAS";
+    let original_exact = panel.editor.general.shortcuts.first() == Some(source);
     put(key, "qdoc-copy");
     msg(save, BM_CLICK, 0, 0);
     let saved = matches!(panel.take_outcome(), Some(Outcome::Save(draft))
@@ -3857,10 +3878,14 @@ fn exercise_shortcut_template(parent: HWND, dpi: i32) -> bool {
             && draft.settings.shortcuts.get(1).is_some_and(|item|
                 item.keyword == "qdoc-copy" && item.path == source.path && item.args == source.args
                     && item.confirm && !item.use_input && item.history_id.is_none() && item.matchers.is_empty()));
-    native_button && dirty_untouched && staged && blank_refused && moved && duplicate_refused && restored && saved
+    report(format_args!(
+        "settings shortcut template: foreground={foreground} button={native_button} dirty_refused={dirty_untouched} staged_row={staged_row} stage_focus={stage_focus} staged_literal={staged_literal} blank_refused={blank_refused} moved={moved} duplicate_refused={duplicate_refused} restored={restored} original_exact={original_exact} saved={saved}"
+    ));
+    native_button && dirty_untouched && staged_row && stage_focus && staged_literal
+        && blank_refused && moved && duplicate_refused && restored && original_exact && saved
 }
 
-pub fn smoke(parent: HWND, current: &Settings) -> bool {
+pub fn smoke(parent: HWND, current: &Settings, report: impl FnOnce(std::fmt::Arguments<'_>)) -> bool {
     let Ok(mut panel) = Panel::open(parent, current, Path::new("."), Path::new(".")) else {
         return false;
     };
@@ -3967,7 +3992,7 @@ pub fn smoke(parent: HWND, current: &Settings) -> bool {
                 && GetWindowLongW(ui.text_at(3), GWL_STYLE) & ES_MULTILINE as i32 != 0
         };
     drop(commands);
-    if !exercise_shortcut_template(parent, dpi) { return false; }
+    if !exercise_shortcut_template(parent, dpi, report) { return false; }
 
     let Ok(mut anywhere) = Panel::open_area(parent, current, Path::new("."), Path::new("."), SettingsArea::Anywhere) else {
         return false;

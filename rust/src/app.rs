@@ -21553,7 +21553,8 @@ exit $Code
         Self::record_smoke(format_args!("settings compact category notifications: {categories:?}"));
         let footer = settings_ui::smoke_focused_footer_resize(self.h, &self.settings);
         Self::record_smoke(format_args!("settings focused footer resize: {footer:?}"));
-        let settings = settings_ui::smoke(self.h, &self.settings) && categories.is_ok() && footer.is_ok();
+        let settings = settings_ui::smoke(self.h, &self.settings, Self::record_smoke)
+            && categories.is_ok() && footer.is_ok();
         Self::record_smoke(format_args!("settings={settings}"));
         let settings_theme = self.exercise_settings_theme_broadcast();
         let config_conflict = self.exercise_config_conflict();
