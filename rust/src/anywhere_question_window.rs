@@ -3,7 +3,7 @@
 use crate::{
     app::{append_native_reply_tail, consent_identity, native_reply_write, reply_output_at_bottom,
         NativeReplyAppend, REPLY_APPEND_UNITS},
-    anywhere_question::{Document, DraftStamp, PresetTextSource, ReplyOwner},
+    anywhere_question::{Document, DraftStamp, PresetTextSource, ReplyOwner, VisionSource},
     core::{self, AppearanceChange, Preset, Provider, QuestionContext, Res, Settings, SettingsArea, VisionConnection},
     settings_ui::{self, Panel},
     host_clipboard, keyboard_menu::{ImeProbe, ImeUiState},
@@ -560,6 +560,7 @@ impl QuestionWindow {
         }
         let preset_text = doc.text_preset().is_some();
         let vision = doc.is_vision();
+        let file_png = doc.vision_source() == Some(VisionSource::SuperPanelPng);
         let file = doc.file_profile().is_some();
         set(self.edit, &display_lines(doc.initial_question()));
         self.document = Some(doc);
@@ -568,7 +569,8 @@ impl QuestionWindow {
         self.append_refused = None;
         set(self.output, "");
         self.changed();
-        self.status(if vision { "发送包含问题、一张图片和预设指令。打开草稿不会发送。" }
+        self.status(if file_png { "已保留本次读取的一张 PNG。填写问题并确认发送才会联网。" }
+            else if vision { "发送包含问题、一张图片和预设指令。打开草稿不会发送。" }
             else if file { "已保留本次操作读取的正文。可先预览；填写问题并确认发送才会联网。" }
             else if preset_text { "可继续修改问题；打开草稿不会请求模型。" }
             else { "填写问题再选择操作；「复制问题和背景」会替换系统剪贴板，不会发送。" });
@@ -635,7 +637,8 @@ impl QuestionWindow {
             None => match doc.source() { QuestionContext::Selection => "选区", QuestionContext::Clipboard => "剪贴板背景" },
         };
         let title = if let Some((preset, _)) = doc.vision_preset() {
-            format!("图片提问　·　{}", consent_identity(&preset.name, 36))
+            let kind = if doc.vision_source() == Some(VisionSource::SuperPanelPng) { "PNG 图片草稿" } else { "图片提问" };
+            format!("{kind}　·　{}", consent_identity(&preset.name, 36))
         } else if let Some(profile) = doc.file_profile() {
             format!("文件正文草稿　·　{}", consent_identity(&profile.preset().name, 36))
         } else if let Some((_, preset)) = doc.text_preset() {
@@ -646,7 +649,13 @@ impl QuestionWindow {
         };
         set(self.title, &title);
         if let Some((width, height)) = doc.vision_size() {
-            set(self.hint, &format!("1 张 PNG（{width}×{height}）＋问题、预设指令。发送前确认模型和地址。"));
+            if doc.vision_source() == Some(VisionSource::SuperPanelPng) {
+                let scope = format!("本次读取的 1 张 PNG（{width}×{height}）");
+                let notice = doc.vision_local_basename().map_or_else(|| scope.clone(), |name| format!("{scope} · {name}"));
+                set(self.hint, &notice);
+            } else {
+                set(self.hint, &format!("1 张 PNG（{width}×{height}）＋问题、预设指令。发送前确认模型和地址。"));
+            }
         } else if let Some((format, bytes)) = doc.file_summary() {
             let scope = format!("本次读取的 {} 正文（{bytes} 字节）", format.label());
             let notice = doc.file_local_basename().map_or_else(|| scope.clone(), |name| format!("{scope} · {name}"));

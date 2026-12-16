@@ -305,7 +305,30 @@ pub fn capture(root: HWND, expected_focus: usize) -> ExplorerFiles {
 #[path = "anywhere_file_reader.rs"]
 mod anywhere_file_reader;
 
-pub(crate) use anywhere_file_reader::FILE_TEXT_READ_WINDOW;
+pub(crate) use anywhere_file_reader::FileReadKind;
+
+pub(crate) enum FileAttachment {
+    Text(crate::anywhere_file_text::Utf8Text),
+    Png(crate::anywhere_wic::NormalizedPng),
+}
+
+/// Candidate/matcher metadata only. A drive letter and suffix never attest
+/// native identity or a PNG decode; those checks happen after the gesture.
+pub(crate) fn png_file_candidate<'a>(input: &'a HostInput, kinds: &[ShellItemKind]) -> Option<&'a std::path::Path> {
+    let [path] = input.as_files()? else { return None; };
+    if kinds != [ShellItemKind::File] { return None; }
+    anywhere_file_reader::literal_path(path, FileReadKind::Png)?;
+    Some(path)
+}
+
+fn attachment_path<'a>(
+    input: &'a HostInput, kinds: &[ShellItemKind], kind: FileReadKind,
+) -> Option<&'a std::path::Path> {
+    match kind {
+        FileReadKind::Utf8Text => Some(crate::anywhere_file_text::candidate(input, kinds)?.path()),
+        FileReadKind::Png => png_file_candidate(input, kinds),
+    }
+}
 
 /// The action worker supplies this from its original exact passive Explorer
 /// snapshot, never from the selected path or a generic clipboard.
@@ -316,19 +339,19 @@ pub(crate) struct ExplorerReadSource {
     pub(crate) thread: u32,
 }
 
-pub(crate) fn read_explicit_file_text(
-    source: ExplorerReadSource, frozen: &HostInput, kinds: &[ShellItemKind],
+pub(crate) fn read_explicit_file_attachment(
+    source: ExplorerReadSource, frozen: &HostInput, kinds: &[ShellItemKind], kind: FileReadKind,
     authorized_at: std::time::Instant, cancel: &std::sync::atomic::AtomicBool,
     still_current: impl Fn() -> bool,
-) -> crate::core::Res<crate::anywhere_file_text::Utf8Text> {
+) -> crate::core::Res<FileAttachment> {
     use crate::core::Res;
     use windows::core::IUnknown;
 
-    let changed = "无法确认原资源管理器的文件选区，未使用文件正文。";
-    let budget = anywhere_file_reader::ReadWindow { authorized_at, cancel };
+    let changed = "无法确认原资源管理器的文件选区，未使用文件内容。";
+    let budget = anywhere_file_reader::ReadWindow { authorized_at, cancel, kind };
     budget.check()?;
     if !still_current() { return Err(changed.into()); }
-    let original = crate::anywhere_file_text::candidate(frozen, kinds).ok_or(changed)?;
+    let original = attachment_path(frozen, kinds, kind).ok_or(changed)?;
     let root = source.root as HWND;
     let focus = view_focus(root).filter(|focus| focus.hwnd as usize == source.focus
         && focus.process == source.process && focus.thread == source.thread
@@ -358,12 +381,25 @@ pub(crate) fn read_explicit_file_text(
     let same_selection = || -> Res<()> {
         same_view()?;
         let Some(ExplorerFiles::Files { input, kinds: now }) = exact_or_general_selection(&view, true) else { return Err(changed.into()); };
-        let fresh = crate::anywhere_file_text::candidate(&input, &now).ok_or(changed)?;
+        let fresh = attachment_path(&input, &now, kind).ok_or(changed)?;
         // Raw OsStr equality, not Path comparison with normalized components.
-        if fresh.path().as_os_str() != original.path().as_os_str() { return Err(changed.into()); }
+        if fresh.as_os_str() != original.as_os_str() { return Err(changed.into()); }
         same_view()
     };
-    anywhere_file_reader::read_from_verified_view(original.path(), &budget, same_focus, same_selection)
+    let bytes = anywhere_file_reader::read_from_verified_view(original, &budget, &same_focus, &same_selection)?;
+    budget.check()?;
+    if !same_focus() { return Err(changed.into()); }
+    let attachment = match kind {
+        FileReadKind::Utf8Text => FileAttachment::Text(crate::anywhere_file_text::Utf8Text::from_bytes(bytes)?),
+        FileReadKind::Png => FileAttachment::Png(crate::anywhere_wic::normalize_png(bytes)
+            .map_err(|_| "所选文件不是可用的单张 PNG，或尺寸超出限制。未打开图片草稿。")?),
+    };
+    // WIC may take longer than a native read. Reattest the same Shell view
+    // before promoting the already frozen raster; do not reopen the file.
+    budget.check()?;
+    if kind == FileReadKind::Png { same_selection()?; }
+    if !same_focus() { return Err(changed.into()); }
+    Ok(attachment)
 }
 
 #[cfg(test)]

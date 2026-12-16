@@ -5,7 +5,8 @@
 //! and do not release the lease until this worker actually exits.
 
 use crate::{
-    anywhere_file_text::{Utf8Text, MAX_FILE_BYTES},
+    anywhere_file_text::MAX_FILE_BYTES,
+    anywhere_wic::MAX_ENCODED_PNG_INPUT,
     core::Res,
     local_launch::LocalLaunchEntry,
 };
@@ -47,9 +48,29 @@ use windows_sys::Win32::{
 };
 
 pub(crate) const FILE_TEXT_READ_WINDOW: Duration = Duration::from_millis(850);
-const UNAVAILABLE: &str = "只能读取已选中的本地普通 UTF-8 .txt 或 .md 文件。未使用文件正文。";
-const SOURCE_CHANGED: &str = "原文件选区已改变。未使用文件正文。";
-const EXPIRED: &str = "读取已取消或超时，未使用文件正文。";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileReadKind { Utf8Text, Png }
+
+impl FileReadKind {
+    pub(crate) fn window(self) -> Duration {
+        match self { Self::Utf8Text => FILE_TEXT_READ_WINDOW, Self::Png => Duration::from_millis(2600) }
+    }
+
+    fn max_bytes(self) -> usize {
+        match self { Self::Utf8Text => MAX_FILE_BYTES, Self::Png => MAX_ENCODED_PNG_INPUT }
+    }
+
+    fn matches_extension(self, extension: &str) -> bool {
+        match self {
+            Self::Utf8Text => extension.eq_ignore_ascii_case("txt") || extension.eq_ignore_ascii_case("md"),
+            Self::Png => extension.eq_ignore_ascii_case("png"),
+        }
+    }
+}
+const UNAVAILABLE: &str = "无法核实本地普通文件，未使用文件内容。";
+const SOURCE_CHANGED: &str = "原文件选区已改变。未使用文件内容。";
+const EXPIRED: &str = "读取已取消或超时，未使用文件内容。";
 const LOCAL_DEVICE: &str = r"\Device\HarddiskVolume";
 // Microsoft NtCreateFile documents this option. windows 0.62.2 does not
 // generate a named binding for it; do not use the different Win32 flag.
@@ -58,12 +79,13 @@ const FILE_OPEN_NO_RECALL: NTCREATEFILE_CREATE_OPTIONS = NTCREATEFILE_CREATE_OPT
 pub(super) struct ReadWindow<'a> {
     pub(super) authorized_at: Instant,
     pub(super) cancel: &'a AtomicBool,
+    pub(super) kind: FileReadKind,
 }
 
 impl ReadWindow<'_> {
     pub(super) fn check(&self) -> Res<()> {
         let elapsed = Instant::now().checked_duration_since(self.authorized_at);
-        if self.cancel.load(Ordering::Acquire) || elapsed.is_none_or(|d| d >= FILE_TEXT_READ_WINDOW) {
+        if self.cancel.load(Ordering::Acquire) || elapsed.is_none_or(|d| d >= self.kind.window()) {
             Err(EXPIRED.into())
         } else { Ok(()) }
     }
@@ -82,7 +104,7 @@ fn drive_mapping(drive: [u16; 3]) -> Option<String> {
     direct_local_device(&current).then_some(current)
 }
 
-fn literal_path(path: &Path) -> Option<([u16; 3], &str)> {
+pub(super) fn literal_path(path: &Path, kind: FileReadKind) -> Option<([u16; 3], &str)> {
     let raw = path.to_str()?;
     let normalized = LocalLaunchEntry::new("文件正文", path).ok()?;
     let expected = normalized.path().to_str()?;
@@ -91,7 +113,7 @@ fn literal_path(path: &Path) -> Option<([u16; 3], &str)> {
     if raw.get(1..)? != expected.get(1..)? || expected.len() <= 3 { return None; }
     let tail = raw.get(2..)?;
     let (stem, extension) = tail.rsplit('\\').next()?.rsplit_once('.')?;
-    if stem.is_empty() || !(extension.eq_ignore_ascii_case("txt") || extension.eq_ignore_ascii_case("md")) {
+    if stem.is_empty() || !kind.matches_extension(extension) {
         return None;
     }
     Some(([u16::from(expected.as_bytes()[0]), u16::from(b':'), 0], tail))
@@ -174,13 +196,13 @@ fn opened_exact_name(file: WinHandle, nt_path: &[u16]) -> bool {
 pub(super) fn read_from_verified_view(
     path: &Path, window: &ReadWindow<'_>, same_focus: impl Fn() -> bool,
     exact_selection: impl Fn() -> Res<()>,
-) -> Res<Utf8Text> {
+) -> Res<Vec<u8>> {
     let check = || -> Res<()> {
         window.check()?;
         if !same_focus() { return Err(SOURCE_CHANGED.into()); }
         Ok(())
     };
-    let (drive, tail) = literal_path(path).ok_or(UNAVAILABLE)?;
+    let (drive, tail) = literal_path(path, window.kind).ok_or(UNAVAILABLE)?;
     check()?;
     exact_selection()?;
     check()?;
@@ -194,7 +216,12 @@ pub(super) fn read_from_verified_view(
     if drive_mapping(drive).as_deref() != Some(device.as_str()) || !opened_exact_name(handle, &nt_path) {
         return Err(UNAVAILABLE.into());
     }
-    if before.length > MAX_FILE_BYTES { return Err("选中文件超过 48 KiB，未使用其正文。".into()); }
+    if before.length > window.kind.max_bytes() {
+        return Err(match window.kind {
+            FileReadKind::Utf8Text => "选中文件超过 48 KiB，未使用其正文。",
+            FileReadKind::Png => "所选 PNG 超过 8 MiB，未使用图片。",
+        }.into());
+    }
     check()?;
     // Verify what Explorer still selects now that this exact handle is held
     // without write/delete sharing, before reading any of its bytes.
@@ -208,12 +235,10 @@ pub(super) fn read_from_verified_view(
     if file_shape(handle) != Some(before) || !opened_exact_name(handle, &nt_path)
         || drive_mapping(drive).as_deref() != Some(device.as_str())
     {
-        return Err("文件在读取时已改变，未使用文件正文。".into());
+        return Err("文件在读取时已改变，未使用文件内容。".into());
     }
-    // No file contents promoted if validation finishes after the action.
-    let text = Utf8Text::from_bytes(body)?;
     check()?;
-    Ok(text)
+    Ok(body)
 }
 
 #[test]
@@ -226,17 +251,21 @@ fn native_path_shape_never_converts_a_dos_alias_or_special_path() {
     for bad in [r"C:/Temp/notes.txt",r"C:\Temp\\notes.txt",r"C:\Temp\..\notes.txt",r"C:\Temp\notes.txt:ads",
         r"C:\Temp\notes.txt\",r"C:\Temp\CON.txt",r"C:\Temp\.txt",r"\\server\share\notes.txt",r"\\?\C:\Temp\notes.txt",
         r"C:\Temp\notes.png"] {
-        assert!(literal_path(Path::new(bad)).is_none());
+        assert!(literal_path(Path::new(bad), FileReadKind::Utf8Text).is_none());
     }
-    assert_eq!(literal_path(Path::new(r"c:\Temp\一.md")).unwrap().1, r"\Temp\一.md");
+    assert_eq!(literal_path(Path::new(r"c:\Temp\一.md"), FileReadKind::Utf8Text).unwrap().1, r"\Temp\一.md");
+    assert!(literal_path(Path::new(r"C:\Temp\photo.PNG"), FileReadKind::Png).is_some());
+    assert!(literal_path(Path::new(r"C:\Temp\photo.jpg"), FileReadKind::Png).is_none());
+    assert!(literal_path(Path::new(r"C:\Temp\photo.png:stream"), FileReadKind::Png).is_none());
+    assert!(literal_path(Path::new(r"C:\Temp\notes.md"), FileReadKind::Png).is_none());
 }
 
 #[test]
 fn budget_cannot_arm_after_cancellation_or_expiry() {
     let cancel = AtomicBool::new(false);
-    let expired = ReadWindow { authorized_at: Instant::now() - FILE_TEXT_READ_WINDOW, cancel: &cancel };
+    let expired = ReadWindow { authorized_at: Instant::now() - FILE_TEXT_READ_WINDOW, cancel: &cancel, kind: FileReadKind::Utf8Text };
     assert!(expired.check().is_err());
-    let canceled = ReadWindow { authorized_at: Instant::now(), cancel: &cancel };
+    let canceled = ReadWindow { authorized_at: Instant::now(), cancel: &cancel, kind: FileReadKind::Utf8Text };
     cancel.store(true, Ordering::Release);
     assert!(canceled.check().is_err());
 }
@@ -248,7 +277,7 @@ fn owned_handle_reads_only_the_selected_exact_text() {
     struct Temp(PathBuf);
     impl Drop for Temp {
         fn drop(&mut self) {
-            for name in ["exact.md", "alias.md"] { let _ = fs::remove_file(self.0.join(name)); }
+            for name in ["exact.md", "alias.md", "exact.png"] { let _ = fs::remove_file(self.0.join(name)); }
             let _ = fs::remove_dir(&self.0);
         }
     }
@@ -270,11 +299,12 @@ fn owned_handle_reads_only_the_selected_exact_text() {
     fs::write(&file, body).unwrap();
 
     let cancel = AtomicBool::new(false);
-    let receipt = || ReadWindow { authorized_at: Instant::now(), cancel: &cancel };
+    let receipt = || ReadWindow { authorized_at: Instant::now(), cancel: &cancel, kind: FileReadKind::Utf8Text };
     let checks = Cell::new(0);
     let attest = || { checks.set(checks.get() + 1); Ok(()) };
     let result = read_from_verified_view(&file, &receipt(), || true, attest);
-    assert_eq!(result.map(|text| text.body().to_owned()).as_deref(), Ok(body),
+    let text = result.and_then(crate::anywhere_file_text::Utf8Text::from_bytes);
+    assert_eq!(text.map(|text| text.body().to_owned()).as_deref(), Ok(body),
         "owned native file read: {} of 3 selection attestations reached", checks.get());
     assert_eq!(checks.get(), 3);
     assert!(read_from_verified_view(&file, &receipt(), || false, || panic!("stale source must not query")).is_err());
@@ -287,6 +317,13 @@ fn owned_handle_reads_only_the_selected_exact_text() {
         assert!(read_from_verified_view(&file, &receipt(), || true, stale).is_err());
         assert_eq!(checks.get(), revoked_at);
     }
+
+    let png = Path::new(dos).join("exact.png");
+    fs::write(&png, crate::anywhere_wic::PNG_FIXTURE).unwrap();
+    let png_window = ReadWindow { authorized_at: Instant::now(), cancel: &cancel, kind: FileReadKind::Png };
+    let png_bytes = read_from_verified_view(&png, &png_window, || true, || Ok(())).unwrap();
+    assert_eq!(png_bytes.as_slice(), crate::anywhere_wic::PNG_FIXTURE);
+    assert!(read_from_verified_view(&png, &receipt(), || true, || Ok(())).is_err());
 
     fs::write(&file, vec![b'x'; MAX_FILE_BYTES + 1]).unwrap();
     assert!(read_from_verified_view(&file, &receipt(), || true, || Ok(())).is_err());

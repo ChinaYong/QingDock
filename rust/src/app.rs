@@ -1104,7 +1104,7 @@ enum Worker {
     QuestionPaste(Option<String>),
     HomeVisionPasted(u64, Option<crate::anywhere_wic::NormalizedPng>),
     AnywhereQuestionPaste(u64, Option<String>),
-    AnywhereFileBody(u64, Res<crate::anywhere_file_text::Utf8Text>),
+    AnywhereFileBody(u64, Res<crate::explorer_selection::FileAttachment>),
     Selected(u64, Option<(i32, i32)>, Res<Option<String>>),
     SelectedObject(u64, Option<(i32, i32)>, Box<HostInput>, Vec<ShellItemKind>),
     IndexReady(u64, Vec<IndexedApp>),

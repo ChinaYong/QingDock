@@ -29,7 +29,8 @@ use windows::{
     },
 };
 
-const MAX_INPUT: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_ENCODED_PNG_INPUT: usize = 8 * 1024 * 1024;
+const MAX_INPUT: usize = MAX_ENCODED_PNG_INPUT;
 const MAX_OUTPUT: usize = 4 * 1024 * 1024;
 const MAX_AXIS: u32 = 4_096;
 const MAX_PIXELS: u64 = 1_920 * 1_080;

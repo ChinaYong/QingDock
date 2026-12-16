@@ -3,7 +3,7 @@
 //! grant itself access to a model configuration.
 use super::*;
 use crate::{
-    anywhere_question::{Document, DocumentId, DraftStamp, PreparedSend, PreparedVisionSend, PresetTextSource, ReplyOwner},
+    anywhere_question::{Document, DocumentId, DraftStamp, PreparedSend, PreparedVisionSend, PresetTextSource, ReplyOwner, VisionSource},
     anywhere_question_window::{Action as QuestionAction, QuestionWindow, Receipt, SettingsReceipt},
     anywhere_file_text::{FileContentRule, Profile as FileProfile},
     plugin_frame::FrameEvent,
@@ -66,12 +66,14 @@ pub(super) fn attachment_destination(provider: &Provider) -> Res<(String, &str, 
     Ok((origin, model, alias))
 }
 
-fn vision_send_notice(provider: &Provider, preset: &core::Preset, question: &str, size: (u32, u32)) -> Res<String> {
+fn vision_send_notice(provider: &Provider, preset: &core::Preset, question: &str,
+                      size: (u32, u32), source: VisionSource) -> Res<String> {
     let (origin, model, alias) = attachment_destination(provider)?;
     let instructions = if preset.system_prompt.is_empty() { "无".into() }
         else { consent_identity(&preset.system_prompt, 160) };
+    let file_scope = if source == VisionSource::SuperPanelPng { "不会另附文件名或路径。" } else { "" };
     Ok(format!(
-        "发送这个图片提问？\n\n模型：{model}\n连接：{alias}\n目标主机：{origin}\n预设：{}\n\n发送 1 张 PNG（{}×{}）、完整问题和预设指令。\n问题预览：{}\n预设指令预览：{}\n\n点「确定」才发送。",
+        "发送这个图片提问？\n\n模型：{model}\n连接：{alias}\n目标主机：{origin}\n预设：{}\n\n发送 1 张 PNG（{}×{}）、完整问题和预设指令。{file_scope}\n问题预览：{}\n预设指令预览：{}\n\n点「确定」才发送。",
         consent_identity(&preset.name, 96), size.0, size.1, consent_identity(question, 220), instructions,
     ))
 }
@@ -161,7 +163,8 @@ impl App {
             return Ok(());
         }
         if let Some((preset, target)) = doc.vision_preset() {
-            self.checked_vision_configuration(preset, target)?;
+            let source = doc.vision_source().ok_or("图片草稿已关闭。")?;
+            self.checked_vision_configuration(preset, target, source)?;
             return Ok(());
         }
         if let Some((source, preset)) = doc.text_preset() {
@@ -425,12 +428,15 @@ impl App {
         Ok((live, disk))
     }
 
-    fn checked_vision_configuration(&self, preset: &core::Preset, selected: &core::VisionTarget) -> Res<Settings> {
+    pub(super) fn checked_vision_configuration(
+        &self, preset: &core::Preset, selected: &core::VisionTarget, source: VisionSource,
+    ) -> Res<Settings> {
         self.require_anywhere_use_enabled()?;
-        self.require_plugin_visible(plugins::ANYWHERE, Surface::Launcher)?;
+        let surface = match source { VisionSource::Home => Surface::Launcher, VisionSource::SuperPanelPng => Surface::Selection };
+        self.require_plugin_visible(plugins::ANYWHERE, surface)?;
         let disk = ConfigRevision::read(&self.config)?.settings()?;
-        if self.settings.question_image_target(preset).as_ref() != Some(selected)
-            || disk.question_image_target(preset).as_ref() != Some(selected)
+        if source.configured_target(&self.settings, preset).as_ref() != Some(selected)
+            || source.configured_target(&disk, preset).as_ref() != Some(selected)
         {
             return Err("图片预设或模型连接已改变。没有发送。".into());
         }
@@ -454,17 +460,17 @@ impl App {
         let preset = &claim.candidate.preset;
         let target = &claim.candidate.target;
         let direct = preset.text_dispatch.is_some_and(|policy| policy.mode == core::TextDispatchMode::Direct);
-        let mut disk = self.checked_vision_configuration(preset, target)?;
+        let mut disk = self.checked_vision_configuration(preset, target, VisionSource::Home)?;
         if direct {
             let size = image.metadata();
-            let notice = vision_send_notice(target.provider(), preset, &question, (size.width(), size.height()))?;
+            let notice = vision_send_notice(target.provider(), preset, &question, (size.width(), size.height()), VisionSource::Home)?;
             if !confirm_attachment_send(self.h, VISION_CONFIRM, &notice) { return Ok(()); }
             if !current_host(self) || unsafe { GetFocus() } != self.results.hwnd()
                 || !Self::text_preset_plain_modifiers() || self.home_vision_source(&claim).is_none()
             {
                 return Err(changed());
             }
-            disk = self.checked_vision_configuration(preset, target)?;
+            disk = self.checked_vision_configuration(preset, target, VisionSource::Home)?;
         }
         let id = DocumentId::allocate(&mut self.next_anywhere_document)?;
         let doc = Document::from_home_vision(id, question.clone(), preset.clone(), target.clone(), image)?;
@@ -478,7 +484,7 @@ impl App {
         let window = self.anywhere_question.as_ref().ok_or_else(changed)?;
         window.reveal();
         if !window.foreground() || self.home_vision_source(&claim).is_none()
-            || self.checked_vision_configuration(preset, target).is_err()
+            || self.checked_vision_configuration(preset, target, VisionSource::Home).is_err()
         {
             window.abandon_unopened();
             return Err(changed());
@@ -496,7 +502,7 @@ impl App {
             w.foreground() && unsafe { GetFocus() == w.editor() }
                 && w.raw_question().as_deref().ok() == Some(shown_question.as_str())
                 && w.document().is_some_and(|doc| doc.stamp().document_id() == id));
-        if !same || self.home_vision_source(&claim).is_none() || self.checked_vision_configuration(preset, target).is_err() {
+        if !same || self.home_vision_source(&claim).is_none() || self.checked_vision_configuration(preset, target, VisionSource::Home).is_err() {
             self.retire_detached_question();
             return Err(changed());
         }
@@ -790,6 +796,7 @@ impl App {
         let disk = ConfigRevision::read(&self.config).and_then(|revision| revision.settings())
             .map_err(|_| "无法验证模型配置，未发送。")?;
         if let Some((preset, target)) = doc.vision_preset() {
+            let source = doc.vision_source().ok_or("图片草稿已关闭。")?;
             let changed = "窗口或问题已改变，未发送。";
             let current = || -> bool {
                 !self.quit && !self.user_job_active() && self.anywhere_paste.is_none()
@@ -799,11 +806,11 @@ impl App {
             };
             let prepared = doc.prepare_vision_send(stamp, &raw, &self.settings, &disk, false)?;
             let size = doc.vision_size().ok_or(changed)?;
-            let notice = vision_send_notice(target.provider(), preset, prepared.request.question(), size)?;
+            let notice = vision_send_notice(target.provider(), preset, prepared.request.question(), size, source)?;
             if !current() { return Err(changed.into()); }
             if !confirm_attachment_send(window.hwnd(), VISION_CONFIRM, &notice) { return Ok(()); }
             if !current() { return Err(changed.into()); }
-            self.checked_vision_configuration(preset, target)?;
+            self.checked_vision_configuration(preset, target, source)?;
             if !current() { return Err(changed.into()); }
             return self.start_detached_vision_request(prepared);
         }
@@ -1467,7 +1474,7 @@ impl App {
             let preset = |keyword: &str, prompt: &str, mode, home, super_panel| core::Preset {
                 name: keyword.into(), keyword: keyword.into(), system_prompt: prompt.into(), history_id: None,
                 provider: Some(provider.id.clone()), web_url: None, quick_reply: true,
-                text_dispatch: Some(core::TextDispatch { mode, home, super_panel, question_image: false, super_panel_file_body: false }),
+                text_dispatch: Some(core::TextDispatch { mode, home, super_panel, question_image: false, super_panel_file_body: false, super_panel_png: false }),
             };
             self.config = profile.0.join("config.json");
             self.settings.providers = vec![provider.clone()];
@@ -1650,22 +1657,22 @@ mod image_consent_tests {
         provider.url = "http://[::1]:4567/private/synthetic?secret=not-disclosed".into();
         provider.id = "自建连接".into();
         provider.model = "vision/model-精确".into();
-        let notice = vision_send_notice(&provider, &preset, "完整问题", (12, 14)).unwrap();
+        let notice = vision_send_notice(&provider, &preset, "完整问题", (12, 14), VisionSource::SuperPanelPng).unwrap();
         assert!(notice.contains("模型：vision/model-精确\n连接：自建连接\n目标主机：http://[::1]:4567\n"));
-        assert!(notice.contains("1 张 PNG（12×14）"));
+        assert!(notice.contains("1 张 PNG（12×14）") && notice.contains("不会另附文件名或路径。"));
         assert!(!notice.contains("synthetic") && !notice.contains("secret") && !notice.contains("not-disclosed"));
 
         for invalid in ["safe\n不同的目标", "model\u{202e}", "model\u{e0001}", "model ", "model&hidden"] {
             provider.model = invalid.into();
-            assert!(vision_send_notice(&provider, &preset, "正文", (1, 1)).is_err());
+            assert!(vision_send_notice(&provider, &preset, "正文", (1, 1), VisionSource::Home).is_err());
         }
         provider.model = "m".repeat(97);
-        assert!(vision_send_notice(&provider, &preset, "正文", (1, 1)).is_err());
+        assert!(vision_send_notice(&provider, &preset, "正文", (1, 1), VisionSource::Home).is_err());
         provider.model = "model".into();
         provider.id = "a".repeat(49);
-        assert!(vision_send_notice(&provider, &preset, "正文", (1, 1)).is_err());
+        assert!(vision_send_notice(&provider, &preset, "正文", (1, 1), VisionSource::Home).is_err());
         provider.id = "local".into();
         provider.url = format!("https://{}.{}.example/ignored", "a".repeat(50), "b".repeat(50));
-        assert!(vision_send_notice(&provider, &preset, "正文", (1, 1)).is_err());
+        assert!(vision_send_notice(&provider, &preset, "正文", (1, 1), VisionSource::Home).is_err());
     }
 }

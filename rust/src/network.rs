@@ -559,7 +559,7 @@ mod tests {
         config.presets[0].system_prompt = system.into();
         config.presets[0].text_dispatch = Some(TextDispatch {
             mode: TextDispatchMode::Compose, home: false, super_panel: false, question_image: true,
-            super_panel_file_body: false,
+            super_panel_file_body: false, super_panel_png: false,
         });
         let preset = config.presets[0].clone();
         let target = config.question_image_target(&preset).unwrap();

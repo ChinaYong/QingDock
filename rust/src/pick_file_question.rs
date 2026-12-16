@@ -1,11 +1,11 @@
-//! Deliberate one-file Compose action in the passive Explorer Super Panel.
-//! The other file/image, legacy text, and active-panel routes never read a file.
+//! Deliberate one-file Compose actions in the passive Explorer Super Panel.
+//! UTF-8 body and PNG vision presets are independent; other input paths never read a file.
 
 use super::*;
 use crate::{
-    anywhere_file_text::{self, FileContentRule, Format, Profile, Utf8Text},
-    anywhere_question::{Document, DocumentId},
-    explorer_selection::{self, ExplorerReadSource, FILE_TEXT_READ_WINDOW},
+    anywhere_file_text::{self, FileContentRule, Format, Profile},
+    anywhere_question::{Document, DocumentId, VisionSource},
+    explorer_selection::{self, ExplorerReadSource, FileAttachment, FileReadKind},
 };
 use std::time::Instant;
 
@@ -13,9 +13,25 @@ pub(super) const TIMER: usize = 32;
 const STALE: &str = "原文件选区、动作或窗口已改变，未打开草稿。";
 
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct Candidate {
-    profile: Profile,
-    format: Format,
+pub(super) enum Candidate {
+    Text { profile: Profile, format: Format },
+    Png { preset: core::Preset, target: core::VisionTarget },
+}
+
+impl Candidate {
+    fn read_kind(&self) -> FileReadKind {
+        match self { Self::Text { .. } => FileReadKind::Utf8Text, Self::Png { .. } => FileReadKind::Png }
+    }
+
+    fn checked(&self, app: &App) -> Res<()> {
+        match self {
+            Self::Text { profile, .. } => app.checked_file_body_profile(profile).map(|_| ()),
+            Self::Png { preset, target } => {
+                anywhere_integration::attachment_destination(target.provider())?;
+                app.checked_vision_configuration(preset, target, VisionSource::SuperPanelPng).map(|_| ())
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -53,14 +69,23 @@ impl App {
         // No model config on disk, stat, open, thumbnail, or clipboard here.
         if !self.registry.plugin_visible(plugins::ANYWHERE, Surface::Selection)
             || self.passive_explorer_file_source().is_none() { return Vec::new(); }
-        let Some(file) = anywhere_file_text::candidate(input, &self.selection_item_kinds) else { return Vec::new(); };
+        let file = anywhere_file_text::candidate(input, &self.selection_item_kinds);
+        let png = explorer_selection::png_file_candidate(input, &self.selection_item_kinds).is_some();
+        if file.is_none() && !png { return Vec::new(); }
         let mut rows: Vec<_> = self.settings.presets.iter().filter_map(|preset| {
-            let provider = self.settings.super_panel_file_body_provider(preset)?;
-            let profile = Profile::checked(FileContentRule::SingleUtf8Text, preset, &provider).filter(Profile::is_compose)?;
-            anywhere_integration::attachment_destination(profile.provider()).ok()?;
-            let title = format!("文件正文草稿 · {} [{}]", consent_identity(&preset.name, 80),
+            let (scope, candidate) = if let Some(file) = &file {
+                let provider = self.settings.super_panel_file_body_provider(preset)?;
+                let profile = Profile::checked(FileContentRule::SingleUtf8Text, preset, &provider).filter(Profile::is_compose)?;
+                anywhere_integration::attachment_destination(profile.provider()).ok()?;
+                ("文件正文草稿", Candidate::Text { profile, format: file.format() })
+            } else {
+                let target = self.settings.super_panel_png_target(preset)?;
+                anywhere_integration::attachment_destination(target.provider()).ok()?;
+                ("PNG 图片草稿", Candidate::Png { preset: preset.clone(), target })
+            };
+            let title = format!("{scope} · {} [{}]", consent_identity(&preset.name, 80),
                 consent_identity(&preset.keyword, 36));
-            Some((title, Candidate { profile, format: file.format() }))
+            Some((title, candidate))
         }).collect();
         let mut counts = std::collections::BTreeMap::new();
         for (label, _) in &rows { *counts.entry(label.to_lowercase()).or_insert(0usize) += 1; }
@@ -93,7 +118,7 @@ impl App {
             && matches!(self.items.get(claim.row.index), Some((_, Action::FileBody(active))) if active.as_ref() == &claim.candidate)
             && (!stay_in_explorer || (self.panel_fallback_source == claim.origin.window
                 && self.passive_explorer_file_source() == Some((claim.origin, claim.focus))))
-            && !claim.cancel.load(Ordering::Acquire) && claim.authorized_at.elapsed() < FILE_TEXT_READ_WINDOW
+            && !claim.cancel.load(Ordering::Acquire) && claim.authorized_at.elapsed() < claim.candidate.read_kind().window()
     }
 
     /// Only the existing native same-row down/release path calls this method.
@@ -111,7 +136,7 @@ impl App {
         let claim = Claim { row, stamp: self.action_stamp(), candidate: candidate.as_ref().clone(),
             original: self.selection_object.clone(), origin, focus, authorized_at: Instant::now(), cancel: Arc::new(AtomicBool::new(false)) };
         if !self.file_body_claim_is_current(&claim, true) { return Err(STALE.into()); }
-        self.checked_file_body_profile(&claim.candidate.profile)?;
+        claim.candidate.checked(self)?;
         if !self.file_body_claim_is_current(&claim, true) { return Err(STALE.into()); }
 
         let id = self.pick_file_body.serial.checked_add(1).ok_or("文件读取编号已用尽。")?;
@@ -120,14 +145,15 @@ impl App {
         let original = claim.original.clone();
         let root = ExplorerReadSource { root: origin.window, focus, process: origin.process, thread: origin.thread };
         let authorized_at = claim.authorized_at;
+        let read_kind = claim.candidate.read_kind();
         let current = INPUT_EPOCH.with(InputEpoch::guard);
         let bridge = self.bridge.clone();
         if unsafe { SetTimer(self.h, TIMER, 80, None) } == 0 {
             return Err("无法开始读取文件。".into());
         }
         if thread::Builder::new().name("qingdock-one-file-body".into()).spawn(move || {
-            let result = explorer_selection::read_explicit_file_text(root, &original, &[ShellItemKind::File],
-                authorized_at, &abort, current);
+            let result = explorer_selection::read_explicit_file_attachment(root, &original, &[ShellItemKind::File],
+                read_kind, authorized_at, &abort, current);
             bridge.send(Worker::AnywhereFileBody(id, result));
         }).is_err() {
             unsafe { KillTimer(self.h, TIMER); }
@@ -150,7 +176,7 @@ impl App {
     pub(super) fn pick_file_body_tick(&mut self) {
         if let Some(claim) = &self.pick_file_body.pending {
             if !self.file_body_claim_is_current(claim, true) {
-                let expired = claim.authorized_at.elapsed() >= FILE_TEXT_READ_WINDOW
+                let expired = claim.authorized_at.elapsed() >= claim.candidate.read_kind().window()
                     && self.pick_session == claim.row.session && self.action_stamp() == claim.stamp
                     && self.passive_explorer_file_source() == Some((claim.origin, claim.focus));
                 self.revoke_pick_file_body();
@@ -159,7 +185,7 @@ impl App {
         }
     }
 
-    pub(super) fn finish_pick_file_body(&mut self, id: u64, result: Res<Utf8Text>) -> Res<()> {
+    pub(super) fn finish_pick_file_body(&mut self, id: u64, result: Res<FileAttachment>) -> Res<()> {
         if self.pick_file_body.worker != Some(id) { return Ok(()); }
         self.pick_file_body.worker = None;
         let Some(claim) = self.pick_file_body.pending.take() else { return Ok(()); };
@@ -167,7 +193,7 @@ impl App {
         if !self.file_body_claim_is_current(&claim, true) { return Ok(()); }
 
         let body = result?;
-        self.checked_file_body_profile(&claim.candidate.profile)?;
+        claim.candidate.checked(self)?;
         if !self.file_body_claim_is_current(&claim, true)
             || self.anywhere_question.as_ref().is_some_and(|w| w.document().is_some())
         { return Err(STALE.into()); }
@@ -179,8 +205,13 @@ impl App {
             .and_then(|path| path.file_name()).and_then(|name| name.to_str())
             .and_then(|name| anywhere_integration::exact_attachment_identity(name, 56).ok())
             .map(str::to_owned);
-        let document = Document::from_panel_file(draft, claim.candidate.profile.clone(),
-            claim.candidate.format, local_basename, body)?;
+        let document = match (&claim.candidate, body) {
+            (Candidate::Text { profile, format }, FileAttachment::Text(body)) =>
+                Document::from_panel_file(draft, profile.clone(), *format, local_basename, body)?,
+            (Candidate::Png { preset, target }, FileAttachment::Png(png)) =>
+                Document::from_panel_png(draft, preset.clone(), target.clone(), local_basename, Arc::new(png))?,
+            _ => return Err(STALE.into()),
+        };
         self.ensure_anywhere_frame()?;
         if !self.file_body_claim_is_current(&claim, true) { return Err(STALE.into()); }
         let window = self.anywhere_question.as_ref().ok_or(STALE)?;
@@ -188,7 +219,7 @@ impl App {
         // This is the first deliberate foreground handoff, after the worker
         // has exited and the verified handle/body have been frozen.
         if !window.foreground() || !self.file_body_claim_is_current(&claim, false)
-            || self.checked_file_body_profile(&claim.candidate.profile).is_err()
+            || claim.candidate.checked(self).is_err()
         {
             window.abandon_unopened();
             return Err(STALE.into());
