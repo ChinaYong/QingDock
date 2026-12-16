@@ -1314,9 +1314,20 @@ struct QuickSettingsWindow {
 }
 
 impl QuickSettingsWindow {
+    fn remember_focus(&self) {
+        let parked = self.frame.take_parked_focus();
+        if let Some(editor) = &self.editor {
+            editor.remember_detached_focus(parked);
+            // Prefer the actual live child if the frame is still active.
+            if self.frame.is_foreground() {
+                editor.remember_detached_focus(unsafe { GetFocus() });
+            }
+        }
+    }
+
     fn park(&mut self, settings: &Settings) {
+        self.remember_focus();
         if let Some(editor) = &mut self.editor {
-            editor.remember_current_focus();
             editor.park(settings);
         }
         self.frame.hide();
@@ -5082,6 +5093,7 @@ impl App {
         }
         self.ensure_config_revision()?;
         let window = self.quick_settings.as_mut().ok_or_else(changed)?;
+        let _ = window.frame.take_parked_focus();
         window.editor = Some(editor); // Only a proved pristine editor can be replaced.
         window.baseline = self.settings.shortcuts.clone();
         self.reveal_quick_settings();
@@ -5932,6 +5944,7 @@ impl App {
             .is_some_and(|editor| editor.shortcut_draft_unchanged(&window.baseline));
         if window.editor.is_none() || replace_pristine {
             let config_dir = self.config.parent().unwrap_or(&self.exe);
+            let _ = window.frame.take_parked_focus();
             window.editor = Some(settings_ui::Panel::open_area_hidden(
                 h, &self.settings, config_dir, &self.exe, SettingsArea::Shortcuts)?);
             window.baseline = self.settings.shortcuts.clone();
@@ -5947,10 +5960,11 @@ impl App {
         if !window.frame.is_visible() {
             if let Some(editor) = &window.editor { editor.discard_detached_events(); }
         }
+        window.remember_focus();
         window.frame.reveal();
         window.layout();
         if !window.frame.is_foreground() { return; }
-        if let Some(editor) = &window.editor { editor.focus(); }
+        if let Some(editor) = &window.editor { editor.restore_detached_focus(); }
         if matches!(self.view, View::Home | View::Pick) {
             // WM_ACTIVATEAPP does not report the hand-off within this process.
             self.dismiss();
@@ -5993,6 +6007,7 @@ impl App {
             settings_ui::Outcome::Cancel => {
                 window.park(&self.settings);
                 window.editor = None;
+                let _ = window.frame.take_parked_focus();
             }
             settings_ui::Outcome::Save(edit) => {
                 let result = self.publish_builtin_settings(SettingsArea::Shortcuts, edit, true);
@@ -10773,7 +10788,12 @@ impl App {
                 dispatch(app, WM_NULL, 0, app.h);
             };
             let save = |app: &mut App, row, keyword: &str| -> Option<()> {
-                app.open_builtin_settings_fixture(SettingsArea::Shortcuts)?;
+                let opened = app.open_builtin_settings_fixture(SettingsArea::Shortcuts).is_some();
+                let frame_foreground = app.quick_settings.as_ref().is_some_and(|window| window.frame.is_foreground());
+                if !opened || !frame_foreground {
+                    Self::record_smoke(format_args!("shortcut history: settings opened={opened} frame_foreground={frame_foreground}"));
+                    return None;
+                }
                 if !app.fixture_builtin_panel(SettingsArea::Shortcuts)?.select_shortcut_history_row_fixture(row) {
                     Self::record_smoke(format_args!("shortcut history: settings category was not applied"));
                     return None;
@@ -10876,6 +10896,9 @@ impl App {
             stage = "Home result opens the exact saved shortcut";
             let parked = self.quick_settings.take();
             let direct = (|| -> Option<bool> {
+                // Keep an editor-less frame alive while the actual Home menu
+                // creates its own frame using the same registered class.
+                let first_frame = plugin_frame::Frame::create(plugin_frame::Kind::Shortcuts, self.h, self.icon).ok()?;
                 edit(self, "unique argument");
                 let saved = self.settings.shortcuts.get(4)?.clone();
                 let row = self.items.iter().position(|(_, item)| matches!(item, Action::Registered(hit)
@@ -10899,13 +10922,24 @@ impl App {
                     RemoveWindowSubclass(self.h, Some(menu_smoke_owner_proc), MENU_SMOKE_SUBCLASS) != 0
                         && count_thread_popup_menus().0 == 0
                 };
-                let opened = observer_removed && menu.menu_seen && menu.acted && !menu.watchdog
+                let menu_selected = observer_removed && menu.menu_seen && menu.acted && !menu.watchdog
                     && menu.trace.layout_enter == Some(menu_id)
-                    && menu.trace.track_returned.is_some_and(|(_, command)| command == i32::from(menu_id))
-                    && self.view == View::Home && self.fixture_builtin_open(SettingsArea::Shortcuts)
-                    && unsafe { IsWindowVisible(self.h) } == 0
-                    && self.fixture_builtin_panel(SettingsArea::Shortcuts)
-                        .is_some_and(|panel| panel.shortcut_selected(4, &saved));
+                    && menu.trace.track_returned.is_some_and(|(_, command)| command == i32::from(menu_id));
+                let frame_opened = self.view == View::Home && self.fixture_builtin_open(SettingsArea::Shortcuts);
+                let frame_foreground = self.quick_settings.as_ref().is_some_and(|window| window.frame.is_foreground());
+                // The first frame is still alive. Verify the real second window
+                // can use the already registered native class.
+                let second_frame = self.quick_settings.as_ref().is_some_and(|current|
+                    current.frame.hwnd() != first_frame.hwnd()
+                        && unsafe { IsWindow(first_frame.hwnd()) != 0 && IsWindow(current.frame.hwnd()) != 0
+                            && IsWindowVisible(first_frame.hwnd()) == 0 });
+                let host_hidden = unsafe { IsWindowVisible(self.h) } == 0;
+                let exact_editor = self.fixture_builtin_panel(SettingsArea::Shortcuts)
+                    .is_some_and(|panel| panel.shortcut_selected(4, &saved));
+                Self::record_smoke(format_args!(
+                    "home shortcut editor: menu_selected={menu_selected} frame_opened={frame_opened} frame_foreground={frame_foreground} second_frame={second_frame} host_hidden={host_hidden} exact_editor={exact_editor}"
+                ));
+                let opened = menu_selected && frame_opened && frame_foreground && second_frame && host_hidden && exact_editor;
                 if !opened { return Some(false); }
                 self.fixture_builtin_panel(SettingsArea::Shortcuts)?.stage_sys_shortcut_fixture("draft-only.exe");
                 dispatch(self, WM_KEYDOWN, VK_ESCAPE as usize, unsafe { GetFocus() });
@@ -15468,8 +15502,11 @@ exit $Code
                 wake(self);
                 let separate_minimize = unsafe { IsIconic(frame) != 0 && IsWindowVisible(self.h) != 0 && IsIconic(self.h) == 0 };
                 self.reveal_quick_settings();
-                let restored = self.quick_settings.as_ref().is_some_and(|w| w.frame.is_foreground())
-                    && get(field) == value && edit_selection(field) == (1, 3);
+                let restored_foreground = self.quick_settings.as_ref().is_some_and(|w| w.frame.is_foreground());
+                let restored_focus = unsafe { GetFocus() == field };
+                let restored_text = get(field) == value && edit_selection(field) == (1, 3);
+                let restored = restored_foreground && restored_focus && restored_text;
+                Self::record_smoke(format_args!("quick window restore: foreground={restored_foreground} field_focus={restored_focus} text_and_range={restored_text}"));
                 let capture_epoch = INPUT_EPOCH.with(InputEpoch::current);
                 self.capture_from(frame as usize, None, false);
                 let self_capture_refused = plugin_frame::owns_capture_source(frame)
@@ -15534,8 +15571,11 @@ exit $Code
             let text_kept = same_editor && get(field) == value;
             let field_focus = same_editor && unsafe { GetFocus() == field };
             let range_kept = same_editor && edit_selection(field) == (1, 3);
+            let foreground = if area == SettingsArea::Shortcuts {
+                self.quick_settings.as_ref().is_some_and(|window| window.frame.is_foreground())
+            } else { unsafe { GetForegroundWindow() == self.h } };
             Self::record_smoke(format_args!(
-                "builtin settings: area={area:?} phase=resume same_editor={same_editor} text_kept={text_kept} field_focus={field_focus} range_kept={range_kept}"
+                "builtin settings: area={area:?} phase=resume same_editor={same_editor} text_kept={text_kept} field_focus={field_focus} range_kept={range_kept} foreground={foreground}"
             ));
             drafts_kept &= text_kept && field_focus && range_kept;
             if area == SettingsArea::Shortcuts {

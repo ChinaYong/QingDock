@@ -2973,9 +2973,19 @@ impl Panel {
         if current != row as isize { msg(self.editor.list, LB_SETCURSEL, row, 0); }
     }
 
-    pub(crate) fn remember_current_focus(&self) {
-        let focus = unsafe { GetFocus() };
-        if focus != self.hwnd() && self.owns(focus) { self.last_focus.set(focus); }
+    pub(crate) fn remember_detached_focus(&self, focus: HWND) {
+        if self.editor.detached.is_some() && focus != self.hwnd() && self.owns(focus) {
+            self.last_focus.set(focus);
+        }
+    }
+
+    pub(crate) fn restore_detached_focus(&self) {
+        if self.editor.detached.is_some_and(crate::plugin_frame::Identity::accepts_ui) {
+            let field = self.remembered_focus();
+            if unsafe { IsWindowVisible(field) != 0 && IsWindowEnabled(field) != 0 && GetFocus() != field } {
+                unsafe { SetFocus(field); }
+            }
+        }
     }
 
     pub(crate) fn pristine_when_parked(&self) -> bool {
@@ -3012,6 +3022,15 @@ impl Panel {
         self.owns(message.hwnd)
     }
 
+    fn remembered_focus(&self) -> HWND {
+        let previous = self.last_focus.get();
+        if self.owns(previous) && unsafe { IsWindowVisible(previous) != 0 && IsWindowEnabled(previous) != 0 } {
+            previous
+        } else {
+            self.editor.category()
+        }
+    }
+
     pub fn focus(&self) {
         unsafe {
             let active = GetFocus();
@@ -3019,16 +3038,7 @@ impl Panel {
                 self.last_focus.set(active);
                 return;
             }
-            let previous = self.last_focus.get();
-            let field = if self.owns(previous)
-                && IsWindowVisible(previous) != 0
-                && IsWindowEnabled(previous) != 0
-            {
-                previous
-            } else {
-                self.editor.category()
-            };
-            SetFocus(field);
+            SetFocus(self.remembered_focus());
         }
     }
 

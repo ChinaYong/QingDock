@@ -2,10 +2,10 @@
 use crate::{core::Res, native::wide};
 use std::{cell::{Cell, RefCell}, ptr::{null, null_mut}};
 use windows_sys::Win32::{
-    Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM},
+    Foundation::{GetLastError, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM},
     Graphics::Gdi::{GetSysColorBrush, COLOR_WINDOW},
     System::LibraryLoader::GetModuleHandleW,
-    UI::{Input::KeyboardAndMouse::IsWindowEnabled, WindowsAndMessaging::*},
+    UI::{Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled}, WindowsAndMessaging::*},
 };
 
 const CLASS: &str = "QingDockPluginFrame";
@@ -41,6 +41,7 @@ struct Slot {
     layout: bool,
     closed: bool,
     destroyed: bool,
+    parked_focus: HWND,
 }
 
 thread_local! {
@@ -78,6 +79,21 @@ impl Identity {
 }
 
 unsafe extern "system" fn wnd(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    // Observe the focus before default top-level handling can move it on
+    // deactivation/minimize. This callback does not focus or activate a window.
+    if (message == WM_ACTIVATE && w as u16 == WA_INACTIVE as u16)
+        || (message == WM_SYSCOMMAND && (w as u32 & 0xfff0) == SC_MINIMIZE)
+        || (message == WM_SIZE && w as u32 == SIZE_MINIMIZED)
+    {
+        let focused = GetFocus();
+        if !focused.is_null() && IsChild(hwnd, focused) != 0 {
+            SLOTS.with(|slots| {
+                if let Some(slot) = slots.borrow_mut().iter_mut().find(|slot| slot.hwnd == hwnd && !slot.destroyed) {
+                    slot.parked_focus = focused;
+                }
+            });
+        }
+    }
     if matches!(message, WM_SIZE | WM_DPICHANGED | WM_CLOSE | WM_NCDESTROY) {
         let wake = SLOTS.with(|slots| {
             let mut slots = slots.borrow_mut();
@@ -120,7 +136,7 @@ impl Frame {
                 lpszClassName: class.as_ptr(),
                 ..std::mem::zeroed()
             });
-            if atom == 0 && GetLastError() != ERROR_ALREADY_EXISTS {
+            if atom == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
                 return Err("无法注册插件窗口。".into());
             }
             CreateWindowExW(
@@ -138,6 +154,7 @@ impl Frame {
         });
         SLOTS.with(|slots| slots.borrow_mut().push(Slot {
             hwnd, kind, generation, wake, layout: false, closed: false, destroyed: false,
+            parked_focus: null_mut(),
         }));
         Ok(Self { hwnd, kind, generation })
     }
@@ -150,6 +167,11 @@ impl Frame {
     fn with_slot<T>(&self, read: impl FnOnce(&Slot) -> T) -> Option<T> {
         SLOTS.with(|slots| slots.borrow().iter().find(|slot|
             slot.hwnd == self.hwnd && slot.generation == self.generation && slot.kind == self.kind).map(read))
+    }
+    pub(crate) fn take_parked_focus(&self) -> HWND {
+        SLOTS.with(|slots| slots.borrow_mut().iter_mut().find(|slot|
+            slot.hwnd == self.hwnd && slot.generation == self.generation && slot.kind == self.kind && !slot.destroyed)
+            .map_or(null_mut(), |slot| std::mem::replace(&mut slot.parked_focus, null_mut())))
     }
     pub(crate) fn has_close_pending(&self) -> bool {
         self.with_slot(|slot| slot.closed || slot.destroyed).unwrap_or(true)
