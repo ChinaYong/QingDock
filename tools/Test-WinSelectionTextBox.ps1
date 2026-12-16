@@ -6,10 +6,53 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
     throw 'The WPF selection fixture requires the hosted Windows smoke job in STA mode.'
 }
 
-Add-Type -AssemblyName PresentationFramework
-Add-Type -TypeDefinition @'
+Add-Type -AssemblyName PresentationFramework, UIAutomationClient, UIAutomationTypes
+$uiaReferences = @(
+    [System.Windows.Automation.AutomationElement].Assembly.Location
+    [System.Windows.Automation.ControlType].Assembly.Location
+)
+Add-Type -ReferencedAssemblies $uiaReferences -TypeDefinition @'
+using System;
 using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows.Automation;
 public static class QingDockSelectionFixture {
+    private static int warmState;
+    public static int WarmState { get { return Volatile.Read(ref warmState); } }
+
+    public static void StartOwnedUiaWarmup(IntPtr hwnd, int pid, string editId) {
+        // UIA can call back into WPF on its dispatcher. Use a separate MTA
+        // and never query global focus or scan outside the owned window.
+        var worker = new Thread(() => {
+            int stage = -1;
+            try {
+                uint windowPid;
+                if (GetWindowThreadProcessId(hwnd, out windowPid) == 0 || windowPid != (uint)pid) return;
+                var root = AutomationElement.FromHandle(hwnd);
+                if (root == null || root.Current.ProcessId != pid
+                    || root.Current.NativeWindowHandle != unchecked((int)hwnd.ToInt64())) return;
+                var edit = root.FindFirst(TreeScope.Descendants,
+                    new PropertyCondition(AutomationElement.AutomationIdProperty, editId));
+                object pattern;
+                if (edit == null || edit.Current.ProcessId != pid || edit.Current.ControlType != ControlType.Edit
+                    || !edit.TryGetCurrentPattern(TextPattern.Pattern, out pattern)) {
+                    stage = -2;
+                    return;
+                }
+                // Only the owned element's focus state, no text or ranges.
+                stage = edit.Current.HasKeyboardFocus ? 2 : 1;
+            } catch (Exception) {
+                stage = -3;
+            } finally {
+                Volatile.Write(ref warmState, stage);
+            }
+        });
+        worker.IsBackground = true;
+        worker.SetApartmentState(ApartmentState.MTA);
+        worker.Start();
+    }
+
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(uint pid);
     [DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern System.IntPtr GetFocus();
@@ -34,6 +77,8 @@ $edit = [System.Windows.Controls.TextBox]::new()
 $edit.AcceptsReturn = $true
 $edit.IsReadOnly = $true
 $edit.Text = $buffer
+$warmEditId = 'QingDockCI.OwnedWpfEdit'
+[System.Windows.Automation.AutomationProperties]::SetAutomationId($edit, $warmEditId)
 $window.Content = $edit
 
 $handle = [System.Windows.Interop.WindowInteropHelper]::new($window).EnsureHandle()
@@ -65,6 +110,41 @@ function Set-FixtureSelection([int] $Command) {
         return 4
     }
     return 1
+}
+
+function Initialize-OwnedWpfProvider {
+    # Give the actual WPF provider a head start; the app smoke must still
+    # perform the same real selection within its unchanged production limit.
+    $window.Show()
+    try {
+        [void]$window.Activate()
+        $window.UpdateLayout()
+        [void]$edit.Focus()
+        $frame = [System.Windows.Threading.DispatcherFrame]::new()
+        $warmClock = [Diagnostics.Stopwatch]::StartNew()
+        $poll = [System.Windows.Threading.DispatcherTimer]::new()
+        $poll.Interval = [TimeSpan]::FromMilliseconds(25)
+        $poll.Add_Tick({
+            if ([QingDockSelectionFixture]::WarmState -ne 0 -or $warmClock.ElapsedMilliseconds -ge 4000) {
+                $frame.Continue = $false
+            }
+        }.GetNewClosure())
+        [QingDockSelectionFixture]::StartOwnedUiaWarmup($handle, $PID, $warmEditId)
+        $poll.Start()
+        try {
+            [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+        } finally {
+            $poll.Stop()
+        }
+        $stage = [QingDockSelectionFixture]::WarmState
+        $elapsed = $warmClock.ElapsedMilliseconds
+        [Console]::WriteLine("WPF provider preflight: stage=$stage elapsed_ms=$elapsed budget_ms=4000")
+        if ($stage -lt 1 -or $elapsed -ge 4000) {
+            throw 'The owned WPF UI Automation provider did not become ready.'
+        }
+    } finally {
+        $window.Hide()
+    }
 }
 
 $script:fixtureReady = $false
@@ -108,6 +188,7 @@ $timer.Add_Tick({
     }
 })
 try {
+    Initialize-OwnedWpfProvider
     $env:QINGDOCK_CI_UIA_WINDOW = [string]::Format(
         [Globalization.CultureInfo]::InvariantCulture, '{0}:{1}', $PID, $handle.ToInt64())
     $process = Start-Process -FilePath $Executable -ArgumentList '--smoke-test' -PassThru

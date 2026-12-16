@@ -81,11 +81,10 @@ const MATCH_SAMPLE_LIMIT: usize = 512;
 const MATCH_EXTRA_HEIGHT: i32 = 168;
 const DISPATCH_EXTRA_HEIGHT: i32 = 136;
 const FILE_BODY_EXTRA_HEIGHT: i32 = 28;
-// Turn on only when the production Super Panel native read + send are shipped.
-const SUPER_PANEL_FILE_BODY_ROUTE_READY: bool = false;
+// This test draft exposes the controls, not the per-preset permissions.
+const SUPER_PANEL_FILE_BODY_ROUTE_READY: bool = true;
 const PANEL_PNG_EXTRA_HEIGHT: i32 = 28;
-// Do not offer this control until the exact selected-PNG source/send route is verified.
-const SUPER_PANEL_PNG_ROUTE_READY: bool = false;
+const SUPER_PANEL_PNG_ROUTE_READY: bool = true;
 const VISION_EXTRA_HEIGHT: i32 = 32;
 const CHECK_SUBCLASS: usize = 1;
 const RAIL_AT: i32 = 640;
@@ -1831,7 +1830,12 @@ impl Editor {
         };
         if apply {
             let index = msg(self.provider_picker, CB_GETCURSEL, 0, 0) as usize;
-            if index < self.provider_choices.len() { self.provider_index = index; }
+            if index < self.provider_choices.len() && index != self.provider_index {
+                self.provider_index = index;
+                // A new destination must not inherit the explicit Explorer opt-ins.
+                if self.offer_file_body { self.flag(DISPATCH_FILE_BODY_FIELD, false); }
+                if self.offer_panel_png { self.flag(DISPATCH_PANEL_PNG_FIELD, false); }
+            }
         }
     }
 
@@ -1944,12 +1948,12 @@ impl Editor {
             }
         } else if self.offer_file_body && self.dispatch_index == 2 {
             "文件正文暂只支持「打开草稿」，不直接发送。"
-        } else if self.offer_panel_png && !available {
-            "超级面板 PNG 需要先在当前模型连接中启用图片输入。"
         } else if panel_png_available && self.checked(DISPATCH_PANEL_PNG_FIELD) {
-            "超级面板一次只处理一个文件。选中 PNG 时先打开本地草稿，确认发送才联网。"
+            "一次只处理一个本地文件。打开草稿不联网，确认发送才会上传。"
         } else if file_available && self.checked(DISPATCH_FILE_BODY_FIELD) {
             "只处理一个本地 UTF-8 .txt / .md（48 KiB 内）。先开草稿，再确认发送。"
+        } else if self.offer_panel_png && !available {
+            "超级面板 PNG 需要先在当前模型连接中启用图片输入。"
         } else if !available {
             "图片需先在当前模型连接里勾选支持。无需图片也能设置其他输入。"
         } else if !self.checked(DISPATCH_HOME_FIELD) && !self.checked(DISPATCH_PICK_FIELD) && !self.checked(DISPATCH_IMAGE_FIELD) {
@@ -4659,13 +4663,10 @@ fn exercise_file_body_policy(parent: HWND, dpi: i32, report: &impl Fn(std::fmt::
         return false;
     };
     let file = panel.editor.checks[DISPATCH_FILE_BODY_FIELD];
-    panel.editor.offer_file_body = false;
     panel.set_bounds(0, 0, 560 * dpi / 96, 540 * dpi / 96);
-    let dormant = unsafe { IsWindowVisible(file) == 0 };
-    // Owned fixture only: real users do not see the control until the complete
-    // native file selection/send route is ready. No file or network is used here.
-    panel.editor.offer_file_body = true;
-    panel.editor.layout();
+    let default_off = unsafe { IsWindowVisible(file) != 0 && IsWindowEnabled(file) == 0 }
+        && !panel.editor.checked(DISPATCH_FILE_BODY_FIELD);
+    let clean = panel.anywhere_draft_unchanged(&initial.providers, &initial.presets, &initial.vision_connections);
     let choice = panel.editor.dispatch_picker;
     let choose = |panel: &mut Panel, row, mode| {
         msg(choice, CB_SETCURSEL, row, 0);
@@ -4691,8 +4692,8 @@ fn exercise_file_body_policy(parent: HWND, dpi: i32, report: &impl Fn(std::fmt::
             super_panel_png: false,
         }) && draft.settings.super_panel_file_body_provider(&draft.settings.presets[0]).is_some()
         && draft.settings.presets[1..] == initial.presets[1..] && draft.settings.providers == initial.providers);
-    report(format_args!("preset file settings: dormant={dormant} compose={offered} checked={checked} direct_disabled={direct_disabled} requires_recheck={recheck} staged={staged}"));
-    dormant && offered && checked && direct_disabled && recheck && staged
+    report(format_args!("preset file settings: default_off={default_off} clean={clean} compose={offered} checked={checked} direct_disabled={direct_disabled} requires_recheck={recheck} staged={staged}"));
+    default_off && clean && offered && checked && direct_disabled && recheck && staged
 }
 
 fn exercise_panel_png_policy(parent: HWND, dpi: i32, report: &impl Fn(std::fmt::Arguments<'_>)) -> bool {
@@ -4701,12 +4702,9 @@ fn exercise_panel_png_policy(parent: HWND, dpi: i32, report: &impl Fn(std::fmt::
         return false;
     };
     let png = panel.editor.checks[DISPATCH_PANEL_PNG_FIELD];
-    panel.editor.offer_panel_png = false;
     panel.set_bounds(0, 0, 560 * dpi / 96, 570 * dpi / 96);
-    let dormant = unsafe { IsWindowVisible(png) == 0 };
-    panel.editor.offer_panel_png = true;
-    panel.editor.offer_file_body = true;
-    panel.editor.layout();
+    let default_off = unsafe { IsWindowVisible(png) != 0 && IsWindowEnabled(png) == 0 }
+        && !panel.editor.checked(DISPATCH_PANEL_PNG_FIELD);
     let choice = panel.editor.dispatch_picker;
     let choose = |panel: &mut Panel, row, mode| {
         msg(choice, CB_SETCURSEL, row, 0);
@@ -4736,8 +4734,8 @@ fn exercise_panel_png_policy(parent: HWND, dpi: i32, report: &impl Fn(std::fmt::
             super_panel_file_body: false, super_panel_png: true,
         }) && draft.settings.super_panel_png_target(&draft.settings.presets[0]).is_some()
         && draft.settings.presets[1..] == initial.presets[1..] && draft.settings.providers == initial.providers);
-    report(format_args!("preset panel PNG settings: dormant={dormant} missing_vision={no_vision} vision={vision} checked={checked} direct_disabled={direct_disabled} compose={compose} staged={staged}"));
-    dormant && no_vision && vision && checked && direct_disabled && compose && staged
+    report(format_args!("preset panel PNG settings: default_off={default_off} missing_vision={no_vision} vision={vision} checked={checked} direct_disabled={direct_disabled} compose={compose} staged={staged}"));
+    default_off && no_vision && vision && checked && direct_disabled && compose && staged
 }
 
 pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Arguments<'_>)) -> bool {
