@@ -99,6 +99,8 @@ const MAIN_WINDOW_CLASS: &str = "QingDockRustMain";
 const OUTPUT_TIMER: usize = 27;
 const QUESTION_MODEL_BUTTON: &str = "模型 ▾";
 const PICK_VISIBILITY_TIMER: usize = 28;
+const QUESTION_PASTE_TIMER: usize = 30;
+const QUESTION_PASTE_MS: u32 = 8_000;
 const SIDE_TEST_TIMER: usize = 29;
 const SIDE_TEST_MS: u32 = 15_000;
 const SIDE_TEST_READY: &str = "15 秒内切到记事本并长按侧键，本次不读选区。";
@@ -191,6 +193,7 @@ enum Event {
     HomeResultInvoke { row: usize, input: u64, rows: u64 },
     HomePreviewInvoke(isize),
     PickVisibilityTick,
+    QuestionPasteTick,
     PickLayoutRefresh,
     PickPress(usize, Option<(i32, i32)>),
     SideTestTick,
@@ -765,6 +768,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         URL_COMMIT_MSG => Event::UrlCommit(w),
         WM_TIMER if w == OUTPUT_TIMER => Event::OutputFrame,
         WM_TIMER if w == PICK_VISIBILITY_TIMER => Event::PickVisibilityTick,
+        WM_TIMER if w == QUESTION_PASTE_TIMER => Event::QuestionPasteTick,
         WM_TIMER if w == SIDE_TEST_TIMER => Event::SideTestTick,
         mouse::PANEL_PRESS => Event::PickPress(w, mouse::decode_capture_point(l)),
         mouse::CAPTURE => Event::MouseCapture(w, mouse::decode_capture_point(l)),
@@ -997,6 +1001,7 @@ enum Worker {
     LocalFileRevealed(Res<()>),
     ObjectCopied(Option<u64>, bool, Res<()>),
     ClipboardPaste(Option<LauncherClipboard>),
+    QuestionPaste(Option<String>),
     Selected(u64, Option<(i32, i32)>, Res<Option<String>>),
     SelectedObject(u64, Option<(i32, i32)>, Box<HostInput>, Vec<ShellItemKind>),
     IndexReady(u64, Vec<IndexedApp>),
@@ -1024,9 +1029,16 @@ impl Bridge {
     }
 }
 // This composer owns one explicit selection question, never a Recent session.
+#[derive(Clone, Copy)]
+struct QuestionPaste {
+    stamp: ActionStamp,
+    expires: std::time::Instant,
+}
+
 struct SelectionQuestion {
     parked: Conversation,
     text: String,
+    source: core::QuestionContext,
     provider: Provider,
     connection_host: String,
     request: Option<u64>,
@@ -1275,10 +1287,12 @@ struct App {
     object_copy_busy: bool,
     local_reveal_busy: bool,
     paste_target: Option<PasteTarget>,
+    question_paste: Option<QuestionPaste>,
     selection_object: HostInput,
     tooltip: HWND,
     _tooltip_text: Vec<Vec<u16>>,
     more_tooltip_text: [Vec<u16>; 3],
+    pin_paste_tip_text: [Vec<u16>; 2],
     app_history: AppHistory,
     launcher_history_dirty: bool,
     buttons: [HWND; 6],
@@ -2226,8 +2240,14 @@ impl App {
         );
         let mut tooltip_text = Vec::new();
         let mut more_tooltip_text = [wide(HOME_MORE_TOOLTIP), wide(PICK_MORE_TOOLTIP), wide(MORE_TOOLTIP)];
+        let mut pin_paste_tip_text = [
+            wide("固定或取消固定到超级面板；F2 也可切换"),
+            wide("读取剪贴板文字作为单次提问背景，不会自动发送"),
+        ];
         if !tooltip.is_null() {
             let tool = hover_tool(h, more, more_tooltip_text[2].as_mut_ptr());
+            send(tooltip, TTM_ADDTOOLW, 0, &tool as *const TTTOOLINFOW as isize);
+            let tool = hover_tool(h, buttons[5], pin_paste_tip_text[0].as_mut_ptr());
             send(tooltip, TTM_ADDTOOLW, 0, &tool as *const TTTOOLINFOW as isize);
             for (control, label) in [
                 (search, "搜索名称、缩写、全拼或双拼；PageUp / PageDown 翻页，Enter 打开"),
@@ -2235,7 +2255,6 @@ impl App {
                 (home_layout_buttons[1], "切换到聚合布局"),
                 (home_help, "方向键选择 · Enter 打开 · Ctrl+V 粘贴 · 右键更多 · 窗外收起"),
                 (list, "Enter 执行；右键查看可用操作"),
-                (buttons[5], "固定或取消固定到超级面板；F2 也可切换"),
             ] {
                 let mut text = wide(label);
                 let tool = hover_tool(h, control, text.as_mut_ptr());
@@ -2333,10 +2352,12 @@ impl App {
             object_copy_busy: false,
             local_reveal_busy: false,
             paste_target: None,
+            question_paste: None,
             selection_object: HostInput::None,
             tooltip,
             _tooltip_text: tooltip_text,
             more_tooltip_text,
+            pin_paste_tip_text,
             app_history,
             launcher_history_dirty: false,
             buttons,
@@ -3389,6 +3410,7 @@ impl App {
     }
 
     fn switch_with_log(&mut self, v: View, process: Option<u64>) {
+        self.cancel_question_paste();
         let previous = self.view;
         self.log_process = process;
         // A different output must not inherit the previous command's Back context.
@@ -3525,7 +3547,14 @@ impl App {
         show(self.buttons[2], action_view);
         show(self.buttons[3], action_view && !matches!(view, View::Pick | View::Plugins) && self.can_cancel_in_view());
         show(self.buttons[4], matches!(view, View::Answer | View::Quick));
-        show(self.buttons[5], view == View::Pick);
+        let paste_background = view == View::Answer && self.selection_question.is_none()
+            && self.registry.plugin_visible(plugins::ANYWHERE, Surface::Launcher);
+        show(self.buttons[5], view == View::Pick || paste_background);
+        if (view == View::Pick || paste_background) && !self.tooltip.is_null() {
+            let label = &self.pin_paste_tip_text[usize::from(paste_background)];
+            let tool = hover_tool(self.h, self.buttons[5], label.as_ptr().cast_mut());
+            send(self.tooltip, TTM_UPDATETIPTEXTW, 0, &tool as *const TTTOOLINFOW as isize);
+        }
         unsafe {
             windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
                 self.buttons[0],
@@ -3543,6 +3572,7 @@ impl App {
             }
             View::Pick => {
                 set(self.buttons[1], "复制选中文本");
+                set(self.buttons[5], "固定 / 取消");
                 show(self.buttons[0], false);
                 show(self.buttons[2], false);
                 self.rebuild();
@@ -3564,6 +3594,7 @@ impl App {
                 set(self.text, &lines(&self.conv.text));
                 set(self.buttons[0], "发送 / 追问");
                 set(self.buttons[4], "会话");
+                if self.selection_question.is_none() { set(self.buttons[5], "粘贴背景"); }
                 self.update_selection_question_action();
                 self.update_answer_copy_action();
             }
@@ -5922,6 +5953,7 @@ impl App {
     }
 
     fn dismiss(&mut self) {
+        self.cancel_question_paste();
         self.retire_preview_token();
         self.reply_projection = None;
         if let Some(panel) = &mut self.settings_panel { panel.abandon_catalog(); }
@@ -5994,6 +6026,7 @@ impl App {
     }
 
     fn external_focus_changed(&mut self) {
+        if unsafe { GetForegroundWindow() != self.h } { self.cancel_question_paste(); }
         if self.home_help_visible.get() && unsafe { GetForegroundWindow() != self.h } {
             self.show_focused_home_help(false);
         }
@@ -6195,6 +6228,7 @@ impl App {
         &mut self, result: Res<Option<String>>, object: HostInput, anchor: Option<(i32, i32)>,
         kinds: Vec<ShellItemKind>, source: Option<(PickOrigin, bool)>,
     ) {
+        self.cancel_question_paste();
         self.remember();
         self.retire_selection_question();
         self.command_home_return = None;
@@ -6440,8 +6474,12 @@ impl App {
         self.refresh_output(true);
         Ok(())
     }
-    fn require_selection_question_plugin(&self) -> Res<()> {
-        self.require_plugin_visible(plugins::ANYWHERE, Surface::Selection)?;
+    fn require_question_plugin(&self, source: core::QuestionContext) -> Res<()> {
+        let surface = match source {
+            core::QuestionContext::Selection => Surface::Selection,
+            core::QuestionContext::Clipboard => Surface::Launcher,
+        };
+        self.require_plugin_visible(plugins::ANYWHERE, surface)?;
         let user = self.config.parent().ok_or("找不到配置目录。")?;
         if !self.registry.enabled(plugins::ANYWHERE)
             || !Registry::enabled_on_disk(user, plugins::ANYWHERE, true)?
@@ -6463,25 +6501,102 @@ impl App {
         };
         if !current(self) { return Err(changed()); }
         if self.user_job_active() { return Err("请等当前操作完成，或先取消它。".into()); }
-        self.require_selection_question_plugin()?;
+        self.require_question_plugin(core::QuestionContext::Selection)?;
         let input = self.pick_input()?;
         let text = input.as_text().filter(|value| !value.trim().is_empty()).ok_or_else(changed)?;
         let provider = core::selection_question_provider(&self.settings, self.conv.preset.as_ref())
             .ok_or("请先在 AI Anywhere 设置中配置模型连接。")?;
-        let connection_host = Self::question_model_host(&provider)?;
         if !self.focus_for_pick_action() || unsafe { GetForegroundWindow() != self.h } || !current(self) {
             return Err(changed());
         }
 
+        self.compose_question(text.into(), core::QuestionContext::Selection, provider)
+    }
+
+    fn compose_question(&mut self, text: String, source: core::QuestionContext, provider: Provider) -> Res<()> {
+        let connection_host = Self::question_model_host(&provider)?;
+        self.remember();
         let parked = std::mem::take(&mut self.conv);
-        let prompt = format!("当前连接：{}。点击「发送（含选区）」才发送原文。",
+        let send_label = Self::question_send_label(source);
+        let prompt = format!("当前连接：{}。点击「{send_label}」才发送附带文字。",
             consent_identity(&provider.id, 24));
         self.selection_question = Some(SelectionQuestion {
-            parked, text: text.into(), provider, connection_host, request: None, answered: false,
+            parked, text, source, provider, connection_host, request: None, answered: false,
         });
-        self.switch(View::Answer);
+        if self.view == View::Answer {
+            // The old native Edit still contains the parked draft. Do not
+            // invoke switch() (which would remember that Edit a second time).
+            self.render();
+            self.focus();
+        } else {
+            self.switch(View::Answer);
+        }
         self.status(&prompt);
         Ok(())
+    }
+
+    fn question_paste_current(&self, stamp: ActionStamp) -> bool {
+        self.view == View::Answer && self.selection_question.is_none() && !self.user_job_active()
+            && !self.quit && stamp == self.action_stamp() && !has_pending_session_event_since(0)
+            && !self.ime_blocks_focus(self.edit)
+            && unsafe { IsWindowVisible(self.h) != 0 && GetForegroundWindow() == self.h
+                && IsWindowVisible(self.buttons[5]) != 0 && GetFocus() == self.buttons[5] }
+    }
+
+    fn begin_question_paste(&mut self) -> Res<()> {
+        let stamp = self.action_stamp();
+        if !self.question_paste_current(stamp) { return Ok(()); }
+        if self.paste_busy { return Err("仍在读取剪贴板，请稍后重试。".into()); }
+        self.require_question_plugin(core::QuestionContext::Clipboard)?;
+        if core::selection_question_provider(&self.settings, self.conv.preset.as_ref()).is_none() {
+            return Err("请先在 AI Anywhere 设置中配置模型连接。".into());
+        }
+        let sequence = host_clipboard::launcher_clipboard_sequence();
+        if sequence == 0 { return Err("当前没有可读取的剪贴板文字。".into()); }
+        if !self.question_paste_current(stamp) { return Ok(()); }
+        if unsafe { SetTimer(self.h, QUESTION_PASTE_TIMER, QUESTION_PASTE_MS, None) } == 0 {
+            return Err("无法开始粘贴背景。".into());
+        }
+        self.question_paste = Some(QuestionPaste {
+            stamp, expires: std::time::Instant::now() + std::time::Duration::from_millis(QUESTION_PASTE_MS.into()),
+        });
+        self.paste_busy = true;
+        let bridge = self.bridge.clone();
+        if thread::Builder::new().name("qingdock-question-paste".into()).spawn(move || {
+            bridge.send(Worker::QuestionPaste(host_clipboard::read_question_clipboard_text(sequence)));
+        }).is_err() {
+            self.paste_busy = false;
+            self.cancel_question_paste();
+            return Err("无法开始粘贴背景。".into());
+        }
+        self.status("正在读取剪贴板文字，不会发送。");
+        Ok(())
+    }
+
+    fn cancel_question_paste(&mut self) {
+        if self.question_paste.take().is_some() { unsafe { KillTimer(self.h, QUESTION_PASTE_TIMER); } }
+    }
+
+    fn question_paste_tick(&mut self) {
+        if let Some(paste) = self.question_paste.filter(|p| std::time::Instant::now() >= p.expires) {
+            self.cancel_question_paste();
+            if self.question_paste_current(paste.stamp) { self.status("剪贴板读取已超时，没有粘贴。"); }
+        }
+    }
+
+    fn finish_question_paste(&mut self, result: Option<String>) -> Res<()> {
+        self.paste_busy = false;
+        let Some(paste) = self.question_paste else { return Ok(()); };
+        self.cancel_question_paste();
+        if !self.question_paste_current(paste.stamp) { return Ok(()); }
+        if std::time::Instant::now() >= paste.expires { return Err("剪贴板读取已超时，没有粘贴。".into()); }
+        self.require_question_plugin(core::QuestionContext::Clipboard)?;
+        let text = selection_panel::validate_captured_text(Ok(result))?
+            .ok_or("没有读取到有效文字。请在原应用复制文字后，再点「粘贴背景」。")?;
+        let provider = core::selection_question_provider(&self.settings, self.conv.preset.as_ref())
+            .ok_or("请先在 AI Anywhere 设置中配置模型连接。")?;
+        if !self.question_paste_current(paste.stamp) { return Ok(()); }
+        self.compose_question(text, core::QuestionContext::Clipboard, provider)
     }
 
     fn retire_selection_question(&mut self) {
@@ -6505,9 +6620,20 @@ impl App {
         Ok(endpoint.port().map_or_else(|| host.to_owned(), |port| format!("{host}:{port}")))
     }
 
+    fn question_send_label(source: core::QuestionContext) -> &'static str {
+        match source {
+            core::QuestionContext::Selection => "发送（含选区）",
+            core::QuestionContext::Clipboard => "发送（含背景）",
+        }
+    }
+
     fn update_selection_question_target(&self) {
         if let Some(question) = &self.selection_question {
-            set(self.hint, &format!("已附带 {} 个字符  ·  {} @ {}",
+            let label = match question.source {
+                core::QuestionContext::Selection => "已附带",
+                core::QuestionContext::Clipboard => "剪贴板背景",
+            };
+            set(self.hint, &format!("{label} {} 个字符  ·  {} @ {}",
                 question.text.chars().count(), consent_identity(&question.provider.model, 28),
                 consent_identity(&question.connection_host, 38)));
         }
@@ -6518,7 +6644,7 @@ impl App {
         let Some(question) = &self.selection_question else { return; };
         let (caption, enabled) = if question.request.is_some() { ("回答生成中", false) }
             else if question.answered { ("本次已完成", false) }
-            else { ("发送（含选区）", true) };
+            else { (Self::question_send_label(question.source), true) };
         set(self.buttons[0], caption);
         set(self.buttons[4], QUESTION_MODEL_BUTTON);
         unsafe {
@@ -6540,8 +6666,10 @@ impl App {
     fn selection_model_menu(&mut self) -> Res<()> {
         let stamp = self.action_stamp();
         if !self.selection_model_choice_current(stamp) { return Ok(()); }
-        self.require_selection_question_plugin()?;
-        let initial = self.selection_question.as_ref().unwrap().provider.clone();
+        let question = self.selection_question.as_ref().unwrap();
+        self.require_question_plugin(question.source)?;
+        let initial = question.provider.clone();
+        let source = question.source;
         let options: Vec<_> = self.settings.providers.iter().filter_map(|p| {
             Self::question_model_host(p).ok().map(|host| (p.clone(), host))
         }).collect();
@@ -6570,7 +6698,7 @@ impl App {
         let Some((provider, _)) = usize::try_from(id).ok().and_then(|i| i.checked_sub(1))
             .and_then(|i| options.get(i)) else { return Ok(()); };
         if *provider == initial || !self.selection_model_choice_current(stamp) { return Ok(()); }
-        self.require_selection_question_plugin()?;
+        self.require_question_plugin(source)?;
         let disk = ConfigRevision::read(&self.config).and_then(|rev| rev.settings())
             .map_err(|_| "无法验证模型配置，未切换。")?;
         self.apply_selection_model(stamp, &initial, provider, &disk)
@@ -6601,8 +6729,8 @@ impl App {
         self.update_selection_question_target();
         self.status(&format!("当前连接：{}。{}",
             consent_identity(&picked.id, 24),
-            if clear_previous { "已清除上一连接的结果，问题和选区不变。" }
-            else { "点击「发送（含选区）」才发送原文。" }));
+            if clear_previous { "已清除上一连接的结果，问题和附带文字不变。" }
+            else { "点击「发送」才发送附带文字。" }));
         Ok(())
     }
 
@@ -6621,8 +6749,8 @@ impl App {
             return Ok(());
         }
         let raw_question = get(self.edit);
-        let content = core::selection_question_payload(&raw_question, &question.text)?;
-        self.require_selection_question_plugin()?;
+        let content = core::selection_question_payload(&raw_question, &question.text, question.source)?;
+        self.require_question_plugin(question.source)?;
         let disk = ConfigRevision::read(&self.config).and_then(|revision| revision.settings())
             .map_err(|_| "无法验证当前模型配置，未发送。")?;
         if self.settings.provider(&question.provider.id).ok().as_ref() != Some(&question.provider)
@@ -7431,6 +7559,9 @@ impl App {
                     }
                 }
                 Worker::ClipboardPaste(result) => self.finish_clipboard_paste(result),
+                Worker::QuestionPaste(result) => {
+                    if let Err(error) = self.finish_question_paste(result) { self.status(&error); }
+                }
                 Worker::Selected(request, anchor, result) => {
                     if let Some((origin, passive, focus)) = self.capture_origin_for_reply(request) {
                         self.finish_capture_with_focus(result, HostInput::None, anchor, Vec::new(), Some((origin, passive)), focus);
@@ -7546,7 +7677,7 @@ impl App {
                                     self.conv.text.clone_from(&self.conv.last);
                                     self.update_output();
                                 }
-                                self.status("完成。可复制回答；返回后不保留本次选区与问题。");
+                                self.status("完成。可复制回答；本次问题与背景不会加入普通对话。");
                             }
                             Err(error) => {
                                 self.conv.mark_incomplete(error.clone());
@@ -7892,6 +8023,7 @@ impl App {
                 }
             }
             Event::PickVisibilityTick => self.check_pick_visibility(),
+            Event::QuestionPasteTick => self.question_paste_tick(),
             Event::PickLayoutRefresh if self.view == View::Pick => self.refresh_pick(),
             Event::PickLayoutRefresh => {}
             Event::PickPress(ticket, point) => self.dismiss_on_pick_press(ticket, point),
@@ -8078,6 +8210,8 @@ impl App {
                 (COPY, 0) => self.copy_value()?,
                 (SAVE, 0) if self.view == View::Plugins => self.rescan_plugins(),
                 (SAVE, 0) => self.save()?,
+                (PIN, 0) if self.view == View::Answer && self.selection_question.is_none() =>
+                    self.begin_question_paste()?,
                 (PIN, 0) => self.toggle_pin()?,
                 (SESSION, 0) if self.view == View::Quick => {
                     self.quick_copy_text(true)?;
@@ -8413,6 +8547,14 @@ impl App {
                 let before = self.selected_row();
                 self.select_row((before + step).clamp(0, self.items.len() as isize - 1) as usize);
                 if plain_arrow { self.note_home_keyboard_choice(before); }
+                return true;
+            }
+            if key == VK_RETURN && self.view == View::Answer && self.selection_question.is_none()
+                && m.hwnd == f && f == self.buttons[5] && plain
+            {
+                if m.lParam & (1 << 30) == 0 {
+                    if let Err(error) = self.begin_question_paste() { self.status(&error); }
+                }
                 return true;
             }
             if key == VK_RETURN && self.view == View::Answer && self.selection_question.is_some() {
@@ -15464,14 +15606,35 @@ exit $Code
                     && self.selection_question.is_none() && self.conv.draft == PARKED && self.conv.text.is_empty();
             }
         }
+        // Exercise the separate native composer entry at a synthetic receipt.
+        // No physical clipboard access or valid model send is performed here.
+        let pasted = if stale {
+            self.switch(View::Answer);
+            set(self.edit, PARKED);
+            self.dispatch_native_message(&MSG { hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } });
+            unsafe { SetFocus(self.buttons[5]); }
+            let active = self.next;
+            let stamp = self.action_stamp();
+            self.question_paste = Some(QuestionPaste {
+                stamp, expires: std::time::Instant::now() + std::time::Duration::from_secs(2),
+            });
+            let local = self.finish_question_paste(Some(CONTEXT.into())).is_ok()
+                && self.next == active && self.busy.is_none() && get(self.edit).is_empty()
+                && get(self.hint).contains("剪贴板背景") && get(self.buttons[0]) == "发送（含背景）"
+                && self.selection_question.as_ref().is_some_and(|q| q.source == core::QuestionContext::Clipboard
+                    && q.text == CONTEXT && q.parked.draft == PARKED);
+            let returned = self.event(Event::Command(NAV_HOME, 0)).is_ok()
+                && self.view == View::Home && self.conv.draft == PARKED;
+            local && returned
+        } else { false };
         self.switch(View::Home);
         self.settings = settings;
         self.registry = registry;
         self.conv = conversation;
         self.rebuild();
         let isolated = self.recent.list().count() == recent;
-        Self::record_smoke(format_args!("AI selection question: composed={opened} no_send={blank} parked_after_late={stale} isolated={isolated} model_choice={model}"));
-        opened && blank && stale && isolated && model
+        Self::record_smoke(format_args!("AI selection question: composed={opened} no_send={blank} parked_after_late={stale} isolated={isolated} model_choice={model} clipboard_background={pasted}"));
+        opened && blank && stale && isolated && model && pasted
     }
 
     fn exercise_selection_translation(&mut self) -> bool {

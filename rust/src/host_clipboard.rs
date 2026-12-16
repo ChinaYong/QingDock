@@ -170,7 +170,7 @@ fn png_crc(data: &[u8]) -> u32 {
 
 #[cfg(windows)]
 pub use win32::{
-    launcher_clipboard_sequence, read_launcher_clipboard, take_shell_drop, LauncherClipboard,
+    launcher_clipboard_sequence, read_launcher_clipboard, read_question_clipboard_text, take_shell_drop, LauncherClipboard,
 };
 
 #[cfg(windows)]
@@ -369,6 +369,16 @@ mod win32 {
                     .map(LauncherClipboard::Text)
             },
         )
+    }
+
+    // This is a deliberate text paste, not a selection probe. Do not even
+    // inspect image/file/HTML formats when importing a question's background.
+    pub fn read_question_clipboard_text(expected_sequence: u32) -> Option<String> {
+        with_current_clipboard(expected_sequence, launcher_clipboard_sequence, Clipboard::open, |clip| {
+            if !available(CF_UNICODETEXT) { return None; }
+            let units = clip.with_data(CF_UNICODETEXT, (MAX_CLIPBOARD_TEXT_UNITS + 1) * 2, true, decode_unicode_text)?;
+            String::from_utf16(&units).ok()
+        })
     }
 
     fn clipboard_object(

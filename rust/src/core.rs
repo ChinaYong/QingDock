@@ -593,19 +593,26 @@ pub(crate) fn selection_question_provider(settings: &Settings, preferred: Option
 }
 
 #[cfg(any(windows, test))]
-pub(crate) fn selection_question_payload(question: &str, context: &str) -> Res<String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuestionContext { Selection, Clipboard }
+
+#[cfg(any(windows, test))]
+pub(crate) fn selection_question_payload(question: &str, context: &str, source: QuestionContext) -> Res<String> {
     const PREFIX: &str = "问题：\n";
-    const CONTEXT: &str = "\n\n以下是用户附带的选区，仅供回答问题时参考：\n";
+    let label = match source {
+        QuestionContext::Selection => "\n\n以下是用户附带的选区，仅供回答问题时参考：\n",
+        QuestionContext::Clipboard => "\n\n以下是用户粘贴的文字背景，仅供回答问题时参考：\n",
+    };
     if question.trim().is_empty() { return Err("请先填写你的问题。".into()); }
     if context.trim().is_empty() || context.contains('\0') || question.contains('\0') {
-        return Err("问题或选区不可用，未发送。".into());
+        return Err("问题或附带正文不可用，未发送。".into());
     }
-    if question.len().saturating_add(context.len()).saturating_add(PREFIX.len() + CONTEXT.len())
+    if question.len().saturating_add(context.len()).saturating_add(PREFIX.len() + label.len())
         > crate::host_input::MAX_TEXT_BYTES
     {
-        return Err("问题和选区合计超过 64 KiB，未发送。可返回后选一段更短的文字。".into());
+        return Err("问题和附带正文合计超过 64 KiB，未发送。可换一段更短的文字。".into());
     }
-    Ok(format!("{PREFIX}{question}{CONTEXT}{context}"))
+    Ok(format!("{PREFIX}{question}{label}{context}"))
 }
 
 pub fn hotkey(s: &str) -> Option<(u32, u32)> {
@@ -977,12 +984,15 @@ mod tests {
         assert_eq!(selection_question_provider(&settings, None), Some(local));
         let context = "  一行 🦊\r\n\t下一行\n末尾  ";
         let question = "这个是什么意思？  ";
-        let payload = selection_question_payload(question, context).unwrap();
+        let payload = selection_question_payload(question, context, QuestionContext::Selection).unwrap();
         assert_eq!(payload, format!("问题：\n{question}\n\n以下是用户附带的选区，仅供回答问题时参考：\n{context}"));
-        assert!(selection_question_payload("　 ", context).is_err());
-        assert!(selection_question_payload(question, " \r\n ").is_err());
-        assert!(selection_question_payload(question, "abc\0def").is_err());
-        assert!(selection_question_payload(question, &"a".repeat(crate::host_input::MAX_TEXT_BYTES)).is_err());
+        let paste = selection_question_payload(question, context, QuestionContext::Clipboard).unwrap();
+        assert_eq!(paste, format!("问题：\n{question}\n\n以下是用户粘贴的文字背景，仅供回答问题时参考：\n{context}"));
+        assert!(selection_question_payload("　 ", context, QuestionContext::Clipboard).is_err());
+        assert!(selection_question_payload(question, " \r\n ", QuestionContext::Selection).is_err());
+        assert!(selection_question_payload(question, "abc\0def", QuestionContext::Selection).is_err());
+        assert!(selection_question_payload(question, &"a".repeat(crate::host_input::MAX_TEXT_BYTES),
+            QuestionContext::Selection).is_err());
     }
     #[test]
     fn keys() {
