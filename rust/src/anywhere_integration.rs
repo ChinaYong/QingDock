@@ -1567,9 +1567,18 @@ impl App {
         };
         self.settings.providers = vec![provider.clone()];
         self.settings.presets = vec![preset.clone()];
-        if png {
+        let compose = if png {
             self.settings.vision_connections = vec![core::VisionConnection::for_provider(&provider).ok()?];
-        }
+            let compose = core::Preset {
+                name: "合成图片草稿".into(), keyword: "owned-png-compose".into(), quick_reply: false,
+                text_dispatch: Some(core::TextDispatch {
+                    mode: core::TextDispatchMode::Compose, super_panel_png: true, super_panel_png_direct: false,
+                    ..preset.text_dispatch?
+                }), ..preset.clone()
+            };
+            self.settings.presets.push(compose.clone());
+            Some(compose)
+        } else { None };
         std::fs::write(&self.config, serde_json::to_vec(&self.settings).ok()?).ok()?;
         self.config_revision = ConfigRevision::read(&self.config).ok();
         self.registry = Registry::load(&self.settings, root, root);
@@ -1616,6 +1625,52 @@ impl App {
         let quiet = |app: &Self| app.next == next && app.busy.is_none() && probe.awaiting_first_request();
 
         self.ensure_anywhere_frame().ok()?;
+        if let (Some(compose), Some((_, frozen))) = (compose, &image) {
+            // Start at the same frozen in-memory boundary; no Explorer, clipboard or Send.
+            let id = DocumentId::allocate(&mut self.next_anywhere_document).ok()?;
+            let target = self.settings.super_panel_png_target(&compose)?;
+            let doc = Document::from_panel_png(id, compose, target, None, frozen.clone()).ok()?;
+            let window = self.anywhere_question.as_mut()?;
+            window.reveal();
+            window.show_document(doc).ok()?;
+            let (frame, edit, button) = (window.hwnd(), window.editor(), window.action_control(QuestionAction::Preview));
+            let thumb = unsafe { FindWindowExW(frame, null_mut(), wide("Static").as_ptr(),
+                wide("图片预览（透明区域显示为浅灰）").as_ptr()) };
+            let question = "问🦊 末尾 ";
+            set(edit, question);
+            send(edit, EM_SETSEL, 1, 3);
+            let collapsed = !thumb.is_null() && unsafe { GetParent(thumb) == frame && IsWindowVisible(thumb) == 0
+                && IsWindowVisible(button) != 0 && IsWindowEnabled(button) != 0 && GetFocus() == edit };
+            unsafe { SetFocus(button); }
+            let mut bounds = RECT::default();
+            let click = collapsed && unsafe { GetFocus() == button && GetClientRect(button, &mut bounds) != 0 }
+                && bounds.right > 2 && bounds.bottom > 2;
+            if click {
+                let pressed = MSG { hwnd: button, message: WM_LBUTTONDOWN, wParam: 1, // MK_LBUTTON
+                    lParam: (1 << 16) | 1, ..unsafe { std::mem::zeroed() } };
+                self.dispatch_native_message(&pressed);
+                self.dispatch_native_message(&MSG { message: WM_LBUTTONUP, wParam: 0, ..pressed });
+            }
+            let shown = click && self.pump_paste_test(1500, |_| unsafe { IsWindowVisible(thumb) != 0 });
+            let same_draft = |app: &Self| app.anywhere_question.as_ref().is_some_and(|w|
+                w.hwnd() == frame && w.foreground() && w.raw_question().as_deref().ok() == Some(question)
+                    && edit_selection(edit) == (1, 3) && w.document().is_some_and(|doc|
+                        doc.stamp().document_id() == id && doc.pending().is_none()
+                            && doc.vision_preview_image().is_some_and(|current| Arc::ptr_eq(current, frozen))));
+            let preserved_open = shown && same_draft(self) && unsafe { GetFocus() == button };
+            if preserved_open {
+                self.dispatch_native_message(&MSG { hwnd: button, message: WM_KEYDOWN,
+                    wParam: usize::from(VK_ESCAPE), ..unsafe { std::mem::zeroed() } });
+            }
+            let collapsed_again = preserved_open && unsafe { IsWindowVisible(thumb) == 0 } && same_draft(self);
+            let no_wire = quiet(self) && self.anywhere_png_preview.is_none();
+            Self::record_smoke(format_args!(
+                "owned PNG Compose preview: collapsed={collapsed} shown={shown} question_range_attachment={preserved_open} escaped={collapsed_again} no_wire={no_wire}"
+            ));
+            self.retire_detached_question();
+            self.reveal();
+            if !(collapsed && shown && preserved_open && collapsed_again && no_wire) { return Some(false); }
+        }
         let (send, cancel) = open(self, unsafe { GetTickCount().wrapping_sub(32) })?;
         let before = quiet(self);
         let (send, canceled, stale, native_ready) = if png {
