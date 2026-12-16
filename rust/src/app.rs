@@ -7132,11 +7132,17 @@ impl App {
                         match result {
                             Ok(()) if return_on_ok && self.view == View::Pick
                                 && !self.pick_click.is_pressed()
-                                && self.pick_origin.is_some()
-                                && unsafe { GetForegroundWindow() == self.h } =>
+                                && !self.pick_context_click.is_pressed()
+                                && self.pick_origin.and_then(PickOrigin::target).is_some()
+                                && self.pick_action_is_current() =>
                             {
-                                self.status("已复制到剪贴板。");
-                                self.dismiss_and_return();
+                                if unsafe { GetForegroundWindow() == self.h } {
+                                    self.dismiss_and_return();
+                                } else {
+                                    // A passive click has already left the verified
+                                    // source in front. Hide without activating anything.
+                                    self.dismiss();
+                                }
                             }
                             Ok(()) => self.status("已复制到剪贴板。"),
                             Err(error) => self.status(&error),
@@ -8157,6 +8163,11 @@ impl App {
             && pick_grid_control_message(message.message)
     }
 
+    fn pick_list_owns_left_click(&self, message: &MSG) -> bool {
+        self.view == View::Pick && self.pick_grid.is_none() && message.hwnd == self.list
+            && matches!(message.message, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK)
+    }
+
     fn pick_hit(&self, message: &MSG) -> Option<RowKey> {
         let window = self.active_results();
         if self.view != View::Pick || message.hwnd != window { return None; }
@@ -8324,7 +8335,10 @@ impl App {
         {
             if message.lParam & (1 << 30) == 0 { self.return_to_plugins(true); }
             true
-        } else if self.grid_owns_pointer(message) {
+        } else if self.grid_owns_pointer(message) || self.pick_list_owns_left_click(message) {
+            // The stamped Pick gesture owns client left clicks in both layouts.
+            // Default LISTBOX handling can take focus or track mouse-up itself.
+            // Selection is applied only after the same-row release is accepted.
             true
         } else if let Some(panel) = self.settings_panel.as_mut().filter(|_| self.view == View::Settings) {
             panel.preprocess(message)
@@ -18158,9 +18172,7 @@ exit $Code
         let Ok(history) = self.app_history.json() else { return false; };
         let next = self.next;
         let old_auto = std::mem::replace(&mut self.settings.auto_translate, false);
-        // The real passive grid route consumes pointer messages without
-        // forwarding them to the same-thread native child for activation.
-        let old_grid = std::mem::replace(&mut self.settings.panel_grid, true);
+        let old_grid = self.settings.panel_grid;
         let prior = (std::mem::take(&mut self.selection_input), self.selection_error.take(),
             std::mem::replace(&mut self.selection_object, HostInput::None), std::mem::take(&mut self.selection_item_kinds));
         unsafe {
@@ -18184,15 +18196,18 @@ exit $Code
             let gap = unsafe { GetDoubleClickTime() }.saturating_add(20);
             let mut tick = 12_000_u32;
             let visible_point = |app: &Self, index| unsafe {
-                let window = app.pick_grid.as_ref()?.window;
+                let window = app.active_results();
                 let bounds = app.row_bounds(index)?;
                 let mut client = RECT::default();
-                let mut icon = RECT { left: LVIR_ICON as i32, ..RECT::default() };
                 if GetParent(window) != app.h || IsWindowVisible(window) == 0
                     || GetClientRect(window, &mut client) == 0
-                    || send(window, LVM_GETITEMRECT, index, &mut icon as *mut RECT as isize) == 0
                 {
                     return None;
+                }
+                let mut icon = bounds;
+                if app.pick_grid.is_some() {
+                    icon.left = LVIR_ICON as i32;
+                    if send(window, LVM_GETITEMRECT, index, &mut icon as *mut RECT as isize) == 0 { return None; }
                 }
                 let (left, top) = (icon.left.max(bounds.left).max(client.left), icon.top.max(bounds.top).max(client.top));
                 let (right, bottom) = (icon.right.min(bounds.right).min(client.right), icon.bottom.min(bounds.bottom).min(client.bottom));
@@ -18202,7 +18217,8 @@ exit $Code
                 let lparam = ((point.1 as u16 as u32) << 16 | point.0 as u16 as u32) as i32 as isize;
                 let mouse = MSG { hwnd: app.active_results(), message: WM_LBUTTONDOWN,
                     lParam: lparam, ..unsafe { std::mem::zeroed() } };
-                app.grid_owns_pointer(&mouse) && app.pick_hit(&mouse)
+                (app.grid_owns_pointer(&mouse) || app.pick_list_owns_left_click(&mouse))
+                    && app.pick_hit(&mouse)
                     == Some(RowKey { session: app.pick_session, generation: app.pick_generation, index })
             };
             let mut click = |app: &mut Self, kind, phase: &str| {
@@ -18223,9 +18239,11 @@ exit $Code
                     return false;
                 };
                 let (session, generation) = (app.pick_session, app.pick_generation);
+                let initially_selected = app.selected_row();
                 tick = tick.wrapping_add(gap);
                 app.send_pick_mouse_fixture(WM_LBUTTONDOWN, point, tick);
-                let armed = app.pick_click.is_pressed();
+                let down_kept_selection = app.selected_row() == initially_selected;
+                let armed = app.pick_click.is_pressed() && down_kept_selection;
                 let up_hit = native_hit(app, index, point);
                 let same = app.pick_session == session && app.pick_generation == generation;
                 let down_source = source_kept();
@@ -18246,6 +18264,36 @@ exit $Code
                         Some(LauncherClipboard::Text(units)) if units.iter().copied().eq(expected.encode_utf16()))
             };
 
+            // Exercise the existing native row hit and clipboard worker in
+            // both layouts with a different row initially selected.
+            let mut both_layouts = true;
+            for (grouped, kind, other, expected) in [
+                (false, FilePaths, FileNames, ORIGINAL.join("\r\n")),
+                (true, FileNames, FilePaths, "图 🦊.TXT\r\n归档.png".to_owned()),
+            ] {
+                self.settings.panel_grid = grouped;
+                capture(self, ORIGINAL)?;
+                self.pump_paste_test(100, |_| true);
+                let active_layout = self.pick_grid.is_some() == grouped && self.pick_is_passive() && source_kept();
+                let index = row(self, kind)?;
+                let previous = row(self, other)?;
+                self.select_row(previous);
+                let initially_different = index != previous && self.selected_row() == previous as isize;
+                let before = host_clipboard::launcher_clipboard_sequence();
+                let starts = active_layout && initially_different && click(self, kind, "layout_success");
+                let visible_until_receipt = starts && unsafe { IsWindowVisible(self.h) != 0 };
+                let completes = self.pump_paste_test(1500, |app| !app.object_copy_busy);
+                let after = host_clipboard::launcher_clipboard_sequence();
+                let exact = after != before && clipboard_is(self, after, &expected);
+                let dismissed = unsafe { IsWindowVisible(self.h) } == 0 && source_kept()
+                    && self.panel_fallback_source == 0;
+                Self::record_smoke(format_args!(
+                    "passive mixed copy: grouped={grouped} layout={active_layout} different_initial_row={initially_different} starts={starts} visible_until_receipt={visible_until_receipt} completes={completes} exact={exact} dismissed_without_focus_change={dismissed}"
+                ));
+                both_layouts &= active_layout && initially_different && starts && visible_until_receipt
+                    && completes && exact && dismissed;
+            }
+            self.settings.panel_grid = true;
             capture(self, ORIGINAL)?;
             self.pump_paste_test(100, |_| true);
             let grouped = self.pick_grid.as_ref().is_some_and(|grid| unsafe { IsWindowVisible(grid.window) != 0 });
@@ -18255,12 +18303,17 @@ exit $Code
             let original = ORIGINAL.join("\r\n");
             let copied = click(self, FilePaths, "paths") && self.pump_paste_test(1500, |app| !app.object_copy_busy);
             let sequence = host_clipboard::launcher_clipboard_sequence();
-            let paths_exact = copied && clipboard_is(self, sequence, &original) && source_kept();
+            let paths_exact = copied && clipboard_is(self, sequence, &original) && source_kept()
+                && unsafe { IsWindowVisible(self.h) == 0 };
             if !paths_exact {
                 Self::record_smoke(format_args!("mixed object copy: grouped={grouped} menu={menu} paths_exact={paths_exact}"));
                 return Some(false);
             }
 
+            // Successful passive file copy dismisses. Reopen explicitly so
+            // the existing stale clipboard lease test uses a new live panel.
+            capture(self, ORIGINAL)?;
+            self.pump_paste_test(100, |_| true);
             let (reached, arrival) = mpsc::channel();
             let (release, unblock) = mpsc::channel();
             let (rejected_as_stale, rejected) = mpsc::channel();
@@ -18268,7 +18321,8 @@ exit $Code
                 Some(ObjectCopySmokeGate { reached, release: unblock, rejected_as_stale }));
             let start = click(self, FileNames, "revoked_names");
             let consumed = OBJECT_COPY_SMOKE.with(|slot| slot.borrow_mut().take().is_none());
-            let at_commit = start && self.pump_paste_test(1500, |_| arrival.try_recv().is_ok());
+            let at_commit = start && self.pump_paste_test(1500, |_| arrival.try_recv().is_ok())
+                && unsafe { IsWindowVisible(self.h) != 0 } && source_kept();
             let session = self.pick_session;
             // Replace only the captured payload. While native clipboard is
             // locked do not access it or move focus; release even on failure.
@@ -18289,7 +18343,7 @@ exit $Code
             Self::record_smoke(format_args!(
                 "mixed object copy: grouped={grouped} menu={menu} paths_exact={paths_exact} gate_consumed={consumed} at_commit={at_commit} replaced={replaced} released={released} settled={settled} stale_rejected={stale_rejected} unchanged={unchanged} names_exact={names_exact} no_action_or_recency={no_action}"
             ));
-            Some(menu && paths_exact && consumed && at_commit && replaced && released && settled
+            Some(both_layouts && menu && paths_exact && consumed && at_commit && replaced && released && settled
                 && stale_rejected && unchanged && names_exact && no_action)
         })();
         self.dismiss();
