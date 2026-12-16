@@ -2377,9 +2377,14 @@ impl Editor {
                     previous.provider == provider && previous.text_dispatch
                         .is_some_and(|prior| prior.mode == TextDispatchMode::Direct && prior.super_panel_file_direct)
                 };
+                // PNG Direct is not exposed in this pilot. Do not inherit
+                // an imported opt-in on a different mode or connection.
+                let super_panel_png_direct = mode == Some(TextDispatchMode::Direct) && previous.provider == provider
+                    && previous.text_dispatch.is_some_and(|prior|
+                        prior.mode == TextDispatchMode::Direct && prior.super_panel_png_direct);
                 let text_dispatch = mode.map(|mode| TextDispatch {
                     mode, home: self.checked(DISPATCH_HOME_FIELD), super_panel: self.checked(DISPATCH_PICK_FIELD),
-                    question_image, super_panel_file_body, super_panel_file_direct, super_panel_png,
+                    question_image, super_panel_file_body, super_panel_file_direct, super_panel_png, super_panel_png_direct,
                 });
                 let draft = Preset {
                     history_id: previous.history_id.clone().filter(|_| previous.web_url.is_none()),
@@ -4705,6 +4710,7 @@ fn exercise_vision_policy(parent: HWND, dpi: i32, report: &impl Fn(std::fmt::Arg
             super_panel_file_body: false,
             super_panel_file_direct: false,
             super_panel_png: false,
+            super_panel_png_direct: false,
         }) && draft.settings.question_image_target(&draft.settings.presets[0]).is_some()
         && draft.settings.presets[1..] == initial.presets[1..] && draft.settings.providers == initial.providers);
     report(format_args!("preset image settings: provider={provider_mode} focus={provider_focus} marked={marked} preset={preset_mode} offered={offered} checked={image_checked} staged={staged}"));
@@ -4763,6 +4769,7 @@ fn exercise_file_body_policy(parent: HWND, dpi: i32, report: &impl Fn(std::fmt::
             super_panel_file_body: true,
             super_panel_file_direct: false,
             super_panel_png: false,
+            super_panel_png_direct: false,
         }) && draft.settings.super_panel_file_body_provider(&draft.settings.presets[0]).is_some()
         && draft.settings.presets[1..] == initial.presets[1..] && draft.settings.providers == initial.providers);
     report(format_args!("preset file settings: default_off={default_off} clean={clean} compose={offered} checked={checked} direct_disabled={direct_disabled} direct_staged={direct_staged} requires_recheck={recheck} staged={staged}"));
@@ -4804,7 +4811,7 @@ fn exercise_panel_png_policy(parent: HWND, dpi: i32, report: &impl Fn(std::fmt::
     let staged = matches!(panel.take_outcome(), Some(Outcome::Save(draft))
         if draft.settings.presets[0].text_dispatch == Some(TextDispatch {
             mode: TextDispatchMode::Compose, home: false, super_panel: false, question_image: false,
-            super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: true,
+            super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: true, super_panel_png_direct: false,
         }) && draft.settings.super_panel_png_target(&draft.settings.presets[0]).is_some()
         && draft.settings.presets[1..] == initial.presets[1..] && draft.settings.providers == initial.providers);
     report(format_args!("preset panel PNG settings: default_off={default_off} missing_vision={no_vision} vision={vision} checked={checked} direct_disabled={direct_disabled} compose={compose} staged={staged}"));
@@ -4951,9 +4958,9 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
         ui.event(Event::Command(LIST, ON_SEL)).is_ok() && ui.index == Some(row)
     };
     let compose_policy = Some(TextDispatch { mode: TextDispatchMode::Compose, home: false, super_panel: true,
-        question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false });
+        question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false, super_panel_png_direct: false });
     let direct_policy = Some(TextDispatch { mode: TextDispatchMode::Direct, home: true, super_panel: false,
-        question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false });
+        question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false, super_panel_png_direct: false });
     let separate_dispatch = choose_row(ui, 1)
         && ui.general.presets[0].text_dispatch == compose_policy && ui.dispatch_choice() == Some(None);
     msg(mode, CB_SETCURSEL, 2, 0); // Direct

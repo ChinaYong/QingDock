@@ -814,7 +814,10 @@ impl QuestionWindow {
         for control in [self.question_label, self.edit] { show(control, composing && !direct); }
         show(self.output, composing);
         if let Some(notice) = &self.direct_notice {
-            set(self.title, "确认发送文件正文");
+            let title = if self.document.as_ref().and_then(Document::vision_source) == Some(VisionSource::SuperPanelPngDirect) {
+                "确认发送 PNG 图片"
+            } else { "确认发送文件正文" };
+            set(self.title, title);
             set(self.hint, "尚未发送。确认后才会连接所示模型。");
             set(self.output, notice);
             for (action, _) in Action::ROWS {
@@ -857,7 +860,11 @@ impl QuestionWindow {
             None => match doc.source() { QuestionContext::Selection => "选区", QuestionContext::Clipboard => "剪贴板背景" },
         };
         let title = if let Some((preset, _)) = doc.vision_preset() {
-            let kind = if doc.vision_source() == Some(VisionSource::SuperPanelPng) { "PNG 图片草稿" } else { "图片提问" };
+            let kind = match doc.vision_source() {
+                Some(VisionSource::SuperPanelPng) => "PNG 图片草稿",
+                Some(VisionSource::SuperPanelPngDirect) => "PNG 直发回答",
+                _ => "图片提问",
+            };
             format!("{kind}　·　{}", consent_identity(&preset.name, 36))
         } else if let Some(profile) = doc.file_profile() {
             format!("文件正文草稿　·　{}", consent_identity(&profile.preset().name, 36))

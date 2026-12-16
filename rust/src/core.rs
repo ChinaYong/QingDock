@@ -179,6 +179,8 @@ pub(crate) fn decode_catalog(body: &[u8], bearer: Option<&str>) -> Res<ModelCata
 // Windows preview stays dormant until the exact native confirmation path is verified.
 #[cfg(windows)]
 pub(crate) const EXPLORER_DIRECT_FILE_PREVIEW_READY: bool = true;
+#[cfg(windows)]
+pub(crate) const EXPLORER_DIRECT_PNG_PREVIEW_READY: bool = false;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) enum TextDispatchMode { Direct, Compose }
@@ -201,10 +203,12 @@ pub(crate) struct TextDispatch {
     /// Direct file sending is independent of Compose's local draft scope.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) super_panel_file_direct: bool,
-    /// One explicitly chosen passive Explorer PNG; never inferred from the
-    /// Home image flag or either text scope. Compose only in this release.
+    /// One explicitly chosen passive Explorer PNG opened in a local draft.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) super_panel_png: bool,
+    /// Independent, separately confirmed passive Explorer PNG Direct opt-in.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) super_panel_png_direct: bool,
 }
 
 fn is_false(value: &bool) -> bool { !*value }
@@ -713,6 +717,7 @@ impl Settings {
                 if let Some(policy) = &mut preset.text_dispatch {
                     policy.question_image = false;
                     policy.super_panel_png = false;
+                    policy.super_panel_png_direct = false;
                 }
             }
         }
@@ -777,6 +782,19 @@ impl Settings {
         self.vision_target(preset.provider.as_deref()?)
     }
 
+    #[cfg(any(windows, test))]
+    pub(crate) fn super_panel_direct_png_target(&self, preset: &Preset) -> Option<VisionTarget> {
+        let policy = preset.text_dispatch?;
+        if !policy.super_panel_png_direct || policy.mode != TextDispatchMode::Direct
+            || preset.web_url.is_some() || !self.presets.contains(preset)
+            || preset.system_prompt.trim().is_empty() || preset.system_prompt.contains('\0')
+            || preset.system_prompt.len() > crate::host_input::MAX_TEXT_BYTES
+        {
+            return None;
+        }
+        self.vision_target(preset.provider.as_deref()?)
+    }
+
     pub fn translation(&self) -> Preset {
         Preset {
             history_id: None,
@@ -828,7 +846,7 @@ fn vision_mark_is_explicit_exact_and_preserved_by_ordinary_settings_areas() {
 fn vision_connection_change_revokes_image_only_and_new_mark_does_not_reenable_presets() {
     let mut settings = Settings::default();
     let initial = settings.providers[0].clone();
-    let text_only = TextDispatch { mode: TextDispatchMode::Compose, home: false, super_panel: true, question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false };
+    let text_only = TextDispatch { mode: TextDispatchMode::Compose, home: false, super_panel: true, question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false, super_panel_png_direct: false };
     assert!(!serde_json::to_string(&text_only).unwrap().contains("QuestionImage"));
     let legacy: TextDispatch = serde_json::from_str(r#"{"Mode":"Compose","Home":true,"SuperPanel":false}"#).unwrap();
     assert!(!legacy.question_image);
@@ -871,7 +889,8 @@ fn selected_png_needs_its_own_saved_compose_opt_in_and_current_vision_declaratio
     let mut settings = Settings::default();
     let provider = settings.providers[0].clone();
     let legacy: TextDispatch = serde_json::from_str(r#"{"Mode":"Compose","Home":true,"SuperPanel":true,"QuestionImage":true,"SuperPanelFileBody":true}"#).unwrap();
-    assert!(!legacy.super_panel_png && !serde_json::to_string(&legacy).unwrap().contains("SuperPanelPng"));
+    assert!(!legacy.super_panel_png && !legacy.super_panel_png_direct
+        && !serde_json::to_string(&legacy).unwrap().contains("SuperPanelPng"));
     settings.stage_vision_connection(&provider, &provider, Some(VisionConnection::for_provider(&provider).unwrap())).unwrap();
     settings.presets[0].text_dispatch = Some(legacy);
     assert!(settings.question_image_target(&settings.presets[0]).is_some());
@@ -888,6 +907,17 @@ fn selected_png_needs_its_own_saved_compose_opt_in_and_current_vision_declaratio
     let mut direct = cfg.clone();
     direct.presets[0].text_dispatch = Some(TextDispatch { mode: TextDispatchMode::Direct, ..png });
     assert!(direct.super_panel_png_target(&direct.presets[0]).is_none());
+    assert!(direct.super_panel_direct_png_target(&direct.presets[0]).is_none());
+    direct.presets[0].text_dispatch = Some(TextDispatch {
+        mode: TextDispatchMode::Direct, super_panel_png: false, super_panel_png_direct: true, ..png
+    });
+    let mut direct = Settings::parse(&serde_json::to_string(&direct).unwrap()).unwrap();
+    assert!(direct.super_panel_direct_png_target(&direct.presets[0]).is_some());
+    assert!(direct.super_panel_png_target(&direct.presets[0]).is_none());
+    assert!(direct.question_image_target(&direct.presets[0]).is_none());
+    direct.revoke_vision_connection(&provider.id);
+    assert!(!direct.presets[0].text_dispatch.unwrap().super_panel_png_direct);
+    assert!(direct.super_panel_direct_png_target(&direct.presets[0]).is_none());
     let mut changed = cfg;
     changed.revoke_vision_connection(&provider.id);
     assert!(!changed.presets[0].text_dispatch.unwrap().super_panel_png);

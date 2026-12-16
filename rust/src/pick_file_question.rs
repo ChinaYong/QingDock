@@ -16,12 +16,19 @@ const STALE: &str = "原文件选区、动作或窗口已改变，未打开草�
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Candidate {
     Text { profile: Profile, format: Format },
-    Png { preset: core::Preset, target: core::VisionTarget },
+    Png { preset: core::Preset, target: core::VisionTarget, direct: bool },
 }
 
 impl Candidate {
     fn read_kind(&self) -> FileReadKind {
         match self { Self::Text { .. } => FileReadKind::Utf8Text, Self::Png { .. } => FileReadKind::Png }
+    }
+
+    fn is_direct(&self) -> bool {
+        match self {
+            Self::Text { profile, .. } => !profile.is_compose(),
+            Self::Png { direct, .. } => *direct,
+        }
     }
 
     fn checked(&self, app: &App) -> Res<()> {
@@ -32,9 +39,13 @@ impl Candidate {
                 }
                 app.checked_file_body_profile(profile).map(|_| ())
             }
-            Self::Png { preset, target } => {
+            Self::Png { preset, target, direct } => {
+                if *direct && !core::EXPLORER_DIRECT_PNG_PREVIEW_READY {
+                    return Err("当前版本未启用 PNG 直发。".into());
+                }
+                let source = if *direct { VisionSource::SuperPanelPngDirect } else { VisionSource::SuperPanelPng };
                 anywhere_integration::attachment_destination(target.provider())?;
-                app.checked_vision_configuration(preset, target, VisionSource::SuperPanelPng).map(|_| ())
+                app.checked_vision_configuration(preset, target, source).map(|_| ())
             }
         }
     }
@@ -92,9 +103,15 @@ impl App {
                 };
                 (scope, Candidate::Text { profile, format: file.format() })
             } else {
-                let target = self.settings.super_panel_png_target(preset)?;
+                let (target, direct, label) = if let Some(target) = self.settings.super_panel_png_target(preset) {
+                    (target, false, "PNG 图片草稿")
+                } else if core::EXPLORER_DIRECT_PNG_PREVIEW_READY {
+                    anywhere_integration::exact_attachment_identity(&preset.name, 80).ok()?;
+                    let target = self.settings.super_panel_direct_png_target(preset)?;
+                    (target, true, "直发 PNG 图片 · 先确认")
+                } else { return None; };
                 anywhere_integration::attachment_destination(target.provider()).ok()?;
-                ("PNG 图片草稿", Candidate::Png { preset: preset.clone(), target })
+                (label, Candidate::Png { preset: preset.clone(), target, direct })
             };
             let title = format!("{scope} · {} [{}]", consent_identity(&preset.name, 80),
                 consent_identity(&preset.keyword, 36));
@@ -150,8 +167,7 @@ impl App {
             original: self.selection_object.clone(), origin, focus, authorized_at: Instant::now(),
             independent_press_from: unsafe { GetTickCount().wrapping_add(GetDoubleClickTime().saturating_add(64)) },
             cancel: Arc::new(AtomicBool::new(false)) };
-        if matches!(&claim.candidate, Candidate::Text { profile, .. } if !profile.is_compose())
-            && !Self::text_preset_plain_modifiers()
+        if claim.candidate.is_direct() && !Self::text_preset_plain_modifiers()
         {
             return Err(STALE.into());
         }
@@ -221,17 +237,21 @@ impl App {
         // The literal path was reattested on both sides of the same open
         // handle. Its basename (when fully displayable) is a local label,
         // not an assertion of a historical file ID or part of any request.
-        let local_basename = claim.original.as_files().and_then(|files| files.first())
-            .and_then(|path| path.file_name()).and_then(|name| name.to_str())
-            .and_then(|name| anywhere_integration::exact_attachment_identity(name, 56).ok())
-            .map(str::to_owned);
+        let local_basename = if claim.candidate.is_direct() { None } else {
+            claim.original.as_files().and_then(|files| files.first())
+                .and_then(|path| path.file_name()).and_then(|name| name.to_str())
+                .and_then(|name| anywhere_integration::exact_attachment_identity(name, 56).ok())
+                .map(str::to_owned)
+        };
         let document = match (&claim.candidate, body) {
             (Candidate::Text { profile, format }, FileAttachment::Text(body)) if profile.is_compose() =>
                 Document::from_panel_file(draft, profile.clone(), *format, local_basename, body)?,
             (Candidate::Text { profile, format }, FileAttachment::Text(body)) =>
                 Document::from_direct_panel_file(draft, profile.clone(), *format, body)?,
-            (Candidate::Png { preset, target }, FileAttachment::Png(png)) =>
+            (Candidate::Png { preset, target, direct: false }, FileAttachment::Png(png)) =>
                 Document::from_panel_png(draft, preset.clone(), target.clone(), local_basename, Arc::new(png))?,
+            (Candidate::Png { preset, target, direct: true }, FileAttachment::Png(png)) =>
+                Document::from_direct_panel_png(draft, preset.clone(), target.clone(), Arc::new(png))?,
             _ => return Err(STALE.into()),
         };
         let direct = document.is_direct_file();
