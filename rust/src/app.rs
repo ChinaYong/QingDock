@@ -12719,15 +12719,42 @@ exit $Code
             let Some(hidden) = begin_held(self, &fail) else { return Ok(false); };
             let Some((frame, text, status)) = self.fixture_quick_output(hidden) else { return Ok(false); };
             let pending = get_units(text);
+            let prior_history = self.app_history.json()?;
             send(text, EM_SETSEL, 1, 4);
-            let from_output = edit_selection(text) == (1, 4) && unsafe {
-                IsWindowVisible(text) != 0 && GetForegroundWindow() == frame && GetFocus() == text
-            };
-            let own_click = self.fixture_quick_button(QuickOutputAction::Output);
-            let same_owner = from_output && own_click && self.fixture_quick_output(hidden).is_some()
-                && self.command_home_return.is_some() && self.next == hidden
-                && get_units(text) == pending && edit_selection(text) == (1, 4)
-                && unsafe { GetForegroundWindow() == frame && GetFocus() == text };
+            let pre_root = unsafe { IsWindowVisible(text) != 0 && GetForegroundWindow() == frame };
+            let pre_edit = unsafe { GetFocus() == text };
+            let pre_range = edit_selection(text) == (1, 4);
+            let action = QuickOutputAction::Output;
+            let button = self.quick_settings.as_ref().and_then(|window| window.output.as_ref())
+                .filter(|pane| pane.is_action_button(pane.fixture_button(action)))
+                .map(|pane| pane.fixture_button(action)).unwrap_or(null_mut());
+            let native_clicked = pre_root && pre_edit && pre_range && !button.is_null();
+            if native_clicked { send(button, BM_CLICK, 0, 0); }
+            // Unlike the old host menu, this is a native sibling button.
+            // Its own press may focus it before QingDock handles the receipt.
+            let native_focus = unsafe { GetFocus() };
+            let focus_before_app = native_focus == text || (!button.is_null() && native_focus == button);
+            let queued_action = |app: &Self| app.quick_settings.as_ref()
+                .and_then(|window| window.output.as_ref()?.fixture_pending_action());
+            let exact_queued = queued_action(self) == Some((action, Some(hidden)));
+            self.dispatch_native_message(&MSG {
+                hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+            });
+            let drained = queued_action(self).is_none();
+            let post_root = unsafe { GetForegroundWindow() == frame && IsWindowVisible(text) != 0 };
+            let preserved_focus = focus_before_app && unsafe { GetFocus() == native_focus };
+            let same_pane = self.fixture_quick_output(hidden) == Some((frame, text, status));
+            let reading_kept = get_units(text) == pending && edit_selection(text) == (1, 4);
+            let same_job = self.command_home_return.is_some() && self.next == hidden
+                && self.busy.as_ref().is_some_and(|job| job.id == hidden && job.kind == Job::Script(ProcessLane::Quick)
+                    && !job.cancel.load(Ordering::Relaxed))
+                && self.app_history.json()? == prior_history;
+            let native_button_focus = !button.is_null() && native_focus == button;
+            let same_owner = native_clicked && exact_queued && drained && post_root && preserved_focus
+                && same_pane && reading_kept && same_job;
+            Self::record_smoke(format_args!(
+                "quick output same owner: pre_root={pre_root} pre_edit={pre_edit} pre_range={pre_range} native_clicked={native_clicked} exact_queued={exact_queued} drained={drained} post_root={post_root} native_button_focus={native_button_focus} preserved_focus={preserved_focus} same_pane={same_pane} reading_kept={reading_kept} same_job={same_job}"
+            ));
             let local_settings = self.fixture_quick_button(QuickOutputAction::Settings)
                 && self.fixture_builtin_open(SettingsArea::Shortcuts)
                 && unsafe { GetForegroundWindow() == frame && IsWindowVisible(text) == 0 };

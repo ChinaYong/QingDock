@@ -436,6 +436,10 @@ impl App {
             let preview_return = previewed && unsafe { GetFocus() == edit } && edit_selection(edit) == (2, 6)
                 && get(edit) == QUESTION && self.anywhere_question.as_ref().is_some_and(|w|
                     w.document().is_some_and(|d| !d.preview_open()));
+            let edit_gate = self.anywhere_question.as_ref().and_then(QuestionWindow::ime_fixture);
+            Self::record_smoke(format_args!(
+                "detached Anywhere phase=selection opened={scoped} focused={focused} recalled={recalled} previewed={previewed} preview_return={preview_return} ime={edit_gate:?}"
+            ));
             if hosted {
                 let previous = host_clipboard::launcher_clipboard_sequence();
                 // Even with focus, an arbitrary ordinary WM_COMMAND has no
@@ -444,15 +448,25 @@ impl App {
                 send(frame, WM_COMMAND, usize::from(unsafe { GetDlgCtrlID(copy) } as u16), copy as isize);
                 self.dispatch_native_message(&wake);
                 let ignored = previous == host_clipboard::launcher_clipboard_sequence();
+                let copy_enabled = unsafe { IsWindowEnabled(copy) != 0 && IsWindowVisible(copy) != 0 };
+                let copy_focus = unsafe { GetFocus() == copy && GetForegroundWindow() == frame };
+                let gate = self.anywhere_question.as_ref().and_then(QuestionWindow::ime_fixture);
                 native_key(self, copy, VK_RETURN);
                 let sequence = host_clipboard::launcher_clipboard_sequence();
                 let expected = core::selection_question_payload(QUESTION, BACKGROUND, core::QuestionContext::Selection).ok()?;
-                clipboard = Some(ignored && sequence != previous && unsafe { GetClipboardOwner() == frame }
-                    && host_clipboard::read_question_clipboard_text(sequence).as_deref() == Some(expected.as_str()));
+                let changed = sequence != previous;
+                let own = changed && unsafe { GetClipboardOwner() == frame };
+                let exact = own && host_clipboard::read_question_clipboard_text(sequence).as_deref() == Some(expected.as_str());
+                clipboard = Some(ignored && copy_enabled && copy_focus && changed && own && exact);
+                Self::record_smoke(format_args!(
+                    "detached Anywhere phase=copy ignored_unowned={ignored} enabled_visible={copy_enabled} focused={copy_focus} sequence_changed={changed} own={own} exact={exact} ime={gate:?}"
+                ));
             }
             native_key(self, edit, VK_ESCAPE);
-            let closed = self.anywhere_question.as_ref().is_some_and(|w| !w.foreground() && w.document().is_none())
-                && self.next == blank && self.busy.is_none() && self.conv.draft == PARKED;
+            let retired_document = self.anywhere_question.as_ref().is_some_and(|w| w.document().is_none());
+            let dismissed = unsafe { IsWindowVisible(frame) == 0 };
+            let closed = retired_document && dismissed && self.next == blank && self.busy.is_none() && self.conv.draft == PARKED;
+            Self::record_smoke(format_args!("detached Anywhere phase=close retired_document={retired_document} dismissed={dismissed} closed={closed}"));
             if hosted {
                 struct OwnedConfig(PathBuf);
                 impl Drop for OwnedConfig {
@@ -481,7 +495,10 @@ impl App {
                 self.select_row(row);
                 let hit = match &self.items[row].1 { Action::Registered(hit) => hit.as_ref().clone(), _ => return None };
                 unsafe { SetFocus(self.results.hwnd()); }
-                let home = self.home_question_paste_witness(HomeQuestionPasteOrigin::Result(hit))?;
+                let home = self.home_question_paste_witness(HomeQuestionPasteOrigin::Result(hit));
+                let host_focus = unsafe { GetForegroundWindow() == self.h && GetFocus() == self.results.hwnd() };
+                Self::record_smoke(format_args!("detached Anywhere phase=home_candidate host_focus={host_focus} valid_witness={}", home.is_some()));
+                let home = home?;
                 self.question_paste = Some(QuestionPaste { purpose: QuestionPastePurpose::Home, home: Some(home),
                     stamp: self.action_stamp(), expires: std::time::Instant::now() + std::time::Duration::from_secs(2) });
                 let admitted = self.finish_question_paste(Some(BACKGROUND.into())).is_ok()
@@ -496,7 +513,13 @@ impl App {
                         && self.next == blank + 1 && self.anywhere_question.as_ref().is_some_and(|w|
                             w.document().is_some_and(|d| d.exportable_answer() == Some("合成请求成功")));
                 }
-                served = Some(admitted && no_autosend && probe.finish(real_result).state == "served" && real_result);
+                let attempted = self.next == blank + 1;
+                let server = probe.finish(real_result);
+                served = Some(admitted && no_autosend && server.state == "served" && real_result);
+                Self::record_smoke(format_args!(
+                    "detached Anywhere phase=home_paste closed_selection={closed} admitted={admitted} no_autosend={no_autosend} attempted={attempted} result={real_result} server={}/{}",
+                    server.stage, server.state,
+                ));
                 native_key(self, edit, VK_ESCAPE);
                 // Host a second document without contacting any provider.
                 // Use the actual native Cancel/Back and production reducer;

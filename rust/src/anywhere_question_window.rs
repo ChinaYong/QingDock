@@ -5,7 +5,7 @@ use crate::{
         NativeReplyAppend, REPLY_APPEND_UNITS},
     anywhere_question::{Document, DraftStamp, ReplyOwner},
     core::{self, QuestionContext, Res},
-    host_clipboard, keyboard_menu::ImeUiState,
+    host_clipboard, keyboard_menu::{ImeProbe, ImeUiState},
     native::{self, wide},
     plugin_frame::{Frame, FrameEvent, Kind},
 };
@@ -100,17 +100,23 @@ fn with_slot<T>(owner: HWND, f: impl FnOnce(&mut UiSlot) -> T) -> Option<T> {
     UI.with(|slots| slots.borrow_mut().iter_mut().find(|s| s.hwnd == owner).map(f))
 }
 
-fn ime_active(owner: HWND) -> bool {
-    let Some((tracked, edit)) = with_slot(owner, |s| (s.ime, s.edit)) else { return true; };
+fn ime_probe(owner: HWND) -> Option<ImeProbe> {
+    let (tracked, edit) = with_slot(owner, |s| (s.ime, s.edit))?;
     unsafe {
         let context = ImmGetContext(edit);
-        if context.is_null() { return tracked.is_active(); }
-        let composition = ImmGetCompositionStringW(context, GCS_COMPSTR, null_mut(), 0) > 0;
-        let mut count = 0;
-        let candidates = ImmGetCandidateListCountW(context, &mut count) > 0 || count > 0;
+        if context.is_null() { return Some(ImeProbe { tracked, ..ImeProbe::default() }); }
+        let comp_str_bytes = ImmGetCompositionStringW(context, GCS_COMPSTR, null_mut(), 0);
+        let mut candidate_list_count = 0;
+        let candidate_list_bytes = ImmGetCandidateListCountW(context, &mut candidate_list_count);
         ImmReleaseContext(edit, context);
-        tracked.is_active() || composition || candidates
+        Some(ImeProbe { tracked, comp_str_bytes, candidate_list_bytes, candidate_list_count })
     }
+}
+
+fn ime_active(owner: HWND) -> bool {
+    // Share the launcher rule: an allocated candidate buffer is not proof
+    // of an active candidate list when the reported list count is zero.
+    ime_probe(owner).is_none_or(ImeProbe::is_active)
 }
 
 fn capture(owner: HWND, focus: HWND, action: Action) -> Option<Receipt> {
@@ -321,6 +327,7 @@ impl QuestionWindow {
     pub(crate) fn action_control(&self, action: Action) -> HWND { self.buttons[action.index()] }
     pub(crate) fn editor(&self) -> HWND { self.edit }
     pub(crate) fn output(&self) -> HWND { self.output }
+    pub(crate) fn ime_fixture(&self) -> Option<ImeProbe> { ime_probe(self.hwnd()) }
     pub(crate) fn appended_last_frame(&self) -> bool { self.appended_last_frame }
     pub(crate) fn focus_editor_on_recall(&self) {
         if self.document().is_some_and(|doc| !doc.preview_open() && doc.pending().is_none()) {

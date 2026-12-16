@@ -321,6 +321,12 @@ impl Pane {
             && unsafe { GetParent(button) == self.hwnd && IsWindowVisible(button) != 0 && IsWindowEnabled(button) != 0 }
     }
 
+    pub(crate) fn fixture_pending_action(&self) -> Option<(Action, Option<u64>)> {
+        self.update_slot(|slot| slot.pending.filter(|request|
+            request.pane == slot.instance && request.presentation == slot.presentation)
+            .map(|request| (request.action, request.job))).flatten()
+    }
+
     pub(crate) fn fixture_fields(&self) -> (HWND, HWND) { (self.text, self.state) }
 
     pub(crate) fn fixture_button(&self, action: Action) -> HWND {
