@@ -101,6 +101,7 @@ const QUESTION_MODEL_BUTTON: &str = "模型 ▾";
 const PICK_VISIBILITY_TIMER: usize = 28;
 const QUESTION_PASTE_TIMER: usize = 30;
 const QUESTION_PASTE_MS: u32 = 8_000;
+const QUESTION_PASTE_READING: &str = "正在读取剪贴板文字，不会发送。";
 const SIDE_TEST_TIMER: usize = 29;
 const SIDE_TEST_MS: u32 = 15_000;
 const SIDE_TEST_READY: &str = "15 秒内切到记事本并长按侧键，本次不读选区。";
@@ -3549,6 +3550,9 @@ impl App {
         show(self.buttons[4], matches!(view, View::Answer | View::Quick));
         let paste_background = view == View::Answer && self.selection_question.is_none()
             && self.registry.plugin_visible(plugins::ANYWHERE, Surface::Launcher);
+        if paste_background {
+            unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(self.buttons[5], 1); }
+        }
         show(self.buttons[5], view == View::Pick || paste_background);
         if (view == View::Pick || paste_background) && !self.tooltip.is_null() {
             let label = &self.pin_paste_tip_text[usize::from(paste_background)];
@@ -6540,7 +6544,9 @@ impl App {
             && !self.quit && stamp == self.action_stamp() && !has_pending_session_event_since(0)
             && !self.ime_blocks_focus(self.edit)
             && unsafe { IsWindowVisible(self.h) != 0 && GetForegroundWindow() == self.h
-                && IsWindowVisible(self.buttons[5]) != 0 && GetFocus() == self.buttons[5] }
+                && IsWindowVisible(self.buttons[5]) != 0
+                && windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(self.buttons[5]) != 0
+                && GetFocus() == self.buttons[5] }
     }
 
     fn begin_question_paste(&mut self) -> Res<()> {
@@ -6569,12 +6575,17 @@ impl App {
             self.cancel_question_paste();
             return Err("无法开始粘贴背景。".into());
         }
-        self.status("正在读取剪贴板文字，不会发送。");
+        self.status(QUESTION_PASTE_READING);
         Ok(())
     }
 
     fn cancel_question_paste(&mut self) {
-        if self.question_paste.take().is_some() { unsafe { KillTimer(self.h, QUESTION_PASTE_TIMER); } }
+        if self.question_paste.take().is_some() {
+            unsafe { KillTimer(self.h, QUESTION_PASTE_TIMER); }
+            if self.view == View::Answer && get(self.status) == QUESTION_PASTE_READING {
+                set(self.status, "");
+            }
+        }
     }
 
     fn question_paste_tick(&mut self) {
@@ -6781,7 +6792,10 @@ impl App {
 
     fn send_ai(&mut self) -> Res<()> {
         if self.selection_question.is_some() { self.send_selection_question() }
-        else { self.send_ai_with_credit(None, false) }
+        else {
+            self.cancel_question_paste();
+            self.send_ai_with_credit(None, false)
+        }
     }
 
     fn send_ai_with_credit(
@@ -7871,6 +7885,7 @@ impl App {
     }
     fn sessions_menu(&mut self) -> Res<()> {
         if self.selection_question.is_some() { return self.selection_model_menu(); }
+        self.cancel_question_paste();
         if self.busy.is_some() {
             return Err("会话正在生成结果，请先等完成或取消。".into());
         }
@@ -15609,7 +15624,10 @@ exit $Code
         // Exercise the separate native composer entry at a synthetic receipt.
         // No physical clipboard access or valid model send is performed here.
         let pasted = if stale {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
+            unsafe { EnableWindow(self.buttons[5], 0); } // Prior unreadable Pick disabled the reused control.
             self.switch(View::Answer);
+            let enabled = unsafe { IsWindowVisible(self.buttons[5]) != 0 && IsWindowEnabled(self.buttons[5]) != 0 };
             set(self.edit, PARKED);
             self.dispatch_native_message(&MSG { hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } });
             unsafe { SetFocus(self.buttons[5]); }
@@ -15618,7 +15636,7 @@ exit $Code
             self.question_paste = Some(QuestionPaste {
                 stamp, expires: std::time::Instant::now() + std::time::Duration::from_secs(2),
             });
-            let local = self.finish_question_paste(Some(CONTEXT.into())).is_ok()
+            let local = self.finish_question_paste(Some(CONTEXT.into())).is_ok() && enabled
                 && self.next == active && self.busy.is_none() && get(self.edit).is_empty()
                 && get(self.hint).contains("剪贴板背景") && get(self.buttons[0]) == "发送（含背景）"
                 && self.selection_question.as_ref().is_some_and(|q| q.source == core::QuestionContext::Clipboard
