@@ -66,6 +66,7 @@ const PRESET_PROVIDER: u16 = 114;
 const FETCH_MODELS: u16 = 115;
 const MODEL_CATALOG: u16 = 116;
 const TEMPLATE_SHORTCUT: u16 = 117;
+const FIND_SHORTCUT: u16 = 118;
 const MODEL_FIELD: usize = 2;
 const EDIT_CHANGED: u16 = 0x0300;
 const PRESET_PROVIDER_FIELD: usize = 2;
@@ -73,6 +74,7 @@ const LIVE_THEME: u16 = 240;
 const LIVE_LAYOUT: u16 = 241;
 const LIVE_DOUBLE_PINYIN: u16 = 242;
 const EDIT_READ_LIMIT: usize = 25_000;
+const SHORTCUT_FIND_LIMIT: usize = 128;
 const MATCH_SAMPLE_LIMIT: usize = 512;
 const MATCH_EXTRA_HEIGHT: i32 = 168;
 const CHECK_SUBCLASS: usize = 1;
@@ -151,7 +153,7 @@ impl Mode {
                 "从「模型连接」选择已配置的连接。填写 HTTPS 网页时只打开网页并复制文字。"
             }
             Self::Commands => {
-                "主页：关键字加文字。也可直接匹配正则或网址。"
+                "主页：关键字 + 文字"
             }
             Self::Providers => "填完整推理 URL，含 /chat/completions。更换地址后请重填 API 密钥。",
             Self::Appearance => "选择后立即保存。双拼仅用于应用名搜索，不影响 Windows 输入法。",
@@ -498,7 +500,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
             );
             return 1;
         }
-        WM_DRAWITEM if l != 0 && matches!(w as u16, ADD | REMOVE | TEMPLATE_SHORTCUT | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK | OPEN_PLUGINS | FETCH_MODELS) => {
+        WM_DRAWITEM if l != 0 && matches!(w as u16, ADD | REMOVE | TEMPLATE_SHORTCUT | FIND_SHORTCUT | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK | OPEN_PLUGINS | FETCH_MODELS) => {
             launcher_theme::draw_settings_button(
                 h, &*(l as *const DRAWITEMSTRUCT), chrome_palette(h), w == SAVE as usize,
             );
@@ -511,7 +513,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
         _ => {}
     }
     let event = match m {
-        WM_COMMAND if matches!(w as u16, CAT | PRESET_PROVIDER | FETCH_MODELS | MODEL_CATALOG | TEMPLATE_SHORTCUT | LIVE_THEME | LIVE_LAYOUT | LIVE_DOUBLE_PINYIN)
+        WM_COMMAND if matches!(w as u16, CAT | PRESET_PROVIDER | FETCH_MODELS | MODEL_CATALOG | TEMPLATE_SHORTCUT | FIND_SHORTCUT | LIVE_THEME | LIVE_LAYOUT | LIVE_DOUBLE_PINYIN)
             && (l == 0 || GetDlgItem(h, i32::from(w as u16)) != l as HWND) => return 0,
         WM_COMMAND => Event::Command(w as u16, (w >> 16) as u16),
         WM_CLOSE => Event::Close,
@@ -628,6 +630,9 @@ struct Editor {
     heading: HWND,
     empty: HWND,
     list: HWND,
+    shortcut_find_label: HWND,
+    shortcut_find_edit: HWND,
+    shortcut_find_next: HWND,
     hint: HWND,
     build_label: HWND,
     err: HWND,
@@ -749,6 +754,17 @@ impl Editor {
             WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, OPEN_PLUGINS);
         let heading = win(h, "Static", "", 0, 0, 0);
         let empty = win(h, "Static", "", 0, 0, 0);
+        let [shortcut_find_label, shortcut_find_edit, shortcut_find_next] =
+            if area == SettingsArea::Shortcuts {
+                let label = win(h, "Static", "查找指令", SS_CENTERIMAGE | SS_NOPREFIX, 0, 0);
+                let edit = win(h, "Edit", "", WS_TABSTOP | ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, 0);
+                msg(edit, EM_LIMITTEXT, SHORTCUT_FIND_LIMIT, 0);
+                msg(edit, 0x1501, 0, wide("名称或关键字").as_ptr() as isize);
+                let next = win(h, "Button", "下一个", WS_TABSTOP | BS_OWNERDRAW as u32, 0, FIND_SHORTCUT);
+                [label, edit, next]
+            } else {
+                [null_mut(); 3]
+            };
         let list = win(
             h,
             "ListBox",
@@ -862,7 +878,9 @@ impl Editor {
             .chain(appearance_labels)
             .chain([match_toggle, match_label, match_sample, match_check, match_result])
             .any(|v| v.is_null())
-            || (area == SettingsArea::Shortcuts && template_shortcut.is_null())
+            || (area == SettingsArea::Shortcuts
+                && [template_shortcut, shortcut_find_label, shortcut_find_edit, shortcut_find_next]
+                    .iter().any(|field| field.is_null()))
         {
             DestroyWindow(h);
             return Err("无法初始化全部设置控件。".into());
@@ -886,6 +904,9 @@ impl Editor {
             heading,
             empty,
             list,
+            shortcut_find_label,
+            shortcut_find_edit,
+            shortcut_find_next,
             hint,
             build_label,
             err,
@@ -1129,8 +1150,10 @@ impl Editor {
                 {
                     msg(h, WM_SETFONT, self.font as usize, 1);
                 }
-                if !self.template_shortcut.is_null() {
-                    msg(self.template_shortcut, WM_SETFONT, self.font as usize, 1);
+                for field in [self.template_shortcut, self.shortcut_find_label, self.shortcut_find_edit,
+                    self.shortcut_find_next].into_iter().filter(|field| !field.is_null())
+                {
+                    msg(field, WM_SETFONT, self.font as usize, 1);
                 }
                 let title_font = CreateFontW(
                     -px(20), 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET as u32,
@@ -1163,7 +1186,20 @@ impl Editor {
             msg(self.rail, LB_SETITEMHEIGHT, 0, px(NAV_ROW_HEIGHT) as isize);
             rect(self.heading, content, 12, plugins_x - content - 8, 26);
             rect(self.plugins, plugins_x, 12, 96, 26);
-            rect(self.hint, content, 42, w - content - EDGE, if short { 22 } else { 32 });
+            if m == Mode::Commands {
+                let edit_width = (w - content - 182).clamp(64, 160);
+                let hint_x = content + edit_width + 150;
+                rect(self.shortcut_find_label, content, 42, 64, 22);
+                rect(self.shortcut_find_edit, content + 68, 42, edit_width, 22);
+                rect(self.shortcut_find_next, content + 74 + edit_width, 42, 64, 22);
+                rect(self.hint, hint_x, 42, w - hint_x - EDGE, 22);
+                show(self.hint, w - hint_x - EDGE >= 142);
+                for field in [self.shortcut_find_label, self.shortcut_find_edit, self.shortcut_find_next] {
+                    show(field, true);
+                }
+            } else {
+                rect(self.hint, content, 42, w - content - EDGE, if short { 22 } else { 32 });
+            }
             let list_bottom = if m == Mode::Commands { action_y - 83 } else { action_y };
             rect(self.list, content, form_top, collection, list_bottom - form_top - 8);
             if m == Mode::Commands {
@@ -1487,7 +1523,10 @@ impl Editor {
         unsafe {
             EnableWindow(self.remove, self.index.is_some() as i32);
             if !self.template_shortcut.is_null() {
-                EnableWindow(self.template_shortcut, (self.index.is_some() && self.shortcut_template.is_none()) as i32);
+                let has_items = self.index.is_some();
+                EnableWindow(self.template_shortcut, (has_items && self.shortcut_template.is_none()) as i32);
+                EnableWindow(self.shortcut_find_edit, has_items as i32);
+                EnableWindow(self.shortcut_find_next, has_items as i32);
             }
         }
         self.layout();
@@ -2092,6 +2131,59 @@ impl Editor {
         }
         Ok(())
     }
+    fn find_next_shortcut(&mut self) -> Res<()> {
+        if self.mode != Mode::Commands || unsafe {
+            IsWindowVisible(self.shortcut_find_next) == 0 || IsWindowEnabled(self.shortcut_find_next) == 0
+        } {
+            return Ok(());
+        }
+        let Some(current) = self.index.filter(|&row| row < self.general.shortcuts.len()) else { return Ok(()); };
+        if composing(self.shortcut_find_edit)
+            || edit_length(self.shortcut_find_edit).is_none_or(|length| length > SHORTCUT_FIND_LIMIT)
+        {
+            return Ok(());
+        }
+        let needle = get(self.shortcut_find_edit).trim().to_lowercase();
+        if needle.is_empty() {
+            put(self.err, "请输入名称或关键字。");
+            return Ok(());
+        }
+        let count = self.general.shortcuts.len();
+        // Walk the staged records in native list order, wrapping once. The
+        // list is never filtered or remapped, even for an unsaved template.
+        let target = (current + 1..count).chain(0..=current).find(|&row| {
+            let record = &self.general.shortcuts[row];
+            record.name.to_lowercase().contains(&needle) || record.keyword.to_lowercase().contains(&needle)
+        });
+        let Some(target) = target else {
+            put(self.err, "没有匹配的快捷指令。");
+            return Ok(());
+        };
+        if target != current {
+            if !self.plugin_fields_unchanged() {
+                return Err("请先保存或恢复当前指令的修改，再查找其他指令。".into());
+            }
+            if self.shortcut_template.as_ref().is_some_and(|draft| draft.row == current)
+                && self.general.shortcuts[current].keyword.is_empty()
+            {
+                return Err("先填写新指令的关键字，或取消草稿。".into());
+            }
+            // Leave every pristine record byte-for-byte intact. Running the
+            // normal capture here would normalize an untouched regex or path.
+            self.index = Some(target);
+            self.fill();
+            if msg(self.list, LB_GETCURSEL, 0, 0) != target as isize
+                || msg(self.list, LB_GETCOUNT, 0, 0) != count as isize
+            {
+                self.index = Some(current);
+                self.fill();
+                return Err("无法定位这条指令，请重试。".into());
+            }
+        }
+        put(self.err, &format!("已定位列表中的第 {} 条指令。", target + 1));
+        Ok(())
+    }
+
     fn add_shortcut_from_template(&mut self) -> Res<()> {
         if self.mode != Mode::Commands || self.shortcut_template.is_some()
             || unsafe { IsWindowVisible(self.template_shortcut) == 0 || IsWindowEnabled(self.template_shortcut) == 0 }
@@ -2384,6 +2476,7 @@ impl Editor {
                 if self.mode == Mode::Providers => self.clear_catalog(),
             Event::Command(ADD, 0) => self.add_item()?,
             Event::Command(TEMPLATE_SHORTCUT, 0) => self.add_shortcut_from_template()?,
+            Event::Command(FIND_SHORTCUT, 0) => self.find_next_shortcut()?,
             Event::Command(REMOVE, 0) => self.remove_item()?,
             Event::Command(BROWSE, 0) => self.browse(),
             Event::Command(SCRIPT_EDITOR, 0) => self.author_script()?,
@@ -2894,6 +2987,21 @@ impl Panel {
             return false;
         }
         let e = &self.editor;
+        if e.mode == Mode::Commands && focus == message.hwnd
+            && [e.shortcut_find_edit, e.shortcut_find_next].contains(&focus)
+            && message.message == WM_KEYDOWN && message.wParam == VK_RETURN as usize
+            && unsafe { GetKeyState(VK_CONTROL as i32) >= 0 && GetKeyState(VK_SHIFT as i32) >= 0
+                && GetKeyState(VK_MENU as i32) >= 0 && GetKeyState(VK_LWIN as i32) >= 0
+                && GetKeyState(VK_RWIN as i32) >= 0 }
+        {
+            if composing(e.shortcut_find_edit) { return false; }
+            if message.lParam & (1 << 30) == 0 {
+                let owner = self.hwnd() as usize;
+                EVENTS.with(|queue| queue.borrow_mut().entry(owner).or_default()
+                    .push_back(Event::Command(FIND_SHORTCUT, 0)));
+            }
+            return true;
+        }
         if focus == message.hwnd && [e.plugins, e.fetch_models].contains(&focus)
             && message.message == WM_KEYDOWN && message.wParam == VK_RETURN as usize
         {
@@ -2933,7 +3041,7 @@ impl Panel {
             return true;
         }
         let is_editor = e.texts.contains(&message.hwnd) || e.paragraphs.contains(&message.hwnd)
-            || [e.password, e.match_sample, e.match_result].contains(&message.hwnd);
+            || [e.password, e.match_sample, e.match_result, e.shortcut_find_edit].contains(&message.hwnd);
         if is_editor && select_all_edit(message, message.hwnd) {
             return true;
         }
@@ -3855,7 +3963,15 @@ fn exercise_shortcut_template(parent: HWND, dpi: i32, report: impl FnOnce(std::f
         ]"#).expect("owned fixture rules"),
         file_extensions: vec!["png".into()],
     }];
+    let another = Shortcut {
+        history_id: Some("4".repeat(32)),
+        name: "CI 第二份模板".into(),
+        keyword: "qdoc-next".into(),
+        ..seed.shortcuts[0].clone()
+    };
+    seed.shortcuts.push(another);
     let source = &seed.shortcuts[0];
+    let template_row = seed.shortcuts.len();
     let Ok(mut panel) = Panel::open_area(parent, &seed, Path::new("."), Path::new("."), SettingsArea::Shortcuts)
         else {
             report(format_args!("settings shortcut template: opened=false"));
@@ -3869,6 +3985,35 @@ fn exercise_shortcut_template(parent: HWND, dpi: i32, report: impl FnOnce(std::f
             && GetWindowLongW(button, GWL_STYLE) as u32 & WS_TABSTOP != 0
     };
     let foreground = unsafe { GetForegroundWindow() == parent };
+    let find = panel.editor.shortcut_find_edit;
+    let next = panel.editor.shortcut_find_next;
+    let search_visible = unsafe {
+        IsWindowVisible(find) != 0 && IsWindowVisible(next) != 0
+            && settings_child_rect(panel.hwnd(), find).zip(settings_child_rect(panel.hwnd(), next))
+                .is_some_and(|(edit, button)| edit.right <= button.left && edit.top == button.top)
+    };
+    put(find, "QDOC-NEXT");
+    let typing_kept = panel.take_outcome().is_none() && panel.shortcut_selected(0, source);
+    put(name, "未保存原件");
+    msg(next, BM_CLICK, 0, 0);
+    let find_dirty = panel.take_outcome().is_none() && panel.shortcut_selected(0, source)
+        && get(name) == "未保存原件" && get(panel.editor.err).contains("再查找其他指令");
+    put(name, &source.name);
+    msg(next, BM_CLICK, 0, 0);
+    let find_trigger = panel.take_outcome().is_none() && panel.shortcut_selected(1, &seed.shortcuts[1]);
+    put(find, "模板");
+    unsafe { SetFocus(find); }
+    let enter = MSG { hwnd: find, message: WM_KEYDOWN, wParam: VK_RETURN as usize, lParam: 1,
+        ..unsafe { std::mem::zeroed() } };
+    let find_wrap = panel.preprocess(&enter) && panel.take_outcome().is_none()
+        && panel.shortcut_selected(0, source) && unsafe { GetFocus() == find };
+    let held = MSG { lParam: 1 | (1 << 30), ..enter };
+    let find_repeat = panel.preprocess(&held) && panel.take_outcome().is_none()
+        && panel.shortcut_selected(0, source);
+    put(find, "qdoc-no-result");
+    msg(next, BM_CLICK, 0, 0);
+    let find_missing = panel.take_outcome().is_none() && panel.shortcut_selected(0, source)
+        && get(panel.editor.err) == "没有匹配的快捷指令。";
     put(name, "未保存原件");
     msg(button, BM_CLICK, 0, 0);
     let dirty_untouched = panel.take_outcome().is_none()
@@ -3877,14 +4022,18 @@ fn exercise_shortcut_template(parent: HWND, dpi: i32, report: impl FnOnce(std::f
     put(name, &source.name);
     msg(button, BM_CLICK, 0, 0);
     let staged_row = panel.take_outcome().is_none()
-        && panel.editor.shortcut_template.as_ref().is_some_and(|draft| draft.row == 1)
-        && panel.editor.index == Some(1) && get(key).is_empty();
+        && panel.editor.shortcut_template.as_ref().is_some_and(|draft| draft.row == template_row)
+        && panel.editor.index == Some(template_row) && get(key).is_empty();
     let stage_focus = unsafe { GetFocus() == key && IsWindowEnabled(button) == 0 };
-    let staged_literal = panel.editor.general.shortcuts.get(1).is_some_and(|draft|
+    let staged_literal = panel.editor.general.shortcuts.get(template_row).is_some_and(|draft|
         draft.history_id.is_none() && draft.matchers.is_empty() && draft.confirm && !draft.use_input
             && draft.path == source.path && draft.args == source.args && draft.file_extensions.is_empty())
         && get(panel.editor.texts[FILE_EXTENSIONS_FIELD]).is_empty()
         && !panel.editor.checked(7) && panel.editor.checked(8);
+    put(find, "qdoc-original");
+    msg(next, BM_CLICK, 0, 0);
+    let find_template = panel.take_outcome().is_none() && panel.editor.index == Some(template_row)
+        && get(key).is_empty() && get(panel.editor.err) == "先填写新指令的关键字，或取消草稿。";
     msg(save, BM_CLICK, 0, 0);
     let blank_refused = panel.take_outcome().is_none() && get(panel.editor.err).contains("关键字");
     put(key, "qDOCalIAS");
@@ -3894,21 +4043,22 @@ fn exercise_shortcut_template(parent: HWND, dpi: i32, report: impl FnOnce(std::f
     let duplicate_refused = panel.take_outcome().is_none()
         && get(panel.editor.err) == "新指令的关键字已被使用，请换一个。"
         && panel.editor.general.shortcuts.first() == Some(source);
-    panel.select_shortcut_history_row_fixture(1);
+    panel.select_shortcut_history_row_fixture(template_row);
     let restored = panel.take_outcome().is_none() && get(key) == "qDOCalIAS";
     let original_exact = panel.editor.general.shortcuts.first() == Some(source);
     put(key, "qdoc-copy");
     msg(save, BM_CLICK, 0, 0);
     let saved = matches!(panel.take_outcome(), Some(Outcome::Save(draft))
-        if draft.settings.shortcuts.first() == Some(source)
-            && draft.settings.shortcuts.get(1).is_some_and(|item|
+        if draft.settings.shortcuts.get(..template_row) == Some(seed.shortcuts.as_slice())
+            && draft.settings.shortcuts.get(template_row).is_some_and(|item|
                 item.keyword == "qdoc-copy" && item.path == source.path && item.args == source.args
                     && item.confirm && !item.use_input && item.history_id.is_none()
                     && item.matchers.is_empty() && item.file_extensions.is_empty()));
     report(format_args!(
-        "settings shortcut template: foreground={foreground} button={native_button} dirty_refused={dirty_untouched} staged_row={staged_row} stage_focus={stage_focus} staged_literal={staged_literal} blank_refused={blank_refused} moved={moved} duplicate_refused={duplicate_refused} restored={restored} original_exact={original_exact} saved={saved}"
+        "settings shortcut find: visible={search_visible} typing_kept={typing_kept} dirty_refused={find_dirty} trigger={find_trigger} wraps={find_wrap} repeat_ignored={find_repeat} missing={find_missing} template_kept={find_template}\nsettings shortcut template: foreground={foreground} button={native_button} dirty_refused={dirty_untouched} staged_row={staged_row} stage_focus={stage_focus} staged_literal={staged_literal} blank_refused={blank_refused} moved={moved} duplicate_refused={duplicate_refused} restored={restored} original_exact={original_exact} saved={saved}"
     ));
-    native_button && dirty_untouched && staged_row && stage_focus && staged_literal
+    search_visible && typing_kept && find_dirty && find_trigger && find_wrap && find_repeat && find_missing && find_template
+        && native_button && dirty_untouched && staged_row && stage_focus && staged_literal
         && blank_refused && moved && duplicate_refused && restored && original_exact && saved
 }
 
