@@ -22,6 +22,9 @@ const BAD_IMAGE: &str = "无法接收图片。请复制 PNG 或普通位图；�
 const PASTED_CHANGED: &str = "剪贴板图片已变化，请重新粘贴图片。";
 const COMPOSE_READING: &str = "正在准备图片草稿；不会发送。";
 const COMPOSE_STALE: &str = "主页图片、焦点或预设已改变，未打开草稿。";
+pub(super) const PASTED_PROMPT: &str = "用这张图写问题…";
+const PROMPT_READING: &str = "正在准备图片和问题输入；不会发送。";
+const PROMPT_STALE: &str = "主页图片、焦点或预设已改变，未打开问题输入。";
 
 static RESULT_FOCUS: AtomicU64 = AtomicU64::new(0);
 
@@ -44,8 +47,9 @@ pub(super) struct State {
     enter: Option<Activation>,
     pointer: Option<Activation>,
     offline: OfflineImageGesture,
-    compose_enter: Option<PastedComposeActivation>,
-    compose_pointer: Option<PastedComposeActivation>,
+    compose_enter: Option<PastedImageAction>,
+    compose_pointer: Option<PastedImageAction>,
+    prompt_escape_held: bool,
 }
 impl State {
     fn allocate(&mut self) -> Res<u64> {
@@ -60,6 +64,9 @@ struct Draft {
     old_feedback: String,
     image: Option<(u64, Arc<NormalizedPng>)>,
     object: Option<ReturnedObject>,
+    // The paste-first row admits only the saved vision presets that matched
+    // when its explicitly selected source was frozen.
+    prompt_grants: Option<Vec<VisionCandidate>>,
 }
 
 struct ReturnedObject {
@@ -80,14 +87,14 @@ impl PastedMenuSeed {
 enum ReadTarget {
     Draft(u64, u32),
     Pasted(host_clipboard::PastedRaster),
-    PastedCompose(PastedComposeKey),
+    PastedAction(PastedComposeKey),
     Offline(OfflineImageKey),
 }
 
 struct Read {
     request: u64,
     target: ReadTarget,
-    compose: Option<PastedComposeActivation>,
+    pasted: Option<PastedRead>,
     stamp: ActionStamp,
     focus: u64,
     question: Vec<u16>,
@@ -115,12 +122,42 @@ struct PastedComposeKey {
 }
 
 #[derive(PartialEq, Eq)]
-pub(super) struct PastedComposeActivation {
+pub(super) struct PastedInputProof {
     key: PastedComposeKey,
     stamp: ActionStamp,
     units: Vec<u16>,
     range: (u32, u32),
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct PastedComposeActivation {
+    input: PastedInputProof,
     pub(super) candidate: VisionCandidate,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum PastedImageAction {
+    Compose(PastedComposeActivation),
+    Prompt(PastedInputProof),
+}
+impl PastedImageAction {
+    fn input(&self) -> &PastedInputProof {
+        match self { Self::Compose(claim) => &claim.input, Self::Prompt(claim) => claim }
+    }
+    fn stale(&self) -> &'static str {
+        match self { Self::Compose(_) => COMPOSE_STALE, Self::Prompt(_) => PROMPT_STALE }
+    }
+}
+
+struct PastedRead {
+    action: PastedImageAction,
+    grants: Vec<VisionCandidate>, // Nonempty for Prompt only.
+}
+impl PastedRead {
+    fn feedback(&self) -> &'static str {
+        match &self.action { PastedImageAction::Compose(_) => COMPOSE_READING,
+            PastedImageAction::Prompt(_) => PROMPT_READING }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -135,6 +172,7 @@ struct DraftWitness {
 pub(super) struct Activation {
     rows: u64,
     row: usize,
+    prompt_focus: Option<u64>,
     witness: DraftWitness,
     pub(super) candidate: VisionCandidate,
 }
@@ -170,9 +208,13 @@ impl App {
                 self.home_vision_allows_preset(p, compose_only) && self.settings.question_image_target(p).is_some())
     }
 
+    fn home_vision_compose_only(&self) -> bool {
+        self.home_vision.draft.as_ref().is_some_and(|draft| draft.object.is_some() && draft.prompt_grants.is_none())
+    }
+
     pub(super) fn show_home_vision_menu(&self) -> bool {
         self.view == View::Home && self.launcher_object.kind() == InputKind::None
-            && self.home_vision_has_target(self.home_vision_uses_pasted_object())
+            && self.home_vision_has_target(self.home_vision_compose_only())
     }
 
     fn pasted_raster(&self) -> Option<host_clipboard::PastedRaster> {
@@ -269,11 +311,13 @@ impl App {
         }
         self.require_home_vision()?;
         if !self.home_vision_foreground() { return Ok(()); }
-        self.enter_home_vision_inner(seed, None)
+        self.enter_home_vision_inner(seed, None, None)
     }
 
     fn enter_home_vision_inner(&mut self, seed: Option<LauncherDraft>,
-        imported: Option<(u64, NormalizedPng)>) -> Res<()> {
+        imported: Option<(u64, NormalizedPng)>, prompt_grants: Option<Vec<VisionCandidate>>) -> Res<()> {
+        let writing = prompt_grants.is_some();
+        if writing && (imported.is_none() || seed.is_some()) { return Err(PROMPT_STALE.into()); }
         let mut text = self.home_vision_edit_units().ok_or("无法完整保留原搜索文字。")?;
         let selection = self.search_selection();
         if selection.0 > selection.1 || selection.1 as usize > text.len() {
@@ -301,8 +345,10 @@ impl App {
         let image = imported.map(|(request, image)| (request, Arc::new(image)));
         let image_size = image.as_ref().map(|(_, image)| image.metadata());
         let mut old_feedback = self.home_feedback.borrow().clone();
-        if object.is_some() && old_feedback == READING { old_feedback = HOME_OBJECT_READY.into(); }
-        self.home_vision.draft = Some(Draft { id, prior, old_feedback, image, object });
+        if object.is_some() && matches!(old_feedback.as_str(), READING | PROMPT_READING) {
+            old_feedback = HOME_OBJECT_READY.into();
+        }
+        self.home_vision.draft = Some(Draft { id, prior, old_feedback, image, object, prompt_grants });
         VISION_EDIT.with(|owner| owner.set(self.search as usize));
         self.home_clear_undo = None;
         self.home_keyboard_choice = None;
@@ -329,7 +375,15 @@ impl App {
         self.layout();
         self.focus();
         if keep_text { send(self.search, EM_SETSEL, selection.0 as usize, selection.1 as isize); }
-        self.status(if image_size.is_some() { "已带入原图。输入问题后选择草稿预设，不会直接发送。" } else { NOT_READY });
+        if writing && unsafe { GetForegroundWindow() != self.h || GetFocus() != self.search } {
+            self.retire_home_vision(false);
+            let error = "没有切换到问题输入框，已保留主页原图。";
+            self.status(error);
+            return Err(error.into());
+        }
+        self.status(if writing { "已带入原图。先写问题，再选择预设；不会自动发送。" }
+            else if image_size.is_some() { "已带入原图。输入问题后选择草稿预设，不会直接发送。" }
+            else { NOT_READY });
         Ok(())
     }
 
@@ -378,7 +432,11 @@ impl App {
 
     pub(super) fn home_vision_empty_message(&self) -> Option<&'static str> {
         let draft = self.home_vision.draft.as_ref().filter(|_| self.view == View::Home)?;
-        Some(if draft.image.is_some() {
+        Some(if draft.prompt_grants.as_ref().is_some_and(|grants| !self.pasted_compose_plugin_visible()
+            || !grants.iter().any(|grant| self.settings.question_image_target(&grant.preset).as_ref() == Some(&grant.target)))
+        {
+            "图片预设或模型已改变。问题和原图仍保留；可退出后重试。"
+        } else if draft.image.is_some() {
             "输入问题后，选择可使用图片的预设。"
         } else {
             "在框中输入要问的正文，Ctrl+V 粘贴一张图片。"
@@ -432,12 +490,14 @@ impl App {
         self.queue_home_image_read(target, None)
     }
 
-    fn queue_home_image_read(&mut self, target: ReadTarget, compose: Option<PastedComposeActivation>) -> Res<()> {
+    fn queue_home_image_read(&mut self, target: ReadTarget, pasted: Option<PastedRead>) -> Res<()> {
         let request = self.home_vision.allocate()?;
         let revoked = Arc::new(AtomicBool::new(false));
         let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let feedback = pasted.as_ref().map_or(if matches!(target, ReadTarget::Offline(_)) { OFFLINE_READING }
+            else { READING }, PastedRead::feedback);
         let read = Read {
-            request, target, compose, stamp: self.action_stamp(), focus: SEARCH_FOCUS.with(Cell::get),
+            request, target, pasted, stamp: self.action_stamp(), focus: SEARCH_FOCUS.with(Cell::get),
             question: self.home_vision_edit_units().ok_or("问题超过可接收的范围。")?,
             range: self.search_selection(), revoked: revoked.clone(), until,
         };
@@ -452,7 +512,7 @@ impl App {
         let (owner, field) = (self.h as usize, self.search as usize);
         let strict = match target {
             ReadTarget::Offline(key) => Some((key.field, key.raster, None)),
-            ReadTarget::PastedCompose(key) => Some((key.field, key.raster, Some(key.focus))),
+            ReadTarget::PastedAction(key) => Some((key.field, key.raster, Some(key.focus))),
             _ => None,
         }.map(|(field, raster, focus)| (field, raster, focus, INPUT_EPOCH.with(InputEpoch::guard)));
         if thread::Builder::new().name("qingdock-home-image".into()).spawn(move || {
@@ -471,7 +531,7 @@ impl App {
                 let from = match target {
                     ReadTarget::Draft(_, sequence) => host_clipboard::read_home_vision_clipboard(sequence, &current),
                     ReadTarget::Pasted(raster) => raster.read(&current),
-                    ReadTarget::PastedCompose(key) => key.raster.read(&current),
+                    ReadTarget::PastedAction(key) => key.raster.read(&current),
                     ReadTarget::Offline(key) => key.raster.read(&current),
                 };
                 // Close the Clipboard before a decoder/encoder can run.
@@ -489,7 +549,7 @@ impl App {
                         .and_then(|png| crate::offline_image::analyze(&png).ok());
                     bridge.send(Worker::HomeOfflineImage(request, outcome.filter(|_| current())));
                 }
-                ReadTarget::PastedCompose(key) => {
+                ReadTarget::PastedAction(key) => {
                     let outcome = value.filter(|png| current() && same_image_dimensions(key.metadata, png.metadata()));
                     bridge.send(Worker::HomeVisionPasted(request, outcome));
                 }
@@ -501,11 +561,7 @@ impl App {
             if matches!(target, ReadTarget::Draft(..)) { self.rebuild_with_selection(RebuildSelection::Restore(None)); }
             return Err("无法开始读取图片。".into());
         }
-        self.status(match target {
-            ReadTarget::Offline(_) => OFFLINE_READING,
-            ReadTarget::PastedCompose(_) => COMPOSE_READING,
-            _ => READING,
-        });
+        self.status(feedback);
         Ok(())
     }
 
@@ -519,10 +575,10 @@ impl App {
         self.home_vision.compose_enter = None;
         self.home_vision.compose_pointer = None;
         if self.home_vision.read.as_ref().is_some_and(|read|
-            matches!(read.target, ReadTarget::Pasted(_) | ReadTarget::PastedCompose(_) | ReadTarget::Offline(_)))
+            matches!(read.target, ReadTarget::Pasted(_) | ReadTarget::PastedAction(_) | ReadTarget::Offline(_)))
         {
             self.revoke_home_vision_read();
-            if matches!(self.home_feedback.borrow().as_str(), READING | COMPOSE_READING | OFFLINE_READING) {
+            if matches!(self.home_feedback.borrow().as_str(), READING | COMPOSE_READING | PROMPT_READING | OFFLINE_READING) {
                 self.status(HOME_OBJECT_READY);
             }
         }
@@ -532,7 +588,7 @@ impl App {
         match target {
             ReadTarget::Draft(id, _) => self.home_vision.draft.as_ref().is_some_and(|d| d.id == id),
             ReadTarget::Pasted(raster) => self.pasted_raster() == Some(raster),
-            ReadTarget::PastedCompose(key) => self.owns_pasted_compose_key(key),
+            ReadTarget::PastedAction(key) => self.owns_pasted_compose_key(key),
             ReadTarget::Offline(key) => self.owns_home_offline_image(key),
         }
     }
@@ -543,7 +599,7 @@ impl App {
                 && (read.stamp != self.action_stamp() || self.home_vision_edit_units().as_ref() != Some(&read.question)));
         if owns {
             self.revoke_home_vision_read();
-            if matches!(self.home_feedback.borrow().as_str(), READING | COMPOSE_READING | OFFLINE_READING) {
+            if matches!(self.home_feedback.borrow().as_str(), READING | COMPOSE_READING | PROMPT_READING | OFFLINE_READING) {
                 self.status(if self.home_vision_active() { "问题已改变；已停止本次读取，保留原背景。" }
                     else { "筛选已改变；已停止读取，保留原图。" });
             }
@@ -562,17 +618,18 @@ impl App {
                         else if !key.raster.is_current() { PASTED_CHANGED } else { HOME_OBJECT_READY });
                 }
             }
-        } else if let Some(claim) = read.compose.as_ref() {
+        } else if let Some(pasted) = read.pasted.as_ref() {
             if !read.revoked.load(Ordering::Acquire)
-                && (expired || !self.home_pasted_compose_current(claim, false)
+                && (expired || !self.home_pasted_action_current(&pasted.action)
                     || !self.pasted_compose_has_room())
             {
-                let owns = self.owns_pasted_compose_key(claim.key);
+                let key = pasted.action.input().key;
+                let owns = self.owns_pasted_compose_key(key);
                 self.revoke_home_vision_read();
-                if owns && self.home_feedback.borrow().as_str() == COMPOSE_READING {
-                    self.status(if expired { "图片草稿读取超时；已保留原图。" } else if !claim.key.raster.is_current() {
+                if owns && self.home_feedback.borrow().as_str() == pasted.feedback() {
+                    self.status(if expired { "读取图片超时；已保留原图。" } else if !key.raster.is_current() {
                         PASTED_CHANGED
-                    } else { COMPOSE_STALE });
+                    } else { pasted.action.stale() });
                 }
             }
         } else if expired {
@@ -589,15 +646,20 @@ impl App {
         self.home_vision_paste_tick();
         let Some(read) = self.home_vision.read.take() else { return; };
         unsafe { KillTimer(self.h, TIMER); }
-        if let Some(claim) = read.compose {
-            if read.revoked.load(Ordering::Acquire) || !self.owns_pasted_compose_key(claim.key) { return; }
-            let result = if !self.home_pasted_compose_current(&claim, false) {
-                Err((if claim.key.raster.is_current() { COMPOSE_STALE } else { PASTED_CHANGED }).into())
+        if let Some(pasted) = read.pasted {
+            let key = pasted.action.input().key;
+            let feedback = pasted.feedback();
+            if read.revoked.load(Ordering::Acquire) || !self.owns_pasted_compose_key(key) { return; }
+            let result = if !self.home_pasted_action_current(&pasted.action) {
+                Err((if key.raster.is_current() { pasted.action.stale() } else { PASTED_CHANGED }).into())
             } else if let Some(png) = outcome {
-                self.publish_home_pasted_compose(claim, png)
+                match pasted.action {
+                    PastedImageAction::Compose(claim) => self.publish_home_pasted_compose(claim, png),
+                    PastedImageAction::Prompt(claim) => self.publish_pasted_prompt(claim, request, png, pasted.grants),
+                }
             } else { Err(BAD_IMAGE.into()) };
             if let Err(error) = result {
-                if self.view == View::Home && self.home_feedback.borrow().as_str() == COMPOSE_READING {
+                if self.view == View::Home && self.home_feedback.borrow().as_str() == feedback {
                     self.status(&error);
                 }
             }
@@ -615,7 +677,7 @@ impl App {
                 else if let Err(error) = self.require_pasted_home_vision() { Err(error) }
                 else if !raster.is_current() { Err(PASTED_CHANGED.into()) }
                 else if !current(self) { Err("主页或筛选已改变，已保留原图。".into()) }
-                else if let Some(image) = outcome { self.enter_home_vision_inner(None, Some((request, image))) }
+                else if let Some(image) = outcome { self.enter_home_vision_inner(None, Some((request, image)), None) }
                 else { Err(BAD_IMAGE.into()) };
             if let Err(error) = result {
                 if self.home_feedback.borrow().as_str() == READING { self.status(&error); }
@@ -674,6 +736,39 @@ impl App {
             .collect()
     }
 
+    pub(super) fn home_pasted_prompt_row(&self, filter: &str) -> Option<(i32, Item)> {
+        // Seeing the action grants no read. Both clipboard freshness and
+        // durable policy are checked only on an explicit native activation.
+        let filter = filter.trim();
+        (self.pasted_raster().is_some() && self.pasted_compose_plugin_visible()
+            && self.home_vision_has_target(false)
+            && (filter.is_empty() || PASTED_PROMPT.contains(filter) || "图片提问".contains(filter)))
+            .then(|| (105, (PASTED_PROMPT.into(), Action::PastedPrompt)))
+    }
+
+    fn pasted_prompt_grants(settings: &Settings) -> Vec<VisionCandidate> {
+        // Named rows must be distinguishable before a Direct selection. Use
+        // the exact visible label and suppress conflicting/truncated names.
+        let mut counts = std::collections::BTreeMap::new();
+        let rows = settings.presets.iter().filter_map(|preset| {
+            let target = settings.question_image_target(preset)?;
+            let label = Self::home_vision_action_label(preset)?;
+            *counts.entry(label.to_lowercase()).or_insert(0usize) += 1;
+            Some((label, preset, target))
+        }).collect::<Vec<_>>();
+        rows.into_iter().filter_map(|(label, preset, target)| (counts.get(&label.to_lowercase()) == Some(&1))
+            .then(|| VisionCandidate { preset: preset.clone(), target })).take(40).collect()
+    }
+
+    fn require_pasted_prompt_grants(&self, expected: &[VisionCandidate]) -> Res<()> {
+        self.require_home_vision_config()?;
+        let disk = ConfigRevision::read(&self.config)?.settings()?;
+        if expected.is_empty() || Self::pasted_prompt_grants(&self.settings).as_slice() != expected
+            || Self::pasted_prompt_grants(&disk).as_slice() != expected
+        { return Err("图片预设或模型连接已改变，未打开问题输入。".into()); }
+        Ok(())
+    }
+
     fn owns_pasted_compose_key(&self, key: PastedComposeKey) -> bool {
         self.pasted_raster() == Some(key.raster) && self.launcher_object.as_image() == Some(&key.metadata)
     }
@@ -688,9 +783,10 @@ impl App {
         Some((rect.left, rect.top, rect.right, rect.bottom))
     }
 
-    fn capture_home_pasted_compose(&self, field: HWND) -> Option<PastedComposeActivation> {
+    fn capture_home_pasted_action(&self, field: HWND) -> Option<PastedImageAction> {
         let row = usize::try_from(self.selected_row()).ok()?;
-        let (_, Action::PastedCompose(candidate)) = self.items.get(row)? else { return None; };
+        let (_, item) = self.items.get(row)?;
+        if !matches!(item, Action::PastedCompose(_) | Action::PastedPrompt) { return None; }
         let units = self.home_vision_edit_units()?;
         let range = self.search_selection();
         if range.0 > range.1 || range.1 as usize > units.len() { return None; }
@@ -698,14 +794,18 @@ impl App {
             field: field as usize, focus: RESULT_FOCUS.load(Ordering::Acquire), row,
             rows: HOME_RESULT_ROWS.with(Cell::get), layout: self.results.mode(),
             bounds: self.pasted_compose_result_bounds(row)? };
-        let claim = PastedComposeActivation { key, stamp: self.action_stamp(), units, range,
-            candidate: candidate.as_ref().clone() };
-        self.home_pasted_compose_current(&claim, false).then_some(claim)
+        let input = PastedInputProof { key, stamp: self.action_stamp(), units, range };
+        let action = match item {
+            Action::PastedCompose(candidate) => PastedImageAction::Compose(PastedComposeActivation {
+                input, candidate: candidate.as_ref().clone(),
+            }),
+            Action::PastedPrompt => PastedImageAction::Prompt(input),
+            _ => unreachable!(),
+        };
+        self.home_pasted_action_current(&action).then_some(action)
     }
 
-    // A separate role after the *intentional* handoff. Integration must also
-    // require the exact detached foreground/editor before using that role.
-    pub(super) fn home_pasted_compose_current(&self, claim: &PastedComposeActivation, handed_off: bool) -> bool {
+    fn home_pasted_input_current(&self, claim: &PastedInputProof, handed_off: bool) -> bool {
         let key = claim.key;
         let field = key.field as HWND;
         let focus_now = RESULT_FOCUS.load(Ordering::Acquire);
@@ -730,14 +830,34 @@ impl App {
             && self.pasted_compose_result_bounds(key.row) == Some(key.bounds)
             && self.owns_pasted_compose_key(key) && key.raster.is_current()
             && self.home_vision_edit_units().as_ref() == Some(&claim.units) && self.search_selection() == claim.range
-            && matches!(self.items.get(key.row), Some((_, Action::PastedCompose(current))) if current.as_ref() == &claim.candidate)
+    }
+
+    // A separate role after the *intentional* handoff. Integration must also
+    // require the exact detached foreground/editor before using that role.
+    pub(super) fn home_pasted_compose_current(&self, claim: &PastedComposeActivation, handed_off: bool) -> bool {
+        self.home_pasted_input_current(&claim.input, handed_off)
+            && matches!(self.items.get(claim.input.key.row), Some((_, Action::PastedCompose(current))) if current.as_ref() == &claim.candidate)
             && self.pasted_compose_target(&claim.candidate.preset).as_ref() == Some(&claim.candidate.target)
     }
 
-    pub(super) fn start_home_pasted_compose(&mut self, claim: PastedComposeActivation) -> Res<()> {
-        if !claim.key.raster.is_current() { return Err(PASTED_CHANGED.into()); }
-        if !Self::text_preset_plain_modifiers() || !self.home_pasted_compose_current(&claim, false) {
-            return Err(COMPOSE_STALE.into());
+    fn home_pasted_prompt_current(&self, claim: &PastedInputProof) -> bool {
+        self.home_pasted_input_current(claim, false)
+            && matches!(self.items.get(claim.key.row), Some((_, Action::PastedPrompt)))
+            && self.pasted_compose_plugin_visible()
+    }
+
+    fn home_pasted_action_current(&self, action: &PastedImageAction) -> bool {
+        match action {
+            PastedImageAction::Compose(claim) => self.home_pasted_compose_current(claim, false),
+            PastedImageAction::Prompt(claim) => self.home_pasted_prompt_current(claim),
+        }
+    }
+
+    pub(super) fn start_home_pasted_action(&mut self, action: PastedImageAction) -> Res<()> {
+        let key = action.input().key;
+        if !key.raster.is_current() { return Err(PASTED_CHANGED.into()); }
+        if !Self::text_preset_plain_modifiers() || !self.home_pasted_action_current(&action) {
+            return Err(action.stale().into());
         }
         if !self.pasted_compose_has_room() {
             return Err("AI Anywhere 已有提问或操作在运行；没有替换原草稿。".into());
@@ -745,18 +865,68 @@ impl App {
         if self.home_vision.read.is_some() {
             return Err("仍有图片读取进行中，请稍后再试。".into());
         }
-        self.checked_vision_configuration(&claim.candidate.preset, &claim.candidate.target, crate::anywhere_question::VisionSource::Home)?;
-        if !self.home_pasted_compose_current(&claim, false) || !self.pasted_compose_has_room() {
-            return Err(COMPOSE_STALE.into());
+        let grants = match &action {
+            PastedImageAction::Compose(claim) => {
+                self.checked_vision_configuration(&claim.candidate.preset, &claim.candidate.target, crate::anywhere_question::VisionSource::Home)?;
+                Vec::new()
+            }
+            PastedImageAction::Prompt(_) => {
+                let grants = Self::pasted_prompt_grants(&self.settings);
+                if grants.is_empty() { return Err("没有可辨认且已启用的图片预设。".into()); }
+                self.require_pasted_prompt_grants(&grants)?;
+                grants
+            }
+        };
+        if !self.home_pasted_action_current(&action) || !self.pasted_compose_has_room() {
+            return Err(action.stale().into());
         }
-        self.queue_home_image_read(ReadTarget::PastedCompose(claim.key), Some(claim))
+        self.queue_home_image_read(ReadTarget::PastedAction(key), Some(PastedRead { action, grants }))
+    }
+
+    fn publish_pasted_prompt(
+        &mut self, claim: PastedInputProof, request: u64, png: NormalizedPng, grants: Vec<VisionCandidate>,
+    ) -> Res<()> {
+        if !self.home_pasted_prompt_current(&claim) || !self.pasted_compose_has_room() { return Err(PROMPT_STALE.into()); }
+        self.require_pasted_prompt_grants(&grants)?;
+        if !self.home_pasted_prompt_current(&claim) || !self.pasted_compose_has_room()
+            || !same_image_dimensions(claim.key.metadata, png.metadata())
+        { return Err(PROMPT_STALE.into()); }
+        self.enter_home_vision_inner(None, Some((request, png)), Some(grants))
+    }
+
+    pub(super) fn cancel_pasted_prompt_on_escape(&mut self, message: &MSG) -> bool {
+        if message.wParam != usize::from(VK_ESCAPE) { return false; }
+        if message.message == WM_KEYUP {
+            self.home_vision.prompt_escape_held = false;
+            return false;
+        }
+        if message.message != WM_KEYDOWN || !self.home_vision_foreground()
+            || unsafe { GetFocus() != message.hwnd || GetAncestor(message.hwnd, GA_ROOT) != self.h }
+            || !Self::text_preset_plain_modifiers()
+        { return false; }
+        if message.lParam & (1 << 30) != 0 {
+            // A held Esc must not dismiss the restored Home object.
+            return self.home_vision.prompt_escape_held;
+        }
+        self.home_vision.prompt_escape_held = false;
+        if self.home_vision.draft.as_ref().is_some_and(|draft| draft.prompt_grants.is_some()) {
+            self.retire_home_vision(true);
+        } else if self.home_vision.read.as_ref().is_some_and(|read| !read.revoked.load(Ordering::Acquire)
+            && read.pasted.as_ref().is_some_and(|pasted| matches!(&pasted.action, PastedImageAction::Prompt(claim)
+                if self.owns_pasted_compose_key(claim.key))))
+        {
+            self.revoke_home_vision_read();
+            self.status("已取消问题输入，保留原图。");
+        } else { return false; }
+        self.home_vision.prompt_escape_held = true;
+        true
     }
 
     pub(super) fn home_pasted_compose_enter_message(&mut self, message: &MSG) -> bool {
         if self.view != View::Home || message.wParam != VK_RETURN as usize
             || !matches!(message.message, WM_KEYDOWN | WM_KEYUP)
             || (message.hwnd != self.search && message.hwnd != self.results.hwnd())
-            || !matches!(self.items.get(self.selected_row() as usize), Some((_, Action::PastedCompose(_))))
+            || !matches!(self.items.get(self.selected_row() as usize), Some((_, Action::PastedCompose(_) | Action::PastedPrompt)))
         {
             return false;
         }
@@ -767,36 +937,43 @@ impl App {
         if message.message == WM_KEYDOWN {
             if message.lParam & (1 << 30) == 0 {
                 self.home_vision.compose_enter = if Self::text_preset_plain_modifiers() {
-                    self.capture_home_pasted_compose(message.hwnd)
+                    self.capture_home_pasted_action(message.hwnd)
                 } else { None };
-                if message.hwnd == self.search { self.status("按 Tab 移到图片预设，再按 Enter。"); }
+                if message.hwnd == self.search {
+                    if matches!(self.items.get(self.selected_row() as usize), Some((_, Action::PastedPrompt))) {
+                        self.status("按 Tab 移到「用这张图写问题…」，再按 Enter。");
+                    } else { self.status("按 Tab 移到图片预设，再按 Enter。"); }
+                }
             }
         } else if let Some(claim) = self.home_vision.compose_enter.take() {
-            if message.hwnd as usize == claim.key.field && message.lParam & (3 << 30) == 3 << 30
+            if message.hwnd as usize == claim.input().key.field && message.lParam & (3 << 30) == 3 << 30
                 && unsafe { GetKeyState(VK_RETURN as i32) >= 0 }
             {
-                if let Err(error) = self.start_home_pasted_compose(claim) { self.status(&error); }
+                if let Err(error) = self.start_home_pasted_action(claim) { self.status(&error); }
             }
         }
         true
     }
 
-    pub(super) fn home_pasted_compose_pointer_release(&mut self, message: &MSG) -> Option<PastedComposeActivation> {
+    pub(super) fn home_pasted_compose_pointer_release(&mut self, message: &MSG) -> Option<PastedImageAction> {
         let at = |app: &Self| {
-            let claim = app.capture_home_pasted_compose(message.hwnd)?;
+            let claim = app.capture_home_pasted_action(message.hwnd)?;
+            let key = claim.input().key;
             let point = POINT { x: message.lParam as u16 as i16 as i32,
-                y: (message.lParam >> 16) as u16 as i16 as i32 };
-            let (left, top, right, bottom) = claim.key.bounds;
-            (crate::result_layout::hit_item(message.hwnd, point) == Some(claim.key.row)
+                y: (message.lParam >> 16) as u16 as i32 };
+            let (left, top, right, bottom) = key.bounds;
+            (crate::result_layout::hit_item(message.hwnd, point) == Some(key.row)
                 && point.x >= left && point.x < right && point.y >= top && point.y < bottom).then_some(claim)
         };
         if matches!(message.message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_MBUTTONDOWN
             | WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_KILLFOCUS | WM_CANCELMODE | WM_KEYDOWN | WM_SYSKEYDOWN
             | WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION)
-            && self.home_vision.read.as_ref().is_some_and(|r| r.compose.is_some())
+            && self.home_vision.read.as_ref().is_some_and(|r| r.pasted.is_some())
         {
             self.revoke_home_vision_read();
-            if self.home_feedback.borrow().as_str() == COMPOSE_READING { self.status(HOME_OBJECT_READY); }
+            if matches!(self.home_feedback.borrow().as_str(), COMPOSE_READING | PROMPT_READING) {
+                self.status(HOME_OBJECT_READY);
+            }
         }
         match message.message {
             WM_LBUTTONDBLCLK => {
@@ -830,6 +1007,13 @@ impl App {
         checked_question(&self.home_vision_edit_units()?)
     }
 
+    fn home_vision_action_label(preset: &core::Preset) -> Option<String> {
+        let verb = if preset.text_dispatch?.mode == core::TextDispatchMode::Direct {
+            "直接发送图片"
+        } else { "打开图片草稿" };
+        Some(format!("{} [{}] · {verb}", consent_identity(&preset.name, 60), consent_identity(&preset.keyword, 26)))
+    }
+
     pub(super) fn home_vision_rows(&self) -> Vec<(i32, Item)> {
         // Only bounded in-memory state. No clipboard, disk, credential or
         // network reads while typing/filtering, and no background selection.
@@ -839,13 +1023,15 @@ impl App {
         {
             return Vec::new();
         }
+        let pinned = self.home_vision.draft.as_ref().and_then(|draft| draft.prompt_grants.as_ref());
         self.settings.presets.iter().filter_map(|preset| {
-            if !self.home_vision_allows_preset(preset, self.home_vision_uses_pasted_object()) { return None; }
+            if !self.home_vision_allows_preset(preset, self.home_vision_compose_only()) { return None; }
             let target = self.settings.question_image_target(preset)?;
-            let mode = preset.text_dispatch?.mode;
-            let verb = if mode == core::TextDispatchMode::Direct { "直接发送图片" } else { "打开图片草稿" };
-            let label = format!("{} [{}] · {verb}", consent_identity(&preset.name, 60), consent_identity(&preset.keyword, 26));
-            Some((0, (label, Action::Vision(Box::new(VisionCandidate { preset: preset.clone(), target })))))
+            if pinned.is_some_and(|grants| !grants.iter().any(|grant| &grant.preset == preset && grant.target == target)) {
+                return None;
+            }
+            Some((0, (Self::home_vision_action_label(preset)?,
+                Action::Vision(Box::new(VisionCandidate { preset: preset.clone(), target })))))
         }).take(40).collect()
     }
 
@@ -862,6 +1048,7 @@ impl App {
         let (image, _) = draft.image.as_ref()?;
         Some(Activation {
             rows: HOME_RESULT_ROWS.with(Cell::get), row, candidate: candidate.as_ref().clone(),
+            prompt_focus: draft.prompt_grants.is_some().then(|| RESULT_FOCUS.load(Ordering::Acquire)),
             witness: DraftWitness { session: draft.id, image: *image, stamp: self.action_stamp(), question: self.home_vision_body()? },
         })
     }
@@ -881,7 +1068,10 @@ impl App {
             return None;
         }
         let draft = self.home_vision.draft.as_ref().filter(|d| d.id == claim.witness.session)?;
-        if !self.home_vision_allows_preset(&claim.candidate.preset, draft.object.is_some()) { return None; }
+        if !self.home_vision_allows_preset(&claim.candidate.preset, self.home_vision_compose_only())
+            || draft.prompt_grants.as_ref().is_some_and(|grants| !grants.contains(&claim.candidate)
+                || self.settings.question_image_target(&claim.candidate.preset).as_ref() != Some(&claim.candidate.target))
+        { return None; }
         let (id, png) = draft.image.as_ref()?;
         let question = self.home_vision_body()?;
         (*id == claim.witness.image && question == claim.witness.question).then(|| (question, png.clone()))

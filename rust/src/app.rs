@@ -1012,6 +1012,7 @@ enum Action {
     Registered(Box<plugins::Match>),
     Vision(Box<home_vision_acquire::VisionCandidate>),
     PastedCompose(Box<home_vision_acquire::VisionCandidate>),
+    PastedPrompt,
     FileBody(Box<pick_file_question::Candidate>),
     // This Home gesture carries the same private offline-image action as Pick.
     OfflineHomeImage,
@@ -1026,7 +1027,7 @@ impl Action {
             (Self::App(a), Self::App(b)) => a == b,
             (Self::Vision(a), Self::Vision(b)) | (Self::PastedCompose(a), Self::PastedCompose(b)) => a == b,
             (Self::FileBody(a), Self::FileBody(b)) => a == b,
-            (Self::OfflineHomeImage, Self::OfflineHomeImage) => true,
+            (Self::OfflineHomeImage, Self::OfflineHomeImage) | (Self::PastedPrompt, Self::PastedPrompt) => true,
             (Self::OfflineHomeText(a), Self::OfflineHomeText(b)) => a == b,
             (Self::RecoverClipboardQuestion, Self::RecoverClipboardQuestion) => true,
             (Self::Registered(a), Self::Registered(b)) => {
@@ -1042,7 +1043,7 @@ impl Action {
         match (self, other) {
             (Self::App(a), Self::App(b)) => a == b,
             (Self::Vision(a), Self::Vision(b)) | (Self::PastedCompose(a), Self::PastedCompose(b)) => a == b,
-            (Self::OfflineHomeImage, Self::OfflineHomeImage) => true,
+            (Self::OfflineHomeImage, Self::OfflineHomeImage) | (Self::PastedPrompt, Self::PastedPrompt) => true,
             (Self::OfflineHomeText(a), Self::OfflineHomeText(b)) => a == b,
             (Self::Registered(a), Self::Registered(b)) => a == b,
             _ => false,
@@ -4559,6 +4560,7 @@ impl App {
                 extras.extend(self.home_offline_text_row(query.home_highlight_query()));
                 extras.extend(self.home_offline_image_row(query.home_highlight_query()));
                 extras.extend(self.home_pasted_compose_rows(query.home_highlight_query()));
+                extras.extend(self.home_pasted_prompt_row(query.home_highlight_query()));
             }
             if let Some(input) = query.pick_files() {
                 extras.extend(self.pick_offline_text_row(input));
@@ -8964,8 +8966,8 @@ impl App {
                 return self.open_app(p, false);
             }
             Action::PluginToggle(id) => return self.toggle_plugin(&id),
-            Action::PluginIssues | Action::Vision(_) | Action::PastedCompose(_) | Action::FileBody(_) | Action::OfflineHomeImage
-            | Action::OfflineHomeText(_) | Action::RecoverClipboardQuestion => return Ok(()),
+            Action::PluginIssues | Action::Vision(_) | Action::PastedCompose(_) | Action::PastedPrompt
+            | Action::FileBody(_) | Action::OfflineHomeImage | Action::OfflineHomeText(_) | Action::RecoverClipboardQuestion => return Ok(()),
             Action::Registered(m) => m,
         };
         if m.id == plugins::URL_INSPECT {
@@ -10906,6 +10908,7 @@ impl App {
         let vision_home_click = self.home_vision_pointer_release(message);
         let offline_home_click = self.home_offline_image_pointer_release(message);
         let offline_text_click = self.home_offline_text_pointer_release(message);
+        let cancelled_pasted_prompt = self.cancel_pasted_prompt_on_escape(message);
         let pasted_compose_click = self.home_pasted_compose_pointer_release(message);
         let in_quick_settings = self.quick_settings.as_ref().is_some_and(|window| window.frame.owns(message.hwnd));
         let in_anywhere = self.anywhere_question.as_ref().is_some_and(|window| window.owns(message.hwnd));
@@ -10945,7 +10948,9 @@ impl App {
         } else {
             false
         };
-        let consumed = if in_anywhere {
+        let consumed = if cancelled_pasted_prompt {
+            true
+        } else if in_anywhere {
             self.anywhere_question.as_ref().is_some_and(|window| window.preprocess(message))
         } else if in_quick_settings {
             self.preprocess_quick_window(message)
@@ -11013,7 +11018,7 @@ impl App {
             if let Err(error) = self.start_home_offline_text(activation) { self.status(&error); }
         }
         if let Some(activation) = pasted_compose_click {
-            if let Err(error) = self.start_home_pasted_compose(activation) { self.status(&error); }
+            if let Err(error) = self.start_home_pasted_action(activation) { self.status(&error); }
         }
         if let Some((stamp, rows, row, hit)) = typed_home_click {
             if self.view == View::Home && self.action_stamp() == stamp && self.selected_row() == row as isize

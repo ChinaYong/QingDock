@@ -23,6 +23,7 @@ const UP: LPARAM = (3u32 << 30) as LPARAM | 1;
 
 struct Confirmation {
     body: String,
+    choice: i32,
     deadline: std::time::Instant,
     accepted: bool,
     forced: bool,
@@ -47,9 +48,9 @@ unsafe extern "system" fn confirm_fixture(owner: HWND, _: u32, _: usize, _: u32)
             || default >> 16 != DC_HASDEFID || default & 0xffff != IDCANCEL as u32
             || !owned_dialog_scope_smoke(dialog, &state.body)
         { return; }
-        let ok = GetDlgItem(dialog, IDOK);
+        let ok = GetDlgItem(dialog, state.choice);
         state.accepted = !ok.is_null() && GetParent(ok) == dialog
-            && PostMessageW(dialog, WM_COMMAND, IDOK as usize, ok as isize) != 0;
+            && PostMessageW(dialog, WM_COMMAND, state.choice as usize, ok as isize) != 0;
     });
 }
 
@@ -127,6 +128,125 @@ fn paste_png(app: &mut App, attempt: &str) -> bool {
     started && released && settled && exact_png && has_focus()
 }
 
+// One fixture reuses the same native paste and the existing pending loopback.
+fn exercise_paste_first_prompt(
+    app: &mut App, preset: &core::Preset, direct: &core::Preset, expected: &NormalizedPng,
+    quiet: impl Fn(&App) -> bool,
+) -> Option<bool> {
+    const ORIGINAL: &str = "  写问题  ";
+    const RANGE: (u32, u32) = (2, 5);
+    let wake = MSG { hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } };
+    let raster = app.pasted_raster()?;
+    let object = app.launcher_object.clone();
+    let target = app.settings.question_image_target(preset)?;
+    let direct_target = app.settings.question_image_target(direct)?;
+    let prompt_row = |app: &App| app.items.iter().position(|(label, item)|
+        label == PASTED_PROMPT && matches!(item, Action::PastedPrompt));
+    let vision_row = |app: &App, preset: &core::Preset, target: &core::VisionTarget| {
+        app.items.iter().position(|(_, item)| matches!(item, Action::Vision(hit)
+            if &hit.preset == preset && &hit.target == target))
+    };
+    let focus_row = |app: &mut App, row: usize| -> Option<HWND> {
+        app.select_row(row);
+        let field = app.results.hwnd();
+        unsafe { SetFocus(field); }
+        (unsafe { GetForegroundWindow() == app.h && GetFocus() == field }).then_some(field)
+    };
+    let unchanged = |app: &App| quiet(app) && raster.is_current()
+        && app.anywhere_question.as_ref().is_none_or(|w| w.document().is_none());
+    let exact_home = |app: &App| !app.home_vision_active() && app.launcher_object == object
+        && app.pasted_raster() == Some(raster) && get(app.search) == ORIGINAL
+        && app.search_selection() == RANGE && prompt_row(app).is_some_and(|row| app.selected_row() == row as isize);
+    let open = |app: &mut App| -> Option<Arc<NormalizedPng>> {
+        let row = prompt_row(app)?;
+        let field = focus_row(app, row)?;
+        let down_quiet = native_enter(app, field, WM_KEYDOWN) && app.home_vision.compose_enter.is_some()
+            && app.home_vision.read.is_none() && !app.home_vision_active() && unchanged(app);
+        let settled = down_quiet && native_enter(app, field, WM_KEYUP)
+            && app.pump_paste_test(1500, |app| app.home_vision.read.is_none());
+        let draft = app.home_vision.draft.as_ref();
+        let blank = settled && draft.is_some_and(|d| d.prompt_grants.as_ref().is_some_and(|g| g.len() == 2))
+            && unsafe { GetForegroundWindow() == app.h && GetFocus() == app.search }
+            && get_units(app.search).is_empty() && app.home_vision_body().is_none()
+            && !app.items.iter().any(|(_, item)| matches!(item, Action::Vision(_))) && unchanged(app);
+        let image = draft.and_then(|d| d.image.as_ref()).map(|(_, image)| image);
+        let exact = image.is_some_and(|image| image.encoded() == expected.encoded());
+        App::record_smoke(format_args!(
+            "paste-first image question: down_quiet={down_quiet} settled={settled} blank_no_actions={blank} exact_image={exact}"
+        ));
+        image.filter(|_| blank && exact).cloned()
+    };
+
+    set(app.search, ORIGINAL);
+    app.dispatch_native_message(&wake);
+    send(app.search, EM_SETSEL, RANGE.0 as usize, RANGE.1 as isize);
+    open(app)?;
+    set(app.search, QUESTION);
+    app.dispatch_native_message(&wake);
+    let search = app.search;
+    let question = app.home_vision_body().as_deref() == Some(QUESTION)
+        && native_enter(app, search, WM_KEYDOWN) && native_enter(app, search, WM_KEYUP)
+        && unchanged(app);
+    app.dispatch_native_message(&MSG { hwnd: search, message: WM_KEYDOWN,
+        wParam: usize::from(VK_ESCAPE), lParam: 1, ..wake });
+    app.dispatch_native_message(&MSG { hwnd: search, message: WM_KEYUP,
+        wParam: usize::from(VK_ESCAPE), lParam: UP, ..wake });
+    let back = question && exact_home(app) && unchanged(app);
+    App::record_smoke(format_args!("paste-first image question: search_enter_inert={question} escape_restored={back}"));
+    if !back { return Some(false); }
+    let frozen = open(app)?;
+    set(app.search, QUESTION);
+    app.dispatch_native_message(&wake);
+    let row = vision_row(app, direct, &direct_target)?;
+    let field = focus_row(app, row)?;
+    let held = native_enter(app, field, WM_KEYDOWN) && app.home_vision.enter.is_some() && unchanged(app);
+    if held {
+        let origin = direct_target.provider().url.strip_suffix("/v1/chat/completions")?;
+        let body = format!(concat!("发送这个图片提问？\n\n模型：qingdock-smoke\n连接：smoke-direct-png\n",
+            "目标主机：{}\n预设：{}\n\n发送 1 张 PNG（2×1）、完整问题和预设指令。\n",
+            "问题预览：{}\n预设指令预览：{}\n\n点「确定」才发送。"),
+            origin, direct.name, QUESTION, SYSTEM);
+        CONFIRMATION.with(|slot| *slot.borrow_mut() = Some(Confirmation {
+            body, choice: IDCANCEL, deadline: std::time::Instant::now() + std::time::Duration::from_secs(2),
+            accepted: false, forced: false,
+        }));
+    }
+    let owner = app.h;
+    let armed = held && unsafe { SetTimer(owner, TIMER, 20, Some(confirm_fixture)) } != 0;
+    let released = armed && native_enter(app, field, WM_KEYUP);
+    unsafe { KillTimer(owner, TIMER); }
+    let cancelled = CONFIRMATION.with(|slot| slot.borrow_mut().take()
+        .is_some_and(|receipt| receipt.accepted && !receipt.forced));
+    let cancel_exact = released && cancelled && unchanged(app) && app.home_vision_active()
+        && app.home_vision_body().as_deref() == Some(QUESTION)
+        && app.home_vision.draft.as_ref().and_then(|d| d.image.as_ref())
+            .is_some_and(|(_, image)| Arc::ptr_eq(image, &frozen));
+    App::record_smoke(format_args!("paste-first image question: direct_default_cancel={cancel_exact}"));
+    if !cancel_exact { return Some(false); }
+
+    // Start a genuinely fresh selection after the native modal return.
+    app.dispatch_native_message(&wake);
+    let row = vision_row(app, preset, &target)?;
+    let field = focus_row(app, row)?;
+    let chosen = native_enter(app, field, WM_KEYDOWN) && app.home_vision.enter.is_some()
+        && unchanged(app) && native_enter(app, field, WM_KEYUP);
+    let compose = chosen && app.anywhere_question.as_ref().is_some_and(|window|
+        window.foreground() && unsafe { GetFocus() == window.editor() }
+            && window.raw_question().ok().as_deref() == Some(QUESTION)
+            && window.document().is_some_and(|doc| doc.vision_source() == Some(VisionSource::Home)
+                && doc.pending().is_none() && doc.vision_preview_image()
+                    .is_some_and(|image| Arc::ptr_eq(image, &frozen))));
+    let no_wire = quiet(app) && raster.is_current();
+    app.retire_detached_question();
+    app.reveal();
+    app.dispatch_native_message(&wake);
+    let recovered = exact_home(app) && unchanged(app);
+    App::record_smoke(format_args!(
+        "paste-first image question: exact_compose={compose} no_wire={no_wire} home_recovered={recovered}"
+    ));
+    Some(compose && no_wire && recovered)
+}
+
 fn named_row(app: &App, preset: &core::Preset, target: &core::VisionTarget) -> Option<usize> {
     app.items.iter().position(|(title, action)| title == LABEL
         && matches!(action, Action::PastedCompose(hit) if &hit.preset == preset && &hit.target == target))
@@ -165,12 +285,12 @@ impl App {
                 })).ok()?,
             };
             let mut direct = preset.clone();
-            direct.name = "不应出现在粘贴图片上的直发".into();
+            direct.name = "合成图片直发".into();
             direct.keyword = "not-compose".into();
             direct.text_dispatch.as_mut()?.mode = core::TextDispatchMode::Direct;
             self.settings.providers = vec![provider.clone()];
             self.settings.vision_connections = vec![core::VisionConnection::for_provider(&provider).ok()?];
-            self.settings.presets = vec![preset.clone(), direct];
+            self.settings.presets = vec![preset.clone(), direct.clone()];
             let target = self.settings.question_image_target(&preset)?;
             let exact_disk = serde_json::to_vec(&self.settings).ok()?;
             std::fs::write(&path, &exact_disk).ok()?;
@@ -194,6 +314,12 @@ impl App {
                 ));
                 return None;
             }
+            let jobs = self.next;
+            let quiet = |app: &App| app.next == jobs && app.busy.is_none() && probe.awaiting_first_request();
+            if exercise_paste_first_prompt(self, &preset, &direct, &png, &quiet) != Some(true) {
+                self.retire_home_vision(false);
+                return None;
+            }
             set(self.search, FILTER);
             self.dispatch_native_message(&wake);
             let focus_row = |app: &mut App| -> Option<HWND> {
@@ -203,8 +329,6 @@ impl App {
                 unsafe { SetFocus(list); }
                 (unsafe { GetForegroundWindow() == app.h && GetFocus() == list }).then_some(list)
             };
-            let jobs = self.next;
-            let quiet = |app: &App| app.next == jobs && app.busy.is_none() && probe.awaiting_first_request();
             let no_draft = |app: &App| app.home_vision.read.is_none() && app.pasted_compose_has_room() && quiet(app);
             let list = focus_row(self)?;
             let down = native_enter(self, list, WM_KEYDOWN) && self.home_vision.compose_enter.is_some() && no_draft(self);
@@ -281,7 +405,7 @@ impl App {
             let held = parked && native_enter(self, button, WM_KEYDOWN) && quiet(self);
             if held {
                 CONFIRMATION.with(|slot| *slot.borrow_mut() = Some(Confirmation {
-                    body: expected, deadline: std::time::Instant::now() + std::time::Duration::from_secs(2),
+                    body: expected, choice: IDOK, deadline: std::time::Instant::now() + std::time::Duration::from_secs(2),
                     accepted: false, forced: false,
                 }));
             }
