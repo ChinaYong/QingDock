@@ -579,7 +579,7 @@ impl App {
             self.reveal_launcher();
             let pending_session = has_pending_session_event_since(0);
             let pending_focus_loss = EVENTS.with(|events|
-                events.borrow().iter().any(|event| matches!(event, Event::ForegroundLost)));
+                events.borrow().iter().any(|event| matches!(event, Event::ForegroundLost(_))));
             let home_before_reopen = self.view == View::Home && unsafe { GetForegroundWindow() == self.h };
             // Hiding the last visible window can enqueue ForegroundLost after
             // the close dispatch's drain. Give Home's real activation events
