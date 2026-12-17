@@ -206,7 +206,7 @@ fn box_rect(r: RECT) -> BoxRect {
 enum Event {
     Layout,
     HomeHelpMoved,
-    ForegroundLost,
+    ForegroundLost(u32),
     Theme,
     IconsReady,
     ResultsScrolled,
@@ -441,7 +441,7 @@ fn has_pending_session_event_since(start: usize) -> bool {
         v.borrow().iter().skip(start).any(|e| {
             matches!(
                 e,
-                Event::ForegroundLost
+                Event::ForegroundLost(_)
                     | Event::Hide
                     | Event::Shutdown
                     | Event::Reopen
@@ -474,7 +474,7 @@ fn has_pending_session_event_since(start: usize) -> bool {
 fn has_pending_pick_change(hotkeys: &Hotkeys) -> bool {
     EVENTS.with(|events| events.borrow().iter().any(|event| match event {
         Event::Hot(id, combo) => hotkeys.action(*id, *combo).is_some(),
-        Event::ForegroundLost | Event::Hide | Event::Shutdown | Event::Reopen
+        Event::ForegroundLost(_) | Event::Hide | Event::Shutdown | Event::Reopen
         | Event::Tray(_) | Event::MouseCapture(..) | Event::PickPress(..)
         | Event::Command(NAV_HOME | NAV_ANSWER | NAV_LOG | NAV_HOST_LOG | NAV_QUICK_RUN | NAV_TRANSLATION | NAV_SETTINGS | NAV_PLUGINS | NAV_RELOAD | EXIT, 0) => true,
         _ => false,
@@ -506,7 +506,7 @@ fn expected_url_focus_restore(owner: HWND, thread: u32) -> bool {
 fn enqueue(e: Event) {
     // A modal loop may dispatch these callbacks while App is still suspended in
     // the confirmation. Record invalidation now and apply UI events in the usual pump.
-    if matches!(e, Event::ForegroundLost | Event::Hide | Event::Shutdown | Event::Reopen
+    if matches!(e, Event::ForegroundLost(_) | Event::Hide | Event::Shutdown | Event::Reopen
         | Event::MouseCapture(..) | Event::Dropped(_) | Event::LauncherPaste(_)
         | Event::Command(SEARCH | EDIT, EN_CHANGE_CODE)
         | Event::Command(NAV_HOME | NAV_PLUGINS | NAV_SETTINGS | NAV_RELOAD
@@ -854,7 +854,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             if expected_url_focus_restore(hwnd, l as u32) {
                 return DefWindowProcW(hwnd, msg, w, l);
             }
-            enqueue(Event::ForegroundLost);
+            enqueue(Event::ForegroundLost(l as u32));
             // Activation is delivered synchronously; wake the private event queue.
             PostMessageW(hwnd, WM_NULL, 0, 0);
             return DefWindowProcW(hwnd, msg, w, l);
@@ -1163,7 +1163,7 @@ enum Worker {
     AnywhereFileBody(u64, Res<crate::explorer_selection::FileAttachment>),
     AnywherePngPreview(crate::anywhere_question::DraftStamp, Option<Thumbnail>),
     Selected(u64, Option<(i32, i32)>, Res<Option<String>>),
-    SelectedObject(u64, Option<(i32, i32)>, Box<HostInput>, Vec<ShellItemKind>),
+    SelectedObject(u64, Option<(i32, i32)>, Box<HostInput>, Vec<ShellItemKind>, Option<usize>),
     IndexReady(u64, Vec<IndexedApp>),
     Chunk(u64, String),
     Done(u64, Res<String>, bool), // final flag: qualifying assistant completion
@@ -6716,6 +6716,7 @@ impl App {
     fn invalidate_pick_session(&mut self) {
         INPUT_EPOCH.with(InputEpoch::invalidate);
         self.pick_session = self.pick_session.wrapping_add(1);
+        self.clear_keyboard_file_source();
         self.clear_pick_grid();
         self.pick_origin = None;
         self.pick_source_focus = None;
@@ -6888,8 +6889,7 @@ impl App {
             && unsafe { GetForegroundWindow() } as usize == pending.origin.window
             && pending.origin.target().is_some()
             && native::focused_window(pending.origin.window as HWND) as usize == pending.focused)
-            .then_some((pending.origin, pending.passive,
-                (pending.passive && pending.focused != 0).then_some(pending.focused)))
+            .then_some((pending.origin, pending.passive, (pending.focused != 0).then_some(pending.focused)))
     }
     fn report_capture_start_failure(&mut self, request: u64, anchor: Option<(i32, i32)>) {
         let Some((origin, passive, _)) = self.capture_origin_for_reply(request) else { return; };
@@ -6953,9 +6953,14 @@ impl App {
                 b.send(Worker::Selected(request, mouse_anchor, Err("选区来源已改变。".into())));
                 return;
             }
-            let selected = match crate::explorer_selection::capture(source as HWND, focused) {
+            let (snapshot, file_view) = if passive {
+                (crate::explorer_selection::capture(source as HWND, focused), None)
+            } else {
+                crate::explorer_selection::capture_with_view(source as HWND, focused)
+            };
+            let selected = match snapshot {
                 ExplorerFiles::Files { input, kinds } =>
-                    Worker::SelectedObject(request, mouse_anchor, Box::new(input), kinds),
+                    Worker::SelectedObject(request, mouse_anchor, Box::new(input), kinds, file_view),
                 ExplorerFiles::NoFiles => Worker::Selected(request, mouse_anchor, Ok(None)),
                 ExplorerFiles::Unavailable => Worker::Selected(
                     request, mouse_anchor, Err(EXPLORER_SELECTION_UNAVAILABLE.into()),
@@ -6992,7 +6997,16 @@ impl App {
         &mut self, result: Res<Option<String>>, object: HostInput, anchor: Option<(i32, i32)>,
         kinds: Vec<ShellItemKind>, source: Option<(PickOrigin, bool)>, source_focus: Option<usize>,
     ) {
+        self.finish_capture_with_exact_source(result, object, anchor, kinds, source, source_focus, None);
+    }
+
+    fn finish_capture_with_exact_source(
+        &mut self, result: Res<Option<String>>, object: HostInput, anchor: Option<(i32, i32)>,
+        kinds: Vec<ShellItemKind>, source: Option<(PickOrigin, bool)>, source_focus: Option<usize>,
+        keyboard: Option<pick_file_question::KeyboardSource>,
+    ) {
         self.invalidate_pick_session();
+        self.set_keyboard_file_source(keyboard);
         self.pick_source_focus = source_focus;
         self.paste_target = None;
         self.discard_selection_read();
@@ -9205,12 +9219,19 @@ impl App {
                 Worker::AnywherePngPreview(stamp, thumbnail) => self.finish_detached_png_preview(stamp, thumbnail),
                 Worker::Selected(request, anchor, result) => {
                     if let Some((origin, passive, focus)) = self.capture_origin_for_reply(request) {
-                        self.finish_capture_with_focus(result, HostInput::None, anchor, Vec::new(), Some((origin, passive)), focus);
+                        self.finish_capture_with_focus(result, HostInput::None, anchor, Vec::new(),
+                            Some((origin, passive)), focus.filter(|_| passive));
                     }
                 }
-                Worker::SelectedObject(request, anchor, input, kinds) => {
+                Worker::SelectedObject(request, anchor, input, kinds, view) => {
                     if let Some((origin, passive, focus)) = self.capture_origin_for_reply(request) {
-                        self.finish_capture_with_focus(Ok(None), *input, anchor, kinds, Some((origin, passive)), focus);
+                        let keyboard = match (passive, focus, view) {
+                            (false, Some(focus), Some(view)) =>
+                                pick_file_question::KeyboardSource::from_capture(origin, focus, view, &input, &kinds),
+                            _ => None,
+                        };
+                        self.finish_capture_with_exact_source(Ok(None), *input, anchor, kinds, Some((origin, passive)),
+                            focus.filter(|_| passive), keyboard);
                     }
                 }
                 Worker::IndexReady(i, apps) if i == self.index_gen => {
@@ -9830,7 +9851,10 @@ impl App {
             }
             Event::OutputFrame => { self.flush_output(); },
             Event::Hide => self.dismiss_and_return(),
-            Event::ForegroundLost => self.external_focus_changed(),
+            Event::ForegroundLost(thread) => {
+                self.note_keyboard_file_foreground(thread);
+                self.external_focus_changed();
+            }
             Event::Shutdown => {
                 self.quit = true;
                 if let Some(job) = &self.plugin_import_job {
@@ -10092,7 +10116,7 @@ impl App {
 
     fn shortcut_after_ime(&mut self, m: &MSG, check_ime: bool) -> bool {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
-        if self.home_vision_enter_message(m) { return true; }
+        if self.home_vision_enter_message(m) || self.keyboard_file_enter(m) { return true; }
         if matches!(m.message, WM_KEYUP | WM_SYSKEYUP) {
             if m.wParam == usize::from(VK_RETURN) {
                 if let Some(pressed) = self.direct_preset_enter.take() {
@@ -10523,6 +10547,7 @@ impl App {
 
     fn invalidate_pick_click(&mut self) {
         self.revoke_pick_file_body();
+        self.clear_keyboard_file_press();
         self.pick_generation = self.pick_generation.wrapping_add(1);
         self.pick_click.cancel();
         self.pick_context_click.cancel();
@@ -10722,6 +10747,7 @@ impl App {
     // The production and native smoke paths share this exact message routing.
     // Dialog preprocessing is only for UI interaction, not internal wakeups.
     fn dispatch_native_message(&mut self, message: &MSG) {
+        self.observe_keyboard_file_input(message);
         if matches!(message.message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_MBUTTONDOWN
             | WM_MOUSEWHEEL | WM_KILLFOCUS | WM_CANCELMODE)
         {
@@ -10864,6 +10890,7 @@ impl App {
         }
         if !self.quit {
             self.flush_pending_pick_refresh();
+            self.finish_keyboard_file_return();
         }
     }
 
@@ -16579,7 +16606,7 @@ exit $Code
             passive: false,
             cancel: Arc::new(AtomicBool::new(false)),
         });
-        self.bridge.send(Worker::SelectedObject(request_b, Some(anchor), Box::new(files_b), vec![ShellItemKind::File]));
+        self.bridge.send(Worker::SelectedObject(request_b, Some(anchor), Box::new(files_b), vec![ShellItemKind::File], None));
         self.workers();
         self.dispatch_native_message(&drain_msg);
         let same_rows = self.items.len() == items_a.len()
@@ -20115,7 +20142,7 @@ exit $Code
                         let before = app.selection_input.clone();
                         let reply = if object {
                             let Ok(input) = HostInput::files([PathBuf::from(r"C:\fixture\sample.txt")].into()) else { return false; };
-                            Worker::SelectedObject(1, None, Box::new(input), vec![ShellItemKind::File])
+                            Worker::SelectedObject(1, None, Box::new(input), vec![ShellItemKind::File], None)
                         } else {
                             Worker::Selected(1, None, Ok(Some(TEXT.into())))
                         };
@@ -23972,10 +23999,10 @@ mod tray_callback_tests {
             // Deliver a real window callback before any App event is applied,
             // just as the MessageBox modal pump can do during confirmation.
             SendMessageW(hwnd, WM_ACTIVATEAPP, 0, 0);
-            assert!(EVENTS.with(|q| matches!(q.borrow().front(), Some(Event::ForegroundLost))));
+            assert!(EVENTS.with(|q| matches!(q.borrow().front(), Some(Event::ForegroundLost(0)))));
             consent.decide(true);
             assert!(consent.take(stamp()).is_none());
-            assert!(EVENTS.with(|q| matches!(q.borrow_mut().pop_front(), Some(Event::ForegroundLost))));
+            assert!(EVENTS.with(|q| matches!(q.borrow_mut().pop_front(), Some(Event::ForegroundLost(0)))));
             let mut wake: MSG = std::mem::zeroed();
             assert_ne!(PeekMessageW(&mut wake, hwnd, WM_NULL, WM_NULL, PM_REMOVE), 0);
             assert_eq!(wake.message, WM_NULL);

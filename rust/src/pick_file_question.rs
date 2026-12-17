@@ -1,4 +1,5 @@
-//! Deliberate one-file actions in the passive Explorer Super Panel.
+//! Deliberate one-file actions from an attested Explorer Super Panel.
+//! Keyboard TXT/MD uses a one-shot native return before the same passive reader.
 //! UTF-8, PNG and JPEG grants are independent; other input paths never read a file.
 
 use super::*;
@@ -12,6 +13,65 @@ use windows_sys::Win32::System::SystemInformation::GetTickCount;
 
 pub(super) const TIMER: usize = 32;
 const STALE: &str = "原文件选区、动作或窗口已改变，未打开草稿。";
+const KEYBOARD_RETURN_FAILED: &str = "无法返回原资源管理器选区。未读取文件；请用快捷键重新打开面板。";
+const KEYBOARD_RETURN_WINDOW: std::time::Duration = std::time::Duration::from_millis(350);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct KeyboardSource {
+    origin: PickOrigin,
+    focus: usize,
+    view: usize,
+}
+
+impl KeyboardSource {
+    pub(super) fn from_capture(origin: PickOrigin, focus: usize, view: usize,
+        input: &HostInput, kinds: &[ShellItemKind]) -> Option<Self> {
+        anywhere_file_text::candidate(input, kinds)?;
+        let source = Self { origin, focus, view };
+        let root = origin.target()?;
+        (unsafe { GetForegroundWindow() } == root && capture_focus_matches(root, focus)
+            && source.native_view_is_current(root)).then_some(source)
+    }
+
+    fn native_view_is_current(self, root: HWND) -> bool {
+        let (view, focus) = (self.view as HWND, self.focus as HWND);
+        if view.is_null() || focus.is_null() || view == root || !explorer_selection::is_file_explorer(root) {
+            return false;
+        }
+        unsafe {
+            let mut process = 0;
+            GetWindowThreadProcessId(view, &mut process) != 0 && process == self.origin.process
+                && IsWindowVisible(view) != 0 && GetAncestor(view, GA_ROOT) == root
+                && (focus == view || IsChild(view, focus) != 0)
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct KeyboardPress {
+    source: KeyboardSource,
+    row: RowKey,
+    field: usize,
+    stamp: ActionStamp,
+    candidate: Candidate,
+    path: PathBuf,
+}
+
+struct KeyboardReturn {
+    press: KeyboardPress,
+    authorized_at: Instant,
+    loss_seen: bool,
+}
+
+fn keyboard_return_has_single_loss(before: ActionStamp, now: ActionStamp) -> bool {
+    now.catalog == before.catalog && now.input == before.input.wrapping_add(1)
+}
+
+fn keyboard_return_accepts_loss(source_thread: u32, lost_to: u32, seen: bool,
+    before: ActionStamp, now: ActionStamp) -> bool
+{
+    source_thread == lost_to && !seen && keyboard_return_has_single_loss(before, now)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ImageFile { Png, Jpeg }
@@ -90,6 +150,9 @@ pub(super) struct State {
     // A canceled binding cannot release the OS worker's single-flight lease.
     worker: Option<u64>,
     pending: Option<Claim>,
+    keyboard: Option<KeyboardSource>,
+    keyboard_press: Option<KeyboardPress>,
+    keyboard_return: Option<KeyboardReturn>,
 }
 
 struct Claim {
@@ -105,6 +168,186 @@ struct Claim {
 }
 
 impl App {
+    pub(super) fn set_keyboard_file_source(&mut self, source: Option<KeyboardSource>) {
+        self.pick_file_body.keyboard = source;
+    }
+
+    pub(super) fn clear_keyboard_file_source(&mut self) {
+        self.pick_file_body.keyboard = None;
+        self.clear_keyboard_file_press();
+        if self.pick_file_body.keyboard_return.take().is_some() {
+            unsafe { KillTimer(self.h, TIMER); }
+        }
+    }
+
+    pub(super) fn clear_keyboard_file_press(&mut self) {
+        self.pick_file_body.keyboard_press = None;
+    }
+
+    fn keyboard_file_path(&self) -> Option<&Path> {
+        if self.selection_item_kinds.as_slice() != [ShellItemKind::File] { return None; }
+        let [path] = self.selection_object.as_files()? else { return None; };
+        Some(path.as_path())
+    }
+
+    fn keyboard_file_row_is_current(&self, press: &KeyboardPress) -> bool {
+        !self.quit && self.view == View::Pick && self.items_view == Some(View::Pick)
+            && self.pick_file_body.keyboard == Some(press.source) && self.pick_origin == Some(press.source.origin)
+            && self.pick_session == press.row.session && self.items_pick_session == Some(press.row.session)
+            && self.pick_generation == press.row.generation
+            && self.pick_retry_focus.is_none() && self.selection_read.is_none()
+            && self.selection_error.is_none() && self.selection_input.is_empty()
+            && self.selected_row() == press.row.index as isize
+            && self.pick_grid.as_ref().is_none_or(|grid| grid.selected(press.row.index))
+            && self.keyboard_file_path().is_some_and(|path| path.as_os_str() == press.path.as_os_str())
+            && unsafe { IsWindowVisible(self.h) != 0 }
+            && !self.user_job_active() && self.anywhere_paste.is_none()
+            && self.pick_file_body.worker.is_none()
+            && self.anywhere_question.as_ref().is_none_or(|w| w.document().is_none())
+            && !has_pending_pick_change(&self.hotkeys) && !has_pending_session_event_since(0)
+            && matches!(self.items.get(press.row.index), Some((_, Action::FileBody(now))) if now.as_ref() == &press.candidate)
+            && press.source.origin.target().is_some_and(|root| press.source.native_view_is_current(root))
+    }
+
+    fn keyboard_file_press(&self, hwnd: HWND) -> Option<KeyboardPress> {
+        let source = self.pick_file_body.keyboard?;
+        if self.pick_is_passive() || self.pick_file_body.keyboard_return.is_some()
+            || hwnd != self.active_results() || unsafe {
+                GetForegroundWindow() != self.h || GetFocus() != hwnd || IsWindowVisible(hwnd) == 0
+            } || self.ime_blocks_focus(hwnd) || !Self::text_preset_plain_modifiers()
+        {
+            return None;
+        }
+        let index = usize::try_from(self.selected_row()).ok()?;
+        let (_, Action::FileBody(action)) = self.items.get(index)? else { return None; };
+        if !matches!(action.as_ref(), Candidate::Text { profile, .. } if profile.is_compose()) { return None; }
+        let mut client = RECT::default();
+        let rect = self.row_bounds(index)?;
+        if unsafe { GetClientRect(hwnd, &mut client) } == 0 || rect.bottom <= client.top
+            || rect.top >= client.bottom || rect.right <= client.left || rect.left >= client.right
+        {
+            return None;
+        }
+        let press = KeyboardPress { source, row: RowKey { session: self.pick_session, generation: self.pick_generation, index },
+            field: hwnd as usize, stamp: self.action_stamp(), candidate: action.as_ref().clone(),
+            path: self.keyboard_file_path()?.to_owned() };
+        self.keyboard_file_row_is_current(&press).then_some(press)
+    }
+
+    pub(super) fn keyboard_file_enter(&mut self, message: &MSG) -> bool {
+        if message.wParam != usize::from(VK_RETURN) { return false; }
+        if message.message == WM_KEYDOWN {
+            if self.view != View::Pick || self.pick_file_body.keyboard.is_none() || self.pick_is_passive()
+                || message.hwnd != self.active_results()
+                || !matches!(self.items.get(self.selected_row() as usize), Some((_, Action::FileBody(_))))
+                || self.ime_blocks_focus(message.hwnd)
+            {
+                return false;
+            }
+            if message.lParam & (1 << 30) == 0 {
+                self.pick_file_body.keyboard_press = self.keyboard_file_press(message.hwnd);
+            }
+            return true; // A repeat never arms or launches the reader.
+        }
+        if !matches!(message.message, WM_KEYUP | WM_SYSKEYUP) { return false; }
+        let Some(press) = self.pick_file_body.keyboard_press.take() else { return false; };
+        if message.message == WM_KEYUP && message.lParam & (3 << 30) == (3 << 30)
+            && unsafe { GetKeyState(VK_RETURN as i32) >= 0 }
+            && self.keyboard_file_press(message.hwnd).as_ref() == Some(&press)
+        {
+            if let Err(error) = self.begin_keyboard_file_return(press) { self.status(&error); }
+        }
+        true
+    }
+
+    pub(super) fn observe_keyboard_file_input(&mut self, message: &MSG) {
+        let pointer_or_focus = matches!(message.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN
+            | WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_KILLFOCUS | WM_CANCELMODE | WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION);
+        let other_key = matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN) && message.wParam != usize::from(VK_RETURN);
+        if pointer_or_focus || other_key { self.clear_keyboard_file_press(); }
+        if self.pick_file_body.keyboard_return.is_some() && (pointer_or_focus || other_key
+            || matches!(message.message, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP))
+        {
+            self.fail_keyboard_file_return();
+        }
+    }
+
+    fn begin_keyboard_file_return(&mut self, press: KeyboardPress) -> Res<()> {
+        press.candidate.checked(self)?;
+        if self.keyboard_file_press(press.field as HWND).as_ref() != Some(&press) { return Err(STALE.into()); }
+        let root = press.source.origin.target().ok_or(STALE)?;
+        let when = Instant::now();
+        if unsafe { SetTimer(self.h, TIMER, 30, None) } == 0 { return Err(KEYBOARD_RETURN_FAILED.into()); }
+        // As with the passive menu, request normal Windows activation once.
+        // Never set Explorer's child focus, reopen it, retry, or suppress its events.
+        self.set_pick_passive(true);
+        self.pick_source_focus = Some(press.source.focus);
+        self.watch_unfocused_pick(root);
+        self.pick_file_body.keyboard_return = Some(KeyboardReturn { press, authorized_at: when, loss_seen: false });
+        if unsafe { GetForegroundWindow() != self.h || SetForegroundWindow(root) == 0 } {
+            self.fail_keyboard_file_return();
+        }
+        Ok(())
+    }
+
+    pub(super) fn note_keyboard_file_foreground(&mut self, thread: u32) {
+        let now = self.action_stamp();
+        let Some(returning) = &mut self.pick_file_body.keyboard_return else { return; };
+        let origin = returning.press.source.origin;
+        if !keyboard_return_accepts_loss(origin.thread, thread, returning.loss_seen, returning.press.stamp, now) {
+            self.fail_keyboard_file_return();
+            return;
+        }
+        returning.loss_seen = true;
+        if let Some(root) = origin.target().filter(|&root| unsafe { GetForegroundWindow() } == root) {
+            if self.panel_fallback_source != origin.window { self.watch_unfocused_pick(root); }
+        }
+    }
+
+    fn fail_keyboard_file_return(&mut self) {
+        let Some(returning) = self.pick_file_body.keyboard_return.take() else { return; };
+        unsafe { KillTimer(self.h, TIMER); }
+        if self.view == View::Pick && self.pick_session == returning.press.row.session {
+            if unsafe { GetForegroundWindow() } == self.h {
+                self.stop_pick_watch();
+                self.set_pick_passive(false);
+                self.pick_source_focus = None;
+            }
+            self.status(KEYBOARD_RETURN_FAILED);
+        }
+    }
+
+    pub(super) fn finish_keyboard_file_return(&mut self) {
+        let Some(returning) = &self.pick_file_body.keyboard_return else { return; };
+        let press = &returning.press;
+        let now = self.action_stamp();
+        if returning.authorized_at.elapsed() >= KEYBOARD_RETURN_WINDOW
+            || !self.keyboard_file_row_is_current(press)
+            || (now != press.stamp && !keyboard_return_has_single_loss(press.stamp, now))
+        {
+            self.fail_keyboard_file_return();
+            return;
+        }
+        if !returning.loss_seen || !keyboard_return_has_single_loss(press.stamp, now)
+            || self.passive_explorer_file_source() != Some((press.source.origin, press.source.focus))
+        {
+            // Focus may not be restored before the activation call returns.
+            // The bounded timer drives only attestation, never a second activation.
+            return;
+        }
+        // Layout can invalidate the displayed row without changing ActionStamp.
+        // A new row generation must never inherit the original Enter receipt.
+        let row = press.row;
+        let source = press.source;
+        let authorized_at = returning.authorized_at;
+        self.pick_file_body.keyboard_return = None;
+        unsafe { KillTimer(self.h, TIMER); }
+        if let Some(root) = source.origin.target() {
+            if self.panel_fallback_source != source.origin.window { self.watch_unfocused_pick(root); }
+            if let Err(error) = self.start_pick_file_body_inner(row, Some((source, authorized_at))) { self.status(&error); }
+        }
+    }
+
     fn passive_explorer_file_source(&self) -> Option<(PickOrigin, usize)> {
         let origin = self.pick_origin?;
         let focus = self.pick_source_focus.filter(|&focus| focus != 0)?;
@@ -118,10 +361,14 @@ impl App {
     pub(super) fn pick_file_body_rows(&self, input: &HostInput) -> Vec<(i32, Item)> {
         // Rules use only the already captured Shell kind and lexical suffix.
         // No model config on disk, stat, open, thumbnail, or clipboard here.
-        if !self.registry.plugin_visible(plugins::ANYWHERE, Surface::Selection)
-            || self.passive_explorer_file_source().is_none() { return Vec::new(); }
+        let keyboard = self.pick_file_body.keyboard.is_some();
+        let valid_source = if let Some(source) = self.pick_file_body.keyboard {
+            self.pick_origin == Some(source.origin) && self.registry.enabled(plugins::ANYWHERE)
+        } else { self.passive_explorer_file_source().is_some() };
+        if !valid_source || !self.registry.plugin_visible(plugins::ANYWHERE, Surface::Selection) { return Vec::new(); }
         let file = anywhere_file_text::candidate(input, &self.selection_item_kinds);
-        let image = if explorer_selection::png_file_candidate(input, &self.selection_item_kinds).is_some() {
+        let image = if keyboard { None }
+        else if explorer_selection::png_file_candidate(input, &self.selection_item_kinds).is_some() {
             Some(ImageFile::Png)
         } else if (core::EXPLORER_JPEG_COMPOSE_PREVIEW_READY || core::EXPLORER_DIRECT_JPEG_PREVIEW_READY)
             && explorer_selection::jpeg_file_candidate(input, &self.selection_item_kinds).is_some()
@@ -132,12 +379,12 @@ impl App {
         let mut rows: Vec<_> = self.settings.presets.iter().filter_map(|preset| {
             let (scope, candidate) = if let Some(file) = &file {
                 let provider = self.settings.super_panel_file_body_provider(preset)
-                    .or_else(|| core::EXPLORER_DIRECT_FILE_PREVIEW_READY.then(||
+                    .or_else(|| (!keyboard && core::EXPLORER_DIRECT_FILE_PREVIEW_READY).then(||
                         self.settings.super_panel_direct_file_provider(preset)).flatten())?;
                 let profile = Profile::checked(FileContentRule::SingleUtf8Text, preset, &provider)?;
                 let scope = if profile.is_compose() {
                     anywhere_integration::attachment_destination(profile.provider()).ok()?;
-                    "文件正文草稿"
+                    if keyboard { "文件正文草稿 · Enter" } else { "文件正文草稿" }
                 } else {
                     anywhere_integration::validate_direct_file_identity(preset, profile.provider()).ok()?;
                     "直发文件正文 · 先确认"
@@ -193,11 +440,26 @@ impl App {
             && !claim.cancel.load(Ordering::Acquire) && claim.authorized_at.elapsed() < claim.candidate.read_kind().window()
     }
 
-    /// Only the existing native same-row down/release path calls this method.
-    /// Selecting a row, bare Enter, pin/menu actions and generic DO cannot read.
+    /// Native same-row mouse release only, never generic DO. A keyboard
+    /// capture gets its own Enter/release and real Explorer return receipt.
     pub(super) fn start_pick_file_body(&mut self, row: RowKey) -> Res<bool> {
+        self.start_pick_file_body_inner(row, None)
+    }
+
+    fn start_pick_file_body_inner(&mut self, row: RowKey, keyboard: Option<(KeyboardSource, Instant)>) -> Res<bool> {
         let Some((_, Action::FileBody(candidate))) = self.items.get(row.index) else { return Ok(false); };
+        let source = keyboard.map(|(source, _)| source);
+        if self.pick_file_body.keyboard != source {
+            return Err("请选中文件草稿后按 Enter。".into());
+        }
         let (origin, focus) = self.passive_explorer_file_source().ok_or(STALE)?;
+        if let Some(source) = source {
+            if (origin, focus) != (source.origin, source.focus)
+                || !matches!(candidate.as_ref(), Candidate::Text { profile, .. } if profile.is_compose())
+            {
+                return Err(STALE.into());
+            }
+        }
         if self.pick_file_body.worker.is_some() {
             if self.pick_file_body.pending.as_ref().is_some_and(|claim| claim.row == row) { return Ok(true); }
             return Err("上次文件读取尚未结束，请稍后再试。".into());
@@ -206,7 +468,8 @@ impl App {
             return Err("AI Anywhere 已有提问；没有读取文件或替换原草稿。".into());
         }
         let claim = Claim { row, stamp: self.action_stamp(), candidate: candidate.as_ref().clone(),
-            original: self.selection_object.clone(), origin, focus, authorized_at: Instant::now(),
+            original: self.selection_object.clone(), origin, focus,
+            authorized_at: keyboard.map_or_else(Instant::now, |(_, when)| when),
             independent_press_from: unsafe { GetTickCount().wrapping_add(GetDoubleClickTime().saturating_add(64)) },
             cancel: Arc::new(AtomicBool::new(false)) };
         if claim.candidate.is_direct() && !Self::text_preset_plain_modifiers()
@@ -221,7 +484,8 @@ impl App {
         self.pick_file_body.serial = id;
         let abort = claim.cancel.clone();
         let original = claim.original.clone();
-        let root = ExplorerReadSource { root: origin.window, focus, process: origin.process, thread: origin.thread };
+        let root = ExplorerReadSource { root: origin.window, focus, process: origin.process, thread: origin.thread,
+            original_view: source.map(|source| source.view) };
         let authorized_at = claim.authorized_at;
         let read_kind = claim.candidate.read_kind();
         let current = INPUT_EPOCH.with(InputEpoch::guard);
@@ -339,5 +603,22 @@ impl App {
         }
         self.hide_after_open();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyboard_file_return_counts_only_the_original_thread_loss() {
+        let before = ActionStamp { input: 40, catalog: 2 };
+        let one = ActionStamp { input: 41, catalog: 2 };
+        assert!(keyboard_return_accepts_loss(17, 17, false, before, one));
+        assert!(!keyboard_return_accepts_loss(17, 18, false, before, one));
+        assert!(!keyboard_return_accepts_loss(17, 17, true, before, one));
+        assert!(!keyboard_return_accepts_loss(17, 17, false, before, before));
+        assert!(!keyboard_return_accepts_loss(17, 17, false, before, ActionStamp { input: 42, ..one }));
+        assert!(!keyboard_return_accepts_loss(17, 17, false, before, ActionStamp { catalog: 3, ..one }));
     }
 }

@@ -269,8 +269,13 @@ fn exact_or_general_selection(view: &IShellView, single_file_scope: bool) -> Opt
 /// Only reads file paths if the exact foreground Shell view can be verified.
 /// A non-Explorer window has no file-selection capability.
 pub fn capture(root: HWND, expected_focus: usize) -> ExplorerFiles {
+    capture_with_view(root, expected_focus).0
+}
+
+/// Publish the exact native view only with a genuine, final Shell Files result.
+pub(crate) fn capture_with_view(root: HWND, expected_focus: usize) -> (ExplorerFiles, Option<usize>) {
     if !is_file_explorer(root) {
-        return ExplorerFiles::NotExplorer;
+        return (ExplorerFiles::NotExplorer, None);
     }
     let result = (|| {
         let focus = view_focus(root)?;
@@ -279,7 +284,7 @@ pub fn capture(root: HWND, expected_focus: usize) -> ExplorerFiles {
         // focused HWND's edit class is stronger evidence than ancestry.
         if crate::native::is_standard_text_edit(focus.hwnd)? {
             return (view_focus(root) == Some(focus))
-                .then_some(ExplorerFiles::TextFocus(focus.hwnd as usize));
+                .then_some((ExplorerFiles::TextFocus(focus.hwnd as usize), None));
         }
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok().ok()?;
         let _apartment = Apartment;
@@ -297,9 +302,10 @@ pub fn capture(root: HWND, expected_focus: usize) -> ExplorerFiles {
         {
             return None;
         }
-        Some(selected)
+        let view = matches!(&selected, ExplorerFiles::Files { .. }).then_some(view_hwnd as usize);
+        Some((selected, view))
     })();
-    result.unwrap_or(ExplorerFiles::Unavailable)
+    result.unwrap_or((ExplorerFiles::Unavailable, None))
 }
 
 #[path = "anywhere_file_reader.rs"]
@@ -349,6 +355,8 @@ pub(crate) struct ExplorerReadSource {
     pub(crate) focus: usize,
     pub(crate) process: u32,
     pub(crate) thread: u32,
+    /// The additional exact capture view is required for active keyboard handoff.
+    pub(crate) original_view: Option<usize>,
 }
 
 pub(crate) fn read_explicit_file_attachment(
@@ -375,6 +383,9 @@ pub(crate) fn read_explicit_file_attachment(
     let candidate = active_shell_view_while(root, focus, || budget.check().is_ok() && still_current());
     budget.check()?;
     let (browser, view, view_hwnd) = candidate.ok_or(changed)?;
+    if source.original_view.is_some_and(|original| original != view_hwnd as usize) {
+        return Err(changed.into());
+    }
     let view_id = view.cast::<IUnknown>().map_err(|_| changed)?;
     let same_focus = || still_current() && view_focus(root) == Some(focus)
         && visible_view(root, view_hwnd, focus) && owns_focus(view_hwnd, focus);
