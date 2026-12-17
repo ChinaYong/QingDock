@@ -6,6 +6,7 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
     throw 'The WPF selection fixture requires the hosted Windows smoke job in STA mode.'
 }
 
+[Console]::WriteLine('WPF smoke wrapper: stage=entry')
 Add-Type -AssemblyName PresentationFramework, UIAutomationClient, UIAutomationTypes
 $uiaReferences = @(
     [System.Windows.Automation.AutomationElement].Assembly.Location
@@ -71,6 +72,8 @@ public static class QingDockSelectionFixture {
 }
 '@
 
+[Console]::WriteLine('WPF smoke wrapper: stage=types_ready')
+
 # Keep a suffix after the code so selection explicitly includes its final CRLF.
 $code = "  if ok {`r`n    run()`r`n"
 $blank = "  `r`n`t "
@@ -122,11 +125,13 @@ function Set-FixtureSelection([int] $Command) {
 function Initialize-OwnedWpfProvider {
     # Give the actual WPF provider a head start; the app smoke must still
     # perform the same real selection within its unchanged production limit.
+    [Console]::WriteLine('WPF smoke wrapper: stage=show_owned_window')
     $window.Show()
     try {
         [void]$window.Activate()
         $window.UpdateLayout()
         [void]$edit.Focus()
+        [Console]::WriteLine('WPF smoke wrapper: stage=owned_window_ready')
         $frame = [System.Windows.Threading.DispatcherFrame]::new()
         # Only fixture startup gets extra headroom for a slow hosted UIA service.
         $warmBudgetMs = 8000
@@ -202,6 +207,7 @@ try {
     $env:QINGDOCK_CI_UIA_WINDOW = [string]::Format(
         [Globalization.CultureInfo]::InvariantCulture, '{0}:{1}', $PID, $handle.ToInt64())
     $process = Start-Process -FilePath $Executable -ArgumentList '--smoke-test' -PassThru
+    [Console]::WriteLine('WPF smoke wrapper: stage=app_started')
     $clock.Start()
     $timer.Start()
     [System.Windows.Threading.Dispatcher]::Run()

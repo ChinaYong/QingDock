@@ -587,6 +587,7 @@ impl App {
 // receipts. Never launch it from ordinary/local --smoke.
 const FIXTURE: &str = "fixture.host-contract";
 const SMOKE_TIMER: usize = 934;
+const PICK_FILE_SMOKE_WATCHDOG: usize = 935;
 const HOME_FIXTURE_PATHS: [&str; 2] = [r"C:\QingDock-H2-fixture\第二个🦊.txt", r"C:\QingDock-H2-fixture\第一&个.txt"];
 enum FixtureChange {
     None,
@@ -608,6 +609,7 @@ struct FixtureDialog {
 
 thread_local! {
     static FIXTURE_DIALOG: RefCell<Option<FixtureDialog>> = const { RefCell::new(None) };
+    static PICK_FILE_SMOKE_WATCHDOG_FIRED: Cell<bool> = const { Cell::new(false) };
 }
 
 unsafe extern "system" fn observe_fixture_dialog(owner: HWND, _: u32, _: usize, _: u32) {
@@ -661,6 +663,52 @@ unsafe extern "system" fn observe_fixture_dialog(owner: HWND, _: u32, _: usize, 
             KillTimer(owner, SMOKE_TIMER);
         }
     });
+}
+
+// Only the hosted Pick-file fixture arms this independent Cancel watchdog.
+unsafe extern "system" fn cancel_overdue_pick_file_dialog(owner: HWND, _: u32, _: usize, _: u32) {
+    if !FIXTURE_DIALOG.with(|slot| slot.borrow().as_ref().is_some_and(|state| Instant::now() >= state.until))
+        || !MODAL_OWNER.with(|slot| slot.get().is_some_and(|receipt|
+            receipt.hwnd == owner as usize && receipt.disabled && !receipt.enabled && !receipt.unexpected))
+        || IsWindowEnabled(owner) != 0
+    {
+        return;
+    }
+    // Do not depend on GW_ENABLEDPOPUP finding this modal. Inspect only this
+    // GUI thread's windows and allow cancellation of one exact owned dialog.
+    struct OwnedDialog { owner: HWND, child: HWND, multiple: bool }
+    unsafe extern "system" fn find(hwnd: HWND, data: LPARAM) -> i32 {
+        let found = &mut *(data as *mut OwnedDialog);
+        if GetWindow(hwnd, GW_OWNER) == found.owner && IsWindowVisible(hwnd) != 0 {
+            let mut class = [0u16; 8];
+            let len = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
+            if len == 6 && class[..6].iter().copied().eq("#32770".encode_utf16())
+                && get(hwnd) == "example.panel-paste"
+            {
+                if !found.child.is_null() { found.multiple = true; return 0; }
+                found.child = hwnd;
+            }
+        }
+        1
+    }
+    let mut found = OwnedDialog { owner, child: null_mut(), multiple: false };
+    if EnumThreadWindows(GetCurrentThreadId(), Some(find), (&mut found as *mut OwnedDialog) as LPARAM) == 0
+        || found.child.is_null() || found.multiple
+    {
+        return;
+    }
+    FIXTURE_DIALOG.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() { state.observed = false; }
+    });
+    let cancel = GetDlgItem(found.child, IDCANCEL);
+    let posted = (!cancel.is_null() && GetParent(cancel) == found.child
+        && PostMessageW(found.child, WM_COMMAND, IDCANCEL as usize, cancel as isize) != 0)
+        || PostMessageW(found.child, WM_CLOSE, 0, 0) != 0;
+    if !PICK_FILE_SMOKE_WATCHDOG_FIRED.with(|fired| fired.replace(true)) {
+        App::record_smoke(format_args!("selection file Process native: stage=modal_watchdog_cancel posted={posted}"));
+    }
+    // Stay armed until the caller actually returns from the modal. Never
+    // approve, repeat an approval, or let this cleanup count as a receipt.
 }
 
 impl App {
@@ -893,8 +941,12 @@ impl App {
             title: "example.panel-paste", choice, until: Instant::now() + Duration::from_secs(2),
             scope: Some(FILE_SCOPE_SMOKE_TEXT), change, observed: false,
         }));
+        PICK_FILE_SMOKE_WATCHDOG_FIRED.with(|fired| fired.set(false));
         let timer = unsafe { SetTimer(self.h, SMOKE_TIMER, 20, Some(observe_fixture_dialog)) };
-        let (down, queued, settled) = if timer != 0 {
+        let watchdog = unsafe { SetTimer(self.h, PICK_FILE_SMOKE_WATCHDOG, 20, Some(cancel_overdue_pick_file_dialog)) };
+        let armed = timer != 0 && watchdog != 0;
+        Self::record_smoke(format_args!("selection file Process native: case={case} stage=armed both_timers={armed}"));
+        let (down, queued, settled) = if armed {
             self.send_pick_mouse_fixture(WM_LBUTTONDOWN, point, tick);
             let down = self.pick_click.is_pressed() && self.external_action_idle_fixture()
                 && unsafe { GetForegroundWindow() } == source;
@@ -903,12 +955,17 @@ impl App {
                 if claim.hit.input_kind == InputKind::FileList
                     && matches!(&claim.source, Source::Pick { passive: true, .. }))
                 && unsafe { GetForegroundWindow() } == source;
+            Self::record_smoke(format_args!("selection file Process native: case={case} stage=pump down={down} queued={queued}"));
             let settled = self.pump_paste_test(2400, |app| app.external_action_idle_fixture() && app.busy.is_none());
             (down, queued, settled)
         } else { (false, false, false) };
         if !settled { self.cancel_external_action(); }
-        unsafe { KillTimer(self.h, SMOKE_TIMER); }
-        let observed = FIXTURE_DIALOG.with(|slot| slot.borrow_mut().take().is_some_and(|state| state.observed));
+        unsafe {
+            KillTimer(self.h, SMOKE_TIMER);
+            KillTimer(self.h, PICK_FILE_SMOKE_WATCHDOG);
+        }
+        let observed = FIXTURE_DIALOG.with(|slot| slot.borrow_mut().take().is_some_and(|state| state.observed))
+            && !PICK_FILE_SMOKE_WATCHDOG_FIRED.with(|fired| fired.replace(false));
         Self::record_smoke(format_args!(
             "selection file Process native: case={case} down={down} queued={queued} settled={settled} exact_owned_scope_and_default_cancel={observed}"
         ));
