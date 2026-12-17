@@ -8,6 +8,8 @@ pub(crate) use anywhere_integration::validate_direct_file_identity;
 mod home_vision_acquire;
 #[path = "pick_file_question.rs"]
 mod pick_file_question;
+#[path = "chrome_selection_smoke.rs"]
+mod chrome_selection_smoke;
 use crate::anywhere_question::ReplyOwner;
 use crate::anywhere_question_window::QuestionWindow;
 use crate::{
@@ -23668,6 +23670,7 @@ unsafe fn reopen_existing() -> bool {
 }
 
 pub fn run(test: bool, tray_start: bool) -> bool {
+    let smoke_started = test.then(std::time::Instant::now);
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         TASKBAR_CREATED.with(|m| m.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr())));
@@ -23730,8 +23733,10 @@ pub fn run(test: bool, tray_start: bool) -> bool {
         let ok = if h.is_null() {
             false
         } else if let Some(mut app) = App::new(h, test, icon) {
-            if test {
-                app.smoke()
+            if let Some(started) = smoke_started {
+                let passed = app.smoke();
+                if passed { chrome_selection_smoke::after_smoke(h, started.elapsed()); }
+                passed
             } else {
                 if !tray_start {
                     app.reveal();
