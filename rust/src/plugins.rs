@@ -2712,7 +2712,9 @@ mod tests {
 
     #[test]
     fn legacy_adapters_share_search_and_selection() {
-        let (p, r) = fixture();
+        let (p, _) = fixture();
+        let settings = Settings::parse(r#"{"TranslationProvider":"local"}"#).unwrap();
+        let r = Registry::load(&settings, &p, &p);
         let first = r.query(Surface::Launcher, "rw   片段", false).remove(0);
         assert!(matches!(&first.run, Run::Preset(p) if p.keyword=="rw"));
         assert_eq!(first.input, "片段");
