@@ -13245,6 +13245,110 @@ impl App {
             && self.conv.draft == "需要保留的追问草稿"
             && self.export_text() == Some(before.as_str())
     }
+    fn exercise_quick_restore(&mut self, command: &core::Shortcut) -> bool {
+        const STAGED_B: &str = "第二条保留的未保存修改🧪";
+        const DIRTY_A: &str = "当前行临时修改🦊";
+        const DIRTY_ARGS: &str = "新静态参数🧪\r\n保留尾部空格  ";
+        let observed = (|| -> Option<bool> {
+            let window = self.quick_settings.as_ref().filter(|window|
+                window.page == QuickPage::Settings && window.frame.is_foreground())?;
+            let frame = window.frame.hwnd();
+            let editor = window.editor.as_ref()?.hwnd();
+            let child = |id| unsafe { GetDlgItem(editor, id) };
+            let (list, restore, next, name, keyword, args, share) =
+                (child(101), child(120), child(118), child(200), child(201), child(261), child(227));
+            if [list, restore, next, name, keyword, args, share].iter().any(|hwnd| hwnd.is_null())
+                || unsafe { IsWindowVisible(restore) == 0
+                    || windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(restore) == 0 }
+                || send(list, LB_GETCOUNT, 0, 0) != 2
+            { return None; }
+            // The native Find Edit is created immediately before its Next button.
+            let find = unsafe { GetWindow(next, GW_HWNDPREV) };
+            if find.is_null() || unsafe { GetParent(find) != editor || GetDlgCtrlID(find) != 0 }
+                || send(find, windows_sys::Win32::UI::Controls::EM_GETLIMITTEXT, 0, 0) != 128
+            { return None; }
+
+            let jobs = self.next;
+            let history = self.app_history.json().ok()?;
+            let history_dirty = self.launcher_history_dirty;
+            let disk = ConfigRevision::read(&self.config).ok()?;
+            let second_keyword = self.settings.shortcuts.get(1)?.keyword.clone();
+            let wake = |app: &mut Self| app.dispatch_native_message(&MSG {
+                hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+            });
+            let focus = |field| unsafe {
+                SetFocus(field);
+                GetFocus() == field && GetForegroundWindow() == frame
+            };
+            let select = |app: &mut Self, row: isize| {
+                if !focus(list) { return false; }
+                if send(list, LB_GETCURSEL, 0, 0) != row {
+                    // Native ListBox navigation emits its own LBN_SELCHANGE.
+                    send(list, WM_KEYDOWN, if row == 0 { VK_UP } else { VK_DOWN } as usize, 1);
+                    wake(app);
+                }
+                send(list, LB_GETCURSEL, 0, 0) == row
+            };
+            if !select(self, 1) || get(keyword) != second_keyword { return None; }
+            set(name, STAGED_B);
+            if !select(self, 0) || get(keyword) != command.keyword { return None; }
+
+            let original = (get_units(name), get_units(args), send(share, BM_GETCHECK, 0, 0));
+            if original.0 != command.name.encode_utf16().collect::<Vec<_>>() || original.2 != 1
+                || original.1 != command.args.join("\r\n").encode_utf16().collect::<Vec<_>>()
+            { return None; }
+            set(name, DIRTY_A);
+            set(args, DIRTY_ARGS);
+            send(share, BM_SETCHECK, 0, 0);
+            let dirty = || get(name) == DIRTY_A && get(args) == DIRTY_ARGS && send(share, BM_GETCHECK, 0, 0) == 0;
+            set(find, &second_keyword);
+            send(find, EM_SETSEL, 1, 3);
+            let find_next = |app: &mut Self| {
+                if !focus(next) { return false; }
+                app.dispatch_native_message(&MSG {
+                    hwnd: next, message: WM_KEYDOWN, wParam: VK_RETURN as usize, lParam: 1,
+                    ..unsafe { std::mem::zeroed() }
+                });
+                true
+            };
+            let find_blocked = find_next(self) && send(list, LB_GETCURSEL, 0, 0) == 0 && dirty();
+            if !focus(restore) { return None; }
+            send(editor, WM_COMMAND, 120, restore as isize);
+            wake(self);
+            let forged_ignored = dirty() && unsafe { GetFocus() == restore };
+
+            // Queue a genuine child receipt, then perform a newer edit before
+            // the App drains it. Returning to the same button is not authority.
+            send(restore, BM_CLICK, 0, 0);
+            if !focus(name) { return None; }
+            let end = get_units(name).len();
+            send(name, EM_SETSEL, end, end as isize);
+            send(name, WM_CHAR, b'!' as usize, 1);
+            if !focus(restore) { return None; }
+            wake(self);
+            let newer_kept = get(name) == format!("{DIRTY_A}!") && get(args) == DIRTY_ARGS
+                && send(share, BM_GETCHECK, 0, 0) == 0 && send(list, LB_GETCURSEL, 0, 0) == 0;
+            send(restore, BM_CLICK, 0, 0);
+            wake(self);
+            let restored = (get_units(name), get_units(args), send(share, BM_GETCHECK, 0, 0)) == original
+                && get(keyword) == command.keyword && unsafe { GetFocus() == name }
+                && send(list, LB_GETCURSEL, 0, 0) == 0
+                && get(find) == second_keyword && edit_selection(find) == (1, 3);
+            let second_preserved = find_next(self) && send(list, LB_GETCURSEL, 0, 0) == 1
+                && get(keyword) == second_keyword && get(name) == STAGED_B;
+            let no_effects = self.next == jobs && self.busy.is_none()
+                && self.app_history.json().as_deref().ok() == Some(history.as_str())
+                && self.launcher_history_dirty == history_dirty && self.config_revision.as_ref() == Some(&disk)
+                && ConfigRevision::read(&self.config).ok().as_ref() == Some(&disk);
+            Self::record_smoke(format_args!(
+                "quick restore native: find_blocked={find_blocked} forged_ignored={forged_ignored} newer_kept={newer_kept} restored={restored} second_preserved={second_preserved} no_effects={no_effects}"
+            ));
+            Some(find_blocked && forged_ignored && newer_kept && restored && second_preserved && no_effects)
+        })();
+        if observed.is_none() { Self::record_smoke(format_args!("quick restore native: fixture setup failed")); }
+        observed == Some(true)
+    }
+
     fn exercise_quick_workbench(&mut self, command: &core::Shortcut) -> bool {
         const PAYLOAD: &str = "作业🦊  正文";
         const RECEIPT: &str = "合成运行页输出🦊";
@@ -13384,17 +13488,18 @@ impl App {
                     .is_some_and(|editor| editor.quick_workbench_preview_fixture())
                 && self.next == before + 1 && self.busy.is_none() && self.config_revision.as_ref() == config.as_ref()
                 && ConfigRevision::read(&self.config).ok() == config;
+            let restore_edits = self.exercise_quick_restore(command);
             let run_draft_kept = self.fixture_quick_button(QuickOutputAction::RunPage) && get(query) == raw
                 && edit_selection(query) == (0, 3) && unsafe { GetFocus() == query && GetForegroundWindow() == frame }
                 && get_units(self.search) == home_draft && self.next == before + 1;
             let home = self.fixture_quick_button(QuickOutputAction::Home);
             Self::record_smoke(format_args!(
-                "quick workbench (synthetic IME state): empty_safe={empty_safe} composition_left_alone={composition_left_alone} query_enter_only_moves_focus={query_enter_only_moves_focus} repeat_ignored={repeat_ignored} moved_focus_denied={moved_focus_denied} forged_ignored={forged_ignored} native_button={native_button} down_and_repeat_quiet={quiet_before_release} default_cancel={} cancel_restored={cancel_restored} stale_denied={stale_denied} exactly_one={exactly_one} output={same_output} editing_only={editing_only} run_draft_kept={run_draft_kept} home={home}",
+                "quick workbench (synthetic IME state): empty_safe={empty_safe} composition_left_alone={composition_left_alone} query_enter_only_moves_focus={query_enter_only_moves_focus} repeat_ignored={repeat_ignored} moved_focus_denied={moved_focus_denied} forged_ignored={forged_ignored} native_button={native_button} down_and_repeat_quiet={quiet_before_release} default_cancel={} cancel_restored={cancel_restored} stale_denied={stale_denied} exactly_one={exactly_one} output={same_output} editing_only={editing_only} restore_edits={restore_edits} run_draft_kept={run_draft_kept} home={home}",
                 cancel_receipt.default_cancel
             ));
             Some(empty_safe && composition_left_alone && query_enter_only_moves_focus && repeat_ignored
                 && moved_focus_denied && forged_ignored && native_button && cancel_restored
-                && stale_denied && exactly_one && same_output && editing_only && run_draft_kept && home)
+                && stale_denied && exactly_one && same_output && editing_only && restore_edits && run_draft_kept && home)
         })();
         SHORTCUT_HISTORY_SMOKE.set(false);
         if self.busy.as_ref().is_some_and(|job|
