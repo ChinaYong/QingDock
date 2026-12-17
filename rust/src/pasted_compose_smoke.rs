@@ -248,14 +248,30 @@ impl App {
             self.dispatch_native_message(&wake);
             unsafe { ShowWindow(frame, SW_HIDE); }
             self.reveal();
+            // In the normal pump Home's activation wakes precede the user's
+            // new gesture. Showing the Host isn't itself a dispatcher drain.
+            let pending_before = has_pending_session_event_since(0);
+            self.dispatch_native_message(&wake);
+            let home_ready = !has_pending_session_event_since(0);
             let list = focus_row(self)?;
-            let parked = native_enter(self, list, WM_KEYDOWN) && native_enter(self, list, WM_KEYUP)
-                && self.home_vision.read.is_none() && quiet(self)
-                && self.home_feedback.borrow().contains("没有替换原草稿")
-                && self.anywhere_question.as_ref().is_some_and(|w|
-                    w.hwnd() == frame && !w.frame_visible() && w.raw_question().ok().as_deref() == Some(QUESTION)
-                    && w.document().is_some_and(|doc| doc.stamp().document_id() == id
-                        && doc.vision_preview_image().is_some_and(|image| Arc::ptr_eq(image, &frozen))));
+            let no_room = !self.pasted_compose_has_room();
+            let parked_down = native_enter(self, list, WM_KEYDOWN);
+            let parked_latch = self.home_vision.compose_enter.is_some();
+            let parked_up = parked_down && native_enter(self, list, WM_KEYUP);
+            let parked_quiet = self.home_vision.read.is_none() && quiet(self);
+            let parked_notice = self.home_feedback.borrow().contains("没有替换原草稿");
+            let (frame_kept, text_kept, doc_kept, image_kept) = self.anywhere_question.as_ref()
+                .map(|w| (w.hwnd() == frame && !w.frame_visible(),
+                    w.raw_question().ok().as_deref() == Some(QUESTION),
+                    w.document().is_some_and(|doc| doc.stamp().document_id() == id),
+                    w.document().and_then(|doc| doc.vision_preview_image())
+                        .is_some_and(|image| Arc::ptr_eq(image, &frozen))))
+                .unwrap_or_default();
+            let parked = home_ready && no_room && parked_down && parked_latch && parked_up
+                && parked_quiet && parked_notice && frame_kept && text_kept && doc_kept && image_kept;
+            Self::record_smoke(format_args!(
+                "named pasted Compose: parked pending_before={pending_before} home_ready={home_ready} no_room={no_room} down={parked_down} latch={parked_latch} up={parked_up} quiet={parked_quiet} notice={parked_notice} frame={frame_kept} text={text_kept} doc={doc_kept} image={image_kept}"
+            ));
             self.anywhere_question.as_ref()?.reveal();
             unsafe { SetFocus(button); }
             let expected = format!(concat!("发送这个图片提问？\n\n模型：qingdock-smoke\n连接：smoke-direct-png\n",
@@ -283,14 +299,16 @@ impl App {
             // between press/release only after the one completed wire case.
             self.retire_detached_question();
             self.reveal();
-            let stale_key = focus_row(self).filter(|&list| native_enter(self, list, WM_KEYDOWN)
+            self.dispatch_native_message(&wake);
+            let stale_home_ready = !has_pending_session_event_since(0);
+            let stale_key = focus_row(self).filter(|&list| stale_home_ready && native_enter(self, list, WM_KEYDOWN)
                 && self.home_vision.compose_enter.is_some());
             let cleaned = clipboard_owner.take()?.finish();
             let stale = stale_key.is_some_and(|list| native_enter(self, list, WM_KEYUP))
                 && self.home_feedback.borrow().contains(PASTED_CHANGED)
                 && self.home_vision.read.is_none() && self.pasted_compose_has_room() && self.next == jobs + 1;
             Self::record_smoke(format_args!(
-                "named pasted Compose: parked_kept={parked} explicit_down_no_wire={held} exact_modal={consent} exact_http={received} peer={}/{} stale_clipboard={stale} cleaned={cleaned}",
+                "named pasted Compose: parked_kept={parked} explicit_down_no_wire={held} exact_modal={consent} exact_http={received} peer={}/{} stale_home_ready={stale_home_ready} stale_clipboard={stale} cleaned={cleaned}",
                 server.stage, server.state
             ));
             Some(lost_focus && changed_model && parked && held && consent && received
