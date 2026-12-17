@@ -7,7 +7,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 
 #[path = "home_vision_object.rs"]
 mod home_vision_object;
-use home_vision_object::{OfflineImageGesture, OfflineImageKey, OFFLINE_READING};
+use home_vision_object::{OfflineImageGesture, OfflineImageKey, OfflineImageMode, OFFLINE_READING};
+pub(super) use home_vision_object::{HomePngMode, PreparedHomePng};
 
 pub(super) const OPEN: u16 = 147;
 pub(super) const PASTE: u16 = 148;
@@ -217,7 +218,7 @@ impl App {
             && self.home_vision_has_target(self.home_vision_compose_only())
     }
 
-    fn pasted_raster(&self) -> Option<host_clipboard::PastedRaster> {
+    pub(super) fn pasted_raster(&self) -> Option<host_clipboard::PastedRaster> {
         if self.view != View::Home || self.home_vision_active() || self.launcher_object.kind() != InputKind::Image {
             return None;
         }
@@ -511,7 +512,7 @@ impl App {
         let bridge = self.bridge.clone();
         let (owner, field) = (self.h as usize, self.search as usize);
         let strict = match target {
-            ReadTarget::Offline(key) => Some((key.field, key.raster, None)),
+            ReadTarget::Offline(key) => Some((key.field, key.raster, key.result_focus)),
             ReadTarget::PastedAction(key) => Some((key.field, key.raster, Some(key.focus))),
             _ => None,
         }.map(|(field, raster, focus)| (field, raster, focus, INPUT_EPOCH.with(InputEpoch::guard)));
@@ -527,6 +528,16 @@ impl App {
                             && native::focused_window(owner as HWND) == field as HWND),
                 }
             };
+            if let ReadTarget::Offline(key) = target {
+                if matches!(key.mode, OfflineImageMode::PreparePng(_)) {
+                    // Exact previously stamped clipboard format only. Reuse
+                    // the existing guard and close Clipboard before codec work.
+                    let outcome = key.raster.read(&current).filter(|_| current())
+                        .and_then(|raw| key.prepare_png(raw)).filter(|_| current());
+                    bridge.send(Worker::HomePngPrepared(request, outcome));
+                    return;
+                }
+            }
             let value = if revoked.load(Ordering::Acquire) { None } else {
                 let from = match target {
                     ReadTarget::Draft(_, sequence) => host_clipboard::read_home_vision_clipboard(sequence, &current),

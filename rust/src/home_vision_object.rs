@@ -2,13 +2,67 @@
 //! object. The descriptor and clipboard receipt grant no access by themselves.
 
 use super::*;
-use crate::offline_image::{self, ImageSummary};
+use crate::{
+    anywhere_wic::{self, LocalImageCopy},
+    host_input::ImageFormat,
+    offline_image::{self, ImageSummary},
+};
 
 pub(super) const OFFLINE_READING: &str = "正在离线读取图片；不会发送。";
 const OFFLINE_CHANGED: &str = "主页图片、输入或所选动作已改变；没有采用旧结果。";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::app) enum HomePngMode { CompressPng, ConvertBitmap }
+
+impl HomePngMode {
+    pub(in crate::app) fn label(self) -> &'static str {
+        match self {
+            Self::CompressPng => "压缩 PNG 并准备另存…",
+            Self::ConvertBitmap => "位图转为 PNG 并准备另存…",
+        }
+    }
+
+    fn for_format(format: ImageFormat) -> Option<Self> {
+        match format {
+            ImageFormat::Png => Some(Self::CompressPng),
+            ImageFormat::Dib => Some(Self::ConvertBitmap),
+            _ => None,
+        }
+    }
+}
+
+pub(in crate::app) enum PreparedHomePng {
+    Compressed(LocalImageCopy),
+    Converted { size: (u32, u32), bytes: Vec<u8> },
+}
+
+fn prepare_png(mode: HomePngMode, expected: (u32, u32), raw: host_clipboard::HomeVisionClipboard)
+    -> Option<PreparedHomePng>
+{
+    use host_clipboard::HomeVisionClipboard::{PlainDib, Png};
+    match (mode, raw) {
+        (HomePngMode::CompressPng, Png(bytes)) => {
+            let copy = anywhere_wic::compress_local_png(bytes).ok()?;
+            (copy.size == expected).then_some(PreparedHomePng::Compressed(copy))
+        }
+        (HomePngMode::ConvertBitmap, PlainDib(bytes)) => {
+            let png = anywhere_wic::normalize_plain_dib(bytes).ok()?;
+            let metadata = png.metadata();
+            let size = (metadata.width(), metadata.height());
+            (size == expected).then(||
+                PreparedHomePng::Converted { size, bytes: png.encoded().to_vec() })
+        }
+        _ => None, // No substitute image format or late Clipboard read.
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OfflineImageMode { Inspect, PreparePng(HomePngMode) }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct OfflineImageKey {
+    pub(super) mode: OfflineImageMode,
+    pub(super) result_focus: Option<u64>,
     pub(super) raster: host_clipboard::PastedRaster,
     pub(super) field: usize,
     rows: u64,
@@ -19,6 +73,11 @@ pub(super) struct OfflineImageKey {
 impl OfflineImageKey {
     pub(super) fn matches_decoded_size(self, size: crate::host_input::ImageMetadata) -> bool {
         (size.width(), size.height()) == (self.metadata.width(), self.metadata.height())
+    }
+
+    pub(super) fn prepare_png(self, raw: host_clipboard::HomeVisionClipboard) -> Option<PreparedHomePng> {
+        let OfflineImageMode::PreparePng(mode) = self.mode else { return None; };
+        prepare_png(mode, (self.metadata.width(), self.metadata.height()), raw)
     }
 }
 
@@ -55,6 +114,25 @@ impl App {
         Some((offline_image::ACTION_RANK, (label.into(), Action::OfflineHomeImage)))
     }
 
+    pub(in crate::app) fn home_prepare_png_row(&self, filter: &str) -> Option<(i32, Item)> {
+        self.pasted_raster()?;
+        let mode = HomePngMode::for_format(self.launcher_object.as_image()?.format())?;
+        let label = mode.label();
+        if !filter.is_empty() && !label.to_lowercase().contains(&filter.to_lowercase()) { return None; }
+        Some((100, (label.into(), Action::PrepareHomePng(mode))))
+    }
+
+    fn offline_image_row_mode(&self, row: usize) -> Option<OfflineImageMode> {
+        match self.items.get(row).map(|(_, action)| action)? {
+            Action::OfflineHomeImage => Some(OfflineImageMode::Inspect),
+            Action::PrepareHomePng(mode) => {
+                (HomePngMode::for_format(self.launcher_object.as_image()?.format())? == *mode)
+                    .then_some(OfflineImageMode::PreparePng(*mode))
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn owns_home_offline_image(&self, key: OfflineImageKey) -> bool {
         self.pasted_raster() == Some(key.raster)
             && self.launcher_object.as_image() == Some(&key.metadata)
@@ -70,8 +148,13 @@ impl App {
             return None;
         }
         let row = usize::try_from(self.selected_row()).ok()?;
-        if !matches!(self.items.get(row), Some((_, Action::OfflineHomeImage))) { return None; }
-        Some(OfflineImageKey { raster: self.pasted_raster()?, field: field as usize,
+        let mode = self.offline_image_row_mode(row)?;
+        // Capture the actual Results child's native loss generation with
+        // the gesture. A later away/back to the same HWND is not the same
+        // authorization (even without any Search focus or input change).
+        let result_focus = matches!(mode, OfflineImageMode::PreparePng(_))
+            .then(|| RESULT_FOCUS.load(Ordering::Acquire));
+        Some(OfflineImageKey { mode, result_focus, raster: self.pasted_raster()?, field: field as usize,
             rows: HOME_RESULT_ROWS.with(Cell::get), row, metadata: *self.launcher_object.as_image()? })
     }
 
@@ -106,7 +189,7 @@ impl App {
         if self.view != View::Home || message.wParam != VK_RETURN as usize
             || !matches!(message.message, WM_KEYDOWN | WM_KEYUP)
             || (message.hwnd != self.search && message.hwnd != self.results.hwnd())
-            || !matches!(self.items.get(self.selected_row() as usize), Some((_, Action::OfflineHomeImage)))
+            || self.offline_image_row_mode(self.selected_row() as usize).is_none()
         {
             return false;
         }
@@ -193,8 +276,29 @@ impl App {
     pub(in crate::app) fn finish_home_offline_image(&mut self, request: u64, outcome: Option<ImageSummary>)
         -> Option<ImageSummary>
     {
+        self.finish_home_offline_read(request, false)?;
+        if outcome.is_none() { self.status("无法离线检查该图片。请重新粘贴 PNG 或普通位图。"); }
+        outcome
+    }
+
+    pub(in crate::app) fn finish_home_png_preparation(&mut self, request: u64, outcome: Option<PreparedHomePng>)
+        -> Option<(host_clipboard::PastedRaster, PreparedHomePng)>
+    {
+        let key = self.finish_home_offline_read(request, true)?;
+        let matched = matches!((&outcome, key.mode),
+            (Some(PreparedHomePng::Compressed(_)), OfflineImageMode::PreparePng(HomePngMode::CompressPng))
+            | (Some(PreparedHomePng::Converted { .. }), OfflineImageMode::PreparePng(HomePngMode::ConvertBitmap)));
+        if !matched {
+            self.status("无法处理此图片：只支持有界的普通 PNG 或无掩码的普通位图，不会改读其他格式。");
+            return None;
+        }
+        Some((key.raster, outcome?))
+    }
+
+    fn finish_home_offline_read(&mut self, request: u64, png: bool) -> Option<OfflineImageKey> {
         let read = self.home_vision.read.as_ref().filter(|read| read.request == request)?;
         let ReadTarget::Offline(key) = read.target else { return None; };
+        if png != matches!(key.mode, OfflineImageMode::PreparePng(_)) { return None; }
         let current = !read.revoked.load(Ordering::Acquire)
             && std::time::Instant::now() < read.until && self.offline_read_is_current(read, key);
         let revoked = read.revoked.load(Ordering::Acquire);
@@ -210,7 +314,40 @@ impl App {
             }
             return None;
         }
-        if outcome.is_none() { self.status("无法离线检查该图片。请重新粘贴 PNG 或普通位图。"); }
-        outcome
+        Some(key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use host_clipboard::HomeVisionClipboard::{PlainDib, Png};
+
+    #[test]
+    fn home_png_preparation_is_format_exact_and_does_not_require_a_smaller_conversion() {
+        let original = anywhere_wic::PNG_FIXTURE;
+        let compressed = prepare_png(HomePngMode::CompressPng, (2, 1), Png(original.to_vec())).unwrap();
+        let PreparedHomePng::Compressed(copy) = compressed else { panic!("expected compression result"); };
+        assert_eq!(copy.size, (2, 1));
+        assert!(copy.smaller.as_ref().is_none_or(|bytes| bytes.len() < original.len()));
+        assert!(prepare_png(HomePngMode::CompressPng, (1, 2), Png(original.to_vec())).is_none());
+        assert!(prepare_png(HomePngMode::ConvertBitmap, (2, 1), Png(original.to_vec())).is_none());
+        assert!(prepare_png(HomePngMode::CompressPng, (2, 1), Png(vec![0; 32])).is_none());
+
+        let mut dib = vec![0u8; 40];
+        dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib.extend_from_slice(&[2, 3, 4, 0]);
+        assert!(prepare_png(HomePngMode::CompressPng, (1, 1), PlainDib(dib.clone())).is_none());
+        let result = prepare_png(HomePngMode::ConvertBitmap, (1, 1), PlainDib(dib.clone())).unwrap();
+        let PreparedHomePng::Converted { size, bytes } = result else { panic!("expected conversion result"); };
+        assert_eq!(size, (1, 1));
+        assert!(bytes.len() > dib.len()); // Conversion is still exportable.
+        let normalized = anywhere_wic::normalize_png(bytes).unwrap();
+        let (_, samples) = anywhere_wic::sample_normalized_bgra(&normalized).unwrap();
+        assert_eq!(samples.as_slice(), &[[2, 3, 4, 255]]);
     }
 }

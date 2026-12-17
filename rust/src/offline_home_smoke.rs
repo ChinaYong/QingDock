@@ -90,7 +90,9 @@ impl App {
             Self::record_smoke(format_args!(
                 "home offline image: down_only={down_only} stale={stale} cancelled={cancelled} exact_native_report={report} returned={returned} clipboard_unchanged={clipboard_unchanged} no_send={no_send}"
             ));
-            Some(down_only && stale && cancelled && report && returned && clipboard_unchanged && no_send)
+            let inspect = down_only && stale && cancelled && report && returned && clipboard_unchanged && no_send;
+            Some(inspect && self.exercise_home_png_preparation(&before, seq, jobs) == Some(true)
+                && owner.owns_clipboard())
         })();
         if self.view != View::Home { self.switch(View::Home); }
         self.restore_launcher_draft();
@@ -102,5 +104,66 @@ impl App {
         self.settings.providers = providers;
         Self::record_smoke(format_args!("home offline image: draft_restored={restored} clipboard_fixture_cleaned={cleaned}"));
         check == Some(true) && restored && cleaned
+    }
+
+    fn exercise_home_png_preparation(&mut self, object: &HostInput, seq: u32, jobs: u64) -> Option<bool> {
+        const FILTER: &str = "压缩 PNG";
+        const RANGE: (u32, u32) = (1, 3);
+        let mode = HomePngMode::CompressPng;
+        let wake = MSG { hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } };
+        let quiet = |app: &App| app.next == jobs && app.busy.is_none()
+            && host_clipboard::launcher_clipboard_sequence() == seq;
+        set(self.search, FILTER);
+        self.dispatch_native_message(&wake);
+        send(self.search, EM_SETSEL, RANGE.0 as usize, RANGE.1 as isize);
+        let row = self.items.iter().position(|(label, item)| label == mode.label()
+            && matches!(item, Action::PrepareHomePng(found) if *found == mode))?;
+        self.select_row(row);
+        let field = self.results.hwnd();
+        let more = self.more;
+        unsafe { SetFocus(field); }
+        if unsafe { GetForegroundWindow() != self.h || GetFocus() != field || IsWindowVisible(more) == 0 } { return None; }
+        let key = |app: &mut App, message, l_param| app.dispatch_native_message(&MSG {
+            hwnd: field, message, wParam: usize::from(VK_RETURN), lParam: l_param, ..wake
+        });
+        let no_prepare = |app: &App| app.view == View::Home && app.home_vision.read.is_none()
+            && app.image_copy_report.is_none() && quiet(app);
+        let up = (3u32 << 30) as i32 as LPARAM | 1;
+        key(self, WM_KEYDOWN, 1);
+        let down_only = no_prepare(self);
+        // An actual round trip outside Search must retire the same-row authority.
+        let moved = unsafe {
+            SetFocus(more);
+            let away = GetFocus() == more;
+            SetFocus(field);
+            away && GetFocus() == field
+        };
+        key(self, WM_KEYUP, up);
+        let stale_focus = moved && no_prepare(self);
+        if down_only && stale_focus {
+            key(self, WM_KEYDOWN, 1);
+            key(self, WM_KEYUP, up);
+        }
+        let settled = self.pump_paste_test(1500, |app| app.home_vision.read.is_none());
+        let prepared_only = settled && self.view == View::Log && self.log_process.is_none()
+            && quiet(self) && self.image_copy_report.as_ref().is_some_and(|report|
+                !report.is_conversion && report.format == anywhere_wic::LocalCopyFormat::Png
+                    && report.home.as_ref().is_some_and(|return_to| return_to.raster.is_current())
+                    && report.summary.starts_with("原图：2 × 1，")
+                    && report.image.as_ref().is_none_or(|png| png.len() < anywhere_wic::PNG_FIXTURE.len())
+                    && unsafe { (IsWindowVisible(self.buttons[2]) != 0) == report.image.is_some() });
+        if prepared_only {
+            self.dispatch_native_message(&MSG { hwnd: self.text, message: WM_KEYDOWN,
+                wParam: usize::from(VK_ESCAPE), lParam: 1, ..wake });
+        }
+        let back = self.view == View::Home && self.image_copy_report.is_none()
+            && get(self.search) == FILTER && self.search_selection() == RANGE && &self.launcher_object == object
+            && self.items.get(self.selected_row() as usize).is_some_and(|(_, item)|
+                matches!(item, Action::PrepareHomePng(found) if *found == mode))
+            && unsafe { GetForegroundWindow() == self.h && GetFocus() == self.results.hwnd() };
+        Self::record_smoke(format_args!(
+            "home PNG preparation: down_only={down_only} stale_focus_refused={stale_focus} prepared_only={prepared_only} back_exact={back} clipboard_and_job_unchanged={}", quiet(self)
+        ));
+        Some(down_only && stale_focus && prepared_only && back && quiet(self))
     }
 }

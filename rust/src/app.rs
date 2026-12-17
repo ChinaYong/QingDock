@@ -985,8 +985,16 @@ struct TranslationOutput {
 }
 
 // Just the currently displayed local report; never an AI or process result.
+struct HomePngReturn {
+    raster: host_clipboard::PastedRaster,
+    layout: HomeLayoutSnapshot,
+    query: Vec<u16>,
+}
+
 struct ImageCopyReport {
     id: u64,
+    home: Option<HomePngReturn>,
+    is_conversion: bool,
     format: crate::anywhere_wic::LocalCopyFormat,
     summary: String,
     image: Option<Vec<u8>>,
@@ -1016,6 +1024,7 @@ enum Action {
     FileBody(Box<pick_file_question::Candidate>),
     // This Home gesture carries the same private offline-image action as Pick.
     OfflineHomeImage,
+    PrepareHomePng(home_vision_acquire::HomePngMode),
     OfflineHomeText(home_text_preview::Source),
     RecoverClipboardQuestion,
     PluginToggle(String),
@@ -1028,6 +1037,7 @@ impl Action {
             (Self::Vision(a), Self::Vision(b)) | (Self::PastedCompose(a), Self::PastedCompose(b)) => a == b,
             (Self::FileBody(a), Self::FileBody(b)) => a == b,
             (Self::OfflineHomeImage, Self::OfflineHomeImage) | (Self::PastedPrompt, Self::PastedPrompt) => true,
+            (Self::PrepareHomePng(a), Self::PrepareHomePng(b)) => a == b,
             (Self::OfflineHomeText(a), Self::OfflineHomeText(b)) => a == b,
             (Self::RecoverClipboardQuestion, Self::RecoverClipboardQuestion) => true,
             (Self::Registered(a), Self::Registered(b)) => {
@@ -1044,6 +1054,7 @@ impl Action {
             (Self::App(a), Self::App(b)) => a == b,
             (Self::Vision(a), Self::Vision(b)) | (Self::PastedCompose(a), Self::PastedCompose(b)) => a == b,
             (Self::OfflineHomeImage, Self::OfflineHomeImage) | (Self::PastedPrompt, Self::PastedPrompt) => true,
+            (Self::PrepareHomePng(a), Self::PrepareHomePng(b)) => a == b,
             (Self::OfflineHomeText(a), Self::OfflineHomeText(b)) => a == b,
             (Self::Registered(a), Self::Registered(b)) => a == b,
             _ => false,
@@ -1194,6 +1205,7 @@ enum Worker {
     QuestionPaste(Option<String>),
     HomeVisionPasted(u64, Option<crate::anywhere_wic::NormalizedPng>),
     HomeOfflineImage(u64, Option<crate::offline_image::ImageSummary>),
+    HomePngPrepared(u64, Option<home_vision_acquire::PreparedHomePng>),
     HomeOfflineTextPreview(u64, Res<crate::anywhere_file_text::OfflineTextPreview>),
     AnywhereQuestionPaste(u64, Option<String>),
     AnywhereFileBody(u64, Res<crate::explorer_selection::FileAttachment>),
@@ -3864,7 +3876,50 @@ impl App {
         self.switch(View::Log);
     }
 
+    fn show_home_prepared_png(&mut self, id: u64, raster: host_clipboard::PastedRaster,
+        result: home_vision_acquire::PreparedHomePng,
+    ) {
+        use home_vision_acquire::PreparedHomePng;
+        let Some(layout) = self.home_layout_snapshot() else { return; };
+        let home = HomePngReturn { raster, layout, query: get_units(self.search) };
+        match result {
+            PreparedHomePng::Compressed(copy) => self.switch_with_source_image_copy(id, copy, Some(home)),
+            PreparedHomePng::Converted { size: (width, height), bytes } => {
+                let summary = format!("已准备 PNG：{width} × {height}，{} 字节\n\n尺寸不变；普通位图以不透明像素显示。转换并不保证更小。请选择一个新文件名。", bytes.len());
+                self.switch_with_output(View::Log, None, Some(ImageCopyReport {
+                    id, home: Some(home), is_conversion: true, format: crate::anywhere_wic::LocalCopyFormat::Png,
+                    summary, image: Some(bytes),
+                }), None);
+            }
+        }
+    }
+
+    fn return_from_home_png(&mut self) -> bool {
+        if self.view != View::Log || self.image_copy_report.as_ref().is_none_or(|report| report.home.is_none()) {
+            return false;
+        }
+        let Some(home) = self.image_copy_report.take().and_then(|report| report.home) else { return false; };
+        self.switch(View::Home);
+        // Never repaste or replace an object here; restore only the exact
+        // still-present Home receipt and search, not changed foreign input.
+        if self.pasted_raster() == Some(home.raster) && get_units(self.search) == home.query
+            && self.action_window_is_current(Surface::Launcher)
+        {
+            let missing = self.restore_home_layout(home.layout);
+            if !missing && unsafe { IsWindowVisible(self.results.hwnd()) != 0 } {
+                unsafe { SetFocus(self.results.hwnd()); }
+            }
+        }
+        true
+    }
+
     fn switch_with_image_copy(&mut self, id: u64, copy: crate::anywhere_wic::LocalImageCopy) {
+        self.switch_with_source_image_copy(id, copy, None);
+    }
+
+    fn switch_with_source_image_copy(&mut self, id: u64, copy: crate::anywhere_wic::LocalImageCopy,
+        home: Option<HomePngReturn>,
+    ) {
         use crate::anywhere_wic::LocalCopyFormat;
         let (width, height) = copy.size;
         let (original, output, note) = match copy.format {
@@ -3876,6 +3931,8 @@ impl App {
             else { "重编码没有变小，未生成可保存副本。" };
         self.switch_with_output(View::Log, None, Some(ImageCopyReport {
             id,
+            home,
+            is_conversion: false,
             format: copy.format,
             summary: format!("{original}：{width} × {height}，{} 字节\n{output}：{width} × {height}，{} 字节\n\n{note}{next}",
                 copy.original_bytes, copy.output_bytes),
@@ -4130,7 +4187,8 @@ impl App {
                 if let Some(report) = &self.image_copy_report {
                     use crate::anywhere_wic::LocalCopyFormat;
                     set(self.hint, match report.format {
-                        LocalCopyFormat::Png => "本地 PNG 压缩 · 原文件未修改",
+                        LocalCopyFormat::Png if report.is_conversion => "本地位图转 PNG · 不保证变小",
+                        LocalCopyFormat::Png => "本地 PNG 压缩 · 原图未修改",
                         LocalCopyFormat::Jpeg => "本地 JPEG 有损压缩 · 原文件未修改",
                     });
                     set(self.status, "");
@@ -4559,6 +4617,7 @@ impl App {
             if self.view == View::Home {
                 extras.extend(self.home_offline_text_row(query.home_highlight_query()));
                 extras.extend(self.home_offline_image_row(query.home_highlight_query()));
+                extras.extend(self.home_prepare_png_row(query.home_highlight_query()));
                 extras.extend(self.home_pasted_compose_rows(query.home_highlight_query()));
                 extras.extend(self.home_pasted_prompt_row(query.home_highlight_query()));
             }
@@ -8967,7 +9026,8 @@ impl App {
             }
             Action::PluginToggle(id) => return self.toggle_plugin(&id),
             Action::PluginIssues | Action::Vision(_) | Action::PastedCompose(_) | Action::PastedPrompt
-            | Action::FileBody(_) | Action::OfflineHomeImage | Action::OfflineHomeText(_) | Action::RecoverClipboardQuestion => return Ok(()),
+            | Action::FileBody(_) | Action::OfflineHomeImage | Action::PrepareHomePng(_)
+            | Action::OfflineHomeText(_) | Action::RecoverClipboardQuestion => return Ok(()),
             Action::Registered(m) => m,
         };
         if m.id == plugins::URL_INSPECT {
@@ -9279,6 +9339,11 @@ impl App {
                 Worker::HomeOfflineImage(id, result) => {
                     if let Some(summary) = self.finish_home_offline_image(id, result) {
                         self.show_offline_image_report(summary);
+                    }
+                }
+                Worker::HomePngPrepared(id, result) => {
+                    if let Some((raster, result)) = self.finish_home_png_preparation(id, result) {
+                        self.show_home_prepared_png(id, raster, result);
                     }
                 }
                 Worker::HomeOfflineTextPreview(id, result) => self.finish_home_offline_text(id, result),
@@ -9644,16 +9709,22 @@ impl App {
         let stamp = self.action_stamp();
         let current = || {
             self.view == View::Log && !self.quit && self.log_process.is_none()
-                && self.image_copy_report.as_ref().is_some_and(|now| now.id == report.id)
+                && self.image_copy_report.as_ref().is_some_and(|now| now.id == report.id
+                    && now.home.as_ref().map(|home| home.raster) == report.home.as_ref().map(|home| home.raster))
+                && report.home.as_ref().is_none_or(|home| home.raster.is_current())
                 && self.action_stamp() == stamp
                 && !has_pending_session_event_since(0)
                 && !EVENTS.with(|queue| queue.borrow().iter().any(|event| matches!(event, Event::Tray(_))))
                 && unsafe { GetForegroundWindow() == self.h && IsWindowVisible(self.buttons[2]) != 0 }
         };
+        if report.home.as_ref().is_some_and(|home| !home.raster.is_current()) {
+            return Err("剪贴板图片已改变；请重新粘贴后准备副本。".into());
+        }
         if !current() || self.test { return Ok(()); }
         use crate::anywhere_wic::LocalCopyFormat;
         let (name, filter, suffix) = match report.format {
-            LocalCopyFormat::Png => ("QingDock-compressed.png", "PNG 图片 (*.png)\0*.png\0", "png"),
+            LocalCopyFormat::Png => (if report.is_conversion { "QingDock-converted.png" } else { "QingDock-compressed.png" },
+                "PNG 图片 (*.png)\0*.png\0", "png"),
             LocalCopyFormat::Jpeg => ("QingDock-compressed.jpg", "JPEG 图片 (*.jpg;*.jpeg)\0*.jpg;*.jpeg\0", "jpg"),
         };
         let mut path = wide(name);
@@ -10103,6 +10174,7 @@ impl App {
                     self.graphical_settings()?;
                 }
                 (NAV_HOME, 0) if self.focus_for_pick_action() => {
+                    if self.return_from_home_png() { return Ok(()); }
                     let command = if self.view == View::Log { self.command_home_return.take() } else { None };
                     self.switch(View::Home);
                     self.reveal();
@@ -10483,6 +10555,10 @@ impl App {
                 return true;
             }
             if key == VK_ESCAPE {
+                if self.view == View::Log && self.image_copy_report.as_ref().is_some_and(|report| report.home.is_some()) {
+                    if m.lParam & (1 << 30) == 0 { self.return_from_home_png(); }
+                    return true;
+                }
                 if self.view == View::Log && self.offline_text_body.is_some() {
                     if m.lParam & (1 << 30) == 0 { self.switch(View::Home); }
                     return true;
