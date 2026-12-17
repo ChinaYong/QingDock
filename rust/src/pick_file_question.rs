@@ -113,6 +113,7 @@ fn panel_image_kind(input: &HostInput, kinds: &[ShellItemKind], keyboard: bool) 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Candidate {
     LocalImageCopy(LocalCopyFormat),
+    OfflineImageInspect { action_id: &'static str, kind: ImageFile },
     Text { profile: Profile, format: Format },
     Vision { kind: ImageFile, preset: core::Preset, target: core::VisionTarget, direct: bool, allow_downsample: bool },
 }
@@ -122,6 +123,10 @@ impl Candidate {
         match self {
             Self::LocalImageCopy(LocalCopyFormat::Png) => FileReadKind::LocalPngCopy,
             Self::LocalImageCopy(LocalCopyFormat::Jpeg) => FileReadKind::LocalJpegCopy,
+            Self::OfflineImageInspect { kind: ImageFile::Png, .. } => FileReadKind::Png,
+            Self::OfflineImageInspect { kind: ImageFile::Jpeg, .. } => FileReadKind::Jpeg {
+                allow_downsample: false, allow_progressive: false,
+            },
             Self::Text { .. } => FileReadKind::Utf8Text,
             Self::Vision { kind: ImageFile::Png, .. } => FileReadKind::Png,
             Self::Vision { kind: ImageFile::Jpeg, preset, direct, allow_downsample, .. } => FileReadKind::Jpeg {
@@ -133,7 +138,7 @@ impl Candidate {
 
     fn is_direct(&self) -> bool {
         match self {
-            Self::LocalImageCopy(_) => false,
+            Self::LocalImageCopy(_) | Self::OfflineImageInspect { .. } => false,
             Self::Text { profile, .. } => !profile.is_compose(),
             Self::Vision { direct, .. } => *direct,
         }
@@ -145,13 +150,21 @@ impl Candidate {
         match self {
             Self::Text { profile, .. } => profile.is_compose(),
             Self::Vision { kind, direct: false, .. } => kind.source(false).enabled_in_preview(),
-            Self::Vision { direct: true, .. } | Self::LocalImageCopy(_) => false,
+            Self::Vision { direct: true, .. } | Self::LocalImageCopy(_) | Self::OfflineImageInspect { .. } => false,
         }
+    }
+
+    fn opens_anywhere_question(&self) -> bool {
+        matches!(self, Self::Text { .. } | Self::Vision { .. })
     }
 
     fn checked(&self, app: &App) -> Res<()> {
         match self {
             Self::LocalImageCopy(_) => Ok(()),
+            Self::OfflineImageInspect { action_id, .. } => {
+                (*action_id == crate::offline_image::ACTION_ID).then_some(())
+                    .ok_or_else(|| STALE.into())
+            }
             Self::Text { profile, .. } => {
                 if !profile.is_compose() && !core::EXPLORER_DIRECT_FILE_PREVIEW_READY {
                     return Err("当前版本未启用 TXT/MD 直发。".into());
@@ -401,6 +414,23 @@ impl App {
         } else { None }
     }
 
+    pub(super) fn pick_offline_image_row(&self, input: &HostInput) -> Option<(i32, Item)> {
+        if self.pick_file_body.keyboard.is_some() || self.passive_explorer_file_source().is_none() { return None; }
+        let candidate = Self::offline_image_choice(input, &self.selection_item_kinds)?;
+        Some((crate::offline_image::ACTION_RANK,
+            (crate::offline_image::ACTION_LABEL.into(), Action::FileBody(Box::new(candidate)))))
+    }
+
+    fn offline_image_choice(input: &HostInput, kinds: &[ShellItemKind]) -> Option<Candidate> {
+        // A captured Shell File and a literal local-looking suffix only
+        // decide whether to offer the explicit action. No path is opened here.
+        if explorer_selection::png_file_candidate(input, kinds).is_some() {
+            Some(Candidate::OfflineImageInspect { action_id: crate::offline_image::ACTION_ID, kind: ImageFile::Png })
+        } else if explorer_selection::jpeg_file_candidate(input, kinds).is_some() {
+            Some(Candidate::OfflineImageInspect { action_id: crate::offline_image::ACTION_ID, kind: ImageFile::Jpeg })
+        } else { None }
+    }
+
     pub(super) fn pick_file_body_rows(&self, input: &HostInput) -> Vec<(i32, Item)> {
         // Rules use only the already captured Shell kind and lexical suffix.
         // No model config on disk, stat, open, thumbnail, or clipboard here.
@@ -512,7 +542,7 @@ impl App {
             if self.pick_file_body.pending.as_ref().is_some_and(|claim| claim.row == row) { return Ok(true); }
             return Err("上次文件读取尚未结束，请稍后再试。".into());
         }
-        if !matches!(candidate.as_ref(), Candidate::LocalImageCopy(_))
+        if candidate.opens_anywhere_question()
             && self.anywhere_question.as_ref().is_some_and(|w| w.document().is_some())
         {
             return Err("AI Anywhere 已有提问；没有读取文件或替换原草稿。".into());
@@ -538,14 +568,20 @@ impl App {
             original_view: source.map(|source| source.view) };
         let authorized_at = claim.authorized_at;
         let read_kind = claim.candidate.read_kind();
+        let offline_image = matches!(&claim.candidate, Candidate::OfflineImageInspect { .. });
         let current = INPUT_EPOCH.with(InputEpoch::guard);
         let bridge = self.bridge.clone();
         if unsafe { SetTimer(self.h, TIMER, 80, None) } == 0 {
             return Err("无法开始读取文件。".into());
         }
         if thread::Builder::new().name("qingdock-one-file-body".into()).spawn(move || {
-            let result = explorer_selection::read_explicit_file_attachment(root, &original, &[ShellItemKind::File],
-                read_kind, authorized_at, &abort, current);
+            let result = if offline_image {
+                explorer_selection::read_explicit_image_summary(root, &original, &[ShellItemKind::File],
+                    read_kind, authorized_at, &abort, current)
+            } else {
+                explorer_selection::read_explicit_file_attachment(root, &original, &[ShellItemKind::File],
+                    read_kind, authorized_at, &abort, current)
+            };
             bridge.send(Worker::AnywhereFileBody(id, result));
         }).is_err() {
             unsafe { KillTimer(self.h, TIMER); }
@@ -571,8 +607,12 @@ impl App {
                 let expired = claim.authorized_at.elapsed() >= claim.candidate.read_kind().window()
                     && self.pick_session == claim.row.session && self.action_stamp() == claim.stamp
                     && self.passive_explorer_file_source() == Some((claim.origin, claim.focus));
+                let opens_draft = claim.candidate.opens_anywhere_question();
                 self.revoke_pick_file_body();
-                if expired { self.status("文件读取超时，没有打开草稿。"); }
+                if expired {
+                    self.status(if opens_draft { "文件读取超时，没有打开草稿。" }
+                        else { "文件读取超时，未使用文件内容。" });
+                }
             }
         }
     }
@@ -595,7 +635,19 @@ impl App {
                 return Ok(());
             }
             FileAttachment::LocalImageCopy(_) => return Err(STALE.into()),
-            other if !matches!(&claim.candidate, Candidate::LocalImageCopy(_)) => other,
+            FileAttachment::OfflineImageSummary(summary) if matches!(&claim.candidate, Candidate::OfflineImageInspect { .. }) => {
+                // Checked while Explorer was foreground above; handing focus
+                // to our result is intentional, then recheck the frozen row.
+                if self.file_body_claim_is_current(&claim, true) && self.focus_for_pick_action()
+                    && unsafe { GetForegroundWindow() } == self.h && self.file_body_snapshot_is_current(&claim)
+                {
+                    self.log = summary.report();
+                    self.switch(View::Log);
+                }
+                return Ok(());
+            }
+            FileAttachment::OfflineImageSummary(_) => return Err(STALE.into()),
+            other if claim.candidate.opens_anywhere_question() => other,
             _ => return Err(STALE.into()),
         };
         claim.candidate.checked(self)?;
@@ -672,6 +724,30 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_image_candidate_is_only_a_whole_single_shell_file_hint() {
+        let jpg = PathBuf::from(r"C:\fixture\owned.JPG");
+        let png = PathBuf::from(r"C:\fixture\owned.png");
+        let folder = PathBuf::from(r"C:\fixture\folder.jpg");
+        let files = |paths| HostInput::files(paths).unwrap();
+        let one_file = [ShellItemKind::File];
+        for (path, expected) in [(jpg.clone(), ImageFile::Jpeg), (png, ImageFile::Png)] {
+            // No such file is needed: the label offers to try reading it,
+            // and does not claim to have proved its content or readability.
+            let action = App::offline_image_choice(&files(vec![path]), &one_file).unwrap();
+            assert!(matches!(action, Candidate::OfflineImageInspect { action_id, kind }
+                if action_id == crate::offline_image::ACTION_ID && kind == expected));
+            assert!(!action.opens_anywhere_question() && !action.is_direct() && !action.is_keyboard_compose());
+        }
+        assert!(App::offline_image_choice(&files(vec![folder.clone()]), &[ShellItemKind::Folder]).is_none());
+        assert!(App::offline_image_choice(&files(vec![jpg.clone()]), &[ShellItemKind::Unknown]).is_none());
+        assert!(App::offline_image_choice(&files(vec![jpg.clone()]), &[]).is_none());
+        assert!(App::offline_image_choice(&files(vec![jpg.clone(), folder]),
+            &[ShellItemKind::File, ShellItemKind::Folder]).is_none());
+        assert!(App::offline_image_choice(&files(vec![jpg, PathBuf::from(r"C:\fixture\two.jpg")]),
+            &[ShellItemKind::File, ShellItemKind::File]).is_none());
+    }
 
     #[test]
     fn keyboard_file_picker_admits_only_exact_typed_compose_rows() {

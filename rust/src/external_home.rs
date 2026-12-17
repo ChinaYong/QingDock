@@ -670,7 +670,7 @@ unsafe extern "system" fn cancel_overdue_pick_file_dialog(owner: HWND, _: u32, _
     if !FIXTURE_DIALOG.with(|slot| slot.borrow().as_ref().is_some_and(|state| Instant::now() >= state.until))
         || !MODAL_OWNER.with(|slot| slot.get().is_some_and(|receipt|
             receipt.hwnd == owner as usize && receipt.disabled && !receipt.enabled && !receipt.unexpected))
-        || IsWindowEnabled(owner) != 0
+        || windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(owner) != 0
     {
         return;
     }

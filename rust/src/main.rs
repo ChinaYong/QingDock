@@ -75,6 +75,8 @@ mod anywhere_question;
 #[cfg(windows)]
 mod anywhere_wic;
 #[cfg(windows)]
+mod offline_image;
+#[cfg(windows)]
 mod anywhere_vision;
 #[cfg(windows)]
 mod anywhere_question_window;

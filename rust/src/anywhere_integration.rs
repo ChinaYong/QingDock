@@ -2022,7 +2022,7 @@ impl App {
                 self.switch(View::Home);
                 self.reveal();
                 self.dispatch_native_message(&wake);
-                self.exercise_pasted_home_image()
+                self.exercise_pasted_home_image() && self.exercise_home_offline_image()
             };
             let file_confirm = if hosted { self.exercise_owned_direct_file_confirmation(&profile.0, None) } else { None };
             let png_confirm = if hosted && core::EXPLORER_DIRECT_PNG_PREVIEW_READY && file_confirm == Some(true) {

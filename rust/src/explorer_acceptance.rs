@@ -95,6 +95,12 @@ fn foreground_explorer_owned_fixture() {
     fs::create_dir(a.join("album.png")).unwrap();
     fs::write(a.join("photo.PNG"), b"owned fixture").unwrap();
     fs::write(a.join("second.PNG"), b"owned fixture").unwrap();
+    // Real 2×1 sample shared with the WIC pixel oracle. Keep the existing
+    // placeholders intact; they test filename/Shell routes, not image decode.
+    const OFFLINE_PNG: &str = "offline-summary-2x1.png";
+    let offline_png = a.join(OFFLINE_PNG);
+    fs::OpenOptions::new().write(true).create_new(true).open(&offline_png).unwrap()
+        .write_all(crate::anywhere_wic::PNG_FIXTURE).unwrap();
     fs::write(b.join("other-tab.txt"), b"owned fixture").unwrap();
     let mut zip = [0; 22];
     zip[..4].copy_from_slice(b"PK\x05\x06");
@@ -118,6 +124,8 @@ fn foreground_explorer_owned_fixture() {
             Some(&[("photo.PNG", &[File]), ("album.png", &[Folder])])),
         ("B again: return to B with focus in the file pane and leave other-tab.txt selected.", &b,
             Some(&[("other-tab.txt", &[File])])),
+        ("Offline image: in A, select only offline-summary-2x1.png without opening it.", &a,
+            Some(&[(OFFLINE_PNG, &[File])])),
         ("F2: select photo.PNG in A and press F2. Leave its default name selection open.", &a, None),
     ];
     for &(step, folder, expected) in cases {
@@ -131,6 +139,30 @@ fn foreground_explorer_owned_fixture() {
         let sequence = unsafe { GetClipboardSequenceNumber() };
         assert_ne!(sequence, 0, "{step}: clipboard sequence unavailable");
         let selected = capture(foreground, focus.hwnd as usize);
+        if expected.is_some_and(|items| items.len() == 1 && items[0].0 == OFFLINE_PNG) {
+            let ExplorerFiles::Files { input, kinds } = &selected else {
+                panic!("the owned offline sample must be a file selection");
+            };
+            let Some([path]) = input.as_files() else { panic!("expected one file, not a subset"); };
+            assert_eq!(path.as_os_str(), offline_png.as_os_str(), "unexpected fixture file");
+            assert_eq!(kinds.as_slice(), &[File]);
+            let read_source = ExplorerReadSource {
+                root: foreground as usize, focus: focus.hwnd as usize,
+                process: focus.process, thread: focus.thread, original_view: Some(view as usize),
+            };
+            let result = read_explicit_image_summary(read_source, input, kinds, FileReadKind::Png,
+                std::time::Instant::now(), &AtomicBool::new(false), || true)
+                .expect("read only the owned exact Explorer selection through the real local sink");
+            let FileAttachment::OfflineImageSummary(summary) = result else {
+                panic!("fixture returned something other than an offline summary");
+            };
+            let report = summary.report();
+            assert!(report.contains("图片 2×1 · 统计 2 个像素"));
+            assert!(report.contains("可见平均色 #C08D9E") && report.contains("含透明像素") && report.contains("仅本地"));
+            assert_eq!(fs::read(&offline_png).unwrap().as_slice(), crate::anywhere_wic::PNG_FIXTURE,
+                "offline inspection changed the owned source bytes");
+            // The common check below also asserts the clipboard sequence.
+        }
         match expected {
             Some([]) => assert_eq!(selected, ExplorerFiles::NoFiles, "{step}"),
             Some(items) => expect_items(selected, folder, items, &registry),

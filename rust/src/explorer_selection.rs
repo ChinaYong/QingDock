@@ -318,6 +318,7 @@ pub(crate) use image_copy_save::save_new_local_image;
 
 pub(crate) enum FileAttachment {
     LocalImageCopy(crate::anywhere_wic::LocalImageCopy),
+    OfflineImageSummary(crate::offline_image::ImageSummary),
     Text(crate::anywhere_file_text::Utf8Text),
     Png(crate::anywhere_wic::NormalizedPng),
     Jpeg(crate::anywhere_wic::NormalizedPng),
@@ -367,6 +368,33 @@ pub(crate) fn read_explicit_file_attachment(
     source: ExplorerReadSource, frozen: &HostInput, kinds: &[ShellItemKind], kind: FileReadKind,
     authorized_at: std::time::Instant, cancel: &std::sync::atomic::AtomicBool,
     still_current: impl Fn() -> bool,
+) -> crate::core::Res<FileAttachment> {
+    read_explicit_file_with(source, frozen, kinds, kind, authorized_at, cancel, still_current, Ok)
+}
+
+pub(crate) fn read_explicit_image_summary(
+    source: ExplorerReadSource, frozen: &HostInput, kinds: &[ShellItemKind], kind: FileReadKind,
+    authorized_at: std::time::Instant, cancel: &std::sync::atomic::AtomicBool,
+    still_current: impl Fn() -> bool,
+) -> crate::core::Res<FileAttachment> {
+    if !matches!(kind, FileReadKind::Png | FileReadKind::Jpeg { allow_downsample: false, allow_progressive: false }) {
+        return Err("无法核实本地图片读取方式，未使用文件内容。".into());
+    }
+    read_explicit_file_with(source, frozen, kinds, kind, authorized_at, cancel, still_current, |attachment| {
+        let image = match attachment {
+            FileAttachment::Png(image) | FileAttachment::Jpeg(image) => image,
+            _ => return Err("无法核实本地图片内容。".into()),
+        };
+        crate::offline_image::analyze(&image).map(FileAttachment::OfflineImageSummary)
+            .map_err(|_| "未能在本机生成图片信息。".into())
+    })
+}
+
+fn read_explicit_file_with(
+    source: ExplorerReadSource, frozen: &HostInput, kinds: &[ShellItemKind], kind: FileReadKind,
+    authorized_at: std::time::Instant, cancel: &std::sync::atomic::AtomicBool,
+    still_current: impl Fn() -> bool,
+    sink: impl FnOnce(FileAttachment) -> crate::core::Res<FileAttachment>,
 ) -> crate::core::Res<FileAttachment> {
     use crate::core::Res;
     use windows::core::IUnknown;
@@ -428,8 +456,11 @@ pub(crate) fn read_explicit_file_attachment(
             decode_selected_jpeg(bytes, allow_downsample, allow_progressive)
                 .map_err(|_| "此 JPEG 的格式、方向或尺寸暂不支持。未打开图片草稿。")?),
     };
-    // WIC may take longer than a native read. Reattest the same Shell view
-    // before promoting the already frozen raster; do not reopen the file.
+    // Decode and any bounded offline computation both run before the final
+    // Shell selection attestation. Never reopen the file.
+    budget.check()?;
+    if !same_focus() { return Err(changed.into()); }
+    let attachment = sink(attachment)?;
     budget.check()?;
     if kind != FileReadKind::Utf8Text { same_selection()?; }
     if !same_focus() { return Err(changed.into()); }

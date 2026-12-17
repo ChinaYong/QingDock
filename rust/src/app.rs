@@ -996,6 +996,8 @@ enum Action {
     Registered(Box<plugins::Match>),
     Vision(Box<home_vision_acquire::VisionCandidate>),
     FileBody(Box<pick_file_question::Candidate>),
+    // This Home gesture carries the same private offline-image action as Pick.
+    OfflineHomeImage,
     RecoverClipboardQuestion,
     PluginToggle(String),
     PluginIssues,
@@ -1006,6 +1008,7 @@ impl Action {
             (Self::App(a), Self::App(b)) => a == b,
             (Self::Vision(a), Self::Vision(b)) => a == b,
             (Self::FileBody(a), Self::FileBody(b)) => a == b,
+            (Self::OfflineHomeImage, Self::OfflineHomeImage) => true,
             (Self::RecoverClipboardQuestion, Self::RecoverClipboardQuestion) => true,
             (Self::Registered(a), Self::Registered(b)) => {
                 a.plugin == b.plugin && a.id == b.id && a.surface == b.surface
@@ -1020,6 +1023,7 @@ impl Action {
         match (self, other) {
             (Self::App(a), Self::App(b)) => a == b,
             (Self::Vision(a), Self::Vision(b)) => a == b,
+            (Self::OfflineHomeImage, Self::OfflineHomeImage) => true,
             (Self::Registered(a), Self::Registered(b)) => a == b,
             _ => false,
         }
@@ -1168,6 +1172,7 @@ enum Worker {
     ClipboardPaste(Option<LauncherClipboard>),
     QuestionPaste(Option<String>),
     HomeVisionPasted(u64, Option<crate::anywhere_wic::NormalizedPng>),
+    HomeOfflineImage(u64, Option<crate::offline_image::ImageSummary>),
     AnywhereQuestionPaste(u64, Option<String>),
     AnywhereFileBody(u64, Res<crate::explorer_selection::FileAttachment>),
     AnywherePngPreview(crate::anywhere_question::DraftStamp, Option<Thumbnail>),
@@ -3818,6 +3823,11 @@ impl App {
         self.switch_with_output(v, process, None);
     }
 
+    fn show_offline_image_report(&mut self, summary: crate::offline_image::ImageSummary) {
+        self.log = summary.report();
+        self.switch(View::Log);
+    }
+
     fn switch_with_image_copy(&mut self, id: u64, copy: crate::anywhere_wic::LocalImageCopy) {
         use crate::anywhere_wic::LocalCopyFormat;
         let (width, height) = copy.size;
@@ -4496,7 +4506,11 @@ impl App {
             let query = SurfaceQuery::new(input);
             visible_query.push_str(query.home_highlight_query());
             let mut extras = Vec::new();
+            if self.view == View::Home {
+                extras.extend(self.home_offline_image_row(query.home_highlight_query()));
+            }
             if let Some(input) = query.pick_files() {
+                extras.extend(self.pick_offline_image_row(input));
                 extras.extend(self.pick_local_image_row(input));
                 extras.extend(self.pick_file_body_rows(input));
             }
@@ -4878,10 +4892,8 @@ impl App {
         }
         match result {
             Some(LauncherClipboard::Object(input, thumbnail, raster)) => {
-                self.apply_launcher_object(input, thumbnail);
-                if let Some(draft) = &mut self.launcher_draft {
-                    draft.raster = if target.keyboard_image { raster } else { None };
-                }
+                let raster = if target.keyboard_image { raster } else { None };
+                self.apply_launcher_object_with_raster(input, thumbnail, raster);
             }
             Some(LauncherClipboard::Text(mut units)) if target.editor.is_some() => {
                 if units.is_empty() { self.status("剪贴板文本为空。"); return; }
@@ -4903,6 +4915,12 @@ impl App {
         self.apply_launcher_object(input, None);
     }
     fn apply_launcher_object(&mut self, input: HostInput, thumbnail: Option<Thumbnail>) {
+        self.apply_launcher_object_with_raster(input, thumbnail, None);
+    }
+
+    fn apply_launcher_object_with_raster(
+        &mut self, input: HostInput, thumbnail: Option<Thumbnail>, raster: Option<host_clipboard::PastedRaster>,
+    ) {
         self.revoke_pasted_home_image_read();
         self.paste_target = None;
         if !matches!(input.kind(), InputKind::Image | InputKind::FileList) { return; }
@@ -4920,7 +4938,11 @@ impl App {
             send(self.search, 0x1501, 1, wide("筛选针对该对象的动作…").as_ptr() as isize);
             set(self.home_search_clear, "清空筛选");
         }
-        if let Some(draft) = &mut self.launcher_draft { draft.raster = None; }
+        // Publish the receipt and descriptor together before the first candidate
+        // rebuild. Only a native keyboard image paste can supply this receipt.
+        if let Some(draft) = &mut self.launcher_draft {
+            draft.raster = if input.kind() == InputKind::Image { raster } else { None };
+        }
         set(self.search, "");
         send(self.search, EM_EMPTYUNDOBUFFER, 0, 0);
         let label = match input.as_files() {
@@ -8875,7 +8897,8 @@ impl App {
                 return self.open_app(p, false);
             }
             Action::PluginToggle(id) => return self.toggle_plugin(&id),
-            Action::PluginIssues | Action::Vision(_) | Action::FileBody(_) | Action::RecoverClipboardQuestion => return Ok(()),
+            Action::PluginIssues | Action::Vision(_) | Action::FileBody(_) | Action::OfflineHomeImage
+            | Action::RecoverClipboardQuestion => return Ok(()),
             Action::Registered(m) => m,
         };
         if m.id == plugins::URL_INSPECT {
@@ -9184,6 +9207,11 @@ impl App {
                 }
                 Worker::ClipboardPaste(result) => self.finish_clipboard_paste(result),
                 Worker::HomeVisionPasted(id, result) => self.finish_home_vision_paste(id, result),
+                Worker::HomeOfflineImage(id, result) => {
+                    if let Some(summary) = self.finish_home_offline_image(id, result) {
+                        self.show_offline_image_report(summary);
+                    }
+                }
                 Worker::QuestionPaste(result) => {
                     if let Err(error) = self.finish_question_paste(result) { self.status(&error); }
                 }
@@ -10148,7 +10176,8 @@ impl App {
 
     fn shortcut_after_ime(&mut self, m: &MSG, check_ime: bool) -> bool {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
-        if self.home_vision_enter_message(m) || self.keyboard_file_enter(m) { return true; }
+        if self.home_offline_image_enter_message(m) || self.home_vision_enter_message(m)
+            || self.keyboard_file_enter(m) { return true; }
         if matches!(m.message, WM_KEYUP | WM_SYSKEYUP) {
             if m.wParam == usize::from(VK_RETURN) {
                 if let Some(pressed) = self.direct_preset_enter.take() {
@@ -10792,6 +10821,7 @@ impl App {
         }
         let typed_home_click = self.home_text_preset_release(message);
         let vision_home_click = self.home_vision_pointer_release(message);
+        let offline_home_click = self.home_offline_image_pointer_release(message);
         let in_quick_settings = self.quick_settings.as_ref().is_some_and(|window| window.frame.owns(message.hwnd));
         let in_anywhere = self.anywhere_question.as_ref().is_some_and(|window| window.owns(message.hwnd));
         if !in_quick_settings && !in_anywhere && message.hwnd == self.search && matches!(message.message, WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION) {
@@ -10890,6 +10920,9 @@ impl App {
         }
         if let Some(activation) = vision_home_click {
             if let Err(error) = self.open_home_vision_preset(activation) { self.status(&error); }
+        }
+        if let Some(activation) = offline_home_click {
+            if let Err(error) = self.start_home_offline_image(activation) { self.status(&error); }
         }
         if let Some((stamp, rows, row, hit)) = typed_home_click {
             if self.view == View::Home && self.action_stamp() == stamp && self.selected_row() == row as isize

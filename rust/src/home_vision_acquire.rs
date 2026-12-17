@@ -3,6 +3,10 @@
 use super::*;
 use crate::anywhere_wic::{self, NormalizedPng};
 
+#[path = "home_vision_object.rs"]
+mod home_vision_object;
+use home_vision_object::{OfflineImageGesture, OfflineImageKey, OFFLINE_READING};
+
 pub(super) const OPEN: u16 = 147;
 pub(super) const PASTE: u16 = 148;
 pub(super) const EXIT_MODE: u16 = 149;
@@ -29,6 +33,7 @@ pub(super) struct State {
     read: Option<Read>,
     enter: Option<Activation>,
     pointer: Option<Activation>,
+    offline: OfflineImageGesture,
 }
 impl State {
     fn allocate(&mut self) -> Res<u64> {
@@ -63,6 +68,7 @@ impl PastedMenuSeed {
 enum ReadTarget {
     Draft(u64, u32),
     Pasted(host_clipboard::PastedRaster),
+    Offline(OfflineImageKey),
 }
 
 struct Read {
@@ -289,6 +295,7 @@ impl App {
     }
 
     pub(super) fn retire_home_vision(&mut self, focus: bool) {
+        self.home_vision.offline.clear();
         let Some(draft) = self.home_vision.draft.take() else {
             self.revoke_pasted_home_image_read();
             return;
@@ -385,11 +392,11 @@ impl App {
     fn queue_home_vision_read(&mut self, target: ReadTarget) -> Res<()> {
         let request = self.home_vision.allocate()?;
         let revoked = Arc::new(AtomicBool::new(false));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
         let read = Read {
             request, target, stamp: self.action_stamp(), focus: SEARCH_FOCUS.with(Cell::get),
             question: self.home_vision_edit_units().ok_or("问题超过可接收的范围。")?,
-            range: self.search_selection(), revoked: revoked.clone(),
-            until: std::time::Instant::now() + std::time::Duration::from_secs(8),
+            range: self.search_selection(), revoked: revoked.clone(), until,
         };
         if unsafe { SetTimer(self.h, TIMER, 150, None) } == 0 { return Err("无法开始读取图片。".into()); }
         self.home_vision.read = Some(read);
@@ -398,30 +405,50 @@ impl App {
         if matches!(target, ReadTarget::Draft(..)) { self.rebuild_with_selection(RebuildSelection::Restore(None)); }
         let bridge = self.bridge.clone();
         let (owner, field) = (self.h as usize, self.search as usize);
+        let offline = match target {
+            ReadTarget::Offline(key) => Some((key, INPUT_EPOCH.with(InputEpoch::guard))),
+            _ => None,
+        };
         if thread::Builder::new().name("qingdock-home-image".into()).spawn(move || {
+            let current = || {
+                !revoked.load(Ordering::Acquire) && match &offline {
+                    Some((key, epoch)) => epoch() && std::time::Instant::now() < until
+                        && unsafe { GetForegroundWindow() } == owner as HWND
+                        && native::focused_window(owner as HWND) == key.field as HWND && key.raster.is_current(),
+                    None => !matches!(target, ReadTarget::Pasted(_))
+                        || (unsafe { GetForegroundWindow() } == owner as HWND
+                            && native::focused_window(owner as HWND) == field as HWND),
+                }
+            };
             let value = if revoked.load(Ordering::Acquire) { None } else {
-                let current = || !revoked.load(Ordering::Acquire) && (!matches!(target, ReadTarget::Pasted(_))
-                    || (unsafe { GetForegroundWindow() } == owner as HWND
-                        && native::focused_window(owner as HWND) == field as HWND));
                 let from = match target {
-                    ReadTarget::Draft(_, sequence) => host_clipboard::read_home_vision_clipboard(sequence, current),
-                    ReadTarget::Pasted(raster) => raster.read(current),
+                    ReadTarget::Draft(_, sequence) => host_clipboard::read_home_vision_clipboard(sequence, &current),
+                    ReadTarget::Pasted(raster) => raster.read(&current),
+                    ReadTarget::Offline(key) => key.raster.read(&current),
                 };
                 // Close the Clipboard before a decoder/encoder can run.
-                match from.filter(|_| !revoked.load(Ordering::Acquire)) {
+                // Only the offline branch additionally needs its exact native
+                // row/input window to remain live while transforming pixels.
+                match from.filter(|_| !revoked.load(Ordering::Acquire) && (offline.is_none() || current())) {
                     Some(host_clipboard::HomeVisionClipboard::Png(bytes)) => anywhere_wic::normalize_png(bytes).ok(),
                     Some(host_clipboard::HomeVisionClipboard::PlainDib(bytes)) => anywhere_wic::normalize_plain_dib(bytes).ok(),
                     None => None,
                 }
             };
-            bridge.send(Worker::HomeVisionPasted(request, value.filter(|_| !revoked.load(Ordering::Acquire))));
+            if let Some((key, _)) = &offline {
+                let outcome = value.filter(|png| current() && key.matches_decoded_size(png.metadata()))
+                    .and_then(|png| crate::offline_image::analyze(&png).ok());
+                bridge.send(Worker::HomeOfflineImage(request, outcome.filter(|_| current())));
+            } else {
+                bridge.send(Worker::HomeVisionPasted(request, value.filter(|_| !revoked.load(Ordering::Acquire))));
+            }
         }).is_err() {
             self.home_vision.read = None;
             unsafe { KillTimer(self.h, TIMER); }
             if matches!(target, ReadTarget::Draft(..)) { self.rebuild_with_selection(RebuildSelection::Restore(None)); }
             return Err("无法开始读取图片。".into());
         }
-        self.status(READING);
+        self.status(if matches!(target, ReadTarget::Offline(_)) { OFFLINE_READING } else { READING });
         Ok(())
     }
 
@@ -430,10 +457,15 @@ impl App {
         unsafe { KillTimer(self.h, TIMER); }
     }
 
-    pub(super) fn revoke_pasted_home_image_read(&self) {
-        if self.home_vision.read.as_ref().is_some_and(|read| matches!(read.target, ReadTarget::Pasted(_))) {
+    pub(super) fn revoke_pasted_home_image_read(&mut self) {
+        self.home_vision.offline.clear();
+        if self.home_vision.read.as_ref().is_some_and(|read|
+            matches!(read.target, ReadTarget::Pasted(_) | ReadTarget::Offline(_)))
+        {
             self.revoke_home_vision_read();
-            if self.home_feedback.borrow().as_str() == READING { self.status(HOME_OBJECT_READY); }
+            if matches!(self.home_feedback.borrow().as_str(), READING | OFFLINE_READING) {
+                self.status(HOME_OBJECT_READY);
+            }
         }
     }
 
@@ -441,6 +473,7 @@ impl App {
         match target {
             ReadTarget::Draft(id, _) => self.home_vision.draft.as_ref().is_some_and(|d| d.id == id),
             ReadTarget::Pasted(raster) => self.pasted_raster() == Some(raster),
+            ReadTarget::Offline(key) => self.owns_home_offline_image(key),
         }
     }
 
@@ -450,7 +483,7 @@ impl App {
                 && (read.stamp != self.action_stamp() || self.home_vision_edit_units().as_ref() != Some(&read.question)));
         if owns {
             self.revoke_home_vision_read();
-            if self.home_feedback.borrow().as_str() == READING {
+            if matches!(self.home_feedback.borrow().as_str(), READING | OFFLINE_READING) {
                 self.status(if self.home_vision_active() { "问题已改变；已停止本次读取，保留原背景。" }
                     else { "筛选已改变；已停止读取，保留原图。" });
             }
@@ -459,7 +492,17 @@ impl App {
 
     pub(super) fn home_vision_paste_tick(&mut self) {
         let Some(read) = self.home_vision.read.as_ref() else { return; };
-        if std::time::Instant::now() >= read.until {
+        let expired = std::time::Instant::now() >= read.until;
+        if let ReadTarget::Offline(key) = read.target {
+            if !read.revoked.load(Ordering::Acquire) && (expired || !self.offline_read_is_current(read, key)) {
+                let owns = self.owns_home_offline_image(key);
+                self.revoke_home_vision_read();
+                if owns && self.home_feedback.borrow().as_str() == OFFLINE_READING {
+                    self.status(if expired { "离线图片读取超时；已保留原图。" }
+                        else if !key.raster.is_current() { PASTED_CHANGED } else { HOME_OBJECT_READY });
+                }
+            }
+        } else if expired {
             let owns = self.owns_home_vision_read(read.target);
             self.revoke_home_vision_read();
             if owns && self.home_feedback.borrow().as_str() == READING { self.status(EXPIRED); }
@@ -467,7 +510,9 @@ impl App {
     }
 
     pub(super) fn finish_home_vision_paste(&mut self, request: u64, outcome: Option<NormalizedPng>) {
-        if self.home_vision.read.as_ref().map(|r| r.request) != Some(request) { return; }
+        if !self.home_vision.read.as_ref().is_some_and(|r|
+            r.request == request && !matches!(r.target, ReadTarget::Offline(_)))
+        { return; }
         self.home_vision_paste_tick();
         let Some(read) = self.home_vision.read.take() else { return; };
         unsafe { KillTimer(self.h, TIMER); }
@@ -630,6 +675,9 @@ impl App {
         }
     }
 }
+
+#[path = "offline_home_smoke.rs"]
+mod offline_home_smoke;
 
 impl App {
     pub(super) fn exercise_home_vision_carry(&mut self) -> bool {

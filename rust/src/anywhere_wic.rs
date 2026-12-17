@@ -882,8 +882,42 @@ fn encode_pixels(factory: &IWICImagingFactory, format: LocalCopyFormat, (width, 
     }
 }
 
+/// Worker-only offline color sampling from the already-normalized image.
+/// Decode exactly once using existing WIC limits. Making many rectangular
+/// copies can ask a codec to decode repeatedly; no second raster is allocated.
+pub(crate) fn sample_normalized_bgra(image: &NormalizedPng) -> Result<(ImageMetadata, Vec<[u8; 4]>), MediaError> {
+    let encoded = image.encoded();
+    if encoded.len() > MAX_OUTPUT { return Err(MediaError::InputLimit); }
+    let declared = image.metadata();
+    if declared.format() != ImageFormat::Png || !raster_fits(declared.width(), declared.height())
+        || !png_envelope_is_single(encoded)
+    {
+        return Err(MediaError::UnsupportedContainer);
+    }
+    let _apartment = Apartment::enter()?;
+    let factory: IWICImagingFactory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+        .map_err(|_| MediaError::NativeUnavailable)?;
+    let raster = decode(&factory, encoded)?;
+    if raster.metadata != declared { return Err(MediaError::Decode); }
+
+    const SIDE: u32 = 16;
+    let columns = declared.width().min(SIDE);
+    let rows = declared.height().min(SIDE);
+    let at = |i: u32, length: u32, samples: u32| if samples == 1 { 0 } else { i * (length - 1) / (samples - 1) };
+    let mut samples = Vec::with_capacity((columns * rows) as usize);
+    for row in 0..rows {
+        let start = at(row, declared.height(), rows) * raster.stride;
+        for column in 0..columns {
+            let p = (start + at(column, declared.width(), columns) * 4) as usize;
+            let sample = raster.pixels.get(p..p + 4).ok_or(MediaError::Decode)?;
+            samples.push([sample[0], sample[1], sample[2], sample[3]]);
+        }
+    }
+    Ok((declared, samples))
+}
+
 // Independent zlib/PIL fixture. Straight alpha plus an input-only comment.
-#[cfg(test)]
+// Shared only by locally owned tests; this never supplies a user's input.
 pub(crate) const PNG_FIXTURE: &[u8] = &[
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
     0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01,
@@ -1243,6 +1277,36 @@ mod tests {
         let factory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.unwrap();
         let raster = decode(&factory, &bytes).unwrap();
         assert_eq!(raster.pixels, [51, 34, 17, 68, 187, 170, 239, 255]);
+    }
+
+    #[test]
+    fn offline_sampler_reads_packed_bgra_and_never_uses_only_the_header() {
+        let mut png = normalize_png(PNG_FIXTURE.to_vec()).unwrap();
+        let (metadata, samples) = sample_normalized_bgra(&png).unwrap();
+        assert_eq!((metadata.width(), metadata.height()), (2, 1));
+        assert_eq!(samples, [[51, 34, 17, 68], [187, 170, 239, 255]]);
+        png.bytes.truncate(33);
+        assert!(matches!(sample_normalized_bgra(&png), Err(MediaError::UnsupportedContainer)));
+    }
+
+    #[test]
+    fn offline_sampler_caps_a_real_raster_and_covers_both_axes() {
+        let (width, height) = (33i32, 19i32);
+        let mut dib = vec![0u8; 40];
+        dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&width.to_le_bytes());
+        dib[8..12].copy_from_slice(&(-height).to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        for y in 0..height as u8 {
+            for x in 0..width as u8 { dib.extend_from_slice(&[x, y, x ^ y, 0]); }
+        }
+        let png = normalize_plain_dib(dib).unwrap();
+        let (_, samples) = sample_normalized_bgra(&png).unwrap();
+        assert_eq!(samples.len(), 256);
+        assert_eq!(samples[0], [0, 0, 0, 255]);
+        assert_eq!(samples[8 * 16 + 8], [17, 9, 24, 255]);
+        assert_eq!(samples[255], [32, 18, 50, 255]);
     }
 
     #[test]
