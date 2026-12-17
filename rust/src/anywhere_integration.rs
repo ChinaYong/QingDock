@@ -1868,12 +1868,19 @@ impl App {
                 preset("qd-compose", COMPOSE_SYSTEM, core::TextDispatchMode::Compose, false, true),
             ];
             self.settings.auto_translate = false;
+            if hosted {
+                self.settings.vision_connections = vec![core::VisionConnection::for_provider(&provider).ok()?];
+                self.settings.presets[1].text_dispatch.as_mut()?.question_image = true;
+            }
             std::fs::write(&self.config, serde_json::to_vec(&self.settings).ok()?).ok()?;
             self.config_revision = ConfigRevision::read(&self.config).ok();
             self.registry = Registry::load(&self.settings, &profile.0, &profile.0);
             self.conv.draft = "应保留的旧草稿".into();
             self.switch(View::Home);
             self.reveal();
+            self.dispatch_native_message(&wake);
+            let home_image_carry = !hosted || (self.exercise_home_vision_carry()
+                && probe.as_ref().is_some_and(smoke::LoopbackProbe::awaiting_first_request));
             set(self.search, HOME_QUERY);
             self.dispatch_native_message(&wake);
             let row = self.items.iter().position(|(_, action)| matches!(action, Action::Registered(hit)
@@ -2019,7 +2026,7 @@ impl App {
             Self::record_smoke(format_args!(
                 "text preset dispatch: exact_match={exact_match} search_only={search_only} generic_refused={generic_refused} home_notice={home_notice} panel_notice={panel_notice} keydown={keydown} repeat_refused={repeat_refused} moved_focus_refused={moved_focus_refused} down_refused={down_refused} wrong_release={wrong_release} fallback={fallback:?} direct={direct:?} compose_no_send={draft} composed_send={sent:?} separate_from_chat={isolated} file_confirm={file_confirm:?} png_confirm={png_confirm:?} jpeg_confirm={jpeg_confirm:?}"
             ));
-            Some(exact_match && search_only && generic_refused && home_notice && panel_notice && keydown && repeat_refused
+            Some(home_image_carry && exact_match && search_only && generic_refused && home_notice && panel_notice && keydown && repeat_refused
                 && moved_focus_refused && down_refused && wrong_release && draft && isolated
                 && (!hosted || (fallback == Some(true) && direct == Some(true) && sent == Some(true) && file_confirm == Some(true)
                     && (!core::EXPLORER_DIRECT_PNG_PREVIEW_READY || png_confirm == Some(true))

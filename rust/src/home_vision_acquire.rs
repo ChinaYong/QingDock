@@ -6,6 +6,7 @@ use crate::anywhere_wic::{self, NormalizedPng};
 pub(super) const OPEN: u16 = 147;
 pub(super) const PASTE: u16 = 148;
 pub(super) const EXIT_MODE: u16 = 149;
+pub(super) const OPEN_WITH_TEXT: u16 = 150;
 pub(super) const TIMER: usize = 31;
 const NOT_READY: &str = "用 Ctrl+V 粘贴剪贴板 PNG 或普通位图；不会发送。";
 const READING: &str = "正在读取图片，不会发送。";
@@ -74,6 +75,14 @@ pub(super) struct Activation {
     pub(super) candidate: VisionCandidate,
 }
 
+fn checked_question(units: &[u16]) -> Option<String> {
+    let question = String::from_utf16(units).ok()?;
+    if question.trim().is_empty() || question.contains('\0') || question.len() > crate::host_input::MAX_TEXT_BYTES {
+        return None;
+    }
+    Some(question)
+}
+
 impl App {
     pub(super) fn home_vision_active(&self) -> bool {
         self.view == View::Home && self.home_vision.draft.is_some()
@@ -107,12 +116,29 @@ impl App {
         self.ensure_config_revision()
     }
 
-    pub(super) fn home_vision_menu_choice(&mut self, id: u16, stamp: ActionStamp) -> Res<()> {
+    pub(super) fn home_vision_menu_seed(&self) -> Option<LauncherDraft> {
+        if self.home_vision_active() || !self.home_vision_foreground() || !self.show_home_vision_menu()
+            || !self.registry.enabled(plugins::ANYWHERE)
+        {
+            return None;
+        }
+        let text = self.home_vision_edit_units()?;
+        checked_question(&text)?;
+        let selection = self.search_selection();
+        (selection.0 <= selection.1 && selection.1 as usize <= text.len())
+            .then_some(LauncherDraft { text, selection })
+    }
+
+    pub(super) fn home_vision_menu_choice(&mut self, id: u16, stamp: ActionStamp, seed: Option<LauncherDraft>) -> Res<()> {
         if stamp != self.action_stamp() || !self.home_vision_foreground() { return Ok(()); }
         if id == EXIT_MODE { self.retire_home_vision(true); return Ok(()); }
         // These IDs are only handled from a matching owned TrackPopupMenu
         // result, never through the generic WM_COMMAND dispatcher.
-        if id == OPEN { return self.enter_home_vision(); }
+        if id == OPEN { return self.enter_home_vision(None); }
+        if id == OPEN_WITH_TEXT {
+            if let Some(seed) = seed { return self.enter_home_vision(Some(seed)); }
+            return Ok(());
+        }
         if id == PASTE && self.home_vision_active() {
             let prior = self.search_selection();
             unsafe { SetFocus(self.search); }
@@ -124,18 +150,26 @@ impl App {
         Ok(())
     }
 
-    fn enter_home_vision(&mut self) -> Res<()> {
+    fn enter_home_vision(&mut self, seed: Option<LauncherDraft>) -> Res<()> {
         if !self.home_vision_foreground() || self.home_vision_active() { return Ok(()); }
         if self.paste_busy || self.question_paste.is_some() || self.anywhere_paste_worker.is_some() {
             return Err("请等当前粘贴结束后再打开图片提问。".into());
         }
         self.require_home_vision()?;
-        let id = self.home_vision.allocate()?;
         let mut text = self.home_vision_edit_units().ok_or("无法完整保留原搜索文字。")?;
         let selection = self.search_selection();
         if selection.0 > selection.1 || selection.1 as usize > text.len() {
             return Err("无法确认原搜索文字的选择范围。".into());
         }
+        // Caret movement alone need not advance the shared input epoch.
+        // Use only the exact text/range from when this menu was opened.
+        let keep_text = seed.is_some();
+        if seed.is_some_and(|before| before.text != text || before.selection != selection
+            || !self.registry.enabled(plugins::ANYWHERE) || checked_question(&text).is_none())
+        {
+            return Ok(());
+        }
+        let id = self.home_vision.allocate()?;
         text.push(0);
         let prior = LauncherObjectReturn { edit: LauncherDraft { text, selection }, layout: self.home_layout_snapshot() };
         self.home_vision.draft = Some(Draft { id, prior, old_feedback: self.home_feedback.borrow().clone(), image: None });
@@ -148,7 +182,7 @@ impl App {
         self.paste_target = None;
         INPUT_EPOCH.with(InputEpoch::invalidate);
         self.show_focused_home_help(false);
-        if unsafe { SetWindowTextW(self.search, wide("").as_ptr()) } == 0 {
+        if !keep_text && unsafe { SetWindowTextW(self.search, wide("").as_ptr()) } == 0 {
             self.retire_home_vision(false);
             return Err("无法打开图片提问。".into());
         }
@@ -160,6 +194,7 @@ impl App {
         self.rebuild_with_selection(RebuildSelection::Restore(None));
         self.layout();
         self.focus();
+        if keep_text { send(self.search, EM_SETSEL, selection.0 as usize, selection.1 as isize); }
         self.status(NOT_READY);
         Ok(())
     }
@@ -309,11 +344,7 @@ impl App {
     }
 
     fn home_vision_body(&self) -> Option<String> {
-        let question = String::from_utf16(&self.home_vision_edit_units()?).ok()?;
-        if question.trim().is_empty() || question.contains('\0') || question.len() > crate::host_input::MAX_TEXT_BYTES {
-            return None;
-        }
-        Some(question)
+        checked_question(&self.home_vision_edit_units()?)
     }
 
     pub(super) fn home_vision_rows(&self) -> Vec<(i32, Item)> {
@@ -433,5 +464,59 @@ impl App {
             }
             _ => None,
         }
+    }
+}
+
+impl App {
+    pub(super) fn exercise_home_vision_carry(&mut self) -> bool {
+        // Run inside the existing owned preset/profile smoke. The menu
+        // observer selects a genuine native item without global input.
+        const ORIGINAL: &str = "  >关键词 🦊 尾字  ";
+        const RANGE: (u32, u32) = (2, 9);
+        let jobs = self.next;
+        let wake = MSG { hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } };
+        set(self.search, ORIGINAL);
+        self.focus();
+        send(self.search, EM_SETSEL, RANGE.0 as usize, RANGE.1 as isize);
+        self.dispatch_native_message(&wake);
+        let mut rect = RECT::default();
+        let ready = unsafe { GetFocus() == self.search && IsWindowVisible(self.more) != 0
+            && GetWindowRect(self.more, &mut rect) != 0 }
+            && self.home_vision_menu_seed().is_some() && self.search_selection() == RANGE;
+        if !ready || unsafe { SetWindowSubclass(self.h, Some(menu_smoke_owner_proc), MENU_SMOKE_SUBCLASS, 0) } == 0 {
+            Self::record_smoke(format_args!("home image carry: ready={ready} observer=false"));
+            return false;
+        }
+        let x = (rect.left + rect.right) / 2;
+        let y = (rect.top + rect.bottom) / 2;
+        let point = (x as u16 as u32 | (y as u16 as u32) << 16) as isize;
+        let menu = run_with_menu_smoke(self, "home-image-carry", MenuSmokeMode::SelectHomeLayout(OPEN_WITH_TEXT), |app| {
+            send(app.h, WM_CONTEXTMENU, app.more as usize, point);
+            app.dispatch_native_message(&wake);
+        });
+        let removed = unsafe { RemoveWindowSubclass(self.h, Some(menu_smoke_owner_proc), MENU_SMOKE_SUBCLASS) != 0 };
+        let chosen = menu.menu_seen && menu.acted && !menu.watchdog && menu.trace.track_calls == 1
+            && menu.trace.layout_enter == Some(OPEN_WITH_TEXT)
+            && menu.trace.track_returned.is_some_and(|(_, id)| id == i32::from(OPEN_WITH_TEXT));
+        let exact = self.home_vision_active() && self.home_vision_body().as_deref() == Some(ORIGINAL)
+            && self.search_selection() == RANGE && unsafe { GetFocus() == self.search };
+        let no_read = self.home_vision.draft.as_ref().is_some_and(|draft| draft.image.is_none())
+            && self.home_vision.read.is_none() && !self.paste_busy;
+        let mut restored = false;
+        if self.home_vision_active() {
+            set(self.search, "修改后的临时问题");
+            self.dispatch_native_message(&wake);
+            let edited = self.home_vision_body().as_deref() == Some("修改后的临时问题");
+            self.dispatch_native_message(&MSG { hwnd: self.search, message: WM_KEYDOWN,
+                wParam: usize::from(VK_ESCAPE), lParam: 1, ..wake });
+            restored = edited && !self.home_vision_active() && self.view == View::Home
+                && get_units(self.search) == ORIGINAL.encode_utf16().collect::<Vec<_>>()
+                && self.search_selection() == RANGE && unsafe { GetFocus() == self.search };
+        }
+        let quiet = self.next == jobs && self.busy.is_none() && self.anywhere_question.is_none();
+        Self::record_smoke(format_args!(
+            "home image carry: chosen={chosen} exact_text_range={exact} no_read={no_read} restored={restored} no_request={quiet} observer_removed={removed}"
+        ));
+        chosen && exact && no_read && restored && quiet && removed
     }
 }

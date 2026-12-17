@@ -5499,6 +5499,7 @@ impl App {
 
     fn launcher_menu(&mut self) {
         let stamp = self.action_stamp();
+        let vision_seed = self.home_vision_menu_seed();
         let menu_view = self.view;
         let session = self.pick_session;
         let command = self.with_pick_menu(|app| unsafe {
@@ -5519,6 +5520,10 @@ impl App {
                         AppendMenuW(menu, MF_STRING, NAV_CLEAR_INPUT as usize, wide("清除输入对象").as_ptr());
                     } else if app.show_home_vision_menu() {
                         AppendMenuW(menu, MF_STRING, home_vision_acquire::OPEN as usize, wide("问题＋图片…").as_ptr());
+                        if vision_seed.is_some() {
+                            AppendMenuW(menu, MF_STRING, home_vision_acquire::OPEN_WITH_TEXT as usize,
+                                wide("用当前文字配图提问…").as_ptr());
+                        }
                     }
                 }
                 app.append_home_layout_menu(menu);
@@ -5585,8 +5590,9 @@ impl App {
                 if unsafe { GetForegroundWindow() } == self.h { self.focus(); }
             }
             Some(id @ (NAV_HOME_LIST | NAV_HOME_GROUPED)) => self.choose_home_layout(id),
-            Some(id @ (home_vision_acquire::OPEN | home_vision_acquire::PASTE | home_vision_acquire::EXIT_MODE)) => {
-                if let Err(error) = self.home_vision_menu_choice(id, stamp) { self.status(&error); }
+            Some(id @ (home_vision_acquire::OPEN | home_vision_acquire::OPEN_WITH_TEXT
+                | home_vision_acquire::PASTE | home_vision_acquire::EXIT_MODE)) => {
+                if let Err(error) = self.home_vision_menu_choice(id, stamp, vision_seed) { self.status(&error); }
             }
             Some(NAV_ANSWER) if menu_view == View::Home
                 && (self.view != menu_view || stamp != self.action_stamp()
