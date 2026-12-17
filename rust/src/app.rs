@@ -20430,6 +20430,7 @@ exit $Code
                 let failed_focus = Cell::new(false);
                 let eligible = |command: usize| ready && owned_source() && outstanding.get().is_none()
                     && !failed_focus.get() && command == last_command.get() + 1;
+                let ack_budget = |command: usize| -> u64 { if command == 1 { 3000 } else { 1200 } };
                 let request = |app: &mut App, command: usize| {
                     let blocked = outstanding.get().is_some() || failed_focus.get();
                     let submitted = eligible(command)
@@ -20440,7 +20441,7 @@ exit $Code
                     }
                     let mut stage = 0;
                     // The first logical ACK may also show the owned WPF window.
-                    let ack_budget_ms = if command == 1 { 3000 } else { 1200 };
+                    let ack_budget_ms = ack_budget(command);
                     let ack_started = std::time::Instant::now();
                     let acknowledged = submitted && app.pump_paste_test(ack_budget_ms, |_| {
                         if !owned_source() || outstanding.get() != Some(command) { return false; }
@@ -20458,6 +20459,10 @@ exit $Code
                 };
                 let direct = |app: &mut App, case: &str, command: usize, range: (usize, usize)| {
                     let grant = eligible(command) && AllowSetForegroundWindow(fixture_pid) != 0;
+                    // Split logical ACK from actual focus, not their total budget.
+                    // A fast ACK can leave more than 500ms for real WPF focus.
+                    let started_at = std::time::Instant::now();
+                    let deadline = started_at + std::time::Duration::from_millis(ack_budget(command) + 500);
                     let (submitted, acknowledged, stage) = request(app, command);
                     let selected = acknowledged && stage == 1;
                     let launcher = app.h;
@@ -20493,12 +20498,18 @@ exit $Code
                         && IsWindowVisible(source) != 0 && SetForegroundWindow(source) != 0;
                     let mut expected_focus = 0;
                     let mut wpf_focused = false;
-                    let focused = selected && app.pump_paste_test(500, |_| {
+                    let focus_started = std::time::Instant::now();
+                    let focus_budget_ms = deadline.saturating_duration_since(focus_started).as_millis() as u64;
+                    let focused = selected && focus_budget_ms != 0 && app.pump_paste_test(focus_budget_ms, |_| {
+                        if std::time::Instant::now() >= deadline { return false; }
                         expected_focus = sample_focus().2;
                         wpf_focused = expected_focus != 0
-                            && GetPropW(source, focus_key.as_ptr()) as usize == command;
+                            && GetPropW(source, focus_key.as_ptr()) as usize == command
+                            && std::time::Instant::now() < deadline;
                         wpf_focused
                     });
+                    let focus_elapsed_ms = focus_started.elapsed().as_millis();
+                    let transaction_elapsed_ms = started_at.elapsed().as_millis();
                     // A logical ACK without actual focus is still a failed
                     // controlled session. Do not submit the next WPF command.
                     if acknowledged && !focused { failed_focus.set(true); }
@@ -20531,7 +20542,7 @@ exit $Code
                         Some(_) => "error",
                     };
                     App::record_smoke(format_args!(
-                        "selection direct: case={case} focused={focused} range={range:?} started={started} settled={settled} bound={bound} outcome={outcome} provider=wpf selected={selected} wpf_focus_receipt={wpf_focused} stage={stage} submitted={submitted} ack={acknowledged} grant={grant} handoff={handoff} foreground_before={foreground_before} native_focus_before={focus_before} foreground_after={foreground_after} native_focus_after={focus_after}"
+                        "selection direct: case={case} focused={focused} range={range:?} started={started} settled={settled} bound={bound} outcome={outcome} provider=wpf selected={selected} wpf_focus_receipt={wpf_focused} stage={stage} submitted={submitted} ack={acknowledged} grant={grant} handoff={handoff} focus_budget_ms={focus_budget_ms} focus_elapsed_ms={focus_elapsed_ms} transaction_elapsed_ms={transaction_elapsed_ms} foreground_before={foreground_before} native_focus_before={focus_before} foreground_after={foreground_after} native_focus_after={focus_after}"
                     ));
                     (bound && app.selection_error.is_none(), expected_focus)
                 };

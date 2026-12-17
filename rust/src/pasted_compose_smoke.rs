@@ -6,7 +6,12 @@ use crate::{
     anywhere_question_window::Action as QuestionAction,
     slow_clipboard_fixture,
 };
-use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
+use windows_sys::Win32::{
+    System::DataExchange::RegisterClipboardFormatW,
+    UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_LWIN, VK_RWIN,
+    },
+};
 
 const LABEL: &str = "合成图片草稿 [named-png] · 打开图片草稿";
 const FILTER: &str = "named-png";
@@ -60,21 +65,66 @@ fn native_enter(app: &mut App, target: HWND, event: u32) -> bool {
     true
 }
 
-fn paste_png(app: &mut App) -> bool {
-    let search = app.search;
-    if unsafe { GetForegroundWindow() != app.h || GetFocus() != search } { return false; }
-    let mut saved = [0u8; 256];
-    if unsafe { GetKeyboardState(saved.as_mut_ptr()) } == 0 { return false; }
-    let mut ctrl = saved;
-    ctrl[VK_CONTROL as usize] |= 0x80;
-    ctrl[VK_SHIFT as usize] &= 0x7f;
-    ctrl[VK_MENU as usize] &= 0x7f;
-    if unsafe { SetKeyboardState(ctrl.as_ptr()) } == 0 { return false; }
-    app.dispatch_native_message(&MSG { hwnd: search, message: WM_KEYDOWN, wParam: b'V' as usize,
-        lParam: 1, ..unsafe { std::mem::zeroed() } });
-    let restored = unsafe { SetKeyboardState(saved.as_ptr()) } != 0;
-    restored && app.pump_paste_test(1200, |app| !app.paste_busy)
-        && app.launcher_object.kind() == InputKind::Image
+fn paste_png(app: &mut App, attempt: &str) -> bool {
+    const TAG: usize = 0x5144_7030;
+    const V: u16 = b'V' as u16;
+    let (host, search) = (app.h, app.search);
+    let has_focus = || unsafe { GetForegroundWindow() == host && GetFocus() == search
+        && IsWindowVisible(search) != 0 };
+    let key_up = |key: u16| unsafe {
+        GetAsyncKeyState(i32::from(key)) >= 0 && GetKeyState(i32::from(key)) >= 0
+    };
+    let owned = app.view == View::Home && !app.paste_busy && app.paste_target.is_none() && has_focus();
+    let plain = [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, V].into_iter().all(key_up);
+    let packet = |key: u16, up: bool| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 {
+        ki: KEYBDINPUT { wVk: key, wScan: 0, dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+            time: 0, dwExtraInfo: TAG },
+    } };
+    let inject = |inputs: &[INPUT]| unsafe {
+        SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32)
+    };
+    // This fixture is hosted-only. SetKeyboardState changes only the queue
+    // table, but the actual Home Ctrl+V branch checks the async modifier.
+    // Hold the tagged native keys until we have routed the real V down.
+    let injected = if owned && plain { inject(&[packet(VK_CONTROL, false), packet(V, false)]) } else { 0 };
+    let (mut native_v, mut async_ctrl, mut started) = (false, false, false);
+    if injected == 2 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(650);
+        let mut message: MSG = unsafe { std::mem::zeroed() };
+        while std::time::Instant::now() < deadline && has_focus() {
+            if unsafe { PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) } == 0 {
+                thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            }
+            let key = message.message == WM_KEYDOWN && message.wParam == usize::from(V)
+                && unsafe { GetMessageExtraInfo() } as usize == TAG;
+            if key {
+                native_v = message.hwnd == search && has_focus();
+                async_ctrl = unsafe { GetAsyncKeyState(i32::from(VK_CONTROL)) < 0 };
+                if native_v && async_ctrl {
+                    app.dispatch_native_message(&message);
+                    started = app.paste_busy && app.paste_target.as_ref().is_some_and(|t| t.keyboard_image);
+                }
+                break;
+            }
+            app.dispatch_native_message(&message);
+        }
+    }
+    // Release every injected press, even after timeout, partial SendInput or
+    // lost focus. Release the modifier last, outside the observation loop.
+    let release = |key| inject(&[packet(key, true)]) == 1 || inject(&[packet(key, true)]) == 1;
+    let v_released = injected != 2 || release(V);
+    let ctrl_released = injected == 0 || release(VK_CONTROL);
+    let settled = injected != 0 && app.pump_paste_test(1200, |app|
+        !app.paste_busy && key_up(V) && key_up(VK_CONTROL));
+    let exact_png = app.launcher_object.as_image().is_some_and(|meta|
+        (meta.width(), meta.height(), meta.format()) == (2, 1, crate::host_input::ImageFormat::Png));
+    let released = v_released && ctrl_released;
+    let live = app.pasted_raster().is_some_and(|raster| raster.is_current());
+    App::record_smoke(format_args!(
+        "named pasted Compose: paste={attempt} focus={owned} plain={plain} injected={injected} native_v={native_v} async_ctrl={async_ctrl} started={started} released={released} settled={settled} exact_png={exact_png} live_raster={live}"
+    ));
+    started && released && settled && exact_png && has_focus()
 }
 
 fn named_row(app: &App, preset: &core::Preset, target: &core::VisionTarget) -> Option<usize> {
@@ -127,12 +177,21 @@ impl App {
             self.config_revision = ConfigRevision::read(&path).ok();
             self.refresh_registry();
             self.focus();
+            self.dispatch_native_message(&wake);
             let live = |app: &App| app.pasted_raster().is_some_and(|raster| raster.is_current());
-            let pasted = ready && paste_png(self) && (live(self) || (clip.requested() && paste_png(self) && live(self)));
-            let discovered = pasted && named_row(self, &preset, &target).is_some()
-                && self.items.iter().filter(|(_, item)| matches!(item, Action::PastedCompose(_))).count() == 1;
+            let first = ready && paste_png(self, "first");
+            // Rendering a delayed clipboard format may change its sequence
+            // once. A second actual gesture can observe the stable format.
+            let pasted = first && (live(self) || (clip.requested() && clip.owns_clipboard()
+                && paste_png(self, "materialized") && live(self)));
+            let exact_row = named_row(self, &preset, &target).is_some();
+            let matches = self.items.iter().filter(|(_, item)| matches!(item, Action::PastedCompose(_))).count();
+            let discovered = pasted && exact_row && matches == 1;
             if !discovered {
-                Self::record_smoke(format_args!("named pasted Compose: stage=discovery owned={ready} pasted={pasted} row={discovered}"));
+                Self::record_smoke(format_args!(
+                    "named pasted Compose: stage=discovery owned={ready} first={first} requested={} pasted={pasted} exact_row={exact_row} compose_rows={matches}",
+                    clip.requested()
+                ));
                 return None;
             }
             set(self.search, FILTER);
