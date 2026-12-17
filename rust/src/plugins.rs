@@ -464,6 +464,43 @@ pub struct Match {
     pub run: Run,
     pub surface: Surface,
 }
+// A row rendered inside the independent Quick Commands window is not a
+// Launcher or Selection receipt, even though it uses the same rule matcher.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QuickWorkbenchMatch {
+    id: String,
+    score: i32,
+    input_kind: InputKind,
+    pub(crate) command: Shortcut,
+    pub(crate) input: String,
+}
+
+#[derive(Clone, Copy)]
+enum QueryScope {
+    Host(Surface),
+    #[cfg(any(windows, test))]
+    QuickWorkbench,
+}
+impl QueryScope {
+    fn rule_surface(self) -> Surface {
+        match self {
+            Self::Host(surface) => surface,
+            // Stored Quick Command rules have only the original two scopes.
+            // The workbench inherits typed-input grammar, not Home visibility.
+            #[cfg(any(windows, test))]
+            Self::QuickWorkbench => Surface::Launcher,
+        }
+    }
+}
+
+struct ScoredEntry<'entry, 'input> {
+    entry: &'entry Entry,
+    score: i32,
+    input: &'input str,
+    file_rule: Option<&'entry FileRule>,
+}
+
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase", deny_unknown_fields)]
 pub struct Pins {
@@ -1240,7 +1277,7 @@ impl Registry {
             entries.push(entry(action, &package.id, root)?);
         }
         let registry = Self { entries, ..Self::default() };
-        Ok(registry.query_with_kinds(hit.surface, input, false, kinds, None, None, false).contains(hit))
+        Ok(registry.query_with_kinds(hit.surface, input, false, kinds, None, None).contains(hit))
     }
 
     pub fn action_supports(&self, id: &str, surface: Surface) -> bool {
@@ -1345,12 +1382,28 @@ impl Registry {
     }
 
     pub fn query_input(&self, surface: Surface, input: &HostInput, command_only: bool) -> Vec<Match> {
-        self.query_with_kinds(surface, input, command_only, &[], None, None, false)
+        self.query_with_kinds(surface, input, command_only, &[], None, None)
     }
 
     #[cfg(any(windows, test))]
-    pub(crate) fn query_quick_workbench(&self, input: &HostInput, command_only: bool) -> Vec<Match> {
-        self.query_with_kinds(Surface::Launcher, input, command_only, &[], None, None, true)
+    pub(crate) fn quick_workbench_enabled(&self) -> bool {
+        self.state.revision().is_ok() && self.enabled(SHORTCUTS)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn query_quick_workbench(&self, input: &HostInput, command_only: bool) -> Vec<QuickWorkbenchMatch> {
+        let kind = input.kind();
+        if !self.quick_workbench_enabled() || !matches!(kind, InputKind::None | InputKind::Text) {
+            return Vec::new();
+        }
+        self.score_entries(QueryScope::QuickWorkbench, input, command_only, &[], None, None)
+            .into_iter().filter_map(|hit| {
+                let Run::Shortcut(command) = &hit.entry.run else { return None; };
+                Some(QuickWorkbenchMatch {
+                    id: hit.entry.id.clone(), score: hit.score, input_kind: kind,
+                    command: command.clone(), input: hit.input.into(),
+                })
+            }).collect()
     }
 
     #[cfg(any(windows, test))]
@@ -1362,18 +1415,46 @@ impl Registry {
         };
         let (normalized, explicit_command) = launcher_text_query(raw);
         let exact_text = (input.as_text() == Some(normalized)).then_some((raw, command_only && explicit_command));
-        self.query_with_kinds(Surface::Launcher, input, command_only, &[], translation_body, exact_text, false)
+        self.query_with_kinds(Surface::Launcher, input, command_only, &[], translation_body, exact_text)
     }
 
     pub(crate) fn query_pick(&self, input: &HostInput, kinds: &[ShellItemKind]) -> Vec<Match> {
-        self.query_with_kinds(Surface::Selection, input, false, kinds, None, None, false)
+        self.query_with_kinds(Surface::Selection, input, false, kinds, None, None)
     }
 
     fn query_with_kinds(
         &self, surface: Surface, input: &HostInput, command_only: bool, kinds: &[ShellItemKind],
-        translation_body: Option<&str>, launcher_exact_text: Option<(&str, bool)>, shortcuts_only: bool,
+        translation_body: Option<&str>, launcher_exact_text: Option<(&str, bool)>,
     ) -> Vec<Match> {
+        let kind = input.kind();
+        let t = input.as_text().unwrap_or("").trim();
+        self.score_entries(QueryScope::Host(surface), input, command_only, kinds, translation_body, launcher_exact_text)
+            .into_iter().map(|ScoredEntry { entry, score, input, file_rule }| Match {
+                id: entry.id.clone(),
+                score,
+                title: entry.title.clone(),
+                plugin: entry.plugin.clone(),
+                // The text may make these eligible, but isn't an input
+                // to either the config page or an external window.
+                input: if matches!(entry.run, Run::ExternalWindow { .. } | Run::ConfigureTranslation) {
+                    String::new()
+                } else {
+                    input.to_owned()
+                },
+                preview: entry.preview.as_ref().and_then(|p| p.resolve(if input.is_empty() { t } else { input })),
+                input_kind: kind,
+                file_rule: file_rule.cloned(),
+                run: entry.run.clone(),
+                surface,
+            }).collect()
+    }
+
+    fn score_entries<'entry, 'input>(
+        &'entry self, scope: QueryScope, input: &'input HostInput, command_only: bool, kinds: &[ShellItemKind],
+        translation_body: Option<&'input str>, launcher_exact_text: Option<(&'input str, bool)>,
+    ) -> Vec<ScoredEntry<'entry, 'input>> {
         const EXACT_KEYWORD_SCORE: i32 = 160;
+        let surface = scope.rule_surface();
         let kind = input.kind();
         let raw = input.as_text().unwrap_or("");
         let t = raw.trim();
@@ -1381,8 +1462,12 @@ impl Registry {
         let (head, tail) = core::split_command(t);
         let mut result = vec![];
         for a in &self.entries {
-            if (shortcuts_only && (a.plugin != SHORTCUTS || !matches!(a.run, Run::Shortcut(_))))
-                || !self.plugin_visible(&a.plugin, surface) || !a.surfaces.contains(&surface)
+            let visible = match scope {
+                QueryScope::Host(surface) => self.plugin_visible(&a.plugin, surface),
+                #[cfg(any(windows, test))]
+                QueryScope::QuickWorkbench => a.plugin == SHORTCUTS && matches!(a.run, Run::Shortcut(_)),
+            };
+            if !visible || !a.surfaces.contains(&surface)
                 || (command_only && a.plugin.is_empty())
                 || (matches!(a.run, Run::RevealLocalFile) && crate::local_reveal::candidate(input).is_none())
             {
@@ -1472,49 +1557,35 @@ impl Registry {
                 if a.needs_url_payload() && crate::url_input::parse(input).is_none() {
                     continue;
                 }
-                result.push(Match {
-                    id: a.id.clone(),
-                    score: match (&a.run, surface) {
-                        (Run::Translation, Surface::Selection) => score + 42,
-                        (Run::ConfigureTranslation, Surface::Selection) => score - 8,
-                        _ => score,
-                    },
-                    title: a.title.clone(),
-                    plugin: a.plugin.clone(),
-                    // The text may make these eligible, but isn't an input
-                    // to either the config page or an external window.
-                    input: if matches!(a.run, Run::ExternalWindow { .. } | Run::ConfigureTranslation) {
-                        String::new()
-                    } else {
-                        input.to_owned()
-                    },
-                    preview: a.preview.as_ref().and_then(|p| p.resolve(if input.is_empty() { t } else { input })),
-                    input_kind: kind,
-                    file_rule: file_rule.cloned(),
-                    run: a.run.clone(),
-                    surface,
-                });
+                let score = match (&a.run, scope) {
+                    (Run::Translation, QueryScope::Host(Surface::Selection)) => score + 42,
+                    (Run::ConfigureTranslation, QueryScope::Host(Surface::Selection)) => score - 8,
+                    _ => score,
+                };
+                result.push(ScoredEntry { entry: a, score, input, file_rule });
             }
         }
         // An actually eligible existing exact keyword keeps its established meaning.
         // Do not treat broad, fuzzy, or currently invisible rules as collisions.
         if result.iter().any(|m| m.score == EXACT_KEYWORD_SCORE) {
             if translation_body.is_some() {
-                result.retain(|m| m.id != HOME_TRANSLATION && m.id != HOME_TRANSLATION_SETUP);
+                result.retain(|m| m.entry.id != HOME_TRANSLATION && m.entry.id != HOME_TRANSLATION_SETUP);
             }
-            if surface == Surface::Launcher { result.retain(|m| m.id != HOME_CLIPBOARD_QUESTION); }
+            if matches!(scope, QueryScope::Host(Surface::Launcher)) {
+                result.retain(|m| m.entry.id != HOME_CLIPBOARD_QUESTION);
+            }
         }
         // A legacy sys shortcut overrides only the exact launcher command.
         // Keep this ahead of pin scoring and keep filesystem validation in execution.
-        if surface == Surface::Launcher && head.eq_ignore_ascii_case("sys")
-            && result.iter().any(|m| match &m.run {
+        if matches!(scope, QueryScope::Host(Surface::Launcher)) && head.eq_ignore_ascii_case("sys")
+            && result.iter().any(|m| match &m.entry.run {
                 Run::Shortcut(shortcut) => shortcut.keyword.eq_ignore_ascii_case("sys")
                     && !shortcut.name.trim().is_empty()
                     && core::supported_shortcut(Path::new(&shortcut.path)),
                 _ => false,
             })
         {
-            result.retain(|m| m.id != SYSTEM_RESOURCE || !matches!(&m.run, Run::System));
+            result.retain(|m| m.entry.id != SYSTEM_RESOURCE || !matches!(&m.entry.run, Run::System));
         }
         result.sort_by_key(|m| std::cmp::Reverse(m.score));
         result
@@ -1794,6 +1865,48 @@ mod tests {
         for dir in [&old, &new] {
             assert!(fs::read(dir.join("portable.flag")).unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn workbench_has_its_own_scope_but_keeps_quick_command_rules() {
+        let settings = Settings::parse(r#"{"Shortcuts":[
+            {"Name":"Mirror","Keyword":"mirror","Path":"fixture.exe","Confirm":true,"UseInput":true}
+        ]}"#).unwrap();
+        let mut registry = Registry::default();
+        registry.package(&manifest(BUILTIN_SHORTCUTS).unwrap(), None, true);
+        registry.entries.push(shortcut_entry(&settings.shortcuts[0], None, &mut registry.errors));
+        // A matching action from outside Quick Commands can never appear here.
+        registry.entries.push(builtin_entry("", "Mirror".into(), "mirror", Run::System, true));
+
+        let input = HostInput::text("MiRrOr  正文 🦊  ").unwrap();
+        let workbench = registry.query_quick_workbench(&input, false);
+        let [row] = workbench.as_slice() else { panic!("one Quick Commands row"); };
+        let home = registry.query_input(Surface::Launcher, &input, false).into_iter()
+            .find(|hit| hit.plugin == SHORTCUTS).unwrap();
+        let pick = registry.query_pick(&input, &[]);
+        assert!(pick.iter().any(|hit| hit.plugin == SHORTCUTS));
+        assert_eq!(row.command, settings.shortcuts[0]);
+        assert_eq!((row.id.as_str(), row.score, row.input.as_str()),
+            (home.id.as_str(), home.score, "正文 🦊"));
+        assert_eq!(row.input, home.input);
+        assert_eq!(registry.query_quick_workbench(&input, true), workbench);
+        assert_eq!(registry.query_quick_workbench(&HostInput::None, false).len(), 1);
+
+        registry.visibility = Visibility::Saved {
+            raw: String::new(),
+            hidden: BTreeMap::from([(SHORTCUTS.into(), HiddenSurfaces { hide_launcher: true, hide_selection: false })]),
+        };
+        assert!(registry.query_input(Surface::Launcher, &input, false).iter().all(|hit| hit.plugin != SHORTCUTS));
+        assert_eq!(registry.query_pick(&input, &[]), pick);
+        assert_eq!(registry.query_quick_workbench(&input, false), workbench);
+
+        registry.state = EnabledState::Invalid;
+        assert!(registry.query_quick_workbench(&input, false).is_empty());
+        registry.state = EnabledState::Missing;
+        registry.packages[0].enabled = false;
+        assert!(registry.query_quick_workbench(&input, false).is_empty());
+        registry.packages.clear();
+        assert!(registry.query_quick_workbench(&input, false).is_empty());
     }
 
     #[test]

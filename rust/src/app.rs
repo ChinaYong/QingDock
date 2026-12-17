@@ -1478,7 +1478,7 @@ struct SystemPreviewFixture {
 
 struct QuickRunPage {
     controls: Workbench,
-    rows: Vec<plugins::Match>,
+    rows: Vec<plugins::QuickWorkbenchMatch>,
     raw: Vec<u16>,
     catalog: Option<u64>,
 }
@@ -7185,17 +7185,14 @@ impl App {
         let kinds = input.as_files().map_or_else(Vec::new, |paths| vec![ShellItemKind::Unknown; paths.len()]);
         self.finish_capture(Ok(None), input, None, kinds, None);
     }
-    fn quick_workbench_matches(&self, raw: &[u16]) -> Res<Vec<plugins::Match>> {
+    fn quick_workbench_matches(&self, raw: &[u16]) -> Res<Vec<plugins::QuickWorkbenchMatch>> {
         let raw = String::from_utf16(raw).map_err(|_| "输入包含无法识别的文字。")?;
         let (text, command_only) = plugins::launcher_text_query(&raw);
         let input = if text.is_empty() { HostInput::None } else { HostInput::text(text).map_err(|e| e.to_string())? };
         let mut rows = self.registry.query_quick_workbench(&input, command_only);
         // A legacy duplicate may have the same visible name and keyword but
         // a different program. Do not make an indistinguishable row runnable.
-        let identity = |hit: &plugins::Match| match &hit.run {
-            Run::Shortcut(saved) => Self::quick_workbench_label(saved).to_lowercase(),
-            _ => unreachable!("workspace registry queries yield built-in shortcuts only"),
-        };
+        let identity = |hit: &plugins::QuickWorkbenchMatch| Self::quick_workbench_label(&hit.command).to_lowercase();
         let mut counts = std::collections::BTreeMap::new();
         for hit in &rows { *counts.entry(identity(hit)).or_insert(0usize) += 1; }
         rows.retain(|hit| counts.get(&identity(hit)) == Some(&1));
@@ -7247,10 +7244,7 @@ impl App {
             }
             Err(error) => (Vec::new(), error),
         };
-        let labels: Vec<_> = rows.iter().filter_map(|hit| match &hit.run {
-            Run::Shortcut(saved) => Some(Self::quick_workbench_label(saved)),
-            _ => None,
-        }).collect();
+        let labels: Vec<_> = rows.iter().map(|hit| Self::quick_workbench_label(&hit.command)).collect();
         let Some(run) = self.quick_settings.as_mut().and_then(|window| window.run.as_mut()) else { return; };
         if !run.controls.publish(&labels, None) {
             rows.clear();
@@ -7287,8 +7281,7 @@ impl App {
         let hit = run.rows.get(request.row).cloned().ok_or_else(stale)?;
         let raw = run.raw.clone();
         let catalog = self.catalog_revision;
-        let Run::Shortcut(command) = &hit.run else { return Err(stale()); };
-        let command = command.clone();
+        let command = hit.command.clone();
         let is_current = |app: &Self| {
             !app.quit && catalog == app.catalog_revision && !has_pending_session_event_since(0)
                 && !EVENTS.with(|events| events.borrow().iter().any(|event| matches!(event, Event::Tray(_))))
@@ -7302,9 +7295,9 @@ impl App {
         };
         let verify = |app: &Self| -> Res<()> {
             if app.user_job_active() { return Err("已有操作在运行，可去「输出」查看或取消。".into()); }
+            if !app.registry.quick_workbench_enabled() { return Err("快捷指令未启用或无法核对启停状态。".into()); }
             if !is_current(app) || !app.quick_workbench_matches(&raw)?.contains(&hit) { return Err(stale()); }
             let user = app.config.parent().ok_or_else(stale)?;
-            app.require_plugin_visible(plugins::SHORTCUTS, Surface::Launcher)?;
             app.ensure_config_revision()?;
             if !Registry::enabled_on_disk(user, plugins::SHORTCUTS, true)? || !is_current(app) {
                 return Err(stale());
@@ -13714,6 +13707,15 @@ impl App {
         let before = self.next;
         let config = ConfigRevision::read(&self.config).ok();
         let host = self.h;
+        let Some(root) = self.config.parent().filter(|path|
+            path.file_name().and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("QingDock-CommandSmoke-")))
+        else { return false; };
+        let visibility = root.join(plugins::VISIBILITY_FILE);
+        let enabled = root.join("plugins-enabled.json");
+        if visibility.exists() || enabled.exists() { return false; }
+        let mut owns_visibility = false;
+        let mut owns_enabled = false;
         SHORTCUT_HISTORY_SMOKE.set(true);
         let observed = (|| -> Option<bool> {
             let deliver = |app: &mut Self, hwnd: HWND, message, wParam, lParam| {
@@ -13726,17 +13728,35 @@ impl App {
             self.switch(View::Home);
             self.reveal();
             let home_draft = get_units(self.search);
+            let home_text = get(self.search);
+            let home_range = self.search_selection();
+            let raw = format!("{}  {PAYLOAD}  ", command.keyword);
+            let listed = |app: &Self| app.items.iter().any(|(_, action)| matches!(action,
+                Action::Registered(hit) if matches!(&hit.run, Run::Shortcut(saved) if saved == command)
+                    && hit.input == PAYLOAD));
+            set(self.search, &raw);
+            deliver(self, host, WM_NULL, 0, 0);
+            let initially_listed = listed(self) && self.registry.quick_workbench_enabled();
+            std::fs::write(&visibility, format!(
+                r#"{{"{}":{{"HideLauncher":true,"HideSelection":false}}}}"#, plugins::SHORTCUTS)).ok()?;
+            owns_visibility = true;
+            self.refresh_registry();
+            self.rebuild();
+            let home_hidden = initially_listed && !listed(self) && self.registry.quick_workbench_enabled()
+                && !self.registry.plugin_visible(plugins::SHORTCUTS, Surface::Launcher);
+            set(self.search, &home_text);
+            deliver(self, host, WM_NULL, 0, 0);
+            send(self.search, EM_SETSEL, home_range.0 as usize, home_range.1 as isize);
             deliver(self, host, WM_COMMAND, NAV_QUICK_RUN as usize, 0);
             let window = self.quick_settings.as_ref().filter(|w| w.page == QuickPage::Run && w.frame.is_foreground())?;
             let frame = window.frame.hwnd();
             let page = window.run.as_ref()?;
             let (query, results, run_button) = page.controls.fixture_controls();
+            // The typed Workbench rows can contain only saved Quick Commands.
             let empty_safe = self.next == before && page.rows.len() == 2
-                && page.rows.iter().all(|hit| matches!(hit.run, Run::Shortcut(_)))
                 && unsafe { GetFocus() == query && IsWindowVisible(self.h) == 0
                     && windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(run_button) == 0 }
                 && send(results, LB_GETCURSEL, 0, 0) == -1;
-            let raw = format!("{}  {PAYLOAD}  ", command.keyword);
             set(query, &raw);
             deliver(self, host, WM_NULL, 0, 0);
             send(query, EM_SETSEL, 0, 3);
@@ -13752,7 +13772,7 @@ impl App {
             let select = |app: &mut Self| -> Option<()> {
                 let page = app.quick_settings.as_ref()?.run.as_ref()?;
                 let row = page.rows.iter().position(|hit|
-                    matches!(&hit.run, Run::Shortcut(found) if found == command) && hit.input == PAYLOAD)?;
+                    &hit.command == command && hit.input == PAYLOAD)?;
                 send(results, LB_SETCURSEL, row, 0);
                 send(unsafe { GetParent(results) }, WM_COMMAND,
                     usize::from(202u16) | (1usize << 16), results as isize);
@@ -13808,6 +13828,17 @@ impl App {
                 (timer != 0).then_some((answered, sample, before_release))
             };
             select(self)?;
+            std::fs::write(&enabled, format!(r#"{{"{}":false}}"#, plugins::SHORTCUTS)).ok()?;
+            owns_enabled = true;
+            // Leave the visible Workbench row and its RAM catalog intact.
+            let disk_disabled = Registry::enabled_on_disk(
+                enabled.parent()?, plugins::SHORTCUTS, true).ok() == Some(false);
+            let (disabled_prompt, _, disabled_quiet) = confirm(self, IDCANCEL, Gesture::Enter, false)?;
+            let disk_disabled = disk_disabled && self.registry.quick_workbench_enabled()
+                && disabled_quiet && !disabled_prompt && self.next == before && self.busy.is_none();
+            std::fs::remove_file(&enabled).ok()?;
+            owns_enabled = false;
+            select(self)?;
             let (repeat_prompt, _, repeat_quiet) = confirm(self, IDCANCEL, Gesture::RepeatOnly, false)?;
             let repeat_ignored = repeat_quiet && !repeat_prompt && self.next == before && self.busy.is_none();
             let (focus_prompt, _, roundtrip) = confirm(self, IDCANCEL, Gesture::FocusRoundtrip, false)?;
@@ -13854,10 +13885,13 @@ impl App {
                 && get_units(self.search) == home_draft && self.next == before + 1;
             let home = self.fixture_quick_button(QuickOutputAction::Home);
             Self::record_smoke(format_args!(
+                "quick workbench scope: hidden_on_home={home_hidden} disk_disabled_refused={disk_disabled} enabled_workbench_exactly_one={exactly_one}"
+            ));
+            Self::record_smoke(format_args!(
                 "quick workbench (synthetic IME state): empty_safe={empty_safe} composition_left_alone={composition_left_alone} query_enter_only_moves_focus={query_enter_only_moves_focus} repeat_ignored={repeat_ignored} moved_focus_denied={moved_focus_denied} forged_ignored={forged_ignored} native_button={native_button} down_and_repeat_quiet={quiet_before_release} default_cancel={} cancel_restored={cancel_restored} stale_denied={stale_denied} exactly_one={exactly_one} output={same_output} editing_only={editing_only} restore_edits={restore_edits} import_draft={import_draft} run_draft_kept={run_draft_kept} home={home}",
                 cancel_receipt.default_cancel
             ));
-            Some(empty_safe && composition_left_alone && query_enter_only_moves_focus && repeat_ignored
+            Some(home_hidden && disk_disabled && empty_safe && composition_left_alone && query_enter_only_moves_focus && repeat_ignored
                 && moved_focus_denied && forged_ignored && native_button && cancel_restored
                 && stale_denied && exactly_one && same_output && editing_only && restore_edits && import_draft && run_draft_kept && home)
         })();
@@ -13868,7 +13902,10 @@ impl App {
             self.bridge.send(Worker::Done(before + 1, Err("合成运行页测试已结束。".into()), false));
             self.workers();
         }
-        observed == Some(true)
+        let clean_enabled = !owns_enabled || std::fs::remove_file(&enabled).is_ok();
+        let clean_visibility = !owns_visibility || std::fs::remove_file(&visibility).is_ok();
+        if owns_visibility && clean_visibility { self.refresh_registry(); }
+        clean_enabled && clean_visibility && observed == Some(true)
     }
 
     fn exercise_command_workflow(&mut self) -> Res<bool> {
