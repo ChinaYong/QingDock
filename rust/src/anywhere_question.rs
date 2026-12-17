@@ -197,6 +197,23 @@ impl Document {
     }
 
     #[cfg(windows)]
+    pub(crate) fn from_home_pasted_compose(
+        id: DocumentId, preset: Preset, target: VisionTarget, png: Arc<NormalizedPng>,
+    ) -> Res<Self> {
+        if png.scaled_jpeg_original().is_some() || png.is_progressive_jpeg() || preset.web_url.is_some()
+            || !preset.text_dispatch.is_some_and(|p| p.question_image && p.mode == TextDispatchMode::Compose)
+            || preset.provider.as_deref().is_none_or(|id| !id.eq_ignore_ascii_case(&target.provider().id))
+        {
+            return Err("此预设不接受主页图片草稿。".into());
+        }
+        // No question is inferred from the Home object filter. The existing
+        // explicit Send path requires a nonblank question from the editor.
+        let mut doc = Self::with_background(id, String::new(), QuestionContext::Clipboard, Some(target.provider().clone()))?;
+        doc.vision = Some(VisionDraft { preset, target, png, source: VisionSource::Home, local_basename: None });
+        Ok(doc)
+    }
+
+    #[cfg(windows)]
     pub(crate) fn from_panel_png(
         id: DocumentId, preset: Preset, target: VisionTarget, local_basename: Option<String>, png: Arc<NormalizedPng>,
     ) -> Res<Self> {
@@ -685,6 +702,32 @@ mod tests {
         assert!(doc.finish(reply, Ok("合成回答".into())));
         assert_eq!(doc.exportable_answer(), Some("合成回答"));
         assert!(doc.prepare_file_send(doc.stamp(), QUESTION, Some(&profile), Some(&profile)).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn home_pasted_image_requires_compose_and_explicit_nonblank_current_question() {
+        use crate::{anywhere_vision::fixture_profile, anywhere_wic::{normalize_png, PNG_FIXTURE}};
+
+        let mut settings = fixture_profile("http://127.0.0.1:1/v1/chat/completions");
+        settings.presets[0].text_dispatch = serde_json::from_value(serde_json::json!({
+            "Mode": "Compose", "Home": false, "SuperPanel": false, "QuestionImage": true,
+        })).unwrap();
+        let preset = settings.presets[0].clone();
+        let target = settings.question_image_target(&preset).unwrap();
+        let image = Arc::new(normalize_png(PNG_FIXTURE.to_vec()).unwrap());
+        let mut next = 0;
+        let doc = Document::from_home_pasted_compose(DocumentId::allocate(&mut next).unwrap(),
+            preset.clone(), target.clone(), image.clone()).unwrap();
+        assert_eq!(doc.initial_question(), "");
+        assert!(doc.pending().is_none() && doc.vision_preview_image().is_some_and(|p| Arc::ptr_eq(p, &image)));
+        assert!(doc.prepare_vision_send(doc.stamp(), " ", &settings, &settings, false).is_err());
+        assert!(doc.prepare_vision_send(doc.stamp(), QUESTION, &settings, &settings, true).is_err());
+        assert!(doc.prepare_vision_send(doc.stamp(), QUESTION, &settings, &settings, false).is_ok());
+        let mut direct = preset;
+        direct.text_dispatch.as_mut().unwrap().mode = TextDispatchMode::Direct;
+        assert!(Document::from_home_pasted_compose(DocumentId::allocate(&mut next).unwrap(),
+            direct, target, image).is_err());
     }
 
     #[cfg(windows)]

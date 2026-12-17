@@ -691,7 +691,7 @@ unsafe extern "system" fn cancel_overdue_pick_file_dialog(owner: HWND, _: u32, _
     // approve, repeat an approval, or let this cleanup count as a receipt.
 }
 
-unsafe fn unique_owned_fixture_dialog(owner: HWND, title: &str) -> Option<HWND> {
+pub(super) unsafe fn unique_owned_fixture_dialog(owner: HWND, title: &str) -> Option<HWND> {
     // Do not depend on GW_ENABLEDPOPUP finding this modal. Inspect only this
     // GUI thread's windows and allow cancellation of one exact owned dialog.
     struct OwnedDialog<'a> { owner: HWND, title: &'a str, child: HWND, multiple: bool }
@@ -718,7 +718,7 @@ unsafe fn unique_owned_fixture_dialog(owner: HWND, title: &str) -> Option<HWND> 
     Some(found.child)
 }
 
-unsafe fn post_owned_fixture_cancel(child: HWND) -> bool {
+pub(super) unsafe fn post_owned_fixture_cancel(child: HWND) -> bool {
     let cancel = GetDlgItem(child, IDCANCEL);
     (!cancel.is_null() && GetParent(cancel) == child
         && PostMessageW(child, WM_COMMAND, IDCANCEL as usize, cancel as isize) != 0)

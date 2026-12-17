@@ -544,6 +544,68 @@ impl App {
         Ok(())
     }
 
+
+    pub(super) fn publish_home_pasted_compose(
+        &mut self, claim: home_vision_acquire::PastedComposeActivation, png: crate::anywhere_wic::NormalizedPng,
+    ) -> Res<()> {
+        let changed = || "主页图片、焦点或预设已改变，未打开草稿。".to_owned();
+        let preset = &claim.candidate.preset;
+        let target = &claim.candidate.target;
+        if !self.home_pasted_compose_current(&claim, false) { return Err(changed()); }
+        if !self.pasted_compose_has_room() {
+            return Err("AI Anywhere 已有提问或操作在运行；没有替换原草稿。".into());
+        }
+
+        self.ensure_anywhere_frame()?;
+        self.checked_vision_configuration(preset, target, VisionSource::Home)?;
+        if !self.home_pasted_compose_current(&claim, false) || !self.pasted_compose_has_room() {
+            return Err(changed());
+        }
+        let id = DocumentId::allocate(&mut self.next_anywhere_document)?;
+        let doc = Document::from_home_pasted_compose(id, preset.clone(), target.clone(), Arc::new(png))?;
+        let window = self.anywhere_question.as_ref().ok_or_else(changed)?;
+        window.reveal();
+        if !window.foreground() || !self.home_pasted_compose_current(&claim, true)
+            || !self.pasted_compose_has_room()
+            || self.checked_vision_configuration(preset, target, VisionSource::Home).is_err()
+        {
+            window.abandon_unopened();
+            return Err(changed());
+        }
+        if let Err(error) = self.park_ordinary_composer() {
+            if let Some(window) = &self.anywhere_question { window.abandon_unopened(); }
+            return Err(error);
+        }
+        {
+            let window = self.anywhere_question.as_mut().ok_or_else(changed)?;
+            window.park_settings(&self.settings);
+            if let Err(error) = window.show_document(doc) {
+                window.abandon_unopened();
+                return Err(error);
+            }
+        }
+        let exact = self.anywhere_question.as_ref().is_some_and(|w|
+            w.foreground() && unsafe { GetFocus() == w.editor() }
+                && w.raw_question().as_deref().ok() == Some("")
+                && w.document().is_some_and(|doc| doc.stamp().document_id() == id));
+        if !exact || !self.home_pasted_compose_current(&claim, true)
+            || self.checked_vision_configuration(preset, target, VisionSource::Home).is_err()
+        {
+            // Never retire another draft if this owned publication did not stick.
+            if self.anywhere_question.as_ref().is_some_and(|w|
+                w.document().is_some_and(|doc| doc.stamp().document_id() == id))
+            {
+                self.retire_detached_question();
+            }
+            return Err(changed());
+        }
+        // This is only a Compose handoff. No Send, history or model invocation;
+        // later explicit Send checks the editor's own text and all saved grants.
+        self.status("已打开图片草稿；未发送。");
+        self.hide_after_open();
+        Ok(())
+    }
+
     pub(super) fn open_detached_anywhere_settings_from_management(&mut self) -> Res<()> {
         // The Host command must be a currently visible control in the Plugin
         // catalog. Opening settings does not execute or enable the plugin.
@@ -2023,6 +2085,7 @@ impl App {
                 self.reveal();
                 self.dispatch_native_message(&wake);
                 self.exercise_pasted_home_image() && self.exercise_home_offline_image()
+                    && self.exercise_owned_home_pasted_compose(&profile.0)
             };
             let file_confirm = if hosted { self.exercise_owned_direct_file_confirmation(&profile.0, None) } else { None };
             let png_confirm = if hosted && core::EXPLORER_DIRECT_PNG_PREVIEW_READY && file_confirm == Some(true) {

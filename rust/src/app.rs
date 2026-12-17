@@ -86,7 +86,7 @@ use windows_sys::Win32::{
             TTTOOLINFOW, TTF_IDISHWND, TTF_SUBCLASS, TTF_TRACK, TTF_TRANSPARENT, TTM_ACTIVATE,
             TTM_ADDTOOLW, TTM_GETTEXTW, TTM_POP, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE,
             TTM_TRACKPOSITION, TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP,
-            NMHDR, NMITEMACTIVATE, NM_CUSTOMDRAW, NM_DBLCLK, NM_RCLICK, LVN_ENDSCROLL,
+            NMHDR, NMITEMACTIVATE, NM_CUSTOMDRAW, NM_DBLCLK, NM_KILLFOCUS, NM_RCLICK, LVN_ENDSCROLL,
             LVN_GETINFOTIPW, LVN_ITEMCHANGED, NMLISTVIEW, NMLVCUSTOMDRAW, NMLVGETINFOTIPW,
             LVIF_STATE, LVIS_SELECTED, LVM_GETNEXTITEM, LVNI_SELECTED,
         },
@@ -792,6 +792,12 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
                 {
                     home_result_invoke((*(l as *const NMITEMACTIVATE)).iItem as usize)
                 }
+                NM_KILLFOCUS if notice.idFrom == RESULTS as usize && !notice.hwndFrom.is_null()
+                    && notice.hwndFrom == GetDlgItem(hwnd, RESULTS as i32) =>
+                {
+                    home_vision_acquire::note_pasted_compose_results_focus_lost();
+                    return 0;
+                }
                 LVN_ENDSCROLL => Event::ResultsScrolled,
                 LVN_ITEMCHANGED => {
                     let change = &*(l as *const NMLISTVIEW);
@@ -995,6 +1001,7 @@ enum Action {
     App(PathBuf),
     Registered(Box<plugins::Match>),
     Vision(Box<home_vision_acquire::VisionCandidate>),
+    PastedCompose(Box<home_vision_acquire::VisionCandidate>),
     FileBody(Box<pick_file_question::Candidate>),
     // This Home gesture carries the same private offline-image action as Pick.
     OfflineHomeImage,
@@ -1006,7 +1013,7 @@ impl Action {
     fn same_target(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::App(a), Self::App(b)) => a == b,
-            (Self::Vision(a), Self::Vision(b)) => a == b,
+            (Self::Vision(a), Self::Vision(b)) | (Self::PastedCompose(a), Self::PastedCompose(b)) => a == b,
             (Self::FileBody(a), Self::FileBody(b)) => a == b,
             (Self::OfflineHomeImage, Self::OfflineHomeImage) => true,
             (Self::RecoverClipboardQuestion, Self::RecoverClipboardQuestion) => true,
@@ -1022,7 +1029,7 @@ impl Action {
     fn same_launcher_bookmark(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::App(a), Self::App(b)) => a == b,
-            (Self::Vision(a), Self::Vision(b)) => a == b,
+            (Self::Vision(a), Self::Vision(b)) | (Self::PastedCompose(a), Self::PastedCompose(b)) => a == b,
             (Self::OfflineHomeImage, Self::OfflineHomeImage) => true,
             (Self::Registered(a), Self::Registered(b)) => a == b,
             _ => false,
@@ -4508,6 +4515,7 @@ impl App {
             let mut extras = Vec::new();
             if self.view == View::Home {
                 extras.extend(self.home_offline_image_row(query.home_highlight_query()));
+                extras.extend(self.home_pasted_compose_rows(query.home_highlight_query()));
             }
             if let Some(input) = query.pick_files() {
                 extras.extend(self.pick_offline_image_row(input));
@@ -8897,7 +8905,7 @@ impl App {
                 return self.open_app(p, false);
             }
             Action::PluginToggle(id) => return self.toggle_plugin(&id),
-            Action::PluginIssues | Action::Vision(_) | Action::FileBody(_) | Action::OfflineHomeImage
+            Action::PluginIssues | Action::Vision(_) | Action::PastedCompose(_) | Action::FileBody(_) | Action::OfflineHomeImage
             | Action::RecoverClipboardQuestion => return Ok(()),
             Action::Registered(m) => m,
         };
@@ -10176,7 +10184,7 @@ impl App {
 
     fn shortcut_after_ime(&mut self, m: &MSG, check_ime: bool) -> bool {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
-        if self.home_offline_image_enter_message(m) || self.home_vision_enter_message(m)
+        if self.home_pasted_compose_enter_message(m) || self.home_offline_image_enter_message(m) || self.home_vision_enter_message(m)
             || self.keyboard_file_enter(m) { return true; }
         if matches!(m.message, WM_KEYUP | WM_SYSKEYUP) {
             if m.wParam == usize::from(VK_RETURN) {
@@ -10822,6 +10830,7 @@ impl App {
         let typed_home_click = self.home_text_preset_release(message);
         let vision_home_click = self.home_vision_pointer_release(message);
         let offline_home_click = self.home_offline_image_pointer_release(message);
+        let pasted_compose_click = self.home_pasted_compose_pointer_release(message);
         let in_quick_settings = self.quick_settings.as_ref().is_some_and(|window| window.frame.owns(message.hwnd));
         let in_anywhere = self.anywhere_question.as_ref().is_some_and(|window| window.owns(message.hwnd));
         if !in_quick_settings && !in_anywhere && message.hwnd == self.search && matches!(message.message, WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION) {
@@ -10923,6 +10932,9 @@ impl App {
         }
         if let Some(activation) = offline_home_click {
             if let Err(error) = self.start_home_offline_image(activation) { self.status(&error); }
+        }
+        if let Some(activation) = pasted_compose_click {
+            if let Err(error) = self.start_home_pasted_compose(activation) { self.status(&error); }
         }
         if let Some((stamp, rows, row, hit)) = typed_home_click {
             if self.view == View::Home && self.action_stamp() == stamp && self.selected_row() == row as isize
