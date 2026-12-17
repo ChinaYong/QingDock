@@ -1,3 +1,6 @@
+#[path = "shortcut_transfer.rs"]
+mod shortcut_transfer;
+
 use crate::{
     core::{self, AppearanceChange, Preset, Provider, Res, Settings, SettingsArea, Shortcut,
         TextDispatch, TextDispatchMode, VisionConnection},
@@ -41,7 +44,7 @@ use windows_sys::Win32::{
         },
         HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::{
-            EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, SetFocus, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_RETURN,
+            EnableWindow, GetAsyncKeyState, GetFocus, GetKeyState, IsWindowEnabled, SetFocus, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_RETURN,
             VK_MENU, VK_RWIN, VK_SHIFT, VK_SPACE,
         },
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
@@ -70,6 +73,7 @@ const TEMPLATE_SHORTCUT: u16 = 117;
 const FIND_SHORTCUT: u16 = 118;
 const PRESET_TEXT_DISPATCH: u16 = 119;
 const RESTORE_SHORTCUT: u16 = 120;
+const IMPORT_SHORTCUTS: u16 = 121;
 const MODEL_FIELD: usize = 2;
 const EDIT_CHANGED: u16 = 0x0300;
 const PRESET_PROVIDER_FIELD: usize = 2;
@@ -302,6 +306,7 @@ fn fields(m: Mode) -> &'static [Field] {
 enum Event {
     Command(u16, u16),
     RestoreShortcut(ShortcutRestoreReceipt),
+    ImportShortcuts(shortcut_transfer::Activation),
     Close,
     Resize,
 }
@@ -326,6 +331,9 @@ struct DetachedEditorFocus {
     parking: bool,
     // Only the detached Quick Commands editor admits Restore requests.
     restore_generation: Option<u64>,
+    import_stop: Option<Arc<AtomicBool>>,
+    import_focus_generation: Option<u64>,
+    import_enter: Option<shortcut_transfer::Activation>,
 }
 
 thread_local! {
@@ -346,6 +354,7 @@ fn invalidate_restore(owner: HWND) {
     DETACHED_EDITOR_FOCUS.with(|states| {
         if let Some(state) = states.borrow_mut().get_mut(&(owner as usize)) {
             state.restore_generation = state.restore_generation.and_then(|value| value.checked_add(1));
+            if let Some(stop) = &state.import_stop { stop.store(true, Ordering::Release); }
         }
     });
 }
@@ -362,7 +371,15 @@ unsafe extern "system" fn shortcut_restore_button_proc(
     if message == WM_NCDESTROY {
         RemoveWindowSubclass(child, Some(shortcut_restore_button_proc), id);
     }
-    if message == WM_KILLFOCUS { invalidate_restore(editor as HWND); }
+    if message == WM_KILLFOCUS {
+        if GetDlgCtrlID(child) == i32::from(IMPORT_SHORTCUTS) {
+            // Picker and review own focus temporarily; no read is armed in
+            // either modal. An in-flight read cannot survive leaving its button.
+            shortcut_transfer::stop_pending(editor as HWND);
+        } else {
+            invalidate_restore(editor as HWND);
+        }
+    }
     if matches!(message, WM_LBUTTONUP | BM_CLICK)
         || (message == WM_KEYUP && w == VK_SPACE as usize)
     {
@@ -633,7 +650,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
             );
             return 1;
         }
-        WM_DRAWITEM if l != 0 && matches!(w as u16, ADD | REMOVE | TEMPLATE_SHORTCUT | RESTORE_SHORTCUT | FIND_SHORTCUT | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK | OPEN_PLUGINS | FETCH_MODELS) => {
+        WM_DRAWITEM if l != 0 && matches!(w as u16, ADD | REMOVE | TEMPLATE_SHORTCUT | RESTORE_SHORTCUT | IMPORT_SHORTCUTS | FIND_SHORTCUT | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK | OPEN_PLUGINS | FETCH_MODELS) => {
             launcher_theme::draw_settings_button(
                 h, &*(l as *const DRAWITEMSTRUCT), chrome_palette(h), w == SAVE as usize,
             );
@@ -648,14 +665,18 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
     if m == WM_COMMAND {
         let command = w as u16;
         let notice = (w >> 16) as u16;
-        if command == RESTORE_SHORTCUT {
-            let child = GetDlgItem(h, i32::from(RESTORE_SHORTCUT));
+        if matches!(command, RESTORE_SHORTCUT | IMPORT_SHORTCUTS) {
+            let child = GetDlgItem(h, i32::from(command));
             if !child.is_null() && l as HWND == child && notice == 0
                 && RESTORE_SENDER.with(Cell::get) == child as usize
             {
-                if let Some(receipt) = shortcut_restore_receipt(h, child) {
-                    EVENTS.with(|events| events.borrow_mut().entry(h as usize).or_default()
-                        .push_back(Event::RestoreShortcut(receipt)));
+                let event = if command == RESTORE_SHORTCUT {
+                    shortcut_restore_receipt(h, child).map(Event::RestoreShortcut)
+                } else {
+                    shortcut_transfer::activation(h, child).map(Event::ImportShortcuts)
+                };
+                if let Some(event) = event {
+                    EVENTS.with(|events| events.borrow_mut().entry(h as usize).or_default().push_back(event));
                 }
             }
             return 0;
@@ -863,6 +884,8 @@ struct Editor {
     template_shortcut: HWND,
     restore_shortcut: HWND,
     restore_shortcut_hint: HWND,
+    import_shortcut: HWND,
+    shortcut_import: Option<shortcut_transfer::Read>,
     save: HWND,
     cancel: HWND,
     browse: HWND,
@@ -979,7 +1002,9 @@ impl Editor {
         if detached.is_some() {
             DETACHED_EDITOR_FOCUS.with(|states| states.borrow_mut().insert(h as usize,
                 DetachedEditorFocus { child: null_mut(), parking: true,
-                    restore_generation: (area == SettingsArea::Shortcuts).then_some(0) }));
+                    restore_generation: (area == SettingsArea::Shortcuts).then_some(0),
+                    import_stop: None, import_focus_generation: (area == SettingsArea::Shortcuts).then_some(0),
+                    import_enter: None }));
         }
         let cat = win(
             h,
@@ -1029,6 +1054,11 @@ impl Editor {
             (button, hint)
         } else {
             (null_mut(), null_mut())
+        };
+        let import_shortcut = if has_restore {
+            win(h, "Button", "从另一份轻坞配置导入指令…", WS_TABSTOP | BS_OWNERDRAW as u32, 0, IMPORT_SHORTCUTS)
+        } else {
+            null_mut()
         };
         let template_shortcut = if area == SettingsArea::Shortcuts {
             win(h, "Button", "用此指令新建", WS_TABSTOP | BS_OWNERDRAW as u32, 0, TEMPLATE_SHORTCUT)
@@ -1145,9 +1175,10 @@ impl Editor {
             || (area == SettingsArea::Shortcuts
                 && [template_shortcut, shortcut_find_label, shortcut_find_edit, shortcut_find_next]
                     .iter().any(|field| field.is_null()))
-            || (has_restore && (restore_shortcut.is_null() || restore_shortcut_hint.is_null() || SetWindowSubclass(
-                restore_shortcut, Some(shortcut_restore_button_proc), SHORTCUT_RESTORE_SUBCLASS, h as usize,
-            ) == 0))
+            || (has_restore && (restore_shortcut_hint.is_null() || [restore_shortcut, import_shortcut].into_iter()
+                .any(|button| button.is_null() || SetWindowSubclass(
+                    button, Some(shortcut_restore_button_proc), SHORTCUT_RESTORE_SUBCLASS, h as usize,
+                ) == 0)))
             || (area == SettingsArea::Anywhere
                 && [dispatch_picker, dispatch_label, dispatch_help].iter().any(|field| field.is_null()))
         {
@@ -1186,6 +1217,8 @@ impl Editor {
             template_shortcut,
             restore_shortcut,
             restore_shortcut_hint,
+            import_shortcut,
+            shortcut_import: None,
             save,
             cancel,
             browse,
@@ -1447,7 +1480,7 @@ impl Editor {
                 {
                     msg(h, WM_SETFONT, self.font as usize, 1);
                 }
-                for field in [self.template_shortcut, self.restore_shortcut, self.restore_shortcut_hint,
+                for field in [self.template_shortcut, self.restore_shortcut, self.restore_shortcut_hint, self.import_shortcut,
                     self.shortcut_find_label, self.shortcut_find_edit, self.shortcut_find_next,
                     self.dispatch_picker, self.dispatch_label, self.dispatch_help]
                     .into_iter().filter(|field| !field.is_null())
@@ -1483,7 +1516,17 @@ impl Editor {
             rect(self.cat, EDGE, 12, plugins_x - EDGE - 8, 200);
             rect(self.rail, EDGE, 12, RAIL_WIDTH, NAV_ROW_HEIGHT * Mode::for_area(self.area).len() as i32 + 2);
             msg(self.rail, LB_SETITEMHEIGHT, 0, px(NAV_ROW_HEIGHT) as isize);
-            rect(self.heading, content, 12, plugins_x - content - 8, 26);
+            let heading_end = if !self.import_shortcut.is_null() {
+                let full = w - content >= 360;
+                let button_width = if full { 204 } else { 104 };
+                let button_x = w - EDGE - button_width;
+                let caption = if full { "从另一份轻坞配置导入指令…" } else { "导入指令…" };
+                if get(self.import_shortcut) != caption { put(self.import_shortcut, caption); }
+                rect(self.import_shortcut, button_x, 12, button_width, 26);
+                show(self.import_shortcut, true);
+                button_x
+            } else { plugins_x };
+            rect(self.heading, content, 12, heading_end - content - 8, 26);
             rect(self.plugins, plugins_x, 12, 96, 26);
             if m == Mode::Commands {
                 let edit_width = (w - content - 182).clamp(64, 160);
@@ -1702,6 +1745,8 @@ impl Editor {
         }
     }
     fn fill(&mut self) {
+        self.cancel_shortcut_import();
+        shortcut_transfer::record_enter(self.h, None);
         if !self.restore_shortcut.is_null() { invalidate_restore(self.h); }
         self.clear_match_preview();
         self.clear_catalog();
@@ -3270,6 +3315,7 @@ impl Editor {
             Event::Command(ADD, 0) => self.add_item()?,
             Event::Command(TEMPLATE_SHORTCUT, 0) => self.add_shortcut_from_template()?,
             Event::RestoreShortcut(receipt) => self.restore_shortcut_fields(receipt)?,
+            Event::ImportShortcuts(seed) => self.start_shortcut_import(seed)?,
             Event::Command(FIND_SHORTCUT, 0) => self.find_next_shortcut()?,
             Event::Command(REMOVE, 0) => self.remove_item()?,
             Event::Command(BROWSE, 0) => self.browse(),
@@ -3771,6 +3817,7 @@ impl Panel {
     }
 
     pub(crate) fn discard_detached_events(&self) {
+        shortcut_transfer::stop_pending(self.hwnd());
         EVENTS.with(|events| events.borrow_mut().remove(&(self.hwnd() as usize)));
         let row = self.editor.index.map_or(usize::MAX, |row| row);
         let current = msg(self.editor.list, LB_GETCURSEL, 0, 0);
@@ -3838,6 +3885,8 @@ impl Panel {
             msg(editor.dispatch_picker, CB_SETCURSEL, editor.dispatch_index, 0);
         }
         self.pristine_when_parked = self.editor.pristine_plugin(current);
+        shortcut_transfer::record_enter(self.hwnd(), None);
+        self.editor.cancel_shortcut_import();
         self.abandon_catalog();
         show(self.hwnd(), false);
         EVENTS.with(|events| events.borrow_mut().remove(&(self.hwnd() as usize)));
@@ -3895,6 +3944,27 @@ impl Panel {
             return false;
         }
         let e = &self.editor;
+        if !e.import_shortcut.is_null() && message.hwnd == e.import_shortcut && focus == message.hwnd
+            && matches!(message.message, WM_KEYDOWN | WM_KEYUP) && message.wParam == VK_RETURN as usize
+        {
+            let plain = unsafe { [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN].into_iter()
+                .all(|key| GetKeyState(key as i32) >= 0) };
+            if message.message == WM_KEYDOWN {
+                if message.lParam & (1 << 30) == 0 {
+                    shortcut_transfer::record_enter(e.h, if plain {
+                        shortcut_transfer::activation(e.h, e.import_shortcut)
+                    } else { None });
+                }
+            } else if let Some(pressed) = shortcut_transfer::take_enter(e.h) {
+                if plain && message.lParam & (3 << 30) == 3 << 30
+                    && unsafe { GetKeyState(VK_RETURN as i32) >= 0 }
+                    && shortcut_transfer::activation(e.h, e.import_shortcut) == Some(pressed)
+                {
+                    msg(focus, BM_CLICK, 0, 0);
+                }
+            }
+            return true;
+        }
         if e.mode == Mode::Commands && focus == message.hwnd
             && [e.shortcut_find_edit, e.shortcut_find_next].contains(&focus)
             && message.message == WM_KEYDOWN && message.wParam == VK_RETURN as usize
@@ -4625,7 +4695,10 @@ impl Panel {
             }
         }
         let editor = &mut self.editor;
-        if !editor.done { editor.poll_catalog(); }
+        if !editor.done {
+            editor.poll_catalog();
+            if let Err(error) = editor.poll_shortcut_import() { put(editor.err, &error); }
+        }
         let focus = unsafe { GetFocus() };
         if focus != self.revealed_focus {
             self.revealed_focus = focus;

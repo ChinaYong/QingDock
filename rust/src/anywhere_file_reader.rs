@@ -123,6 +123,10 @@ pub(super) fn drive_mapping(drive: [u16; 3]) -> Option<String> {
 }
 
 pub(super) fn literal_path(path: &Path, kind: FileReadKind) -> Option<([u16; 3], &str)> {
+    literal_path_matching(path, |extension| kind.matches_extension(extension))
+}
+
+fn literal_path_matching(path: &Path, matches_extension: impl FnOnce(&str) -> bool) -> Option<([u16; 3], &str)> {
     let raw = path.to_str()?;
     let normalized = LocalLaunchEntry::new("文件正文", path).ok()?;
     let expected = normalized.path().to_str()?;
@@ -131,7 +135,7 @@ pub(super) fn literal_path(path: &Path, kind: FileReadKind) -> Option<([u16; 3],
     if raw.get(1..)? != expected.get(1..)? || expected.len() <= 3 { return None; }
     let tail = raw.get(2..)?;
     let (stem, extension) = tail.rsplit('\\').next()?.rsplit_once('.')?;
-    if stem.is_empty() || !kind.matches_extension(extension) {
+    if stem.is_empty() || !matches_extension(extension) {
         return None;
     }
     Some(([u16::from(expected.as_bytes()[0]), u16::from(b':'), 0], tail))
@@ -239,6 +243,25 @@ pub(crate) fn read_local_text_preview(
     Ok(preview)
 }
 
+pub(crate) const SHORTCUT_CONFIG_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// The independent Quick Commands settings picker returned this exact JSON
+/// path. Retain the same held-file checks; do not manufacture Explorer capture.
+pub(crate) fn read_shortcut_import_config(path: &Path, current: impl Fn() -> bool) -> Res<Vec<u8>> {
+    let name = literal_path_matching(path, |extension| extension.eq_ignore_ascii_case("json"))
+        .ok_or(UNAVAILABLE)?;
+    read_held(name, SHORTCUT_CONFIG_MAX_BYTES, "配置文件超过 2 MiB，未导入。", || {
+        if current() { Ok(()) } else { Err(EXPIRED.into()) }
+    }, || Ok(()))
+}
+
+/// Verify only the current drive mapping, not the program or its contents.
+pub(crate) fn shortcut_import_program_drive_is_local(path: &Path) -> bool {
+    literal_path_matching(path, |extension| extension.eq_ignore_ascii_case("ps1")
+        || extension.eq_ignore_ascii_case("exe"))
+        .is_some_and(|(drive, _)| drive_mapping(drive).is_some())
+}
+
 fn read_attested(
     path: &Path, window: &ReadWindow<'_>, same_focus: impl Fn() -> bool,
     exact_selection: impl Fn() -> Res<()>,
@@ -248,7 +271,19 @@ fn read_attested(
         if !same_focus() { return Err(SOURCE_CHANGED.into()); }
         Ok(())
     };
-    let (drive, tail) = literal_path(path, window.kind).ok_or(UNAVAILABLE)?;
+    let name = literal_path(path, window.kind).ok_or(UNAVAILABLE)?;
+    let too_large = match window.kind {
+        FileReadKind::Utf8Text | FileReadKind::OfflineUtf8Text => "选中文件超过 48 KiB，未使用其正文。",
+        FileReadKind::Png | FileReadKind::LocalPngCopy => "所选 PNG 超过 8 MiB，未使用图片。",
+        FileReadKind::LocalJpegCopy | FileReadKind::Jpeg { .. } => "所选 JPEG 超过 8 MiB，未使用图片。",
+    };
+    read_held(name, window.kind.max_bytes(), too_large, check, exact_selection)
+}
+
+fn read_held(
+    (drive, tail): ([u16; 3], &str), max_bytes: usize, too_large: &'static str,
+    check: impl Fn() -> Res<()>, exact_selection: impl Fn() -> Res<()>,
+) -> Res<Vec<u8>> {
     check()?;
     exact_selection()?;
     check()?;
@@ -262,13 +297,7 @@ fn read_attested(
     if drive_mapping(drive).as_deref() != Some(device.as_str()) || !opened_exact_name(handle, &nt_path) {
         return Err(UNAVAILABLE.into());
     }
-    if before.length > window.kind.max_bytes() {
-        return Err(match window.kind {
-            FileReadKind::Utf8Text | FileReadKind::OfflineUtf8Text => "选中文件超过 48 KiB，未使用其正文。",
-            FileReadKind::Png | FileReadKind::LocalPngCopy => "所选 PNG 超过 8 MiB，未使用图片。",
-            FileReadKind::LocalJpegCopy | FileReadKind::Jpeg { .. } => "所选 JPEG 超过 8 MiB，未使用图片。",
-        }.into());
-    }
+    if before.length > max_bytes { return Err(too_large.into()); }
     check()?;
     // Recheck the original source while this exact handle is held without
     // write/delete sharing, before reading any of its bytes.

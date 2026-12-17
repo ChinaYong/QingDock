@@ -13428,6 +13428,145 @@ impl App {
         observed == Some(true)
     }
 
+    fn exercise_quick_import_draft(&mut self) -> bool {
+        if !self.test || std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+            || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        { return true; }
+        const KEY: &str = "ciq-import-draft";
+        const ARG: &str = "合成私有参数🦊";
+        const TIMER: usize = 938;
+        struct Review {
+            exact: String,
+            until: std::time::Instant,
+            accepted: bool,
+            canceled: bool,
+        }
+        thread_local! { static REVIEW: RefCell<Option<Review>> = const { RefCell::new(None) }; }
+        unsafe extern "system" fn answer_review(owner: HWND, _: u32, _: usize, _: u32) {
+            let Some(dialog) = external_home::unique_owned_fixture_dialog(owner, "轻坞设置") else { return; };
+            REVIEW.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                let Some(state) = slot.as_mut() else { return; };
+                if std::time::Instant::now() >= state.until {
+                    state.canceled = true;
+                    external_home::post_owned_fixture_cancel(dialog);
+                    return;
+                }
+                if state.accepted || GetForegroundWindow() != dialog { return; }
+                let default = send(dialog, DM_GETDEFID, 0, 0) as u32;
+                if default >> 16 != DC_HASDEFID || default & 0xffff != IDCANCEL as u32 { return; }
+                let mut child = GetWindow(dialog, GW_CHILD);
+                for _ in 0..16 {
+                    if child.is_null() || GetParent(child) != dialog { break; }
+                    let mut class = [0u16; 16];
+                    if GetClassNameW(child, class.as_mut_ptr(), class.len() as i32) == 6
+                        && class[..6].iter().copied().eq("Static".encode_utf16()) && IsWindowVisible(child) != 0
+                        && get(child).replace("\r\n", "\n") == state.exact
+                    {
+                        let ok = GetDlgItem(dialog, IDOK);
+                        state.accepted = !ok.is_null() && GetParent(ok) == dialog
+                            && PostMessageW(dialog, WM_COMMAND, IDOK as usize, ok as isize) != 0;
+                        break;
+                    }
+                    child = GetWindow(child, GW_HWNDNEXT);
+                }
+            });
+        }
+        let tested = (|| -> Option<bool> {
+            let window = self.quick_settings.as_ref().filter(|w| w.page == QuickPage::Settings && w.frame.is_foreground())?;
+            let frame = window.frame.hwnd();
+            let editor = window.editor.as_ref()?.hwnd();
+            let (import, name, save) = unsafe {
+                (GetDlgItem(editor, 121), GetDlgItem(editor, 200), GetDlgItem(editor, 104))
+            };
+            if [import, name, save].iter().any(|w| w.is_null()) { return None; }
+            let root = self.config.parent()?;
+            if !root.file_name()?.to_str()?.starts_with("QingDock-CommandSmoke-") { return None; }
+            let canonical = std::fs::canonicalize(root).ok()?;
+            if !matches!(canonical.components().next(), Some(std::path::Component::Prefix(prefix))
+                if matches!(prefix.kind(), std::path::Prefix::VerbatimDisk(_)))
+            { return None; }
+            let dos = Path::new(canonical.to_str()?.strip_prefix(r"\\?\")?);
+            let input = dos.join("owned-import.json");
+            let program = dos.join("owned-target.exe"); // Intentionally absent: it must not be opened.
+            let original_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            let source = serde_json::to_vec(&serde_json::json!({
+                "Providers": [{"Id":"not-imported", "Key":"unused-synthetic-field"}],
+                "Shortcuts":[{"Name":"合成导入指令","Keyword":KEY,"Path":program.to_str()?,
+                    "Args":[ARG,"","尾部参数  "],"UseInput":true,"Confirm":false,
+                    "FileExtensions":["png"],"HistoryId":original_id}]
+            })).ok()?;
+            std::fs::write(&input, &source).ok()?;
+            let disk = ConfigRevision::read(&self.config).ok()?;
+            let old = self.settings.shortcuts.clone();
+            let old_providers = self.settings.providers.clone();
+            let old_presets = self.settings.presets.clone();
+            let jobs = self.next;
+            let history = self.app_history.json().ok()?;
+            let snapshot = |app: &Self| app.quick_settings.as_ref()?.editor.as_ref()?.fixture_shortcut_import_snapshot();
+            let before = snapshot(self)?;
+            let focus = |field| unsafe { SetFocus(field); GetFocus() == field && GetForegroundWindow() == frame };
+            if !focus(import) { return None; }
+            send(import, BM_CLICK, 0, 0);
+            let stale_focus = focus(name) && focus(import);
+            let stale = self.quick_settings.as_mut()?.editor.as_mut()?.fixture_shortcut_import_pick(None);
+            let old_press_refused = stale_focus && stale == Some((false, false));
+            if !focus(import) { return None; }
+            let exact = format!(concat!(
+                "将以下 1 条指令加入当前草稿？\n\n1. {}\n\n静态参数会原样带入，可能含私人数据；此处不显示参数。\n",
+                "每次运行仍需确认；不传入选区内容，不复制文件权限或历史标识。\n",
+                "不会检查、复制或运行上述程序。只在你点「保存」后写入当前配置。"
+            ), program.display());
+            REVIEW.with(|slot| *slot.borrow_mut() = Some(Review { exact,
+                until: std::time::Instant::now() + std::time::Duration::from_millis(2600),
+                accepted: false, canceled: false }));
+            let armed = unsafe { SetTimer(frame, TIMER, 20, Some(answer_review)) } != 0;
+            let started = if armed {
+                send(import, BM_CLICK, 0, 0);
+                self.quick_settings.as_mut().and_then(|w| w.editor.as_mut())
+                    .and_then(|e| e.fixture_shortcut_import_pick(Some(&input))) == Some((true, true))
+            } else { false };
+            let ended = started && self.pump_paste_test(2600, |app| app.quick_settings.as_ref()
+                .and_then(|w| w.editor.as_ref()).is_some_and(|e| !e.fixture_shortcut_import_pending()));
+            if armed { unsafe { KillTimer(frame, TIMER); } }
+            let approved = REVIEW.with(|slot| slot.borrow_mut().take().is_some_and(|r| r.accepted && !r.canceled));
+            if let Some(e) = self.quick_settings.as_mut().and_then(|w| w.editor.as_mut()) {
+                e.fixture_shortcut_import_stop();
+            }
+            let expected = |item: &core::Shortcut| item.keyword == KEY && Path::new(&item.path).as_os_str() == program.as_os_str()
+                && item.args.iter().map(String::as_str).eq([ARG, "", "尾部参数  "])
+                && item.confirm && !item.use_input && item.matchers.is_empty() && item.file_extensions.is_empty();
+            let staged = snapshot(self)?;
+            let only_draft = ended && approved && staged.0.len() == before.0.len() + 1
+                && staged.0.starts_with(&before.0)
+                && staged.0.last().is_some_and(|row| expected(row) && row.history_id.is_none())
+                && (&staged.1, &staged.2, &staged.3, &staged.4) == (&before.1, &before.2, &before.3, &before.4)
+                && self.settings.shortcuts == old && ConfigRevision::read(&self.config).ok().as_ref() == Some(&disk)
+                && self.next == jobs && self.busy.is_none();
+            if only_draft && focus(save) {
+                send(save, BM_CLICK, 0, 0);
+                self.dispatch_native_message(&MSG { hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } });
+            }
+            let after = ConfigRevision::read(&self.config).and_then(|revision| revision.settings()).ok()?;
+            let saved = after.shortcuts == self.settings.shortcuts && after.shortcuts.len() == old.len() + 1
+                && old.iter().zip(&after.shortcuts).all(|(a, b)| a.history_id == b.history_id)
+                && after.shortcuts.last().is_some_and(|row| expected(row) && row.history_id.as_ref()
+                    .is_some_and(|id| id.as_str() != original_id && core::valid_shortcut_history_id(id)
+                        && old.iter().all(|existing| existing.history_id.as_ref() != Some(id))));
+            let clean = self.next == jobs && self.busy.is_none() && !program.exists()
+                && self.app_history.json().ok().as_deref() == Some(history.as_str())
+                && std::fs::read(&input).is_ok_and(|raw| raw == source)
+                && after.providers == old_providers && after.presets == old_presets;
+            Self::record_smoke(format_args!(
+                "quick import: stale_focus_refused={old_press_refused} held_read={started} default_cancel_exact_review={approved} draft_only={only_draft} explicit_save={saved} no_execution_or_source_changes={clean}"
+            ));
+            Some(old_press_refused && only_draft && saved && clean)
+        })();
+        if tested.is_none() { Self::record_smoke(format_args!("quick import: fixture setup failed")); }
+        tested == Some(true)
+    }
+
     fn exercise_quick_workbench(&mut self, command: &core::Shortcut) -> bool {
         const PAYLOAD: &str = "作业🦊  正文";
         const RECEIPT: &str = "合成运行页输出🦊";
@@ -13568,17 +13707,18 @@ impl App {
                 && self.next == before + 1 && self.busy.is_none() && self.config_revision.as_ref() == config.as_ref()
                 && ConfigRevision::read(&self.config).ok() == config;
             let restore_edits = self.exercise_quick_restore(command);
+            let import_draft = restore_edits && self.exercise_quick_import_draft();
             let run_draft_kept = self.fixture_quick_button(QuickOutputAction::RunPage) && get(query) == raw
                 && edit_selection(query) == (0, 3) && unsafe { GetFocus() == query && GetForegroundWindow() == frame }
                 && get_units(self.search) == home_draft && self.next == before + 1;
             let home = self.fixture_quick_button(QuickOutputAction::Home);
             Self::record_smoke(format_args!(
-                "quick workbench (synthetic IME state): empty_safe={empty_safe} composition_left_alone={composition_left_alone} query_enter_only_moves_focus={query_enter_only_moves_focus} repeat_ignored={repeat_ignored} moved_focus_denied={moved_focus_denied} forged_ignored={forged_ignored} native_button={native_button} down_and_repeat_quiet={quiet_before_release} default_cancel={} cancel_restored={cancel_restored} stale_denied={stale_denied} exactly_one={exactly_one} output={same_output} editing_only={editing_only} restore_edits={restore_edits} run_draft_kept={run_draft_kept} home={home}",
+                "quick workbench (synthetic IME state): empty_safe={empty_safe} composition_left_alone={composition_left_alone} query_enter_only_moves_focus={query_enter_only_moves_focus} repeat_ignored={repeat_ignored} moved_focus_denied={moved_focus_denied} forged_ignored={forged_ignored} native_button={native_button} down_and_repeat_quiet={quiet_before_release} default_cancel={} cancel_restored={cancel_restored} stale_denied={stale_denied} exactly_one={exactly_one} output={same_output} editing_only={editing_only} restore_edits={restore_edits} import_draft={import_draft} run_draft_kept={run_draft_kept} home={home}",
                 cancel_receipt.default_cancel
             ));
             Some(empty_safe && composition_left_alone && query_enter_only_moves_focus && repeat_ignored
                 && moved_focus_denied && forged_ignored && native_button && cancel_restored
-                && stale_denied && exactly_one && same_output && editing_only && restore_edits && run_draft_kept && home)
+                && stale_denied && exactly_one && same_output && editing_only && restore_edits && import_draft && run_draft_kept && home)
         })();
         SHORTCUT_HISTORY_SMOKE.set(false);
         if self.busy.as_ref().is_some_and(|job|
