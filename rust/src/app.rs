@@ -19080,6 +19080,7 @@ exit $Code
     }
 
     fn exercise_home_translation(&mut self) -> bool {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
         use windows_sys::Win32::UI::WindowsAndMessaging::{CB_GETCOUNT, CB_GETCURSEL, CBS_DROPDOWNLIST};
         let root = std::env::temp_dir().join(format!("QingDock-HomeTranslationSmoke-{}", std::process::id()));
         if std::fs::create_dir(&root).is_err() { return false; }
