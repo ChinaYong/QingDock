@@ -588,6 +588,10 @@ impl App {
 const FIXTURE: &str = "fixture.host-contract";
 const SMOKE_TIMER: usize = 934;
 const PICK_FILE_SMOKE_WATCHDOG: usize = 935;
+const ENABLED_CONFLICT_SMOKE_TIMER: usize = 936;
+const ENABLED_CONFLICT_TITLE: &str = "启用外部插件";
+const ENABLED_CONFLICT_SCOPE: &str = concat!("启用「网址拆解（示例）」？\n\n",
+    "启用后会显示它的动作；只有你执行并确认时才会启动程序。外部插件没有系统沙箱，只启用信任的来源。");
 const HOME_FIXTURE_PATHS: [&str; 2] = [r"C:\QingDock-H2-fixture\第二个🦊.txt", r"C:\QingDock-H2-fixture\第一&个.txt"];
 enum FixtureChange {
     None,
@@ -610,9 +614,10 @@ struct FixtureDialog {
 thread_local! {
     static FIXTURE_DIALOG: RefCell<Option<FixtureDialog>> = const { RefCell::new(None) };
     static PICK_FILE_SMOKE_WATCHDOG_FIRED: Cell<bool> = const { Cell::new(false) };
+    static ENABLED_CONFLICT_WATCHDOG_FIRED: Cell<bool> = const { Cell::new(false) };
 }
 
-unsafe extern "system" fn observe_fixture_dialog(owner: HWND, _: u32, _: usize, _: u32) {
+unsafe extern "system" fn observe_fixture_dialog(owner: HWND, _: u32, timer: usize, _: u32) {
     FIXTURE_DIALOG.with(|slot| {
         let mut slot = slot.borrow_mut();
         let Some(state) = slot.as_mut().filter(|state| !state.observed) else { return; };
@@ -657,10 +662,10 @@ unsafe extern "system" fn observe_fixture_dialog(owner: HWND, _: u32, _: usize, 
         let button = GetDlgItem(child, choice);
         if !button.is_null() && PostMessageW(child, WM_COMMAND, choice as usize, button as isize) != 0 {
             state.observed = observed;
-            KillTimer(owner, SMOKE_TIMER);
+            if timer != ENABLED_CONFLICT_SMOKE_TIMER { KillTimer(owner, timer); }
         } else if expired {
             PostMessageW(child, WM_CLOSE, 0, 0);
-            KillTimer(owner, SMOKE_TIMER);
+            if timer != ENABLED_CONFLICT_SMOKE_TIMER { KillTimer(owner, timer); }
         }
     });
 }
@@ -674,36 +679,11 @@ unsafe extern "system" fn cancel_overdue_pick_file_dialog(owner: HWND, _: u32, _
     {
         return;
     }
-    // Do not depend on GW_ENABLEDPOPUP finding this modal. Inspect only this
-    // GUI thread's windows and allow cancellation of one exact owned dialog.
-    struct OwnedDialog { owner: HWND, child: HWND, multiple: bool }
-    unsafe extern "system" fn find(hwnd: HWND, data: LPARAM) -> i32 {
-        let found = &mut *(data as *mut OwnedDialog);
-        if GetWindow(hwnd, GW_OWNER) == found.owner && IsWindowVisible(hwnd) != 0 {
-            let mut class = [0u16; 8];
-            let len = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
-            if len == 6 && class[..6].iter().copied().eq("#32770".encode_utf16())
-                && get(hwnd) == "example.panel-paste"
-            {
-                if !found.child.is_null() { found.multiple = true; return 0; }
-                found.child = hwnd;
-            }
-        }
-        1
-    }
-    let mut found = OwnedDialog { owner, child: null_mut(), multiple: false };
-    if EnumThreadWindows(GetCurrentThreadId(), Some(find), (&mut found as *mut OwnedDialog) as LPARAM) == 0
-        || found.child.is_null() || found.multiple
-    {
-        return;
-    }
+    let Some(child) = unique_owned_fixture_dialog(owner, "example.panel-paste") else { return; };
     FIXTURE_DIALOG.with(|slot| {
         if let Some(state) = slot.borrow_mut().as_mut() { state.observed = false; }
     });
-    let cancel = GetDlgItem(found.child, IDCANCEL);
-    let posted = (!cancel.is_null() && GetParent(cancel) == found.child
-        && PostMessageW(found.child, WM_COMMAND, IDCANCEL as usize, cancel as isize) != 0)
-        || PostMessageW(found.child, WM_CLOSE, 0, 0) != 0;
+    let posted = post_owned_fixture_cancel(child);
     if !PICK_FILE_SMOKE_WATCHDOG_FIRED.with(|fired| fired.replace(true)) {
         App::record_smoke(format_args!("selection file Process native: stage=modal_watchdog_cancel posted={posted}"));
     }
@@ -711,7 +691,141 @@ unsafe extern "system" fn cancel_overdue_pick_file_dialog(owner: HWND, _: u32, _
     // approve, repeat an approval, or let this cleanup count as a receipt.
 }
 
+unsafe fn unique_owned_fixture_dialog(owner: HWND, title: &str) -> Option<HWND> {
+    // Do not depend on GW_ENABLEDPOPUP finding this modal. Inspect only this
+    // GUI thread's windows and allow cancellation of one exact owned dialog.
+    struct OwnedDialog<'a> { owner: HWND, title: &'a str, child: HWND, multiple: bool }
+    unsafe extern "system" fn find(hwnd: HWND, data: LPARAM) -> i32 {
+        let found = &mut *(data as *mut OwnedDialog<'_>);
+        if GetWindow(hwnd, GW_OWNER) == found.owner && IsWindowVisible(hwnd) != 0 {
+            let mut class = [0u16; 8];
+            let len = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
+            if len == 6 && class[..6].iter().copied().eq("#32770".encode_utf16())
+                && get(hwnd) == found.title
+            {
+                if !found.child.is_null() { found.multiple = true; return 0; }
+                found.child = hwnd;
+            }
+        }
+        1
+    }
+    let mut found = OwnedDialog { owner, title, child: null_mut(), multiple: false };
+    if EnumThreadWindows(GetCurrentThreadId(), Some(find), (&mut found as *mut OwnedDialog<'_>) as LPARAM) == 0
+        || found.child.is_null() || found.multiple
+    {
+        return None;
+    }
+    Some(found.child)
+}
+
+unsafe fn post_owned_fixture_cancel(child: HWND) -> bool {
+    let cancel = GetDlgItem(child, IDCANCEL);
+    (!cancel.is_null() && GetParent(cancel) == child
+        && PostMessageW(child, WM_COMMAND, IDCANCEL as usize, cancel as isize) != 0)
+        || PostMessageW(child, WM_CLOSE, 0, 0) != 0
+}
+
+unsafe extern "system" fn observe_enabled_conflict(owner: HWND, msg: u32, timer: usize, now: u32) {
+    if windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(owner) != 0 { return; }
+    let Some(child) = unique_owned_fixture_dialog(owner, ENABLED_CONFLICT_TITLE) else { return; };
+    let expired = FIXTURE_DIALOG.with(|slot| slot.borrow().as_ref()
+        .is_some_and(|state| state.title == ENABLED_CONFLICT_TITLE && Instant::now() >= state.until));
+    if !expired {
+        // Reuse the existing exact body, foreground/default-Cancel and change
+        // receipt. The timer remains armed even after IDOK was queued.
+        observe_fixture_dialog(owner, msg, timer, now);
+        return;
+    }
+    let posted = post_owned_fixture_cancel(child);
+    if !ENABLED_CONFLICT_WATCHDOG_FIRED.with(|fired| fired.replace(true)) {
+        App::record_smoke(format_args!("plugin enabled conflict: stage=modal_watchdog_cancel posted={posted}"));
+    }
+}
+
 impl App {
+    pub(super) fn exercise_enabled_state_conflict(&mut self, root: &Path) -> Option<bool> {
+        if !self.test || std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+            || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        { return Some(true); }
+        const ID: &str = "example.url-inspect";
+        const BASE: &str = r#"{"qingdock.shortcuts":false}"#;
+        const LATE: &str = r#"{"qingdock.shortcuts": true}"#;
+        if self.config.parent() != Some(root) || self.registry.enabled(ID)
+            || !self.registry.packages.iter().any(|package|
+                package.id == ID && package.root.as_ref() == Some(&root.join("plugins/url-inspect")))
+        {
+            return None;
+        }
+        let state = root.join("plugins-enabled.json");
+        std::fs::write(&state, BASE).ok()?;
+        self.refresh_registry();
+        if self.registry.enabled(plugins::SHORTCUTS) || BASE.len() != LATE.len() { return None; }
+        self.switch(View::Home);
+        self.reveal();
+        self.graphical_settings().ok()?;
+        let wake = MSG { hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } };
+        if !self.settings_panel.as_ref()?.select_appearance_category_fixture() { return None; }
+        self.dispatch_native_message(&wake);
+        let saved = self.settings.result_layout;
+        let draft = if saved == ResultLayout::List { ResultLayout::Grouped } else { ResultLayout::List };
+        let panel = self.settings_panel.as_ref()?;
+        let parked = panel.hwnd();
+        panel.stage_plugin_navigation_fixture(draft)?;
+        if !panel.open_plugins_fixture() { return None; }
+        self.dispatch_native_message(&wake);
+        let row = self.items.iter().position(|(_, action)| matches!(action, Action::PluginToggle(id) if id == ID))?;
+        self.select_row(row);
+        self.refresh_plugin_details();
+
+        let click = |app: &mut App, choice, change| -> Option<bool> {
+            let button = app.buttons[0];
+            if app.view != View::Plugins || app.selected_row() != row as isize
+                || unsafe { GetForegroundWindow() } != app.h || unsafe { IsWindowVisible(button) } == 0
+                || FIXTURE_DIALOG.with(|slot| slot.borrow().is_some())
+            { return None; }
+            FIXTURE_DIALOG.with(|slot| *slot.borrow_mut() = Some(FixtureDialog {
+                title: ENABLED_CONFLICT_TITLE, choice, until: Instant::now() + Duration::from_secs(2),
+                scope: Some(ENABLED_CONFLICT_SCOPE), change, observed: false,
+            }));
+            ENABLED_CONFLICT_WATCHDOG_FIRED.with(|fired| fired.set(false));
+            let armed = unsafe { SetTimer(app.h, ENABLED_CONFLICT_SMOKE_TIMER, 20, Some(observe_enabled_conflict)) } != 0;
+            if armed {
+                send(button, BM_CLICK, 0, 0);
+                app.dispatch_native_message(&wake);
+            }
+            unsafe { KillTimer(app.h, ENABLED_CONFLICT_SMOKE_TIMER); }
+            let forced = ENABLED_CONFLICT_WATCHDOG_FIRED.with(|fired| fired.replace(false));
+            let observed = FIXTURE_DIALOG.with(|slot| slot.borrow_mut().take().is_some_and(|state| state.observed));
+            (armed && !forced).then_some(observed)
+        };
+        let jobs = self.next;
+        let untouched = |app: &App| app.view == View::Plugins && app.selected_row() == row as isize
+            && !app.registry.enabled(ID) && !app.registry.enabled(plugins::SHORTCUTS)
+            && app.settings.result_layout == saved && app.next == jobs && app.busy.is_none();
+        let observed = click(self, IDOK, FixtureChange::Manifest(state.clone(), LATE.into()))?;
+        let same_size = observed && get(self.status).contains("插件启停配置已在外部修改")
+            && std::fs::read(&state).is_ok_and(|raw| raw == LATE.as_bytes())
+            && Registry::enabled_on_disk(root, plugins::SHORTCUTS, false).ok() == Some(true)
+            && untouched(self);
+
+        std::fs::write(&state, [0xff]).ok()?;
+        let unexpected_modal = click(self, IDCANCEL, FixtureChange::None)?;
+        let invalid_kept = !unexpected_modal && get(self.status).contains("插件启停配置必须是 UTF-8")
+            && std::fs::read(&state).is_ok_and(|raw| raw == [0xff]) && untouched(self);
+        let no_temp = std::fs::read_dir(root).is_ok_and(|entries| entries.into_iter().all(|entry|
+            entry.is_ok_and(|entry| !entry.file_name().to_string_lossy().starts_with("plugins-enabled.json."))));
+        send(self.nav[0], BM_CLICK, 0, 0);
+        self.dispatch_native_message(&wake);
+        let draft_kept = self.view == View::Settings && self.settings.result_layout == saved
+            && self.settings_panel.as_ref().is_some_and(|panel|
+                panel.hwnd() == parked && panel.plugin_navigation_draft(draft));
+        Self::record_smoke(format_args!(
+            "plugin enabled conflict: exact_modal={observed} same_size_unrelated_edit_kept={same_size} invalid_preflight_kept={invalid_kept} no_stage_left={no_temp} parked_native_draft_kept={draft_kept}"
+        ));
+        Some(same_size && invalid_kept && no_temp && draft_kept)
+    }
+
     pub(super) fn exercise_home_external(&mut self) -> bool {
         if !self.test || std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
             || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")

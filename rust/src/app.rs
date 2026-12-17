@@ -5946,6 +5946,8 @@ impl App {
             .ok_or("未找到插件。")?;
         let desc = old.name.clone();
         let next = !old.enabled;
+        let parent = self.config.parent().ok_or("找不到配置目录。")?;
+        let update = self.registry.prepare_enabled_update(parent, id)?;
         if next
             && old.root.is_some()
             && dialog(
@@ -5962,9 +5964,7 @@ impl App {
         {
             return Ok(());
         }
-        let parent = self.config.parent().ok_or("找不到配置目录。")?;
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        native::save_plugin_state(parent, &self.registry.toggled_json(id)?)?;
+        update.save(parent)?;
         if !next && id == plugins::ANYWHERE {
             self.revoke_detached_question_use();
             if let Some(j) = &self.busy {
@@ -18920,9 +18920,10 @@ exit $Code
             let absent_launcher = !check(self, Surface::Launcher);
             self.capture_done(Ok(URL.into()));
             let absent_panel = !check(self, Surface::Selection);
+            let enabled_conflict = !hosted || self.exercise_enabled_state_conflict(&root).unwrap_or(false);
             Self::record_smoke(format_args!("url candidates: launcher={launcher} panel={panel} malformed={malformed} disabled_launcher={absent_launcher} disabled_panel={absent_panel}"));
             Some(launcher && panel && malformed && absent_launcher && absent_panel
-                && launcher_launch && panel_launch && stale && cancelled)
+                && launcher_launch && panel_launch && stale && cancelled && enabled_conflict)
         })().unwrap_or(false);
         self.settings_panel = None;
         self.settings.auto_translate = auto_translate;

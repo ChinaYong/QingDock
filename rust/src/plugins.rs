@@ -269,7 +269,97 @@ pub struct Package {
     pub problem: Option<String>,
     pub root: Option<PathBuf>,
 }
+const ENABLED_FILE: &str = "plugins-enabled.json";
 pub(crate) const VISIBILITY_FILE: &str = "plugin-visibility.json";
+
+#[derive(Default)]
+enum EnabledState {
+    #[default]
+    Missing,
+    Saved { raw: String, values: BTreeMap<String, bool> },
+    Invalid,
+}
+impl EnabledState {
+    fn regular(metadata: &std::fs::Metadata) -> bool {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 { return false; }
+        }
+        metadata.file_type().is_file()
+    }
+
+    fn read(user: &Path) -> Res<Self> {
+        let path = user.join(ENABLED_FILE);
+        let meta = match path.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self::Missing),
+            Err(error) => return Err(error.to_string()),
+        };
+        if !Self::regular(&meta) { return Err("插件启停配置必须是普通文件。".into()); }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let file = options.open(&path).map_err(|error| error.to_string())?;
+        if !Self::regular(&file.metadata().map_err(|error| error.to_string())?) {
+            return Err("插件启停配置必须是普通文件。".into());
+        }
+        let mut raw = Vec::new();
+        file.take(MANIFEST_MAX + 1).read_to_end(&mut raw).map_err(|error| error.to_string())?;
+        if raw.len() as u64 > MANIFEST_MAX { return Err("插件启停配置超过 128 KiB。".into()); }
+        let raw = String::from_utf8(raw).map_err(|_| "插件启停配置必须是 UTF-8。")?;
+        let values = parse_enabled_state_json(&raw)?;
+        Ok(Self::Saved { raw, values })
+    }
+
+    fn enabled(&self, id: &str, default: bool) -> bool {
+        match self {
+            Self::Saved { values, .. } => values.get(id).copied().unwrap_or(default),
+            _ => default,
+        }
+    }
+
+    fn revision(&self) -> Res<Option<&str>> {
+        match self {
+            Self::Missing => Ok(None),
+            Self::Saved { raw, .. } => Ok(Some(raw)),
+            Self::Invalid => Err("插件启停配置无法读取，请修正后刷新插件。".into()),
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) struct EnabledUpdate<'a> {
+    expected: Option<&'a str>,
+    json: String,
+}
+#[cfg(any(windows, test))]
+impl EnabledUpdate<'_> {
+    fn verify(&self, user: &Path) -> Res<()> {
+        let live = EnabledState::read(user)
+            .map_err(|error| format!("无法核对插件启停配置：{error}"))?;
+        if live.revision()? != self.expected {
+            return Err("插件启停配置已在外部修改，请先刷新插件。".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn save(self, user: &Path) -> Res<()> {
+        self.verify(user)?;
+        std::fs::create_dir_all(user).map_err(|error| error.to_string())?;
+        // Compare the exact bytes again immediately before the existing
+        // staged rename, not just mtime, size or the parsed map. This is
+        // conflict detection, not an atomic filesystem CAS with other apps.
+        crate::native::save_json_checked(user, ENABLED_FILE, &self.json, || self.verify(user))
+    }
+}
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
@@ -337,7 +427,7 @@ pub struct Registry {
     pub packages: Vec<Package>,
     entries: Vec<Entry>,
     pub errors: Vec<String>,
-    state: BTreeMap<String, bool>,
+    state: EnabledState,
     visibility: Visibility,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -759,15 +849,10 @@ impl Registry {
 
     pub fn load(settings: &Settings, app_dir: &Path, user_dir: &Path) -> Self {
         let mut s = Self::default();
-        let state = user_dir.join("plugins-enabled.json");
-        if state.is_file() {
-            match read(&state).and_then(|v| {
-                serde_json::from_str::<BTreeMap<String, bool>>(&v).map_err(|e| e.to_string())
-            }) {
-                Ok(v) => s.state = v,
-                Err(e) => s.errors.push(format!("插件启停配置未采用：{e}")),
-            }
-        }
+        s.state = EnabledState::read(user_dir).unwrap_or_else(|error| {
+            s.errors.push(format!("插件启停配置未采用：{error}"));
+            EnabledState::Invalid
+        });
         s.visibility = Visibility::read(user_dir).unwrap_or_else(|error| {
             s.errors.push(format!("插件入口配置无法读取，已暂停显示插件动作：{error}"));
             Visibility::Invalid
@@ -1000,7 +1085,7 @@ impl Registry {
             version: m.version.clone(),
             description: m.description.clone(),
             default_on,
-            enabled: self.state.get(&m.id).copied().unwrap_or(default_on),
+            enabled: self.state.enabled(&m.id, default_on),
             root,
             problem: None,
         });
@@ -1026,14 +1111,28 @@ impl Registry {
             .iter()
             .find(|p| p.id == id)
             .ok_or("找不到插件。")?;
-        let mut state = self.state.clone();
+        self.state.revision()?;
+        let mut state = match &self.state {
+            EnabledState::Saved { values, .. } => values.clone(),
+            _ => BTreeMap::new(),
+        };
         if !p.enabled == p.default_on {
             state.remove(id);
         } else {
             state.insert(id.into(), !p.enabled);
         }
-        serde_json::to_string_pretty(&state).map_err(|e| e.to_string())
+        let raw = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?;
+        if raw.len() as u64 > MANIFEST_MAX { return Err("插件启停配置超过 128 KiB。".into()); }
+        Ok(raw)
     }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn prepare_enabled_update(&self, user: &Path, id: &str) -> Res<EnabledUpdate<'_>> {
+        let update = EnabledUpdate { expected: self.state.revision()?, json: self.toggled_json(id)? };
+        update.verify(user)?;
+        Ok(update)
+    }
+
     pub(crate) fn plugin_visible(&self, plugin: &str, surface: Surface) -> bool {
         self.visibility.allows(plugin, surface)
     }
@@ -1082,17 +1181,7 @@ impl Registry {
 
     #[cfg(any(windows, test))]
     pub(crate) fn enabled_on_disk(user: &Path, id: &str, default: bool) -> Res<bool> {
-        let path = user.join("plugins-enabled.json");
-        let file = match std::fs::File::open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(default),
-            Err(error) => return Err(error.to_string()),
-        };
-        let mut data = Vec::new();
-        file.take(MANIFEST_MAX + 1).read_to_end(&mut data).map_err(|e| e.to_string())?;
-        if data.len() as u64 > MANIFEST_MAX { return Err("插件启停状态超出大小限制。".into()); }
-        let state: BTreeMap<String, bool> = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
-        Ok(state.get(id).copied().unwrap_or(default))
+        Ok(EnabledState::read(user)?.enabled(id, default))
     }
 
     #[cfg(any(windows, test))]
@@ -1221,7 +1310,7 @@ impl Registry {
     // Recheck only the selected package and its state at authorization time.
     #[cfg(any(windows, test))]
     pub(crate) fn check_url_sample(root: &Path, state: &str, raw: &str, surface: Surface, input: &HostInput) -> Res<Match> {
-        let state: BTreeMap<String, bool> = serde_json::from_str(state).map_err(|e| e.to_string())?;
+        let state = parse_enabled_state_json(state)?;
         let package = manifest(raw)?;
         if package.id != "example.url-inspect" || state.get(&package.id) != Some(&true) {
             return Err("网址拆解插件未启用。".into());
@@ -1470,10 +1559,13 @@ pub(crate) fn extract_manifest_id_for_conflict(raw: &str) -> Option<String> {
     ident(id).then(|| id.to_string())
 }
 
-/// Parse plugins-enabled.json using the same schema as Registry::load.
+/// Shared UTF-8 JSON policy for discovery, import and execution checks.
 pub(crate) fn parse_enabled_state_json(raw: &str) -> Res<BTreeMap<String, bool>> {
-    serde_json::from_str::<BTreeMap<String, bool>>(raw.trim_start_matches('\u{feff}'))
-        .map_err(|e| e.to_string())
+    if raw.len() as u64 > MANIFEST_MAX { return Err("插件启停配置超过 128 KiB。".into()); }
+    let json = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    serde_json::from_str(json).map_err(|error| format!(
+        "插件启停配置不是有效的启停映射（第 {} 行，第 {} 列）。", error.line(), error.column(),
+    ))
 }
 
 #[cfg(test)]
@@ -1764,6 +1856,64 @@ mod tests {
         assert!(Registry::load(&Settings::default(), &root, &root).errors.is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn enabled_state_distinguishes_missing_valid_and_invalid_and_never_merges_stale_bytes() {
+        const ID: &str = "example.url-inspect";
+        let (root, missing) = fixture();
+        let path = root.join(ENABLED_FILE);
+        let registry = || Registry::load(&Settings::default(), &root, &root);
+
+        assert!(!Registry::enabled_on_disk(&root, ID, false).unwrap());
+        assert!(Registry::enabled_on_disk(&root, SHORTCUTS, true).unwrap());
+        let plan = missing.prepare_enabled_update(&root, ID).unwrap();
+        assert_eq!(plan.expected, None);
+        assert_eq!(parse_enabled_state_json(&plan.json).unwrap().get(ID), Some(&true));
+
+        std::fs::write(&path, b"{}").unwrap();
+        assert!(plan.verify(&root).is_err());
+        assert!(missing.prepare_enabled_update(&root, ID).is_err());
+        assert_eq!(registry().state.revision().unwrap(), Some("{}"));
+
+        let original = "\u{feff}{\"example.url-inspect\":true,\"unknown.future-a\":false}";
+        let external = original.replace("future-a", "future-b");
+        assert_eq!(original.len(), external.len());
+        std::fs::write(&path, original).unwrap();
+        let loaded = registry();
+        assert!(loaded.enabled(ID) && Registry::enabled_on_disk(&root, ID, false).unwrap());
+        let url = HostInput::text("https://example.invalid/fixture").unwrap();
+        assert!(Registry::check_url_sample(
+            &root.join("plugins/sample"), original,
+            include_str!("../assets/sample/url-inspect/plugin.json"), Surface::Launcher, &url,
+        ).is_ok());
+        let plan = loaded.prepare_enabled_update(&root, ID).unwrap();
+        assert_eq!(plan.expected, Some(original));
+        let updated = parse_enabled_state_json(&plan.json).unwrap();
+        assert!(!updated.contains_key(ID));
+        assert_eq!(updated.get("unknown.future-a"), Some(&false));
+
+        std::fs::write(&path, &external).unwrap();
+        assert!(plan.verify(&root).is_err());
+        assert!(loaded.prepare_enabled_update(&root, ID).is_err());
+        #[cfg(windows)]
+        assert!(plan.save(&root).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), external.as_bytes());
+
+        for invalid in [Vec::new(), b"{\"bad\":42}".to_vec(), vec![0xff], vec![b' '; MANIFEST_MAX as usize + 1]] {
+            std::fs::write(&path, &invalid).unwrap();
+            let loaded = registry();
+            assert!(!loaded.enabled(ID) && !loaded.errors.is_empty());
+            assert!(Registry::enabled_on_disk(&root, ID, false).is_err());
+            assert!(loaded.prepare_enabled_update(&root, ID).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), invalid);
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(!registry().errors.is_empty());
+        assert!(Registry::enabled_on_disk(&root, ID, false).is_err());
+        assert!(path.is_dir());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn installed_plugin_is_disabled_and_only_matches_when_enabled() {
         let (p, r) = fixture();
