@@ -376,6 +376,144 @@ fn jpeg_envelope(bytes: &[u8]) -> Option<JpegEnvelope> {
     None
 }
 
+// Dormant SOF2 admission. This checks one complete bounded scan envelope,
+// not entropy/table validity. Native decoding remains authoritative and no
+// production source, setting, Direct action or scaled path can invoke it.
+#[cfg(test)]
+fn progressive_jpeg_envelope(bytes: &[u8]) -> Option<JpegEnvelope> {
+    const UNSEEN: u8 = u8::MAX;
+    if !bytes.starts_with(&[0xff, 0xd8]) { return None; }
+    let (mut cursor, mut frame, mut exif) = (2usize, None, None);
+    let (mut jfif, mut restart, mut scans) = (false, None, 0);
+    let mut approximation = [[UNSEEN; 64]; 3];
+    for _ in 0..256 {
+        let begin = cursor;
+        if bytes.get(cursor) != Some(&0xff) { return None; }
+        while bytes.get(cursor) == Some(&0xff) { cursor += 1; }
+        let marker = *bytes.get(cursor)?;
+        cursor += 1;
+        if marker == 0xd9 {
+            let (size, _, components) = frame?;
+            return (cursor == bytes.len() && scans >= 2
+                && approximation[..components].iter().flatten().all(|&bit| bit == 0))
+                .then_some(JpegEnvelope { size, exif });
+        }
+        let len = usize::from(u16::from_be_bytes(bytes.get(cursor..cursor + 2)?.try_into().ok()?));
+        if len < 2 { return None; }
+        let end = cursor.checked_add(len)?;
+        let segment = bytes.get(cursor + 2..end)?;
+        cursor = end;
+        match marker {
+            0xe0 if !jfif && frame.is_none() && segment.len() == 14
+                && segment.starts_with(b"JFIF\0\x01") && segment[6] <= 2
+                && segment[7] <= 2 && segment[12..14] == [0, 0] => { jfif = true; }
+            0xe1 if exif.is_none() && frame.is_none() => {
+                exif = Some((begin..end, primary_exif_orientation(segment)?));
+            }
+            // Progressive encoders can redefine Huffman tables between scans.
+            0xc4 if !segment.is_empty() => {}
+            0xdb if scans == 0 && !segment.is_empty() => {}
+            0xdd if scans == 0 && restart.is_none() && segment.len() == 2 => {
+                restart = Some(u16::from_be_bytes(segment.try_into().ok()?));
+            }
+            0xc2 if frame.is_none() && segment.len() >= 6 && segment[0] == 8 => {
+                let h = u32::from(u16::from_be_bytes([segment[1], segment[2]]));
+                let w = u32::from(u16::from_be_bytes([segment[3], segment[4]]));
+                let components = usize::from(segment[5]);
+                if !matches!(components, 1 | 3) || segment.len() != 6 + 3 * components { return None; }
+                let mut ids = [0u8; 3];
+                for (i, part) in segment[6..].chunks_exact(3).enumerate() {
+                    if ids[..i].contains(&part[0]) || !(1..=4).contains(&(part[1] >> 4))
+                        || !(1..=4).contains(&(part[1] & 15)) || part[2] > 3 { return None; }
+                    ids[i] = part[0];
+                }
+                frame = Some(((w, h), ids, components));
+            }
+            0xda if scans < 32 => {
+                let (_, ids, components) = frame?;
+                let n = usize::from(*segment.first()?);
+                if !(1..=components).contains(&n) || segment.len() != 4 + 2 * n { return None; }
+                let [first, last, bits] = <[u8; 3]>::try_from(&segment[1 + 2 * n..]).ok()?;
+                let (high, low) = (bits >> 4, bits & 15);
+                if first > last || last > 63 || high > 13 || low > 13
+                    || (first == 0 && last != 0) || (first != 0 && n != 1)
+                    || (high != 0 && low + 1 != high) { return None; }
+                let mut chosen = [false; 3];
+                for pair in segment[1..1 + 2 * n].chunks_exact(2) {
+                    let (id, tables) = (pair[0], pair[1]);
+                    let component = ids[..components].iter().position(|&known| known == id)?;
+                    let slots = &mut approximation[component];
+                    if chosen[component] || tables >> 4 > 1 || tables & 15 > 1
+                        || (first != 0 && slots[0] == UNSEEN) { return None; }
+                    chosen[component] = true;
+                    let band = &mut slots[usize::from(first)..=usize::from(last)];
+                    let prior = if high == 0 { UNSEEN } else { high };
+                    if !band.iter().all(|&bit| bit == prior) { return None; }
+                    band.fill(low);
+                }
+                scans += 1;
+                cursor = progressive_scan_boundary(bytes, cursor, restart.unwrap_or(0))?;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+fn progressive_scan_boundary(bytes: &[u8], mut cursor: usize, restart: u16) -> Option<usize> {
+    let (mut data, mut next_restart) = (false, 0xd0);
+    while let Some(&byte) = bytes.get(cursor) {
+        let begin = cursor;
+        cursor += 1;
+        if byte != 0xff { data = true; continue; }
+        let fill = bytes.get(cursor) == Some(&0xff);
+        while bytes.get(cursor) == Some(&0xff) { cursor += 1; }
+        let marker = *bytes.get(cursor)?;
+        cursor += 1;
+        match marker {
+            0 if !fill => { data = true; }
+            0xd0..=0xd7 if restart != 0 && data && marker == next_restart => {
+                next_restart = 0xd0 + ((next_restart - 0xd0 + 1) % 8);
+                data = false;
+            }
+            0xc4 | 0xda | 0xd9 if data => return Some(begin),
+            _ => return None,
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+fn normalize_progressive_jpeg(mut encoded: Vec<u8>) -> Result<NormalizedPng, MediaError> {
+    if encoded.is_empty() || encoded.len() > MAX_ENCODED_JPEG_INPUT { return Err(MediaError::InputLimit); }
+    let JpegEnvelope { size, exif } = progressive_jpeg_envelope(&encoded).ok_or(MediaError::UnsupportedContainer)?;
+    // Never pass over-budget progressive source dimensions to WIC.
+    if !raster_fits(size.0, size.1) { return Err(MediaError::RasterLimit); }
+    let orientation = if let Some((segment, orientation)) = exif {
+        drop(encoded.drain(segment));
+        orientation
+    } else { Orientation::Normal };
+    let _apt = Apartment::enter()?;
+    let factory: IWICImagingFactory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+        .map_err(|_| MediaError::NativeUnavailable)?;
+    let raster = decode_frame_prepared(&factory, &encoded, Some(size), |frame| unsafe {
+        use windows::Win32::Graphics::Imaging::IWICProgressiveLevelControl;
+        let levels: IWICProgressiveLevelControl = frame.cast().map_err(|_| MediaError::NativeUnavailable)?;
+        let count = levels.GetLevelCount().map_err(|_| MediaError::Decode)?;
+        if !(2..=32).contains(&count) { return Err(MediaError::Decode); }
+        let last = count - 1;
+        levels.SetCurrentLevel(last).map_err(|_| MediaError::Decode)?;
+        if levels.GetCurrentLevel().ok() != Some(last) { return Err(MediaError::Decode); }
+        Ok(())
+    })?;
+    drop(encoded);
+    let raster = orient_primary_raster(raster, orientation)?;
+    let bytes = encode(&factory, &raster)?;
+    if !bytes.starts_with(PNG_SIGNATURE) || !png_envelope_is_single(&bytes) { return Err(MediaError::Encode); }
+    Ok(NormalizedPng { metadata: raster.metadata, bytes, scaled_jpeg_original: None })
+}
+
 /// Decode only the immutable normalized image already owned by the draft.
 /// Call on the preview worker, never during paint or normal draft creation.
 pub(crate) fn draft_thumbnail(image: &NormalizedPng) -> Result<Thumbnail, MediaError> {
@@ -545,6 +683,12 @@ fn decode(factory: &IWICImagingFactory, encoded: &[u8]) -> Result<Raster, MediaE
 }
 
 fn decode_frame(factory: &IWICImagingFactory, encoded: &[u8], jpeg_size: Option<(u32, u32)>) -> Result<Raster, MediaError> {
+    decode_frame_prepared(factory, encoded, jpeg_size, |_| Ok(()))
+}
+
+fn decode_frame_prepared(factory: &IWICImagingFactory, encoded: &[u8], jpeg_size: Option<(u32, u32)>,
+    prepare: impl FnOnce(&windows::Win32::Graphics::Imaging::IWICBitmapFrameDecode) -> Result<(), MediaError>,
+) -> Result<Raster, MediaError> {
     unsafe {
         // InitializeFromMemory borrows this slice. All native objects are local,
         // released in reverse order before return, and receive read-only access.
@@ -568,6 +712,7 @@ fn decode_frame(factory: &IWICImagingFactory, encoded: &[u8], jpeg_size: Option<
         if jpeg_size.is_some_and(|size| size != (width, height)) { return Err(MediaError::Decode); }
         if !raster_fits(width, height) { return Err(MediaError::RasterLimit); }
         let metadata = ImageMetadata::new(width, height, ImageFormat::Png).map_err(|_| MediaError::RasterLimit)?;
+        prepare(&frame)?;
         let format = GUID_WICPixelFormat32bppBGRA;
         let converter = factory.CreateFormatConverter().map_err(|_| MediaError::NativeUnavailable)?;
         converter.Initialize(&frame, &format, WICBitmapDitherTypeNone, None::<&IWICPalette>,
@@ -848,11 +993,19 @@ mod tests {
         }
         assert!(raster.pixels.chunks_exact(4).all(|pixel| pixel[3] == 255));
 
-        let png = encode(&factory, &raster).unwrap();
-        assert!(png.len() <= MAX_OUTPUT && png_envelope_is_single(&png));
-        let roundtrip = decode(&factory, &png).unwrap();
+        let normalized = normalize_progressive_jpeg(PROGRESSIVE_COLOR.to_vec()).unwrap();
+        assert_eq!(normalized.scaled_jpeg_original(), None);
+        let png = normalized.encoded();
+        assert!(png.len() <= MAX_OUTPUT && png_envelope_is_single(png));
+        let roundtrip = decode(&factory, png).unwrap();
         assert_eq!((roundtrip.metadata.width(), roundtrip.metadata.height()), (16, 8));
         assert_eq!(roundtrip.pixels, raster.pixels);
+
+        // Skip the level actually present for Y and repeat 2→1 instead of
+        // applying the final 1→0 refinement. Reject before any native call.
+        let mut repeated = PROGRESSIVE_COLOR.to_vec();
+        repeated[258] = 0x21;
+        assert!(matches!(normalize_progressive_jpeg(repeated), Err(MediaError::UnsupportedContainer)));
     }
 
     #[test]
