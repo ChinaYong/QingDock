@@ -22908,11 +22908,29 @@ exit $Code
                 r#type: INPUT_MOUSE,
                 Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: flags, dwExtraInfo: tag, ..MOUSEINPUT::default() } },
             });
-            let mut current = POINT::default();
-            let moved = unsafe { SetCursorPos(screen.x, screen.y) != 0 };
-            let read = moved && unsafe { GetCursorPos(&mut current) != 0 };
-            let reached = read && (current.x, current.y) == (screen.x, screen.y);
-            let owned = reached && owns_point(screen);
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(1000);
+            // The hosted cursor can read back elsewhere even after a successful
+            // warp. Settle only the original owned point, within the existing
+            // delivery budget, and never send a click on a positioning miss.
+            let settle_until = until.min(std::time::Instant::now() + std::time::Duration::from_millis(30));
+            let buttons_up = || unsafe { GetSystemMetrics(SM_SWAPBUTTON) == 0
+                && GetAsyncKeyState(VK_LBUTTON as i32) >= 0 && GetAsyncKeyState(VK_RBUTTON as i32) >= 0 };
+            let mut attempts = 0;
+            let (moved, read, reached) = loop {
+                if !owns_point(screen) || !buttons_up() { break (false, false, false); }
+                attempts += 1;
+                let mut current = POINT::default();
+                let moved = unsafe { SetCursorPos(screen.x, screen.y) != 0 };
+                let read = moved && unsafe { GetCursorPos(&mut current) != 0 };
+                let reached = read && (current.x, current.y) == (screen.x, screen.y);
+                if reached || !read || attempts == 3 || std::time::Instant::now() >= settle_until {
+                    break (moved, read, reached);
+                }
+                thread::sleep(std::time::Duration::from_millis(5));
+                if std::time::Instant::now() >= settle_until { break (moved, read, false); }
+            };
+            let owned = reached && owns_point(screen) && buttons_up()
+                && unsafe { count_thread_popup_menus().0 == 0 };
             let (sent, error) = if owned {
                 unsafe {
                     let sent = SendInput(2, packets.as_ptr(), std::mem::size_of::<INPUT>() as i32);
@@ -22925,14 +22943,13 @@ exit $Code
                     screen.x >= clip.left && screen.x < clip.right && screen.y >= clip.top && screen.y < clip.bottom
                 });
                 App::record_smoke(format_args!(
-                    "home native right-click delivery: cursor_moved={moved} cursor_read={read} reached={reached} owned={owned} in_clip={in_clip:?} send_error={error:?}"
+                    "home native right-click delivery: position_attempts={attempts} cursor_moved={moved} cursor_read={read} reached={reached} owned={owned} in_clip={in_clip:?} send_error={error:?}"
                 ));
             }
             if sent == 1 {
                 unsafe { SendInput(1, &packets[1], std::mem::size_of::<INPUT>() as i32); }
             }
             let mut quit = false;
-            let until = std::time::Instant::now() + std::time::Duration::from_millis(1000);
             while sent != 0 && !quit {
                 let mut msg: MSG = unsafe { std::mem::zeroed() };
                 while unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) } != 0 {
