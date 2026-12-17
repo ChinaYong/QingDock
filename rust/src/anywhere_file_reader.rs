@@ -50,22 +50,22 @@ use windows_sys::Win32::{
 pub(crate) const FILE_TEXT_READ_WINDOW: Duration = Duration::from_millis(850);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FileReadKind { Utf8Text, Png, Jpeg { allow_downsample: bool, allow_progressive: bool } }
+pub(crate) enum FileReadKind { Utf8Text, Png, LocalPngCopy, Jpeg { allow_downsample: bool, allow_progressive: bool } }
 
 impl FileReadKind {
     pub(crate) fn window(self) -> Duration {
-        match self { Self::Utf8Text => FILE_TEXT_READ_WINDOW, Self::Png | Self::Jpeg { .. } => Duration::from_millis(2600) }
+        match self { Self::Utf8Text => FILE_TEXT_READ_WINDOW, Self::Png | Self::LocalPngCopy | Self::Jpeg { .. } => Duration::from_millis(2600) }
     }
 
     fn max_bytes(self) -> usize {
-        match self { Self::Utf8Text => MAX_FILE_BYTES, Self::Png => MAX_ENCODED_PNG_INPUT,
+        match self { Self::Utf8Text => MAX_FILE_BYTES, Self::Png | Self::LocalPngCopy => MAX_ENCODED_PNG_INPUT,
             Self::Jpeg { .. } => MAX_ENCODED_JPEG_INPUT }
     }
 
     fn matches_extension(self, extension: &str) -> bool {
         match self {
             Self::Utf8Text => extension.eq_ignore_ascii_case("txt") || extension.eq_ignore_ascii_case("md"),
-            Self::Png => extension.eq_ignore_ascii_case("png"),
+            Self::Png | Self::LocalPngCopy => extension.eq_ignore_ascii_case("png"),
             Self::Jpeg { .. } => extension.eq_ignore_ascii_case("jpg") || extension.eq_ignore_ascii_case("jpeg"),
         }
     }
@@ -98,7 +98,7 @@ fn direct_local_device(name: &str) -> bool {
         !n.is_empty() && n.len() <= 10 && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn drive_mapping(drive: [u16; 3]) -> Option<String> {
+pub(super) fn drive_mapping(drive: [u16; 3]) -> Option<String> {
     let mut value = [0u16; 256];
     let count = unsafe { QueryDosDeviceW(drive.as_ptr(), value.as_mut_ptr(), value.len() as u32) } as usize;
     let current = value.get(..count)?.split(|&unit| unit == 0).next()?;
@@ -183,7 +183,7 @@ fn file_shape(file: WinHandle) -> Option<FileShape> {
         id: id.FileId.Identifier, volume: id.VolumeSerialNumber })
 }
 
-fn opened_exact_name(file: WinHandle, nt_path: &[u16]) -> bool {
+pub(super) fn opened_exact_name(file: WinHandle, nt_path: &[u16]) -> bool {
     // Do not grow on an ambiguous/oversize result, and never resolve an
     // alternative path. VOLUME_NAME_NT also uses FILE_NAME_NORMALIZED (0).
     let mut actual = vec![0u16; nt_path.len() + 1];
@@ -221,7 +221,7 @@ pub(super) fn read_from_verified_view(
     if before.length > window.kind.max_bytes() {
         return Err(match window.kind {
             FileReadKind::Utf8Text => "选中文件超过 48 KiB，未使用其正文。",
-            FileReadKind::Png => "所选 PNG 超过 8 MiB，未使用图片。",
+            FileReadKind::Png | FileReadKind::LocalPngCopy => "所选 PNG 超过 8 MiB，未使用图片。",
             FileReadKind::Jpeg { .. } => "所选 JPEG 超过 8 MiB，未使用图片。",
         }.into());
     }

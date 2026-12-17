@@ -96,11 +96,32 @@ struct Raster {
     pixels: Vec<u8>,
 }
 
+/// Only a strictly smaller local copy exposes bytes to the Save picker.
+/// No original metadata, path or model grant is part of this type.
+pub(crate) struct LocalPngCopy {
+    pub(crate) size: ImageMetadata,
+    pub(crate) original_bytes: usize,
+    pub(crate) output_bytes: usize,
+    pub(crate) smaller: Option<Vec<u8>>,
+}
+
+pub(crate) fn compress_local_png(encoded: Vec<u8>) -> Result<LocalPngCopy, MediaError> {
+    let original_bytes = encoded.len();
+    let png = normalize_png_with_policy(encoded, true)?;
+    let output_bytes = png.bytes.len();
+    Ok(LocalPngCopy { size: png.metadata, original_bytes, output_bytes,
+        smaller: (output_bytes < original_bytes).then_some(png.bytes) })
+}
+
 /// Accept only bytes already explicitly acquired by the source worker. The
 /// eventual caller checks the model declaration *before* reading/decoding.
 pub(crate) fn normalize_png(encoded: Vec<u8>) -> Result<NormalizedPng, MediaError> {
+    normalize_png_with_policy(encoded, false)
+}
+
+fn normalize_png_with_policy(encoded: Vec<u8>, preserve_unprofiled_samples: bool) -> Result<NormalizedPng, MediaError> {
     if encoded.is_empty() || encoded.len() > MAX_INPUT { return Err(MediaError::InputLimit); }
-    if !encoded.starts_with(PNG_SIGNATURE) || !png_envelope_is_single(&encoded) {
+    if !encoded.starts_with(PNG_SIGNATURE) || !png_envelope_valid(&encoded, preserve_unprofiled_samples) {
         return Err(MediaError::UnsupportedContainer);
     }
     let _apartment = Apartment::enter()?;
@@ -645,6 +666,10 @@ fn png_crc(bytes: &[u8]) -> u32 {
 // WIC still decodes every pixel. Reject animation and PNG EXIF so a single
 // frame cannot silently discard animation or change declared orientation.
 fn png_envelope_is_single(bytes: &[u8]) -> bool {
+    png_envelope_valid(bytes, false)
+}
+
+fn png_envelope_valid(bytes: &[u8], preserve_unprofiled_samples: bool) -> bool {
     let mut at = PNG_SIGNATURE.len();
     let mut idat = false;
     let mut after_idat = false;
@@ -659,6 +684,15 @@ fn png_envelope_is_single(bytes: &[u8]) -> bool {
         if png_crc(&bytes[at + 4..crc_at]) != expected { return false; }
         let tag = &head[4..8];
         if index == 0 && (tag != b"IHDR" || n != 13) { return false; }
+        if preserve_unprofiled_samples {
+            // First local scope: 8-bit RGB or straight RGBA only. Refuse
+            // color profiles/transfer/HDR, keyed transparency and unknown
+            // pixel semantics rather than stripping them and changing color.
+            if index == 0 && (bytes[at + 16] != 8 || !matches!(bytes[at + 17], 2 | 6)) { return false; }
+            if !matches!(tag, b"IHDR" | b"IDAT" | b"IEND" | b"tEXt" | b"iTXt" | b"zTXt" | b"pHYs" | b"tIME") {
+                return false;
+            }
+        }
         match tag {
             b"IHDR" if index != 0 => return false,
             b"eXIf" | b"acTL" | b"fcTL" | b"fdAT" => return false,
@@ -1154,6 +1188,61 @@ mod tests {
         let factory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.unwrap();
         let raster = decode(&factory, &bytes).unwrap();
         assert_eq!(raster.pixels, [51, 34, 17, 68, 187, 170, 239, 255]);
+    }
+
+    #[test]
+    fn local_png_copy_keeps_alpha_and_publishes_only_a_new_owned_file() {
+        struct OwnedPath(std::path::PathBuf);
+        impl Drop for OwnedPath {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let with_chunk = |tag: &[u8; 4], data: &[u8]| {
+            let mut input = PNG_FIXTURE[..33].to_vec();
+            input.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            input.extend_from_slice(tag);
+            input.extend_from_slice(data);
+            let crc = png_crc(&input[37..]);
+            input.extend_from_slice(&crc.to_be_bytes());
+            input.extend_from_slice(&PNG_FIXTURE[33..]);
+            input
+        };
+        let profiled = with_chunk(b"gAMA", &45455u32.to_be_bytes());
+        assert!(matches!(compress_local_png(profiled), Err(MediaError::UnsupportedContainer)));
+        let mut note = b"Comment\0LOCAL-COMPRESS-OWNED-FIXTURE-".to_vec();
+        note.extend_from_slice(&[b'x'; 1536]);
+        let input = with_chunk(b"tEXt", &note);
+        let input_len = input.len();
+        let copy = compress_local_png(input).unwrap();
+        assert_eq!(copy.original_bytes, input_len);
+        let bytes = copy.smaller.unwrap();
+        assert_eq!(bytes.len(), copy.output_bytes);
+        assert!(bytes.len() < input_len);
+        let marker = b"LOCAL-COMPRESS-OWNED-FIXTURE";
+        assert!(!bytes.windows(marker.len()).any(|x| x == marker));
+        let _apt = Apartment::enter().unwrap();
+        let factory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.unwrap();
+        let decoded = decode(&factory, &bytes).unwrap();
+        assert_eq!((decoded.metadata.width(), decoded.metadata.height()), (2, 1));
+        assert_eq!(decoded.pixels, [51, 34, 17, 68, 187, 170, 239, 255]);
+
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("qd-local-png-{}-{nonce:x}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let dir = OwnedPath(path);
+        let canonical = std::fs::canonicalize(&dir.0).unwrap();
+        let exact = canonical.to_str().unwrap();
+        let exact = std::path::Path::new(exact.strip_prefix(r"\\?\").unwrap_or(exact));
+        let destination = exact.join("new.png");
+        let existing = exact.join("untouched.png");
+        std::fs::write(&existing, b"unchanged owned file").unwrap();
+        use crate::explorer_selection::save_new_local_png;
+        assert_eq!(save_new_local_png(&destination, &bytes, || false), Ok(false));
+        assert!(!destination.exists());
+        assert_eq!(save_new_local_png(&destination, &bytes, || true), Ok(true));
+        assert_eq!(std::fs::read(&destination).unwrap(), bytes);
+        assert!(save_new_local_png(&existing, &bytes, || true).is_err());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"unchanged owned file");
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 2);
     }
 
     #[test]

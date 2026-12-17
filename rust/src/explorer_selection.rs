@@ -310,10 +310,14 @@ pub(crate) fn capture_with_view(root: HWND, expected_focus: usize) -> (ExplorerF
 
 #[path = "anywhere_file_reader.rs"]
 mod anywhere_file_reader;
+#[path = "image_copy_save.rs"]
+mod image_copy_save;
 
 pub(crate) use anywhere_file_reader::FileReadKind;
+pub(crate) use image_copy_save::save_new_local_png;
 
 pub(crate) enum FileAttachment {
+    LocalPngCopy(crate::anywhere_wic::LocalPngCopy),
     Text(crate::anywhere_file_text::Utf8Text),
     Png(crate::anywhere_wic::NormalizedPng),
     Jpeg(crate::anywhere_wic::NormalizedPng),
@@ -343,7 +347,7 @@ fn attachment_path<'a>(
 ) -> Option<&'a std::path::Path> {
     match kind {
         FileReadKind::Utf8Text => Some(crate::anywhere_file_text::candidate(input, kinds)?.path()),
-        FileReadKind::Png => png_file_candidate(input, kinds),
+        FileReadKind::Png | FileReadKind::LocalPngCopy => png_file_candidate(input, kinds),
         FileReadKind::Jpeg { .. } => jpeg_file_candidate(input, kinds),
     }
 }
@@ -414,6 +418,8 @@ pub(crate) fn read_explicit_file_attachment(
     if !same_focus() { return Err(changed.into()); }
     let attachment = match kind {
         FileReadKind::Utf8Text => FileAttachment::Text(crate::anywhere_file_text::Utf8Text::from_bytes(bytes)?),
+        FileReadKind::LocalPngCopy => FileAttachment::LocalPngCopy(crate::anywhere_wic::compress_local_png(bytes)
+            .map_err(|_| "只支持尺寸合规的 8 位普通 RGB/RGBA 单张 PNG；带色彩配置或无法安全转换的图片不处理。")?),
         FileReadKind::Png => FileAttachment::Png(crate::anywhere_wic::normalize_png(bytes)
             .map_err(|_| "所选文件不是可用的单张 PNG，或尺寸超出限制。未打开图片草稿。")?),
         FileReadKind::Jpeg { allow_downsample, allow_progressive } => FileAttachment::Jpeg(
@@ -423,7 +429,7 @@ pub(crate) fn read_explicit_file_attachment(
     // WIC may take longer than a native read. Reattest the same Shell view
     // before promoting the already frozen raster; do not reopen the file.
     budget.check()?;
-    if matches!(kind, FileReadKind::Png | FileReadKind::Jpeg { .. }) { same_selection()?; }
+    if matches!(kind, FileReadKind::Png | FileReadKind::LocalPngCopy | FileReadKind::Jpeg { .. }) { same_selection()?; }
     if !same_focus() { return Err(changed.into()); }
     Ok(attachment)
 }

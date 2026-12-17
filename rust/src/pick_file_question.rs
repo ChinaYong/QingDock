@@ -98,6 +98,7 @@ impl ImageFile {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Candidate {
+    LocalPngCopy,
     Text { profile: Profile, format: Format },
     Vision { kind: ImageFile, preset: core::Preset, target: core::VisionTarget, direct: bool, allow_downsample: bool },
 }
@@ -105,6 +106,7 @@ pub(super) enum Candidate {
 impl Candidate {
     fn read_kind(&self) -> FileReadKind {
         match self {
+            Self::LocalPngCopy => FileReadKind::LocalPngCopy,
             Self::Text { .. } => FileReadKind::Utf8Text,
             Self::Vision { kind: ImageFile::Png, .. } => FileReadKind::Png,
             Self::Vision { kind: ImageFile::Jpeg, preset, direct, allow_downsample, .. } => FileReadKind::Jpeg {
@@ -116,6 +118,7 @@ impl Candidate {
 
     fn is_direct(&self) -> bool {
         match self {
+            Self::LocalPngCopy => false,
             Self::Text { profile, .. } => !profile.is_compose(),
             Self::Vision { direct, .. } => *direct,
         }
@@ -123,6 +126,7 @@ impl Candidate {
 
     fn checked(&self, app: &App) -> Res<()> {
         match self {
+            Self::LocalPngCopy => Ok(()),
             Self::Text { profile, .. } => {
                 if !profile.is_compose() && !core::EXPLORER_DIRECT_FILE_PREVIEW_READY {
                     return Err("当前版本未启用 TXT/MD 直发。".into());
@@ -358,6 +362,12 @@ impl App {
             && capture_focus_matches(root, focus)).then_some((origin, focus))
     }
 
+    pub(super) fn pick_local_image_row(&self, input: &HostInput) -> Option<(i32, Item)> {
+        if self.pick_file_body.keyboard.is_some() || self.passive_explorer_file_source().is_none() { return None; }
+        explorer_selection::png_file_candidate(input, &self.selection_item_kinds)?;
+        Some((90, ("压缩并另存副本…".into(), Action::FileBody(Box::new(Candidate::LocalPngCopy)))))
+    }
+
     pub(super) fn pick_file_body_rows(&self, input: &HostInput) -> Vec<(i32, Item)> {
         // Rules use only the already captured Shell kind and lexical suffix.
         // No model config on disk, stat, open, thumbnail, or clipboard here.
@@ -413,6 +423,12 @@ impl App {
     }
 
     fn file_body_claim_is_current(&self, claim: &Claim, stay_in_explorer: bool) -> bool {
+        self.file_body_snapshot_is_current(claim) && self.pick_is_passive()
+            && (!stay_in_explorer || (self.panel_fallback_source == claim.origin.window
+                && self.passive_explorer_file_source() == Some((claim.origin, claim.focus))))
+    }
+
+    fn file_body_snapshot_is_current(&self, claim: &Claim) -> bool {
         let raw_selected = self.selection_object.as_files().and_then(|paths| {
             let [path] = paths else { return None; };
             Some(path.as_os_str())
@@ -426,7 +442,7 @@ impl App {
             && self.pick_generation == claim.row.generation && self.action_stamp() == claim.stamp
             && self.selected_row() == claim.row.index as isize
             && self.pick_grid.as_ref().is_none_or(|grid| grid.selected(claim.row.index))
-            && self.pick_is_passive() && unsafe { IsWindowVisible(self.h) != 0 }
+            && unsafe { IsWindowVisible(self.h) != 0 }
             && self.pick_origin == Some(claim.origin) && claim.origin.target().is_some()
             && self.pick_source_focus == Some(claim.focus) && self.pick_retry_focus.is_none()
             && self.selection_error.is_none() && self.selection_read.is_none() && self.selection_input.is_empty()
@@ -435,8 +451,6 @@ impl App {
             && !self.user_job_active() && self.anywhere_paste.is_none()
             && !has_pending_pick_change(&self.hotkeys) && !has_pending_session_event_since(0)
             && matches!(self.items.get(claim.row.index), Some((_, Action::FileBody(active))) if active.as_ref() == &claim.candidate)
-            && (!stay_in_explorer || (self.panel_fallback_source == claim.origin.window
-                && self.passive_explorer_file_source() == Some((claim.origin, claim.focus))))
             && !claim.cancel.load(Ordering::Acquire) && claim.authorized_at.elapsed() < claim.candidate.read_kind().window()
     }
 
@@ -464,7 +478,9 @@ impl App {
             if self.pick_file_body.pending.as_ref().is_some_and(|claim| claim.row == row) { return Ok(true); }
             return Err("上次文件读取尚未结束，请稍后再试。".into());
         }
-        if self.anywhere_question.as_ref().is_some_and(|w| w.document().is_some()) {
+        if !matches!(candidate.as_ref(), Candidate::LocalPngCopy)
+            && self.anywhere_question.as_ref().is_some_and(|w| w.document().is_some())
+        {
             return Err("AI Anywhere 已有提问；没有读取文件或替换原草稿。".into());
         }
         let claim = Claim { row, stamp: self.action_stamp(), candidate: candidate.as_ref().clone(),
@@ -535,6 +551,19 @@ impl App {
         if !self.file_body_claim_is_current(&claim, true) { return Ok(()); }
 
         let body = result?;
+        let body = match body {
+            FileAttachment::LocalPngCopy(copy) if claim.candidate == Candidate::LocalPngCopy => {
+                if self.file_body_claim_is_current(&claim, true) && self.focus_for_pick_action()
+                    && unsafe { GetForegroundWindow() } == self.h && self.file_body_snapshot_is_current(&claim)
+                {
+                    self.switch_with_image_copy(id, copy);
+                }
+                return Ok(());
+            }
+            FileAttachment::LocalPngCopy(_) => return Err(STALE.into()),
+            other if claim.candidate != Candidate::LocalPngCopy => other,
+            _ => return Err(STALE.into()),
+        };
         claim.candidate.checked(self)?;
         if !self.file_body_claim_is_current(&claim, true)
             || self.anywhere_question.as_ref().is_some_and(|w| w.document().is_some())

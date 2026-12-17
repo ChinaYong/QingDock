@@ -962,6 +962,13 @@ struct TranslationOutput {
     status: String,
 }
 
+// Just the currently displayed local report; never an AI or process result.
+struct ImageCopyReport {
+    id: u64,
+    summary: String,
+    image: Option<Vec<u8>>,
+}
+
 // Retain one bounded result per process lane. Utility reports use App::log
 // independently; none of these is a history or written to settings.
 struct ProcessOutput {
@@ -1594,6 +1601,7 @@ struct App {
     process_output: Option<ProcessOutput>, // Host lane only.
     quick_process_output: Option<ProcessOutput>,
     log_process: Option<u64>,
+    image_copy_report: Option<ImageCopyReport>,
     translation_output: TranslationOutput,
     conv: Conversation,
     selection_question: Option<SelectionQuestion>,
@@ -2766,6 +2774,7 @@ impl App {
             process_output: None,
             quick_process_output: None,
             log_process: None,
+            image_copy_report: None,
             translation_output: TranslationOutput::default(),
             conv: Conversation::default(),
             selection_question: None,
@@ -3808,6 +3817,24 @@ impl App {
     }
 
     fn switch_with_log(&mut self, v: View, process: Option<u64>) {
+        self.switch_with_output(v, process, None);
+    }
+
+    fn switch_with_image_copy(&mut self, id: u64, copy: crate::anywhere_wic::LocalPngCopy) {
+        let (width, height) = (copy.size.width(), copy.size.height());
+        let note = if copy.smaller.is_some() {
+            "像素尺寸及透明度不变；副本不保留原图附加信息。请选择一个新文件名。"
+        } else { "这张图片已经足够紧凑；重编码没有变小，未生成可保存副本。" };
+        self.switch_with_output(View::Log, None, Some(ImageCopyReport {
+            id,
+            summary: format!("原图：{width} × {height}，{} 字节\n重编码：{width} × {height}，{} 字节\n\n{note}",
+                copy.original_bytes, copy.output_bytes),
+            image: copy.smaller,
+        }));
+    }
+
+    fn switch_with_output(&mut self, v: View, process: Option<u64>, image: Option<ImageCopyReport>) {
+        self.image_copy_report = image;
         if v != View::Home { self.retire_home_vision(false); }
         self.home_text_preset_press = None;
         self.direct_preset_enter = None;
@@ -4033,11 +4060,21 @@ impl App {
                 self.update_quick_action();
             }
             View::Log => {
-                set(self.hint, "本地输出");
                 set(self.text, &lines(self.log_text()));
-                set(self.status, self.current_process_output().map_or("", |output| output.status.as_str()));
-                set(self.buttons[1], "复制输出");
-                self.update_process_save_action();
+                if let Some(report) = &self.image_copy_report {
+                    set(self.hint, "本地 PNG 压缩 · 原文件未修改");
+                    set(self.status, "");
+                    show(self.buttons[1], false);
+                    set(self.buttons[2], "另存副本…");
+                    show(self.buttons[2], report.image.is_some());
+                    unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
+                        self.buttons[2], i32::from(report.image.is_some())); }
+                } else {
+                    set(self.hint, "本地输出");
+                    set(self.status, self.current_process_output().map_or("", |output| output.status.as_str()));
+                    set(self.buttons[1], "复制输出");
+                    self.update_process_save_action();
+                }
             }
             View::Translation => {
                 set(self.hint, "选区翻译 · 可滚动和复制");
@@ -4505,7 +4542,10 @@ impl App {
                 ));
             }
             if !launcher && kind == InputKind::FileList {
-                if let Some(input) = &payload { rows.extend(self.pick_file_body_rows(input)); }
+                if let Some(input) = &payload {
+                    rows.extend(self.pick_local_image_row(input));
+                    rows.extend(self.pick_file_body_rows(input));
+                }
             }
             if !launcher && self.pick_is_passive() && self.pick_clipboard_recovery_available() {
                 rows.push((100, ("用已复制的文字提问…".into(), Action::RecoverClipboardQuestion)));
@@ -6726,6 +6766,12 @@ impl App {
     }
 
     fn dismiss(&mut self) {
+        if self.image_copy_report.take().is_some() {
+            // Do not retain an unsaved compressed PNG or its stale projection
+            // when the user closes the report.
+            self.view = View::Home;
+            self.render();
+        }
         self.retire_home_vision(false);
         self.home_text_preset_press = None;
         self.direct_preset_enter = None;
@@ -7035,6 +7081,7 @@ impl App {
         self.retire_selection_question();
         self.command_home_return = None;
         self.log_process = None;
+        self.image_copy_report = None;
         if self.shortcut_settings_home.is_some() { self.detach_builtin_settings(true); }
         self.view = View::Pick;
         self.pick_origin = source.map(|(origin, _)| origin).filter(|origin| origin.window != self.h as usize);
@@ -7467,6 +7514,7 @@ impl App {
     }
 
     fn log_text(&self) -> &str {
+        if let Some(report) = &self.image_copy_report { return &report.summary; }
         self.current_process_output().map_or(self.log.as_str(), |output| output.text.as_str())
     }
 
@@ -9417,6 +9465,7 @@ impl App {
         if self.question_preview_is_open() {
             return Err("请先收起原文，再复制回答。".into());
         }
+        if self.view == View::Log && self.image_copy_report.is_some() { return Ok(()); }
         if self.view == View::Answer && self.assistant_reply_in_flight() {
             return Err(ANSWER_COPY_PENDING.into());
         }
@@ -9514,6 +9563,9 @@ impl App {
     }
 
     fn save(&self) -> Res<()> {
+        if self.view == View::Log {
+            if let Some(report) = &self.image_copy_report { return self.save_image_copy(report); }
+        }
         if let Some(id) = self.log_process.filter(|&id| self.owns_process_log(id)) {
             let output = self.process_output_for_save(id)?;
             let stamp = self.action_stamp();
@@ -9547,6 +9599,47 @@ impl App {
             } else {
                 self.status("已保存。");
             }
+        }
+        Ok(())
+    }
+
+    fn save_image_copy(&self, report: &ImageCopyReport) -> Res<()> {
+        use windows_sys::Win32::UI::Controls::Dialogs::{OFN_NODEREFERENCELINKS, OFN_NOTESTFILECREATE};
+        let Some(image) = &report.image else { return Ok(()); };
+        let stamp = self.action_stamp();
+        let current = || {
+            self.view == View::Log && !self.quit && self.log_process.is_none()
+                && self.image_copy_report.as_ref().is_some_and(|now| now.id == report.id)
+                && self.action_stamp() == stamp
+                && !has_pending_session_event_since(0)
+                && !EVENTS.with(|queue| queue.borrow().iter().any(|event| matches!(event, Event::Tray(_))))
+                && unsafe { GetForegroundWindow() == self.h && IsWindowVisible(self.buttons[2]) != 0 }
+        };
+        if !current() || self.test { return Ok(()); }
+        let mut path = wide("QingDock-compressed.png");
+        path.resize(4096, 0);
+        let filter = wide("PNG 图片 (*.png)\0*.png\0");
+        let suffix = wide("png");
+        let chosen = unsafe {
+            let mut request: OPENFILENAMEW = std::mem::zeroed();
+            request.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+            request.hwndOwner = self.h;
+            request.lpstrFilter = filter.as_ptr();
+            request.lpstrFile = path.as_mut_ptr();
+            request.nMaxFile = path.len() as u32;
+            request.lpstrDefExt = suffix.as_ptr();
+            // A picker must neither test-create a target nor substitute a
+            // shortcut's destination before we validate the returned path.
+            request.Flags = OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
+                | OFN_NOTESTFILECREATE | OFN_NODEREFERENCELINKS;
+            GetSaveFileNameW(&mut request) != 0
+        };
+        if !chosen || !current() { return Ok(()); }
+        use std::os::windows::ffi::OsStringExt;
+        let Some(end) = path.iter().position(|&unit| unit == 0) else { return Ok(()); };
+        let path = PathBuf::from(std::ffi::OsString::from_wide(&path[..end]));
+        if crate::explorer_selection::save_new_local_png(&path, image, current)? {
+            self.status("已另存为新文件，原图未修改。");
         }
         Ok(())
     }
