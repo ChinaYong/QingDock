@@ -483,6 +483,7 @@ impl App {
         const HOST_ANSWER: &str = "宿主已收到的回答";
         self.conv.draft = HOST_DRAFT.into();
         self.conv.last = HOST_ANSWER.into();
+        let mut phase = "fixture_setup";
         let passed = (|| -> Option<bool> {
             let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
             let path = std::env::temp_dir().join(format!("qd-ordinary-{}-{nonce}", std::process::id()));
@@ -562,6 +563,7 @@ impl App {
                 self.switch(View::Home);
                 self.reveal_launcher();
             }
+            phase = "confirmed_empty_panel_row";
             self.capture_done(Ok(String::new()));
             self.dispatch_native_message(&wake);
             let row = self.items.iter().position(|(_, action)| matches!(action, Action::Registered(hit)
@@ -573,10 +575,20 @@ impl App {
             send(frame, WM_CLOSE, 0, 0);
             self.dispatch_native_message(&wake);
             let closed = self.anywhere_question.as_ref().is_some_and(|w| w.hwnd() == frame && !w.frame_visible());
+            phase = "tools_reopen_after_close";
             self.reveal_launcher();
-            self.event(Event::Command(NAV_ANSWER, 0)).ok()?;
+            let pending_session = has_pending_session_event_since(0);
+            let pending_focus_loss = EVENTS.with(|events|
+                events.borrow().iter().any(|event| matches!(event, Event::ForegroundLost)));
+            let home_before_reopen = self.view == View::Home && unsafe { GetForegroundWindow() == self.h };
+            let reopened = self.event(Event::Command(NAV_ANSWER, 0));
+            Self::record_smoke(format_args!(
+                "ordinary Anywhere Panel/close: panel_same_frame={pick_same_frame} close_seen={closed} home_before={home_before_reopen} pending_session={pending_session} pending_focus_loss={pending_focus_loss} tools_reopen={}",
+                reopened.is_ok()));
+            reopened.ok()?;
             let close_recall = closed && get(edit) == DRAFT && edit_selection(edit) == (1, 4)
                 && self.anywhere_question.as_ref().is_some_and(|w| w.hwnd() == frame && w.ordinary_is_showing(session));
+            phase = "selected_text_panel_row";
             self.reveal_launcher();
             self.capture_done(Ok("仅用于临时视图的合成背景 🦊".into()));
             self.dispatch_native_message(&wake);
@@ -586,8 +598,13 @@ impl App {
             let temporary = self.exercise_key(VK_RETURN, self.active_results(), false)
                 && self.anywhere_question.as_ref().is_some_and(|w| w.hwnd() == frame && w.document().is_some()
                     && w.ordinary_session().is_none());
+            phase = "recall_after_temporary_escape";
             native_key(self, edit, VK_ESCAPE);
-            self.reveal_ordinary_composer().ok()?;
+            let temporary_retired = self.anywhere_question.as_ref().is_some_and(|window| window.document().is_none());
+            let recalled = self.reveal_ordinary_composer();
+            Self::record_smoke(format_args!(
+                "ordinary Anywhere temporary: opened={temporary} retired={temporary_retired} recalled={}", recalled.is_ok()));
+            recalled.ok()?;
             let exact_recall = temporary && self.anywhere_question.as_ref().is_some_and(|w|
                 w.hwnd() == frame && w.ordinary_is_showing(session))
                 && get(edit) == DRAFT && edit_selection(edit) == (1, 4) && unsafe { GetFocus() == edit }
@@ -595,8 +612,18 @@ impl App {
 
             // The native popup itself is not driven by smoke. Exercise its
             // exact returned-provider commit under a real focused model button.
+            phase = "initial_model_receipt";
             unsafe { SetFocus(model); }
-            let model_receipt = self.anywhere_question.as_ref()?.ordinary_model_smoke_receipt()?;
+            let model_receipt = self.anywhere_question.as_ref()?.ordinary_model_smoke_receipt();
+            Self::record_smoke(format_args!(
+                "ordinary Anywhere model admission: ordinary_foreground={} model_focus={} model_visible={} model_enabled={} receipt={}",
+                self.ordinary_has_foreground(),
+                unsafe { GetFocus() == model },
+                unsafe { IsWindowVisible(model) != 0 },
+                unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(model) != 0 },
+                model_receipt.is_some()));
+            let model_receipt = model_receipt?;
+            phase = "initial_model_commit";
             self.commit_ordinary_model(model_receipt, provider.clone(), DRAFT).ok()?;
             let model_chosen_without_send = self.ordinary_anywhere.model.as_ref() == Some(&provider)
                 && self.next == start && get(edit) == DRAFT && edit_selection(edit) == (1, 4)
@@ -624,6 +651,7 @@ impl App {
                     expansion = Some(!self.ordinary_anywhere.quick && get(output) == smoke::SECOND
                         && edit_selection(output) == (1, 3) && unsafe { GetFocus() == output } && self.next == start + 2);
 
+                    phase = "synthetic_cancel_begin";
                     let owner = OrdinaryOwner { session, request: self.next + 1 };
                     let (id, stop) = self.begin_anywhere_target(Job::Assistant, "测试取消".into(),
                         None, Some(ReplyTarget::Ordinary(owner))).ok()?;
@@ -649,6 +677,7 @@ impl App {
             // Same alias, changed exact endpoint identity. No stale binding
             // can be sent; an explicit new selection keeps text and starts
             // with one plain user turn, even after the owned loopback turns.
+            phase = "owned_endpoint_change";
             let mut changed = provider.clone();
             changed.url = if provider.endpoint().ok()?.port() == Some(1) {
                 "http://127.0.0.1:2/v1/chat/completions"
@@ -660,9 +689,12 @@ impl App {
             let old_connection_blocked = self.checked_ordinary_provider(&provider).is_err();
             set(edit, DRAFT);
             send(edit, EM_SETSEL, 1, 4);
+            phase = "replacement_model_receipt";
             unsafe { SetFocus(model); }
             let model_receipt = self.anywhere_question.as_ref()?.ordinary_model_smoke_receipt()?;
+            phase = "replacement_model_commit";
             self.commit_ordinary_model(model_receipt, changed.clone(), DRAFT).ok()?;
+            phase = "aggregate";
             let turns = self.ordinary_anywhere.conversation.request("下一问");
             let reconnected_without_history = old_connection_blocked
                 && self.ordinary_anywhere.model.as_ref() == Some(&changed)
@@ -678,6 +710,13 @@ impl App {
                 && exact_recall && model_chosen_without_send && reconnected_without_history && host_untouched && (!hosted
                 || (transport == Some(true) && expansion == Some(true) && cancellation == Some(true))))
         })() == Some(true);
+        if !passed {
+            Self::record_smoke(format_args!(
+                "ordinary Anywhere early/failed phase: {phase}; host_foreground={} host_pick={} panel_ready={} has_rows={} ordinary_foreground={}",
+                unsafe { GetForegroundWindow() == self.h }, self.view == View::Pick,
+                self.items_pick_session == Some(self.pick_session), !self.items.is_empty(),
+                self.ordinary_has_foreground()));
+        }
         if self.busy.as_ref().is_some_and(|job| matches!(job.anywhere, Some(ReplyTarget::Ordinary(_)))) {
             if let Some(job) = self.busy.take() { job.cancel.store(true, Ordering::Relaxed); }
         }
