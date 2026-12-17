@@ -506,7 +506,8 @@ impl Default for Settings {
             mouse_hold_ms: 420,
             auto_translate: true,
             allow_remote_auto_translate: false,
-            translation_provider: "local".into(),
+            // Offering a starter connection is not a saved choice to use it.
+            translation_provider: String::new(),
             target_language: "zh-CN".into(),
             providers: vec![Provider {
                 id: "local".into(),

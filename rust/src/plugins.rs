@@ -130,6 +130,7 @@ pub enum Run {
     RevealLocalFile,
     CopyObject(ObjectCopy),
     Translation,
+    ConfigureTranslation,
     Preset(Preset),
     TextPreset(Preset),
     Shortcut(Shortcut),
@@ -422,6 +423,23 @@ impl Visibility {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct TranslationBinding {
+    pub(crate) provider: core::Provider,
+    pub(crate) instructions: String,
+}
+
+impl TranslationBinding {
+    pub(crate) fn from_settings(settings: &Settings) -> Option<Self> {
+        let id = &settings.translation_provider;
+        if id.trim().is_empty() || settings.target_language.trim().is_empty() { return None; }
+        let mut matching = settings.providers.iter().filter(|provider| provider.id.eq_ignore_ascii_case(id));
+        let provider = matching.next()?;
+        if matching.next().is_some() || provider.endpoint().is_err() { return None; }
+        Some(Self { provider: provider.clone(), instructions: settings.translation().system_prompt })
+    }
+}
+
 #[derive(Default)]
 pub struct Registry {
     pub packages: Vec<Package>,
@@ -429,6 +447,7 @@ pub struct Registry {
     pub errors: Vec<String>,
     state: EnabledState,
     visibility: Visibility,
+    translation: Option<TranslationBinding>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Match {
@@ -827,6 +846,9 @@ fn home_translation_body(raw: &str) -> Option<&str> {
 
 impl Registry {
     #[cfg(any(windows, test))]
+    pub(crate) fn translation_binding(&self) -> Option<&TranslationBinding> { self.translation.as_ref() }
+
+    #[cfg(any(windows, test))]
     pub(crate) fn preview_shortcut(shortcut: &Shortcut, sample: &str) -> Res<[Option<String>; 2]> {
         if sample.trim().is_empty() {
             return Err("请填写样本文字。".into());
@@ -935,24 +957,21 @@ impl Registry {
                 surfaces: vec![Surface::Launcher], rules: vec![(Rule::HomeClipboardQuestion, None)],
                 preview: None, run: Run::AskAboutClipboard,
             });
-            s.entries.push(Entry {
-                id: "core/panel/translate".into(),
-                plugin: ANYWHERE.into(),
-                title: format!("翻译 → {}", settings.target_language),
-                surfaces: vec![Surface::Selection],
-                rules: vec![(Rule::Any, None)],
-                preview: None,
-                run: Run::Translation,
-            });
-            s.entries.push(Entry {
-                id: HOME_TRANSLATION.into(),
-                plugin: ANYWHERE.into(),
-                title: format!("翻译 → {}", settings.target_language),
-                surfaces: vec![Surface::Launcher],
-                rules: vec![(Rule::HomeTranslation, None)],
-                preview: None,
-                run: Run::Translation,
-            });
+            s.translation = TranslationBinding::from_settings(settings);
+            let (home, panel, title, run) = if s.translation.is_some() {
+                (HOME_TRANSLATION, PICK_TRANSLATION, format!("翻译 → {}", settings.target_language), Run::Translation)
+            } else {
+                (HOME_TRANSLATION_SETUP, PICK_TRANSLATION_SETUP, "设置翻译连接…".into(), Run::ConfigureTranslation)
+            };
+            for (id, surface, rule) in [
+                (panel, Surface::Selection, Rule::Any),
+                (home, Surface::Launcher, Rule::HomeTranslation),
+            ] {
+                s.entries.push(Entry {
+                    id: id.into(), plugin: ANYWHERE.into(), title: title.clone(),
+                    surfaces: vec![surface], rules: vec![(rule, None)], preview: None, run: run.clone(),
+                });
+            }
             for p in &settings.presets {
                 if let Some(policy) = p.text_dispatch.filter(|_| p.web_url.is_none()) {
                     if p.provider.as_deref().and_then(|id| settings.provider(id).ok())
@@ -1455,15 +1474,16 @@ impl Registry {
                 }
                 result.push(Match {
                     id: a.id.clone(),
-                    score: if surface == Surface::Selection && matches!(a.run, Run::Translation) {
-                        score + 42
-                    } else {
-                        score
+                    score: match (&a.run, surface) {
+                        (Run::Translation, Surface::Selection) => score + 42,
+                        (Run::ConfigureTranslation, Surface::Selection) => score - 8,
+                        _ => score,
                     },
                     title: a.title.clone(),
                     plugin: a.plugin.clone(),
-                    // The text may make a window eligible, but never goes to the executable.
-                    input: if matches!(a.run, Run::ExternalWindow { .. }) {
+                    // The text may make these eligible, but isn't an input
+                    // to either the config page or an external window.
+                    input: if matches!(a.run, Run::ExternalWindow { .. } | Run::ConfigureTranslation) {
                         String::new()
                     } else {
                         input.to_owned()
@@ -1479,7 +1499,9 @@ impl Registry {
         // An actually eligible existing exact keyword keeps its established meaning.
         // Do not treat broad, fuzzy, or currently invisible rules as collisions.
         if result.iter().any(|m| m.score == EXACT_KEYWORD_SCORE) {
-            if translation_body.is_some() { result.retain(|m| m.id != HOME_TRANSLATION); }
+            if translation_body.is_some() {
+                result.retain(|m| m.id != HOME_TRANSLATION && m.id != HOME_TRANSLATION_SETUP);
+            }
             if surface == Surface::Launcher { result.retain(|m| m.id != HOME_CLIPBOARD_QUESTION); }
         }
         // A legacy sys shortcut overrides only the exact launcher command.
@@ -1499,6 +1521,9 @@ impl Registry {
     }
 }
 pub(crate) const HOME_TRANSLATION: &str = "core/home/translate";
+pub(crate) const PICK_TRANSLATION: &str = "core/panel/translate";
+pub(crate) const HOME_TRANSLATION_SETUP: &str = "core/home/configure-translation";
+pub(crate) const PICK_TRANSLATION_SETUP: &str = "core/panel/configure-translation";
 pub(crate) const HOME_CLIPBOARD_QUESTION: &str = "core/home/clipboard-question";
 pub(crate) const ASK_ABOUT_SELECTION: &str = "core/panel/ask-about-selection";
 pub(crate) const COPY_FILE_STEMS: &str = "core/object/copy-file-stems";
@@ -2127,8 +2152,80 @@ mod tests {
     }
 
     #[test]
+    fn translation_first_run_requires_exact_config_and_only_offers_settings_without_it() {
+        let (root, _) = fixture();
+        let routes = |registry: &Registry, raw: &str, surface: Surface| {
+            let (query, command_only) = launcher_text_query(raw);
+            let results = match surface {
+                Surface::Launcher => registry.query_launcher_input(&HostInput::text(query).unwrap(), command_only, raw),
+                Surface::Selection => registry.query_pick(&HostInput::text(raw).unwrap(), &[]),
+            };
+            results.into_iter().filter(|hit| matches!(hit.run, Run::Translation | Run::ConfigureTranslation))
+                .collect::<Vec<_>>()
+        };
+        let fresh = Settings::default();
+        let omitted = Settings::parse(r#"{"TargetLanguage":"ja-JP"}"#).unwrap();
+        assert!(fresh.translation_provider.is_empty() && omitted.translation_provider.is_empty());
+        assert_eq!(fresh.providers[0], omitted.providers[0]);
+        assert_eq!(fresh.providers[0].id, "local");
+        // An old explicit binding, even ASCII-cased, still works. A running
+        // server isn't needed to read or list the saved options.
+        let configured = Settings::parse(r#"{"TranslationProvider":"LOCAL"}"#).unwrap();
+        let bound_registry = Registry::load(&configured, &root, &root);
+        let original = bound_registry.translation_binding().unwrap();
+        assert_eq!(original.provider, fresh.providers[0]);
+        for (surface, id, raw, expected) in [
+            (Surface::Launcher, HOME_TRANSLATION, ">fy  A 🦊  ", "A 🦊  "),
+            (Surface::Selection, PICK_TRANSLATION, " A 🦊  ", " A 🦊  "),
+        ] {
+            let found = routes(&bound_registry, raw, surface);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].id, id);
+            assert_eq!(found[0].run, Run::Translation);
+            assert_eq!(found[0].input, expected);
+        }
+        let mut retargeted = configured.clone();
+        retargeted.providers[0].model.push_str("-different");
+        assert_ne!(TranslationBinding::from_settings(&retargeted).as_ref().unwrap().provider, original.provider);
+
+        let mut unbound = configured.clone();
+        unbound.translation_provider.clear();
+        let mut absent = configured.clone();
+        absent.translation_provider = "deleted".into();
+        let mut invalid_url = configured.clone();
+        invalid_url.providers[0].url = "http://example.invalid/v1".into();
+        let mut invalid_model = configured.clone();
+        invalid_model.providers[0].model = "  ".into();
+        let mut ambiguous = configured;
+        ambiguous.providers.push(ambiguous.providers[0].clone());
+        for settings in [fresh, omitted, unbound, absent, invalid_url, invalid_model, ambiguous] {
+            let registry = Registry::load(&settings, &root, &root);
+            assert!(registry.translation_binding().is_none()); // Never fall back to another configured provider.
+            for (surface, id, raw) in [
+                (Surface::Launcher, HOME_TRANSLATION_SETUP, ">fy  A 🦊  "),
+                (Surface::Selection, PICK_TRANSLATION_SETUP, " A 🦊  "),
+            ] {
+                let found = routes(&registry, raw, surface);
+                assert_eq!(found.len(), 1);
+                assert_eq!(found[0].id, id);
+                assert_eq!(found[0].title, "设置翻译连接…");
+                assert_eq!(found[0].run, Run::ConfigureTranslation);
+                assert!(found[0].input.is_empty() && found[0].preview.is_none());
+            }
+            assert!(routes(&registry, "fy A", Surface::Launcher).is_empty());
+            for input in [HostInput::None, HostInput::files(vec![root.join("unused.txt")]).unwrap()] {
+                assert!(registry.query_pick(&input, &[]).iter().all(|hit|
+                    !matches!(hit.run, Run::Translation | Run::ConfigureTranslation)));
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn home_translation_requires_literal_command_and_yields_exact_user_keywords() {
-        let (root, registry) = fixture();
+        let (root, _) = fixture();
+        let mut settings = Settings::parse(r#"{"TranslationProvider":"local"}"#).unwrap();
+        let registry = Registry::load(&settings, &root, &root);
         let home = |registry: &Registry, raw: &str| {
             let (query, only) = launcher_text_query(raw);
             let input = if query.is_empty() { HostInput::None } else { HostInput::text(query).unwrap() };
@@ -2168,7 +2265,6 @@ mod tests {
         ).unwrap());
         assert!(!registry.query_launcher_input(&image, true, raw).iter().any(|m| m.id == HOME_TRANSLATION));
 
-        let mut settings = Settings::default();
         settings.shortcuts.push(serde_json::from_str(r#"{"Name":"用户 fy","Keyword":"fY","Path":"fixture.exe"}"#).unwrap());
         let custom = Registry::load(&settings, &root, &root);
         let hits = home(&custom, raw);
@@ -2649,7 +2745,8 @@ mod tests {
             r#"{"example.url-inspect":true,"fixture.code-any":true}"#,
         )
         .unwrap();
-        let registry = Registry::load(&Settings::default(), &root, &root);
+        let settings = Settings::parse(r#"{"TranslationProvider":"local"}"#).unwrap();
+        let registry = Registry::load(&settings, &root, &root);
 
         let indented = "  if ok {\r\n    run()\r\n";
         let input = HostInput::text(indented).unwrap();

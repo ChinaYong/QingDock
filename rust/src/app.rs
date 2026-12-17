@@ -135,6 +135,8 @@ const OUTPUT_FRAME_MS: u32 = 33;
 pub(crate) const REPLY_APPEND_UNITS: usize = 160_000;
 const REPLY_APPEND_BYTES_PER_FRAME: usize = 32_768;
 const CLIPBOARD_READING: &str = "正在读取剪贴板…";
+const TRANSLATION_UNAVAILABLE: &str = "翻译配置已改变或无法读取。请重新读取配置，或在「设置 → 通用」检查翻译连接。";
+const TRANSLATION_FAILED: &str = "翻译失败。检查模型服务，或在「设置 → 通用」更换翻译连接后重试。";
 const SELECTION_START_FAILED: &str = "读取未启动，请重试。";
 const SELECTION_RETRY_LATER: &str = "上次读取未完成，稍后重试。";
 const EXPLORER_SELECTION_UNAVAILABLE: &str = "文件选区不明，重选后呼出。";
@@ -7777,51 +7779,106 @@ impl App {
             b.send(Worker::Done(id, result, complete));
         });
     }
+    fn check_translation_target(&self, hit: &plugins::Match) -> Res<Option<plugins::TranslationBinding>> {
+        let (run_id, setup_id) = match hit.surface {
+            Surface::Launcher => (plugins::HOME_TRANSLATION, plugins::HOME_TRANSLATION_SETUP),
+            Surface::Selection => (plugins::PICK_TRANSLATION, plugins::PICK_TRANSLATION_SETUP),
+        };
+        let expected = self.registry.translation_binding();
+        let admitted = match &hit.run {
+            Run::Translation => hit.id == run_id && expected.is_some() && !hit.input.trim().is_empty(),
+            Run::ConfigureTranslation => hit.id == setup_id && expected.is_none() && hit.input.is_empty(),
+            _ => false,
+        };
+        if !admitted || hit.plugin != plugins::ANYWHERE || hit.input_kind != InputKind::Text {
+            return Err(TRANSLATION_UNAVAILABLE.into());
+        }
+        self.require_plugin_visible(plugins::ANYWHERE, hit.surface)?;
+        let user = self.config.parent().ok_or(TRANSLATION_UNAVAILABLE)?;
+        if !self.registry.enabled(plugins::ANYWHERE)
+            || !Registry::enabled_on_disk(user, plugins::ANYWHERE, true).map_err(|_| TRANSLATION_UNAVAILABLE)?
+        {
+            return Err("AI Anywhere 已停用，请刷新插件。".into());
+        }
+        let revision = ConfigRevision::read(&self.config).map_err(|_| TRANSLATION_UNAVAILABLE)?;
+        // Don't reinterpret a disappeared saved profile as the starter model.
+        if revision == ConfigRevision::Missing && self.config_revision.as_ref() != Some(&revision) {
+            return Err(TRANSLATION_UNAVAILABLE.into());
+        }
+        let disk = revision.settings().map_err(|_| TRANSLATION_UNAVAILABLE)?;
+        if plugins::TranslationBinding::from_settings(&self.settings).as_ref() != expected
+            || plugins::TranslationBinding::from_settings(&disk).as_ref() != expected
+        {
+            return Err(TRANSLATION_UNAVAILABLE.into());
+        }
+        Ok(expected.cloned())
+    }
+
     fn translate_home(&mut self, hit: &plugins::Match, pending_paste: bool) -> Res<()> {
         let changed = || "正文或候选项已改变，请重新选择翻译动作。".to_owned();
         let stamp = self.action_stamp();
         let raw = get(self.search);
+        let row = self.selected_row();
+        let rows = HOME_RESULT_ROWS.with(Cell::get);
         let current = |app: &Self| {
             app.action_source_is_current(Surface::Launcher) && app.items_view == Some(View::Home)
-                && app.launcher_object.kind() == InputKind::None
+                && app.launcher_object.kind() == InputKind::None && app.selected_row() == row
+                && HOME_RESULT_ROWS.with(Cell::get) == rows
                 && !pending_paste && !app.paste_busy && !has_pending_session_event_since(0)
-                && !app.ime_blocks_focus(app.search) && app.action_stamp() == stamp
-                && get(app.search) == raw
+                && !EVENTS.with(|events| events.borrow().iter().any(|event| matches!(event, Event::Tray(_))))
+                && !app.ime_blocks_focus(app.search) && app.action_stamp() == stamp && get(app.search) == raw
         };
-        if !current(self) || hit.plugin != plugins::ANYWHERE || hit.surface != Surface::Launcher
-            || !matches!(hit.run, Run::Translation) || !self.registry.enabled(plugins::ANYWHERE)
-        {
-            return Err(changed());
-        }
+        if !current(self) || hit.surface != Surface::Launcher { return Err(changed()); }
         let (query, only) = plugins::launcher_text_query(&raw);
         let input = HostInput::text(query).map_err(|_| changed())?;
         if !self.registry.query_launcher_input(&input, only, &raw).contains(hit) {
             return Err(changed());
         }
-        self.require_plugin_visible(plugins::ANYWHERE, Surface::Launcher)?;
-        let user = self.config.parent().ok_or_else(changed)?;
-        if !Registry::enabled_on_disk(user, plugins::ANYWHERE, true)? {
-            return Err("AI Anywhere 已停用，请刷新插件。".into());
-        }
+        let binding = self.check_translation_target(hit)?;
         if !current(self) { return Err(changed()); }
-        self.translate_text(hit.input.clone())
+        self.open_translation_action(hit, binding)
     }
 
-    fn translate_text(&mut self, input: String) -> Res<()> {
-        if input.trim().is_empty() { return Err("没有选中的文本。".into()); }
-        let cfg = self.settings.translation();
-        let provider = self.settings.provider(cfg.provider.as_deref().unwrap_or(""))?;
-        provider.endpoint()?;
-        let turns = vec![
-            Turn::new("system", &cfg.system_prompt),
-            Turn::new("user", &input),
-        ];
-        let status = format!("连接 {}……", provider.id);
-        self.ask(Job::Translation, provider, String::new(), turns, None, false)?;
-        self.translation_output = TranslationOutput { text: String::new(), status };
-        self.switch(View::Translation);
-        self.refresh_output(true);
-        Ok(())
+    fn translate_pick(&mut self, hit: &plugins::Match) -> Res<()> {
+        let changed = || "选区或候选项已改变，请重新选择翻译动作。".to_owned();
+        let (stamp, session, generation, origin, row) = (self.action_stamp(), self.pick_session,
+            self.pick_generation, self.pick_origin, self.selected_row());
+        let input = self.pick_input()?;
+        let kinds = self.selection_item_kinds.clone();
+        let current = |app: &Self| {
+            app.pick_action_is_current() && app.items_view == Some(View::Pick)
+                && !has_pending_pick_change(&app.hotkeys) && !has_pending_session_event_since(0)
+                && app.selected_row() == row && app.pick_origin == origin && app.pick_session == session
+                && app.pick_generation == generation && app.action_stamp() == stamp
+                && app.selection_item_kinds == kinds && app.pick_input().as_ref() == Ok(&input)
+        };
+        if !current(self) || hit.surface != Surface::Selection || input.kind() != InputKind::Text
+            || !self.registry.query_pick(&input, &kinds).contains(hit)
+        {
+            return Err(changed());
+        }
+        self.require_plugin_visible(plugins::ANYWHERE, Surface::Selection)?;
+        if !current(self) { return Err(changed()); }
+        if !self.focus_for_pick_action() { return Ok(()); }
+        if !current(self) || unsafe { GetForegroundWindow() } != self.h { return Err(changed()); }
+        let binding = self.check_translation_target(hit)?;
+        if !current(self) || unsafe { GetForegroundWindow() } != self.h { return Err(changed()); }
+        self.open_translation_action(hit, binding)
+    }
+
+    fn open_translation_action(&mut self, hit: &plugins::Match, binding: Option<plugins::TranslationBinding>) -> Res<()> {
+        match (&hit.run, binding) {
+            (Run::ConfigureTranslation, None) => self.graphical_settings(), // No clipboard or request.
+            (Run::Translation, Some(binding)) => {
+                let turns = vec![Turn::new("system", &binding.instructions), Turn::new("user", &hit.input)];
+                self.ask(Job::Translation, binding.provider, String::new(), turns, None, false)?;
+                self.translation_output = TranslationOutput { text: String::new(), status: "正在翻译…".into() };
+                self.switch(View::Translation);
+                self.refresh_output(true);
+                Ok(())
+            }
+            _ => Err(TRANSLATION_UNAVAILABLE.into()),
+        }
     }
     fn require_question_plugin(&self, source: core::QuestionContext) -> Res<()> {
         let surface = match source {
@@ -9040,8 +9097,11 @@ impl App {
         // Generic Pick Text/FileList Process requires the stamped Pick mouse
         // release or owned keyboard route, never the legacy generic dispatch.
         if external_home::is_pick_process(&m) { return Ok(()); }
-        if m.id == plugins::HOME_TRANSLATION {
-            return self.translate_home(&m, home_paste_pending);
+        if matches!(m.run, Run::Translation | Run::ConfigureTranslation) {
+            return match m.surface {
+                Surface::Launcher => self.translate_home(&m, home_paste_pending),
+                Surface::Selection => self.translate_pick(&m),
+            };
         }
         if m.id == plugins::HOME_CLIPBOARD_QUESTION {
             self.status("按 Tab 移到该动作后按 Enter，也可以双击该动作。");
@@ -9053,8 +9113,7 @@ impl App {
         self.require_plugin_visible(&m.plugin, m.surface)?;
         let opens_ui = match &m.run {
             Run::ObjectDetails | Run::System | Run::OpenSettings | Run::OpenConversation
-                | Run::Shortcut(_) | Run::ExternalWindow { .. } | Run::External { .. }
-                | Run::Translation => true,
+                | Run::Shortcut(_) | Run::ExternalWindow { .. } | Run::External { .. } => true,
             Run::Preset(cfg) => cfg.web_url.is_none(),
             _ => false,
         };
@@ -9111,7 +9170,7 @@ impl App {
             Run::AskAboutSelection | Run::AskAboutClipboard =>
                 return Err("提问动作不可用，请重新选择。".into()),
             Run::ReopenProcessOutput { receipt } => self.reopen_pick_process_output(receipt)?,
-            Run::Translation => self.translate_text(input)?,
+            Run::Translation | Run::ConfigureTranslation => return Err(TRANSLATION_UNAVAILABLE.into()),
             Run::Preset(cfg) => {
                 if let Some(url) = cfg.web_url.as_ref() {
                     let url = url::Url::parse(url).map_err(|_| "网页地址无效。")?;
@@ -9476,7 +9535,8 @@ impl App {
                                 self.translation_output.text = text;
                                 "完成。".into()
                             }
-                            Err(error) => format!("翻译未完成：{error}"),
+                            Err(_) if j.cancel.load(Ordering::Relaxed) => "已取消翻译，保留已收到的文本。".into(),
+                            Err(_) => TRANSLATION_FAILED.into(),
                         };
                         if self.view == View::Translation {
                             self.update_output();
@@ -10739,7 +10799,7 @@ impl App {
                     }
                     if self.view == View::Home && f == self.search
                         && matches!(self.items.get(self.selected_row() as usize), Some((_, Action::Registered(hit)))
-                            if hit.id == plugins::HOME_TRANSLATION || hit.id == plugins::HOME_CLIPBOARD_QUESTION)
+                            if [plugins::HOME_TRANSLATION, plugins::HOME_TRANSLATION_SETUP, plugins::HOME_CLIPBOARD_QUESTION].contains(&hit.id.as_str()))
                     {
                         let hint = if matches!(&self.items[self.selected_row() as usize].1,
                             Action::Registered(hit) if hit.id == plugins::HOME_TRANSLATION)
@@ -18926,18 +18986,31 @@ exit $Code
 
         const SCRIPT: &str = "先前的合成脚本输出";
         const PARTIAL: &str = "已收到的片段";
-        let saved_settings = self.settings.clone();
-        let saved_registry = std::mem::take(&mut self.registry);
+        let root = std::env::temp_dir().join(format!("QingDock-SelectionTranslationSmoke-{}", std::process::id()));
+        if std::fs::create_dir(&root).is_err() { return false; }
         let (provider, worker) = match smoke::translation_loopback() {
             Ok(fixture) => fixture,
-            Err(_) => { self.registry = saved_registry; return false; }
+            Err(_) => { let _ = std::fs::remove_dir(&root); return false; }
         };
+        let path = root.join("config.json");
+        let mut owned = self.settings.clone();
+        owned.translation_provider = provider.id.clone();
+        owned.providers = vec![provider];
+        owned.auto_translate = true;
+        let revision = serde_json::to_vec(&owned).ok().and_then(|json| {
+            std::fs::write(&path, json).ok()?;
+            ConfigRevision::read(&path).ok()
+        });
+        let Some(revision) = revision else {
+            let _ = std::fs::remove_dir_all(&root);
+            return false;
+        };
+        let saved_settings = std::mem::replace(&mut self.settings, owned);
+        let saved_config = std::mem::replace(&mut self.config, path);
+        let saved_revision = self.config_revision.replace(revision);
+        let saved_registry = std::mem::take(&mut self.registry);
         let saved_process = self.process_output.replace(ProcessOutput { id: 0, text: SCRIPT.into(), status: String::new() });
         let saved_output = std::mem::take(&mut self.translation_output);
-        self.settings.translation_provider = provider.id.clone();
-        self.settings.providers.push(provider);
-        self.settings.auto_translate = true;
-        let root = std::env::temp_dir().join("QingDock-CI-Empty");
         self.registry = Registry::load(&self.settings, &root, &root);
         self.capture_done(Ok(smoke::QUESTION.into()));
         let dormant = self.busy.is_none() && worker.awaiting_first_request()
@@ -18997,6 +19070,9 @@ exit $Code
         self.translation_output = saved_output;
         self.settings = saved_settings;
         self.registry = saved_registry;
+        self.config = saved_config;
+        self.config_revision = saved_revision;
+        let _ = std::fs::remove_dir_all(&root);
         Self::record_smoke(format_args!(
             "selection translation: idle={dormant} opened={opened} completed={completed} loopback_served={served} script_preserved={script_preserved} completed_reopened={completed_reopened} completed_copy={completed_copy} cancelled={cancelled} cancelled_copy={cancelled_copy} separate_results={isolated}"
         ));
@@ -19004,6 +19080,7 @@ exit $Code
     }
 
     fn exercise_home_translation(&mut self) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CB_GETCOUNT, CB_GETCURSEL, CBS_DROPDOWNLIST};
         let root = std::env::temp_dir().join(format!("QingDock-HomeTranslationSmoke-{}", std::process::id()));
         if std::fs::create_dir(&root).is_err() { return false; }
         let (provider, probe) = match smoke::home_translation_loopback() {
@@ -19014,9 +19091,17 @@ exit $Code
         let saved_registry = std::mem::take(&mut self.registry);
         let saved_settings = self.settings.clone();
         let saved_output = std::mem::take(&mut self.translation_output);
-        self.settings.translation_provider = provider.id.clone();
-        self.settings.providers = vec![provider];
+        let saved_revision = self.config_revision.take();
+        let saved_panel = self.settings_panel.take();
+        let saved_layout = self.settings_home_layout.take();
+        self.settings.translation_provider.clear();
+        self.settings.providers = vec![provider.clone()];
         self.settings.target_language = "ja-JP".into();
+        let initial = serde_json::to_vec(&self.settings).ok().and_then(|bytes| {
+            std::fs::write(&self.config, &bytes).ok()?;
+            self.config_revision = ConfigRevision::read(&self.config).ok();
+            self.config_revision.as_ref().map(|_| bytes)
+        });
         self.registry = Registry::load(&self.settings, &root, &root);
         self.switch(View::Home);
         self.reveal();
@@ -19034,6 +19119,55 @@ exit $Code
         let dormant = |app: &Self| app.view == View::Home && app.busy.is_none()
             && app.next == next && probe.awaiting_first_request();
         let result = (|| -> Option<bool> {
+            let initial = initial.as_ref()?;
+            let wake = MSG { hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } };
+            set(self.search, ">fy 设置前的合成排查文字 🦊");
+            self.dispatch_native_message(&wake);
+            let setup = self.items.iter().position(|(_, action)| matches!(action, Action::Registered(hit)
+                if hit.id == plugins::HOME_TRANSLATION_SETUP && hit.input.is_empty()
+                    && matches!(hit.run, Run::ConfigureTranslation)))?;
+            self.select_row(setup);
+            let idle = dormant(self) && row(self).is_none();
+            let list = self.smoke_home_tab(false).filter(|&hwnd| idle && hwnd == self.results.hwnd())?;
+            self.dispatch_native_message(&MSG { hwnd: list, message: WM_KEYDOWN,
+                wParam: usize::from(VK_RETURN), lParam: 1, ..wake });
+            let opened_settings = self.view == View::Settings && self.next == next
+                && self.busy.is_none() && probe.awaiting_first_request();
+            let hwnd = self.settings_panel.as_ref()
+                .filter(|panel| opened_settings && panel.area() == SettingsArea::Host)?.hwnd();
+            let combo = unsafe { GetDlgItem(hwnd, 122) };
+            let native_combo = !combo.is_null() && unsafe { GetParent(combo) == hwnd
+                && IsWindowVisible(combo) != 0 && IsWindowEnabled(combo) != 0
+                && GetWindowLongW(combo, GWL_STYLE) as u32 & 3 == CBS_DROPDOWNLIST as u32
+                && GetForegroundWindow() == self.h }
+                && send(combo, CB_GETCOUNT, 0, 0) == 2 && send(combo, CB_GETCURSEL, 0, 0) == 0;
+            if native_combo {
+                unsafe { SetFocus(combo); }
+                if unsafe { GetFocus() == combo } {
+                    self.dispatch_native_message(&MSG { hwnd: combo, message: WM_KEYDOWN,
+                        wParam: usize::from(VK_DOWN), lParam: 1, ..wake });
+                }
+            }
+            let staged = native_combo && send(combo, CB_GETCURSEL, 0, 0) == 1
+                && self.settings.translation_provider.is_empty()
+                && std::fs::read(&self.config).ok().as_ref() == Some(initial)
+                && self.next == next && self.busy.is_none() && probe.awaiting_first_request();
+            let save = unsafe { GetDlgItem(hwnd, 104) };
+            if staged && !save.is_null() && unsafe { IsWindowVisible(save) != 0 && IsWindowEnabled(save) != 0 } {
+                unsafe { SetFocus(save); }
+                if unsafe { GetFocus() == save } {
+                    send(save, BM_CLICK, 0, 0);
+                    self.dispatch_native_message(&wake);
+                }
+            }
+            let published = staged && dormant(self) && self.settings.translation_provider == provider.id
+                && ConfigRevision::read(&self.config).ok().and_then(|rev| rev.settings().ok())
+                    .is_some_and(|disk| disk.translation_provider == provider.id && disk.providers == [provider.clone()]);
+            Self::record_smoke(format_args!(
+                "translation setup: idle={idle} opened_no_request={opened_settings} native_combo={native_combo} selected_draft_only={staged} saved_explicit_binding={published}"
+            ));
+            if !published { return Some(false); }
+
             let old = type_query(self, ">fy stale Synthetic input")?;
             self.select_row(old);
             let ticket = home_result_invoke(old);
@@ -19064,6 +19198,10 @@ exit $Code
             std::fs::write(&visibility, r#"{"qingdock.anywhere":{"HideLauncher":true}}"#).ok()?;
             let hidden = self.activate().is_err() && dormant(self);
             std::fs::remove_file(visibility).ok()?;
+            let bound = std::fs::read(&self.config).ok()?;
+            std::fs::remove_file(&self.config).ok()?;
+            let deleted_config = self.activate().is_err() && dormant(self);
+            std::fs::write(&self.config, bound).ok()?;
 
             let object = HostInput::files(vec![root.join("unused-not-opened.txt")]).ok()?;
             self.apply_launcher_object(object, None);
@@ -19073,9 +19211,9 @@ exit $Code
             let current = type_query(self, &query)?;
             self.select_row(current);
             let pre_authorized = ready && same_row && direct_stale && current_payload && search_enter
-                && ime && pending && disabled && hidden && object && dormant(self);
+                && ime && pending && disabled && hidden && deleted_config && object && dormant(self);
             Self::record_smoke(format_args!(
-                "home translation admission: ready={ready} same_row={same_row} stale={direct_stale} current_payload={current_payload} search_enter={search_enter} ime={ime} pending={pending} disabled={disabled} hidden={hidden} object={object}"
+                "home translation admission: ready={ready} same_row={same_row} stale={direct_stale} current_payload={current_payload} search_enter={search_enter} ime={ime} pending={pending} disabled={disabled} hidden={hidden} deleted_config={deleted_config} object={object}"
             ));
             if !pre_authorized { return Some(false); }
             self.focus();
@@ -19106,6 +19244,9 @@ exit $Code
         self.restore_launcher_draft();
         self.settings = saved_settings;
         self.config = saved_config;
+        self.config_revision = saved_revision;
+        self.settings_panel = saved_panel;
+        self.settings_home_layout = saved_layout;
         self.registry = saved_registry;
         self.translation_output = saved_output;
         set(self.search, &saved_query);
@@ -19632,7 +19773,14 @@ exit $Code
             && get(self.edit).is_empty() && self.selection_input == "sample English selection"
             && get(self.buttons[1]) == "复制选中文本"
             && unsafe { IsWindowVisible(self.buttons[1]) != 0 }
-            && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::Translation)))
+            && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m)
+                if match (&m.run, self.registry.translation_binding()) {
+                    (Run::Translation, Some(_)) => m.id == plugins::PICK_TRANSLATION
+                        && m.input == "sample English selection",
+                    (Run::ConfigureTranslation, None) => m.id == plugins::PICK_TRANSLATION_SETUP
+                        && m.input.is_empty(),
+                    _ => false,
+                }))
             && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m)
                 if m.id == plugins::COPY_SELECTION_TEXT && m.input.is_empty() && m.preview.is_none()))
             && width(self.h) < main_width
@@ -19653,7 +19801,7 @@ exit $Code
             && self.selection_input.is_empty()
             && unsafe { IsWindowVisible(self.edit) == 0 && IsWindowVisible(self.status) == 0 }
             && !self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m)
-                if matches!(m.run, Run::Translation) || m.id == plugins::COPY_SELECTION_TEXT))
+                if matches!(m.run, Run::Translation | Run::ConfigureTranslation) || m.id == plugins::COPY_SELECTION_TEXT))
             && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::OpenConversation)))
             && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if matches!(m.run, Run::OpenSettings)))
             && unsafe { IsWindowVisible(self.list) != 0 } && width(self.h) < main_width
@@ -20759,7 +20907,7 @@ exit $Code
             app.view == View::Pick && app.selection_error.is_none() && app.selection_input.is_empty()
                 && get(app.title) == "快捷菜单"
                 && !app.items.iter().any(|(_, a)| matches!(a, Action::Registered(h)
-                    if matches!(h.run, Run::Translation | Run::Preset(_) | Run::Shortcut(_))))
+                    if matches!(h.run, Run::Translation | Run::ConfigureTranslation | Run::Preset(_) | Run::Shortcut(_))))
         };
         let verify_dispatch = |app: &mut Self, expected: &str| -> (bool, bool, bool, bool) {
             let summary = get(app.title) == format!("已选中 {} 个字符", expected.chars().count())
@@ -20806,6 +20954,7 @@ exit $Code
                 std::fs::write(&self.config, r#"{
                     "LauncherHotkey":"Ctrl+Alt+Shift+F20","SelectionHotkey":"Ctrl+Alt+Shift+F21",
                     "MouseSideButton":"Off","AutoTranslate":false,"ClipboardFallback":false,"PanelGrid":false,
+                    "TranslationProvider":"local",
                     "Providers":[{"Id":"local","Url":"http://127.0.0.1:1/v1/chat/completions","Model":"fixture"}],
                     "Presets":[{"Name":"Whitespace Preset","Keyword":"wsp","Provider":"local"}],
                     "Shortcuts":[{"Name":"Whitespace Fixture","Keyword":"wsfix","Path":"fixture.exe","UseInput":true,"Confirm":false}]

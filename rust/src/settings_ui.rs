@@ -74,6 +74,8 @@ const FIND_SHORTCUT: u16 = 118;
 const PRESET_TEXT_DISPATCH: u16 = 119;
 const RESTORE_SHORTCUT: u16 = 120;
 const IMPORT_SHORTCUTS: u16 = 121;
+const TRANSLATION_PROVIDER: u16 = 122;
+const TRANSLATION_PROVIDER_FIELD: usize = 4;
 const MODEL_FIELD: usize = 2;
 const EDIT_CHANGED: u16 = 0x0300;
 const PRESET_PROVIDER_FIELD: usize = 2;
@@ -233,7 +235,7 @@ fn fields(m: Mode) -> &'static [Field] {
                     field("划词快捷键"),
                     field("鼠标侧键"),
                     field("长按毫秒"),
-                    field("翻译连接 ID"),
+                    field("翻译连接"),
                     field("翻译目标语言"),
                     check("划词失败时允许临时复制"),
                 ]
@@ -692,7 +694,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
         }
     }
     let event = match m {
-        WM_COMMAND if (matches!(w as u16, CAT | PRESET_PROVIDER | PRESET_TEXT_DISPATCH | FETCH_MODELS | MODEL_CATALOG | TEMPLATE_SHORTCUT | FIND_SHORTCUT | LIVE_THEME | LIVE_LAYOUT | LIVE_DOUBLE_PINYIN)
+        WM_COMMAND if (matches!(w as u16, CAT | TRANSLATION_PROVIDER | PRESET_PROVIDER | PRESET_TEXT_DISPATCH | FETCH_MODELS | MODEL_CATALOG | TEMPLATE_SHORTCUT | FIND_SHORTCUT | LIVE_THEME | LIVE_LAYOUT | LIVE_DOUBLE_PINYIN)
             || (matches!(w as u16, LIST | ADD | REMOVE | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK)
                 && crate::plugin_frame::is_plugin_frame(GetAncestor(h, GA_ROOT)))
             || (matches!(w as u16, PROVIDER_VISION_CHECK | PRESET_IMAGE_CHECK | PRESET_FILE_BODY_CHECK | PRESET_PANEL_PNG_CHECK | PRESET_PANEL_JPEG_CHECK | PRESET_PANEL_LARGE_JPEG_CHECK)
@@ -907,6 +909,11 @@ struct Editor {
     paragraphs: [HWND; 2],
     paragraph_labels: [HWND; 2],
     password_label: HWND,
+    translation_picker: HWND,
+    translation_choices: Vec<TranslationBinding>,
+    translation_binding: TranslationBinding,
+    translation_index: usize,
+    translation_drop: Option<bool>,
     provider_picker: HWND,
     provider_label: HWND,
     provider_choices: Vec<Option<String>>,
@@ -1073,6 +1080,7 @@ impl Editor {
         let mut script_editor = null_mut();
         // Keep each native label just before its edit control so its accessible
         // Name describes the field, not another row's label or its value.
+        let mut translation_picker = null_mut();
         let mut provider_picker = null_mut();
         let mut provider_label = null_mut();
         let mut dispatch_picker = null_mut();
@@ -1100,6 +1108,10 @@ impl Editor {
                 paragraphs[j] = win(h, "Edit", "",
                     WS_TABSTOP | WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
                     WS_EX_CLIENTEDGE, PARAGRAPH_EDIT + j as u16);
+            }
+            if area == SettingsArea::Host && i == TRANSLATION_PROVIDER_FIELD {
+                translation_picker = win(h, "ComboBox", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+                    0, TRANSLATION_PROVIDER);
             }
             if i == PRESET_PROVIDER_FIELD {
                 provider_label = win(h, "Static", "", 0, 0, 0);
@@ -1179,6 +1191,7 @@ impl Editor {
                 .any(|button| button.is_null() || SetWindowSubclass(
                     button, Some(shortcut_restore_button_proc), SHORTCUT_RESTORE_SUBCLASS, h as usize,
                 ) == 0)))
+            || (area == SettingsArea::Host && translation_picker.is_null())
             || (area == SettingsArea::Anywhere
                 && [dispatch_picker, dispatch_label, dispatch_help].iter().any(|field| field.is_null()))
         {
@@ -1244,6 +1257,11 @@ impl Editor {
             paragraphs,
             paragraph_labels,
             password_label,
+            translation_picker,
+            translation_choices: vec![],
+            translation_binding: TranslationBinding::Original(current.translation_provider.clone()),
+            translation_index: 0,
+            translation_drop: None,
             provider_picker,
             provider_label,
             provider_choices: Vec::new(),
@@ -1482,7 +1500,7 @@ impl Editor {
                 }
                 for field in [self.template_shortcut, self.restore_shortcut, self.restore_shortcut_hint, self.import_shortcut,
                     self.shortcut_find_label, self.shortcut_find_edit, self.shortcut_find_next,
-                    self.dispatch_picker, self.dispatch_label, self.dispatch_help]
+                    self.translation_picker, self.dispatch_picker, self.dispatch_label, self.dispatch_help]
                     .into_iter().filter(|field| !field.is_null())
                 {
                     msg(field, WM_SETFONT, self.font as usize, 1);
@@ -1541,6 +1559,10 @@ impl Editor {
                 }
             } else {
                 rect(self.hint, content, 42, w - content - EDGE, if short { 22 } else { 32 });
+            }
+            if !self.translation_picker.is_null() {
+                show(self.translation_picker, m == Mode::General);
+                msg(self.translation_picker, CB_SETDROPPEDWIDTH, px((w - left - EDGE).max(180)) as usize, 0);
             }
             if !self.dispatch_picker.is_null() {
                 for field in [self.dispatch_picker, self.dispatch_label, self.dispatch_help] {
@@ -1619,6 +1641,8 @@ impl Editor {
                 let is_password = m == Mode::Providers && i == PASSWORD_FIELD;
                 let is_provider = m == Mode::Agents && i == PRESET_PROVIDER_FIELD;
                 let is_dispatch = m == Mode::Agents && i == DISPATCH_MODE_FIELD;
+                let is_translation = m == Mode::General && i == TRANSLATION_PROVIDER_FIELD
+                    && !self.translation_picker.is_null();
                 let f = fields(m)
                     .get(i)
                     .filter(|_| !m.has_items() || self.index.is_some())
@@ -1644,7 +1668,7 @@ impl Editor {
                 let standard_edit = m != Mode::Appearance && !is_password && !is_provider && !is_dispatch
                     && paragraph.is_none() && f.is_some_and(|f| !f.check);
                 show(self.labels[i], standard_edit);
-                show(self.texts[i], standard_edit);
+                show(self.texts[i], standard_edit && !is_translation);
                 show(self.checks[i], f.is_some_and(|f| f.check));
                 if let Some(f) = f {
                     if m == Mode::Commands && i == FILE_EXTENSIONS_FIELD {
@@ -1691,6 +1715,8 @@ impl Editor {
                                 self.appearance[i]
                             } else if is_provider {
                                 self.provider_picker
+                            } else if is_translation {
+                                self.translation_picker
                             } else if is_dispatch {
                                 self.dispatch_picker
                             } else if is_password {
@@ -1701,7 +1727,7 @@ impl Editor {
                             left + tag,
                             y,
                             w - left - tag - reserved,
-                            if m == Mode::Appearance || is_provider || is_dispatch { 176 } else { row_height },
+                            if m == Mode::Appearance || is_provider || is_dispatch || is_translation { 176 } else { row_height },
                         );
                         if script {
                             if !inline_script {
@@ -1833,9 +1859,10 @@ impl Editor {
                     self.general.selection_hotkey.clone(),
                     self.general.mouse_side_button.clone(),
                     self.general.mouse_hold_ms.to_string(),
-                    self.general.translation_provider.clone(),
+                    String::new(),
                     self.general.target_language.clone(),
                 ]);
+                self.fill_translation_picker();
                 self.flag(6, self.general.clipboard_fallback);
             }
             (Mode::Agents, Some(i)) => {
@@ -1990,6 +2017,94 @@ impl Editor {
         staged_matches && self.credentials.is_empty()
             && self.loaded_plugin_fields.as_ref()
                 .is_some_and(|fields| self.plugin_field_values().as_ref() == Some(fields))
+    }
+
+    fn fill_translation_picker(&mut self) {
+        if self.translation_picker.is_null() { return; }
+        let combo = self.translation_picker;
+        self.translation_drop = None;
+        if msg(combo, CB_GETDROPPEDSTATE, 0, 0) != 0 {
+            msg(combo, CB_SHOWDROPDOWN, 0, 0);
+        }
+        self.translation_choices.clear();
+        msg(combo, CB_RESETCONTENT, 0, 0);
+        let (options, selected) = translation_choices(&self.general.providers, &self.translation_binding);
+        for (choice, label) in options {
+            if msg(combo, CB_ADDSTRING, 0, wide(&label).as_ptr() as isize)
+                != self.translation_choices.len() as isize
+            {
+                self.translation_choices.clear();
+                msg(combo, CB_RESETCONTENT, 0, 0);
+                put(self.err, "翻译连接列表无法加载；请重新打开设置。");
+                return;
+            }
+            self.translation_choices.push(choice);
+        }
+        self.translation_index = selected;
+        msg(combo, CB_SETCURSEL, selected, 0);
+    }
+
+    fn translation_notification(&mut self, code: u16) {
+        let combo = self.translation_picker;
+        let apply = match u32::from(code) {
+            CBN_DROPDOWN => { self.translation_drop = Some(false); false }
+            CBN_SELENDOK if self.translation_drop.is_some() => { self.translation_drop = Some(true); false }
+            CBN_SELENDCANCEL if self.translation_drop.is_some() => { self.translation_drop = Some(false); false }
+            CBN_CLOSEUP => match self.translation_drop.take() {
+                Some(true) => true,
+                Some(false) => {
+                    msg(combo, CB_SETCURSEL, self.translation_index, 0);
+                    false
+                }
+                None => false,
+            },
+            CBN_SELCHANGE => self.translation_drop.is_none() && msg(combo, CB_GETDROPPEDSTATE, 0, 0) == 0,
+            _ => false,
+        };
+        if apply {
+            let index = msg(combo, CB_GETCURSEL, 0, 0) as usize;
+            if let Some(choice) = self.translation_choices.get(index).filter(|_| index != self.translation_index) {
+                self.translation_index = index;
+                self.translation_binding = choice.clone();
+            }
+        }
+    }
+
+    fn capture_translation_binding(&self) -> Res<String> {
+        let combo = self.translation_picker;
+        if self.translation_drop.is_some() || msg(combo, CB_GETDROPPEDSTATE, 0, 0) != 0
+            || self.translation_choices.get(self.translation_index).is_none()
+            || msg(combo, CB_GETCOUNT, 0, 0) != self.translation_choices.len() as isize
+            || msg(combo, CB_GETCURSEL, 0, 0) != self.translation_index as isize
+        {
+            return Err("请选择有效的翻译连接，或选「不绑定翻译连接」。".into());
+        }
+        translation_value(&self.translation_binding, &self.general.providers)
+    }
+
+    fn verify_translation_binding_on_save(&self) -> Res<()> {
+        use std::io::Read;
+        let TranslationBinding::Model(model) = &self.translation_binding else { return Ok(()); };
+        translation_value(&self.translation_binding, &self.general.providers)?;
+        if self.mode == Mode::General { self.capture_translation_binding()?; }
+        // A separate Anywhere settings window can publish while this Host
+        // form is parked. Only newly chosen destinations need this check.
+        // The ordinary Host publication still owns the config revision CAS.
+        const MAX: u64 = 2 * 1024 * 1024;
+        let disk = match std::fs::File::open(self.config_dir.join("config.json")) {
+            Ok(file) => {
+                let mut raw = String::new();
+                file.take(MAX + 1).read_to_string(&mut raw).map_err(|_| TRANSLATION_RESELECT)?;
+                if raw.len() as u64 > MAX { return Err(TRANSLATION_RESELECT.into()); }
+                Settings::parse(&raw).map_err(|_| TRANSLATION_RESELECT)?
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+            Err(_) => return Err(TRANSLATION_RESELECT.into()),
+        };
+        if eligible_translation_provider(&disk.providers, &model.id) != Some(model) {
+            return Err(TRANSLATION_RESELECT.into());
+        }
+        Ok(())
     }
 
     fn fill_provider_picker(&mut self, previous: Option<String>) {
@@ -2574,7 +2689,7 @@ impl Editor {
                     .ok()
                     .filter(|n| (230..=1600).contains(n))
                     .ok_or("长按时间必须在 230–1600 毫秒之间。")?;
-                let provider = self.one(4);
+                let provider = self.capture_translation_binding()?;
                 let lang = self.one(5);
                 if lang.is_empty() {
                     return Err("请输入翻译目标语言，例如 zh-CN。".into());
@@ -3263,6 +3378,9 @@ impl Editor {
                     self.fill();
                 }
             }
+            Event::Command(TRANSLATION_PROVIDER, code) if self.mode == Mode::General => {
+                self.translation_notification(code);
+            }
             Event::Command(PRESET_PROVIDER, code) if self.mode == Mode::Agents => {
                 let before = self.provider_choices.get(self.provider_index).cloned();
                 self.provider_notification(code);
@@ -3328,6 +3446,7 @@ impl Editor {
             }
             Event::Command(SAVE, 0) => {
                 if self.mode == Mode::Providers { self.clear_catalog(); }
+                if self.area == SettingsArea::Host { self.verify_translation_binding_on_save()?; }
                 self.capture()?;
                 if let Some(template) = &self.shortcut_template {
                     let draft = self.general.shortcuts.get(template.row).ok_or("新指令草稿已失效，请重新新建。")?;
@@ -3600,6 +3719,132 @@ fn merge_simple(
     Ok(output)
 }
 
+// Keep an untouched legacy value exact. A new selection, unlike an original
+// ID, is bound to the actual model and endpoint the user saw while choosing.
+#[derive(Clone, PartialEq, Eq)]
+enum TranslationBinding {
+    Original(String),
+    Unbound,
+    Model(Provider),
+}
+
+const TRANSLATION_RESELECT: &str = "翻译连接已改变或不再可用。草稿未保存，请刷新并重新选择连接。";
+
+fn eligible_translation_provider<'a>(providers: &'a [Provider], id: &str) -> Option<&'a Provider> {
+    if id.trim().is_empty() { return None; }
+    let mut found = providers.iter().filter(|provider| provider.id.eq_ignore_ascii_case(id));
+    let provider = found.next()?;
+    (found.next().is_none() && provider.endpoint().is_ok()).then_some(provider)
+}
+
+fn translation_display_name(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let might_be_secret = ["sk-", "aiza", "ghp_", "github_pat_", "xox", "bearer "].iter()
+        .any(|prefix| lower.starts_with(*prefix));
+    (trimmed == value && !trimmed.is_empty() && trimmed.encode_utf16().count() <= 48 && !might_be_secret
+        && !trimmed.contains("://") && !lower.starts_with("www.")
+        && trimmed.chars().all(|ch| ch.is_alphanumeric()
+            || matches!(ch, ' ' | '.' | '-' | '_' | '/' | ':' | '(' | ')' | '+')))
+        .then_some(trimmed)
+}
+
+fn translation_choices(providers: &[Provider], staged: &TranslationBinding)
+    -> (Vec<(TranslationBinding, String)>, usize)
+{
+    let mut counts = BTreeMap::<String, usize>::new();
+    for provider in providers { *counts.entry(provider.id.to_ascii_lowercase()).or_default() += 1; }
+    let eligible = providers.iter().filter(|provider| !provider.id.trim().is_empty()
+        && counts.get(&provider.id.to_ascii_lowercase()) == Some(&1)
+        && provider.endpoint().is_ok()).collect::<Vec<_>>();
+    let none = if eligible.is_empty() { "不绑定（可到 AI Anywhere 添加模型）" } else { "不绑定翻译连接" };
+    let mut rows = vec![(TranslationBinding::Unbound, none.into())];
+    let mut selected = match staged {
+        TranslationBinding::Original(raw) if raw.is_empty() => Some(0),
+        TranslationBinding::Unbound => Some(0),
+        _ => None,
+    };
+    for (ordinal, provider) in eligible.iter().copied().enumerate() {
+        let selected_model = match staged {
+            TranslationBinding::Original(raw) => provider.id.eq_ignore_ascii_case(raw),
+            TranslationBinding::Model(model) => model == provider,
+            TranslationBinding::Unbound => false,
+        };
+        if selected_model { selected = Some(rows.len()); }
+        let locality = if provider.is_local() { "本机" } else { "已配置" };
+        let model = translation_display_name(&provider.model).unwrap_or("模型");
+        let alias = translation_display_name(&provider.id).map(str::to_owned)
+            .unwrap_or_else(|| format!("连接 {}", ordinal + 1));
+        rows.push((TranslationBinding::Model(provider.clone()), format!("{}. {locality} · {model}（{alias}）", ordinal + 1)));
+    }
+    // No usable row is silently selected if the old ID is missing, an
+    // endpoint is invalid, or a newly chosen same-ID destination has changed.
+    let selected = selected.unwrap_or_else(|| {
+        let label = match staged {
+            TranslationBinding::Original(_) if eligible.is_empty() => "原连接不可用（到 AI Anywhere 配置）",
+            TranslationBinding::Original(_) => "原连接不可用（保留原设置）",
+            TranslationBinding::Model(_) => "所选连接已改变，请重新选择",
+            TranslationBinding::Unbound => unreachable!(),
+        };
+        rows.push((staged.clone(), label.into()));
+        rows.len() - 1
+    });
+    (rows, selected)
+}
+
+fn translation_value(staged: &TranslationBinding, providers: &[Provider]) -> Res<String> {
+    match staged {
+        TranslationBinding::Original(raw) => Ok(raw.clone()),
+        TranslationBinding::Unbound => Ok(String::new()),
+        TranslationBinding::Model(model) if eligible_translation_provider(providers, &model.id) == Some(model) =>
+            Ok(model.id.clone()),
+        TranslationBinding::Model(_) => Err(TRANSLATION_RESELECT.into()),
+    }
+}
+
+
+#[test]
+fn translation_picker_preserves_legacy_and_requires_the_exact_new_destination() {
+    let mut settings = Settings::default();
+    let local = settings.providers[0].clone();
+    let cloud = Provider {
+        id: "fixture".into(),
+        url: "https://fixture.invalid/private-route".into(),
+        model: "daily-model".into(),
+        token_env: Some("DO_NOT_DISPLAY_TOKEN_ENV".into()),
+    };
+    let unusable = Provider { id: "invalid".into(), url: "http://fixture.invalid/".into(), ..cloud.clone() };
+    settings.providers.extend([cloud.clone(), unusable]);
+    let original = TranslationBinding::Original("LoCaL".into());
+    let (rows, selected) = translation_choices(&settings.providers, &original);
+    assert!(matches!(&rows[selected].0, TranslationBinding::Model(model) if model == &local));
+    assert_eq!(translation_value(&original, &settings.providers).unwrap(), "LoCaL");
+    assert_eq!(rows.len(), 3); // unbound, two eligible models; no invalid HTTP profile
+    assert!(rows[2].1.contains("daily-model") && rows[2].1.contains("fixture"));
+    assert!(!rows[2].1.contains("https:") && !rows[2].1.contains("private-route")
+        && !rows[2].1.contains("DO_NOT_DISPLAY_TOKEN_ENV"));
+    assert!(translation_display_name("https://example.invalid").is_none());
+    assert!(translation_display_name("sk-fixture").is_none());
+
+    let missing = TranslationBinding::Original("missing-legacy-id".into());
+    let (rows, selected) = translation_choices(&settings.providers, &missing);
+    assert!(rows[selected].0 == missing && rows[selected].1.contains("原连接不可用"));
+    assert_eq!(translation_value(&missing, &settings.providers).unwrap(), "missing-legacy-id");
+    let (rows, selected) = translation_choices(&settings.providers, &TranslationBinding::Unbound);
+    assert!(selected == 0 && rows[selected].0 == TranslationBinding::Unbound);
+    assert_eq!(translation_value(&rows[selected].0, &settings.providers).unwrap(), "");
+
+    let chosen = TranslationBinding::Model(cloud.clone());
+    assert_eq!(translation_value(&chosen, &settings.providers).unwrap(), "fixture");
+    settings.providers[1].url = "https://fixture.invalid/different".into();
+    let (rows, selected) = translation_choices(&settings.providers, &chosen);
+    assert!(rows[selected].0 == chosen && rows[selected].1.contains("所选连接已改变"));
+    assert!(translation_value(&chosen, &settings.providers).is_err());
+
+    settings.providers.push(Provider { id: "LOCAL".into(), ..local.clone() });
+    assert!(eligible_translation_provider(&settings.providers, "local").is_none());
+}
+
 fn select_choice<T: PartialEq>(h: HWND, options: &[(T, &str)], value: &T) {
     let index = options.iter().position(|(choice, _)| choice == value).unwrap_or(0);
     msg(h, CB_SETCURSEL, index, 0);
@@ -3773,8 +4018,11 @@ impl Panel {
     }
 
     pub(crate) fn resume(&mut self, current: &Settings) {
+        let refresh_translation = self.area() == SettingsArea::Host
+            && self.editor.mode == Mode::General && self.editor.general.providers != current.providers;
         self.editor.general = self.area().merge(current, &self.editor.general);
         self.editor.applied_theme = current.ui_theme;
+        if refresh_translation { self.editor.fill_translation_picker(); }
     }
 
     pub(crate) fn abandon_catalog(&mut self) {
@@ -4013,7 +4261,8 @@ impl Panel {
         }
         if message.message == WM_KEYDOWN
             && matches!(message.wParam as u16, VK_ESCAPE | VK_RETURN)
-            && [e.cat, e.provider_picker, e.model_catalog, e.dispatch_picker].into_iter().chain(e.appearance)
+            && [e.cat, e.translation_picker, e.provider_picker, e.model_catalog, e.dispatch_picker]
+                .into_iter().chain(e.appearance)
                 .filter(|h| !h.is_null()).any(|h| msg(h, CB_GETDROPPEDSTATE, 0, 0) != 0)
         {
             // Let the native drop-down accept or cancel the selection.
