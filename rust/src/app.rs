@@ -965,6 +965,7 @@ struct TranslationOutput {
 // Just the currently displayed local report; never an AI or process result.
 struct ImageCopyReport {
     id: u64,
+    format: crate::anywhere_wic::LocalCopyFormat,
     summary: String,
     image: Option<Vec<u8>>,
 }
@@ -3820,14 +3821,20 @@ impl App {
         self.switch_with_output(v, process, None);
     }
 
-    fn switch_with_image_copy(&mut self, id: u64, copy: crate::anywhere_wic::LocalPngCopy) {
-        let (width, height) = (copy.size.width(), copy.size.height());
-        let note = if copy.smaller.is_some() {
-            "像素尺寸及透明度不变；副本不保留原图附加信息。请选择一个新文件名。"
-        } else { "这张图片已经足够紧凑；重编码没有变小，未生成可保存副本。" };
+    fn switch_with_image_copy(&mut self, id: u64, copy: crate::anywhere_wic::LocalImageCopy) {
+        use crate::anywhere_wic::LocalCopyFormat;
+        let (width, height) = copy.size;
+        let (original, output, note) = match copy.format {
+            LocalCopyFormat::Png => ("原图", "重编码", "像素尺寸及透明度不变；副本不保留原图附加信息。"),
+            LocalCopyFormat::Jpeg => ("原图（按显示方向）", "有损 JPEG 副本（质量 80%）",
+                "不缩放；支持的方向已应用到像素。副本不保留原图附加信息，细节和颜色可能变化。"),
+        };
+        let next = if copy.smaller.is_some() { "请选择一个新文件名。" }
+            else { "重编码没有变小，未生成可保存副本。" };
         self.switch_with_output(View::Log, None, Some(ImageCopyReport {
             id,
-            summary: format!("原图：{width} × {height}，{} 字节\n重编码：{width} × {height}，{} 字节\n\n{note}",
+            format: copy.format,
+            summary: format!("{original}：{width} × {height}，{} 字节\n{output}：{width} × {height}，{} 字节\n\n{note}{next}",
                 copy.original_bytes, copy.output_bytes),
             image: copy.smaller,
         }));
@@ -4062,7 +4069,11 @@ impl App {
             View::Log => {
                 set(self.text, &lines(self.log_text()));
                 if let Some(report) = &self.image_copy_report {
-                    set(self.hint, "本地 PNG 压缩 · 原文件未修改");
+                    use crate::anywhere_wic::LocalCopyFormat;
+                    set(self.hint, match report.format {
+                        LocalCopyFormat::Png => "本地 PNG 压缩 · 原文件未修改",
+                        LocalCopyFormat::Jpeg => "本地 JPEG 有损压缩 · 原文件未修改",
+                    });
                     set(self.status, "");
                     show(self.buttons[1], false);
                     set(self.buttons[2], "另存副本…");
@@ -9616,10 +9627,15 @@ impl App {
                 && unsafe { GetForegroundWindow() == self.h && IsWindowVisible(self.buttons[2]) != 0 }
         };
         if !current() || self.test { return Ok(()); }
-        let mut path = wide("QingDock-compressed.png");
+        use crate::anywhere_wic::LocalCopyFormat;
+        let (name, filter, suffix) = match report.format {
+            LocalCopyFormat::Png => ("QingDock-compressed.png", "PNG 图片 (*.png)\0*.png\0", "png"),
+            LocalCopyFormat::Jpeg => ("QingDock-compressed.jpg", "JPEG 图片 (*.jpg;*.jpeg)\0*.jpg;*.jpeg\0", "jpg"),
+        };
+        let mut path = wide(name);
         path.resize(4096, 0);
-        let filter = wide("PNG 图片 (*.png)\0*.png\0");
-        let suffix = wide("png");
+        let filter = wide(filter);
+        let suffix = wide(suffix);
         let chosen = unsafe {
             let mut request: OPENFILENAMEW = std::mem::zeroed();
             request.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
@@ -9638,7 +9654,7 @@ impl App {
         use std::os::windows::ffi::OsStringExt;
         let Some(end) = path.iter().position(|&unit| unit == 0) else { return Ok(()); };
         let path = PathBuf::from(std::ffi::OsString::from_wide(&path[..end]));
-        if crate::explorer_selection::save_new_local_png(&path, image, current)? {
+        if crate::explorer_selection::save_new_local_image(&path, report.format, image, current)? {
             self.status("已另存为新文件，原图未修改。");
         }
         Ok(())

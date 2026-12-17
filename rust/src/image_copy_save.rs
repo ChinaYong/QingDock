@@ -1,6 +1,6 @@
-//! Explicit local PNG Save target. No source opens, replacement, or pathname cleanup.
+//! Explicit local image Save target. No source opens, replacement, or pathname cleanup.
 use super::anywhere_file_reader::{drive_mapping, literal_path, opened_exact_name, FileReadKind};
-use crate::core::Res;
+use crate::{anywhere_wic::LocalCopyFormat, core::Res};
 use std::{
     ffi::c_void,
     fs::File,
@@ -35,7 +35,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_VIRTUAL,
 };
 
-const LOCAL: &str = "请选择本地磁盘上的普通文件夹及新的 .png 文件名。";
+const LOCAL: &str = "请选择本地磁盘上的普通文件夹及新的文件名。";
 const COLLISION: &str = "这个名字已存在；原文件未改动，请另选新名字。";
 
 // NtSetInformationFile's documented FILE_RENAME_INFORMATION prefix. The
@@ -91,12 +91,19 @@ fn discard_temporary(file: &File) -> bool {
         FileDispositionInformation) }.0 == 0
 }
 
-pub(crate) fn save_new_local_png(path: &Path, bytes: &[u8], current: impl Fn() -> bool) -> Res<bool> {
+pub(crate) fn save_new_local_image(path: &Path, format: LocalCopyFormat, bytes: &[u8],
+    current: impl Fn() -> bool,
+) -> Res<bool> {
     if !current() { return Ok(false); }
-    if bytes.len() > 4 * 1024 * 1024 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Err("没有可保存的 PNG 副本。".into());
-    }
-    let (drive, tail) = literal_path(path, FileReadKind::LocalPngCopy).ok_or(LOCAL)?;
+    let (kind, signature, extension_error) = match format {
+        LocalCopyFormat::Png => (FileReadKind::LocalPngCopy, bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "请选择本地磁盘上的普通文件夹及新的 .png 文件名。"),
+        LocalCopyFormat::Jpeg => (FileReadKind::LocalJpegCopy,
+            bytes.starts_with(&[0xff, 0xd8]) && bytes.ends_with(&[0xff, 0xd9]),
+            "请选择本地磁盘上的普通文件夹及新的 .jpg 或 .jpeg 文件名。"),
+    };
+    if bytes.len() > 4 * 1024 * 1024 || !signature { return Err("没有可保存的图片副本。".into()); }
+    let (drive, tail) = literal_path(path, kind).ok_or(extension_error)?;
     let (folder, leaf) = tail.rsplit_once('\\').ok_or(LOCAL)?;
     let leaf: Vec<_> = leaf.encode_utf16().collect();
     if !(1..=255).contains(&leaf.len()) { return Err(LOCAL.into()); }

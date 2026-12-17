@@ -7,6 +7,7 @@ use crate::{
     anywhere_file_text::{self, FileContentRule, Format, Profile},
     anywhere_question::{Document, DocumentId, VisionSource},
     explorer_selection::{self, ExplorerReadSource, FileAttachment, FileReadKind},
+    anywhere_wic::LocalCopyFormat,
 };
 use std::time::Instant;
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
@@ -111,7 +112,7 @@ fn panel_image_kind(input: &HostInput, kinds: &[ShellItemKind], keyboard: bool) 
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Candidate {
-    LocalPngCopy,
+    LocalImageCopy(LocalCopyFormat),
     Text { profile: Profile, format: Format },
     Vision { kind: ImageFile, preset: core::Preset, target: core::VisionTarget, direct: bool, allow_downsample: bool },
 }
@@ -119,7 +120,8 @@ pub(super) enum Candidate {
 impl Candidate {
     fn read_kind(&self) -> FileReadKind {
         match self {
-            Self::LocalPngCopy => FileReadKind::LocalPngCopy,
+            Self::LocalImageCopy(LocalCopyFormat::Png) => FileReadKind::LocalPngCopy,
+            Self::LocalImageCopy(LocalCopyFormat::Jpeg) => FileReadKind::LocalJpegCopy,
             Self::Text { .. } => FileReadKind::Utf8Text,
             Self::Vision { kind: ImageFile::Png, .. } => FileReadKind::Png,
             Self::Vision { kind: ImageFile::Jpeg, preset, direct, allow_downsample, .. } => FileReadKind::Jpeg {
@@ -131,7 +133,7 @@ impl Candidate {
 
     fn is_direct(&self) -> bool {
         match self {
-            Self::LocalPngCopy => false,
+            Self::LocalImageCopy(_) => false,
             Self::Text { profile, .. } => !profile.is_compose(),
             Self::Vision { direct, .. } => *direct,
         }
@@ -143,13 +145,13 @@ impl Candidate {
         match self {
             Self::Text { profile, .. } => profile.is_compose(),
             Self::Vision { kind, direct: false, .. } => kind.source(false).enabled_in_preview(),
-            Self::Vision { direct: true, .. } | Self::LocalPngCopy => false,
+            Self::Vision { direct: true, .. } | Self::LocalImageCopy(_) => false,
         }
     }
 
     fn checked(&self, app: &App) -> Res<()> {
         match self {
-            Self::LocalPngCopy => Ok(()),
+            Self::LocalImageCopy(_) => Ok(()),
             Self::Text { profile, .. } => {
                 if !profile.is_compose() && !core::EXPLORER_DIRECT_FILE_PREVIEW_READY {
                     return Err("当前版本未启用 TXT/MD 直发。".into());
@@ -387,8 +389,16 @@ impl App {
 
     pub(super) fn pick_local_image_row(&self, input: &HostInput) -> Option<(i32, Item)> {
         if self.pick_file_body.keyboard.is_some() || self.passive_explorer_file_source().is_none() { return None; }
-        explorer_selection::png_file_candidate(input, &self.selection_item_kinds)?;
-        Some((90, ("压缩并另存副本…".into(), Action::FileBody(Box::new(Candidate::LocalPngCopy)))))
+        let (label, format) = Self::local_image_copy_choice(input, &self.selection_item_kinds)?;
+        Some((90, (label.into(), Action::FileBody(Box::new(Candidate::LocalImageCopy(format))))))
+    }
+
+    fn local_image_copy_choice(input: &HostInput, kinds: &[ShellItemKind]) -> Option<(&'static str, LocalCopyFormat)> {
+        if explorer_selection::png_file_candidate(input, kinds).is_some() {
+            Some(("压缩并另存副本…", LocalCopyFormat::Png))
+        } else if explorer_selection::jpeg_file_candidate(input, kinds).is_some() {
+            Some(("有损压缩 JPEG 并另存…", LocalCopyFormat::Jpeg))
+        } else { None }
     }
 
     pub(super) fn pick_file_body_rows(&self, input: &HostInput) -> Vec<(i32, Item)> {
@@ -502,7 +512,7 @@ impl App {
             if self.pick_file_body.pending.as_ref().is_some_and(|claim| claim.row == row) { return Ok(true); }
             return Err("上次文件读取尚未结束，请稍后再试。".into());
         }
-        if !matches!(candidate.as_ref(), Candidate::LocalPngCopy)
+        if !matches!(candidate.as_ref(), Candidate::LocalImageCopy(_))
             && self.anywhere_question.as_ref().is_some_and(|w| w.document().is_some())
         {
             return Err("AI Anywhere 已有提问；没有读取文件或替换原草稿。".into());
@@ -576,7 +586,7 @@ impl App {
 
         let body = result?;
         let body = match body {
-            FileAttachment::LocalPngCopy(copy) if claim.candidate == Candidate::LocalPngCopy => {
+            FileAttachment::LocalImageCopy(copy) if claim.candidate == Candidate::LocalImageCopy(copy.format) => {
                 if self.file_body_claim_is_current(&claim, true) && self.focus_for_pick_action()
                     && unsafe { GetForegroundWindow() } == self.h && self.file_body_snapshot_is_current(&claim)
                 {
@@ -584,8 +594,8 @@ impl App {
                 }
                 return Ok(());
             }
-            FileAttachment::LocalPngCopy(_) => return Err(STALE.into()),
-            other if claim.candidate != Candidate::LocalPngCopy => other,
+            FileAttachment::LocalImageCopy(_) => return Err(STALE.into()),
+            other if !matches!(&claim.candidate, Candidate::LocalImageCopy(_)) => other,
             _ => return Err(STALE.into()),
         };
         claim.candidate.checked(self)?;
@@ -691,6 +701,12 @@ mod tests {
             let input = HostInput::files(vec![PathBuf::from(name)]).unwrap();
             let kinds = [ShellItemKind::File];
             assert!(panel_image_kind(&input, &kinds, true) == Some(expected_kind));
+            assert!(App::local_image_copy_choice(&input, &[ShellItemKind::Folder]).is_none());
+            let local = App::local_image_copy_choice(&input, &kinds);
+            assert!(local == Some(match expected_kind {
+                ImageFile::Png => ("压缩并另存副本…", LocalCopyFormat::Png),
+                ImageFile::Jpeg => ("有损压缩 JPEG 并另存…", LocalCopyFormat::Jpeg),
+            }));
             assert!(App::file_body_rows_for_source(&settings, &input, &[ShellItemKind::Folder], true).is_empty());
             let rows = App::file_body_rows_for_source(&settings, &input, &kinds, true);
             let [(_, (label, Action::FileBody(candidate)))] = rows.as_slice() else {
@@ -723,7 +739,8 @@ mod tests {
         let rows = App::file_body_rows_for_source(&settings, &text, &[ShellItemKind::File], true);
         assert!(matches!(rows.as_slice(), [(_, (_, Action::FileBody(candidate)))]
             if candidate.is_keyboard_compose() && matches!(candidate.as_ref(), Candidate::Text { .. })));
-        assert!(!Candidate::LocalPngCopy.is_keyboard_compose());
+        assert!(!Candidate::LocalImageCopy(LocalCopyFormat::Png).is_keyboard_compose());
+        assert!(!Candidate::LocalImageCopy(LocalCopyFormat::Jpeg).is_keyboard_compose());
     }
 
     #[test]

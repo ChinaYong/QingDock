@@ -50,23 +50,23 @@ use windows_sys::Win32::{
 pub(crate) const FILE_TEXT_READ_WINDOW: Duration = Duration::from_millis(850);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FileReadKind { Utf8Text, Png, LocalPngCopy, Jpeg { allow_downsample: bool, allow_progressive: bool } }
+pub(crate) enum FileReadKind { Utf8Text, Png, LocalPngCopy, LocalJpegCopy, Jpeg { allow_downsample: bool, allow_progressive: bool } }
 
 impl FileReadKind {
     pub(crate) fn window(self) -> Duration {
-        match self { Self::Utf8Text => FILE_TEXT_READ_WINDOW, Self::Png | Self::LocalPngCopy | Self::Jpeg { .. } => Duration::from_millis(2600) }
+        match self { Self::Utf8Text => FILE_TEXT_READ_WINDOW, _ => Duration::from_millis(2600) }
     }
 
     fn max_bytes(self) -> usize {
         match self { Self::Utf8Text => MAX_FILE_BYTES, Self::Png | Self::LocalPngCopy => MAX_ENCODED_PNG_INPUT,
-            Self::Jpeg { .. } => MAX_ENCODED_JPEG_INPUT }
+            Self::LocalJpegCopy | Self::Jpeg { .. } => MAX_ENCODED_JPEG_INPUT }
     }
 
     fn matches_extension(self, extension: &str) -> bool {
         match self {
             Self::Utf8Text => extension.eq_ignore_ascii_case("txt") || extension.eq_ignore_ascii_case("md"),
             Self::Png | Self::LocalPngCopy => extension.eq_ignore_ascii_case("png"),
-            Self::Jpeg { .. } => extension.eq_ignore_ascii_case("jpg") || extension.eq_ignore_ascii_case("jpeg"),
+            Self::LocalJpegCopy | Self::Jpeg { .. } => extension.eq_ignore_ascii_case("jpg") || extension.eq_ignore_ascii_case("jpeg"),
         }
     }
 }
@@ -222,7 +222,7 @@ pub(super) fn read_from_verified_view(
         return Err(match window.kind {
             FileReadKind::Utf8Text => "选中文件超过 48 KiB，未使用其正文。",
             FileReadKind::Png | FileReadKind::LocalPngCopy => "所选 PNG 超过 8 MiB，未使用图片。",
-            FileReadKind::Jpeg { .. } => "所选 JPEG 超过 8 MiB，未使用图片。",
+            FileReadKind::LocalJpegCopy | FileReadKind::Jpeg { .. } => "所选 JPEG 超过 8 MiB，未使用图片。",
         }.into());
     }
     check()?;

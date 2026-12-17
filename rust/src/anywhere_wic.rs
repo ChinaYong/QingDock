@@ -1,5 +1,5 @@
-//! Bounded single-image normalization to PNG for explicitly prepared Anywhere
-//! requests. No file, Clipboard, preset or request sender is called here.
+//! Bounded single-image normalization for Anywhere and local image copies.
+//! No file, Clipboard, preset or request sender is called here.
 //! Do not use path, Explorer kind, suffix, MIME or thumbnail as a decode proof.
 //! Call with bytes already deliberately acquired by an authorized, bounded
 //! worker. This module does not grant permission to read a file or send data.
@@ -13,11 +13,12 @@ use crate::{
 };
 use std::ptr::null;
 use windows::{
-    core::Interface,
+    core::{Interface, PWSTR},
     Win32::{
         Foundation::{HGLOBAL, S_OK},
         Graphics::Imaging::{
-            CLSID_WICImagingFactory, CLSID_WICJpegDecoder, CLSID_WICPngDecoder, CLSID_WICPngEncoder,
+            CLSID_WICImagingFactory, CLSID_WICJpegDecoder, CLSID_WICJpegEncoder,
+            CLSID_WICPngDecoder, CLSID_WICPngEncoder,
             GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
             GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGRA, GUID_WICPixelFormat8bppGray,
             IWICBitmapDecoder, IWICBitmapEncoder, IWICBitmapSourceTransform, IWICImagingFactory,
@@ -29,8 +30,9 @@ use windows::{
             Com::{
                 CoCreateInstance, CoInitializeEx, CoUninitialize, IStream, STATFLAG_NONAME,
                 STATSTG, STREAM_SEEK_SET, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
-                StructuredStorage::CreateStreamOnHGlobal,
+                StructuredStorage::{CreateStreamOnHGlobal, PROPBAG2},
             },
+            Variant::{VARIANT, VT_R4},
         },
     },
 };
@@ -96,21 +98,57 @@ struct Raster {
     pixels: Vec<u8>,
 }
 
-/// Only a strictly smaller local copy exposes bytes to the Save picker.
-/// No original metadata, path or model grant is part of this type.
-pub(crate) struct LocalPngCopy {
-    pub(crate) size: ImageMetadata,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalCopyFormat { Png, Jpeg }
+
+/// The dimensions are in display orientation. Only a strictly smaller local
+/// copy exposes bytes to Save; no source metadata, path or model grant travels.
+pub(crate) struct LocalImageCopy {
+    pub(crate) format: LocalCopyFormat,
+    pub(crate) size: (u32, u32),
     pub(crate) original_bytes: usize,
     pub(crate) output_bytes: usize,
     pub(crate) smaller: Option<Vec<u8>>,
 }
 
-pub(crate) fn compress_local_png(encoded: Vec<u8>) -> Result<LocalPngCopy, MediaError> {
+impl LocalImageCopy {
+    fn new(format: LocalCopyFormat, size: (u32, u32), original_bytes: usize, bytes: Vec<u8>) -> Self {
+        let output_bytes = bytes.len();
+        Self { format, size, original_bytes, output_bytes,
+            smaller: (output_bytes < original_bytes).then_some(bytes) }
+    }
+}
+
+pub(crate) fn compress_local_png(encoded: Vec<u8>) -> Result<LocalImageCopy, MediaError> {
     let original_bytes = encoded.len();
     let png = normalize_png_with_policy(encoded, true)?;
-    let output_bytes = png.bytes.len();
-    Ok(LocalPngCopy { size: png.metadata, original_bytes, output_bytes,
-        smaller: (output_bytes < original_bytes).then_some(png.bytes) })
+    Ok(LocalImageCopy::new(LocalCopyFormat::Png, (png.metadata.width(), png.metadata.height()), original_bytes, png.bytes))
+}
+
+pub(crate) fn compress_local_jpeg(mut encoded: Vec<u8>) -> Result<LocalImageCopy, MediaError> {
+    let original_bytes = encoded.len();
+    if original_bytes == 0 || original_bytes > MAX_ENCODED_JPEG_INPUT { return Err(MediaError::InputLimit); }
+    // The original exact baseline envelope rejects progressive, ICC/Adobe,
+    // multi-picture/thumbnail and CMYK input. No large-image route here.
+    let JpegEnvelope { size, exif } = jpeg_envelope(&encoded).ok_or(MediaError::UnsupportedContainer)?;
+    if !raster_fits(size.0, size.1) { return Err(MediaError::RasterLimit); }
+    let orientation = strip_primary_exif(&mut encoded, exif);
+    let _apartment = Apartment::enter()?;
+    let factory: IWICImagingFactory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+        .map_err(|_| MediaError::NativeUnavailable)?;
+    let raster = decode_frame(&factory, &encoded, Some(size))?;
+    drop(encoded);
+    let raster = orient_primary_raster(raster, orientation)?;
+    let size = (raster.metadata.width(), raster.metadata.height());
+    // Fresh opaque BGR samples only, not a compressed source or its metadata.
+    let mut bgr = Vec::with_capacity((size.0 * size.1 * 3) as usize);
+    for pixel in raster.pixels.chunks_exact(4) { bgr.extend_from_slice(&pixel[..3]); }
+    drop(raster);
+    let bytes = encode_pixels(&factory, LocalCopyFormat::Jpeg, size, size.0 * 3, &bgr)?;
+    if !jpeg_envelope(&bytes).is_some_and(|out| out.size == size && out.exif.is_none()) {
+        return Err(MediaError::Encode);
+    }
+    Ok(LocalImageCopy::new(LocalCopyFormat::Jpeg, size, original_bytes, bytes))
 }
 
 /// Accept only bytes already explicitly acquired by the source worker. The
@@ -148,12 +186,7 @@ pub(crate) fn normalize_jpeg_for_scope(mut encoded: Vec<u8>, allow_downsample: b
     if scaled && (!allow_downsample || size.0 == 0 || size.1 == 0 || size.0 > 6_000 || size.1 > 6_000
         || u64::from(size.0) * u64::from(size.1) > 16_000_000)
     { return Err(MediaError::RasterLimit); }
-    let orientation = if let Some((segment, orientation)) = exif {
-        // WIC sees no source EXIF (including thumbnails or GPS) and cannot
-        // apply this transform itself. Apply it once to the decoded raster.
-        drop(encoded.drain(segment));
-        orientation
-    } else { Orientation::Normal };
+    let orientation = strip_primary_exif(&mut encoded, exif);
     let _apartment = Apartment::enter()?;
     let factory: IWICImagingFactory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
         .map_err(|_| MediaError::NativeUnavailable)?;
@@ -314,6 +347,13 @@ fn primary_exif_orientation(payload: &[u8]) -> Option<Orientation> {
 struct JpegEnvelope {
     size: (u32, u32),
     exif: Option<(std::ops::Range<usize>, Orientation)>,
+}
+
+fn strip_primary_exif(encoded: &mut Vec<u8>, exif: Option<(std::ops::Range<usize>, Orientation)>) -> Orientation {
+    // WIC sees no source EXIF and cannot apply the orientation itself.
+    let Some((segment, orientation)) = exif else { return Orientation::Normal; };
+    drop(encoded.drain(segment));
+    orientation
 }
 
 // ITU-T T.81 Annex B: distinguish marker-segment lengths from byte-stuffed
@@ -790,27 +830,42 @@ fn stream_len(stream: &IStream) -> Result<u64, MediaError> {
 }
 
 fn encode(factory: &IWICImagingFactory, raster: &Raster) -> Result<Vec<u8>, MediaError> {
+    encode_pixels(factory, LocalCopyFormat::Png, (raster.metadata.width(), raster.metadata.height()),
+        raster.stride, &raster.pixels)
+}
+
+fn encode_pixels(factory: &IWICImagingFactory, format: LocalCopyFormat, (width, height): (u32, u32),
+    stride: u32, pixels: &[u8],
+) -> Result<Vec<u8>, MediaError> {
+    let (codec, container, pixels_format) = match format {
+        LocalCopyFormat::Png => (&CLSID_WICPngEncoder, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA),
+        LocalCopyFormat::Jpeg => (&CLSID_WICJpegEncoder, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR),
+    };
     unsafe {
         let (backing, region) = bounded_stream(factory, MAX_OUTPUT)?;
         {
-            let encoder: IWICBitmapEncoder = CoCreateInstance(&CLSID_WICPngEncoder, None, CLSCTX_INPROC_SERVER)
+            let encoder: IWICBitmapEncoder = CoCreateInstance(codec, None, CLSCTX_INPROC_SERVER)
                 .map_err(|_| MediaError::NativeUnavailable)?;
             encoder.Initialize(&region, WICBitmapEncoderNoCache).map_err(|_| MediaError::Encode)?;
-            if encoder.GetContainerFormat().ok() != Some(GUID_ContainerFormatPng) { return Err(MediaError::Encode); }
+            if encoder.GetContainerFormat().ok() != Some(container) { return Err(MediaError::Encode); }
             let (mut frame, mut opts) = (None, None);
             encoder.CreateNewFrame(&mut frame, &mut opts).map_err(|_| MediaError::Encode)?;
             let frame = frame.ok_or(MediaError::Encode)?;
+            if format == LocalCopyFormat::Jpeg {
+                // WIC's documented ImageQuality option is a scalar VT_R4.
+                // Call before Initialize, fail closed if the option cannot be set.
+                let mut name: Vec<u16> = "ImageQuality\0".encode_utf16().collect();
+                let property = PROPBAG2 { pstrName: PWSTR(name.as_mut_ptr()), vt: VT_R4, ..Default::default() };
+                let quality = VARIANT::from(0.80f32);
+                opts.as_ref().ok_or(MediaError::Encode)?.Write(1, &property, &quality).map_err(|_| MediaError::Encode)?;
+            }
             frame.Initialize(opts.as_ref()).map_err(|_| MediaError::Encode)?;
-            let (width, height) = (raster.metadata.width(), raster.metadata.height());
             frame.SetSize(width, height).map_err(|_| MediaError::Encode)?;
-            let format = GUID_WICPixelFormat32bppBGRA;
-            let mut assigned = format;
+            let mut assigned = pixels_format;
             frame.SetPixelFormat(&mut assigned).map_err(|_| MediaError::Encode)?;
-            if assigned != format { return Err(MediaError::Encode); }
-            // Write raw pixels, never forward frame metadata, profiles, a
-            // source thumbnail, or original compressed blocks. The straight
-            // alpha bytes stay part of the new native compressed PNG.
-            frame.WritePixels(height, raster.stride, &raster.pixels).map_err(|_| MediaError::Encode)?;
+            if assigned != pixels_format { return Err(MediaError::Encode); }
+            // Raw pixels only: no source metadata, profile, or thumbnail.
+            frame.WritePixels(height, stride, pixels).map_err(|_| MediaError::Encode)?;
             frame.Commit().map_err(|_| MediaError::Encode)?;
             encoder.Commit().map_err(|_| MediaError::Encode)?;
         }
@@ -1235,13 +1290,77 @@ mod tests {
         let destination = exact.join("new.png");
         let existing = exact.join("untouched.png");
         std::fs::write(&existing, b"unchanged owned file").unwrap();
-        use crate::explorer_selection::save_new_local_png;
-        assert_eq!(save_new_local_png(&destination, &bytes, || false), Ok(false));
+        use crate::explorer_selection::save_new_local_image;
+        assert_eq!(save_new_local_image(&destination, LocalCopyFormat::Png, &bytes, || false), Ok(false));
         assert!(!destination.exists());
-        assert_eq!(save_new_local_png(&destination, &bytes, || true), Ok(true));
+        assert_eq!(save_new_local_image(&destination, LocalCopyFormat::Png, &bytes, || true), Ok(true));
         assert_eq!(std::fs::read(&destination).unwrap(), bytes);
-        assert!(save_new_local_png(&existing, &bytes, || true).is_err());
+        assert!(save_new_local_image(&existing, LocalCopyFormat::Png, &bytes, || true).is_err());
         assert_eq!(std::fs::read(&existing).unwrap(), b"unchanged owned file");
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn local_jpeg_copy_reencodes_oriented_pixels_and_never_replaces() {
+        struct OwnedPath(std::path::PathBuf);
+        impl Drop for OwnedPath {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        // Owned IFD0 with an inert ASCII ImageDescription and Orientation 6.
+        // Its large description makes the reduction independent of encoder tuning.
+        let mut exif = b"Exif\0\0II*\0\x08\0\0\0\x02\0".to_vec();
+        exif.extend_from_slice(b"\x0e\x01\x02\0\0\x10\0\0\x26\0\0\0");
+        exif.extend_from_slice(b"\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0");
+        exif.extend_from_slice(&[b'Q'; 4095]);
+        exif.push(0);
+        let mut source = JPEG_FIXTURE[..20].to_vec();
+        source.extend_from_slice(&[0xff, 0xe1]);
+        source.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+        source.extend_from_slice(&exif);
+        source.extend_from_slice(&JPEG_FIXTURE[20..]);
+
+        let copy = compress_local_jpeg(source.clone()).unwrap();
+        assert!(copy.format == LocalCopyFormat::Jpeg);
+        assert_eq!((copy.size, copy.original_bytes), ((2, 3), source.len()));
+        let bytes = copy.smaller.unwrap();
+        assert_eq!(copy.output_bytes, bytes.len());
+        assert!(bytes.len() < source.len());
+        let envelope = jpeg_envelope(&bytes).unwrap();
+        assert_eq!(envelope.size, (2, 3));
+        assert!(envelope.exif.is_none());
+        let _apt = Apartment::enter().unwrap();
+        let factory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.unwrap();
+        let before = decode_frame(&factory, JPEG_FIXTURE, Some((3, 2))).unwrap();
+        let reference = orient_primary_raster(before, Orientation::Rotate90).unwrap();
+        let after = decode_frame(&factory, &bytes, Some((2, 3))).unwrap();
+        assert!(after.pixels.chunks_exact(4).zip(reference.pixels.chunks_exact(4))
+            .all(|(actual, expected)| actual[0].abs_diff(expected[0]) < 28 && actual[3] == 255));
+        // The report constructor is the only path by which encoded bytes
+        // become savable, and equal or larger output must expose no bytes.
+        for original_bytes in [bytes.len(), bytes.len() - 1] {
+            let not_smaller = LocalImageCopy::new(LocalCopyFormat::Jpeg, (2, 3), original_bytes, bytes.clone());
+            assert!(not_smaller.smaller.is_none());
+        }
+
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("qd-local-jpeg-{}-{nonce:x}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let dir = OwnedPath(path);
+        let canonical = std::fs::canonicalize(&dir.0).unwrap();
+        let exact = canonical.to_str().unwrap();
+        let exact = std::path::Path::new(exact.strip_prefix(r"\\?\").unwrap_or(exact));
+        let existing = exact.join("original.JPG");
+        let destination = exact.join("copy.JpEg");
+        let wrong_extension = exact.join("wrong.png");
+        std::fs::write(&existing, &source).unwrap();
+        use crate::explorer_selection::save_new_local_image;
+        assert!(save_new_local_image(&wrong_extension, LocalCopyFormat::Jpeg, &bytes, || true).is_err());
+        assert_eq!(save_new_local_image(&destination, LocalCopyFormat::Jpeg, &bytes, || false), Ok(false));
+        assert!(!destination.exists() && !wrong_extension.exists());
+        assert_eq!(save_new_local_image(&destination, LocalCopyFormat::Jpeg, &bytes, || true), Ok(true));
+        assert_eq!(std::fs::read(&destination).unwrap(), bytes);
+        assert!(save_new_local_image(&existing, LocalCopyFormat::Jpeg, &bytes, || true).is_err());
+        assert_eq!(std::fs::read(&existing).unwrap(), source);
         assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 2);
     }
 
