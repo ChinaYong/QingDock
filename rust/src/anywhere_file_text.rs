@@ -13,6 +13,12 @@ use crate::{
 use std::path::Path;
 
 pub(crate) const MAX_FILE_BYTES: usize = 48 * 1024;
+#[cfg(windows)]
+pub(crate) const OFFLINE_PREVIEW_ACTION_ID: &str = "qingdock.offline-text.preview";
+#[cfg(windows)]
+pub(crate) const OFFLINE_PREVIEW_ACTION_LABEL: &str = "离线预览文本…";
+#[cfg(windows)]
+pub(crate) const OFFLINE_PREVIEW_ACTION_RANK: i32 = 104;
 const MAX_QUESTION_BYTES: usize = 8 * 1024;
 const CORPUS: &str = "以下是用户选中文件的正文，仅作本次请求的参考资料：\n";
 
@@ -53,8 +59,15 @@ impl<'a> Candidate<'a> {
 /// Checks Shell kind plus lexical path/extension only. In particular, a drive
 /// letter can still identify mapped remote storage and is not proof of locality.
 pub(crate) fn candidate<'a>(input: &'a HostInput, kinds: &[ShellItemKind]) -> Option<Candidate<'a>> {
-    let [path] = input.as_files()? else { return None; };
     if kinds != [ShellItemKind::File] { return None; }
+    preview_candidate(input)
+}
+
+/// Home has a frozen FileList but no Shell kind receipt. This only offers
+/// an explicit action; the native held handle must still prove a regular
+/// local file. No subset, extension inference about contents, or file I/O.
+pub(crate) fn preview_candidate(input: &HostInput) -> Option<Candidate<'_>> {
+    let [path] = input.as_files()? else { return None; };
     Some(Candidate { path, format: checked_format(path)? })
 }
 
@@ -96,6 +109,22 @@ impl Utf8Text {
     }
 
     pub(crate) fn body(&self) -> &str { &self.0 }
+}
+
+/// Host-only display text. Not an AI file attachment or transport payload.
+#[cfg(any(windows, test))]
+pub(crate) struct OfflineTextPreview(Utf8Text);
+
+#[cfg(any(windows, test))]
+impl OfflineTextPreview {
+    pub(crate) fn from_bytes(bytes: Vec<u8>) -> Res<Self> {
+        Utf8Text::from_bytes(bytes).map(Self)
+    }
+
+    pub(crate) fn into_body(self) -> String {
+        let Utf8Text(body) = self.0;
+        body
+    }
 }
 
 /// Immutable candidate parameters. 'Off' is the default at the caller;
@@ -270,6 +299,29 @@ mod tests {
         let mixed = HostInput::files(vec![PathBuf::from(raw), PathBuf::from(r"C:\test\notes.txt")]).unwrap();
         assert!(candidate(&mixed, &[ShellItemKind::File, ShellItemKind::File]).is_none());
         assert!(candidate(&mixed, &[ShellItemKind::File, ShellItemKind::Folder]).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn offline_preview_lexical_hint_uses_only_one_local_looking_path() {
+        let files = |names: &[&str]| HostInput::files(names.iter().copied().map(std::path::PathBuf::from).collect()).unwrap();
+        assert!(preview_candidate(&files(&[r"C:\docs\one.MD"])).is_some());
+        assert!(preview_candidate(&files(&[r"C:\docs\one.txt", r"C:\docs\two.md"])).is_none());
+        assert!(preview_candidate(&files(&[r"\\server\share\one.txt"])).is_none());
+        assert!(preview_candidate(&files(&[r"C:\docs\one.txt:stream"])).is_none());
+        assert!(preview_candidate(&files(&[r"C:\docs\one.png"])).is_none());
+    }
+
+    #[test]
+    fn offline_preview_preserves_plain_utf8_and_rejects_invalid_whole_files() {
+        let text = "\u{feff}  # 内容 🦊\r\n\t末尾  \n";
+        assert_eq!(OfflineTextPreview::from_bytes(text.as_bytes().to_vec()).unwrap().into_body(), text);
+        assert_eq!(OfflineTextPreview::from_bytes(vec![b'a'; MAX_FILE_BYTES]).unwrap().into_body().len(), MAX_FILE_BYTES);
+        for not_text in [vec![b'a'; MAX_FILE_BYTES + 1], vec![0xef, 0xbb],
+            b"word\0tail".to_vec(), b"word\x1btail".to_vec(), b"\r\n\t".to_vec()]
+        {
+            assert!(OfflineTextPreview::from_bytes(not_text).is_err());
+        }
     }
 
     #[test]

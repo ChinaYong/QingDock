@@ -50,21 +50,21 @@ use windows_sys::Win32::{
 pub(crate) const FILE_TEXT_READ_WINDOW: Duration = Duration::from_millis(850);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FileReadKind { Utf8Text, Png, LocalPngCopy, LocalJpegCopy, Jpeg { allow_downsample: bool, allow_progressive: bool } }
+pub(crate) enum FileReadKind { Utf8Text, OfflineUtf8Text, Png, LocalPngCopy, LocalJpegCopy, Jpeg { allow_downsample: bool, allow_progressive: bool } }
 
 impl FileReadKind {
     pub(crate) fn window(self) -> Duration {
-        match self { Self::Utf8Text => FILE_TEXT_READ_WINDOW, _ => Duration::from_millis(2600) }
+        match self { Self::Utf8Text | Self::OfflineUtf8Text => FILE_TEXT_READ_WINDOW, _ => Duration::from_millis(2600) }
     }
 
     fn max_bytes(self) -> usize {
-        match self { Self::Utf8Text => MAX_FILE_BYTES, Self::Png | Self::LocalPngCopy => MAX_ENCODED_PNG_INPUT,
+        match self { Self::Utf8Text | Self::OfflineUtf8Text => MAX_FILE_BYTES, Self::Png | Self::LocalPngCopy => MAX_ENCODED_PNG_INPUT,
             Self::LocalJpegCopy | Self::Jpeg { .. } => MAX_ENCODED_JPEG_INPUT }
     }
 
     fn matches_extension(self, extension: &str) -> bool {
         match self {
-            Self::Utf8Text => extension.eq_ignore_ascii_case("txt") || extension.eq_ignore_ascii_case("md"),
+            Self::Utf8Text | Self::OfflineUtf8Text => extension.eq_ignore_ascii_case("txt") || extension.eq_ignore_ascii_case("md"),
             Self::Png | Self::LocalPngCopy => extension.eq_ignore_ascii_case("png"),
             Self::LocalJpegCopy | Self::Jpeg { .. } => extension.eq_ignore_ascii_case("jpg") || extension.eq_ignore_ascii_case("jpeg"),
         }
@@ -77,6 +77,22 @@ const LOCAL_DEVICE: &str = r"\Device\HarddiskVolume";
 // Microsoft NtCreateFile documents this option. windows 0.62.2 does not
 // generate a named binding for it; do not use the different Win32 flag.
 const FILE_OPEN_NO_RECALL: NTCREATEFILE_CREATE_OPTIONS = NTCREATEFILE_CREATE_OPTIONS(0x0040_0000);
+
+// Only the two offline preview surfaces share this lease. A canceled
+// kernel/COM call owns it until its worker actually unwinds.
+static OFFLINE_TEXT_READING: AtomicBool = AtomicBool::new(false);
+
+pub(super) struct OfflineTextReadLease;
+
+impl Drop for OfflineTextReadLease {
+    fn drop(&mut self) { OFFLINE_TEXT_READING.store(false, Ordering::Release); }
+}
+
+pub(super) fn lease_offline_text_read() -> Res<OfflineTextReadLease> {
+    OFFLINE_TEXT_READING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .map(|_| OfflineTextReadLease)
+        .map_err(|_| "上次离线文本读取尚未结束，请稍后再试。".into())
+}
 
 pub(super) struct ReadWindow<'a> {
     pub(super) authorized_at: Instant,
@@ -199,6 +215,34 @@ pub(super) fn read_from_verified_view(
     path: &Path, window: &ReadWindow<'_>, same_focus: impl Fn() -> bool,
     exact_selection: impl Fn() -> Res<()>,
 ) -> Res<Vec<u8>> {
+    read_attested(path, window, same_focus, exact_selection)
+}
+
+/// Explicit Home preview. The caller supplies the frozen singleton and a
+/// guard for its originating HWND/input epoch; it must also recheck the
+/// visible action on the native pump before publishing the result.
+pub(crate) fn read_local_text_preview(
+    frozen: &crate::host_input::HostInput, authorized_at: Instant, cancel: &AtomicBool,
+    still_current: impl Fn() -> bool,
+) -> Res<crate::anywhere_file_text::OfflineTextPreview> {
+    let window = ReadWindow { authorized_at, cancel, kind: FileReadKind::OfflineUtf8Text };
+    window.check()?;
+    let candidate = crate::anywhere_file_text::preview_candidate(frozen).ok_or(UNAVAILABLE)?;
+    let _lease = lease_offline_text_read()?;
+    let current = || {
+        if still_current() { Ok(()) } else { Err(SOURCE_CHANGED.into()) }
+    };
+    let bytes = read_attested(candidate.path(), &window, &still_current, &current)?;
+    let preview = crate::anywhere_file_text::OfflineTextPreview::from_bytes(bytes)?;
+    window.check()?;
+    current()?;
+    Ok(preview)
+}
+
+fn read_attested(
+    path: &Path, window: &ReadWindow<'_>, same_focus: impl Fn() -> bool,
+    exact_selection: impl Fn() -> Res<()>,
+) -> Res<Vec<u8>> {
     let check = || -> Res<()> {
         window.check()?;
         if !same_focus() { return Err(SOURCE_CHANGED.into()); }
@@ -220,14 +264,14 @@ pub(super) fn read_from_verified_view(
     }
     if before.length > window.kind.max_bytes() {
         return Err(match window.kind {
-            FileReadKind::Utf8Text => "选中文件超过 48 KiB，未使用其正文。",
+            FileReadKind::Utf8Text | FileReadKind::OfflineUtf8Text => "选中文件超过 48 KiB，未使用其正文。",
             FileReadKind::Png | FileReadKind::LocalPngCopy => "所选 PNG 超过 8 MiB，未使用图片。",
             FileReadKind::LocalJpegCopy | FileReadKind::Jpeg { .. } => "所选 JPEG 超过 8 MiB，未使用图片。",
         }.into());
     }
     check()?;
-    // Verify what Explorer still selects now that this exact handle is held
-    // without write/delete sharing, before reading any of its bytes.
+    // Recheck the original source while this exact handle is held without
+    // write/delete sharing, before reading any of its bytes.
     exact_selection()?;
     check()?;
     let mut body = vec![0u8; before.length];
@@ -310,6 +354,18 @@ fn owned_handle_reads_only_the_selected_exact_text() {
     assert_eq!(text.map(|text| text.body().to_owned()).as_deref(), Ok(body),
         "owned native file read: {} of 3 selection attestations reached", checks.get());
     assert_eq!(checks.get(), 3);
+    let home = crate::host_input::HostInput::files(vec![file.clone()]).unwrap();
+    let preview = read_local_text_preview(&home, Instant::now(), &cancel, || true).unwrap();
+    assert_eq!(preview.into_body(), body);
+    assert_eq!(fs::read(&file).unwrap().as_slice(), body.as_bytes());
+    {
+        let _busy = lease_offline_text_read().unwrap();
+        assert!(read_local_text_preview(&home, Instant::now(), &cancel,
+            || panic!("a busy preview must not enter the reader")).is_err());
+    }
+    assert!(read_local_text_preview(&home, Instant::now(), &cancel, || false).is_err());
+    assert!(read_local_text_preview(&home, Instant::now() - FILE_TEXT_READ_WINDOW,
+        &cancel, || panic!("expired authorization must not read")).is_err());
     assert!(read_from_verified_view(&file, &receipt(), || false, || panic!("stale source must not query")).is_err());
     for revoked_at in 1..=3 {
         checks.set(0);

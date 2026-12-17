@@ -115,6 +115,7 @@ pub(super) enum Candidate {
     LocalImageCopy(LocalCopyFormat),
     OfflineImageInspect { action_id: &'static str, kind: ImageFile },
     Text { profile: Profile, format: Format },
+    OfflineTextPreview { action_id: &'static str },
     Vision { kind: ImageFile, preset: core::Preset, target: core::VisionTarget, direct: bool, allow_downsample: bool },
 }
 
@@ -128,6 +129,7 @@ impl Candidate {
                 allow_downsample: false, allow_progressive: false,
             },
             Self::Text { .. } => FileReadKind::Utf8Text,
+            Self::OfflineTextPreview { .. } => FileReadKind::OfflineUtf8Text,
             Self::Vision { kind: ImageFile::Png, .. } => FileReadKind::Png,
             Self::Vision { kind: ImageFile::Jpeg, preset, direct, allow_downsample, .. } => FileReadKind::Jpeg {
                 allow_downsample: *allow_downsample,
@@ -138,7 +140,7 @@ impl Candidate {
 
     fn is_direct(&self) -> bool {
         match self {
-            Self::LocalImageCopy(_) | Self::OfflineImageInspect { .. } => false,
+            Self::LocalImageCopy(_) | Self::OfflineImageInspect { .. } | Self::OfflineTextPreview { .. } => false,
             Self::Text { profile, .. } => !profile.is_compose(),
             Self::Vision { direct, .. } => *direct,
         }
@@ -150,7 +152,8 @@ impl Candidate {
         match self {
             Self::Text { profile, .. } => profile.is_compose(),
             Self::Vision { kind, direct: false, .. } => kind.source(false).enabled_in_preview(),
-            Self::Vision { direct: true, .. } | Self::LocalImageCopy(_) | Self::OfflineImageInspect { .. } => false,
+            Self::Vision { direct: true, .. } | Self::LocalImageCopy(_) | Self::OfflineImageInspect { .. }
+                | Self::OfflineTextPreview { .. } => false,
         }
     }
 
@@ -165,6 +168,9 @@ impl Candidate {
                 (*action_id == crate::offline_image::ACTION_ID).then_some(())
                     .ok_or_else(|| STALE.into())
             }
+            Self::OfflineTextPreview { action_id } =>
+                (*action_id == anywhere_file_text::OFFLINE_PREVIEW_ACTION_ID).then_some(())
+                    .ok_or_else(|| STALE.into()),
             Self::Text { profile, .. } => {
                 if !profile.is_compose() && !core::EXPLORER_DIRECT_FILE_PREVIEW_READY {
                     return Err("当前版本未启用 TXT/MD 直发。".into());
@@ -431,6 +437,18 @@ impl App {
         } else { None }
     }
 
+    pub(super) fn pick_offline_text_row(&self, input: &HostInput) -> Option<(i32, Item)> {
+        if self.pick_file_body.keyboard.is_some() || self.passive_explorer_file_source().is_none() { return None; }
+        let candidate = Self::offline_text_choice(input, &self.selection_item_kinds)?;
+        Some((anywhere_file_text::OFFLINE_PREVIEW_ACTION_RANK,
+            (anywhere_file_text::OFFLINE_PREVIEW_ACTION_LABEL.into(), Action::FileBody(Box::new(candidate)))))
+    }
+
+    fn offline_text_choice(input: &HostInput, kinds: &[ShellItemKind]) -> Option<Candidate> {
+        anywhere_file_text::candidate(input, kinds)?;
+        Some(Candidate::OfflineTextPreview { action_id: anywhere_file_text::OFFLINE_PREVIEW_ACTION_ID })
+    }
+
     pub(super) fn pick_file_body_rows(&self, input: &HostInput) -> Vec<(i32, Item)> {
         // Rules use only the already captured Shell kind and lexical suffix.
         // No model config on disk, stat, open, thumbnail, or clipboard here.
@@ -647,6 +665,16 @@ impl App {
                 return Ok(());
             }
             FileAttachment::OfflineImageSummary(_) => return Err(STALE.into()),
+            FileAttachment::OfflineTextPreview(preview) if matches!(&claim.candidate, Candidate::OfflineTextPreview {
+                action_id, .. } if *action_id == anywhere_file_text::OFFLINE_PREVIEW_ACTION_ID) => {
+                if self.file_body_claim_is_current(&claim, true) && self.focus_for_pick_action()
+                    && unsafe { GetForegroundWindow() } == self.h && self.file_body_snapshot_is_current(&claim)
+                {
+                    self.show_offline_text_preview(preview);
+                }
+                return Ok(());
+            }
+            FileAttachment::OfflineTextPreview(_) => return Err(STALE.into()),
             other if claim.candidate.opens_anywhere_question() => other,
             _ => return Err(STALE.into()),
         };
@@ -724,6 +752,24 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_text_candidate_needs_a_whole_single_shell_file_and_is_local_only() {
+        let md = PathBuf::from(r"C:\fixture\owned.MD");
+        let txt = PathBuf::from(r"C:\fixture\other.txt");
+        let single = HostInput::files(vec![md.clone()]).unwrap();
+        let selected = App::offline_text_choice(&single, &[ShellItemKind::File]).unwrap();
+        assert!(matches!(selected, Candidate::OfflineTextPreview { action_id }
+            if action_id == anywhere_file_text::OFFLINE_PREVIEW_ACTION_ID));
+        assert!(!selected.is_direct() && !selected.is_keyboard_compose() && !selected.opens_anywhere_question());
+        assert!(selected.read_kind() == FileReadKind::OfflineUtf8Text);
+        assert!(App::offline_text_choice(&single, &[ShellItemKind::Folder]).is_none());
+        assert!(App::offline_text_choice(&single, &[ShellItemKind::Unknown]).is_none());
+        assert!(App::offline_text_choice(&single, &[]).is_none());
+        let mixed = HostInput::files(vec![md, txt]).unwrap();
+        assert!(App::offline_text_choice(&mixed, &[ShellItemKind::File, ShellItemKind::Folder]).is_none());
+        assert!(App::offline_text_choice(&mixed, &[ShellItemKind::File, ShellItemKind::File]).is_none());
+    }
 
     #[test]
     fn offline_image_candidate_is_only_a_whole_single_shell_file_hint() {

@@ -313,13 +313,14 @@ mod anywhere_file_reader;
 #[path = "image_copy_save.rs"]
 mod image_copy_save;
 
-pub(crate) use anywhere_file_reader::FileReadKind;
+pub(crate) use anywhere_file_reader::{FileReadKind, read_local_text_preview};
 pub(crate) use image_copy_save::save_new_local_image;
 
 pub(crate) enum FileAttachment {
     LocalImageCopy(crate::anywhere_wic::LocalImageCopy),
     OfflineImageSummary(crate::offline_image::ImageSummary),
     Text(crate::anywhere_file_text::Utf8Text),
+    OfflineTextPreview(crate::anywhere_file_text::OfflineTextPreview),
     Png(crate::anywhere_wic::NormalizedPng),
     Jpeg(crate::anywhere_wic::NormalizedPng),
 }
@@ -347,7 +348,8 @@ fn attachment_path<'a>(
     input: &'a HostInput, kinds: &[ShellItemKind], kind: FileReadKind,
 ) -> Option<&'a std::path::Path> {
     match kind {
-        FileReadKind::Utf8Text => Some(crate::anywhere_file_text::candidate(input, kinds)?.path()),
+        FileReadKind::Utf8Text | FileReadKind::OfflineUtf8Text =>
+            Some(crate::anywhere_file_text::candidate(input, kinds)?.path()),
         FileReadKind::Png | FileReadKind::LocalPngCopy => png_file_candidate(input, kinds),
         FileReadKind::LocalJpegCopy | FileReadKind::Jpeg { .. } => jpeg_file_candidate(input, kinds),
     }
@@ -404,6 +406,10 @@ fn read_explicit_file_with(
     budget.check()?;
     if !still_current() { return Err(changed.into()); }
     let original = attachment_path(frozen, kinds, kind).ok_or(changed)?;
+    let _offline_lease = match kind {
+        FileReadKind::OfflineUtf8Text => Some(anywhere_file_reader::lease_offline_text_read()?),
+        _ => None,
+    };
     let root = source.root as HWND;
     let focus = view_focus(root).filter(|focus| focus.hwnd as usize == source.focus
         && focus.process == source.process && focus.thread == source.thread
@@ -446,6 +452,8 @@ fn read_explicit_file_with(
     if !same_focus() { return Err(changed.into()); }
     let attachment = match kind {
         FileReadKind::Utf8Text => FileAttachment::Text(crate::anywhere_file_text::Utf8Text::from_bytes(bytes)?),
+        FileReadKind::OfflineUtf8Text => FileAttachment::OfflineTextPreview(
+            crate::anywhere_file_text::OfflineTextPreview::from_bytes(bytes)?),
         FileReadKind::LocalPngCopy => FileAttachment::LocalImageCopy(crate::anywhere_wic::compress_local_png(bytes)
             .map_err(|_| "只支持尺寸合规的 8 位普通 RGB/RGBA 单张 PNG；带色彩配置或无法安全转换的图片不处理。")?),
         FileReadKind::LocalJpegCopy => FileAttachment::LocalImageCopy(crate::anywhere_wic::compress_local_jpeg(bytes)

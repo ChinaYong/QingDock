@@ -6,6 +6,8 @@ use anywhere_ordinary::{OrdinaryLane, ReplyTarget};
 pub(crate) use anywhere_integration::validate_direct_file_identity;
 #[path = "home_vision_acquire.rs"]
 mod home_vision_acquire;
+#[path = "home_text_preview.rs"]
+mod home_text_preview;
 #[path = "pick_file_question.rs"]
 mod pick_file_question;
 #[path = "external_home_evidence.rs"]
@@ -221,6 +223,7 @@ enum Event {
     PickVisibilityTick,
     QuestionPasteTick,
     HomeVisionPasteTick,
+    HomeOfflineTextTick,
     PickFileBodyTick,
     CopyQuestion { token: isize, sequence: u32 },
     PickLayoutRefresh,
@@ -796,6 +799,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
                     && notice.hwndFrom == GetDlgItem(hwnd, RESULTS as i32) =>
                 {
                     home_vision_acquire::note_pasted_compose_results_focus_lost();
+                    home_text_preview::note_result_change();
                     return 0;
                 }
                 LVN_ENDSCROLL => Event::ResultsScrolled,
@@ -804,6 +808,11 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
                     if change.uChanged & LVIF_STATE == 0
                         || (change.uOldState ^ change.uNewState) & LVIS_SELECTED == 0 {
                         return 0;
+                    }
+                    if notice.idFrom == RESULTS as usize && !notice.hwndFrom.is_null()
+                        && notice.hwndFrom == GetDlgItem(hwnd, RESULTS as i32)
+                    {
+                        home_text_preview::note_result_change();
                     }
                     Event::PreviewChange
                 },
@@ -896,6 +905,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         WM_TIMER if w == PICK_VISIBILITY_TIMER => Event::PickVisibilityTick,
         WM_TIMER if w == QUESTION_PASTE_TIMER => Event::QuestionPasteTick,
         WM_TIMER if w == home_vision_acquire::TIMER => Event::HomeVisionPasteTick,
+        WM_TIMER if w == home_text_preview::TIMER => Event::HomeOfflineTextTick,
         WM_TIMER if w == pick_file_question::TIMER => Event::PickFileBodyTick,
         WM_TIMER if w == SIDE_TEST_TIMER => Event::SideTestTick,
         mouse::PANEL_PRESS => Event::PickPress(w, mouse::decode_capture_point(l)),
@@ -1005,6 +1015,7 @@ enum Action {
     FileBody(Box<pick_file_question::Candidate>),
     // This Home gesture carries the same private offline-image action as Pick.
     OfflineHomeImage,
+    OfflineHomeText(home_text_preview::Source),
     RecoverClipboardQuestion,
     PluginToggle(String),
     PluginIssues,
@@ -1016,6 +1027,7 @@ impl Action {
             (Self::Vision(a), Self::Vision(b)) | (Self::PastedCompose(a), Self::PastedCompose(b)) => a == b,
             (Self::FileBody(a), Self::FileBody(b)) => a == b,
             (Self::OfflineHomeImage, Self::OfflineHomeImage) => true,
+            (Self::OfflineHomeText(a), Self::OfflineHomeText(b)) => a == b,
             (Self::RecoverClipboardQuestion, Self::RecoverClipboardQuestion) => true,
             (Self::Registered(a), Self::Registered(b)) => {
                 a.plugin == b.plugin && a.id == b.id && a.surface == b.surface
@@ -1031,6 +1043,7 @@ impl Action {
             (Self::App(a), Self::App(b)) => a == b,
             (Self::Vision(a), Self::Vision(b)) | (Self::PastedCompose(a), Self::PastedCompose(b)) => a == b,
             (Self::OfflineHomeImage, Self::OfflineHomeImage) => true,
+            (Self::OfflineHomeText(a), Self::OfflineHomeText(b)) => a == b,
             (Self::Registered(a), Self::Registered(b)) => a == b,
             _ => false,
         }
@@ -1180,6 +1193,7 @@ enum Worker {
     QuestionPaste(Option<String>),
     HomeVisionPasted(u64, Option<crate::anywhere_wic::NormalizedPng>),
     HomeOfflineImage(u64, Option<crate::offline_image::ImageSummary>),
+    HomeOfflineTextPreview(u64, Res<crate::anywhere_file_text::OfflineTextPreview>),
     AnywhereQuestionPaste(u64, Option<String>),
     AnywhereFileBody(u64, Res<crate::explorer_selection::FileAttachment>),
     AnywherePngPreview(crate::anywhere_question::DraftStamp, Option<Thumbnail>),
@@ -1559,6 +1573,7 @@ struct App {
     launcher_object: HostInput,
     launcher_draft: Option<LauncherObjectReturn>,
     home_vision: home_vision_acquire::State,
+    home_text_preview: home_text_preview::State,
     pick_file_body: pick_file_question::State,
     home_clear_undo: Option<(u64, LauncherDraft)>,
     paste_busy: bool,
@@ -1617,6 +1632,7 @@ struct App {
     quick_process_output: Option<ProcessOutput>,
     log_process: Option<u64>,
     image_copy_report: Option<ImageCopyReport>,
+    offline_text_body: Option<String>,
     translation_output: TranslationOutput,
     conv: Conversation,
     selection_question: Option<SelectionQuestion>,
@@ -2726,6 +2742,7 @@ impl App {
             launcher_object: HostInput::None,
             launcher_draft: None,
             home_vision: home_vision_acquire::State::default(),
+            home_text_preview: home_text_preview::State::default(),
             pick_file_body: pick_file_question::State::default(),
             home_clear_undo: None,
             paste_busy: false,
@@ -2784,6 +2801,7 @@ impl App {
             quick_process_output: None,
             log_process: None,
             image_copy_report: None,
+            offline_text_body: None,
             translation_output: TranslationOutput::default(),
             conv: Conversation::default(),
             selection_question: None,
@@ -3827,7 +3845,17 @@ impl App {
     }
 
     fn switch_with_log(&mut self, v: View, process: Option<u64>) {
-        self.switch_with_output(v, process, None);
+        self.switch_with_output(v, process, None, None);
+    }
+
+    fn show_offline_text_preview(&mut self, preview: crate::anywhere_file_text::OfflineTextPreview) {
+        self.switch_with_output(View::Log, None, None, Some(preview.into_body()));
+    }
+
+    fn discard_offline_text_preview(&mut self) -> bool {
+        if self.offline_text_body.take().is_none() { return false; }
+        set(self.text, "");
+        true
     }
 
     fn show_offline_image_report(&mut self, summary: crate::offline_image::ImageSummary) {
@@ -3851,10 +3879,14 @@ impl App {
             summary: format!("{original}：{width} × {height}，{} 字节\n{output}：{width} × {height}，{} 字节\n\n{note}{next}",
                 copy.original_bytes, copy.output_bytes),
             image: copy.smaller,
-        }));
+        }), None);
     }
 
-    fn switch_with_output(&mut self, v: View, process: Option<u64>, image: Option<ImageCopyReport>) {
+    fn switch_with_output(&mut self, v: View, process: Option<u64>, image: Option<ImageCopyReport>,
+                          offline_text: Option<String>) {
+        self.cancel_home_text_preview();
+        self.discard_offline_text_preview();
+        self.offline_text_body = offline_text;
         self.image_copy_report = image;
         if v != View::Home {
             self.retire_home_vision(false);
@@ -3963,6 +3995,7 @@ impl App {
         set(self.title, match builtin {
             Some(SettingsArea::Anywhere) => "AI Anywhere 设置",
             Some(SettingsArea::Shortcuts) => "快捷指令设置",
+            _ if view == View::Log && self.offline_text_body.is_some() => "离线文本预览",
             _ if view == View::Log && self.log_process.is_some() => "外部插件输出",
             _ => view.title(),
         });
@@ -4082,6 +4115,14 @@ impl App {
                 );
                 set(self.text, &lines(&self.conv.quick_display()));
                 self.update_quick_action();
+            }
+            View::Log if self.offline_text_body.is_some() => {
+                set(self.text, &lines(self.offline_text_body.as_deref().unwrap_or("")));
+                send(self.text, EM_SETSEL, 0, 0);
+                send(self.text, EM_SCROLLCARET, 0, 0);
+                set(self.hint, "仅本地 · 只读纯文本，不渲染 Markdown");
+                set(self.status, "");
+                for button in &self.buttons[..4] { show(*button, false); }
             }
             View::Log => {
                 set(self.text, &lines(self.log_text()));
@@ -4277,6 +4318,7 @@ impl App {
     }
 
     fn refresh_output(&mut self, follow_new_request: bool) -> bool {
+        if self.view == View::Log && self.offline_text_body.is_some() { return false; }
         let saved = self.reply_projection.take();
         let job = self.reply_append_job();
         let quick;
@@ -4514,10 +4556,12 @@ impl App {
             visible_query.push_str(query.home_highlight_query());
             let mut extras = Vec::new();
             if self.view == View::Home {
+                extras.extend(self.home_offline_text_row(query.home_highlight_query()));
                 extras.extend(self.home_offline_image_row(query.home_highlight_query()));
                 extras.extend(self.home_pasted_compose_rows(query.home_highlight_query()));
             }
             if let Some(input) = query.pick_files() {
+                extras.extend(self.pick_offline_text_row(input));
                 extras.extend(self.pick_offline_image_row(input));
                 extras.extend(self.pick_local_image_row(input));
                 extras.extend(self.pick_file_body_rows(input));
@@ -4580,6 +4624,7 @@ impl App {
             None
         };
         if self.view == View::Home && !same_labels {
+            self.cancel_home_text_preview();
             // A native notification refers to the row mapping at delivery.
             HOME_RESULT_ROWS.with(|rows| rows.set(rows.get().wrapping_add(1)));
         }
@@ -4901,7 +4946,7 @@ impl App {
         match result {
             Some(LauncherClipboard::Object(input, thumbnail, raster)) => {
                 let raster = if target.keyboard_image { raster } else { None };
-                self.apply_launcher_object_with_raster(input, thumbnail, raster);
+                self.apply_launcher_object_with_raster(input, thumbnail, raster, true);
             }
             Some(LauncherClipboard::Text(mut units)) if target.editor.is_some() => {
                 if units.is_empty() { self.status("剪贴板文本为空。"); return; }
@@ -4923,15 +4968,18 @@ impl App {
         self.apply_launcher_object(input, None);
     }
     fn apply_launcher_object(&mut self, input: HostInput, thumbnail: Option<Thumbnail>) {
-        self.apply_launcher_object_with_raster(input, thumbnail, None);
+        self.apply_launcher_object_with_raster(input, thumbnail, None, false);
     }
 
     fn apply_launcher_object_with_raster(
         &mut self, input: HostInput, thumbnail: Option<Thumbnail>, raster: Option<host_clipboard::PastedRaster>,
+        explicit_native: bool,
     ) {
         self.revoke_pasted_home_image_read();
+        self.cancel_home_text_preview();
         self.paste_target = None;
         if !matches!(input.kind(), InputKind::Image | InputKind::FileList) { return; }
+        self.home_text_preview.publish(&input, explicit_native);
         self.home_clear_undo = None;
         INPUT_EPOCH.with(InputEpoch::invalidate);
         // Replacing an object keeps the original edit rather than the now-empty field.
@@ -4966,6 +5014,8 @@ impl App {
     }
     fn clear_launcher_object(&mut self) -> Option<LauncherObjectReturn> {
         let draft = self.launcher_draft.take()?;
+        self.cancel_home_text_preview();
+        self.home_text_preview.clear();
         self.revoke_pasted_home_image_read();
         self.home_clear_undo = None;
         INPUT_EPOCH.with(InputEpoch::invalidate);
@@ -6719,9 +6769,10 @@ impl App {
     }
 
     fn dismiss(&mut self) {
-        if self.image_copy_report.take().is_some() {
-            // Do not retain an unsaved compressed PNG or its stale projection
-            // when the user closes the report.
+        self.cancel_home_text_preview();
+        let offline = self.discard_offline_text_preview();
+        if self.image_copy_report.take().is_some() || offline {
+            // Do not retain the private preview or an unsaved image copy.
             self.view = View::Home;
             self.render();
         }
@@ -6751,6 +6802,8 @@ impl App {
     }
 
     fn hide_after_open(&mut self) {
+        if self.offline_text_body.is_some() { self.dismiss(); return; }
+        self.cancel_home_text_preview();
         self.retire_home_vision(false);
         self.retire_preview_token();
         self.reply_projection = None;
@@ -6812,7 +6865,10 @@ impl App {
     }
 
     fn external_focus_changed(&mut self) {
-        if unsafe { GetForegroundWindow() != self.h } { self.cancel_question_paste(); }
+        if unsafe { GetForegroundWindow() != self.h } {
+            self.cancel_question_paste();
+            self.cancel_home_text_preview();
+        }
         if self.home_help_visible.get() && unsafe { GetForegroundWindow() != self.h } {
             self.show_focused_home_help(false);
         }
@@ -7036,6 +7092,8 @@ impl App {
         self.command_home_return = None;
         self.log_process = None;
         self.image_copy_report = None;
+        self.cancel_home_text_preview();
+        self.discard_offline_text_preview();
         if self.shortcut_settings_home.is_some() { self.detach_builtin_settings(true); }
         self.view = View::Pick;
         self.pick_origin = source.map(|(origin, _)| origin).filter(|origin| origin.window != self.h as usize);
@@ -7478,6 +7536,7 @@ impl App {
     }
 
     fn can_cancel_in_view(&self) -> bool {
+        if self.view == View::Log && self.offline_text_body.is_some() { return false; }
         self.busy.as_ref().is_some_and(|job| {
             job.anywhere.is_none() && !job.is_stale() && match job.kind {
                 Job::Script(ProcessLane::Host) => self.owns_process_log(job.id),
@@ -8906,7 +8965,7 @@ impl App {
             }
             Action::PluginToggle(id) => return self.toggle_plugin(&id),
             Action::PluginIssues | Action::Vision(_) | Action::PastedCompose(_) | Action::FileBody(_) | Action::OfflineHomeImage
-            | Action::RecoverClipboardQuestion => return Ok(()),
+            | Action::OfflineHomeText(_) | Action::RecoverClipboardQuestion => return Ok(()),
             Action::Registered(m) => m,
         };
         if m.id == plugins::URL_INSPECT {
@@ -9220,6 +9279,7 @@ impl App {
                         self.show_offline_image_report(summary);
                     }
                 }
+                Worker::HomeOfflineTextPreview(id, result) => self.finish_home_offline_text(id, result),
                 Worker::QuestionPaste(result) => {
                     if let Err(error) = self.finish_question_paste(result) { self.status(&error); }
                 }
@@ -9434,7 +9494,9 @@ impl App {
         if self.question_preview_is_open() {
             return Err("请先收起原文，再复制回答。".into());
         }
-        if self.view == View::Log && self.image_copy_report.is_some() { return Ok(()); }
+        if self.view == View::Log && (self.image_copy_report.is_some() || self.offline_text_body.is_some()) {
+            return Ok(());
+        }
         if self.view == View::Answer && self.assistant_reply_in_flight() {
             return Err(ANSWER_COPY_PENDING.into());
         }
@@ -9499,6 +9561,7 @@ impl App {
         match self.view {
             View::Answer => Some(&self.conv.text),
             View::Quick => Some(&self.conv.last),
+            View::Log if self.offline_text_body.is_some() => None,
             View::Log => Some(self.log_text()),
             View::Translation => Some(&self.translation_output.text),
             View::Home | View::Pick | View::Plugins | View::Settings => None,
@@ -9533,6 +9596,7 @@ impl App {
 
     fn save(&self) -> Res<()> {
         if self.view == View::Log {
+            if self.offline_text_body.is_some() { return Ok(()); }
             if let Some(report) = &self.image_copy_report { return self.save_image_copy(report); }
         }
         if let Some(id) = self.log_process.filter(|&id| self.owns_process_log(id)) {
@@ -9762,6 +9826,7 @@ impl App {
         if changed {
             self.command_home_return = None;
             self.log_process = None;
+            self.discard_offline_text_preview();
             if self.shortcut_settings_home.is_some() { self.detach_builtin_settings(true); }
             self.view = View::Answer;
             self.render();
@@ -9855,6 +9920,7 @@ impl App {
             Event::PickVisibilityTick => self.check_pick_visibility(),
             Event::QuestionPasteTick => self.question_paste_tick(),
             Event::HomeVisionPasteTick => self.home_vision_paste_tick(),
+            Event::HomeOfflineTextTick => self.home_offline_text_tick(),
             Event::PickFileBodyTick => self.pick_file_body_tick(),
             Event::CopyQuestion { token, sequence } => self.copy_question_context(token, sequence)?,
             Event::PickLayoutRefresh if self.view == View::Pick => self.refresh_pick(),
@@ -9869,8 +9935,11 @@ impl App {
                 self.status("图片提问只接收明确粘贴的图片，不接收拖放。");
             }
             Event::Dropped(input) if self.view == View::Home => {
-                if let Some(input) = input { self.set_launcher_object(input); self.focus(); }
-                else { self.status("不支持该拖放，或一次选择的文件过多。"); }
+                if let Some(input) = input {
+                    let explicit = self.action_window_is_current(Surface::Launcher);
+                    self.apply_launcher_object_with_raster(input, None, None, explicit);
+                    self.focus();
+                } else { self.status("不支持该拖放，或一次选择的文件过多。"); }
             }
             Event::Dropped(_) => {},
             Event::LauncherPaste(sequence) if self.view == View::Home => self.launch_paste(sequence, true, false),
@@ -9983,6 +10052,7 @@ impl App {
                     }
                 }
                 (SEARCH, EN_CHANGE_CODE) if self.view == View::Home => {
+                    self.cancel_home_text_preview();
                     self.home_vision_question_changed();
                     if self.question_paste.as_ref().is_some_and(|p| matches!(p.purpose, QuestionPastePurpose::Home)) {
                         self.cancel_question_paste();
@@ -10184,7 +10254,8 @@ impl App {
 
     fn shortcut_after_ime(&mut self, m: &MSG, check_ime: bool) -> bool {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
-        if self.home_pasted_compose_enter_message(m) || self.home_offline_image_enter_message(m) || self.home_vision_enter_message(m)
+        if self.home_offline_text_enter(m) || self.home_pasted_compose_enter_message(m)
+            || self.home_offline_image_enter_message(m) || self.home_vision_enter_message(m)
             || self.keyboard_file_enter(m) { return true; }
         if matches!(m.message, WM_KEYUP | WM_SYSKEYUP) {
             if m.wParam == usize::from(VK_RETURN) {
@@ -10410,6 +10481,10 @@ impl App {
                 return true;
             }
             if key == VK_ESCAPE {
+                if self.view == View::Log && self.offline_text_body.is_some() {
+                    if m.lParam & (1 << 30) == 0 { self.switch(View::Home); }
+                    return true;
+                }
                 if self.home_vision_active() {
                     if m.lParam & (1 << 30) == 0 { self.retire_home_vision(true); }
                     return true;
@@ -10830,6 +10905,7 @@ impl App {
         let typed_home_click = self.home_text_preset_release(message);
         let vision_home_click = self.home_vision_pointer_release(message);
         let offline_home_click = self.home_offline_image_pointer_release(message);
+        let offline_text_click = self.home_offline_text_pointer_release(message);
         let pasted_compose_click = self.home_pasted_compose_pointer_release(message);
         let in_quick_settings = self.quick_settings.as_ref().is_some_and(|window| window.frame.owns(message.hwnd));
         let in_anywhere = self.anywhere_question.as_ref().is_some_and(|window| window.owns(message.hwnd));
@@ -10932,6 +11008,9 @@ impl App {
         }
         if let Some(activation) = offline_home_click {
             if let Err(error) = self.start_home_offline_image(activation) { self.status(&error); }
+        }
+        if let Some(activation) = offline_text_click {
+            if let Err(error) = self.start_home_offline_text(activation) { self.status(&error); }
         }
         if let Some(activation) = pasted_compose_click {
             if let Err(error) = self.start_home_pasted_compose(activation) { self.status(&error); }
@@ -21373,10 +21452,11 @@ exit $Code
         if self.view != View::Home { self.switch(View::Home); }
         self.restore_launcher_draft();
         self.log = previous_log;
+        let local_text = search_resumed && self.exercise_owned_home_offline_text_preview(paste);
         Self::record_smoke(format_args!(
             "combined home: query={search_ready} image={image} filter={filtered} filter_undo={undo_filter} filter_no_match={no_filter_match} files={files} details_selected={details_selected} details={details} returned={returned} escaped={escape} restored={restored} search_resumed={search_resumed} restored_target={exact_choice} restored_viewport={exact_viewport} no_launch={no_launch}"
         ));
-        search_ready && image && files && details && returned && restored && search_resumed && no_launch
+        search_ready && image && files && details && returned && restored && search_resumed && no_launch && local_text
     }
 
     fn exercise_panel_execution(&mut self) -> bool {
