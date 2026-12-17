@@ -1,5 +1,5 @@
 //! Deliberate one-file actions from an attested Explorer Super Panel.
-//! Keyboard Compose uses a one-shot native return before the same passive reader.
+//! Typed keyboard file actions use a one-shot native return to the passive reader.
 //! UTF-8, PNG and JPEG grants are independent; other input paths never read a file.
 
 use super::*;
@@ -27,13 +27,21 @@ pub(super) struct KeyboardSource {
 impl KeyboardSource {
     pub(super) fn from_capture(origin: PickOrigin, focus: usize, view: usize,
         input: &HostInput, kinds: &[ShellItemKind]) -> Option<Self> {
-        if anywhere_file_text::candidate(input, kinds).is_none() && panel_image_kind(input, kinds, true).is_none() {
+        if !Self::accepts_capture(input, kinds) {
             return None;
         }
         let source = Self { origin, focus, view };
         let root = origin.target()?;
         (unsafe { GetForegroundWindow() } == root && capture_focus_matches(root, focus)
             && source.native_view_is_current(root)).then_some(source)
+    }
+
+    fn accepts_capture(input: &HostInput, kinds: &[ShellItemKind]) -> bool {
+        // Both discovery paths are lexical; the read worker is the only
+        // code allowed to validate/open the original file after a gesture.
+        anywhere_file_text::candidate(input, kinds).is_some()
+            || panel_image_kind(input, kinds, true).is_some()
+            || App::offline_image_choice(input, kinds).is_some()
     }
 
     fn native_view_is_current(self, root: HWND) -> bool {
@@ -146,14 +154,26 @@ impl Candidate {
         }
     }
 
-    /// The keyboard receipt authorizes only existing Anywhere Compose actions,
-    /// never a Direct file action or a different local action.
+    /// Existing Anywhere file rows retain their Compose-only admission.
     fn is_keyboard_compose(&self) -> bool {
         match self {
             Self::Text { profile, .. } => profile.is_compose(),
             Self::Vision { kind, direct: false, .. } => kind.source(false).enabled_in_preview(),
             Self::Vision { direct: true, .. } | Self::LocalImageCopy(_) | Self::OfflineImageInspect { .. }
                 | Self::OfflineTextPreview { .. } => false,
+        }
+    }
+
+    /// Explicit keyboard allow-list; a new non-Direct action is not
+    /// automatically safe to run under an Explorer return receipt.
+    fn accepts_keyboard_file(&self) -> bool {
+        match self {
+            Self::OfflineTextPreview { action_id } =>
+                *action_id == anywhere_file_text::OFFLINE_PREVIEW_ACTION_ID,
+            Self::OfflineImageInspect { action_id, .. } =>
+                *action_id == crate::offline_image::ACTION_ID,
+            Self::Text { .. } | Self::Vision { .. } => self.is_keyboard_compose(),
+            Self::LocalImageCopy(_) => false,
         }
     }
 
@@ -240,6 +260,7 @@ impl App {
 
     fn keyboard_file_row_is_current(&self, press: &KeyboardPress) -> bool {
         !self.quit && self.view == View::Pick && self.items_view == Some(View::Pick)
+            && press.candidate.accepts_keyboard_file()
             && self.pick_file_body.keyboard == Some(press.source) && self.pick_origin == Some(press.source.origin)
             && self.pick_session == press.row.session && self.items_pick_session == Some(press.row.session)
             && self.pick_generation == press.row.generation
@@ -251,7 +272,8 @@ impl App {
             && unsafe { IsWindowVisible(self.h) != 0 }
             && !self.user_job_active() && self.anywhere_paste.is_none()
             && self.pick_file_body.worker.is_none()
-            && self.anywhere_question.as_ref().is_none_or(|w| w.document().is_none())
+            && (!press.candidate.opens_anywhere_question()
+                || self.anywhere_question.as_ref().is_none_or(|w| w.document().is_none()))
             && !has_pending_pick_change(&self.hotkeys) && !has_pending_session_event_since(0)
             && matches!(self.items.get(press.row.index), Some((_, Action::FileBody(now))) if now.as_ref() == &press.candidate)
             && press.source.origin.target().is_some_and(|root| press.source.native_view_is_current(root))
@@ -268,7 +290,7 @@ impl App {
         }
         let index = usize::try_from(self.selected_row()).ok()?;
         let (_, Action::FileBody(action)) = self.items.get(index)? else { return None; };
-        if !action.is_keyboard_compose() { return None; }
+        if !action.accepts_keyboard_file() { return None; }
         let mut client = RECT::default();
         let rect = self.row_bounds(index)?;
         if unsafe { GetClientRect(hwnd, &mut client) } == 0 || rect.bottom <= client.top
@@ -420,11 +442,27 @@ impl App {
         } else { None }
     }
 
+    fn offline_file_surface(&self) -> Option<bool> {
+        if let Some(source) = self.pick_file_body.keyboard {
+            let root = source.origin.target()?;
+            // The launcher is foreground while choosing an active Pick row;
+            // do not take focus or resolve the file again just to show it.
+            (self.pick_origin == Some(source.origin) && source.native_view_is_current(root)).then_some(true)
+        } else {
+            self.passive_explorer_file_source().map(|_| false)
+        }
+    }
+
+    fn offline_file_row(rank: i32, label: &str, candidate: Candidate, keyboard: bool) -> Option<(i32, Item)> {
+        if keyboard && !candidate.accepts_keyboard_file() { return None; }
+        let title = if keyboard { format!("{label} · Enter") } else { label.into() };
+        Some((rank, (title, Action::FileBody(Box::new(candidate)))))
+    }
+
     pub(super) fn pick_offline_image_row(&self, input: &HostInput) -> Option<(i32, Item)> {
-        if self.pick_file_body.keyboard.is_some() || self.passive_explorer_file_source().is_none() { return None; }
         let candidate = Self::offline_image_choice(input, &self.selection_item_kinds)?;
-        Some((crate::offline_image::ACTION_RANK,
-            (crate::offline_image::ACTION_LABEL.into(), Action::FileBody(Box::new(candidate)))))
+        let keyboard = self.offline_file_surface()?;
+        Self::offline_file_row(crate::offline_image::ACTION_RANK, crate::offline_image::ACTION_LABEL, candidate, keyboard)
     }
 
     fn offline_image_choice(input: &HostInput, kinds: &[ShellItemKind]) -> Option<Candidate> {
@@ -438,10 +476,10 @@ impl App {
     }
 
     pub(super) fn pick_offline_text_row(&self, input: &HostInput) -> Option<(i32, Item)> {
-        if self.pick_file_body.keyboard.is_some() || self.passive_explorer_file_source().is_none() { return None; }
         let candidate = Self::offline_text_choice(input, &self.selection_item_kinds)?;
-        Some((anywhere_file_text::OFFLINE_PREVIEW_ACTION_RANK,
-            (anywhere_file_text::OFFLINE_PREVIEW_ACTION_LABEL.into(), Action::FileBody(Box::new(candidate)))))
+        let keyboard = self.offline_file_surface()?;
+        Self::offline_file_row(anywhere_file_text::OFFLINE_PREVIEW_ACTION_RANK,
+            anywhere_file_text::OFFLINE_PREVIEW_ACTION_LABEL, candidate, keyboard)
     }
 
     fn offline_text_choice(input: &HostInput, kinds: &[ShellItemKind]) -> Option<Candidate> {
@@ -546,12 +584,12 @@ impl App {
         let Some((_, Action::FileBody(candidate))) = self.items.get(row.index) else { return Ok(false); };
         let source = keyboard.map(|(source, _)| source);
         if self.pick_file_body.keyboard != source {
-            return Err("请选中文件草稿后按 Enter。".into());
+            return Err("请选中文件操作后按 Enter。".into());
         }
         let (origin, focus) = self.passive_explorer_file_source().ok_or(STALE)?;
         if let Some(source) = source {
             if (origin, focus) != (source.origin, source.focus)
-                || !candidate.is_keyboard_compose()
+                || !candidate.accepts_keyboard_file()
             {
                 return Err(STALE.into());
             }
@@ -796,6 +834,37 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_local_rows_require_the_same_exact_single_file_and_explicit_action() {
+        for name in [r"C:\fixture\owned.txt", r"C:\fixture\owned.md",
+            r"C:\fixture\owned.PNG", r"C:\fixture\owned.JpEg"]
+        {
+            let input = HostInput::files(vec![PathBuf::from(name)]).unwrap();
+            let file = [ShellItemKind::File];
+            assert!(KeyboardSource::accepts_capture(&input, &file));
+            for wrong in [&[ShellItemKind::Folder][..], &[ShellItemKind::Unknown], &[]] {
+                assert!(!KeyboardSource::accepts_capture(&input, wrong));
+            }
+            let candidate = App::offline_text_choice(&input, &file)
+                .or_else(|| App::offline_image_choice(&input, &file)).unwrap();
+            assert!(candidate.accepts_keyboard_file() && !candidate.opens_anywhere_question());
+            let (_, (title, Action::FileBody(found))) =
+                App::offline_file_row(104, "Offline", candidate.clone(), true).unwrap() else { panic!() };
+            assert!(title == "Offline · Enter" && *found == candidate);
+            let (_, (title, _)) = App::offline_file_row(104, "Offline", candidate, false).unwrap();
+            assert_eq!(title, "Offline");
+        }
+        let mixed = HostInput::files(vec![PathBuf::from(r"C:\fixture\owned.md"), PathBuf::from(r"C:\fixture\folder")]).unwrap();
+        assert!(!KeyboardSource::accepts_capture(&mixed, &[ShellItemKind::File, ShellItemKind::Folder]));
+        for denied in [Candidate::LocalImageCopy(LocalCopyFormat::Png), Candidate::LocalImageCopy(LocalCopyFormat::Jpeg),
+            Candidate::OfflineTextPreview { action_id: "wrong" },
+            Candidate::OfflineImageInspect { action_id: "wrong", kind: ImageFile::Png }]
+        {
+            assert!(!denied.accepts_keyboard_file());
+            assert!(App::offline_file_row(104, "Offline", denied, true).is_none());
+        }
+    }
+
+    #[test]
     fn keyboard_file_picker_admits_only_exact_typed_compose_rows() {
         use crate::{anywhere_vision::fixture_profile, anywhere_wic};
 
@@ -852,7 +921,7 @@ mod tests {
 
             let mouse = App::file_body_rows_for_source(&settings, &input, &kinds, false);
             assert!(mouse.iter().any(|(_, (_, action))| matches!(action, Action::FileBody(c)
-                if c.is_direct() && !c.is_keyboard_compose())));
+                if c.is_direct() && !c.is_keyboard_compose() && !c.accepts_keyboard_file())));
             let mut without_exact_grant = settings.clone();
             without_exact_grant.presets.retain(|preset| preset.keyword != expected_key);
             assert!(App::file_body_rows_for_source(&without_exact_grant, &input, &kinds, true).is_empty());
