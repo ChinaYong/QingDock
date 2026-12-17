@@ -8,6 +8,10 @@ pub(crate) use anywhere_integration::validate_direct_file_identity;
 mod home_vision_acquire;
 #[path = "pick_file_question.rs"]
 mod pick_file_question;
+#[path = "external_home_evidence.rs"]
+mod external_home_evidence;
+#[path = "external_home.rs"]
+mod external_home;
 use crate::anywhere_question::ReplyOwner;
 use crate::anywhere_question_window::QuestionWindow;
 use crate::{
@@ -1172,6 +1176,7 @@ enum Worker {
     Chunk(u64, String),
     Done(u64, Res<String>, bool), // final flag: qualifying assistant completion
     UrlFingerprint(u64, Res<u64>),
+    HomeExternalEvidence(u64, std::time::Instant, Res<external_home_evidence::Evidence>),
     PluginImportDone {
         id: u64,
         result: Res<plugin_import::ImportedPlugin>,
@@ -1613,6 +1618,7 @@ struct App {
     catalog_revision: u64,
     url_consent: Option<(usize, Consent<CheckedUrl>)>,
     url_commit_ready: bool,
+    home_external: external_home::State,
     url_check: Option<UrlCheck>,
     url_fingerprint: Option<(u64, Res<u64>)>,
     url_smoke_launches: u32,
@@ -2786,6 +2792,7 @@ impl App {
             catalog_revision: 0,
             url_consent: None,
             url_commit_ready: false,
+            home_external: external_home::State::default(),
             url_check: None,
             url_fingerprint: None,
             url_smoke_launches: 0,
@@ -3838,7 +3845,10 @@ impl App {
 
     fn switch_with_output(&mut self, v: View, process: Option<u64>, image: Option<ImageCopyReport>) {
         self.image_copy_report = image;
-        if v != View::Home { self.retire_home_vision(false); }
+        if v != View::Home {
+            self.retire_home_vision(false);
+            self.cancel_home_external();
+        }
         self.home_text_preset_press = None;
         self.direct_preset_enter = None;
         self.cancel_question_paste();
@@ -6703,6 +6713,7 @@ impl App {
         self.show_focused_home_help(false);
         self.url_consent = None;
         self.url_commit_ready = false;
+        self.cancel_home_external();
         self.discard_selection_read();
         self.finish_side_test(SIDE_TEST_CANCELED);
         self.paste_target = None;
@@ -8875,6 +8886,13 @@ impl App {
         if m.id == plugins::URL_INSPECT {
             return self.authorize_url(m.as_ref());
         }
+        if m.surface == Surface::Launcher && self.view == View::Home
+            && matches!(m.input_kind, InputKind::Text | InputKind::None)
+            && matches!(m.run, Run::External { .. } | Run::ExternalWindow { .. })
+        {
+            if home_paste_pending { return Err("仍在读取剪贴板，请稍后重试。".into()); }
+            return self.start_home_external(*m);
+        }
         if m.id == plugins::HOME_TRANSLATION {
             return self.translate_home(&m, home_paste_pending);
         }
@@ -9127,6 +9145,7 @@ impl App {
                         self.url_fingerprint = Some((id, result));
                     }
                 }
+                Worker::HomeExternalEvidence(id, read_at, result) => self.receive_home_external(id, read_at, result),
                 Worker::PluginImportDone { id, result, import_us } => {
                     self.finish_plugin_import(id, result, import_us);
                 }
@@ -9870,6 +9889,7 @@ impl App {
             Event::Hide => self.dismiss_and_return(),
             Event::ForegroundLost(thread) => {
                 self.note_keyboard_file_foreground(thread);
+                self.cancel_home_external();
                 self.external_focus_changed();
             }
             Event::Shutdown => {
@@ -10864,6 +10884,9 @@ impl App {
                     self.status(&error);
                 }
             }
+        }
+        if !self.quit {
+            if let Err(error) = self.advance_home_external() { self.status(&error); }
         }
         if let Some(activation) = vision_home_click {
             if let Err(error) = self.open_home_vision_preset(activation) { self.status(&error); }
@@ -23609,7 +23632,8 @@ exit $Code
         let selection_whitespace = self.exercise_selection_whitespace();
         let first_outside_click = self.exercise_cross_process_outside_click();
         let async_paste = self.exercise_delayed_launcher_paste();
-        let panel_execution = self.exercise_panel_execution();
+        let panel_execution = self.exercise_panel_execution() && self.exercise_home_external();
+
         let object_copy = self.exercise_native_object_copy();
         set(self.search, "rw 测试");
         self.rebuild();

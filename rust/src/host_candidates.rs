@@ -59,6 +59,15 @@ impl<'a> SurfaceQuery<'a> {
         self.payload.as_ref().filter(|input| self.surface == Surface::Selection && input.kind() == InputKind::FileList)
     }
 
+    /// Resolve activation input exactly as H1 did when rendering a non-object
+    /// Home candidate. The native caller still has to prove current ownership.
+    #[cfg(windows)]
+    pub(crate) fn home_external_payload(&self) -> Option<(&HostInput, bool)> {
+        if self.surface != Surface::Launcher || self.home_object { return None; }
+        let input = self.payload.as_ref()?;
+        (input.kind() != InputKind::None || self.command_only).then_some((input, self.command_only))
+    }
+
     pub(crate) fn home_highlight_query(&self) -> &'a str {
         if self.surface == Surface::Launcher { self.query } else { "" }
     }

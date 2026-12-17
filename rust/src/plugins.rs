@@ -420,9 +420,12 @@ fn ident(s: &str) -> bool {
         })
 }
 pub(crate) fn read(path: &Path) -> Res<String> {
-    let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    read_bounded(std::fs::File::open(path).map_err(|e| e.to_string())?)
+}
+
+pub(crate) fn read_bounded(reader: impl Read) -> Res<String> {
     let mut raw = vec![];
-    f.take(MANIFEST_MAX + 1)
+    reader.take(MANIFEST_MAX + 1)
         .read_to_end(&mut raw)
         .map_err(|e| e.to_string())?;
     if raw.len() as u64 > MANIFEST_MAX {
@@ -1107,7 +1110,20 @@ impl Registry {
         }
         let file = root.join("plugin.json");
         if !file.symlink_metadata().is_ok_and(|meta| meta.file_type().is_file()) { return Ok(false); }
-        let package = read_manifest(&file)?;
+        Self::external_manifest_matches(hit, input, kinds, &read(&file)?)
+    }
+
+    /// Replay one exact external Match from the manifest already read by the
+    /// caller. This does not authorize enablement, visibility, or execution.
+    #[cfg(any(windows, test))]
+    pub(crate) fn external_manifest_matches(
+        hit: &Match, input: &HostInput, kinds: &[ShellItemKind], raw: &str,
+    ) -> Res<bool> {
+        let root = match &hit.run {
+            Run::External { root, .. } | Run::ExternalWindow { root, .. } => root,
+            _ => return Ok(false),
+        };
+        let package = manifest(raw)?;
         if package.id != hit.plugin { return Ok(false); }
         let mut ids = HashSet::new();
         let mut entries = Vec::new();

@@ -397,8 +397,8 @@ pub(crate) fn shortcut_files_on_local_drives(paths: &[PathBuf]) -> bool {
     })
 }
 
-// Targeted metadata stays on the UI thread. The two content fingerprints are
-// streamed on workers. Windows still opens the image by path at spawn.
+// Handle-based path metadata, not a content fingerprint. Windows still
+// opens the image by pathname at spawn.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ExecutableIdentity {
     volume: u32,
@@ -408,13 +408,18 @@ pub(crate) struct ExecutableIdentity {
     change: i64,
 }
 
-fn executable_identity(file: &std::fs::File) -> Res<ExecutableIdentity> {
+impl ExecutableIdentity {
+    pub(crate) fn file_key(&self) -> (u32, u64) {
+        (self.volume, self.file_index)
+    }
+}
+
+fn path_identity(file: &std::fs::File, error_context: &str) -> Res<ExecutableIdentity> {
     use windows_sys::Win32::Storage::FileSystem::{
         FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
         BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO,
     };
 
-    const LIMIT: u64 = 8 * 1024 * 1024;
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
     let handle = file.as_raw_handle().cast();
@@ -425,12 +430,9 @@ fn executable_identity(file: &std::fs::File) -> Res<ExecutableIdentity> {
                 std::mem::size_of::<FILE_BASIC_INFO>() as u32,
             ) == 0
     } {
-        return Err(format!("无法确认样例文件身份：{}", io::Error::last_os_error()));
+        return Err(format!("{error_context}：{}", io::Error::last_os_error()));
     }
     let length = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
-    if length > LIMIT {
-        return Err("网址拆解样例程序超过 8 MiB。".into());
-    }
     Ok(ExecutableIdentity {
         volume: info.dwVolumeSerialNumber,
         file_index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
@@ -438,6 +440,18 @@ fn executable_identity(file: &std::fs::File) -> Res<ExecutableIdentity> {
         last_write: basic.LastWriteTime,
         change: basic.ChangeTime,
     })
+}
+
+pub(crate) fn plugin_path_identity(file: &std::fs::File) -> Res<ExecutableIdentity> {
+    path_identity(file, "无法确认插件文件身份")
+}
+
+fn executable_identity(file: &std::fs::File) -> Res<ExecutableIdentity> {
+    let identity = path_identity(file, "无法确认样例文件身份")?;
+    if identity.length > 8 * 1024 * 1024 {
+        return Err("网址拆解样例程序超过 8 MiB。".into());
+    }
+    Ok(identity)
 }
 
 pub(crate) fn sample_executable_identity(path: &Path) -> Res<ExecutableIdentity> {
