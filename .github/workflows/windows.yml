@@ -11,7 +11,7 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Record checkout identity
         shell: pwsh
         run: |
@@ -40,7 +40,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "QingDock smoke test failed: $LASTEXITCODE" }
       - name: Retain window diagnostics on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: QingDock-window-diagnostics
           path: |
@@ -107,7 +107,7 @@ jobs:
           } else {
             python tools/verify-portable.py dist/QingDock-win-x64.zip $env:QINGDOCK_BUILD_COMMIT --run-unpacked
           }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: QingDock-win-x64
           path: |
