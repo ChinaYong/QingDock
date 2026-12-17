@@ -517,7 +517,7 @@ impl App {
             let opened = unsafe { GetWindow(frame, GW_OWNER).is_null() && GetForegroundWindow() == frame
                 && GetFocus() == edit && frame != self.h };
             let no_request = self.next == start && self.busy.is_none()
-                && self.ordinary_anywhere.model.is_none() && unsafe { IsWindowEnabled(send_action) == 0 }
+                && self.ordinary_anywhere.model.is_none() && unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(send_action) == 0 }
                 && loopback.as_ref().is_none_or(smoke::LoopbackProbe::awaiting_first_request);
             const DRAFT: &str = "新问题🦊\r\n保留第二行";
             set(edit, DRAFT);
