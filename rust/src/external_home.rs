@@ -553,7 +553,7 @@ enum FixtureChange {
     Manifest(PathBuf, String),
     Query(HWND, &'static str),
     PickFocusLoss(HWND),
-    ReplaceHomeObject(HostInput),
+    ReplaceHomeObject { input: HostInput, queued_epoch: Cell<Option<u64>> },
 }
 
 struct FixtureDialog {
@@ -596,10 +596,12 @@ unsafe extern "system" fn observe_fixture_dialog(owner: HWND, _: u32, _: usize, 
                 if moved { SendMessageW(owner, WM_ACTIVATEAPP, 0, 0); }
                 moved
             }
-            FixtureChange::ReplaceHomeObject(input) => {
+            FixtureChange::ReplaceHomeObject { input, queued_epoch } => {
                 let before = INPUT_EPOCH.with(InputEpoch::current);
                 enqueue(Event::Dropped(Some(input.clone())));
-                INPUT_EPOCH.with(InputEpoch::current) != before
+                let after = INPUT_EPOCH.with(InputEpoch::current);
+                queued_epoch.set(Some(after));
+                after != before
             }
         };
         let observed = changed;
@@ -748,19 +750,30 @@ impl App {
             "只传入图片尺寸 37 × 23 和格式 Png；不传入像素、文件或路径。\n",
             "程序以当前 Windows 用户权限运行。",
         );
-        let trigger = |app: &mut App, object: &HostInput, id: &str, scope: &'static str, choice, change| -> Option<bool> {
+        let trigger = |app: &mut App, object: &HostInput, id: &str, scope: &'static str, choice, change| -> bool {
             app.switch(View::Home);
             app.restore_launcher_draft();
             app.reveal();
             app.apply_launcher_object(object.clone(), None);
             let wake = MSG { hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } };
             app.dispatch_native_message(&wake);
-            let row = app.items.iter().position(|(_, item)| matches!(item, Action::Registered(hit)
-                if hit.id == id && is_home_external(hit)))?;
+            let Some(row) = app.items.iter().position(|(_, item)| matches!(item, Action::Registered(hit)
+                if hit.id == id && is_home_external(hit))) else {
+                Self::record_smoke(format_args!(
+                    "H2 Home object setup: kind={:?} stage=candidate_missing shown_kind={:?}", object.kind(), app.launcher_object.kind()
+                ));
+                return false;
+            };
             app.select_row(row);
             let owner = app.results.hwnd();
             unsafe { SetFocus(owner); }
-            if unsafe { GetFocus() } != owner { return None; }
+            if unsafe { GetFocus() } != owner {
+                Self::record_smoke(format_args!(
+                    "H2 Home object setup: kind={:?} stage=result_focus_missing owner_foreground={}",
+                    object.kind(), unsafe { GetForegroundWindow() == app.h }
+                ));
+                return false;
+            }
             FIXTURE_DIALOG.with(|slot| *slot.borrow_mut() = Some(FixtureDialog {
                 choice, until: Instant::now() + Duration::from_secs(2), scope: Some(scope), change, observed: false,
             }));
@@ -772,18 +785,43 @@ impl App {
                     && s.busy.is_none())
             } else { false };
             unsafe { KillTimer(app.h, SMOKE_TIMER); }
-            let observed = FIXTURE_DIALOG.with(|slot| slot.borrow_mut().take().is_some_and(|state| state.observed));
+            let reply = FIXTURE_DIALOG.with(|slot| slot.borrow_mut().take());
             if !settled { app.cancel_external_action(); }
-            Self::record_smoke(format_args!("H2 Home object native: kind={:?} settled={settled} exact_owned_scope={observed}", object.kind()));
-            Some(settled && observed)
+            let observed = reply.as_ref().is_some_and(|state| state.observed);
+            let mut publication_proved = false;
+            if let Some(FixtureChange::ReplaceHomeObject { input, queued_epoch }) = reply.as_ref().map(|state| &state.change) {
+                // Unlike native drop delivery, the timer directly enqueues into
+                // App's private queue after this turn's drain. The job can
+                // already be idle before that new input has been published.
+                let queued = || EVENTS.with(|events| events.borrow().iter().any(|ev| matches!(ev, Event::Dropped(_))));
+                let needed_wake = queued();
+                if let Some(epoch) = queued_epoch.get() {
+                    app.dispatch_native_message(&wake);
+                    publication_proved = !queued() && INPUT_EPOCH.with(InputEpoch::current) != epoch
+                        && app.view == View::Home && same_home_object(input, &app.launcher_object);
+                }
+                Self::record_smoke(format_args!(
+                    "H2 Home object replacement: queued_after_modal={needed_wake} publication_proved={publication_proved}"
+                ));
+            } else if reply.as_ref().is_some_and(|state|
+                !matches!(&state.change, FixtureChange::ReplaceHomeObject { .. }))
+            {
+                publication_proved = true;
+            }
+            Self::record_smoke(format_args!(
+                "H2 Home object native: kind={:?} settled={settled} exact_owned_scope={observed} publication_proved={publication_proved}",
+                object.kind()
+            ));
+            settled && observed && publication_proved
         };
-        let cancelled = trigger(self, &paths, "fixture.host-contract/files", FILE_SCOPE, IDCANCEL, FixtureChange::None)?
+        let cancelled = trigger(self, &paths, "fixture.host-contract/files", FILE_SCOPE, IDCANCEL, FixtureChange::None)
             && self.next == before && self.view == View::Home && same_home_object(&paths, &self.launcher_object);
-        let replaced = trigger(self, &image, "fixture.host-contract/image", IMAGE_SCOPE, IDOK, FixtureChange::ReplaceHomeObject(image.clone()))?
+        let replaced = trigger(self, &image, "fixture.host-contract/image", IMAGE_SCOPE, IDOK,
+            FixtureChange::ReplaceHomeObject { input: image.clone(), queued_epoch: Cell::new(None) })
             && self.next == before && self.view == View::Home && same_home_object(&image, &self.launcher_object);
-        let file_process = trigger(self, &paths, "fixture.host-contract/files", FILE_SCOPE, IDOK, FixtureChange::None)?
+        let file_process = trigger(self, &paths, "fixture.host-contract/files", FILE_SCOPE, IDOK, FixtureChange::None)
             && self.next == before.saturating_add(1) && self.view == View::Log && self.log_process == Some(self.next);
-        let image_process = trigger(self, &image, "fixture.host-contract/image", IMAGE_SCOPE, IDOK, FixtureChange::None)?
+        let image_process = trigger(self, &image, "fixture.host-contract/image", IMAGE_SCOPE, IDOK, FixtureChange::None)
             && self.next == before.saturating_add(2) && self.view == View::Log && self.log_process == Some(self.next);
         Self::record_smoke(format_args!(
             "H2 Home object: cancel_no_spawn={cancelled} identical_replacement_new_epoch_no_spawn={replaced} file_process={file_process} image_process={image_process}"
