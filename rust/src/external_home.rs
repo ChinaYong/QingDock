@@ -45,10 +45,34 @@ struct Pending {
     phase: Phase,
 }
 
+#[derive(Clone, Copy)]
+struct ModalOwner {
+    hwnd: usize,
+    disabled: bool,
+    enabled: bool,
+    unexpected: bool,
+}
+
+thread_local! {
+    static MODAL_OWNER: Cell<Option<ModalOwner>> = const { Cell::new(None) };
+}
+
+pub(super) fn note_modal_enable(hwnd: HWND, enabling: bool) {
+    MODAL_OWNER.with(|slot| {
+        let Some(mut owner) = slot.get().filter(|owner| owner.hwnd == hwnd as usize) else { return; };
+        match (owner.disabled, owner.enabled, enabling) {
+            (false, false, false) => owner.disabled = true,
+            (true, false, true) => owner.enabled = true,
+            _ => owner.unexpected = true,
+        }
+        slot.set(Some(owner));
+    });
+}
+
 impl Claim {
     fn is_process(&self) -> bool { matches!(self.hit.run, Run::External { .. }) }
 
-    fn current(&self, app: &App) -> bool {
+    fn source_current(&self, app: &App) -> bool {
         app.action_source_is_current(Surface::Launcher)
             && app.items_view == Some(View::Home)
             && app.launcher_object.kind() == InputKind::None && app.launcher_draft.is_none()
@@ -62,9 +86,47 @@ impl Claim {
             && app.registry.enabled(&self.hit.plugin) && app.registry.plugin_visible(&self.hit.plugin, Surface::Launcher)
             && !has_pending_session_event_since(0)
             && !EVENTS.with(|queue| queue.borrow().iter().any(|event| matches!(event, Event::Tray(_))))
-            && unsafe { GetFocus() == self.focus && GetAncestor(self.focus, GA_ROOT) == app.h
-                && IsWindowVisible(self.focus) != 0 }
+            && unsafe { GetAncestor(self.focus, GA_ROOT) == app.h && IsWindowVisible(self.focus) != 0
+                && windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(self.focus) != 0 }
             && get_units(app.search) == self.units && app.search_selection() == self.range
+    }
+
+    fn current(&self, app: &App) -> bool {
+        (unsafe { GetFocus() == self.focus }) && self.source_current(app)
+    }
+
+    fn focus_role(&self, app: &App) -> &'static str {
+        let now = unsafe { GetFocus() };
+        if now == self.focus { "exact" }
+        else if now.is_null() { "none" }
+        else if now == app.h { "owner" }
+        else if now == app.search { "search" }
+        else if unsafe { GetAncestor(now, GA_ROOT) } == app.h { "other_child" }
+        else { "external" }
+    }
+
+    fn restore_after_modal(&self, app: &App, owned_roundtrip: bool, role: &str) -> bool {
+        if !owned_roundtrip || !matches!(role, "none" | "owner" | "search") || !self.source_current(app) {
+            return false;
+        }
+        // An owned dialog may return focus to the active root's default
+        // control. Re-establish the original child; never use that default
+        // control as authorization and never waive the live source gates.
+        unsafe { SetFocus(self.focus); }
+        self.current(app)
+    }
+
+    fn trace(&self, app: &App, stage: &str) {
+        if !app.test || self.hit.plugin != FIXTURE { return; }
+        let no_pending = !has_pending_session_event_since(0)
+            && !EVENTS.with(|queue| queue.borrow().iter().any(|event| matches!(event, Event::Tray(_))));
+        App::record_smoke(format_args!(
+            "H2 fixture stage={stage} kind={:?} foreground={} focus={} pending={} epoch={} rows={} row={} exact_input={}",
+            self.hit.input_kind, unsafe { GetForegroundWindow() } == app.h, self.focus_role(app),
+            !no_pending, self.stamp == app.action_stamp(), self.rows == HOME_RESULT_ROWS.with(Cell::get),
+            app.selected_row() == self.row as isize, get_units(app.search) == self.units
+                && app.search_selection() == self.range,
+        ));
     }
 }
 
@@ -148,6 +210,7 @@ impl App {
     pub(super) fn advance_home_external(&mut self) -> Res<()> {
         let Some(pending) = self.home_external.pending.as_ref() else { return Ok(()); };
         if !pending.claim.current(self) || Instant::now() >= pending.until {
+            pending.claim.trace(self, "pending_revoked");
             self.cancel_home_external();
             if matches!(self.home_feedback.borrow().as_str(), CHECKING | VERIFYING) { self.status(STALE); }
             return Ok(());
@@ -160,8 +223,17 @@ impl App {
         }
         let Some((id, read_at, result)) = self.home_external.ready.take() else { return Ok(()); };
         let Some(Pending { id: expected, claim, phase, .. }) = self.home_external.pending.take() else { return Ok(()); };
-        if id != expected || !claim.current(self) || read_at.elapsed() >= RECEIPT_WINDOW { return Err(STALE.into()); }
-        let evidence = result?;
+        if id != expected || !claim.current(self) || read_at.elapsed() >= RECEIPT_WINDOW {
+            claim.trace(self, "receipt_stale");
+            return Err(STALE.into());
+        }
+        let evidence = match result {
+            Ok(value) => value,
+            Err(error) => {
+                claim.trace(self, if matches!(phase, Phase::Checking) { "first_disk_rejected" } else { "second_disk_rejected" });
+                return Err(error);
+            }
+        };
         match phase {
             Phase::Checking => {
                 let scope = if !claim.is_process() {
@@ -175,12 +247,27 @@ impl App {
                     if claim.is_process() { "执行插件动作" } else { "打开插件窗口" },
                     consent_identity(&claim.hit.title, CONSENT_ACTION_UNITS),
                     consent_identity(&evidence.program().to_string_lossy(), CONSENT_PROGRAM_UNITS));
-                if !claim.current(self) { return Err(STALE.into()); }
-                if dialog(self.h, &notice, &claim.hit.plugin, MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK {
+                if !claim.current(self) { claim.trace(self, "pre_dialog_rejected"); return Err(STALE.into()); }
+                if MODAL_OWNER.with(|slot| slot.get().is_some()) { return Err(STALE.into()); }
+                MODAL_OWNER.with(|slot| slot.set(Some(ModalOwner {
+                    hwnd: self.h as usize, disabled: false, enabled: false, unexpected: false,
+                })));
+                let yes = dialog(self.h, &notice, &claim.hit.plugin, MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) == IDOK;
+                let roundtrip = MODAL_OWNER.with(|slot| slot.take().is_some_and(|owner|
+                    owner.hwnd == self.h as usize && owner.disabled && owner.enabled && !owner.unexpected));
+                let role = claim.focus_role(self);
+                let restored = yes && !claim.current(self) && claim.restore_after_modal(self, roundtrip, role);
+                if self.test && claim.hit.plugin == FIXTURE {
+                    Self::record_smoke(format_args!(
+                        "H2 fixture modal kind={:?} approved={yes} owner_roundtrip={roundtrip} returned_focus={role} child_restored={restored}",
+                        claim.hit.input_kind));
+                }
+                if !yes {
                     self.status("已取消，未启动插件。");
                     return Ok(());
                 }
-                if !claim.current(self) { return Err(STALE.into()); }
+                if !claim.current(self) { claim.trace(self, "post_dialog_rejected"); return Err(STALE.into()); }
+                claim.trace(self, "post_dialog_current");
                 let mut consent = Consent::new(claim.stamp, evidence);
                 consent.decide(true);
                 self.queue_home_external(claim, Phase::Rechecking(consent))?;
@@ -189,8 +276,10 @@ impl App {
             }
             Phase::Rechecking(mut consent) => {
                 if consent.take(self.action_stamp()).as_ref() != Some(&evidence) {
+                    claim.trace(self, "evidence_changed");
                     return Err("插件清单、启用状态或程序已改变。未启动。".into());
                 }
+                claim.trace(self, "evidence_equal");
                 self.commit_home_external(claim, evidence, read_at)
             }
         }
@@ -212,7 +301,10 @@ impl App {
                 }
                 // The outer pump linearizes the receipt and native start in
                 // one turn, before switching to Log. The worker only collects.
-                let mut child = native::spawn_process(evidence.program(), args, None, true, &secrets)?;
+                let mut child = match native::spawn_process(evidence.program(), args, None, true, &secrets) {
+                    Ok(child) => { claim.trace(self, "spawned"); child }
+                    Err(error) => { claim.trace(self, "native_spawn_failed"); return Err(error); }
+                };
                 let (id, stop) = match self.begin_registered_process(ProcessLane::Host, String::new(), credit) {
                     Ok(lane) => lane,
                     Err(error) => {
@@ -357,9 +449,17 @@ impl App {
                 MANIFEST.replace(r#""Version":"1""#, r#""Version":"2""#)))?
                 && self.next == jobs && !report.exists();
             std::fs::write(&manifest, MANIFEST).ok()?;
-            let text = trigger(self, QUERY, IDOK, FixtureChange::None)? && self.next == jobs + 1;
-            let no_input = trigger(self, ">", IDOK, FixtureChange::None)? && self.next == jobs + 2;
+            let text_dialog = trigger(self, QUERY, IDOK, FixtureChange::None)?;
+            let text_jobs = self.next.saturating_sub(jobs);
+            let text = text_dialog && text_jobs == 1;
+            let no_input_dialog = trigger(self, ">", IDOK, FixtureChange::None)?;
+            let total_jobs = self.next.saturating_sub(jobs);
+            let no_input = no_input_dialog && total_jobs == 2;
+            let report_exists = report.is_file();
             let log = std::fs::read_to_string(&report).ok().unwrap_or_default();
+            Self::record_smoke(format_args!(
+                "H2 fixture receipts: text_dialog={text_dialog} none_dialog={no_input_dialog} text_jobs={text_jobs} total_jobs={total_jobs} report={report_exists} packets={}",
+                log.lines().count()));
             let received = log.lines().map(serde_json::from_str::<serde_json::Value>)
                 .collect::<Result<Vec<_>, _>>().ok()?;
             let exact = received == [

@@ -844,6 +844,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             && (l == 0 || l as HWND != GetDlgItem(hwnd, i32::from(w as u16))) => return 0,
         WM_COMMAND => Event::Command(w as u16, (w >> 16) as u16),
         WM_ENABLE => {
+            external_home::note_modal_enable(hwnd, w != 0);
             URL_MODAL_FOCUS.with(|state| {
                 if let Some(mut focus) = state.get().filter(|focus| focus.owner == hwnd as usize) {
                     focus.owner_enabled = w != 0;
