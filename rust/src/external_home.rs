@@ -826,6 +826,58 @@ impl App {
         Some(same_size && invalid_kept && no_temp && draft_kept)
     }
 
+    fn lifecycle_catalog_row(&mut self) -> Option<()> {
+        if self.view != View::Plugins || unsafe { GetForegroundWindow() } != self.h {
+            return None;
+        }
+        let row = self.items.iter().position(|(_, action)|
+            matches!(action, Action::PluginToggle(id) if id == FIXTURE))?;
+        self.select_row(row);
+        self.refresh_plugin_details();
+        (self.selected_row() == row as isize).then_some(())
+    }
+
+    fn lifecycle_catalog_click(&mut self, button: HWND) -> bool {
+        if self.view != View::Plugins || unsafe { GetForegroundWindow() } != self.h
+            || unsafe { IsWindowVisible(button) == 0
+                || windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(button) == 0 }
+        {
+            return false;
+        }
+        send(button, BM_CLICK, 0, 0);
+        self.dispatch_native_message(&MSG {
+            hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+        });
+        !self.quit && self.view == View::Plugins
+    }
+
+    fn lifecycle_catalog_enable(&mut self) -> Option<bool> {
+        const SCOPE: &str = concat!("启用「Scope fixture」？\n\n",
+            "启用后会显示它的动作；只有你执行并确认时才会启动程序。外部插件没有系统沙箱，只启用信任的来源。");
+        self.lifecycle_catalog_row()?;
+        if self.registry.enabled(FIXTURE) || FIXTURE_DIALOG.with(|slot| slot.borrow().is_some()) {
+            return None;
+        }
+        FIXTURE_DIALOG.with(|slot| *slot.borrow_mut() = Some(FixtureDialog {
+            title: ENABLED_CONFLICT_TITLE, choice: IDOK, until: Instant::now() + Duration::from_secs(2),
+            scope: Some(SCOPE), change: FixtureChange::None, observed: false,
+        }));
+        ENABLED_CONFLICT_WATCHDOG_FIRED.with(|fired| fired.set(false));
+        let armed = unsafe { SetTimer(self.h, ENABLED_CONFLICT_SMOKE_TIMER, 20, Some(observe_enabled_conflict)) } != 0;
+        let clicked = armed && self.lifecycle_catalog_click(self.buttons[0]);
+        unsafe { KillTimer(self.h, ENABLED_CONFLICT_SMOKE_TIMER); }
+        let forced = ENABLED_CONFLICT_WATCHDOG_FIRED.with(|fired| fired.replace(false));
+        let observed = FIXTURE_DIALOG.with(|slot| slot.borrow_mut().take().is_some_and(|state| state.observed));
+        Some(clicked && observed && !forced && self.registry.enabled(FIXTURE))
+    }
+
+    fn lifecycle_receivable(&self, input: &HostInput) -> (bool, bool) {
+        let has = |hits: Vec<plugins::Match>| hits.iter().any(|hit|
+            hit.plugin == FIXTURE && hit.id == "fixture.host-contract/echo-scope");
+        (has(self.registry.query_input(Surface::Launcher, input, false)),
+            has(self.registry.query_pick(input, &[])))
+    }
+
     pub(super) fn exercise_home_external(&mut self) -> bool {
         if !self.test || std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
             || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
@@ -833,22 +885,30 @@ impl App {
         {
             return true;
         }
-        struct Profile(PathBuf);
+        struct Profile(Option<PathBuf>);
         impl Drop for Profile {
-            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+            fn drop(&mut self) {
+                if let Some(path) = self.0.take() { let _ = std::fs::remove_dir_all(path); }
+            }
         }
-        let root = std::env::temp_dir().join(format!("qingdock-h2-host-{}", std::process::id()));
-        if std::fs::create_dir(&root).is_err() { return false; }
+        let root = std::env::temp_dir().join(format!("qingdock-h3-host-{}", std::process::id()));
+        if self.plugin_import_job.is_some() || self.plugin_import_open
+            || self.plugin_import_fixture.is_some() || self.plugin_import_pending.is_some()
+            || self.plugin_import_test_gate.is_some() || std::fs::create_dir(&root).is_err()
+        { return false; }
         let folder = root.join("plugins").join(FIXTURE);
-        let _cleanup = Profile(root.clone());
+        let incoming = root.join("incoming").join(FIXTURE);
+        let mut cleanup = Profile(Some(root.clone()));
         let config = std::mem::replace(&mut self.config, root.join("config.json"));
         let exe = std::mem::replace(&mut self.exe, root.clone());
         let registry = std::mem::take(&mut self.registry);
         let history = std::mem::take(&mut self.app_history);
         let output = self.process_output.take();
+        let return_to_settings = std::mem::replace(&mut self.plugins_return_to_settings, false);
+        let import_bench = self.plugin_import_last_bench.take();
         let approved = (|| -> Option<bool> {
-            std::fs::create_dir_all(&folder).ok()?;
-            std::fs::copy(exe.join("examples/panel-input-probe.exe"), folder.join("probe.exe")).ok()?;
+            std::fs::create_dir_all(&incoming).ok()?;
+            std::fs::copy(exe.join("examples/panel-input-probe.exe"), incoming.join("probe.exe")).ok()?;
             const MANIFEST: &str = r#"{"ApiVersion":1,"Id":"fixture.host-contract","Name":"Scope fixture","Version":"1",
                 "Actions":[{"Id":"echo-scope","Title":"Echo scope","Surfaces":["Launcher","Selection"],
                 "Match":[{"Kind":"Keyword","Value":"scope"},{"Kind":"NoInput"}],
@@ -858,10 +918,41 @@ impl App {
                 {"Id":"image","Title":"Image scope fixture","Surfaces":["Launcher"],
                 "Match":[{"Kind":"Image"}],"Run":{"Kind":"Process","Path":"probe.exe"}}]}"#;
             let manifest = folder.join("plugin.json");
-            std::fs::write(&manifest, MANIFEST).ok()?;
-            native::save_plugin_state(&root, r#"{"fixture.host-contract":true}"#).ok()?;
-            self.refresh_registry();
+            std::fs::write(incoming.join("plugin.json"), MANIFEST).ok()?;
+            let state = root.join("plugins-enabled.json");
             let report = folder.join("received.json");
+            let input = HostInput::text("scope  只用于测试 🦊  ").ok()?;
+            let jobs = self.next;
+            self.refresh_registry();
+            self.switch(View::Plugins);
+            self.reveal();
+            let absent = !folder.exists() && !state.exists() && !report.exists()
+                && !self.registry.packages.iter().any(|p| p.id == FIXTURE)
+                && self.lifecycle_receivable(&input) == (false, false);
+            if !absent { return None; }
+
+            self.plugin_import_fixture = Some(Some(incoming.clone()));
+            let clicked = self.lifecycle_catalog_click(self.plugin_import_button);
+            let imported = clicked && self.plugin_import_fixture.is_none() && self.wait_plugin_import_done(4000);
+            let default_off = imported && self.view == View::Plugins
+                && get(self.status).contains("已导入插件「Scope fixture」")
+                && std::fs::read(&manifest).is_ok_and(|bytes| bytes == MANIFEST.as_bytes())
+                && folder.join("probe.exe").is_file() && !root.join(plugin_import::STAGING_DIR_NAME).exists()
+                && self.registry.packages.iter().any(|package|
+                    package.id == FIXTURE && package.root.as_ref() == Some(&folder) && !package.enabled)
+                && Registry::enabled_on_disk(&root, FIXTURE, false).ok() == Some(false)
+                && !state.exists() && !report.exists() && !incoming.join("received.json").exists()
+                && self.lifecycle_receivable(&input) == (false, false) && self.next == jobs && self.busy.is_none();
+            Self::record_smoke(format_args!(
+                "H3 generic lifecycle: absent_before_import={absent} import_callback={clicked} import_settled={imported} exact_installed_default_off={default_off}"
+            ));
+            if !default_off { return None; }
+
+            let enabled = self.lifecycle_catalog_enable()? && self.lifecycle_receivable(&input) == (true, true)
+                && Registry::enabled_on_disk(&root, FIXTURE, false).ok() == Some(true)
+                && self.next == jobs && self.busy.is_none() && !report.exists();
+            Self::record_smoke(format_args!("H3 generic lifecycle: native_enable_scope_and_no_child={enabled}"));
+            if !enabled { return None; }
             let trigger = |app: &mut App, query: &str, choice, change| -> Option<bool> {
                 app.switch(View::Home);
                 app.reveal();
@@ -890,7 +981,6 @@ impl App {
                 Some(settled && observed)
             };
             const QUERY: &str = ">scope  只用于测试 🦊  ";
-            let jobs = self.next;
             let cancel = trigger(self, QUERY, IDCANCEL, FixtureChange::None)? && self.next == jobs && !report.exists();
             let original_edit = self.search;
             let raw_changed = trigger(self, QUERY, IDOK, FixtureChange::Query(original_edit, ">scope     只用于测试 🦊"))?
@@ -926,9 +1016,60 @@ impl App {
             Self::record_smoke(format_args!(
                 "H2 generic v1: home_cancel_no_spawn={cancel} raw_edit_same_match_no_spawn={raw_changed} manifest_change_no_spawn={changed} home_text={text} home_no_input={no_input} pick={pick} home_objects={objects} exact_five_packets={exact}"
             ));
-            Some(cancel && raw_changed && changed && text && no_input && pick && objects && exact)
+            if !(cancel && raw_changed && changed && text && no_input && pick && objects && exact) {
+                return Some(false);
+            }
+
+            let old_hit = self.registry.query_pick(&input, &[]).into_iter().find(|hit|
+                hit.plugin == FIXTURE && hit.id == "fixture.host-contract/echo-scope")?;
+            if !Registry::external_match_is_current(&old_hit, &input, &[], &root).ok()? { return None; }
+            let completed_jobs = self.next;
+            self.switch(View::Plugins);
+            self.reveal();
+            self.lifecycle_catalog_row()?;
+            let visibility = self.plugin_visibility_buttons[0];
+            let home_hidden = self.lifecycle_catalog_click(visibility)
+                && self.lifecycle_receivable(&input) == (false, true)
+                && Registry::visibility_on_disk(&root, FIXTURE, Surface::Launcher).ok() == Some(false)
+                && Registry::enabled_on_disk(&root, FIXTURE, false).ok() == Some(true);
+            let restored = self.lifecycle_catalog_click(visibility)
+                && self.lifecycle_receivable(&input) == (true, true)
+                && Registry::visibility_on_disk(&root, FIXTURE, Surface::Launcher).ok() == Some(true);
+            self.lifecycle_catalog_row()?;
+            let before_disable = self.catalog_revision;
+            let disabled = self.lifecycle_catalog_click(self.buttons[0])
+                && !self.registry.enabled(FIXTURE)
+                && Registry::enabled_on_disk(&root, FIXTURE, false).ok() == Some(false)
+                && self.lifecycle_receivable(&input) == (false, false)
+                && self.catalog_revision != before_disable
+                && Registry::external_match_is_current(&old_hit, &input, &[], &root).ok() == Some(false);
+            let no_extra = self.next == completed_jobs && self.busy.is_none() && self.external_action_idle_fixture()
+                && std::fs::read(&report).is_ok_and(|bytes| bytes == log.as_bytes())
+                && !incoming.join("received.json").exists();
+            Self::record_smoke(format_args!(
+                "H3 generic lifecycle: native_home_hidden={home_hidden} both_restored={restored} native_disable_rejects_old_hit={disabled} no_extra_child_or_packet={no_extra}"
+            ));
+            Some(home_hidden && restored && disabled && no_extra)
         })();
+        let import_retired = if let Some(job) = self.plugin_import_job.as_ref() {
+            job.cancel.store(true, Ordering::Release);
+            self.wait_plugin_import_done(1200)
+        } else { true };
+        if !import_retired {
+            // A detached worker may still hold or create sandbox paths. Leave
+            // this owned runner temp alone rather than racing its file I/O.
+            cleanup.0 = None;
+            Self::record_smoke(format_args!("H3 generic lifecycle: import_cancel_not_settled sandbox_kept=true"));
+        }
+        // Isolated fixture owns any leftover import; stale worker receipts
+        // must not target a later real/synthetic profile's UI.
+        self.plugin_import_job = None;
+        self.plugin_import_pending = None;
+        self.plugin_import_fixture = None;
+        self.plugin_import_open = false;
+        self.plugin_import_last_bench = import_bench;
         self.cancel_external_action();
+        self.plugins_return_to_settings = return_to_settings;
         self.config = config;
         self.exe = exe;
         self.registry = registry;
@@ -937,7 +1078,7 @@ impl App {
         self.switch(View::Home);
         self.restore_launcher_draft();
         self.reveal();
-        approved.unwrap_or(false)
+        import_retired && approved.unwrap_or(false)
     }
 
 
