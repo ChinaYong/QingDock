@@ -68,6 +68,13 @@ impl<'a> SurfaceQuery<'a> {
         (input.kind() != InputKind::None || self.command_only).then_some((input, self.command_only))
     }
 
+    // This is already the bounded descriptor used to match an object row.
+    // It is not authority to read the clipboard, raster or a path.
+    #[cfg(windows)]
+    pub(crate) fn home_external_object(&self) -> Option<&HostInput> {
+        self.payload.as_ref().filter(|_| self.surface == Surface::Launcher && self.home_object)
+    }
+
     // Reuse the candidate's typed input without rereading the source window.
     #[cfg(windows)]
     pub(crate) fn pick_external_text(&self) -> Option<&HostInput> {

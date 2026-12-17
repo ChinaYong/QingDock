@@ -72,6 +72,27 @@ pub(super) fn note_modal_enable(hwnd: HWND, enabling: bool) {
     });
 }
 
+fn is_typed_object(kind: InputKind) -> bool {
+    matches!(kind, InputKind::FileList | InputKind::Image)
+}
+
+pub(super) fn is_home_external(hit: &plugins::Match) -> bool {
+    hit.surface == Surface::Launcher && hit.id != plugins::URL_INSPECT && match hit.input_kind {
+        InputKind::Text | InputKind::None => matches!(hit.run, Run::External { .. } | Run::ExternalWindow { .. }),
+        InputKind::FileList | InputKind::Image => matches!(hit.run, Run::External { .. }),
+    }
+}
+
+// Use the exact original Windows spelling, not Path equality (which can
+// normalize lexical components). Neither source variant has readable bytes.
+fn same_home_object(captured: &HostInput, current: &HostInput) -> bool {
+    match (captured.as_files(), current.as_files()) {
+        (Some(ordered), Some(now)) => ordered.len() == now.len() && ordered.iter().zip(now)
+            .all(|(a, b)| a.as_os_str() == b.as_os_str()),
+        _ => captured.as_image().zip(current.as_image()).is_some_and(|(a, b)| a == b),
+    }
+}
+
 pub(super) fn is_pick_process_text(hit: &plugins::Match) -> bool {
     hit.surface == Surface::Selection && hit.id != plugins::URL_INSPECT
         && hit.input_kind == InputKind::Text && matches!(hit.run, Run::External { .. })
@@ -96,13 +117,19 @@ impl Claim {
             return false;
         }
         match &self.source {
-            Source::Home { rows, units, range } =>
-                app.items_view == Some(View::Home)
-                    && app.launcher_object.kind() == InputKind::None && app.launcher_draft.is_none()
+            Source::Home { rows, units, range } => {
+                let current_input = if is_typed_object(self.hit.input_kind) {
+                    app.launcher_draft.is_some() && same_home_object(&self.input, &app.launcher_object)
+                        && [app.search, app.results.hwnd(), app.preview_open].contains(&self.focus)
+                } else {
+                    app.launcher_object.kind() == InputKind::None && app.launcher_draft.is_none()
+                };
+                app.items_view == Some(View::Home) && current_input
                     && !app.home_vision_active() && !app.paste_busy && app.paste_target.is_none()
                     && !app.ime_blocks_focus(app.search)
                     && *rows == HOME_RESULT_ROWS.with(Cell::get)
-                    && get_units(app.search) == *units && app.search_selection() == *range,
+                    && get_units(app.search) == *units && app.search_selection() == *range
+            }
             Source::Pick { row, origin, captured_focus, passive } => {
                 let foreground = unsafe { GetForegroundWindow() };
                 app.items_view == Some(View::Pick) && app.items_pick_session == Some(row.session)
@@ -179,7 +206,8 @@ impl Claim {
             && !EVENTS.with(|queue| queue.borrow().iter().any(|event| matches!(event, Event::Tray(_))));
         let (rows, exact_input, passive) = match &self.source {
             Source::Home { rows, units, range } => (*rows == HOME_RESULT_ROWS.with(Cell::get),
-                get_units(app.search) == *units && app.search_selection() == *range, false),
+                get_units(app.search) == *units && app.search_selection() == *range
+                    && (!is_typed_object(self.hit.input_kind) || same_home_object(&self.input, &app.launcher_object)), false),
             Source::Pick { row, passive, .. } => (app.pick_session == row.session && app.pick_generation == row.generation,
                 self.input.as_text() == Some(app.selection_input.as_str()), *passive),
         };
@@ -197,35 +225,79 @@ fn activation_keys_up() -> bool {
     })
 }
 
-/// No arbitrary HostInput serialization. This first v1 slice has legacy
-/// Text (including empty Text for NoInput) and no structured Input field.
-fn process_payload(hit: &plugins::Match) -> Res<Vec<u8>> {
+enum ObjectProjection<'a> {
+    Files(Vec<&'a str>),
+    Image(&'a crate::host_input::ImageMetadata),
+}
+
+impl<'a> ObjectProjection<'a> {
+    fn from_input(input: &'a HostInput) -> Res<Self> {
+        match input.kind() {
+            InputKind::FileList => Ok(Self::Files(external_file_paths(input)?)),
+            InputKind::Image => input.as_image().map(Self::Image).ok_or_else(|| STALE.into()),
+            _ => Err(STALE.into()),
+        }
+    }
+
+    fn scope(&self) -> String {
+        match self {
+            Self::Files(ordered) => format!("{}\n轻坞不会读取或传入文件内容；插件可自行访问当前用户有权访问的文件。",
+                external_file_scope(ordered)),
+            Self::Image(image) => format!("只传入图片尺寸 {} × {} 和格式 {:?}；不传入像素、文件或路径。",
+                image.width(), image.height(), image.format()),
+        }
+    }
+
+    fn wire(&self) -> serde_json::Value {
+        match self {
+            Self::Files(ordered) => serde_json::json!({ "Kind":"FileList", "Paths": ordered }),
+            Self::Image(image) => serde_json::json!({ "Kind":"Image", "Width": image.width(),
+                "Height": image.height(), "Format": format!("{:?}", image.format()) }),
+        }
+    }
+}
+
+// Legacy text/empty and these two explicitly projected object types only.
+// Never serialize HostInput, clipboard formats, a rendered thumbnail or a native handle.
+fn process_payload(hit: &plugins::Match, input: &HostInput) -> Res<Vec<u8>> {
     let Run::External { action, .. } = &hit.run else { return Err(STALE.into()); };
-    let home = hit.surface == Surface::Launcher && matches!(hit.input_kind, InputKind::Text | InputKind::None)
-        && (hit.input_kind != InputKind::None || hit.input.is_empty());
-    if !home && !is_pick_process_text(hit) {
+    if (!is_home_external(hit) && !is_pick_process_text(hit))
+        || input.kind() != hit.input_kind
+        || ((input.kind() == InputKind::None || is_typed_object(hit.input_kind)) && !hit.input.is_empty())
+    {
         return Err(STALE.into());
     }
-    serde_json::to_vec(&plugins::Invocation {
-        api_version: 1, action, surface: hit.surface, text: &hit.input,
-    }).map_err(|e| e.to_string())
+    let invocation = plugins::Invocation { api_version: 1, action, surface: hit.surface, text: &hit.input };
+    if is_typed_object(hit.input_kind) {
+        let mut value = serde_json::to_value(&invocation).map_err(|e| e.to_string())?;
+        value["Input"] = ObjectProjection::from_input(input)?.wire();
+        serde_json::to_vec(&value).map_err(|e| e.to_string())
+    } else {
+        serde_json::to_vec(&invocation).map_err(|e| e.to_string())
+    }
 }
 
 impl App {
     pub(super) fn start_home_external(&mut self, hit: plugins::Match) -> Res<()> {
         self.require_external_action_slot()?;
-        if hit.id == plugins::URL_INSPECT || hit.surface != Surface::Launcher
-            || !matches!(hit.run, Run::External { .. } | Run::ExternalWindow { .. })
-        {
-            return Err(STALE.into());
-        }
+        if !is_home_external(&hit) { return Err(STALE.into()); }
         let units = get_units(self.search);
         let raw = String::from_utf16(&units).map_err(|_| STALE)?;
         let query = SurfaceQuery::new(SurfaceInput::Home { raw: &raw, object: &self.launcher_object });
-        let (input, command_only) = query.home_external_payload().ok_or(STALE)?;
-        if input.kind() != hit.input_kind || !self.registry.query_launcher_input(input, command_only, &raw).contains(&hit) {
-            return Err(STALE.into());
-        }
+        let input = if is_typed_object(hit.input_kind) {
+            if !hit.input.is_empty() { return Err(STALE.into()); }
+            let input = query.home_external_object().filter(|input| input.kind() == hit.input_kind).ok_or(STALE)?;
+            if !self.registry.query_input(Surface::Launcher, input, false).contains(&hit) { return Err(STALE.into()); }
+            // Reject an unrepresentable path before the user ever sees consent.
+            ObjectProjection::from_input(input)?;
+            input
+        } else {
+            let (input, command_only) = query.home_external_payload().ok_or(STALE)?;
+            if input.kind() != hit.input_kind || !self.registry.query_launcher_input(input, command_only, &raw).contains(&hit) {
+                return Err(STALE.into());
+            }
+            input
+        };
         let focus = unsafe { GetFocus() };
         if focus.is_null() { return Err(STALE.into()); }
         let source = Source::Home { rows: HOME_RESULT_ROWS.with(Cell::get), units, range: self.search_selection() };
@@ -303,7 +375,9 @@ impl App {
         let hit = claim.hit.clone();
         let bridge = self.bridge.clone();
         thread::Builder::new().name("qingdock-external-check".into()).spawn(move || {
-            let result = if hit.surface == Surface::Launcher {
+            let result = if is_typed_object(hit.input_kind) {
+                external_home_evidence::read_home_object(&hit, &input, &user)
+            } else if hit.surface == Surface::Launcher {
                 external_home_evidence::read(&hit, &input, &user)
             } else { external_home_evidence::read_pick_text(&hit, &input, &user) };
             bridge.send(Worker::ExternalActionEvidence(id, Instant::now(), result));
@@ -370,6 +444,8 @@ impl App {
             Phase::Checking => {
                 let scope = if !claim.is_process() {
                     "只使用插件清单中写好的参数，不会收到搜索词或选区。".into()
+                } else if is_typed_object(claim.hit.input_kind) {
+                    ObjectProjection::from_input(&claim.input)?.scope()
                 } else if claim.hit.input_kind == InputKind::Text {
                     let source = if claim.hit.surface == Surface::Selection { "选区" } else { "搜索" };
                     format!("接收本次{source}中规则匹配的文本（{} 个字符）。", claim.hit.input.chars().count())
@@ -402,7 +478,9 @@ impl App {
                     self.status("已取消，未启动插件。");
                     return Ok(());
                 }
-                if !claim.current(self) || (claim.hit.surface == Surface::Selection && !roundtrip) {
+                if !claim.current(self) || ((claim.hit.surface == Surface::Selection
+                    || is_typed_object(claim.hit.input_kind)) && !roundtrip)
+                {
                     claim.trace(self, "post_dialog_rejected");
                     return Err(STALE.into());
                 }
@@ -434,7 +512,7 @@ impl App {
                 self.dismiss();
             }
             Run::External { args, .. } => {
-                let payload = process_payload(&claim.hit)?;
+                let payload = process_payload(&claim.hit, &claim.input)?;
                 let credit = self.registered_launcher_use(&claim.hit);
                 if self.next.checked_add(1).is_none() || !claim.current(self) || read_at.elapsed() >= RECEIPT_WINDOW {
                     return Err(STALE.into());
@@ -465,20 +543,23 @@ impl App {
     }
 }
 
-// Reuse the hosted, owned v1 stdin probe by explicitly selecting its text
-// contract. Never launch it from ordinary/local --smoke.
+// Reuse the hosted, owned v1 stdin probe for exact legacy and structured
+// receipts. Never launch it from ordinary/local --smoke.
 const FIXTURE: &str = "fixture.host-contract";
 const SMOKE_TIMER: usize = 934;
+const HOME_FIXTURE_PATHS: [&str; 2] = [r"C:\QingDock-H2-fixture\第二个🦊.txt", r"C:\QingDock-H2-fixture\第一&个.txt"];
 enum FixtureChange {
     None,
     Manifest(PathBuf, String),
     Query(HWND, &'static str),
     PickFocusLoss(HWND),
+    ReplaceHomeObject(HostInput),
 }
 
 struct FixtureDialog {
     choice: i32,
     until: Instant,
+    scope: Option<&'static str>,
     change: FixtureChange,
     observed: bool,
 }
@@ -499,10 +580,11 @@ unsafe extern "system" fn observe_fixture_dialog(owner: HWND, _: u32, _: usize, 
         }
         let default = send(child, DM_GETDEFID, 0, 0) as u32;
         let exact = get(child) == FIXTURE && GetForegroundWindow() == child
-            && default >> 16 == DC_HASDEFID && default & 0xffff == IDCANCEL as u32;
+            && default >> 16 == DC_HASDEFID && default & 0xffff == IDCANCEL as u32
+            && state.scope.is_none_or(|scope| owned_dialog_scope_smoke(child, scope));
         let expired = Instant::now() >= state.until;
         if !exact && !expired { return; }
-        let changed = match &state.change {
+        let changed = !expired && exact && match &state.change {
             FixtureChange::None => true,
             FixtureChange::Manifest(path, text) => std::fs::write(path, text).is_ok(),
             FixtureChange::Query(edit, raw) => IsChild(owner, *edit) != 0 && SetWindowTextW(*edit, wide(raw).as_ptr()) != 0,
@@ -514,8 +596,13 @@ unsafe extern "system" fn observe_fixture_dialog(owner: HWND, _: u32, _: usize, 
                 if moved { SendMessageW(owner, WM_ACTIVATEAPP, 0, 0); }
                 moved
             }
+            FixtureChange::ReplaceHomeObject(input) => {
+                let before = INPUT_EPOCH.with(InputEpoch::current);
+                enqueue(Event::Dropped(Some(input.clone())));
+                INPUT_EPOCH.with(InputEpoch::current) != before
+            }
         };
-        let observed = exact && !expired && changed;
+        let observed = changed;
         let choice = if observed { state.choice } else { IDCANCEL };
         let button = GetDlgItem(child, choice);
         if !button.is_null() && PostMessageW(child, WM_COMMAND, choice as usize, button as isize) != 0 {
@@ -555,7 +642,11 @@ impl App {
             const MANIFEST: &str = r#"{"ApiVersion":1,"Id":"fixture.host-contract","Name":"Scope fixture","Version":"1",
                 "Actions":[{"Id":"echo-scope","Title":"Echo scope","Surfaces":["Launcher","Selection"],
                 "Match":[{"Kind":"Keyword","Value":"scope"},{"Kind":"NoInput"}],
-                "Run":{"Kind":"Process","Path":"probe.exe","Args":["--v1-text"]}}]}"#;
+                "Run":{"Kind":"Process","Path":"probe.exe","Args":["--v1-text"]}},
+                {"Id":"files","Title":"File scope fixture","Surfaces":["Launcher"],
+                "Match":[{"Kind":"Files"}],"Run":{"Kind":"Process","Path":"probe.exe"}},
+                {"Id":"image","Title":"Image scope fixture","Surfaces":["Launcher"],
+                "Match":[{"Kind":"Image"}],"Run":{"Kind":"Process","Path":"probe.exe"}}]}"#;
             let manifest = folder.join("plugin.json");
             std::fs::write(&manifest, MANIFEST).ok()?;
             native::save_plugin_state(&root, r#"{"fixture.host-contract":true}"#).ok()?;
@@ -574,7 +665,7 @@ impl App {
                 unsafe { SetFocus(owner); }
                 if unsafe { GetFocus() } != owner { return None; }
                 FIXTURE_DIALOG.with(|slot| *slot.borrow_mut() = Some(FixtureDialog {
-                    choice, until: Instant::now() + Duration::from_secs(2), change, observed: false,
+                    choice, until: Instant::now() + Duration::from_secs(2), scope: None, change, observed: false,
                 }));
                 let timer = unsafe { SetTimer(app.h, SMOKE_TIMER, 20, Some(observe_fixture_dialog)) };
                 let settled = if timer != 0 {
@@ -605,6 +696,7 @@ impl App {
             let total_jobs = self.next.saturating_sub(jobs);
             let no_input = no_input_dialog && total_jobs == 2;
             let pick = self.exercise_pick_external_same_action(jobs.saturating_add(2))?;
+            let objects = self.exercise_home_external_objects(jobs.saturating_add(3))?;
             let report_exists = report.is_file();
             let log = std::fs::read_to_string(&report).ok().unwrap_or_default();
             Self::record_smoke(format_args!(
@@ -616,11 +708,15 @@ impl App {
                 serde_json::json!({"ApiVersion":1,"Action":"echo-scope","Surface":"Launcher","Text":"只用于测试 🦊"}),
                 serde_json::json!({"ApiVersion":1,"Action":"echo-scope","Surface":"Launcher","Text":""}),
                 serde_json::json!({"ApiVersion":1,"Action":"echo-scope","Surface":"Selection","Text":"只用于测试 🦊"}),
+                serde_json::json!({"ApiVersion":1,"Action":"files","Surface":"Launcher","Text":"",
+                    "Input":{"Kind":"FileList","Paths":HOME_FIXTURE_PATHS}}),
+                serde_json::json!({"ApiVersion":1,"Action":"image","Surface":"Launcher","Text":"",
+                    "Input":{"Kind":"Image","Width":37,"Height":23,"Format":"Png"}}),
             ];
             Self::record_smoke(format_args!(
-                "H2 generic v1: home_cancel_no_spawn={cancel} raw_edit_same_match_no_spawn={raw_changed} manifest_change_no_spawn={changed} home_text={text} home_no_input={no_input} pick={pick} exact_three_legacy_packets={exact}"
+                "H2 generic v1: home_cancel_no_spawn={cancel} raw_edit_same_match_no_spawn={raw_changed} manifest_change_no_spawn={changed} home_text={text} home_no_input={no_input} pick={pick} home_objects={objects} exact_five_packets={exact}"
             ));
-            Some(cancel && raw_changed && changed && text && no_input && pick && exact)
+            Some(cancel && raw_changed && changed && text && no_input && pick && objects && exact)
         })();
         self.cancel_external_action();
         self.config = config;
@@ -629,8 +725,70 @@ impl App {
         self.app_history = history;
         self.process_output = output;
         self.switch(View::Home);
+        self.restore_launcher_draft();
         self.reveal();
         approved.unwrap_or(false)
+    }
+
+
+    fn exercise_home_external_objects(&mut self, before: u64) -> Option<bool> {
+        use crate::host_input::{ImageFormat, ImageMetadata};
+        let paths = HostInput::files(HOME_FIXTURE_PATHS.map(PathBuf::from).into()).ok()?;
+        let image = HostInput::image(ImageMetadata::new(37, 23, ImageFormat::Png).ok()?);
+        // Assert literal text from two actual owned consent dialogs, independent
+        // of the production projection. No backing files or pixels are created.
+        const FILE_SCOPE: &str = concat!(
+            "将把选中的全部 2 项路径传给插件（文件或文件夹）：\n",
+            r"1. C:\QingDock-H2-fixture\第二个🦊.txt", "\n",
+            r"2. C:\QingDock-H2-fixture\第一⟦U+0026⟧个.txt", "\n",
+            "轻坞不会读取或传入文件内容；插件可自行访问当前用户有权访问的文件。\n",
+            "程序以当前 Windows 用户权限运行。",
+        );
+        const IMAGE_SCOPE: &str = concat!(
+            "只传入图片尺寸 37 × 23 和格式 Png；不传入像素、文件或路径。\n",
+            "程序以当前 Windows 用户权限运行。",
+        );
+        let trigger = |app: &mut App, object: &HostInput, id: &str, scope: &'static str, choice, change| -> Option<bool> {
+            app.switch(View::Home);
+            app.restore_launcher_draft();
+            app.reveal();
+            app.apply_launcher_object(object.clone(), None);
+            let wake = MSG { hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } };
+            app.dispatch_native_message(&wake);
+            let row = app.items.iter().position(|(_, item)| matches!(item, Action::Registered(hit)
+                if hit.id == id && is_home_external(hit)))?;
+            app.select_row(row);
+            let owner = app.results.hwnd();
+            unsafe { SetFocus(owner); }
+            if unsafe { GetFocus() } != owner { return None; }
+            FIXTURE_DIALOG.with(|slot| *slot.borrow_mut() = Some(FixtureDialog {
+                choice, until: Instant::now() + Duration::from_secs(2), scope: Some(scope), change, observed: false,
+            }));
+            let timer = unsafe { SetTimer(app.h, SMOKE_TIMER, 20, Some(observe_fixture_dialog)) };
+            let settled = if timer != 0 {
+                app.dispatch_native_message(&MSG { hwnd: owner, message: WM_KEYDOWN,
+                    wParam: usize::from(VK_RETURN), lParam: 1, ..wake });
+                app.pump_paste_test(2400, |s| s.external_action.worker.is_none() && s.external_action.pending.is_none()
+                    && s.busy.is_none())
+            } else { false };
+            unsafe { KillTimer(app.h, SMOKE_TIMER); }
+            let observed = FIXTURE_DIALOG.with(|slot| slot.borrow_mut().take().is_some_and(|state| state.observed));
+            if !settled { app.cancel_external_action(); }
+            Self::record_smoke(format_args!("H2 Home object native: kind={:?} settled={settled} exact_owned_scope={observed}", object.kind()));
+            Some(settled && observed)
+        };
+        let cancelled = trigger(self, &paths, "fixture.host-contract/files", FILE_SCOPE, IDCANCEL, FixtureChange::None)?
+            && self.next == before && self.view == View::Home && same_home_object(&paths, &self.launcher_object);
+        let replaced = trigger(self, &image, "fixture.host-contract/image", IMAGE_SCOPE, IDOK, FixtureChange::ReplaceHomeObject(image.clone()))?
+            && self.next == before && self.view == View::Home && same_home_object(&image, &self.launcher_object);
+        let file_process = trigger(self, &paths, "fixture.host-contract/files", FILE_SCOPE, IDOK, FixtureChange::None)?
+            && self.next == before.saturating_add(1) && self.view == View::Log && self.log_process == Some(self.next);
+        let image_process = trigger(self, &image, "fixture.host-contract/image", IMAGE_SCOPE, IDOK, FixtureChange::None)?
+            && self.next == before.saturating_add(2) && self.view == View::Log && self.log_process == Some(self.next);
+        Self::record_smoke(format_args!(
+            "H2 Home object: cancel_no_spawn={cancelled} identical_replacement_new_epoch_no_spawn={replaced} file_process={file_process} image_process={image_process}"
+        ));
+        Some(cancelled && replaced && file_process && image_process)
     }
 
     // Exact same installed generic action as Home. The frozen data is
@@ -704,7 +862,7 @@ impl App {
         tick = tick.wrapping_add(unsafe { GetDoubleClickTime() }.saturating_add(20));
         let trigger = |app: &mut App, point, tick, choice, change| {
             FIXTURE_DIALOG.with(|slot| *slot.borrow_mut() = Some(FixtureDialog {
-                choice, until: Instant::now() + Duration::from_secs(2), change, observed: false,
+                choice, until: Instant::now() + Duration::from_secs(2), scope: None, change, observed: false,
             }));
             let timer = unsafe { SetTimer(app.h, SMOKE_TIMER, 20, Some(observe_fixture_dialog)) };
             let (down, queued, completed) = if timer != 0 {

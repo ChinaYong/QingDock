@@ -1974,6 +1974,10 @@ unsafe fn inspect_file_scope_smoke(dialog: HWND) -> (bool, bool) {
     let cancel = GetDlgItem(dialog, IDCANCEL);
     let default_cancel = default >> 16 == DC_HASDEFID
         && default & 0xffff == IDCANCEL as u32 && !cancel.is_null() && IsWindowVisible(cancel) != 0;
+    (owned_dialog_scope_smoke(dialog, FILE_SCOPE_SMOKE_TEXT), default_cancel)
+}
+
+unsafe fn owned_dialog_scope_smoke(dialog: HWND, suffix: &str) -> bool {
     let mut child = GetWindow(dialog, GW_CHILD);
     for _ in 0..16 {
         if child.is_null() || GetParent(child) != dialog
@@ -1982,13 +1986,13 @@ unsafe fn inspect_file_scope_smoke(dialog: HWND) -> (bool, bool) {
         let n = GetClassNameW(child, class.as_mut_ptr(), class.len() as i32) as usize;
         if IsWindowVisible(child) != 0
             && class.get(..n).is_some_and(|name| name.iter().copied().eq("Static".encode_utf16()))
-            && get(child).replace("\r\n", "\n").ends_with(FILE_SCOPE_SMOKE_TEXT)
+            && get(child).replace("\r\n", "\n").ends_with(suffix)
         {
-            return (true, default_cancel);
+            return true;
         }
         child = GetWindow(child, GW_HWNDNEXT);
     }
-    (false, default_cancel)
+    false
 }
 
 thread_local! {
@@ -8669,7 +8673,7 @@ impl App {
     ) -> Res<bool> {
         if hit.surface == Surface::Launcher
             && matches!(hit.input_kind, InputKind::Image | InputKind::FileList)
-            && matches!(hit.run, Run::External { .. } | Run::ExternalWindow { .. })
+            && matches!(hit.run, Run::ExternalWindow { .. })
         {
             return self.authorize_launcher_object_action(hit, input, || {
                 prompt.is_some_and(|(message, title, flags)| dialog(self.h, message, title, flags) == IDOK)
@@ -8887,10 +8891,7 @@ impl App {
         if m.id == plugins::URL_INSPECT {
             return self.authorize_url(m.as_ref());
         }
-        if m.surface == Surface::Launcher && self.view == View::Home
-            && matches!(m.input_kind, InputKind::Text | InputKind::None)
-            && matches!(m.run, Run::External { .. } | Run::ExternalWindow { .. })
-        {
+        if self.view == View::Home && external_home::is_home_external(&m) {
             if home_paste_pending { return Err("仍在读取剪贴板，请稍后重试。".into()); }
             return self.start_home_external(*m);
         }
@@ -21240,7 +21241,9 @@ exit $Code
             let manifest = r#"{
                 "ApiVersion":1,"Id":"example.panel-paste","Name":"Selection fixture","Version":"1",
                 "Actions":[{"Id":"probe","Title":"Object probe","Surfaces":["Launcher","Selection"],
-                    "Match":[{"Kind":"Files"}],"Run":{"Kind":"Process","Path":"probe.exe"}}]
+                    "Match":[{"Kind":"Files"}],"Run":{"Kind":"Process","Path":"probe.exe"}},
+                    {"Id":"window","Title":"Object window","Surfaces":["Launcher"],
+                    "Match":[{"Kind":"Files"}],"Run":{"Kind":"Window","Path":"probe.exe"}}]
             }"#;
             let manifest_path = folder.join("plugin.json");
             std::fs::write(&manifest_path, manifest).ok()?;
@@ -21311,12 +21314,13 @@ exit $Code
         result.unwrap_or(false)
     }
 
-    // The Home checks use the real authorization boundary and a fake modal result.
-    // The only action dispatched below is the built-in read-only details view.
+    // This is the legacy Home object Window boundary (fake modal decision,
+    // no child launch), not the separate shared Process native smoke.
+    // The only dispatched action below is the built-in read-only details view.
     fn exercise_launcher_object_consent(&mut self, root: &Path, input: &HostInput) -> Option<bool> {
         let replacement = HostInput::files(vec![root.join("另一项.txt")]).ok()?;
         let hit = self.registry.query_input(Surface::Launcher, input, false).into_iter()
-            .find(|hit| hit.id == "example.panel-paste/probe")?;
+            .find(|hit| hit.id == "example.panel-paste/window")?;
         self.switch(View::Home);
         self.reveal();
         let pump = |app: &mut Self| {

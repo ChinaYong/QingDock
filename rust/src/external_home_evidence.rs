@@ -1,15 +1,17 @@
 //! Read-only disk evidence for generic Home v1 actions and Pick text processes.
+//! Home object evidence contains only immutable paths or image metadata.
 //! Called by the worker after a deliberate action, never by catalogue matching/painting.
 //! A receipt binds the resolved path and metadata at observation time, not a
 //! kernel lease on the image Windows will subsequently open by pathname.
 
 use crate::{
     core::Res,
-    host_input::HostInput,
+    host_input::{HostInput, ImageMetadata},
     native::{self, ExecutableIdentity},
     plugins::{self, Match, Registry, Run, Surface},
 };
 use std::{
+    ffi::OsString,
     fs::{File, OpenOptions},
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -23,8 +25,16 @@ use windows_sys::Win32::Storage::FileSystem::{
 const CHANGED: &str = "插件动作、清单或程序已改变，请重新选择。";
 
 #[derive(PartialEq, Eq)]
+enum HomeObject {
+    // Use exact OS spellings, not Path's component-normalized equality.
+    Files(Vec<OsString>),
+    Image(ImageMetadata),
+}
+
+#[derive(PartialEq, Eq)]
 pub(super) struct Evidence {
     surface: Surface,
+    home_object: Option<HomeObject>,
     root: PathBuf,
     root_key: (u32, u64),
     manifest: String,
@@ -59,6 +69,23 @@ fn open_directory(path: &Path) -> Res<File> {
 
 pub(super) fn read(hit: &Match, input: &HostInput, user: &Path) -> Res<Evidence> {
     read_on_surface(hit, input, user, Surface::Launcher)
+}
+
+/// Only the Home object's frozen descriptor enters this route. Paths are
+/// never resolved or opened, and the image variant contains no raster.
+pub(super) fn read_home_object(hit: &Match, input: &HostInput, user: &Path) -> Res<Evidence> {
+    if hit.surface != Surface::Launcher || !matches!(&hit.run, Run::External { .. }) {
+        return Err(CHANGED.into());
+    }
+    let object = match input {
+        HostInput::FileList(files) => HomeObject::Files(files.paths().iter()
+            .map(|path| path.as_os_str().to_os_string()).collect()),
+        HostInput::Image(metadata) => HomeObject::Image(*metadata),
+        _ => return Err(CHANGED.into()),
+    };
+    let mut evidence = read_on_surface(hit, input, user, Surface::Launcher)?;
+    evidence.home_object = Some(object);
+    Ok(evidence)
 }
 
 /// The Pick owner supplies one already-frozen text snapshot. Local file/image
@@ -126,13 +153,14 @@ fn read_on_surface(hit: &Match, input: &HostInput, user: &Path, surface: Surface
     {
         return Err(CHANGED.into());
     }
-    Ok(Evidence { surface, root: canonical_root, root_key, manifest, manifest_identity, program, program_identity })
+    Ok(Evidence { surface, home_object: None, root: canonical_root, root_key, manifest, manifest_identity,
+        program, program_identity })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::Settings;
+    use crate::{core::Settings, host_input::ImageFormat};
 
     #[test]
     fn home_worker_evidence_replays_exact_v1_manifest_and_binds_target_without_sample_cap() {
@@ -158,7 +186,11 @@ mod tests {
                "Match":[{"Kind":"Url"},{"Kind":"AnyText","Surfaces":["Selection"]}],
                "Run":{"Kind":"Process","Path":"owned.exe","Args":["fixed"]}},
               {"Id":"window","Title":"Open window","Surfaces":["Selection"],
-               "Match":[{"Kind":"AnyText"}],"Run":{"Kind":"Window","Path":"owned.exe"}}
+               "Match":[{"Kind":"AnyText"}],"Run":{"Kind":"Window","Path":"owned.exe"}},
+              {"Id":"object","Title":"Inspect object","Surfaces":["Launcher"],
+               "Match":[{"Kind":"Files"},{"Kind":"Image"}],"Run":{"Kind":"Process","Path":"owned.exe"}},
+              {"Id":"object-window","Title":"Open object window","Surfaces":["Launcher"],
+               "Match":[{"Kind":"Files"}],"Run":{"Kind":"Window","Path":"owned.exe"}}
             ]
         }"#;
         let manifest_path = root.join("plugin.json");
@@ -193,6 +225,37 @@ mod tests {
         assert!(read_pick_text(pick, &selected, &profile.0).is_err());
         assert!(read(&matched, &input, &profile.0).is_ok());
         std::fs::remove_file(visibility).unwrap();
+
+        let absent = [profile.0.join("甲 不存在.txt"), profile.0.join("乙 不存在.txt")];
+        let files = HostInput::files(absent.to_vec()).unwrap();
+        let hits = registry.query_input(Surface::Launcher, &files, false);
+        let file_hit = hits.iter().find(|hit| hit.id == "fixture.evidence/object").unwrap();
+        let window_hit = hits.iter().find(|hit| hit.id == "fixture.evidence/object-window").unwrap();
+        let file_evidence = read_home_object(file_hit, &files, &profile.0).unwrap();
+        assert!(read_home_object(file_hit, &files, &profile.0).unwrap() == file_evidence);
+        let reordered = HostInput::files(vec![absent[1].clone(), absent[0].clone()]).unwrap();
+        assert!(registry.query_input(Surface::Launcher, &reordered, false).contains(file_hit));
+        assert!(read_home_object(file_hit, &reordered, &profile.0).unwrap() != file_evidence);
+        assert!(absent.iter().all(|path| !path.exists()));
+        assert!(read_home_object(window_hit, &files, &profile.0).is_err());
+        assert!(read_home_object(&matched, &input, &profile.0).is_err());
+        assert!(read_home_object(pick, &selected, &profile.0).is_err());
+
+        let image = HostInput::image(ImageMetadata::new(640, 480, ImageFormat::Png).unwrap());
+        let replacement = HostInput::image(ImageMetadata::new(640, 480, ImageFormat::Jpeg).unwrap());
+        let hits = registry.query_input(Surface::Launcher, &image, false);
+        let image_hit = hits.iter().find(|hit| hit.id == "fixture.evidence/object").unwrap();
+        let image_evidence = read_home_object(image_hit, &image, &profile.0).unwrap();
+        assert!(registry.query_input(Surface::Launcher, &replacement, false).contains(image_hit));
+        assert!(read_home_object(image_hit, &replacement, &profile.0).unwrap() != image_evidence);
+        // Even a valid manifest edit invisible to the exact projected Match
+        // invalidates the old evidence, not just changed args or matching rules.
+        let version = manifest.replace(r#""Version":"1""#, r#""Version":"2""#);
+        std::fs::write(&manifest_path, &version).unwrap();
+        let changed = read_home_object(image_hit, &image, &profile.0).unwrap();
+        assert_eq!(changed.manifest, version);
+        assert!(changed != image_evidence);
+        std::fs::write(&manifest_path, manifest).unwrap();
 
         let other_input = HostInput::text("https://fixture.invalid/different").unwrap();
         assert!(read(&matched, &other_input, &profile.0).is_err());
