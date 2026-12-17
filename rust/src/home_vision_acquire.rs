@@ -7,11 +7,13 @@ pub(super) const OPEN: u16 = 147;
 pub(super) const PASTE: u16 = 148;
 pub(super) const EXIT_MODE: u16 = 149;
 pub(super) const OPEN_WITH_TEXT: u16 = 150;
+pub(super) const USE_PASTED: u16 = 151;
 pub(super) const TIMER: usize = 31;
 const NOT_READY: &str = "用 Ctrl+V 粘贴剪贴板 PNG 或普通位图；不会发送。";
 const READING: &str = "正在读取图片，不会发送。";
 const EXPIRED: &str = "读取图片超时，已保留原背景。可重新复制图片。";
 const BAD_IMAGE: &str = "无法接收图片。请复制 PNG 或普通位图；过大的图片可先裁剪。";
+const PASTED_CHANGED: &str = "剪贴板图片已变化，请重新粘贴图片。";
 
 thread_local! {
     pub(super) static SEARCH_FOCUS: Cell<u64> = const { Cell::new(0) };
@@ -40,11 +42,32 @@ struct Draft {
     prior: LauncherObjectReturn,
     old_feedback: String,
     image: Option<(u64, Arc<NormalizedPng>)>,
+    object: Option<ReturnedObject>,
+}
+
+struct ReturnedObject {
+    input: HostInput,
+    thumbnail: Option<Thumbnail>,
+    original: LauncherObjectReturn,
+}
+
+pub(super) struct PastedMenuSeed {
+    raster: host_clipboard::PastedRaster,
+    edit: LauncherDraft,
+}
+impl PastedMenuSeed {
+    pub(super) fn is_current(&self) -> bool { self.raster.is_current() }
+}
+
+#[derive(Clone, Copy)]
+enum ReadTarget {
+    Draft(u64, u32),
+    Pasted(host_clipboard::PastedRaster),
 }
 
 struct Read {
     request: u64,
-    session: u64,
+    target: ReadTarget,
     stamp: ActionStamp,
     focus: u64,
     question: Vec<u16>,
@@ -88,10 +111,43 @@ impl App {
         self.view == View::Home && self.home_vision.draft.is_some()
     }
 
+    pub(super) fn home_vision_uses_pasted_object(&self) -> bool {
+        self.home_vision.draft.as_ref().is_some_and(|draft| draft.object.is_some())
+    }
+
+    fn home_vision_allows_preset(&self, preset: &core::Preset, compose_only: bool) -> bool {
+        !compose_only || preset.text_dispatch.is_some_and(|p| p.mode == core::TextDispatchMode::Compose)
+    }
+
+    fn home_vision_has_target(&self, compose_only: bool) -> bool {
+        self.registry.plugin_visible(plugins::ANYWHERE, Surface::Launcher)
+            && self.settings.presets.iter().any(|p|
+                self.home_vision_allows_preset(p, compose_only) && self.settings.question_image_target(p).is_some())
+    }
+
     pub(super) fn show_home_vision_menu(&self) -> bool {
         self.view == View::Home && self.launcher_object.kind() == InputKind::None
-            && self.registry.plugin_visible(plugins::ANYWHERE, Surface::Launcher)
-            && self.settings.presets.iter().any(|p| self.settings.question_image_target(p).is_some())
+            && self.home_vision_has_target(self.home_vision_uses_pasted_object())
+    }
+
+    fn pasted_raster(&self) -> Option<host_clipboard::PastedRaster> {
+        if self.view != View::Home || self.home_vision_active() || self.launcher_object.kind() != InputKind::Image {
+            return None;
+        }
+        self.launcher_draft.as_ref()?.raster
+    }
+
+    pub(super) fn home_vision_object_seed(&self) -> Option<PastedMenuSeed> {
+        let raster = self.pasted_raster()?;
+        if !self.home_vision_foreground() || !self.registry.enabled(plugins::ANYWHERE)
+            || !self.home_vision_has_target(true)
+        {
+            return None;
+        }
+        let text = self.home_vision_edit_units()?;
+        let selection = self.search_selection();
+        (selection.0 <= selection.1 && selection.1 as usize <= text.len())
+            .then_some(PastedMenuSeed { raster, edit: LauncherDraft { text, selection } })
     }
 
     fn home_vision_foreground(&self) -> bool {
@@ -110,6 +166,17 @@ impl App {
 
     fn require_home_vision(&self) -> Res<()> {
         if !self.show_home_vision_menu() { return Err("没有可用于图片提问的 API 连接。".into()); }
+        self.require_home_vision_config()
+    }
+
+    fn require_pasted_home_vision(&self) -> Res<()> {
+        if !self.registry.enabled(plugins::ANYWHERE) || !self.home_vision_has_target(true) {
+            return Err("没有为此图片启用「打开草稿」的图片预设。".into());
+        }
+        self.require_home_vision_config()
+    }
+
+    fn require_home_vision_config(&self) -> Res<()> {
         let user = self.config.parent().ok_or("找不到配置目录。")?;
         self.require_plugin_visible(plugins::ANYWHERE, Surface::Launcher)?;
         if !Registry::enabled_on_disk(user, plugins::ANYWHERE, true)? { return Err("AI Anywhere 已停用。".into()); }
@@ -156,6 +223,12 @@ impl App {
             return Err("请等当前粘贴结束后再打开图片提问。".into());
         }
         self.require_home_vision()?;
+        if !self.home_vision_foreground() { return Ok(()); }
+        self.enter_home_vision_inner(seed, None)
+    }
+
+    fn enter_home_vision_inner(&mut self, seed: Option<LauncherDraft>,
+        imported: Option<(u64, NormalizedPng)>) -> Res<()> {
         let mut text = self.home_vision_edit_units().ok_or("无法完整保留原搜索文字。")?;
         let selection = self.search_selection();
         if selection.0 > selection.1 || selection.1 as usize > text.len() {
@@ -171,8 +244,20 @@ impl App {
         }
         let id = self.home_vision.allocate()?;
         text.push(0);
-        let prior = LauncherObjectReturn { edit: LauncherDraft { text, selection }, layout: self.home_layout_snapshot() };
-        self.home_vision.draft = Some(Draft { id, prior, old_feedback: self.home_feedback.borrow().clone(), image: None });
+        let prior = LauncherObjectReturn { edit: LauncherDraft { text, selection },
+            layout: self.home_layout_snapshot(), raster: None };
+        let object = if imported.is_some() {
+            let original = self.launcher_draft.take().ok_or("原图片已不在主页中。")?;
+            Some(ReturnedObject {
+                input: std::mem::replace(&mut self.launcher_object, HostInput::None),
+                thumbnail: INLINE_THUMBNAIL.with(|stored| stored.borrow_mut().take()), original,
+            })
+        } else { None };
+        let image = imported.map(|(request, image)| (request, Arc::new(image)));
+        let image_size = image.as_ref().map(|(_, image)| image.metadata());
+        let mut old_feedback = self.home_feedback.borrow().clone();
+        if object.is_some() && old_feedback == READING { old_feedback = HOME_OBJECT_READY.into(); }
+        self.home_vision.draft = Some(Draft { id, prior, old_feedback, image, object });
         VISION_EDIT.with(|owner| owner.set(self.search as usize));
         self.home_clear_undo = None;
         self.home_keyboard_choice = None;
@@ -188,19 +273,26 @@ impl App {
         }
         send(self.search, EM_EMPTYUNDOBUFFER, 0, 0);
         send(self.search, 0x1501, 1, wide("输入提问正文，不是搜索关键词").as_ptr() as isize);
-        set(self.home_object_chip, "问题＋图片");
+        if let Some(size) = image_size {
+            set(self.home_object_chip, &format!("图片 {}×{}", size.width(), size.height()));
+        } else {
+            set(self.home_object_chip, "问题＋图片");
+        }
         set(self.home_object_clear, "退出");
         set(self.home_search_clear, "清空问题");
         self.rebuild_with_selection(RebuildSelection::Restore(None));
         self.layout();
         self.focus();
         if keep_text { send(self.search, EM_SETSEL, selection.0 as usize, selection.1 as isize); }
-        self.status(NOT_READY);
+        self.status(if image_size.is_some() { "已带入原图。输入问题后选择草稿预设，不会直接发送。" } else { NOT_READY });
         Ok(())
     }
 
     pub(super) fn retire_home_vision(&mut self, focus: bool) {
-        let Some(draft) = self.home_vision.draft.take() else { return; };
+        let Some(draft) = self.home_vision.draft.take() else {
+            self.revoke_pasted_home_image_read();
+            return;
+        };
         VISION_EDIT.with(|owner| {
             if owner.get() == self.search as usize { owner.set(0); }
         });
@@ -210,10 +302,17 @@ impl App {
         self.home_vision.enter = None;
         self.home_vision.pointer = None;
         INPUT_EPOCH.with(InputEpoch::invalidate);
-        send(self.search, 0x1501, 1, wide(HOME_SEARCH_CUE).as_ptr() as isize);
+        let (cue, clear) = if let Some(object) = draft.object {
+            set(self.home_object_chip, &Self::object_label(&object.input));
+            self.launcher_object = object.input;
+            self.launcher_draft = Some(object.original);
+            INLINE_THUMBNAIL.with(|stored| *stored.borrow_mut() = object.thumbnail);
+            ("筛选针对该对象的动作…", "清空筛选")
+        } else { (HOME_SEARCH_CUE, "清空搜索") };
+        send(self.search, 0x1501, 1, wide(cue).as_ptr() as isize);
         set(self.home_object_clear, "清除对象");
-        set(self.home_search_clear, "清空搜索");
-        let LauncherObjectReturn { edit, layout } = draft.prior;
+        set(self.home_search_clear, clear);
+        let LauncherObjectReturn { edit, layout, .. } = draft.prior;
         let restored = unsafe { SetWindowTextW(self.search, edit.text.as_ptr()) } != 0
             && get_units(self.search).as_slice() == &edit.text[..edit.text.len() - 1];
         if focus && self.view == View::Home && unsafe { GetForegroundWindow() } == self.h { self.focus(); }
@@ -241,6 +340,9 @@ impl App {
     }
 
     pub(super) fn start_home_vision_paste(&mut self) -> Res<()> {
+        if self.home_vision_uses_pasted_object() {
+            return Err("此草稿使用原图。需要换图时，请退出并重新粘贴。".into());
+        }
         if !self.home_vision_active() || !self.home_vision_foreground()
             || unsafe { GetFocus() } != self.search
         {
@@ -255,10 +357,36 @@ impl App {
         let sequence = host_clipboard::launcher_clipboard_sequence();
         if sequence == 0 { return Err("无法确认当前剪贴板。".into()); }
         let session = self.home_vision.draft.as_ref().ok_or("图片提问已关闭。")?.id;
+        self.queue_home_vision_read(ReadTarget::Draft(session, sequence))
+    }
+
+    pub(super) fn start_pasted_home_image(&mut self, seed: PastedMenuSeed, stamp: ActionStamp) -> Res<()> {
+        let unchanged = |app: &Self| {
+            stamp == app.action_stamp() && app.home_vision_foreground() && app.pasted_raster() == Some(seed.raster)
+                && app.search_selection() == seed.edit.selection
+                && app.home_vision_edit_units().as_ref() == Some(&seed.edit.text)
+        };
+        if !unchanged(self) { return Ok(()); }
+        if !seed.is_current() { return Err(PASTED_CHANGED.into()); }
+        if self.home_vision.read.is_some() || self.paste_busy || self.object_copy_busy
+            || self.question_paste.is_some() || self.anywhere_paste_worker.is_some()
+        {
+            return Err("仍有剪贴板工作进行中，请稍后再试。".into());
+        }
+        self.require_pasted_home_vision()?;
+        if !unchanged(self) { return Ok(()); }
+        if !seed.is_current() { return Err(PASTED_CHANGED.into()); }
+        self.focus();
+        send(self.search, EM_SETSEL, seed.edit.selection.0 as usize, seed.edit.selection.1 as isize);
+        if unsafe { GetFocus() } != self.search || !unchanged(self) { return Ok(()); }
+        self.queue_home_vision_read(ReadTarget::Pasted(seed.raster))
+    }
+
+    fn queue_home_vision_read(&mut self, target: ReadTarget) -> Res<()> {
         let request = self.home_vision.allocate()?;
         let revoked = Arc::new(AtomicBool::new(false));
         let read = Read {
-            request, session, stamp: self.action_stamp(), focus: SEARCH_FOCUS.with(Cell::get),
+            request, target, stamp: self.action_stamp(), focus: SEARCH_FOCUS.with(Cell::get),
             question: self.home_vision_edit_units().ok_or("问题超过可接收的范围。")?,
             range: self.search_selection(), revoked: revoked.clone(),
             until: std::time::Instant::now() + std::time::Duration::from_secs(8),
@@ -267,12 +395,18 @@ impl App {
         self.home_vision.read = Some(read);
         self.home_vision.enter = None;
         self.home_vision.pointer = None;
-        self.rebuild_with_selection(RebuildSelection::Restore(None));
+        if matches!(target, ReadTarget::Draft(..)) { self.rebuild_with_selection(RebuildSelection::Restore(None)); }
         let bridge = self.bridge.clone();
+        let (owner, field) = (self.h as usize, self.search as usize);
         if thread::Builder::new().name("qingdock-home-image".into()).spawn(move || {
             let value = if revoked.load(Ordering::Acquire) { None } else {
-                let from = host_clipboard::read_home_vision_clipboard(sequence,
-                    || !revoked.load(Ordering::Acquire));
+                let current = || !revoked.load(Ordering::Acquire) && (!matches!(target, ReadTarget::Pasted(_))
+                    || (unsafe { GetForegroundWindow() } == owner as HWND
+                        && native::focused_window(owner as HWND) == field as HWND));
+                let from = match target {
+                    ReadTarget::Draft(_, sequence) => host_clipboard::read_home_vision_clipboard(sequence, current),
+                    ReadTarget::Pasted(raster) => raster.read(current),
+                };
                 // Close the Clipboard before a decoder/encoder can run.
                 match from.filter(|_| !revoked.load(Ordering::Acquire)) {
                     Some(host_clipboard::HomeVisionClipboard::Png(bytes)) => anywhere_wic::normalize_png(bytes).ok(),
@@ -284,7 +418,7 @@ impl App {
         }).is_err() {
             self.home_vision.read = None;
             unsafe { KillTimer(self.h, TIMER); }
-            self.rebuild_with_selection(RebuildSelection::Restore(None));
+            if matches!(target, ReadTarget::Draft(..)) { self.rebuild_with_selection(RebuildSelection::Restore(None)); }
             return Err("无法开始读取图片。".into());
         }
         self.status(READING);
@@ -296,14 +430,29 @@ impl App {
         unsafe { KillTimer(self.h, TIMER); }
     }
 
+    pub(super) fn revoke_pasted_home_image_read(&self) {
+        if self.home_vision.read.as_ref().is_some_and(|read| matches!(read.target, ReadTarget::Pasted(_))) {
+            self.revoke_home_vision_read();
+            if self.home_feedback.borrow().as_str() == READING { self.status(HOME_OBJECT_READY); }
+        }
+    }
+
+    fn owns_home_vision_read(&self, target: ReadTarget) -> bool {
+        match target {
+            ReadTarget::Draft(id, _) => self.home_vision.draft.as_ref().is_some_and(|d| d.id == id),
+            ReadTarget::Pasted(raster) => self.pasted_raster() == Some(raster),
+        }
+    }
+
     pub(super) fn home_vision_question_changed(&mut self) {
-        let owns = self.home_vision.read.as_ref().zip(self.home_vision.draft.as_ref())
-            .is_some_and(|(read, draft)| read.session == draft.id && !read.revoked.load(Ordering::Acquire)
+        let owns = self.home_vision.read.as_ref()
+            .is_some_and(|read| self.owns_home_vision_read(read.target) && !read.revoked.load(Ordering::Acquire)
                 && (read.stamp != self.action_stamp() || self.home_vision_edit_units().as_ref() != Some(&read.question)));
         if owns {
             self.revoke_home_vision_read();
             if self.home_feedback.borrow().as_str() == READING {
-                self.status("问题已改变；已停止本次读取，保留原背景。");
+                self.status(if self.home_vision_active() { "问题已改变；已停止本次读取，保留原背景。" }
+                    else { "筛选已改变；已停止读取，保留原图。" });
             }
         }
     }
@@ -311,7 +460,7 @@ impl App {
     pub(super) fn home_vision_paste_tick(&mut self) {
         let Some(read) = self.home_vision.read.as_ref() else { return; };
         if std::time::Instant::now() >= read.until {
-            let owns = self.home_vision.draft.as_ref().is_some_and(|d| d.id == read.session);
+            let owns = self.owns_home_vision_read(read.target);
             self.revoke_home_vision_read();
             if owns && self.home_feedback.borrow().as_str() == READING { self.status(EXPIRED); }
         }
@@ -322,15 +471,28 @@ impl App {
         self.home_vision_paste_tick();
         let Some(read) = self.home_vision.read.take() else { return; };
         unsafe { KillTimer(self.h, TIMER); }
-        let owns = self.home_vision.draft.as_ref().is_some_and(|d| d.id == read.session);
-        if !owns { return; }
+        if !self.owns_home_vision_read(read.target) { return; }
+        let current = |app: &Self| app.home_vision_foreground() && unsafe { GetFocus() } == app.search
+            && app.action_stamp() == read.stamp && SEARCH_FOCUS.with(Cell::get) == read.focus
+            && app.search_selection() == read.range && app.home_vision_edit_units().as_ref() == Some(&read.question)
+            && app.owns_home_vision_read(read.target);
+        if let ReadTarget::Pasted(raster) = read.target {
+            if read.revoked.load(Ordering::Acquire) { return; }
+            let result = if !raster.is_current() { Err(PASTED_CHANGED.into()) }
+                else if !current(self) || self.paste_busy { Err("主页或筛选已改变，已保留原图。".into()) }
+                else if let Err(error) = self.require_pasted_home_vision() { Err(error) }
+                else if !raster.is_current() { Err(PASTED_CHANGED.into()) }
+                else if !current(self) { Err("主页或筛选已改变，已保留原图。".into()) }
+                else if let Some(image) = outcome { self.enter_home_vision_inner(None, Some((request, image))) }
+                else { Err(BAD_IMAGE.into()) };
+            if let Err(error) = result {
+                if self.home_feedback.borrow().as_str() == READING { self.status(&error); }
+            }
+            return;
+        }
         self.rebuild_with_selection(RebuildSelection::Restore(None));
         if read.revoked.load(Ordering::Acquire) { return; }
-        if !self.home_vision_foreground() || unsafe { GetFocus() } != self.search
-            || self.action_stamp() != read.stamp || SEARCH_FOCUS.with(Cell::get) != read.focus
-            || self.search_selection() != read.range || self.home_vision_edit_units().as_ref() != Some(&read.question)
-            || self.require_home_vision().is_err()
-        {
+        if !current(self) || self.require_home_vision().is_err() || !current(self) {
             if self.home_feedback.borrow().as_str() == READING { self.status("图片或提问状态已改变；保留原背景。"); }
             return;
         }
@@ -357,6 +519,7 @@ impl App {
             return Vec::new();
         }
         self.settings.presets.iter().filter_map(|preset| {
+            if !self.home_vision_allows_preset(preset, self.home_vision_uses_pasted_object()) { return None; }
             let target = self.settings.question_image_target(preset)?;
             let mode = preset.text_dispatch?.mode;
             let verb = if mode == core::TextDispatchMode::Direct { "直接发送图片" } else { "打开图片草稿" };
@@ -397,6 +560,7 @@ impl App {
             return None;
         }
         let draft = self.home_vision.draft.as_ref().filter(|d| d.id == claim.witness.session)?;
+        if !self.home_vision_allows_preset(&claim.candidate.preset, draft.object.is_some()) { return None; }
         let (id, png) = draft.image.as_ref()?;
         let question = self.home_vision_body()?;
         (*id == claim.witness.image && question == claim.witness.question).then(|| (question, png.clone()))
@@ -479,25 +643,8 @@ impl App {
         self.focus();
         send(self.search, EM_SETSEL, RANGE.0 as usize, RANGE.1 as isize);
         self.dispatch_native_message(&wake);
-        let mut rect = RECT::default();
-        let ready = unsafe { GetFocus() == self.search && IsWindowVisible(self.more) != 0
-            && GetWindowRect(self.more, &mut rect) != 0 }
-            && self.home_vision_menu_seed().is_some() && self.search_selection() == RANGE;
-        if !ready || unsafe { SetWindowSubclass(self.h, Some(menu_smoke_owner_proc), MENU_SMOKE_SUBCLASS, 0) } == 0 {
-            Self::record_smoke(format_args!("home image carry: ready={ready} observer=false"));
-            return false;
-        }
-        let x = (rect.left + rect.right) / 2;
-        let y = (rect.top + rect.bottom) / 2;
-        let point = (x as u16 as u32 | (y as u16 as u32) << 16) as isize;
-        let menu = run_with_menu_smoke(self, "home-image-carry", MenuSmokeMode::SelectHomeLayout(OPEN_WITH_TEXT), |app| {
-            send(app.h, WM_CONTEXTMENU, app.more as usize, point);
-            app.dispatch_native_message(&wake);
-        });
-        let removed = unsafe { RemoveWindowSubclass(self.h, Some(menu_smoke_owner_proc), MENU_SMOKE_SUBCLASS) != 0 };
-        let chosen = menu.menu_seen && menu.acted && !menu.watchdog && menu.trace.track_calls == 1
-            && menu.trace.layout_enter == Some(OPEN_WITH_TEXT)
-            && menu.trace.track_returned.is_some_and(|(_, id)| id == i32::from(OPEN_WITH_TEXT));
+        let ready = self.home_vision_menu_seed().is_some() && self.search_selection() == RANGE;
+        let chosen = ready && self.exercise_home_vision_native_menu("home-image-carry", OPEN_WITH_TEXT);
         let exact = self.home_vision_active() && self.home_vision_body().as_deref() == Some(ORIGINAL)
             && self.search_selection() == RANGE && unsafe { GetFocus() == self.search };
         let no_read = self.home_vision.draft.as_ref().is_some_and(|draft| draft.image.is_none())
@@ -515,8 +662,92 @@ impl App {
         }
         let quiet = self.next == jobs && self.busy.is_none() && self.anywhere_question.is_none();
         Self::record_smoke(format_args!(
-            "home image carry: chosen={chosen} exact_text_range={exact} no_read={no_read} restored={restored} no_request={quiet} observer_removed={removed}"
+            "home image carry: ready={ready} chosen={chosen} exact_text_range={exact} no_read={no_read} restored={restored} no_request={quiet}"
         ));
-        chosen && exact && no_read && restored && quiet && removed
+        chosen && exact && no_read && restored && quiet
+    }
+
+    fn exercise_home_vision_native_menu(&mut self, case: &str, command: u16) -> bool {
+        let wake = MSG { hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } };
+        let mut rect = RECT::default();
+        if !unsafe { GetFocus() == self.search && IsWindowVisible(self.more) != 0
+            && GetWindowRect(self.more, &mut rect) != 0
+            && SetWindowSubclass(self.h, Some(menu_smoke_owner_proc), MENU_SMOKE_SUBCLASS, 0) != 0 }
+        { return false; }
+        let x = (rect.left + rect.right) / 2;
+        let y = (rect.top + rect.bottom) / 2;
+        let point = (x as u16 as u32 | (y as u16 as u32) << 16) as isize;
+        let menu = run_with_menu_smoke(self, case, MenuSmokeMode::SelectHomeLayout(command), |app| {
+            send(app.h, WM_CONTEXTMENU, app.more as usize, point);
+            app.dispatch_native_message(&wake);
+        });
+        let removed = unsafe { RemoveWindowSubclass(self.h, Some(menu_smoke_owner_proc), MENU_SMOKE_SUBCLASS) != 0 };
+        removed && menu.menu_seen && menu.acted && !menu.watchdog && menu.trace.track_calls == 1
+            && menu.trace.layout_enter == Some(command)
+            && menu.trace.track_returned.is_some_and(|(_, id)| id == i32::from(command))
+    }
+
+    pub(super) fn exercise_pasted_home_image(&mut self) -> bool {
+        use crate::slow_clipboard_fixture;
+        const ORIGINAL: &str = "初始搜索 🦊 ";
+        const FILTER: &str = "查看 🦊 ";
+        let mut dib = vec![0; 64]; // 3×2, two 12-byte rows in 24bpp BI_RGB.
+        dib[..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&3i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&2i32.to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&24u16.to_le_bytes());
+        dib[20..24].copy_from_slice(&24u32.to_le_bytes());
+        dib[40..].fill(0x55);
+        let Ok(expected) = anywhere_wic::normalize_plain_dib(dib.clone()) else { return false; };
+        let Ok(Some(mut owner)) = slow_clipboard_fixture::start_data(8, dib) else { return false; };
+        let ready = self.wait_paste_owner(&mut owner) && owner.owns_clipboard();
+        owner.release();
+        let jobs = self.next;
+        let wake = MSG { hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } };
+        set(self.search, ORIGINAL);
+        self.focus();
+        send(self.search, EM_SETSEL, 1, 4);
+        self.dispatch_native_message(&wake);
+        // Drive the ordinary keyboard-entry receipt/worker, not a posted
+        // WM_PASTE. A delayed owner may render once before reuse is eligible.
+        let paste = |app: &mut Self| {
+            app.launch_paste(host_clipboard::launcher_clipboard_sequence(), true, true);
+            app.pump_paste_test(1200, |s| !s.paste_busy)
+                && app.launcher_object.kind() == InputKind::Image
+        };
+        let pasted = ready && paste(self) && (self.pasted_raster().is_some_and(|r| r.is_current())
+            || (owner.requested() && paste(self) && self.pasted_raster().is_some_and(|r| r.is_current())));
+        let original_object = self.launcher_object.clone();
+        set(self.search, FILTER);
+        send(self.search, EM_SETSEL, 1, 5);
+        self.dispatch_native_message(&wake);
+        let chosen = pasted && self.exercise_home_vision_native_menu("home-use-pasted-image", USE_PASTED);
+        let attached = chosen && self.pump_paste_test(1500, |s| s.home_vision.read.is_none())
+            && self.home_vision.draft.as_ref().and_then(|d| d.image.as_ref())
+                .is_some_and(|(_, image)| image.encoded() == expected.encoded())
+            && self.home_vision_uses_pasted_object() && get_units(self.search).is_empty();
+        if self.home_vision_active() {
+            self.dispatch_native_message(&MSG { hwnd: self.search, message: WM_KEYDOWN,
+                wParam: usize::from(VK_ESCAPE), lParam: 1, ..wake });
+        }
+        let returned = attached && self.launcher_object == original_object && get(self.search) == FILTER
+            && self.search_selection() == (1, 5) && INLINE_THUMBNAIL.with(|thumb| thumb.borrow().is_some());
+        let seed = self.home_vision_object_seed();
+        let stamp = self.action_stamp();
+        let cleaned = owner.finish(); // Closing the owned clipboard invalidates the captured sequence.
+        let stale = seed.is_some_and(|seed| !seed.is_current()
+            && self.start_pasted_home_image(seed, stamp).err().as_deref() == Some(PASTED_CHANGED)
+            && self.home_vision.read.is_none() && !self.home_vision_active() && self.launcher_object == original_object);
+        self.restore_launcher_draft();
+        self.dispatch_native_message(&wake);
+        let restored = self.launcher_object.kind() == InputKind::None && get(self.search) == ORIGINAL
+            && self.search_selection() == (1, 4);
+        let quiet = jobs == self.next && self.busy.is_none()
+            && self.anywhere_question.as_ref().is_none_or(|window| window.document().is_none());
+        Self::record_smoke(format_args!(
+            "home pasted image: ready={ready} pasted={pasted} chosen={chosen} attached={attached} returned={returned} stale={stale} restored={restored} quiet={quiet} cleaned={cleaned}"
+        ));
+        pasted && chosen && attached && returned && stale && restored && quiet && cleaned
     }
 }

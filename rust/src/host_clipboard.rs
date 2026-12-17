@@ -173,7 +173,7 @@ pub use win32::{
     launcher_clipboard_sequence, read_launcher_clipboard, read_question_clipboard_text, take_shell_drop, LauncherClipboard,
 };
 #[cfg(windows)]
-pub(crate) use win32::{read_home_vision_clipboard, HomeVisionClipboard};
+pub(crate) use win32::{read_home_vision_clipboard, HomeVisionClipboard, PastedRaster};
 
 #[cfg(windows)]
 mod win32 {
@@ -333,7 +333,7 @@ mod win32 {
     }
     /// Payload from a single explicit launcher clipboard read.
     pub enum LauncherClipboard {
-        Object(HostInput, Option<Thumbnail>),
+        Object(HostInput, Option<Thumbnail>, Option<PastedRaster>),
         /// Exact UTF-16 without the trailing NUL; append one when passing to Win32.
         Text(Vec<u16>),
     }
@@ -354,8 +354,12 @@ mod win32 {
             launcher_clipboard_sequence,
             Clipboard::open,
             |clipboard| {
-                if let Some((input, thumbnail)) = clipboard_object(clipboard) {
-                    return Some(LauncherClipboard::Object(input, thumbnail));
+                if let Some((input, thumbnail, format)) = clipboard_object(clipboard) {
+                    // Ordinary paste still accepts delayed rendering. Only the
+                    // original unchanged sequence can authorize explicit reuse.
+                    let raster = format.filter(|_| launcher_clipboard_sequence() == expected_sequence)
+                        .map(|format| PastedRaster { sequence: expected_sequence, format });
+                    return Some(LauncherClipboard::Object(input, thumbnail, raster));
                 }
                 // Short-circuit even checking text availability on object-only import.
                 if !include_text || !available(CF_UNICODETEXT) {
@@ -380,21 +384,48 @@ mod win32 {
         PlainDib(Vec<u8>),
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RasterFormat { Png(u32), Dib(u32) }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct PastedRaster {
+        sequence: u32,
+        format: RasterFormat,
+    }
+
+    impl PastedRaster {
+        pub(crate) fn is_current(self) -> bool {
+            self.sequence != 0 && launcher_clipboard_sequence() == self.sequence
+        }
+
+        pub(crate) fn read(self, current: impl Fn() -> bool) -> Option<HomeVisionClipboard> {
+            read_exact_vision_clipboard(self.sequence, Some(self.format), current)
+        }
+    }
+
     pub(crate) fn read_home_vision_clipboard(expected: u32, current: impl Fn() -> bool) -> Option<HomeVisionClipboard> {
+        read_exact_vision_clipboard(expected, None, current)
+    }
+
+    fn read_exact_vision_clipboard(expected: u32, source: Option<RasterFormat>, current: impl Fn() -> bool) -> Option<HomeVisionClipboard> {
         const LIMIT: usize = 8 * 1024 * 1024;
         if !current() { return None; }
         with_current_clipboard(expected, launcher_clipboard_sequence, Clipboard::open, |clip| {
             if !current() { return None; }
             let png = unsafe { RegisterClipboardFormatW(CF_PNG_NAME.as_ptr()) };
-            let data = if available(png) {
-                // If an explicitly offered PNG cannot be read, do not silently
-                // substitute a different image representation.
-                clip.with_data(png, LIMIT, false, |bytes| Some(HomeVisionClipboard::Png(bytes.to_vec())))?
-            } else {
-                // Existing order proof: never ask for an OS-synthesized bitmap
-                // if the first actual family member was CF_BITMAP.
-                let dib = clip.first_dib_format()?;
-                clip.with_data(dib, LIMIT, false, |bytes| Some(HomeVisionClipboard::PlainDib(bytes.to_vec())))?
+            let format = match source {
+                Some(RasterFormat::Png(actual)) if actual == png && available(png) => RasterFormat::Png(png),
+                Some(RasterFormat::Dib(actual)) if clip.first_dib_format() == Some(actual) => RasterFormat::Dib(actual),
+                Some(_) => return None,
+                None if available(png) => RasterFormat::Png(png),
+                None => RasterFormat::Dib(clip.first_dib_format()?),
+            };
+            // No substitution if the exact previously observed format fails.
+            let data = match format {
+                RasterFormat::Png(png) => clip.with_data(png, LIMIT, false,
+                    |bytes| Some(HomeVisionClipboard::Png(bytes.to_vec())))?,
+                RasterFormat::Dib(dib) => clip.with_data(dib, LIMIT, false,
+                    |bytes| Some(HomeVisionClipboard::PlainDib(bytes.to_vec())))?,
             };
             // Stricter than ordinary paste: never attach across a sequence
             // transition, even when delayed rendering may have caused it.
@@ -414,18 +445,21 @@ mod win32 {
 
     fn clipboard_object(
         clipboard: &Clipboard,
-    ) -> Option<(HostInput, Option<Thumbnail>)> {
+    ) -> Option<(HostInput, Option<Thumbnail>, Option<RasterFormat>)> {
         const PREVIEW_SOURCE_LIMIT: usize = 32 * 1024 * 1024;
         if available(CF_HDROP) {
             if let Some(input) = clipboard.with_data(CF_HDROP, MAX_DROP_BYTES, false, files_from_drop_bytes) {
-                return Some((input, None));
+                return Some((input, None, None));
             }
         }
         let png = unsafe { RegisterClipboardFormatW(CF_PNG_NAME.as_ptr()) };
         let dib = clipboard.first_dib_format();
-        let image = if available(png) {
-            clipboard.with_data(png, PNG_HEADER, true, png_metadata)
-        } else { None }.or_else(|| clipboard.with_data(dib?, MAX_DIB_HEADER, true, dib_metadata))?;
+        let (image, format) = if available(png) {
+            clipboard.with_data(png, PNG_HEADER, true, png_metadata).map(|image| (image, RasterFormat::Png(png)))
+        } else { None }.or_else(|| {
+            let dib = dib?;
+            clipboard.with_data(dib, MAX_DIB_HEADER, true, dib_metadata).map(|image| (image, RasterFormat::Dib(dib)))
+        })?;
         // The thumbnail is derived only on explicit paste from an offered DIB
         // that agrees with the descriptor. No image bytes leave this window.
         let thumbnail = dib.and_then(|format| {
@@ -433,7 +467,10 @@ mod win32 {
                 Thumbnail::from_dib(bytes, Some((image.width(), image.height())))
             })
         });
-        Some((HostInput::image(image), thumbnail))
+        // If shown, use the precise format that supplied the thumbnail, not
+        // another advertised PNG/DIB that happens to share its dimensions.
+        let format = if thumbnail.is_some() { RasterFormat::Dib(dib?) } else { format };
+        Some((HostInput::image(image), thumbnail, Some(format)))
     }
 
 }

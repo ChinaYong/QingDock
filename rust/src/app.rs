@@ -1141,11 +1141,13 @@ struct LauncherDraft {
 struct LauncherObjectReturn {
     edit: LauncherDraft,
     layout: Option<HomeLayoutSnapshot>,
+    raster: Option<host_clipboard::PastedRaster>,
 }
 
 struct PasteTarget {
     selection: (u32, u32),
     editor: Option<String>,
+    keyboard_image: bool,
 }
 enum QuestionWire {
     Text { provider: Provider, messages: Vec<Turn>, automatic: Option<TranslationPermit>, attachment: bool },
@@ -4863,12 +4865,13 @@ impl App {
         if visible { self.publish_preview_token(); }
     }
 
-    fn launch_paste(&mut self, sequence: u32, include_text: bool) {
+    fn launch_paste(&mut self, sequence: u32, include_text: bool, keyboard_image: bool) {
         // Unscoped/posted WM_PASTE cannot authorize a vision attachment.
         if self.home_vision_active() { return; }
         self.launch_clipboard_paste(sequence, PasteTarget {
             selection: self.search_selection(),
             editor: include_text.then(|| get(self.search)),
+            keyboard_image,
         });
     }
 
@@ -4911,7 +4914,12 @@ impl App {
             }
         }
         match result {
-            Some(LauncherClipboard::Object(input, thumbnail)) => self.apply_launcher_object(input, thumbnail),
+            Some(LauncherClipboard::Object(input, thumbnail, raster)) => {
+                self.apply_launcher_object(input, thumbnail);
+                if let Some(draft) = &mut self.launcher_draft {
+                    draft.raster = if target.keyboard_image { raster } else { None };
+                }
+            }
             Some(LauncherClipboard::Text(mut units)) if target.editor.is_some() => {
                 if units.is_empty() { self.status("剪贴板文本为空。"); return; }
                 units.push(0);
@@ -4932,6 +4940,7 @@ impl App {
         self.apply_launcher_object(input, None);
     }
     fn apply_launcher_object(&mut self, input: HostInput, thumbnail: Option<Thumbnail>) {
+        self.revoke_pasted_home_image_read();
         self.paste_target = None;
         if !matches!(input.kind(), InputKind::Image | InputKind::FileList) { return; }
         self.home_clear_undo = None;
@@ -4943,10 +4952,12 @@ impl App {
             self.launcher_draft = Some(LauncherObjectReturn {
                 edit: LauncherDraft { text, selection: self.search_selection() },
                 layout: self.home_layout_snapshot(),
+                raster: None,
             });
             send(self.search, 0x1501, 1, wide("筛选针对该对象的动作…").as_ptr() as isize);
             set(self.home_search_clear, "清空筛选");
         }
+        if let Some(draft) = &mut self.launcher_draft { draft.raster = None; }
         set(self.search, "");
         send(self.search, EM_EMPTYUNDOBUFFER, 0, 0);
         let label = match input.as_files() {
@@ -4962,6 +4973,7 @@ impl App {
     }
     fn clear_launcher_object(&mut self) -> Option<LauncherObjectReturn> {
         let draft = self.launcher_draft.take()?;
+        self.revoke_pasted_home_image_read();
         self.home_clear_undo = None;
         INPUT_EPOCH.with(InputEpoch::invalidate);
         self.paste_target = None;
@@ -4974,7 +4986,7 @@ impl App {
         Some(draft)
     }
     fn restore_launcher_draft(&mut self) {
-        let Some(LauncherObjectReturn { edit, layout }) = self.clear_launcher_object() else { return; };
+        let Some(LauncherObjectReturn { edit, layout, .. }) = self.clear_launcher_object() else { return; };
         self.home_keyboard_choice = None;
         self.focus();
         let wrote = unsafe { SetWindowTextW(self.search, edit.text.as_ptr()) } != 0;
@@ -5500,6 +5512,7 @@ impl App {
     fn launcher_menu(&mut self) {
         let stamp = self.action_stamp();
         let vision_seed = self.home_vision_menu_seed();
+        let pasted_image = self.home_vision_object_seed();
         let menu_view = self.view;
         let session = self.pick_session;
         let command = self.with_pick_menu(|app| unsafe {
@@ -5512,12 +5525,23 @@ impl App {
             AppendMenuW(menu, MF_STRING, NAV_HOME as usize, wide(app.back_caption()).as_ptr());
             if app.view == View::Home {
                 if app.home_vision_active() {
-                    AppendMenuW(menu, MF_STRING, home_vision_acquire::PASTE as usize, wide("粘贴提问图片").as_ptr());
+                    if !app.home_vision_uses_pasted_object() {
+                        AppendMenuW(menu, MF_STRING, home_vision_acquire::PASTE as usize, wide("粘贴提问图片").as_ptr());
+                    }
                     AppendMenuW(menu, MF_STRING, home_vision_acquire::EXIT_MODE as usize, wide("退出图片提问").as_ptr());
                 } else {
                     AppendMenuW(menu, MF_STRING, NAV_IMPORT as usize, wide("粘贴图片或文件").as_ptr());
                     if app.launcher_object.kind() != InputKind::None {
                         AppendMenuW(menu, MF_STRING, NAV_CLEAR_INPUT as usize, wide("清除输入对象").as_ptr());
+                        if let Some(seed) = &pasted_image {
+                            if seed.is_current() {
+                                AppendMenuW(menu, MF_STRING, home_vision_acquire::USE_PASTED as usize,
+                                    wide("用这张图提问…").as_ptr());
+                            } else {
+                                AppendMenuW(menu, MF_STRING | MF_GRAYED, home_vision_acquire::USE_PASTED as usize,
+                                    wide("剪贴板已变化，请重新粘贴图片").as_ptr());
+                            }
+                        }
                     } else if app.show_home_vision_menu() {
                         AppendMenuW(menu, MF_STRING, home_vision_acquire::OPEN as usize, wide("问题＋图片…").as_ptr());
                         if vision_seed.is_some() {
@@ -5590,6 +5614,11 @@ impl App {
                 if unsafe { GetForegroundWindow() } == self.h { self.focus(); }
             }
             Some(id @ (NAV_HOME_LIST | NAV_HOME_GROUPED)) => self.choose_home_layout(id),
+            Some(home_vision_acquire::USE_PASTED) => {
+                if let Some(seed) = pasted_image {
+                    if let Err(error) = self.start_pasted_home_image(seed, stamp) { self.status(&error); }
+                }
+            }
             Some(id @ (home_vision_acquire::OPEN | home_vision_acquire::OPEN_WITH_TEXT
                 | home_vision_acquire::PASTE | home_vision_acquire::EXIT_MODE)) => {
                 if let Err(error) = self.home_vision_menu_choice(id, stamp, vision_seed) { self.status(&error); }
@@ -9756,7 +9785,7 @@ impl App {
                 else { self.status("不支持该拖放，或一次选择的文件过多。"); }
             }
             Event::Dropped(_) => {},
-            Event::LauncherPaste(sequence) if self.view == View::Home => self.launch_paste(sequence, true),
+            Event::LauncherPaste(sequence) if self.view == View::Home => self.launch_paste(sequence, true, false),
             Event::LauncherPaste(_) => {},
             Event::IconsReady => {
                 if self.icons.collect() { self.refresh_result_icons(true); }
@@ -9862,7 +9891,7 @@ impl App {
                     }
                 }
                 (SEARCH, EN_CHANGE_CODE) if self.view == View::Home => {
-                    if self.home_vision_active() { self.home_vision_question_changed(); }
+                    self.home_vision_question_changed();
                     if self.question_paste.as_ref().is_some_and(|p| matches!(p.purpose, QuestionPastePurpose::Home)) {
                         self.cancel_question_paste();
                     }
@@ -9886,7 +9915,7 @@ impl App {
                         GetDlgCtrlID(button) == i32::from(id) && IsWindowVisible(button) != 0
                     }) => self.choose_home_layout(id),
                 (NAV_IMPORT, 0) if self.view == View::Home => {
-                    self.launch_paste(host_clipboard::launcher_clipboard_sequence(), false);
+                    self.launch_paste(host_clipboard::launcher_clipboard_sequence(), false, false);
                 }
                 (NAV_CLEAR_INPUT, 0) if self.home_vision_active() => self.retire_home_vision(true),
                 (NAV_CLEAR_INPUT, 0) if self.view == View::Home => self.restore_launcher_draft(),
@@ -10175,7 +10204,9 @@ impl App {
             if self.view == View::Home && f == self.search && paste && !alt {
                 self.grouped_arrow_navigation = false;
                 if m.lParam & (1 << 30) == 0 {
-                    self.launch_paste(host_clipboard::launcher_clipboard_sequence(), true);
+                    let keyboard_image = m.hwnd == self.search && GetForegroundWindow() == self.h
+                        && !self.ime_blocks_focus(self.search);
+                    self.launch_paste(host_clipboard::launcher_clipboard_sequence(), true, keyboard_image);
                 }
                 return true;
             }

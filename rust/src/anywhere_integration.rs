@@ -2015,6 +2015,15 @@ impl App {
                 sent = Some(received && server.state == "served");
                 Self::record_smoke(format_args!("text preset wire: received={received} server={}/{}", server.stage, server.state));
             }
+            // Keep the clipboard owner and WIC work outside the text
+            // loopback's existing response window.
+            let pasted_image = !hosted || {
+                self.retire_detached_question();
+                self.switch(View::Home);
+                self.reveal();
+                self.dispatch_native_message(&wake);
+                self.exercise_pasted_home_image()
+            };
             let file_confirm = if hosted { self.exercise_owned_direct_file_confirmation(&profile.0, None) } else { None };
             let png_confirm = if hosted && core::EXPLORER_DIRECT_PNG_PREVIEW_READY && file_confirm == Some(true) {
                 self.exercise_owned_direct_file_confirmation(&profile.0, Some(VisionSource::SuperPanelPngDirect))
@@ -2026,7 +2035,7 @@ impl App {
             Self::record_smoke(format_args!(
                 "text preset dispatch: exact_match={exact_match} search_only={search_only} generic_refused={generic_refused} home_notice={home_notice} panel_notice={panel_notice} keydown={keydown} repeat_refused={repeat_refused} moved_focus_refused={moved_focus_refused} down_refused={down_refused} wrong_release={wrong_release} fallback={fallback:?} direct={direct:?} compose_no_send={draft} composed_send={sent:?} separate_from_chat={isolated} file_confirm={file_confirm:?} png_confirm={png_confirm:?} jpeg_confirm={jpeg_confirm:?}"
             ));
-            Some(home_image_carry && exact_match && search_only && generic_refused && home_notice && panel_notice && keydown && repeat_refused
+            Some(home_image_carry && pasted_image && exact_match && search_only && generic_refused && home_notice && panel_notice && keydown && repeat_refused
                 && moved_focus_refused && down_refused && wrong_release && draft && isolated
                 && (!hosted || (fallback == Some(true) && direct == Some(true) && sent == Some(true) && file_confirm == Some(true)
                     && (!core::EXPLORER_DIRECT_PNG_PREVIEW_READY || png_confirm == Some(true))
