@@ -62,12 +62,14 @@ pub(crate) struct NormalizedPng {
     bytes: Vec<u8>,
     // Local disclosure only; present solely when a JPEG was actually scaled.
     scaled_jpeg_original: Option<(u32, u32)>,
+    progressive_jpeg: bool,
 }
 
 impl NormalizedPng {
     pub(crate) fn metadata(&self) -> ImageMetadata { self.metadata }
     pub(crate) fn encoded(&self) -> &[u8] { &self.bytes }
     pub(crate) fn scaled_jpeg_original(&self) -> Option<(u32, u32)> { self.scaled_jpeg_original }
+    pub(crate) fn is_progressive_jpeg(&self) -> bool { self.progressive_jpeg }
     #[cfg(test)]
     pub(crate) fn into_encoded(self) -> Vec<u8> { self.bytes }
     #[cfg(test)]
@@ -108,7 +110,7 @@ pub(crate) fn normalize_png(encoded: Vec<u8>) -> Result<NormalizedPng, MediaErro
     drop(encoded); // the decoder and its borrowed stream have already gone away.
     let bytes = encode(&factory, &raster)?;
     if !bytes.starts_with(PNG_SIGNATURE) || !png_envelope_is_single(&bytes) { return Err(MediaError::Encode); }
-    Ok(NormalizedPng { metadata: raster.metadata, bytes, scaled_jpeg_original: None })
+    Ok(NormalizedPng { metadata: raster.metadata, bytes, scaled_jpeg_original: None, progressive_jpeg: false })
 }
 
 /// Only for the explicitly authorized Explorer JPEG source. Preflight the
@@ -141,7 +143,7 @@ pub(crate) fn normalize_jpeg_for_scope(mut encoded: Vec<u8>, allow_downsample: b
     let bytes = encode(&factory, &raster)?;
     if !bytes.starts_with(PNG_SIGNATURE) || !png_envelope_is_single(&bytes) { return Err(MediaError::Encode); }
     let scaled_jpeg_original = scaled.then(|| if orientation.swaps_axes() { (size.1, size.0) } else { size });
-    Ok(NormalizedPng { metadata: raster.metadata, bytes, scaled_jpeg_original })
+    Ok(NormalizedPng { metadata: raster.metadata, bytes, scaled_jpeg_original, progressive_jpeg: false })
 }
 
 fn decode_scaled_jpeg(factory: &IWICImagingFactory, encoded: &[u8], size: (u32, u32)) -> Result<Raster, MediaError> {
@@ -376,10 +378,8 @@ fn jpeg_envelope(bytes: &[u8]) -> Option<JpegEnvelope> {
     None
 }
 
-// Dormant SOF2 admission. This checks one complete bounded scan envelope,
-// not entropy/table validity. Native decoding remains authoritative and no
-// production source, setting, Direct action or scaled path can invoke it.
-#[cfg(test)]
+// SOF2 Compose admission. This checks one complete bounded scan envelope,
+// not entropy/table validity. Native decoding remains authoritative.
 fn progressive_jpeg_envelope(bytes: &[u8]) -> Option<JpegEnvelope> {
     const UNSEEN: u8 = u8::MAX;
     if !bytes.starts_with(&[0xff, 0xd8]) { return None; }
@@ -460,7 +460,6 @@ fn progressive_jpeg_envelope(bytes: &[u8]) -> Option<JpegEnvelope> {
     None
 }
 
-#[cfg(test)]
 fn progressive_scan_boundary(bytes: &[u8], mut cursor: usize, restart: u16) -> Option<usize> {
     let (mut data, mut next_restart) = (false, 0xd0);
     while let Some(&byte) = bytes.get(cursor) {
@@ -484,10 +483,16 @@ fn progressive_scan_boundary(bytes: &[u8], mut cursor: usize, restart: u16) -> O
     None
 }
 
-#[cfg(test)]
-fn normalize_progressive_jpeg(mut encoded: Vec<u8>) -> Result<NormalizedPng, MediaError> {
+/// Only the exact already-authorized Explorer JPEG Compose source can
+/// select this entry. Existing baseline permissions still apply to SOF0;
+/// SOF2 cannot enter the high-resolution path regardless of those options.
+pub(crate) fn normalize_compose_jpeg(mut encoded: Vec<u8>, allow_baseline_downsample: bool)
+    -> Result<NormalizedPng, MediaError>
+{
     if encoded.is_empty() || encoded.len() > MAX_ENCODED_JPEG_INPUT { return Err(MediaError::InputLimit); }
-    let JpegEnvelope { size, exif } = progressive_jpeg_envelope(&encoded).ok_or(MediaError::UnsupportedContainer)?;
+    let Some(JpegEnvelope { size, exif }) = progressive_jpeg_envelope(&encoded) else {
+        return normalize_jpeg_for_scope(encoded, allow_baseline_downsample);
+    };
     // Never pass over-budget progressive source dimensions to WIC.
     if !raster_fits(size.0, size.1) { return Err(MediaError::RasterLimit); }
     let orientation = if let Some((segment, orientation)) = exif {
@@ -511,7 +516,7 @@ fn normalize_progressive_jpeg(mut encoded: Vec<u8>) -> Result<NormalizedPng, Med
     let raster = orient_primary_raster(raster, orientation)?;
     let bytes = encode(&factory, &raster)?;
     if !bytes.starts_with(PNG_SIGNATURE) || !png_envelope_is_single(&bytes) { return Err(MediaError::Encode); }
-    Ok(NormalizedPng { metadata: raster.metadata, bytes, scaled_jpeg_original: None })
+    Ok(NormalizedPng { metadata: raster.metadata, bytes, scaled_jpeg_original: None, progressive_jpeg: true })
 }
 
 /// Decode only the immutable normalized image already owned by the draft.
@@ -553,7 +558,7 @@ pub(crate) fn normalize_plain_dib(encoded: Vec<u8>) -> Result<NormalizedPng, Med
         .map_err(|_| MediaError::NativeUnavailable)?;
     let bytes = encode(&factory, &raster)?;
     if !bytes.starts_with(PNG_SIGNATURE) || !png_envelope_is_single(&bytes) { return Err(MediaError::Encode); }
-    Ok(NormalizedPng { metadata: raster.metadata, bytes, scaled_jpeg_original: None })
+    Ok(NormalizedPng { metadata: raster.metadata, bytes, scaled_jpeg_original: None, progressive_jpeg: false })
 }
 
 fn plain_dib_raster(bytes: &[u8]) -> Result<Raster, MediaError> {
@@ -993,7 +998,8 @@ mod tests {
         }
         assert!(raster.pixels.chunks_exact(4).all(|pixel| pixel[3] == 255));
 
-        let normalized = normalize_progressive_jpeg(PROGRESSIVE_COLOR.to_vec()).unwrap();
+        let normalized = normalize_compose_jpeg(PROGRESSIVE_COLOR.to_vec(), false).unwrap();
+        assert!(normalized.is_progressive_jpeg());
         assert_eq!(normalized.scaled_jpeg_original(), None);
         let png = normalized.encoded();
         assert!(png.len() <= MAX_OUTPUT && png_envelope_is_single(png));
@@ -1005,7 +1011,7 @@ mod tests {
         // applying the final 1→0 refinement. Reject before any native call.
         let mut repeated = PROGRESSIVE_COLOR.to_vec();
         repeated[258] = 0x21;
-        assert!(matches!(normalize_progressive_jpeg(repeated), Err(MediaError::UnsupportedContainer)));
+        assert!(matches!(normalize_compose_jpeg(repeated, false), Err(MediaError::UnsupportedContainer)));
     }
 
     #[test]

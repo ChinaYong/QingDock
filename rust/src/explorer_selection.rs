@@ -320,7 +320,7 @@ pub(crate) fn png_file_candidate<'a>(input: &'a HostInput, kinds: &[ShellItemKin
 }
 
 pub(crate) fn jpeg_file_candidate<'a>(input: &'a HostInput, kinds: &[ShellItemKind]) -> Option<&'a std::path::Path> {
-    image_file_candidate(input, kinds, FileReadKind::Jpeg { allow_downsample: false })
+    image_file_candidate(input, kinds, FileReadKind::Jpeg { allow_downsample: false, allow_progressive: false })
 }
 
 fn image_file_candidate<'a>(
@@ -405,11 +405,9 @@ pub(crate) fn read_explicit_file_attachment(
         FileReadKind::Utf8Text => FileAttachment::Text(crate::anywhere_file_text::Utf8Text::from_bytes(bytes)?),
         FileReadKind::Png => FileAttachment::Png(crate::anywhere_wic::normalize_png(bytes)
             .map_err(|_| "所选文件不是可用的单张 PNG，或尺寸超出限制。未打开图片草稿。")?),
-        FileReadKind::Jpeg { allow_downsample } => {
-            let png = if allow_downsample { crate::anywhere_wic::normalize_jpeg_for_scope(bytes, true) }
-                else { crate::anywhere_wic::normalize_jpeg(bytes) };
-            FileAttachment::Jpeg(png.map_err(|_| "此 JPEG 的格式、方向或尺寸暂不支持。未打开图片草稿。")?)
-        }
+        FileReadKind::Jpeg { allow_downsample, allow_progressive } => FileAttachment::Jpeg(
+            decode_selected_jpeg(bytes, allow_downsample, allow_progressive)
+                .map_err(|_| "此 JPEG 的格式、方向或尺寸暂不支持。未打开图片草稿。")?),
     };
     // WIC may take longer than a native read. Reattest the same Shell view
     // before promoting the already frozen raster; do not reopen the file.
@@ -417,6 +415,14 @@ pub(crate) fn read_explicit_file_attachment(
     if matches!(kind, FileReadKind::Png | FileReadKind::Jpeg { .. }) { same_selection()?; }
     if !same_focus() { return Err(changed.into()); }
     Ok(attachment)
+}
+
+fn decode_selected_jpeg(bytes: Vec<u8>, allow_downsample: bool, allow_progressive: bool)
+    -> Result<crate::anywhere_wic::NormalizedPng, crate::anywhere_wic::MediaError>
+{
+    if allow_progressive { crate::anywhere_wic::normalize_compose_jpeg(bytes, allow_downsample) }
+    else if allow_downsample { crate::anywhere_wic::normalize_jpeg_for_scope(bytes, true) }
+    else { crate::anywhere_wic::normalize_jpeg(bytes) }
 }
 
 #[cfg(test)]

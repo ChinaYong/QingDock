@@ -50,7 +50,7 @@ use windows_sys::Win32::{
 pub(crate) const FILE_TEXT_READ_WINDOW: Duration = Duration::from_millis(850);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FileReadKind { Utf8Text, Png, Jpeg { allow_downsample: bool } }
+pub(crate) enum FileReadKind { Utf8Text, Png, Jpeg { allow_downsample: bool, allow_progressive: bool } }
 
 impl FileReadKind {
     pub(crate) fn window(self) -> Duration {
@@ -330,7 +330,7 @@ fn owned_handle_reads_only_the_selected_exact_text() {
 
     let jpeg = Path::new(dos).join("exact.JpEg");
     fs::write(&jpeg, crate::anywhere_wic::JPEG_FIXTURE).unwrap();
-    let jpeg_window = ReadWindow { authorized_at: Instant::now(), cancel: &cancel, kind: FileReadKind::Jpeg { allow_downsample: false } };
+    let jpeg_window = ReadWindow { authorized_at: Instant::now(), cancel: &cancel, kind: FileReadKind::Jpeg { allow_downsample: false, allow_progressive: false } };
     checks.set(0);
     let jpeg_bytes = read_from_verified_view(&jpeg, &jpeg_window, || true, attest).unwrap();
     assert_eq!(jpeg_bytes.as_slice(), crate::anywhere_wic::JPEG_FIXTURE);
@@ -338,6 +338,89 @@ fn owned_handle_reads_only_the_selected_exact_text() {
     let png_only = ReadWindow { authorized_at: Instant::now(), cancel: &cancel, kind: FileReadKind::Png };
     assert!(read_from_verified_view(&jpeg, &png_only, || true,
         || panic!("a PNG receipt must reject the JPEG suffix before native selection attestation")).is_err());
+
+    // Owned 4:2:0 JFIF, 32x16 with opposing chroma and luma AC detail.
+    // Matches the common ten-scan YCbCr order (split luma bands, separate
+    // chroma, interleaved DC refinement); also includes an intervening DHT.
+    const PROGRESSIVE_420: &[u8] = &[
+        0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01,
+        0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x43,
+        0x00, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
+        0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
+        0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
+        0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
+        0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
+        0x08, 0x08, 0x08, 0x08, 0x08, 0xff, 0xc2, 0x00, 0x11, 0x08, 0x00, 0x10,
+        0x00, 0x20, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00,
+        0xff, 0xc4, 0x00, 0x32, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02,
+        0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x10, 0x00, 0x02,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x03, 0xff, 0xda, 0x00, 0x0c, 0x03, 0x01, 0x00, 0x02,
+        0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x47, 0x00, 0x05, 0x3a, 0xe9, 0x60,
+        0x00, 0x0d, 0x93, 0x1b, 0xff, 0xc4, 0x00, 0x15, 0x10, 0x00, 0x02, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x03, 0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x01, 0x05,
+        0x02, 0x70, 0xe1, 0x22, 0x47, 0x0e, 0x12, 0x24, 0xff, 0xda, 0x00, 0x08,
+        0x01, 0x03, 0x00, 0x01, 0x3f, 0x01, 0x0f, 0xff, 0xda, 0x00, 0x08, 0x01,
+        0x02, 0x00, 0x01, 0x3f, 0x01, 0x0f, 0xff, 0xda, 0x00, 0x08, 0x01, 0x01,
+        0x00, 0x06, 0x3f, 0x02, 0x00, 0x00, 0xff, 0xda, 0x00, 0x08, 0x01, 0x01,
+        0x00, 0x01, 0x3f, 0x21, 0x24, 0x92, 0x49, 0xff, 0xda, 0x00, 0x0c, 0x03,
+        0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x00, 0x00, 0x10, 0x00, 0x0f, 0xff,
+        0xda, 0x00, 0x08, 0x01, 0x03, 0x00, 0x01, 0x3f, 0x10, 0x0f, 0xff, 0xda,
+        0x00, 0x08, 0x01, 0x02, 0x00, 0x01, 0x3f, 0x10, 0x0f, 0xff, 0xda, 0x00,
+        0x08, 0x01, 0x01, 0x00, 0x01, 0x3f, 0x10, 0x24, 0x92, 0x49, 0xff, 0xd9,
+    ];
+    {
+        use crate::{anywhere_question::{Document, DocumentId, VisionSource},
+            anywhere_vision::fixture_profile, anywhere_wic::{draft_thumbnail, MediaError}};
+        use std::sync::Arc;
+        let mut settings = fixture_profile("http://127.0.0.1:1/v1/chat/completions");
+        settings.presets[0].text_dispatch = serde_json::from_value(serde_json::json!({
+            "Mode": "Compose", "Home": false, "SuperPanel": false, "SuperPanelJpeg": true
+        })).unwrap();
+        let preset = settings.presets[0].clone();
+        let target = settings.super_panel_jpeg_target(&preset).unwrap();
+        let source = VisionSource::SuperPanelJpeg;
+        assert!(source.permits_progressive_jpeg(&preset));
+        fs::write(&jpeg, PROGRESSIVE_420).unwrap();
+        let window = ReadWindow { authorized_at: Instant::now(), cancel: &cancel,
+            kind: FileReadKind::Jpeg { allow_downsample: false, allow_progressive: true } };
+        checks.set(0);
+        let held = read_from_verified_view(&jpeg, &window, || true, attest).unwrap();
+        assert_eq!(held.as_slice(), PROGRESSIVE_420);
+        assert_eq!(checks.get(), 3);
+        assert!(matches!(super::decode_selected_jpeg(held.clone(), true, false), Err(MediaError::UnsupportedContainer)));
+        let mut oversized = held.clone();
+        oversized[94..96].copy_from_slice(&2000u16.to_be_bytes());
+        oversized[96..98].copy_from_slice(&3000u16.to_be_bytes());
+        assert!(matches!(super::decode_selected_jpeg(oversized, true, true), Err(MediaError::RasterLimit)));
+
+        let png = Arc::new(super::decode_selected_jpeg(held, false, true).unwrap());
+        assert!(png.is_progressive_jpeg() && png.scaled_jpeg_original().is_none());
+        let mut id = 0;
+        let draft = Document::from_panel_image(DocumentId::allocate(&mut id).unwrap(), preset.clone(),
+            target.clone(), Some("exact.JpEg".into()), png.clone(), source).unwrap();
+        assert!(draft.initial_question().is_empty() && draft.pending().is_none());
+        let thumb = draft_thumbnail(draft.vision_preview_image().unwrap()).unwrap();
+        assert_eq!((thumb.width, thumb.height), (32, 16));
+        for (x, expected) in [(0, [64u8, 129, 222]), (7, [0, 54, 147]),
+            (24, [199, 123, 39]), (31, [255, 198, 114])] {
+            let at = (4 * 32 + x) * 4;
+            let pixel = &thumb.pixels[at..at + 4];
+            assert!(pixel[..3].iter().zip(expected).all(|(&got, want)| got.abs_diff(want) <= 6),
+                "unexpected 4:2:0 preview sample at x={x}: {pixel:?}");
+            assert_eq!(pixel[3], 255);
+        }
+        let mut direct = preset;
+        direct.system_prompt = "fixture".into();
+        let policy = direct.text_dispatch.as_mut().unwrap();
+        policy.mode = crate::core::TextDispatchMode::Direct;
+        policy.super_panel_jpeg_direct = true;
+        assert!(!VisionSource::SuperPanelJpegDirect.permits_progressive_jpeg(&direct));
+        assert!(Document::from_panel_image(DocumentId::allocate(&mut id).unwrap(), direct,
+            target, None, png, VisionSource::SuperPanelJpegDirect).is_err());
+    }
 
     fs::write(&file, vec![b'x'; MAX_FILE_BYTES + 1]).unwrap();
     assert!(read_from_verified_view(&file, &receipt(), || true, || Ok(())).is_err());

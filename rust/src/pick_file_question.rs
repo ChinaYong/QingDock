@@ -47,7 +47,10 @@ impl Candidate {
         match self {
             Self::Text { .. } => FileReadKind::Utf8Text,
             Self::Vision { kind: ImageFile::Png, .. } => FileReadKind::Png,
-            Self::Vision { kind: ImageFile::Jpeg, allow_downsample, .. } => FileReadKind::Jpeg { allow_downsample: *allow_downsample },
+            Self::Vision { kind: ImageFile::Jpeg, preset, direct, allow_downsample, .. } => FileReadKind::Jpeg {
+                allow_downsample: *allow_downsample,
+                allow_progressive: ImageFile::Jpeg.source(*direct).permits_progressive_jpeg(preset),
+            },
         }
     }
 

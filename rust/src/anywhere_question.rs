@@ -79,6 +79,13 @@ impl VisionSource {
             })
     }
 
+    pub(crate) fn permits_progressive_jpeg(self, preset: &Preset) -> bool {
+        core::EXPLORER_PROGRESSIVE_JPEG_COMPOSE_PREVIEW_READY
+            && core::EXPLORER_JPEG_COMPOSE_PREVIEW_READY && self == Self::SuperPanelJpeg
+            && preset.web_url.is_none() && preset.text_dispatch.is_some_and(|policy|
+                policy.mode == TextDispatchMode::Compose && policy.super_panel_jpeg)
+    }
+
     pub(crate) fn enabled_in_preview(self) -> bool {
         match self {
             Self::SuperPanelPngDirect => core::EXPLORER_DIRECT_PNG_PREVIEW_READY,
@@ -178,7 +185,7 @@ impl Document {
     pub(crate) fn from_home_vision(
         id: DocumentId, exact_question: String, preset: Preset, target: VisionTarget, png: Arc<NormalizedPng>,
     ) -> Res<Self> {
-        if png.scaled_jpeg_original().is_some() || preset.web_url.is_some()
+        if png.scaled_jpeg_original().is_some() || png.is_progressive_jpeg() || preset.web_url.is_some()
             || !preset.text_dispatch.is_some_and(|p| p.question_image)
             || preset.provider.as_deref().is_none_or(|id| !id.eq_ignore_ascii_case(&target.provider().id))
         {
@@ -219,6 +226,7 @@ impl Document {
         });
         if !allowed || preset.web_url.is_some() || (source.is_panel_direct() && local_basename.is_some())
             || (png.scaled_jpeg_original().is_some() && !source.permits_jpeg_downsample(&preset))
+            || (png.is_progressive_jpeg() && !source.permits_progressive_jpeg(&preset))
             || preset.provider.as_deref().is_none_or(|id| !id.eq_ignore_ascii_case(&target.provider().id))
         {
             return Err("此预设不接受该超级面板图片操作。".into());
@@ -354,6 +362,7 @@ impl Document {
         let vision = self.vision.as_ref().ok_or("图片提问已关闭。")?;
         if self.stamp() != expected || !self.can_send() || self.preview
             || vision.source.is_panel_direct()
+            || (vision.png.is_progressive_jpeg() && !vision.source.permits_progressive_jpeg(&vision.preset))
             || (direct && (vision.source != VisionSource::Home || self.sent || self.phase != ReplyPhase::Draft
                 || !vision.preset.text_dispatch.is_some_and(|p| p.mode == TextDispatchMode::Direct)))
             || vision.source.configured_target(live, &vision.preset).as_ref() != Some(&vision.target)
@@ -376,7 +385,7 @@ impl Document {
                                               disk: &Settings) -> Res<PreparedVisionSend> {
         let vision = self.vision.as_ref().ok_or("图片确认已关闭。")?;
         if self.stamp() != expected || !self.direct_file_waiting() || self.preview
-            || !vision.source.is_panel_direct()
+            || !vision.source.is_panel_direct() || vision.png.is_progressive_jpeg()
             || vision.source.configured_target(live, &vision.preset).as_ref() != Some(&vision.target)
             || vision.source.configured_target(disk, &vision.preset).as_ref() != Some(&vision.target)
         {

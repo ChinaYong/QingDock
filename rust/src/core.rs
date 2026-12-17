@@ -184,6 +184,8 @@ pub(crate) const EXPLORER_DIRECT_PNG_PREVIEW_READY: bool = true;
 // Windows preview exposes the JPEG row and Settings together; per-preset opt-in stays off by default.
 #[cfg(windows)]
 pub(crate) const EXPLORER_JPEG_COMPOSE_PREVIEW_READY: bool = true;
+// Same explicitly opted-in JPEG Compose source, within the old raster cap.
+pub(crate) const EXPLORER_PROGRESSIVE_JPEG_COMPOSE_PREVIEW_READY: bool = true;
 #[cfg(windows)]
 pub(crate) const EXPLORER_DIRECT_JPEG_PREVIEW_READY: bool = true;
 #[cfg(windows)]
