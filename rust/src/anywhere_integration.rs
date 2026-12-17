@@ -941,21 +941,38 @@ impl App {
         if let Some((preset, target)) = doc.vision_preset() {
             let source = doc.vision_source().ok_or("图片草稿已关闭。")?;
             let changed = "窗口或问题已改变，未发送。";
-            let current = || -> bool {
+            let source_current = || -> bool {
                 !self.quit && !self.user_job_active() && self.anywhere_paste.is_none()
-                    && window.current(receipt) && doc.stamp() == stamp
-                    && window.raw_question().as_ref() == Ok(&raw) && !has_pending_session_event_since(0)
+                    && doc.stamp() == stamp && window.raw_question().as_ref() == Ok(&raw)
+                    && !has_pending_session_event_since(0)
                     && !EVENTS.with(|events| events.borrow().iter().any(|event| matches!(event, Event::Tray(_))))
             };
+            let current = || window.current(receipt) && source_current();
             Self::require_scaled_jpeg_enabled(doc)?;
             let prepared = doc.prepare_vision_send(stamp, &raw, &self.settings, &disk, false)?;
             let size = doc.vision_size().ok_or(changed)?;
             let scope = doc.scaled_jpeg_scope();
             let notice = vision_send_notice(target.provider(), preset, prepared.request.question(), size, source, scope.as_deref())?;
             if !current() { return Err(changed.into()); }
-            if !confirm_attachment_send(window.hwnd(), VISION_CONFIRM, &notice) { return Ok(()); }
-            if !current() { return Err(changed.into()); }
-            self.checked_vision_configuration(preset, target, source)?;
+            let modal = || confirm_attachment_send(window.hwnd(), VISION_CONFIRM, &notice);
+            if preset.text_dispatch.is_some_and(|policy| policy.mode == core::TextDispatchMode::Compose) {
+                let report = |stage: &str, role: &str| {
+                    if self.test { Self::record_smoke(format_args!(
+                        "Compose image Send modal: stage={stage} focus={role}"
+                    )); }
+                };
+                let revalidate = || -> Res<()> {
+                    if !source_current() { report("document_or_pending_changed", "unchanged_only"); return Err(changed.into()); }
+                    let checked = self.checked_vision_configuration(preset, target, source);
+                    report(if checked.is_ok() { "pinned_target_current" } else { "pinned_target_rejected" }, "unchanged_only");
+                    checked.map(|_| ())
+                };
+                if !window.approve_compose_image_send(receipt, VISION_CONFIRM, modal, revalidate, &report)? { return Ok(()); }
+            } else {
+                if !modal() { return Ok(()); }
+                if !current() { return Err(changed.into()); }
+                self.checked_vision_configuration(preset, target, source)?;
+            }
             if !current() { return Err(changed.into()); }
             return self.start_detached_vision_request(prepared);
         }

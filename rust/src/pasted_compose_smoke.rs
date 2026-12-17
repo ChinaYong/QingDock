@@ -286,10 +286,28 @@ impl App {
                 }));
             }
             let armed = held && unsafe { SetTimer(frame, TIMER, 20, Some(confirm_fixture)) } != 0;
-            let sent = armed && native_enter(self, button, WM_KEYUP) && self.next == jobs + 1;
+            let sent_up = armed && native_enter(self, button, WM_KEYUP);
             unsafe { KillTimer(frame, TIMER); }
             let consent = CONFIRMATION.with(|slot| slot.borrow_mut().take()
                 .is_some_and(|receipt| receipt.accepted && !receipt.forced));
+            let allocated = self.next == jobs + 1;
+            let no_job = self.next == jobs;
+            let foreground = unsafe { GetForegroundWindow() };
+            let owner_foreground = foreground == frame;
+            let owner_enabled = unsafe { IsWindowEnabled(frame) } != 0;
+            let focus = unsafe { GetFocus() };
+            let focus_role = if focus == button { "send" } else if focus == edit { "edit" }
+                else if focus == frame { "owner" } else if focus.is_null() { "none" }
+                else if unsafe { IsChild(frame, focus) } != 0 { "other_child" } else { "outside" };
+            let queued_session = has_pending_session_event_since(0);
+            let stale_window = unsafe { owned_dialog_scope_smoke(frame, "窗口或问题已改变，未发送。") };
+            let stale_model = unsafe { owned_dialog_scope_smoke(frame, "图片预设或模型连接已改变。没有发送。") };
+            let pending_reply = self.anywhere_question.as_ref().and_then(|w| w.document())
+                .and_then(|doc| doc.pending()).is_some_and(|owner| owner.request == jobs + 1 && owner.document == id);
+            Self::record_smoke(format_args!(
+                "named pasted Compose: modal_return up={sent_up} owned_ok_posted={consent} job_allocated={allocated} job_unchanged={no_job} reply_pending={pending_reply} owner_foreground={owner_foreground} owner_enabled={owner_enabled} focus={focus_role} queued_session={queued_session} stale_window={stale_window} stale_model={stale_model}"
+            ));
+            let sent = sent_up && allocated;
             let received = sent && self.pump_paste_test(3500, |app| app.busy.is_none())
                 && self.next == jobs + 1 && self.anywhere_question.as_ref().is_some_and(|w|
                     w.document().is_some_and(|doc| doc.exportable_answer() == Some(smoke::FIRST)));
@@ -304,11 +322,12 @@ impl App {
             let stale_key = focus_row(self).filter(|&list| stale_home_ready && native_enter(self, list, WM_KEYDOWN)
                 && self.home_vision.compose_enter.is_some());
             let cleaned = clipboard_owner.take()?.finish();
-            let stale = stale_key.is_some_and(|list| native_enter(self, list, WM_KEYUP))
-                && self.home_feedback.borrow().contains(PASTED_CHANGED)
-                && self.home_vision.read.is_none() && self.pasted_compose_has_room() && self.next == jobs + 1;
+            let stale_up = stale_key.is_some_and(|list| native_enter(self, list, WM_KEYUP));
+            let stale_notice = self.home_feedback.borrow().contains(PASTED_CHANGED);
+            let stale_quiet = self.home_vision.read.is_none() && self.pasted_compose_has_room();
+            let stale = stale_up && stale_notice && stale_quiet && self.next == jobs + 1;
             Self::record_smoke(format_args!(
-                "named pasted Compose: parked_kept={parked} explicit_down_no_wire={held} exact_modal={consent} exact_http={received} peer={}/{} stale_home_ready={stale_home_ready} stale_clipboard={stale} cleaned={cleaned}",
+                "named pasted Compose: parked_kept={parked} explicit_down_no_wire={held} exact_modal={consent} exact_http={received} peer={}/{} stale_home_ready={stale_home_ready} stale_up={stale_up} stale_notice={stale_notice} stale_quiet={stale_quiet} stale_clipboard={stale} cleaned={cleaned}",
                 server.stage, server.state
             ));
             Some(lost_focus && changed_model && parked && held && consent && received

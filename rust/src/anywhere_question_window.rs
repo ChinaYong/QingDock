@@ -12,6 +12,8 @@ use crate::{
     plugin_frame::{Frame, FrameEvent, Kind},
 };
 use std::{cell::RefCell, path::Path, ptr::{null, null_mut}};
+#[path = "anywhere_attachment_modal.rs"]
+mod attachment_modal;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Gdi::{CreateFontW, DeleteObject, RedrawWindow, DEFAULT_CHARSET, HFONT,
@@ -1339,14 +1341,64 @@ impl QuestionWindow {
         with_slot(self.hwnd(), |s| s.queued.take()).flatten().filter(|r| self.current(*r))
     }
     pub(crate) fn current(&self, receipt: Receipt) -> bool {
+        self.bound_control(receipt) && unsafe { GetFocus() } == receipt.focus
+    }
+    fn bound_control(&self, receipt: Receipt) -> bool {
         receipt.hwnd == self.hwnd() && self.frame.is_foreground() && !ime_active(self.hwnd())
             && with_slot(self.hwnd(), |s| s.revision == receipt.editor_revision && s.doc == receipt.draft
                 && s.ordinary == receipt.ordinary && s.page_epoch == receipt.page_epoch && !s.direct_lost
                 && direct_paint_is_current(s, receipt)
                 && receipt.action.allowed(s.page, s.doc.is_some())).unwrap_or(false)
             && self.frame.owns(receipt.focus)
-            && unsafe { GetFocus() == receipt.focus && IsWindowVisible(receipt.focus) != 0
-                && IsWindowEnabled(receipt.focus) != 0 }
+            && unsafe { IsWindowVisible(receipt.focus) != 0 && IsWindowEnabled(receipt.focus) != 0 }
+    }
+
+    pub(crate) fn approve_compose_image_send(
+        &self, receipt: Receipt, caption: &'static str, modal: impl FnOnce() -> bool,
+        revalidate: impl Fn() -> Res<()>, trace: impl Fn(&str, &str),
+    ) -> Res<bool> {
+        let changed = "窗口或问题已改变，未发送。";
+        let focused_child = receipt.focus;
+        let owner = self.hwnd();
+        let source_id = if focused_child == self.edit { EDIT } else { Action::Send as u16 };
+        if receipt.action != Action::Send || receipt.draft.is_none() || self.page != Page::Use
+            || ![self.edit, self.action_control(Action::Send)].contains(&focused_child)
+            || unsafe { GetDlgItem(owner, i32::from(source_id)) } != focused_child
+            || !self.document().and_then(Document::vision_preset).is_some_and(|(preset, _)|
+                preset.text_dispatch.is_some_and(|policy| policy.mode == core::TextDispatchMode::Compose))
+            || !self.current(receipt)
+        { return Err(changed.into()); }
+        let (approved, genuine, modal_stage) = attachment_modal::observe(owner, focused_child, caption, modal);
+        let returned = unsafe { GetFocus() };
+        let role = if returned == focused_child { "exact_child" } else if returned == owner { "owner" }
+            else if returned.is_null() { "none" } else { "other" };
+        trace(if approved { modal_stage } else { "not_approved" }, role);
+        if !approved { return Ok(false); }
+        // Preserve the original exact-child Send path. The observer grants
+        // no additional authority when the full native receipt already holds.
+        if returned == focused_child {
+            if !self.current(receipt) { trace("receipt_rejected", role); return Err(changed.into()); }
+            revalidate()?;
+            if !self.current(receipt) { trace("receipt_rejected", role); return Err(changed.into()); }
+            trace("receipt_current", role);
+            return Ok(true);
+        }
+        // At this point the native instance was enabled again by this exact
+        // modal. Never follow a different control or reactivate a foreign root.
+        let same_return = || self.bound_control(receipt)
+            && unsafe { GetDlgItem(owner, i32::from(source_id)) == focused_child && GetFocus() == returned };
+        if !genuine || role == "other" || !same_return() {
+            trace("return_rejected", role);
+            return Err(changed.into());
+        }
+        revalidate()?;
+        if !same_return() { trace("return_changed", role); return Err(changed.into()); }
+        unsafe { SetFocus(focused_child); }
+        if !self.current(receipt) { trace("child_not_restored", role); return Err(changed.into()); }
+        revalidate()?;
+        if !self.current(receipt) { trace("receipt_rejected", role); return Err(changed.into()); }
+        trace("receipt_current", role);
+        Ok(true)
     }
     pub(crate) fn raw_question(&self) -> Res<String> {
         let n = unsafe { GetWindowTextLengthW(self.edit) };
