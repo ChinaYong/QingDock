@@ -20286,6 +20286,7 @@ exit $Code
         let ready_key = wide("QingDockCI.SelectionReady");
         let request_key = wide("QingDockCI.SelectionRequest");
         let reply_key = wide("QingDockCI.SelectionReply");
+        let focus_key = wide("QingDockCI.SelectionFocused");
         if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
             || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
             || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
@@ -20412,29 +20413,39 @@ exit $Code
                 Self::record_smoke(format_args!(
                     "selection fixture: transport=properties ready={ready} foreground_before={foreground_before} grant_before={grant_before}"
                 ));
+                let outstanding = Cell::new(None);
+                let last_command = Cell::new(0usize);
+                let failed_focus = Cell::new(false);
+                let eligible = |command: usize| ready && owned_source() && outstanding.get().is_none()
+                    && !failed_focus.get() && command == last_command.get() + 1;
                 let request = |app: &mut App, command: usize| {
-                    let submitted = ready && owned_source()
+                    let blocked = outstanding.get().is_some() || failed_focus.get();
+                    let submitted = eligible(command)
                         && SetPropW(source, request_key.as_ptr(), command as *mut std::ffi::c_void) != 0;
+                    if submitted {
+                        outstanding.set(Some(command));
+                        last_command.set(command);
+                    }
                     let mut stage = 0;
-                    // Ready only proves the dispatcher is pumping. The first
-                    // command also initializes the WPF window, focus and edit.
+                    // The first logical ACK may also show the owned WPF window.
                     let ack_budget_ms = if command == 1 { 3000 } else { 1200 };
                     let ack_started = std::time::Instant::now();
                     let acknowledged = submitted && app.pump_paste_test(ack_budget_ms, |_| {
-                        if !owned_source() { return false; }
+                        if !owned_source() || outstanding.get() != Some(command) { return false; }
                         let reply = GetPropW(source, reply_key.as_ptr()) as usize;
                         if reply / 16 != command { return false; }
                         stage = reply % 16;
                         true
                     });
+                    if acknowledged { outstanding.set(None); }
                     Self::record_smoke(format_args!(
-                        "selection fixture ACK: command={command} submitted={submitted} ack={acknowledged} stage={stage} elapsed_ms={} budget_ms={ack_budget_ms}",
+                        "selection fixture ACK: command={command} blocked={blocked} submitted={submitted} ack={acknowledged} stage={stage} elapsed_ms={} budget_ms={ack_budget_ms}",
                         ack_started.elapsed().as_millis()
                     ));
                     (submitted, acknowledged, stage)
                 };
                 let direct = |app: &mut App, case: &str, command: usize, range: (usize, usize)| {
-                    let grant = ready && owned_source() && AllowSetForegroundWindow(fixture_pid) != 0;
+                    let grant = eligible(command) && AllowSetForegroundWindow(fixture_pid) != 0;
                     let (submitted, acknowledged, stage) = request(app, command);
                     let selected = acknowledged && stage == 1;
                     let launcher = app.h;
@@ -20469,10 +20480,16 @@ exit $Code
                     let handoff = selected && owned_source() && GetForegroundWindow() == launcher
                         && IsWindowVisible(source) != 0 && SetForegroundWindow(source) != 0;
                     let mut expected_focus = 0;
+                    let mut wpf_focused = false;
                     let focused = selected && app.pump_paste_test(500, |_| {
                         expected_focus = sample_focus().2;
-                        expected_focus != 0
+                        wpf_focused = expected_focus != 0
+                            && GetPropW(source, focus_key.as_ptr()) as usize == command;
+                        wpf_focused
                     });
+                    // A logical ACK without actual focus is still a failed
+                    // controlled session. Do not submit the next WPF command.
+                    if acknowledged && !focused { failed_focus.set(true); }
                     let (foreground_before, focus_before, _) = sample_focus();
                     let mut started = false;
                     let settled = focused && !app.settings.clipboard_fallback
@@ -20502,7 +20519,7 @@ exit $Code
                         Some(_) => "error",
                     };
                     App::record_smoke(format_args!(
-                        "selection direct: case={case} focused={focused} range={range:?} started={started} settled={settled} bound={bound} outcome={outcome} provider=wpf selected={selected} stage={stage} submitted={submitted} ack={acknowledged} grant={grant} handoff={handoff} foreground_before={foreground_before} native_focus_before={focus_before} foreground_after={foreground_after} native_focus_after={focus_after}"
+                        "selection direct: case={case} focused={focused} range={range:?} started={started} settled={settled} bound={bound} outcome={outcome} provider=wpf selected={selected} wpf_focus_receipt={wpf_focused} stage={stage} submitted={submitted} ack={acknowledged} grant={grant} handoff={handoff} foreground_before={foreground_before} native_focus_before={focus_before} foreground_after={foreground_after} native_focus_after={focus_after}"
                     ));
                     (bound && app.selection_error.is_none(), expected_focus)
                 };

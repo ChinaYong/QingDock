@@ -69,6 +69,23 @@
 
 可参考 [示例清单](../rust/assets/sample/url-inspect/plugin.json) 和 [Rust 示例实现](../rust/examples/url-inspect.rs)。
 
+#### 作者上手：构建一个可导入的 Windows 示例
+
+便携包已附带 `bundled-plugins/url-inspect`，包 ID 为 `example.url-inspect`。试用便携包时，在「设置 → 插件管理」启用已有示例，不要将同一 ID 再导入。需要从源码练习打包时，在 Windows 的仓库根目录运行以下 PowerShell 命令（使用 Cargo 默认的输出目录）：
+
+```powershell
+cargo build --locked --release --example url-inspect --manifest-path rust/Cargo.toml
+if ($LASTEXITCODE -ne 0) { throw 'url-inspect build failed' }
+$package = Join-Path $env:LOCALAPPDATA ('qingdock-url-inspect-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $package -ErrorAction Stop | Out-Null
+Copy-Item -LiteralPath 'rust/assets/sample/url-inspect/plugin.json','rust/target/release/examples/url-inspect.exe' -Destination $package -ErrorAction Stop
+$package
+```
+
+这两个文件与 [Windows CI 打包步骤](../.github/workflows/windows.yml) 相同。无同 ID 插件的测试配置中，导入显示出的普通本地目录，确认默认停用，再按上面的步骤启用。在主页输入 `url https://example.invalid/a?x=1`，或从其他应用选中同一网址后打开超级面板。选择「拆解网址」并确认后才运行，核对输出中的域名、路径和参数；查询或预览不会启动程序。
+
+写自己的插件时，不必链接或编译轻坞宿主。用你熟悉的语言生成本地 Windows EXE，连同代码需要的运行文件和 `plugin.json` 一起打包；换成自己的全局唯一包 ID、包内唯一动作 ID，并让 `Run.Path` 指向包内程序。`Process` 按上文读取 UTF-8 stdin JSON、输出 UTF-8 stdout；源码和清单本身不等于已构建、已在轻坞验证的插件包。
+
 ### `Window`：独立窗口
 
 在动作中声明：

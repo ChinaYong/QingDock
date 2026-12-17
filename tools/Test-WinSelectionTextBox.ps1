@@ -95,30 +95,30 @@ $handle = [System.Windows.Interop.WindowInteropHelper]::new($window).EnsureHandl
 $readyKey = 'QingDockCI.SelectionReady'
 $requestKey = 'QingDockCI.SelectionRequest'
 $replyKey = 'QingDockCI.SelectionReply'
+$focusKey = 'QingDockCI.SelectionFocused'
 function Clear-FixtureTransport {
-    foreach ($key in @($readyKey, $requestKey, $replyKey)) {
+    foreach ($key in @($readyKey, $requestKey, $replyKey, $focusKey)) {
         [void][QingDockSelectionFixture]::RemovePropW($handle, $key)
     }
 }
+function Test-FixtureSelection {
+    return ($edit.Text.Equals($buffer, [StringComparison]::Ordinal) -and
+        $edit.SelectionStart -eq $script:fixtureStart -and
+        $edit.SelectionLength -eq $script:fixtureExpected.Length -and
+        $edit.SelectedText.Equals($script:fixtureExpected, [StringComparison]::Ordinal))
+}
+
 function Set-FixtureSelection([int] $Command) {
     switch ($Command) {
         4 { $window.Hide(); return 1 }
-        1 { $start = 0; $expected = $code }
-        2 { $start = 0; $expected = '' }
-        3 { $start = $code.Length; $expected = $blank }
+        1 { $script:fixtureStart = 0; $script:fixtureExpected = $code }
+        2 { $script:fixtureStart = 0; $script:fixtureExpected = '' }
+        3 { $script:fixtureStart = $code.Length; $script:fixtureExpected = $blank }
         default { return 0 }
     }
     if (-not $window.IsVisible) { $window.Show() }
-    if (-not $window.IsActive -and -not $window.Activate()) { return 2 }
-    [void][QingDockSelectionFixture]::AllowSetForegroundWindow([uint32] $process.Id)
-    [void]$edit.Focus()
-    if (-not $edit.IsKeyboardFocused) { return 3 }
-    $edit.Select($start, $expected.Length)
-    if (-not $edit.Text.Equals($buffer, [StringComparison]::Ordinal) -or
-        $edit.SelectionStart -ne $start -or $edit.SelectionLength -ne $expected.Length -or
-        -not $edit.SelectedText.Equals($expected, [StringComparison]::Ordinal)) {
-        return 4
-    }
+    $edit.Select($script:fixtureStart, $script:fixtureExpected.Length)
+    if (-not (Test-FixtureSelection)) { return 4 }
     return 1
 }
 
@@ -163,6 +163,9 @@ function Initialize-OwnedWpfProvider {
 }
 
 $script:fixtureReady = $false
+$script:lastFixtureCommand = 0
+$script:focusedFixtureCommand = 0
+$script:focusPublished = $false
 
 $process = $null
 $timer = [System.Windows.Threading.DispatcherTimer]::new()
@@ -184,22 +187,51 @@ $timer.Add_Tick({
     # The request is a bounded fixture command, never text or an external HWND.
     $command = [QingDockSelectionFixture]::RemovePropW($handle, $requestKey).ToInt64()
     if ($command -ge 1 -and $command -le 4) {
+        if ($command -ne ($script:lastFixtureCommand + 1)) {
+            [Console]::WriteLine("WPF selection fixture: command=$command phase=out_of_order")
+            return
+        }
+        $script:lastFixtureCommand = $command
+        $script:focusedFixtureCommand = 0
+        $script:focusPublished = $false
+        [void][QingDockSelectionFixture]::RemovePropW($handle, $focusKey)
         $handlingStart = $clock.ElapsedMilliseconds
+        [Console]::WriteLine("WPF selection fixture: command=$command phase=prepare")
         try {
             $stage = Set-FixtureSelection ([int]$command)
         } catch {
             $stage = 5
             [Console]::WriteLine("WPF selection fixture exception: $($_.Exception.GetType().Name)")
         }
-        $foreground = [QingDockSelectionFixture]::GetForegroundWindow() -eq $handle
-        $focus = [QingDockSelectionFixture]::GetFocus()
-        $nativeFocus = if ($focus -eq [IntPtr]::Zero) { 'none' }
-            elseif ($focus -eq $handle) { 'root' }
-            elseif ([QingDockSelectionFixture]::IsChild($handle, $focus)) { 'owned_child' }
-            else { 'other' }
+        # Release only the logical range ACK first so QingDock can offer its
+        # existing native foreground handoff. This alone cannot start capture.
         $published = [QingDockSelectionFixture]::SetPropW($handle, $replyKey, [IntPtr](16 * $command + $stage))
         $handlingMs = $clock.ElapsedMilliseconds - $handlingStart
-        [Console]::WriteLine("WPF selection fixture: command=$command stage=$stage published=$published foreground=$foreground native_focus=$nativeFocus handling_ms=$handlingMs")
+        [Console]::WriteLine("WPF selection fixture: command=$command stage=$stage published=$published phase=logical_ack handling_ms=$handlingMs")
+        if ($published -and $stage -eq 1 -and $command -lt 4) {
+            $script:focusedFixtureCommand = $command
+            try {
+                if (-not $window.IsActive) { [void]$window.Activate() }
+                [void][QingDockSelectionFixture]::AllowSetForegroundWindow([uint32] $process.Id)
+                [void]$edit.Focus()
+                [Console]::WriteLine("WPF selection fixture: command=$command phase=focus_attempt keyboard_focused=$($edit.IsKeyboardFocused)")
+            } catch {
+                $script:focusedFixtureCommand = 0
+                [Console]::WriteLine("WPF selection fixture: command=$command phase=focus_exception type=$($_.Exception.GetType().Name)")
+            }
+        }
+    }
+    if ($script:focusedFixtureCommand -gt 0 -and $window.IsVisible -and $window.IsActive -and
+        $edit.IsKeyboardFocused -and [QingDockSelectionFixture]::GetForegroundWindow() -eq $handle -and
+        (Test-FixtureSelection)) {
+        if (-not $script:focusPublished) {
+            $script:focusPublished = [QingDockSelectionFixture]::SetPropW(
+                $handle, $focusKey, [IntPtr]($script:focusedFixtureCommand))
+            [Console]::WriteLine("WPF selection fixture: command=$script:focusedFixtureCommand phase=exact_focus published=$script:focusPublished")
+        }
+    } elseif ($script:focusPublished) {
+        [void][QingDockSelectionFixture]::RemovePropW($handle, $focusKey)
+        $script:focusPublished = $false
     }
 })
 try {
