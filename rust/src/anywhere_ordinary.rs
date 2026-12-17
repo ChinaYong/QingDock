@@ -581,11 +581,23 @@ impl App {
             let pending_focus_loss = EVENTS.with(|events|
                 events.borrow().iter().any(|event| matches!(event, Event::ForegroundLost)));
             let home_before_reopen = self.view == View::Home && unsafe { GetForegroundWindow() == self.h };
-            let reopened = self.event(Event::Command(NAV_ANSWER, 0));
+            // Hiding the last visible window can enqueue ForegroundLost after
+            // the close dispatch's drain. Give Home's real activation events
+            // their usual pump before delivering a fresh Tools command.
+            self.dispatch_native_message(&wake);
+            let home_settled = !self.quit && self.view == View::Home
+                && unsafe { GetForegroundWindow() == self.h && GetFocus() == self.search }
+                && !Self::ordinary_modal_stale();
+            let tools_posted = home_settled && unsafe {
+                PostMessageW(self.h, WM_COMMAND, usize::from(NAV_ANSWER), 0) != 0
+            };
+            let reopened = tools_posted && self.pump_paste_test(150, |app| {
+                app.anywhere_question.as_ref().is_some_and(|window|
+                    window.hwnd() == frame && window.ordinary_is_showing(session) && window.foreground())
+            });
             Self::record_smoke(format_args!(
-                "ordinary Anywhere Panel/close: panel_same_frame={pick_same_frame} close_seen={closed} home_before={home_before_reopen} pending_session={pending_session} pending_focus_loss={pending_focus_loss} tools_reopen={}",
-                reopened.is_ok()));
-            reopened.ok()?;
+                "ordinary Anywhere Panel/close: panel_same_frame={pick_same_frame} close_seen={closed} home_before={home_before_reopen} pending_session={pending_session} pending_focus_loss={pending_focus_loss} home_settled={home_settled} tools_posted={tools_posted} tools_reopen={reopened}"));
+            if !reopened { return None; }
             let close_recall = closed && get(edit) == DRAFT && edit_selection(edit) == (1, 4)
                 && self.anywhere_question.as_ref().is_some_and(|w| w.hwnd() == frame && w.ordinary_is_showing(session));
             phase = "selected_text_panel_row";
@@ -605,6 +617,13 @@ impl App {
             Self::record_smoke(format_args!(
                 "ordinary Anywhere temporary: opened={temporary} retired={temporary_retired} recalled={}", recalled.is_ok()));
             recalled.ok()?;
+            phase = "settle_after_temporary_escape";
+            // An Escape that closed the last frame can leave the same
+            // activation notification in the FIFO before the next gesture.
+            self.dispatch_native_message(&wake);
+            if !self.ordinary_has_foreground() || unsafe { GetFocus() } != edit
+                || Self::ordinary_modal_stale()
+            { return None; }
             let exact_recall = temporary && self.anywhere_question.as_ref().is_some_and(|w|
                 w.hwnd() == frame && w.ordinary_is_showing(session))
                 && get(edit) == DRAFT && edit_selection(edit) == (1, 4) && unsafe { GetFocus() == edit }
