@@ -1,5 +1,5 @@
 //! Deliberate one-file actions from an attested Explorer Super Panel.
-//! Keyboard TXT/MD uses a one-shot native return before the same passive reader.
+//! Keyboard Compose uses a one-shot native return before the same passive reader.
 //! UTF-8, PNG and JPEG grants are independent; other input paths never read a file.
 
 use super::*;
@@ -26,7 +26,9 @@ pub(super) struct KeyboardSource {
 impl KeyboardSource {
     pub(super) fn from_capture(origin: PickOrigin, focus: usize, view: usize,
         input: &HostInput, kinds: &[ShellItemKind]) -> Option<Self> {
-        anywhere_file_text::candidate(input, kinds)?;
+        if anywhere_file_text::candidate(input, kinds).is_none() && panel_image_kind(input, kinds, true).is_none() {
+            return None;
+        }
         let source = Self { origin, focus, view };
         let root = origin.target()?;
         (unsafe { GetForegroundWindow() } == root && capture_focus_matches(root, focus)
@@ -96,6 +98,17 @@ impl ImageFile {
     }
 }
 
+fn panel_image_kind(input: &HostInput, kinds: &[ShellItemKind], keyboard: bool) -> Option<ImageFile> {
+    if explorer_selection::png_file_candidate(input, kinds).is_some() {
+        Some(ImageFile::Png)
+    } else if (core::EXPLORER_JPEG_COMPOSE_PREVIEW_READY
+        || !keyboard && core::EXPLORER_DIRECT_JPEG_PREVIEW_READY)
+        && explorer_selection::jpeg_file_candidate(input, kinds).is_some()
+    {
+        Some(ImageFile::Jpeg)
+    } else { None }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Candidate {
     LocalPngCopy,
@@ -121,6 +134,16 @@ impl Candidate {
             Self::LocalPngCopy => false,
             Self::Text { profile, .. } => !profile.is_compose(),
             Self::Vision { direct, .. } => *direct,
+        }
+    }
+
+    /// The keyboard receipt authorizes only existing Anywhere Compose actions,
+    /// never a Direct file action or a different local action.
+    fn is_keyboard_compose(&self) -> bool {
+        match self {
+            Self::Text { profile, .. } => profile.is_compose(),
+            Self::Vision { kind, direct: false, .. } => kind.source(false).enabled_in_preview(),
+            Self::Vision { direct: true, .. } | Self::LocalPngCopy => false,
         }
     }
 
@@ -224,7 +247,7 @@ impl App {
         }
         let index = usize::try_from(self.selected_row()).ok()?;
         let (_, Action::FileBody(action)) = self.items.get(index)? else { return None; };
-        if !matches!(action.as_ref(), Candidate::Text { profile, .. } if profile.is_compose()) { return None; }
+        if !action.is_keyboard_compose() { return None; }
         let mut client = RECT::default();
         let rect = self.row_bounds(index)?;
         if unsafe { GetClientRect(hwnd, &mut client) } == 0 || rect.bottom <= client.top
@@ -376,25 +399,24 @@ impl App {
             self.pick_origin == Some(source.origin) && self.registry.enabled(plugins::ANYWHERE)
         } else { self.passive_explorer_file_source().is_some() };
         if !valid_source || !self.registry.plugin_visible(plugins::ANYWHERE, Surface::Selection) { return Vec::new(); }
-        let file = anywhere_file_text::candidate(input, &self.selection_item_kinds);
-        let image = if keyboard { None }
-        else if explorer_selection::png_file_candidate(input, &self.selection_item_kinds).is_some() {
-            Some(ImageFile::Png)
-        } else if (core::EXPLORER_JPEG_COMPOSE_PREVIEW_READY || core::EXPLORER_DIRECT_JPEG_PREVIEW_READY)
-            && explorer_selection::jpeg_file_candidate(input, &self.selection_item_kinds).is_some()
-        {
-            Some(ImageFile::Jpeg)
-        } else { None };
+        Self::file_body_rows_for_source(&self.settings, input, &self.selection_item_kinds, keyboard)
+    }
+
+    fn file_body_rows_for_source(
+        settings: &Settings, input: &HostInput, kinds: &[ShellItemKind], keyboard: bool,
+    ) -> Vec<(i32, Item)> {
+        let file = anywhere_file_text::candidate(input, kinds);
+        let image = panel_image_kind(input, kinds, keyboard);
         if file.is_none() && image.is_none() { return Vec::new(); }
-        let mut rows: Vec<_> = self.settings.presets.iter().filter_map(|preset| {
+        let mut rows: Vec<_> = settings.presets.iter().filter_map(|preset| {
             let (scope, candidate) = if let Some(file) = &file {
-                let provider = self.settings.super_panel_file_body_provider(preset)
+                let provider = settings.super_panel_file_body_provider(preset)
                     .or_else(|| (!keyboard && core::EXPLORER_DIRECT_FILE_PREVIEW_READY).then(||
-                        self.settings.super_panel_direct_file_provider(preset)).flatten())?;
+                        settings.super_panel_direct_file_provider(preset)).flatten())?;
                 let profile = Profile::checked(FileContentRule::SingleUtf8Text, preset, &provider)?;
                 let scope = if profile.is_compose() {
                     anywhere_integration::attachment_destination(profile.provider()).ok()?;
-                    if keyboard { "文件正文草稿 · Enter" } else { "文件正文草稿" }
+                    "文件正文草稿"
                 } else {
                     anywhere_integration::validate_direct_file_identity(preset, profile.provider()).ok()?;
                     "直发文件正文 · 先确认"
@@ -404,15 +426,17 @@ impl App {
                 let kind = image?;
                 let (target, direct) = [false, true].into_iter().find_map(|direct| {
                     let source = kind.source(direct);
-                    if !source.enabled_in_preview() { return None; }
-                    Some((source.configured_target(&self.settings, preset)?, direct))
+                    if (keyboard && direct) || !source.enabled_in_preview() { return None; }
+                    Some((source.configured_target(settings, preset)?, direct))
                 })?;
                 if direct { anywhere_integration::validate_direct_file_identity(preset, target.provider()).ok()?; }
                 else { anywhere_integration::attachment_destination(target.provider()).ok()?; }
                 let allow_downsample = core::EXPLORER_LARGE_JPEG_PREVIEW_READY && kind.source(direct).permits_jpeg_downsample(preset);
                 (kind.label(direct), Candidate::Vision { kind, preset: preset.clone(), target, direct, allow_downsample })
             };
-            let title = format!("{scope} · {} [{}]", consent_identity(&preset.name, 80),
+            if keyboard && !candidate.is_keyboard_compose() { return None; }
+            let enter = if keyboard { " · Enter" } else { "" };
+            let title = format!("{scope}{enter} · {} [{}]", consent_identity(&preset.name, 80),
                 consent_identity(&preset.keyword, 36));
             Some((title, candidate))
         }).collect();
@@ -469,7 +493,7 @@ impl App {
         let (origin, focus) = self.passive_explorer_file_source().ok_or(STALE)?;
         if let Some(source) = source {
             if (origin, focus) != (source.origin, source.focus)
-                || !matches!(candidate.as_ref(), Candidate::Text { profile, .. } if profile.is_compose())
+                || !candidate.is_keyboard_compose()
             {
                 return Err(STALE.into());
             }
@@ -638,6 +662,69 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_file_picker_admits_only_exact_typed_compose_rows() {
+        use crate::{anywhere_vision::fixture_profile, anywhere_wic};
+
+        let mut settings = fixture_profile("http://127.0.0.1:1/v1/chat/completions");
+        let template = settings.presets[0].clone();
+        settings.presets = ["png-compose", "jpeg-compose", "direct-images", "txt-compose"]
+            .into_iter().enumerate().map(|(index, key)| {
+                let mut preset = template.clone();
+                preset.name = key.into();
+                preset.keyword = key.into();
+                preset.system_prompt = "仅用于本地合成测试。".into();
+                preset.text_dispatch = serde_json::from_value(serde_json::json!({
+                    "Mode": if index == 2 {"Direct"} else {"Compose"}, "Home": false, "SuperPanel": false,
+                    "SuperPanelPng": index == 0, "SuperPanelJpeg": index == 1,
+                    "SuperPanelPngDirect": index == 2, "SuperPanelJpegDirect": index == 2,
+                    "SuperPanelFileBody": index == 3,
+                })).unwrap();
+                preset
+            }).collect();
+        let mut next = 0;
+        for (name, expected_kind, expected_key) in [
+            (r"C:\QingDockFixture\owned.png", ImageFile::Png, "png-compose"),
+            (r"C:\QingDockFixture\owned.JpEg", ImageFile::Jpeg, "jpeg-compose"),
+        ] {
+            let input = HostInput::files(vec![PathBuf::from(name)]).unwrap();
+            let kinds = [ShellItemKind::File];
+            assert!(panel_image_kind(&input, &kinds, true) == Some(expected_kind));
+            assert!(App::file_body_rows_for_source(&settings, &input, &[ShellItemKind::Folder], true).is_empty());
+            let rows = App::file_body_rows_for_source(&settings, &input, &kinds, true);
+            let [(_, (label, Action::FileBody(candidate)))] = rows.as_slice() else {
+                panic!("expected exactly one keyboard Compose image row")
+            };
+            assert!(label.contains(" · Enter · ") && candidate.is_keyboard_compose());
+            let Candidate::Vision { kind, preset, target, direct: false, allow_downsample: false } = candidate.as_ref() else {
+                panic!("keyboard row must be the typed Compose grant")
+            };
+            assert!(*kind == expected_kind && preset.keyword == expected_key);
+            let png = match kind {
+                ImageFile::Png => anywhere_wic::normalize_png(anywhere_wic::PNG_FIXTURE.to_vec()),
+                ImageFile::Jpeg => anywhere_wic::normalize_jpeg(anywhere_wic::JPEG_FIXTURE.to_vec()),
+            }.unwrap();
+            let source = kind.source(false);
+            let doc = Document::from_panel_image(DocumentId::allocate(&mut next).unwrap(),
+                preset.clone(), target.clone(), None, Arc::new(png), source).unwrap();
+            assert!(doc.vision_source() == Some(source) && !doc.is_direct_file());
+            assert!(doc.pending().is_none() && doc.initial_question().is_empty());
+            assert!(doc.prepare_vision_send(doc.stamp(), "", &settings, &settings, false).is_err());
+
+            let mouse = App::file_body_rows_for_source(&settings, &input, &kinds, false);
+            assert!(mouse.iter().any(|(_, (_, action))| matches!(action, Action::FileBody(c)
+                if c.is_direct() && !c.is_keyboard_compose())));
+            let mut without_exact_grant = settings.clone();
+            without_exact_grant.presets.retain(|preset| preset.keyword != expected_key);
+            assert!(App::file_body_rows_for_source(&without_exact_grant, &input, &kinds, true).is_empty());
+        }
+        let text = HostInput::files(vec![PathBuf::from(r"C:\QingDockFixture\owned.md")]).unwrap();
+        let rows = App::file_body_rows_for_source(&settings, &text, &[ShellItemKind::File], true);
+        assert!(matches!(rows.as_slice(), [(_, (_, Action::FileBody(candidate)))]
+            if candidate.is_keyboard_compose() && matches!(candidate.as_ref(), Candidate::Text { .. })));
+        assert!(!Candidate::LocalPngCopy.is_keyboard_compose());
+    }
 
     #[test]
     fn keyboard_file_return_counts_only_the_original_thread_loss() {
