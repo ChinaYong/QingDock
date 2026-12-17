@@ -18,6 +18,7 @@ use crate::{
     core::{self, AppearanceChange, Provider, Res, Settings, SettingsArea, Turn},
     geometry::fit_axis,
     hotkeys::Hotkeys,
+    host_candidates::{self, Catalog, IndexedApp, SurfaceInput, SurfaceQuery},
     host_clipboard::{self, LauncherClipboard},
     host_input::{HostInput, InputKind, ShellItemKind},
     image_thumbnail::Thumbnail,
@@ -35,7 +36,7 @@ use crate::{
     plugins::{self, Pins, Registry, Run, Surface},
     selection_panel::{self, LayoutRect, PanelLayoutInput, PanelSnapshot, PanelView},
     app_icons, context, launcher_theme, result_layout::{ResultLayout, Results, TileDirection}, settings_ui, smoke,
-    search::{SearchKey, SearchQuery, ShuangpinScheme},
+    search::{SearchKey, ShuangpinScheme},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -1075,11 +1076,6 @@ struct HomePreviewAction {
     target: plugins::Match,
 }
 type Item = (String, Action);
-struct IndexedApp {
-    label: String,
-    path: PathBuf,
-    search: SearchKey,
-}
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PickOrigin {
     window: usize,
@@ -4459,154 +4455,66 @@ impl App {
     }
 
     fn rebuild_with_selection(&mut self, selection: RebuildSelection<'_>) {
-        let mut rows: Vec<(i32, Item)> = vec![];
         let mut visible_query = String::new();
-        let home_object = self.view == View::Home && self.launcher_object.kind() != InputKind::None;
+        let mut blank_home = false;
         let mut filtered_out = false;
-        let mut rank_by_use = false;
-        if self.view == View::Plugins {
+        let next: Vec<Item> = if self.view == View::Plugins {
+            let mut rows = Vec::new();
             let issues = self.registry.errors.len();
             if issues > 0 {
-                rows.push((0, (format!("!  加载问题 ({issues})"), Action::PluginIssues)));
+                rows.push((format!("!  加载问题 ({issues})"), Action::PluginIssues));
             }
             for p in &self.registry.packages {
                 rows.push((
-                    0,
-                    (
-                        format!("{}  {}", if p.problem.is_some() { "!" } else if p.enabled { "●" } else { "○" }, p.name),
-                        Action::PluginToggle(p.id.clone()),
-                    ),
+                    format!("{}  {}", if p.problem.is_some() { "!" } else if p.enabled { "●" } else { "○" }, p.name),
+                    Action::PluginToggle(p.id.clone()),
                 ));
             }
+            rows.truncate(129); // 128 packages and a diagnostic row.
+            rows
         } else if self.home_vision_active() {
             // The question is not a query for an app/keyword/external action.
-            rows = self.home_vision_rows();
+            let mut rows = self.home_vision_rows();
+            rows.sort_by_key(|row| std::cmp::Reverse(row.0));
+            let home_object = self.view == View::Home && self.launcher_object.kind() != InputKind::None;
+            blank_home = self.view == View::Home && !home_object && get(self.search).trim().is_empty();
+            let limit = if blank_home || home_object { 12 } else { 80 };
+            rows.into_iter().take(limit).map(|row| row.1).collect()
         } else if matches!(self.view, View::Home | View::Pick) {
-            let launcher = self.view == View::Home;
-            let input = if launcher {
-                get(self.search)
+            let home_edit;
+            let input = if self.view == View::Home {
+                home_edit = get(self.search);
+                SurfaceInput::Home { raw: &home_edit, object: &self.launcher_object }
             } else {
-                self.selection_input.clone()
+                SurfaceInput::Pick { raw: &self.selection_input, object: &self.selection_object,
+                    kinds: &self.selection_item_kinds, unavailable: self.selection_error.is_some() }
             };
-            let (query, only) = if launcher && !home_object {
-                plugins::launcher_text_query(&input)
-            } else {
-                (input.trim(), false)
-            };
-            if launcher { visible_query.push_str(query); }
-            let surface = if launcher {
-                Surface::Launcher
-            } else {
-                Surface::Selection
-            };
-            let existing_object = if launcher { &self.launcher_object } else { &self.selection_object };
-            let payload = if !launcher && self.selection_error.is_some() {
-                None
-            } else if existing_object.kind() != InputKind::None {
-                Some(existing_object.clone())
-            } else if query.is_empty() {
-                Some(HostInput::None)
-            } else {
-                HostInput::text(if launcher { query } else { &input }).ok()
-            };
-            let kind = payload.as_ref().map_or(InputKind::Text, HostInput::kind);
-            rank_by_use = launcher && !query.is_empty() && kind == InputKind::Text;
-            let object = matches!(kind, InputKind::Image | InputKind::FileList);
-            let mut matches = payload.as_ref().map(|data| {
-                if launcher && !home_object { self.registry.query_launcher_input(data, only, &input) }
-                else if launcher { self.registry.query_input(surface, data, only) }
-                else { self.registry.query_pick(data, &self.selection_item_kinds) }
-            }).unwrap_or_default();
-            if home_object && !query.is_empty() {
-                let had_compatible = !matches.is_empty();
-                let filter = query.to_lowercase();
-                matches.retain(|hit| hit.title.to_lowercase().contains(&filter));
-                filtered_out = had_compatible && matches.is_empty();
+            let query = SurfaceQuery::new(input);
+            visible_query.push_str(query.home_highlight_query());
+            let mut extras = Vec::new();
+            if let Some(input) = query.pick_files() {
+                extras.extend(self.pick_local_image_row(input));
+                extras.extend(self.pick_file_body_rows(input));
             }
-            for mut m in matches {
-                if let Run::ReopenProcessOutput { receipt } = &mut m.run {
-                    let Some(id) = self.terminal_process_output_id(ProcessLane::Quick)
-                        .filter(|_| self.selection_read.is_none()) else { continue; };
-                    *receipt = Some(id);
-                }
-                if launcher && kind == InputKind::None && !only {
-                    continue;
-                }
-                let label = if m.plugin.is_empty() {
-                    format!("工具  ·  {}", m.title)
-                } else {
-                    self.registry
-                        .packages
-                        .iter()
-                        .find(|p| p.id == m.plugin)
-                        .map(|p| format!("{}  ·  {}", p.name, m.title))
-                        .unwrap_or(m.title.clone())
-                };
-                let label = if self.pins.pinned(m.surface, &m.id) {
-                    format!("★  {label}")
-                } else {
-                    label
-                };
-                rows.push((
-                    self.pins.adjust(&m),
-                    (label, Action::Registered(Box::new(m))),
-                ));
+            if self.view == View::Pick && self.pick_is_passive() && self.pick_clipboard_recovery_available() {
+                extras.push((100, ("用已复制的文字提问…".into(), Action::RecoverClipboardQuestion)));
             }
-            if !launcher && kind == InputKind::FileList {
-                if let Some(input) = &payload {
-                    rows.extend(self.pick_local_image_row(input));
-                    rows.extend(self.pick_file_body_rows(input));
-                }
-            }
-            if !launcher && self.pick_is_passive() && self.pick_clipboard_recovery_available() {
-                rows.push((100, ("用已复制的文字提问…".into(), Action::RecoverClipboardQuestion)));
-            }
-            if (!object && launcher && !only) || (!launcher && kind == InputKind::None) {
-                let existing = |paths: &[PathBuf], target: &PathBuf| paths.iter().position(|p| p == target);
-                let empty_dashboard = launcher && query.is_empty();
-                let searched = SearchQuery::new(query);
-                for a in &self.apps {
-                    let pinned = if launcher { existing(&self.app_history.launcher, &a.path) } else { existing(&self.app_history.panel, &a.path) };
-                    let recent = existing(&self.app_history.recent, &a.path);
-                    let score = if !launcher {
-                        let Some(i) = pinned else { continue };
-                        90 - i as i32
-                    } else if empty_dashboard {
-                        if let Some(i) = recent { 200 - i as i32 } else { continue }
-                    } else {
-                        let base = a.search.rank_query_with(&searched, self.settings.double_pinyin);
-                        if base < 0 { continue }
-                        base + if pinned.is_some() { 4 } else { 0 }
-                    };
-                    let prefix = if pinned.is_some() { "★  " } else { "" };
-                    rows.push((score, (format!("{prefix}{}", a.label), Action::App(a.path.clone()))));
-                }
-            }
-        }
-        if rank_by_use {
-            let order = self.app_history.order();
-            let preset_ids = self.settings.eligible_preset_history_ids();
-            rows.sort_by_cached_key(|(score, (_, action))| {
-                let rank = match action {
-                    Action::App(path) => order.app(path),
-                    Action::Registered(hit) => launcher_history::registered_key(hit)
-                        .filter(|(group, id)| *group != launcher_history::PRESET_HISTORY || preset_ids.contains(id))
-                        .and_then(|key| order.action(key)),
-                    _ => None,
-                };
-                launcher_history::sort_key(rank, *score)
-            });
+            let catalog = Catalog { registry: &self.registry, pins: &self.pins, apps: &self.apps,
+                history: &self.app_history, settings: &self.settings,
+                terminal_quick_output: self.terminal_process_output_id(ProcessLane::Quick)
+                    .filter(|_| self.selection_read.is_none()) };
+            let plan = host_candidates::plan(&query, catalog, extras);
+            blank_home = plan.blank_home;
+            filtered_out = plan.filtered_out;
+            plan.rows.into_iter().map(|(label, target)| (label, match target {
+                host_candidates::Target::App(path) => Action::App(path),
+                host_candidates::Target::Registered(hit) => Action::Registered(hit),
+                host_candidates::Target::Extra(action) => action,
+            })).collect()
         } else {
-            rows.sort_by_key(|x| std::cmp::Reverse(x.0));
-        }
-        if self.view == View::Home { self.launcher_history_dirty = false; }
-        let blank_home = self.view == View::Home && !home_object && get(self.search).trim().is_empty();
-        let limit = match self.view {
-            View::Plugins => 129, // 128 packages and a diagnostic row.
-            View::Home if blank_home || home_object => 12,
-            _ => 80,
+            Vec::new()
         };
-        let next: Vec<Item> = rows.into_iter().take(limit).map(|x| x.1).collect();
+        if self.view == View::Home { self.launcher_history_dirty = false; }
         if self.view == View::Home {
             self.update_home_results(blank_home, next.is_empty(), filtered_out);
         }

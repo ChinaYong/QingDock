@@ -6,7 +6,7 @@
 
 原生 Windows 启动器、划词和 AI 工具箱。Rust + Win32，不使用 Tauri、WebView2、Electron 或 .NET。没有后台剪贴板监听、开机自启或自动上传日志。启动器和超级面板共用一套动作注册表，插件只在选中执行时运行。
 
-[架构评审草案](docs/architecture.md) · [双入口验收契约](docs/workflow-acceptance.md)
+[架构现状与路线](docs/architecture.md) · [双入口验收契约](docs/workflow-acceptance.md)
 
 ## 试用
 
