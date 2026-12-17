@@ -68,6 +68,13 @@ impl<'a> SurfaceQuery<'a> {
         (input.kind() != InputKind::None || self.command_only).then_some((input, self.command_only))
     }
 
+    // Reuse the candidate's typed input without rereading the source window.
+    #[cfg(windows)]
+    pub(crate) fn pick_external_text(&self) -> Option<&HostInput> {
+        self.payload.as_ref().filter(|input|
+            self.surface == Surface::Selection && input.kind() == InputKind::Text)
+    }
+
     pub(crate) fn home_highlight_query(&self) -> &'a str {
         if self.surface == Surface::Launcher { self.query } else { "" }
     }

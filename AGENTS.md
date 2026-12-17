@@ -1,6 +1,6 @@
 # QingDock 开工规则
 
-- 当前阶段：**H2 授权调用与分派（首段审查中，尚未通过）**。H1 已合入，保留 Home/Pick 共用的候选合成、现有 Rust + Win32、对外 v1 协议和已验收交互；暂停独立功能扩张、框架迁移与发布。H3 需等 H2 决策门通过。
+- 当前阶段与证据统一见 [架构状态](docs/architecture.md)。保留 Rust + Win32、公开 v1 协议及既有验收边界；独立功能扩张、框架迁移、发布按架构决策门和授权执行。
 - 开工先读 [架构路线与现状](docs/architecture.md)、[验收契约](docs/workflow-acceptance.md) 对应的用例；涉及已发布扩展协议才读 [插件 API v1](docs/plugin-api.md)，涉及视觉才读 [DESIGN.md](DESIGN.md)。先说清目标、非目标和验收编号，不要求全量加载所有参考。
 - 改动按单条工作流纵切。一个动作可经不同入口匹配；区分发现、预览、执行、界面和管理。保留 H1 的 Home/Pick 共用纯 Rust 候选合成，不另建注册表或在两个窗口里重写排序。不要复制 uTools 内部实现或兼容其插件包。
 - 业务边界优先加 Rust 可测试用例；适配 Win32 焦点、IME、DPI、UIA 或打包时，按需引用 [windows-native](https://github.com/Destro01400/windows-native)；界面布局和状态审查按需引用 [better-design](https://github.com/Moddingflow/better-design)。两者是评审参考，不是要求运行第三方脚本或采用模板。默认不安装、不加载无关 Skill。

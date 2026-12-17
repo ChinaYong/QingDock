@@ -1177,7 +1177,7 @@ enum Worker {
     Chunk(u64, String),
     Done(u64, Res<String>, bool), // final flag: qualifying assistant completion
     UrlFingerprint(u64, Res<u64>),
-    HomeExternalEvidence(u64, std::time::Instant, Res<external_home_evidence::Evidence>),
+    ExternalActionEvidence(u64, std::time::Instant, Res<external_home_evidence::Evidence>),
     PluginImportDone {
         id: u64,
         result: Res<plugin_import::ImportedPlugin>,
@@ -1619,7 +1619,7 @@ struct App {
     catalog_revision: u64,
     url_consent: Option<(usize, Consent<CheckedUrl>)>,
     url_commit_ready: bool,
-    home_external: external_home::State,
+    external_action: external_home::State,
     url_check: Option<UrlCheck>,
     url_fingerprint: Option<(u64, Res<u64>)>,
     url_smoke_launches: u32,
@@ -2793,7 +2793,7 @@ impl App {
             catalog_revision: 0,
             url_consent: None,
             url_commit_ready: false,
-            home_external: external_home::State::default(),
+            external_action: external_home::State::default(),
             url_check: None,
             url_fingerprint: None,
             url_smoke_launches: 0,
@@ -3848,8 +3848,8 @@ impl App {
         self.image_copy_report = image;
         if v != View::Home {
             self.retire_home_vision(false);
-            self.cancel_home_external();
         }
+        self.cancel_external_action();
         self.home_text_preset_press = None;
         self.direct_preset_enter = None;
         self.cancel_question_paste();
@@ -6714,7 +6714,7 @@ impl App {
         self.show_focused_home_help(false);
         self.url_consent = None;
         self.url_commit_ready = false;
-        self.cancel_home_external();
+        self.cancel_external_action();
         self.discard_selection_read();
         self.finish_side_test(SIDE_TEST_CANCELED);
         self.paste_target = None;
@@ -8894,6 +8894,10 @@ impl App {
             if home_paste_pending { return Err("仍在读取剪贴板，请稍后重试。".into()); }
             return self.start_home_external(*m);
         }
+        // Selected text for generic v1 Process has only the stamped Pick
+        // mouse-release / owned keyboard route. Do not fall back to lexical
+        // authorization through a generic command or unrelated control.
+        if external_home::is_pick_process_text(&m) { return Ok(()); }
         if m.id == plugins::HOME_TRANSLATION {
             return self.translate_home(&m, home_paste_pending);
         }
@@ -9146,7 +9150,7 @@ impl App {
                         self.url_fingerprint = Some((id, result));
                     }
                 }
-                Worker::HomeExternalEvidence(id, read_at, result) => self.receive_home_external(id, read_at, result),
+                Worker::ExternalActionEvidence(id, read_at, result) => self.receive_external_action(id, read_at, result),
                 Worker::PluginImportDone { id, result, import_us } => {
                     self.finish_plugin_import(id, result, import_us);
                 }
@@ -9890,7 +9894,7 @@ impl App {
             Event::Hide => self.dismiss_and_return(),
             Event::ForegroundLost(thread) => {
                 self.note_keyboard_file_foreground(thread);
-                self.cancel_home_external();
+                self.cancel_external_action();
                 self.external_focus_changed();
             }
             Event::Shutdown => {
@@ -10571,9 +10575,14 @@ impl App {
                     let result = if self.view == View::Home && f == self.results.hwnd() && m.hwnd == f && plain {
                         self.activate_home_result(true)
                     } else if self.view == View::Pick && f == self.active_results() && m.hwnd == f && plain {
-                        match self.activate_text_preset(Surface::Selection, false, true) {
-                            Ok(false) => self.activate(), other => other.map(|_| ()),
-                        }
+                        (|| -> Res<()> {
+                            if !self.activate_pick_external(None)?
+                                && !self.activate_text_preset(Surface::Selection, false, true)?
+                            {
+                                self.activate()?;
+                            }
+                            Ok(())
+                        })()
                     } else { self.activate() };
                     if let Err(e) = result { self.status(&e); }
                 }
@@ -10887,7 +10896,7 @@ impl App {
             }
         }
         if !self.quit {
-            if let Err(error) = self.advance_home_external() { self.status(&error); }
+            if let Err(error) = self.advance_external_action() { self.status(&error); }
         }
         if let Some(activation) = vision_home_click {
             if let Err(error) = self.open_home_vision_preset(activation) { self.status(&error); }
@@ -10911,7 +10920,8 @@ impl App {
                     let already_selected = self.selected_row() == row.index as isize;
                     self.select_row(row.index);
                     let result = (|| -> Res<()> {
-                        if !self.start_pick_clipboard_recovery(row)? && !self.start_pick_file_body(row)?
+                        if !self.activate_pick_external(Some(row))?
+                            && !self.start_pick_clipboard_recovery(row)? && !self.start_pick_file_body(row)?
                             && !self.activate_text_preset(Surface::Selection, true, already_selected)?
                         { self.activate()?; }
                         Ok(())

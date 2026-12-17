@@ -1,5 +1,5 @@
-//! Read-only disk evidence for generic Home v1 plugin actions. Called by
-//! the worker after a deliberate action, never by catalogue matching/painting.
+//! Read-only disk evidence for generic Home v1 actions and Pick text processes.
+//! Called by the worker after a deliberate action, never by catalogue matching/painting.
 //! A receipt binds the resolved path and metadata at observation time, not a
 //! kernel lease on the image Windows will subsequently open by pathname.
 
@@ -24,6 +24,7 @@ const CHANGED: &str = "插件动作、清单或程序已改变，请重新选择
 
 #[derive(PartialEq, Eq)]
 pub(super) struct Evidence {
+    surface: Surface,
     root: PathBuf,
     root_key: (u32, u64),
     manifest: String,
@@ -57,17 +58,30 @@ fn open_directory(path: &Path) -> Res<File> {
 }
 
 pub(super) fn read(hit: &Match, input: &HostInput, user: &Path) -> Res<Evidence> {
-    if hit.surface != Surface::Launcher || hit.input_kind != input.kind() || hit.id == plugins::URL_INSPECT {
+    read_on_surface(hit, input, user, Surface::Launcher)
+}
+
+/// The Pick owner supplies one already-frozen text snapshot. Local file/image
+/// payloads and standalone-window actions keep their existing separate routes.
+pub(super) fn read_pick_text(hit: &Match, input: &HostInput, user: &Path) -> Res<Evidence> {
+    if !input.as_text().is_some_and(|text| !text.trim().is_empty()) {
+        return Err(CHANGED.into());
+    }
+    read_on_surface(hit, input, user, Surface::Selection)
+}
+
+fn read_on_surface(hit: &Match, input: &HostInput, user: &Path, surface: Surface) -> Res<Evidence> {
+    if hit.surface != surface || hit.input_kind != input.kind() || hit.id == plugins::URL_INSPECT {
         return Err(CHANGED.into());
     }
     let (root, relative, window) = match &hit.run {
         Run::External { root, path, .. } => (root, path, false),
-        Run::ExternalWindow { root, path, .. } => (root, path, true),
+        Run::ExternalWindow { root, path, .. } if surface == Surface::Launcher => (root, path, true),
         _ => return Err(CHANGED.into()),
     };
     let enabled_and_visible = || -> Res<bool> {
         Ok(Registry::enabled_on_disk(user, &hit.plugin, false)?
-            && Registry::visibility_on_disk(user, &hit.plugin, Surface::Launcher)?)
+            && Registry::visibility_on_disk(user, &hit.plugin, surface)?)
     };
     if !enabled_and_visible()? { return Err(CHANGED.into()); }
 
@@ -112,7 +126,7 @@ pub(super) fn read(hit: &Match, input: &HostInput, user: &Path) -> Res<Evidence>
     {
         return Err(CHANGED.into());
     }
-    Ok(Evidence { root: canonical_root, root_key, manifest, manifest_identity, program, program_identity })
+    Ok(Evidence { surface, root: canonical_root, root_key, manifest, manifest_identity, program, program_identity })
 }
 
 #[cfg(test)]
@@ -139,8 +153,13 @@ mod tests {
         drop(program);
         let manifest = r#"{
             "ApiVersion":1,"Id":"fixture.evidence","Name":"Owned fixture","Version":"1",
-            "Actions":[{"Id":"inspect","Title":"Inspect URL","Surfaces":["Launcher","Selection"],
-              "Match":[{"Kind":"Url"}],"Run":{"Kind":"Process","Path":"owned.exe","Args":["fixed"]}}]
+            "Actions":[
+              {"Id":"inspect","Title":"Inspect URL","Surfaces":["Launcher","Selection"],
+               "Match":[{"Kind":"Url"},{"Kind":"AnyText","Surfaces":["Selection"]}],
+               "Run":{"Kind":"Process","Path":"owned.exe","Args":["fixed"]}},
+              {"Id":"window","Title":"Open window","Surfaces":["Selection"],
+               "Match":[{"Kind":"AnyText"}],"Run":{"Kind":"Window","Path":"owned.exe"}}
+            ]
         }"#;
         let manifest_path = root.join("plugin.json");
         std::fs::write(&manifest_path, manifest).unwrap();
@@ -154,6 +173,27 @@ mod tests {
         let first = read(&matched, &input, &profile.0).unwrap();
         assert_eq!(first.program(), path.canonicalize().unwrap().as_path());
         assert!(read(&matched, &input, &profile.0).unwrap() == first);
+
+        let selected = HostInput::text("  确认本次选中文字 🦊\r\n  ").unwrap();
+        let pick_candidates = registry.query_pick(&selected, &[]);
+        let pick = pick_candidates.iter().find(|hit| hit.id == "fixture.evidence/inspect").unwrap();
+        let window = pick_candidates.iter().find(|hit| hit.id == "fixture.evidence/window").unwrap();
+        assert_eq!(Some(pick.input.as_str()), selected.as_text());
+        let pick_evidence = read_pick_text(pick, &selected, &profile.0).unwrap();
+        assert_eq!(pick_evidence.program(), first.program());
+        assert!(pick_evidence != first);
+        assert!(read_pick_text(pick, &selected, &profile.0).unwrap() == pick_evidence);
+        assert!(read_pick_text(pick, &input, &profile.0).is_err());
+        assert!(read_pick_text(pick, &HostInput::None, &profile.0).is_err());
+        assert!(read_pick_text(window, &selected, &profile.0).is_err());
+        assert!(read(pick, &selected, &profile.0).is_err());
+        assert!(read_pick_text(&matched, &input, &profile.0).is_err());
+        let visibility = profile.0.join(plugins::VISIBILITY_FILE);
+        std::fs::write(&visibility, r#"{"fixture.evidence":{"HideSelection":true}}"#).unwrap();
+        assert!(read_pick_text(pick, &selected, &profile.0).is_err());
+        assert!(read(&matched, &input, &profile.0).is_ok());
+        std::fs::remove_file(visibility).unwrap();
+
         let other_input = HostInput::text("https://fixture.invalid/different").unwrap();
         assert!(read(&matched, &other_input, &profile.0).is_err());
 
