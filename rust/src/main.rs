@@ -60,6 +60,8 @@ mod native;
 mod network;
 #[cfg(any(windows, test))]
 mod plugin_import;
+#[cfg(windows)]
+mod plugin_preflight;
 #[cfg(any(windows, test))]
 mod plugins;
 #[cfg(windows)]
@@ -86,6 +88,9 @@ mod smoke;
 mod slow_clipboard_fixture;
 #[cfg(windows)]
 fn main() {
+    if let Some(code) = plugin_preflight::run_cli() {
+        std::process::exit(code);
+    }
     if let Some(code) = build_info::run_cli() {
         std::process::exit(code);
     }

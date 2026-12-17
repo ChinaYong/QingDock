@@ -17,6 +17,35 @@
 
 插件以当前 Windows 用户权限运行，**不是沙箱**。宿主不会把 API 密钥作为请求字段传给插件，并剥离当前配置列出的密钥环境变量；独立窗口还会清除继承的环境变量，只保留少量 Windows 基础路径变量。这不是系统级隔离，无法阻止同一用户权限的程序访问本机资源。不要启用来源不明的插件。本版本没有插件市场、自动更新或对 uTools 插件的兼容。
 
+## 作者检查：清单与程序路径
+
+开发时可用 Windows 版轻坞检查一个普通本地插件包文件夹。命令只读取根目录的 `plugin.json`（UTF-8，最大 128 KiB），按实际 v1 规则校验，并检查清单声明的程序是否是包内的普通本地文件。使用磁盘上的完整名称与绝对路径，包含大小写和扩展名；不接受链接路径或路径别名。不会启动程序、复制或导入文件、加载已安装插件、修改配置，也不会替调用者写报告文件。
+
+轻坞是 GUI 程序，调用者须提供标准输出管道。PowerShell 7 示例（把两条路径改成自己的实际路径）：
+
+```powershell
+$start = [System.Diagnostics.ProcessStartInfo]::new()
+$start.FileName = 'C:\Tools\QingDock\QingDock.exe'
+$start.UseShellExecute = $false
+$start.RedirectStandardOutput = $true
+$start.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false, $true)
+$start.ArgumentList.Add('--check-plugin-folder')
+$start.ArgumentList.Add('C:\Work\text-stats-windows-amd64')
+$p = [System.Diagnostics.Process]::Start($start)
+try {
+    $report = $p.StandardOutput.ReadToEnd()
+    $p.WaitForExit()
+    if ($report) { $report | ConvertFrom-Json }
+    "退出码：$($p.ExitCode)"
+} finally {
+    $p.Dispose()
+}
+```
+
+报告是一个 UTF-8 JSON 对象。退出码 `0` 表示检查通过（`stage: checked`，并给出 `plugin_id` 和 `checked_actions`）；`1` 表示不通过（看 `stage` 与 `message`）；`2` 表示参数或输出管道有问题。没有输出管道时不会打开界面，也不会生成报告。
+
+这不是完整导入检查：不会遍历其他文件、检查完整包的大小和来源标记、检查已安装插件冲突，也不验证程序签名、架构、脚本执行策略或实际运行。通过仍需正常导入和启用。
+
 ## 清单
 
 ```json

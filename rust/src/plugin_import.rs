@@ -389,6 +389,61 @@ where
     })
 }
 
+/// Narrow, read-only author check. It does not stage, scan the package tree,
+/// inspect installed state, or read contents other than the root manifest.
+#[cfg(windows)]
+pub(crate) fn preflight_plugin_manifest(
+    source: &Path,
+) -> Result<ValidatedPackage, (&'static str, String)> {
+    let fail_source = |e: String| ("source", e);
+    let raw = source
+        .to_str()
+        .ok_or_else(|| fail_source("插件包路径必须是可识别的本地绝对路径。".into()))?;
+    let (normalized, _) = validate_windows_lexical_source(raw).map_err(fail_source)?;
+    let source = Path::new(&normalized);
+    let (_held_root, root) = sys::open_preflight_root(source).map_err(fail_source)?;
+
+    let manifest_path = source.join("plugin.json");
+    let manifest_failure = |e: String| {
+        (
+            "manifest_read",
+            format!("无法读取插件包根目录中的 plugin.json：{e}"),
+        )
+    };
+    let (file, info) = sys::open_preflight_file(&manifest_path, &root, true)
+        .map_err(manifest_failure)?;
+    let raw = read_bounded_utf8_file(file, info.size, MANIFEST_MAX_BYTES)
+        .map_err(manifest_failure)?;
+    let validated = validate_package_manifest(&raw, source).map_err(|e| ("manifest", e))?;
+
+    for rel in &validated.action_paths {
+        let fail_program = |e: String| {
+            (
+                "program_path",
+                format!("无法检查所声明的程序路径 {}：{e}", rel.display()),
+            )
+        };
+        // The shared v1 parser already enforces path shape and extension.
+        // Import also checks all tree entries' Windows leaf names.
+        for component in rel.components() {
+            let std::path::Component::Normal(name) = component else {
+                return Err(fail_program("不是包内相对路径。".into()));
+            };
+            let name = name
+                .to_str()
+                .ok_or_else(|| fail_program("包含无法识别的字符。".into()))?;
+            validate_entry_name(name, MAX_ENTRY_NAME_LEN, true).map_err(fail_program)?;
+        }
+        // Attribute-only open; never read an EXE/PS1 stream.
+        sys::open_preflight_file(&source.join(rel), &root, false).map_err(fail_program)?;
+    }
+    let (_, fresh) = sys::open_preflight_root(source).map_err(fail_source)?;
+    if fresh.id != root.id {
+        return Err(fail_source("检查期间插件包目录发生变化，请重试。".into()));
+    }
+    Ok(validated)
+}
+
 pub(crate) fn is_archive_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     [
@@ -920,6 +975,10 @@ fn read_bounded_utf8_checked(
     expected_parent_final: Option<&str>,
 ) -> Res<String> {
     let (file, size) = sys::open_checked_regular_file(path, expected_volume, expected_parent_final)?;
+    read_bounded_utf8_file(file, size, limit)
+}
+
+fn read_bounded_utf8_file(file: File, size: u64, limit: u64) -> Res<String> {
     if size > limit {
         return Err(format!("文件超过 {} KiB 上限。", limit / 1024));
     }
@@ -1122,11 +1181,11 @@ mod sys {
         path::{Component, Path, PathBuf, Prefix},
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        GetDriveTypeW, GetFileInformationByHandle, GetFinalPathNameByHandleW, MoveFileExW,
+        GetDriveTypeW, GetFileInformationByHandle, GetFileType, GetFinalPathNameByHandleW, MoveFileExW,
         BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY,
         FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE,
+        FILE_SHARE_WRITE, FILE_TYPE_DISK,
     };
 
     const DRIVE_REMOVABLE: u32 = 2;
@@ -1227,6 +1286,61 @@ mod sys {
             size,
             final_path,
         })
+    }
+
+    /// Reject aliases (including case/spelling differences) instead of guessing
+    /// what the user meant. Anything opened after a mutable parent traversal
+    /// must pass this final-path check before any byte is read.
+    fn exact_preflight_path(path: &Path, info: &HandleInfo) -> bool {
+        path.to_str().is_some_and(|requested| {
+            super::normalize_compare_path(requested, false)
+                == super::normalize_compare_path(&info.final_path, false)
+        })
+    }
+
+    pub(super) fn open_preflight_root(path: &Path) -> Res<(File, HandleInfo)> {
+        ensure_local_drive(path)?;
+        verify_ancestors_no_reparse(path)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(|e| format!("无法打开插件包文件夹：{e}"))?;
+        let info = handle_info(&file)?;
+        if !info.is_dir || !exact_preflight_path(path, &info) {
+            return Err("请选择普通本地文件夹，并使用磁盘上的完整路径和实际名称。".into());
+        }
+        Ok((file, info))
+    }
+
+    pub(super) fn open_preflight_file(
+        path: &Path,
+        root: &HandleInfo,
+        read_contents: bool,
+    ) -> Res<(File, HandleInfo)> {
+        verify_ancestors_no_reparse(path.parent().ok_or("缺少文件上级目录。")?)?;
+        let mut opts = OpenOptions::new();
+        if read_contents {
+            opts.read(true);
+        } else {
+            opts.access_mode(FILE_READ_ATTRIBUTES);
+        }
+        let file = opts
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(|e| e.to_string())?;
+        let info = handle_info(&file)?;
+        if info.is_dir
+            || unsafe { GetFileType(file.as_raw_handle().cast()) } != FILE_TYPE_DISK
+            || info.id.volume != root.id.volume
+            || !is_same_or_descendant(&root.final_path, &info.final_path, false)
+            || !exact_preflight_path(path, &info)
+        {
+            return Err("文件不是包内的普通本地文件，或路径名称与磁盘不一致。".into());
+        }
+        Ok((file, info))
     }
 
     fn open_no_reparse_attrs(path: &Path) -> io::Result<File> {
@@ -1795,6 +1909,48 @@ mod tests {
         )
         .unwrap();
         dir
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn preflight_checks_only_the_real_manifest_and_declared_program_paths() {
+        let temp = TempRoot::new("author-check");
+        let source = write_sample_pkg(temp.path(), "example", "test.author-check", "作者测试");
+        let canonical = source.canonicalize().unwrap();
+        let path = strip_dos_verbatim_prefix(canonical.to_str().unwrap()).unwrap();
+        let source = Path::new(&path);
+        let program = source.join("bin").join("run.ps1");
+        let bytes = std::fs::read(&program).unwrap();
+
+        // Unreferenced content does not belong to this narrow author check.
+        std::fs::write(source.join("unused.txt"), b"unreferenced").unwrap();
+        let result = preflight_plugin_manifest(source).unwrap();
+        assert_eq!(result.id, "test.author-check");
+        assert_eq!(result.action_paths, [PathBuf::from("bin/run.ps1")]);
+        assert_eq!(std::fs::read(&program).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(source).unwrap().count(), 3);
+
+        std::fs::write(source.join("plugin.json"), [0xff_u8]).unwrap();
+        assert_eq!(preflight_plugin_manifest(source).unwrap_err().0, "manifest_read");
+        std::fs::write(source.join("plugin.json"), "{").unwrap();
+        assert_eq!(preflight_plugin_manifest(source).unwrap_err().0, "manifest");
+        std::fs::write(
+            source.join("plugin.json"),
+            valid_manifest("test.author-check", "作者测试", "../bad.ps1"),
+        )
+        .unwrap();
+        assert_eq!(preflight_plugin_manifest(source).unwrap_err().0, "manifest");
+        std::fs::write(
+            source.join("plugin.json"),
+            valid_manifest("test.author-check", "作者测试", "bin/run.ps1"),
+        )
+        .unwrap();
+
+        std::fs::hard_link(&program, source.join("another.ps1")).unwrap();
+        assert_eq!(preflight_plugin_manifest(source).unwrap_err().0, "program_path");
+        std::fs::remove_file(source.join("another.ps1")).unwrap();
+        std::fs::remove_file(program).unwrap();
+        assert_eq!(preflight_plugin_manifest(source).unwrap_err().0, "program_path");
     }
 
     #[test]
