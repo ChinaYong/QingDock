@@ -756,6 +756,105 @@ pub(crate) fn scaled_jpeg_baseline_fixture(color: bool) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    // Owned 16x8 4:4:4 JFIF: one SOF2, initial DC, one AC scan per
+    // component, then four Y refinements to Al=0. The blocks have opposite
+    // Cb/Cr and a horizontal AC coefficient refined from ±16 to ±31.
+    // SOI/JFIF, DQT, SOF2, DHT, eight SOS, then a single terminal EOI.
+    const PROGRESSIVE_COLOR: &[u8] = &[
+        0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01,
+        0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x43,
+        0x00, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
+        0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
+        0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
+        0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
+        0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
+        0x08, 0x08, 0x08, 0x08, 0x08, 0xff, 0xc2, 0x00, 0x11, 0x08, 0x00, 0x08,
+        0x00, 0x10, 0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00,
+        0xff, 0xc4, 0x00, 0x32, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02,
+        0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x10, 0x00, 0x02,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x01, 0xff, 0xda, 0x00, 0x0c, 0x03, 0x01, 0x00, 0x02,
+        0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x57, 0xb1, 0xed, 0xa3, 0x40, 0xf9,
+        0x1c, 0xdf, 0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x01, 0x3f, 0x04,
+        0x62, 0x3f, 0xff, 0xda, 0x00, 0x08, 0x01, 0x02, 0x00, 0x01, 0x3f, 0x00,
+        0x0f, 0xff, 0xda, 0x00, 0x08, 0x01, 0x03, 0x00, 0x01, 0x3f, 0x00, 0x0f,
+        0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x01, 0x3f, 0x43, 0x27, 0xff,
+        0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x01, 0x3f, 0x32, 0x27, 0xff, 0xda,
+        0x00, 0x08, 0x01, 0x01, 0x00, 0x01, 0x3f, 0x21, 0x27, 0xff, 0xda, 0x00,
+        0x08, 0x01, 0x01, 0x00, 0x01, 0x3f, 0x10, 0x27, 0xff, 0xd9,
+    ];
+
+    #[test]
+    fn native_small_progressive_jpeg_decodes_full_refined_color_into_png() {
+        use windows::Win32::Graphics::Imaging::IWICProgressiveLevelControl;
+
+        // Only this complete owned byte string can reach the test decoder.
+        // The existing production gate still refuses SOF2 even with scaling.
+        assert_eq!(&PROGRESSIVE_COLOR[..20], &JPEG_FIXTURE[..20]);
+        assert_eq!(&PROGRESSIVE_COLOR[89..91], &[0xff, 0xc2]);
+        assert_eq!(&PROGRESSIVE_COLOR[260..], &[0xff, 0xd9]);
+        assert!(PROGRESSIVE_COLOR.len() <= MAX_ENCODED_JPEG_INPUT);
+        assert!(matches!(normalize_jpeg_for_scope(PROGRESSIVE_COLOR.to_vec(), true),
+            Err(MediaError::UnsupportedContainer)));
+
+        let _apt = Apartment::enter().unwrap();
+        let factory: IWICImagingFactory = unsafe {
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+        }.unwrap();
+        let raster = unsafe {
+            let source = factory.CreateStream().unwrap();
+            source.InitializeFromMemory(PROGRESSIVE_COLOR).unwrap();
+            let decoder: IWICBitmapDecoder =
+                CoCreateInstance(&CLSID_WICJpegDecoder, None, CLSCTX_INPROC_SERVER).unwrap();
+            decoder.Initialize(&source, WICDecodeMetadataCacheOnDemand).unwrap();
+            assert_eq!(decoder.GetContainerFormat().ok(), Some(GUID_ContainerFormatJpeg));
+            assert_eq!(decoder.GetFrameCount().unwrap(), 1);
+            let frame = decoder.GetFrame(0).unwrap();
+            let (mut width, mut height) = (0, 0);
+            frame.GetSize(&mut width, &mut height).unwrap();
+            assert_eq!((width, height), (16, 8));
+            assert!(raster_fits(width, height));
+
+            // GetLevelCount may wait for all input. Here the in-memory source
+            // is complete and 262 bytes; do not iterate or assume levels==scans.
+            let progressive: IWICProgressiveLevelControl = frame.cast().expect("WIC JPEG progressive frame");
+            let count = progressive.GetLevelCount().expect("WIC JPEG completed level count");
+            assert!((2..=32).contains(&count), "WIC JPEG completed level count: {count}");
+            let last = count - 1;
+            progressive.SetCurrentLevel(last).expect("WIC JPEG final level");
+            assert_eq!(progressive.GetCurrentLevel().unwrap(), last);
+
+            let format = GUID_WICPixelFormat32bppBGRA;
+            let converter = factory.CreateFormatConverter().unwrap();
+            converter.Initialize(&frame, &format, WICBitmapDitherTypeNone, None::<&IWICPalette>,
+                0.0, WICBitmapPaletteTypeCustom).unwrap();
+            assert_eq!(converter.GetPixelFormat().ok(), Some(format));
+            let stride = width * 4;
+            let mut pixels = vec![0; (stride * height) as usize];
+            converter.CopyPixels(null(), stride, &mut pixels).expect("WIC JPEG final raster");
+            let metadata = ImageMetadata::new(width, height, ImageFormat::Png).unwrap();
+            Raster { metadata, stride, pixels }
+        };
+
+        // The refined horizontal term and opposite chroma are visible in
+        // these known BGRA samples; a DC-only preview cannot satisfy them.
+        for (x, expected) in [(0, [70u8, 134, 228, 255]), (7, [0, 48, 142, 255]),
+                             (8, [193, 117, 34, 255]), (15, [255, 203, 120, 255])] {
+            let at = 3 * raster.stride as usize + x * 4;
+            let got = &raster.pixels[at..at + 4];
+            assert!(got.iter().zip(expected).all(|(&actual, wanted)| actual.abs_diff(wanted) <= 5),
+                "unexpected refined BGRA sample at x={x}: {got:?}");
+        }
+        assert!(raster.pixels.chunks_exact(4).all(|pixel| pixel[3] == 255));
+
+        let png = encode(&factory, &raster).unwrap();
+        assert!(png.len() <= MAX_OUTPUT && png_envelope_is_single(&png));
+        let roundtrip = decode(&factory, &png).unwrap();
+        assert_eq!((roundtrip.metadata.width(), roundtrip.metadata.height()), (16, 8));
+        assert_eq!(roundtrip.pixels, raster.pixels);
+    }
+
     #[test]
     fn native_large_baseline_jpeg_decodes_at_a_bounded_divisor_before_orientation() {
         let encoded = scaled_jpeg_baseline_fixture(false);
