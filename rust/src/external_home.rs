@@ -23,7 +23,10 @@ pub(super) struct State {
 
 enum Source {
     Home { rows: u64, units: Vec<u16>, range: (u32, u32) },
-    Pick { row: RowKey, origin: PickOrigin, captured_focus: Option<usize>, passive: bool },
+    Pick {
+        row: RowKey, origin: PickOrigin, captured_focus: Option<usize>, passive: bool,
+        kinds: Vec<ShellItemKind>,
+    },
 }
 
 struct Claim {
@@ -85,7 +88,7 @@ pub(super) fn is_home_external(hit: &plugins::Match) -> bool {
 
 // Use the exact original Windows spelling, not Path equality (which can
 // normalize lexical components). Neither source variant has readable bytes.
-fn same_home_object(captured: &HostInput, current: &HostInput) -> bool {
+fn same_object_snapshot(captured: &HostInput, current: &HostInput) -> bool {
     match (captured.as_files(), current.as_files()) {
         (Some(ordered), Some(now)) => ordered.len() == now.len() && ordered.iter().zip(now)
             .all(|(a, b)| a.as_os_str() == b.as_os_str()),
@@ -93,13 +96,32 @@ fn same_home_object(captured: &HostInput, current: &HostInput) -> bool {
     }
 }
 
-pub(super) fn is_pick_process_text(hit: &plugins::Match) -> bool {
+pub(super) fn is_pick_process(hit: &plugins::Match) -> bool {
     hit.surface == Surface::Selection && hit.id != plugins::URL_INSPECT
-        && hit.input_kind == InputKind::Text && matches!(hit.run, Run::External { .. })
+        && matches!(hit.input_kind, InputKind::Text | InputKind::FileList)
+        && matches!(hit.run, Run::External { .. })
+}
+
+fn is_pick_process_text(hit: &plugins::Match) -> bool {
+    hit.input_kind == InputKind::Text && is_pick_process(hit)
 }
 
 impl Claim {
     fn is_process(&self) -> bool { matches!(self.hit.run, Run::External { .. }) }
+
+    fn pick_input_current(&self, app: &App, kinds: &[ShellItemKind]) -> bool {
+        if app.selection_error.is_some() || kinds != app.selection_item_kinds.as_slice() {
+            return false;
+        }
+        match self.hit.input_kind {
+            InputKind::Text => kinds.is_empty() && app.selection_object.kind() == InputKind::None
+                && self.input.as_text() == Some(app.selection_input.as_str()),
+            InputKind::FileList => app.selection_input.is_empty()
+                && self.input.as_files().is_some_and(|ordered| ordered.len() == kinds.len())
+                && same_object_snapshot(&self.input, &app.selection_object),
+            _ => false,
+        }
+    }
 
     fn source_current(&self, app: &App) -> bool {
         if !app.action_source_is_current(self.hit.surface)
@@ -119,7 +141,7 @@ impl Claim {
         match &self.source {
             Source::Home { rows, units, range } => {
                 let current_input = if is_typed_object(self.hit.input_kind) {
-                    app.launcher_draft.is_some() && same_home_object(&self.input, &app.launcher_object)
+                    app.launcher_draft.is_some() && same_object_snapshot(&self.input, &app.launcher_object)
                         && [app.search, app.results.hwnd(), app.preview_open].contains(&self.focus)
                 } else {
                     app.launcher_object.kind() == InputKind::None && app.launcher_draft.is_none()
@@ -130,7 +152,7 @@ impl Claim {
                     && *rows == HOME_RESULT_ROWS.with(Cell::get)
                     && get_units(app.search) == *units && app.search_selection() == *range
             }
-            Source::Pick { row, origin, captured_focus, passive } => {
+            Source::Pick { row, origin, captured_focus, passive, kinds } => {
                 let foreground = unsafe { GetForegroundWindow() };
                 app.items_view == Some(View::Pick) && app.items_pick_session == Some(row.session)
                     && app.pick_session == row.session && app.pick_generation == row.generation
@@ -142,8 +164,7 @@ impl Claim {
                     && !EVENTS.with(|queue| queue.borrow().iter().any(|event|
                         matches!(event, Event::Layout | Event::Dpi(_) | Event::PickLayoutRefresh)))
                     && app.pick_grid.as_ref().is_none_or(|grid| grid.selected(row.index))
-                    && app.selection_object.kind() == InputKind::None && app.selection_item_kinds.is_empty()
-                    && app.selection_error.is_none() && self.input.as_text() == Some(app.selection_input.as_str())
+                    && self.pick_input_current(app, kinds)
                     && origin.target().is_some_and(|source| {
                         if *passive {
                             foreground == source && app.panel_fallback_source == source as usize
@@ -207,9 +228,9 @@ impl Claim {
         let (rows, exact_input, passive) = match &self.source {
             Source::Home { rows, units, range } => (*rows == HOME_RESULT_ROWS.with(Cell::get),
                 get_units(app.search) == *units && app.search_selection() == *range
-                    && (!is_typed_object(self.hit.input_kind) || same_home_object(&self.input, &app.launcher_object)), false),
-            Source::Pick { row, passive, .. } => (app.pick_session == row.session && app.pick_generation == row.generation,
-                self.input.as_text() == Some(app.selection_input.as_str()), *passive),
+                    && (!is_typed_object(self.hit.input_kind) || same_object_snapshot(&self.input, &app.launcher_object)), false),
+            Source::Pick { row, passive, kinds, .. } => (app.pick_session == row.session && app.pick_generation == row.generation,
+                self.pick_input_current(app, kinds), *passive),
         };
         App::record_smoke(format_args!(
             "H2 fixture stage={stage} surface={:?} kind={:?} foreground={} passive={passive} focus={} pending={} epoch={} rows={rows} row={} exact_input={exact_input}",
@@ -261,7 +282,7 @@ impl<'a> ObjectProjection<'a> {
 // Never serialize HostInput, clipboard formats, a rendered thumbnail or a native handle.
 fn process_payload(hit: &plugins::Match, input: &HostInput) -> Res<Vec<u8>> {
     let Run::External { action, .. } = &hit.run else { return Err(STALE.into()); };
-    if (!is_home_external(hit) && !is_pick_process_text(hit))
+    if (!is_home_external(hit) && !is_pick_process(hit))
         || input.kind() != hit.input_kind
         || ((input.kind() == InputKind::None || is_typed_object(hit.input_kind)) && !hit.input.is_empty())
     {
@@ -311,7 +332,7 @@ impl App {
         if self.view != View::Pick { return Ok(false); }
         let Ok(index) = usize::try_from(self.selected_row()) else { return Ok(false); };
         let Some((_, Action::Registered(hit))) = self.items.get(index) else { return Ok(false); };
-        if !is_pick_process_text(hit) { return Ok(false); }
+        if !is_pick_process(hit) { return Ok(false); }
         let hit = hit.as_ref().clone();
         self.require_external_action_slot()?;
         let row = RowKey { session: self.pick_session, generation: self.pick_generation, index };
@@ -322,10 +343,22 @@ impl App {
         let origin = self.pick_origin.ok_or(STALE)?;
         let query = SurfaceQuery::new(SurfaceInput::Pick { raw: &self.selection_input, object: &self.selection_object,
             kinds: &self.selection_item_kinds, unavailable: self.selection_error.is_some() });
-        let input = query.pick_external_text().ok_or(STALE)?;
-        if !self.registry.query_pick(input, &[]).contains(&hit) { return Err(STALE.into()); }
+        let input = if hit.input_kind == InputKind::FileList {
+            if !hit.input.is_empty() { return Err(STALE.into()); }
+            let input = query.pick_files().ok_or(STALE)?;
+            let Some(paths) = input.as_files() else { return Err(STALE.into()); };
+            if paths.len() != self.selection_item_kinds.len() { return Err(STALE.into()); }
+            // The complete original batch must survive the existing v1
+            // UTF-8 path projection before we show a consent prompt.
+            ObjectProjection::from_input(input)?;
+            input
+        } else {
+            query.pick_external_text().ok_or(STALE)?
+        };
+        let kinds = &self.selection_item_kinds;
+        if !self.registry.query_pick(input, kinds).contains(&hit) { return Err(STALE.into()); }
         let claim = Claim { stamp: self.action_stamp(),
-            source: Source::Pick { row, origin, captured_focus: self.pick_source_focus, passive },
+            source: Source::Pick { row, origin, captured_focus: self.pick_source_focus, passive, kinds: kinds.to_vec() },
             row: index, focus: self.active_results(), hit, input: input.clone(), config: self.config.clone() };
         if !passive && pointer.is_some() && claim.source_current(self) {
             // Only the real owning mouse release can focus an active panel row
@@ -373,13 +406,20 @@ impl App {
         let user = claim.config.parent().ok_or(STALE)?.to_path_buf();
         let input = claim.input.clone();
         let hit = claim.hit.clone();
+        let kinds = match &claim.source {
+            Source::Pick { kinds, .. } => kinds.clone(),
+            Source::Home { .. } => Vec::new(),
+        };
         let bridge = self.bridge.clone();
         thread::Builder::new().name("qingdock-external-check".into()).spawn(move || {
-            let result = if is_typed_object(hit.input_kind) {
-                external_home_evidence::read_home_object(&hit, &input, &user)
-            } else if hit.surface == Surface::Launcher {
-                external_home_evidence::read(&hit, &input, &user)
-            } else { external_home_evidence::read_pick_text(&hit, &input, &user) };
+            let result = match (hit.surface, hit.input_kind) {
+                (Surface::Launcher, InputKind::FileList | InputKind::Image) =>
+                    external_home_evidence::read_home_object(&hit, &input, &user),
+                (Surface::Launcher, _) => external_home_evidence::read(&hit, &input, &user),
+                (Surface::Selection, InputKind::FileList) =>
+                    external_home_evidence::read_pick_files(&hit, &input, &kinds, &user),
+                (Surface::Selection, _) => external_home_evidence::read_pick_text(&hit, &input, &user),
+            };
             bridge.send(Worker::ExternalActionEvidence(id, Instant::now(), result));
         }).map_err(|_| "无法校验插件，未启动。")?;
         self.external_action.serial = id;
@@ -553,10 +593,12 @@ enum FixtureChange {
     Manifest(PathBuf, String),
     Query(HWND, &'static str),
     PickFocusLoss(HWND),
+    PickInvalidate,
     ReplaceHomeObject { input: HostInput, queued_epoch: Cell<Option<u64>> },
 }
 
 struct FixtureDialog {
+    title: &'static str,
     choice: i32,
     until: Instant,
     scope: Option<&'static str>,
@@ -579,7 +621,7 @@ unsafe extern "system" fn observe_fixture_dialog(owner: HWND, _: u32, _: usize, 
             return;
         }
         let default = send(child, DM_GETDEFID, 0, 0) as u32;
-        let exact = get(child) == FIXTURE && GetForegroundWindow() == child
+        let exact = get(child) == state.title && GetForegroundWindow() == child
             && default >> 16 == DC_HASDEFID && default & 0xffff == IDCANCEL as u32
             && state.scope.is_none_or(|scope| owned_dialog_scope_smoke(child, scope));
         let expired = Instant::now() >= state.until;
@@ -595,6 +637,10 @@ unsafe extern "system" fn observe_fixture_dialog(owner: HWND, _: u32, _: usize, 
                 // not issue the cross-application callback for this switch.
                 if moved { SendMessageW(owner, WM_ACTIVATEAPP, 0, 0); }
                 moved
+            }
+            FixtureChange::PickInvalidate => {
+                SendMessageW(owner, WM_ACTIVATEAPP, 0, 0);
+                has_pending_session_event_since(0)
             }
             FixtureChange::ReplaceHomeObject { input, queued_epoch } => {
                 let before = INPUT_EPOCH.with(InputEpoch::current);
@@ -667,7 +713,7 @@ impl App {
                 unsafe { SetFocus(owner); }
                 if unsafe { GetFocus() } != owner { return None; }
                 FIXTURE_DIALOG.with(|slot| *slot.borrow_mut() = Some(FixtureDialog {
-                    choice, until: Instant::now() + Duration::from_secs(2), scope: None, change, observed: false,
+                    title: FIXTURE, choice, until: Instant::now() + Duration::from_secs(2), scope: None, change, observed: false,
                 }));
                 let timer = unsafe { SetTimer(app.h, SMOKE_TIMER, 20, Some(observe_fixture_dialog)) };
                 let settled = if timer != 0 {
@@ -775,7 +821,7 @@ impl App {
                 return false;
             }
             FIXTURE_DIALOG.with(|slot| *slot.borrow_mut() = Some(FixtureDialog {
-                choice, until: Instant::now() + Duration::from_secs(2), scope: Some(scope), change, observed: false,
+                title: FIXTURE, choice, until: Instant::now() + Duration::from_secs(2), scope: Some(scope), change, observed: false,
             }));
             let timer = unsafe { SetTimer(app.h, SMOKE_TIMER, 20, Some(observe_fixture_dialog)) };
             let settled = if timer != 0 {
@@ -798,7 +844,7 @@ impl App {
                 if let Some(epoch) = queued_epoch.get() {
                     app.dispatch_native_message(&wake);
                     publication_proved = !queued() && INPUT_EPOCH.with(InputEpoch::current) != epoch
-                        && app.view == View::Home && same_home_object(input, &app.launcher_object);
+                        && app.view == View::Home && same_object_snapshot(input, &app.launcher_object);
                 }
                 Self::record_smoke(format_args!(
                     "H2 Home object replacement: queued_after_modal={needed_wake} publication_proved={publication_proved}"
@@ -815,10 +861,10 @@ impl App {
             settled && observed && publication_proved
         };
         let cancelled = trigger(self, &paths, "fixture.host-contract/files", FILE_SCOPE, IDCANCEL, FixtureChange::None)
-            && self.next == before && self.view == View::Home && same_home_object(&paths, &self.launcher_object);
+            && self.next == before && self.view == View::Home && same_object_snapshot(&paths, &self.launcher_object);
         let replaced = trigger(self, &image, "fixture.host-contract/image", IMAGE_SCOPE, IDOK,
             FixtureChange::ReplaceHomeObject { input: image.clone(), queued_epoch: Cell::new(None) })
-            && self.next == before && self.view == View::Home && same_home_object(&image, &self.launcher_object);
+            && self.next == before && self.view == View::Home && same_object_snapshot(&image, &self.launcher_object);
         let file_process = trigger(self, &paths, "fixture.host-contract/files", FILE_SCOPE, IDOK, FixtureChange::None)
             && self.next == before.saturating_add(1) && self.view == View::Log && self.log_process == Some(self.next);
         let image_process = trigger(self, &image, "fixture.host-contract/image", IMAGE_SCOPE, IDOK, FixtureChange::None)
@@ -827,6 +873,46 @@ impl App {
             "H2 Home object: cancel_no_spawn={cancelled} identical_replacement_new_epoch_no_spawn={replaced} file_process={file_process} image_process={image_process}"
         ));
         Some(cancelled && replaced && file_process && image_process)
+    }
+
+    fn external_action_idle_fixture(&self) -> bool {
+        self.external_action.worker.is_none() && self.external_action.pending.is_none()
+            && self.external_action.ready.is_none()
+    }
+
+    // Fixture only: mutate owned disk evidence from inside the visible
+    // default-Cancel modal, never from the product dispatch path.
+    pub(super) fn exercise_owned_pick_file_click(&mut self, case: &str, source: HWND,
+        point: (i32, i32), tick: u32, choice: i32, invalidate: bool, mutation: Option<(PathBuf, String)>,
+    ) -> bool {
+        if !self.test || !self.external_action_idle_fixture() || self.busy.is_some() { return false; }
+        let change = if invalidate { FixtureChange::PickInvalidate }
+            else if let Some((path, raw)) = mutation { FixtureChange::Manifest(path, raw) }
+            else { FixtureChange::None };
+        FIXTURE_DIALOG.with(|slot| *slot.borrow_mut() = Some(FixtureDialog {
+            title: "example.panel-paste", choice, until: Instant::now() + Duration::from_secs(2),
+            scope: Some(FILE_SCOPE_SMOKE_TEXT), change, observed: false,
+        }));
+        let timer = unsafe { SetTimer(self.h, SMOKE_TIMER, 20, Some(observe_fixture_dialog)) };
+        let (down, queued, settled) = if timer != 0 {
+            self.send_pick_mouse_fixture(WM_LBUTTONDOWN, point, tick);
+            let down = self.pick_click.is_pressed() && self.external_action_idle_fixture()
+                && unsafe { GetForegroundWindow() } == source;
+            self.send_pick_mouse_fixture(WM_LBUTTONUP, point, tick.wrapping_add(10));
+            let queued = matches!(self.external_action.pending.as_ref(), Some(Pending { claim, .. })
+                if claim.hit.input_kind == InputKind::FileList
+                    && matches!(&claim.source, Source::Pick { passive: true, .. }))
+                && unsafe { GetForegroundWindow() } == source;
+            let settled = self.pump_paste_test(2400, |app| app.external_action_idle_fixture() && app.busy.is_none());
+            (down, queued, settled)
+        } else { (false, false, false) };
+        if !settled { self.cancel_external_action(); }
+        unsafe { KillTimer(self.h, SMOKE_TIMER); }
+        let observed = FIXTURE_DIALOG.with(|slot| slot.borrow_mut().take().is_some_and(|state| state.observed));
+        Self::record_smoke(format_args!(
+            "selection file Process native: case={case} down={down} queued={queued} settled={settled} exact_owned_scope_and_default_cancel={observed}"
+        ));
+        down && queued && settled && observed
     }
 
     // Exact same installed generic action as Home. The frozen data is
@@ -900,7 +986,7 @@ impl App {
         tick = tick.wrapping_add(unsafe { GetDoubleClickTime() }.saturating_add(20));
         let trigger = |app: &mut App, point, tick, choice, change| {
             FIXTURE_DIALOG.with(|slot| *slot.borrow_mut() = Some(FixtureDialog {
-                choice, until: Instant::now() + Duration::from_secs(2), scope: None, change, observed: false,
+                title: FIXTURE, choice, until: Instant::now() + Duration::from_secs(2), scope: None, change, observed: false,
             }));
             let timer = unsafe { SetTimer(app.h, SMOKE_TIMER, 20, Some(observe_fixture_dialog)) };
             let (down, queued, completed) = if timer != 0 {

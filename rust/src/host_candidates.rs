@@ -43,7 +43,12 @@ impl<'a> SurfaceQuery<'a> {
         let home_object = launcher && object.kind() != InputKind::None;
         let (query, command_only) = if launcher && !home_object { plugins::launcher_text_query(raw) }
             else { (raw.trim(), false) };
-        let payload = if unavailable {
+        // Pick receives one Shell kind per captured path. A missing or extra
+        // record is an incomplete receipt, not a smaller or empty selection.
+        // Unknown is itself a record: generic path-only actions can still
+        // accept the whole group, without treating those items as files.
+        let incomplete_files = !launcher && object.as_files().is_some_and(|paths| paths.len() != kinds.len());
+        let payload = if unavailable || incomplete_files {
             None
         } else if object.kind() != InputKind::None {
             Some(object.clone())
@@ -335,6 +340,46 @@ mod tests {
         let recovery = plan(&SurfaceQuery::new(SurfaceInput::Pick { raw: "", object: &none, kinds: &[], unavailable: true }),
             catalog(), [(100, ("用已复制的文字提问…".into(), 37))]);
         assert!(matches!(recovery.rows.as_slice(), [(_, Target::Extra(37))]));
+    }
+
+    #[test]
+    fn pick_requires_the_whole_file_receipt_but_keeps_mixed_generic_actions() {
+        let profile = Profile::create();
+        let sample = profile.0.join("plugins/whole-files");
+        std::fs::create_dir_all(&sample).unwrap();
+        std::fs::write(sample.join("plugin.json"), r#"{
+            "ApiVersion":1,"Id":"fixture.whole-files","Name":"Files","Version":"1",
+            "Actions":[{"Id":"inspect","Title":"Inspect files","Surfaces":["Selection"],
+              "Match":[{"Kind":"Files"}],"Run":{"Kind":"Process","Path":"owned-placeholder.exe"}}]
+        }"#).unwrap();
+        std::fs::write(profile.0.join("plugins-enabled.json"),
+            r#"{"fixture.whole-files":true}"#).unwrap();
+        let settings = Settings::default();
+        let registry = Registry::load(&settings, &profile.0, &profile.0);
+        let pins = Pins::default();
+        let history = AppHistory::default();
+        let files = HostInput::files(["one.jpg", "folder.jpg", "browsable.zip"]
+            .map(|name| profile.0.join(name)).into()).unwrap();
+        fn query<'a>(files: &'a HostInput, kinds: &'a [ShellItemKind]) -> SurfaceQuery<'a> {
+            SurfaceQuery::new(SurfaceInput::Pick { raw: "", object: files, kinds, unavailable: false })
+        }
+        let plan_for = |q: &SurfaceQuery<'_>| plan(q,
+            Catalog { registry: &registry, pins: &pins, apps: &[], history: &history,
+                settings: &settings, terminal_quick_output: None },
+            std::iter::empty::<(i32, (String, ()))>());
+
+        for wrong_count in [&[][..], &[ShellItemKind::File][..], &[ShellItemKind::File; 4][..]] {
+            let incomplete = query(&files, wrong_count);
+            assert!(incomplete.pick_files().is_none());
+            assert!(plan_for(&incomplete).rows.is_empty());
+        }
+        let kinds = [ShellItemKind::File, ShellItemKind::Folder, ShellItemKind::Unknown];
+        let complete = query(&files, &kinds);
+        assert_eq!(complete.pick_files().and_then(HostInput::as_files), files.as_files());
+        assert!(plan_for(&complete).rows.iter().any(|(_, row)| matches!(
+            row, Target::Registered(hit) if hit.id == "fixture.whole-files/inspect"
+                && hit.input_kind == InputKind::FileList && hit.input.is_empty()
+        )));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 # 轻坞：uTools 交互拆解与宿主架构
-状态：**H1 已合入；H2-A／H2-B 已合入，H2-C 首段审查中；H3 未开始**。H1 的 Windows #451／[主线 #452](https://github.com/ChinaYong/QingDock/actions/runs/50061315503) 通过。H2-A 合入 `70c1981e989c06a969141223f6cfec6915221723`，仅收拢 Home 的通用外部 v1 Process／Window（Text／NoInput）；#454 的 277 项测试及通用 Process 正向用例通过，未验证外部 Window 的运行成功；该主线提交的 [Windows #455](https://github.com/ChinaYong/QingDock/actions/runs/50067314680) 亦通过，发布跳过。H2-B 通用 Pick 文本分派已合入 `4cdbb0e5e15890234f24623d924f5fbc1252ec47`；[Windows #456](https://github.com/ChinaYong/QingDock/actions/runs/50069066988) 通过 277 项测试及托管双入口正向用例：同一通用 v1 Process ID 从 Home／Pick 按预期发出三份请求，Pick 使用合成冻结来源，不是物理输入验证。H2-C 仅开始核对 Home 对象分派，尚未验收；其他 Pick 输入、URL 专用路径及 H3 不变。这些记录不代替物理侧键、实际 Explorer／浏览器、IME 或 DPI 实机结果。
+状态：**H1 已合入；H2-A／H2-B／H2-C 已合入；双入口完整对象契约待验收；H3 未开始**。H1 的 Windows #451／[主线 #452](https://github.com/ChinaYong/QingDock/actions/runs/50061315503) 通过。H2-A 合入 `70c1981e989c06a969141223f6cfec6915221723`，仅收拢 Home 的通用外部 v1 Process／Window（Text／NoInput）；#454 的 277 项测试及通用 Process 正向用例通过，未验证外部 Window 的运行成功；该主线提交的 [Windows #455](https://github.com/ChinaYong/QingDock/actions/runs/50067314680) 亦通过，发布跳过。H2-B 通用 Pick 文本分派已合入 `4cdbb0e5e15890234f24623d924f5fbc1252ec47`；[Windows #456](https://github.com/ChinaYong/QingDock/actions/runs/50069066988) 通过 277 项测试及托管双入口正向用例：同一通用 v1 Process ID 从 Home／Pick 按预期发出三份请求，Pick 使用合成冻结来源，不是物理输入验证。H2-C 已合入 `4578cf852b2b9f088137a25a005d1b895c716ece`，[主线 Windows CI](https://github.com/ChinaYong/QingDock/actions/runs/50073804267) 通过 277 项、1 项手动用例未运行；此覆盖 Home 通用 v1 对象分派，不证明插件能读到像素。其他 Pick 输入、URL 专用路径及 H3 不变。这些记录不代替物理侧键、实际 Explorer／浏览器、IME 或 DPI 实机结果。
 本文区分已经存在的实现、下一阶段契约和仍未验证的行为。[行为验收](workflow-acceptance.md)定义通过标准和证据；[插件 API v1](plugin-api.md)只描述现行公开协议。
 
 ## 1. uTools 的巧妙之处
@@ -53,6 +53,8 @@
 | **H3：新插件接入与管理** | 沿用 v1 交付第二个独立声明样例，走导入、诊断、默认停用、显式启用、入口可见性、刷新、关闭、回滚；把草稿和成功发布的新配置快照分开。明确扩展作者要改什么、宿主何时才需要改。 | M1 与接入回归：扩展只改包和配置即可见，无复制宿主分支；配置失败保留旧快照与可继续编辑的草稿；停用后新候选消失、已签授权失效但不强制停止外部进程。包作者指南仍只承诺真实 v1 能力。 |
 
 H1 的声明样例验证的是纯候选接缝，H3 才要求完整的便携包接入与管理闭环。互有依赖的架构门先走；现有预览功能保留，尚未合入的 AI Anywhere、图片、快捷指令和选区体验改动暂存，不与 H1 混入，也不取消。三阶段均保持 Rust + Win32。在 H1–H3 及行为验收完成后，若确有 Win32 限制，再单独批准同机、同配置、同功能的 Win32/其他框架对照；不把换技术栈写成既定下一步。第三方动态搜索回调、市场、账号、uTools 插件兼容及后台全盘索引不在此路线。
+
+**下一道验收门：[双入口完整对象](workflow-acceptance.md#完整对象验收门待验证)。** 由宿主捕获并冻结输入；动作声明能处理的输入类型，只在用户选中动作、通过现有确认和身份复核后收到本次完整对象。单张合规 JPG 在确认为可用的图像对象后，可以匹配文件动作和图片动作，具体仍看动作声明与权限；仅有后缀或格式标签不保证可用；混合选区只能交给支持整个组合的动作，不能暗中删项。此门只做宿主控制的离线验证；公开 v1 未变，`Image` 仍只含尺寸和格式，不向外部插件提供像素；不涉及模型识图、发送或独立窗口预填。
 
 ## 5. 文档与 Skill 的分工
 

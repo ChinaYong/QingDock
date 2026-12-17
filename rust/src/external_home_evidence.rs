@@ -1,12 +1,12 @@
-//! Read-only disk evidence for generic Home v1 actions and Pick text processes.
-//! Home object evidence contains only immutable paths or image metadata.
+//! Read-only disk evidence for generic Home v1 actions and Pick text/file processes.
+//! Object evidence contains only immutable path descriptors or image metadata.
 //! Called by the worker after a deliberate action, never by catalogue matching/painting.
 //! A receipt binds the resolved path and metadata at observation time, not a
 //! kernel lease on the image Windows will subsequently open by pathname.
 
 use crate::{
     core::Res,
-    host_input::{HostInput, ImageMetadata},
+    host_input::{HostInput, ImageMetadata, ShellItemKind},
     native::{self, ExecutableIdentity},
     plugins::{self, Match, Registry, Run, Surface},
 };
@@ -25,16 +25,23 @@ use windows_sys::Win32::Storage::FileSystem::{
 const CHANGED: &str = "插件动作、清单或程序已改变，请重新选择。";
 
 #[derive(PartialEq, Eq)]
-enum HomeObject {
+enum ObjectSnapshot {
     // Use exact OS spellings, not Path's component-normalized equality.
-    Files(Vec<OsString>),
+    Files { ordered: Vec<OsString>, kinds: Vec<ShellItemKind> },
     Image(ImageMetadata),
+}
+
+impl ObjectSnapshot {
+    fn files(paths: &[PathBuf], kinds: &[ShellItemKind]) -> Self {
+        Self::Files { ordered: paths.iter().map(|path| path.as_os_str().to_os_string()).collect(),
+            kinds: kinds.to_vec() }
+    }
 }
 
 #[derive(PartialEq, Eq)]
 pub(super) struct Evidence {
     surface: Surface,
-    home_object: Option<HomeObject>,
+    object: Option<ObjectSnapshot>,
     root: PathBuf,
     root_key: (u32, u64),
     manifest: String,
@@ -68,7 +75,7 @@ fn open_directory(path: &Path) -> Res<File> {
 }
 
 pub(super) fn read(hit: &Match, input: &HostInput, user: &Path) -> Res<Evidence> {
-    read_on_surface(hit, input, user, Surface::Launcher)
+    read_on_surface(hit, input, &[], user, Surface::Launcher)
 }
 
 /// Only the Home object's frozen descriptor enters this route. Paths are
@@ -78,26 +85,38 @@ pub(super) fn read_home_object(hit: &Match, input: &HostInput, user: &Path) -> R
         return Err(CHANGED.into());
     }
     let object = match input {
-        HostInput::FileList(files) => HomeObject::Files(files.paths().iter()
-            .map(|path| path.as_os_str().to_os_string()).collect()),
-        HostInput::Image(metadata) => HomeObject::Image(*metadata),
+        HostInput::FileList(files) => ObjectSnapshot::files(files.paths(), &[]),
+        HostInput::Image(metadata) => ObjectSnapshot::Image(*metadata),
         _ => return Err(CHANGED.into()),
     };
-    let mut evidence = read_on_surface(hit, input, user, Surface::Launcher)?;
-    evidence.home_object = Some(object);
+    let mut evidence = read_on_surface(hit, input, &[], user, Surface::Launcher)?;
+    evidence.object = Some(object);
     Ok(evidence)
 }
 
-/// The Pick owner supplies one already-frozen text snapshot. Local file/image
-/// payloads and standalone-window actions keep their existing separate routes.
+/// The Pick owner supplies one already-frozen text snapshot.
 pub(super) fn read_pick_text(hit: &Match, input: &HostInput, user: &Path) -> Res<Evidence> {
     if !input.as_text().is_some_and(|text| !text.trim().is_empty()) {
         return Err(CHANGED.into());
     }
-    read_on_surface(hit, input, user, Surface::Selection)
+    read_on_surface(hit, input, &[], user, Surface::Selection)
 }
 
-fn read_on_surface(hit: &Match, input: &HostInput, user: &Path, surface: Surface) -> Res<Evidence> {
+/// Revalidate the exact complete selection against the package manifest.
+/// Only paths and their already-captured Shell kinds enter this worker.
+pub(super) fn read_pick_files(hit: &Match, input: &HostInput, kinds: &[ShellItemKind], user: &Path) -> Res<Evidence> {
+    let Some(paths) = input.as_files() else { return Err(CHANGED.into()); };
+    if paths.len() != kinds.len() || !hit.input.is_empty() || !matches!(&hit.run, Run::External { .. }) {
+        return Err(CHANGED.into());
+    }
+    let mut evidence = read_on_surface(hit, input, kinds, user, Surface::Selection)?;
+    evidence.object = Some(ObjectSnapshot::files(paths, kinds));
+    Ok(evidence)
+}
+
+fn read_on_surface(hit: &Match, input: &HostInput, kinds: &[ShellItemKind], user: &Path,
+    surface: Surface,
+) -> Res<Evidence> {
     if hit.surface != surface || hit.input_kind != input.kind() || hit.id == plugins::URL_INSPECT {
         return Err(CHANGED.into());
     }
@@ -131,7 +150,7 @@ fn read_on_surface(hit: &Match, input: &HostInput, user: &Path, surface: Surface
     let manifest_identity = ordinary_handle(&file, false)?;
     let manifest = plugins::read_bounded(&mut file)?;
     if ordinary_handle(&file, false)? != manifest_identity
-        || !Registry::external_manifest_matches(hit, input, &[], &manifest)?
+        || !Registry::external_manifest_matches(hit, input, kinds, &manifest)?
         || !root_path_is_held()?
     {
         return Err(CHANGED.into());
@@ -153,7 +172,7 @@ fn read_on_surface(hit: &Match, input: &HostInput, user: &Path, surface: Surface
     {
         return Err(CHANGED.into());
     }
-    Ok(Evidence { surface, home_object: None, root: canonical_root, root_key, manifest, manifest_identity,
+    Ok(Evidence { surface, object: None, root: canonical_root, root_key, manifest, manifest_identity,
         program, program_identity })
 }
 

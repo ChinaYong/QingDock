@@ -1966,16 +1966,9 @@ const FILE_SCOPE_SMOKE_TEXT: &str = concat!(
     r"4. C:\QingDock-fixture\mix⟦U+202E⟧⟦U+0026⟧case.txt", "\n",
     r"5. C:\QingDock-fixture\another.txt", "\n",
     "另有 2 项路径未显示，确认后也会传入。\n",
-    "程序以当前 Windows 用户权限运行，可自行访问当前用户有权访问的文件。",
+    "轻坞不会读取或传入文件内容；插件可自行访问当前用户有权访问的文件。\n",
+    "程序以当前 Windows 用户权限运行。",
 );
-
-unsafe fn inspect_file_scope_smoke(dialog: HWND) -> (bool, bool) {
-    let default = send(dialog, DM_GETDEFID, 0, 0) as u32;
-    let cancel = GetDlgItem(dialog, IDCANCEL);
-    let default_cancel = default >> 16 == DC_HASDEFID
-        && default & 0xffff == IDCANCEL as u32 && !cancel.is_null() && IsWindowVisible(cancel) != 0;
-    (owned_dialog_scope_smoke(dialog, FILE_SCOPE_SMOKE_TEXT), default_cancel)
-}
 
 unsafe fn owned_dialog_scope_smoke(dialog: HWND, suffix: &str) -> bool {
     let mut child = GetWindow(dialog, GW_CHILD);
@@ -1998,7 +1991,6 @@ unsafe fn owned_dialog_scope_smoke(dialog: HWND, suffix: &str) -> bool {
 thread_local! {
     static OWNED_ACTION_SMOKE: Cell<Option<OwnedActionSmokeDialog>> = const { Cell::new(None) };
     static QUICK_RUN_SMOKE: Cell<Option<QuickRunSmokeDialog>> = const { Cell::new(None) };
-    static FILE_SCOPE_SMOKE: Cell<Option<(bool, bool)>> = const { Cell::new(None) };
     static SHORTCUT_HISTORY_SMOKE: Cell<bool> = const { Cell::new(false) };
     static OBJECT_COPY_SMOKE: RefCell<Option<ObjectCopySmokeGate>> = const { RefCell::new(None) };
     // owner, opens, accepted bytes, and a queued Back on the next picker return
@@ -2016,9 +2008,6 @@ unsafe extern "system" fn answer_owned_smoke_dialog(owner: HWND, _: u32, _: usiz
         }
         let button = GetDlgItem(dialog, fixture.choice);
         if button.is_null() { return; }
-        if fixture.title == "example.panel-paste" && FILE_SCOPE_SMOKE.get().is_some() {
-            FILE_SCOPE_SMOKE.set(Some(inspect_file_scope_smoke(dialog)));
-        }
         if fixture.title == "确认执行" {
             QUICK_RUN_SMOKE.with(|state| {
                 if let Some(mut run) = state.get().filter(|run|
@@ -7040,9 +7029,10 @@ impl App {
         self.render();
         self.reveal();
     }
-    // Smoke fixtures without explicit Shell evidence use the generic file rules.
+    // Synthetic paths have one explicit Unknown per item, never a partial Shell receipt.
     fn capture_done_object(&mut self, input: HostInput) {
-        self.finish_capture(Ok(None), input, None, Vec::new(), None);
+        let kinds = input.as_files().map_or_else(Vec::new, |paths| vec![ShellItemKind::Unknown; paths.len()]);
+        self.finish_capture(Ok(None), input, None, kinds, None);
     }
     fn quick_workbench_matches(&self, raw: &[u16]) -> Res<Vec<plugins::Match>> {
         let raw = String::from_utf16(raw).map_err(|_| "输入包含无法识别的文字。")?;
@@ -8895,10 +8885,9 @@ impl App {
             if home_paste_pending { return Err("仍在读取剪贴板，请稍后重试。".into()); }
             return self.start_home_external(*m);
         }
-        // Selected text for generic v1 Process has only the stamped Pick
-        // mouse-release / owned keyboard route. Do not fall back to lexical
-        // authorization through a generic command or unrelated control.
-        if external_home::is_pick_process_text(&m) { return Ok(()); }
+        // Generic Pick Text/FileList Process requires the stamped Pick mouse
+        // release or owned keyboard route, never the legacy generic dispatch.
+        if external_home::is_pick_process(&m) { return Ok(()); }
         if m.id == plugins::HOME_TRANSLATION {
             return self.translate_home(&m, home_paste_pending);
         }
@@ -21212,21 +21201,16 @@ exit $Code
     }
 
     fn exercise_panel_execution(&mut self) -> bool {
-        if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none() { return true; }
+        if !self.test || std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+            || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        { return true; }
         use serde_json::json;
-        fn reply(app: &mut App, choice: i32, invalidate: bool, tick: u32) -> Option<bool> {
-            OWNED_ACTION_SMOKE.set(Some(OwnedActionSmokeDialog { title: "example.panel-paste", choice, invalidate, replied: false }));
-            let timer = unsafe { SetTimer(app.h, OWNED_ACTION_SMOKE_TIMER, 20, Some(answer_owned_smoke_dialog)) };
-            if timer != 0 {
-                if let Some(row) = app.row_bounds(app.selected_row() as usize) {
-                    let point = (row.left + 15, (row.top + row.bottom) / 2);
-                    app.send_pick_mouse_fixture(WM_LBUTTONDOWN, point, tick);
-                    app.send_pick_mouse_fixture(WM_LBUTTONUP, point, tick.wrapping_add(10));
-                }
-                unsafe { KillTimer(app.h, OWNED_ACTION_SMOKE_TIMER); }
+        struct OwnedSource(HWND);
+        impl Drop for OwnedSource {
+            fn drop(&mut self) {
+                if !self.0.is_null() { unsafe { DestroyWindow(self.0); } }
             }
-            let answered = OWNED_ACTION_SMOKE.take().is_some_and(|fixture| fixture.replied);
-            answered.then_some(app.busy.is_some())
         }
 
         let root = std::env::temp_dir().join(format!("QingDock-SelectionSmoke-{}", std::process::id()));
@@ -21260,51 +21244,66 @@ exit $Code
                 r"C:\QingDock-fixture\hidden.txt",
             ];
             let files = HostInput::files(paths.map(PathBuf::from).into()).ok()?;
-            let summon = |app: &mut Self| -> Option<()> {
-                app.finish_capture(Ok(None), files.clone(), None,
-                    vec![ShellItemKind::File, ShellItemKind::File, ShellItemKind::Folder,
-                        ShellItemKind::File, ShellItemKind::File, ShellItemKind::File], None);
+            let source = OwnedSource(unsafe { App::smoke_dialog_window() });
+            let origin = PickOrigin::read(source.0)?;
+            let edit = unsafe { ctl(source.0, "Edit", "Owned file-selection source",
+                WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32, 0, 1) };
+            if edit.is_null() { return None; }
+            unsafe {
+                MoveWindow(edit, 8, 8, 150, 25, 1);
+                ShowWindow(source.0, SW_SHOW);
+            }
+            let kinds = vec![ShellItemKind::File, ShellItemKind::File, ShellItemKind::Folder,
+                ShellItemKind::File, ShellItemKind::File, ShellItemKind::File];
+            let summon = |app: &mut Self| -> Option<(i32, i32)> {
+                app.dismiss();
+                unsafe { SetForegroundWindow(source.0); SetFocus(edit); }
+                if unsafe { GetForegroundWindow() } != source.0 || !capture_focus_matches(source.0, edit as usize) {
+                    Self::record_smoke(format_args!("selection process fixture: source_focus_missing"));
+                    return None;
+                }
+                // Synthetic frozen paths and kinds; native source, row, modal and child.
+                app.finish_capture_with_focus(Ok(None), files.clone(), Some((520, 180)), kinds.clone(),
+                    Some((origin, true)), Some(edit as usize));
+                let wake = MSG { hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } };
+                app.dispatch_native_message(&wake);
                 let row = app.items.iter().position(|(_, action)|
                     matches!(action, Action::Registered(hit) if hit.id == "example.panel-paste/probe"))?;
-                app.select_row(row);
-                let message = MSG { hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } };
-                app.dispatch_native_message(&message);
-                Some(())
+                if app.pick_origin != Some(origin) || !app.pick_is_passive() || app.selection_item_kinds != kinds
+                    || app.selection_object != files || unsafe { GetForegroundWindow() } != source.0
+                { return None; }
+                let bounds = app.row_bounds(row)?;
+                Some((bounds.left + 15, (bounds.top + bounds.bottom) / 2))
             };
-            // Independent scenarios reuse a row coordinate. Space the fixture
-            // message timestamps beyond the desktop double-click interval.
             let interval = unsafe { GetDoubleClickTime() }.saturating_add(20);
             let mut tick: u32 = 9400;
-            let mut click = |app: &mut Self, choice, invalidate| {
+            let mut click = |app: &mut Self, case, choice, invalidate, mutation| -> Option<bool> {
+                let point = summon(app)?;
                 tick = tick.wrapping_add(interval);
-                reply(app, choice, invalidate, tick)
+                Some(app.exercise_owned_pick_file_click(case, source.0, point, tick, choice, invalidate, mutation))
             };
-            summon(self)?;
-            FILE_SCOPE_SMOKE.set(Some((false, false)));
-            let cancelled = click(self, IDCANCEL, false) == Some(false) && self.busy.is_none() && !report.exists();
-            let (scope_exact, default_cancel) = FILE_SCOPE_SMOKE.take()?;
-            summon(self)?;
-            let stale = click(self, IDOK, true) == Some(false) && self.busy.is_none() && !report.exists();
-            summon(self)?;
-            native::save_plugin_state(&root, "{}").ok()?;
-            let revoked = click(self, IDOK, false) == Some(false) && self.busy.is_none() && !report.exists();
+            let before = self.next;
+            let no_spawn = |app: &App| app.busy.is_none() && app.next == before && !report.exists();
+            let cancelled = click(self, "cancel", IDCANCEL, false, None)? && no_spawn(self);
+            let stale = click(self, "stale", IDOK, true, None)? && no_spawn(self);
+            let disk_rejected = |app: &App| no_spawn(app)
+                && get(app.status) == "插件动作、清单或程序已改变，请重新选择。";
+            let revoked = click(self, "disk_disable", IDOK, false,
+                Some((root.join("plugins-enabled.json"), "{}".into())))? && disk_rejected(self);
             native::save_plugin_state(&root, r#"{"example.panel-paste":true}"#).ok()?;
-            summon(self)?;
-            // Leave the cached candidate in place and revoke only its on-disk rule.
-            std::fs::write(&manifest_path, manifest.replace(r#""Kind":"Files""#, r#""Kind":"Image""#)).ok()?;
-            let rule_changed = click(self, IDOK, false) == Some(false) && self.busy.is_none() && !report.exists();
+            let rule_changed = click(self, "disk_rule", IDOK, false,
+                Some((manifest_path.clone(), manifest.replace(r#""Kind":"Files""#, r#""Kind":"Image""#))))?
+                && disk_rejected(self);
             std::fs::write(&manifest_path, manifest).ok()?;
-            summon(self)?;
-            let launched = click(self, IDOK, false) == Some(true)
-                && self.pump_paste_test(2200, |app| app.busy.is_none());
+            let launched = click(self, "launch", IDOK, false, None)?
+                && self.next == before.saturating_add(1) && self.view == View::Log && self.log_process == Some(self.next);
             let received = std::fs::read(report).ok()
                 .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok());
             let payload = received == Some(json!({"ApiVersion":1,"Action":"probe","Surface":"Selection",
                 "Text":"","Input":{"Kind":"FileList","Paths":paths}}));
             Self::record_smoke(format_args!("selection process consent: cancel={cancelled} stale={stale} revoked={revoked} rule_changed={rule_changed} launched={launched} payload={payload}"));
-            Self::record_smoke(format_args!("selection process disclosure: scope_exact={scope_exact} default_cancel={default_cancel}"));
             let home = self.exercise_launcher_object_consent(&root, &files).unwrap_or(false);
-            Some(scope_exact && default_cancel && cancelled && stale && revoked && rule_changed && launched && payload && home)
+            Some(cancelled && stale && revoked && rule_changed && launched && payload && home)
         })();
         self.config = config;
         self.exe = exe;
