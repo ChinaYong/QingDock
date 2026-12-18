@@ -177,4 +177,18 @@ if ($p.ExitCode -ne 0) { throw 'Win32 UI smoke test failed' }
 
 普通包也可在 Linux 用 LLVM-MinGW + `x86_64-pc-windows-gnullvm` 交叉编译。开发构建可运行 EXE；便携包另附托盘图标、独立网址插件和指令示例。
 
+### 推送前快速检查
+
+先打开实际的 [Windows build](https://github.com/ChinaYong/QingDock/actions/workflows/windows.yml)，确认最近对应提交的结果；再对照候选提交的 [工作流](.github/workflows/windows.yml) 检查这次改动走哪些步骤。Win32、焦点、键盘或插件进程改动看普通单测和原生冒烟；涉及构建、资源或随包文件时，也看 `--release --bins --examples`、ZIP 文件清单及解包后的版本、插件探针和哈希校验。
+
+装有 Rust 的 `x86_64-pc-windows-msvc` 目标时，在仓库根目录先做快速类型检查：
+
+```text
+cargo check --locked --manifest-path rust/Cargo.toml --tests --target x86_64-pc-windows-msvc
+```
+
+这能检查 Windows 专用代码和测试的编译类型，不链接最终 EXE、不运行测试或冒烟，也不验证便携 ZIP。缺少目标或工具链时，记录未做快速检查；不要把它或旧提交的绿灯当成候选提交通过。
+
+验证候选时，只推送到获准的现有测试分支，并在 Actions 手动选择该分支运行 `Windows build`。核对运行实际检出的完整 SHA 与候选一致，检查原生、打包步骤的结果及 Release 已跳过。Release 只由非删除的 `v*` 标签推送触发，测试不打标签；主线合入和发版按各自授权执行。
+
 试用建议：在记事本选英文试划词，确认原剪贴板仍在。如需额外测试 AI，可开启本机模型后先保留一次润色回答，再到记事本划词，确认独立译文和原对话都还在；之后试浏览器、中文输入法、多屏与托盘。对比轻坞与 uTools 时，分别关闭另一个启动器，保持相当的配置和窗口状态，不要把浏览器和模型进程算进轻坞。文件体积不等于内存。可用 [只读进程采样脚本](tools/Measure-Launcher.ps1) 轮流测量两个启动器。

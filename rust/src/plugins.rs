@@ -628,6 +628,27 @@ pub struct Match {
     pub run: Run,
     pub surface: Surface,
 }
+// Internal typed lane: a Home text+image action is not a v1 Image or
+// ordinary Text match. The receipt contains no question or image bytes.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HomeVisionScope {
+    QuestionAndImage,
+    ComposeOnly,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct HomeVisionMatch {
+    id: String,
+    pub(crate) preset: Preset,
+    pub(crate) target: core::VisionTarget,
+}
+
+fn anywhere_preset_id(keyword: &str) -> String {
+    format!("{ANYWHERE}/{}", keyword.to_lowercase())
+}
+
 // A row rendered inside the independent Quick Commands window is not a
 // Launcher or Selection receipt, even though it uses the same rule matcher.
 #[cfg(any(windows, test))]
@@ -1186,7 +1207,7 @@ impl Registry {
                         core::TextDispatchMode::Compose => "打开草稿",
                     };
                     s.entries.push(Entry {
-                        id: format!("{ANYWHERE}/{}", p.keyword.to_lowercase()),
+                        id: anywhere_preset_id(&p.keyword),
                         plugin: ANYWHERE.into(), title: format!("{} · {verb}", p.name),
                         surfaces, rules: vec![(Rule::PresetText(p.keyword.clone()), None)],
                         preview: None, run: Run::TextPreset(p.clone()),
@@ -1602,6 +1623,57 @@ impl Registry {
 
     pub fn query_input(&self, surface: Surface, input: &HostInput, command_only: bool) -> Vec<Match> {
         self.query_with_kinds(surface, input, command_only, &[], None, None)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn query_home_vision(
+        &self,
+        settings: &Settings,
+        scope: HomeVisionScope,
+        filter: &str,
+        identity: impl Fn(&str, usize) -> String,
+    ) -> Vec<(String, HomeVisionMatch)> {
+        if !self.enabled(ANYWHERE) || !self.plugin_visible(ANYWHERE, Surface::Launcher) {
+            return Vec::new();
+        }
+        let mut ids = BTreeMap::new();
+        for preset in &settings.presets {
+            *ids.entry(anywhere_preset_id(&preset.keyword)).or_insert(0usize) += 1;
+        }
+        let mut labels = BTreeMap::new();
+        let mut rows = Vec::new();
+        for preset in &settings.presets {
+            let Some(dispatch) = preset.text_dispatch else { continue; };
+            let verb = match dispatch.mode {
+                core::TextDispatchMode::Compose => "打开图片草稿",
+                core::TextDispatchMode::Direct if scope == HomeVisionScope::QuestionAndImage => "直接发送图片",
+                core::TextDispatchMode::Direct => continue,
+            };
+            let Some(target) = settings.question_image_target(preset) else { continue; };
+            let label = format!("{} [{}] · {verb}", identity(&preset.name, 60), identity(&preset.keyword, 26));
+            let key = label.to_lowercase();
+            *labels.entry(key.clone()).or_insert(0usize) += 1;
+            rows.push((label, key, anywhere_preset_id(&preset.keyword), preset, target));
+        }
+        // Check ambiguity before filtering so a hidden collision cannot become
+        // actionable just because a filter matched text outside the label.
+        let filter = filter.trim().to_lowercase();
+        let mut rows = rows.into_iter().filter_map(|(label, key, id, preset, target)| {
+            if ids.get(&id) != Some(&1) || labels.get(&key) != Some(&1) { return None; }
+            let rank = if filter.is_empty() { 0 } else {
+                let keyword = preset.keyword.to_lowercase();
+                let name = preset.name.to_lowercase();
+                if keyword == filter { 0 }
+                else if name == filter { 1 }
+                else if key.contains(&filter) || name.contains(&filter) || keyword.contains(&filter) { 2 }
+                else { return None; }
+            };
+            Some((rank, (label, id, preset, target)))
+        }).collect::<Vec<_>>();
+        rows.sort_by_key(|(rank, _)| *rank);
+        // Clone only the shortlisted presets, not all saved system prompts.
+        rows.into_iter().take(40).map(|(_, (label, id, preset, target))|
+            (label, HomeVisionMatch { id, preset: preset.clone(), target })).collect()
     }
 
     #[cfg(any(windows, test))]
@@ -3287,6 +3359,93 @@ mod tests {
 #[cfg(test)]
 mod text_preset_dispatch_tests {
     use super::*;
+
+    fn home_vision_settings() -> Settings {
+        let mut settings = Settings::default();
+        let provider = settings.providers[0].clone();
+        let declaration = core::VisionConnection::for_provider(&provider).unwrap();
+        settings.stage_vision_connection(&provider, &provider, Some(declaration)).unwrap();
+        let mut policy: core::TextDispatch = serde_json::from_str(
+            r#"{"Mode":"Compose","Home":true,"SuperPanel":false,"QuestionImage":true}"#,
+        ).unwrap();
+        let mut first = settings.presets[0].clone();
+        first.name = "同名预设".into();
+        first.keyword = "vision-extra".into();
+        first.provider = Some(provider.id);
+        first.system_prompt = "fixture exact instruction".into();
+        first.text_dispatch = Some(policy);
+        let mut second = first.clone();
+        second.keyword = "vision".into();
+        let mut direct = first.clone();
+        direct.keyword = "vision-direct".into();
+        policy.mode = core::TextDispatchMode::Direct;
+        direct.text_dispatch = Some(policy);
+        let mut text_only = first.clone();
+        text_only.keyword = "text-only".into();
+        policy.question_image = false;
+        text_only.text_dispatch = Some(policy);
+        settings.presets = vec![first, second, direct, text_only];
+        settings
+    }
+
+    #[test]
+    fn typed_home_vision_shares_identity_with_text_but_never_inherits_text_or_direct_grants() {
+        let settings = home_vision_settings();
+        let sample = std::env::temp_dir().join("QingDock-CI-Empty");
+        let registry = Registry::load(&settings, &sample, &sample);
+        let identity = |s: &str, _: usize| s.to_string();
+        let question = registry.query_home_vision(&settings, HomeVisionScope::QuestionAndImage, "", identity);
+        let pasted = registry.query_home_vision(&settings, HomeVisionScope::ComposeOnly, " ViSioN ", identity);
+        assert_eq!(question.iter().map(|(_, hit)| hit.id.as_str()).collect::<Vec<_>>(),
+            ["qingdock.anywhere/vision-extra", "qingdock.anywhere/vision", "qingdock.anywhere/vision-direct"]);
+        assert!(question[2].0.contains("直接发送图片"));
+        assert_eq!(pasted.iter().map(|(_, hit)| hit.id.as_str()).collect::<Vec<_>>(),
+            ["qingdock.anywhere/vision", "qingdock.anywhere/vision-extra"]);
+        assert!(pasted[0].0.contains("[vision]") && pasted[1].0.contains("[vision-extra]"));
+        assert!(pasted[0].1 == question[1].1 && pasted[1].1 == question[0].1);
+        let raw = ">vision 提问 🦊  ";
+        let input = HostInput::text("vision 提问 🦊").unwrap();
+        let text = registry.query_launcher_input(&input, true, raw);
+        assert!(text.iter().any(|hit| hit.id == pasted[0].1.id
+            && matches!(&hit.run, Run::TextPreset(preset) if preset == &pasted[0].1.preset)
+            && hit.input == "提问 🦊  "));
+        assert!(registry.query_home_vision(&settings, HomeVisionScope::ComposeOnly,
+            "not a preset", identity).is_empty());
+
+        let mut hidden = Registry::load(&settings, &sample, &sample);
+        let hidden_raw = r#"{"qingdock.anywhere":{"HideLauncher":true}}"#;
+        hidden.visibility = Visibility::Saved { raw: hidden_raw.into(), hidden: serde_json::from_str(hidden_raw).unwrap() };
+        assert!(hidden.query_home_vision(&settings, HomeVisionScope::QuestionAndImage, "", identity).is_empty());
+        let mut disabled = Registry::default();
+        let disabled_raw = r#"{"qingdock.anywhere":false}"#;
+        disabled.state = EnabledState::Saved { raw: disabled_raw.into(), values: parse_enabled_state_json(disabled_raw).unwrap() };
+        disabled.package(&manifest(BUILTIN_ANYWHERE).unwrap(), None, true);
+        assert!(!disabled.enabled(ANYWHERE));
+        assert!(disabled.query_home_vision(&settings, HomeVisionScope::ComposeOnly, "", identity).is_empty());
+    }
+
+    #[test]
+    fn typed_home_vision_rejects_duplicate_ids_and_label_collisions_before_filtering() {
+        let mut settings = home_vision_settings();
+        let sample = std::env::temp_dir().join("QingDock-CI-Empty");
+        let registry = Registry::load(&settings, &sample, &sample);
+        let identity = |s: &str, units: usize| s.chars().take(units).collect::<String>();
+        let prefix = "x".repeat(26);
+        settings.presets[0].keyword = format!("{prefix}-first");
+        settings.presets[1].keyword = format!("{prefix}-second");
+        assert!(registry.query_home_vision(&settings, HomeVisionScope::ComposeOnly,
+            &settings.presets[0].keyword, identity).is_empty());
+        assert_eq!(registry.query_home_vision(&settings, HomeVisionScope::QuestionAndImage,
+            "", identity).len(), 1);
+        settings.presets[0].keyword = "Duplicate".into();
+        settings.presets[1].keyword = "duplicate".into();
+        settings.presets[1].name = "另一个显示名".into();
+        assert!(registry.query_home_vision(&settings, HomeVisionScope::ComposeOnly,
+            "duplicate", identity).is_empty());
+        settings.revoke_vision_connection(&settings.providers[0].id.clone());
+        assert!(registry.query_home_vision(&settings, HomeVisionScope::QuestionAndImage,
+            "", identity).is_empty());
+    }
 
     #[test]
     fn opted_in_text_dispatch_respects_surfaces_non_text_and_legacy_actions() {

@@ -9,6 +9,22 @@ use windows_sys::Win32::{
         WindowsAndMessaging::*},
 };
 
+/// Win32 Edit and Unicode clipboard text stop at the first NUL. Show a
+/// control picture instead, without changing the canonical receipt used by Save.
+pub(crate) fn windows_text(receipt: &str) -> String {
+    let mut text = String::with_capacity(receipt.len());
+    let mut after_cr = false;
+    for ch in receipt.chars() {
+        match ch {
+            '\0' => text.push('␀'),
+            '\n' if !after_cr => text.push_str("\r\n"),
+            _ => text.push(ch),
+        }
+        after_cr = ch == '\r';
+    }
+    text
+}
+
 const CLASS: &str = "QingDockQuickOutput";
 const COPY_OUTPUT: u16 = 101;
 const SAVE_OUTPUT: u16 = 102;
@@ -291,7 +307,7 @@ impl Pane {
         let projection = job.map(|job| (job, phase == Phase::Terminal));
         unsafe {
             if self.projected != projection {
-                let display = text.replace("\r\n", "\n").replace('\n', "\r\n");
+                let display = windows_text(text);
                 SetWindowTextW(self.text, wide(&display).as_ptr());
                 self.projected = projection;
             }
@@ -365,5 +381,21 @@ impl Drop for Pane {
                 .is_some_and(|index| !slots.remove(index).destroyed)
         });
         if live { unsafe { DestroyWindow(self.hwnd); } }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_nul_does_not_hide_rest_of_quick_output() {
+        let receipt = "退出码：7\n\n输出\0尾部🦊\r\n后续\n[stderr]\n错误\0后缀\n";
+        let projected = windows_text(receipt);
+        assert_eq!(projected, "退出码：7\r\n\r\n输出␀尾部🦊\r\n后续\r\n[stderr]\r\n错误␀后缀\r\n");
+        let native = wide(&projected);
+        assert_eq!(native.iter().position(|&unit| unit == 0), Some(native.len() - 1));
+        assert_eq!(receipt.bytes().filter(|&b| b == 0).count(), 2);
+        assert_eq!(windows_text("甲\r乙\r\r\n丙"), "甲\r乙\r\r\n丙");
     }
 }

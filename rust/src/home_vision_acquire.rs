@@ -2,6 +2,8 @@
 //! remains separate; a current attachment never grants permission to send.
 use super::*;
 use crate::anywhere_wic::{self, NormalizedPng};
+use crate::plugins::HomeVisionScope;
+pub(super) use crate::plugins::HomeVisionMatch as VisionCandidate;
 use std::sync::atomic::AtomicU64;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 
@@ -111,12 +113,6 @@ struct Read {
     revoked: Arc<AtomicBool>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub(super) struct VisionCandidate {
-    pub(super) preset: core::Preset,
-    pub(super) target: core::VisionTarget,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PastedComposeKey {
     raster: host_clipboard::PastedRaster,
@@ -207,14 +203,13 @@ impl App {
         self.home_vision.draft.as_ref().is_some_and(|draft| draft.object.is_some())
     }
 
-    fn home_vision_allows_preset(&self, preset: &core::Preset, compose_only: bool) -> bool {
-        !compose_only || preset.text_dispatch.is_some_and(|p| p.mode == core::TextDispatchMode::Compose)
+    fn home_vision_scope(compose_only: bool) -> HomeVisionScope {
+        if compose_only { HomeVisionScope::ComposeOnly } else { HomeVisionScope::QuestionAndImage }
     }
 
     fn home_vision_has_target(&self, compose_only: bool) -> bool {
-        self.registry.plugin_visible(plugins::ANYWHERE, Surface::Launcher)
-            && self.settings.presets.iter().any(|p|
-                self.home_vision_allows_preset(p, compose_only) && self.settings.question_image_target(p).is_some())
+        !self.registry.query_home_vision(&self.settings, Self::home_vision_scope(compose_only),
+            "", consent_identity).is_empty()
     }
 
     fn home_vision_compose_only(&self) -> bool {
@@ -796,35 +791,12 @@ impl App {
         self.registry.enabled(plugins::ANYWHERE) && self.registry.plugin_visible(plugins::ANYWHERE, Surface::Launcher)
     }
 
-    fn allowed_pasted_compose(preset: &core::Preset) -> bool {
-        preset.web_url.is_none() && preset.text_dispatch.is_some_and(|policy|
-            policy.question_image && policy.mode == core::TextDispatchMode::Compose)
-    }
-
-    fn pasted_compose_target(&self, preset: &core::Preset) -> Option<core::VisionTarget> {
-        if !Self::allowed_pasted_compose(preset) || !self.pasted_compose_plugin_visible() { return None; }
-        self.settings.question_image_target(preset)
-    }
-
     pub(super) fn home_pasted_compose_rows(&self, filter: &str) -> Vec<(i32, Item)> {
         // PastedRaster is an already-published receipt, not a Clipboard read.
-        // No calls to disk, credentials, native clipboard or network here.
-        if self.pasted_raster().is_none() || !self.pasted_compose_plugin_visible() { return Vec::new(); }
-        let filter = filter.to_lowercase();
-        let rows = self.settings.presets.iter().filter_map(|preset| {
-            // This iteration already proves the preset is in live Settings.
-            if !Self::allowed_pasted_compose(preset) { return None; }
-            let target = self.settings.vision_target(preset.provider.as_deref()?)?;
-            let label = format!("{} [{}] · 打开图片草稿", consent_identity(&preset.name, 60),
-                consent_identity(&preset.keyword, 26));
-            (filter.is_empty() || label.to_lowercase().contains(&filter)
-                || preset.name.to_lowercase().contains(&filter) || preset.keyword.to_lowercase().contains(&filter))
-                .then(|| (label, VisionCandidate { preset: preset.clone(), target }))
-        }).collect::<Vec<_>>();
-        let mut counts = std::collections::BTreeMap::new();
-        for (label, _) in &rows { *counts.entry(label.to_lowercase()).or_insert(0usize) += 1; }
-        rows.into_iter().filter(|(label, _)| counts.get(&label.to_lowercase()) == Some(&1)).take(40)
-            .map(|(label, candidate)| (103, (label, Action::PastedCompose(Box::new(candidate)))))
+        // The search filter never becomes the question.
+        if self.pasted_raster().is_none() { return Vec::new(); }
+        self.registry.query_home_vision(&self.settings, HomeVisionScope::ComposeOnly, filter, consent_identity)
+            .into_iter().map(|(label, candidate)| (103, (label, Action::PastedCompose(Box::new(candidate)))))
             .collect()
     }
 
@@ -839,25 +811,16 @@ impl App {
             .then(|| (105, (label.into(), Action::PastedPrompt)))
     }
 
-    fn pasted_prompt_grants(settings: &Settings) -> Vec<VisionCandidate> {
-        // Named rows must be distinguishable before a Direct selection. Use
-        // the exact visible label and suppress conflicting/truncated names.
-        let mut counts = std::collections::BTreeMap::new();
-        let rows = settings.presets.iter().filter_map(|preset| {
-            let target = settings.question_image_target(preset)?;
-            let label = Self::home_vision_action_label(preset)?;
-            *counts.entry(label.to_lowercase()).or_insert(0usize) += 1;
-            Some((label, preset, target))
-        }).collect::<Vec<_>>();
-        rows.into_iter().filter_map(|(label, preset, target)| (counts.get(&label.to_lowercase()) == Some(&1))
-            .then(|| VisionCandidate { preset: preset.clone(), target })).take(40).collect()
+    fn pasted_prompt_grants(&self, settings: &Settings) -> Vec<VisionCandidate> {
+        self.registry.query_home_vision(settings, HomeVisionScope::QuestionAndImage, "", consent_identity)
+            .into_iter().map(|(_, candidate)| candidate).collect()
     }
 
     fn require_pasted_prompt_grants(&self, expected: &[VisionCandidate]) -> Res<()> {
         self.require_home_vision_config()?;
         let disk = ConfigRevision::read(&self.config)?.settings()?;
-        if expected.is_empty() || Self::pasted_prompt_grants(&self.settings).as_slice() != expected
-            || Self::pasted_prompt_grants(&disk).as_slice() != expected
+        if expected.is_empty() || self.pasted_prompt_grants(&self.settings).as_slice() != expected
+            || self.pasted_prompt_grants(&disk).as_slice() != expected
         { return Err("图片预设或模型连接已改变，未打开问题输入。".into()); }
         Ok(())
     }
@@ -934,7 +897,9 @@ impl App {
     pub(super) fn home_pasted_compose_current(&self, claim: &PastedComposeActivation, handed_off: bool) -> bool {
         self.home_pasted_input_current(&claim.input, handed_off)
             && matches!(self.items.get(claim.input.key.row), Some((_, Action::PastedCompose(current))) if current.as_ref() == &claim.candidate)
-            && self.pasted_compose_target(&claim.candidate.preset).as_ref() == Some(&claim.candidate.target)
+            && self.registry.query_home_vision(&self.settings, HomeVisionScope::ComposeOnly,
+                &String::from_utf16_lossy(&claim.input.units), consent_identity)
+                .iter().any(|(_, candidate)| candidate == &claim.candidate)
     }
 
     fn home_pasted_prompt_current(&self, claim: &PastedInputProof) -> bool {
@@ -974,7 +939,7 @@ impl App {
                 Vec::new()
             }
             PastedImageAction::Prompt(_) => {
-                let grants = Self::pasted_prompt_grants(&self.settings);
+                let grants = self.pasted_prompt_grants(&self.settings);
                 if grants.is_empty() { return Err("没有可辨认且已启用的图片预设。".into()); }
                 self.require_pasted_prompt_grants(&grants)?;
                 grants
@@ -1119,32 +1084,22 @@ impl App {
         checked_question(&self.home_vision_edit_units()?)
     }
 
-    fn home_vision_action_label(preset: &core::Preset) -> Option<String> {
-        let verb = if preset.text_dispatch?.mode == core::TextDispatchMode::Direct {
-            "直接发送图片"
-        } else { "打开图片草稿" };
-        Some(format!("{} [{}] · {verb}", consent_identity(&preset.name, 60), consent_identity(&preset.keyword, 26)))
-    }
-
     pub(super) fn home_vision_rows(&self) -> Vec<(i32, Item)> {
         // Only bounded in-memory state. No clipboard, disk, credential or
-        // network reads while typing/filtering, and no background selection.
-        if !self.show_home_vision_menu() || self.home_vision.read.is_some()
-            || !self.home_vision.draft.as_ref().is_some_and(|draft| draft.image.is_some())
-            || self.home_vision_body().is_none()
+        // network reads while typing; the question never doubles as a filter.
+        if self.view != View::Home || self.launcher_object.kind() != InputKind::None
+            || self.home_vision.read.is_some() || self.home_vision_body().is_none()
         {
             return Vec::new();
         }
-        let pinned = self.home_vision.draft.as_ref().and_then(|draft| draft.prompt_grants.as_ref());
-        self.settings.presets.iter().filter_map(|preset| {
-            if !self.home_vision_allows_preset(preset, self.home_vision_compose_only()) { return None; }
-            let target = self.settings.question_image_target(preset)?;
-            if pinned.is_some_and(|grants| !grants.iter().any(|grant| &grant.preset == preset && grant.target == target)) {
-                return None;
-            }
-            Some((0, (Self::home_vision_action_label(preset)?,
-                Action::Vision(Box::new(VisionCandidate { preset: preset.clone(), target })))))
-        }).take(40).collect()
+        let Some(draft) = self.home_vision.draft.as_ref().filter(|draft| draft.image.is_some()) else {
+            return Vec::new();
+        };
+        self.registry.query_home_vision(&self.settings, Self::home_vision_scope(self.home_vision_compose_only()),
+            "", consent_identity).into_iter()
+            .filter(|(_, candidate)| draft.prompt_grants.as_ref().is_none_or(|grants| grants.contains(candidate)))
+            .map(|(label, candidate)| (0, (label, Action::Vision(Box::new(candidate)))))
+            .collect()
     }
 
     fn capture_home_vision(&self, owner: HWND) -> Option<Activation> {
@@ -1180,9 +1135,9 @@ impl App {
             return None;
         }
         let draft = self.home_vision.draft.as_ref().filter(|d| d.id == claim.witness.session)?;
-        if !self.home_vision_allows_preset(&claim.candidate.preset, self.home_vision_compose_only())
-            || draft.prompt_grants.as_ref().is_some_and(|grants| !grants.contains(&claim.candidate)
-                || self.settings.question_image_target(&claim.candidate.preset).as_ref() != Some(&claim.candidate.target))
+        if !self.registry.query_home_vision(&self.settings, Self::home_vision_scope(self.home_vision_compose_only()),
+            "", consent_identity).iter().any(|(_, candidate)| candidate == &claim.candidate)
+            || draft.prompt_grants.as_ref().is_some_and(|grants| !grants.contains(&claim.candidate))
         { return None; }
         let (id, png) = draft.image.as_ref()?;
         let question = self.home_vision_body()?;

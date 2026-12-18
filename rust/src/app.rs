@@ -7889,9 +7889,13 @@ impl App {
         let notice = match request.action {
             QuickOutputAction::Copy => {
                 let sequence = host_clipboard::launcher_clipboard_sequence();
-                native::copy_if_unchanged(owner, &lines(&output.text), sequence, || current())?;
+                native::copy_if_unchanged(owner, &quick_output::windows_text(&output.text), sequence, || current())?;
                 if !current() { return Ok(()); }
-                "已复制输出。".to_owned()
+                if output.text.contains('\0') {
+                    "已复制输出；空字符显示为 ␀，保存输出可保留原文。".to_owned()
+                } else {
+                    "已复制输出。".to_owned()
+                }
             }
             QuickOutputAction::Save => {
                 if !self.choose_output_file(owner, &output.text, true, current)? { return Ok(()); }
