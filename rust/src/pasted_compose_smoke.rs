@@ -266,6 +266,7 @@ impl App {
         let revision = self.config_revision.take();
         let original = self.settings.clone();
         let registry = std::mem::take(&mut self.registry);
+        let original_search = LauncherDraft { text: get_units(self.search), selection: self.search_selection() };
         let wake = MSG { hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } };
         let mut clipboard_owner = None;
         let result = (|| -> Option<bool> {
@@ -297,7 +298,14 @@ impl App {
             self.config_revision = ConfigRevision::read(&path).ok();
             self.refresh_registry();
             self.focus();
+            // This fixture explicitly exercises the blank paste-first lane.
+            // The preceding Home fixtures deliberately restore nonempty Search.
+            set(self.search, "");
+            send(self.search, EM_SETSEL, 0, 0);
             self.dispatch_native_message(&wake);
+            let first_is_blank = unsafe { GetFocus() == self.search }
+                && get_units(self.search).is_empty() && self.search_selection() == (0, 0);
+            if !first_is_blank { return None; }
             let live = |app: &App| app.pasted_raster().is_some_and(|raster| raster.is_current());
             let first = ready && paste_png(self, "first");
             // Rendering a delayed clipboard format may change its sequence
@@ -466,7 +474,14 @@ impl App {
         let restored = std::fs::write(&path, settings).is_ok();
         let released = clipboard_owner.is_none_or(slow_clipboard_fixture::Fixture::finish);
         self.config_revision = revision;
+        let mut search = original_search.text.clone();
+        search.push(0);
+        let wrote_search = unsafe { SetWindowTextW(self.search, search.as_ptr()) } != 0;
+        let (from, to) = original_search.selection;
+        send(self.search, EM_SETSEL, from as usize, to as isize);
         self.dispatch_native_message(&wake);
-        result == Some(true) && restored && released
+        let search_restored = wrote_search && get_units(self.search) == original_search.text
+            && self.search_selection() == original_search.selection;
+        result == Some(true) && restored && released && search_restored
     }
 }
