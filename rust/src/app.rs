@@ -20552,7 +20552,20 @@ exit $Code
         let mut long_list = false;
         let mut long_list_last_executes = false;
         let dpi = unsafe { GetDpiForWindow(self.h).max(96) as i32 };
-        if long_setup {
+        let long_source = if long_setup { unsafe { Self::smoke_dialog_window() } } else { null_mut() };
+        let long_origin = if long_source.is_null() { None } else { unsafe {
+            let caret = ctl(long_source, "Edit", "", WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32, 0, 1);
+            if caret.is_null() { None } else {
+                MoveWindow(caret, 8, 8, 180, 26, 1);
+                ShowWindow(long_source, SW_SHOW);
+                SetForegroundWindow(long_source);
+                SetFocus(caret);
+                send(caret, EM_SETSEL, 0, 0);
+                (GetForegroundWindow() == long_source && GetFocus() == caret)
+                    .then(|| PickOrigin::read(long_source)).flatten()
+            }
+        }};
+        if let Some(origin) = long_origin {
             self.registry = Registry::load(&self.settings, &long_root, &long_root);
             for idx in 1..=7 {
                 self.pins.toggle(Surface::Selection, &format!("example.long-panel/a{idx}"));
@@ -20567,7 +20580,11 @@ exit $Code
                     self.pins.toggle(Surface::Selection, &hit.id);
                 }
             }
-            self.capture_done(Ok(String::new()));
+            // The earlier blank-menu case intentionally had no external
+            // proof. Here the owned caret supplies a synthetic confirmed-empty
+            // receipt for scrolling; the only executed row is local Settings.
+            self.finish_capture_with_exact_source(Ok(None), HostInput::None, None, Vec::new(),
+                Some((origin, false)), None, None, true);
             self.dispatch_native_message(&message);
             let long_height = height(self.h);
             let list_count = send(self.list, LB_GETCOUNT, 0, 0).max(0) as usize;
@@ -20580,8 +20597,8 @@ exit $Code
             let long_actions = self.items.iter().filter(|(_, action)| matches!(
                 action, Action::Registered(hit) if hit.plugin == "example.long-panel"
             )).count();
-            long_list = self.items.len() > selection_panel::PANEL_MAX_VISIBLE_ROWS
-                && long_actions == 7
+            long_list = self.has_confirmed_empty_pick_input() && self.pick_origin == Some(origin)
+                && self.items.len() > selection_panel::PANEL_MAX_VISIBLE_ROWS && long_actions == 7
                 && list_count == self.items.len()
                 && long_height > empty_height
                 && height(self.list) <= max_list_h
@@ -20646,6 +20663,7 @@ exit $Code
         self.settings_panel = None;
         self.registry = saved_registry;
         self.pins = saved_pins;
+        if !long_source.is_null() { unsafe { DestroyWindow(long_source); } }
         let _ = std::fs::remove_dir_all(&long_root);
         self.switch(View::Home);
         self.capture_done(Ok("汉".repeat(22_000)));
