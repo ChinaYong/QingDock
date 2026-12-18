@@ -529,15 +529,39 @@ impl App {
         let mut disk = self.checked_vision_configuration(preset, target, VisionSource::Home)?;
         let credit = if direct { self.home_vision_use(&claim.candidate) } else { None };
         if direct {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+            let results = self.results.hwnd();
             let size = image.metadata();
             let notice = vision_send_notice(target.provider(), preset, &question, (size.width(), size.height()), VisionSource::Home, None)?;
-            if !confirm_attachment_send(self.h, VISION_CONFIRM, &notice) { return Ok(()); }
-            if !current_host(self) || unsafe { GetFocus() } != self.results.hwnd()
-                || !Self::text_preset_plain_modifiers() || self.home_vision_source(&claim).is_none()
-            {
-                return Err(changed());
+            let ready = |app: &Self| current_host(app) && app.results.hwnd() == results
+                && unsafe { GetDlgItem(app.h, i32::from(RESULTS)) == results
+                    && IsWindowVisible(results) != 0 && IsWindowEnabled(results) != 0 }
+                && Self::text_preset_plain_modifiers() && app.home_vision_source(&claim).is_some()
+                && !app.user_job_active() && app.anywhere_paste.is_none()
+                && app.anywhere_question.as_ref().is_none_or(|window| window.document().is_none());
+            if !ready(self) || unsafe { GetFocus() } != results { return Err(changed()); }
+            let (approved, genuine, modal_stage) = crate::anywhere_attachment_modal::observe(
+                self.h, results, VISION_CONFIRM, || confirm_attachment_send(self.h, VISION_CONFIRM, &notice));
+            if !approved { return Ok(()); }
+            let returned = unsafe { GetFocus() };
+            let role = if returned == results { "results" } else if returned == self.h { "owner" }
+                else if returned.is_null() { "none" } else { "other" };
+            let exact = ready(self);
+            if self.test { Self::record_smoke(format_args!(
+                "Home image Direct modal: stage={modal_stage} focus={role} source_current={exact}"
+            )); }
+            if !exact { return Err(changed()); }
+            if returned != results {
+                // The exact modal can restore only the root HWND. Refocus the
+                // original Results child, never take a different child's focus.
+                if !genuine || !matches!(role, "none" | "owner") { return Err(changed()); }
+                self.checked_vision_configuration(preset, target, VisionSource::Home)?;
+                if !ready(self) || unsafe { GetFocus() } != returned { return Err(changed()); }
+                unsafe { SetFocus(results); }
             }
+            if !ready(self) || unsafe { GetFocus() } != results { return Err(changed()); }
             disk = self.checked_vision_configuration(preset, target, VisionSource::Home)?;
+            if !ready(self) || unsafe { GetFocus() } != results { return Err(changed()); }
         }
         let id = DocumentId::allocate(&mut self.next_anywhere_document)?;
         let doc = Document::from_home_vision(id, question.clone(), preset.clone(), target.clone(), image)?;

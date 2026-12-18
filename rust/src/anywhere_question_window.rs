@@ -12,8 +12,7 @@ use crate::{
     plugin_frame::{Frame, FrameEvent, Kind},
 };
 use std::{cell::RefCell, path::Path, ptr::{null, null_mut}};
-#[path = "anywhere_attachment_modal.rs"]
-mod attachment_modal;
+use crate::anywhere_attachment_modal as attachment_modal;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Gdi::{CreateFontW, DeleteObject, RedrawWindow, DEFAULT_CHARSET, HFONT,

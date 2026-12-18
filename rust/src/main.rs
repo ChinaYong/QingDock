@@ -83,6 +83,8 @@ mod anywhere_vision;
 #[cfg(windows)]
 mod anywhere_question_window;
 #[cfg(windows)]
+mod anywhere_attachment_modal;
+#[cfg(windows)]
 mod smoke;
 #[cfg(windows)]
 mod slow_clipboard_fixture;

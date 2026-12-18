@@ -1,4 +1,4 @@
-//! Observes the same-thread lifecycle of one owned Compose-image confirmation.
+//! Observes the same-thread lifecycle of one owned attachment confirmation.
 //! This receipt can restore an already-foreground owner’s original child;
 //! it does not by itself authorize Send or ever modify a native message.
 

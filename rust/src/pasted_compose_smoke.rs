@@ -21,6 +21,7 @@ const QUESTION: &str = "实际问题 🦊";
 const SYSTEM: &str = "只用于合成图片验收的指令。";
 const DIRECT_QUESTION: &str = "直发的实际问题 🐧";
 const DIRECT_SYSTEM: &str = "只用于主页图片直发验收的指令。";
+const CHANGED_DIRECT_QUESTION: &str = "确认期间修改的问题 🐢";
 const CONFIRM: &str = "确认发送图片提问";
 const TIMER: usize = 937;
 const UP: LPARAM = (3u32 << 30) as LPARAM | 1;
@@ -29,6 +30,8 @@ struct Confirmation {
     body: String,
     choice: i32,
     before_approval: Option<Rc<smoke::LoopbackProbe>>,
+    change_edit: Option<HWND>,
+    changed_edit: bool,
     deadline: std::time::Instant,
     accepted: bool,
     forced: bool,
@@ -57,6 +60,16 @@ unsafe extern "system" fn confirm_fixture(owner: HWND, _: u32, _: usize, _: u32)
             state.forced = true;
             external_home::post_owned_fixture_cancel(dialog);
             return;
+        }
+        if let Some(edit) = state.change_edit.take() {
+            state.changed_edit = GetParent(edit) == owner
+                && SetWindowTextW(edit, wide(CHANGED_DIRECT_QUESTION).as_ptr()) != 0
+                && get(edit) == CHANGED_DIRECT_QUESTION;
+            if !state.changed_edit {
+                state.forced = true;
+                external_home::post_owned_fixture_cancel(dialog);
+                return;
+            }
         }
         let ok = GetDlgItem(dialog, state.choice);
         state.accepted = !ok.is_null() && GetParent(ok) == dialog
@@ -217,7 +230,7 @@ fn exercise_paste_first_prompt(
             "问题预览：{}\n预设指令预览：{}\n\n点「确定」才发送。"),
             origin, direct.name, QUESTION, SYSTEM);
         CONFIRMATION.with(|slot| *slot.borrow_mut() = Some(Confirmation {
-            body, choice: IDCANCEL, before_approval: None, deadline: std::time::Instant::now() + std::time::Duration::from_secs(2),
+            body, choice: IDCANCEL, before_approval: None, change_edit: None, changed_edit: false, deadline: std::time::Instant::now() + std::time::Duration::from_secs(2),
             accepted: false, forced: false,
         }));
     }
@@ -285,29 +298,42 @@ fn exercise_pasted_direct_approval(
             .is_some_and(|(_, image)| image.encoded() == png.encoded());
     App::record_smoke(format_args!("pasted Home Direct: owned_empty_image_draft={ready}"));
     if !ready { return Some(false); }
-    set(app.search, DIRECT_QUESTION);
-    app.dispatch_native_message(&MSG { hwnd: owner, message: WM_NULL, ..unsafe { std::mem::zeroed() } });
-    let row = app.items.iter().position(|(_, item)| matches!(item, Action::Vision(hit)
-        if &hit.preset == preset && hit.target == target))?;
-    let before = app.home_vision_body().as_deref() == Some(DIRECT_QUESTION) && select(app, row)
-        && native_enter(app, field, WM_KEYDOWN) && app.home_vision.enter.is_some() && quiet(app);
-    if before {
-        let origin = target.provider().url.strip_suffix("/v1/chat/completions")?;
-        let body = format!(concat!("发送这个图片提问？\n\n模型：qingdock-smoke\n连接：smoke-direct-png\n",
-            "目标主机：{}\n预设：{}\n\n发送 1 张 PNG（2×1）、完整问题和预设指令。\n",
-            "问题预览：{}\n预设指令预览：{}\n\n点「确定」才发送。"),
-            origin, preset.name, DIRECT_QUESTION, DIRECT_SYSTEM);
-        CONFIRMATION.with(|slot| *slot.borrow_mut() = Some(Confirmation {
-            body, choice: IDOK, before_approval: Some(peer.clone()),
-            deadline: std::time::Instant::now() + std::time::Duration::from_secs(2),
-            accepted: false, forced: false,
-        }));
-    }
-    let armed = before && unsafe { SetTimer(owner, TIMER, 20, Some(confirm_fixture)) } != 0;
-    let released = armed && native_enter(app, field, WM_KEYUP);
-    unsafe { KillTimer(owner, TIMER); }
-    let approved = CONFIRMATION.with(|slot| slot.borrow_mut().take()
-        .is_some_and(|receipt| receipt.accepted && !receipt.forced));
+    let wake = MSG { hwnd: owner, message: WM_NULL, ..unsafe { std::mem::zeroed() } };
+    let origin = target.provider().url.strip_suffix("/v1/chat/completions")?;
+    let body = format!(concat!("发送这个图片提问？\n\n模型：qingdock-smoke\n连接：smoke-direct-png\n",
+        "目标主机：{}\n预设：{}\n\n发送 1 张 PNG（2×1）、完整问题和预设指令。\n",
+        "问题预览：{}\n预设指令预览：{}\n\n点「确定」才发送。"),
+        origin, preset.name, DIRECT_QUESTION, DIRECT_SYSTEM);
+    let confirm = |app: &mut App, change| -> Option<(bool, bool, bool, bool)> {
+        set(app.search, DIRECT_QUESTION);
+        app.dispatch_native_message(&wake);
+        let row = app.items.iter().position(|(_, item)| matches!(item, Action::Vision(hit)
+            if &hit.preset == preset && hit.target == target))?;
+        let before = app.home_vision_body().as_deref() == Some(DIRECT_QUESTION) && select(app, row)
+            && native_enter(app, field, WM_KEYDOWN) && app.home_vision.enter.is_some() && quiet(app);
+        if before {
+            CONFIRMATION.with(|slot| *slot.borrow_mut() = Some(Confirmation {
+                body: body.clone(), choice: IDOK, before_approval: Some(peer.clone()),
+                change_edit: change, changed_edit: false,
+                deadline: std::time::Instant::now() + std::time::Duration::from_secs(2),
+                accepted: false, forced: false,
+            }));
+        }
+        let armed = before && unsafe { SetTimer(owner, TIMER, 20, Some(confirm_fixture)) } != 0;
+        let released = armed && native_enter(app, field, WM_KEYUP);
+        unsafe { KillTimer(owner, TIMER); }
+        let (approved, changed) = CONFIRMATION.with(|slot| slot.borrow_mut().take()
+            .map(|receipt| (receipt.accepted && !receipt.forced, receipt.changed_edit)).unwrap_or_default());
+        Some((before, released, approved, changed))
+    };
+    // Changing the actual Home edit while the exact modal is open must not
+    // transfer its approval to the altered question or start a request.
+    let (before, released, approved, changed) = confirm(app, Some(app.search))?;
+    let stale = before && released && approved && changed && quiet(app) && app.home_vision_active()
+        && app.home_vision_body().as_deref() == Some(CHANGED_DIRECT_QUESTION);
+    App::record_smoke(format_args!("pasted Home Direct: changed_during_owned_approval_refused={stale}"));
+    if !stale { return Some(false); }
+    let (before, released, approved, _) = confirm(app, None)?;
     let exact_draft = |window: &crate::anywhere_question_window::QuestionWindow| {
         window.raw_question().ok().as_deref() == Some(DIRECT_QUESTION)
             && window.document().is_some_and(|doc| doc.vision_source() == Some(VisionSource::Home)
@@ -498,7 +524,7 @@ impl App {
             let held = parked && native_enter(self, button, WM_KEYDOWN) && quiet(self);
             if held {
                 CONFIRMATION.with(|slot| *slot.borrow_mut() = Some(Confirmation {
-                    body: expected, choice: IDOK, before_approval: None, deadline: std::time::Instant::now() + std::time::Duration::from_secs(2),
+                    body: expected, choice: IDOK, before_approval: None, change_edit: None, changed_edit: false, deadline: std::time::Instant::now() + std::time::Duration::from_secs(2),
                     accepted: false, forced: false,
                 }));
             }
