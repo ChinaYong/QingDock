@@ -1,5 +1,5 @@
-//! Native consent for the local image candidate on an ordinary pasted Home
-//! object. The descriptor and clipboard receipt grant no access by themselves.
+//! Native consent for offline image actions on Home. Neither clipboard
+//! descriptors nor a reported drop path grant access by themselves.
 
 use super::*;
 use crate::{
@@ -60,24 +60,42 @@ fn prepare_png(mode: HomePngMode, expected: (u32, u32), raw: host_clipboard::Hom
 pub(super) enum OfflineImageMode { Inspect, PreparePng(HomePngMode) }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum OfflineImageSource {
+    Clipboard(host_clipboard::PastedRaster, crate::host_input::ImageMetadata),
+    DroppedJpeg { result_input: u64 },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct OfflineImageKey {
     pub(super) mode: OfflineImageMode,
     pub(super) result_focus: Option<u64>,
-    pub(super) raster: host_clipboard::PastedRaster,
+    source: OfflineImageSource,
     pub(super) field: usize,
     rows: u64,
     row: usize,
-    metadata: crate::host_input::ImageMetadata,
 }
 
 impl OfflineImageKey {
     pub(super) fn matches_decoded_size(self, size: crate::host_input::ImageMetadata) -> bool {
-        (size.width(), size.height()) == (self.metadata.width(), self.metadata.height())
+        matches!(self.source, OfflineImageSource::Clipboard(_, metadata)
+            if (size.width(), size.height()) == (metadata.width(), metadata.height()))
     }
 
     pub(super) fn prepare_png(self, raw: host_clipboard::HomeVisionClipboard) -> Option<PreparedHomePng> {
         let OfflineImageMode::PreparePng(mode) = self.mode else { return None; };
-        prepare_png(mode, (self.metadata.width(), self.metadata.height()), raw)
+        let OfflineImageSource::Clipboard(_, metadata) = self.source else { return None; };
+        prepare_png(mode, (metadata.width(), metadata.height()), raw)
+    }
+
+    pub(super) fn raster(self) -> Option<host_clipboard::PastedRaster> {
+        match self.source {
+            OfflineImageSource::Clipboard(raster, _) => Some(raster),
+            OfflineImageSource::DroppedJpeg { .. } => None,
+        }
+    }
+
+    pub(super) fn receipt_is_current(self) -> bool {
+        self.raster().is_none_or(|raster| raster.is_current())
     }
 }
 
@@ -104,9 +122,9 @@ impl OfflineImageGesture {
 
 impl App {
     pub(in crate::app) fn home_offline_image_row(&self, filter: &str) -> Option<(i32, Item)> {
-        // Read only the in-memory native paste receipt during matching. An
-        // unrelated copy later is detected only at explicit activation.
-        self.pasted_raster()?;
+        // Both branches use in-memory receipts only. The native drop is
+        // still a FileList, not an Image descriptor or a decoded raster.
+        self.home_offline_image_source()?;
         let label = offline_image::ACTION_LABEL;
         if !filter.is_empty() && !label.to_lowercase().contains(&filter.to_lowercase()) {
             return None;
@@ -133,9 +151,22 @@ impl App {
         }
     }
 
+    fn home_offline_image_source(&self) -> Option<OfflineImageSource> {
+        if let (Some(raster), Some(&metadata)) = (self.pasted_raster(), self.launcher_object.as_image()) {
+            return Some(OfflineImageSource::Clipboard(raster, metadata));
+        }
+        if !self.launcher_draft.as_ref().is_some_and(|draft| draft.native_drop) { return None; }
+        crate::explorer_selection::dropped_jpeg_path(&self.launcher_object)?;
+        Some(OfflineImageSource::DroppedJpeg { result_input: home_text_preview::result_input_generation() })
+    }
+
     pub(super) fn owns_home_offline_image(&self, key: OfflineImageKey) -> bool {
-        self.pasted_raster() == Some(key.raster)
-            && self.launcher_object.as_image() == Some(&key.metadata)
+        // Selection/focus generation gates activation and result publication,
+        // but does not transfer ownership of an existing status line.
+        match (self.home_offline_image_source(), key.source) {
+            (Some(OfflineImageSource::DroppedJpeg { .. }), OfflineImageSource::DroppedJpeg { .. }) => true,
+            (source, saved) => source == Some(saved),
+        }
     }
 
     fn home_offline_image_key(&self, field: HWND) -> Option<OfflineImageKey> {
@@ -152,10 +183,12 @@ impl App {
         // Capture the actual Results child's native loss generation with
         // the gesture. A later away/back to the same HWND is not the same
         // authorization (even without any Search focus or input change).
-        let result_focus = matches!(mode, OfflineImageMode::PreparePng(_))
+        let source = self.home_offline_image_source()?;
+        let result_focus = (matches!(mode, OfflineImageMode::PreparePng(_)) ||
+            matches!(source, OfflineImageSource::DroppedJpeg { .. }))
             .then(|| RESULT_FOCUS.load(Ordering::Acquire));
-        Some(OfflineImageKey { mode, result_focus, raster: self.pasted_raster()?, field: field as usize,
-            rows: HOME_RESULT_ROWS.with(Cell::get), row, metadata: *self.launcher_object.as_image()? })
+        Some(OfflineImageKey { mode, result_focus, source, field: field as usize,
+            rows: HOME_RESULT_ROWS.with(Cell::get), row })
     }
 
     fn capture_home_offline_image(&self, field: HWND) -> Option<OfflineImageActivation> {
@@ -170,14 +203,14 @@ impl App {
         self.home_offline_image_key(key.field as HWND) == Some(key)
             && self.action_stamp() == read.stamp && SEARCH_FOCUS.with(Cell::get) == read.focus
             && self.home_vision_edit_units().as_ref() == Some(&read.question)
-            && self.search_selection() == read.range && key.raster.is_current()
+            && self.search_selection() == read.range && key.receipt_is_current()
     }
 
     pub(in crate::app) fn start_home_offline_image(&mut self, claim: OfflineImageActivation) -> Res<()> {
         if self.capture_home_offline_image(claim.key.field as HWND).as_ref() != Some(&claim) {
             return Err(OFFLINE_CHANGED.into());
         }
-        if !claim.key.raster.is_current() { return Err(PASTED_CHANGED.into()); }
+        if !claim.key.receipt_is_current() { return Err(PASTED_CHANGED.into()); }
         if self.home_vision.read.is_some() {
             return Err("仍有图片读取进行中，请稍后再试。".into());
         }
@@ -276,8 +309,12 @@ impl App {
     pub(in crate::app) fn finish_home_offline_image(&mut self, request: u64, outcome: Option<ImageSummary>)
         -> Option<ImageSummary>
     {
-        self.finish_home_offline_read(request, false)?;
-        if outcome.is_none() { self.status("无法离线检查该图片。请重新粘贴 PNG 或普通位图。"); }
+        let key = self.finish_home_offline_read(request, false)?;
+        if outcome.is_none() {
+            self.status(if key.raster().is_none() {
+                "无法离线检查：请选择可读取且格式受支持的本地 JPG/JPEG。"
+            } else { "无法离线检查该图片。请重新粘贴 PNG 或普通位图。" });
+        }
         outcome
     }
 
@@ -292,7 +329,7 @@ impl App {
             self.status("无法处理此图片：只支持有界的普通 PNG 或无掩码的普通位图，不会改读其他格式。");
             return None;
         }
-        Some((key.raster, outcome?))
+        Some((key.raster()?, outcome?))
     }
 
     fn finish_home_offline_read(&mut self, request: u64, png: bool) -> Option<OfflineImageKey> {
@@ -310,7 +347,7 @@ impl App {
                 && self.home_feedback.borrow().as_str() == OFFLINE_READING
             {
                 self.status(if std::time::Instant::now() >= read_until { "离线图片读取超时；已保留原图。" }
-                    else if !key.raster.is_current() { PASTED_CHANGED } else { OFFLINE_CHANGED });
+                    else if !key.receipt_is_current() { PASTED_CHANGED } else { OFFLINE_CHANGED });
             }
             return None;
         }

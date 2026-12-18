@@ -17,6 +17,9 @@ thread_local! {
     static RESULT_INPUT: InputEpoch = InputEpoch::default();
 }
 
+pub(super) fn result_input_generation() -> u64 { RESULT_INPUT.with(InputEpoch::current) }
+pub(super) fn result_input_guard() -> impl Fn() -> bool + Send + 'static { RESULT_INPUT.with(InputEpoch::guard) }
+
 pub(super) fn note_result_change() { RESULT_INPUT.with(InputEpoch::invalidate); }
 
 #[derive(Clone)]

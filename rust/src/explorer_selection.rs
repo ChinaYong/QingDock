@@ -314,8 +314,8 @@ mod anywhere_file_reader;
 mod image_copy_save;
 
 pub(crate) use anywhere_file_reader::{
-    FileReadKind, read_local_text_preview, read_shortcut_import_config,
-    shortcut_import_program_drive_is_local, SHORTCUT_CONFIG_MAX_BYTES,
+    dropped_jpeg_path, read_dropped_jpeg_summary, FileReadKind, read_local_text_preview, read_shortcut_import_config,
+    shortcut_import_program_drive_is_local, DROPPED_JPEG_KIND, SHORTCUT_CONFIG_MAX_BYTES,
 };
 pub(crate) use image_copy_save::save_new_local_image;
 

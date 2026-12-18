@@ -1,10 +1,82 @@
-//! Hosted-only smoke of the public Home clipboard-to-offline-report path.
+//! Hosted-only smoke of native Home input to the offline image report.
 
 use super::*;
 use crate::{offline_image::ACTION_LABEL, slow_clipboard_fixture};
 use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
 
 impl App {
+    pub(in crate::app) fn exercise_home_dropped_jpeg(&mut self, drop: impl Fn(&mut Self, &str) -> bool) -> bool {
+        if !self.test || std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+            || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        { return true; }
+
+        struct Temp(PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(self.0.join("owned.JPEG"));
+                let _ = std::fs::remove_dir(&self.0);
+            }
+        }
+        let Ok(id) = native::new_shortcut_history_id() else { return false; };
+        let root = std::env::temp_dir().join(format!("QingDock-DropJpeg-{id}"));
+        if std::fs::create_dir(&root).is_err() { return false; }
+        let root = Temp(root);
+        // TEMP can be an 8.3 alias. Resolve only the owned fixture directory.
+        let Ok(canonical) = std::fs::canonicalize(&root.0) else { return false; };
+        let Some(dos) = canonical.to_str().and_then(|path| path.strip_prefix(r"\\?\")) else { return false; };
+        let file = std::path::Path::new(dos).join("owned.JPEG");
+        if std::fs::write(&file, anywhere_wic::JPEG_FIXTURE).is_err() { return false; }
+        let Some(path) = file.to_str() else { return false; };
+        let log = std::mem::take(&mut self.log);
+        let seq = host_clipboard::launcher_clipboard_sequence();
+        let jobs = self.next;
+        let wake = MSG { hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } };
+        let result = (|| -> Option<bool> {
+            if !drop(self, path) || self.home_vision.read.is_some() { return None; }
+            set(self.search, "离线检查");
+            self.dispatch_native_message(&wake);
+            send(self.search, EM_SETSEL, 1, 3);
+            let row = self.items.iter().position(|(label, action)|
+                label == ACTION_LABEL && matches!(action, Action::OfflineHomeImage))?;
+            self.select_row(row);
+            let list = self.results.hwnd();
+            unsafe { SetFocus(list); }
+            if unsafe { GetForegroundWindow() != self.h || GetFocus() != list } { return None; }
+            let key = |app: &mut Self, message, l_param| app.dispatch_native_message(&MSG {
+                hwnd: list, message, wParam: usize::from(VK_RETURN), lParam: l_param, ..wake
+            });
+            let up = (3u32 << 30) as i32 as LPARAM | 1;
+            key(self, WM_KEYDOWN, 1);
+            let down_only = self.home_vision.read.is_none();
+            key(self, WM_KEYUP, up);
+            let started = self.home_vision.read.is_some();
+            // Mutate the native receipt before any worker reply can be
+            // dispatched on the UI thread, even if decode has already exited.
+            send(self.search, EM_SETSEL, 0, 0);
+            let stale_discarded = self.pump_paste_test(1500, |app| app.home_vision.read.is_none())
+                && self.view == View::Home && self.log.is_empty();
+            if !(down_only && started && stale_discarded) { return Some(false); }
+            key(self, WM_KEYDOWN, 1);
+            key(self, WM_KEYUP, up);
+            let finished = self.pump_paste_test(1500, |app| app.home_vision.read.is_none());
+            let report = finished && self.view == View::Log && self.log_process.is_none()
+                && self.log_text().starts_with("图片 3×2 · 统计 6 个像素 · 可见平均色 #")
+                && get(self.text) == self.log_text();
+            let quiet = self.next == jobs && self.busy.is_none()
+                && host_clipboard::launcher_clipboard_sequence() == seq;
+            Self::record_smoke(format_args!(
+                "native JPEG activation: down_only={down_only} started={started} stale_discarded={stale_discarded} report={report} no_send_or_clipboard_change={quiet}"
+            ));
+            Some(report && quiet)
+        })();
+        if self.view != View::Home { self.switch(View::Home); }
+        self.restore_launcher_draft();
+        self.dispatch_native_message(&wake);
+        self.log = log;
+        result == Some(true)
+    }
+
     pub(in crate::app) fn exercise_home_offline_image(&mut self) -> bool {
         if !self.test || std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
             || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")

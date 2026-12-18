@@ -243,6 +243,38 @@ pub(crate) fn read_local_text_preview(
     Ok(preview)
 }
 
+pub(crate) const DROPPED_JPEG_KIND: FileReadKind = FileReadKind::Jpeg {
+    allow_downsample: false, allow_progressive: false,
+};
+
+/// Path shape only; a native HDROP does not attest Shell type or contents.
+pub(crate) fn dropped_jpeg_path(frozen: &crate::host_input::HostInput) -> Option<&Path> {
+    let [path] = frozen.as_files()? else { return None; };
+    literal_path(path, DROPPED_JPEG_KIND)?;
+    Some(path)
+}
+
+/// Only the explicit Home action calls this with its frozen drop and guards.
+pub(crate) fn read_dropped_jpeg_summary(
+    frozen: &crate::host_input::HostInput, authorized_at: Instant, cancel: &AtomicBool,
+    still_current: impl Fn() -> bool,
+) -> Res<crate::offline_image::ImageSummary> {
+    let window = ReadWindow { authorized_at, cancel, kind: DROPPED_JPEG_KIND };
+    let path = dropped_jpeg_path(frozen).ok_or(UNAVAILABLE)?;
+    let current = || {
+        window.check()?;
+        if still_current() { Ok(()) } else { Err(SOURCE_CHANGED.into()) }
+    };
+    let bytes = read_attested(path, &window, &still_current, &current)?;
+    current()?;
+    let image = crate::anywhere_wic::normalize_jpeg(bytes)
+        .map_err(|_| "该文件不是受支持的本地 JPEG。")?;
+    current()?;
+    let summary = crate::offline_image::analyze(&image).map_err(|_| "未能在本机生成图片信息。")?;
+    current()?;
+    Ok(summary)
+}
+
 pub(crate) const SHORTCUT_CONFIG_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 /// The independent Quick Commands settings picker returned this exact JSON
@@ -353,7 +385,10 @@ fn owned_handle_reads_only_the_selected_exact_text() {
     struct Temp(PathBuf);
     impl Drop for Temp {
         fn drop(&mut self) {
-            for name in ["exact.md", "alias.md", "exact.png", "exact.JpEg"] { let _ = fs::remove_file(self.0.join(name)); }
+            for name in ["exact.md", "alias.md", "exact.png", "exact.JpEg", "spoof.jpg", "corrupt.jpg"] {
+                let _ = fs::remove_file(self.0.join(name));
+            }
+            let _ = fs::remove_dir(self.0.join("directory.jpeg"));
             let _ = fs::remove_dir(&self.0);
         }
     }
@@ -420,6 +455,29 @@ fn owned_handle_reads_only_the_selected_exact_text() {
     let jpeg_bytes = read_from_verified_view(&jpeg, &jpeg_window, || true, attest).unwrap();
     assert_eq!(jpeg_bytes.as_slice(), crate::anywhere_wic::JPEG_FIXTURE);
     assert_eq!(checks.get(), 3);
+    let dropped = crate::host_input::HostInput::files(vec![jpeg.clone()]).unwrap();
+    let report = read_dropped_jpeg_summary(&dropped, Instant::now(), &cancel, || true).unwrap().report();
+    let color = report.strip_prefix("图片 3×2 · 统计 6 个像素 · 可见平均色 #").unwrap();
+    let hex = color.strip_suffix("（按不透明度加权） · 仅本地").unwrap();
+    let rgb = u32::from_str_radix(hex, 16).unwrap();
+    // The owned grayscale fixture averages 126 with an independent decoder;
+    // allow a one-level rounding difference from the platform JPEG decoder.
+    assert!((125..=127).any(|gray| rgb == gray * 0x010101));
+    assert!(read_dropped_jpeg_summary(&dropped, Instant::now(), &cancel, || false).is_err());
+    assert!(read_dropped_jpeg_summary(&dropped, Instant::now() - DROPPED_JPEG_KIND.window(), &cancel,
+        || panic!("stale drop must not enter the source check")).is_err());
+
+    let spoof = Path::new(dos).join("spoof.jpg");
+    fs::write(&spoof, crate::anywhere_wic::PNG_FIXTURE).unwrap();
+    let corrupt = Path::new(dos).join("corrupt.jpg");
+    fs::write(&corrupt, &crate::anywhere_wic::JPEG_FIXTURE[..24]).unwrap();
+    let folder = Path::new(dos).join("directory.jpeg");
+    fs::create_dir(&folder).unwrap();
+    for path in [spoof, corrupt, folder] {
+        let claimed = crate::host_input::HostInput::files(vec![path]).unwrap();
+        assert!(dropped_jpeg_path(&claimed).is_some());
+        assert!(read_dropped_jpeg_summary(&claimed, Instant::now(), &cancel, || true).is_err());
+    }
     let png_only = ReadWindow { authorized_at: Instant::now(), cancel: &cancel, kind: FileReadKind::Png };
     assert!(read_from_verified_view(&jpeg, &png_only, || true,
         || panic!("a PNG receipt must reject the JPEG suffix before native selection attestation")).is_err());

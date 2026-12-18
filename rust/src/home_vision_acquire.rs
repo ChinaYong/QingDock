@@ -388,7 +388,7 @@ impl App {
         let id = self.home_vision.allocate()?;
         text.push(0);
         let prior = LauncherObjectReturn { edit: LauncherDraft { text, selection },
-            layout: self.home_layout_snapshot(), raster: None, prepaste_question: false };
+            layout: self.home_layout_snapshot(), raster: None, prepaste_question: false, native_drop: false };
         let object = if imported.is_some() {
             let original = self.launcher_draft.take().ok_or("原图片已不在主页中。")?;
             Some(ReturnedObject {
@@ -559,7 +559,13 @@ impl App {
     fn queue_home_image_read(&mut self, target: ReadTarget, pasted: Option<PastedRead>) -> Res<()> {
         let request = self.home_vision.allocate()?;
         let revoked = Arc::new(AtomicBool::new(false));
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let authorized_at = std::time::Instant::now();
+        let dropped = match target {
+            ReadTarget::Offline(key) if key.raster().is_none() => Some(self.launcher_object.clone()),
+            _ => None,
+        };
+        let until = authorized_at + if dropped.is_some() { crate::explorer_selection::DROPPED_JPEG_KIND.window() }
+            else { std::time::Duration::from_secs(8) };
         let feedback = pasted.as_ref().map_or(if matches!(target, ReadTarget::Offline(_)) { OFFLINE_READING }
             else { READING }, PastedRead::feedback);
         let read = Read {
@@ -577,27 +583,36 @@ impl App {
         let bridge = self.bridge.clone();
         let (owner, field) = (self.h as usize, self.search as usize);
         let strict = match target {
-            ReadTarget::Offline(key) => Some((key.field, key.raster, key.result_focus)),
-            ReadTarget::PastedAction(key) => Some((key.field, key.raster, Some(key.focus))),
+            ReadTarget::Offline(key) => Some((key.field, key.raster(), key.result_focus)),
+            ReadTarget::PastedAction(key) => Some((key.field, Some(key.raster), Some(key.focus))),
             _ => None,
         }.map(|(field, raster, focus)| (field, raster, focus, INPUT_EPOCH.with(InputEpoch::guard)));
+        let result_input = dropped.as_ref().map(|_| home_text_preview::result_input_guard());
         if thread::Builder::new().name("qingdock-home-image".into()).spawn(move || {
             let current = || {
                 !revoked.load(Ordering::Acquire) && match &strict {
                     Some((field, raster, focus, epoch)) => epoch() && std::time::Instant::now() < until
                         && unsafe { GetForegroundWindow() } == owner as HWND
-                        && native::focused_window(owner as HWND) == *field as HWND && raster.is_current()
+                        && native::focused_window(owner as HWND) == *field as HWND
+                        && raster.is_none_or(|raster| raster.is_current())
+                        && result_input.as_ref().is_none_or(|epoch| epoch())
                         && focus.is_none_or(|then| RESULT_FOCUS.load(Ordering::Acquire) == then),
                     None => !matches!(target, ReadTarget::Pasted(_))
                         || (unsafe { GetForegroundWindow() } == owner as HWND
                             && native::focused_window(owner as HWND) == field as HWND),
                 }
             };
+            if let Some(input) = dropped {
+                let outcome = crate::explorer_selection::read_dropped_jpeg_summary(
+                    &input, authorized_at, &revoked, &current).ok();
+                bridge.send(Worker::HomeOfflineImage(request, outcome.filter(|_| current())));
+                return;
+            }
             if let ReadTarget::Offline(key) = target {
                 if matches!(key.mode, OfflineImageMode::PreparePng(_)) {
                     // Exact previously stamped clipboard format only. Reuse
                     // the existing guard and close Clipboard before codec work.
-                    let outcome = key.raster.read(&current).filter(|_| current())
+                    let outcome = key.raster().and_then(|raster| raster.read(&current)).filter(|_| current())
                         .and_then(|raw| key.prepare_png(raw)).filter(|_| current());
                     bridge.send(Worker::HomePngPrepared(request, outcome));
                     return;
@@ -608,7 +623,7 @@ impl App {
                     ReadTarget::Draft(_, sequence) => host_clipboard::read_home_vision_clipboard(sequence, &current),
                     ReadTarget::Pasted(raster) => raster.read(&current),
                     ReadTarget::PastedAction(key) => key.raster.read(&current),
-                    ReadTarget::Offline(key) => key.raster.read(&current),
+                    ReadTarget::Offline(key) => key.raster().and_then(|raster| raster.read(&current)),
                 };
                 // Close the Clipboard before a decoder/encoder can run.
                 // Object rows keep the exact native window/receipt live
@@ -691,7 +706,7 @@ impl App {
                 self.revoke_home_vision_read();
                 if owns && self.home_feedback.borrow().as_str() == OFFLINE_READING {
                     self.status(if expired { "离线图片读取超时；已保留原图。" }
-                        else if !key.raster.is_current() { PASTED_CHANGED } else { HOME_OBJECT_READY });
+                        else if !key.receipt_is_current() { PASTED_CHANGED } else { HOME_OBJECT_READY });
                 }
             }
         } else if let Some(pasted) = read.pasted.as_ref() {

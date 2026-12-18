@@ -1197,7 +1197,11 @@ struct LauncherObjectReturn {
     layout: Option<HomeLayoutSnapshot>,
     raster: Option<host_clipboard::PastedRaster>,
     prepaste_question: bool,
+    native_drop: bool,
 }
+
+#[derive(Clone, Copy)]
+enum LauncherObjectOrigin { Programmatic, NativePaste, ActiveNativeDrop }
 
 struct PasteTarget {
     selection: (u32, u32),
@@ -5033,7 +5037,7 @@ impl App {
                     && target.prepaste_question.as_ref().is_some_and(|(stamp, focus, edit)|
                         *stamp == self.action_stamp() && *focus == home_vision_acquire::SEARCH_FOCUS.with(Cell::get)
                         && self.capture_home_prepaste_question().as_ref() == Some(edit));
-                self.apply_launcher_object_with_raster(input, thumbnail, raster, true, carries_question);
+                self.apply_launcher_object_with_raster(input, thumbnail, raster, LauncherObjectOrigin::NativePaste, carries_question);
             }
             Some(LauncherClipboard::Text(mut units)) if target.editor.is_some() => {
                 if units.is_empty() { self.status("剪贴板文本为空。"); return; }
@@ -5055,18 +5059,18 @@ impl App {
         self.apply_launcher_object(input, None);
     }
     fn apply_launcher_object(&mut self, input: HostInput, thumbnail: Option<Thumbnail>) {
-        self.apply_launcher_object_with_raster(input, thumbnail, None, false, false);
+        self.apply_launcher_object_with_raster(input, thumbnail, None, LauncherObjectOrigin::Programmatic, false);
     }
 
     fn apply_launcher_object_with_raster(
         &mut self, input: HostInput, thumbnail: Option<Thumbnail>, raster: Option<host_clipboard::PastedRaster>,
-        explicit_native: bool, carries_question: bool,
+        origin: LauncherObjectOrigin, carries_question: bool,
     ) {
         self.revoke_pasted_home_image_read();
         self.cancel_home_text_preview();
         self.paste_target = None;
         if !matches!(input.kind(), InputKind::Image | InputKind::FileList) { return; }
-        self.home_text_preview.publish(&input, explicit_native);
+        self.home_text_preview.publish(&input, !matches!(origin, LauncherObjectOrigin::Programmatic));
         self.home_clear_undo = None;
         INPUT_EPOCH.with(InputEpoch::invalidate);
         // Replacing an object keeps the original edit for Escape, but cannot
@@ -5080,6 +5084,7 @@ impl App {
                 layout: self.home_layout_snapshot(),
                 raster: None,
                 prepaste_question: false,
+                native_drop: false,
             });
             send(self.search, 0x1501, 1, wide("筛选针对该对象的动作…").as_ptr() as isize);
             set(self.home_search_clear, "清空筛选");
@@ -5088,7 +5093,9 @@ impl App {
         // rebuild. Only a native keyboard image paste can supply this receipt.
         if let Some(draft) = &mut self.launcher_draft {
             draft.raster = if input.kind() == InputKind::Image { raster } else { None };
-            draft.prepaste_question = fresh && explicit_native && carries_question && draft.raster.is_some();
+            draft.prepaste_question = fresh && matches!(origin, LauncherObjectOrigin::NativePaste)
+                && carries_question && draft.raster.is_some();
+            draft.native_drop = matches!(origin, LauncherObjectOrigin::ActiveNativeDrop);
         }
         set(self.search, "");
         send(self.search, EM_EMPTYUNDOBUFFER, 0, 0);
@@ -10129,8 +10136,10 @@ impl App {
             }
             Event::Dropped(input) if self.view == View::Home => {
                 if let Some(input) = input {
-                    let explicit = self.action_window_is_current(Surface::Launcher);
-                    self.apply_launcher_object_with_raster(input, None, None, explicit, false);
+                    let origin = if self.action_window_is_current(Surface::Launcher) {
+                        LauncherObjectOrigin::ActiveNativeDrop
+                    } else { LauncherObjectOrigin::Programmatic };
+                    self.apply_launcher_object_with_raster(input, None, None, origin, false);
                     self.focus();
                 } else { self.status("不支持该拖放，或一次选择的文件过多。"); }
             }
@@ -17063,7 +17072,22 @@ exit $Code
         set(self.search, "");
         self.rebuild();
         Self::record_smoke(format_args!("native file drop: single={single}, multiple={multiple}, details={details}, ignored={ignored}, clear={clear}"));
-        let launcher = single && multiple && room && details && ignored && clear;
+        // A plausible path need not exist for discovery. The offline action
+        // is the same as clipboard image inspection, without replacing Files.
+        let jpeg = r"C:\QingDock-fixture\photo.JpEg";
+        let folder = r"C:\QingDock-fixture\Album";
+        let has_inspection = |app: &App| app.items.iter().any(|(label, action)|
+            label == crate::offline_image::ACTION_LABEL && matches!(action, Action::OfflineHomeImage));
+        let jpeg_drop = dispatch_drop(self, owner, &[jpeg], false) && has_inspection(self)
+            && self.launcher_object.as_files().is_some_and(|f| f == [PathBuf::from(jpeg)])
+            && self.items.iter().any(|(_, action)| matches!(action, Action::Registered(m) if m.id == "core/object/files"))
+            && locate(self);
+        let jpeg_mixed = dispatch_drop(self, owner, &[folder, jpeg], false) && !has_inspection(self)
+            && self.launcher_object.as_files().is_some_and(|f| f == [PathBuf::from(folder), PathBuf::from(jpeg)]);
+        let launcher = single && multiple && room && details && ignored && clear && jpeg_drop && jpeg_mixed;
+        self.restore_launcher_draft();
+        Self::record_smoke(format_args!("native JPEG drop: offline_and_files={jpeg_drop}, mixed_files_only={jpeg_mixed}"));
+        let jpeg_report = self.exercise_home_dropped_jpeg(|app, path| dispatch_drop(app, owner, &[path], false));
 
         self.capture_done(Ok(String::new()));
         let pick_rejects = !accepted(self) && dispatch_drop(self, owner, &[one], false)
@@ -17071,7 +17095,7 @@ exit $Code
             && self.view == View::Pick && self.selection_object.kind() == InputKind::None;
         self.switch(View::Home);
         Self::record_smoke(format_args!("selection-only native drop: pick_rejects={pick_rejects}"));
-        launcher && pick_rejects
+        launcher && jpeg_report && pick_rejects
     }
 
     fn send_pick_mouse_fixture(&mut self, message: u32, point: (i32, i32), tick: u32) {
