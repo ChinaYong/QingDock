@@ -47,6 +47,19 @@ jobs:
             dist/QingDock-*-fixture.bmp
             dist/QingDock-smoke.log
           if-no-files-found: ignore
+      - name: Validate an independently authored external v1 window
+        timeout-minutes: 2
+        shell: pwsh
+        env:
+          QINGDOCK_CI_EXTERNAL_WINDOW: '1'
+        run: |
+          $message = 'external v1 Window: import=true default_off=true enable_inert=true pick_match_only=true cancel_zero=true launcher_exact_one=true independent_hwnd=true dismissal=true closed=true'
+          $result = cargo test --locked --manifest-path rust/Cargo.toml --bin qingdock app::external_window_acceptance::opens_independent_v1_window -- --exact --ignored --nocapture 2>&1
+          $code = $LASTEXITCODE
+          $result | ForEach-Object { Write-Host $_ }
+          if ($code -ne 0 -or -not ($result | Select-String -SimpleMatch $message -Quiet)) {
+            throw 'Independent v1 Window native acceptance did not produce its exact receipt'
+          }
       - name: Sample idle footprint on Windows runner
         shell: pwsh
         run: |

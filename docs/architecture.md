@@ -3,7 +3,7 @@
 - **H1／H2-A–C：** 候选合成通过 [#452](https://github.com/ChinaYong/QingDock/actions/runs/50061315503)；Home／Pick 的通用 v1 文本及 Home 对象分派已有 [#455](https://github.com/ChinaYong/QingDock/actions/runs/50067314680)、[#456](https://github.com/ChinaYong/QingDock/actions/runs/50069066988)、[H2-C](https://github.com/ChinaYong/QingDock/actions/runs/50073804267) 的托管证据。未验证外部 v1 Window 成功启动；其输入契约仍是静态参数。
 - **H2-D／本地图片：** [#463](https://github.com/ChinaYong/QingDock/actions/runs/50085206949) 通过 283 项测试，覆盖完整文件列表和 Home 原生剪贴板的真实 BGRA 像素摘要。Pick 单文件本地检查已接入，纯候选测试通过；真实 Explorer 的可选用例未运行，不能算双入口实机验收。外部 v1 `Image` 仍只传元数据，不传像素。
 - **H3 管理：** [#467](https://github.com/ChinaYong/QingDock/actions/runs/50090090707) 通过 284 项（0 失败，1 项手动用例未运行）。同一插件走实际导入、默认停用、确认启用、通用 Home／Pick 分派（保留原有五份精确请求）、隐藏／恢复、停用及旧匹配失效；也验证了确认期间外部修改未被覆盖。独立作者仅按公开 v1 指南写出了清单和 Go 源码，未编译或经轻坞实跑，不能算独立接入通过。
-- 当前主线 `20c2f423ebaf4ada8ae1d10df866e7f73ac13db8` 的 [#468](https://github.com/ChinaYong/QingDock/actions/runs/50091664925) 原生冒烟未通过，不能将上述分阶段证据当作整条主线已绿。真实 Tabbit、IME、Explorer、物理侧键和 DPI 仍需实机验证。
+- 历史运行 [#468](https://github.com/ChinaYong/QingDock/actions/runs/50091664925) 的原生冒烟曾失败；后续主线运行 [#494](https://github.com/ChinaYong/QingDock/actions/runs/50159646142) 已通过。当前结果以 [主线 Windows 构建列表](https://github.com/ChinaYong/QingDock/actions/workflows/windows.yml?query=branch%3Amain) 为准。托管结果不替代真实 Tabbit、IME、Explorer、物理侧键和 DPI 验收。
 
 本文区分已经存在的实现、下一阶段契约和仍未验证的行为。[行为验收](workflow-acceptance.md)定义通过标准和证据；[插件 API v1](plugin-api.md)只描述现行公开协议。
 

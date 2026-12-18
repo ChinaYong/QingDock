@@ -14,6 +14,9 @@ mod pick_file_question;
 mod external_home_evidence;
 #[path = "external_home.rs"]
 mod external_home;
+#[cfg(test)]
+#[path = "external_window_acceptance.rs"]
+mod external_window_acceptance;
 use crate::anywhere_question::ReplyOwner;
 use crate::anywhere_question_window::QuestionWindow;
 use crate::{

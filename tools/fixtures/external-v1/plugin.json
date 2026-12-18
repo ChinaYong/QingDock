@@ -1,0 +1,71 @@
+{
+  "ApiVersion": 1,
+  "Id": "example.external-v1-ci",
+  "Name": "External v1 acceptance fixture",
+  "Version": "1.0.0",
+  "Description": "Test only. No network or external resources.",
+  "Actions": [
+    {
+      "Id": "open-window",
+      "Title": "External v1 fixture: window",
+      "Surfaces": [
+        "Launcher",
+        "Selection"
+      ],
+      "Match": [
+        {
+          "Kind": "Keyword",
+          "Value": "qdfixturewindow",
+          "Surfaces": [
+            "Launcher"
+          ]
+        },
+        {
+          "Kind": "Regex",
+          "Value": "^qdfixturewindow selected$",
+          "Surfaces": [
+            "Selection"
+          ]
+        }
+      ],
+      "Run": {
+        "Kind": "Window",
+        "Path": "fixture-window.exe",
+        "Args": [
+          "--fixture-mode",
+          "fixed value"
+        ]
+      }
+    },
+    {
+      "Id": "read-process",
+      "Title": "External v1 fixture: process",
+      "Surfaces": [
+        "Launcher",
+        "Selection"
+      ],
+      "Match": [
+        {
+          "Kind": "Keyword",
+          "Value": "qdfixtureprocess",
+          "Surfaces": [
+            "Launcher"
+          ]
+        },
+        {
+          "Kind": "Regex",
+          "Value": "^qdfixtureprocess (.+)$",
+          "Capture": 1,
+          "Surfaces": [
+            "Selection"
+          ]
+        }
+      ],
+      "Run": {
+        "Kind": "Process",
+        "Path": "fixture-process.exe",
+        "Args": []
+      }
+    }
+  ]
+}
