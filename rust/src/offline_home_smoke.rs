@@ -63,12 +63,53 @@ impl App {
             let report = finished && self.view == View::Log && self.log_process.is_none()
                 && self.log_text().starts_with("图片 3×2 · 统计 6 个像素 · 可见平均色 #")
                 && get(self.text) == self.log_text();
-            let quiet = self.next == jobs && self.busy.is_none()
+            let old_drop = self.launcher_draft.as_ref()?.native_drop?;
+            if report {
+                self.dispatch_native_message(&MSG { hwnd: self.text, message: WM_KEYDOWN,
+                    wParam: usize::from(VK_ESCAPE), lParam: 1, ..wake });
+            }
+            let escaped = self.view == View::Home && self.home_image_inspection.is_none()
+                && self.launcher_draft.as_ref()?.native_drop == Some(old_drop)
+                && self.launcher_object.as_files().is_some_and(|f| f == [file.clone()])
+                && get(self.search) == "离线检查" && self.search_selection() == (0, 0)
+                && self.items.get(self.selected_row() as usize).is_some_and(|(_, act)| matches!(act, Action::OfflineHomeImage))
+                && unsafe { IsWindowVisible(self.h) != 0 && GetForegroundWindow() == self.h && GetFocus() == self.results.hwnd() };
+            if escaped {
+                self.launcher_hotkey();
+                self.launcher_hotkey();
+            }
+            let reopens_home = escaped && self.view == View::Home && self.home_image_inspection.is_none()
+                && unsafe { IsWindowVisible(self.h) != 0 };
+            if !reopens_home { return Some(false); }
+            let list = self.results.hwnd();
+            unsafe { SetFocus(list); }
+            key(self, WM_KEYDOWN, 1);
+            key(self, WM_KEYUP, up);
+            let report_again = self.pump_paste_test(1500, |app| app.home_vision.read.is_none())
+                && self.view == View::Log && self.home_image_inspection.is_some();
+            if !report_again { return Some(false); }
+            // Inject an object substitution behind the report to exercise
+            // the return receipt's negative condition. A real WM_DROPFILES
+            // cannot be accepted while this report (not Home) is visible.
+            let input = HostInput::files(vec![file.clone()]).ok()?;
+            self.apply_launcher_object_with_raster(input, None, None, LauncherObjectOrigin::ActiveNativeDrop, false);
+            let newer = self.launcher_draft.as_ref()?.native_drop?;
+            set(self.search, "新对象筛选");
+            send(self.search, EM_SETSEL, 2, 4);
+            send(self.nav[0], BM_CLICK, 0, 0);
+            self.dispatch_native_message(&wake);
+            let replacement_preserved = newer != old_drop && self.view == View::Home && self.home_image_inspection.is_none()
+                && self.launcher_draft.as_ref()?.native_drop == Some(newer)
+                && get(self.search) == "新对象筛选";
+            let quiet = self.next == jobs && self.busy.is_none() && self.home_vision.read.is_none()
                 && host_clipboard::launcher_clipboard_sequence() == seq;
             Self::record_smoke(format_args!(
                 "native JPEG activation: down_only={down_only} started={started} stale_discarded={stale_discarded} report={report} no_send_or_clipboard_change={quiet}"
             ));
-            Some(report && quiet)
+            Self::record_smoke(format_args!(
+                "home image inspection JPEG return: escape_exact={escaped} hotkey_reopens_home={reopens_home} replacement_preserved={replacement_preserved} no_send_or_clipboard_change={quiet}"
+            ));
+            Some(report && escaped && reopens_home && replacement_preserved && quiet)
         })();
         if self.view != View::Home { self.switch(View::Home); }
         self.restore_launcher_draft();
@@ -182,7 +223,7 @@ impl App {
                 let report = settled(self) && self.view == View::Log
                     && self.image_copy_report.as_ref().is_some_and(|report|
                         !report.is_conversion && report.format == format
-                            && report.home.as_ref().is_some_and(|home| home.source == HomeImageCopySource::Drop(id))
+                            && report.home.as_ref().is_some_and(|home| home.source == HomeImageSource::Drop(id))
                             && report.summary.contains(&format!("{dimensions}，{} 字节", input.len()))
                             && report.image.as_ref().is_some_and(|bytes| bytes.len() < input.len()))
                     && unsafe { IsWindowVisible(self.buttons[2]) != 0 };
@@ -292,8 +333,10 @@ impl App {
                 send(self.nav[0], BM_CLICK, 0, 0);
                 self.dispatch_native_message(&wake);
             }
-            let returned = self.view == View::Home && self.launcher_object == before
-                && get(self.search) == FILTER && self.search_selection() == (1, 3) && live_raster(self);
+            let returned = self.view == View::Home && self.home_image_inspection.is_none() && self.launcher_object == before
+                && get(self.search) == FILTER && self.search_selection() == (1, 3) && live_raster(self)
+                && self.items.get(self.selected_row() as usize).is_some_and(|(_, act)| matches!(act, Action::OfflineHomeImage))
+                && unsafe { GetForegroundWindow() == self.h && GetFocus() == self.results.hwnd() };
             let clipboard_unchanged = owner.owns_clipboard() && host_clipboard::launcher_clipboard_sequence() == seq;
             let no_send = self.next == jobs && self.busy.is_none()
                 && self.anywhere_question.as_ref().is_none_or(|window| window.document().is_none());
@@ -301,8 +344,44 @@ impl App {
                 "home offline image: down_only={down_only} stale={stale} cancelled={cancelled} exact_native_report={report} returned={returned} clipboard_unchanged={clipboard_unchanged} no_send={no_send}"
             ));
             let inspect = down_only && stale && cancelled && report && returned && clipboard_unchanged && no_send;
-            Some(inspect && self.exercise_home_png_preparation(&before, seq, jobs) == Some(true)
-                && owner.owns_clipboard())
+            if !inspect || self.exercise_home_png_preparation(&before, seq, jobs) != Some(true)
+                || !owner.owns_clipboard() { return Some(false); }
+            set(self.search, FILTER);
+            self.dispatch_native_message(&wake);
+            self.select_row(exact_row(self)?);
+            let list = self.results.hwnd();
+            unsafe { SetFocus(list); }
+            let activate = |app: &mut App, message, l_param| app.dispatch_native_message(&MSG {
+                hwnd: list, message, lParam: l_param, wParam: usize::from(VK_RETURN), ..wake
+            });
+            activate(self, WM_KEYDOWN, 1);
+            activate(self, WM_KEYUP, (3u32 << 30) as i32 as LPARAM | 1);
+            let reopened = self.pump_paste_test(1500, |app| app.home_vision.read.is_none())
+                && self.view == View::Log && self.home_image_inspection.is_some();
+            if !reopened { return Some(false); }
+
+            // Replace the owned PNG only after its genuine inspection opens.
+            // This different delayed-render format witnesses a surprise read
+            // without exposing any real Clipboard contents.
+            let Ok(Some(mut replacement)) = slow_clipboard_fixture::start("QingDock inert replacement") else { return None; };
+            let owned = self.wait_paste_owner(&mut replacement) && replacement.owns_clipboard();
+            replacement.release();
+            let new_seq = host_clipboard::launcher_clipboard_sequence();
+            if owned {
+                self.dispatch_native_message(&MSG { hwnd: self.text, message: WM_KEYDOWN,
+                    wParam: usize::from(VK_ESCAPE), lParam: 1, ..wake });
+            }
+            let safe = owned && new_seq != seq && self.view == View::Home && self.home_image_inspection.is_none()
+                && self.launcher_draft.is_none() && self.launcher_object.kind() == InputKind::None
+                && get(self.search) == ORIGINAL && self.search_selection() == (1, 4) && exact_row(self).is_none();
+            let no_access = !replacement.requested() && replacement.owns_clipboard()
+                && host_clipboard::launcher_clipboard_sequence() == new_seq
+                && self.next == jobs && self.busy.is_none() && self.home_vision.read.is_none();
+            let cleaned = replacement.finish();
+            Self::record_smoke(format_args!(
+                "home image inspection PNG return: button_exact={returned} expired_paste_safe_home={safe} unchanged_replacement_no_job={no_access} replacement_cleaned={cleaned}"
+            ));
+            Some(safe && no_access && cleaned)
         })();
         if self.view != View::Home { self.switch(View::Home); }
         self.restore_launcher_draft();
@@ -359,7 +438,7 @@ impl App {
             && quiet(self) && self.image_copy_report.as_ref().is_some_and(|report|
                 !report.is_conversion && report.format == anywhere_wic::LocalCopyFormat::Png
                     && report.home.as_ref().is_some_and(|return_to|
-                        matches!(return_to.source, HomeImageCopySource::Clipboard(raster) if raster.is_current()))
+                        matches!(return_to.source, HomeImageSource::Clipboard(raster) if raster.is_current()))
                     && report.summary.starts_with("原图：2 × 1，")
                     && report.image.as_ref().is_none_or(|png| png.len() < anywhere_wic::PNG_FIXTURE.len())
                     && unsafe { (IsWindowVisible(self.buttons[2]) != 0) == report.image.is_some() });

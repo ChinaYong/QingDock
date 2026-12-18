@@ -345,7 +345,7 @@ impl App {
     }
 
     pub(in crate::app) fn finish_home_offline_image(&mut self, request: u64, outcome: Option<ImageSummary>)
-        -> Option<ImageSummary>
+        -> Option<(ImageSummary, HomeImageReturn)>
     {
         let key = self.finish_home_offline_read(request, OfflineImageCompletion::Inspect)?;
         if outcome.is_none() {
@@ -353,7 +353,11 @@ impl App {
                 "无法离线检查：请选择可读取且格式受支持的本地 JPG/JPEG。"
             } else { "无法离线检查该图片。请重新粘贴 PNG 或普通位图。" });
         }
-        outcome
+        let source = match key.source {
+            OfflineImageSource::Clipboard(raster, _) => HomeImageSource::Clipboard(raster),
+            OfflineImageSource::Drop { id, .. } => HomeImageSource::Drop(id),
+        };
+        Some((outcome?, self.home_image_return(source)?))
     }
 
     pub(in crate::app) fn finish_home_png_preparation(&mut self, request: u64, outcome: Option<PreparedHomePng>)

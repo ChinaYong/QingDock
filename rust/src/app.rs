@@ -1034,20 +1034,25 @@ impl TranslationOutput {
 
 // Just the currently displayed local report; never an AI or process result.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum HomeImageCopySource {
+enum HomeImageSource {
     Clipboard(host_clipboard::PastedRaster),
     Drop(u64),
 }
 
-struct HomeImageCopyReturn {
-    source: HomeImageCopySource,
+struct HomeImageReturn {
+    source: HomeImageSource,
     layout: HomeLayoutSnapshot,
     query: Vec<u16>,
 }
 
+struct HomeImageInspection {
+    home: HomeImageReturn,
+    summary: String,
+}
+
 struct ImageCopyReport {
     id: u64,
-    home: Option<HomeImageCopyReturn>,
+    home: Option<HomeImageReturn>,
     is_conversion: bool,
     format: crate::anywhere_wic::LocalCopyFormat,
     summary: String,
@@ -1889,6 +1894,7 @@ struct App {
     quick_process_output: Option<ProcessOutput>,
     log_process: Option<u64>,
     image_copy_report: Option<ImageCopyReport>,
+    home_image_inspection: Option<HomeImageInspection>,
     offline_text_body: Option<String>,
     translation_output: TranslationOutput,
     conv: Conversation,
@@ -3079,6 +3085,7 @@ impl App {
             quick_process_output: None,
             log_process: None,
             image_copy_report: None,
+            home_image_inspection: None,
             offline_text_body: None,
             translation_output: TranslationOutput::default(),
             conv: Conversation::default(),
@@ -4127,11 +4134,11 @@ impl App {
     }
 
     fn switch_with_log(&mut self, v: View, process: Option<u64>) {
-        self.switch_with_output(v, process, None, None);
+        self.switch_with_output(v, process, None, None, None);
     }
 
     fn show_offline_text_preview(&mut self, preview: crate::anywhere_file_text::OfflineTextPreview) {
-        self.switch_with_output(View::Log, None, None, Some(preview.into_body()));
+        self.switch_with_output(View::Log, None, None, Some(preview.into_body()), None);
     }
 
     fn discard_offline_text_preview(&mut self) -> bool {
@@ -4140,17 +4147,45 @@ impl App {
         true
     }
 
-    fn show_offline_image_report(&mut self, summary: crate::offline_image::ImageSummary) {
-        self.log = summary.report();
-        self.switch(View::Log);
+    fn show_home_image_inspection(&mut self, summary: crate::offline_image::ImageSummary, home: HomeImageReturn) {
+        self.switch_with_output(View::Log, None, None, None, Some(HomeImageInspection {
+            home,
+            summary: summary.report(),
+        }));
+    }
+
+    fn discard_home_image_inspection(&mut self) -> bool {
+        let Some(report) = self.home_image_inspection.take() else { return false; };
+        set(self.text, "");
+        let restore_edit = get_units(self.search) == report.home.query;
+        if let Some(draft) = self.clear_expired_home_inspection_source(&report.home).filter(|_| restore_edit) {
+            // Navigating away or hiding the report does not take focus.
+            let edit = draft.edit;
+            if unsafe { SetWindowTextW(self.search, edit.text.as_ptr()) } != 0 {
+                send(self.search, EM_SETSEL, edit.selection.0 as usize, edit.selection.1 as isize);
+            }
+        }
+        true
+    }
+
+    fn clear_expired_home_inspection_source(&mut self, home: &HomeImageReturn) -> Option<LauncherObjectReturn> {
+        // The sequence number is metadata only; never reopen the Clipboard or file.
+        if matches!(home.source, HomeImageSource::Clipboard(raster) if !raster.is_current())
+            && self.same_home_image_source(home.source)
+        {
+            self.clear_launcher_object()
+        } else { None }
+    }
+
+    fn home_image_return(&self, source: HomeImageSource) -> Option<HomeImageReturn> {
+        Some(HomeImageReturn { source, layout: self.home_layout_snapshot()?, query: get_units(self.search) })
     }
 
     fn show_home_prepared_png(&mut self, id: u64, raster: host_clipboard::PastedRaster,
         result: home_vision_acquire::PreparedHomePng,
     ) {
         use home_vision_acquire::PreparedHomePng;
-        let Some(layout) = self.home_layout_snapshot() else { return; };
-        let home = HomeImageCopyReturn { source: HomeImageCopySource::Clipboard(raster), layout, query: get_units(self.search) };
+        let Some(home) = self.home_image_return(HomeImageSource::Clipboard(raster)) else { return; };
         match result {
             PreparedHomePng::Compressed(copy) => self.switch_with_source_image_copy(id, copy, Some(home)),
             PreparedHomePng::Converted { size: (width, height), bytes } => {
@@ -4158,22 +4193,21 @@ impl App {
                 self.switch_with_output(View::Log, None, Some(ImageCopyReport {
                     id, home: Some(home), is_conversion: true, format: crate::anywhere_wic::LocalCopyFormat::Png,
                     summary, image: Some(bytes),
-                }), None);
+                }), None, None);
             }
         }
     }
 
     fn show_home_dropped_image_copy(&mut self, id: u64, drop: u64, copy: crate::anywhere_wic::LocalImageCopy) {
-        let Some(layout) = self.home_layout_snapshot() else { return; };
-        let home = HomeImageCopyReturn { source: HomeImageCopySource::Drop(drop), layout, query: get_units(self.search) };
+        let Some(home) = self.home_image_return(HomeImageSource::Drop(drop)) else { return; };
         self.switch_with_source_image_copy(id, copy, Some(home));
     }
 
-    fn same_home_image_copy_source(&self, source: HomeImageCopySource) -> bool {
+    fn same_home_image_source(&self, source: HomeImageSource) -> bool {
         match source {
-            HomeImageCopySource::Clipboard(raster) => self.launcher_object.kind() == InputKind::Image
+            HomeImageSource::Clipboard(raster) => self.launcher_object.kind() == InputKind::Image
                 && self.launcher_draft.as_ref().and_then(|draft| draft.raster) == Some(raster),
-            HomeImageCopySource::Drop(id) => self.launcher_draft.as_ref().and_then(|draft| draft.native_drop) == Some(id)
+            HomeImageSource::Drop(id) => self.launcher_draft.as_ref().and_then(|draft| draft.native_drop) == Some(id)
                 && self.launcher_object.kind() == InputKind::FileList,
         }
     }
@@ -4184,9 +4218,36 @@ impl App {
         }
         let Some(home) = self.image_copy_report.take().and_then(|report| report.home) else { return false; };
         self.switch(View::Home);
+        self.restore_home_image_layout(home);
+        true
+    }
+
+    fn return_from_home_image_inspection(&mut self) -> bool {
+        if self.view != View::Log { return false; }
+        let Some(report) = self.home_image_inspection.take() else { return false; };
+        set(self.text, "");
+        let home = report.home;
+        let restore_edit = get_units(self.search) == home.query;
+        let retired = self.clear_expired_home_inspection_source(&home);
+        self.switch(View::Home);
+        if let Some(draft) = retired.or_else(|| self.clear_expired_home_inspection_source(&home)) {
+            if restore_edit && get_units(self.search) == home.query {
+                self.restore_cleared_launcher_draft(draft);
+            } else {
+                self.rebuild_with_selection(RebuildSelection::Restore(None));
+                self.layout();
+            }
+            self.status("剪贴板图片已变化，请重新粘贴图片。");
+        } else {
+            self.restore_home_image_layout(home);
+        }
+        true
+    }
+
+    fn restore_home_image_layout(&mut self, home: HomeImageReturn) {
         // Never repaste or replace an object here; restore only the exact
         // still-present Home receipt and search, not changed foreign input.
-        if self.same_home_image_copy_source(home.source) && get_units(self.search) == home.query
+        if self.same_home_image_source(home.source) && get_units(self.search) == home.query
             && self.action_window_is_current(Surface::Launcher)
         {
             let missing = self.restore_home_layout(home.layout);
@@ -4194,7 +4255,6 @@ impl App {
                 unsafe { SetFocus(self.results.hwnd()); }
             }
         }
-        true
     }
 
     fn switch_with_image_copy(&mut self, id: u64, copy: crate::anywhere_wic::LocalImageCopy) {
@@ -4202,7 +4262,7 @@ impl App {
     }
 
     fn switch_with_source_image_copy(&mut self, id: u64, copy: crate::anywhere_wic::LocalImageCopy,
-        home: Option<HomeImageCopyReturn>,
+        home: Option<HomeImageReturn>,
     ) {
         use crate::anywhere_wic::LocalCopyFormat;
         let (width, height) = copy.size;
@@ -4221,13 +4281,15 @@ impl App {
             summary: format!("{original}：{width} × {height}，{} 字节\n{output}：{width} × {height}，{} 字节\n\n{note}{next}",
                 copy.original_bytes, copy.output_bytes),
             image: copy.smaller,
-        }), None);
+        }), None, None);
     }
 
     fn switch_with_output(&mut self, v: View, process: Option<u64>, image: Option<ImageCopyReport>,
-                          offline_text: Option<String>) {
+                          offline_text: Option<String>, inspection: Option<HomeImageInspection>) {
         self.cancel_home_text_preview();
         self.discard_offline_text_preview();
+        self.discard_home_image_inspection();
+        self.home_image_inspection = inspection;
         self.offline_text_body = offline_text;
         self.image_copy_report = image;
         if v != View::Home {
@@ -5406,7 +5468,11 @@ impl App {
         Some(draft)
     }
     fn restore_launcher_draft(&mut self) {
-        let Some(LauncherObjectReturn { edit, layout, .. }) = self.clear_launcher_object() else { return; };
+        let Some(draft) = self.clear_launcher_object() else { return; };
+        self.restore_cleared_launcher_draft(draft);
+    }
+
+    fn restore_cleared_launcher_draft(&mut self, LauncherObjectReturn { edit, layout, .. }: LauncherObjectReturn) {
         self.home_keyboard_choice = None;
         self.focus();
         let wrote = unsafe { SetWindowTextW(self.search, edit.text.as_ptr()) } != 0;
@@ -7361,7 +7427,8 @@ impl App {
         if self.view == View::Plugins { self.invalidate_plugin_detail_receipts(); }
         self.cancel_home_text_preview();
         let offline = self.discard_offline_text_preview();
-        if self.image_copy_report.take().is_some() || offline {
+        let inspection = self.discard_home_image_inspection();
+        if self.image_copy_report.take().is_some() || offline || inspection {
             // Do not retain the private preview or an unsaved image copy.
             self.view = View::Home;
             self.render();
@@ -7392,7 +7459,7 @@ impl App {
     }
 
     fn hide_after_open(&mut self) {
-        if self.offline_text_body.is_some() { self.dismiss(); return; }
+        if self.offline_text_body.is_some() || self.home_image_inspection.is_some() { self.dismiss(); return; }
         self.cancel_home_text_preview();
         self.retire_home_vision(false);
         self.retire_preview_token();
@@ -7683,6 +7750,7 @@ impl App {
         self.command_home_return = None;
         self.log_process = None;
         self.image_copy_report = None;
+        self.discard_home_image_inspection();
         self.cancel_home_text_preview();
         self.discard_offline_text_preview();
         if self.shortcut_settings_home.is_some() { self.detach_builtin_settings(true); }
@@ -8182,6 +8250,7 @@ impl App {
 
     fn log_text(&self) -> &str {
         if let Some(report) = &self.image_copy_report { return &report.summary; }
+        if let Some(report) = &self.home_image_inspection { return &report.summary; }
         self.current_process_output().map_or(self.log.as_str(), |output| output.text.as_str())
     }
 
@@ -10048,8 +10117,8 @@ impl App {
                 Worker::ClipboardPaste(result) => self.finish_clipboard_paste(result),
                 Worker::HomeVisionPasted(id, result) => self.finish_home_vision_paste(id, result),
                 Worker::HomeOfflineImage(id, result) => {
-                    if let Some(summary) = self.finish_home_offline_image(id, result) {
-                        self.show_offline_image_report(summary);
+                    if let Some((summary, home)) = self.finish_home_offline_image(id, result) {
+                        self.show_home_image_inspection(summary, home);
                     }
                 }
                 Worker::HomePngPrepared(id, result) => {
@@ -10441,9 +10510,9 @@ impl App {
             self.view == View::Log && !self.quit && self.log_process.is_none()
                 && self.image_copy_report.as_ref().is_some_and(|now| now.id == report.id
                     && now.home.as_ref().map(|home| home.source) == report.home.as_ref().map(|home| home.source))
-                && report.home.as_ref().is_none_or(|home| self.same_home_image_copy_source(home.source)
-                    && match home.source { HomeImageCopySource::Clipboard(raster) => raster.is_current(),
-                        HomeImageCopySource::Drop(_) => true })
+                && report.home.as_ref().is_none_or(|home| self.same_home_image_source(home.source)
+                    && match home.source { HomeImageSource::Clipboard(raster) => raster.is_current(),
+                        HomeImageSource::Drop(_) => true })
                 && self.action_stamp() == stamp
                 && !has_pending_session_event_since(0)
                 && !EVENTS.with(|queue| queue.borrow().iter().any(|event| matches!(event, Event::Tray(_))))
@@ -10451,10 +10520,10 @@ impl App {
         };
         if let Some(home) = &report.home {
             match home.source {
-                HomeImageCopySource::Clipboard(raster) if !raster.is_current() => {
+                HomeImageSource::Clipboard(raster) if !raster.is_current() => {
                     return Err("剪贴板图片已改变；请重新粘贴后准备副本。".into());
                 }
-                HomeImageCopySource::Drop(_) if !self.same_home_image_copy_source(home.source) => {
+                HomeImageSource::Drop(_) if !self.same_home_image_source(home.source) => {
                     return Err("拖入的图片已改变；请重新拖入后准备副本。".into());
                 }
                 _ => {}
@@ -10640,6 +10709,7 @@ impl App {
             self.command_home_return = None;
             self.log_process = None;
             self.discard_offline_text_preview();
+            self.discard_home_image_inspection();
             if self.shortcut_settings_home.is_some() { self.detach_builtin_settings(true); }
             self.view = View::Answer;
             self.render();
@@ -10917,7 +10987,7 @@ impl App {
                     self.graphical_settings()?;
                 }
                 (NAV_HOME, 0) if self.focus_for_pick_action() => {
-                    if self.return_from_home_image_copy() { return Ok(()); }
+                    if self.return_from_home_image_inspection() || self.return_from_home_image_copy() { return Ok(()); }
                     let command = if self.view == View::Log { self.command_home_return.take() } else { None };
                     self.switch(View::Home);
                     self.reveal();
@@ -11302,6 +11372,10 @@ impl App {
                 return true;
             }
             if key == VK_ESCAPE {
+                if self.view == View::Log && self.home_image_inspection.is_some() {
+                    if m.lParam & (1 << 30) == 0 { self.return_from_home_image_inspection(); }
+                    return true;
+                }
                 if self.view == View::Log && self.image_copy_report.as_ref().is_some_and(|report| report.home.is_some()) {
                     if m.lParam & (1 << 30) == 0 { self.return_from_home_image_copy(); }
                     return true;
