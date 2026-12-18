@@ -6,9 +6,19 @@
 
 原生 Windows 启动器、划词和 AI 工具箱。Rust + Win32，不使用 Tauri、WebView2、Electron 或 .NET。没有后台剪贴板监听、开机自启或自动上传日志。启动器和超级面板共用一套动作注册表，插件只在选中执行时运行。
 
-[架构现状与路线](docs/architecture.md) · [双入口验收契约](docs/workflow-acceptance.md)
+## 项目文档
+
+| 想了解 | 从这里开始 |
+| --- | --- |
+| 为什么做、先做什么 | [需求分析](https://github.com/ChinaYong/QingDock/blob/main/docs/requirements.md)：两种入口、动作边界、优先级和非目标。 |
+| 宿主怎样实现 | [宿主架构](https://github.com/ChinaYong/QingDock/blob/main/docs/architecture.md)：输入、候选、授权与分派，以及尚未验收的部分。 |
+| 操作与视觉长什么样 | [v03 视觉原型（.pen）](https://github.com/ChinaYong/QingDock/blob/main/docs/design/QingDock-UI-v03.pen) · [视觉说明](https://github.com/ChinaYong/QingDock/blob/main/DESIGN.md)。 |
+| 怎样编写本地插件 | [插件 API v1](https://github.com/ChinaYong/QingDock/blob/main/docs/plugin-api.md)：公开协议与接入说明。 |
+| 怎样验收 | [双入口验收契约](https://github.com/ChinaYong/QingDock/blob/main/docs/workflow-acceptance.md)：逻辑、托管 Windows 和实机证据分开看。 |
 
 ## 试用
+
+以下功能说明对应主线源码；下载的 Release 预览包可能较旧，请以包内版本和发布说明为准。
 
 解压完整 Windows x64 ZIP，双击 `QingDock.exe`。不需要额外安装运行时或管理员权限。当前试用包未签名，建议核对文件哈希；不要为了运行它关闭系统防护。目标是 Windows 10 22H2 / Windows 11 x64。
 
