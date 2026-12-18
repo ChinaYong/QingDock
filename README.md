@@ -8,13 +8,14 @@
 
 ## 项目文档
 
-| 想了解 | 从这里开始 |
+| 如果你想… | 从这里开始 |
 | --- | --- |
-| 为什么做、先做什么 | [需求分析](https://github.com/ChinaYong/QingDock/blob/main/docs/requirements.md)：两种入口、动作边界、优先级和非目标。 |
-| 宿主怎样实现 | [宿主架构](https://github.com/ChinaYong/QingDock/blob/main/docs/architecture.md)：输入、候选、授权与分派，以及尚未验收的部分。 |
-| 操作与视觉长什么样 | [v03 视觉原型（.pen）](https://github.com/ChinaYong/QingDock/blob/main/docs/design/QingDock-UI-v03.pen) · [视觉说明](https://github.com/ChinaYong/QingDock/blob/main/DESIGN.md)。 |
-| 怎样编写本地插件 | [插件 API v1](https://github.com/ChinaYong/QingDock/blob/main/docs/plugin-api.md)：公开协议与接入说明。 |
-| 怎样验收 | [双入口验收契约](https://github.com/ChinaYong/QingDock/blob/main/docs/workflow-acceptance.md)：逻辑、托管 Windows 和实机证据分开看。 |
+| 下载、上手或配置 | [试用](#试用) · [第一次试用：不用配模型](#第一次试用不用配模型) · [配置](#配置) |
+| 看做到哪一步、接下来做什么 | [实施路线图](https://github.com/ChinaYong/QingDock/blob/main/docs/roadmap.md)：六个里程碑，区分主线实现、托管测试和实机验收。 |
+| 看产品边界和交互 | [需求分析](https://github.com/ChinaYong/QingDock/blob/main/docs/requirements.md) · [v03 视觉原型（.pen）](https://github.com/ChinaYong/QingDock/blob/main/docs/design/QingDock-UI-v03.pen) · [视觉说明](https://github.com/ChinaYong/QingDock/blob/main/DESIGN.md) |
+| 参与实现、验收或编写插件 | [宿主架构](https://github.com/ChinaYong/QingDock/blob/main/docs/architecture.md) · [双入口验收契约](https://github.com/ChinaYong/QingDock/blob/main/docs/workflow-acceptance.md) · [插件 API v1](https://github.com/ChinaYong/QingDock/blob/main/docs/plugin-api.md) · [构建与验收](#构建与验收) |
+
+补充细节见[超级面板交互](https://github.com/ChinaYong/QingDock/blob/main/docs/selection-panel-ux.md)。[早期重构验收](https://github.com/ChinaYong/QingDock/blob/main/docs/acceptance-refactor.md)、[早期 uTools 对照](https://github.com/ChinaYong/QingDock/blob/main/docs/acceptance-utools.md)和[历史版本说明](https://github.com/ChinaYong/QingDock/tree/main/docs/releases)保留参考，不代表现行要求或通过状态。
 
 ## 试用
 
@@ -38,7 +39,7 @@
 | AI 预设 | 启动器输入 `rw 要润色的文本`（或 `ask 问题`），也可以在选区里点预设。润色和翻译预设可默认打开「快速结果」：完整答案可滚动、选中、复制，也可一键切回「完整对话」继续追问。可在预设设置里切换。对话页用 `Ctrl+Enter` 追问。在「会话」中可新建或切回近期对话；换预设时保留原会话和草稿，单纯重开草稿不会自行发送。 |
 | 网页 AI | `gpt 文本` 和 `gemini 文本` 把内容复制到剪贴板并打开官方网页。在官方输入框手动粘贴、提交，对应原网页账户额度。不开后台网页、不读取 Cookie、不注入文本到别的应用。 |
 | 选区提问 | 在其他应用选中文字，打开超级面板，点「带上选区提问…」。这会打开独立的 AI 编辑页，显示已附带字数，不会立即发送。填写问题后，第一次发送前可以点「复制问题和背景」，自行在网页粘贴、提交。无需配置 API，也不会打开网页。复制会替换系统剪贴板的全部内容，注意系统剪贴板历史、同步和敏感信息。已配置模型时，也可以点「发送（含选区）」或按 `Ctrl+Enter`。原选区原样随问题发送；返回或按 Esc 会保留之前的普通对话草稿，而不是把这次选区带进旧对话。点击「模型 ▾」可在这次提问中选择已配置的 API 模型连接，不会改设置或立即发送。不会套用翻译或润色等预设指令；远程连接需要 API 密钥。若浏览器选区读不到，可在原网页手动复制文字，打开普通 AI 对话，点「粘贴背景」。它只读取这次粘贴的文本并另开提问，不会自动发送。两种背景都能在提问页点「看原文」核对；默认不显示，按 Esc 可先收起原文。第一次发送前也可点「贴新背景」用剪贴板文字替换背景，问题和模型不变。更快的入口：手动复制后，主页搜索 `剪贴板` 或 `clip`，双击「用剪贴板背景提问…」或 Tab 到该结果再按 Enter。也可以在主页搜索框按 `Ctrl+Alt+V`（左 Alt）直接打开。搜索本身不会读取剪贴板。 |
-| 插件 | 启停 AI Anywhere、快捷指令及本地独立插件。右键动作可查看支持的固定位置。在超级面板也可点底部「固定」或「取消固定」。选中动作按 `F2` 可切换当前入口的固定状态。固定动作仍须符合该入口的匹配条件。用户插件按需启动，无需重新编译宿主。插件可选择在轻坞里显示输出，或运行自己的独立窗口。详情见 [插件 API v1](docs/plugin-api.md)。 |
+| 插件 | 启停 AI Anywhere、快捷指令及本地独立插件。右键动作可查看支持的固定位置。在超级面板也可点底部「固定」或「取消固定」。选中动作按 `F2` 可切换当前入口的固定状态。固定动作仍须符合该入口的匹配条件。用户插件按需启动，无需重新编译宿主。插件可选择在轻坞里显示输出，或运行自己的独立窗口。详情见 [插件 API v1](https://github.com/ChinaYong/QingDock/blob/main/docs/plugin-api.md)。 |
 | 快捷指令 | 在「快捷指令设置」预设本地的 `.ps1`、`.exe`、`.cmd` 或 `.bat`。可按关键字、正则或 URL 匹配。打开「工具 → 打开快捷指令」，在「运行」页搜索名称或关键字，选中结果后按 Enter 或点「运行所选指令」。也可从主页或超级面板执行，输出在同一独立窗口。主页可右键对应结果，从「编辑这条指令…」打开它的设置。结束后可点「保存输出」，选择位置存为 UTF-8 `.txt`，失败时的输出也可以保存。默认需要确认，可显式让指令读取 `QINGDOCK_INPUT` 环境变量。 |
 | 退出 | Esc 或关闭窗口只是隐藏。右键托盘图标可退出；`--tray` 可直接以托盘模式启动。 |
 
@@ -189,7 +190,7 @@ if ($p.ExitCode -ne 0) { throw 'Win32 UI smoke test failed' }
 
 ### 推送前快速检查
 
-先打开实际的 [Windows build](https://github.com/ChinaYong/QingDock/actions/workflows/windows.yml)，确认最近对应提交的结果；再对照候选提交的 [工作流](.github/workflows/windows.yml) 检查这次改动走哪些步骤。Win32、焦点、键盘或插件进程改动看普通单测和原生冒烟；涉及构建、资源或随包文件时，也看 `--release --bins --examples`、ZIP 文件清单及解包后的版本、插件探针和哈希校验。
+先打开实际的 [Windows build](https://github.com/ChinaYong/QingDock/actions/workflows/windows.yml)，确认最近对应提交的结果；再在 GitHub 切到候选提交，检查同一 [工作流文件](https://github.com/ChinaYong/QingDock/blob/main/.github/workflows/windows.yml) 中这次改动会走哪些步骤。Win32、焦点、键盘或插件进程改动看普通单测和原生冒烟；涉及构建、资源或随包文件时，也看 `--release --bins --examples`、ZIP 文件清单及解包后的版本、插件探针和哈希校验。
 
 装有 Rust 的 `x86_64-pc-windows-msvc` 目标时，在仓库根目录先做快速类型检查：
 
@@ -201,4 +202,4 @@ cargo check --locked --manifest-path rust/Cargo.toml --tests --target x86_64-pc-
 
 验证候选时，只推送到获准的现有测试分支，并在 Actions 手动选择该分支运行 `Windows build`。核对运行实际检出的完整 SHA 与候选一致，检查原生、打包步骤的结果及 Release 已跳过。Release 只由非删除的 `v*` 标签推送触发，测试不打标签；主线合入和发版按各自授权执行。
 
-试用建议：在记事本选英文试划词，确认原剪贴板仍在。如需额外测试 AI，可开启本机模型后先保留一次润色回答，再到记事本划词，确认独立译文和原对话都还在；之后试浏览器、中文输入法、多屏与托盘。对比轻坞与 uTools 时，分别关闭另一个启动器，保持相当的配置和窗口状态，不要把浏览器和模型进程算进轻坞。文件体积不等于内存。可用 [只读进程采样脚本](tools/Measure-Launcher.ps1) 轮流测量两个启动器。
+试用建议：在记事本选英文试划词，确认原剪贴板仍在。如需额外测试 AI，可开启本机模型后先保留一次润色回答，再到记事本划词，确认独立译文和原对话都还在；之后试浏览器、中文输入法、多屏与托盘。对比轻坞与 uTools 时，分别关闭另一个启动器，保持相当的配置和窗口状态，不要把浏览器和模型进程算进轻坞。文件体积不等于内存。可用 [只读进程采样脚本](https://github.com/ChinaYong/QingDock/blob/main/tools/Measure-Launcher.ps1) 轮流测量两个启动器。
