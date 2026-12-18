@@ -1,4 +1,4 @@
-//! Read-only disk evidence for generic Home v1 actions and Pick text/file processes.
+//! Read-only disk evidence for generic Home and Pick v1 actions.
 //! Object evidence contains only immutable path descriptors or image metadata.
 //! Called by the worker after a deliberate action, never by catalogue matching/painting.
 //! A receipt binds the resolved path and metadata at observation time, not a
@@ -6,7 +6,7 @@
 
 use crate::{
     core::Res,
-    host_input::{HostInput, ImageMetadata, ShellItemKind},
+    host_input::{HostInput, ImageMetadata, InputKind, ShellItemKind},
     native::{self, ExecutableIdentity},
     plugins::{self, Match, Registry, Run, Surface},
 };
@@ -94,7 +94,8 @@ pub(super) fn read_home_object(hit: &Match, input: &HostInput, user: &Path) -> R
     Ok(evidence)
 }
 
-/// The Pick owner supplies one already-frozen text snapshot.
+/// The Pick owner supplies one already-frozen text snapshot. Window actions
+/// use it only to revalidate matching, not as a program input.
 pub(super) fn read_pick_text(hit: &Match, input: &HostInput, user: &Path) -> Res<Evidence> {
     if !input.as_text().is_some_and(|text| !text.trim().is_empty()) {
         return Err(CHANGED.into());
@@ -122,7 +123,9 @@ fn read_on_surface(hit: &Match, input: &HostInput, kinds: &[ShellItemKind], user
     }
     let (root, relative, window) = match &hit.run {
         Run::External { root, path, .. } => (root, path, false),
-        Run::ExternalWindow { root, path, .. } if surface == Surface::Launcher => (root, path, true),
+        Run::ExternalWindow { root, path, .. } if surface == Surface::Launcher
+            || (surface == Surface::Selection && hit.input_kind == InputKind::Text
+                && hit.input.is_empty() && kinds.is_empty()) => (root, path, true),
         _ => return Err(CHANGED.into()),
     };
     let enabled_and_visible = || -> Res<bool> {
@@ -205,7 +208,8 @@ mod tests {
                "Match":[{"Kind":"Url"},{"Kind":"AnyText","Surfaces":["Selection"]}],
                "Run":{"Kind":"Process","Path":"owned.exe","Args":["fixed"]}},
               {"Id":"window","Title":"Open window","Surfaces":["Selection"],
-               "Match":[{"Kind":"AnyText"}],"Run":{"Kind":"Window","Path":"owned.exe"}},
+               "Match":[{"Kind":"Regex","Value":"确认本次选中文字"},{"Kind":"Files"}],
+               "Run":{"Kind":"Window","Path":"owned.exe","Args":["window-fixed"]}},
               {"Id":"object","Title":"Inspect object","Surfaces":["Launcher"],
                "Match":[{"Kind":"Files"},{"Kind":"Image"}],"Run":{"Kind":"Process","Path":"owned.exe"}},
               {"Id":"object-window","Title":"Open object window","Surfaces":["Launcher"],
@@ -236,17 +240,32 @@ mod tests {
         assert!(read_pick_text(pick, &selected, &profile.0).unwrap() == pick_evidence);
         assert!(read_pick_text(pick, &input, &profile.0).is_err());
         assert!(read_pick_text(pick, &HostInput::None, &profile.0).is_err());
-        assert!(read_pick_text(window, &selected, &profile.0).is_err());
+        assert!(window.input.is_empty());
+        let window_evidence = read_pick_text(window, &selected, &profile.0).unwrap();
+        assert_eq!(window_evidence.program(), first.program());
+        assert!(read_pick_text(window, &selected, &profile.0).unwrap() == window_evidence);
+        assert!(read_pick_text(window, &input, &profile.0).is_err());
+        assert!(read_pick_text(window, &HostInput::None, &profile.0).is_err());
+        let mut forged_payload = (*window).clone();
+        forged_payload.input = "not a window input".into();
+        assert!(read_pick_text(&forged_payload, &selected, &profile.0).is_err());
         assert!(read(pick, &selected, &profile.0).is_err());
+        assert!(read(window, &selected, &profile.0).is_err());
         assert!(read_pick_text(&matched, &input, &profile.0).is_err());
         let visibility = profile.0.join(plugins::VISIBILITY_FILE);
         std::fs::write(&visibility, r#"{"fixture.evidence":{"HideSelection":true}}"#).unwrap();
         assert!(read_pick_text(pick, &selected, &profile.0).is_err());
+        assert!(read_pick_text(window, &selected, &profile.0).is_err());
         assert!(read(&matched, &input, &profile.0).is_ok());
         std::fs::remove_file(visibility).unwrap();
 
         let absent = [profile.0.join("甲 不存在.txt"), profile.0.join("乙 不存在.txt")];
         let files = HostInput::files(absent.to_vec()).unwrap();
+        let kinds = [ShellItemKind::File, ShellItemKind::File];
+        let pick_files = registry.query_pick(&files, &kinds);
+        let pick_file_window = pick_files.iter().find(|hit| hit.id == "fixture.evidence/window").unwrap();
+        assert!(read_pick_files(pick_file_window, &files, &kinds, &profile.0).is_err());
+        assert!(read_pick_text(pick_file_window, &files, &profile.0).is_err());
         let hits = registry.query_input(Surface::Launcher, &files, false);
         let file_hit = hits.iter().find(|hit| hit.id == "fixture.evidence/object").unwrap();
         let window_hit = hits.iter().find(|hit| hit.id == "fixture.evidence/object-window").unwrap();

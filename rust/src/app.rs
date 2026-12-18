@@ -9090,9 +9090,9 @@ impl App {
             if home_paste_pending { return Err("仍在读取剪贴板，请稍后重试。".into()); }
             return self.start_home_external(*m);
         }
-        // Generic Pick Text/FileList Process requires the stamped Pick mouse
-        // release or owned keyboard route, never the legacy generic dispatch.
-        if external_home::is_pick_process(&m) { return Ok(()); }
+        // Migrated Pick actions require the stamped mouse release or owned
+        // keyboard route, never the legacy generic dispatch.
+        if external_home::is_pick_external(&m) { return Ok(()); }
         if matches!(m.run, Run::Translation | Run::ConfigureTranslation) {
             return match m.surface {
                 Surface::Launcher => self.translate_home(&m, home_paste_pending),

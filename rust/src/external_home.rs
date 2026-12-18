@@ -102,6 +102,15 @@ pub(super) fn is_pick_process(hit: &plugins::Match) -> bool {
         && matches!(hit.run, Run::External { .. })
 }
 
+fn is_pick_window_text(hit: &plugins::Match) -> bool {
+    hit.surface == Surface::Selection && hit.id != plugins::URL_INSPECT
+        && hit.input_kind == InputKind::Text && matches!(hit.run, Run::ExternalWindow { .. })
+}
+
+pub(super) fn is_pick_external(hit: &plugins::Match) -> bool {
+    is_pick_process(hit) || is_pick_window_text(hit)
+}
+
 fn is_pick_process_text(hit: &plugins::Match) -> bool {
     hit.input_kind == InputKind::Text && is_pick_process(hit)
 }
@@ -332,7 +341,7 @@ impl App {
         if self.view != View::Pick { return Ok(false); }
         let Ok(index) = usize::try_from(self.selected_row()) else { return Ok(false); };
         let Some((_, Action::Registered(hit))) = self.items.get(index) else { return Ok(false); };
-        if !is_pick_process(hit) { return Ok(false); }
+        if !is_pick_external(hit) { return Ok(false); }
         let hit = hit.as_ref().clone();
         self.require_external_action_slot()?;
         let row = RowKey { session: self.pick_session, generation: self.pick_generation, index };
@@ -1178,9 +1187,15 @@ impl App {
         Some(cancelled && replaced && file_process && image_process)
     }
 
-    fn external_action_idle_fixture(&self) -> bool {
+    pub(super) fn external_action_idle_fixture(&self) -> bool {
         self.external_action.worker.is_none() && self.external_action.pending.is_none()
             && self.external_action.ready.is_none()
+    }
+
+    #[cfg(test)]
+    pub(super) fn external_pick_window_pending_fixture(&self) -> bool {
+        self.view == View::Pick && self.external_action.pending.as_ref().is_some_and(|pending|
+            matches!(pending.phase, Phase::Checking) && is_pick_window_text(&pending.claim.hit))
     }
 
     // Fixture only: mutate owned disk evidence from inside the visible

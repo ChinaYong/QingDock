@@ -35,6 +35,7 @@ struct Reply {
     deadline: Instant,
     clicked: bool,
     failed: bool,
+    seen: bool,
 }
 
 thread_local! {
@@ -46,6 +47,7 @@ unsafe extern "system" fn click_owned_dialog(owner: HWND, _: u32, _: usize, _: u
         let mut slot = slot.borrow_mut();
         let Some(reply) = slot.as_mut() else { return; };
         let Some(dialog) = external_home::unique_owned_fixture_dialog(owner, reply.title) else { return; };
+        reply.seen = true;
         if Instant::now() >= reply.deadline {
             reply.failed = true;
             external_home::post_owned_fixture_cancel(dialog);
@@ -74,10 +76,14 @@ impl DialogDriver {
         assert!(REPLY.with(|slot| slot.borrow().is_none()), "fixture reply already armed");
         REPLY.with(|slot| *slot.borrow_mut() = Some(Reply {
             title, suffix, answer, deadline: Instant::now() + Duration::from_secs(2),
-            clicked: false, failed: false,
+            clicked: false, failed: false, seen: false,
         }));
         let driver = Self(app.h);
         (unsafe { SetTimer(app.h, TIMER, 20, Some(click_owned_dialog)) } != 0).then_some(driver)
+    }
+
+    fn seen(&self) -> bool {
+        REPLY.with(|slot| slot.borrow().as_ref().is_some_and(|reply| reply.seen))
     }
 
     fn clicked(&self) -> bool {
@@ -201,6 +207,171 @@ fn create_test_host() -> Option<App> {
     }
 }
 
+// The Edit controls and their focus are native and owned by this fixture.
+// Only delivery of the known selection is synthetic; this is not a UIA,
+// physical mouse, Tabbit or Explorer selection-capture test.
+struct PickSource {
+    root: HWND,
+    selected: HWND,
+    other: HWND,
+}
+
+impl PickSource {
+    fn open() -> Option<Self> {
+        let root = unsafe { CreateWindowExW(WS_EX_TOOLWINDOW, wide("Static").as_ptr(),
+            wide("QingDock external Window selection fixture").as_ptr(), WS_OVERLAPPEDWINDOW,
+            42, 44, 240, 130, null_mut(), null_mut(), GetModuleHandleW(null()), null()) };
+        if root.is_null() { return None; }
+        let source = Self {
+            root,
+            selected: unsafe { ctl(root, "Edit", "", ES_AUTOHSCROLL as u32 | WS_VISIBLE, 0, 101) },
+            other: unsafe { ctl(root, "Edit", "", ES_AUTOHSCROLL as u32 | WS_VISIBLE, 0, 102) },
+        };
+        if source.selected.is_null() || source.other.is_null() { return None; }
+        unsafe {
+            MoveWindow(source.selected, 6, 8, 185, 26, 1);
+            MoveWindow(source.other, 6, 38, 185, 26, 1);
+            ShowWindow(root, SW_SHOW);
+        }
+        set(source.selected, PICK_TEXT);
+        Some(source)
+    }
+
+    fn focus(&self, child: HWND) -> bool {
+        unsafe { SetForegroundWindow(self.root); SetFocus(child); }
+        (unsafe { GetForegroundWindow() == self.root })
+            && capture_focus_matches(self.root, child as usize)
+    }
+}
+
+impl Drop for PickSource {
+    fn drop(&mut self) { unsafe { DestroyWindow(self.root); } }
+}
+
+const PICK_TEXT: &str = "qdfixturewindow selected";
+
+fn summon_pick(app: &mut App, source: &PickSource, passive: bool) -> Option<(usize, (i32, i32))> {
+    app.dismiss();
+    if !source.focus(source.selected) || get(source.selected) != PICK_TEXT { return None; }
+    send(source.selected, EM_SETSEL, 0, -1);
+    let origin = PickOrigin::read(source.root)?;
+    app.finish_capture_with_focus(Ok(Some(PICK_TEXT.into())), HostInput::None, Some((520, 180)),
+        Vec::new(), Some((origin, passive)), Some(source.selected as usize));
+    wake(app);
+    let index = app.items.iter().position(|(_, item)| matches!(item,
+        Action::Registered(hit) if hit.id == ACTION && hit.surface == Surface::Selection
+            && hit.input_kind == InputKind::Text && hit.input.is_empty()
+            && matches!(hit.run, Run::ExternalWindow { .. })))?;
+    if app.view != View::Pick || app.pick_is_passive() != passive || app.pick_origin != Some(origin)
+        || app.pick_source_focus != Some(source.selected as usize) || app.selection_input != PICK_TEXT
+        || !app.pick_action_is_current()
+        || unsafe { GetForegroundWindow() != if passive { source.root } else { app.h } }
+    { return None; }
+    if !passive {
+        app.select_row(index);
+        let results = app.active_results();
+        unsafe { SetFocus(results); }
+        if unsafe { GetFocus() != results } || app.selected_row() != index as isize { return None; }
+    }
+    let rect = app.row_bounds(index)?;
+    Some((index, (rect.left + 12, (rect.top + rect.bottom) / 2)))
+}
+
+fn pick_enter(app: &mut App) {
+    app.dispatch_native_message(&MSG {
+        hwnd: app.active_results(), message: WM_KEYDOWN, wParam: usize::from(VK_RETURN), lParam: 1,
+        ..unsafe { std::mem::zeroed() }
+    });
+}
+
+fn pick_click(app: &mut App, source: &PickSource, point: (i32, i32), tick: u32) -> bool {
+    app.send_pick_mouse_fixture(WM_LBUTTONDOWN, point, tick);
+    let down = app.pick_click.is_pressed() && app.external_action_idle_fixture()
+        && unsafe { GetForegroundWindow() == source.root };
+    app.send_pick_mouse_fixture(WM_LBUTTONUP, point, tick.wrapping_add(9));
+    down && app.external_pick_window_pending_fixture()
+        && unsafe { GetForegroundWindow() == source.root }
+}
+
+fn wait_pick_idle(app: &mut App) -> bool {
+    app.pump_paste_test(3500, |app| app.external_action_idle_fixture() && app.busy.is_none())
+}
+
+fn assert_attempts(path: &Path, count: usize) {
+    assert!(fs::read(path).is_ok_and(|actual| actual == MARKER.repeat(count)),
+        "unexpected independent Window attempt count");
+}
+
+fn verify_pick_child(app: &mut App, child: &mut OwnedWindow, attempts: &Path, count: usize) {
+    assert!(app.pump_paste_test(2500, |_| {
+        child.observed = attested_window(&child.image);
+        child.observed.is_some()
+    }), "Pick did not open the fixture-owned independent Window");
+    assert!(unsafe { IsWindowVisible(app.h) == 0 }, "Pick did not dismiss after opening Window");
+    app.pump_paste_test(180, |_| false);
+    assert_attempts(attempts, count);
+    let (hwnd, pid) = child.observed.expect("Pick Window owned identity");
+    let process = unsafe { OpenProcess(0x0010_0000, 0, pid) }; // SYNCHRONIZE only
+    assert!(!process.is_null(), "Pick Window process wait handle");
+    let closed = attested_window(&child.image) == Some((hwnd, pid)) && child.close()
+        && unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(process, 2500) }
+            == windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    unsafe { CloseHandle(process); }
+    assert!(closed && attested_window(&child.image).is_none(), "Pick Window did not close");
+    child.observed = None;
+}
+
+fn exercise_pick_window(app: &mut App, child: &mut OwnedWindow, attempts: &Path, original_jobs: u64) {
+    child.observed = None; // Home's window already exited; keep only its append-only proof.
+    let source = PickSource::open().expect("owned native Pick source");
+    let no_launch = |app: &App| {
+        assert_attempts(attempts, 1);
+        assert!(attested_window(&child.image).is_none() && app.next == original_jobs && app.busy.is_none(),
+            "unapproved Pick Window started a child or a Process job");
+    };
+    let mut tick = 60000u32;
+    let next_tick = || unsafe { GetDoubleClickTime() }.saturating_add(20);
+
+    // After one complete passive gesture, change the original child before
+    // any worker reply is drained. A watchdog can close only our modal if
+    // it unexpectedly appears; that must make this assertion fail.
+    let (_, point) = summon_pick(app, &source, true).expect("passive Pick stale setup");
+    let stale = DialogDriver::arm(app, ID, WINDOW_SCOPE, IDCANCEL).expect("stale watchdog");
+    assert!(pick_click(app, &source, point, tick) && source.focus(source.other),
+        "stale Pick was not queued before the source child changed");
+    assert!(wait_pick_idle(app) && !stale.seen(), "stale Pick reached consent");
+    no_launch(app);
+    drop(stale);
+    tick = tick.wrapping_add(next_tick());
+
+    summon_pick(app, &source, false).expect("active Pick cancel setup");
+    let cancel = DialogDriver::arm(app, ID, WINDOW_SCOPE, IDCANCEL).expect("Pick Cancel responder");
+    pick_enter(app);
+    assert!(app.external_pick_window_pending_fixture() && wait_pick_idle(app) && cancel.clicked()
+        && app.view == View::Pick && unsafe { IsWindowVisible(app.h) != 0 },
+        "active Pick did not reach the owned default-Cancel dialog");
+    no_launch(app);
+    drop(cancel);
+
+    summon_pick(app, &source, false).expect("active Pick confirm setup");
+    let confirm = DialogDriver::arm(app, ID, WINDOW_SCOPE, IDOK).expect("Pick OK responder");
+    pick_enter(app);
+    assert!(app.external_pick_window_pending_fixture() && wait_pick_idle(app) && confirm.clicked(),
+        "active Pick Enter did not confirm through the owned dialog");
+    drop(confirm);
+    verify_pick_child(app, child, attempts, 2);
+    assert_eq!(app.next, original_jobs, "active Pick Window allocated a Process job");
+
+    let (_, point) = summon_pick(app, &source, true).expect("passive Pick confirm setup");
+    let confirm = DialogDriver::arm(app, ID, WINDOW_SCOPE, IDOK).expect("passive Pick OK responder");
+    assert!(pick_click(app, &source, point, tick) && wait_pick_idle(app) && confirm.clicked(),
+        "first passive Pick click did not confirm through the owned dialog");
+    drop(confirm);
+    verify_pick_child(app, child, attempts, 3);
+    assert!(app.next == original_jobs && app.busy.is_none(), "passive Pick Window allocated a Process job");
+    eprintln!("external v1 Pick Text Window: frozen_text=true same_root_stale_zero=true active_default_cancel_zero=true active_enter_one=true passive_first_click_one=true fixed_argv=true independent_hwnd=true dismissal=true closed=true");
+}
+
 #[test]
 #[ignore = "requires the isolated github-hosted Windows desktop"]
 fn opens_independent_v1_window() {
@@ -296,4 +467,5 @@ fn opens_independent_v1_window() {
     unsafe { CloseHandle(process); }
     assert!(closed && attested_window(&child.image).is_none(), "fixture-owned native window did not close");
     eprintln!("external v1 Window: import=true default_off=true enable_inert=true pick_match_only=true cancel_zero=true launcher_exact_one=true independent_hwnd=true dismissal=true closed=true");
+    exercise_pick_window(&mut app, &mut child, &attempts, original_jobs);
 }
