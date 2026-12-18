@@ -30,6 +30,7 @@
 | --- | --- |
 | 为什么做、哪些事有意不做？ | [产品需求](https://github.com/ChinaYong/QingDock/blob/main/docs/requirements.md) |
 | 代码里谁捕获、谁授权、谁执行？下个插件放哪里？ | [宿主架构与扩展边界](https://github.com/ChinaYong/QingDock/blob/main/docs/architecture.md) |
+| 下一批怎么做、每项怎样算完成？ | [实施计划](https://github.com/ChinaYong/QingDock/blob/main/docs/implementation-plan.md) |
 | 已经验证了什么，离日用还差哪一步？ | [阶段路线图](https://github.com/ChinaYong/QingDock/blob/main/docs/roadmap.md) · [双入口验收用例](https://github.com/ChinaYong/QingDock/blob/main/docs/workflow-acceptance.md) |
 | 怎么判定更快、省资源、好看？ | [同机任务与质量对照](https://github.com/ChinaYong/QingDock/blob/main/docs/quality.md) · [视觉与交互](https://github.com/ChinaYong/QingDock/blob/main/DESIGN.md) · [认可的 v03 原型](https://github.com/ChinaYong/QingDock/blob/main/docs/design/QingDock-UI-v03.pen) |
 
