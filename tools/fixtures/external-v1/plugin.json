@@ -75,6 +75,24 @@
         "Path": "fixture-process.exe",
         "Args": []
       }
+    },
+    {
+      "Id": "open-empty-window",
+      "Title": "External v1 fixture: empty Window",
+      "Surfaces": ["Selection"],
+      "Match": [{"Kind": "NoInput"}],
+      "Run": {
+        "Kind": "Window",
+        "Path": "fixture-window.exe",
+        "Args": ["--fixture-mode", "fixed value"]
+      }
+    },
+    {
+      "Id": "read-empty-process",
+      "Title": "External v1 fixture: empty Process",
+      "Surfaces": ["Selection"],
+      "Match": [{"Kind": "NoInput"}],
+      "Run": {"Kind": "Process", "Path": "fixture-process.exe", "Args": []}
     }
   ]
 }

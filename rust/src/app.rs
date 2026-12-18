@@ -1256,7 +1256,7 @@ enum Worker {
     AnywhereQuestionPaste(u64, Option<String>),
     AnywhereFileBody(u64, Res<crate::explorer_selection::FileAttachment>),
     AnywherePngPreview(crate::anywhere_question::DraftStamp, Option<Thumbnail>),
-    Selected(u64, Option<(i32, i32)>, Res<Option<String>>),
+    Selected(u64, Option<(i32, i32)>, Res<Option<String>>, bool), // positive complete-empty provenance
     SelectedObject(u64, Option<(i32, i32)>, Box<HostInput>, Vec<ShellItemKind>, Option<usize>),
     IndexReady(u64, Vec<IndexedApp>),
     Chunk(u64, String),
@@ -1771,6 +1771,7 @@ struct App {
     pick_grid: Option<PickGrid>,
     pick_generation: u64,
     pick_session: u64,
+    pick_confirmed_empty: Option<u64>,
     pick_origin: Option<PickOrigin>,
     // Published only for a completed real passive capture with verified native focus.
     pick_source_focus: Option<usize>,
@@ -2961,6 +2962,7 @@ impl App {
             pick_grid: None,
             pick_generation: 0,
             pick_session: 0,
+            pick_confirmed_empty: None,
             pick_origin: None,
             pick_source_focus: None,
             pick_retry_focus: None,
@@ -4857,7 +4859,7 @@ impl App {
                 SurfaceInput::Pick { raw: &self.selection_input, object: &self.selection_object,
                     kinds: &self.selection_item_kinds, unavailable: self.selection_error.is_some() }
             };
-            let query = SurfaceQuery::new(input);
+            let query = SurfaceQuery::new(input).with_confirmed_pick_empty(self.has_confirmed_empty_pick_input());
             visible_query.push_str(query.home_highlight_query());
             let mut extras = Vec::new();
             if self.view == View::Home {
@@ -7245,6 +7247,7 @@ impl App {
     fn invalidate_pick_session(&mut self) {
         INPUT_EPOCH.with(InputEpoch::invalidate);
         self.pick_session = self.pick_session.wrapping_add(1);
+        self.pick_confirmed_empty = None;
         self.clear_keyboard_file_source();
         self.clear_pick_grid();
         self.pick_origin = None;
@@ -7439,7 +7442,7 @@ impl App {
         self.invalidate_pick_session();
         self.paste_target = None;
         self.present_pick_capture(
-            Err(SELECTION_START_FAILED.into()), HostInput::None, anchor, Vec::new(), Some((origin, passive)),
+            Err(SELECTION_START_FAILED.into()), HostInput::None, anchor, Vec::new(), Some((origin, passive)), false,
         );
     }
 
@@ -7463,7 +7466,7 @@ impl App {
                 self.paste_target = None;
                 self.pick_retry_focus = Some(focused);
                 self.present_pick_capture(
-                    Err(SELECTION_RETRY_LATER.into()), HostInput::None, mouse_anchor, Vec::new(), Some((origin, true)),
+                    Err(SELECTION_RETRY_LATER.into()), HostInput::None, mouse_anchor, Vec::new(), Some((origin, true)), false,
                 );
             }
             return;
@@ -7493,7 +7496,7 @@ impl App {
         if thread::Builder::new().name("qingdock-selection".into()).spawn(move || {
             use crate::explorer_selection::ExplorerFiles;
             if cancel.load(Ordering::Acquire) || native::focused_window(source as HWND) as usize != focused {
-                b.send(Worker::Selected(request, mouse_anchor, Err("选区来源已改变。".into())));
+                b.send(Worker::Selected(request, mouse_anchor, Err("选区来源已改变。".into()), false));
                 return;
             }
             let (snapshot, file_view) = if passive {
@@ -7504,21 +7507,22 @@ impl App {
             let selected = match snapshot {
                 ExplorerFiles::Files { input, kinds } =>
                     Worker::SelectedObject(request, mouse_anchor, Box::new(input), kinds, file_view),
-                ExplorerFiles::NoFiles => Worker::Selected(request, mouse_anchor, Ok(None)),
+                ExplorerFiles::NoFiles => Worker::Selected(request, mouse_anchor, Ok(None), true),
                 ExplorerFiles::Unavailable => Worker::Selected(
-                    request, mouse_anchor, Err(EXPLORER_SELECTION_UNAVAILABLE.into()),
+                    request, mouse_anchor, Err(EXPLORER_SELECTION_UNAVAILABLE.into()), false,
                 ),
                 ExplorerFiles::TextFocus(window) => Worker::Selected(
                     request, mouse_anchor, native::selection_at_focus(source, b.hwnd, window, &cancel)
                         .and_then(|text| text.filter(|text| !text.trim().is_empty()).map(Some)
-                            .ok_or_else(|| "无法确认选区。".into())),
+                            .ok_or_else(|| "无法确认选区。".into())), false,
                 ),
                 ExplorerFiles::NotExplorer => {
+                    let mut confirmed_empty = false;
                     let result = match smoke_trace {
-                        Some(trace) => native::selection_with_smoke_trace(source, b.hwnd, fallback, &cancel, trace),
-                        None => native::selection(source, b.hwnd, fallback, &cancel),
+                        Some(trace) => native::selection_with_smoke_trace(source, b.hwnd, fallback, &cancel, trace, &mut confirmed_empty),
+                        None => native::selection(source, b.hwnd, fallback, &cancel, &mut confirmed_empty),
                     };
-                    Worker::Selected(request, mouse_anchor, result)
+                    Worker::Selected(request, mouse_anchor, result, confirmed_empty)
                 }
             };
             b.send(selected);
@@ -7540,13 +7544,13 @@ impl App {
         &mut self, result: Res<Option<String>>, object: HostInput, anchor: Option<(i32, i32)>,
         kinds: Vec<ShellItemKind>, source: Option<(PickOrigin, bool)>, source_focus: Option<usize>,
     ) {
-        self.finish_capture_with_exact_source(result, object, anchor, kinds, source, source_focus, None);
+        self.finish_capture_with_exact_source(result, object, anchor, kinds, source, source_focus, None, false);
     }
 
     fn finish_capture_with_exact_source(
         &mut self, result: Res<Option<String>>, object: HostInput, anchor: Option<(i32, i32)>,
         kinds: Vec<ShellItemKind>, source: Option<(PickOrigin, bool)>, source_focus: Option<usize>,
-        keyboard: Option<pick_file_question::KeyboardSource>,
+        keyboard: Option<pick_file_question::KeyboardSource>, confirmed_empty: bool,
     ) {
         self.invalidate_pick_session();
         self.set_keyboard_file_source(keyboard);
@@ -7565,12 +7569,12 @@ impl App {
             self.translation_output.status = "已取消翻译。".into();
             // Late chunks still belong to the invalidated job.
         }
-        self.present_pick_capture(result, object, anchor, kinds, source);
+        self.present_pick_capture(result, object, anchor, kinds, source, confirmed_empty);
     }
 
     fn present_pick_capture(
         &mut self, result: Res<Option<String>>, object: HostInput, anchor: Option<(i32, i32)>,
-        kinds: Vec<ShellItemKind>, source: Option<(PickOrigin, bool)>,
+        kinds: Vec<ShellItemKind>, source: Option<(PickOrigin, bool)>, confirmed_empty: bool,
     ) {
         self.retire_home_vision(false);
         self.cancel_question_paste();
@@ -7592,6 +7596,10 @@ impl App {
         }
         self.panel_reanchor = true;
         self.panel_trigger_anchor = anchor;
+        // Preserve the positive capture receipt before presentation collapses
+        // whitespace-only text (and errors) into a blank edit string.
+        self.pick_confirmed_empty = (confirmed_empty && matches!(&result, Ok(None)) && matches!(&object, HostInput::None)
+            && kinds.is_empty() && self.pick_origin.is_some()).then_some(self.pick_session);
         self.selection_object = object;
         self.selection_item_kinds = kinds;
         let (text, error) = match selection_panel::validate_captured_text(result) {
@@ -9936,10 +9944,10 @@ impl App {
                     if let Err(error) = self.finish_pick_file_body(id, result) { self.status(&error); }
                 }
                 Worker::AnywherePngPreview(stamp, thumbnail) => self.finish_detached_png_preview(stamp, thumbnail),
-                Worker::Selected(request, anchor, result) => {
+                Worker::Selected(request, anchor, result, confirmed_empty) => {
                     if let Some((origin, passive, focus)) = self.capture_origin_for_reply(request) {
-                        self.finish_capture_with_focus(result, HostInput::None, anchor, Vec::new(),
-                            Some((origin, passive)), focus.filter(|_| passive));
+                        self.finish_capture_with_exact_source(result, HostInput::None, anchor, Vec::new(),
+                            Some((origin, passive)), focus.filter(|_| passive), None, confirmed_empty);
                     }
                 }
                 Worker::SelectedObject(request, anchor, input, kinds, view) => {
@@ -9950,7 +9958,7 @@ impl App {
                             _ => None,
                         };
                         self.finish_capture_with_exact_source(Ok(None), *input, anchor, kinds, Some((origin, passive)),
-                            focus.filter(|_| passive), keyboard);
+                            focus.filter(|_| passive), keyboard, false);
                     }
                 }
                 Worker::IndexReady(i, apps) if i == self.index_gen => {
@@ -21236,12 +21244,12 @@ exit $Code
                                 && mouse::smoke_panel_press(self.h, (rect.left - 1, rect.top - 1))
                                 && self.pump_paste_test(500, App::pick_exit_is_clean) && held(self)
                         };
-                        self.bridge.send(Worker::Selected(request, None, Ok(Some(TEXT.into()))));
+                        self.bridge.send(Worker::Selected(request, None, Ok(Some(TEXT.into())), false));
                         let stale_success = self.pump_paste_test(500, |app| app.selection_read.is_none())
                             && self.pick_exit_is_clean();
                         let request = hold(self)?;
                         let shown_again = retry_repeat(self, a) && only_notice(self);
-                        self.bridge.send(Worker::Selected(request, None, Err("合成旧错误".into())));
+                        self.bridge.send(Worker::Selected(request, None, Err("合成旧错误".into()), false));
                         let stale_error = self.pump_paste_test(500, |app| app.selection_read.is_none())
                             && only_notice(self);
                         Self::record_smoke(format_args!(
@@ -21255,7 +21263,7 @@ exit $Code
                         if let Some(request) = seeded.filter(|request| self.selection_read.as_ref()
                             .is_some_and(|read| read.request == *request))
                         {
-                            self.bridge.send(Worker::Selected(request, None, Err("清理合成读取".into())));
+                            self.bridge.send(Worker::Selected(request, None, Err("清理合成读取".into()), false));
                             self.workers();
                         }
                     }
@@ -21478,7 +21486,7 @@ exit $Code
                             let Ok(input) = HostInput::files([PathBuf::from(r"C:\fixture\sample.txt")].into()) else { return false; };
                             Worker::SelectedObject(1, None, Box::new(input), vec![ShellItemKind::File], None)
                         } else {
-                            Worker::Selected(1, None, Ok(Some(TEXT.into())))
+                            Worker::Selected(1, None, Ok(Some(TEXT.into())), false)
                         };
                         app.bridge.send(reply);
                         app.workers();
@@ -21802,6 +21810,7 @@ exit $Code
                 let trace = Arc::new(native::SmokeUiaTrace::default());
                 WPF_SMOKE_UIA.with(|slot| *slot.borrow_mut() = Some((source as usize, fixture_pid, trace.clone())));
                 let (uia_cap, code_focus) = direct(self, "code", 1, (0, code_len));
+                let uia_code_without_empty_proof = self.pick_confirmed_empty.is_none();
                 let attached = WPF_SMOKE_UIA.with(|slot| slot.borrow_mut().take().is_none());
                 let observed = attached && trace.has_receipt();
                 Self::record_smoke(format_args!(
@@ -21836,12 +21845,17 @@ exit $Code
                 let seq = GetClipboardSequenceNumber();
                 let uia_caret = direct(self, "caret", 2, (0, 0)).0
                     && is_empty_panel(self) && GetClipboardSequenceNumber() == seq;
+                let uia_caret_proved = self.pick_confirmed_empty == Some(self.pick_session);
                 self.dismiss();
                 self.switch(View::Home);
 
                 let seq = GetClipboardSequenceNumber();
                 let uia_blank = direct(self, "blank", 3, (code_len, code_len + blank_len)).0
                     && is_empty_panel(self) && GetClipboardSequenceNumber() == seq;
+                let uia_blank_proved = self.pick_confirmed_empty == Some(self.pick_session);
+                Self::record_smoke(format_args!(
+                    "selection WPF NoInput proof: text_unproven={uia_code_without_empty_proof} caret_proved={uia_caret_proved} full_whitespace_proved={uia_blank_proved}"
+                ));
                 self.dismiss();
                 self.switch(View::Home);
                 let (hide_submitted, hide_ack, hide_stage) = request(self, 4);
@@ -21898,7 +21912,8 @@ exit $Code
                     "selection whitespace UIA: seeded={seeded} cap={uia_cap} no_clip={uia_no_clip} len={uia_len} sum={uia_sum} frz={uia_frz} act={uia_act} dsp={uia_dsp} caret={uia_caret} blank={uia_blank} fallback={fallback}"
                 ));
                 Some(observed && seeded && uia_cap && uia_no_clip && uia_sum && uia_frz && uia_act && uia_dsp
-                    && uia_caret && uia_blank && hidden && fallback)
+                    && uia_caret && uia_blank && uia_code_without_empty_proof && uia_caret_proved
+                    && uia_blank_proved && hidden && fallback)
             })();
             if !win_handle.is_null() { DestroyWindow(win_handle); }
             verdict == Some(true)
@@ -24451,7 +24466,7 @@ exit $Code
                 let menu_focus = unsafe { GetFocus() };
                 let session = self.pick_session;
                 let reply = self.bridge.tx.send(Worker::Selected(request, None,
-                    Ok(Some("synthetic late selection".into())))).is_ok();
+                    Ok(Some("synthetic late selection".into())), false)).is_ok();
                 if reply {
                     send(self.h, WORK_MSG, 0, 0);
                     drain_pending_events(self);

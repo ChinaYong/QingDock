@@ -655,6 +655,135 @@ fn exercise_empty_pick_quick(app: &mut App, profile: &Path, original_jobs: u64) 
     eprintln!("empty Pick Quick Workbench: only_confirmed_empty=true no_home_duplicate=true first_click=true active_enter=true independent_run=true exact_query_draft=true no_job_or_config_change=true");
 }
 
+fn exercise_pick_no_input(app: &mut App, child: &mut OwnedWindow, attempts: &Path, installed: &Path) {
+    const EMPTY_PROCESS: &str = "example.external-v1-ci/read-empty-process";
+    const EMPTY_WINDOW: &str = "example.external-v1-ci/open-empty-window";
+    const EMPTY_SCOPE: &str = "此次没有输入，不会收到搜索词或选区。\n程序以当前 Windows 用户权限运行。";
+    let source = PickSource::open().expect("owned NoInput Pick source");
+    let jobs = app.next;
+    let history = app.app_history.json().expect("NoInput initial history");
+    let clipboard = host_clipboard::launcher_clipboard_sequence();
+    let baseline_attempts = fs::read(attempts).expect("NoInput initial Window attempts");
+    let baseline_count = baseline_attempts.len() / MARKER.len();
+    assert_attempts(attempts, baseline_count);
+    let summon = |app: &mut App, outcome: Res<Option<String>>, proof, object, kinds| {
+        app.dismiss();
+        assert!(source.focus(source.selected), "owned NoInput source focus");
+        send(source.selected, EM_SETSEL, 0, 0);
+        let origin = PickOrigin::read(source.root).expect("owned NoInput origin");
+        app.finish_capture_with_exact_source(outcome, object, Some((520, 180)), kinds,
+            Some((origin, false)), None, None, proof);
+        wake(app);
+    };
+    let empty = |app: &mut App, proof| summon(app, Ok(None), proof, HostInput::None, Vec::new());
+    let is = |item: &Item, id: &str| matches!(&item.1, Action::Registered(hit)
+        if hit.id == id && hit.surface == Surface::Selection && hit.input_kind == InputKind::None
+            && hit.input.is_empty());
+    let select = |app: &mut App, id| {
+        let index = app.items.iter().position(|item| is(item, id)).expect("eligible NoInput row");
+        app.select_row(index);
+        let results = app.active_results();
+        unsafe { SetFocus(results); }
+        assert!(app.selected_row() == index as isize && unsafe { GetForegroundWindow() == app.h && GetFocus() == results });
+    };
+    let assert_silent = |app: &App| {
+        assert_attempts(attempts, baseline_count);
+        assert!(attested_window(&child.image).is_none() && app.next == jobs && app.busy.is_none(),
+            "unapproved NoInput started a Window or Process");
+    };
+
+    summon(app, Err("owned synthetic unavailable selection".into()), false, HostInput::None, Vec::new());
+    assert!(app.selection_error.is_some() && app.items.iter().all(|item| !is(item, EMPTY_PROCESS) && !is(item, EMPTY_WINDOW)));
+    let partial = HostInput::files(vec![installed.join("synthetic incomplete member.txt")]).unwrap();
+    summon(app, Ok(None), false, partial, Vec::new());
+    assert!(app.items.iter().all(|item| !is(item, EMPTY_PROCESS) && !is(item, EMPTY_WINDOW)));
+    assert_silent(app);
+    eprintln!("external v1 Pick NoInput: unavailable_and_incomplete_not_candidates=true");
+
+    // A legacy empty view without proof keeps its built-in quick menu, not
+    // an external row that would only refuse to open.
+    empty(app, false);
+    assert!(app.items.iter().all(|item| !is(item, EMPTY_PROCESS) && !is(item, EMPTY_WINDOW))
+        && app.items.iter().any(|item| is(item, plugins::PICK_QUICK_WORKBENCH)));
+    assert_silent(app);
+
+    // Independently test launch defense-in-depth: lose proof without repaint,
+    // so the already rendered row really is still selectable by native Enter.
+    for (action, scope) in [(EMPTY_PROCESS, EMPTY_SCOPE), (EMPTY_WINDOW, WINDOW_SCOPE)] {
+        empty(app, true);
+        select(app, action);
+        app.pick_confirmed_empty = None;
+        let watchdog = DialogDriver::arm(app, ID, scope, IDCANCEL).expect("ambiguous NoInput watchdog");
+        pick_enter(app);
+        assert!(app.external_action_idle_fixture() && !watchdog.seen()
+            && get(app.status) == "当前输入、动作或插件已改变。未启动。", "unproven NoInput reached the owner gate");
+        assert_silent(app);
+        drop(watchdog);
+    }
+
+    for (action, scope) in [(EMPTY_PROCESS, EMPTY_SCOPE), (EMPTY_WINDOW, WINDOW_SCOPE)] {
+        empty(app, true);
+        select(app, action);
+        let cancel = DialogDriver::arm(app, ID, scope, IDCANCEL).expect("owned NoInput Cancel");
+        pick_enter(app);
+        assert!(!app.external_action_idle_fixture() && wait_pick_idle(app) && cancel.clicked()
+            && app.view == View::Pick, "NoInput did not use owned Cancel");
+        assert_silent(app);
+        drop(cancel);
+
+        empty(app, true);
+        select(app, action);
+        let stale = DialogDriver::arm(app, ID, scope, IDCANCEL).expect("stale NoInput watchdog");
+        pick_enter(app);
+        assert!(!app.external_action_idle_fixture(), "NoInput did not queue the first proof");
+        // An identical fresh empty capture still invalidates the old session.
+        let old_session = app.pick_session;
+        empty(app, true);
+        assert!(app.pick_session != old_session && wait_pick_idle(app) && !stale.seen(),
+            "old confirmed-empty session reached the modal");
+        assert_silent(app);
+        drop(stale);
+
+        empty(app, true);
+        select(app, action);
+        let manifest = installed.join("plugin.json");
+        let original = fs::read(&manifest).expect("owned NoInput fixture manifest");
+        let edited = DialogDriver::arm(app, ID, scope, IDOK).expect("NoInput second proof responder");
+        REPLY.with(|slot| { slot.borrow_mut().as_mut().unwrap().fixture_manifest = Some(manifest.clone()); });
+        pick_enter(app);
+        assert!(wait_pick_idle(app) && edited.clicked()
+            && get(app.status).contains("插件清单、启用状态或程序已改变。未启动。"),
+            "NoInput second proof accepted changed manifest");
+        assert_silent(app);
+        drop(edited);
+        fs::write(manifest, original).expect("restore owned NoInput manifest");
+    }
+
+    empty(app, true);
+    select(app, EMPTY_WINDOW);
+    let window = DialogDriver::arm(app, ID, WINDOW_SCOPE, IDOK).expect("owned empty Window OK");
+    pick_enter(app);
+    assert!(app.external_pick_window_pending_fixture() && wait_pick_idle(app) && window.clicked(),
+        "confirmed empty Window did not go through the shared owner");
+    drop(window);
+    verify_fixture_child(app, child, attempts, baseline_count + 1);
+    assert_eq!(app.next, jobs);
+
+    empty(app, true);
+    select(app, EMPTY_PROCESS);
+    let process = DialogDriver::arm(app, ID, EMPTY_SCOPE, IDOK).expect("owned empty Process OK");
+    pick_enter(app);
+    assert!(!app.external_action_idle_fixture() && wait_pick_idle(app) && process.clicked(),
+        "confirmed empty Process did not go through the shared owner");
+    assert!(app.next == jobs + 1 && app.view == View::Log && app.busy.is_none()
+        && app.current_process_output().is_some_and(|out| out.text.contains("external-v1|Selection|confirmed-empty")
+            && out.status == "完成。"), "NoInput Process did not receive exact empty v1 JSON once");
+    assert_attempts(attempts, baseline_count + 1);
+    assert!(app.app_history.json().ok().as_deref() == Some(history.as_str())
+        && host_clipboard::launcher_clipboard_sequence() == clipboard);
+    eprintln!("external v1 Pick NoInput: unproven_hidden=true stale_row_zero=true both_cancel_zero=true both_stale_session_zero=true both_second_proof_change_zero=true process_empty_no_input_one=true window_fixed_argv_one=true no_history_clipboard_change=true");
+}
+
 #[test]
 #[ignore = "requires the isolated github-hosted Windows desktop"]
 fn opens_independent_v1_window() {
@@ -754,5 +883,6 @@ fn opens_independent_v1_window() {
     exercise_pick_file_window(&mut app, &mut child, &attempts, &root.0, original_jobs);
     exercise_home_object_window(&mut app, &mut child, &attempts, &installed, original_jobs);
     exercise_empty_pick_quick(&mut app, &root.0, original_jobs);
+    exercise_pick_no_input(&mut app, &mut child, &attempts, &installed);
     home_pasted_seed_acceptance::exercise(&mut app, &root.0);
 }

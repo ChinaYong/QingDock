@@ -1251,9 +1251,18 @@ impl Registry {
         if roots[0] == roots[1] {
             roots.pop();
         }
-        let mut seen: HashSet<String> = s.packages.iter().map(|p| p.id.clone()).collect();
-        #[cfg(any(windows, test))]
-        let mut undeclarable_ids = HashSet::new();
+        // Classify identities over both discovery roots before publishing any
+        // external package or spending its share of the live action budget.
+        struct Discovered {
+            root: PathBuf,
+            manifest: Manifest,
+            #[cfg(any(windows, test))]
+            revision: ExternalManifestRevision,
+        }
+        let reserved: HashSet<String> = s.packages.iter().map(|p| p.id.clone()).collect();
+        let mut first_sources = BTreeMap::<String, String>::new();
+        let mut ambiguous = HashSet::new();
+        let mut discovered = Vec::new();
         for root in roots {
             let location = root.file_name().unwrap_or_default().to_string_lossy();
             let read = match std::fs::read_dir(&root) {
@@ -1271,9 +1280,6 @@ impl Registry {
                 .collect();
             sorted.sort_by_key(|e| e.file_name());
             for item in sorted {
-                if s.packages.len() >= 128 {
-                    break;
-                }
                 let root = item.path();
                 let file = root.join("plugin.json");
                 let folder = item.file_name();
@@ -1296,63 +1302,78 @@ impl Registry {
                         continue;
                     }
                 };
-                let m = match manifest(&raw) {
-                    Ok(v) if !seen.contains(&v.id) && !v.id.starts_with("qingdock.") => v,
-                    Ok(v) => {
-                        #[cfg(any(windows, test))]
-                        s.external_revisions.remove(&v.id);
-                        #[cfg(not(any(windows, test)))]
-                        let _ = v;
-                        s.errors.push(format!(
-                            "{source}：插件 ID 重复或使用了保留前缀。"
-                        ));
-                        continue;
-                    }
-                    Err(e) => {
-                        // A parseable ID in an otherwise invalid second manifest is
-                        // still ambiguous for management, not a new live candidate.
-                        #[cfg(any(windows, test))]
-                        if let Some(id) = extract_manifest_id_for_conflict(&raw) {
-                            s.external_revisions.remove(&id);
-                            undeclarable_ids.insert(id);
-                        }
-                        s.errors.push(format!("{source}：{e}"));
-                        continue;
-                    }
+                let parsed = manifest(&raw);
+                // A parseable ID in a broken second manifest is still ambiguous.
+                let id = match &parsed {
+                    Ok(m) => Some(m.id.clone()),
+                    Err(_) => extract_manifest_id_for_conflict(&raw),
                 };
-                seen.insert(m.id.clone());
-                #[cfg(any(windows, test))]
-                if !undeclarable_ids.contains(&m.id) {
-                    s.external_revisions.insert(m.id.clone(), ExternalManifestRevision::new(&raw));
-                }
-                s.package(&m, Some(root.clone()), false);
-                if !s.enabled(&m.id) {
-                    continue;
-                }
-                let actions = (|| -> Res<Vec<Entry>> {
-                    if m.actions.is_empty() {
-                        return Err("没有声明动作。".into());
+                if let Some(id) = id {
+                    if reserved.contains(&id) || id.starts_with("qingdock.") {
+                        s.errors.push(format!("{source}：插件 ID 使用了保留前缀或内置 ID。"));
+                        continue;
                     }
-                    if s.entries.len().saturating_add(m.actions.len()) > 256 {
-                        return Err("启用的插件动作总数超过上限。".into());
-                    }
-                    let mut ids = HashSet::new();
-                    let mut out = vec![];
-                    for a in &m.actions {
-                        if !ids.insert(&a.id) {
-                            return Err("插件动作 ID 重复。".into());
+                    match first_sources.entry(id) {
+                        std::collections::btree_map::Entry::Vacant(first) => {
+                            first.insert(source.clone());
                         }
-                        out.push(entry(a, &m.id, &root)?);
-                    }
-                    Ok(out)
-                })();
-                match actions {
-                    Ok(v) => s.entries.extend(v),
-                    Err(e) => {
-                        s.errors.push(format!("{}：{e}", m.name));
-                        if let Some(row) = s.packages.last_mut() {
-                            row.problem = Some(e);
+                        std::collections::btree_map::Entry::Occupied(first) => {
+                            ambiguous.insert(first.key().clone());
+                            s.errors.push(format!(
+                                "{source}：插件 ID 重复（{}，与 {} 冲突）。已暂停此 ID 下的插件，请修正后刷新。",
+                                first.key(), first.get(),
+                            ));
                         }
+                    }
+                }
+                match parsed {
+                    Ok(manifest) => discovered.push(Discovered {
+                        root,
+                        manifest,
+                        #[cfg(any(windows, test))]
+                        revision: ExternalManifestRevision::new(&raw),
+                    }),
+                    Err(e) => s.errors.push(format!("{source}：{e}")),
+                }
+            }
+        }
+        for candidate in discovered {
+            let Discovered { root, manifest: m, .. } = candidate;
+            if ambiguous.contains(&m.id) {
+                continue;
+            }
+            if s.packages.len() >= 128 {
+                break;
+            }
+            #[cfg(any(windows, test))]
+            s.external_revisions.insert(m.id.clone(), candidate.revision);
+            s.package(&m, Some(root.clone()), false);
+            if !s.enabled(&m.id) {
+                continue;
+            }
+            let actions = (|| -> Res<Vec<Entry>> {
+                if m.actions.is_empty() {
+                    return Err("没有声明动作。".into());
+                }
+                if s.entries.len().saturating_add(m.actions.len()) > 256 {
+                    return Err("启用的插件动作总数超过上限。".into());
+                }
+                let mut ids = HashSet::new();
+                let mut out = vec![];
+                for a in &m.actions {
+                    if !ids.insert(&a.id) {
+                        return Err("插件动作 ID 重复。".into());
+                    }
+                    out.push(entry(a, &m.id, &root)?);
+                }
+                Ok(out)
+            })();
+            match actions {
+                Ok(v) => s.entries.extend(v),
+                Err(e) => {
+                    s.errors.push(format!("{}：{e}", m.name));
+                    if let Some(row) = s.packages.last_mut() {
+                        row.problem = Some(e);
                     }
                 }
             }
@@ -2232,6 +2253,109 @@ mod tests {
             assert!(registry.external_manifest_revision(id).is_none());
             assert!(registry.external_declaration_snapshot(id).is_err());
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn duplicate_external_ids_quarantine_both_routes_until_discovery_refreshes() {
+        let (root, _) = fixture();
+        let id = "fixture.collision";
+        let sibling = "fixture.distinct";
+        let untouched = "fixture.unrelated";
+        let manifest = |id: &str, program: &str| serde_json::json!({
+            "ApiVersion": 1, "Id": id, "Name": "同名插件", "Version": "1",
+            "Actions": [
+                { "Id": "process", "Title": "同名进程", "Surfaces": ["Launcher", "Selection"], "Match": [{"Kind": "AnyText"}],
+                  "Run": {"Kind": "Process", "Path": program}},
+                { "Id": "window", "Title": "同名窗口", "Surfaces": ["Launcher", "Selection"], "Match": [{"Kind": "AnyText"}],
+                  "Run": {"Kind": "Window", "Path": program, "Args": ["static-only"]}},
+            ],
+        });
+        let owned = root.join("plugins/owned");
+        let shadow = root.join("bundled-plugins/shadow");
+        let distinct = root.join("plugins/distinct");
+        let unrelated = root.join("bundled-plugins/unrelated");
+        let reserved = root.join("bundled-plugins/reserved");
+        for (dir, value) in [
+            (&owned, manifest(id, "not-present.exe")),
+            (&distinct, manifest(sibling, "not-present.exe")),
+            (&unrelated, manifest(untouched, "not-present.exe")),
+            (&reserved, manifest(ANYWHERE, "not-present.exe")),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("plugin.json"), value.to_string()).unwrap();
+        }
+        let enabled = r#"{"fixture.collision":true,"fixture.distinct":true,"fixture.unrelated":true}"#;
+        let visibility = r#"{"fixture.collision":{"HideLauncher":false,"HideSelection":false}}"#;
+        std::fs::write(root.join(ENABLED_FILE), enabled).unwrap();
+        std::fs::write(root.join(VISIBILITY_FILE), visibility).unwrap();
+        let load = || Registry::load(&Settings::default(), &root, &root);
+        let input = HostInput::text("known fixture input").unwrap();
+        let surfaces = |registry: &Registry| [
+            registry.query_input(Surface::Launcher, &input, false),
+            registry.query_pick(&input, &[]),
+        ];
+        let original = load();
+        let original_hits = surfaces(&original);
+        for hits in &original_hits {
+            let process = hits.iter().find(|hit| hit.id == "fixture.collision/process").unwrap();
+            let window = hits.iter().find(|hit| hit.id == "fixture.collision/window").unwrap();
+            assert!(matches!(&process.run, Run::External { root, .. } if root == &owned));
+            assert!(matches!(&window.run, Run::ExternalWindow { root, args, .. } if root == &owned && args == &["static-only"]));
+        }
+
+        std::fs::create_dir_all(&shadow).unwrap();
+        for dir in [&shadow, &root.join("plugins/aaa-shadow")] {
+            std::fs::create_dir_all(dir).unwrap();
+            for raw in [
+                manifest(id, "different.exe").to_string(),
+                serde_json::json!({"ApiVersion": 2, "Id": id, "Actions": []}).to_string(),
+            ] {
+                let duplicate = dir.join("plugin.json");
+                std::fs::write(&duplicate, raw).unwrap();
+                let quarantined = load();
+                for (hits, stale) in surfaces(&quarantined).iter().zip(&original_hits) {
+                    assert!(hits.iter().all(|hit| hit.plugin != id));
+                    assert!(stale.iter().filter(|hit| hit.plugin == id).all(|receipt| !hits.contains(receipt)));
+                    for distinct_id in [sibling, untouched] {
+                        assert_eq!(hits.iter().filter(|hit| hit.plugin == distinct_id).count(), 2);
+                    }
+                }
+                assert!(quarantined.enabled(ANYWHERE) && quarantined.enabled(SHORTCUTS));
+                assert!(!quarantined.enabled(id));
+                assert!(quarantined.external_manifest_revision(id).is_none());
+                assert!(quarantined.external_declaration_snapshot(id).is_err());
+                assert!(quarantined.action_catalog(id).is_empty());
+                assert!(quarantined.prepare_enabled_update(&root, id).is_err());
+                assert!(!quarantined.action_supports("fixture.collision/process", Surface::Launcher));
+                assert!(!quarantined.action_supports("fixture.collision/window", Surface::Selection));
+                let diagnostic = quarantined.issue_details();
+                assert!(diagnostic.contains("插件 ID 重复"));
+                assert!(diagnostic.contains("plugins/owned"));
+                assert!(diagnostic.contains(dir.file_name().unwrap().to_str().unwrap()));
+                assert_eq!(read(&root.join(ENABLED_FILE)).unwrap(), enabled);
+                assert_eq!(read(&root.join(VISIBILITY_FILE)).unwrap(), visibility);
+                std::fs::remove_file(&duplicate).unwrap();
+                assert!(surfaces(&quarantined).iter().flatten().all(|hit| hit.plugin != id));
+                let refreshed = load();
+                assert!(refreshed.enabled(id));
+                assert_eq!(surfaces(&refreshed), original_hits);
+            }
+            std::fs::remove_dir(dir).unwrap();
+        }
+        // Resolving an ambiguity never enables an originally disabled ID.
+        let disabled_config = enabled.replace(r#""fixture.collision":true"#, r#""fixture.collision":false"#);
+        std::fs::write(root.join(ENABLED_FILE), &disabled_config).unwrap();
+        std::fs::create_dir(&shadow).unwrap();
+        std::fs::write(shadow.join("plugin.json"), manifest(id, "different.exe").to_string()).unwrap();
+        let quarantined = load();
+        assert!(quarantined.external_declaration_snapshot(id).is_err());
+        assert_eq!(read(&root.join(ENABLED_FILE)).unwrap(), disabled_config);
+        std::fs::remove_dir_all(&shadow).unwrap();
+        let disabled = load();
+        assert!(!disabled.enabled(id));
+        assert!(disabled.external_declaration_snapshot(id).is_ok());
+        assert!(surfaces(&disabled).iter().flatten().all(|hit| hit.plugin != id));
         std::fs::remove_dir_all(root).unwrap();
     }
 

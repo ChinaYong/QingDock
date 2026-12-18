@@ -892,23 +892,28 @@ fn non_blank_selection(text: String) -> Option<String> {
 }
 
 // Call while holding the clipboard open to prevent interleaving restoration with another write.
-fn read_and_restore_text(prev: &[(u32, Vec<u8>)]) -> Res<Option<String>> {
+fn decode_copied_selection(data: &[u8]) -> (Option<String>, bool) {
+    let mut units = data.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let mut terminated = false;
+    let text = String::from_utf16_lossy(&units.by_ref().take_while(|&unit| {
+        terminated = unit == 0;
+        !terminated
+    }).collect::<Vec<_>>());
+    let text = non_blank_selection(text);
+    let confirmed_empty = text.is_none() && terminated;
+    (text, confirmed_empty)
+}
+
+fn read_and_restore_text(prev: &[(u32, Vec<u8>)]) -> Res<(Option<String>, bool)> {
     let new = read_format(13, (core::MAX_TEXT + 1) * 2, true);
     put_formats(prev)?;
-    let data = new?;
-    let text = String::from_utf16_lossy(
-        &data
-            .chunks_exact(2)
-            .map(|b| u16::from_le_bytes([b[0], b[1]]))
-            .take_while(|&c| c != 0)
-            .collect::<Vec<_>>(),
-    );
-    Ok(non_blank_selection(text))
+    Ok(decode_copied_selection(&new?))
 }
 
 enum Selection {
     Found(String),
-    Empty,
+    Empty, // Legacy empty display, but not evidence of a complete capture.
+    ConfirmedEmpty,
     Password,
     Unsupported,
     RangeUnavailable,
@@ -988,7 +993,7 @@ impl SmokeUiaOutcome {
     fn selected(selected: &Selection) -> Self {
         match selected {
             Selection::Found(_) => Self::Found,
-            Selection::Empty => Self::Empty,
+            Selection::Empty | Selection::ConfirmedEmpty => Self::Empty,
             Selection::Password => Self::Password,
             Selection::Unsupported => Self::Unsupported,
             Selection::TimedOut => Self::Timeout,
@@ -1071,7 +1076,7 @@ fn scoped_text_selection(candidates: impl IntoIterator<Item = (bool, Selection)>
         match candidate {
             // An empty passive descendant (e.g., a text run) cannot disprove
             // selection on its containing document. An editor/document can.
-            Selection::Empty if !at_text_boundary => empty = true,
+            Selection::Empty | Selection::ConfirmedEmpty if !at_text_boundary => empty = true,
             Selection::Unsupported if !at_text_boundary => {}
             Selection::Unknown if !at_text_boundary => unknown = true,
             Selection::RangeUnavailable if !at_text_boundary => range_unavailable = true,
@@ -1104,20 +1109,54 @@ unsafe fn text_pattern_selection(el: &IUIAutomationElement, trace: Option<&Smoke
         return Selection::RangeUnavailable;
     };
     let mut text = String::new();
+    let mut complete = (0..=64).contains(&count);
     for i in 0..count.min(64) {
         let limit = core::MAX_TEXT.saturating_sub(text.chars().count());
         if limit == 0 {
+            complete = false;
             break;
         }
         let Ok(part) = ranges.GetElement(i).and_then(|r| r.GetText(limit as i32)) else {
             return Selection::RangeUnavailable;
         };
+        // If the existing bounded request filled its limit, the provider
+        // did not prove that no more units remain. Do not query again.
+        complete &= uia_read_complete(part.len(), limit);
         text.push_str(&part.to_string());
     }
+    classify_bounded_uia_text(text, complete)
+}
+
+fn uia_read_complete(returned: usize, requested: usize) -> bool {
+    returned < requested
+}
+
+fn classify_bounded_uia_text(text: String, complete: bool) -> Selection {
     match non_blank_selection(text) {
         Some(selected) => Selection::Found(selected),
+        None if complete => Selection::ConfirmedEmpty,
         None => Selection::Empty,
     }
+}
+
+fn bind_complete_empty(focus_bound: bool) -> Selection {
+    if focus_bound { Selection::ConfirmedEmpty } else { Selection::Empty }
+}
+
+#[cfg(test)]
+#[test]
+fn complete_empty_proof_never_comes_from_a_truncated_prefix_or_no_text_boundary() {
+    assert!(matches!(classify_bounded_uia_text(" \t".into(), true), Selection::ConfirmedEmpty));
+    assert!(uia_read_complete(2, 3) && !uia_read_complete(2, 2));
+    assert!(matches!(classify_bounded_uia_text(" \t".into(), uia_read_complete(2, 2)), Selection::Empty));
+    assert!(matches!(classify_bounded_uia_text("  text".into(), false), Selection::Found(_)));
+    assert!(matches!(scoped_text_selection([(false, Selection::ConfirmedEmpty)]), Selection::Empty));
+    assert!(matches!(scoped_text_selection([(true, Selection::ConfirmedEmpty)]), Selection::ConfirmedEmpty));
+    assert!(matches!(bind_complete_empty(false), Selection::Empty));
+    assert!(matches!(bind_complete_empty(true), Selection::ConfirmedEmpty));
+    assert_eq!(decode_copied_selection(&[b' ', 0, b'\t', 0, 0, 0]), (None, true));
+    assert_eq!(decode_copied_selection(&[b' ', 0, b'\t', 0]), (None, false));
+    assert_eq!(decode_copied_selection(&[b'x', 0, 0, 0]), (Some("x".into()), false));
 }
 
 fn access_budget_open(deadline: Option<Instant>) -> bool {
@@ -1315,6 +1354,7 @@ impl Ia2Capture<'_> {
 
 fn accessibility(
     source: HWND, native_focus: HWND, ia2_deadline: Option<Instant>, trace: Option<&SmokeUiaTrace>,
+    legacy_empty_ready: &AtomicBool, deadline: Instant,
 ) -> Selection {
     unsafe {
         SmokeUiaTrace::mark(trace, SmokeUiaStage::ComInit);
@@ -1359,6 +1399,21 @@ fn accessibility(
                 if ia2_has_fallback(true, true, &selected) {
                     return Some(Selection::DocumentUnreadable(DocumentReadIssue::FocusUnverified));
                 }
+            }
+            if matches!(selected, Selection::ConfirmedEmpty) {
+                // This read has already proved the legacy empty display.
+                // A provider that stalls during the added focus-identity
+                // check must not remove that display or confer permission.
+                // Only a result available within the original budget can
+                // serve as a legacy fallback. A late range read cannot replace
+                // a genuine timeout, nor can late focus metadata add proof.
+                if Instant::now() >= deadline { return Some(Selection::TimedOut); }
+                legacy_empty_ready.store(true, Ordering::Release);
+                SmokeUiaTrace::mark(trace, SmokeUiaStage::UiaFocusRecheck);
+                let bound = Instant::now() < deadline && u.GetFocusedElement().is_ok_and(|current|
+                    Instant::now() < deadline && u.CompareElements(&focused, &current)
+                        .is_ok_and(|same| same.as_bool() && Instant::now() < deadline));
+                return Some(bind_complete_empty(bound));
             }
             if matches!(selected, Selection::Found(_)) {
                 SmokeUiaTrace::mark(trace, SmokeUiaStage::UiaFocusRecheck);
@@ -1495,14 +1550,17 @@ fn request_accessibility(
     let (tx, rx) = mpsc::channel();
     // The alternative range API shares this worker and the original UIA wait,
     // including time spent on the first API. It gets no restart or new lease.
-    let ia2_deadline = allow_document_ia2.then(|| Instant::now() + UIA_WAIT);
+    let deadline = Instant::now() + UIA_WAIT;
+    let ia2_deadline = allow_document_ia2.then_some(deadline);
+    let legacy_empty_ready = Arc::new(AtomicBool::new(false));
+    let worker_empty_ready = Arc::clone(&legacy_empty_ready);
     if thread::Builder::new().name("qingdock-uia".into()).spawn(move || {
         let trace = worker_trace.as_deref();
         SmokeUiaTrace::mark(trace, SmokeUiaStage::NativeFocusBefore);
         let source = source_id as HWND;
         let focused = focused_id as HWND;
         let result = if same_capture_focus(source, focused) {
-            let selected = accessibility(source, focused, ia2_deadline, trace);
+            let selected = accessibility(source, focused, ia2_deadline, trace, &worker_empty_ready, deadline);
             SmokeUiaTrace::mark(trace, SmokeUiaStage::NativeFocusAfter);
             same_capture_focus(source, focused).then_some(selected)
         } else {
@@ -1517,10 +1575,13 @@ fn request_accessibility(
     }
     let start = trace.as_ref().map(|_| Instant::now());
     let result = rx.recv_timeout(UIA_WAIT);
+    let empty_at_timeout = matches!(&result, Err(mpsc::RecvTimeoutError::Timeout))
+        && legacy_empty_ready.load(Ordering::Acquire);
     if let Some(trace) = &trace {
         let outcome = match &result {
             Ok(Some(selected)) => SmokeUiaOutcome::selected(selected),
             Ok(None) => SmokeUiaOutcome::FocusChanged,
+            Err(mpsc::RecvTimeoutError::Timeout) if empty_at_timeout => SmokeUiaOutcome::Empty,
             Err(mpsc::RecvTimeoutError::Timeout) => SmokeUiaOutcome::Timeout,
             Err(mpsc::RecvTimeoutError::Disconnected) => SmokeUiaOutcome::Disconnected,
         };
@@ -1529,6 +1590,7 @@ fn request_accessibility(
     match result {
         Ok(Some(selected)) => Ok(selected),
         Ok(None) => Err("读取过程中前台窗口或输入位置已改变。".into()),
+        Err(mpsc::RecvTimeoutError::Timeout) if empty_at_timeout => Ok(Selection::Empty),
         Err(mpsc::RecvTimeoutError::Timeout) => Ok(Selection::TimedOut),
         Err(mpsc::RecvTimeoutError::Disconnected) => Ok(Selection::Unknown),
     }
@@ -1539,14 +1601,16 @@ pub fn selection(
     owner_id: usize,
     fallback: bool,
     cancel: &AtomicBool,
+    confirmed_empty: &mut bool,
 ) -> Res<Option<String>> {
-    selection_with_lease(source_id, owner_id, fallback, None, &UIA_BUSY, cancel, None)
+    selection_with_lease(source_id, owner_id, fallback, None, &UIA_BUSY, cancel, None, confirmed_empty)
 }
 
 pub(crate) fn selection_with_smoke_trace(
     source_id: usize, owner_id: usize, fallback: bool, cancel: &AtomicBool, trace: Arc<SmokeUiaTrace>,
+    confirmed_empty: &mut bool,
 ) -> Res<Option<String>> {
-    selection_with_lease(source_id, owner_id, fallback, None, &UIA_BUSY, cancel, Some(trace))
+    selection_with_lease(source_id, owner_id, fallback, None, &UIA_BUSY, cancel, Some(trace), confirmed_empty)
 }
 
 pub(crate) fn selection_at_focus(
@@ -1555,7 +1619,7 @@ pub(crate) fn selection_at_focus(
     focused: usize,
     cancel: &AtomicBool,
 ) -> Res<Option<String>> {
-    selection_with_lease(source_id, owner_id, false, Some(focused), &UIA_BUSY, cancel, None)
+    selection_with_lease(source_id, owner_id, false, Some(focused), &UIA_BUSY, cancel, None, &mut false)
 }
 
 fn selection_with_lease(
@@ -1566,7 +1630,9 @@ fn selection_with_lease(
     lease: &'static AtomicBool,
     cancel: &AtomicBool,
     trace: Option<Arc<SmokeUiaTrace>>,
+    confirmed_empty: &mut bool,
 ) -> Res<Option<String>> {
+    *confirmed_empty = false;
     SmokeUiaTrace::mark(trace.as_deref(), SmokeUiaStage::Admission);
     selection_still_requested(cancel)?;
     let source = source_id as HWND;
@@ -1591,13 +1657,15 @@ fn selection_with_lease(
     match selected {
         Selection::Found(text) => return Ok(Some(text)),
         Selection::Password => return Err("不读取密码字段。".into()),
-        Selection::Empty | Selection::Unsupported | Selection::RangeUnavailable
+        Selection::Empty | Selection::ConfirmedEmpty | Selection::Unsupported | Selection::RangeUnavailable
         | Selection::FocusUnverified | Selection::DocumentUnreadable(_) | Selection::TimedOut
         | Selection::Unknown | Selection::Busy => {}
     }
-    let no_selection = matches!(selected, Selection::Empty);
+    let no_selection = matches!(selected, Selection::Empty | Selection::ConfirmedEmpty);
+    let complete_uia_empty = matches!(selected, Selection::ConfirmedEmpty);
     if !fallback {
         return if no_selection {
+            *confirmed_empty = complete_uia_empty;
             Ok(None)
         } else {
             Err(selection_unavailable(&selected, false).into())
@@ -1607,8 +1675,8 @@ fn selection_with_lease(
     // native edit. All the existing same-focus/clipboard safeguards still apply.
     match native_edit_selection(focused) {
         EditEvidence::Password => return Err("不读取密码字段。".into()),
-        EditEvidence::Empty => return Ok(None),
-        EditEvidence::Unknown if no_selection => return Ok(None),
+        EditEvidence::Empty => { *confirmed_empty = true; return Ok(None); }
+        EditEvidence::Unknown if no_selection => { *confirmed_empty = complete_uia_empty; return Ok(None); }
         EditEvidence::Unknown => {
             return Err(selection_unavailable(&selected, true).into());
         }
@@ -1660,12 +1728,13 @@ fn selection_with_lease(
                 }
                 ClipChange::OriginalApp => {}
             }
-            let text = read_and_restore_text(&prev)?;
+            let (text, complete) = read_and_restore_text(&prev)?;
             // Never interrupt the clipboard restoration after sending WM_COPY.
             selection_still_requested(cancel)?;
             if !same_capture_focus(source, focused) {
                 return Err("前台窗口或输入位置已切换，已恢复原剪贴板。".into());
             }
+            *confirmed_empty = complete;
             return Ok(text);
         }
     }
@@ -1686,7 +1755,7 @@ pub fn smoke_busy_provider(source: HWND, edit: HWND, owner: HWND, fixture: &str)
     let value = wide("轻坞 CI 剪贴板 🦊").into_iter()
         .flat_map(u16::to_le_bytes).collect::<Vec<_>>();
     let cancel = AtomicBool::new(false);
-    let capture = |allowed| selection_with_lease(source as usize, owner as usize, allowed, None, &STALLED_UIA, &cancel, None);
+    let capture = |allowed| selection_with_lease(source as usize, owner as usize, allowed, None, &STALLED_UIA, &cancel, None, &mut false);
     {
         let Ok(_c) = clip(owner) else { return (false, "fixture clipboard open failed".into()); };
         if put_formats(&[(13, value.clone())]).is_err() {
@@ -1821,7 +1890,7 @@ pub(crate) fn smoke_stalled_fallback_capture(
     let before = read_plain_clipboard(owner)?;
     let seq_before = unsafe { GetClipboardSequenceNumber() };
     let cancel = AtomicBool::new(false);
-    let result = selection_with_lease(source as usize, owner as usize, true, None, &STALLED_UIA, &cancel, None);
+    let result = selection_with_lease(source as usize, owner as usize, true, None, &STALLED_UIA, &cancel, None, &mut false);
     let seq_changed = unsafe { GetClipboardSequenceNumber() != seq_before };
     let restored = read_plain_clipboard(owner) == Some(before) && STALLED_UIA.load(Ordering::SeqCst);
     Some((result, seq_changed, restored))
@@ -1902,7 +1971,7 @@ mod plugin_process_tests {
                 ] {
                     put_formats(&[(13, encode(raw))]).unwrap();
                     assert_eq!(
-                        read_and_restore_text(&[(13, encode(original))]).unwrap().as_deref(),
+                        read_and_restore_text(&[(13, encode(original))]).unwrap().0.as_deref(),
                         expected
                     );
                     let saved = read_format(13, 4096, false).unwrap();

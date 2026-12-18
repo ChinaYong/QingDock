@@ -31,6 +31,7 @@ pub(crate) struct SurfaceQuery<'a> {
     kinds: &'a [ShellItemKind],
     command_only: bool,
     home_object: bool,
+    confirmed_pick_empty: bool,
 }
 
 impl<'a> SurfaceQuery<'a> {
@@ -57,7 +58,12 @@ impl<'a> SurfaceQuery<'a> {
         } else {
             HostInput::text(if launcher { query } else { raw }).ok()
         };
-        Self { surface, raw, query, payload, kinds, command_only, home_object }
+        Self { surface, raw, query, payload, kinds, command_only, home_object, confirmed_pick_empty: false }
+    }
+
+    pub(crate) fn with_confirmed_pick_empty(mut self, confirmed: bool) -> Self {
+        self.confirmed_pick_empty = confirmed;
+        self
     }
 
     pub(crate) fn pick_files(&self) -> Option<&HostInput> {
@@ -140,6 +146,13 @@ pub(crate) fn plan<T>(
 
     let mut rows: Vec<Ranked<T>> = vec![];
     for mut hit in matches {
+        // Legacy empty presentation can still offer built-ins. Only a
+        // complete, owned Pick receipt admits the external no-input actions.
+        if !launcher && kind == InputKind::None && !q.confirmed_pick_empty
+            && matches!(hit.run, Run::External { .. } | Run::ExternalWindow { .. })
+        {
+            continue;
+        }
         if let Run::ReopenProcessOutput { receipt } = &mut hit.run {
             let Some(id) = terminal_quick_output else { continue; };
             *receipt = Some(id);
@@ -408,6 +421,54 @@ mod tests {
             row, Target::Registered(hit) if hit.id == "fixture.whole-files/inspect"
                 && hit.input_kind == InputKind::FileList && hit.input.is_empty()
         )));
+    }
+
+    #[test]
+    fn external_no_input_requires_confirmed_pick_before_rank_or_cap() {
+        let profile = Profile::create();
+        let folder = profile.0.join("plugins/empty");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("plugin.json"), r#"{
+            "ApiVersion":1,"Id":"fixture.empty","Name":"NoInput fixture","Version":"1",
+            "Actions":[
+                {"Id":"process","Title":"Process","Surfaces":["Launcher","Selection"],
+                 "Match":[{"Kind":"NoInput"},{"Kind":"AnyText"}],
+                 "Run":{"Kind":"Process","Path":"not-executed.exe"}},
+                {"Id":"window","Title":"Window","Surfaces":["Launcher","Selection"],
+                 "Match":[{"Kind":"NoInput"}],
+                 "Run":{"Kind":"Window","Path":"not-executed.exe"}}
+            ]
+        }"#).unwrap();
+        std::fs::write(profile.0.join("plugins-enabled.json"), r#"{"fixture.empty":true}"#).unwrap();
+        let settings = Settings::default();
+        let registry = Registry::load(&settings, &profile.0, &profile.0);
+        let mut pins = Pins::default();
+        assert!(pins.toggle(Surface::Selection, "fixture.empty/process"));
+        assert!(pins.toggle(Surface::Selection, "fixture.empty/window"));
+        let history = AppHistory::default();
+        let none = HostInput::None;
+        let render = |input, proof, fill| plan(&SurfaceQuery::new(input).with_confirmed_pick_empty(proof),
+            Catalog { registry: &registry, pins: &pins, apps: &[], history: &history,
+                settings: &settings, terminal_quick_output: None },
+            (0..fill).map(|i| (0, (format!("safe row {i}"), i))));
+        let pick = |raw, unavailable| SurfaceInput::Pick { raw, object: &none, kinds: &[], unavailable };
+        let has = |plan: &Plan<i32>, id: &str| plan.rows.iter().any(|(_, row)| matches!(row,
+            Target::Registered(hit) if hit.id == id));
+        let extra_count = |plan: &Plan<i32>| plan.rows.iter().filter(|(_, row)| matches!(row, Target::Extra(_))).count();
+        let unproven = render(pick("", false), false, 80);
+        let confirmed = render(pick("", false), true, 80);
+        for id in ["fixture.empty/process", "fixture.empty/window"] {
+            assert!(!has(&unproven, id), "even a pinned external action needs complete empty proof");
+            assert!(has(&confirmed, id));
+        }
+        assert!(has(&unproven, plugins::PICK_QUICK_WORKBENCH) && has(&confirmed, plugins::PICK_QUICK_WORKBENCH));
+        assert_eq!(unproven.rows.len(), 80);
+        assert_eq!(confirmed.rows.len(), 80);
+        assert_eq!(extra_count(&unproven), extra_count(&confirmed) + 2);
+        assert!(render(pick("", true), true, 0).rows.is_empty());
+        assert!(has(&render(pick("fixture text", false), false, 0), "fixture.empty/process"));
+        let home = render(SurfaceInput::Home { raw: ">", object: &none }, false, 0);
+        assert!(has(&home, "fixture.empty/process") && has(&home, "fixture.empty/window"));
     }
 
     #[test]

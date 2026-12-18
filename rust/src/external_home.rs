@@ -98,13 +98,13 @@ fn same_object_snapshot(captured: &HostInput, current: &HostInput) -> bool {
 
 pub(super) fn is_pick_process(hit: &plugins::Match) -> bool {
     hit.surface == Surface::Selection && hit.id != plugins::URL_INSPECT
-        && matches!(hit.input_kind, InputKind::Text | InputKind::FileList)
+        && matches!(hit.input_kind, InputKind::None | InputKind::Text | InputKind::FileList)
         && matches!(hit.run, Run::External { .. })
 }
 
 fn is_pick_window(hit: &plugins::Match) -> bool {
     hit.surface == Surface::Selection && hit.id != plugins::URL_INSPECT
-        && matches!(hit.input_kind, InputKind::Text | InputKind::FileList)
+        && matches!(hit.input_kind, InputKind::None | InputKind::Text | InputKind::FileList)
         && matches!(hit.run, Run::ExternalWindow { .. })
 }
 
@@ -124,6 +124,8 @@ impl Claim {
             return false;
         }
         match self.hit.input_kind {
+            InputKind::None => matches!(&self.input, HostInput::None) && self.hit.input.is_empty()
+                && app.has_confirmed_empty_pick_input(),
             InputKind::Text => kinds.is_empty() && app.selection_object.kind() == InputKind::None
                 && self.input.as_text() == Some(app.selection_input.as_str()),
             InputKind::FileList => app.selection_input.is_empty()
@@ -339,6 +341,13 @@ impl App {
         self.start_external_action(claim)
     }
 
+    pub(super) fn has_confirmed_empty_pick_input(&self) -> bool {
+        self.pick_confirmed_empty == Some(self.pick_session)
+            && self.selection_read.is_none() && self.selection_error.is_none()
+            && self.selection_input.is_empty() && matches!(self.selection_object, HostInput::None)
+            && self.selection_item_kinds.is_empty()
+    }
+
     pub(super) fn activate_pick_external(&mut self, pointer: Option<RowKey>) -> Res<bool> {
         if self.view != View::Pick { return Ok(false); }
         let Ok(index) = usize::try_from(self.selected_row()) else { return Ok(false); };
@@ -364,6 +373,9 @@ impl App {
             // freshness but passes no selection to the child.
             if is_pick_process(&hit) { ObjectProjection::from_input(input)?; }
             input
+        } else if hit.input_kind == InputKind::None {
+            if !hit.input.is_empty() || !self.has_confirmed_empty_pick_input() { return Err(STALE.into()); }
+            &HostInput::None
         } else {
             query.pick_external_text().ok_or(STALE)?
         };
@@ -430,6 +442,8 @@ impl App {
                 (Surface::Launcher, _) => external_home_evidence::read(&hit, &input, &user),
                 (Surface::Selection, InputKind::FileList) =>
                     external_home_evidence::read_pick_files(&hit, &input, &kinds, &user),
+                (Surface::Selection, InputKind::None) =>
+                    external_home_evidence::read_pick_empty(&hit, &input, &kinds, &user),
                 (Surface::Selection, _) => external_home_evidence::read_pick_text(&hit, &input, &user),
             };
             bridge.send(Worker::ExternalActionEvidence(id, Instant::now(), result));

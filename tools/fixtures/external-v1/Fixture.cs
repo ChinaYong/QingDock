@@ -116,7 +116,7 @@ internal static class Fixture
             object version, action, surface, text;
             if (request == null ||
                 !request.TryGetValue("ApiVersion", out version) || !Object.Equals(version, 1) ||
-                !request.TryGetValue("Action", out action) || !Object.Equals(action, "read-process") ||
+                !request.TryGetValue("Action", out action) ||
                 !request.TryGetValue("Surface", out surface) ||
                 !request.TryGetValue("Text", out text))
             {
@@ -125,7 +125,12 @@ internal static class Fixture
 
             // Do not echo arbitrary inputs or reveal differing failure fields.
             string response;
-            if (Object.Equals(surface, "Launcher") && Object.Equals(text, "launcher payload"))
+            if (Object.Equals(action, "read-empty-process") && Object.Equals(surface, "Selection")
+                && Object.Equals(text, "") && request.Count == 4 && !request.ContainsKey("Input"))
+                response = "external-v1|Selection|confirmed-empty";
+            else if (!Object.Equals(action, "read-process"))
+                return Reject();
+            else if (Object.Equals(surface, "Launcher") && Object.Equals(text, "launcher payload"))
                 response = "external-v1|Launcher|launcher payload";
             else if (Object.Equals(surface, "Selection") && Object.Equals(text, "selection payload"))
                 response = "external-v1|Selection|selection payload";

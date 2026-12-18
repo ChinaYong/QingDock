@@ -133,6 +133,15 @@ pub(super) fn read_pick_text(hit: &Match, input: &HostInput, user: &Path) -> Res
     read_on_surface(hit, input, &[], user, Surface::Selection)
 }
 
+/// The native owner must already have confirmed the absence of selection
+/// for this exact session; this only replays that frozen empty Match on disk.
+pub(super) fn read_pick_empty(hit: &Match, input: &HostInput, kinds: &[ShellItemKind], user: &Path) -> Res<Evidence> {
+    if !matches!(input, HostInput::None) || !kinds.is_empty() || !hit.input.is_empty() {
+        return Err(CHANGED.into());
+    }
+    read_on_surface(hit, input, kinds, user, Surface::Selection)
+}
+
 /// Revalidate the exact complete selection against the package manifest.
 /// This worker stores only the captured OS spellings and Shell kinds; it
 /// never resolves or opens a selected item. Window does not project a payload.
@@ -156,7 +165,7 @@ fn read_on_surface(hit: &Match, input: &HostInput, kinds: &[ShellItemKind], user
     }
     let pick_window = surface == Surface::Selection && hit.input.is_empty()
         && match input {
-            HostInput::Text(_) => kinds.is_empty(),
+            HostInput::None | HostInput::Text(_) => kinds.is_empty(),
             HostInput::FileList(files) => files.paths().len() == kinds.len(),
             _ => false,
         };
