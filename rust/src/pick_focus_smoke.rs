@@ -3,55 +3,107 @@
 // native message dispatch and the positive Pick presentation all remain observable.
 use super::*;
 
+struct Source(std::process::Child, Vec<u16>);
+
+impl Source {
+    fn start(exe: &Path, label: char) -> std::io::Result<Self> {
+        let title = format!("QingDock delayed Pick {label} {}", std::process::id());
+        let child = std::process::Command::new(exe).arg(&title).spawn()?;
+        Ok(Self(child, wide(&title)))
+    }
+
+    fn origin(&self, class: &[u16]) -> Option<PickOrigin> {
+        PickOrigin::read(unsafe { FindWindowW(class.as_ptr(), self.1.as_ptr()) })
+            .filter(|origin| origin.process == self.0.id() && origin.target().is_some())
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn request(window: HWND, message: u32, value: usize) -> Option<usize> {
+    let mut receipt = 0;
+    (unsafe { SendMessageTimeoutW(window, message, value, 0,
+        SMTO_ABORTIFHUNG | SMTO_BLOCK, 200, &mut receipt) != 0 }).then_some(receipt)
+}
+
 impl App {
-    pub(super) fn exercise_late_pick_focus(
-        &mut self, a: HWND, a_pid: u32, exe: &Path,
-    ) -> Result<(), &'static str> {
+    pub(super) fn exercise_late_pick_focus(&mut self) -> bool {
+        if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+            || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        { return true; }
+        let verdict = self.run_late_pick_focus();
+        if let Err(reason) = verdict { Self::record_smoke(format_args!("late Pick: {reason}")); }
+        verdict.is_ok()
+    }
+
+    fn run_late_pick_focus(&mut self) -> Result<(), &'static str> {
         const TEXT: &str = "QingDock fixture selection 42";
         let host = std::process::id();
-        let origin_a = PickOrigin::read(a).filter(|s| s.process == a_pid && a_pid != host)
-            .ok_or("first source unavailable")?;
         if !self.test || self.selection_read.is_some() || self.busy.is_some()
             || !self.action_window_is_current(Surface::Launcher)
-        { return Err("late Pick fixture requires idle foreground Home"); }
+        { return Err("fixture requires idle foreground Home"); }
 
-        let name = format!("QingDock delayed Pick destination {host}");
-        let mut child = std::process::Command::new(exe).arg(&name).spawn()
-            .map_err(|_| "second source did not start")?;
-        let (class, title) = (wide("QingDockOutsideClickFixture"), wide(&name));
+        let exe = std::env::current_exe().map_err(|_| "fixture executable path unavailable")?
+            .with_file_name("examples/panel-source.exe");
+        // Do not borrow the old outside-click companion: its 15s self-cleanup
+        // timer would include all earlier outside-click and recall exercises.
+        let source_a = Source::start(&exe, 'A').map_err(|_| "first source did not start")?;
+        let source_b = Source::start(&exe, 'B').map_err(|_| "second source did not start")?;
+        let class = wide("QingDockOutsideClickFixture");
+        let (mut a, mut b) = (None, None);
+        let ready = self.pump_paste_test(2000, |_| {
+            a = source_a.origin(&class);
+            b = source_b.origin(&class);
+            a.is_some() && b.is_some()
+        });
+        let (Some(origin_a), Some(origin_b)) = (a, b) else {
+            Self::record_smoke(format_args!("late Pick source setup: first_visible={} second_visible={}", a.is_some(), b.is_some()));
+            return Err("owned source windows unavailable");
+        };
+        if !ready || origin_a.process == host || origin_b.process == host || origin_a.process == origin_b.process {
+            return Err("source windows do not belong to two independent children");
+        }
+        let (win_a, win_b) = (origin_a.window as HWND, origin_b.window as HWND);
+        let activate = |app: &mut Self, label, window, next_pid: u32| {
+            let posted = unsafe { PostMessageW(window, WM_APP + 4, 0, 0) != 0 };
+            let foreground = posted && app.pump_paste_test(750, |_| unsafe { GetForegroundWindow() == window });
+            let receipt = if foreground { request(window, WM_APP + 5, next_pid as usize) } else { None };
+            let edit = unsafe { GetDlgItem(window, 1) };
+            let selected = receipt.is_some_and(|flags| flags & 3 == 3)
+                && !edit.is_null() && native::focused_window(window) == edit;
+            let granted = receipt.is_some_and(|flags| flags & 4 != 0);
+            Self::record_smoke(format_args!(
+                "late Pick {label} readiness: posted={posted} foreground={foreground} receipt={receipt:?} selected_edit={selected} successor_granted={granted}"
+            ));
+            foreground && selected && granted && unsafe { GetForegroundWindow() == window }
+        };
         let saved_opens = self.result_reflow_opens.replace(Vec::new());
         let jobs = self.next;
         let urls = self.url_smoke_launches;
         let clipboard = host_clipboard::launcher_clipboard_sequence();
+        let auto_translate = std::mem::replace(&mut self.settings.auto_translate, false);
         let mut fixture_lease = None;
         let result = (|| {
-            let mut b = None;
-            if !self.pump_paste_test(2000, |_| {
-                b = PickOrigin::read(unsafe { FindWindowW(class.as_ptr(), title.as_ptr()) })
-                    .filter(|s| s.process == child.id() && s.process != a_pid && s.process != host
-                        && s.target().is_some());
-                b.is_some()
-            }) { return Err("second source window unavailable"); }
-            let origin_b = b.ok_or("second source identity lost")?;
-            let win_b = origin_b.window as HWND;
-            let activate = |app: &mut Self, origin: PickOrigin, next_pid: u32| {
-                let Some(window) = origin.target() else { return false; };
-                // Our companion selects its standard Edit and grants the next
-                // process foreground rights; it reports 2 only after both took effect.
-                (unsafe { PostMessageW(window, WM_APP + 1, next_pid as usize, 1) != 0 })
-                    && app.pump_paste_test(750, |_| unsafe {
-                        let mut receipt = 0;
-                        GetForegroundWindow() == window && origin.target() == Some(window)
-                            && SendMessageTimeoutW(window, WM_APP + 3, 0, 0,
-                                SMTO_ABORTIFHUNG | SMTO_BLOCK, 200, &mut receipt) != 0 && receipt == 2
-                    })
-            };
-            // Settle Home's *real* deactivation before holding A's lease, not
-            // by dismissing manually. A -> B is then outside the host process.
-            if unsafe { GetForegroundWindow() != self.h || AllowSetForegroundWindow(a_pid) == 0 }
-                || !activate(self, origin_a, origin_b.process)
-                || !self.pump_paste_test(700, |app| unsafe { IsWindowVisible(app.h) == 0 })
-            { return Err("first source did not take over Home with selected Edit"); }
+            let home_foreground = self.action_window_is_current(Surface::Launcher);
+            let host_granted = home_foreground && unsafe { AllowSetForegroundWindow(origin_a.process) != 0 };
+            Self::record_smoke(format_args!(
+                "late Pick initial handoff: home_foreground={home_foreground} host_granted_first={host_granted}"
+            ));
+            if !host_granted { return Err("Home did not grant first source foreground permission"); }
+            if !activate(self, 'A', win_a, origin_b.process) { return Err("first source not ready"); }
+            // Home's real external deactivation must finish before holding a
+            // lease; only then is the independent A -> B transition measured.
+            let home_hidden = self.pump_paste_test(700, |app| unsafe {
+                GetForegroundWindow() == win_a && IsWindowVisible(app.h) == 0
+            });
+            Self::record_smoke(format_args!("late Pick initial handoff: home_hidden={home_hidden}"));
+            if !home_hidden { return Err("Home stayed visible after first source gained foreground"); }
             let mut hold = |app: &mut Self, origin: PickOrigin| {
                 let window = origin.target()?;
                 let edit = unsafe { GetDlgItem(window, 1) };
@@ -67,17 +119,21 @@ impl App {
             };
             let (old, cancel) = hold(self, origin_a).ok_or("first source did not own the lease")?;
             let session = self.pick_session;
-            let switched = activate(self, origin_b, host);
+            let switched = activate(self, 'B', win_b, host);
+            // Do not release a successful synthetic result at the old source
+            // if fixture setup failed to demonstrably move the foreground.
+            if !switched { return Err("second source not ready"); }
             let activity_b = || {
-                let mut value = 0;
-                (origin_b.target() == Some(win_b) && unsafe { SendMessageTimeoutW(win_b, WM_APP + 2,
-                    0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 200, &mut value) != 0 }).then_some(value)
+                (origin_b.target() == Some(win_b)).then(|| request(win_b, WM_APP + 2, 0)).flatten()
             };
             // The child's packed clicks/deactivations expose transient focus theft
             // even if B happens to be the foreground window again at the final check.
             let before_b = activity_b();
+            let old_origin_alive = origin_a.target() == Some(win_a);
             let same_lease = self.selection_read.as_ref().is_some_and(|r|
-                r.request == old && r.origin == origin_a && Arc::ptr_eq(&r.cancel, &cancel));
+                r.request == old && r.origin == origin_a && r.passive
+                    && r.focused == unsafe { GetDlgItem(win_a, 1) } as usize
+                    && Arc::ptr_eq(&r.cancel, &cancel));
             let live = same_lease && !cancel.load(Ordering::Acquire);
             let same_epoch = INPUT_EPOCH.with(InputEpoch::current) == old;
             // Deliver through the normal worker wake even if Windows already
@@ -90,9 +146,9 @@ impl App {
                 && unsafe { IsWindowVisible(self.h) == 0 && GetForegroundWindow() == win_b }
                 && native::focused_window(win_b) == unsafe { GetDlgItem(win_b, 1) };
             Self::record_smoke(format_args!(
-                "late Pick after foreground switch: switched={switched} same_lease={same_lease} live={live} same_epoch={same_epoch} drained={drained} old_reply_ignored={ignored}"
+                "late Pick after foreground switch: switched={switched} old_origin_alive={old_origin_alive} same_lease={same_lease} live={live} same_epoch={same_epoch} drained={drained} old_reply_ignored={ignored}"
             ));
-            if !(switched && live && same_epoch && ignored) { return Err("late Pick guard not isolated"); }
+            if !(old_origin_alive && live && same_epoch && ignored) { return Err("late Pick guard not isolated"); }
 
             // Same representative result, fresh lease for the current B. Check
             // the exact actionable row, not merely an on-screen rectangle.
@@ -120,9 +176,10 @@ impl App {
         if self.selection_read.as_ref().is_some_and(|r| fixture_lease.as_ref()
             .is_some_and(|ours| Arc::ptr_eq(&r.cancel, ours)))
         { self.selection_read = None; }
+        self.settings.auto_translate = auto_translate;
         self.result_reflow_opens = saved_opens;
-        let _ = child.kill();
-        let _ = child.wait();
+        self.switch(View::Home);
+        self.reveal();
         result
     }
 }

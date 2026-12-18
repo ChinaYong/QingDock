@@ -22805,7 +22805,7 @@ exit $Code
         let title = format!("QingDock outside-click fixture {host_pid}");
         self.switch(View::Home);
         self.reveal();
-        let mut child = match Command::new(&exe).arg(&title).spawn() {
+        let mut child = match Command::new(exe).arg(&title).spawn() {
             Ok(child) => child,
             Err(error) => {
                 Self::record_smoke(format_args!("mouse outside-click: fixture launch failed: {error}"));
@@ -22936,7 +22936,6 @@ exit $Code
             {
                 return Err("Home external recall acceptance failed");
             }
-            self.exercise_late_pick_focus(source, child.id(), &exe)?;
             Ok(())
         })();
         if let Err(reason) = result {
@@ -25791,6 +25790,7 @@ exit $Code
         let side_button = self.exercise_side_button_selection();
         let selection_whitespace = self.exercise_selection_whitespace();
         let first_outside_click = self.exercise_cross_process_outside_click();
+        let late_pick_focus = self.exercise_late_pick_focus();
         let async_paste = self.exercise_delayed_launcher_paste();
         let panel_execution = self.exercise_panel_execution() && self.exercise_home_external();
 
@@ -25854,7 +25854,7 @@ exit $Code
         let home_clear = self.exercise_home_search_clear();
         let reply_append = self.exercise_reply_append();
         let reopen = Self::exercise_reopen_workflow();
-        navigation && resources && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && native_start_index && home_recent_delete && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && home_translation && side_button && selection_whitespace && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && reply_save && command && selection_question && detached_question && text_preset_dispatch && detached_anywhere_settings && ordinary_anywhere && reply_append && reopen
+        navigation && resources && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && native_start_index && home_recent_delete && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && home_translation && side_button && selection_whitespace && first_outside_click && late_pick_focus && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && reply_save && command && selection_question && detached_question && text_preset_dispatch && detached_anywhere_settings && ordinary_anywhere && reply_append && reopen
     }
 }
 impl Drop for App {
