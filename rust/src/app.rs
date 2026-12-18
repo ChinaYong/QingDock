@@ -22698,6 +22698,79 @@ exit $Code
         passed == Some(true)
     }
 
+    // Hosted-only caller with a live, separately owned source process. Seed
+    // the typed path list directly so this exercises focus, not Clipboard or Explorer.
+    fn exercise_home_external_recall(&mut self, source: HWND, away: impl FnOnce(&mut Self) -> bool) -> bool {
+        const FILTER: &str = "复制";
+        if !self.test || self.view != View::Home || self.launcher_object.kind() != InputKind::None
+            || self.launcher_draft.is_some() || self.busy.is_some() || self.paste_busy
+        {
+            Self::record_smoke(format_args!("home external recall: clean_start=false"));
+            return false;
+        }
+        let Ok(files) = HostInput::files(vec![
+            PathBuf::from(r"C:\QingDock-fixture\资料 一.txt"),
+            PathBuf::from(r"C:\QingDock-fixture\另 一项.txt"),
+        ]) else { return false; };
+        let original_query = get_units(self.search);
+        let jobs = self.next;
+        let clipboard = host_clipboard::launcher_clipboard_sequence();
+        let opens = self.result_reflow_opens.replace(Vec::new());
+        let result = (|| -> Option<bool> {
+            self.reveal_launcher();
+            if !self.action_window_is_current(Surface::Launcher) || unsafe { GetFocus() != self.search } {
+                Self::record_smoke(format_args!("home external recall: initial_focus=false"));
+                return None;
+            }
+            self.set_launcher_object(files.clone());
+            set(self.search, FILTER);
+            self.dispatch_native_message(&MSG {
+                hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+            });
+            let (row, (_, action)) = self.items.iter().enumerate().skip(1).find(|(_, (_, action))|
+                matches!(action, Action::Registered(hit) if hit.surface == Surface::Launcher
+                    && hit.input_kind == InputKind::FileList
+                    && matches!(hit.id.as_str(), plugins::COPY_FILE_NAMES | plugins::COPY_FILE_PATHS)))?;
+            let action = action.clone();
+            self.select_row(row);
+            let state_kept = |app: &Self| app.view == View::Home && get(app.search) == FILTER
+                && app.launcher_object == files
+                && usize::try_from(app.selected_row()).ok().and_then(|selected| app.items.get(selected))
+                    .is_some_and(|(_, current)| current.same_launcher_bookmark(&action));
+            // Tab to another native control; the ordinary recall must focus Search,
+            // not whichever control happened to have focus before leaving.
+            let internal_tab = state_kept(self) && self.smoke_home_tab(false) == Some(self.results.hwnd())
+                && self.action_window_is_current(Surface::Launcher) && state_kept(self);
+            let epoch = INPUT_EPOCH.with(InputEpoch::current);
+            let source_won = internal_tab && away(self);
+            // No call to dismiss or to its event handler: only the actual app
+            // deactivation and the ordinary native pump can hide this window.
+            let hidden = source_won && self.pump_paste_test(700, |app| unsafe {
+                GetForegroundWindow() == source && IsWindowVisible(app.h) == 0
+            });
+            let retired = hidden && INPUT_EPOCH.with(InputEpoch::current) != epoch;
+            let kept_hidden = hidden && state_kept(self);
+            let posted = kept_hidden && retired && unsafe { PostMessageW(self.h, REOPEN_MSG, 0, 0) != 0 };
+            let reopened = posted && self.pump_paste_test(850, |app| app.action_window_is_current(Surface::Launcher));
+            let search_focus = reopened && unsafe { GetFocus() == self.search };
+            let kept_reopened = reopened && state_kept(self);
+            let quiet = self.next == jobs && self.busy.is_none() && !self.object_copy_busy && !self.local_reveal_busy
+                && self.result_reflow_opens.as_ref().is_some_and(Vec::is_empty)
+                && host_clipboard::launcher_clipboard_sequence() == clipboard;
+            Self::record_smoke(format_args!(
+                "home external recall: internal_tab={internal_tab} source_won={source_won} hidden={hidden} retired={retired} kept_hidden={kept_hidden} posted={posted} reopened={reopened} search_focus={search_focus} kept_reopened={kept_reopened} no_execution={quiet}"
+            ));
+            Some(internal_tab && source_won && hidden && retired && kept_hidden && reopened
+                && search_focus && kept_reopened && quiet)
+        })();
+        if result.is_none() {
+            Self::record_smoke(format_args!("home external recall: setup did not reach a non-first file action"));
+        }
+        self.restore_launcher_draft();
+        self.result_reflow_opens = opens;
+        result == Some(true) && self.launcher_object.kind() == InputKind::None && get_units(self.search) == original_query
+    }
+
     fn exercise_cross_process_outside_click(&mut self) -> bool {
         if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
             || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
@@ -22845,15 +22918,21 @@ exit $Code
             // before recalling the embedded settings for the new fixture.
             mouse::uninstall();
             hook_installed = false;
+            let away = |app: &mut Self| {
+                belongs_to_fixture(source) && unsafe {
+                    let foreground = GetForegroundWindow();
+                    foreground == source || (foreground == app.h && AllowSetForegroundWindow(child.id()) != 0)
+                } && focus_source(app, false)
+            };
             if !belongs_to_fixture(source) || !focus_source(self, false)
-                || !self.exercise_settings_external_recall(source, |app| {
-                    belongs_to_fixture(source) && unsafe {
-                        let foreground = GetForegroundWindow();
-                        foreground == source || (foreground == app.h && AllowSetForegroundWindow(child.id()) != 0)
-                    } && focus_source(app, false)
-                })
+                || !self.exercise_settings_external_recall(source, &away)
             {
                 return Err("embedded settings recall acceptance failed");
+            }
+            if !self.exercise_home_external_recall(source, |app|
+                unsafe { GetForegroundWindow() == app.h } && away(app))
+            {
+                return Err("Home external recall acceptance failed");
             }
             Ok(())
         })();
