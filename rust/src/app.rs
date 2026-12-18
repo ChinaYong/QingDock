@@ -2596,7 +2596,14 @@ unsafe extern "system" fn answer_menu_smoke(owner: HWND, _: u32, _: usize, _: u3
                         && fixture.trace.layout_entry == Some(NAV_OPEN_CURRENT)
                     {
                         fixture.acted = PostMessageW(target, WM_KEYDOWN, VK_RETURN as usize, 0) != 0;
-                        if fixture.acted { fixture.trace.layout_enter = Some(NAV_OPEN_CURRENT); }
+                        if fixture.acted {
+                            fixture.trace.layout_enter = Some(NAV_OPEN_CURRENT);
+                            // Record the posted Enter's destination, not a claim
+                            // that the native menu consumed it or chose the item.
+                            fixture.trace.key = Some((fixture.started.elapsed().as_millis(), WM_KEYDOWN,
+                                VK_RETURN as usize, target as usize, owner as usize,
+                                foreground as usize, focus as usize));
+                        }
                     } else if owned && fixture.stage < 6
                         && PostMessageW(target, WM_KEYDOWN, VK_DOWN as usize, 0) != 0
                     {
@@ -2676,7 +2683,11 @@ fn run_with_menu_smoke(
             fixture.trace.cancel_drained |= msg.wParam == ticket;
         }
     }
-    if !matches!(mode, MenuSmokeMode::SelectTrayOpen | MenuSmokeMode::EscapeOwnedTray) {
+    // The short tray summary suffices on success. If the real menu did not
+    // return the requested command, retain the existing timing/cancel trace.
+    let failed_tray_open = mode == MenuSmokeMode::SelectTrayOpen
+        && fixture.trace.track_returned.is_none_or(|(_, id)| id != i32::from(NAV_OPEN_CURRENT));
+    if failed_tray_open || !matches!(mode, MenuSmokeMode::SelectTrayOpen | MenuSmokeMode::EscapeOwnedTray) {
         App::record_smoke(format_args!(
             "keyboard menu trace: case={case} ticket={ticket} mode={mode:?} budget={:?} elapsed_ms={} {:?}",
             mode.budget(), started.elapsed().as_millis(),
