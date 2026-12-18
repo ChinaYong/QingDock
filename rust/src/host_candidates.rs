@@ -180,6 +180,8 @@ pub(crate) fn plan<T>(
         }
     }
 
+    let blank_home = launcher && !q.home_object && q.raw.trim().is_empty();
+    let limit = if blank_home || q.home_object { 12 } else { 80 };
     let mut default_row = 0;
     if launcher && !q.query.is_empty() && kind == InputKind::Text {
         let order = history.order();
@@ -195,7 +197,6 @@ pub(crate) fn plan<T>(
             launcher_history::sort_key(rank, *score)
         });
     } else if kind == InputKind::FileList {
-        // Only known successful clipboard operations participate so far.
         // The catalog and, on Home, its label filter have already admitted the
         // whole input; ranking cannot put an incompatible action back in.
         let order = history.order();
@@ -207,18 +208,23 @@ pub(crate) fn plan<T>(
         indexed.sort_by_cached_key(|(_, (score, (_, target)))| {
             let rank = match target {
                 Target::Registered(hit) => launcher_history::file_copy_action_id(hit)
-                    .and_then(|id| order.action((launcher_history::FILE_COPY_HISTORY, id))),
+                    .and_then(|id| order.action((launcher_history::FILE_COPY_HISTORY, id)))
+                    .or_else(|| launcher_history::file_process_key(hit)
+                        .and_then(|(group, id)| order.action((&group, &id)))),
                 _ => None,
             };
             launcher_history::sort_key(rank, *score)
         });
         default_row = indexed.iter().position(|(index, _)| Some(*index) == original).unwrap_or(0);
+        if default_row >= limit {
+            let original = indexed.remove(default_row);
+            default_row = limit - 1;
+            indexed.insert(default_row, original);
+        }
         rows = indexed.into_iter().map(|(_, row)| row).collect();
     } else {
         rows.sort_by_key(|row| Reverse(row.0));
     }
-    let blank_home = launcher && !q.home_object && q.raw.trim().is_empty();
-    let limit = if blank_home || q.home_object { 12 } else { 80 };
     Plan { rows: rows.into_iter().take(limit).map(|row| row.1).collect(), blank_home, filtered_out, default_row }
 }
 
@@ -402,6 +408,78 @@ mod tests {
             row, Target::Registered(hit) if hit.id == "fixture.whole-files/inspect"
                 && hit.input_kind == InputKind::FileList && hit.input.is_empty()
         )));
+    }
+
+    #[test]
+    fn typed_external_process_recency_is_dual_surface_and_keeps_original_default_at_cap() {
+        const PACKAGE: &str = "fixture.whole-recency";
+        let profile = Profile::create();
+        let bundle = profile.0.join("plugins/whole-recency");
+        std::fs::create_dir_all(&bundle).unwrap();
+        let mut actions: Vec<_> = (0..14).map(|i| serde_json::json!({
+            "Id":format!("file-{i:02}"), "Title":format!("Fixture action {i:02}"),
+            "Surfaces":["Launcher", "Selection"],
+            "Match":[{"Kind":"Files"}, {"Kind":"Keyword","Value":"dual"}],
+            "Run":{"Kind":"Process","Path":"not-executed.exe"}
+        })).collect();
+        actions.push(serde_json::json!({
+            "Id":"image","Title":"Fixture image only","Surfaces":["Launcher", "Selection"],
+            "Match":[{"Kind":"Image"}], "Run":{"Kind":"Process","Path":"not-executed.exe"}
+        }));
+        std::fs::write(bundle.join("plugin.json"), serde_json::json!({
+            "ApiVersion":1,"Id":PACKAGE,"Name":"Typed process fixture","Version":"1","Actions":actions
+        }).to_string()).unwrap();
+        std::fs::write(profile.0.join("plugins-enabled.json"), serde_json::json!({(PACKAGE):true}).to_string()).unwrap();
+        let settings = Settings::default();
+        let registry = Registry::load(&settings, &profile.0, &profile.0);
+        let pins = Pins::default();
+        let files = HostInput::files(["one.jpg","directory.txt"].map(|n| profile.0.join(n)).into()).unwrap();
+        let kinds = [ShellItemKind::File, ShellItemKind::Folder];
+        let home = registry.query_input(Surface::Launcher, &files, false);
+        let pick = registry.query_pick(&files, &kinds);
+        let mut history = AppHistory::default();
+        for i in 0..14 {
+            let id = format!("{PACKAGE}/file-{i:02}");
+            let home_key = home.iter().find(|hit| hit.id == id).and_then(launcher_history::file_process_key).unwrap();
+            let pick_key = pick.iter().find(|hit| hit.id == id).and_then(launcher_history::file_process_key).unwrap();
+            assert_eq!(home_key, pick_key);
+            assert!(history.complete_action(Some(home_key), true));
+        }
+        // Neither a typed entry of another kind nor a text receipt for the
+        // exact same plugin/action can displace these FileList rows.
+        history.complete_action(Some((format!("file-list/{PACKAGE}"), "image".into())), true);
+        history.complete_action(Some((PACKAGE.into(), "file-01".into())), true);
+        let serialized = history.json().unwrap();
+        assert!(!serialized.contains("directory.txt") && !serialized.contains("one.jpg"));
+        let history = AppHistory::read(serialized.as_bytes()).unwrap();
+        let plan_for = |input| plan(&SurfaceQuery::new(input),
+            Catalog { registry: &registry, pins: &pins, apps: &[], history: &history,
+                settings: &settings, terminal_quick_output: None },
+            std::iter::empty::<(i32, (String, ()))>());
+        let id = |p: &Plan<()>, row: usize| -> String {
+            let Target::Registered(hit) = &p.rows[row].1 else { panic!("fixture row was not registered") };
+            hit.id.clone()
+        };
+
+        let home = plan_for(SurfaceInput::Home { raw: "", object: &files });
+        assert_eq!(home.rows.len(), 12);
+        assert_eq!(id(&home, 0), format!("{PACKAGE}/file-13"));
+        assert_eq!(id(&home, 10), format!("{PACKAGE}/file-03"));
+        assert_eq!(home.default_row, 11);
+        assert_eq!(id(&home, home.default_row), "core/object/files");
+        let narrowed = plan_for(SurfaceInput::Home { raw: "action 04", object: &files });
+        assert_eq!(narrowed.rows.len(), 1);
+        assert_eq!(id(&narrowed, 0), format!("{PACKAGE}/file-04"));
+        let pick = plan_for(SurfaceInput::Pick { raw: "", object: &files, kinds: &kinds, unavailable: false });
+        assert_eq!(id(&pick, 0), format!("{PACKAGE}/file-13"));
+        assert_eq!(id(&pick, pick.default_row), "core/object/files");
+        assert!(!pick.rows.iter().any(|(_, row)| matches!(row, Target::Registered(hit) if hit.id.ends_with("/image"))));
+        assert!(plan_for(SurfaceInput::Pick { raw: "", object: &files, kinds: &kinds[..1], unavailable: false }).rows.is_empty());
+        let empty = HostInput::None;
+        let text = plan_for(SurfaceInput::Home { raw: "dual a fixture", object: &empty });
+        assert_eq!(id(&text, 0), format!("{PACKAGE}/file-01"));
+        assert!(registry.query_launcher_input(&HostInput::text("dual a fixture").unwrap(), false, "dual a fixture")
+            .iter().all(|hit| launcher_history::file_process_key(hit).is_none()));
     }
 
     #[test]

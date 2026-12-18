@@ -564,6 +564,13 @@ impl App {
             }
             Run::External { args, .. } => {
                 let payload = process_payload(&claim.hit, &claim.input)?;
+                let file_credit = launcher_history::file_process_key(&claim.hit).map(|key| FileProcessUse {
+                    key,
+                    plugin: claim.hit.plugin.clone(),
+                    surface: claim.hit.surface,
+                    catalog: claim.stamp.catalog,
+                    manifest: evidence.manifest_revision(),
+                });
                 let credit = self.registered_launcher_use(&claim.hit);
                 if self.next.checked_add(1).is_none() || !claim.current(self) || read_at.elapsed() >= RECEIPT_WINDOW {
                     return Err(STALE.into());
@@ -582,6 +589,7 @@ impl App {
                         return Err(error);
                     }
                 };
+                if let Some(active) = &mut self.busy { active.file_process_use = file_credit; }
                 self.open_running_process(id, format!("正在运行「{}」……", claim.hit.title));
                 let bridge = self.bridge.clone();
                 thread::spawn(move || {
@@ -1174,19 +1182,29 @@ impl App {
             ));
             settled && observed && publication_proved
         };
+        let saved = self.app_history.json().ok()?;
         let cancelled = trigger(self, &paths, "fixture.host-contract/files", FILE_SCOPE, IDCANCEL, FixtureChange::None)
             && self.next == before && self.view == View::Home && same_object_snapshot(&paths, &self.launcher_object);
         let replaced = trigger(self, &image, "fixture.host-contract/image", IMAGE_SCOPE, IDOK,
             FixtureChange::ReplaceHomeObject { input: image.clone(), queued_epoch: Cell::new(None) })
             && self.next == before && self.view == View::Home && same_object_snapshot(&image, &self.launcher_object);
+        let no_rejected_credit = self.app_history.json().ok()? == saved;
         let file_process = trigger(self, &paths, "fixture.host-contract/files", FILE_SCOPE, IDOK, FixtureChange::None)
             && self.next == before.saturating_add(1) && self.view == View::Log && self.log_process == Some(self.next);
+        let file_hit = self.registry.query_input(Surface::Launcher, &paths, false).into_iter()
+            .find(|hit| hit.id == "fixture.host-contract/files")?;
+        let (group, id) = launcher_history::file_process_key(&file_hit)?;
+        let typed_credit = self.app_history.order().action((&group, &id)) == Some(0)
+            && self.app_history.order().action((FIXTURE, &id)).is_none();
+        let files_history = self.app_history.json().ok()?;
         let image_process = trigger(self, &image, "fixture.host-contract/image", IMAGE_SCOPE, IDOK, FixtureChange::None)
             && self.next == before.saturating_add(2) && self.view == View::Log && self.log_process == Some(self.next);
         Self::record_smoke(format_args!(
             "H2 Home object: cancel_no_spawn={cancelled} identical_replacement_new_epoch_no_spawn={replaced} file_process={file_process} image_process={image_process}"
         ));
-        Some(cancelled && replaced && file_process && image_process)
+        let image_unchanged = self.app_history.json().ok()? == files_history;
+        Self::record_smoke(format_args!("H2 Home file Process history: rejected_unchanged={no_rejected_credit} typed_success={typed_credit} image_unchanged={image_unchanged}"));
+        Some(cancelled && replaced && file_process && image_process && no_rejected_credit && typed_credit && image_unchanged)
     }
 
     pub(super) fn external_action_idle_fixture(&self) -> bool {

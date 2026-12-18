@@ -52,6 +52,10 @@ pub(super) struct Evidence {
 
 impl Evidence {
     pub(super) fn program(&self) -> &Path { &self.program }
+
+    pub(super) fn manifest_revision(&self) -> plugins::ExternalManifestRevision {
+        plugins::ExternalManifestRevision::new(&self.manifest)
+    }
 }
 
 fn ordinary_handle(file: &File, directory: bool) -> Res<ExecutableIdentity> {

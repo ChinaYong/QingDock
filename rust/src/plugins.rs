@@ -288,7 +288,7 @@ pub(crate) struct ExternalManifestRevision {
 
 #[cfg(any(windows, test))]
 impl ExternalManifestRevision {
-    fn new(raw: &str) -> Self {
+    pub(crate) fn new(raw: &str) -> Self {
         use std::{hash::{BuildHasher, RandomState}, sync::OnceLock};
         static SEED: OnceLock<RandomState> = OnceLock::new();
         Self { length: raw.len(), fingerprint: SEED.get_or_init(RandomState::new).hash_one(raw) }
@@ -749,7 +749,7 @@ pub struct Invocation<'a> {
     pub text: &'a str,
 }
 
-fn ident(s: &str) -> bool {
+pub(crate) fn ident(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 80
         && s.as_bytes()[0].is_ascii_alphanumeric()

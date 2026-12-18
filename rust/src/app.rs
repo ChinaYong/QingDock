@@ -1335,6 +1335,14 @@ struct SelectionQuestion {
     answered: bool,
 }
 
+struct FileProcessUse {
+    key: RegisteredId,
+    plugin: String,
+    surface: Surface,
+    catalog: u64,
+    manifest: plugins::ExternalManifestRevision,
+}
+
 struct Active {
     anywhere: Option<ReplyTarget>,
     id: u64,
@@ -1345,6 +1353,7 @@ struct Active {
     stale: bool,
     launcher_use: Option<RegisteredId>,
     home_vision_use: Option<Box<anywhere_integration::HomeVisionUse>>,
+    file_process_use: Option<FileProcessUse>,
 }
 
 impl Active {
@@ -5683,6 +5692,7 @@ impl App {
         self.registry.enabled(plugins::ANYWHERE) && self.settings.eligible_preset_history_ids().contains(id)
     }
     fn registered_launcher_use(&self, hit: &plugins::Match) -> Option<RegisteredId> {
+        if hit.input_kind == InputKind::FileList { return None; }
         let (plugin, action) = launcher_history::registered_key(hit)?;
         (plugin != plugins::SHORTCUTS
             && (plugin != launcher_history::PRESET_HISTORY
@@ -8096,6 +8106,7 @@ impl App {
             stale: false,
             launcher_use: None,
             home_vision_use: None,
+            file_process_use: None,
         });
         if anywhere.is_some() { return Ok((self.next, stop)); }
         if let Job::Script(lane) = kind {
@@ -8124,6 +8135,46 @@ impl App {
         Ok(worker)
     }
 
+    fn pending_file_process_revocation(&self, job_id: u64, credit: &FileProcessUse) -> bool {
+        EVENTS.with(|events| events.borrow().iter().any(|event| match event {
+            Event::Shutdown | Event::Command(EXIT, 0) => true,
+            Event::Command(CANCEL, 0) => self.owns_process_log(job_id) && self.offline_text_body.is_none(),
+            Event::Command(NAV_RELOAD, 0) => self.explicit_reload_blocker().is_none(),
+            Event::Command(SAVE, 0) => self.view == View::Plugins,
+            Event::Command(DO, 0) | Event::Command(LIST, LBN_DBLCLK_CODE) if self.view == View::Plugins =>
+                self.selected_plugin_package().is_some_and(|p| p.id == credit.plugin && p.enabled),
+            Event::Command(id @ (NAV_PLUGIN_HOME_VISIBILITY | NAV_PLUGIN_PANEL_VISIBILITY), 0)
+                if self.view == View::Plugins =>
+            {
+                let (surface, button) = if *id == NAV_PLUGIN_HOME_VISIBILITY {
+                    (Surface::Launcher, self.plugin_visibility_buttons[0])
+                } else { (Surface::Selection, self.plugin_visibility_buttons[1]) };
+                surface == credit.surface && unsafe { IsWindowVisible(button) != 0 }
+                    && self.selected_plugin_package().is_some_and(|p| p.id == credit.plugin)
+            }
+            _ => false,
+        }))
+    }
+
+    fn file_process_use_is_current(&self, credit: &FileProcessUse) -> bool {
+        // An observed reload/hide/disable permanently invalidates this run's
+        // history receipt, but does not stop a process already authorized.
+        if credit.catalog != self.catalog_revision
+            || self.registry.external_manifest_revision(&credit.plugin) != Some(credit.manifest)
+            || !self.registry.plugin_visible(&credit.plugin, credit.surface)
+        {
+            return false;
+        }
+        let Some(package) = self.registry.packages.iter().find(|p| p.id == credit.plugin
+            && p.enabled && p.problem.is_none()) else { return false; };
+        self.config.parent().zip(package.root.as_deref()).is_some_and(|(user, root)| {
+            Registry::enabled_on_disk(user, &credit.plugin, false) == Ok(true)
+                && Registry::visibility_on_disk(user, &credit.plugin, credit.surface) == Ok(true)
+                && crate::plugin_import::read_preflight_declaration_manifest(root)
+                    .is_ok_and(|raw| credit.manifest.matches(&raw))
+        })
+    }
+
     fn open_running_process(&mut self, id: u64, text: String) {
         let Some(output) = self.process_output.as_mut().filter(|output| output.id == id) else { return; };
         output.text = text;
@@ -8143,7 +8194,15 @@ impl App {
             Ok(text) => (text, "完成。".to_owned()),
             Err(reason) => (reason, "指令未成功。详情见「输出」。".to_owned()),
         };
-        if let Err(error) = self.record_registered_use(job.launcher_use, succeeded) {
+        let saved = if let Some(file) = job.file_process_use {
+            if succeeded && !self.quit && !self.pending_file_process_revocation(job.id, &file)
+                && self.file_process_use_is_current(&file)
+                && self.app_history.complete_action(Some(file.key), true)
+            {
+                self.persist_completed_use()
+            } else { Ok(()) }
+        } else { self.record_registered_use(job.launcher_use, succeeded) };
+        if let Err(error) = saved {
             status = format!("操作已完成；最近使用未保存：{error}");
         }
         let output = match lane {
@@ -14946,7 +15005,7 @@ exit $Code
             self.busy = Some(Active {
                 anywhere: None,
                 id: owned_pending, kind: Job::Script(ProcessLane::Quick), automatic: None, cancel: cancel.clone(),
-                input: String::new(), stale: false, launcher_use: None, home_vision_use: None,
+                input: String::new(), stale: false, launcher_use: None, home_vision_use: None, file_process_use: None,
             });
             empty(self);
             let running = row(self, None).is_none();
@@ -22509,6 +22568,8 @@ exit $Code
         let config = std::mem::replace(&mut self.config, root.join("config.json"));
         let exe = std::mem::replace(&mut self.exe, root.clone());
         let registry = std::mem::take(&mut self.registry);
+        let old_history = std::mem::take(&mut self.app_history);
+        let old_history_dirty = self.launcher_history_dirty;
         let result = (|| -> Option<bool> {
             let folder = root.join("plugins/panel-paste");
             std::fs::create_dir_all(&folder).ok()?;
@@ -22586,22 +22647,113 @@ exit $Code
                 Some((manifest_path.clone(), manifest.replace(r#""Kind":"Files""#, r#""Kind":"Image""#))))?
                 && disk_rejected(self);
             std::fs::write(&manifest_path, manifest).ok()?;
+            let rejected_history = self.app_history.json().ok()? == AppHistory::default().json().ok()?;
             let launched = click(self, "launch", IDOK, false, None)?
                 && self.next == before.saturating_add(1) && self.view == View::Log && self.log_process == Some(self.next);
             let received = std::fs::read(report).ok()
                 .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok());
             let payload = received == Some(json!({"ApiVersion":1,"Action":"probe","Surface":"Selection",
                 "Text":"","Input":{"Kind":"FileList","Paths":paths}}));
-            Self::record_smoke(format_args!("selection process consent: cancel={cancelled} stale={stale} revoked={revoked} rule_changed={rule_changed} launched={launched} payload={payload}"));
+            let same_home_hit = self.registry.query_input(Surface::Launcher, &files, false).into_iter()
+                .find(|hit| hit.id == "example.panel-paste/probe")?;
+            let (group, action) = launcher_history::file_process_key(&same_home_hit)?;
+            let pick_credited = self.app_history.order().action((&group, &action)) == Some(0)
+                && self.app_history.order().action(("example.panel-paste", &action)).is_none();
+
+            self.switch(View::Home);
+            self.restore_launcher_draft();
+            self.reveal();
+            self.set_launcher_object(files.clone());
+            self.dispatch_native_message(&MSG { hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } });
+            let cross_ranked = matches!(self.items.first(), Some((_, Action::Registered(hit))) if hit.id == same_home_hit.id)
+                && matches!(self.items.get(self.selected_row() as usize), Some((_, Action::Registered(hit)))
+                    if hit.id == "core/object/files");
+            self.restore_launcher_draft();
+
+            let receipt_guards = self.exercise_file_process_receipt_guards(&root, &manifest_path, manifest, (group, action))?;
+            Self::record_smoke(format_args!("selection process consent: cancel={cancelled} stale={stale} revoked={revoked} rule_changed={rule_changed} launched={launched} payload={payload} rejected_history={rejected_history} pick_credited={pick_credited} cross_ranked_home={cross_ranked} receipt_guards={receipt_guards}"));
             let home = self.exercise_launcher_object_consent(&root, &files).unwrap_or(false);
-            Some(cancelled && stale && revoked && rule_changed && launched && payload && home)
+            Some(cancelled && stale && revoked && rule_changed && launched && payload && home
+                && rejected_history && pick_credited && cross_ranked && receipt_guards)
         })();
         self.config = config;
         self.exe = exe;
         self.registry = registry;
+        self.app_history = old_history;
         self.switch(View::Home);
+        self.launcher_history_dirty = old_history_dirty;
         let _ = std::fs::remove_dir_all(root);
         result.unwrap_or(false)
+    }
+
+    // Deliver synthetic completions through the real worker dispatcher.
+    // The earlier fixture is the only external process started in this case.
+    fn exercise_file_process_receipt_guards(&mut self, root: &Path, manifest_path: &Path,
+        manifest: &str, key: RegisteredId) -> Option<bool>
+    {
+        const PLUGIN: &str = "example.panel-paste";
+        let start = |app: &mut Self| -> Option<(u64, Arc<AtomicBool>)> {
+            let manifest = app.registry.external_manifest_revision(PLUGIN)?;
+            let catalog = app.catalog_revision;
+            let job = app.begin_registered_process(ProcessLane::Host, String::new(), None).ok()?;
+            app.busy.as_mut()?.file_process_use = Some(FileProcessUse {
+                key: key.clone(), plugin: PLUGIN.into(), surface: Surface::Selection, catalog, manifest,
+            });
+            Some(job)
+        };
+        // Put another history entry ahead of the fixture target so recredit
+        // would be detectable even though its genuine usage has already counted.
+        self.app_history.complete_action(Some((String::new(), plugins::SYSTEM_RESOURCE.into())), true);
+        let prior = self.app_history.json().ok()?;
+        let finish = |app: &mut Self, id, success, queued_cancel| {
+            let text = if success { "owned synthetic process result" } else { "owned synthetic failure" };
+            app.bridge.send(Worker::Done(id, if success { Ok(text.into()) } else { Err(text.into()) }, false));
+            if queued_cancel {
+                // Work is dispatched first, but the exact active Log job
+                // already has a cancel command queued behind the result.
+                enqueue(Event::Work);
+                enqueue(Event::Command(CANCEL, 0));
+            }
+            let message = if queued_cancel { WM_NULL } else { WORK_MSG };
+            app.dispatch_native_message(&MSG { hwnd: app.h, message, ..unsafe { std::mem::zeroed() } });
+            app.busy.is_none() && app.app_history.json().is_ok_and(|current| current == prior)
+                && app.process_output.as_ref().is_some_and(|output| output.id == id && output.text == text)
+        };
+        let disabled = start(self)?.0;
+        native::save_plugin_state(root, "{}").ok()?;
+        // Restore before a later subcase, even if the receipt assertion fails.
+        let disk_disabled = finish(self, disabled, true, false);
+        native::save_plugin_state(root, r#"{"example.panel-paste":true}"#).ok()?;
+
+        let reloaded = start(self)?.0;
+        native::save_plugin_state(root, "{}").ok()?;
+        self.refresh_registry();
+        native::save_plugin_state(root, r#"{"example.panel-paste":true}"#).ok()?;
+        self.refresh_registry();
+        let no_revived = finish(self, reloaded, true, false);
+
+        let hidden = start(self)?.0;
+        let visibility = root.join(plugins::VISIBILITY_FILE);
+        std::fs::write(&visibility, r#"{"example.panel-paste":{"HideSelection":true}}"#).ok()?;
+        let disk_hidden = finish(self, hidden, true, false);
+        std::fs::remove_file(visibility).ok()?;
+
+        let changed = start(self)?.0;
+        std::fs::write(manifest_path, format!("{manifest}\n")).ok()?;
+        let changed_manifest = finish(self, changed, true, false);
+        std::fs::write(manifest_path, manifest).ok()?;
+
+        let (id, cancel) = start(self)?;
+        cancel.store(true, Ordering::Relaxed);
+        let cancelled = finish(self, id, true, false);
+        let id = start(self)?.0;
+        let failed = finish(self, id, false, false);
+        let id = start(self)?.0;
+        self.open_running_process(id, "owned pending process".into());
+        let has_cancel = self.can_cancel_in_view();
+        let queued_cancel = finish(self, id, true, true) && has_cancel;
+        Self::record_smoke(format_args!("selection file process history guards: disk_disabled={disk_disabled} reload_no_revive={no_revived} disk_hidden={disk_hidden} manifest_changed={changed_manifest} cancelled={cancelled} failed={failed} queued_cancel={queued_cancel}"));
+        Some(disk_disabled && no_revived && disk_hidden && changed_manifest && cancelled && failed && queued_cancel)
     }
 
     // This is the legacy Home object Window boundary (fake modal decision,

@@ -12,6 +12,7 @@ const USE_LIMIT: usize = 64;
 const BYTE_LIMIT: usize = 1024 * 1024;
 
 pub(crate) type RegisteredId = (String, String);
+const FILE_PROCESS_PREFIX: &str = "file-list/";
 pub(crate) const FILE_COPY_HISTORY: &str = "qingdock.host.file-copy";
 pub(crate) const PRESET_HISTORY: &str = "qingdock.anywhere.history";
 pub(crate) const HOME_VISION_HISTORY: &str = "qingdock.anywhere.home-vision-direct";
@@ -51,6 +52,14 @@ pub(crate) fn file_copy_action_id(hit: &Match) -> Option<&'static str> {
 
 pub(crate) fn valid_file_copy_id(id: &str) -> bool {
     matches!(id, plugins::COPY_FILE_PATHS | plugins::COPY_FILE_NAMES | plugins::COPY_FILE_STEMS)
+}
+
+// The slash cannot appear in an external package ID. Store only IDs, not
+// the surface, request, or the spelling of any member of the FileList.
+pub(crate) fn file_process_key(hit: &Match) -> Option<RegisteredId> {
+    let Run::External { plugin, action, .. } = &hit.run else { return None; };
+    (hit.input_kind == InputKind::FileList && hit.plugin == *plugin)
+        .then(|| (format!("{FILE_PROCESS_PREFIX}{plugin}"), action.clone()))
 }
 
 // Manifest actions and shortcuts each have their own persistent identity.
@@ -99,6 +108,8 @@ impl AppHistory {
         }
         history.used.retain(|target| match target {
             UsedTarget::Registered((plugin, action)) if plugin == FILE_COPY_HISTORY => valid_file_copy_id(action),
+            UsedTarget::Registered((group, action)) if group.starts_with(FILE_PROCESS_PREFIX) =>
+                group.strip_prefix(FILE_PROCESS_PREFIX).is_some_and(plugins::ident) && plugins::ident(action),
             UsedTarget::App(path) => history.recent.contains(path),
             UsedTarget::Registered((plugin, action)) if plugin == crate::plugins::SHORTCUTS || plugin == PRESET_HISTORY || plugin == HOME_VISION_HISTORY => {
                 crate::core::valid_shortcut_history_id(action)
