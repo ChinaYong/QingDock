@@ -1400,6 +1400,10 @@ impl QuestionWindow {
         trace("receipt_current", role);
         Ok(true)
     }
+    pub(crate) fn editor_revision(&self) -> Option<u64> {
+        with_slot(self.hwnd(), |slot| slot.revision)
+    }
+
     pub(crate) fn raw_question(&self) -> Res<String> {
         let n = unsafe { GetWindowTextLengthW(self.edit) };
         if n < 0 || n as usize > core::MAX_TEXT { return Err("问题过长。".into()); }

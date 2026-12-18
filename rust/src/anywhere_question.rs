@@ -141,6 +141,12 @@ pub(crate) struct Document {
     phase: ReplyPhase,
     sent: bool,
     answer: String,
+    // Only the current document's pending Compose retry can hold this body.
+    // It is not the displayed answer and is never included in prepared turns.
+    retry_fallback: Option<String>,
+    // The native editor revision witnesses the exact sent question and rejects
+    // edit/undo as well. Background, attachments and fixed preset are immutable after Send.
+    answer_editor_revision: Option<u64>,
     notice: Option<String>,
 }
 
@@ -157,7 +163,8 @@ impl Document {
             file_body: None, preview: false,
             #[cfg(windows)]
             vision: None,
-            phase: ReplyPhase::Draft, sent: false, answer: String::new(), notice: None,
+            phase: ReplyPhase::Draft, sent: false, answer: String::new(), retry_fallback: None,
+            answer_editor_revision: None, notice: None,
         })
     }
     pub(crate) fn from_plugin_clipboard(id: DocumentId, text: String, provider: Option<Provider>) -> Res<Self> {
@@ -437,6 +444,23 @@ impl Document {
     pub(crate) fn can_send(&self) -> bool {
         self.provider.is_some() && matches!(self.phase, ReplyPhase::Draft | ReplyPhase::Partial)
     }
+    fn uses_compose_retry(&self) -> bool {
+        if self.is_direct_file() { return false; }
+        if let Some((_, preset)) = self.text_preset() {
+            return preset.text_dispatch.is_some_and(|policy| policy.mode == TextDispatchMode::Compose);
+        }
+        #[cfg(windows)]
+        if let Some((preset, _)) = self.vision_preset() {
+            return preset.text_dispatch.is_some_and(|policy| policy.mode == TextDispatchMode::Compose);
+        }
+        // Detached ad-hoc questions and Compose file drafts use an editable Send.
+        true
+    }
+    fn can_retry_with_fallback(&self, editor_revision: Option<u64>) -> bool {
+        editor_revision.is_some() && self.answer_editor_revision == editor_revision
+            && self.terminal_is_partial() && !self.answer.trim().is_empty() && self.uses_compose_retry()
+    }
+    pub(crate) fn retry_in_flight(&self) -> bool { self.retry_fallback.is_some() }
     pub(crate) fn pending(&self) -> Option<ReplyOwner> {
         let ReplyPhase::Receiving { job, .. } = self.phase else { return None; };
         Some(ReplyOwner { document: self.id, request: job })
@@ -472,6 +496,7 @@ impl Document {
         if disk != Some(&next) { return Err("模型连接已改变，未切换。".into()); }
         next.endpoint()?;
         self.provider = Some(next);
+        self.answer_editor_revision = None;
         self.answer.clear();
         self.notice = None;
         self.advance();
@@ -541,11 +566,17 @@ impl Document {
         turns.push(Turn::new("user", input));
         Ok(turns)
     }
-    pub(crate) fn begin(&mut self, expected: DraftStamp, request: u64) -> Option<ReplyOwner> {
+    pub(crate) fn begin(&mut self, expected: DraftStamp, request: u64, editor_revision: Option<u64>) -> Option<ReplyOwner> {
         if expected != self.stamp() || !self.can_send() { return None; }
         self.sent = true;
         self.preview = false;
-        self.answer.clear();
+        self.retry_fallback = if self.can_retry_with_fallback(editor_revision) {
+            Some(std::mem::take(&mut self.answer))
+        } else {
+            self.answer.clear();
+            None
+        };
+        self.answer_editor_revision = editor_revision;
         self.notice = None;
         self.phase = ReplyPhase::Receiving { job: request, cancelled: false };
         self.advance();
@@ -564,11 +595,12 @@ impl Document {
     pub(crate) fn cancel(&mut self, owner: ReplyOwner) -> bool {
         if self.pending() != Some(owner) || !self.can_cancel() { return false; }
         self.phase = ReplyPhase::Receiving { job: owner.request, cancelled: true };
-        self.notice = Some("正在取消；已收到的回答会保留。".into());
+        self.notice = Some(if self.retry_in_flight() { "正在取消重试……" }
+            else { "正在取消；已收到的回答会保留。" }.into());
         self.advance();
         true
     }
-    pub(crate) fn finish(&mut self, owner: ReplyOwner, result: Res<String>) -> bool {
+    pub(crate) fn finish(&mut self, owner: ReplyOwner, result: Res<String>, editor_revision: Option<u64>) -> bool {
         if self.pending() != Some(owner) { return false; }
         let cancelled = !self.can_cancel();
         let result = if cancelled {
@@ -578,9 +610,13 @@ impl Document {
             result.and_then(|text| {
                 if text.contains('\0') || text.len() > core::MAX_ANSWER {
                     Err("回答超过可显示范围或包含无效字符，已保留收到的部分。".into())
+                } else if self.retry_in_flight() && text.trim().is_empty() {
+                    Err("未返回完整正文。".into())
                 } else { Ok(text) }
             })
         };
+        let fallback = self.retry_fallback.take().filter(|_| editor_revision.is_some()
+            && self.answer_editor_revision == editor_revision);
         match result {
             Ok(text) => {
                 self.answer = text;
@@ -588,7 +624,10 @@ impl Document {
                 self.phase = ReplyPhase::Complete;
             }
             Err(error) => {
-                self.notice = Some(error);
+                self.notice = Some(if let Some(previous) = fallback.filter(|_| self.answer.trim().is_empty()) {
+                    self.answer = previous;
+                    format!("已恢复上次的片段。本次重试：{error}")
+                } else { error });
                 self.phase = ReplyPhase::Partial;
             }
         }
@@ -643,12 +682,23 @@ mod tests {
         let profile = |mode| Preset { history_id: None, name: "文字预设".into(), keyword: "fixture-preset".into(),
             system_prompt: "合成预设提示".into(), provider: Some(provider.id.clone()), web_url: None, quick_reply: true,
             text_dispatch: Some(core::TextDispatch { mode, home: true, super_panel: true, question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false, super_panel_png_direct: false, super_panel_jpeg: false, super_panel_jpeg_direct: false, super_panel_jpeg_downsample: false }) };
-        let direct = Document::from_text_preset(DocumentId::allocate(&mut next).unwrap(),
+        let mut direct = Document::from_text_preset(DocumentId::allocate(&mut next).unwrap(),
             BACKGROUND.into(), PresetTextSource::SuperPanel, profile(TextDispatchMode::Direct), provider.clone()).unwrap();
         let ready = direct.prepare_preset_direct().unwrap();
         assert_eq!(ready.turns.iter().map(|part| (part.role, part.content.as_str())).collect::<Vec<_>>(),
             [("system", "合成预设提示"), ("user", BACKGROUND)]);
         assert!(!direct.can_replace() && !direct.can_copy_context());
+        let first = direct.begin(ready.owner, 1, Some(0)).unwrap();
+        assert!(direct.chunk(first, OLD_PARTIAL));
+        assert!(direct.finish(first, Err("首次中断".into()), Some(0)));
+        assert!(!direct.can_retry_with_fallback(Some(0)));
+        assert!(direct.prepare_preset_direct().is_err());
+        let manual = direct.prepare_send(direct.stamp(), QUESTION, Some(&provider), Some(&provider)).unwrap();
+        let retry = direct.begin(manual.owner, 2, Some(0)).unwrap();
+        assert!(!direct.retry_in_flight());
+        assert!(direct.finish(retry, Err("再次中断".into()), Some(0)));
+        assert!(direct.exportable_answer().is_none());
+
         let compose = Document::from_text_preset(DocumentId::allocate(&mut next).unwrap(),
             BACKGROUND.into(), PresetTextSource::Home, profile(TextDispatchMode::Compose), provider.clone()).unwrap();
         assert_eq!(compose.initial_question(), BACKGROUND);
@@ -698,8 +748,18 @@ mod tests {
         assert!(plan.turns[1].content.contains(QUESTION) && plan.turns[1].content.ends_with(raw));
         assert_eq!(doc.file_local_basename(), Some("只在本地见到的标签.md"));
         assert!(plan.turns.iter().all(|turn| !turn.content.contains("只在本地见到的标签.md")));
-        let reply = doc.begin(plan.owner, 18).unwrap();
-        assert!(doc.finish(reply, Ok("合成回答".into())));
+        let first = doc.begin(plan.owner, 18, Some(0)).unwrap();
+        assert!(doc.chunk(first, OLD_PARTIAL));
+        assert!(doc.finish(first, Err("首次中断".into()), Some(0)));
+        let plan = doc.prepare_file_send(doc.stamp(), QUESTION, Some(&profile), Some(&profile)).unwrap();
+        assert!(plan.turns.iter().all(|turn| !turn.content.contains(OLD_PARTIAL)));
+        let retry = doc.begin(plan.owner, 19, Some(0)).unwrap();
+        assert!(doc.retry_in_flight() && doc.exportable_answer().is_none());
+        assert!(doc.finish(retry, Err("重试中断".into()), Some(0)));
+        assert_eq!(doc.exportable_answer(), Some(OLD_PARTIAL));
+        let plan = doc.prepare_file_send(doc.stamp(), QUESTION, Some(&profile), Some(&profile)).unwrap();
+        let reply = doc.begin(plan.owner, 20, Some(0)).unwrap();
+        assert!(doc.finish(reply, Ok("合成回答".into()), Some(0)));
         assert_eq!(doc.exportable_answer(), Some("合成回答"));
         assert!(doc.prepare_file_send(doc.stamp(), QUESTION, Some(&profile), Some(&profile)).is_err());
     }
@@ -717,17 +777,31 @@ mod tests {
         let target = settings.question_image_target(&preset).unwrap();
         let image = Arc::new(normalize_png(PNG_FIXTURE.to_vec()).unwrap());
         let mut next = 0;
-        let doc = Document::from_home_pasted_compose(DocumentId::allocate(&mut next).unwrap(),
+        let mut doc = Document::from_home_pasted_compose(DocumentId::allocate(&mut next).unwrap(),
             preset.clone(), target.clone(), image.clone()).unwrap();
         assert_eq!(doc.initial_question(), "");
         assert!(doc.pending().is_none() && doc.vision_preview_image().is_some_and(|p| Arc::ptr_eq(p, &image)));
         assert!(doc.prepare_vision_send(doc.stamp(), " ", &settings, &settings, false).is_err());
         assert!(doc.prepare_vision_send(doc.stamp(), QUESTION, &settings, &settings, true).is_err());
-        assert!(doc.prepare_vision_send(doc.stamp(), QUESTION, &settings, &settings, false).is_ok());
+        let plan = doc.prepare_vision_send(doc.stamp(), QUESTION, &settings, &settings, false).unwrap();
+        let first = doc.begin(plan.owner, 1, Some(0)).unwrap();
+        assert!(doc.chunk(first, OLD_PARTIAL));
+        assert!(doc.finish(first, Err("首次中断".into()), Some(0)));
+        assert!(doc.can_retry_with_fallback(Some(0)));
+
         let mut direct = preset;
         direct.text_dispatch.as_mut().unwrap().mode = TextDispatchMode::Direct;
         assert!(Document::from_home_pasted_compose(DocumentId::allocate(&mut next).unwrap(),
-            direct, target, image).is_err());
+            direct.clone(), target.clone(), image.clone()).is_err());
+        settings.presets[0] = direct.clone();
+        let mut doc = Document::from_home_vision(DocumentId::allocate(&mut next).unwrap(),
+            QUESTION.into(), direct, target, image).unwrap();
+        assert!(!doc.is_direct_file());
+        let plan = doc.prepare_vision_send(doc.stamp(), QUESTION, &settings, &settings, true).unwrap();
+        let first = doc.begin(plan.owner, 2, Some(0)).unwrap();
+        assert!(doc.chunk(first, OLD_PARTIAL));
+        assert!(doc.finish(first, Err("首次中断".into()), Some(0)));
+        assert!(!doc.can_retry_with_fallback(Some(0)));
     }
 
     #[cfg(windows)]
@@ -884,8 +958,8 @@ mod tests {
         assert_eq!(parts[1]["type"], "image_url");
         assert!(parts[1]["image_url"]["url"].as_str().unwrap().starts_with("data:image/png;base64,"));
         assert!(!String::from_utf8(wire).unwrap().contains("仅本地.png"));
-        let owner = doc.begin(plan.owner, 38).unwrap();
-        assert!(doc.finish(owner, Err("本地合成失败".into())));
+        let owner = doc.begin(plan.owner, 38, Some(0)).unwrap();
+        assert!(doc.finish(owner, Err("本地合成失败".into()), Some(0)));
         assert!(doc.prepare_confirmed_direct_image(doc.stamp(), &settings, &settings).is_err());
     }
 
@@ -920,9 +994,155 @@ mod tests {
         assert_eq!(plan.turns.len(), 2);
         assert_eq!(plan.turns[0].content, preset.system_prompt);
         assert!(plan.turns[1].content.ends_with(encoded) && !plan.turns[1].content.contains(QUESTION));
-        let owner = doc.begin(plan.owner, 29).unwrap();
-        assert!(doc.finish(owner, Err("本地合成失败".into())));
+        let owner = doc.begin(plan.owner, 29, Some(0)).unwrap();
+        assert!(doc.finish(owner, Err("本地合成失败".into()), Some(0)));
         assert!(doc.prepare_confirmed_direct_file(doc.stamp(), &profile, &profile).is_err());
+    }
+
+    const OLD_PARTIAL: &str = "  旧片段 🐈\r\n下一行\n\t ";
+    const NEW_PARTIAL: &str = "\t本次片段 🦊\n  ";
+
+    fn partial_question(counter: &mut u64) -> (Document, ReplyOwner) {
+        let provider = connection();
+        let mut doc = Document::new(DocumentId::allocate(counter).unwrap(), BACKGROUND.into(),
+            QuestionContext::Clipboard, Some(provider.clone())).unwrap();
+        let plan = doc.prepare_send(doc.stamp(), QUESTION, Some(&provider), Some(&provider)).unwrap();
+        let first = doc.begin(plan.owner, 1, Some(0)).unwrap();
+        assert!(doc.chunk(first, OLD_PARTIAL));
+        assert!(doc.finish(first, Err("首次中断".into()), Some(0)));
+        assert_eq!(doc.exportable_answer(), Some(OLD_PARTIAL));
+        (doc, first)
+    }
+
+    #[test]
+    fn compose_retry_restores_exact_prior_body_only_at_terminal_failure() {
+        let terminals: [Res<String>; 3] = [Err("合成断线".into()), Ok(" \n\t".into()), Ok("无效\0正文".into())];
+        for terminal in terminals {
+            let (mut doc, first) = partial_question(&mut 0);
+            let provider = connection();
+            let stamp = doc.stamp();
+            let plan = doc.prepare_send(stamp, QUESTION, Some(&provider), Some(&provider)).unwrap();
+            assert_eq!(plan.turns.len(), 1);
+            assert_eq!(plan.turns[0].role, "user");
+            assert!(plan.turns[0].content.contains(QUESTION));
+            assert!(plan.turns[0].content.contains(BACKGROUND));
+            assert!(!plan.turns[0].content.contains(OLD_PARTIAL));
+            assert!(doc.begin(DraftStamp { revision: stamp.revision - 1, ..stamp }, 2, Some(0)).is_none());
+            assert_eq!(doc.exportable_answer(), Some(OLD_PARTIAL));
+
+            let retry = doc.begin(plan.owner, 2, Some(0)).unwrap();
+            assert_ne!(retry, first);
+            assert!(doc.retry_in_flight());
+            assert_eq!(doc.display(), "");
+            assert!(doc.exportable_answer().is_none());
+            assert!(!doc.chunk(first, "迟到的首次片段"));
+            assert!(!doc.finish(first, Ok("迟到的首次答案".into()), Some(0)));
+            assert!(doc.chunk(retry, "\n\t "));
+            assert_eq!(doc.display(), "\n\t ");
+            assert!(doc.exportable_answer().is_none());
+
+            let reason = match &terminal {
+                Err(_) => "合成断线",
+                Ok(text) if text.contains('\0') => "包含无效字符",
+                Ok(_) => "未返回完整正文",
+            };
+            assert!(doc.finish(retry, terminal, Some(0)));
+            assert!(!doc.retry_in_flight());
+            assert!(doc.terminal_is_partial());
+            assert!(doc.can_retry_with_fallback(Some(0)));
+            assert_eq!(doc.exportable_answer(), Some(OLD_PARTIAL));
+            let notice = doc.notice().unwrap();
+            assert!(notice.contains("已恢复上次的片段") && notice.contains(reason));
+        }
+    }
+
+    #[test]
+    fn edited_question_even_if_undone_cannot_inherit_previous_partial() {
+        for question in ["修改过的问题", QUESTION] {
+            let (mut doc, _) = partial_question(&mut 0);
+            let provider = connection();
+            let plan = doc.prepare_send(doc.stamp(), question, Some(&provider), Some(&provider)).unwrap();
+            let retry = doc.begin(plan.owner, 2, Some(1)).unwrap();
+            assert!(!doc.retry_in_flight() && doc.exportable_answer().is_none());
+            assert!(doc.finish(retry, Err("本次重试中断".into()), Some(1)));
+            assert!(doc.exportable_answer().is_none());
+            assert_eq!(doc.notice(), Some("本次重试中断"));
+        }
+    }
+
+    #[test]
+    fn pending_retry_cannot_restore_after_editor_or_authorized_scope_changes() {
+        for changed_scope in [Some(1), None] {
+            let (mut doc, _) = partial_question(&mut 0);
+            let retry = doc.begin(doc.stamp(), 2, Some(0)).unwrap();
+            assert!(doc.retry_in_flight());
+            assert!(doc.finish(retry, Err("本次重试中断".into()), changed_scope));
+            assert!(doc.exportable_answer().is_none());
+            assert_eq!(doc.notice(), Some("本次重试中断"));
+        }
+
+        let (mut doc, _) = partial_question(&mut 0);
+        let mut next = connection();
+        next.model = "different".into();
+        assert!(doc.change_model(doc.stamp(), next.clone(), Some(&next)).unwrap());
+        let plan = doc.prepare_send(doc.stamp(), QUESTION, Some(&next), Some(&next)).unwrap();
+        let retry = doc.begin(plan.owner, 2, Some(0)).unwrap();
+        assert_eq!(doc.pending(), Some(retry));
+        assert!(!doc.retry_in_flight());
+    }
+
+    #[test]
+    fn cancelled_retry_uses_new_body_if_usable_or_restores_previous_one() {
+        for incoming in [" \n\t", NEW_PARTIAL] {
+            let (mut doc, _) = partial_question(&mut 0);
+            let retry = doc.begin(doc.stamp(), 2, Some(0)).unwrap();
+            assert!(doc.chunk(retry, incoming));
+            assert!(doc.cancel(retry));
+            assert!(doc.exportable_answer().is_none());
+            assert!(!doc.chunk(retry, "不接收取消后的新片段"));
+            assert!(doc.finish(retry, Ok("不接收取消后的完成正文".into()), Some(0)));
+            let restored = incoming.trim().is_empty();
+            assert_eq!(doc.exportable_answer(), Some(if restored { OLD_PARTIAL } else { incoming }));
+            assert_eq!(doc.notice().unwrap().contains("已恢复上次的片段"), restored);
+            assert!(doc.notice().unwrap().contains("已取消"));
+        }
+    }
+
+    #[test]
+    fn usable_new_reply_replaces_previous_without_merging() {
+        for (terminal, expected, partial) in [
+            (Ok("  本次完整回答\r\n ".into()), "  本次完整回答\r\n ", false),
+            (Err("合成断线".into()), NEW_PARTIAL, true),
+            (Ok("\n  ".into()), NEW_PARTIAL, true),
+        ] {
+            let (mut doc, _) = partial_question(&mut 0);
+            let retry = doc.begin(doc.stamp(), 2, Some(0)).unwrap();
+            assert!(doc.chunk(retry, NEW_PARTIAL));
+            assert_eq!(doc.display(), NEW_PARTIAL);
+            assert!(doc.exportable_answer().is_none());
+            assert!(doc.finish(retry, terminal, Some(0)));
+            assert_eq!(doc.exportable_answer(), Some(expected));
+            assert_eq!(doc.terminal_is_partial(), partial);
+            assert!(!doc.notice().unwrap().contains("已恢复上次的片段"));
+        }
+    }
+
+    #[test]
+    fn retired_retry_cannot_restore_into_unrelated_document() {
+        let mut counter = 0;
+        let (mut doc, _) = partial_question(&mut counter);
+        let old_retry = doc.begin(doc.stamp(), 2, Some(0)).unwrap();
+        drop(doc);
+
+        let mut new_doc = Document::new(DocumentId::allocate(&mut counter).unwrap(), "另一段背景".into(),
+            QuestionContext::Clipboard, Some(connection())).unwrap();
+        let new_request = new_doc.begin(new_doc.stamp(), old_retry.request, Some(0)).unwrap();
+        assert!(!new_doc.chunk(old_retry, "串到另一问"));
+        assert!(!new_doc.finish(old_retry, Err("旧重试中断".into()), Some(0)));
+        assert!(new_doc.finish(new_request, Err("本次中断".into()), Some(0)));
+        assert!(new_doc.display().is_empty());
+        assert!(new_doc.exportable_answer().is_none());
+        assert_eq!(new_doc.notice(), Some("本次中断"));
     }
 
     #[test]
@@ -936,22 +1156,22 @@ mod tests {
         assert!(doc.prepare_send(doc.stamp(), QUESTION, Some(&provider), Some(&different)).is_err());
         let ready = doc.prepare_send(doc.stamp(), QUESTION, Some(&provider), Some(&provider)).unwrap();
         assert_eq!(ready.turns.len(), 1);
-        let reply = doc.begin(ready.owner, 12).unwrap();
+        let reply = doc.begin(ready.owner, 12, Some(0)).unwrap();
         assert!(doc.chunk(reply, "收到的片段"));
         assert!(doc.cancel(reply));
         assert!(!doc.chunk(reply, "迟到片段"));
         assert!(doc.exportable_answer().is_none());
-        assert!(doc.finish(reply, Ok("不接受取消后的完成".into())));
+        assert!(doc.finish(reply, Ok("不接受取消后的完成".into()), Some(0)));
         assert_eq!(doc.exportable_answer(), Some("收到的片段"));
         assert!(!doc.can_copy_context());
         assert!(doc.can_send());
 
         let mut other = Document::new(DocumentId::allocate(&mut count).unwrap(), BACKGROUND.into(),
             QuestionContext::Selection, Some(provider)).unwrap();
-        let current = other.begin(other.stamp(), reply.request).unwrap();
+        let current = other.begin(other.stamp(), reply.request, Some(0)).unwrap();
         assert!(!other.chunk(reply, "旧问题"));
-        assert!(!other.finish(reply, Ok("旧回答".into())));
-        assert!(other.finish(current, Ok("当前回答".into())));
+        assert!(!other.finish(reply, Ok("旧回答".into()), Some(0)));
+        assert!(other.finish(current, Ok("当前回答".into()), Some(0)));
         assert_eq!(other.exportable_answer(), Some("当前回答"));
     }
 }

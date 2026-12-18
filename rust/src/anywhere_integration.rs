@@ -822,7 +822,9 @@ impl App {
                         if window.document_mut().is_some_and(|doc| doc.cancel(owner)) {
                             job.cancel.store(true, Ordering::Relaxed);
                             window.changed();
-                            window.status("正在取消；已收到的回答会保留。");
+                            if let Some(notice) = window.document().and_then(Document::notice) {
+                                window.status(notice);
+                            }
                         }
                     }
                 }
@@ -1063,7 +1065,10 @@ impl App {
         let owner = ReplyOwner { document: draft.document_id(), request };
         let (id, stop) = self.begin_targeted(Job::Assistant, String::new(), None, Some(owner))?;
         let window = self.anywhere_question.as_mut().unwrap();
-        if id != request || window.document_mut().and_then(|d| d.begin(draft, id)) != Some(owner) {
+        // The targeted job registration does not run UI; the Send receipt's
+        // editor witness is still current before any worker can be started.
+        let editor_revision = window.editor_revision();
+        if id != request || window.document_mut().and_then(|d| d.begin(draft, id, editor_revision)) != Some(owner) {
             self.busy.take();
             return Err("提问已改变，未发送。".into());
         }
@@ -1071,7 +1076,9 @@ impl App {
         window.clear_png_preview();
         window.changed();
         window.render_new_output();
-        window.status(&format!("连接 {}……", consent_identity(name, 24)));
+        let connecting = if window.document().is_some_and(Document::retry_in_flight) { "正在重试 · 连接" }
+            else { "连接" };
+        window.status(&format!("{connecting} {}……", consent_identity(name, 24)));
         Ok((id, stop))
     }
 
@@ -1096,9 +1103,22 @@ impl App {
     }
 
     pub(super) fn finish_detached_question(&mut self, owner: ReplyOwner, result: Res<String>) -> bool {
-        let Some(w) = self.anywhere_question.as_mut().filter(|w| w.alive_document()) else { return false; };
+        let Some(w) = self.anywhere_question.as_ref().filter(|w| w.alive_document()) else { return false; };
+        let Some(doc) = w.document().filter(|d| d.pending() == Some(owner)) else { return false; };
+        // Fresh results still follow the existing terminal path. Resurrecting an
+        // older body additionally requires the pinned authorization/connection.
+        let editor_revision = w.editor_revision().filter(|_| {
+            if !doc.retry_in_flight() { return true; }
+            if self.require_detached_document_scope(doc).is_err() { return false; }
+            if doc.has_fixed_preset() { return true; }
+            doc.provider().is_some_and(|provider|
+                self.settings.provider(&provider.id).as_ref() == Ok(provider)
+                    && ConfigRevision::read(&self.config).and_then(|r| r.settings())
+                        .and_then(|s| s.provider(&provider.id)).as_ref() == Ok(provider))
+        });
+        let Some(w) = self.anywhere_question.as_mut() else { return false; };
         let Some(doc) = w.document_mut() else { return false; };
-        if !doc.finish(owner, result) { return false; }
+        if !doc.finish(owner, result, editor_revision) { return false; }
         let notice = doc.notice().unwrap_or("").to_owned();
         let success = !doc.terminal_is_partial() && doc.exportable_answer().is_some();
         w.changed();
@@ -1481,7 +1501,8 @@ impl App {
                     let owner = ReplyOwner { document: stamp.document_id(), request: self.next + 1 };
                     let (request, stop) = self.begin_targeted(Job::Assistant, String::new(), None, Some(owner)).ok()?;
                     let window = self.anywhere_question.as_mut()?;
-                    if window.document_mut()?.begin(stamp, request) != Some(owner) { return Some(false); }
+                    let editor_revision = window.editor_revision();
+                    if window.document_mut()?.begin(stamp, request, editor_revision) != Some(owner) { return Some(false); }
                     let cancel = window.action_control(QuestionAction::Cancel);
                     window.changed();
                     window.render_new_output();
@@ -1497,11 +1518,33 @@ impl App {
                     let stopped = stop.load(Ordering::Relaxed) && self.anywhere_question.as_ref().is_some_and(|w|
                         w.document().is_some_and(|d| d.answer() == "已收到的片段\r\n下一行"
                             && d.pending() == Some(owner) && !d.can_cancel()));
+                    // Native status/output rendering and Cancel focus must not rewrite
+                    // the edit. Complete A, then settle B with a synthetic failure, without a worker.
+                    self.bridge.send(Worker::Done(request, Err("合成取消".into()), false));
+                    self.workers();
+                    let ready = self.anywhere_question.as_ref()?;
+                    let unedited = editor_revision.is_some() && ready.editor_revision() == editor_revision
+                        && ready.document()?.exportable_answer() == Some("已收到的片段\r\n下一行");
+                    let draft = ready.document()?.stamp();
+                    let connection = ready.document()?.provider()?.id.clone();
+                    let (retry, _) = self.begin_detached_reply(draft, &connection, None).ok()?;
+                    let retrying = self.anywhere_question.as_ref().is_some_and(|w| w.editor_revision() == editor_revision
+                        && w.document().is_some_and(|doc| doc.retry_in_flight() && doc.exportable_answer().is_none())
+                        && get(output).is_empty());
+                    self.bridge.send(Worker::Done(retry, Err("合成重试中断".into()), false));
+                    self.workers();
+                    let recovered = self.anywhere_question.as_ref().is_some_and(|w| w.editor_revision() == editor_revision
+                        && w.document().is_some_and(|doc| doc.exportable_answer() == Some("已收到的片段\r\n下一行")
+                            && doc.notice().is_some_and(|notice| notice.contains("合成重试中断")))
+                        && get(output) == "已收到的片段\r\n下一行");
+                    Self::record_smoke(format_args!(
+                        "detached Anywhere phase=partial_retry editor_unchanged={unedited} hidden_while_pending={retrying} restored={recovered}"
+                    ));
                     native_key(self, edit, VK_ESCAPE);
                     self.bridge.send(Worker::Chunk(request, "不应出现的片段".into()));
                     self.bridge.send(Worker::Done(request, Ok("已结束的旧请求".into()), true));
                     self.workers();
-                    cancellation = Some(appended && selection_held && stopped && self.busy.is_none()
+                    cancellation = Some(appended && selection_held && stopped && unedited && retrying && recovered && self.busy.is_none()
                         && self.anywhere_question.as_ref().is_some_and(|w| w.document().is_none() && !w.foreground())
                         && self.conv.draft == PARKED && self.conv.last.is_empty());
                 }
