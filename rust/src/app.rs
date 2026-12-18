@@ -1340,6 +1340,7 @@ struct FileProcessUse {
     plugin: String,
     surface: Surface,
     catalog: u64,
+    root_key: (u32, u64),
     manifest: plugins::ExternalManifestRevision,
 }
 
@@ -8170,8 +8171,7 @@ impl App {
         self.config.parent().zip(package.root.as_deref()).is_some_and(|(user, root)| {
             Registry::enabled_on_disk(user, &credit.plugin, false) == Ok(true)
                 && Registry::visibility_on_disk(user, &credit.plugin, credit.surface) == Ok(true)
-                && crate::plugin_import::read_preflight_declaration_manifest(root)
-                    .is_ok_and(|raw| credit.manifest.matches(&raw))
+                && external_home_evidence::receipt_manifest_matches(root, credit.root_key, credit.manifest) == Ok(true)
         })
     }
 
@@ -22670,7 +22670,9 @@ exit $Code
                     if hit.id == "core/object/files");
             self.restore_launcher_draft();
 
-            let receipt_guards = self.exercise_file_process_receipt_guards(&root, &manifest_path, manifest, (group, action))?;
+            let receipt_guards = self.exercise_file_process_receipt_guards(
+                &root, &manifest_path, manifest, &same_home_hit, &files, (group, action),
+            )?;
             Self::record_smoke(format_args!("selection process consent: cancel={cancelled} stale={stale} revoked={revoked} rule_changed={rule_changed} launched={launched} payload={payload} rejected_history={rejected_history} pick_credited={pick_credited} cross_ranked_home={cross_ranked} receipt_guards={receipt_guards}"));
             let home = self.exercise_launcher_object_consent(&root, &files).unwrap_or(false);
             Some(cancelled && stale && revoked && rule_changed && launched && payload && home
@@ -22689,15 +22691,16 @@ exit $Code
     // Deliver synthetic completions through the real worker dispatcher.
     // The earlier fixture is the only external process started in this case.
     fn exercise_file_process_receipt_guards(&mut self, root: &Path, manifest_path: &Path,
-        manifest: &str, key: RegisteredId) -> Option<bool>
+        manifest: &str, hit: &plugins::Match, files: &HostInput, key: RegisteredId) -> Option<bool>
     {
         const PLUGIN: &str = "example.panel-paste";
+        let root_key = external_home_evidence::read_home_object(hit, files, root).ok()?.root_key();
         let start = |app: &mut Self| -> Option<(u64, Arc<AtomicBool>)> {
             let manifest = app.registry.external_manifest_revision(PLUGIN)?;
             let catalog = app.catalog_revision;
             let job = app.begin_registered_process(ProcessLane::Host, String::new(), None).ok()?;
             app.busy.as_mut()?.file_process_use = Some(FileProcessUse {
-                key: key.clone(), plugin: PLUGIN.into(), surface: Surface::Selection, catalog, manifest,
+                key: key.clone(), plugin: PLUGIN.into(), surface: Surface::Selection, catalog, root_key, manifest,
             });
             Some(job)
         };

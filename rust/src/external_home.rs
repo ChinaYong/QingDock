@@ -569,6 +569,7 @@ impl App {
                     plugin: claim.hit.plugin.clone(),
                     surface: claim.hit.surface,
                     catalog: claim.stamp.catalog,
+                    root_key: evidence.root_key(),
                     manifest: evidence.manifest_revision(),
                 });
                 let credit = self.registered_launcher_use(&claim.hit);

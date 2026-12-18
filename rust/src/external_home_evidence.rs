@@ -56,6 +56,8 @@ impl Evidence {
     pub(super) fn manifest_revision(&self) -> plugins::ExternalManifestRevision {
         plugins::ExternalManifestRevision::new(&self.manifest)
     }
+
+    pub(super) fn root_key(&self) -> (u32, u64) { self.root_key }
 }
 
 fn ordinary_handle(file: &File, directory: bool) -> Res<ExecutableIdentity> {
@@ -76,6 +78,28 @@ fn open_directory(path: &Path) -> Res<File> {
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path).map_err(|_| CHANGED.into())
+}
+
+/// Recheck only the installed manifest for a successful-use receipt. The
+/// author-facing preflight requires exact spelling; an installed path can
+/// already have been authorized through a DOS alias. Trust neither spelling:
+/// hold and verify the same directory identity already bound at launch.
+pub(super) fn receipt_manifest_matches(
+    root: &Path, expected_root: (u32, u64), expected_manifest: plugins::ExternalManifestRevision,
+) -> Res<bool> {
+    let held = open_directory(root)?;
+    if ordinary_handle(&held, true)?.file_key() != expected_root { return Ok(false); }
+    let canonical = root.canonicalize().map_err(|_| CHANGED)?;
+    let root_is_held = |path: &Path| -> Res<bool> {
+        let observed = open_directory(path)?;
+        Ok(ordinary_handle(&observed, true)?.file_key() == expected_root)
+    };
+    if !root_is_held(&canonical)? { return Ok(false); }
+    // Feed the verified spelling to the existing protected reader. It still
+    // rejects UNC, reparse and offline files, multi-link files and nonlocal drives.
+    let dos = canonical.to_str().and_then(|path| path.strip_prefix(r"\\?\")).ok_or(CHANGED)?;
+    let raw = crate::plugin_import::read_preflight_declaration_manifest(Path::new(dos))?;
+    Ok(expected_manifest.matches(&raw) && root_is_held(&canonical)? && root_is_held(root)?)
 }
 
 pub(super) fn read(hit: &Match, input: &HostInput, user: &Path) -> Res<Evidence> {
@@ -196,6 +220,48 @@ mod tests {
     use super::*;
     use crate::{core::Settings, host_input::ImageFormat};
     use std::os::windows::ffi::OsStringExt;
+
+    #[test]
+    fn installed_receipt_accepts_verified_alias_but_rejects_a_replaced_package() {
+        struct Profile(PathBuf);
+        impl Drop for Profile {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let profile = Profile(std::env::temp_dir().join(format!("qd-v1-mru-{}-{stamp:x}", std::process::id())));
+        let root = profile.0.join("owned-package");
+        std::fs::create_dir_all(&root).unwrap();
+        let raw = r#"{"ApiVersion":1,"Id":"fixture.receipt","Name":"Owned manifest","Version":"1",
+            "Actions":[{"Id":"files","Title":"Files","Surfaces":["Launcher"],
+            "Match":[{"Kind":"Files"}],"Run":{"Kind":"Process","Path":"owned.exe"}}]}"#;
+        std::fs::write(root.join("plugin.json"), raw).unwrap();
+        let identity = ordinary_handle(&open_directory(&root).unwrap(), true).unwrap().file_key();
+        let revision = plugins::ExternalManifestRevision::new(raw);
+        assert_eq!(receipt_manifest_matches(&root, identity, revision), Ok(true));
+
+        // Hosted Windows often reports TEMP through an actual DOS alias.
+        // On ordinary NTFS profiles without that alias, exercise case aliasing
+        // of this fixture's own directory. Case-sensitive roots may have no alias.
+        let canonical = root.canonicalize().unwrap();
+        let canonical_dos = canonical.to_str().and_then(|path| path.strip_prefix(r"\\?\")).unwrap();
+        let candidate = if root.as_os_str() != Path::new(canonical_dos).as_os_str() {
+            root.clone()
+        } else { root.with_file_name("OWNED-PACKAGE") };
+        if let Ok(alias) = candidate.canonicalize() {
+            assert_eq!(alias, canonical);
+            assert_ne!(candidate.as_os_str(), Path::new(canonical_dos).as_os_str());
+            assert!(crate::plugin_import::read_preflight_declaration_manifest(&candidate).is_err());
+            assert_eq!(receipt_manifest_matches(&candidate, identity, revision), Ok(true));
+        }
+
+        std::fs::write(root.join("plugin.json"), format!("{raw} ")).unwrap();
+        assert_eq!(receipt_manifest_matches(&root, identity, revision), Ok(false));
+        // An exact byte-for-byte copy cannot authenticate a new directory.
+        std::fs::rename(&root, profile.0.join("retired")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("plugin.json"), raw).unwrap();
+        assert_eq!(receipt_manifest_matches(&root, identity, revision), Ok(false));
+    }
 
     #[test]
     fn home_worker_evidence_replays_exact_v1_manifest_and_binds_target_without_sample_cap() {
