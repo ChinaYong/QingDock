@@ -26,6 +26,12 @@
           "Surfaces": [
             "Selection"
           ]
+        },
+        {
+          "Kind": "Files",
+          "Surfaces": [
+            "Selection"
+          ]
         }
       ],
       "Run": {

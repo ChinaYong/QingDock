@@ -372,6 +372,84 @@ fn exercise_pick_window(app: &mut App, child: &mut OwnedWindow, attempts: &Path,
     eprintln!("external v1 Pick Text Window: frozen_text=true same_root_stale_zero=true active_default_cancel_zero=true active_enter_one=true passive_first_click_one=true fixed_argv=true independent_hwnd=true dismissal=true closed=true");
 }
 
+// V1 Window advertises a Files match, not a capability to read file
+// contents. The fixture supplies the complete synthetic Shell batch to
+// the host matcher; the Window still receives only its fixed argv.
+fn summon_pick_files(app: &mut App, source: &PickSource, files: &HostInput,
+                     kinds: &[ShellItemKind]) -> Option<(i32, i32)> {
+    app.dismiss();
+    if !source.focus(source.selected) { return None; }
+    let origin = PickOrigin::read(source.root)?;
+    app.finish_capture_with_focus(Ok(None), files.clone(), Some((520, 180)), kinds.to_vec(),
+        Some((origin, true)), Some(source.selected as usize));
+    wake(app);
+    let index = app.items.iter().position(|(_, item)| matches!(item,
+        Action::Registered(hit) if hit.id == ACTION && hit.surface == Surface::Selection
+            && hit.input_kind == InputKind::FileList && hit.input.is_empty()
+            && matches!(hit.run, Run::ExternalWindow { .. })))?;
+    let expected = files.as_files()?;
+    let shown = app.selection_object.as_files()?;
+    if app.view != View::Pick || !app.pick_is_passive() || app.pick_origin != Some(origin)
+        || app.pick_source_focus != Some(source.selected as usize) || !app.selection_input.is_empty()
+        || app.selection_item_kinds.as_slice() != kinds || shown.len() != expected.len()
+        || !shown.iter().zip(expected).all(|(a, b)| a.as_os_str() == b.as_os_str())
+        || !app.pick_action_is_current() || unsafe { GetForegroundWindow() != source.root }
+    { return None; }
+    let bounds = app.row_bounds(index)?;
+    Some((bounds.left + 12, (bounds.top + bounds.bottom) / 2))
+}
+
+fn exercise_pick_file_window(app: &mut App, child: &mut OwnedWindow, attempts: &Path,
+                             profile: &Path, original_jobs: u64) {
+    let folder = profile.join("owned picked.folder");
+    let file = profile.join("owned picked Ω.txt");
+    const ORIGINAL: &[u8] = b"fixture-owned private bytes; not a Window input";
+    fs::create_dir(&folder).expect("new fixture file-selection folder");
+    fs::write(&file, ORIGINAL).expect("new fixture file-selection file");
+    let files = HostInput::files(vec![folder.clone(), file.clone()]).expect("ordered mixed batch");
+    let reversed = HostInput::files(vec![file.clone(), folder.clone()]).expect("reordered batch");
+    let kinds = [ShellItemKind::Folder, ShellItemKind::File];
+    let source = PickSource::open().expect("owned native mixed-batch source");
+    let refute_child = |app: &App| {
+        assert_attempts(attempts, 3);
+        assert!(attested_window(&child.image).is_none() && app.next == original_jobs && app.busy.is_none(),
+            "unapproved mixed-batch Window started a child or a Process job");
+    };
+    let next_tick = unsafe { GetDoubleClickTime() }.saturating_add(20);
+    let mut tick = 75000u32;
+
+    let point = summon_pick_files(app, &source, &files, &kinds).expect("mixed-batch cancel setup");
+    let cancel = DialogDriver::arm(app, ID, WINDOW_SCOPE, IDCANCEL).expect("mixed-batch Cancel responder");
+    assert!(pick_click(app, &source, point, tick) && wait_pick_idle(app) && cancel.clicked()
+        && app.view == View::Pick && unsafe { IsWindowVisible(app.h) != 0 },
+        "mixed-batch Window did not present its owned default-Cancel dialog");
+    refute_child(app);
+    drop(cancel);
+    tick = tick.wrapping_add(next_tick);
+
+    let point = summon_pick_files(app, &source, &files, &kinds).expect("mixed-batch stale setup");
+    let stale = DialogDriver::arm(app, ID, WINDOW_SCOPE, IDCANCEL).expect("mixed-batch stale watchdog");
+    assert!(pick_click(app, &source, point, tick), "mixed-batch receipt did not queue");
+    // Deliberate fixture corruption: change only order, not session, row,
+    // Shell kinds, source focus, or button. Never allow a stale proof to launch.
+    app.selection_object = reversed;
+    assert!(wait_pick_idle(app) && !stale.seen(), "reordered mixed batch reached consent");
+    refute_child(app);
+    drop(stale);
+    tick = tick.wrapping_add(next_tick);
+
+    let point = summon_pick_files(app, &source, &files, &kinds).expect("mixed-batch confirmation setup");
+    let confirm = DialogDriver::arm(app, ID, WINDOW_SCOPE, IDOK).expect("mixed-batch OK responder");
+    assert!(pick_click(app, &source, point, tick) && wait_pick_idle(app) && confirm.clicked(),
+        "mixed-batch first click did not confirm through the owned native dialog");
+    drop(confirm);
+    verify_pick_child(app, child, attempts, 4);
+    assert!(app.next == original_jobs && app.busy.is_none()
+        && fs::read(&file).is_ok_and(|bytes| bytes == ORIGINAL) && folder.is_dir(),
+        "mixed-batch Window entered Process or changed the fixture selection");
+    eprintln!("external v1 Pick Files Window: mixed_batch=true order_and_kinds_frozen=true default_cancel_zero=true reordered_zero=true passive_first_click_one=true fixed_argv=true independent_hwnd=true dismissal=true closed=true");
+}
+
 #[test]
 #[ignore = "requires the isolated github-hosted Windows desktop"]
 fn opens_independent_v1_window() {
@@ -468,4 +546,5 @@ fn opens_independent_v1_window() {
     assert!(closed && attested_window(&child.image).is_none(), "fixture-owned native window did not close");
     eprintln!("external v1 Window: import=true default_off=true enable_inert=true pick_match_only=true cancel_zero=true launcher_exact_one=true independent_hwnd=true dismissal=true closed=true");
     exercise_pick_window(&mut app, &mut child, &attempts, original_jobs);
+    exercise_pick_file_window(&mut app, &mut child, &attempts, &root.0, original_jobs);
 }

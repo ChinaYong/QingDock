@@ -104,10 +104,13 @@ pub(super) fn read_pick_text(hit: &Match, input: &HostInput, user: &Path) -> Res
 }
 
 /// Revalidate the exact complete selection against the package manifest.
-/// Only paths and their already-captured Shell kinds enter this worker.
+/// This worker stores only the captured OS spellings and Shell kinds; it
+/// never resolves or opens a selected item. Window does not project a payload.
 pub(super) fn read_pick_files(hit: &Match, input: &HostInput, kinds: &[ShellItemKind], user: &Path) -> Res<Evidence> {
     let Some(paths) = input.as_files() else { return Err(CHANGED.into()); };
-    if paths.len() != kinds.len() || !hit.input.is_empty() || !matches!(&hit.run, Run::External { .. }) {
+    if paths.len() != kinds.len() || !hit.input.is_empty()
+        || !matches!(&hit.run, Run::External { .. } | Run::ExternalWindow { .. })
+    {
         return Err(CHANGED.into());
     }
     let mut evidence = read_on_surface(hit, input, kinds, user, Surface::Selection)?;
@@ -121,11 +124,16 @@ fn read_on_surface(hit: &Match, input: &HostInput, kinds: &[ShellItemKind], user
     if hit.surface != surface || hit.input_kind != input.kind() || hit.id == plugins::URL_INSPECT {
         return Err(CHANGED.into());
     }
+    let pick_window = surface == Surface::Selection && hit.input.is_empty()
+        && match input {
+            HostInput::Text(_) => kinds.is_empty(),
+            HostInput::FileList(files) => files.paths().len() == kinds.len(),
+            _ => false,
+        };
     let (root, relative, window) = match &hit.run {
         Run::External { root, path, .. } => (root, path, false),
-        Run::ExternalWindow { root, path, .. } if surface == Surface::Launcher
-            || (surface == Surface::Selection && hit.input_kind == InputKind::Text
-                && hit.input.is_empty() && kinds.is_empty()) => (root, path, true),
+        Run::ExternalWindow { root, path, .. } if surface == Surface::Launcher || pick_window =>
+            (root, path, true),
         _ => return Err(CHANGED.into()),
     };
     let enabled_and_visible = || -> Res<bool> {
@@ -183,6 +191,7 @@ fn read_on_surface(hit: &Match, input: &HostInput, kinds: &[ShellItemKind], user
 mod tests {
     use super::*;
     use crate::{core::Settings, host_input::ImageFormat};
+    use std::os::windows::ffi::OsStringExt;
 
     #[test]
     fn home_worker_evidence_replays_exact_v1_manifest_and_binds_target_without_sample_cap() {
@@ -261,11 +270,30 @@ mod tests {
 
         let absent = [profile.0.join("甲 不存在.txt"), profile.0.join("乙 不存在.txt")];
         let files = HostInput::files(absent.to_vec()).unwrap();
-        let kinds = [ShellItemKind::File, ShellItemKind::File];
-        let pick_files = registry.query_pick(&files, &kinds);
+        let mixed = HostInput::files(vec![profile.0.join("甲.目录"), absent[0].clone()]).unwrap();
+        let kinds = [ShellItemKind::Folder, ShellItemKind::File];
+        let pick_files = registry.query_pick(&mixed, &kinds);
         let pick_file_window = pick_files.iter().find(|hit| hit.id == "fixture.evidence/window").unwrap();
-        assert!(read_pick_files(pick_file_window, &files, &kinds, &profile.0).is_err());
-        assert!(read_pick_text(pick_file_window, &files, &profile.0).is_err());
+        assert!(pick_file_window.input.is_empty());
+        let mixed_evidence = read_pick_files(pick_file_window, &mixed, &kinds, &profile.0).unwrap();
+        assert_eq!(mixed_evidence.program(), first.program());
+        assert!(read_pick_files(pick_file_window, &mixed, &kinds, &profile.0).unwrap() == mixed_evidence);
+        let paths = mixed.as_files().unwrap();
+        let reversed = HostInput::files(vec![paths[1].clone(), paths[0].clone()]).unwrap();
+        let reversed_kinds = [ShellItemKind::File, ShellItemKind::Folder];
+        assert!(read_pick_files(pick_file_window, &reversed, &reversed_kinds, &profile.0).unwrap() != mixed_evidence);
+        assert!(read_pick_files(pick_file_window, &mixed, &reversed_kinds, &profile.0).unwrap() != mixed_evidence);
+        let unknown_kind = [ShellItemKind::Unknown, ShellItemKind::File];
+        assert!(read_pick_files(pick_file_window, &mixed, &unknown_kind, &profile.0).unwrap() != mixed_evidence);
+        assert!(read_pick_files(pick_file_window, &mixed, &kinds[..1], &profile.0).is_err());
+        assert!(read_pick_text(pick_file_window, &mixed, &profile.0).is_err());
+        assert!(read_home_object(pick_file_window, &mixed, &profile.0).is_err());
+        // No selected target needs to exist, even with an OS spelling that
+        // cannot be projected into Process's UTF-8 wire.
+        let non_utf8 = profile.0.join(OsString::from_wide(&[0xd800, b'.' as u16, b'x' as u16]));
+        assert!(non_utf8.to_str().is_none());
+        let exact_os_paths = HostInput::files(vec![paths[0].clone(), non_utf8]).unwrap();
+        assert!(read_pick_files(pick_file_window, &exact_os_paths, &kinds, &profile.0).unwrap() != mixed_evidence);
         let hits = registry.query_input(Surface::Launcher, &files, false);
         let file_hit = hits.iter().find(|hit| hit.id == "fixture.evidence/object").unwrap();
         let window_hit = hits.iter().find(|hit| hit.id == "fixture.evidence/object-window").unwrap();

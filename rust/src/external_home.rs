@@ -102,13 +102,14 @@ pub(super) fn is_pick_process(hit: &plugins::Match) -> bool {
         && matches!(hit.run, Run::External { .. })
 }
 
-fn is_pick_window_text(hit: &plugins::Match) -> bool {
+fn is_pick_window(hit: &plugins::Match) -> bool {
     hit.surface == Surface::Selection && hit.id != plugins::URL_INSPECT
-        && hit.input_kind == InputKind::Text && matches!(hit.run, Run::ExternalWindow { .. })
+        && matches!(hit.input_kind, InputKind::Text | InputKind::FileList)
+        && matches!(hit.run, Run::ExternalWindow { .. })
 }
 
 pub(super) fn is_pick_external(hit: &plugins::Match) -> bool {
-    is_pick_process(hit) || is_pick_window_text(hit)
+    is_pick_process(hit) || is_pick_window(hit)
 }
 
 fn is_pick_process_text(hit: &plugins::Match) -> bool {
@@ -357,9 +358,10 @@ impl App {
             let input = query.pick_files().ok_or(STALE)?;
             let Some(paths) = input.as_files() else { return Err(STALE.into()); };
             if paths.len() != self.selection_item_kinds.len() { return Err(STALE.into()); }
-            // The complete original batch must survive the existing v1
-            // UTF-8 path projection before we show a consent prompt.
-            ObjectProjection::from_input(input)?;
+            // Only Process projects paths to the v1 UTF-8 wire. Window
+            // binds the exact OS paths and kinds for matching and consent
+            // freshness but passes no selection to the child.
+            if is_pick_process(&hit) { ObjectProjection::from_input(input)?; }
             input
         } else {
             query.pick_external_text().ok_or(STALE)?
@@ -1195,7 +1197,7 @@ impl App {
     #[cfg(test)]
     pub(super) fn external_pick_window_pending_fixture(&self) -> bool {
         self.view == View::Pick && self.external_action.pending.as_ref().is_some_and(|pending|
-            matches!(pending.phase, Phase::Checking) && is_pick_window_text(&pending.claim.hit))
+            matches!(pending.phase, Phase::Checking) && is_pick_window(&pending.claim.hit))
     }
 
     // Fixture only: mutate owned disk evidence from inside the visible
