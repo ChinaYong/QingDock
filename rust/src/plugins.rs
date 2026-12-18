@@ -1261,7 +1261,7 @@ impl Registry {
                     s.errors.push(format!("{source}：{problem}"));
                     continue;
                 }
-                let raw = match read(&file) {
+                let raw = match self::read(&file) {
                     Ok(v) => v,
                     Err(e) => {
                         s.errors.push(format!("{source}：{e}"));
