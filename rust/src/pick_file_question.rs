@@ -130,8 +130,7 @@ pub(super) enum Candidate {
 impl Candidate {
     fn read_kind(&self) -> FileReadKind {
         match self {
-            Self::LocalImageCopy(LocalCopyFormat::Png) => FileReadKind::LocalPngCopy,
-            Self::LocalImageCopy(LocalCopyFormat::Jpeg) => FileReadKind::LocalJpegCopy,
+            Self::LocalImageCopy(format) => FileReadKind::local_image_copy(*format),
             Self::OfflineImageInspect { kind: ImageFile::Png, .. } => FileReadKind::Png,
             Self::OfflineImageInspect { kind: ImageFile::Jpeg, .. } => FileReadKind::Jpeg {
                 allow_downsample: false, allow_progressive: false,
@@ -435,11 +434,12 @@ impl App {
     }
 
     fn local_image_copy_choice(input: &HostInput, kinds: &[ShellItemKind]) -> Option<(&'static str, LocalCopyFormat)> {
-        if explorer_selection::png_file_candidate(input, kinds).is_some() {
-            Some(("压缩并另存副本…", LocalCopyFormat::Png))
+        let format = if explorer_selection::png_file_candidate(input, kinds).is_some() {
+            LocalCopyFormat::Png
         } else if explorer_selection::jpeg_file_candidate(input, kinds).is_some() {
-            Some(("有损压缩 JPEG 并另存…", LocalCopyFormat::Jpeg))
-        } else { None }
+            LocalCopyFormat::Jpeg
+        } else { return None; };
+        Some((format.action_label(), format))
     }
 
     fn offline_file_surface(&self) -> Option<bool> {

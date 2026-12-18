@@ -6,7 +6,7 @@
 
 use crate::{
     anywhere_file_text::MAX_FILE_BYTES,
-    anywhere_wic::{MAX_ENCODED_JPEG_INPUT, MAX_ENCODED_PNG_INPUT},
+    anywhere_wic::{self, LocalCopyFormat, LocalImageCopy, MAX_ENCODED_JPEG_INPUT, MAX_ENCODED_PNG_INPUT},
     core::Res,
     local_launch::LocalLaunchEntry,
 };
@@ -53,6 +53,13 @@ pub(crate) const FILE_TEXT_READ_WINDOW: Duration = Duration::from_millis(850);
 pub(crate) enum FileReadKind { Utf8Text, OfflineUtf8Text, Png, LocalPngCopy, LocalJpegCopy, Jpeg { allow_downsample: bool, allow_progressive: bool } }
 
 impl FileReadKind {
+    pub(crate) fn local_image_copy(format: LocalCopyFormat) -> Self {
+        match format {
+            LocalCopyFormat::Png => Self::LocalPngCopy,
+            LocalCopyFormat::Jpeg => Self::LocalJpegCopy,
+        }
+    }
+
     pub(crate) fn window(self) -> Duration {
         match self { Self::Utf8Text | Self::OfflineUtf8Text => FILE_TEXT_READ_WINDOW, _ => Duration::from_millis(2600) }
     }
@@ -273,6 +280,43 @@ pub(crate) fn read_dropped_jpeg_summary(
     let summary = crate::offline_image::analyze(&image).map_err(|_| "未能在本机生成图片信息。")?;
     current()?;
     Ok(summary)
+}
+
+/// Discover by literal path shape only. A reported suffix is not source
+/// attestation, a Windows shell item kind, or evidence of a readable image.
+pub(crate) fn dropped_image_copy_format(input: &crate::host_input::HostInput) -> Option<LocalCopyFormat> {
+    let [path] = input.as_files()? else { return None; };
+    [LocalCopyFormat::Png, LocalCopyFormat::Jpeg].into_iter()
+        .find(|&format| literal_path(path, FileReadKind::local_image_copy(format)).is_some())
+}
+
+pub(super) fn compress_local_image(format: LocalCopyFormat, bytes: Vec<u8>) -> Res<LocalImageCopy> {
+    match format {
+        LocalCopyFormat::Png => anywhere_wic::compress_local_png(bytes)
+            .map_err(|_| "只支持尺寸合规的 8 位普通 RGB/RGBA 单张 PNG；带色彩配置或无法安全转换的图片不处理。".into()),
+        LocalCopyFormat::Jpeg => anywhere_wic::compress_local_jpeg(bytes)
+            .map_err(|_| "无法压缩此 JPEG。只支持尺寸合规的 8 位基线 JPEG，不支持渐进式、CMYK 或带独立色彩配置的图片。".into()),
+    }
+}
+
+/// A native drop freezes one literal path, not any file contents. Use the same
+/// exact non-reparse held-handle check and codec as the verified Pick route.
+pub(crate) fn read_dropped_image_copy(
+    frozen: &crate::host_input::HostInput, format: LocalCopyFormat, authorized_at: Instant,
+    cancel: &AtomicBool, still_current: impl Fn() -> bool,
+) -> Res<LocalImageCopy> {
+    if dropped_image_copy_format(frozen) != Some(format) { return Err(UNAVAILABLE.into()); }
+    let [path] = frozen.as_files().ok_or(UNAVAILABLE)? else { return Err(UNAVAILABLE.into()); };
+    let window = ReadWindow { authorized_at, cancel, kind: FileReadKind::local_image_copy(format) };
+    let current = || {
+        window.check()?;
+        if still_current() { Ok(()) } else { Err(SOURCE_CHANGED.into()) }
+    };
+    let bytes = read_attested(path, &window, &still_current, &current)?;
+    current()?;
+    let copy = compress_local_image(format, bytes)?;
+    current()?;
+    Ok(copy)
 }
 
 pub(crate) const SHORTCUT_CONFIG_MAX_BYTES: usize = 2 * 1024 * 1024;

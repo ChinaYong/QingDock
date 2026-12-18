@@ -23,6 +23,7 @@ use windows_sys::Win32::{
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MenuState {
     pub recent: bool,
+    pub recent_delete_shortcut: bool,
     pub launcher_pinned: bool,
     pub panel_pinned: bool,
 }
@@ -65,7 +66,8 @@ pub fn show(
         }
         item(menu, 1, "打开");
         if state.recent {
-            item(menu, 2, "从最近使用中移除");
+            item(menu, 2, if state.recent_delete_shortcut { "从最近使用中移除\tDel" }
+                else { "从最近使用中移除" });
         }
 
         let pins = CreatePopupMenu();

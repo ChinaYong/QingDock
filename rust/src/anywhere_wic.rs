@@ -101,6 +101,15 @@ struct Raster {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LocalCopyFormat { Png, Jpeg }
 
+impl LocalCopyFormat {
+    pub(crate) fn action_label(self) -> &'static str {
+        match self {
+            Self::Png => "压缩并另存副本…",
+            Self::Jpeg => "有损压缩 JPEG 并另存…",
+        }
+    }
+}
+
 /// The dimensions are in display orientation. Only a strictly smaller local
 /// copy exposes bytes to Save; no source metadata, path or model grant travels.
 pub(crate) struct LocalImageCopy {

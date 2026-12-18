@@ -314,7 +314,8 @@ mod anywhere_file_reader;
 mod image_copy_save;
 
 pub(crate) use anywhere_file_reader::{
-    dropped_jpeg_path, read_dropped_jpeg_summary, FileReadKind, read_local_text_preview, read_shortcut_import_config,
+    dropped_image_copy_format, dropped_jpeg_path, read_dropped_image_copy, read_dropped_jpeg_summary,
+    FileReadKind, read_local_text_preview, read_shortcut_import_config,
     shortcut_import_program_drive_is_local, DROPPED_JPEG_KIND, SHORTCUT_CONFIG_MAX_BYTES,
 };
 pub(crate) use image_copy_save::save_new_local_image;
@@ -457,10 +458,11 @@ fn read_explicit_file_with(
         FileReadKind::Utf8Text => FileAttachment::Text(crate::anywhere_file_text::Utf8Text::from_bytes(bytes)?),
         FileReadKind::OfflineUtf8Text => FileAttachment::OfflineTextPreview(
             crate::anywhere_file_text::OfflineTextPreview::from_bytes(bytes)?),
-        FileReadKind::LocalPngCopy => FileAttachment::LocalImageCopy(crate::anywhere_wic::compress_local_png(bytes)
-            .map_err(|_| "只支持尺寸合规的 8 位普通 RGB/RGBA 单张 PNG；带色彩配置或无法安全转换的图片不处理。")?),
-        FileReadKind::LocalJpegCopy => FileAttachment::LocalImageCopy(crate::anywhere_wic::compress_local_jpeg(bytes)
-            .map_err(|_| "无法压缩此 JPEG。只支持尺寸合规的 8 位基线 JPEG，不支持渐进式、CMYK 或带独立色彩配置的图片。")?),
+        FileReadKind::LocalPngCopy | FileReadKind::LocalJpegCopy => {
+            use crate::anywhere_wic::LocalCopyFormat;
+            let format = if kind == FileReadKind::LocalPngCopy { LocalCopyFormat::Png } else { LocalCopyFormat::Jpeg };
+            FileAttachment::LocalImageCopy(anywhere_file_reader::compress_local_image(format, bytes)?)
+        }
         FileReadKind::Png => FileAttachment::Png(crate::anywhere_wic::normalize_png(bytes)
             .map_err(|_| "所选文件不是可用的单张 PNG，或尺寸超出限制。未打开图片草稿。")?),
         FileReadKind::Jpeg { allow_downsample, allow_progressive } => FileAttachment::Jpeg(

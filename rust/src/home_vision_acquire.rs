@@ -2,7 +2,7 @@
 //! remains separate; a current attachment never grants permission to send.
 use super::*;
 use crate::anywhere_wic::{self, NormalizedPng};
-use crate::plugins::HomeVisionScope;
+use crate::{explorer_selection, plugins::HomeVisionScope};
 pub(super) use crate::plugins::HomeVisionMatch as VisionCandidate;
 use std::sync::atomic::AtomicU64;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
@@ -383,7 +383,7 @@ impl App {
         let id = self.home_vision.allocate()?;
         text.push(0);
         let prior = LauncherObjectReturn { edit: LauncherDraft { text, selection },
-            layout: self.home_layout_snapshot(), raster: None, prepaste_question: false, native_drop: false };
+            layout: self.home_layout_snapshot(), raster: None, prepaste_question: false, native_drop: None };
         let object = if imported.is_some() {
             let original = self.launcher_draft.take().ok_or("原图片已不在主页中。")?;
             Some(ReturnedObject {
@@ -556,11 +556,10 @@ impl App {
         let revoked = Arc::new(AtomicBool::new(false));
         let authorized_at = std::time::Instant::now();
         let dropped = match target {
-            ReadTarget::Offline(key) if key.raster().is_none() => Some(self.launcher_object.clone()),
+            ReadTarget::Offline(key) => key.dropped_read_kind().map(|kind| (self.launcher_object.clone(), key.mode, kind)),
             _ => None,
         };
-        let until = authorized_at + if dropped.is_some() { crate::explorer_selection::DROPPED_JPEG_KIND.window() }
-            else { std::time::Duration::from_secs(8) };
+        let until = authorized_at + dropped.as_ref().map_or(std::time::Duration::from_secs(8), |(_, _, kind)| kind.window());
         let feedback = pasted.as_ref().map_or(if matches!(target, ReadTarget::Offline(_)) { OFFLINE_READING }
             else { READING }, PastedRead::feedback);
         let read = Read {
@@ -597,10 +596,20 @@ impl App {
                             && native::focused_window(owner as HWND) == field as HWND),
                 }
             };
-            if let Some(input) = dropped {
-                let outcome = crate::explorer_selection::read_dropped_jpeg_summary(
-                    &input, authorized_at, &revoked, &current).ok();
-                bridge.send(Worker::HomeOfflineImage(request, outcome.filter(|_| current())));
+            if let Some((input, mode, _)) = dropped {
+                match mode {
+                    OfflineImageMode::Inspect => {
+                        let outcome = explorer_selection::read_dropped_jpeg_summary(
+                            &input, authorized_at, &revoked, &current).ok();
+                        bridge.send(Worker::HomeOfflineImage(request, outcome.filter(|_| current())));
+                    }
+                    OfflineImageMode::CopyDrop(format) => {
+                        let outcome = explorer_selection::read_dropped_image_copy(
+                            &input, format, authorized_at, &revoked, &current);
+                        bridge.send(Worker::HomeDroppedImageCopy(request, format, outcome));
+                    }
+                    OfflineImageMode::PreparePng(_) => unreachable!("clipboard raster only"),
+                }
                 return;
             }
             if let ReadTarget::Offline(key) = target {

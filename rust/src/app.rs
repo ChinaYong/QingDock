@@ -106,7 +106,7 @@ use windows_sys::Win32::{
             Ime::{ImmGetCandidateListCountW, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR},
             KeyboardAndMouse::{
                 GetAsyncKeyState, GetDoubleClickTime, GetFocus, GetKeyState, GetKeyboardState,
-                SetFocus, SetKeyboardState, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_APPS, VK_F10,
+                SetFocus, SetKeyboardState, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_APPS, VK_F10,
                 VK_F2, VK_INSERT, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
                 VK_SHIFT, VK_TAB, VK_UP,
             },
@@ -1019,15 +1019,21 @@ struct TranslationOutput {
 }
 
 // Just the currently displayed local report; never an AI or process result.
-struct HomePngReturn {
-    raster: host_clipboard::PastedRaster,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HomeImageCopySource {
+    Clipboard(host_clipboard::PastedRaster),
+    Drop(u64),
+}
+
+struct HomeImageCopyReturn {
+    source: HomeImageCopySource,
     layout: HomeLayoutSnapshot,
     query: Vec<u16>,
 }
 
 struct ImageCopyReport {
     id: u64,
-    home: Option<HomePngReturn>,
+    home: Option<HomeImageCopyReturn>,
     is_conversion: bool,
     format: crate::anywhere_wic::LocalCopyFormat,
     summary: String,
@@ -1059,6 +1065,7 @@ enum Action {
     // This Home gesture carries the same private offline-image action as Pick.
     OfflineHomeImage,
     PrepareHomePng(home_vision_acquire::HomePngMode),
+    PrepareDroppedImageCopy(crate::anywhere_wic::LocalCopyFormat),
     OfflineHomeText(home_text_preview::Source),
     RecoverClipboardQuestion,
     PluginToggle(String),
@@ -1072,6 +1079,7 @@ impl Action {
             (Self::FileBody(a), Self::FileBody(b)) => a == b,
             (Self::OfflineHomeImage, Self::OfflineHomeImage) | (Self::PastedPrompt, Self::PastedPrompt) => true,
             (Self::PrepareHomePng(a), Self::PrepareHomePng(b)) => a == b,
+            (Self::PrepareDroppedImageCopy(a), Self::PrepareDroppedImageCopy(b)) => a == b,
             (Self::OfflineHomeText(a), Self::OfflineHomeText(b)) => a == b,
             (Self::RecoverClipboardQuestion, Self::RecoverClipboardQuestion) => true,
             (Self::Registered(a), Self::Registered(b)) => {
@@ -1089,6 +1097,7 @@ impl Action {
             (Self::Vision(a), Self::Vision(b)) | (Self::PastedCompose(a), Self::PastedCompose(b)) => a == b,
             (Self::OfflineHomeImage, Self::OfflineHomeImage) | (Self::PastedPrompt, Self::PastedPrompt) => true,
             (Self::PrepareHomePng(a), Self::PrepareHomePng(b)) => a == b,
+            (Self::PrepareDroppedImageCopy(a), Self::PrepareDroppedImageCopy(b)) => a == b,
             (Self::OfflineHomeText(a), Self::OfflineHomeText(b)) => a == b,
             (Self::Registered(a), Self::Registered(b)) => a == b,
             _ => false,
@@ -1223,7 +1232,7 @@ struct LauncherObjectReturn {
     layout: Option<HomeLayoutSnapshot>,
     raster: Option<host_clipboard::PastedRaster>,
     prepaste_question: bool,
-    native_drop: bool,
+    native_drop: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -1252,6 +1261,7 @@ enum Worker {
     HomeVisionPasted(u64, Option<crate::anywhere_wic::NormalizedPng>),
     HomeOfflineImage(u64, Option<crate::offline_image::ImageSummary>),
     HomePngPrepared(u64, Option<home_vision_acquire::PreparedHomePng>),
+    HomeDroppedImageCopy(u64, crate::anywhere_wic::LocalCopyFormat, Res<crate::anywhere_wic::LocalImageCopy>),
     HomeOfflineTextPreview(u64, Res<crate::anywhere_file_text::OfflineTextPreview>),
     AnywhereQuestionPaste(u64, Option<String>),
     AnywhereFileBody(u64, Res<crate::explorer_selection::FileAttachment>),
@@ -4126,7 +4136,7 @@ impl App {
     ) {
         use home_vision_acquire::PreparedHomePng;
         let Some(layout) = self.home_layout_snapshot() else { return; };
-        let home = HomePngReturn { raster, layout, query: get_units(self.search) };
+        let home = HomeImageCopyReturn { source: HomeImageCopySource::Clipboard(raster), layout, query: get_units(self.search) };
         match result {
             PreparedHomePng::Compressed(copy) => self.switch_with_source_image_copy(id, copy, Some(home)),
             PreparedHomePng::Converted { size: (width, height), bytes } => {
@@ -4139,7 +4149,22 @@ impl App {
         }
     }
 
-    fn return_from_home_png(&mut self) -> bool {
+    fn show_home_dropped_image_copy(&mut self, id: u64, drop: u64, copy: crate::anywhere_wic::LocalImageCopy) {
+        let Some(layout) = self.home_layout_snapshot() else { return; };
+        let home = HomeImageCopyReturn { source: HomeImageCopySource::Drop(drop), layout, query: get_units(self.search) };
+        self.switch_with_source_image_copy(id, copy, Some(home));
+    }
+
+    fn same_home_image_copy_source(&self, source: HomeImageCopySource) -> bool {
+        match source {
+            HomeImageCopySource::Clipboard(raster) => self.launcher_object.kind() == InputKind::Image
+                && self.launcher_draft.as_ref().and_then(|draft| draft.raster) == Some(raster),
+            HomeImageCopySource::Drop(id) => self.launcher_draft.as_ref().and_then(|draft| draft.native_drop) == Some(id)
+                && self.launcher_object.kind() == InputKind::FileList,
+        }
+    }
+
+    fn return_from_home_image_copy(&mut self) -> bool {
         if self.view != View::Log || self.image_copy_report.as_ref().is_none_or(|report| report.home.is_none()) {
             return false;
         }
@@ -4147,7 +4172,7 @@ impl App {
         self.switch(View::Home);
         // Never repaste or replace an object here; restore only the exact
         // still-present Home receipt and search, not changed foreign input.
-        if self.pasted_raster() == Some(home.raster) && get_units(self.search) == home.query
+        if self.same_home_image_copy_source(home.source) && get_units(self.search) == home.query
             && self.action_window_is_current(Surface::Launcher)
         {
             let missing = self.restore_home_layout(home.layout);
@@ -4163,7 +4188,7 @@ impl App {
     }
 
     fn switch_with_source_image_copy(&mut self, id: u64, copy: crate::anywhere_wic::LocalImageCopy,
-        home: Option<HomePngReturn>,
+        home: Option<HomeImageCopyReturn>,
     ) {
         use crate::anywhere_wic::LocalCopyFormat;
         let (width, height) = copy.size;
@@ -4866,6 +4891,7 @@ impl App {
                 extras.extend(self.home_offline_text_row(query.home_highlight_query()));
                 extras.extend(self.home_offline_image_row(query.home_highlight_query()));
                 extras.extend(self.home_prepare_png_row(query.home_highlight_query()));
+                extras.extend(self.home_dropped_image_copy_row(query.home_highlight_query()));
                 extras.extend(self.home_pasted_compose_rows(query.home_highlight_query()));
                 extras.extend(self.home_pasted_prompt_row(query.home_highlight_query()));
             }
@@ -5319,7 +5345,7 @@ impl App {
                 layout: self.home_layout_snapshot(),
                 raster: None,
                 prepaste_question: false,
-                native_drop: false,
+                native_drop: None,
             });
             send(self.search, 0x1501, 1, wide("筛选针对该对象的动作…").as_ptr() as isize);
             set(self.home_search_clear, "清空筛选");
@@ -5330,7 +5356,10 @@ impl App {
             draft.raster = if input.kind() == InputKind::Image { raster } else { None };
             draft.prepaste_question = fresh && matches!(origin, LauncherObjectOrigin::NativePaste)
                 && carries_question && draft.raster.is_some();
-            draft.native_drop = matches!(origin, LauncherObjectOrigin::ActiveNativeDrop);
+            // A new native drop of the same path is still a different object.
+            // Store its generation; leaving Home must not mint a new drop.
+            draft.native_drop = matches!(origin, LauncherObjectOrigin::ActiveNativeDrop)
+                .then(|| INPUT_EPOCH.with(InputEpoch::current));
         }
         set(self.search, "");
         send(self.search, EM_EMPTYUNDOBUFFER, 0, 0);
@@ -5677,6 +5706,56 @@ impl App {
         }
         Ok(())
     }
+    fn home_recent_scope(&self) -> bool {
+        self.view == View::Home && self.items_view == Some(View::Home)
+            && self.launcher_object.kind() == InputKind::None && self.launcher_draft.is_none()
+            && !self.home_vision_active() && get(self.search).trim().is_empty()
+    }
+
+    fn home_recent_delete(&mut self, message: &MSG) -> bool {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, VK_LWIN, VK_RWIN};
+
+        let results = self.results.hwnd();
+        if message.hwnd != results || !self.home_recent_scope()
+            || has_pending_session_event_since(0)
+            || unsafe {
+                GetForegroundWindow() != self.h || GetFocus() != results
+                    || IsWindowVisible(results) == 0 || IsWindowEnabled(results) == 0
+                    || [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN].into_iter()
+                        .any(|key| GetKeyState(i32::from(key)) < 0 || GetAsyncKeyState(i32::from(key)) < 0)
+                    || probe_ime(results).is_active()
+            }
+            || self.ime_blocks_focus(self.search)
+        {
+            return false;
+        }
+        let row = self.selected_row() as usize;
+        let Some((_, Action::App(path))) = self.items.get(row) else { return false; };
+        if !self.app_history.recent.contains(path) || self.results.visible_bounds(row).is_none() {
+            return false;
+        }
+        // Repeated keydown (including a batched repeat) must not remove the
+        // successor. Leave all Delete handling outside these results to Win32.
+        if message.lParam & (1 << 30) != 0 || message.lParam as u16 > 1 { return true; }
+        let neighbour = self.items.get(row + 1)
+            .or_else(|| row.checked_sub(1).and_then(|i| self.items.get(i)))
+            .map(|(_, action)| action.clone());
+        let mut history = self.app_history.clone();
+        history.forget_app(path);
+        if let Err(error) = self.save_app_history(history) {
+            self.status(&error);
+            return true;
+        }
+        self.rebuild_with_selection(RebuildSelection::Restore(neighbour.as_ref()));
+        if self.items.is_empty() && unsafe { GetForegroundWindow() == self.h } {
+            self.focus();
+        } else if let Ok(row) = u32::try_from(self.selected_row()) {
+            self.results.reveal_row(row as usize);
+            self.request_visible_icons();
+        }
+        true
+    }
+
     fn save_app_history(&mut self, history: AppHistory) -> Res<()> {
         self.persist_app_history(&history)?;
         self.app_history = history;
@@ -6003,6 +6082,7 @@ impl App {
             let mut next = self.app_history.clone();
             let state = context::MenuState {
                 recent: next.recent.contains(&path),
+                recent_delete_shortcut: self.home_recent_scope(),
                 launcher_pinned: next.launcher.contains(&path),
                 panel_pinned: next.panel.contains(&path),
             };
@@ -9582,6 +9662,7 @@ impl App {
             Action::PluginToggle(id) => return self.toggle_plugin(&id),
             Action::PluginIssues | Action::Vision(_) | Action::PastedCompose(_) | Action::PastedPrompt
             | Action::FileBody(_) | Action::OfflineHomeImage | Action::PrepareHomePng(_)
+            | Action::PrepareDroppedImageCopy(_)
             | Action::OfflineHomeText(_) | Action::RecoverClipboardQuestion => return Ok(()),
             Action::Registered(m) => m,
         };
@@ -9932,6 +10013,11 @@ impl App {
                 Worker::HomePngPrepared(id, result) => {
                     if let Some((raster, result)) = self.finish_home_png_preparation(id, result) {
                         self.show_home_prepared_png(id, raster, result);
+                    }
+                }
+                Worker::HomeDroppedImageCopy(id, format, result) => {
+                    if let Some((drop, copy)) = self.finish_home_dropped_image_copy(id, format, result) {
+                        self.show_home_dropped_image_copy(id, drop, copy);
                     }
                 }
                 Worker::HomeOfflineTextPreview(id, result) => self.finish_home_offline_text(id, result),
@@ -10305,15 +10391,25 @@ impl App {
         let current = || {
             self.view == View::Log && !self.quit && self.log_process.is_none()
                 && self.image_copy_report.as_ref().is_some_and(|now| now.id == report.id
-                    && now.home.as_ref().map(|home| home.raster) == report.home.as_ref().map(|home| home.raster))
-                && report.home.as_ref().is_none_or(|home| home.raster.is_current())
+                    && now.home.as_ref().map(|home| home.source) == report.home.as_ref().map(|home| home.source))
+                && report.home.as_ref().is_none_or(|home| self.same_home_image_copy_source(home.source)
+                    && match home.source { HomeImageCopySource::Clipboard(raster) => raster.is_current(),
+                        HomeImageCopySource::Drop(_) => true })
                 && self.action_stamp() == stamp
                 && !has_pending_session_event_since(0)
                 && !EVENTS.with(|queue| queue.borrow().iter().any(|event| matches!(event, Event::Tray(_))))
                 && unsafe { GetForegroundWindow() == self.h && IsWindowVisible(self.buttons[2]) != 0 }
         };
-        if report.home.as_ref().is_some_and(|home| !home.raster.is_current()) {
-            return Err("剪贴板图片已改变；请重新粘贴后准备副本。".into());
+        if let Some(home) = &report.home {
+            match home.source {
+                HomeImageCopySource::Clipboard(raster) if !raster.is_current() => {
+                    return Err("剪贴板图片已改变；请重新粘贴后准备副本。".into());
+                }
+                HomeImageCopySource::Drop(_) if !self.same_home_image_copy_source(home.source) => {
+                    return Err("拖入的图片已改变；请重新拖入后准备副本。".into());
+                }
+                _ => {}
+            }
         }
         if !current() || self.test { return Ok(()); }
         use crate::anywhere_wic::LocalCopyFormat;
@@ -10772,7 +10868,7 @@ impl App {
                     self.graphical_settings()?;
                 }
                 (NAV_HOME, 0) if self.focus_for_pick_action() => {
-                    if self.return_from_home_png() { return Ok(()); }
+                    if self.return_from_home_image_copy() { return Ok(()); }
                     let command = if self.view == View::Log { self.command_home_return.take() } else { None };
                     self.switch(View::Home);
                     self.reveal();
@@ -11012,6 +11108,10 @@ impl App {
         }
         let key = m.wParam as u16;
         if key != VK_RETURN { self.direct_preset_enter = None; }
+        if key == VK_DELETE && self.home_recent_delete(m) {
+            self.grouped_arrow_navigation = false;
+            return true;
+        }
         unsafe {
             let f = GetFocus();
             let ctrl = GetAsyncKeyState(VK_CONTROL as i32) < 0;
@@ -11154,7 +11254,7 @@ impl App {
             }
             if key == VK_ESCAPE {
                 if self.view == View::Log && self.image_copy_report.as_ref().is_some_and(|report| report.home.is_some()) {
-                    if m.lParam & (1 << 30) == 0 { self.return_from_home_png(); }
+                    if m.lParam & (1 << 30) == 0 { self.return_from_home_image_copy(); }
                     return true;
                 }
                 if self.view == View::Log && self.offline_text_body.is_some() {
@@ -15221,6 +15321,123 @@ exit $Code
         Ok(both && safe_labels && other_unchanged && blank && nondefault && retained && exact)
     }
 
+    fn exercise_home_recent_delete(&mut self) -> bool {
+        const NAME: &str = "QingDockRecentTwin";
+        let paths = [r"C:\QingDockFixture\1\Twin.lnk", r"C:\QingDockFixture\2\Twin.lnk",
+            r"C:\QingDockFixture\3\Twin.lnk"].map(PathBuf::from);
+        let [first, selected, successor] = &paths;
+        let rows = paths.iter().map(|path| IndexedApp {
+            label: NAME.into(), search: SearchKey::new(NAME), path: path.clone(),
+        }).collect::<Vec<_>>();
+        let old_apps = std::mem::replace(&mut self.apps, rows);
+        let old_history = std::mem::take(&mut self.app_history);
+        let old_registry = std::mem::take(&mut self.registry);
+        let old_layout = self.settings.result_layout;
+        let old_query = get(self.search);
+        self.switch(View::Home);
+        self.reveal_launcher();
+
+        let dispatch = |app: &mut Self, hwnd, message, key, data| {
+            app.dispatch_native_message(&MSG {
+                hwnd, message, wParam: usize::from(key), lParam: data,
+                ..unsafe { std::mem::zeroed() }
+            });
+        };
+        let press = |app: &mut Self, target, repeat| {
+            dispatch(app, target, WM_KEYDOWN, VK_DELETE, if repeat { (1 << 30) | 1 } else { 1 });
+        };
+        let search = self.search;
+        let edit = |app: &mut Self, query: &str| {
+            set(app.search, query);
+            app.rebuild();
+            let owner = app.h;
+            dispatch(app, owner, WM_NULL, 0, 0);
+        };
+        let chosen = |app: &Self, path: &Path| matches!(app.items.get(app.selected_row() as usize),
+            Some((_, Action::App(candidate))) if candidate == path);
+        let mut ok = true;
+        for mode in [ResultLayout::List, ResultLayout::Grouped] {
+            let mut history = AppHistory::default();
+            for path in paths.iter().rev() { history.touch(path); }
+            history.launcher.push(selected.clone());
+            history.panel.push(selected.clone());
+            self.app_history = history;
+            self.settings.result_layout = mode;
+            self.render();
+            let results = self.results.hwnd();
+
+            // WM_KEYDOWN on the real EDIT must still delete text normally.
+            edit(self, &format!("{NAME}X"));
+            self.focus();
+            send(self.search, EM_SETSEL, NAME.len(), NAME.len() as isize);
+            press(self, search, false);
+            let edit_default = get(self.search) == NAME && self.app_history.recent == paths;
+
+            let focus_row = |app: &Self, path: &Path| {
+                let row = app.items.iter().position(|(_, action)| matches!(action, Action::App(found) if found == path));
+                let Some(row) = row else { return false; };
+                app.select_row(row);
+                unsafe { SetFocus(results); GetFocus() == results && GetForegroundWindow() == app.h }
+            };
+            edit(self, NAME);
+            let searched = focus_row(self, selected);
+            press(self, results, false);
+            let query_denied = searched && self.app_history.recent == paths;
+
+            edit(self, "");
+            let armed = focus_row(self, selected) && chosen(self, selected);
+            update_ime_state(self.search, ImeUiState::on_start_composition);
+            press(self, results, false);
+            let ime_denied = self.app_history.recent == paths;
+            remove_ime_state(self.search);
+            let modified_denied = unsafe {
+                let mut saved = [0; 256];
+                if GetKeyboardState(saved.as_mut_ptr()) == 0 { false } else {
+                    let mut state = saved;
+                    state[VK_SHIFT as usize] |= 0x80;
+                    if SetKeyboardState(state.as_ptr()) == 0 { false } else {
+                        press(self, results, false);
+                        SetKeyboardState(saved.as_ptr()) != 0 && self.app_history.recent == paths
+                    }
+                }
+            };
+            press(self, results, false);
+            let exact = armed && self.app_history.recent == [first.clone(), successor.clone()]
+                && self.app_history.order().app(selected).is_none()
+                && self.app_history.launcher.as_slice() == std::slice::from_ref(selected)
+                && self.app_history.panel.as_slice() == std::slice::from_ref(selected);
+            let next = chosen(self, successor) && unsafe { GetFocus() == results };
+            press(self, results, true);
+            let held = self.app_history.recent == [first.clone(), successor.clone()] && chosen(self, successor);
+            dispatch(self, results, WM_KEYUP, VK_DELETE, (3isize << 30) | 1);
+
+            edit(self, NAME);
+            let still_searchable = self.items.iter().any(|(_, action)|
+                matches!(action, Action::App(path) if path == selected));
+            edit(self, "");
+            let at_end = focus_row(self, successor);
+            press(self, results, false);
+            let previous = at_end && chosen(self, first);
+            dispatch(self, results, WM_KEYUP, VK_DELETE, (3isize << 30) | 1);
+            press(self, results, false);
+            let empty = self.items.is_empty() && self.app_history.recent.is_empty()
+                && unsafe { GetFocus() == self.search };
+            Self::record_smoke(format_args!(
+                "Home recent Del: layout={mode:?} edit_default={edit_default} query_denied={query_denied} ime_denied={ime_denied} modifier_denied={modified_denied} exact_path_and_pins={exact} successor={next} held_single={held} searchable={still_searchable} previous={previous} empty_search_focus={empty}"
+            ));
+            ok &= edit_default && query_denied && ime_denied && modified_denied && exact
+                && next && held && still_searchable && previous && empty;
+        }
+        self.apps = old_apps;
+        self.app_history = old_history;
+        self.registry = old_registry;
+        self.settings.result_layout = old_layout;
+        set(self.search, &old_query);
+        self.render();
+        self.focus();
+        ok
+    }
+
     fn exercise_index_selection(&mut self) -> bool {
         self.switch(View::Home);
         let old_mode = self.settings.result_layout;
@@ -17667,6 +17884,7 @@ exit $Code
         self.restore_launcher_draft();
         Self::record_smoke(format_args!("native JPEG drop: offline_and_files={jpeg_drop}, mixed_files_only={jpeg_mixed}"));
         let jpeg_report = self.exercise_home_dropped_jpeg(|app, path| dispatch_drop(app, owner, &[path], false));
+        let image_copy = self.exercise_home_dropped_image_copy(|app, paths| dispatch_drop(app, owner, paths, false));
 
         self.capture_done(Ok(String::new()));
         let pick_rejects = !accepted(self) && dispatch_drop(self, owner, &[one], false)
@@ -17674,7 +17892,7 @@ exit $Code
             && self.view == View::Pick && self.selection_object.kind() == InputKind::None;
         self.switch(View::Home);
         Self::record_smoke(format_args!("selection-only native drop: pick_rejects={pick_rejects}"));
-        launcher && jpeg_report && pick_rejects
+        launcher && jpeg_report && image_copy && pick_rejects
     }
 
     fn send_pick_mouse_fixture(&mut self, message: u32, point: (i32, i32), tick: u32) {
@@ -25220,6 +25438,7 @@ exit $Code
             Self::record_smoke(format_args!("native Start Menu same-name: fixture could not complete: {error}"));
             false
         });
+        let home_recent_delete = self.exercise_home_recent_delete();
         let scroll = self.exercise_scroll_response();
         let panel = self.exercise_pick();
         let typed_input = self.exercise_typed_input();
@@ -25296,7 +25515,7 @@ exit $Code
         let home_clear = self.exercise_home_search_clear();
         let reply_append = self.exercise_reply_append();
         let reopen = Self::exercise_reopen_workflow();
-        navigation && resources && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && native_start_index && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && home_translation && side_button && selection_whitespace && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && reply_save && command && selection_question && detached_question && text_preset_dispatch && detached_anywhere_settings && ordinary_anywhere && reply_append && reopen
+        navigation && resources && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && native_start_index && home_recent_delete && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && home_translation && side_button && selection_whitespace && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && reply_save && command && selection_question && detached_question && text_preset_dispatch && detached_anywhere_settings && ordinary_anywhere && reply_append && reopen
     }
 }
 impl Drop for App {

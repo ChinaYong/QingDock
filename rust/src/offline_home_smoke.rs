@@ -77,6 +77,144 @@ impl App {
         result == Some(true)
     }
 
+    pub(in crate::app) fn exercise_home_dropped_image_copy(&mut self, drop: impl Fn(&mut Self, &[&str]) -> bool) -> bool {
+        if !self.test || std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+            || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        { return true; }
+
+        struct Temp(PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                for name in ["owned.png", "owned.jpeg", "invalid.png"] {
+                    let _ = std::fs::remove_file(self.0.join(name));
+                }
+                let _ = std::fs::remove_dir(&self.0);
+            }
+        }
+        let Ok(id) = native::new_shortcut_history_id() else { return false; };
+        let root = std::env::temp_dir().join(format!("QingDock-DropCopy-{id}"));
+        if std::fs::create_dir(&root).is_err() { return false; }
+        let root = Temp(root);
+        let Ok(canonical) = std::fs::canonicalize(&root.0) else { return false; };
+        let Some(dos) = canonical.to_str().and_then(|path| path.strip_prefix(r"\\?\")) else { return false; };
+        let folder = PathBuf::from(dos);
+        let png = folder.join("owned.png");
+        let jpeg = folder.join("owned.jpeg");
+        let invalid = folder.join("invalid.png");
+
+        // A known benign text chunk keeps the fixture output strictly smaller
+        // independently of Windows encoder settings; the source pixels are unchanged.
+        let png_fixture = anywhere_wic::PNG_FIXTURE;
+        let mut png_bytes = png_fixture[..33].to_vec();
+        png_bytes.extend_from_slice(&1544u32.to_be_bytes());
+        png_bytes.extend_from_slice(b"tEXtComment\0");
+        png_bytes.extend_from_slice(&[b'X'; 1536]);
+        png_bytes.extend_from_slice(&0x0522912eu32.to_be_bytes());
+        png_bytes.extend_from_slice(&png_fixture[33..]);
+        // Owned IFD0 description plus Orientation 6; the output must be 2×3.
+        let mut exif = b"Exif\0\0II*\0\x08\0\0\0\x02\0".to_vec();
+        exif.extend_from_slice(b"\x0e\x01\x02\0\0\x10\0\0\x26\0\0\0");
+        exif.extend_from_slice(b"\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0");
+        exif.extend_from_slice(&[b'Q'; 4095]);
+        exif.push(0);
+        let jpeg_fixture = anywhere_wic::JPEG_FIXTURE;
+        let mut jpeg_bytes = jpeg_fixture[..20].to_vec();
+        jpeg_bytes.extend_from_slice(&[0xff, 0xe1]);
+        jpeg_bytes.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+        jpeg_bytes.extend_from_slice(&exif);
+        jpeg_bytes.extend_from_slice(&jpeg_fixture[20..]);
+        if std::fs::write(&png, &png_bytes).is_err() || std::fs::write(&jpeg, &jpeg_bytes).is_err()
+            || std::fs::write(&invalid, b"not a PNG").is_err() { return false; }
+
+        use anywhere_wic::LocalCopyFormat::{Jpeg, Png};
+        const FILTER: &str = "压缩";
+        const RANGE: (u32, u32) = (0, 1);
+        let seq = host_clipboard::launcher_clipboard_sequence();
+        let jobs = self.next;
+        let wake = MSG { hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } };
+        let compression_row = |app: &Self, format| app.items.iter().position(|(label, action)|
+            matches!(action, Action::PrepareDroppedImageCopy(found) if *found == format)
+                && label == &format.action_label());
+        let ask = |app: &mut Self, format| -> Option<HWND> {
+            set(app.search, FILTER);
+            app.dispatch_native_message(&wake);
+            send(app.search, EM_SETSEL, RANGE.0 as usize, RANGE.1 as isize);
+            app.select_row(compression_row(app, format)?);
+            let field = app.results.hwnd();
+            unsafe { SetFocus(field); }
+            (unsafe { GetForegroundWindow() == app.h && GetFocus() == field }).then_some(field)
+        };
+        let key = |app: &mut Self, field, message, l_param| app.dispatch_native_message(&MSG {
+            hwnd: field, message, wParam: usize::from(VK_RETURN), lParam: l_param, ..wake
+        });
+        let up = (3u32 << 30) as i32 as LPARAM | 1;
+        let settled = |app: &mut Self| app.pump_paste_test(2400, |app| app.home_vision.read.is_none());
+        let result = (|| -> Option<bool> {
+            let (p, j, i) = (png.to_str()?, jpeg.to_str()?, invalid.to_str()?);
+            if !drop(self, &[j, p]) { return None; }
+            let mixed = compression_row(self, Png).is_none() && compression_row(self, Jpeg).is_none()
+                && self.launcher_object.as_files().is_some_and(|paths| paths == [jpeg.clone(), png.clone()])
+                && self.home_vision.read.is_none();
+            if !drop(self, &[p]) { return None; }
+            let discovered = compression_row(self, Png).is_some() && self.home_vision.read.is_none();
+            let field = ask(self, Png)?;
+            key(self, field, WM_KEYDOWN, 1);
+            let down_only = self.home_vision.read.is_none();
+            key(self, field, WM_KEYUP, up);
+            let started = self.home_vision.read.is_some();
+            let prior_drop = self.launcher_draft.as_ref()?.native_drop?;
+            // A fresh drop of the very same path invalidates in-flight work.
+            if !drop(self, &[p]) { return None; }
+            let stale = started && self.launcher_draft.as_ref()?.native_drop? != prior_drop
+                && settled(self) && self.view == View::Home && self.image_copy_report.is_none();
+
+            let mut both = true;
+            for (path, format, input, dimensions) in [
+                (p, Png, &png_bytes, "2 × 1"), (j, Jpeg, &jpeg_bytes, "2 × 3"),
+            ] {
+                if !drop(self, &[path]) { return None; }
+                let object = self.launcher_object.clone();
+                let id = self.launcher_draft.as_ref()?.native_drop?;
+                let field = ask(self, format)?;
+                key(self, field, WM_KEYDOWN, 1);
+                key(self, field, WM_KEYUP, up);
+                let report = settled(self) && self.view == View::Log
+                    && self.image_copy_report.as_ref().is_some_and(|report|
+                        !report.is_conversion && report.format == format
+                            && report.home.as_ref().is_some_and(|home| home.source == HomeImageCopySource::Drop(id))
+                            && report.summary.contains(&format!("{dimensions}，{} 字节", input.len()))
+                            && report.image.as_ref().is_some_and(|bytes| bytes.len() < input.len()))
+                    && unsafe { IsWindowVisible(self.buttons[2]) != 0 };
+                if !report { return Some(false); }
+                self.dispatch_native_message(&MSG { hwnd: self.text, message: WM_KEYDOWN,
+                    wParam: usize::from(VK_ESCAPE), lParam: 1, ..wake });
+                both &= self.view == View::Home && self.image_copy_report.is_none()
+                    && self.launcher_object == object && get(self.search) == FILTER && self.search_selection() == RANGE
+                    && compression_row(self, format) == usize::try_from(self.selected_row()).ok()
+                    && unsafe { GetFocus() == self.results.hwnd() }
+                    && std::fs::read(path).is_ok_and(|bytes| &bytes == input);
+            }
+
+            if !drop(self, &[i]) { return None; }
+            let field = ask(self, Png)?;
+            key(self, field, WM_KEYDOWN, 1);
+            key(self, field, WM_KEYUP, up);
+            let invalid = self.home_vision.read.is_some() && settled(self)
+                && self.view == View::Home && self.image_copy_report.is_none();
+            let quiet = self.next == jobs && self.busy.is_none()
+                && host_clipboard::launcher_clipboard_sequence() == seq;
+            Self::record_smoke(format_args!(
+                "native image copy: whole_group_refused={mixed} discovery_inert={discovered} keydown_inert={down_only} redrop_revoked={stale} png_jpeg_back_exact={both} invalid_refused={invalid} no_send_or_clipboard_change={quiet}"
+            ));
+            Some(mixed && discovered && down_only && stale && both && invalid && quiet)
+        })();
+        if self.view != View::Home { self.switch(View::Home); }
+        self.restore_launcher_draft();
+        self.dispatch_native_message(&wake);
+        result == Some(true)
+    }
+
     pub(in crate::app) fn exercise_home_offline_image(&mut self) -> bool {
         if !self.test || std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
             || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
@@ -220,7 +358,8 @@ impl App {
         let prepared_only = settled && self.view == View::Log && self.log_process.is_none()
             && quiet(self) && self.image_copy_report.as_ref().is_some_and(|report|
                 !report.is_conversion && report.format == anywhere_wic::LocalCopyFormat::Png
-                    && report.home.as_ref().is_some_and(|return_to| return_to.raster.is_current())
+                    && report.home.as_ref().is_some_and(|return_to|
+                        matches!(return_to.source, HomeImageCopySource::Clipboard(raster) if raster.is_current()))
                     && report.summary.starts_with("原图：2 × 1，")
                     && report.image.as_ref().is_none_or(|png| png.len() < anywhere_wic::PNG_FIXTURE.len())
                     && unsafe { (IsWindowVisible(self.buttons[2]) != 0) == report.image.is_some() });

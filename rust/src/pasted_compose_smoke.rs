@@ -1,4 +1,5 @@
-//! Hosted-only native source -> named local draft -> explicit localhost Send.
+//! Hosted-only pasted-image flows: local Compose and explicit localhost Send,
+//! and a separately authorized Home Direct activation.
 
 use super::*;
 use crate::{
@@ -6,6 +7,7 @@ use crate::{
     anywhere_question_window::Action as QuestionAction,
     slow_clipboard_fixture,
 };
+use std::rc::Rc;
 use windows_sys::Win32::{
     System::DataExchange::RegisterClipboardFormatW,
     UI::Input::KeyboardAndMouse::{
@@ -17,6 +19,8 @@ const LABEL: &str = "合成图片草稿 [named-png] · 打开图片草稿";
 const FILTER: &str = "named-png";
 const QUESTION: &str = "实际问题 🦊";
 const SYSTEM: &str = "只用于合成图片验收的指令。";
+const DIRECT_QUESTION: &str = "直发的实际问题 🐧";
+const DIRECT_SYSTEM: &str = "只用于主页图片直发验收的指令。";
 const CONFIRM: &str = "确认发送图片提问";
 const TIMER: usize = 937;
 const UP: LPARAM = (3u32 << 30) as LPARAM | 1;
@@ -24,6 +28,7 @@ const UP: LPARAM = (3u32 << 30) as LPARAM | 1;
 struct Confirmation {
     body: String,
     choice: i32,
+    before_approval: Option<Rc<smoke::LoopbackProbe>>,
     deadline: std::time::Instant,
     accepted: bool,
     forced: bool,
@@ -48,6 +53,11 @@ unsafe extern "system" fn confirm_fixture(owner: HWND, _: u32, _: usize, _: u32)
             || default >> 16 != DC_HASDEFID || default & 0xffff != IDCANCEL as u32
             || !owned_dialog_scope_smoke(dialog, &state.body)
         { return; }
+        if state.before_approval.as_ref().is_some_and(|probe| !probe.awaiting_first_request()) {
+            state.forced = true;
+            external_home::post_owned_fixture_cancel(dialog);
+            return;
+        }
         let ok = GetDlgItem(dialog, state.choice);
         state.accepted = !ok.is_null() && GetParent(ok) == dialog
             && PostMessageW(dialog, WM_COMMAND, state.choice as usize, ok as isize) != 0;
@@ -207,7 +217,7 @@ fn exercise_paste_first_prompt(
             "问题预览：{}\n预设指令预览：{}\n\n点「确定」才发送。"),
             origin, direct.name, QUESTION, SYSTEM);
         CONFIRMATION.with(|slot| *slot.borrow_mut() = Some(Confirmation {
-            body, choice: IDCANCEL, deadline: std::time::Instant::now() + std::time::Duration::from_secs(2),
+            body, choice: IDCANCEL, before_approval: None, deadline: std::time::Instant::now() + std::time::Duration::from_secs(2),
             accepted: false, forced: false,
         }));
     }
@@ -245,6 +255,81 @@ fn exercise_paste_first_prompt(
         "paste-first image question: exact_compose={compose} no_wire={no_wire} home_recovered={recovered}"
     ));
     Some(compose && no_wire && recovered)
+}
+
+fn exercise_pasted_direct_approval(
+    app: &mut App, preset: &core::Preset, png: &NormalizedPng, probe: smoke::LoopbackProbe,
+) -> Option<bool> {
+    let peer = Rc::new(probe);
+    let raster = app.pasted_raster()?;
+    let target = app.settings.question_image_target(preset)?;
+    let next = app.next;
+    let request = next.checked_add(1)?;
+    let quiet = |app: &App| app.next == next && app.pasted_compose_has_room()
+        && raster.is_current() && peer.awaiting_first_request();
+    let owner = app.h;
+    let field = app.results.hwnd();
+    let select = |app: &mut App, row| {
+        app.select_row(row);
+        unsafe { SetFocus(field); }
+        unsafe { GetForegroundWindow() == owner && GetFocus() == field }
+    };
+    let prompt = app.items.iter().position(|(label, item)|
+        label == PASTED_PROMPT && matches!(item, Action::PastedPrompt))?;
+    let ready = quiet(app) && select(app, prompt) && native_enter(app, field, WM_KEYDOWN)
+        && app.home_vision.compose_enter.is_some() && quiet(app)
+        && native_enter(app, field, WM_KEYUP)
+        && app.pump_paste_test(1500, |app| app.home_vision.read.is_none())
+        && get_units(app.search).is_empty() && quiet(app)
+        && app.home_vision.draft.as_ref().and_then(|d| d.image.as_ref())
+            .is_some_and(|(_, image)| image.encoded() == png.encoded());
+    App::record_smoke(format_args!("pasted Home Direct: owned_empty_image_draft={ready}"));
+    if !ready { return Some(false); }
+    set(app.search, DIRECT_QUESTION);
+    app.dispatch_native_message(&MSG { hwnd: owner, message: WM_NULL, ..unsafe { std::mem::zeroed() } });
+    let row = app.items.iter().position(|(_, item)| matches!(item, Action::Vision(hit)
+        if &hit.preset == preset && hit.target == target))?;
+    let before = app.home_vision_body().as_deref() == Some(DIRECT_QUESTION) && select(app, row)
+        && native_enter(app, field, WM_KEYDOWN) && app.home_vision.enter.is_some() && quiet(app);
+    if before {
+        let origin = target.provider().url.strip_suffix("/v1/chat/completions")?;
+        let body = format!(concat!("发送这个图片提问？\n\n模型：qingdock-smoke\n连接：smoke-direct-png\n",
+            "目标主机：{}\n预设：{}\n\n发送 1 张 PNG（2×1）、完整问题和预设指令。\n",
+            "问题预览：{}\n预设指令预览：{}\n\n点「确定」才发送。"),
+            origin, preset.name, DIRECT_QUESTION, DIRECT_SYSTEM);
+        CONFIRMATION.with(|slot| *slot.borrow_mut() = Some(Confirmation {
+            body, choice: IDOK, before_approval: Some(peer.clone()),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(2),
+            accepted: false, forced: false,
+        }));
+    }
+    let armed = before && unsafe { SetTimer(owner, TIMER, 20, Some(confirm_fixture)) } != 0;
+    let released = armed && native_enter(app, field, WM_KEYUP);
+    unsafe { KillTimer(owner, TIMER); }
+    let approved = CONFIRMATION.with(|slot| slot.borrow_mut().take()
+        .is_some_and(|receipt| receipt.accepted && !receipt.forced));
+    let exact_draft = |window: &crate::anywhere_question_window::QuestionWindow| {
+        window.raw_question().ok().as_deref() == Some(DIRECT_QUESTION)
+            && window.document().is_some_and(|doc| doc.vision_source() == Some(VisionSource::Home)
+                && doc.vision_preset() == Some((preset, &target)) && doc.vision_size() == Some((2, 1)))
+    };
+    let pending = app.anywhere_question.as_ref().filter(|w| exact_draft(w)).and_then(|window| {
+        let document = window.document()?;
+        document.pending().filter(|owner| owner.request == request && owner.document == document.stamp().document_id())
+    });
+    let owned = released && approved && app.next == request
+        && pending.is_some_and(|owner| app.busy.as_ref().is_some_and(|job|
+            job.id == request && !job.is_stale() && job.anywhere == Some(ReplyTarget::Temporary(owner))));
+    let answered = owned && app.pump_paste_test(3500, |app| app.busy.is_none()) && app.next == request
+        && pending.is_some_and(|owner| app.anywhere_question.as_ref().is_some_and(|window| exact_draft(window)
+            && window.document().is_some_and(|doc| doc.stamp().document_id() == owner.document
+                && doc.exportable_answer() == Some(smoke::FIRST))));
+    let server = Rc::try_unwrap(peer).ok()?.finish(answered);
+    App::record_smoke(format_args!(
+        "pasted Home Direct: keydown_quiet={before} exact_default_cancel_modal_idok={approved} one_owned_job={owned} same_home_reply={answered} peer={}/{}",
+        server.stage, server.state
+    ));
+    Some(answered && server.state == "served")
 }
 
 fn named_row(app: &App, preset: &core::Preset, target: &core::VisionTarget) -> Option<usize> {
@@ -413,7 +498,7 @@ impl App {
             let held = parked && native_enter(self, button, WM_KEYDOWN) && quiet(self);
             if held {
                 CONFIRMATION.with(|slot| *slot.borrow_mut() = Some(Confirmation {
-                    body: expected, choice: IDOK, deadline: std::time::Instant::now() + std::time::Duration::from_secs(2),
+                    body: expected, choice: IDOK, before_approval: None, deadline: std::time::Instant::now() + std::time::Duration::from_secs(2),
                     accepted: false, forced: false,
                 }));
             }
@@ -462,10 +547,37 @@ impl App {
                 "named pasted Compose: parked_kept={parked} explicit_down_no_wire={held} exact_modal={consent} exact_http={received} peer={}/{} stale_home_ready={stale_home_ready} stale_up={stale_up} stale_notice={stale_notice} stale_quiet={stale_quiet} stale_clipboard={stale} cleaned={cleaned}",
                 server.stage, server.state
             ));
-            Some(lost_focus && changed_model && parked && held && consent && received
-                && server.state == "served" && stale && cleaned)
+            if !(lost_focus && changed_model && parked && held && consent && received
+                && server.state == "served" && stale && cleaned) { return Some(false); }
+
+            // A different peer and instruction make it impossible for the
+            // earlier Compose request to count as this Home Direct result.
+            let (direct_provider, direct_probe) = smoke::direct_png_exact_loopback(
+                DIRECT_QUESTION, DIRECT_SYSTEM, png.encoded().to_vec()).ok()?;
+            direct.system_prompt = DIRECT_SYSTEM.into();
+            direct.provider = Some(direct_provider.id.clone());
+            self.settings.vision_connections = vec![core::VisionConnection::for_provider(&direct_provider).ok()?];
+            self.settings.providers = vec![direct_provider];
+            self.settings.presets = vec![direct.clone()];
+            std::fs::write(&path, serde_json::to_vec(&self.settings).ok()?).ok()?;
+            self.config_revision = ConfigRevision::read(&path).ok();
+            self.refresh_registry();
+            self.focus();
+            set(self.search, "");
+            send(self.search, EM_SETSEL, 0, 0);
+            self.dispatch_native_message(&wake);
+            clipboard_owner = slow_clipboard_fixture::start_data(format, anywhere_wic::PNG_FIXTURE.to_vec()).ok()?;
+            let clip = clipboard_owner.as_mut()?;
+            let ready = self.wait_paste_owner(clip) && clip.owns_clipboard();
+            clip.release();
+            let first = ready && paste_png(self, "direct-first");
+            let pasted = first && (live(self) || (clip.requested() && clip.owns_clipboard()
+                && paste_png(self, "direct-materialized") && live(self)));
+            if !pasted { return Some(false); }
+            exercise_pasted_direct_approval(self, &direct, &png, direct_probe)
         })();
         self.retire_detached_question();
+        self.retire_home_vision(false);
         if self.view != View::Home { self.switch(View::Home); }
         self.reveal();
         self.restore_launcher_draft();
