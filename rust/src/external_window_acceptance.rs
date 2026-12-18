@@ -150,9 +150,13 @@ fn setup_home_result(app: &mut App) -> bool {
     app.reveal();
     set(app.search, QUERY);
     wake(app);
+    // Window matches use text to qualify the row but intentionally project
+    // an empty payload. Prove the native search still held the synthetic text.
+    if get(app.search) != QUERY { return false; }
     let Some(row) = app.items.iter().position(|(_, action)| matches!(
         action, Action::Registered(hit) if hit.id == ACTION
-            && hit.input == "synthetic host text"
+            && hit.surface == Surface::Launcher && hit.input_kind == InputKind::Text
+            && hit.input.is_empty()
             && matches!(hit.run, Run::ExternalWindow { .. })
     )) else { return false; };
     app.select_row(row);
