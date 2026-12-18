@@ -116,7 +116,7 @@ function Set-FixtureSelection([int] $Command) {
         3 { $script:fixtureStart = $code.Length; $script:fixtureExpected = $blank }
         default { return 0 }
     }
-    if (-not $window.IsVisible) { $window.Show() }
+    if (-not $window.IsVisible) { return 3 }
     $edit.Select($script:fixtureStart, $script:fixtureExpected.Length)
     if (-not (Test-FixtureSelection)) { return 4 }
     return 1
@@ -126,11 +126,21 @@ function Initialize-OwnedWpfProvider {
     # Give the actual WPF provider a head start; the app smoke must still
     # perform the same real selection within its unchanged production limit.
     [Console]::WriteLine('WPF smoke wrapper: stage=show_owned_window')
+    $showClock = [Diagnostics.Stopwatch]::StartNew()
     $window.Show()
+    [Console]::WriteLine("WPF smoke wrapper: stage=owned_window_shown elapsed_ms=$($showClock.ElapsedMilliseconds)")
     try {
         [void]$window.Activate()
         $window.UpdateLayout()
         [void]$edit.Focus()
+        # Move Show and the initial Select out of the command-1 ACK budget.
+        # Keep this non-topmost window shown until the existing hide command.
+        # No transport receipt is issued until the app submits a fresh request.
+        $stageClock = [Diagnostics.Stopwatch]::StartNew()
+        [Console]::WriteLine('WPF smoke wrapper: stage=prestage_command_1')
+        $initial = Set-FixtureSelection 1
+        [Console]::WriteLine("WPF smoke wrapper: stage=command_1_prepared status=$initial elapsed_ms=$($stageClock.ElapsedMilliseconds)")
+        if ($initial -ne 1) { throw 'The owned WPF source did not stage the exact initial selection.' }
         [Console]::WriteLine('WPF smoke wrapper: stage=owned_window_ready')
         $frame = [System.Windows.Threading.DispatcherFrame]::new()
         # Only fixture startup gets extra headroom for a slow hosted UIA service.
@@ -157,8 +167,9 @@ function Initialize-OwnedWpfProvider {
         if ($stage -lt 1 -or $elapsed -ge $warmBudgetMs) {
             throw 'The owned WPF UI Automation provider did not become ready.'
         }
-    } finally {
+    } catch {
         $window.Hide()
+        throw
     }
 }
 
@@ -196,12 +207,22 @@ $timer.Add_Tick({
         $script:focusPublished = $false
         [void][QingDockSelectionFixture]::RemovePropW($handle, $focusKey)
         $handlingStart = $clock.ElapsedMilliseconds
-        [Console]::WriteLine("WPF selection fixture: command=$command phase=prepare")
+        $operation = if ($command -eq 1) { 'validate_prepared_range' }
+            elseif ($command -eq 4) { 'hide' } else { 'apply_range' }
+        $foregroundIsFixture = [QingDockSelectionFixture]::GetForegroundWindow() -eq $handle
+        [Console]::WriteLine("WPF selection fixture: command=$command phase=prepare operation=$operation fixture_foreground=$foregroundIsFixture")
         try {
-            $stage = Set-FixtureSelection ([int]$command)
+            if ($command -eq 1) {
+                # Do not repair or reuse a receipt if the prepared source changed.
+                # A fresh logical ACK still requires the exact current WPF range.
+                $stage = if (-not $window.IsVisible) { 3 }
+                    elseif (-not (Test-FixtureSelection)) { 4 } else { 1 }
+            } else {
+                $stage = Set-FixtureSelection ([int]$command)
+            }
         } catch {
             $stage = 5
-            [Console]::WriteLine("WPF selection fixture exception: $($_.Exception.GetType().Name)")
+            [Console]::WriteLine("WPF selection fixture: command=$command phase=prepare_exception operation=$operation type=$($_.Exception.GetType().Name)")
         }
         # Release only the logical range ACK first so QingDock can offer its
         # existing native foreground handoff. This alone cannot start capture.
