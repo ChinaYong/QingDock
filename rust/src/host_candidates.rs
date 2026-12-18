@@ -113,6 +113,7 @@ pub(crate) struct Plan<T> {
     pub(crate) rows: Vec<(String, Target<T>)>,
     pub(crate) blank_home: bool,
     pub(crate) filtered_out: bool,
+    pub(crate) default_row: usize,
 }
 
 pub(crate) fn plan<T>(
@@ -179,6 +180,7 @@ pub(crate) fn plan<T>(
         }
     }
 
+    let mut default_row = 0;
     if launcher && !q.query.is_empty() && kind == InputKind::Text {
         let order = history.order();
         let preset_ids = settings.eligible_preset_history_ids();
@@ -192,12 +194,32 @@ pub(crate) fn plan<T>(
             };
             launcher_history::sort_key(rank, *score)
         });
+    } else if kind == InputKind::FileList {
+        // Only known successful clipboard operations participate so far.
+        // The catalog and, on Home, its label filter have already admitted the
+        // whole input; ranking cannot put an incompatible action back in.
+        let order = history.order();
+        let mut indexed: Vec<_> = rows.into_iter().enumerate().collect();
+        // A user's first Enter on a new object must not turn into a
+        // clipboard write just because a copy action moved up visually.
+        let original = indexed.iter().max_by_key(|(index, (score, _))|
+            (*score, Reverse(*index))).map(|(index, _)| *index);
+        indexed.sort_by_cached_key(|(_, (score, (_, target)))| {
+            let rank = match target {
+                Target::Registered(hit) => launcher_history::file_copy_action_id(hit)
+                    .and_then(|id| order.action((launcher_history::FILE_COPY_HISTORY, id))),
+                _ => None,
+            };
+            launcher_history::sort_key(rank, *score)
+        });
+        default_row = indexed.iter().position(|(index, _)| Some(*index) == original).unwrap_or(0);
+        rows = indexed.into_iter().map(|(_, row)| row).collect();
     } else {
         rows.sort_by_key(|row| Reverse(row.0));
     }
     let blank_home = launcher && !q.home_object && q.raw.trim().is_empty();
     let limit = if blank_home || q.home_object { 12 } else { 80 };
-    Plan { rows: rows.into_iter().take(limit).map(|row| row.1).collect(), blank_home, filtered_out }
+    Plan { rows: rows.into_iter().take(limit).map(|row| row.1).collect(), blank_home, filtered_out, default_row }
 }
 
 #[cfg(test)]
@@ -380,6 +402,61 @@ mod tests {
             row, Target::Registered(hit) if hit.id == "fixture.whole-files/inspect"
                 && hit.input_kind == InputKind::FileList && hit.input.is_empty()
         )));
+    }
+
+    #[test]
+    fn file_copy_recency_joins_exact_actions_only_after_whole_selection_eligibility() {
+        let profile = Profile::create();
+        let settings = Settings::default();
+        let registry = Registry::load(&settings, &profile.0, &profile.0);
+        let pins = Pins::default();
+        let input = HostInput::files(["one.jpg", "second.txt"].map(|n| profile.0.join(n)).into()).unwrap();
+        let mut history = AppHistory::default();
+        let group = launcher_history::FILE_COPY_HISTORY;
+        for (id, success) in [
+            (plugins::COPY_FILE_NAMES, true), (plugins::COPY_FILE_PATHS, true),
+            (plugins::COPY_FILE_STEMS, true), (plugins::COPY_FILE_NAMES, false),
+        ] {
+            assert_eq!(history.complete_action(Some((group.into(), id.into())), success), success);
+        }
+        let serialized = history.json().unwrap();
+        assert!(!serialized.contains("one.jpg"));
+        let reloaded = AppHistory::read(serialized.as_bytes()).unwrap();
+        let mixed = [ShellItemKind::File, ShellItemKind::Folder];
+        let file_pair = [ShellItemKind::File; 2];
+        let plan_for = |surface, history: &AppHistory| plan(&SurfaceQuery::new(surface),
+            Catalog { registry: &registry, pins: &pins, apps: &[], history,
+                settings: &settings, terminal_quick_output: None },
+            std::iter::empty::<(i32, (String, ()))>());
+        let ids = |p: Plan<()>| p.rows.into_iter().filter_map(|(_, row)| match row {
+            Target::Registered(hit) => Some(hit.id),
+            _ => None,
+        }).collect::<Vec<_>>();
+        for history in [&history, &reloaded] {
+            let home = |raw| SurfaceInput::Home { raw, object: &input };
+            let pick = |kinds| SurfaceInput::Pick { raw: "", object: &input, kinds, unavailable: false };
+            let home_plan = plan_for(home(""), history);
+            let home_default = home_plan.default_row;
+            let home_ids = ids(home_plan);
+            let home_without_recency = ids(plan_for(home(""), &AppHistory::default()));
+            assert_eq!(home_ids[home_default], home_without_recency[0]);
+            assert_eq!(&home_ids[..2], &[plugins::COPY_FILE_PATHS, plugins::COPY_FILE_NAMES]);
+            assert!(!home_ids.iter().any(|id| id == plugins::COPY_FILE_STEMS));
+            assert_eq!(ids(plan_for(home("文件名"), history)), [plugins::COPY_FILE_NAMES]);
+            assert!(ids(plan_for(home("无匹配项"), history)).is_empty());
+            let mixed_ids = ids(plan_for(pick(&mixed), history));
+            assert_eq!(&mixed_ids[..2], &[plugins::COPY_FILE_PATHS, plugins::COPY_FILE_NAMES]);
+            assert!(!mixed_ids.iter().any(|id| id == plugins::COPY_FILE_STEMS));
+            let files_plan = plan_for(pick(&file_pair), history);
+            let file_default = files_plan.default_row;
+            let files = ids(files_plan);
+            assert_eq!(&files[..3], &[plugins::COPY_FILE_STEMS, plugins::COPY_FILE_PATHS, plugins::COPY_FILE_NAMES]);
+            assert!(ids(plan_for(pick(&file_pair[..1]), history)).is_empty());
+            let baseline = ids(plan_for(pick(&file_pair), &AppHistory::default()));
+            assert_eq!(files[file_default], baseline[0]);
+            assert_eq!(&files[3..], baseline.iter().filter(|id|
+                !launcher_history::valid_file_copy_id(id)).cloned().collect::<Vec<_>>());
+        }
     }
 
     #[test]

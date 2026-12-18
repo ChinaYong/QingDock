@@ -1142,8 +1142,8 @@ impl Registry {
             ("core/object/image", "查看图片信息", InputKind::Image, Run::ObjectDetails),
             ("core/object/files", "查看文件清单", InputKind::FileList, Run::ObjectDetails),
             ("core/object/copy-size", "复制图片尺寸", InputKind::Image, Run::CopyObject(ObjectCopy::ImageSize)),
-            ("core/object/copy-paths", "复制文件路径", InputKind::FileList, Run::CopyObject(ObjectCopy::FilePaths)),
-            ("core/object/copy-names", "复制文件名", InputKind::FileList, Run::CopyObject(ObjectCopy::FileNames)),
+            (COPY_FILE_PATHS, "复制文件路径", InputKind::FileList, Run::CopyObject(ObjectCopy::FilePaths)),
+            (COPY_FILE_NAMES, "复制文件名", InputKind::FileList, Run::CopyObject(ObjectCopy::FileNames)),
             ("core/object/reveal", "在资源管理器中定位", InputKind::FileList, Run::RevealLocalFile),
         ] {
             s.entries.push(Entry {
@@ -1939,6 +1939,8 @@ pub(crate) const PICK_TRANSLATION_SETUP: &str = "core/panel/configure-translatio
 pub(crate) const HOME_CLIPBOARD_QUESTION: &str = "core/home/clipboard-question";
 pub(crate) const ASK_ABOUT_SELECTION: &str = "core/panel/ask-about-selection";
 pub(crate) const PICK_QUICK_WORKBENCH: &str = "core/panel/open-quick-workbench";
+pub(crate) const COPY_FILE_PATHS: &str = "core/object/copy-paths";
+pub(crate) const COPY_FILE_NAMES: &str = "core/object/copy-names";
 pub(crate) const COPY_FILE_STEMS: &str = "core/object/copy-file-stems";
 pub(crate) const COPY_SELECTION_TEXT: &str = "core/object/copy-selection-text";
 pub(crate) const SYSTEM_RESOURCE: &str = "core/sys";

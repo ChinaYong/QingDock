@@ -1,4 +1,4 @@
-use crate::{core::{Preset, Res, TextDispatchMode}, plugins::{Match, Run, SYSTEM_RESOURCE}};
+use crate::{core::{Preset, Res, TextDispatchMode}, host_input::InputKind, plugins::{self, Match, ObjectCopy, Run, SYSTEM_RESOURCE}};
 use serde::{Deserialize, Serialize};
 use std::{
     cmp::Reverse,
@@ -12,6 +12,7 @@ const USE_LIMIT: usize = 64;
 const BYTE_LIMIT: usize = 1024 * 1024;
 
 pub(crate) type RegisteredId = (String, String);
+pub(crate) const FILE_COPY_HISTORY: &str = "qingdock.host.file-copy";
 pub(crate) const PRESET_HISTORY: &str = "qingdock.anywhere.history";
 pub(crate) const HOME_VISION_HISTORY: &str = "qingdock.anywhere.home-vision-direct";
 
@@ -35,6 +36,21 @@ pub(crate) struct AppHistory {
     pub(crate) panel: Vec<PathBuf>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     used: Vec<UsedTarget>,
+}
+
+pub(crate) fn file_copy_action_id(hit: &Match) -> Option<&'static str> {
+    if !hit.plugin.is_empty() || hit.input_kind != InputKind::FileList { return None; }
+    let id = match hit.run {
+        Run::CopyObject(ObjectCopy::FilePaths) => plugins::COPY_FILE_PATHS,
+        Run::CopyObject(ObjectCopy::FileNames) => plugins::COPY_FILE_NAMES,
+        Run::CopyObject(ObjectCopy::FileStems) if hit.surface == plugins::Surface::Selection => plugins::COPY_FILE_STEMS,
+        _ => return None,
+    };
+    (hit.id == id).then_some(id)
+}
+
+pub(crate) fn valid_file_copy_id(id: &str) -> bool {
+    matches!(id, plugins::COPY_FILE_PATHS | plugins::COPY_FILE_NAMES | plugins::COPY_FILE_STEMS)
 }
 
 // Manifest actions and shortcuts each have their own persistent identity.
@@ -82,6 +98,7 @@ impl AppHistory {
             list.truncate(APP_LIMIT);
         }
         history.used.retain(|target| match target {
+            UsedTarget::Registered((plugin, action)) if plugin == FILE_COPY_HISTORY => valid_file_copy_id(action),
             UsedTarget::App(path) => history.recent.contains(path),
             UsedTarget::Registered((plugin, action)) if plugin == crate::plugins::SHORTCUTS || plugin == PRESET_HISTORY || plugin == HOME_VISION_HISTORY => {
                 crate::core::valid_shortcut_history_id(action)

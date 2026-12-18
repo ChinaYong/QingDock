@@ -1229,6 +1229,11 @@ struct LauncherObjectReturn {
 #[derive(Clone, Copy)]
 enum LauncherObjectOrigin { Programmatic, NativePaste, ActiveNativeDrop }
 
+struct FileCopyUse {
+    id: &'static str,
+    stamp: ActionStamp,
+}
+
 struct PasteTarget {
     selection: (u32, u32),
     editor: Option<String>,
@@ -1241,7 +1246,7 @@ enum QuestionWire {
 }
 enum Worker {
     LocalFileRevealed(Res<()>),
-    ObjectCopied(Option<u64>, bool, Res<()>),
+    ObjectCopied(Option<u64>, bool, Option<Arc<FileCopyUse>>, Res<()>),
     ClipboardPaste(Option<LauncherClipboard>),
     QuestionPaste(Option<String>),
     HomeVisionPasted(u64, Option<crate::anywhere_wic::NormalizedPng>),
@@ -1788,6 +1793,7 @@ struct App {
     home_clear_undo: Option<(u64, LauncherDraft)>,
     paste_busy: bool,
     object_copy_busy: bool,
+    file_copy_use: Option<Arc<FileCopyUse>>,
     local_reveal_busy: bool,
     paste_target: Option<PasteTarget>,
     question_paste: Option<QuestionPaste>,
@@ -2976,6 +2982,7 @@ impl App {
             home_clear_undo: None,
             paste_busy: false,
             object_copy_busy: false,
+            file_copy_use: None,
             local_reveal_busy: false,
             paste_target: None,
             question_paste: None,
@@ -4808,6 +4815,7 @@ impl App {
         let mut visible_query = String::new();
         let mut blank_home = false;
         let mut filtered_out = false;
+        let mut default_row = 0;
         let next: Vec<Item> = if self.view == View::Plugins {
             let mut rows = Vec::new();
             let issues = self.registry.errors.len();
@@ -4865,6 +4873,7 @@ impl App {
             let plan = host_candidates::plan(&query, catalog, extras);
             blank_home = plan.blank_home;
             filtered_out = plan.filtered_out;
+            default_row = plan.default_row;
             plan.rows.into_iter().map(|(label, target)| (label, match target {
                 host_candidates::Target::App(path) => Action::App(path),
                 host_candidates::Target::Registered(hit) => Action::Registered(hit),
@@ -4888,7 +4897,7 @@ impl App {
         }
         let (selected, removed) = match selection {
             RebuildSelection::First if self.home_vision_active() => (None, false),
-            RebuildSelection::First => (Some(0), false),
+            RebuildSelection::First => (Some(default_row), false),
             RebuildSelection::Restore(previous) => {
                 let selected = previous.and_then(|old| next.iter().position(|(_, action)| old.same_target(action)));
                 (selected, selected.is_none() && previous.is_some())
@@ -5685,6 +5694,7 @@ impl App {
         if !succeeded { return Ok(()); }
         let id = id.filter(|(plugin, action)| match plugin.as_str() {
             "" => true, // Built-in system action.
+            launcher_history::FILE_COPY_HISTORY => launcher_history::valid_file_copy_id(action),
             plugins::SHORTCUTS => self.registry.shortcut_history_eligible(action),
             launcher_history::PRESET_HISTORY => self.preset_history_eligible(action),
             _ => self.registry.external_process_history_eligible(plugin, action)
@@ -9422,7 +9432,9 @@ impl App {
             && self.action_source_is_current(Surface::Selection)
     }
 
-    fn request_object_copy(&mut self, kind: plugins::ObjectCopy, value: String, from_pick: bool) -> Res<()> {
+    fn request_object_copy(&mut self, kind: plugins::ObjectCopy, value: String, from_pick: bool,
+        action_id: Option<&'static str>) -> Res<()>
+    {
         use plugins::ObjectCopy::{FileStems, SelectedText};
 
         let foreground = if from_pick {
@@ -9444,6 +9456,8 @@ impl App {
         let current = INPUT_EPOCH.with(InputEpoch::guard);
         let sequence = host_clipboard::launcher_clipboard_sequence();
         let source_session = (self.view == View::Pick).then_some(self.pick_session);
+        let credit = action_id.map(|id| Arc::new(FileCopyUse { id, stamp: self.action_stamp() }));
+        let worker_credit = credit.clone();
         let passive_focus = if from_pick && foreground != self.h as usize && self.pick_is_passive() {
             self.pick_source_focus
         } else { None };
@@ -9474,9 +9488,10 @@ impl App {
                 let _ = gate.rejected_as_stale.send(resumed.get()
                     && copied.as_ref().is_err_and(|reason| reason == "选区已改变，没有复制旧内容。"));
             }
-            bridge.send(Worker::ObjectCopied(source_session, return_on_ok, copied));
+            bridge.send(Worker::ObjectCopied(source_session, return_on_ok, worker_credit, copied));
         }).map_err(|_| "无法开始复制对象。")?;
         self.object_copy_busy = true;
+        self.file_copy_use = credit;
         self.status("正在复制…");
         Ok(())
     }
@@ -9583,7 +9598,7 @@ impl App {
                     (&self.launcher_object, &[][..])
                 };
                 let value = kind.text(object, kinds)?;
-                self.request_object_copy(kind, value, from_pick)?;
+                self.request_object_copy(kind, value, from_pick, launcher_history::file_copy_action_id(&m))?;
             }
             Run::RevealLocalFile => {
                 let object = if self.view == View::Pick { &self.selection_object } else { &self.launcher_object };
@@ -9814,7 +9829,13 @@ impl App {
                         }
                     }
                 }
-                Worker::ObjectCopied(source_session, return_on_ok, result) => {
+                Worker::ObjectCopied(source_session, return_on_ok, credit, result) => {
+                    if let Some(credit) = &credit {
+                        if !self.file_copy_use.as_ref().is_some_and(|held| Arc::ptr_eq(held, credit)) {
+                            continue;
+                        }
+                        self.file_copy_use = None; // Consume even unsuccessful or stale receipts.
+                    }
                     self.object_copy_busy = false;
                     let matches_surface = match source_session {
                         Some(session) => self.view == View::Pick && self.pick_session == session,
@@ -9823,6 +9844,16 @@ impl App {
                     if matches_surface && self.passive_pick_focus_changed(unsafe { GetForegroundWindow() }) {
                         self.dismiss();
                     } else if matches_surface {
+                        let use_id = credit.filter(|receipt| result.is_ok()
+                            && self.action_stamp() == receipt.stamp
+                            && match source_session {
+                                // Some invalidations (such as a passive outside press)
+                                // only bump the epoch when their queued event is applied.
+                                Some(_) => self.pick_action_is_current() && !has_pending_pick_change(&self.hotkeys),
+                                None => self.action_source_is_current(Surface::Launcher)
+                                    && !has_pending_session_event_since(0)
+                                    && !EVENTS.with(|events| events.borrow().iter().any(|event| matches!(event, Event::Tray(_)))),
+                            });
                         match result {
                             Ok(()) if return_on_ok && self.view == View::Pick
                                 && !self.pick_click.is_pressed()
@@ -9840,6 +9871,9 @@ impl App {
                             }
                             Ok(()) => self.status("已复制到剪贴板。"),
                             Err(error) => self.status(&error),
+                        }
+                        if let Some(receipt) = use_id {
+                            self.complete_registered_use(Some((launcher_history::FILE_COPY_HISTORY.into(), receipt.id.into())), true);
                         }
                     }
                 }
@@ -10072,7 +10106,7 @@ impl App {
             if !self.pick_action_is_current() { return Ok(()); }
             let kind = plugins::ObjectCopy::SelectedText;
             let value = kind.text(&self.pick_input()?, &[])?;
-            return self.request_object_copy(kind, value, true);
+            return self.request_object_copy(kind, value, true, None);
         }
         if self.question_preview_is_open() {
             return Err("请先收起原文，再复制回答。".into());
@@ -17570,8 +17604,8 @@ exit $Code
         let hit = (first.left + 15, (first.top + first.bottom) / 2);
         let before_frame = rect_of(self.h);
         self.send_pick_mouse_fixture(WM_LBUTTONDOWN, hit, 3000);
-        self.bridge.send(Worker::ObjectCopied(Some(stale_session), true, Ok(())));
-        self.bridge.send(Worker::ObjectCopied(Some(stale_session), false, Err("旧会话复制失败".into())));
+        self.bridge.send(Worker::ObjectCopied(Some(stale_session), true, None, Ok(())));
+        self.bridge.send(Worker::ObjectCopied(Some(stale_session), false, None, Err("旧会话复制失败".into())));
         self.workers();
         self.dispatch_native_message(&drain_msg);
         let stale_ignored_while_down = self.view == View::Pick
@@ -17602,7 +17636,7 @@ exit $Code
         let before_fg = unsafe { GetForegroundWindow() };
         let before_gen = self.pick_generation;
         self.send_pick_mouse_fixture(WM_LBUTTONDOWN, hit, 3800);
-        self.bridge.send(Worker::ObjectCopied(Some(current_session), true, Ok(())));
+        self.bridge.send(Worker::ObjectCopied(Some(current_session), true, None, Ok(())));
         self.bridge.send(Worker::IndexReady(self.index_gen, bg_index()));
         self.workers();
         self.update_output();
@@ -17656,7 +17690,7 @@ exit $Code
         let hit = (first.left + 15, (first.top + first.bottom) / 2);
         let before_h = rect_of(self.h).map_or(0, |(_, t, _, b)| b - t);
         self.send_pick_mouse_fixture(WM_LBUTTONDOWN, hit, 4600);
-        self.bridge.send(Worker::ObjectCopied(Some(current_session), false, Err("剪贴板被占用".into())));
+        self.bridge.send(Worker::ObjectCopied(Some(current_session), false, None, Err("剪贴板被占用".into())));
         self.bridge.send(Worker::IndexReady(self.index_gen, bg_index()));
         self.workers();
         self.dispatch_native_message(&drain_msg);
@@ -22914,7 +22948,9 @@ exit $Code
         let Some(origin) = PickOrigin::read(source) else { return false; };
         let edit = unsafe { ctl(source, "Edit", "Owned mixed selection", WS_VISIBLE | WS_TABSTOP, 0, 1) };
         if edit.is_null() || unsafe { MoveWindow(edit, 8, 8, 260, 30, 1) } == 0 { return false; }
-        let Ok(history) = self.app_history.json() else { return false; };
+        let old_history = std::mem::take(&mut self.app_history);
+        let old_dirty = self.launcher_history_dirty;
+        let key = |id| (launcher_history::FILE_COPY_HISTORY, id);
         let next = self.next;
         let old_auto = std::mem::replace(&mut self.settings.auto_translate, false);
         let old_grid = self.settings.panel_grid;
@@ -23050,6 +23086,10 @@ exit $Code
             let sequence = host_clipboard::launcher_clipboard_sequence();
             let paths_exact = copied && clipboard_is(self, sequence, &original) && source_kept()
                 && unsafe { IsWindowVisible(self.h) == 0 };
+            let paths_credited = self.app_history.order().action(key(plugins::COPY_FILE_PATHS)) == Some(0)
+                && self.app_history.order().action(key(plugins::COPY_FILE_NAMES)) == Some(1)
+                && self.app_history.order().action(key(plugins::COPY_FILE_STEMS)).is_none();
+            let after_paths = self.app_history.json().ok()?;
             if !paths_exact {
                 Self::record_smoke(format_args!("mixed object copy: grouped={grouped} menu={menu} paths_exact={paths_exact}"));
                 return Some(false);
@@ -23059,6 +23099,29 @@ exit $Code
             // the existing stale clipboard lease test uses a new live panel.
             capture(self, ORIGINAL)?;
             self.pump_paste_test(100, |_| true);
+
+            // Deliver a fixture-only successful native outcome with a valid
+            // ticket/current source, while a real-kind outside press is pending.
+            // A queued press has not yet changed the epoch at completion time.
+            let stamp = self.action_stamp();
+            let queued = Arc::new(FileCopyUse { id: plugins::COPY_FILE_NAMES, stamp });
+            self.file_copy_use = Some(queued.clone());
+            self.object_copy_busy = true;
+            let ticket = self.panel_press_ticket;
+            let point = Some((i32::MIN, i32::MIN));
+            enqueue(Event::PickPress(ticket, point));
+            let current = self.action_stamp() == stamp && self.pick_action_is_current()
+                && has_pending_pick_change(&self.hotkeys);
+            self.bridge.send(Worker::ObjectCopied(Some(self.pick_session), false, Some(queued), Ok(())));
+            self.workers();
+            let queued_uncredited = current && !self.object_copy_busy && self.file_copy_use.is_none()
+                && get(self.status) == "已复制到剪贴板。"
+                && self.app_history.json().is_ok_and(|current| current == after_paths);
+            // Remove only the synthetic gesture so the original stale-write
+            // case below observes this same live passive source and session.
+            EVENTS.with(|events| events.borrow_mut().retain(|event|
+                !matches!(event, Event::PickPress(id, at) if *id == ticket && *at == point)));
+
             let (reached, arrival) = mpsc::channel();
             let (release, unblock) = mpsc::channel();
             let (rejected_as_stale, rejected) = mpsc::channel();
@@ -23080,23 +23143,66 @@ exit $Code
             let unchanged = host_clipboard::launcher_clipboard_sequence() == sequence
                 && clipboard_is(self, sequence, &original) && source_kept()
                 && get(self.status) == replacement_status;
-            let fresh = click(self, FileNames, "fresh_names") && self.pump_paste_test(1500, |app| !app.object_copy_busy);
+            let stale_uncredited = self.app_history.json().ok()? == after_paths;
+            let fresh = click(self, FileNames, "fresh_names");
+            let receipt = self.file_copy_use.clone();
+            let fresh = fresh && self.pump_paste_test(1500, |app| !app.object_copy_busy);
             let names_exact = fresh && clipboard_is(self, host_clipboard::launcher_clipboard_sequence(),
                 "替代 🦊.TXT\r\n另一个.png") && source_kept();
-            let no_action = self.next == next && self.busy.is_none()
-                && self.app_history.json().is_ok_and(|current| current == history);
+            let names_credited = self.app_history.order().action(key(plugins::COPY_FILE_NAMES)) == Some(0)
+                && self.app_history.order().action(key(plugins::COPY_FILE_PATHS)) == Some(1)
+                && self.app_history.order().action(key(plugins::COPY_FILE_STEMS)).is_none()
+                && self.app_history.json().is_ok_and(|data| !data.contains("QingDock-fixture"));
+            // A real ticket has been consumed; it cannot be reused even when
+            // the receiver is forced to deliver another successful result.
+            let saved = self.app_history.json().ok()?;
+            self.launcher_history_dirty = false;
+            self.bridge.send(Worker::ObjectCopied(Some(self.pick_session), false, Some(receipt?), Ok(())));
+            self.workers();
+            let duplicate_blocked = !self.launcher_history_dirty && self.app_history.json().ok()? == saved;
+            // The Pick usage also ranks the same Home operation first, but
+            // the original native default is still selected for Search Enter.
+            let files = HostInput::files(ORIGINAL.map(PathBuf::from).into()).ok()?;
+            self.switch(View::Home);
+            self.reveal();
+            self.set_launcher_object(files);
+            // The native edit may have queued EN_CHANGE while publishing the
+            // file list. Drain that input before testing the next Enter.
+            self.dispatch_native_message(&MSG { hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } });
+            let home_ready = self.action_source_is_current(Surface::Launcher)
+                && unsafe { GetFocus() == self.search }
+                && self.launcher_object.kind() == InputKind::FileList
+                && self.paste_target.is_none() && !has_pending_session_event_since(0);
+            let copy_first = matches!(self.items.first(), Some((_, Action::Registered(hit)))
+                if hit.id == plugins::COPY_FILE_NAMES);
+            let original_default = matches!(self.items.get(self.selected_row() as usize),
+                Some((_, Action::Registered(hit))) if hit.id == "core/object/files");
+            let before_enter = host_clipboard::launcher_clipboard_sequence();
+            let old_log = std::mem::take(&mut self.log);
+            let default_enter = home_ready && copy_first && original_default
+                && self.exercise_key(VK_RETURN, self.search, false)
+                && self.view == View::Log && ORIGINAL.into_iter().all(|path| self.log.contains(path))
+                && !self.object_copy_busy && host_clipboard::launcher_clipboard_sequence() == before_enter
+                && self.app_history.json().is_ok_and(|current| current == saved);
+            self.log = old_log;
+            self.switch(View::Home);
+            self.restore_launcher_draft();
+            let no_job = self.next == next && self.busy.is_none();
             Self::record_smoke(format_args!(
-                "mixed object copy: grouped={grouped} menu={menu} paths_exact={paths_exact} gate_consumed={consumed} at_commit={at_commit} replaced={replaced} released={released} settled={settled} stale_rejected={stale_rejected} unchanged={unchanged} names_exact={names_exact} no_action_or_recency={no_action}"
+                "mixed object copy: grouped={grouped} menu={menu} paths_exact={paths_exact} gate_consumed={consumed} at_commit={at_commit} replaced={replaced} released={released} settled={settled} stale_rejected={stale_rejected} unchanged={unchanged} names_exact={names_exact} paths_credited={paths_credited} names_credited={names_credited} stale_uncredited={stale_uncredited} queued_uncredited={queued_uncredited} duplicate_blocked={duplicate_blocked} home_ready={home_ready} copy_first={copy_first} original_default={original_default} default_enter={default_enter} no_job={no_job}"
             ));
             Some(both_layouts && menu && paths_exact && consumed && at_commit && replaced && released && settled
-                && stale_rejected && unchanged && names_exact && no_action)
+                && stale_rejected && unchanged && names_exact && paths_credited && names_credited
+                && stale_uncredited && queued_uncredited && duplicate_blocked && default_enter && no_job)
         })();
         self.dismiss();
         // A real copy can have started even if a pointer assertion failed.
         // Retire this panel before draining its worker; never clear busy by hand.
         let drained = self.pump_paste_test(2200, |app| !app.object_copy_busy);
         if !drained { Self::record_smoke(format_args!("mixed object copy cleanup: receipt not drained")); }
+        self.app_history = old_history;
         self.switch(View::Home);
+        self.launcher_history_dirty = old_dirty;
         drop(owned);
         (self.selection_input, self.selection_error, self.selection_object, self.selection_item_kinds) = prior;
         self.settings.auto_translate = old_auto;
