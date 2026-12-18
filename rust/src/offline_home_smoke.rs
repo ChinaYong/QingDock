@@ -32,62 +32,95 @@ impl App {
         let seq = host_clipboard::launcher_clipboard_sequence();
         let jobs = self.next;
         let wake = MSG { hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } };
+        let exact_row = |app: &Self| app.items.iter().position(|(label, action)|
+            label == ACTION_LABEL && matches!(action, Action::OfflineHomeImage));
+        let mut stage = "drop";
         let result = (|| -> Option<bool> {
             if !drop(self, path) || self.home_vision.read.is_some() { return None; }
+            stage = "select";
             set(self.search, "离线检查");
             self.dispatch_native_message(&wake);
             send(self.search, EM_SETSEL, 1, 3);
-            let row = self.items.iter().position(|(label, action)|
-                label == ACTION_LABEL && matches!(action, Action::OfflineHomeImage))?;
-            self.select_row(row);
+            self.select_row(exact_row(self)?);
             let list = self.results.hwnd();
             unsafe { SetFocus(list); }
             if unsafe { GetForegroundWindow() != self.h || GetFocus() != list } { return None; }
-            let key = |app: &mut Self, message, l_param| app.dispatch_native_message(&MSG {
+            stage = "stale-first-read";
+            let key = |app: &mut Self, list, message, l_param| app.dispatch_native_message(&MSG {
                 hwnd: list, message, wParam: usize::from(VK_RETURN), lParam: l_param, ..wake
             });
             let up = (3u32 << 30) as i32 as LPARAM | 1;
-            key(self, WM_KEYDOWN, 1);
+            key(self, list, WM_KEYDOWN, 1);
             let down_only = self.home_vision.read.is_none();
-            key(self, WM_KEYUP, up);
+            key(self, list, WM_KEYUP, up);
             let started = self.home_vision.read.is_some();
             // Mutate the native receipt before any worker reply can be
             // dispatched on the UI thread, even if decode has already exited.
             send(self.search, EM_SETSEL, 0, 0);
             let stale_discarded = self.pump_paste_test(1500, |app| app.home_vision.read.is_none())
                 && self.view == View::Home && self.log.is_empty();
-            if !(down_only && started && stale_discarded) { return Some(false); }
-            key(self, WM_KEYDOWN, 1);
-            key(self, WM_KEYUP, up);
+            stage = "fresh-first-read";
+            if !(down_only && started && stale_discarded) {
+                Self::record_smoke(format_args!("native JPEG activation: down_only={down_only} started={started} stale_discarded={stale_discarded} report=false"));
+                return Some(false);
+            }
+            // Read the range owned by this exact activation; a platform edit is
+            // allowed to adjust a zero caret when its native focus changes.
+            let expected_range = self.search_selection();
+            key(self, list, WM_KEYDOWN, 1);
+            key(self, list, WM_KEYUP, up);
             let finished = self.pump_paste_test(1500, |app| app.home_vision.read.is_none());
             let report = finished && self.view == View::Log && self.log_process.is_none()
                 && self.log_text().starts_with("图片 3×2 · 统计 6 个像素 · 可见平均色 #")
                 && get(self.text) == self.log_text();
+            let quiet_first = self.next == jobs && self.busy.is_none() && self.home_vision.read.is_none()
+                && host_clipboard::launcher_clipboard_sequence() == seq;
+            Self::record_smoke(format_args!(
+                "native JPEG activation: down_only={down_only} started={started} stale_discarded={stale_discarded} report={report} no_send_or_clipboard_change={quiet_first}"
+            ));
+            stage = "first-escape";
             let old_drop = self.launcher_draft.as_ref()?.native_drop?;
             if report {
                 self.dispatch_native_message(&MSG { hwnd: self.text, message: WM_KEYDOWN,
                     wParam: usize::from(VK_ESCAPE), lParam: 1, ..wake });
             }
-            let escaped = self.view == View::Home && self.home_image_inspection.is_none()
-                && self.launcher_draft.as_ref()?.native_drop == Some(old_drop)
-                && self.launcher_object.as_files().is_some_and(|f| f == [file.clone()])
-                && get(self.search) == "离线检查" && self.search_selection() == (0, 0)
-                && self.items.get(self.selected_row() as usize).is_some_and(|(_, act)| matches!(act, Action::OfflineHomeImage))
-                && unsafe { IsWindowVisible(self.h) != 0 && GetForegroundWindow() == self.h && GetFocus() == self.results.hwnd() };
+            let view_home = self.view == View::Home && self.home_image_inspection.is_none();
+            let source_exact = self.launcher_draft.as_ref()?.native_drop == Some(old_drop)
+                && self.launcher_object.as_files().is_some_and(|f| f == [file.clone()]);
+            let query_exact = get(self.search) == "离线检查" && self.search_selection() == expected_range;
+            let selected_exact = self.items.get(self.selected_row() as usize)
+                .is_some_and(|(_, act)| matches!(act, Action::OfflineHomeImage));
+            let focus_exact = unsafe { IsWindowVisible(self.h) != 0 && GetForegroundWindow() == self.h
+                && GetFocus() == self.results.hwnd() };
+            let escaped = view_home && source_exact && query_exact && selected_exact && focus_exact;
+            Self::record_smoke(format_args!(
+                "home JPEG first escape: home={view_home} source={source_exact} query_range={query_exact} selected={selected_exact} focus={focus_exact}"
+            ));
+            stage = "reopen";
             if escaped {
                 self.launcher_hotkey();
                 self.launcher_hotkey();
             }
             let reopens_home = escaped && self.view == View::Home && self.home_image_inspection.is_none()
                 && unsafe { IsWindowVisible(self.h) != 0 };
+            Self::record_smoke(format_args!("home JPEG launcher reopen: home_visible={reopens_home}"));
             if !reopens_home { return Some(false); }
+            // Reopening intentionally focuses Search. Explicitly choose the
+            // current native row before beginning the separate negative test.
+            stage = "fresh-second-read";
+            self.dispatch_native_message(&wake);
+            self.select_row(exact_row(self)?);
             let list = self.results.hwnd();
             unsafe { SetFocus(list); }
-            key(self, WM_KEYDOWN, 1);
-            key(self, WM_KEYUP, up);
+            if unsafe { GetForegroundWindow() != self.h || GetFocus() != list } { return None; }
+            key(self, list, WM_KEYDOWN, 1);
+            key(self, list, WM_KEYUP, up);
+            let started_again = self.home_vision.read.is_some();
             let report_again = self.pump_paste_test(1500, |app| app.home_vision.read.is_none())
                 && self.view == View::Log && self.home_image_inspection.is_some();
-            if !report_again { return Some(false); }
+            Self::record_smoke(format_args!("home JPEG second inspection: started={started_again} report={report_again}"));
+            if !(started_again && report_again) { return Some(false); }
+            stage = "replacement";
             // Inject an object substitution behind the report to exercise
             // the return receipt's negative condition. A real WM_DROPFILES
             // cannot be accepted while this report (not Home) is visible.
@@ -104,13 +137,13 @@ impl App {
             let quiet = self.next == jobs && self.busy.is_none() && self.home_vision.read.is_none()
                 && host_clipboard::launcher_clipboard_sequence() == seq;
             Self::record_smoke(format_args!(
-                "native JPEG activation: down_only={down_only} started={started} stale_discarded={stale_discarded} report={report} no_send_or_clipboard_change={quiet}"
-            ));
-            Self::record_smoke(format_args!(
                 "home image inspection JPEG return: escape_exact={escaped} hotkey_reopens_home={reopens_home} replacement_preserved={replacement_preserved} no_send_or_clipboard_change={quiet}"
             ));
-            Some(report && escaped && reopens_home && replacement_preserved && quiet)
+            Some(report && escaped && reopens_home && replacement_preserved && quiet_first && quiet)
         })();
+        if result != Some(true) {
+            Self::record_smoke(format_args!("home JPEG return fixture stopped at {stage}"));
+        }
         if self.view != View::Home { self.switch(View::Home); }
         self.restore_launcher_draft();
         self.dispatch_native_message(&wake);
@@ -271,6 +304,8 @@ impl App {
         else { return false; };
         let ready = self.wait_paste_owner(&mut owner) && owner.owns_clipboard();
         owner.release();
+        let mut owner = Some(owner);
+        let mut original_cleaned = false;
         let wake = MSG { hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } };
         let providers = std::mem::take(&mut self.settings.providers);
         let old_log = std::mem::take(&mut self.log);
@@ -289,8 +324,9 @@ impl App {
                         (meta.width(), meta.height(), meta.format()) == (2, 1, crate::host_input::ImageFormat::Png))
             };
             let live_raster = |app: &App| app.pasted_raster().is_some_and(|token| token.is_current());
+            let producer = owner.as_mut()?;
             let pasted = ready && paste(self)
-                && (live_raster(self) || (owner.requested() && paste(self) && live_raster(self)));
+                && (live_raster(self) || (producer.requested() && paste(self) && live_raster(self)));
             let exact_row = |app: &App| app.items.iter().position(|(name, action)|
                 name == ACTION_LABEL && matches!(action, Action::OfflineHomeImage));
             let immediate_row = pasted && exact_row(self).is_some();
@@ -337,7 +373,7 @@ impl App {
                 && get(self.search) == FILTER && self.search_selection() == (1, 3) && live_raster(self)
                 && self.items.get(self.selected_row() as usize).is_some_and(|(_, act)| matches!(act, Action::OfflineHomeImage))
                 && unsafe { GetForegroundWindow() == self.h && GetFocus() == self.results.hwnd() };
-            let clipboard_unchanged = owner.owns_clipboard() && host_clipboard::launcher_clipboard_sequence() == seq;
+            let clipboard_unchanged = producer.owns_clipboard() && host_clipboard::launcher_clipboard_sequence() == seq;
             let no_send = self.next == jobs && self.busy.is_none()
                 && self.anywhere_question.as_ref().is_none_or(|window| window.document().is_none());
             Self::record_smoke(format_args!(
@@ -345,7 +381,7 @@ impl App {
             ));
             let inspect = down_only && stale && cancelled && report && returned && clipboard_unchanged && no_send;
             if !inspect || self.exercise_home_png_preparation(&before, seq, jobs) != Some(true)
-                || !owner.owns_clipboard() { return Some(false); }
+                || !producer.owns_clipboard() { return Some(false); }
             set(self.search, FILTER);
             self.dispatch_native_message(&wake);
             self.select_row(exact_row(self)?);
@@ -360,9 +396,16 @@ impl App {
                 && self.view == View::Log && self.home_image_inspection.is_some();
             if !reopened { return Some(false); }
 
-            // Replace the owned PNG only after its genuine inspection opens.
-            // This different delayed-render format witnesses a surprise read
-            // without exposing any real Clipboard contents.
+            // Finish (and unregister) the first fixture's process-wide
+            // owner class after the real PNG report opens. Two producers
+            // cannot simultaneously register QingDockCiDelayedClipboardOwner.
+            original_cleaned = owner.take()?.finish();
+            if !original_cleaned || host_clipboard::launcher_clipboard_sequence() == seq {
+                Self::record_smoke(format_args!("home PNG fixture turnover: original_cleaned={original_cleaned} sequence_changed={}",
+                    host_clipboard::launcher_clipboard_sequence() != seq));
+                return Some(false);
+            }
+            // A new owned delayed-render format witnesses any surprise read.
             let Ok(Some(mut replacement)) = slow_clipboard_fixture::start("QingDock inert replacement") else { return None; };
             let owned = self.wait_paste_owner(&mut replacement) && replacement.owns_clipboard();
             replacement.release();
@@ -388,7 +431,7 @@ impl App {
         self.dispatch_native_message(&wake);
         let restored = self.launcher_object.kind() == InputKind::None && get(self.search) == ORIGINAL
             && self.search_selection() == (1, 4);
-        let cleaned = owner.finish();
+        let cleaned = owner.map_or(original_cleaned, |owner| owner.finish());
         self.log = old_log;
         self.settings.providers = providers;
         Self::record_smoke(format_args!("home offline image: draft_restored={restored} clipboard_fixture_cleaned={cleaned}"));
