@@ -8,6 +8,8 @@ pub(crate) use anywhere_integration::validate_direct_file_identity;
 mod home_vision_acquire;
 #[path = "home_text_preview.rs"]
 mod home_text_preview;
+#[path = "pick_focus_smoke.rs"]
+mod pick_focus_smoke;
 #[path = "pick_file_question.rs"]
 mod pick_file_question;
 #[path = "external_home_evidence.rs"]
@@ -22803,7 +22805,7 @@ exit $Code
         let title = format!("QingDock outside-click fixture {host_pid}");
         self.switch(View::Home);
         self.reveal();
-        let mut child = match Command::new(exe).arg(&title).spawn() {
+        let mut child = match Command::new(&exe).arg(&title).spawn() {
             Ok(child) => child,
             Err(error) => {
                 Self::record_smoke(format_args!("mouse outside-click: fixture launch failed: {error}"));
@@ -22934,6 +22936,7 @@ exit $Code
             {
                 return Err("Home external recall acceptance failed");
             }
+            self.exercise_late_pick_focus(source, child.id(), &exe)?;
             Ok(())
         })();
         if let Err(reason) = result {
