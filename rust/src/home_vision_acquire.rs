@@ -24,6 +24,7 @@ const PASTED_CHANGED: &str = "剪贴板图片已变化，请重新粘贴图片�
 const COMPOSE_READING: &str = "正在准备图片草稿；不会发送。";
 const COMPOSE_STALE: &str = "主页图片、焦点或预设已改变，未打开草稿。";
 pub(super) const PASTED_PROMPT: &str = "用这张图写问题…";
+pub(super) const PREPASTE_PROMPT: &str = "用粘贴前的文字和这张图提问…";
 const PROMPT_READING: &str = "正在准备图片和问题输入；不会发送。";
 const PROMPT_STALE: &str = "主页图片、焦点或预设已改变，未打开问题输入。";
 
@@ -68,6 +69,12 @@ struct Draft {
     // The paste-first row admits only the saved vision presets that matched
     // when its explicitly selected source was frozen.
     prompt_grants: Option<Vec<VisionCandidate>>,
+}
+
+// Only the explicitly chosen pasted-result lane can supply this seed.
+struct PastedQuestionDraft {
+    grants: Vec<VisionCandidate>,
+    question: Option<LauncherDraft>,
 }
 
 struct ReturnedObject {
@@ -128,6 +135,7 @@ pub(super) struct PastedInputProof {
     stamp: ActionStamp,
     units: Vec<u16>,
     range: (u32, u32),
+    prepaste_question: Option<LauncherDraft>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -225,6 +233,44 @@ impl App {
         self.launcher_draft.as_ref()?.raster
     }
 
+    pub(super) fn capture_home_prepaste_question(&self) -> Option<LauncherDraft> {
+        let text = self.home_vision_edit_units()?;
+        checked_question(&text)?;
+        let selection = self.search_selection();
+        (selection.0 <= selection.1 && selection.1 as usize <= text.len())
+            .then_some(LauncherDraft { text, selection })
+    }
+
+    fn prepaste_question(&self) -> Option<(&[u16], (u32, u32))> {
+        self.pasted_raster()?;
+        let before = self.launcher_draft.as_ref().filter(|draft| draft.prepaste_question)?;
+        let text = before.edit.text.strip_suffix(&[0])?;
+        let selection = before.edit.selection;
+        (selection.0 <= selection.1 && selection.1 as usize <= text.len()).then_some((text, selection))
+    }
+
+    fn pasted_prompt_label(&self) -> &'static str {
+        if self.prepaste_question().is_some() { PREPASTE_PROMPT } else { PASTED_PROMPT }
+    }
+
+    pub(super) fn retire_home_prepaste_question(&mut self) {
+        if let Some(draft) = &mut self.launcher_draft {
+            if std::mem::take(&mut draft.prepaste_question) {
+                self.revoke_pasted_home_image_read();
+                self.rebuild_with_selection(RebuildSelection::Restore(None));
+            }
+        }
+    }
+
+    fn retire_stale_home_prepaste_question(&mut self) -> bool {
+        if self.prepaste_question().is_some() && self.pasted_raster().is_some_and(|raster| !raster.is_current()) {
+            self.retire_home_prepaste_question();
+            self.status(PASTED_CHANGED);
+            return true;
+        }
+        false
+    }
+
     pub(super) fn home_vision_object_seed(&self) -> Option<PastedMenuSeed> {
         let raster = self.pasted_raster()?;
         if !self.home_vision_foreground() || !self.registry.enabled(plugins::ANYWHERE)
@@ -316,9 +362,16 @@ impl App {
     }
 
     fn enter_home_vision_inner(&mut self, seed: Option<LauncherDraft>,
-        imported: Option<(u64, NormalizedPng)>, prompt_grants: Option<Vec<VisionCandidate>>) -> Res<()> {
-        let writing = prompt_grants.is_some();
+        imported: Option<(u64, NormalizedPng)>, pasted: Option<PastedQuestionDraft>) -> Res<()> {
+        let writing = pasted.is_some();
         if writing && (imported.is_none() || seed.is_some()) { return Err(PROMPT_STALE.into()); }
+        let (prompt_grants, prepaste_question) = pasted
+            .map_or((None, None), |pasted| (Some(pasted.grants), pasted.question));
+        if prepaste_question.as_ref().is_some_and(|before| checked_question(&before.text).is_none()
+            || self.prepaste_question() != Some((before.text.as_slice(), before.selection)))
+        {
+            return Err(PROMPT_STALE.into());
+        }
         let mut text = self.home_vision_edit_units().ok_or("无法完整保留原搜索文字。")?;
         let selection = self.search_selection();
         if selection.0 > selection.1 || selection.1 as usize > text.len() {
@@ -335,7 +388,7 @@ impl App {
         let id = self.home_vision.allocate()?;
         text.push(0);
         let prior = LauncherObjectReturn { edit: LauncherDraft { text, selection },
-            layout: self.home_layout_snapshot(), raster: None };
+            layout: self.home_layout_snapshot(), raster: None, prepaste_question: false };
         let object = if imported.is_some() {
             let original = self.launcher_draft.take().ok_or("原图片已不在主页中。")?;
             Some(ReturnedObject {
@@ -359,10 +412,16 @@ impl App {
         self.paste_target = None;
         INPUT_EPOCH.with(InputEpoch::invalidate);
         self.show_focused_home_help(false);
-        if !keep_text && unsafe { SetWindowTextW(self.search, wide("").as_ptr()) } == 0 {
-            self.retire_home_vision(false);
-            return Err("无法打开图片提问。".into());
-        }
+        let seeded_range = prepaste_question.as_ref().map(|before| before.selection);
+        let initial = if keep_text { None } else {
+            let mut initial = prepaste_question.map_or_else(Vec::new, |before| before.text);
+            initial.push(0);
+            if unsafe { SetWindowTextW(self.search, initial.as_ptr()) } == 0 {
+                self.retire_home_vision(false);
+                return Err("无法打开图片提问。".into());
+            }
+            Some(initial)
+        };
         send(self.search, EM_EMPTYUNDOBUFFER, 0, 0);
         send(self.search, 0x1501, 1, wide("输入提问正文，不是搜索关键词").as_ptr() as isize);
         if let Some(size) = image_size {
@@ -375,14 +434,20 @@ impl App {
         self.rebuild_with_selection(RebuildSelection::Restore(None));
         self.layout();
         self.focus();
-        if keep_text { send(self.search, EM_SETSEL, selection.0 as usize, selection.1 as isize); }
-        if writing && unsafe { GetForegroundWindow() != self.h || GetFocus() != self.search } {
+        if let Some((from, to)) = seeded_range.or(keep_text.then_some(selection)) {
+            send(self.search, EM_SETSEL, from as usize, to as isize);
+        }
+        let seed_written = seeded_range.is_none_or(|range| self.search_selection() == range
+            && self.home_vision_edit_units().as_deref()
+                == initial.as_deref().and_then(|units| units.strip_suffix(&[0])));
+        if writing && (!seed_written || unsafe { GetForegroundWindow() != self.h || GetFocus() != self.search }) {
             self.retire_home_vision(false);
             let error = "没有切换到问题输入框，已保留主页原图。";
             self.status(error);
             return Err(error.into());
         }
-        self.status(if writing { "已带入原图。先写问题，再选择预设；不会自动发送。" }
+        self.status(if seeded_range.is_some() { "已带入粘贴前的文字和原图。可修改问题，再选择预设；不会自动发送。" }
+            else if writing { "已带入原图。先写问题，再选择预设；不会自动发送。" }
             else if image_size.is_some() { "已带入原图。输入问题后选择草稿预设，不会直接发送。" }
             else { NOT_READY });
         Ok(())
@@ -642,6 +707,7 @@ impl App {
                         PASTED_CHANGED
                     } else { pasted.action.stale() });
                 }
+                if owns && !key.raster.is_current() { self.retire_stale_home_prepaste_question(); }
             }
         } else if expired {
             let owns = self.owns_home_vision_read(read.target);
@@ -751,10 +817,11 @@ impl App {
         // Seeing the action grants no read. Both clipboard freshness and
         // durable policy are checked only on an explicit native activation.
         let filter = filter.trim();
+        let label = self.pasted_prompt_label();
         (self.pasted_raster().is_some() && self.pasted_compose_plugin_visible()
             && self.home_vision_has_target(false)
-            && (filter.is_empty() || PASTED_PROMPT.contains(filter) || "图片提问".contains(filter)))
-            .then(|| (105, (PASTED_PROMPT.into(), Action::PastedPrompt)))
+            && (filter.is_empty() || label.contains(filter) || PASTED_PROMPT.contains(filter) || "图片提问".contains(filter)))
+            .then(|| (105, (label.into(), Action::PastedPrompt)))
     }
 
     fn pasted_prompt_grants(settings: &Settings) -> Vec<VisionCandidate> {
@@ -796,8 +863,12 @@ impl App {
 
     fn capture_home_pasted_action(&self, field: HWND) -> Option<PastedImageAction> {
         let row = usize::try_from(self.selected_row()).ok()?;
-        let (_, item) = self.items.get(row)?;
+        let (label, item) = self.items.get(row)?;
         if !matches!(item, Action::PastedCompose(_) | Action::PastedPrompt) { return None; }
+        let prepaste_question = if matches!(item, Action::PastedPrompt) {
+            if label != self.pasted_prompt_label() { return None; }
+            self.prepaste_question().map(|(text, selection)| LauncherDraft { text: text.to_vec(), selection })
+        } else { None };
         let units = self.home_vision_edit_units()?;
         let range = self.search_selection();
         if range.0 > range.1 || range.1 as usize > units.len() { return None; }
@@ -805,7 +876,7 @@ impl App {
             field: field as usize, focus: RESULT_FOCUS.load(Ordering::Acquire), row,
             rows: HOME_RESULT_ROWS.with(Cell::get), layout: self.results.mode(),
             bounds: self.pasted_compose_result_bounds(row)? };
-        let input = PastedInputProof { key, stamp: self.action_stamp(), units, range };
+        let input = PastedInputProof { key, stamp: self.action_stamp(), units, range, prepaste_question };
         let action = match item {
             Action::PastedCompose(candidate) => PastedImageAction::Compose(PastedComposeActivation {
                 input, candidate: candidate.as_ref().clone(),
@@ -853,7 +924,10 @@ impl App {
 
     fn home_pasted_prompt_current(&self, claim: &PastedInputProof) -> bool {
         self.home_pasted_input_current(claim, false)
-            && matches!(self.items.get(claim.key.row), Some((_, Action::PastedPrompt)))
+            && matches!(self.items.get(claim.key.row),
+                Some((label, Action::PastedPrompt)) if label == self.pasted_prompt_label())
+            && self.prepaste_question() == claim.prepaste_question.as_ref()
+                .map(|before| (before.text.as_slice(), before.selection))
             && self.pasted_compose_plugin_visible()
     }
 
@@ -866,7 +940,10 @@ impl App {
 
     pub(super) fn start_home_pasted_action(&mut self, action: PastedImageAction) -> Res<()> {
         let key = action.input().key;
-        if !key.raster.is_current() { return Err(PASTED_CHANGED.into()); }
+        if !key.raster.is_current() {
+            self.retire_stale_home_prepaste_question();
+            return Err(PASTED_CHANGED.into());
+        }
         if !Self::text_preset_plain_modifiers() || !self.home_pasted_action_current(&action) {
             return Err(action.stale().into());
         }
@@ -902,7 +979,8 @@ impl App {
         if !self.home_pasted_prompt_current(&claim) || !self.pasted_compose_has_room()
             || !same_image_dimensions(claim.key.metadata, png.metadata())
         { return Err(PROMPT_STALE.into()); }
-        self.enter_home_vision_inner(None, Some((request, png)), Some(grants))
+        self.enter_home_vision_inner(None, Some((request, png)),
+            Some(PastedQuestionDraft { grants, question: claim.prepaste_question }))
     }
 
     pub(super) fn cancel_pasted_prompt_on_escape(&mut self, message: &MSG) -> bool {
@@ -945,6 +1023,10 @@ impl App {
             self.home_vision.compose_enter = None;
             return false;
         }
+        if message.message == WM_KEYDOWN
+            && matches!(self.items.get(self.selected_row() as usize), Some((_, Action::PastedPrompt)))
+            && self.retire_stale_home_prepaste_question()
+        { return true; }
         if message.message == WM_KEYDOWN {
             if message.lParam & (1 << 30) == 0 {
                 self.home_vision.compose_enter = if Self::text_preset_plain_modifiers() {
@@ -952,7 +1034,7 @@ impl App {
                 } else { None };
                 if message.hwnd == self.search {
                     if matches!(self.items.get(self.selected_row() as usize), Some((_, Action::PastedPrompt))) {
-                        self.status("按 Tab 移到「用这张图写问题…」，再按 Enter。");
+                        self.status(&format!("按 Tab 移到「{}」，再按 Enter。", self.pasted_prompt_label()));
                     } else { self.status("按 Tab 移到图片预设，再按 Enter。"); }
                 }
             }
@@ -967,6 +1049,10 @@ impl App {
     }
 
     pub(super) fn home_pasted_compose_pointer_release(&mut self, message: &MSG) -> Option<PastedImageAction> {
+        if message.message == WM_LBUTTONDBLCLK && message.hwnd == self.results.hwnd()
+            && matches!(self.items.get(self.selected_row() as usize), Some((_, Action::PastedPrompt)))
+            && self.retire_stale_home_prepaste_question()
+        { return None; }
         let at = |app: &Self| {
             let claim = app.capture_home_pasted_action(message.hwnd)?;
             let key = claim.input().key;

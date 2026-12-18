@@ -643,4 +643,5 @@ fn opens_independent_v1_window() {
     exercise_pick_window(&mut app, &mut child, &attempts, original_jobs);
     exercise_pick_file_window(&mut app, &mut child, &attempts, &root.0, original_jobs);
     exercise_empty_pick_quick(&mut app, &root.0, original_jobs);
+    home_pasted_seed_acceptance::exercise(&mut app, &root.0);
 }

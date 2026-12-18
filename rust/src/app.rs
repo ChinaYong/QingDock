@@ -17,6 +17,9 @@ mod external_home;
 #[cfg(test)]
 #[path = "external_window_acceptance.rs"]
 mod external_window_acceptance;
+#[cfg(test)]
+#[path = "home_pasted_seed_acceptance.rs"]
+mod home_pasted_seed_acceptance;
 use crate::anywhere_question::ReplyOwner;
 use crate::anywhere_question_window::QuestionWindow;
 use crate::{
@@ -1183,6 +1186,7 @@ struct SelectionRead {
     cancel: Arc<AtomicBool>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
 struct LauncherDraft {
     text: Vec<u16>,
     selection: (u32, u32),
@@ -1192,12 +1196,14 @@ struct LauncherObjectReturn {
     edit: LauncherDraft,
     layout: Option<HomeLayoutSnapshot>,
     raster: Option<host_clipboard::PastedRaster>,
+    prepaste_question: bool,
 }
 
 struct PasteTarget {
     selection: (u32, u32),
     editor: Option<String>,
     keyboard_image: bool,
+    prepaste_question: Option<(ActionStamp, u64, LauncherDraft)>,
 }
 enum QuestionWire {
     Text { provider: Provider, messages: Vec<Turn>, automatic: Option<TranslationPermit>, attachment: bool },
@@ -4964,14 +4970,25 @@ impl App {
     fn launch_paste(&mut self, sequence: u32, include_text: bool, keyboard_image: bool) {
         // Unscoped/posted WM_PASTE cannot authorize a vision attachment.
         if self.home_vision_active() { return; }
+        let prepaste_question = if keyboard_image && include_text && self.launcher_draft.is_none()
+            && self.launcher_object.kind() == InputKind::None && self.view == View::Home
+            && unsafe { GetForegroundWindow() == self.h && GetFocus() == self.search }
+        {
+            self.capture_home_prepaste_question().map(|edit|
+                (self.action_stamp(), home_vision_acquire::SEARCH_FOCUS.with(Cell::get), edit))
+        } else { None };
         self.launch_clipboard_paste(sequence, PasteTarget {
             selection: self.search_selection(),
             editor: include_text.then(|| get(self.search)),
             keyboard_image,
+            prepaste_question,
         });
     }
 
     fn launch_clipboard_paste(&mut self, sequence: u32, target: PasteTarget) {
+        // Starting another paste retires the old prompt shortcut even if the
+        // paste eventually fails. Its Escape bookmark still owns the old edit.
+        self.retire_home_prepaste_question();
         if self.paste_busy {
             self.paste_target = None;
             self.status("剪贴板仍在读取；已取消上一次粘贴，请稍后重试。");
@@ -5012,7 +5029,11 @@ impl App {
         match result {
             Some(LauncherClipboard::Object(input, thumbnail, raster)) => {
                 let raster = if target.keyboard_image { raster } else { None };
-                self.apply_launcher_object_with_raster(input, thumbnail, raster, true);
+                let carries_question = raster.is_some_and(|receipt| receipt.is_current())
+                    && target.prepaste_question.as_ref().is_some_and(|(stamp, focus, edit)|
+                        *stamp == self.action_stamp() && *focus == home_vision_acquire::SEARCH_FOCUS.with(Cell::get)
+                        && self.capture_home_prepaste_question().as_ref() == Some(edit));
+                self.apply_launcher_object_with_raster(input, thumbnail, raster, true, carries_question);
             }
             Some(LauncherClipboard::Text(mut units)) if target.editor.is_some() => {
                 if units.is_empty() { self.status("剪贴板文本为空。"); return; }
@@ -5034,12 +5055,12 @@ impl App {
         self.apply_launcher_object(input, None);
     }
     fn apply_launcher_object(&mut self, input: HostInput, thumbnail: Option<Thumbnail>) {
-        self.apply_launcher_object_with_raster(input, thumbnail, None, false);
+        self.apply_launcher_object_with_raster(input, thumbnail, None, false, false);
     }
 
     fn apply_launcher_object_with_raster(
         &mut self, input: HostInput, thumbnail: Option<Thumbnail>, raster: Option<host_clipboard::PastedRaster>,
-        explicit_native: bool,
+        explicit_native: bool, carries_question: bool,
     ) {
         self.revoke_pasted_home_image_read();
         self.cancel_home_text_preview();
@@ -5048,7 +5069,9 @@ impl App {
         self.home_text_preview.publish(&input, explicit_native);
         self.home_clear_undo = None;
         INPUT_EPOCH.with(InputEpoch::invalidate);
-        // Replacing an object keeps the original edit rather than the now-empty field.
+        // Replacing an object keeps the original edit for Escape, but cannot
+        // acquire its prompt authorization for a different raster.
+        let fresh = self.launcher_draft.is_none() && self.launcher_object.kind() == InputKind::None;
         if self.launcher_draft.is_none() {
             let mut text = get_units(self.search);
             text.push(0);
@@ -5056,6 +5079,7 @@ impl App {
                 edit: LauncherDraft { text, selection: self.search_selection() },
                 layout: self.home_layout_snapshot(),
                 raster: None,
+                prepaste_question: false,
             });
             send(self.search, 0x1501, 1, wide("筛选针对该对象的动作…").as_ptr() as isize);
             set(self.home_search_clear, "清空筛选");
@@ -5064,6 +5088,7 @@ impl App {
         // rebuild. Only a native keyboard image paste can supply this receipt.
         if let Some(draft) = &mut self.launcher_draft {
             draft.raster = if input.kind() == InputKind::Image { raster } else { None };
+            draft.prepaste_question = fresh && explicit_native && carries_question && draft.raster.is_some();
         }
         set(self.search, "");
         send(self.search, EM_EMPTYUNDOBUFFER, 0, 0);
@@ -10105,7 +10130,7 @@ impl App {
             Event::Dropped(input) if self.view == View::Home => {
                 if let Some(input) = input {
                     let explicit = self.action_window_is_current(Surface::Launcher);
-                    self.apply_launcher_object_with_raster(input, None, None, explicit);
+                    self.apply_launcher_object_with_raster(input, None, None, explicit, false);
                     self.focus();
                 } else { self.status("不支持该拖放，或一次选择的文件过多。"); }
             }
