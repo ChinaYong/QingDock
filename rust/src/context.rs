@@ -258,6 +258,21 @@ fn shortcut_target(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Write a genuine Shell Link for an owned temporary target. Only smoke/test
+/// fixtures call this; the Start Menu index never instantiates Shell Link COM.
+pub(crate) fn fixture_shortcut(target: &Path, shortcut: &Path) -> Res<()> {
+    let path = native::wide_os(target.as_os_str())?;
+    let link_path = native::wide_os(shortcut.as_os_str())?;
+    unsafe {
+        let _com = shell_apartment().map_err(|e| e.to_string())?;
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| e.to_string())?;
+        link.SetPath(PCWSTR(path.as_ptr())).map_err(|e| e.to_string())?;
+        let file: IPersistFile = windows::core::Interface::cast(&link).map_err(|e| e.to_string())?;
+        file.Save(PCWSTR(link_path.as_ptr()), false).map_err(|e| e.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,17 +322,7 @@ mod tests {
         let target = app_dir.join("test app.txt");
         std::fs::write(&target, b"metadata test only").unwrap();
         let shortcut = root.join("快捷方式.lnk");
-        let path_w = native::wide_os(target.as_os_str()).unwrap();
-        let name_w = native::wide_os(shortcut.as_os_str()).unwrap();
-        unsafe {
-            assert!(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
-            let _com = ComGuard;
-            let link: IShellLinkW =
-                CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
-            link.SetPath(PCWSTR(path_w.as_ptr())).unwrap();
-            let file: IPersistFile = windows::core::Interface::cast(&link).unwrap();
-            file.Save(PCWSTR(name_w.as_ptr()), false).unwrap();
-        }
+        fixture_shortcut(&target, &shortcut).unwrap();
         let actual = shortcut_target(&shortcut).and_then(|p| p.canonicalize().ok());
         let expected = target.canonicalize().unwrap();
         let _ = std::fs::remove_dir_all(root);

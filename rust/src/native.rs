@@ -69,48 +69,77 @@ pub fn open(path: &OsStr) -> Res<()> {
         Ok(())
     }
 }
-pub fn apps() -> Vec<(String, PathBuf)> {
-    fn scan(root: &Path, depth: u8, out: &mut Vec<(String, PathBuf)>) {
+pub(crate) struct StartMenuApp {
+    pub(crate) name: String,
+    pub(crate) label: String,
+    pub(crate) path: PathBuf,
+}
+
+pub(crate) fn apps() -> Vec<StartMenuApp> {
+    let [user, shared] = ["APPDATA", "PROGRAMDATA"].map(|key| std::env::var_os(key)
+        .map(|path| PathBuf::from(path).join("Microsoft/Windows/Start Menu/Programs")));
+    start_menu_apps([user.as_deref(), shared.as_deref()])
+}
+
+/// Scan the two existing Start Menu roots without resolving shortcuts. Even
+/// links to the same EXE can specify different arguments and working folders.
+pub(crate) fn start_menu_apps(roots: [Option<&Path>; 2]) -> Vec<StartMenuApp> {
+    struct Found { name: String, folded: String, path: PathBuf, source: usize }
+    fn scan(root: &Path, depth: u8, source: usize, out: &mut Vec<Found>) {
         if depth > 6 || out.len() > 3500 {
             return;
         }
-        let Ok(read) = std::fs::read_dir(root) else {
-            return;
-        };
+        let Ok(read) = std::fs::read_dir(root) else { return; };
         for f in read.flatten() {
             if out.len() > 3500 {
                 break;
             }
-            let Ok(meta) = f.file_type() else {
-                continue;
-            };
+            let Ok(meta) = f.file_type() else { continue; };
+            let path = f.path();
             if meta.is_dir() {
-                scan(&f.path(), depth + 1, out);
-            } else if meta.is_file()
-                && f.path()
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|s| s.eq_ignore_ascii_case("lnk"))
-            {
-                if let Some(stem) = f.path().file_stem() {
-                    out.push((stem.to_string_lossy().into_owned(), f.path()));
+                scan(&path, depth + 1, source, out);
+            } else if meta.is_file() && path.extension().is_some_and(|s| s.eq_ignore_ascii_case("lnk")) {
+                if let Some(stem) = path.file_stem() {
+                    let name = stem.to_string_lossy().into_owned();
+                    out.push(Found { folded: name.to_lowercase(), name, path, source });
                 }
             }
         }
     }
-    let mut out = vec![];
-    for key in ["APPDATA", "PROGRAMDATA"] {
-        if let Some(p) = std::env::var_os(key) {
-            scan(
-                &PathBuf::from(p).join("Microsoft/Windows/Start Menu/Programs"),
-                0,
-                &mut out,
-            );
+    let mut found = Vec::new();
+    let mut unique_roots = std::collections::HashSet::new();
+    for (source, root) in roots.into_iter().enumerate() {
+        if let Some(root) = root.filter(|root| unique_roots.insert(*root)) {
+            scan(root, 0, source, &mut found);
         }
     }
-    out.sort_by_cached_key(|a| a.0.to_lowercase());
-    out.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
-    out
+    found.sort_by(|a, b| (&a.folded, a.source, &a.path).cmp(&(&b.folded, b.source, &b.path)));
+    // Display names are not identities. Only coalesce the same lexical path.
+    let mut paths = std::collections::HashSet::new();
+    found.retain(|app| paths.insert(app.path.clone()));
+
+    let mut result = Vec::with_capacity(found.len());
+    for group in found.chunk_by(|a, b| a.folded == b.folded) {
+        let mut source_counts = [0usize; 2];
+        for app in group { source_counts[app.source] += 1; }
+        let mut source_index = [0usize; 2];
+        for app in group {
+            let name = app.name.clone();
+            let label = if group.len() == 1 {
+                name.clone()
+            } else {
+                let source = ["当前用户", "所有用户"][app.source];
+                if source_counts[app.source] == 1 {
+                    format!("{name} · {source}")
+                } else {
+                    source_index[app.source] += 1;
+                    format!("{name} · {source} {}", source_index[app.source])
+                }
+            };
+            result.push(StartMenuApp { name, label, path: app.path.clone() });
+        }
+    }
+    result
 }
 pub(crate) fn physical_memory() -> Option<(u64, u64)> {
     let mut memory: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };

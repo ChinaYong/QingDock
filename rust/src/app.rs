@@ -6631,13 +6631,17 @@ impl App {
             self.status(&message);
         }
     }
+    fn index_start_menu_app(app: native::StartMenuApp) -> IndexedApp {
+        IndexedApp { search: SearchKey::new(&app.name), label: app.label, path: app.path }
+    }
+
     fn request_app_index(&mut self) {
         let idx = self.index_gen.wrapping_add(1);
         let now = std::time::Instant::now();
         let b = self.bridge.clone();
         let local = self.settings.local_launch.clone();
         if thread::Builder::new().name("qingdock-app-index".into()).spawn(move || {
-            let mut seen = local.as_slice().iter()
+            let seen = local.as_slice().iter()
                 .map(|e| e.path().to_string_lossy().to_lowercase())
                 .collect::<std::collections::HashSet<_>>();
             let mut apps = local.as_slice().iter().map(|e| {
@@ -6647,8 +6651,9 @@ impl App {
                 IndexedApp { search: SearchKey::new(&key), label, path: e.path().to_path_buf() }
             }).collect::<Vec<_>>();
             apps.extend(native::apps().into_iter()
-                .filter(|(_, path)| seen.insert(path.to_string_lossy().to_lowercase()))
-                .map(|(label, path)| IndexedApp { search: SearchKey::new(&label), label, path }));
+                // Preserve the existing precedence of explicitly configured shortcuts.
+                .filter(|app| !seen.contains(&app.path.to_string_lossy().to_lowercase()))
+                .map(Self::index_start_menu_app));
             b.send(Worker::IndexReady(idx, apps));
         }).is_ok() {
             self.index_gen = idx;
@@ -15138,6 +15143,82 @@ exit $Code
             "grouped arrows: right_at_end={right_from_end}, edit_caret={edit_caret}, down={down}, right={next}, left={back}, up={up}, typing={resumed_text}, grid_focused={focused_grid}"
         ));
         right_from_end && edit_caret && down && next && back && up && resumed_text && focused_grid
+    }
+
+    fn exercise_start_menu_index(&mut self) -> Res<bool> {
+        struct OwnedDirectory(PathBuf);
+        impl Drop for OwnedDirectory {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        const QUERY: &str = "QingDockStartTwin";
+        let root = std::env::temp_dir().join(format!("QingDock-StartFixture-{}", native::new_shortcut_history_id()?));
+        std::fs::create_dir(&root).map_err(|e| e.to_string())?;
+        let root = OwnedDirectory(root);
+        let user = root.0.join("User/Microsoft/Windows/Start Menu/Programs");
+        let shared = root.0.join("Shared/Microsoft/Windows/Start Menu/Programs");
+        let first = user.join(format!("{QUERY}.lnk"));
+        let second = shared.join(format!("{QUERY}.lnk"));
+        let unrelated = user.join("QingDockStartDifferent.lnk");
+        for (index, shortcut) in [&first, &second, &unrelated].into_iter().enumerate() {
+            let folder = root.0.join(format!("target-{index}"));
+            std::fs::create_dir(&folder).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(shortcut.parent().ok_or("missing fixture parent")?).map_err(|e| e.to_string())?;
+            let target = folder.join("synthetic.txt");
+            std::fs::write(&target, b"Owned fixture; do not launch").map_err(|e| e.to_string())?;
+            context::fixture_shortcut(&target, shortcut)?;
+        }
+        let index = || native::start_menu_apps([Some(&user), Some(&shared)]).into_iter()
+            .map(Self::index_start_menu_app).collect::<Vec<_>>();
+        let rows = index();
+        let both = rows.iter().filter(|app| app.path == first || app.path == second).count() == 2;
+        let safe_labels = rows.iter().any(|app| app.path == first && app.label == format!("{QUERY} · 当前用户"))
+            && rows.iter().any(|app| app.path == second && app.label == format!("{QUERY} · 所有用户"));
+        let other_unchanged = rows.len() == 3
+            && rows.iter().any(|app| app.path == unrelated && app.label == "QingDockStartDifferent");
+        let old_index = self.index_gen;
+        self.index_gen = self.index_gen.wrapping_add(1);
+        let old_apps = std::mem::replace(&mut self.apps, rows);
+        let old_opens = self.result_reflow_opens.replace(Vec::new());
+        let old_history = std::mem::take(&mut self.app_history);
+        let old_registry = std::mem::take(&mut self.registry);
+        let old_query = get(self.search);
+        let old_layout = std::mem::replace(&mut self.settings.result_layout, ResultLayout::List);
+        let chosen = |app: &Self, path: &Path| matches!(app.items.get(app.selected_row() as usize),
+            Some((_, Action::App(found))) if found == path);
+        self.switch(View::Home);
+        self.render();
+        self.reveal();
+        set(self.search, "");
+        self.rebuild();
+        let blank = self.items.is_empty();
+        set(self.search, QUERY);
+        self.rebuild();
+        self.focus();
+        let nondefault = chosen(self, &first) && self.items.len() == 2
+            && self.exercise_key(VK_DOWN, self.search, false) && chosen(self, &second);
+        let mut refreshed = index();
+        // Simulate a reordered worker publication using the actual scan results.
+        refreshed.reverse();
+        self.bridge.send(Worker::IndexReady(self.index_gen, refreshed));
+        self.workers();
+        let moved = chosen(self, &second) && self.selected_row() == 0;
+        self.bridge.send(Worker::IndexReady(self.index_gen, index()));
+        self.workers();
+        let retained = nondefault && moved && chosen(self, &second) && self.selected_row() == 1;
+        let exact = retained && self.exercise_key(VK_RETURN, self.search, false)
+            && self.result_reflow_opens.as_deref() == Some(&[(second, false)]);
+        Self::record_smoke(format_args!(
+            "native Start Menu same-name: both={both} source_labels={safe_labels} unrelated_unchanged={other_unchanged} blank_recent_only={blank} chosen_nondefault={nondefault} kept_on_refresh={retained} exact_pre_shell_dispatch={exact}"
+        ));
+        self.index_gen = old_index;
+        self.apps = old_apps;
+        self.app_history = old_history;
+        self.registry = old_registry;
+        self.result_reflow_opens = old_opens;
+        self.settings.result_layout = old_layout;
+        set(self.search, &old_query);
+        self.render();
+        Ok(both && safe_labels && other_unchanged && blank && nondefault && retained && exact)
     }
 
     fn exercise_index_selection(&mut self) -> bool {
@@ -25135,6 +25216,10 @@ exit $Code
         let keyboard_app_menu = self.exercise_keyboard_app_menu();
         let action_pins = self.exercise_registered_pins();
         let index_selection = self.exercise_index_selection();
+        let native_start_index = self.exercise_start_menu_index().unwrap_or_else(|error| {
+            Self::record_smoke(format_args!("native Start Menu same-name: fixture could not complete: {error}"));
+            false
+        });
         let scroll = self.exercise_scroll_response();
         let panel = self.exercise_pick();
         let typed_input = self.exercise_typed_input();
@@ -25211,7 +25296,7 @@ exit $Code
         let home_clear = self.exercise_home_search_clear();
         let reply_append = self.exercise_reply_append();
         let reopen = Self::exercise_reopen_workflow();
-        navigation && resources && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && home_translation && side_button && selection_whitespace && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && reply_save && command && selection_question && detached_question && text_preset_dispatch && detached_anywhere_settings && ordinary_anywhere && reply_append && reopen
+        navigation && resources && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && native_start_index && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && home_translation && side_button && selection_whitespace && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && reply_save && command && selection_question && detached_question && text_preset_dispatch && detached_anywhere_settings && ordinary_anywhere && reply_append && reopen
     }
 }
 impl Drop for App {
