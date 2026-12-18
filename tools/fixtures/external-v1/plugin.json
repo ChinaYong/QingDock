@@ -28,9 +28,12 @@
           ]
         },
         {
-          "Kind": "Files",
+          "Kind": "Files"
+        },
+        {
+          "Kind": "Image",
           "Surfaces": [
-            "Selection"
+            "Launcher"
           ]
         }
       ],

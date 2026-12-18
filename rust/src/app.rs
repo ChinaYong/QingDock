@@ -9378,14 +9378,6 @@ impl App {
         &self, hit: &plugins::Match, input: &HostInput, kinds: &[ShellItemKind],
         prompt: Option<(&str, &str, u32)>,
     ) -> Res<bool> {
-        if hit.surface == Surface::Launcher
-            && matches!(hit.input_kind, InputKind::Image | InputKind::FileList)
-            && matches!(hit.run, Run::ExternalWindow { .. })
-        {
-            return self.authorize_launcher_object_action(hit, input, || {
-                prompt.is_some_and(|(message, title, flags)| dialog(self.h, message, title, flags) == IDOK)
-            });
-        }
         if hit.surface == Surface::Selection && has_pending_pick_change(&self.hotkeys) {
             return Err("选区或动作已改变，请重新选择。".into());
         }
@@ -9462,28 +9454,6 @@ impl App {
         let bridge = self.bridge.clone();
         thread::spawn(move || bridge.send(Worker::Done(id, native::collect_process(child, None, &stop), false)));
         Ok(())
-    }
-
-    fn authorize_launcher_object_action(
-        &self, hit: &plugins::Match, input: &HostInput, confirm: impl FnOnce() -> bool,
-    ) -> Res<bool> {
-        let invalid = || "输入对象或动作已改变，请重新选择。".to_owned();
-        let stamp = self.action_stamp();
-        let current = || stamp == self.action_stamp()
-            && self.action_source_is_current(Surface::Launcher)
-            && self.paste_target.is_none() && !has_pending_session_event_since(0)
-            && input == &self.launcher_object && self.items_view == Some(View::Home)
-            && self.items.iter().any(|(_, action)| matches!(action,
-                Action::Registered(candidate) if candidate.as_ref() == hit));
-        if !current() || !self.registry.query_input(Surface::Launcher, input, false).contains(hit) {
-            return Err(invalid());
-        }
-        if !confirm() { return Ok(false); }
-        let user = self.config.parent().ok_or_else(invalid)?;
-        if !current() || !Registry::external_match_is_current(hit, input, &[], user)? || !current() {
-            return Err(invalid());
-        }
-        Ok(true)
     }
 
     fn pick_action_is_current(&self) -> bool {
@@ -9773,6 +9743,9 @@ impl App {
                 self.start_quick_text_script(s, p, v, home_return)?;
             }
             Run::ExternalWindow { plugin, root, path, args } => {
+                // Home Window launches must use the common evidence receipt.
+                // Keep the legacy fallback only for unmigrated Pick variants.
+                if m.surface == Surface::Launcher { return Err("插件窗口授权已失效，请重新选择。".into()); }
                 let program = native::plugin_window_program(&root, &path)?;
                 let message = format!("打开插件窗口「{}」？\n{}\n\n程序以当前 Windows 用户权限运行，不会收到搜索或选区文本。",
                     m.title, program.display());
@@ -22674,7 +22647,7 @@ exit $Code
                 &root, &manifest_path, manifest, &same_home_hit, &files, (group, action),
             )?;
             Self::record_smoke(format_args!("selection process consent: cancel={cancelled} stale={stale} revoked={revoked} rule_changed={rule_changed} launched={launched} payload={payload} rejected_history={rejected_history} pick_credited={pick_credited} cross_ranked_home={cross_ranked} receipt_guards={receipt_guards}"));
-            let home = self.exercise_launcher_object_consent(&root, &files).unwrap_or(false);
+            let home = self.exercise_launcher_object_preview_click(&root, &files).unwrap_or(false);
             Some(cancelled && stale && revoked && rule_changed && launched && payload && home
                 && rejected_history && pick_credited && cross_ranked && receipt_guards)
         })();
@@ -22759,13 +22732,10 @@ exit $Code
         Some(disk_disabled && no_revived && disk_hidden && changed_manifest && cancelled && failed && queued_cancel)
     }
 
-    // This is the legacy Home object Window boundary (fake modal decision,
-    // no child launch), not the separate shared Process native smoke.
-    // The only dispatched action below is the built-in read-only details view.
-    fn exercise_launcher_object_consent(&mut self, root: &Path, input: &HostInput) -> Option<bool> {
+    // Keep native stale/fresh click coverage for the read-only details view.
+    // External Window authorization is exercised by its owned native fixture.
+    fn exercise_launcher_object_preview_click(&mut self, root: &Path, input: &HostInput) -> Option<bool> {
         let replacement = HostInput::files(vec![root.join("另一项.txt")]).ok()?;
-        let hit = self.registry.query_input(Surface::Launcher, input, false).into_iter()
-            .find(|hit| hit.id == "example.panel-paste/window")?;
         self.switch(View::Home);
         self.reveal();
         let pump = |app: &mut Self| {
@@ -22776,40 +22746,6 @@ exit $Code
             pump(app);
         };
         restore_fixture(self);
-        let eligible = matches!(self.authorize_launcher_object_action(&hit, input, || true), Ok(true));
-        let cancelled = matches!(self.authorize_launcher_object_action(&hit, input, || false), Ok(false));
-        let narrowed = self.authorize_launcher_object_action(&hit, input, || {
-            set(self.search, "不会命中的夹具");
-            true
-        }).is_err();
-        pump(self);
-        let asked_hidden = Cell::new(false);
-        let missing_target = self.items.is_empty() && &self.launcher_object == input
-            && self.authorize_launcher_object_action(&hit, input, || {
-                asked_hidden.set(true);
-                false
-            }).is_err() && !asked_hidden.get();
-        restore_fixture(self);
-        let replaced = self.authorize_launcher_object_action(&hit, input, || {
-            enqueue(Event::Dropped(Some(replacement.clone())));
-            true
-        }).is_err();
-        pump(self);
-        let replaced = replaced && self.launcher_object == replacement;
-        restore_fixture(self);
-        let cleared = self.authorize_launcher_object_action(&hit, input, || {
-            enqueue(Event::Command(NAV_CLEAR_INPUT, 0));
-            true
-        }).is_err();
-        pump(self);
-        let cleared = cleared && self.launcher_object.kind() == InputKind::None;
-        restore_fixture(self);
-        let wrote_state = Cell::new(false);
-        let disabled = self.authorize_launcher_object_action(&hit, input, || {
-            wrote_state.set(native::save_plugin_state(root, "{}").is_ok());
-            wrote_state.get()
-        }).is_err() && wrote_state.get();
-
         let click_details = |app: &mut Self| {
             let Some(row) = app.items.iter().position(|(_, action)|
                 matches!(action, Action::Registered(hit) if matches!(hit.run, Run::ObjectDetails))
@@ -22840,10 +22776,9 @@ exit $Code
         self.restore_launcher_draft();
         pump(self);
         Self::record_smoke(format_args!(
-            "home object authorization: eligible={eligible} cancel={cancelled} narrowed={narrowed} hidden_rejected={missing_target} filtered_click={filtered_click} replaced={replaced} cleared={cleared} disabled={disabled} stale_click={stale_click} fresh_click={fresh_click}"
+            "home object preview click: filtered={filtered_click} stale={stale_click} fresh={fresh_click}"
         ));
-        Some(eligible && cancelled && narrowed && missing_target && filtered_click
-            && replaced && cleared && disabled && stale_click && fresh_click && self.busy.is_none())
+        Some(filtered_click && stale_click && fresh_click && self.busy.is_none())
     }
 
     fn exercise_native_object_copy(&mut self) -> bool {

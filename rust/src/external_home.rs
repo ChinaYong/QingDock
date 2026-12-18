@@ -81,8 +81,8 @@ fn is_typed_object(kind: InputKind) -> bool {
 
 pub(super) fn is_home_external(hit: &plugins::Match) -> bool {
     hit.surface == Surface::Launcher && hit.id != plugins::URL_INSPECT && match hit.input_kind {
-        InputKind::Text | InputKind::None => matches!(hit.run, Run::External { .. } | Run::ExternalWindow { .. }),
-        InputKind::FileList | InputKind::Image => matches!(hit.run, Run::External { .. }),
+        InputKind::Text | InputKind::None | InputKind::FileList | InputKind::Image =>
+            matches!(hit.run, Run::External { .. } | Run::ExternalWindow { .. }),
     }
 }
 
@@ -319,8 +319,9 @@ impl App {
             if !hit.input.is_empty() { return Err(STALE.into()); }
             let input = query.home_external_object().filter(|input| input.kind() == hit.input_kind).ok_or(STALE)?;
             if !self.registry.query_input(Surface::Launcher, input, false).contains(&hit) { return Err(STALE.into()); }
-            // Reject an unrepresentable path before the user ever sees consent.
-            ObjectProjection::from_input(input)?;
+            // Only Process projects paths to the UTF-8 wire. Window uses
+            // exact object identity for matching but supplies static args only.
+            if matches!(hit.run, Run::External { .. }) { ObjectProjection::from_input(input)?; }
             input
         } else {
             let (input, command_only) = query.home_external_payload().ok_or(STALE)?;

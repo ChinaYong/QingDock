@@ -4,6 +4,7 @@
 use super::*;
 use std::{
     fs,
+    io::Write,
     os::windows::ffi::OsStrExt,
     process::Command,
     time::{Duration, Instant},
@@ -36,6 +37,7 @@ struct Reply {
     clicked: bool,
     failed: bool,
     seen: bool,
+    fixture_manifest: Option<PathBuf>,
 }
 
 thread_local! {
@@ -48,7 +50,7 @@ unsafe extern "system" fn click_owned_dialog(owner: HWND, _: u32, _: usize, _: u
         let Some(reply) = slot.as_mut() else { return; };
         let Some(dialog) = external_home::unique_owned_fixture_dialog(owner, reply.title) else { return; };
         reply.seen = true;
-        if Instant::now() >= reply.deadline {
+        if reply.failed || Instant::now() >= reply.deadline {
             reply.failed = true;
             external_home::post_owned_fixture_cancel(dialog);
             return;
@@ -63,6 +65,17 @@ unsafe extern "system" fn click_owned_dialog(owner: HWND, _: u32, _: usize, _: u
         if !button.is_null() && GetParent(button) == dialog && IsWindowVisible(button) != 0
             && windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(button) != 0
         {
+            // A harmless trailing newline preserves the projected Match
+            // but must invalidate the previous on-disk evidence.
+            if let Some(path) = reply.fixture_manifest.take() {
+                if fs::OpenOptions::new().append(true).open(path)
+                    .and_then(|mut file| file.write_all(b"\n")).is_err()
+                {
+                    reply.failed = true;
+                    external_home::post_owned_fixture_cancel(dialog);
+                    return;
+                }
+            }
             // The real native button sends its own BN_CLICKED. Do not close
             // the dialog by returning a synthetic IDOK to the application.
             reply.clicked = PostMessageW(button, BM_CLICK, 0, 0) != 0;
@@ -76,10 +89,16 @@ impl DialogDriver {
         assert!(REPLY.with(|slot| slot.borrow().is_none()), "fixture reply already armed");
         REPLY.with(|slot| *slot.borrow_mut() = Some(Reply {
             title, suffix, answer, deadline: Instant::now() + Duration::from_secs(2),
-            clicked: false, failed: false, seen: false,
+            clicked: false, failed: false, seen: false, fixture_manifest: None,
         }));
         let driver = Self(app.h);
         (unsafe { SetTimer(app.h, TIMER, 20, Some(click_owned_dialog)) } != 0).then_some(driver)
+    }
+
+    fn arm_manifest_edit(app: &App, manifest: PathBuf) -> Option<Self> {
+        let driver = Self::arm(app, ID, WINDOW_SCOPE, IDOK)?;
+        REPLY.with(|slot| { slot.borrow_mut().as_mut().unwrap().fixture_manifest = Some(manifest); });
+        Some(driver)
     }
 
     fn seen(&self) -> bool {
@@ -302,22 +321,22 @@ fn assert_attempts(path: &Path, count: usize) {
         "unexpected independent Window attempt count");
 }
 
-fn verify_pick_child(app: &mut App, child: &mut OwnedWindow, attempts: &Path, count: usize) {
+fn verify_fixture_child(app: &mut App, child: &mut OwnedWindow, attempts: &Path, count: usize) {
     assert!(app.pump_paste_test(2500, |_| {
         child.observed = attested_window(&child.image);
         child.observed.is_some()
-    }), "Pick did not open the fixture-owned independent Window");
-    assert!(unsafe { IsWindowVisible(app.h) == 0 }, "Pick did not dismiss after opening Window");
+    }), "action did not open the fixture-owned independent Window");
+    assert!(unsafe { IsWindowVisible(app.h) == 0 }, "host did not dismiss after opening Window");
     app.pump_paste_test(180, |_| false);
     assert_attempts(attempts, count);
-    let (hwnd, pid) = child.observed.expect("Pick Window owned identity");
+    let (hwnd, pid) = child.observed.expect("fixture Window owned identity");
     let process = unsafe { OpenProcess(0x0010_0000, 0, pid) }; // SYNCHRONIZE only
-    assert!(!process.is_null(), "Pick Window process wait handle");
+    assert!(!process.is_null(), "fixture Window process wait handle");
     let closed = attested_window(&child.image) == Some((hwnd, pid)) && child.close()
         && unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(process, 2500) }
             == windows_sys::Win32::Foundation::WAIT_OBJECT_0;
     unsafe { CloseHandle(process); }
-    assert!(closed && attested_window(&child.image).is_none(), "Pick Window did not close");
+    assert!(closed && attested_window(&child.image).is_none(), "fixture Window did not close");
     child.observed = None;
 }
 
@@ -359,7 +378,7 @@ fn exercise_pick_window(app: &mut App, child: &mut OwnedWindow, attempts: &Path,
     assert!(app.external_pick_window_pending_fixture() && wait_pick_idle(app) && confirm.clicked(),
         "active Pick Enter did not confirm through the owned dialog");
     drop(confirm);
-    verify_pick_child(app, child, attempts, 2);
+    verify_fixture_child(app, child, attempts, 2);
     assert_eq!(app.next, original_jobs, "active Pick Window allocated a Process job");
 
     let (_, point) = summon_pick(app, &source, true).expect("passive Pick confirm setup");
@@ -367,7 +386,7 @@ fn exercise_pick_window(app: &mut App, child: &mut OwnedWindow, attempts: &Path,
     assert!(pick_click(app, &source, point, tick) && wait_pick_idle(app) && confirm.clicked(),
         "first passive Pick click did not confirm through the owned dialog");
     drop(confirm);
-    verify_pick_child(app, child, attempts, 3);
+    verify_fixture_child(app, child, attempts, 3);
     assert!(app.next == original_jobs && app.busy.is_none(), "passive Pick Window allocated a Process job");
     eprintln!("external v1 Pick Text Window: frozen_text=true same_root_stale_zero=true active_default_cancel_zero=true active_enter_one=true passive_first_click_one=true fixed_argv=true independent_hwnd=true dismissal=true closed=true");
 }
@@ -443,11 +462,102 @@ fn exercise_pick_file_window(app: &mut App, child: &mut OwnedWindow, attempts: &
     assert!(pick_click(app, &source, point, tick) && wait_pick_idle(app) && confirm.clicked(),
         "mixed-batch first click did not confirm through the owned native dialog");
     drop(confirm);
-    verify_pick_child(app, child, attempts, 4);
+    verify_fixture_child(app, child, attempts, 4);
     assert!(app.next == original_jobs && app.busy.is_none()
         && fs::read(&file).is_ok_and(|bytes| bytes == ORIGINAL) && folder.is_dir(),
         "mixed-batch Window entered Process or changed the fixture selection");
     eprintln!("external v1 Pick Files Window: mixed_batch=true order_and_kinds_frozen=true default_cancel_zero=true reordered_zero=true passive_first_click_one=true fixed_argv=true independent_hwnd=true dismissal=true closed=true");
+}
+
+// Substitute only the captured object; exercise the real native result
+// control, owned confirmation, asynchronous proof and independent child.
+fn select_home_object_window(app: &mut App, object: &HostInput) -> Option<HWND> {
+    app.switch(View::Home);
+    app.restore_launcher_draft();
+    app.reveal();
+    app.set_launcher_object(object.clone());
+    wake(app);
+    let row = app.items.iter().position(|(_, action)| matches!(action,
+        Action::Registered(hit) if hit.id == ACTION && hit.surface == Surface::Launcher
+            && hit.input_kind == object.kind() && hit.input.is_empty()
+            && matches!(hit.run, Run::ExternalWindow { .. })))?;
+    app.select_row(row);
+    let results = app.results.hwnd();
+    unsafe { SetFocus(results); }
+    (app.selected_row() == row as isize && app.launcher_object == *object
+        && unsafe { GetForegroundWindow() == app.h && GetFocus() == results }).then_some(results)
+}
+
+fn start_home_object_window(app: &mut App, results: HWND) {
+    app.dispatch_native_message(&MSG {
+        hwnd: results, message: WM_KEYDOWN, wParam: usize::from(VK_RETURN), lParam: 1,
+        ..unsafe { std::mem::zeroed() }
+    });
+    assert!(!app.external_action_idle_fixture(), "Home object Window did not queue the common receipt");
+}
+
+fn exercise_home_object_window(
+    app: &mut App, child: &mut OwnedWindow, attempts: &Path, installed: &Path, original_jobs: u64,
+) {
+    use crate::host_input::{ImageFormat, ImageMetadata};
+    let a = installed.join("synthetic Ω.folder");
+    let b = installed.join("synthetic 翻译.txt");
+    let files = HostInput::files(vec![a.clone(), b.clone()]).expect("ordered synthetic paths");
+    let reversed = HostInput::files(vec![b, a]).expect("reordered synthetic paths");
+    let image = HostInput::image(ImageMetadata::new(19, 23, ImageFormat::Png).unwrap());
+    let manifest = installed.join("plugin.json");
+    let original = fs::read(&manifest).expect("fixture manifest");
+    let history = app.app_history.json().expect("baseline history");
+    let seq = host_clipboard::launcher_clipboard_sequence();
+    let quiet = |app: &App| {
+        assert_attempts(attempts, 4);
+        assert!(app.next == original_jobs && app.busy.is_none() && attested_window(&child.image).is_none());
+    };
+
+    let results = select_home_object_window(app, &files).expect("Home mixed file row");
+    let cancel = DialogDriver::arm(app, ID, WINDOW_SCOPE, IDCANCEL).expect("owned object Cancel");
+    start_home_object_window(app, results);
+    assert!(wait_pick_idle(app) && cancel.clicked() && app.view == View::Home
+        && unsafe { IsWindowVisible(app.h) != 0 }, "Home object Cancel did not retain the launcher");
+    quiet(app);
+    drop(cancel);
+
+    let results = select_home_object_window(app, &files).expect("Home ordered file row");
+    let stale = DialogDriver::arm(app, ID, WINDOW_SCOPE, IDCANCEL).expect("no-modal safety responder");
+    start_home_object_window(app, results);
+    // Invalidate only the snapshot; leave the existing row and epoch intact.
+    app.launcher_object = reversed;
+    assert!(wait_pick_idle(app) && !stale.seen(), "reordered Home object reached confirmation");
+    quiet(app);
+    drop(stale);
+
+    let results = select_home_object_window(app, &files).expect("Home file receipt recheck row");
+    let revised = DialogDriver::arm_manifest_edit(app, manifest.clone()).expect("owned fixture manifest update");
+    start_home_object_window(app, results);
+    assert!(wait_pick_idle(app) && revised.clicked()
+        && app.view == View::Home && unsafe { IsWindowVisible(app.h) != 0 },
+        "changed manifest did not leave the Home window open");
+    assert!(get(app.status).contains("插件清单、启用状态或程序已改变。未启动。"));
+    assert!(fs::read(&manifest).is_ok_and(|mut raw| raw.pop() == Some(b'\n') && raw == original));
+    quiet(app);
+    drop(revised);
+    fs::write(&manifest, original).expect("restore fixture manifest");
+
+    for (object, count) in [(&files, 5), (&image, 6)] {
+        let results = select_home_object_window(app, object).expect("typed Home Window row");
+        let confirm = DialogDriver::arm(app, ID, WINDOW_SCOPE, IDOK).expect("owned object OK");
+        start_home_object_window(app, results);
+        assert!(wait_pick_idle(app) && confirm.clicked(), "typed Home action did not confirm");
+        drop(confirm);
+        verify_fixture_child(app, child, attempts, count);
+    }
+    app.restore_launcher_draft();
+    assert!(app.next == original_jobs && app.busy.is_none()
+        && app.app_history.json().ok().as_deref() == Some(history.as_str())
+        && host_clipboard::launcher_clipboard_sequence() == seq,
+        "typed Window action created a job or changed history/clipboard");
+    assert!(files.as_files().unwrap().iter().all(|path| !path.exists()));
+    eprintln!("external v1 Home Object Window: static_args_only=true files_one=true image_one=true cancel_zero=true reordered_zero=true matching_manifest_change_zero=true no_job_history_clipboard=true");
 }
 
 // Scope the native test to an owned source. The fixture supplies the capture
@@ -642,6 +752,7 @@ fn opens_independent_v1_window() {
     eprintln!("external v1 Window: import=true default_off=true enable_inert=true pick_match_only=true cancel_zero=true launcher_exact_one=true independent_hwnd=true dismissal=true closed=true");
     exercise_pick_window(&mut app, &mut child, &attempts, original_jobs);
     exercise_pick_file_window(&mut app, &mut child, &attempts, &root.0, original_jobs);
+    exercise_home_object_window(&mut app, &mut child, &attempts, &installed, original_jobs);
     exercise_empty_pick_quick(&mut app, &root.0, original_jobs);
     home_pasted_seed_acceptance::exercise(&mut app, &root.0);
 }

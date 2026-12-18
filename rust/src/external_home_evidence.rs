@@ -109,7 +109,9 @@ pub(super) fn read(hit: &Match, input: &HostInput, user: &Path) -> Res<Evidence>
 /// Only the Home object's frozen descriptor enters this route. Paths are
 /// never resolved or opened, and the image variant contains no raster.
 pub(super) fn read_home_object(hit: &Match, input: &HostInput, user: &Path) -> Res<Evidence> {
-    if hit.surface != Surface::Launcher || !matches!(&hit.run, Run::External { .. }) {
+    if hit.surface != Surface::Launcher || !hit.input.is_empty()
+        || !matches!(&hit.run, Run::External { .. } | Run::ExternalWindow { .. })
+    {
         return Err(CHANGED.into());
     }
     let object = match input {
@@ -292,7 +294,7 @@ mod tests {
               {"Id":"object","Title":"Inspect object","Surfaces":["Launcher"],
                "Match":[{"Kind":"Files"},{"Kind":"Image"}],"Run":{"Kind":"Process","Path":"owned.exe"}},
               {"Id":"object-window","Title":"Open object window","Surfaces":["Launcher"],
-               "Match":[{"Kind":"Files"}],"Run":{"Kind":"Window","Path":"owned.exe"}}
+               "Match":[{"Kind":"Files"},{"Kind":"Image"}],"Run":{"Kind":"Window","Path":"owned.exe"}}
             ]
         }"#;
         let manifest_path = root.join("plugin.json");
@@ -373,7 +375,14 @@ mod tests {
         assert!(registry.query_input(Surface::Launcher, &reordered, false).contains(file_hit));
         assert!(read_home_object(file_hit, &reordered, &profile.0).unwrap() != file_evidence);
         assert!(absent.iter().all(|path| !path.exists()));
-        assert!(read_home_object(window_hit, &files, &profile.0).is_err());
+        assert!(window_hit.input.is_empty() && super::super::external_home::is_home_external(window_hit));
+        let window_files = read_home_object(window_hit, &files, &profile.0).unwrap();
+        assert!(read_home_object(window_hit, &files, &profile.0).unwrap() == window_files);
+        assert!(read_home_object(window_hit, &reordered, &profile.0).unwrap() != window_files);
+        assert!(read_home_object(window_hit, &exact_os_paths, &profile.0).unwrap() != window_files);
+        let mut forged = window_hit.clone();
+        forged.input = "not an object Window input".into();
+        assert!(read_home_object(&forged, &files, &profile.0).is_err());
         assert!(read_home_object(&matched, &input, &profile.0).is_err());
         assert!(read_home_object(pick, &selected, &profile.0).is_err());
 
@@ -382,6 +391,11 @@ mod tests {
         let hits = registry.query_input(Surface::Launcher, &image, false);
         let image_hit = hits.iter().find(|hit| hit.id == "fixture.evidence/object").unwrap();
         let image_evidence = read_home_object(image_hit, &image, &profile.0).unwrap();
+        let image_window = hits.iter().find(|hit| hit.id == "fixture.evidence/object-window").unwrap();
+        assert!(image_window.input.is_empty() && super::super::external_home::is_home_external(image_window));
+        let window_image = read_home_object(image_window, &image, &profile.0).unwrap();
+        assert!(window_image != window_files);
+        assert!(read_home_object(image_window, &replacement, &profile.0).unwrap() != window_image);
         assert!(registry.query_input(Surface::Launcher, &replacement, false).contains(image_hit));
         assert!(read_home_object(image_hit, &replacement, &profile.0).unwrap() != image_evidence);
         // Even a valid manifest edit invisible to the exact projected Match
@@ -391,6 +405,7 @@ mod tests {
         let changed = read_home_object(image_hit, &image, &profile.0).unwrap();
         assert_eq!(changed.manifest, version);
         assert!(changed != image_evidence);
+        assert!(read_home_object(image_window, &image, &profile.0).unwrap() != window_image);
         std::fs::write(&manifest_path, manifest).unwrap();
 
         let other_input = HostInput::text("https://fixture.invalid/different").unwrap();
@@ -398,6 +413,7 @@ mod tests {
 
         OpenOptions::new().write(true).open(&path).unwrap().set_len(9 * 1024 * 1024).unwrap();
         assert!(read(&matched, &input, &profile.0).unwrap() != first);
+        assert!(read_home_object(window_hit, &files, &profile.0).unwrap() != window_files);
         std::fs::write(&manifest_path, manifest.replace("fixed", "changed")).unwrap();
         assert!(read(&matched, &input, &profile.0).is_err());
         std::fs::write(&manifest_path, manifest).unwrap();
