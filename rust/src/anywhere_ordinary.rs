@@ -563,6 +563,20 @@ impl App {
                 self.switch(View::Home);
                 self.reveal_launcher();
             }
+            // Switch out of an active Pick directly to the existing non-modal
+            // editor. No action is selected; only the native activation can
+            // dismiss the panel. This is an owned input, not a real capture.
+            self.capture_done(Ok("合成选区".into()));
+            let pick_session = self.pick_session;
+            let moved = self.view == View::Pick && !self.pick_is_passive()
+                && self.fixture_activate_existing_plugin(frame, edit);
+            self.dispatch_native_message(&wake);
+            let pick_hidden = moved && self.pick_session != pick_session
+                && unsafe { IsWindowVisible(self.h) == 0 && GetForegroundWindow() == frame && GetFocus() == edit }
+                && get(edit) == DRAFT && edit_selection(edit) == (1, 4)
+                && self.next == start && self.busy.is_none()
+                && loopback.as_ref().is_none_or(smoke::LoopbackProbe::awaiting_first_request);
+            Self::record_smoke(format_args!("independent plugin focus: anywhere_active_pick_hidden={pick_hidden}"));
             phase = "confirmed_empty_panel_row";
             self.capture_done(Ok(String::new()));
             self.dispatch_native_message(&wake);
@@ -725,7 +739,7 @@ impl App {
                 "ordinary Anywhere: opened={opened} no_request={no_request} settings_preserved={settings_preserved} home_hotkey={hotkey_home:?} callback={} panel_same_frame={pick_same_frame} close_recall={close_recall} temp_recall={exact_recall} chosen_no_send={model_chosen_without_send} reconnected_no_history={reconnected_without_history} host_untouched={host_untouched} loopback={transport:?} expanded={expansion:?} canceled={cancellation:?}", native_hotkey.is_some()
             ));
             Some(opened && no_request && settings_preserved && retained_answer
-                && hotkey_home.unwrap_or(!hosted) && pick_same_frame && close_recall
+                && hotkey_home.unwrap_or(!hosted) && pick_hidden && pick_same_frame && close_recall
                 && exact_recall && model_chosen_without_send && reconnected_without_history && host_untouched && (!hosted
                 || (transport == Some(true) && expansion == Some(true) && cancellation == Some(true))))
         })() == Some(true);

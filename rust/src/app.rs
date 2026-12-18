@@ -223,6 +223,7 @@ enum Event {
     Layout,
     HomeHelpMoved,
     ForegroundLost(u32),
+    RecheckPluginFocus(plugin_frame::Identity),
     Theme,
     IconsReady,
     ResultsScrolled,
@@ -900,6 +901,15 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
                     state.set(Some(focus));
                 }
             });
+            return DefWindowProcW(hwnd, msg, w, l);
+        }
+        WM_ACTIVATE if w as u16 == WA_INACTIVE as u16 => {
+            // Same-thread top-level switches do not send WM_ACTIVATEAPP. Only
+            // our registered independent frames qualify; not children or dialogs.
+            if let Some(destination) = plugin_frame::identity(l as HWND) {
+                enqueue(Event::RecheckPluginFocus(destination));
+                PostMessageW(hwnd, WM_NULL, 0, 0);
+            }
             return DefWindowProcW(hwnd, msg, w, l);
         }
         WM_ACTIVATEAPP if w == 0 => {
@@ -10873,6 +10883,16 @@ impl App {
             }
             Event::OutputFrame => { self.flush_output(); },
             Event::Hide => self.dismiss_and_return(),
+            Event::RecheckPluginFocus(destination) => {
+                // Explicit handoffs reveal the plugin *before* consuming their
+                // approved input and hiding the host. Do not invalidate them in
+                // the synchronous activation callback, or hide a reopened Home.
+                if (self.view == View::Home || (self.view == View::Pick && !self.pick_is_passive()))
+                    && unsafe { IsWindowVisible(self.h) != 0 } && destination.accepts_ui()
+                {
+                    self.dismiss(); // Never return focus from the active plugin.
+                }
+            }
             Event::ForegroundLost(thread) => {
                 self.note_keyboard_file_foreground(thread);
                 self.cancel_external_action();
@@ -14503,6 +14523,65 @@ impl App {
         tested == Some(true)
     }
 
+    // Direct native activation, not an app navigation command or an injected
+    // WM_ACTIVATE. Caller supplies only the fixture's already-open plugin.
+    fn fixture_activate_existing_plugin(&self, frame: HWND, edit: HWND) -> bool {
+        unsafe {
+            if GetForegroundWindow() != self.h || IsWindowVisible(self.h) == 0 { return false; }
+            SetForegroundWindow(frame);
+            if GetForegroundWindow() != frame { return false; }
+            SetFocus(edit);
+            GetFocus() == edit
+        }
+    }
+
+    fn exercise_home_plugin_focus(&mut self, frame: HWND, query: HWND) -> bool {
+        let jobs = self.next;
+        let draft = get_units(query);
+        let draft_range = edit_selection(query);
+        let wake = |app: &mut Self| app.dispatch_native_message(&MSG {
+            hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+        });
+        let untouched = |app: &Self| unsafe {
+            GetForegroundWindow() == frame && GetFocus() == query && IsWindowVisible(app.h) == 0
+                && get_units(query) == draft && edit_selection(query) == draft_range
+                && app.next == jobs && app.busy.is_none()
+        };
+
+        self.reveal_launcher();
+        let original = get(self.search);
+        let layout = self.home_layout_snapshot();
+        set(self.search, "sys");
+        wake(self);
+        let row = self.items.iter().position(|(_, action)|
+            matches!(action, Action::Registered(hit) if hit.id == plugins::SYSTEM_RESOURCE));
+        if let Some(row) = row { self.select_row(row); }
+        send(self.search, EM_SETSEL, 1, 3);
+        let left = self.fixture_activate_existing_plugin(frame, query);
+        self.reveal_launcher(); // Back before the queued deactivation is drained.
+        wake(self);
+        let stale_ignored = left && unsafe { GetForegroundWindow() == self.h && IsWindowVisible(self.h) != 0 };
+        let left = self.fixture_activate_existing_plugin(frame, query);
+        wake(self);
+        let home_hidden = left && untouched(self);
+        self.reveal_launcher();
+        wake(self);
+        let restored = self.view == View::Home && get(self.search) == "sys" && self.search_selection() == (1, 3)
+            && row.is_some_and(|i| self.selected_row() == i as isize && self.items.get(i)
+                .is_some_and(|(_, action)| matches!(action, Action::Registered(hit) if hit.id == plugins::SYSTEM_RESOURCE)));
+        set(self.search, &original);
+        wake(self);
+        if let Some(layout) = layout { self.restore_home_layout(layout); }
+
+        // Return to the fixture's original window without invoking a command.
+        let returned = self.fixture_activate_existing_plugin(frame, query);
+        wake(self);
+        Self::record_smoke(format_args!(
+            "independent plugin focus: quick_stale_ignored={stale_ignored} home_hidden={home_hidden} home_restored={restored}"
+        ));
+        stale_ignored && home_hidden && restored && returned && untouched(self)
+    }
+
     fn exercise_quick_workbench(&mut self, command: &core::Shortcut) -> bool {
         const PAYLOAD: &str = "作业🦊  正文";
         const RECEIPT: &str = "合成运行页输出🦊";
@@ -14685,6 +14764,7 @@ impl App {
             let run_draft_kept = self.fixture_quick_button(QuickOutputAction::RunPage) && get(query) == raw
                 && edit_selection(query) == (0, 3) && unsafe { GetFocus() == query && GetForegroundWindow() == frame }
                 && get_units(self.search) == home_draft && self.next == before + 1;
+            let plugin_focus = self.exercise_home_plugin_focus(frame, query);
             let home = self.fixture_quick_button(QuickOutputAction::Home);
             Self::record_smoke(format_args!(
                 "quick workbench scope: hidden_on_home={home_hidden} disk_disabled_refused={disk_disabled} enabled_workbench_exactly_one={exactly_one}"
@@ -14695,7 +14775,7 @@ impl App {
             ));
             Some(home_hidden && disk_disabled && empty_safe && composition_left_alone && query_enter_only_moves_focus && repeat_ignored
                 && moved_focus_denied && forged_ignored && native_button && cancel_restored
-                && stale_denied && exactly_one && same_output && editing_only && restore_edits && import_draft && run_draft_kept && home)
+                && stale_denied && exactly_one && same_output && editing_only && restore_edits && import_draft && run_draft_kept && plugin_focus && home)
         })();
         SHORTCUT_HISTORY_SMOKE.set(false);
         if self.busy.as_ref().is_some_and(|job|
