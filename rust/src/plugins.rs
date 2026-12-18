@@ -117,6 +117,12 @@ enum RunDef {
         args: Vec<String>,
     },
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReopenOutput {
+    Quick(u64),
+    Translation(u64),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Run {
     System,
@@ -126,7 +132,7 @@ pub enum Run {
     AskAboutSelection,
     AskAboutClipboard,
     // A Selection NoInput template; only the host may bind its retained receipt.
-    ReopenProcessOutput { receipt: Option<u64> },
+    ReopenProcessOutput { receipt: Option<ReopenOutput> },
     ObjectDetails,
     RevealLocalFile,
     CopyObject(ObjectCopy),

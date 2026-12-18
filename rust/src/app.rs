@@ -1016,6 +1016,20 @@ struct ReplyProjection {
 struct TranslationOutput {
     text: String,
     status: String,
+    pick_receipt: Option<PickTranslationOutput>,
+}
+
+struct PickTranslationOutput {
+    id: u64,
+    origin: PickOrigin,
+    complete: bool,
+}
+
+impl TranslationOutput {
+    fn start(id: u64, origin: Option<PickOrigin>) -> Self {
+        Self { text: String::new(), status: "正在翻译…".into(),
+            pick_receipt: origin.map(|origin| PickTranslationOutput { id, origin, complete: false }) }
+    }
 }
 
 // Just the currently displayed local report; never an AI or process result.
@@ -4907,7 +4921,8 @@ impl App {
             let catalog = Catalog { registry: &self.registry, pins: &self.pins, apps: &self.apps,
                 history: &self.app_history, settings: &self.settings,
                 terminal_quick_output: self.terminal_process_output_id(ProcessLane::Quick)
-                    .filter(|_| self.selection_read.is_none()) };
+                    .filter(|_| self.selection_read.is_none()),
+                terminal_pick_translation: self.owned_pick_translation_output_id() };
             let plan = host_candidates::plan(&query, catalog, extras);
             blank_home = plan.blank_home;
             filtered_out = plan.filtered_out;
@@ -8116,24 +8131,50 @@ impl App {
             .then_some(output.id)
     }
 
-    fn reopen_pick_process_output(&mut self, id: Option<u64>) -> Res<()> {
-        let Some(id) = id else { return Ok(()); };
+    fn owned_pick_translation_output_id(&self) -> Option<u64> {
+        let receipt = self.translation_output.pick_receipt.as_ref()?;
+        (self.has_confirmed_empty_pick_input() && self.pick_origin == Some(receipt.origin)
+            && receipt.origin.target().is_some() && receipt.complete
+            && self.registry.enabled(plugins::ANYWHERE)
+            && self.registry.plugin_visible(plugins::ANYWHERE, Surface::Selection)
+            && !self.busy.as_ref().is_some_and(|job| job.kind == Job::Translation))
+            .then_some(receipt.id)
+    }
+
+    fn reopen_pick_process_output(&mut self, receipt: Option<plugins::ReopenOutput>) -> Res<()> {
+        let Some(receipt) = receipt else { return Ok(()); };
         let stamp = self.action_stamp();
         let session = self.pick_session;
         let is_current = |app: &Self| {
             stamp == app.action_stamp() && session == app.pick_session
                 && app.pick_action_is_current() && !has_pending_pick_change(&app.hotkeys)
                 && matches!(app.pick_input(), Ok(HostInput::None))
-                && app.terminal_process_output_id(ProcessLane::Quick) == Some(id)
+                && host_candidates::reopen_output(app.terminal_process_output_id(ProcessLane::Quick),
+                    app.owned_pick_translation_output_id(), app.has_confirmed_empty_pick_input()) == Some(receipt)
         };
         // The panel advertised this exact receipt. A menu command must not
-        // resolve a replacement by asking for the latest output at release.
-        if is_current(self) && self.focus_for_pick_action()
-            && unsafe { GetForegroundWindow() == self.h } && is_current(self)
+        // substitute a replacement from either lane at release.
+        if !is_current(self) || !self.focus_for_pick_action()
+            || unsafe { GetForegroundWindow() != self.h } || !is_current(self)
         {
-            self.prepare_quick_output()?;
-            if is_current(self) && unsafe { GetForegroundWindow() == self.h } {
-                self.reveal_quick_output();
+            return Ok(());
+        }
+        match receipt {
+            plugins::ReopenOutput::Quick(_) => {
+                self.prepare_quick_output()?;
+                if is_current(self) && unsafe { GetForegroundWindow() == self.h } {
+                    self.reveal_quick_output();
+                }
+            }
+            plugins::ReopenOutput::Translation(_) => {
+                self.require_plugin_visible(plugins::ANYWHERE, Surface::Selection)?;
+                let user = self.config.parent().ok_or(TRANSLATION_UNAVAILABLE)?;
+                if !Registry::enabled_on_disk(user, plugins::ANYWHERE, true)? {
+                    return Err("AI Anywhere 已停用，请刷新插件。".into());
+                }
+                if is_current(self) && unsafe { GetForegroundWindow() == self.h } {
+                    self.switch(View::Translation);
+                }
             }
         }
         Ok(())
@@ -8375,7 +8416,7 @@ impl App {
                 Err("已取消；保留已收到的文本。".into())
             } else {
                 result.map(|(text, positive_terminal)| {
-                    complete = kind == Job::Assistant && positive_terminal;
+                    complete = matches!(kind, Job::Assistant | Job::Translation) && positive_terminal;
                     text
                 })
             };
@@ -8474,8 +8515,9 @@ impl App {
             (Run::ConfigureTranslation, None) => self.graphical_settings(), // No clipboard or request.
             (Run::Translation, Some(binding)) => {
                 let turns = vec![Turn::new("system", &binding.instructions), Turn::new("user", &hit.input)];
+                let origin = (hit.surface == Surface::Selection).then_some(self.pick_origin).flatten();
                 self.ask(Job::Translation, binding.provider, String::new(), turns, None, false)?;
-                self.translation_output = TranslationOutput { text: String::new(), status: "正在翻译…".into() };
+                self.translation_output = TranslationOutput::start(self.next, origin);
                 self.switch(View::Translation);
                 self.refresh_output(true);
                 Ok(())
@@ -10151,12 +10193,19 @@ impl App {
                     }
                     if j.is_stale() { continue; }
                     if j.kind == Job::Translation {
+                        let cancelled = j.cancel.load(Ordering::Relaxed);
                         self.translation_output.status = match v {
+                            _ if cancelled => "已取消翻译，保留已收到的文本。".into(),
                             Ok(text) => {
+                                let eligible = complete_answer && !text.trim().is_empty();
+                                if let Some(receipt) = self.translation_output.pick_receipt.as_mut()
+                                    .filter(|receipt| receipt.id == id)
+                                {
+                                    receipt.complete = eligible;
+                                }
                                 self.translation_output.text = text;
                                 "完成。".into()
                             }
-                            Err(_) if j.cancel.load(Ordering::Relaxed) => "已取消翻译，保留已收到的文本。".into(),
                             Err(_) => TRANSLATION_FAILED.into(),
                         };
                         if self.view == View::Translation {
@@ -13966,7 +14015,7 @@ impl App {
         let old_conv = std::mem::take(&mut self.conv);
         let old_log = std::mem::replace(&mut self.log, LOG.into());
         let old_translation = std::mem::replace(&mut self.translation_output,
-            TranslationOutput { text: TRANSLATION.into(), status: String::new() });
+            TranslationOutput { text: TRANSLATION.into(), ..Default::default() });
         REPLY_SAVE_SMOKE_PICKER.with(|fixture| *fixture.borrow_mut() = Some((self.h, 0, String::new(), false)));
         let observed = || REPLY_SAVE_SMOKE_PICKER.with(|fixture| {
             let mut fixture = fixture.borrow_mut();
@@ -14993,6 +15042,7 @@ exit $Code
             let hidden_back = returned_home && self.view == View::Home && self.command_home_return.is_none()
                 && get(self.search) == format!("{FAIL} receipt fixture") && self.next == hidden;
             let panel_reopen = self.exercise_pick_process_output();
+            let translation_reopen = self.exercise_pick_translation_reopen();
             let workbench = self.exercise_quick_workbench(&run);
             Self::record_smoke(format_args!(
                 "process output ownership: wrong_id={wrong_id} duplicate_ignored={duplicate_ignored} home_unchanged={home_kept} success_history={success_history} success_reopened={success_reopened} newer_utility_unchanged={utility_kept} unrelated_cancel_blocked={unrelated_cannot_cancel} failure_reopened={failure_reopened} same_owner_menu={same_owner} hidden_kept={hidden_kept} hidden_recalled={hidden_recalled} back={hidden_back}"
@@ -15002,7 +15052,7 @@ exit $Code
             ));
             Ok(wrong_id && duplicate_ignored && home_kept && success_history && success_reopened && utility_kept
                 && unrelated_cannot_cancel && failure_reopened && same_owner && hidden_kept && hidden_recalled && hidden_back
-                && panel_reopen && header_enter && held_enter_ignored && external_intact && running_save_blocked && saved
+                && panel_reopen && translation_reopen && header_enter && held_enter_ignored && external_intact && running_save_blocked && saved
                 && stale_picker && copied.unwrap_or(true) && workbench)
         })();
         if let Some(job) = &self.busy {
@@ -15034,6 +15084,139 @@ exit $Code
         if idle { let _ = std::fs::remove_dir_all(root); }
         outcome.map(|ok| ok && idle)
     }
+    fn exercise_pick_translation_reopen(&mut self) -> bool {
+        use plugins::ReopenOutput::{Quick, Translation};
+
+        if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
+            || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        {
+            return true;
+        }
+        if self.view != View::Home || self.busy.is_some() { return false; }
+        struct OwnedWindow(HWND);
+        impl Drop for OwnedWindow { fn drop(&mut self) { unsafe { DestroyWindow(self.0); } } }
+        let first = OwnedWindow(unsafe { Self::smoke_dialog_window() });
+        let second = OwnedWindow(unsafe { Self::smoke_dialog_window() });
+        let (Some(source), Some(other)) = (PickOrigin::read(first.0), PickOrigin::read(second.0)) else { return false; };
+        let original = std::mem::take(&mut self.translation_output);
+        let original_quick = self.quick_process_output.take();
+        let old_grid = self.settings.panel_grid;
+        let recent = self.app_history.json();
+        let clipboard = host_clipboard::launcher_clipboard_sequence();
+        let rows = |app: &Self| app.items.iter().enumerate().filter_map(|(index, (label, action))| {
+            let Action::Registered(hit) = action else { return None; };
+            if hit.id != "core/panel/process-output" { return None; }
+            let Run::ReopenProcessOutput { receipt: Some(receipt) } = hit.run else { return None; };
+            Some((index, receipt, label.clone()))
+        }).collect::<Vec<_>>();
+        let exact = |app: &Self, receipt| {
+            let rows = rows(app);
+            (rows.len() == 1 && rows[0].1 == receipt).then(|| rows[0].0)
+        };
+        let wake = |app: &mut Self, message| app.dispatch_native_message(&MSG {
+            hwnd: app.h, message, ..unsafe { std::mem::zeroed() }
+        });
+        let empty = |app: &mut Self, origin: PickOrigin, confirmed| {
+            unsafe {
+                ShowWindow(origin.window as HWND, SW_SHOW);
+                SetForegroundWindow(origin.window as HWND);
+            }
+            app.finish_capture_with_exact_source(Ok(None), HostInput::None, None, Vec::new(),
+                Some((origin, false)), None, None, confirmed);
+            wake(app, WM_NULL);
+            app.pick_action_is_current() && app.pick_origin == Some(origin)
+                && app.has_confirmed_empty_pick_input() == confirmed
+        };
+        let start = |app: &mut Self, origin| {
+            let (id, stop) = app.begin(Job::Translation, String::new(), None).ok()?;
+            app.translation_output = TranslationOutput::start(id, origin);
+            Some((id, stop))
+        };
+        let finish = |app: &mut Self, id, body: &str, complete| {
+            let sent = app.bridge.tx.send(Worker::Done(id, Ok(body.into()), complete)).is_ok();
+            wake(app, WORK_MSG);
+            sent && app.busy.is_none()
+        };
+        let enter = |app: &mut Self, row| {
+            let target = app.active_results();
+            if unsafe { GetForegroundWindow() != app.h || GetFocus() != target || IsWindowVisible(target) == 0 } {
+                return false;
+            }
+            app.select_row(row);
+            app.dispatch_native_message(&MSG {
+                hwnd: target, message: WM_KEYDOWN, wParam: VK_RETURN as usize, lParam: 1,
+                ..unsafe { std::mem::zeroed() }
+            });
+            true
+        };
+        let passed = (|| -> Option<bool> {
+            const BODY: &str = " 合成译文🦊\n  ";
+            const NEW: &str = "另一次合成译文";
+            let (quick, _) = self.begin(Job::Script(ProcessLane::Quick), String::new(), None).ok()?;
+            let quick_done = finish(self, quick, "合成快捷指令输出", false);
+            let (id, _) = start(self, Some(source))?;
+            let completed = finish(self, id, BODY, true);
+            // The original Pick source may only recall on a fresh positive
+            // empty capture. Another window sees the existing Quick fallback.
+            let wrong_source = empty(self, other, true) && exact(self, Quick(quick)).is_some();
+            let no_proof = empty(self, source, false) && exact(self, Quick(quick)).is_some();
+            let mut native = [false; 2];
+            for (index, grouped) in [false, true].into_iter().enumerate() {
+                self.settings.panel_grid = grouped;
+                let owned = empty(self, source, true) && self.pick_grid.is_some() == grouped;
+                let row = exact(self, Translation(id))?;
+                native[index] = owned && enter(self, row) && self.view == View::Translation
+                    && self.translation_output.text == BODY && get(self.text) == lines(BODY)
+                    && unsafe { GetForegroundWindow() == self.h && GetFocus() == self.text
+                        && GetWindowLongW(self.text, GWL_STYLE) as u32 & ES_READONLY as u32 != 0 }
+                    && self.next == id && self.busy.is_none();
+            }
+            self.switch(View::Home);
+            let shown = empty(self, source, true);
+            let old = exact(self, Translation(id))?;
+            // Worker completion does not replace the mapping of the press.
+            let (replacement, _) = start(self, Some(source))?;
+            let running_kept = self.owned_pick_translation_output_id().is_none() && exact(self, Translation(id)).is_some();
+            let replaced = finish(self, replacement, NEW, true);
+            let stale = shown && running_kept && replaced && enter(self, old) && self.view == View::Pick
+                && self.next == replacement && exact(self, Translation(id)).is_some();
+            let fresh = empty(self, source, true) && exact(self, Translation(replacement)).is_some();
+            self.switch(View::Home);
+            let (new_quick, _) = self.begin(Job::Script(ProcessLane::Quick), String::new(), None).ok()?;
+            let quick_newer = finish(self, new_quick, "较新的快捷指令", false)
+                && empty(self, source, true) && exact(self, Quick(new_quick)).is_some();
+            self.switch(View::Home);
+            let mut rejected = true;
+            for (origin, body, complete, canceled) in [
+                (None, BODY, true, false), (Some(source), BODY, false, false),
+                (Some(source), " \r\n\t", true, false), (Some(source), BODY, true, true),
+            ] {
+                let (not_eligible, stop) = start(self, origin)?;
+                if canceled { stop.store(true, Ordering::Relaxed); }
+                rejected &= finish(self, not_eligible, body, complete)
+                    && empty(self, source, true) && exact(self, Quick(new_quick)).is_some();
+                self.switch(View::Home);
+            }
+            let [list, grouped] = native;
+            let quiet = self.app_history.json() == recent && self.busy.is_none()
+                && host_clipboard::launcher_clipboard_sequence() == clipboard;
+            Self::record_smoke(format_args!(
+                "panel reopen translation: quick_done={quick_done} completed={completed} wrong_source={wrong_source} no_proof={no_proof} list={list} grouped={grouped} stale={stale} fresh={fresh} newer_quick={quick_newer} ineligible_rejected={rejected} no_send_or_copy={quiet}"
+            ));
+            Some(quick_done && completed && wrong_source && no_proof && list && grouped
+                && stale && fresh && quick_newer && rejected && quiet)
+        })();
+        if let Some(job) = self.busy.take() { job.cancel.store(true, Ordering::Relaxed); }
+        self.translation_output = original;
+        self.quick_process_output = original_quick;
+        self.refresh_quick_output();
+        self.settings.panel_grid = old_grid;
+        self.switch(View::Home);
+        self.reveal();
+        passed == Some(true)
+    }
+
     fn exercise_pick_process_output(&mut self) -> bool {
         use crate::host_input::{ImageFormat, ImageMetadata};
 
@@ -15055,7 +15238,7 @@ exit $Code
         let owned_pending = original.id.wrapping_add(1);
         let row = |app: &Self, id: Option<u64>| app.items.iter().position(|(label, action)| {
             matches!(action, Action::Registered(hit)
-                if matches!(&hit.run, Run::ReopenProcessOutput { receipt } if id.is_none() || *receipt == id)
+                if matches!(&hit.run, Run::ReopenProcessOutput { receipt } if id.is_none() || *receipt == id.map(plugins::ReopenOutput::Quick))
                     && hit.surface == Surface::Selection && hit.input_kind == InputKind::None
                     && hit.input.is_empty() && label.ends_with("重开快捷指令输出"))
         });
@@ -20021,7 +20204,7 @@ exit $Code
         let mut old_translation = None;
         let cancelled = self.begin(Job::Translation, String::new(), None).ok().is_some_and(|(id, stop)| {
             old_translation = Some(id);
-            self.translation_output = TranslationOutput { text: String::new(), status: "处理中".into() };
+            self.translation_output = TranslationOutput { status: "处理中".into(), ..Default::default() };
             self.switch(View::Translation);
             self.bridge.send(Worker::Chunk(id, PARTIAL.into()));
             self.workers();

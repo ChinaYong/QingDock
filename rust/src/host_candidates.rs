@@ -7,7 +7,7 @@ use crate::{
     core::Settings,
     host_input::{HostInput, InputKind, ShellItemKind},
     launcher_history::{self, AppHistory},
-    plugins::{self, Pins, Registry, Run, Surface},
+    plugins::{self, Pins, Registry, ReopenOutput, Run, Surface},
     search::{SearchKey, SearchQuery},
 };
 use std::{cmp::Reverse, path::{Path, PathBuf}};
@@ -106,6 +106,17 @@ pub(crate) struct Catalog<'a> {
     pub(crate) settings: &'a Settings,
     // Exact display-only receipt for a retained terminal output; never a launch.
     pub(crate) terminal_quick_output: Option<u64>,
+    // Already restricted by the native owner to this exact source window.
+    pub(crate) terminal_pick_translation: Option<u64>,
+}
+
+/// User jobs serialize in one host and share its monotonically increasing
+/// IDs: eligible terminal jobs finish in that order, with no history needed.
+pub(crate) fn reopen_output(quick: Option<u64>, translation: Option<u64>, confirmed: bool) -> Option<ReopenOutput> {
+    if let Some(id) = translation.filter(|id| confirmed && quick.is_none_or(|quick| quick < *id)) {
+        return Some(ReopenOutput::Translation(id));
+    }
+    quick.map(ReopenOutput::Quick)
 }
 
 pub(crate) enum Target<T> {
@@ -125,7 +136,7 @@ pub(crate) struct Plan<T> {
 pub(crate) fn plan<T>(
     q: &SurfaceQuery<'_>, catalog: Catalog<'_>, extras: impl IntoIterator<Item = (i32, (String, T))>,
 ) -> Plan<T> {
-    let Catalog { registry, pins, apps, history, settings, terminal_quick_output } = catalog;
+    let Catalog { registry, pins, apps, history, settings, terminal_quick_output, terminal_pick_translation } = catalog;
     let launcher = q.surface == Surface::Launcher;
     // Unavailable is deliberately not HostInput::None; an error never
     // inherits generic no-selection shortcuts or pinned apps.
@@ -154,8 +165,12 @@ pub(crate) fn plan<T>(
             continue;
         }
         if let Run::ReopenProcessOutput { receipt } = &mut hit.run {
-            let Some(id) = terminal_quick_output else { continue; };
-            *receipt = Some(id);
+            let Some(output) = reopen_output(terminal_quick_output, terminal_pick_translation, q.confirmed_pick_empty)
+                else { continue; };
+            if let ReopenOutput::Translation(_) = output {
+                hit.title = "重开上次输出（翻译）".into();
+            }
+            *receipt = Some(output);
         }
         if launcher && kind == InputKind::None && !q.command_only { continue; }
         let label = if hit.plugin.is_empty() {
@@ -294,7 +309,7 @@ mod tests {
         let none = HostInput::None;
         let make = |registry: &Registry, input: SurfaceInput<'_>| plan(&SurfaceQuery::new(input),
             Catalog { registry, pins: &pins, apps: &[], history: &history,
-                settings: &settings, terminal_quick_output: None },
+                settings: &settings, terminal_quick_output: None, terminal_pick_translation: None },
             std::iter::empty::<(i32, (String, ()))>());
         let is_target = |action: &Target<()>, id: &str| matches!(action, Target::Registered(hit) if hit.id == id);
         for (surface, input) in [
@@ -355,7 +370,7 @@ mod tests {
         history.panel.push(path("sys first"));
         assert!(pins.toggle(Surface::Selection, plugins::SYSTEM_RESOURCE));
         let catalog = || Catalog { registry: &registry, pins: &pins, apps: &apps, history: &history,
-            settings: &settings, terminal_quick_output: None };
+            settings: &settings, terminal_quick_output: None, terminal_pick_translation: None };
         let make = |input| plan(&SurfaceQuery::new(input), catalog(), Vec::<(i32, (String, ()))>::new());
         let home = make(SurfaceInput::Home { raw: "sys", object: &none });
         let names = labels(&home);
@@ -406,7 +421,7 @@ mod tests {
         }
         let plan_for = |q: &SurfaceQuery<'_>| plan(q,
             Catalog { registry: &registry, pins: &pins, apps: &[], history: &history,
-                settings: &settings, terminal_quick_output: None },
+                settings: &settings, terminal_quick_output: None, terminal_pick_translation: None },
             std::iter::empty::<(i32, (String, ()))>());
 
         for wrong_count in [&[][..], &[ShellItemKind::File][..], &[ShellItemKind::File; 4][..]] {
@@ -449,7 +464,7 @@ mod tests {
         let none = HostInput::None;
         let render = |input, proof, fill| plan(&SurfaceQuery::new(input).with_confirmed_pick_empty(proof),
             Catalog { registry: &registry, pins: &pins, apps: &[], history: &history,
-                settings: &settings, terminal_quick_output: None },
+                settings: &settings, terminal_quick_output: None, terminal_pick_translation: None },
             (0..fill).map(|i| (0, (format!("safe row {i}"), i))));
         let pick = |raw, unavailable| SurfaceInput::Pick { raw, object: &none, kinds: &[], unavailable };
         let has = |plan: &Plan<i32>, id: &str| plan.rows.iter().any(|(_, row)| matches!(row,
@@ -469,6 +484,47 @@ mod tests {
         assert!(has(&render(pick("fixture text", false), false, 0), "fixture.empty/process"));
         let home = render(SurfaceInput::Home { raw: ">", object: &none }, false, 0);
         assert!(has(&home, "fixture.empty/process") && has(&home, "fixture.empty/window"));
+    }
+
+    #[test]
+    fn reopen_chooses_exact_terminal_receipt_only_in_empty_pick() {
+        use ReopenOutput::{Quick, Translation};
+        assert_eq!(reopen_output(Some(4), Some(5), false), Some(Quick(4)));
+        assert_eq!(reopen_output(None, Some(5), false), None);
+        assert_eq!(reopen_output(Some(4), Some(5), true), Some(Translation(5)));
+        assert_eq!(reopen_output(Some(6), Some(5), true), Some(Quick(6)));
+        let profile = Profile::create();
+        let history = AppHistory::default();
+        let settings = Settings::default();
+        let registry = Registry::load(&settings, &profile.0, &profile.0);
+        let mut pins = Pins::default();
+        assert!(pins.toggle(Surface::Selection, "core/panel/process-output"));
+        let none = HostInput::None;
+        let receipts = |input, proof| {
+            let plan = plan::<()>(&SurfaceQuery::new(input).with_confirmed_pick_empty(proof), Catalog {
+                registry: &registry, pins: &pins, apps: &[], history: &history, settings: &settings,
+                terminal_quick_output: Some(4), terminal_pick_translation: Some(5),
+            }, []);
+            plan.rows.into_iter().filter_map(|(label, target)| match target {
+                Target::Registered(hit) if hit.id == "core/panel/process-output" => match hit.run {
+                    Run::ReopenProcessOutput { receipt } => Some((label, receipt)),
+                    _ => panic!("unexpected output action"),
+                },
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let pick = |raw, unavailable| SurfaceInput::Pick { raw, object: &none, kinds: &[], unavailable };
+        let confirmed = receipts(pick("", false), true);
+        assert_eq!(confirmed.len(), 1);
+        assert!(confirmed[0].0.ends_with("重开上次输出（翻译）"));
+        assert_eq!(confirmed[0].1, Some(Translation(5)));
+        let unconfirmed = receipts(pick("", false), false);
+        assert_eq!(unconfirmed.len(), 1);
+        assert!(unconfirmed[0].0.ends_with("重开快捷指令输出"));
+        assert_eq!(unconfirmed[0].1, Some(Quick(4)));
+        assert!(receipts(pick("", true), true).is_empty());
+        assert!(receipts(pick("合成文字", false), true).is_empty());
+        assert!(receipts(SurfaceInput::Home { raw: "", object: &none }, true).is_empty());
     }
 
     #[test]
@@ -515,7 +571,7 @@ mod tests {
         let history = AppHistory::read(serialized.as_bytes()).unwrap();
         let plan_for = |input| plan(&SurfaceQuery::new(input),
             Catalog { registry: &registry, pins: &pins, apps: &[], history: &history,
-                settings: &settings, terminal_quick_output: None },
+                settings: &settings, terminal_quick_output: None, terminal_pick_translation: None },
             std::iter::empty::<(i32, (String, ()))>());
         let id = |p: &Plan<()>, row: usize| -> String {
             let Target::Registered(hit) = &p.rows[row].1 else { panic!("fixture row was not registered") };
@@ -565,7 +621,7 @@ mod tests {
         let file_pair = [ShellItemKind::File; 2];
         let plan_for = |surface, history: &AppHistory| plan(&SurfaceQuery::new(surface),
             Catalog { registry: &registry, pins: &pins, apps: &[], history,
-                settings: &settings, terminal_quick_output: None },
+                settings: &settings, terminal_quick_output: None, terminal_pick_translation: None },
             std::iter::empty::<(i32, (String, ()))>());
         let ids = |p: Plan<()>| p.rows.into_iter().filter_map(|(_, row)| match row {
             Target::Registered(hit) => Some(hit.id),
@@ -607,7 +663,7 @@ mod tests {
         let history = AppHistory::default();
         let files = HostInput::files(vec![profile.0.join("owned.txt")]).unwrap();
         let catalog = || Catalog { registry: &registry, pins: &pins, apps: &[], history: &history,
-            settings: &settings, terminal_quick_output: None };
+            settings: &settings, terminal_quick_output: None, terminal_pick_translation: None };
         let q = SurfaceQuery::new(SurfaceInput::Home { raw: "no-action-matches-this", object: &files });
         let empty = plan(&q, catalog(), Vec::<(i32, (String, ()))>::new());
         assert!(empty.filtered_out && empty.rows.is_empty() && !empty.blank_home);
