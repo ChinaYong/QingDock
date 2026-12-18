@@ -22,6 +22,26 @@ enum PresetHostText {
     Pick { input: HostInput, kinds: Vec<ShellItemKind>, session: u64, generation: u64, origin: Option<PickOrigin> },
 }
 
+/// Only the first explicitly confirmed Home typed image request can carry
+/// this receipt. The containing Active job already owns the ReplyOwner.
+pub(super) struct HomeVisionUse {
+    action: home_vision_acquire::VisionCandidate,
+    catalog_revision: u64,
+    disk: ConfigRevision,
+}
+
+impl HomeVisionUse {
+    fn key_for<'a>(settings: &Settings, action: &'a home_vision_acquire::VisionCandidate) -> Option<(&'static str, &'a str)> {
+        (settings.question_image_target(&action.preset).as_ref() == Some(&action.target)).then_some(())?;
+        launcher_history::home_vision_key(&action.preset, &settings.eligible_preset_history_ids())
+    }
+
+    fn key_at(&self, catalog_revision: u64, disk: &ConfigRevision, live: &Settings) -> Option<(&'static str, &str)> {
+        if self.catalog_revision != catalog_revision || &self.disk != disk { return None; }
+        Self::key_for(live, &self.action)
+    }
+}
+
 struct TextPresetActivation {
     hit: plugins::Match,
     row: usize,
@@ -468,6 +488,27 @@ impl App {
         Ok(disk)
     }
 
+    fn home_vision_use(&self, action: &home_vision_acquire::VisionCandidate) -> Option<HomeVisionUse> {
+        let key = HomeVisionUse::key_for(&self.settings, action)?;
+        let disk = ConfigRevision::read(&self.config).ok()?;
+        (HomeVisionUse::key_for(&disk.settings().ok()?, action) == Some(key)).then_some(())?;
+        Some(HomeVisionUse { action: action.clone(), catalog_revision: self.catalog_revision, disk })
+    }
+
+    pub(super) fn complete_home_vision_use(&mut self, receipt: HomeVisionUse) {
+        if self.require_anywhere_use_enabled().is_err()
+            || self.require_plugin_visible(plugins::ANYWHERE, Surface::Launcher).is_err()
+        {
+            return;
+        }
+        let Ok(disk) = ConfigRevision::read(&self.config) else { return; };
+        if let Some((group, id)) = receipt.key_at(self.catalog_revision, &disk, &self.settings) {
+            if self.app_history.complete_action(Some((group.into(), id.into())), true) {
+                self.save_completed_use();
+            }
+        }
+    }
+
     pub(super) fn open_home_vision_preset(&mut self, claim: home_vision_acquire::Activation) -> Res<()> {
         let changed = || "当前问题、图片或预设已改变。没有发送。".to_owned();
         let current_host = |app: &Self| unsafe {
@@ -486,6 +527,7 @@ impl App {
         let target = &claim.candidate.target;
         let direct = preset.text_dispatch.is_some_and(|policy| policy.mode == core::TextDispatchMode::Direct);
         let mut disk = self.checked_vision_configuration(preset, target, VisionSource::Home)?;
+        let credit = if direct { self.home_vision_use(&claim.candidate) } else { None };
         if direct {
             let size = image.metadata();
             let notice = vision_send_notice(target.provider(), preset, &question, (size.width(), size.height()), VisionSource::Home, None)?;
@@ -533,7 +575,11 @@ impl App {
             return Err(changed());
         }
         if let Some(prepared) = prepared {
-            if let Err(error) = self.start_detached_vision_request(prepared) {
+            // A harmless config rewrite need not block the existing send,
+            // but it cannot transfer the earlier revision's MRU receipt.
+            let credit = credit.filter(|receipt| ConfigRevision::read(&self.config).is_ok_and(|disk|
+                receipt.key_at(self.catalog_revision, &disk, &self.settings).is_some()));
+            if let Err(error) = self.start_detached_vision_request(prepared, credit) {
                 self.retire_detached_question();
                 return Err(error);
             }
@@ -976,7 +1022,7 @@ impl App {
                 self.checked_vision_configuration(preset, target, source)?;
             }
             if !current() { return Err(changed.into()); }
-            return self.start_detached_vision_request(prepared);
+            return self.start_detached_vision_request(prepared, None);
         }
         let prepared = doc.prepare_send(stamp, &raw, self.settings.provider(&provider.id).ok().as_ref(),
             disk.provider(&provider.id).ok().as_ref())?;
@@ -1049,7 +1095,7 @@ impl App {
         window.clear_direct_confirmation();
         let sent = match plan {
             DirectFileSend::Text(plan) => self.start_detached_request(plan, None),
-            DirectFileSend::Vision(plan) => self.start_detached_vision_request(plan),
+            DirectFileSend::Vision(plan) => self.start_detached_vision_request(plan, None),
         };
         if let Err(err) = sent {
             self.retire_detached_question();
@@ -1088,9 +1134,17 @@ impl App {
         Ok(())
     }
 
-    fn start_detached_vision_request(&mut self, prepared: PreparedVisionSend) -> Res<()> {
-        let (id, stop) = self.begin_detached_reply(prepared.owner, &prepared.request.provider().id, None)?;
-        self.spawn_vision_question_worker(prepared.request, id, stop);
+    fn begin_detached_vision_reply(&mut self, draft: DraftStamp, provider: &str,
+                                   launcher_use: Option<HomeVisionUse>) -> Res<(u64, Arc<AtomicBool>)> {
+        let job = self.begin_detached_reply(draft, provider, None)?;
+        if let Some(active) = &mut self.busy { active.home_vision_use = launcher_use.map(Box::new); }
+        Ok(job)
+    }
+
+    fn start_detached_vision_request(&mut self, prepared: PreparedVisionSend, launcher_use: Option<HomeVisionUse>) -> Res<()> {
+        let track_launcher_use = launcher_use.is_some();
+        let (id, stop) = self.begin_detached_vision_reply(prepared.owner, &prepared.request.provider().id, launcher_use)?;
+        self.spawn_vision_question_worker(prepared.request, track_launcher_use, id, stop);
         Ok(())
     }
 
@@ -1929,6 +1983,78 @@ impl App {
         Some(before && native_ready && held && released && received && server.state == "served")
     }
 
+    // Synchronous, owned hosted smoke: enter at the already-authorized
+    // Document boundary; no modal, clipboard, HTTP or extra wait.
+    fn exercise_home_vision_use_completion(&mut self, root: &Path) -> bool {
+        const QUESTION: &str = "未用来筛选预设的合成问题";
+        const ANSWER: &str = "完整的合成图像回答";
+        if !self.test || self.user_job_active() { return false; }
+        self.retire_detached_question();
+        let path = root.join("vision-mru");
+        if std::fs::create_dir(&path).is_err() { return false; }
+        let saved_history = std::mem::take(&mut self.app_history);
+        let saved_dirty = self.launcher_history_dirty;
+        let saved_settings = self.settings.clone();
+        let saved_registry = std::mem::take(&mut self.registry);
+        let saved_config = std::mem::replace(&mut self.config, path.join("config.json"));
+        let result = (|| -> Option<bool> {
+            let mut settings = crate::anywhere_vision::fixture_profile("http://127.0.0.1:1/v1/chat/completions");
+            settings.presets.truncate(1);
+            let id = "d".repeat(32);
+            let preset = settings.presets.first_mut()?;
+            preset.history_id = Some(id.clone());
+            preset.provider = Some(settings.providers[0].id.clone());
+            preset.text_dispatch = Some(serde_json::from_str(r#"{"Mode":"Direct","Home":true,"QuestionImage":true}"#).ok()?);
+            let raw = serde_json::to_string(&settings).ok()?;
+            std::fs::write(&self.config, &raw).ok()?;
+            self.settings = Settings::parse(&raw).ok()?;
+            self.registry = Registry::load(&self.settings, &path, &path);
+            let (_, action) = self.registry.query_home_vision_question(&self.settings,
+                plugins::HomeVisionScope::QuestionAndImage, None, consent_identity, |_| None).pop()?;
+            let png = Arc::new(crate::anywhere_wic::normalize_png(crate::anywhere_wic::PNG_FIXTURE.to_vec()).ok()?);
+
+            let typed = (launcher_history::HOME_VISION_HISTORY, id.as_str());
+            let text = (launcher_history::PRESET_HISTORY, id.as_str());
+            for (body, explicit, stale, counted) in [
+                (Ok("   "), true, false, false),
+                (Err("合成部分回答"), false, false, false),
+                (Ok(ANSWER), true, true, false),
+                (Ok(ANSWER), true, false, true),
+            ] {
+                let credit = self.home_vision_use(&action)?;
+                let id = DocumentId::allocate(&mut self.next_anywhere_document).ok()?;
+                let doc = Document::from_home_vision(id, QUESTION.into(), action.preset.clone(), action.target.clone(), png.clone()).ok()?;
+                let prepared = doc.prepare_vision_send(doc.stamp(), QUESTION, &self.settings, &self.settings, true).ok()?;
+                self.ensure_anywhere_frame().ok()?;
+                let window = self.anywhere_question.as_mut()?;
+                window.reveal();
+                window.show_document(doc).ok()?;
+                let (request, _) = self.begin_detached_vision_reply(prepared.owner, &prepared.request.provider().id, Some(credit)).ok()?;
+                if stale { self.retire_detached_question(); }
+                self.bridge.send(Worker::Done(request, body.map(str::to_owned).map_err(str::to_owned), explicit));
+                self.workers();
+                let order = self.app_history.order();
+                if self.busy.is_some() || order.action(typed).is_some() != counted || order.action(text).is_some() {
+                    return Some(false);
+                }
+                if counted && self.anywhere_question.as_ref()?.document()?.exportable_answer() != Some(ANSWER) {
+                    return Some(false);
+                }
+                self.retire_detached_question();
+            }
+            Some(true)
+        })() == Some(true);
+        self.retire_detached_question();
+        self.app_history = saved_history;
+        self.launcher_history_dirty = saved_dirty;
+        self.settings = saved_settings;
+        self.registry = saved_registry;
+        self.config = saved_config;
+        let _ = std::fs::remove_dir_all(&path);
+        Self::record_smoke(format_args!("home vision MRU: owned_terminal_delivery={result}"));
+        result
+    }
+
     pub(super) fn exercise_text_preset_dispatch(&mut self) -> bool {
         if !self.test || self.user_job_active() { return false; }
         struct Profile(PathBuf);
@@ -2154,12 +2280,13 @@ impl App {
             let jpeg_confirm = if hosted && core::EXPLORER_DIRECT_JPEG_PREVIEW_READY && png_confirm == Some(true) {
                 self.exercise_owned_direct_file_confirmation(&profile.0, Some(VisionSource::SuperPanelJpegDirect))
             } else { None };
+            let vision_mru = !hosted || self.exercise_home_vision_use_completion(&profile.0);
             let isolated = self.conv.draft == "应保留的旧草稿" && self.conv.last.is_empty() && self.recent.list().count() == original_recent;
             Self::record_smoke(format_args!(
                 "text preset dispatch: exact_match={exact_match} search_only={search_only} generic_refused={generic_refused} home_notice={home_notice} panel_notice={panel_notice} keydown={keydown} repeat_refused={repeat_refused} moved_focus_refused={moved_focus_refused} down_refused={down_refused} wrong_release={wrong_release} fallback={fallback:?} direct={direct:?} compose_no_send={draft} composed_send={sent:?} separate_from_chat={isolated} file_confirm={file_confirm:?} png_confirm={png_confirm:?} jpeg_confirm={jpeg_confirm:?}"
             ));
             Some(home_image_carry && pasted_image && exact_match && search_only && generic_refused && home_notice && panel_notice && keydown && repeat_refused
-                && moved_focus_refused && down_refused && wrong_release && draft && isolated
+                && moved_focus_refused && down_refused && wrong_release && draft && isolated && vision_mru
                 && (!hosted || (fallback == Some(true) && direct == Some(true) && sent == Some(true) && file_confirm == Some(true)
                     && (!core::EXPLORER_DIRECT_PNG_PREVIEW_READY || png_confirm == Some(true))
                     && (!core::EXPLORER_DIRECT_JPEG_PREVIEW_READY || jpeg_confirm == Some(true)))))
@@ -2181,6 +2308,41 @@ impl App {
 #[cfg(test)]
 mod image_consent_tests {
     use super::*;
+
+    #[test]
+    fn typed_vision_credit_is_exact_to_live_candidate_catalog_and_disk_revision() {
+        use crate::{anywhere_vision::fixture_profile, plugins::HomeVisionScope};
+        let mut live = fixture_profile("http://127.0.0.1:1/v1/chat/completions");
+        live.presets.truncate(1);
+        live.presets[0].text_dispatch = Some(serde_json::from_str(
+            r#"{"Mode":"Direct","QuestionImage":true}"#,
+        ).unwrap());
+        live.presets[0].provider = Some(live.providers[0].id.clone());
+        let id = format!("{:032x}", 1);
+        live.presets[0].history_id = Some(id.clone());
+        let root = Path::new("never-index-home-vision-use-fixture");
+        let registry = Registry::load(&live, root, root);
+        let (_, action) = registry.query_home_vision(&live, HomeVisionScope::QuestionAndImage, "", consent_identity)
+            .pop().expect("eligible typed Direct action");
+        let raw = serde_json::to_string(&live).unwrap();
+        let disk = ConfigRevision::File(raw.clone());
+        let receipt = HomeVisionUse { action, catalog_revision: 7, disk };
+        let on_disk = ConfigRevision::File(raw.clone());
+        assert_eq!(receipt.key_at(7, &on_disk, &live), Some((launcher_history::HOME_VISION_HISTORY, id.as_str())));
+        assert!(receipt.key_at(8, &on_disk, &live).is_none()); // observed refresh/regrant
+        assert!(receipt.key_at(7, &ConfigRevision::Missing, &live).is_none());
+        assert!(receipt.key_at(7, &ConfigRevision::File(format!("{raw} ")), &live).is_none());
+
+        let mut renamed = live.clone();
+        renamed.presets[0].name.push('!');
+        assert!(receipt.key_at(7, &on_disk, &renamed).is_none());
+        let mut regranted = live.clone();
+        regranted.presets[0].text_dispatch.as_mut().unwrap().mode = core::TextDispatchMode::Compose;
+        assert!(receipt.key_at(7, &on_disk, &regranted).is_none());
+        let duplicate = live.presets[0].clone();
+        live.presets.push(duplicate);
+        assert!(receipt.key_at(7, &on_disk, &live).is_none());
+    }
 
     #[test]
     fn vision_consent_shows_complete_origin_model_and_alias_or_refuses() {

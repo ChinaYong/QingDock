@@ -1237,7 +1237,7 @@ struct PasteTarget {
 }
 enum QuestionWire {
     Text { provider: Provider, messages: Vec<Turn>, automatic: Option<TranslationPermit>, attachment: bool },
-    Vision(crate::anywhere_vision::PreparedVision),
+    Vision { request: crate::anywhere_vision::PreparedVision, track_launcher_use: bool },
 }
 enum Worker {
     LocalFileRevealed(Res<()>),
@@ -1339,6 +1339,7 @@ struct Active {
     input: String,
     stale: bool,
     launcher_use: Option<RegisteredId>,
+    home_vision_use: Option<Box<anywhere_integration::HomeVisionUse>>,
 }
 
 impl Active {
@@ -5681,12 +5682,17 @@ impl App {
             .then(|| (plugin.into(), action.into()))
     }
     fn record_registered_use(&mut self, id: Option<RegisteredId>, succeeded: bool) -> Res<()> {
+        if !succeeded { return Ok(()); }
         let id = id.filter(|(plugin, action)| match plugin.as_str() {
+            "" => true, // Built-in system action.
             plugins::SHORTCUTS => self.registry.shortcut_history_eligible(action),
             launcher_history::PRESET_HISTORY => self.preset_history_eligible(action),
-            _ => true,
+            _ => self.registry.external_process_history_eligible(plugin, action)
+                // A completion can arrive before a manual registry refresh.
+                && self.config.parent().is_some_and(|user|
+                    Registry::enabled_on_disk(user, plugin, false).is_ok_and(|enabled| enabled)),
         });
-        if self.app_history.complete_action(id, succeeded) {
+        if self.app_history.complete_action(id, true) {
             self.persist_completed_use()?;
         }
         Ok(())
@@ -6212,9 +6218,10 @@ impl App {
         self.sync_ordinary_composer(false, false);
         let invalid_credit = self.busy.as_ref().and_then(|job| job.launcher_use.as_ref())
             .is_some_and(|(plugin, id)| match plugin.as_str() {
+                "" => false, // Built-in system action.
                 plugins::SHORTCUTS => !self.registry.shortcut_history_eligible(id),
                 launcher_history::PRESET_HISTORY => !self.preset_history_eligible(id),
-                _ => false,
+                _ => !self.registry.external_process_history_eligible(plugin, id),
             });
         if invalid_credit {
             if let Some(job) = &mut self.busy {
@@ -8078,6 +8085,7 @@ impl App {
             input,
             stale: false,
             launcher_use: None,
+            home_vision_use: None,
         });
         if anywhere.is_some() { return Ok((self.next, stop)); }
         if let Job::Script(lane) = kind {
@@ -8168,8 +8176,9 @@ impl App {
             provider: p, messages, automatic, attachment: selection_attachment,
         }, id, stop);
     }
-    fn spawn_vision_question_worker(&self, request: crate::anywhere_vision::PreparedVision, id: u64, stop: Arc<AtomicBool>) {
-        self.spawn_question_wire(Job::Assistant, QuestionWire::Vision(request), id, stop);
+    fn spawn_vision_question_worker(&self, request: crate::anywhere_vision::PreparedVision,
+                                    track_launcher_use: bool, id: u64, stop: Arc<AtomicBool>) {
+        self.spawn_question_wire(Job::Assistant, QuestionWire::Vision { request, track_launcher_use }, id, stop);
     }
     fn spawn_question_wire(&self, kind: Job, payload: QuestionWire, id: u64, stop: Arc<AtomicBool>) {
         let b = self.bridge.clone();
@@ -8190,8 +8199,11 @@ impl App {
             };
             let result = match payload {
                 QuestionWire::Text { provider, messages, automatic, attachment } =>
-                    network::ask_scoped(&provider, &credential_scope, &messages, &stop, automatic.as_ref(), attachment, &mut delta),
-                QuestionWire::Vision(request) => network::ask_vision_scoped(&credential_scope, request, &stop, &mut delta),
+                    network::ask_scoped(&provider, &credential_scope, &messages, &stop, automatic.as_ref(), attachment, &mut delta)
+                        .map(|reply| (reply.text, reply.complete_for_history)),
+                QuestionWire::Vision { request, track_launcher_use } =>
+                    network::ask_vision_scoped(&credential_scope, request, &stop, &mut delta)
+                        .map(|reply| (reply.reply.text, track_launcher_use && reply.positive_terminal)),
             };
             if !pending.is_empty() {
                 b.send(Worker::Chunk(id, pending));
@@ -8200,9 +8212,9 @@ impl App {
             let result = if stop.load(Ordering::Relaxed) {
                 Err("已取消；保留已收到的文本。".into())
             } else {
-                result.map(|reply| {
-                    complete = kind == Job::Assistant && reply.complete_for_history;
-                    reply.text
+                result.map(|(text, positive_terminal)| {
+                    complete = kind == Job::Assistant && positive_terminal;
+                    text
                 })
             };
             b.send(Worker::Done(id, result, complete));
@@ -9939,8 +9951,14 @@ impl App {
                             match owner {
                                 ReplyTarget::Temporary(owner) => {
                                     let success = self.finish_detached_question(owner, v);
-                                    if success && complete_answer && job.launcher_use.is_some() {
-                                        self.complete_registered_use(job.launcher_use, true);
+                                    if success && complete_answer {
+                                        if let Some(vision) = job.home_vision_use {
+                                            if !job.cancel.load(Ordering::Acquire) {
+                                                self.complete_home_vision_use(*vision);
+                                            }
+                                        } else if job.launcher_use.is_some() {
+                                            self.complete_registered_use(job.launcher_use, true);
+                                        }
                                     }
                                 }
                                 ReplyTarget::Ordinary(owner) => self.finish_ordinary_answer(owner, job, v, complete_answer),
@@ -13280,6 +13298,7 @@ impl App {
         }"#).ok()?;
         // The caller restores the original app index, registry, and history.
         let settings = std::mem::replace(&mut self.settings, fixture);
+        let config = std::mem::replace(&mut self.config, root.join("config.json"));
         let conversation = std::mem::take(&mut self.conv);
         let path = root.join("ranked-app.lnk");
         self.apps = vec![IndexedApp {
@@ -13302,7 +13321,7 @@ impl App {
             };
             // Bind each synthetic receipt to a real search candidate and use
             // the production worker dispatcher. Do not start any executables.
-            let receipt = |app: &mut App, row: &str, success: bool| -> Option<()> {
+            let start_receipt = |app: &mut App, row: &str| -> Option<(u64, bool)> {
                 let (_, Action::Registered(hit)) = app.items.iter().find(|(_, item)|
                     matches!(item, Action::Registered(hit) if hit.id == row))? else { return None; };
                 let assistant = matches!(&hit.run, Run::Preset(_));
@@ -13319,10 +13338,17 @@ impl App {
                 } else {
                     app.begin_registered_process(ProcessLane::Host, String::new(), Some(credit)).ok()?.0
                 };
+                Some((id, assistant))
+            };
+            let finish_receipt = |app: &mut App, (id, assistant): (u64, bool), success: bool| -> Option<()> {
                 let reply = if success { Ok("synthetic receipt".into()) } else { Err("synthetic failure".into()) };
                 app.bridge.tx.send(Worker::Done(id, reply, assistant && success)).ok()?;
                 dispatch(app, WORK_MSG);
                 app.busy.is_none().then_some(())
+            };
+            let receipt = |app: &mut App, row: &str, success: bool| -> Option<()> {
+                let job = start_receipt(app, row)?;
+                finish_receipt(app, job, success)
             };
 
             self.switch(View::Home);
@@ -13359,18 +13385,44 @@ impl App {
             rows(self, OTHER)?;
             let reloaded = rows(self, QUERY)? == expected && self.app_history.json().ok()? == saved;
 
-            native::save_plugin_state(root, "{}").ok()?;
-            self.registry = Registry::load(&self.settings, root, root);
+            let toggle = |enabled| native::save_plugin_state(root,
+                &serde_json::json!({(PLUGIN): enabled}).to_string()).ok();
+            // A successful worker result is not lost or cancelled, even if
+            // only the on-disk setting has changed since the action began.
+            let job = start_receipt(self, USED)?;
+            toggle(false)?;
+            finish_receipt(self, job, true)?;
+            let finished = |app: &Self, (id, _)| app.process_output.as_ref()
+                .is_some_and(|out| out.id == id && out.text == "synthetic receipt" && out.status == "完成。");
+            let disk_disabled = finished(self, job) && self.registry.enabled(PLUGIN)
+                && self.app_history.json().ok()? == saved;
+            toggle(true)?;
+
+            // Also exercise production refresh: an observed disable revokes
+            // in-flight credit permanently, even when re-enabled before Done.
+            let job = start_receipt(self, USED)?;
+            toggle(false)?;
+            self.refresh_registry();
             rows(self, OTHER)?;
             let disabled = !self.registry.enabled(PLUGIN) && rows(self, QUERY)? == [PRESET, SHORTCUT, APP]
                 && self.app_history.json().ok()? == saved;
+            toggle(true)?;
+            self.refresh_registry();
+            finish_receipt(self, job, true)?;
+            let revoked = finished(self, job) && self.registry.enabled(PLUGIN)
+                && rows(self, QUERY)? == expected && self.app_history.json().ok()? == saved;
+            receipt(self, USED, true)?;
+            let fresh = self.app_history.order().action((PLUGIN, "used")) == Some(0)
+                && rows(self, QUERY)?.first().is_some_and(|row| row == USED);
             Self::record_smoke(format_args!(
-                "launcher recency v1 matrix: synthetic_receipts=true discovered={discovered} search_only={search_only} actual_order={actual_order} failed_unchanged={failed_unchanged} reloaded={reloaded} disabled={disabled}"
+                "launcher recency v1 matrix: synthetic_receipts=true discovered={discovered} search_only={search_only} actual_order={actual_order} failed_unchanged={failed_unchanged} reloaded={reloaded} disabled={disabled} disk_disabled={disk_disabled} revoked={revoked} fresh={fresh}"
             ));
-            Some(discovered && search_only && actual_order && failed_unchanged && reloaded && disabled)
+            Some(discovered && search_only && actual_order && failed_unchanged
+                && reloaded && disabled && disk_disabled && revoked && fresh)
         })();
         self.busy = None;
         self.settings = settings;
+        self.config = config;
         self.conv = conversation;
         result
     }
@@ -14860,7 +14912,7 @@ exit $Code
             self.busy = Some(Active {
                 anywhere: None,
                 id: owned_pending, kind: Job::Script(ProcessLane::Quick), automatic: None, cancel: cancel.clone(),
-                input: String::new(), stale: false, launcher_use: None,
+                input: String::new(), stale: false, launcher_use: None, home_vision_use: None,
             });
             empty(self);
             let running = row(self, None).is_none();

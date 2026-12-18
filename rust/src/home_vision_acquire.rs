@@ -1084,6 +1084,14 @@ impl App {
         checked_question(&self.home_vision_edit_units()?)
     }
 
+    fn typed_vision_matches(&self, draft: &Draft) -> Vec<(String, VisionCandidate)> {
+        let order = self.app_history.order();
+        let eligible = self.settings.eligible_preset_history_ids();
+        self.registry.query_home_vision_question(&self.settings,
+            Self::home_vision_scope(self.home_vision_compose_only()), draft.prompt_grants.as_deref(), consent_identity,
+            |preset| launcher_history::home_vision_key(preset, &eligible).and_then(|key| order.action(key)))
+    }
+
     pub(super) fn home_vision_rows(&self) -> Vec<(i32, Item)> {
         // Only bounded in-memory state. No clipboard, disk, credential or
         // network reads while typing; the question never doubles as a filter.
@@ -1095,9 +1103,7 @@ impl App {
         let Some(draft) = self.home_vision.draft.as_ref().filter(|draft| draft.image.is_some()) else {
             return Vec::new();
         };
-        self.registry.query_home_vision(&self.settings, Self::home_vision_scope(self.home_vision_compose_only()),
-            "", consent_identity).into_iter()
-            .filter(|(_, candidate)| draft.prompt_grants.as_ref().is_none_or(|grants| grants.contains(candidate)))
+        self.typed_vision_matches(draft).into_iter()
             .map(|(label, candidate)| (0, (label, Action::Vision(Box::new(candidate)))))
             .collect()
     }
@@ -1135,10 +1141,9 @@ impl App {
             return None;
         }
         let draft = self.home_vision.draft.as_ref().filter(|d| d.id == claim.witness.session)?;
-        if !self.registry.query_home_vision(&self.settings, Self::home_vision_scope(self.home_vision_compose_only()),
-            "", consent_identity).iter().any(|(_, candidate)| candidate == &claim.candidate)
-            || draft.prompt_grants.as_ref().is_some_and(|grants| !grants.contains(&claim.candidate))
-        { return None; }
+        if !self.typed_vision_matches(draft).iter().any(|(_, candidate)| candidate == &claim.candidate) {
+            return None;
+        }
         let (id, png) = draft.image.as_ref()?;
         let question = self.home_vision_body()?;
         (*id == claim.witness.image && question == claim.witness.question).then(|| (question, png.clone()))

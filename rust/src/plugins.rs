@@ -253,6 +253,13 @@ impl Entry {
         self.id == URL_INSPECT
     }
 
+    #[cfg(any(windows, test))]
+    fn supports_launcher_text(&self) -> bool {
+        self.rules_for(Surface::Launcher).any(|rule| matches!(rule,
+            Rule::Keyword(_) | Rule::PresetText(_) | Rule::Regex(..) | Rule::Url | Rule::Any | Rule::Input(InputKind::Text)
+        ))
+    }
+
     fn rules_for(&self, surface: Surface) -> impl Iterator<Item = &Rule> {
         self.rules.iter().filter_map(move |(rule, only)| {
             (self.surfaces.contains(&surface) && only.as_ref().is_none_or(|set| set.contains(&surface)))
@@ -1504,11 +1511,17 @@ impl Registry {
     }
     #[cfg(any(windows, test))]
     pub(crate) fn supports_launcher_text(&self, hit: &Match) -> bool {
-        self.entries.iter().any(|entry| {
-            entry.id == hit.id && entry.plugin == hit.plugin
-                && entry.rules_for(Surface::Launcher).any(|rule| matches!(rule,
-                    Rule::Keyword(_) | Rule::PresetText(_) | Rule::Regex(..) | Rule::Url | Rule::Any | Rule::Input(InputKind::Text)
-                ))
+        self.entries.iter().any(|entry| entry.id == hit.id && entry.plugin == hit.plugin
+            && entry.supports_launcher_text())
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn external_process_history_eligible(&self, plugin: &str, action: &str) -> bool {
+        // Only a loaded, unambiguous, enabled v1 Process can keep pending
+        // credit. Entry visibility is discovery-only, not plugin enablement.
+        self.external_revisions.contains_key(plugin) && self.entries.iter().any(|entry| {
+            entry.plugin == plugin && entry.supports_launcher_text()
+                && matches!(&entry.run, Run::External { action: id, .. } if id == action)
         })
     }
 
@@ -1633,6 +1646,32 @@ impl Registry {
         filter: &str,
         identity: impl Fn(&str, usize) -> String,
     ) -> Vec<(String, HomeVisionMatch)> {
+        self.query_home_vision_ranked(settings, scope, filter, None, identity, |_| None)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn query_home_vision_question(
+        &self,
+        settings: &Settings,
+        scope: HomeVisionScope,
+        frozen: Option<&[HomeVisionMatch]>,
+        identity: impl Fn(&str, usize) -> String,
+        recent: impl Fn(&Preset) -> Option<usize>,
+    ) -> Vec<(String, HomeVisionMatch)> {
+        // The question is payload, not a preset filter.
+        self.query_home_vision_ranked(settings, scope, "", frozen, identity, recent)
+    }
+
+    #[cfg(any(windows, test))]
+    fn query_home_vision_ranked(
+        &self,
+        settings: &Settings,
+        scope: HomeVisionScope,
+        filter: &str,
+        frozen: Option<&[HomeVisionMatch]>,
+        identity: impl Fn(&str, usize) -> String,
+        recent: impl Fn(&Preset) -> Option<usize>,
+    ) -> Vec<(String, HomeVisionMatch)> {
         if !self.enabled(ANYWHERE) || !self.plugin_visible(ANYWHERE, Surface::Launcher) {
             return Vec::new();
         }
@@ -1660,6 +1699,14 @@ impl Registry {
         let filter = filter.trim().to_lowercase();
         let mut rows = rows.into_iter().filter_map(|(label, key, id, preset, target)| {
             if ids.get(&id) != Some(&1) || labels.get(&key) != Some(&1) { return None; }
+            // A pasted draft may authorize only its original exact matches.
+            // Intersect before taking the ranked shortlist, so ungranted
+            // history cannot take one of the permitted slots.
+            if frozen.is_some_and(|grants| !grants.iter().any(|grant|
+                grant.id == id && &grant.preset == preset && grant.target == target))
+            {
+                return None;
+            }
             let rank = if filter.is_empty() { 0 } else {
                 let keyword = preset.keyword.to_lowercase();
                 let name = preset.name.to_lowercase();
@@ -1670,7 +1717,10 @@ impl Registry {
             };
             Some((rank, (label, id, preset, target)))
         }).collect::<Vec<_>>();
-        rows.sort_by_key(|(rank, _)| *rank);
+        // Exact filter tiers still take precedence. With no filter (typed
+        // question), every admitted preset shares the same match tier.
+        rows.sort_by_cached_key(|(rank, (_, _, preset, _))|
+            (*rank, crate::launcher_history::sort_key(recent(preset), 0)));
         // Clone only the shortlisted presets, not all saved system prompts.
         rows.into_iter().take(40).map(|(_, (label, id, preset, target))|
             (label, HomeVisionMatch { id, preset: preset.clone(), target })).collect()
@@ -2618,6 +2668,7 @@ mod tests {
         std::fs::write(file, serde_json::to_vec(&json).unwrap()).unwrap();
         let disabled = Registry::load(&Settings::default(), &p, &p);
         assert!(!disabled.enabled("example.url-inspect"));
+        assert!(!disabled.external_process_history_eligible("example.url-inspect", "inspect"));
         for surface in [Surface::Launcher, Surface::Selection] {
             assert!(!disabled.query(surface, "https://example.com/private", false)
                 .iter().any(|m| matches!(m.run, Run::ExternalWindow { .. })));
@@ -2627,6 +2678,9 @@ mod tests {
             r.toggled_json("example.url-inspect").unwrap(),
         ).unwrap();
         let enabled = Registry::load(&Settings::default(), &p, &p);
+        assert!(enabled.external_process_history_eligible("example.url-inspect", "inspect"));
+        assert!(!enabled.external_process_history_eligible("example.url-inspect", "window"));
+        assert!(!enabled.external_process_history_eligible("example.url-inspect", "missing"));
         for surface in [Surface::Launcher, Surface::Selection] {
             let items = enabled.query(surface, "https://example.com/private", false);
             let window = items.iter().find(|m| matches!(m.run, Run::ExternalWindow { .. })).unwrap();
@@ -3422,6 +3476,78 @@ mod text_preset_dispatch_tests {
         disabled.package(&manifest(BUILTIN_ANYWHERE).unwrap(), None, true);
         assert!(!disabled.enabled(ANYWHERE));
         assert!(disabled.query_home_vision(&settings, HomeVisionScope::ComposeOnly, "", identity).is_empty());
+    }
+
+    #[test]
+    fn typed_vision_direct_recency_is_mode_scoped_and_promotes_before_shortlist() {
+        use crate::launcher_history::{home_vision_key, AppHistory, HOME_VISION_HISTORY, PRESET_HISTORY};
+
+        let mut settings = home_vision_settings();
+        settings.presets[0].history_id = Some("a".repeat(32));
+        let direct = settings.presets[2].clone();
+        for idx in 0..42 {
+            let mut candidate = direct.clone();
+            candidate.keyword = format!("vision-{idx:02}");
+            candidate.history_id = Some(format!("{idx:032x}"));
+            settings.presets.push(candidate);
+        }
+        let oldest = format!("{:032x}", 40);
+        let newest = format!("{:032x}", 41);
+        let text = format!("{:032x}", 39);
+        let missing = "d".repeat(32);
+        let mut history = AppHistory::default();
+        for (group, id) in [
+            (HOME_VISION_HISTORY, oldest.as_str()), (HOME_VISION_HISTORY, newest.as_str()),
+            (PRESET_HISTORY, text.as_str()), (HOME_VISION_HISTORY, "a".repeat(32).as_str()),
+            (HOME_VISION_HISTORY, missing.as_str()), (HOME_VISION_HISTORY, "malformed"),
+        ] {
+            assert!(history.complete_action(Some((group.into(), id.into())), true));
+        }
+        let history = AppHistory::read(history.json().unwrap().as_bytes()).unwrap();
+        let order = history.order();
+        assert!(order.action((PRESET_HISTORY, &newest)).is_none());
+        assert!(order.action((HOME_VISION_HISTORY, "malformed")).is_none());
+        let root = Path::new("never-index-typed-vision-fixture");
+        let registry = Registry::load(&settings, root, root);
+        let identity = |s: &str, _: usize| s.to_string();
+        let ranked = |settings: &Settings, scope, filter| {
+            let eligible = settings.eligible_preset_history_ids();
+            registry.query_home_vision_ranked(settings, scope, filter, None, identity,
+                |p| home_vision_key(p, &eligible).and_then(|key| order.action(key)))
+                .into_iter().map(|(_, row)| row.preset.keyword).collect::<Vec<_>>()
+        };
+        let normal = ranked(&settings, HomeVisionScope::QuestionAndImage, "");
+        assert_eq!(normal.len(), 40);
+        assert_eq!(&normal[..6], ["vision-41", "vision-40", "vision-extra", "vision", "vision-direct", "vision-00"]);
+        assert_eq!(ranked(&settings, HomeVisionScope::ComposeOnly, ""), ["vision-extra", "vision"]);
+        assert_eq!(ranked(&settings, HomeVisionScope::QuestionAndImage, "vision-9"), Vec::<String>::new());
+        assert_eq!(ranked(&settings, HomeVisionScope::QuestionAndImage, "vision-40"), ["vision-40"]);
+        let original = registry.query_home_vision(&settings, HomeVisionScope::QuestionAndImage, "", identity);
+        let frozen: Vec<_> = original.into_iter().map(|(_, candidate)| candidate).collect();
+        assert_eq!(frozen.len(), 40);
+        assert!(!frozen.iter().any(|row| ["vision-40", "vision-41"].contains(&row.preset.keyword.as_str())));
+        let with_frozen = |settings: &Settings| {
+            let eligible = settings.eligible_preset_history_ids();
+            registry.query_home_vision_question(settings, HomeVisionScope::QuestionAndImage, Some(&frozen), identity,
+                |p| home_vision_key(p, &eligible).and_then(|key| order.action(key)))
+                .into_iter().map(|(_, row)| row).collect::<Vec<_>>()
+        };
+        let pinned = with_frozen(&settings);
+        assert_eq!(pinned.len(), frozen.len());
+        assert!(pinned == frozen); // all forty, including the last unused preset
+
+        let mut collided = settings.clone();
+        let ungranted = collided.presets.last_mut().unwrap();
+        ungranted.keyword = frozen.last().unwrap().preset.keyword.to_uppercase();
+        let pinned = with_frozen(&collided);
+        assert_eq!(pinned.len(), 39);
+        assert!(pinned == frozen[..39]); // collisions still count globally
+        // Even an inadmissible preset with a duplicate persistent ID poisons
+        // history for that identity, without changing valid candidate grants.
+        settings.presets[3].history_id = Some(newest);
+        let dup = ranked(&settings, HomeVisionScope::QuestionAndImage, "");
+        assert_eq!(dup[0], "vision-40");
+        assert!(!dup.iter().any(|keyword| keyword == "vision-41"));
     }
 
     #[test]

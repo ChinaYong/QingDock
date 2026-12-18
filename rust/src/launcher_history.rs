@@ -1,4 +1,4 @@
-use crate::{core::Res, plugins::{Match, Run, SYSTEM_RESOURCE}};
+use crate::{core::{Preset, Res, TextDispatchMode}, plugins::{Match, Run, SYSTEM_RESOURCE}};
 use serde::{Deserialize, Serialize};
 use std::{
     cmp::Reverse,
@@ -13,6 +13,13 @@ const BYTE_LIMIT: usize = 1024 * 1024;
 
 pub(crate) type RegisteredId = (String, String);
 pub(crate) const PRESET_HISTORY: &str = "qingdock.anywhere.history";
+pub(crate) const HOME_VISION_HISTORY: &str = "qingdock.anywhere.home-vision-direct";
+
+pub(crate) fn home_vision_key<'a>(preset: &'a Preset, eligible: &std::collections::HashSet<&str>) -> Option<(&'static str, &'a str)> {
+    let id = preset.history_id.as_deref()?;
+    (preset.text_dispatch.is_some_and(|p| p.mode == TextDispatchMode::Direct && p.question_image)
+        && eligible.contains(id)).then_some((HOME_VISION_HISTORY, id))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum UsedTarget {
@@ -76,7 +83,7 @@ impl AppHistory {
         }
         history.used.retain(|target| match target {
             UsedTarget::App(path) => history.recent.contains(path),
-            UsedTarget::Registered((plugin, action)) if plugin == crate::plugins::SHORTCUTS || plugin == PRESET_HISTORY => {
+            UsedTarget::Registered((plugin, action)) if plugin == crate::plugins::SHORTCUTS || plugin == PRESET_HISTORY || plugin == HOME_VISION_HISTORY => {
                 crate::core::valid_shortcut_history_id(action)
             }
             UsedTarget::Registered((plugin, action)) => {

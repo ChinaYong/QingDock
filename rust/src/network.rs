@@ -103,11 +103,17 @@ pub fn ask_scoped(
     ask_inner(provider, saved_key, turns, cancel, auto, require_remote_key, on_delta)
 }
 
-/// Only the future explicit Anywhere job broker calls this. The typed,
-/// one-shot body was bound to the exact current/disk connection at approval.
+/// Explicit Anywhere worker only. Keep the existing detached-reply policy
+/// separate from the decoder's positive terminal evidence for launcher MRU.
+pub(crate) struct VisionReply {
+    pub(crate) reply: core::Reply,
+    pub(crate) positive_terminal: bool,
+}
+
+/// The one-shot body was bound to the exact current/disk connection at approval.
 pub(crate) fn ask_vision_scoped(
     scope: &Path, prepared: PreparedVision, cancel: &AtomicBool, on_delta: impl FnMut(&str) -> Res<()>,
-) -> Res<core::Reply> {
+) -> Res<VisionReply> {
     if cancel.load(Ordering::Acquire) { return Err("本次发送已取消。".into()); }
     let saved_key = credentials::read(&credentials::target(scope, prepared.provider())?)?;
     ask_vision_inner(prepared, saved_key, cancel, on_delta)
@@ -115,14 +121,15 @@ pub(crate) fn ask_vision_scoped(
 
 fn ask_vision_inner(
     prepared: PreparedVision, saved_key: Option<String>, cancel: &AtomicBool, on_delta: impl FnMut(&str) -> Res<()>,
-) -> Res<core::Reply> {
+) -> Res<VisionReply> {
     if cancel.load(Ordering::Acquire) { return Err("本次发送已取消。".into()); }
     let (provider, body) = prepared.into_wire()?;
     let url = provider.endpoint()?;
     let mut reply = ask_wire(&provider, saved_key, url, body, cancel, DispatchPolicy::Vision, on_delta)?;
+    let positive_terminal = reply.complete_for_history;
     // Detached one-shot media must not become an ordinary chat transcript.
     reply.complete_for_history = false;
-    Ok(reply)
+    Ok(VisionReply { reply, positive_terminal })
 }
 
 fn resolve_token(
@@ -545,7 +552,7 @@ mod tests {
 
     #[test]
     fn one_owned_vision_request_carries_exact_png_and_question_without_auth_or_history() {
-        owned_vision_request_peer(false);
+        owned_vision_request_peer(false, Some("stop"));
     }
 
     #[test]
@@ -553,10 +560,18 @@ mod tests {
         // Starts at the prepared Document boundary. The dormant production
         // flag still prevents native PNG Direct Send; TXT/MD smoke separately
         // exercises the shared painted/fresh native confirmation receipt.
-        owned_vision_request_peer(true);
+        owned_vision_request_peer(true, Some("stop"));
     }
 
-    fn owned_vision_request_peer(panel_direct: bool) {
+    #[test]
+    fn owned_vision_only_reports_positive_mru_evidence_for_complete_reply() {
+        owned_vision_request_peer(false, Some("fixture-unknown-finish"));
+        owned_vision_request_peer(false, Some("length"));
+        owned_vision_request_peer(false, None);
+    }
+
+    fn owned_vision_request_peer(panel_direct: bool, finish_reason: Option<&str>) {
+        let finish_reason = finish_reason.map(str::to_owned);
         use crate::{
             anywhere_question::{Document, DocumentId},
             anywhere_vision::fixture_profile,
@@ -603,6 +618,11 @@ mod tests {
         let image = normalize_png(PNG_FIXTURE.to_vec()).unwrap();
         let original = image.fixture_bytes().to_vec(); // exact compressed object that will move into the request
         let prepared = prepare(image);
+        let expected = match finish_reason.as_deref() {
+            Some("stop") => Some(true),
+            Some("fixture-unknown-finish") => Some(false),
+            _ => None,
+        };
         let server = thread::spawn(move || {
             let start = Instant::now();
             let socket = loop {
@@ -652,17 +672,25 @@ mod tests {
                     {"type":"image_url","image_url":{"url":url}}
                 ]}
             ]}));
-            let reply = "data: {\"choices\":[{\"delta\":{\"content\":\"图像回答\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            let event = serde_json::json!({"choices":[{"delta":{"content":"图像回答"},"finish_reason":finish_reason}]});
+            let done = if finish_reason.as_deref() == Some("stop") { "data: [DONE]\n\n" } else { "" };
+            let reply = format!("data: {event}\n\n{done}");
             write!(reader.get_mut(), "HTTP/1.1 200 Fixture\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
             listener
         });
         let mut ink = String::new();
         let result = ask_vision_inner(prepared, None, &AtomicBool::new(false), |part| { ink.push_str(part); Ok(()) });
         let listener = server.join().unwrap();
-        let reply = result.unwrap();
-        assert_eq!(reply.text, "图像回答");
-        assert_eq!(ink, reply.text);
-        assert!(!reply.complete_for_history);
+        if let Some(expected) = expected {
+            let VisionReply { reply, positive_terminal } = result.unwrap();
+            assert_eq!(positive_terminal, expected);
+            assert_eq!(reply.text, "图像回答");
+            assert_eq!(ink, reply.text);
+            assert!(!reply.complete_for_history);
+        } else {
+            assert!(result.is_err());
+            assert_eq!(ink, "图像回答");
+        }
         assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
     }
 
