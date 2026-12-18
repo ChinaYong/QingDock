@@ -1983,6 +1983,31 @@ impl App {
         Some(before && native_ready && held && released && received && server.state == "served")
     }
 
+    // Shared only by the hosted smoke and the owned receipt unit test. The
+    // release executable also runs --smoke, so don't use a cfg(test) helper.
+    fn home_vision_use_fixture(history_id: String) -> Res<Settings> {
+        let mut settings = Settings::default();
+        settings.providers.truncate(1);
+        let provider = &mut settings.providers[0];
+        provider.url = "http://127.0.0.1:1/v1/chat/completions".into();
+        provider.model = "fixture-home-vision-mru".into();
+        let provider = provider.clone();
+        let grant = core::VisionConnection::for_provider(&provider)?;
+        settings.stage_vision_connection(&provider, &provider, Some(grant))?;
+        settings.presets.truncate(1);
+        let preset = &mut settings.presets[0];
+        preset.history_id = Some(history_id);
+        preset.provider = Some(provider.id);
+        preset.text_dispatch = Some(core::TextDispatch {
+            mode: core::TextDispatchMode::Direct,
+            home: false, super_panel: false, question_image: true,
+            super_panel_file_body: false, super_panel_file_direct: false,
+            super_panel_png: false, super_panel_png_direct: false,
+            super_panel_jpeg: false, super_panel_jpeg_direct: false, super_panel_jpeg_downsample: false,
+        });
+        Ok(settings)
+    }
+
     // Synchronous, owned hosted smoke: enter at the already-authorized
     // Document boundary; no modal, clipboard, HTTP or extra wait.
     fn exercise_home_vision_use_completion(&mut self, root: &Path) -> bool {
@@ -1998,13 +2023,8 @@ impl App {
         let saved_registry = std::mem::take(&mut self.registry);
         let saved_config = std::mem::replace(&mut self.config, path.join("config.json"));
         let result = (|| -> Option<bool> {
-            let mut settings = crate::anywhere_vision::fixture_profile("http://127.0.0.1:1/v1/chat/completions");
-            settings.presets.truncate(1);
             let id = "d".repeat(32);
-            let preset = settings.presets.first_mut()?;
-            preset.history_id = Some(id.clone());
-            preset.provider = Some(settings.providers[0].id.clone());
-            preset.text_dispatch = Some(serde_json::from_str(r#"{"Mode":"Direct","Home":true,"QuestionImage":true}"#).ok()?);
+            let settings = Self::home_vision_use_fixture(id.clone()).ok()?;
             let raw = serde_json::to_string(&settings).ok()?;
             std::fs::write(&self.config, &raw).ok()?;
             self.settings = Settings::parse(&raw).ok()?;
@@ -2311,20 +2331,15 @@ mod image_consent_tests {
 
     #[test]
     fn typed_vision_credit_is_exact_to_live_candidate_catalog_and_disk_revision() {
-        use crate::{anywhere_vision::fixture_profile, plugins::HomeVisionScope};
-        let mut live = fixture_profile("http://127.0.0.1:1/v1/chat/completions");
-        live.presets.truncate(1);
-        live.presets[0].text_dispatch = Some(serde_json::from_str(
-            r#"{"Mode":"Direct","QuestionImage":true}"#,
-        ).unwrap());
-        live.presets[0].provider = Some(live.providers[0].id.clone());
+        use crate::plugins::HomeVisionScope;
         let id = format!("{:032x}", 1);
-        live.presets[0].history_id = Some(id.clone());
+        let saved = App::home_vision_use_fixture(id.clone()).unwrap();
+        let raw = serde_json::to_string(&saved).unwrap();
+        let mut live = ConfigRevision::File(raw.clone()).settings().unwrap();
         let root = Path::new("never-index-home-vision-use-fixture");
         let registry = Registry::load(&live, root, root);
         let (_, action) = registry.query_home_vision(&live, HomeVisionScope::QuestionAndImage, "", consent_identity)
             .pop().expect("eligible typed Direct action");
-        let raw = serde_json::to_string(&live).unwrap();
         let disk = ConfigRevision::File(raw.clone());
         let receipt = HomeVisionUse { action, catalog_revision: 7, disk };
         let on_disk = ConfigRevision::File(raw.clone());
