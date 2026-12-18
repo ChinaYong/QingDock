@@ -1,65 +1,22 @@
-# QingDock launcher design
+# 轻坞的界面怎样才算好用
 
-The launcher is a compact desktop tool drawer: search comes first, familiar app icons
-identify results, and management stays in menus rather than competing with the query.
-Reference: the user's uTools screenshots for search-first layout and visible icons;
-Windows/File Explorer for native selection, scrollbars, DPI, and keyboard control. Keep
-the distinct blue-gray QingDock palette and the native Rust shell, without a web runtime.
+视觉基准是[已认可的 v03 原型](docs/design/QingDock-UI-v03.pen)：快捷主页、超级面板、设置和设计令牌各有浅色／深色版。它是设计稿，不是运行时截图，更不是用户已验证“比 uTools 好看”。轻坞保留自己的蓝灰色与原生窗口，不复制竞品素材。看真实任务的办法见[质量协议](docs/quality.md)。
 
-| Role | Dark | Light |
+## 先看用户下一步做什么
+
+| 界面 | 第一眼应读到什么 | 一次操作后应发生什么 |
 | --- | --- | --- |
-| Backdrop | #111622 | #F4F7FC |
-| Input and menu surface | #1B2435 | #FFFFFF |
-| Selected surface | #2A3954 | #DBE9FF |
-| Control outline | #687A98 | #6C7D97 |
-| Main text | #F2F6FD | #13223A |
-| Secondary text | #A8B8D1 | #48566B |
-| Accent | #91B9FF | #24509F |
+| 主页 | 上方是可输入的搜索框；结果有可识别的图标、名称和归属；设置放在右上，不与搜索争位置 | Tab 进结果、Enter 操作、Esc 返回或收起。列表／聚合切换保留仍有效的目标，不因图标加载、改布局或调整窗口而执行。 |
+| 超级面板 | 靠近指针的小窗；标题是“几个字／几个项目”或“快捷菜单”，失败说明原因，不抄原文 | 侧键模式第一次点击就起作用，外点把点击还给原窗口。不要引入编辑框、拖放区或要求指针悬停在原选区。[具体状态与键鼠行为](docs/selection-panel-ux.md) |
+| 插件工作区与结果 | 知道是准备草稿、准备发送、正在运行、已完成还是失败；清楚连接、动作和返回位置 | 需要确认时让后果可见；取消不执行，离开不误发。工作台有自己的身份，不把所有管理负担压在主页。 |
+| 设置 | 能区分宿主管理与插件设置，字段标签说明要改什么，有真实焦点和反馈 | 未保存草稿不因切窗丢失。外观选项与需显式保存的表单分别表达，输入错误后能在原处修正。 |
 
-- Microsoft YaHei UI, 15 logical px for main text; 16 px gutters, 4 px spacing base,
-  12 px search radius and 10 px command radius. Common Controls owns result selection,
-  focus visuals and the vertical scrollbar; the app does not paint a replacement thumb.
-- Results use native report rows with 26 DIP icons or 84 DIP grouped cards with
-  36 DIP icons above the names. Grouped reserves room for the native scrollbar,
-  uses up to six columns, and reduces the column count when space is tight.
-  Both layouts retain the full native item name for label tips and accessibility.
-  The result action and its ranking are shared across layouts.
-- Change the result layout through 轻坞 → 设置 → 常规 → 结果布局, then save.
-  When opening settings from Home, switching the layout preserves the selected
-  target while it still matches, even with identical display names. A removed
-  target remains unselected. Resizing never runs an action.
-- Blank search shows only applications opened from QingDock; blank history has a clear
-  empty state. Pending results share one generic app image slot, preserving layout
-  without copying placeholders per row. A ready icon switches only its own row;
-  completion never rebuilds rows or repositions the scrollbar.
-- Enter opens the selected result; Esc dismisses; opening an app is never triggered by
-  hovering or by changing layout. Keep launch/scroll motion native and avoid decorative
-  animation. High contrast uses Windows colors. Light/dark/system are launcher options.
-- Acceptance: 100% screenshot of list + tile, keyboard activation in both modes, app
-  lookup and icons, scroll position across unchanged results, 125/150/200% Windows
-  display checks, system contrast, and a physical wheel/thumb drag on a real PC.
-  CI fixture captures and native automation do not replace the last three device checks.
+**设计稿和现行行为冲突怎么办？** 用 v03 决定密度、排布和颜色，用[需求](docs/requirements.md)与[验收](docs/workflow-acceptance.md)决定权限、输入和保存。例如原型里的“所有设置即时保存”不是现行承诺，不能拿来取消表单保存，或在读取失败的面板塞一个搜索框。
 
-Workflow references: [Better Design](https://github.com/Moddingflow/better-design)
-for the design contract and real-window validation; [Windows Native](https://github.com/Destro01400/windows-native)
-for semantic tokens, DPI, native control behavior and profiling discipline.
+## 原生表现，不只看静态图
 
-## 2026-12-08 workflow refactor
+- **空间让给内容。** 输入靠上，结果接在输入下方；列表适合看名称，聚合适合按图标找。信息少时不为一大片装饰或空状态占满窗；信息多时保留原生滚动。图标未就绪用稳定占位，替换单个图标不应让列表跳位。
+- **看得清，也找得到焦点。** 浅深配色采用 [Rust 语义色](rust/src/launcher_theme.rs)：深色背景 `#111622`、主文字 `#F2F6FD`；浅色背景 `#F4F7FC`、主文字 `#13223A`。强调色分别为 `#91B9FF`／`#24509F`。高对比随系统颜色；选中、禁用、正在读和错误不能只靠颜色区分。缩略标签仍应有完整可访问名称。
+- **守住原生交互。** 方向键导航与文本光标不争抢；输入法组字中 Enter 不误执行。滚轮和拖滑块都应让内容跟手，不用装饰动画掩盖延迟。窗口靠边时遵守显示器工作区，窄窗优先保留一个完整可选动作；热键键盘模式和不抢焦点的鼠标模式分开验。
 
-> 历史记录：下文保留当时的重构提案与夹具检查，不是现行规范。视觉以 [v03 原型](docs/design/QingDock-UI-v03.pen) 为准，当前行为以 [需求分析](docs/requirements.md) 和 [双入口验收契约](docs/workflow-acceptance.md) 为准。
-
-- 键盘入口按图 1 和图 2 把输入框置顶，配置入口固定在右侧；输入类型决定候选。空白界面仍遵循「只保留最近使用」。有匹配的插件预览时，候选下方留出 116 DIP，内容限纯文本和一个明确动作；没有预览则让出空间。颜色使用现有轻坞语义色，不复制 uTools 品牌或依赖。
-- 鼠标入口保持指针旁小窗。选区匹配与视图渲染分开；有对象时显示对应动作，无对象时显示固定入口。侧键、热键及鼠标长按时长保留原设。窗口唤醒和文本取得分别验证，真实鼠标设备与跨应用场景人工复验。
-- 依图 3–8，在同一宿主中管理偏好、模型、预设、指令、本地启动与插件。640 DIP 起固定分类；窄窗切换原生选择框。页脚保存与取消统一；配置不带账号、商店或团队。使用暗、亮、系统以及 Windows 高对比语义色。路径/接口用水平滚动单行编辑，长提示与逐行参数使用多行，密钥遮蔽。
-- 本轮明确不使用 Electron/WebView2、不后台运行每个插件，也不重扫磁盘。对照 Better Design 的入口—操作—反馈—恢复流程与 Windows Native 的键盘、焦点和 DPI 检查；100% CI 截图不是多倍率和物理鼠标验收。
-
-Windows fixture review checklist: the search surface intentionally has no legacy caption;
-resize borders and a small drag area stay native. Management chrome and panel controls
-use their current semantic palette and real labels; high-contrast stays system-owned.
-Check text legibility for dark settings toggles, and assert the compact empty state's
-Back control is visible inside the window, in addition to inspecting a forced redraw.
-
-Following figure 1, a short native result set keeps the preview immediately below
-its last row or tile. Measure native bounds for at most eight unscrolled results;
-longer or partially visible results keep the standard scrollable viewport. Layout
-changes stay inside the existing window, with unchanged search position and focus.
+视觉评审按“打开 → 选中 → 执行或取消 → 回到原任务”四步，至少看一次错误／无匹配状态。记录是哪项文字被遮挡、哪一步看不懂、哪里多点了一次，不只写“挺现代”。分别检查逻辑像素、混合 DPI、系统高对比、中文 IME 与物理鼠标；托管原生控件截图只能说明该夹具在该设置下的结果。

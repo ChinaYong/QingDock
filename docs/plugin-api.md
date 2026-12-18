@@ -96,7 +96,7 @@ try {
 
 插件将待展示文本写到 UTF-8 stdout；错误写到 stderr 并返回非零退出码。宿主把输出放在「指令输出」页并附退出码。保护上限：清单 128 KiB、单包至多 64 个动作、每个动作至多 12 条规则、启用动作总量受限、输出分流有长度上限。运行最多 60 秒；取消会终止直接启动的子进程，不能保证它另行创建的进程退出。
 
-可参考 [示例清单](../rust/assets/sample/url-inspect/plugin.json) 和 [Rust 示例实现](../rust/examples/url-inspect.rs)。
+可参考 [示例清单](https://github.com/ChinaYong/QingDock/blob/main/rust/assets/sample/url-inspect/plugin.json) 和 [Rust 示例实现](https://github.com/ChinaYong/QingDock/blob/main/rust/examples/url-inspect.rs)。
 
 #### 作者上手：构建一个可导入的 Windows 示例
 
@@ -111,7 +111,7 @@ Copy-Item -LiteralPath 'rust/assets/sample/url-inspect/plugin.json','rust/target
 $package
 ```
 
-这两个文件与 [Windows CI 打包步骤](../.github/workflows/windows.yml) 相同。无同 ID 插件的测试配置中，导入显示出的普通本地目录，确认默认停用，再按上面的步骤启用。在主页输入 `url https://example.invalid/a?x=1`，或从其他应用选中同一网址后打开超级面板。选择「拆解网址」并确认后才运行，核对输出中的域名、路径和参数；查询或预览不会启动程序。
+这两个文件与 [Windows CI 打包步骤](https://github.com/ChinaYong/QingDock/blob/main/.github/workflows/windows.yml) 相同。无同 ID 插件的测试配置中，导入显示出的普通本地目录，确认默认停用，再按上面的步骤启用。在主页输入 `url https://example.invalid/a?x=1`，或从其他应用选中同一网址后打开超级面板。选择「拆解网址」并确认后才运行，核对输出中的域名、路径和参数；查询或预览不会启动程序。
 
 写自己的插件时，不必链接或编译轻坞宿主。用你熟悉的语言生成本地 Windows EXE，连同代码需要的运行文件和 `plugin.json` 一起打包；换成自己的全局唯一包 ID、包内唯一动作 ID，并让 `Run.Path` 指向包内程序。`Process` 按上文读取 UTF-8 stdin JSON、输出 UTF-8 stdout；源码和清单本身不等于已构建、已在轻坞验证的插件包。
 
