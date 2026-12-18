@@ -51,26 +51,6 @@ fn main() {
                 }
                 return if SendMessageW(edit, EM_GETSEL, 0, 0) == 0 { 1 } else { 2 };
             }
-            // Delayed-reply fixture: foreground activation is asynchronous
-            // across input queues. Prepare the Edit and hand off permission only
-            // in a separate message, after the host has observed our activation.
-            n if n == WM_APP + 4 => {
-                SetForegroundWindow(h);
-                return 0;
-            }
-            n if n == WM_APP + 5 => {
-                if GetForegroundWindow() != h { return 0; }
-                let edit = GetDlgItem(h, EDIT);
-                SetFocus(edit);
-                SendMessageW(edit, EM_SETSEL, 0, -1);
-                let (mut start, mut end) = (0u32, 0u32);
-                SendMessageW(edit, EM_GETSEL, (&mut start as *mut u32) as WPARAM, (&mut end as *mut u32) as LPARAM);
-                let length = GetWindowTextLengthW(edit);
-                let selected = !edit.is_null() && GetFocus() == edit && length > 0
-                    && start == 0 && end == length as u32;
-                return 1 | (if selected { 2 } else { 0 })
-                    | (if selected && AllowSetForegroundWindow(w as u32) != 0 { 4 } else { 0 });
-            }
             WM_TIMER => {
                 DestroyWindow(h);
                 return 0;

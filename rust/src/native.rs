@@ -920,23 +920,32 @@ fn non_blank_selection(text: String) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
-// Call while holding the clipboard open to prevent interleaving restoration with another write.
-fn decode_copied_selection(data: &[u8]) -> (Option<String>, bool) {
-    let mut units = data.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]]));
-    let mut terminated = false;
-    let text = String::from_utf16_lossy(&units.by_ref().take_while(|&unit| {
-        terminated = unit == 0;
-        !terminated
-    }).collect::<Vec<_>>());
-    let text = non_blank_selection(text);
-    let confirmed_empty = text.is_none() && terminated;
-    (text, confirmed_empty)
+const INCOMPLETE_SELECTION: &str = "未能完整读取选区。";
+
+fn decode_copied_selection(data: &[u8]) -> Res<(Option<String>, bool)> {
+    let mut text = Vec::new();
+    for bytes in data.chunks_exact(2).take(core::MAX_TEXT + 1) {
+        let unit = u16::from_le_bytes([bytes[0], bytes[1]]);
+        if unit == 0 {
+            // CF_UNICODETEXT is NUL-terminated; GlobalSize may include padding.
+            let text = String::from_utf16(&text).map_err(|_| INCOMPLETE_SELECTION)?;
+            let text = non_blank_selection(text);
+            let confirmed_empty = text.is_none();
+            return Ok((text, confirmed_empty));
+        }
+        if text.len() == core::MAX_TEXT {
+            break;
+        }
+        text.push(unit);
+    }
+    Err(INCOMPLETE_SELECTION.into())
 }
 
+// Call while holding the clipboard open to prevent interleaving restoration with another write.
 fn read_and_restore_text(prev: &[(u32, Vec<u8>)]) -> Res<(Option<String>, bool)> {
     let new = read_format(13, (core::MAX_TEXT + 1) * 2, true);
     put_formats(prev)?;
-    Ok(decode_copied_selection(&new?))
+    decode_copied_selection(&new?)
 }
 
 enum Selection {
@@ -946,6 +955,7 @@ enum Selection {
     Password,
     Unsupported,
     RangeUnavailable,
+    Incomplete,
     FocusUnverified,
     DocumentUnreadable(DocumentReadIssue),
     TimedOut,
@@ -980,6 +990,7 @@ fn selection_unavailable(selection: &Selection, fallback: bool) -> &'static str 
         Selection::TimedOut => "读取选区超时。",
         Selection::Unsupported => "本次未取得文本选区接口。",
         Selection::RangeUnavailable => "应用未返回可读的选区范围。",
+        Selection::Incomplete => INCOMPLETE_SELECTION,
         Selection::FocusUnverified => "无法确认选区的焦点来源。",
         Selection::DocumentUnreadable(issue) => match issue {
             DocumentReadIssue::FocusUnverified => "未能确认同一文档的焦点。",
@@ -1027,7 +1038,7 @@ impl SmokeUiaOutcome {
             Selection::Unsupported => Self::Unsupported,
             Selection::TimedOut => Self::Timeout,
             Selection::Unknown | Selection::FocusUnverified | Selection::RangeUnavailable
-            | Selection::DocumentUnreadable(_) => Self::Unknown,
+            | Selection::Incomplete | Selection::DocumentUnreadable(_) => Self::Unknown,
             Selection::Busy => Self::LeaseBusy,
         }
     }
@@ -1137,34 +1148,41 @@ unsafe fn text_pattern_selection(el: &IUIAutomationElement, trace: Option<&Smoke
     let Ok(count) = ranges.Length() else {
         return Selection::RangeUnavailable;
     };
-    let mut text = String::new();
-    let mut complete = (0..=64).contains(&count);
-    for i in 0..count.min(64) {
-        let limit = core::MAX_TEXT.saturating_sub(text.chars().count());
-        if limit == 0 {
-            complete = false;
-            break;
-        }
-        let Ok(part) = ranges.GetElement(i).and_then(|r| r.GetText(limit as i32)) else {
-            return Selection::RangeUnavailable;
-        };
-        // If the existing bounded request filled its limit, the provider
-        // did not prove that no more units remain. Do not query again.
-        complete &= uia_read_complete(part.len(), limit);
-        text.push_str(&part.to_string());
+    bounded_uia_selection(count, |i, limit| {
+        ranges.GetElement(i).and_then(|r| r.GetText(limit as i32)).ok()
+    })
+}
+
+fn bounded_uia_selection<T: std::ops::Deref<Target = [u16]>>(
+    count: i32,
+    mut read: impl FnMut(i32, usize) -> Option<T>,
+) -> Selection {
+    if !(0..=64).contains(&count) {
+        return Selection::Incomplete;
     }
-    classify_bounded_uia_text(text, complete)
-}
-
-fn uia_read_complete(returned: usize, requested: usize) -> bool {
-    returned < requested
-}
-
-fn classify_bounded_uia_text(text: String, complete: bool) -> Selection {
+    let mut text = String::new();
+    let mut remaining = core::MAX_TEXT;
+    for i in 0..count {
+        let Some(part) = read(i, remaining) else {
+            // Preserve the existing fallback for an unavailable first range.
+            // Once any range was read, a failure means the group is incomplete.
+            return if i == 0 { Selection::RangeUnavailable } else { Selection::Incomplete };
+        };
+        let len = part.len();
+        // A filled bounded request cannot establish the end of the range.
+        // Count UTF-16 units across ranges, not Rust scalar values.
+        if len >= remaining || part.contains(&0) {
+            return Selection::Incomplete;
+        }
+        let Ok(decoded) = String::from_utf16(&part) else {
+            return Selection::Incomplete;
+        };
+        remaining -= len;
+        text.push_str(&decoded);
+    }
     match non_blank_selection(text) {
         Some(selected) => Selection::Found(selected),
-        None if complete => Selection::ConfirmedEmpty,
-        None => Selection::Empty,
+        None => Selection::ConfirmedEmpty,
     }
 }
 
@@ -1174,18 +1192,71 @@ fn bind_complete_empty(focus_bound: bool) -> Selection {
 
 #[cfg(test)]
 #[test]
-fn complete_empty_proof_never_comes_from_a_truncated_prefix_or_no_text_boundary() {
-    assert!(matches!(classify_bounded_uia_text(" \t".into(), true), Selection::ConfirmedEmpty));
-    assert!(uia_read_complete(2, 3) && !uia_read_complete(2, 2));
-    assert!(matches!(classify_bounded_uia_text(" \t".into(), uia_read_complete(2, 2)), Selection::Empty));
-    assert!(matches!(classify_bounded_uia_text("  text".into(), false), Selection::Found(_)));
+fn complete_empty_proof_requires_a_complete_read_and_the_original_text_scope() {
+    assert!(matches!(bounded_uia_selection::<Vec<u16>>(0, |_, _| panic!("unexpected range")),
+        Selection::ConfirmedEmpty));
+    assert!(matches!(bounded_uia_selection(1, |_, _| Some(" \t".encode_utf16().collect::<Vec<_>>())),
+        Selection::ConfirmedEmpty));
     assert!(matches!(scoped_text_selection([(false, Selection::ConfirmedEmpty)]), Selection::Empty));
     assert!(matches!(scoped_text_selection([(true, Selection::ConfirmedEmpty)]), Selection::ConfirmedEmpty));
     assert!(matches!(bind_complete_empty(false), Selection::Empty));
     assert!(matches!(bind_complete_empty(true), Selection::ConfirmedEmpty));
-    assert_eq!(decode_copied_selection(&[b' ', 0, b'\t', 0, 0, 0]), (None, true));
-    assert_eq!(decode_copied_selection(&[b' ', 0, b'\t', 0]), (None, false));
-    assert_eq!(decode_copied_selection(&[b'x', 0, 0, 0]), (Some("x".into()), false));
+}
+
+#[cfg(test)]
+#[test]
+fn bounded_uia_rejects_omitted_ranges_full_budget_and_failed_suffix() {
+    for count in [-1, 65] {
+        assert!(matches!(bounded_uia_selection::<Vec<u16>>(count, |_, _| panic!("read an incomplete group")),
+            Selection::Incomplete));
+    }
+    assert!(matches!(bounded_uia_selection(64, |i, _| Some(vec![if i == 63 { b'z' } else { b'x' } as u16])),
+        Selection::Found(text) if text == format!("{}z", "x".repeat(63))));
+    for unit in [32, b'x' as u16] {
+        for extra in [0, 1] {
+            assert!(matches!(bounded_uia_selection(1, |_, limit| Some(vec![unit; limit + extra])),
+                Selection::Incomplete));
+        }
+    }
+    assert!(matches!(bounded_uia_selection(2, |i, _| (i == 0).then(|| vec![b'x' as u16])),
+        Selection::Incomplete));
+    assert!(matches!(bounded_uia_selection::<Vec<u16>>(1, |_, _| None), Selection::RangeUnavailable));
+    for malformed in [vec![0xd800], vec![b'x' as u16, 0, b'y' as u16]] {
+        assert!(matches!(bounded_uia_selection(1, |_, _| Some(malformed.clone())), Selection::Incomplete));
+    }
+    let candidates = std::iter::once((false, Selection::Incomplete))
+        .chain(std::iter::once_with(|| panic!("replaced an incomplete capture with an ancestor")));
+    assert!(matches!(scoped_text_selection(candidates), Selection::Incomplete));
+}
+
+#[cfg(test)]
+#[test]
+fn bounded_uia_joins_complete_ranges_with_verbatim_utf16() {
+    let parts = [" 甲🦊\r\n", "乙\t "].map(|part| part.encode_utf16().collect::<Vec<_>>());
+    let selected = bounded_uia_selection(2, |i, limit| {
+        assert_eq!(limit, core::MAX_TEXT - if i == 0 { 0 } else { parts[0].len() });
+        Some(parts[i as usize].as_slice())
+    });
+    assert!(matches!(selected, Selection::Found(text) if text == " 甲🦊\r\n乙\t "));
+}
+
+#[cfg(test)]
+#[test]
+fn copied_selection_requires_a_terminator_within_the_budget_and_valid_utf16() {
+    let encode = |units: &[u16]| units.iter().copied().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+    let exact = " 甲🦊\r\n乙\t ";
+    assert_eq!(decode_copied_selection(&encode(&wide(exact))), Ok((Some(exact.into()), false)));
+    assert_eq!(decode_copied_selection(&[b' ', 0, b'\t', 0, 0, 0]), Ok((None, true)));
+    assert_eq!(decode_copied_selection(&[0, 0]), Ok((None, true)));
+    assert_eq!(decode_copied_selection(&[b'x', 0, 0, 0, 0xff]), Ok((Some("x".into()), false)));
+    for malformed in [&[][..], &[b' ', 0, b'\t', 0], &[b'x', 0, 0], &[0, 0xd8, 0, 0]] {
+        assert_eq!(decode_copied_selection(malformed), Err(INCOMPLETE_SELECTION.into()));
+    }
+    let mut units = vec![b'x' as u16; core::MAX_TEXT + 1];
+    units.push(0);
+    assert_eq!(decode_copied_selection(&encode(&units)), Err(INCOMPLETE_SELECTION.into()));
+    units[core::MAX_TEXT] = 0;
+    assert_eq!(decode_copied_selection(&encode(&units)), Ok((Some("x".repeat(core::MAX_TEXT)), false)));
 }
 
 fn access_budget_open(deadline: Option<Instant>) -> bool {
@@ -1686,6 +1757,9 @@ fn selection_with_lease(
     match selected {
         Selection::Found(text) => return Ok(Some(text)),
         Selection::Password => return Err("不读取密码字段。".into()),
+        // Do not turn a partially read group into a new object or an empty
+        // selection by proceeding down the native edit fallback.
+        Selection::Incomplete => return Err(selection_unavailable(&selected, fallback).into()),
         Selection::Empty | Selection::ConfirmedEmpty | Selection::Unsupported | Selection::RangeUnavailable
         | Selection::FocusUnverified | Selection::DocumentUnreadable(_) | Selection::TimedOut
         | Selection::Unknown | Selection::Busy => {}
@@ -1982,7 +2056,7 @@ mod plugin_process_tests {
                 std::ptr::null(),
             );
             assert!(!h.is_null());
-            let encode = |s| {
+            let encode = |s: &str| {
                 wide(s)
                     .into_iter()
                     .flat_map(u16::to_le_bytes)
@@ -2006,7 +2080,14 @@ mod plugin_process_tests {
                     let saved = read_format(13, 4096, false).unwrap();
                     assert!(saved.starts_with(&encode(original)));
                 }
+                // The real terminator is beyond the bounded read. Reject the
+                // copied prefix but still leave the old clipboard in place.
+                put_formats(&[(13, encode(&"x".repeat(core::MAX_TEXT + 1)))]).unwrap();
+                let result = read_and_restore_text(&[(13, encode(original))]);
+                let restored = read_format(13, 4096, false).unwrap().starts_with(&encode(original));
                 EmptyClipboard();
+                assert_eq!(result, Err(INCOMPLETE_SELECTION.into()));
+                assert!(restored);
             }
             DestroyWindow(h);
         }
@@ -2268,7 +2349,7 @@ mod selection_tests {
     #[test]
     fn ia2_document_fallback_accepts_only_a_positive_exact_range() {
         for selected in [Selection::Empty, Selection::Password, Selection::FocusUnverified,
-            Selection::TimedOut, Selection::Busy, Selection::Unknown, Selection::Found("old".into()),
+            Selection::Incomplete, Selection::TimedOut, Selection::Busy, Selection::Unknown, Selection::Found("old".into()),
             Selection::DocumentUnreadable(DocumentReadIssue::EmbeddedObject)]
         {
             assert!(!ia2_has_fallback(true, true, &selected));
@@ -2285,7 +2366,7 @@ mod selection_tests {
             assert!(document_failure_allows_manual_recovery(selection_unavailable(&Selection::DocumentUnreadable(issue), false)));
         }
         for disallowed in [Selection::Empty, Selection::Password, Selection::Unknown, Selection::FocusUnverified,
-            Selection::TimedOut, Selection::Busy, Selection::RangeUnavailable,
+            Selection::Incomplete, Selection::TimedOut, Selection::Busy, Selection::RangeUnavailable,
             Selection::DocumentUnreadable(DocumentReadIssue::FocusUnverified)]
         {
             assert!(!document_failure_allows_manual_recovery(selection_unavailable(&disallowed, false)));
