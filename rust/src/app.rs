@@ -19949,6 +19949,16 @@ exit $Code
             for idx in 1..=7 {
                 self.pins.toggle(Surface::Selection, &format!("example.long-panel/a{idx}"));
             }
+            // Keep a known, local final target for End and native click. New
+            // equal-score empty actions may now follow Settings; pin those
+            // exact matches only in this fixture, not in the user's profile.
+            for hit in self.registry.query_pick(&HostInput::None, &[]).into_iter()
+                .skip_while(|hit| hit.id != "core/panel/settings").skip(1)
+            {
+                if !self.pins.pinned(Surface::Selection, &hit.id) {
+                    self.pins.toggle(Surface::Selection, &hit.id);
+                }
+            }
             self.capture_done(Ok(String::new()));
             self.dispatch_native_message(&message);
             let long_height = height(self.h);
@@ -19957,9 +19967,13 @@ exit $Code
             let max_list_h = selection_panel::PANEL_MAX_VISIBLE_ROWS as i32 * row_px + 4;
             let last_is_settings = matches!(
                 self.items.last(),
-                Some((_, Action::Registered(m))) if matches!(m.run, Run::OpenSettings)
+                Some((_, Action::Registered(m))) if m.id == "core/panel/settings" && matches!(m.run, Run::OpenSettings)
             );
+            let long_actions = self.items.iter().filter(|(_, action)| matches!(
+                action, Action::Registered(hit) if hit.plugin == "example.long-panel"
+            )).count();
             long_list = self.items.len() > selection_panel::PANEL_MAX_VISIBLE_ROWS
+                && long_actions == 7
                 && list_count == self.items.len()
                 && long_height > empty_height
                 && height(self.list) <= max_list_h
