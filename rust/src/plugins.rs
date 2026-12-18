@@ -271,6 +271,167 @@ pub struct Package {
     pub problem: Option<String>,
     pub root: Option<PathBuf>,
 }
+// An advisory UI freshness marker, not a trust check or an execution permit.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExternalManifestRevision {
+    length: usize,
+    fingerprint: u64,
+}
+
+#[cfg(any(windows, test))]
+impl ExternalManifestRevision {
+    fn new(raw: &str) -> Self {
+        use std::{hash::{BuildHasher, RandomState}, sync::OnceLock};
+        static SEED: OnceLock<RandomState> = OnceLock::new();
+        Self { length: raw.len(), fingerprint: SEED.get_or_init(RandomState::new).hash_one(raw) }
+    }
+
+    pub(crate) fn matches(&self, raw: &str) -> bool {
+        raw.len() == self.length && *self == Self::new(raw)
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeclarationRun { Process, Window }
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeclarationState { NotDeclared, Disabled, Hidden, Effective, Unavailable }
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DeclarationRule {
+    Keyword(String),
+    Regex { capture: Option<usize> },
+    Url,
+    AnyText,
+    NoInput,
+    Image,
+    Files,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DeclarationSurface {
+    pub state: DeclarationState,
+    pub rules: Vec<DeclarationRule>,
+    /// Supported in principle, regardless of package enablement or visibility.
+    /// Not a guarantee that a particular object or text will match.
+    pub supported_rules: Vec<DeclarationRule>,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExternalActionDeclaration {
+    pub id: String,
+    pub title: String,
+    pub run: DeclarationRun,
+    pub requires_url: bool,
+    pub home: DeclarationSurface,
+    pub pick: DeclarationSurface,
+}
+
+/// Management-only snapshot. It contains no callable action or selection.
+/// Defer reading and compiling the selected package to the caller's worker.
+#[cfg(any(windows, test))]
+pub(crate) struct ExternalDeclarationSnapshot {
+    id: String,
+    root: PathBuf,
+    revision: ExternalManifestRevision,
+    enabled: bool,
+    visibility: [Option<bool>; 2],
+    registered_ids: HashSet<String>,
+}
+
+#[cfg(any(windows, test))]
+impl ExternalDeclarationSnapshot {
+    #[cfg(windows)]
+    pub(crate) fn load(&self) -> Res<Vec<ExternalActionDeclaration>> {
+        self.project(&crate::plugin_import::read_preflight_declaration_manifest(&self.root)?)
+    }
+
+    fn project(&self, raw: &str) -> Res<Vec<ExternalActionDeclaration>> {
+        if !self.revision.matches(raw) {
+            return Err("清单已变化，请刷新插件。".into());
+        }
+        let package = manifest(raw)?;
+        if package.id != self.id || package.actions.is_empty() {
+            return Err("清单 ID 不匹配或没有声明动作。".into());
+        }
+        let mut seen = HashSet::new();
+        let mut declarations = Vec::with_capacity(package.actions.len());
+        // Use the real validation path, but discard executable details and
+        // compiled matchers after each action. Never add these to live entries.
+        for action in &package.actions {
+            if !seen.insert(&action.id) {
+                return Err("插件动作 ID 重复。".into());
+            }
+            let parsed = entry(action, &package.id, &self.root)?;
+            let requires_url = parsed.needs_url_payload();
+            let registered = self.registered_ids.contains(&parsed.id);
+            let project_surface = |surface: Surface, visibility: Option<bool>| -> Res<DeclarationSurface> {
+                let mut rules = Vec::new();
+                let mut supported_rules = Vec::new();
+                for rule in parsed.rules_for(surface) {
+                    let label = match rule {
+                        Rule::Keyword(value) => DeclarationRule::Keyword(value.clone()),
+                        Rule::Regex(_, capture) => DeclarationRule::Regex { capture: *capture },
+                        Rule::Url => DeclarationRule::Url,
+                        Rule::Any => DeclarationRule::AnyText,
+                        Rule::Input(InputKind::None) => DeclarationRule::NoInput,
+                        Rule::Input(InputKind::Image) => DeclarationRule::Image,
+                        Rule::Files(FileRule::Any) => DeclarationRule::Files,
+                        _ => return Err("外部插件匹配规则不受支持。".into()),
+                    };
+                    let supported = match label {
+                        // Pick only acquires text, file groups and confirmed
+                        // empty selections. Opening a local image is separate.
+                        DeclarationRule::Image => surface == Surface::Launcher && !requires_url,
+                        DeclarationRule::Files | DeclarationRule::NoInput => !requires_url,
+                        _ => true,
+                    };
+                    if supported && !supported_rules.contains(&label) {
+                        supported_rules.push(label.clone());
+                    }
+                    if !rules.contains(&label) {
+                        rules.push(label);
+                    }
+                }
+                let state = if rules.is_empty() {
+                    DeclarationState::NotDeclared
+                } else if !self.enabled {
+                    DeclarationState::Disabled
+                } else if !registered || supported_rules.is_empty() || visibility.is_none() {
+                    DeclarationState::Unavailable
+                } else if visibility == Some(false) {
+                    DeclarationState::Hidden
+                } else {
+                    DeclarationState::Effective
+                };
+                Ok(DeclarationSurface { state, rules, supported_rules })
+            };
+            let home = project_surface(Surface::Launcher, self.visibility[0])?;
+            let pick = project_surface(Surface::Selection, self.visibility[1])?;
+            let run = match parsed.run {
+                Run::External { .. } => DeclarationRun::Process,
+                Run::ExternalWindow { .. } => DeclarationRun::Window,
+                _ => return Err("外部插件运行模式不受支持。".into()),
+            };
+            declarations.push(ExternalActionDeclaration {
+                id: parsed.id,
+                title: parsed.title,
+                run,
+                requires_url,
+                home,
+                pick,
+            });
+        }
+        Ok(declarations)
+    }
+}
+
 const ENABLED_FILE: &str = "plugins-enabled.json";
 pub(crate) const VISIBILITY_FILE: &str = "plugin-visibility.json";
 
@@ -445,6 +606,8 @@ impl TranslationBinding {
 pub struct Registry {
     pub packages: Vec<Package>,
     entries: Vec<Entry>,
+    #[cfg(any(windows, test))]
+    external_revisions: BTreeMap<String, ExternalManifestRevision>,
     pub errors: Vec<String>,
     state: EnabledState,
     visibility: Visibility,
@@ -1061,6 +1224,8 @@ impl Registry {
             roots.pop();
         }
         let mut seen: HashSet<String> = s.packages.iter().map(|p| p.id.clone()).collect();
+        #[cfg(any(windows, test))]
+        let mut undeclarable_ids = HashSet::new();
         for root in roots {
             let location = root.file_name().unwrap_or_default().to_string_lossy();
             let read = match std::fs::read_dir(&root) {
@@ -1096,21 +1261,42 @@ impl Registry {
                     s.errors.push(format!("{source}：{problem}"));
                     continue;
                 }
-                let m = match read_manifest(&file) {
+                let raw = match read(&file) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        s.errors.push(format!("{source}：{e}"));
+                        continue;
+                    }
+                };
+                let m = match manifest(&raw) {
                     Ok(v) if !seen.contains(&v.id) && !v.id.starts_with("qingdock.") => v,
-                    Ok(_) => {
+                    Ok(v) => {
+                        #[cfg(any(windows, test))]
+                        s.external_revisions.remove(&v.id);
+                        #[cfg(not(any(windows, test)))]
+                        let _ = v;
                         s.errors.push(format!(
                             "{source}：插件 ID 重复或使用了保留前缀。"
                         ));
                         continue;
                     }
                     Err(e) => {
-                        s.errors
-                            .push(format!("{source}：{e}"));
+                        // A parseable ID in an otherwise invalid second manifest is
+                        // still ambiguous for management, not a new live candidate.
+                        #[cfg(any(windows, test))]
+                        if let Some(id) = extract_manifest_id_for_conflict(&raw) {
+                            s.external_revisions.remove(&id);
+                            undeclarable_ids.insert(id);
+                        }
+                        s.errors.push(format!("{source}：{e}"));
                         continue;
                     }
                 };
                 seen.insert(m.id.clone());
+                #[cfg(any(windows, test))]
+                if !undeclarable_ids.contains(&m.id) {
+                    s.external_revisions.insert(m.id.clone(), ExternalManifestRevision::new(&raw));
+                }
                 s.package(&m, Some(root.clone()), false);
                 if !s.enabled(&m.id) {
                     continue;
@@ -1310,6 +1496,28 @@ impl Registry {
         self.entries.iter().any(|entry| {
             matches!(&entry.run, Run::Shortcut(shortcut) if shortcut.history_id.as_deref() == Some(id))
                 && entry.rules_for(Surface::Launcher).any(|rule| matches!(rule, Rule::Keyword(_)))
+        })
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn external_manifest_revision(&self, plugin: &str) -> Option<ExternalManifestRevision> {
+        self.external_revisions.get(plugin).copied()
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn external_declaration_snapshot(&self, plugin: &str) -> Res<ExternalDeclarationSnapshot> {
+        let package = self.packages.iter().find(|p| p.id == plugin)
+            .ok_or("找不到插件。")?;
+        let root = package.root.clone().ok_or("这不是外部插件。")?;
+        let revision = self.external_manifest_revision(plugin)
+            .ok_or("插件 ID 存在冲突，无法确认清单声明。")?;
+        let visibility = [Surface::Launcher, Surface::Selection].map(|surface| {
+            (!matches!(self.visibility, Visibility::Invalid)).then(|| self.plugin_visible(plugin, surface))
+        });
+        let registered_ids = self.entries.iter().filter(|entry| entry.plugin == plugin)
+            .map(|entry| entry.id.clone()).collect();
+        Ok(ExternalDeclarationSnapshot {
+            id: plugin.into(), root, revision, enabled: package.enabled, visibility, registered_ids,
         })
     }
 
@@ -1614,6 +1822,7 @@ pub(crate) const COPY_SELECTION_TEXT: &str = "core/object/copy-selection-text";
 pub(crate) const SYSTEM_RESOURCE: &str = "core/sys";
 pub(crate) const URL_INSPECT: &str = "example.url-inspect/inspect";
 
+#[cfg(test)]
 fn read_manifest(path: &Path) -> Res<Manifest> {
     manifest(&read(path)?)
 }
@@ -1782,6 +1991,126 @@ mod tests {
         let r = Registry::load(&Settings::default(), &root, &root);
         (root, r)
     }
+    #[test]
+    fn external_declarations_are_separate_from_live_rules_and_capture() {
+        use DeclarationRule as RuleLabel;
+        use DeclarationState as State;
+        let (root, _) = fixture();
+        let file = root.join("plugins/sample/plugin.json");
+        let raw = r#"{"ApiVersion":1,"Id":"fixture.declared","Name":"Demo","Version":"1","Actions":[
+            {"Id":"report","Title":"同名","Surfaces":["Launcher","Selection"],"Match":[
+                {"Kind":"Keyword","Value":"report","Surfaces":["Launcher"]},
+                {"Kind":"Regex","Value":"^report (.+)$","Capture":1,"Surfaces":["Launcher"]},
+                {"Kind":"Files"},{"Kind":"Image","Surfaces":["Launcher"]}],
+                "Run":{"Kind":"Process","Path":"not-installed.ps1"}},
+            {"Id":"window","Title":"同名","Surfaces":["Selection"],"Match":[{"Kind":"Image"}],
+                "Run":{"Kind":"Window","Path":"not-installed.exe","Args":["fixed-only"]}},
+            {"Id":"ready","Title":"独立窗口","Surfaces":["Selection"],
+                "Match":[{"Kind":"NoInput"},{"Kind":"AnyText"}],
+                "Run":{"Kind":"Window","Path":"not-installed.exe","Args":["fixed-only"]}}
+        ]}"#;
+        std::fs::write(&file, raw).unwrap();
+        let id = "fixture.declared";
+        let report = "fixture.declared/report";
+        let load = || Registry::load(&Settings::default(), &root, &root);
+        let registry = load();
+        let snapshot = registry.external_declaration_snapshot(id).unwrap();
+        let declared = snapshot.project(&read(&file).unwrap()).unwrap();
+        assert_eq!(declared[0].id, report);
+        assert_eq!(declared[0].title, declared[1].title);
+        assert_ne!(declared[0].id, declared[1].id);
+        assert_eq!(declared[0].run, DeclarationRun::Process);
+        assert_eq!(declared[0].home.rules, [
+            RuleLabel::Keyword("report".into()), RuleLabel::Regex { capture: Some(1) },
+            RuleLabel::Files, RuleLabel::Image,
+        ]);
+        assert_eq!(declared[0].home.rules, declared[0].home.supported_rules);
+        assert_eq!(declared[0].pick.rules, [RuleLabel::Files]);
+        assert_eq!(declared[0].home.state, State::Disabled);
+        assert_eq!(declared[1].run, DeclarationRun::Window);
+        assert_eq!(declared[1].home.state, State::NotDeclared);
+        assert_eq!(declared[1].pick.rules, [RuleLabel::Image]);
+        assert!(declared[1].pick.supported_rules.is_empty());
+        assert_eq!(declared[1].pick.state, State::Disabled);
+        assert!(!registry.action_supports(report, Surface::Launcher));
+        assert!(!registry.query(Surface::Launcher, "report example", false)
+            .iter().any(|hit| hit.id == report));
+        assert!(registry.action_catalog(id).is_empty());
+
+        std::fs::write(root.join(ENABLED_FILE), registry.toggled_json(id).unwrap()).unwrap();
+        std::fs::write(root.join(VISIBILITY_FILE), r#"{"fixture.declared":{"HideSelection":true}}"#).unwrap();
+        let registry = load();
+        let declared = registry.external_declaration_snapshot(id).unwrap().project(&read(&file).unwrap()).unwrap();
+        assert_eq!(declared[0].home.state, State::Effective);
+        assert_eq!(declared[0].pick.state, State::Hidden);
+        assert_eq!(declared[1].pick.state, State::Unavailable);
+        assert_eq!(declared[2].pick.state, State::Hidden);
+        assert_eq!(registry.query(Surface::Launcher, "report example", false)
+            .into_iter().find(|hit| hit.id == report).unwrap().input, "example");
+
+        std::fs::remove_file(root.join(VISIBILITY_FILE)).unwrap();
+        let registry = load();
+        let declared = registry.external_declaration_snapshot(id).unwrap().project(&read(&file).unwrap()).unwrap();
+        assert_eq!(declared[2].pick.state, State::Effective);
+        let window = registry.query(Surface::Selection, "private sample", false)
+            .into_iter().find(|hit| hit.id == "fixture.declared/ready").unwrap();
+        assert!(window.input.is_empty());
+        assert!(matches!(window.run, Run::ExternalWindow { args, .. } if args == ["fixed-only"]));
+        let path_group = HostInput::files(vec![root.join("two.txt"), root.join("one")]).unwrap();
+        let hits = registry.query_pick(&path_group, &[ShellItemKind::File, ShellItemKind::Folder]);
+        assert!(hits.iter().any(|hit| hit.id == report && hit.input.is_empty()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn external_declarations_reject_changed_invalid_or_ambiguous_manifests() {
+        let (root, initial) = fixture();
+        let id = "example.url-inspect";
+        let file = root.join("plugins/sample/plugin.json");
+        let raw = read(&file).unwrap();
+        let initial_revision = initial.external_manifest_revision(id).unwrap();
+        let snapshot = initial.external_declaration_snapshot(id).unwrap();
+        let rows = snapshot.project(&read(&file).unwrap()).unwrap();
+        assert!(rows[0].requires_url);
+        assert!(initial_revision.matches(&raw));
+        assert!(initial.external_declaration_snapshot(ANYWHERE).is_err());
+        let load = || Registry::load(&Settings::default(), &root, &root);
+        let mut manifest: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let original = manifest.clone();
+        manifest["Actions"][0]["Title"] = serde_json::json!("Changed");
+        std::fs::write(&file, manifest.to_string()).unwrap();
+        assert!(!initial_revision.matches(&manifest.to_string()));
+        assert!(snapshot.project(&read(&file).unwrap()).unwrap_err().contains("刷新"));
+        assert_eq!(load().external_declaration_snapshot(id).unwrap().project(&read(&file).unwrap()).unwrap()[0].title, "Changed");
+
+        manifest = original.clone();
+        let duplicate = manifest["Actions"][0].clone();
+        manifest["Actions"].as_array_mut().unwrap().push(duplicate);
+        std::fs::write(&file, manifest.to_string()).unwrap();
+        assert!(load().external_declaration_snapshot(id).unwrap().project(&read(&file).unwrap()).unwrap_err().contains("重复"));
+
+        manifest = original.clone();
+        manifest["Actions"][0]["Match"] = serde_json::json!([{"Kind":"Regex","Value":"[bad"}]);
+        std::fs::write(&file, manifest.to_string()).unwrap();
+        assert!(load().external_declaration_snapshot(id).unwrap().project(&read(&file).unwrap()).is_err());
+
+        manifest = original.clone();
+        manifest["ApiVersion"] = serde_json::json!(2);
+        std::fs::write(&file, manifest.to_string()).unwrap();
+        assert!(load().external_declaration_snapshot(id).is_err());
+
+        std::fs::write(&file, &raw).unwrap();
+        let duplicate_folder = root.join("plugins/second");
+        std::fs::create_dir(&duplicate_folder).unwrap();
+        for duplicate_bytes in [&raw, &manifest.to_string()] {
+            std::fs::write(duplicate_folder.join("plugin.json"), duplicate_bytes).unwrap();
+            let registry = load();
+            assert!(registry.external_manifest_revision(id).is_none());
+            assert!(registry.external_declaration_snapshot(id).is_err());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn pick_quick_workbench_is_only_a_confirmed_empty_visible_shortcuts_entry() {
         let (root, default) = fixture();

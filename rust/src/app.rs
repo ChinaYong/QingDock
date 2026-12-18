@@ -206,6 +206,7 @@ const PIN: u16 = 126;
 const COPY_QUESTION: u16 = 144;
 const NAV_HOST_LOG: u16 = 145;
 const NAV_QUICK_RUN: u16 = 146;
+const NAV_PLUGIN_CHECK_FILES: u16 = 147;
 const SESSION_NEW: usize = 700;
 const SESSION_FIRST: usize = 710;
 const TRAY_ID: u32 = 1;
@@ -228,6 +229,7 @@ enum Event {
     PreviewChange,
     HomeResultInvoke { row: usize, input: u64, rows: u64 },
     HomePreviewInvoke(isize),
+    PluginCheckFiles { row: isize, epoch: u64 },
     PickVisibilityTick,
     QuestionPasteTick,
     HomeVisionPasteTick,
@@ -262,6 +264,11 @@ thread_local! {
     static WPF_SMOKE_UIA: RefCell<Option<(usize, u32, Arc<native::SmokeUiaTrace>)>> = const { RefCell::new(None) };
 }
 thread_local! {static HOME_RESULT_ROWS: Cell<u64> = const { Cell::new(0) };}
+thread_local! {static PLUGIN_DETAIL_EPOCH: Cell<u64> = const { Cell::new(0) };}
+
+fn invalidate_plugin_details() {
+    PLUGIN_DETAIL_EPOCH.with(|epoch| epoch.set(epoch.get().wrapping_add(1)));
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HomePreviewPressSource {
@@ -746,7 +753,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         }
         WM_DRAWITEM if l != 0 && (w == NAV_HOME as usize || w == NAV_INLINE_OPEN as usize
             || w == NAV_CLEAR_INPUT as usize || w == COPY_QUESTION as usize
-            || matches!(w as u16, NAV_PLUGIN_IMPORT | NAV_PLUGIN_HOME_VISIBILITY | NAV_PLUGIN_PANEL_VISIBILITY)
+            || matches!(w as u16, NAV_PLUGIN_IMPORT | NAV_PLUGIN_HOME_VISIBILITY | NAV_PLUGIN_PANEL_VISIBILITY | NAV_PLUGIN_CHECK_FILES)
             || (DO as usize..=PIN as usize).contains(&w)) =>
         {
             launcher_theme::draw_settings_button(hwnd, &*(l as *const DRAWITEMSTRUCT),
@@ -865,7 +872,26 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         WM_COMMAND if w == NAV_CLEAR_SEARCH as usize && l as HWND != GetDlgItem(hwnd, NAV_CLEAR_SEARCH as i32) => return 0,
         WM_COMMAND if matches!(w as u16, NAV_HOME_LIST | NAV_HOME_GROUPED)
             && (l == 0 || l as HWND != GetDlgItem(hwnd, i32::from(w as u16))) => return 0,
-        WM_COMMAND => Event::Command(w as u16, (w >> 16) as u16),
+        WM_COMMAND if w == NAV_PLUGIN_CHECK_FILES as usize => {
+            let button = l as HWND;
+            if button.is_null() || button != GetDlgItem(hwnd, NAV_PLUGIN_CHECK_FILES as i32)
+                || IsWindowVisible(button) == 0
+            {
+                return 0;
+            }
+            Event::PluginCheckFiles {
+                row: send(GetDlgItem(hwnd, LIST as i32), LB_GETCURSEL, 0, 0),
+                epoch: PLUGIN_DETAIL_EPOCH.with(Cell::get),
+            }
+        }
+        WM_COMMAND => {
+            if w as u16 == LIST && (w >> 16) as u16 == 1 {
+                // Invalidate at native notification time, even if A→B→A
+                // happens before the normal App event pump runs again.
+                invalidate_plugin_details();
+            }
+            Event::Command(w as u16, (w >> 16) as u16)
+        }
         WM_ENABLE => {
             external_home::note_modal_enable(hwnd, w != 0);
             URL_MODAL_FOCUS.with(|state| {
@@ -1232,6 +1258,8 @@ enum Worker {
     Done(u64, Res<String>, bool), // final flag: qualifying assistant completion
     UrlFingerprint(u64, Res<u64>),
     ExternalActionEvidence(u64, std::time::Instant, Res<external_home_evidence::Evidence>),
+    PluginDeclarationsDone(u64, PluginDeclarations),
+    PluginFileCheckDone(u64, PluginFileCheck),
     PluginImportDone {
         id: u64,
         result: Res<plugin_import::ImportedPlugin>,
@@ -1317,6 +1345,159 @@ impl Active {
     fn is_stale(&self) -> bool {
         self.stale || self.automatic.as_ref().is_some_and(|permit| !permit.is_current())
     }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PluginDetailTarget {
+    id: String,
+    root: PathBuf,
+    revision: Option<plugins::ExternalManifestRevision>,
+    epoch: u64,
+}
+
+struct PluginDetailReceipt<T> {
+    target: PluginDetailTarget,
+    request: u64,
+    result: Option<T>,
+}
+
+// Fixed, bounded messages only. Raw preflight errors can include untrusted
+// manifest/path strings or OS error text; never put those in the details pane.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PluginFileCheck {
+    Checked,
+    Source,
+    ManifestRead,
+    ManifestInvalid,
+    ManifestChanged,
+    ProgramPath,
+    Unavailable,
+}
+impl PluginFileCheck {
+    fn from_stage(stage: &str) -> Self {
+        match stage {
+            "source" => Self::Source,
+            "manifest_read" => Self::ManifestRead,
+            "manifest" => Self::ManifestInvalid,
+            "manifest_changed" => Self::ManifestChanged,
+            "program_path" => Self::ProgramPath,
+            _ => Self::Unavailable,
+        }
+    }
+    fn caption(self) -> &'static str {
+        match self {
+            Self::Checked => "检查时，清单声明的程序路径均指向包内的普通本地文件。",
+            Self::Source => "未能核对插件目录。检查要求普通本地文件夹及与磁盘一致的路径名称。",
+            Self::ManifestRead => "无法读取包根目录的 plugin.json。请检查该文件是否存在、为普通本地文件且可读，再刷新插件。",
+            Self::ManifestInvalid => "当前 plugin.json 未通过 v1 清单校验。请查看「加载问题」或联系插件作者。",
+            Self::ManifestChanged => "插件清单与当前详情的版本不一致。请刷新插件后再检查。",
+            Self::ProgramPath => "至少一个声明的程序路径未通过检查。请核对文件是否存在、位于包内，以及名称和大小写是否一致。",
+            Self::Unavailable => "未能完成检查。请重试。",
+        }
+    }
+}
+
+fn complete_plugin_detail<T>(
+    receipt: Option<&mut PluginDetailReceipt<T>>,
+    current: Option<&PluginDetailTarget>,
+    request: u64,
+    result: T,
+) -> bool {
+    if let Some(receipt) = receipt.filter(|r|
+        r.request == request && r.result.is_none() && Some(&r.target) == current)
+    {
+        receipt.result = Some(result);
+        true
+    } else {
+        false
+    }
+}
+
+type PluginDeclarations = Res<Vec<plugins::ExternalActionDeclaration>>;
+const PLUGIN_FILE_CHECK_NOTE: &str =
+    "仅核对当时的本地路径。不运行程序，不验证安全、签名、来源或可运行性，也不影响启用或候选。";
+
+fn plugin_detail_text(text: &str, limit: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in text.chars().enumerate() {
+        if i == limit { out.push('…'); break; }
+        // Keep manifest-controlled text on a single line and prevent invisible
+        // bidi controls from reordering generated labels around it.
+        out.push(if ch.is_control() || matches!(ch,
+            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            { ' ' } else { ch });
+    }
+    out
+}
+
+fn format_plugin_declaration(action: &plugins::ExternalActionDeclaration) -> String {
+    use plugins::{DeclarationRule, DeclarationRun, DeclarationState, DeclarationSurface};
+    let rules = |rules: &[DeclarationRule]| rules.iter().map(|rule| match rule {
+        DeclarationRule::Keyword(word) => format!("关键字 {}", plugin_detail_text(word, 42)),
+        DeclarationRule::Regex { capture: Some(n) } => format!("正则（取第 {n} 组）"),
+        DeclarationRule::Regex { capture: None } => "正则".into(),
+        DeclarationRule::Url => "网址".into(),
+        DeclarationRule::AnyText => "非空文字".into(),
+        DeclarationRule::NoInput => "无输入".into(),
+        DeclarationRule::Image => "图片".into(),
+        DeclarationRule::Files => "文件 / 文件夹".into(),
+    }).collect::<Vec<_>>().join("、");
+    let describe = |label: &str, surface: &DeclarationSurface| {
+        let state = match surface.state {
+            DeclarationState::NotDeclared => return format!("{label}：未声明"),
+            DeclarationState::Disabled => "已停用，不参与候选",
+            DeclarationState::Hidden => "入口已隐藏",
+            DeclarationState::Effective => "按受支持规则参与候选",
+            DeclarationState::Unavailable => "当前不可用",
+        };
+        let declared = rules(&surface.rules);
+        let supported = if surface.supported_rules == surface.rules || surface.supported_rules.is_empty() {
+            String::new()
+        } else {
+            format!("；宿主支持：{}", rules(&surface.supported_rules))
+        };
+        let supported = if !surface.rules.is_empty() && surface.supported_rules.is_empty() {
+            "；宿主暂不支持这些规则".into()
+        } else { supported };
+        format!("{label}：声明 {declared}{supported}（{state}）")
+    };
+    let run = match action.run {
+        DeclarationRun::Process => "进程（接收匹配的文字、文件路径或图片元数据，不传文件正文或像素）",
+        DeclarationRun::Window => "独立窗口（仅静态参数，不接收当前输入）",
+    };
+    let url = if action.requires_url { "；另需输入可解析的 HTTP(S) 网址" } else { "" };
+    format!("{} [{run}]\n{}{}\n{}\n{}", plugin_detail_text(&action.title, 96),
+        plugin_detail_text(&action.id, 160), url,
+        describe("主页", &action.home), describe("超级面板", &action.pick))
+}
+
+#[test]
+fn plugin_detail_receipt_requires_exact_request_target_and_epoch() {
+    let target = PluginDetailTarget { id: "fixture.a".into(), root: PathBuf::from("fixture-a"),
+        revision: None, epoch: 17 };
+    let mut receipt = PluginDetailReceipt { target: target.clone(), request: 8, result: None };
+    let other_id = PluginDetailTarget { id: "fixture.b".into(), ..target.clone() };
+    let replacement_root = PluginDetailTarget { root: PathBuf::from("fixture-replacement"), ..target.clone() };
+    let returned_to_original = PluginDetailTarget { epoch: 19, ..target.clone() };
+    let done = PluginFileCheck::Checked;
+    for mismatched in [None, Some(&other_id), Some(&replacement_root), Some(&returned_to_original)] {
+        assert!(!complete_plugin_detail(Some(&mut receipt), mismatched, 8, done));
+        assert!(receipt.result.is_none());
+    }
+    assert!(!complete_plugin_detail(Some(&mut receipt), Some(&target), 7, done));
+    assert!(complete_plugin_detail(Some(&mut receipt), Some(&target), 8, done));
+    assert!(!complete_plugin_detail(Some(&mut receipt), Some(&target), 8, PluginFileCheck::ProgramPath));
+    assert_eq!(receipt.result, Some(done));
+}
+
+#[test]
+fn plugin_file_check_feedback_does_not_echo_untrusted_preflight_diagnostics() {
+    assert_eq!(PluginFileCheck::from_stage("manifest_changed"), PluginFileCheck::ManifestChanged);
+    assert_eq!(PluginFileCheck::from_stage("program_path"), PluginFileCheck::ProgramPath);
+    assert_eq!(PluginFileCheck::from_stage("C:/private/synthetic\n伪造状态"), PluginFileCheck::Unavailable);
+    assert_eq!(plugin_detail_text("甲\n\u{202e}乙字", 4), "甲  乙…");
+    assert!(PLUGIN_FILE_CHECK_NOTE.contains("不影响启用或候选"));
+    assert!(PluginFileCheck::Checked.caption().contains("检查时"));
 }
 
 const PLUGIN_IMPORT_BUSY: &str = "正在导入插件，请稍候…";
@@ -1636,6 +1817,12 @@ struct App {
     quick_settings: Option<QuickSettingsWindow>,
     shortcut_settings_home: Option<CommandHomeReturn>,
     plugin_import_button: HWND,
+    plugin_file_check_button: HWND,
+    plugin_detail_request: Cell<u64>,
+    plugin_file_check_running: Option<u64>,
+    plugin_file_check: Option<PluginDetailReceipt<PluginFileCheck>>,
+    plugin_declaration_running: Cell<Option<u64>>,
+    plugin_declarations: RefCell<Option<PluginDetailReceipt<PluginDeclarations>>>,
     plugin_import_open: bool,
     plugin_import_fixture: Option<Option<PathBuf>>,
     plugin_import_seq: u64,
@@ -2616,6 +2803,8 @@ impl App {
         let question_copy = ctl(h, "Button", "复制问题和背景", WS_TABSTOP | BS_OWNERDRAW as u32, 0, COPY_QUESTION);
         let plugin_import_button = ctl(h, "Button", "导入插件", WS_TABSTOP | BS_OWNERDRAW as u32,
             0, NAV_PLUGIN_IMPORT);
+        let plugin_file_check_button = ctl(h, "Button", "检查程序文件", WS_TABSTOP | BS_OWNERDRAW as u32,
+            0, NAV_PLUGIN_CHECK_FILES);
         let plugin_settings_button = ctl(h, "Button", "插件设置", WS_TABSTOP | BS_OWNERDRAW as u32,
             0, NAV_PLUGIN_SETTINGS);
         let plugin_visibility_buttons = [NAV_PLUGIN_HOME_VISIBILITY, NAV_PLUGIN_PANEL_VISIBILITY]
@@ -2638,7 +2827,7 @@ impl App {
         if [title, hint, status, search_label, search, edit, list, text, results.hwnd(), preview_heading, preview_body, preview_open, preview_thumbnail]
             .into_iter()
             .chain(nav)
-            .chain([question_copy, more, home_help, home_empty, home_object_chip, home_object_clear, home_search_clear, plugin_import_button, plugin_settings_button])
+            .chain([question_copy, more, home_help, home_empty, home_object_chip, home_object_clear, home_search_clear, plugin_import_button, plugin_settings_button, plugin_file_check_button])
             .chain(home_layout_buttons)
             .chain(buttons)
             .chain(plugin_visibility_buttons)
@@ -2805,6 +2994,12 @@ impl App {
             quick_settings: None,
             shortcut_settings_home: None,
             plugin_import_button,
+            plugin_file_check_button,
+            plugin_detail_request: Cell::new(0),
+            plugin_file_check_running: None,
+            plugin_file_check: None,
+            plugin_declaration_running: Cell::new(None),
+            plugin_declarations: RefCell::new(None),
             plugin_import_open: false,
             plugin_import_fixture: None,
             plugin_import_seq: 0,
@@ -3106,7 +3301,7 @@ impl App {
         .chain(self.nav)
         .chain([self.question_copy, self.more, self.home_help, self.home_empty, self.home_object_chip,
             self.home_object_clear, self.home_search_clear, self.preview_heading, self.preview_body, self.preview_open,
-            self.preview_thumbnail, self.plugin_import_button, self.plugin_settings_button])
+            self.preview_thumbnail, self.plugin_import_button, self.plugin_settings_button, self.plugin_file_check_button])
         .chain(self.home_layout_buttons)
         .chain(self.plugin_visibility_buttons)
         .chain(self.buttons)
@@ -3375,8 +3570,11 @@ impl App {
             if self.view == View::Plugins {
                 MoveWindow(self.plugin_import_button, gutter + step * 3, h - px(60),
                     (step - px(7)).max(1), px(30), 1);
-                MoveWindow(self.plugin_settings_button, gutter + step * 4, h - px(60),
-                    (step * 2 - px(7)).max(1), px(30), 1);
+                // Mutually exclusive: built-in settings vs. external package advisory.
+                for button in [self.plugin_settings_button, self.plugin_file_check_button] {
+                    MoveWindow(button, gutter + step * 4, h - px(60),
+                        (step * 2 - px(7)).max(1), px(30), 1);
+                }
             }
             for (i, hw) in self.buttons.iter().enumerate() {
                 MoveWindow(
@@ -3426,6 +3624,7 @@ impl App {
             SetForegroundWindow(self.h);
         }
         if self.view == View::Home { self.refresh_inline_preview(); }
+        if self.view == View::Plugins { self.refresh_plugin_details(); }
         self.request_visible_icons();
         self.focus();
     }
@@ -4035,6 +4234,7 @@ impl App {
     fn render(&mut self) {
         self.reply_projection = None;
         let view = self.view;
+        if view != View::Plugins { self.invalidate_plugin_detail_receipts(); }
         unsafe { DragAcceptFiles(self.h, i32::from(view == View::Home)); }
         if view != View::Pick {
             self.restore_main_size();
@@ -4075,6 +4275,7 @@ impl App {
         show(self.title, view != View::Home);
         show(self.more, builtin.is_none() && (view != View::Pick || self.pick_retry_focus.is_none()));
         show(self.plugin_import_button, view == View::Plugins);
+        show(self.plugin_file_check_button, false);
         show(self.plugin_settings_button, false);
         for button in self.plugin_visibility_buttons { show(button, false); }
         if view != View::Home {
@@ -4736,6 +4937,7 @@ impl App {
             self.refresh_result_icons(true);
             return;
         }
+        if self.view == View::Plugins { self.invalidate_plugin_detail_receipts(); }
         send(self.list, WM_SETREDRAW, 0, 0);
         send(self.list, LB_RESETCONTENT, 0, 0);
         let bytes: usize = self.items.iter().map(|(s, _)| (s.encode_utf16().count() + 1) * 2).sum();
@@ -5149,12 +5351,144 @@ impl App {
             self.refresh_inline_preview();
         }
     }
+    fn selected_plugin_package(&self) -> Option<&plugins::Package> {
+        if self.view != View::Plugins { return None; }
+        let (_, Action::PluginToggle(id)) = self.items.get(self.selected_row() as usize)? else { return None; };
+        self.registry.packages.iter().find(|p| p.id == *id)
+    }
+
+    fn plugin_detail_target(&self) -> Option<PluginDetailTarget> {
+        let package = self.selected_plugin_package()?;
+        Some(PluginDetailTarget {
+            id: package.id.clone(),
+            root: package.root.clone()?,
+            revision: self.registry.external_manifest_revision(&package.id),
+            epoch: PLUGIN_DETAIL_EPOCH.with(Cell::get),
+        })
+    }
+
+    fn invalidate_plugin_detail_receipts(&self) {
+        invalidate_plugin_details();
+        self.plugin_declarations.borrow_mut().take();
+        // Outstanding jobs remain bounded to one of each kind; they cannot
+        // publish to another selection after this detail epoch is invalidated.
+    }
+
+    fn next_plugin_detail_request(&self) -> u64 {
+        let next = self.plugin_detail_request.get().wrapping_add(1);
+        self.plugin_detail_request.set(next);
+        next
+    }
+
+    fn plugin_declaration_details(&self, target: &PluginDetailTarget) -> String {
+        if let Some(receipt) = self.plugin_declarations.borrow().as_ref().filter(|r| r.target == *target) {
+            return match &receipt.result {
+                None => "正在读取清单声明…".into(),
+                Some(Err(_)) => "无法读取当前清单声明。清单可能已改变，请刷新插件或查看「加载问题」。".into(),
+                Some(Ok(actions)) if actions.is_empty() => "清单没有声明动作。".into(),
+                Some(Ok(actions)) => format!("清单声明（不等于当前匹配或可执行）\n{}",
+                    actions.iter().map(format_plugin_declaration).collect::<Vec<_>>().join("\n\n")),
+            };
+        }
+        if unsafe { IsWindowVisible(self.h) } == 0 { return "尚未读取清单声明。".into(); }
+        if self.plugin_declaration_running.get().is_some() {
+            return "正在等待上一项清单读取结束…".into();
+        }
+        let request = self.next_plugin_detail_request();
+        let snapshot = self.registry.external_declaration_snapshot(&target.id);
+        self.plugin_declarations.replace(Some(PluginDetailReceipt {
+            target: target.clone(),
+            request,
+            result: None,
+        }));
+        let bridge = self.bridge.clone();
+        let error = match snapshot {
+            Err(error) => error,
+            Ok(snapshot) => {
+                self.plugin_declaration_running.set(Some(request));
+                if thread::Builder::new().name("qingdock-plugin-declarations".into())
+                    .spawn(move || bridge.send(Worker::PluginDeclarationsDone(request, snapshot.load())))
+                    .is_ok()
+                {
+                    return "正在读取清单声明…".into();
+                }
+                self.plugin_declaration_running.set(None);
+                "无法启动清单读取任务。".into()
+            }
+        };
+        if let Some(receipt) = self.plugin_declarations.borrow_mut().as_mut() {
+            receipt.result = Some(Err(error));
+        }
+        "无法读取当前清单声明。请刷新插件或查看「加载问题」。".into()
+    }
+
+    fn finish_plugin_declarations(&self, request: u64, result: PluginDeclarations) {
+        if self.plugin_declaration_running.get() != Some(request) { return; }
+        self.plugin_declaration_running.set(None);
+        if self.quit || self.view != View::Plugins || unsafe { IsWindowVisible(self.h) } == 0 {
+            self.plugin_declarations.borrow_mut().take();
+            return;
+        }
+        let target = self.plugin_detail_target();
+        complete_plugin_detail(self.plugin_declarations.borrow_mut().as_mut(), target.as_ref(), request, result);
+        // If the old worker belonged to another selection, this redraw may
+        // start the new selection's declaration read, never a file check.
+        self.refresh_plugin_details();
+    }
+
+    fn start_plugin_file_check(&mut self, row: isize, epoch: u64) {
+        if self.view != View::Plugins || self.selected_row() != row
+            || PLUGIN_DETAIL_EPOCH.with(Cell::get) != epoch
+            || unsafe { IsWindowVisible(self.plugin_file_check_button) } == 0
+        {
+            return;
+        }
+        let Some(target) = self.plugin_detail_target() else { return; };
+        if self.plugin_file_check_running.is_some() {
+            self.status("上一项程序文件检查仍在后台运行，结束后可再次点击。");
+            return;
+        }
+        let request = self.next_plugin_detail_request();
+        let revision = target.revision.clone();
+        let root = target.root.clone();
+        let package = target.id.clone();
+        self.plugin_file_check = Some(PluginDetailReceipt { target, request, result: None });
+        if let Some(revision) = revision {
+            self.plugin_file_check_running = Some(request);
+            let bridge = self.bridge.clone();
+            if thread::Builder::new().name("qingdock-plugin-file-check".into())
+                .spawn(move || {
+                    let checked = match plugin_import::preflight_plugin_manifest_for_revision(&root, &revision) {
+                        Ok(checked) if checked.id == package => PluginFileCheck::Checked,
+                        Ok(_) => PluginFileCheck::ManifestChanged,
+                        Err((stage, _)) => PluginFileCheck::from_stage(stage),
+                    };
+                    bridge.send(Worker::PluginFileCheckDone(request, checked));
+                }).is_err()
+            {
+                self.finish_plugin_file_check(request, PluginFileCheck::Unavailable);
+            }
+        } else if let Some(receipt) = self.plugin_file_check.as_mut() {
+            receipt.result = Some(PluginFileCheck::ManifestChanged);
+        }
+        self.refresh_plugin_details();
+    }
+
+    fn finish_plugin_file_check(&mut self, request: u64, result: PluginFileCheck) {
+        if self.plugin_file_check_running != Some(request) { return; }
+        self.plugin_file_check_running = None;
+        if self.quit || unsafe { IsWindowVisible(self.h) } == 0 { return; }
+        let target = self.plugin_detail_target();
+        if complete_plugin_detail(self.plugin_file_check.as_mut(), target.as_ref(), request, result) {
+            self.refresh_plugin_details();
+        }
+    }
+
     fn refresh_plugin_details(&self) {
         show(self.plugin_settings_button, false);
-        let package = self.items.get(self.selected_row() as usize).and_then(|(_, action)| {
-            let Action::PluginToggle(id) = action else { return None; };
-            self.registry.packages.iter().find(|p| p.id == *id)
-        });
+        let target = self.plugin_detail_target();
+        show(self.plugin_file_check_button, target.is_some());
+        let package = self.selected_plugin_package();
         let editable = self.registry.can_edit_visibility()
             && package.is_some_and(|p| p.enabled && p.problem.is_none());
         for (button, surface, name) in [
@@ -5201,7 +5535,16 @@ impl App {
         }
         let state = if package.problem.is_some() { "启用失败" } else if package.enabled { "已启用" } else { "已停用" };
         set(self.buttons[0], if package.enabled { "停用" } else { "启用" });
-        let details = if let Some(problem) = &package.problem {
+        let details = if let Some(target) = &target {
+            let check = self.plugin_file_check.as_ref().filter(|r| r.target == *target)
+                .map_or("尚未检查。", |receipt| receipt.result
+                    .map_or("正在检查程序文件…", PluginFileCheck::caption));
+            let inactive = if !package.enabled || package.problem.is_some() {
+                "主页和超级面板均不显示此插件的动作。\n\n"
+            } else { "" };
+            format!("程序文件：{check}\n{PLUGIN_FILE_CHECK_NOTE}\n\n{inactive}{}",
+                self.plugin_declaration_details(target))
+        } else if let Some(problem) = &package.problem {
             format!("主页和超级面板均不显示此插件的动作。\n{problem}")
         } else if !package.enabled {
             "主页和超级面板均不显示此插件的动作。".into()
@@ -5220,7 +5563,8 @@ impl App {
             "插件入口配置无法读取，请修正后刷新插件。".into()
         };
         let body = format!("{}  ·  {}  ·  {state}\n{}\n{visibility}\n\n{details}",
-            package.name, package.version, package.description);
+            plugin_detail_text(&package.name, 120), plugin_detail_text(&package.version, 64),
+            plugin_detail_text(&package.description, 320));
         set(self.text, &lines(&body));
     }
     fn request_visible_icons(&mut self) {
@@ -5259,6 +5603,9 @@ impl App {
             self.results.select(index, true);
             self.update_home_selected_hint();
         } else {
+            if self.view == View::Plugins && self.selected_row() != index as isize {
+                self.invalidate_plugin_detail_receipts();
+            }
             send(self.list, LB_SETCURSEL, index, 0);
             if let Some(grid) = &self.pick_grid { grid.select(index); }
             if self.view == View::Pick { self.refresh_pick_pin(); }
@@ -5839,6 +6186,7 @@ impl App {
         };
         let user = self.config.parent().ok_or("找不到配置目录。")?;
         self.registry.toggle_visibility(user, id, surface)?;
+        self.invalidate_plugin_detail_receipts();
         self.invalidate_action_catalog();
         self.refresh_plugin_details();
         self.status("插件入口偏好已保存。");
@@ -5846,6 +6194,7 @@ impl App {
     }
 
     fn refresh_registry(&mut self) {
+        self.invalidate_plugin_detail_receipts();
         self.invalidate_action_catalog();
         let user = self.config.parent().unwrap_or(&self.exe);
         self.registry = Registry::load(&self.settings, &self.exe, user);
@@ -6867,6 +7216,7 @@ impl App {
     }
 
     fn dismiss(&mut self) {
+        if self.view == View::Plugins { self.invalidate_plugin_detail_receipts(); }
         self.cancel_home_text_preview();
         let offline = self.discard_offline_text_preview();
         if self.image_copy_report.take().is_some() || offline {
@@ -9419,6 +9769,12 @@ impl App {
                     }
                 }
                 Worker::ExternalActionEvidence(id, read_at, result) => self.receive_external_action(id, read_at, result),
+                Worker::PluginDeclarationsDone(request, result) => {
+                    self.finish_plugin_declarations(request, result);
+                }
+                Worker::PluginFileCheckDone(request, result) => {
+                    self.finish_plugin_file_check(request, result);
+                }
                 Worker::PluginImportDone { id, result, import_us } => {
                     self.finish_plugin_import(id, result, import_us);
                 }
@@ -10108,6 +10464,7 @@ impl App {
             Event::PreviewChange if self.view == View::Home => self.refresh_inline_preview(),
             Event::PreviewChange => {},
             Event::HomePreviewInvoke(token) => self.invoke_home_preview(token)?,
+            Event::PluginCheckFiles { row, epoch } => self.start_plugin_file_check(row, epoch),
             Event::HomeResultInvoke { row, input, rows } => {
                 if self.view == View::Home && self.items_view == Some(View::Home)
                     && self.selected_row() == row as isize
@@ -10664,7 +11021,7 @@ impl App {
                 }
             }
             if self.view == View::Plugins && key == VK_RETURN && plain
-                && self.plugin_visibility_buttons.contains(&f)
+                && (self.plugin_visibility_buttons.contains(&f) || f == self.plugin_file_check_button)
             {
                 if m.lParam & (1 << 30) == 0 {
                     send(f, BM_CLICK, 0, 0);
@@ -17943,6 +18300,12 @@ exit $Code
     fn exercise_plugin_rescan(&mut self) -> bool {
         let root = std::env::temp_dir().join(format!("QingDock-PluginRescan-{}", std::process::id()));
         if std::fs::create_dir(&root).is_err() { return false; }
+        // The advisory requires a real on-disk spelling, not a DOS alias
+        // that Windows may have supplied through the runner's TEMP variable.
+        let Some(actual_path) = root.canonicalize().ok().and_then(|path|
+            path.to_str().and_then(plugin_import::strip_dos_verbatim_prefix))
+        else { let _ = std::fs::remove_dir(&root); return false; };
+        let root = PathBuf::from(actual_path);
         let config = std::mem::replace(&mut self.config, root.join("config.json"));
         let exe = std::mem::replace(&mut self.exe, root.clone());
         let registry = std::mem::take(&mut self.registry);
@@ -17988,11 +18351,14 @@ exit $Code
                 && GetFocus() == self.buttons[2] };
             let tab_to_import = hidden && self.plugin_catalog_tab_fixture(false)
                 && unsafe { GetFocus() == self.plugin_import_button };
-            let forward_skips_hidden = tab_to_import && self.plugin_catalog_tab_fixture(false)
+            let tab_to_check = tab_to_import && self.plugin_catalog_tab_fixture(false)
+                && unsafe { GetFocus() == self.plugin_file_check_button };
+            let forward_skips_hidden = tab_to_check && self.plugin_catalog_tab_fixture(false)
                 && unsafe { GetFocus() == self.list };
             let reverse_skips_hidden = forward_skips_hidden && self.plugin_catalog_tab_fixture(true)
-                && unsafe { GetFocus() == self.plugin_import_button };
+                && unsafe { GetFocus() == self.plugin_file_check_button };
             let hidden_skipped = reverse_skips_hidden && self.selected_row() == row as isize;
+            let advisory = hidden_skipped && self.exercise_plugin_file_check(&folder)?;
             unsafe { SetFocus(focus); }
             let isolated = self.settings.target_language == old_lang && self.index_gen == index_gen
                 && !root.join("plugins-enabled.json").exists();
@@ -18000,7 +18366,8 @@ exit $Code
             let imported = self.exercise_plugin_import(&root)?;
             if self.plugin_import_job.is_some() { return Some(false); }
             let visibility = self.exercise_plugin_visibility(&root)?;
-            Some(stays && detail && repaired && disabled && isolated && hidden_skipped && imported && visibility)
+            Some(stays && detail && repaired && disabled && isolated && hidden_skipped
+                && advisory && imported && visibility)
         })().unwrap_or(false);
         self.config = config;
         self.exe = exe;
@@ -18008,10 +18375,61 @@ exit $Code
         self.rebuild();
         self.refresh_plugin_details();
         // Never remove an owned fixture while its worker still has the paths.
-        if self.plugin_import_job.is_none() {
+        if self.plugin_import_job.is_none() && self.plugin_file_check_running.is_none()
+            && self.plugin_declaration_running.get().is_none()
+        {
             let _ = std::fs::remove_dir_all(root);
         }
         done
+    }
+
+    fn exercise_plugin_file_check(&mut self, source: &Path) -> Option<bool> {
+        let details = |app: &Self, wanted: PluginFileCheck| {
+            app.plugin_file_check.as_ref().is_some_and(|r|
+                Some(&r.target) == app.plugin_detail_target().as_ref() && r.result == Some(wanted))
+                && get(app.text).contains(wanted.caption())
+        };
+        let await_check = |app: &mut Self| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+            while (app.plugin_file_check_running.is_some() || app.plugin_declaration_running.get().is_some())
+                && std::time::Instant::now() < deadline
+            {
+                app.workers();
+                thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        let check_button = self.plugin_file_check_button;
+        await_check(self);
+        let idle = get(self.text).contains("尚未检查")
+            && self.plugin_file_check_running.is_none()
+            && get(self.text).contains("example.url-inspect/inspect")
+            && get(self.text).contains("清单声明");
+        let before = self.next;
+        let wake = |app: &mut Self| app.dispatch_native_message(&MSG {
+            hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+        });
+        let missing_key = self.exercise_key(VK_RETURN, check_button, false);
+        wake(self);
+        await_check(self);
+        let missing = missing_key && details(self, PluginFileCheck::ProgramPath);
+        let program = source.join("url-inspect.exe");
+        // Deliberately not an executable. An advisory pass must not read or
+        // start it, or claim to have verified its binary format.
+        std::fs::write(&program, b"advisory-only fixture").ok()?;
+        send(check_button, BM_CLICK, 0, 0);
+        wake(self);
+        await_check(self);
+        let checked = details(self, PluginFileCheck::Checked)
+            && self.next == before && std::fs::read(&program).ok()?.as_slice() == b"advisory-only fixture";
+        std::fs::remove_file(&program).ok()?;
+        self.rescan_plugins();
+        await_check(self);
+        let refreshed = get(self.text).contains("尚未检查") && !details(self, PluginFileCheck::Checked)
+            && self.next == before;
+        Self::record_smoke(format_args!(
+            "plugin file check: idle={idle} missing={missing} checked_without_execution={checked} refresh_invalidated={refreshed}"
+        ));
+        Some(idle && missing && checked && refreshed)
     }
 
     fn wait_plugin_import_done(&mut self, timeout_ms: u64) -> bool {

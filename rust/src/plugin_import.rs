@@ -395,6 +395,35 @@ where
 pub(crate) fn preflight_plugin_manifest(
     source: &Path,
 ) -> Result<ValidatedPackage, (&'static str, String)> {
+    preflight_plugin_manifest_inner(source, None)
+}
+
+#[cfg(windows)]
+pub(crate) fn preflight_plugin_manifest_for_revision(
+    source: &Path,
+    expected: &crate::plugins::ExternalManifestRevision,
+) -> Result<ValidatedPackage, (&'static str, String)> {
+    preflight_plugin_manifest_inner(source, Some(expected))
+}
+
+/// Management declarations use the same protected local manifest read as
+/// the author check, but never even open the declared program paths.
+#[cfg(windows)]
+pub(crate) fn read_preflight_declaration_manifest(source: &Path) -> Res<String> {
+    open_preflight_manifest(source).map(|snapshot| snapshot.raw).map_err(|(_, error)| error)
+}
+
+#[cfg(windows)]
+struct PreflightManifest {
+    source: String,
+    _held_root: File,
+    root: HandleInfo,
+    manifest: File,
+    raw: String,
+}
+
+#[cfg(windows)]
+fn open_preflight_manifest(source: &Path) -> Result<PreflightManifest, (&'static str, String)> {
     let fail_source = |e: String| ("source", e);
     let raw = source
         .to_str()
@@ -412,8 +441,25 @@ pub(crate) fn preflight_plugin_manifest(
     };
     let (file, info) = sys::open_preflight_file(&manifest_path, &root, true)
         .map_err(manifest_failure)?;
-    let raw = read_bounded_utf8_file(file, info.size, MANIFEST_MAX_BYTES)
+    let raw = read_bounded_utf8_file(&file, info.size, MANIFEST_MAX_BYTES)
         .map_err(manifest_failure)?;
+    Ok(PreflightManifest { source: normalized, _held_root, root, manifest: file, raw })
+}
+
+#[cfg(windows)]
+fn preflight_plugin_manifest_inner(
+    source: &Path,
+    expected: Option<&crate::plugins::ExternalManifestRevision>,
+) -> Result<ValidatedPackage, (&'static str, String)> {
+    let PreflightManifest { source, _held_root, root, manifest, raw } = open_preflight_manifest(source)?;
+    let source = Path::new(&source);
+    let fail_source = |e: String| ("source", e);
+    if expected.is_some_and(|revision| !revision.matches(&raw)) {
+        return Err(("manifest_changed", "清单已变化，请刷新插件后再检查。".into()));
+    }
+    // The management check keeps the same protected manifest handle open
+    // through the path-only checks; the original author CLI scope is unchanged.
+    let _held_manifest = expected.map(|_| manifest);
     let validated = validate_package_manifest(&raw, source).map_err(|e| ("manifest", e))?;
 
     for rel in &validated.action_paths {
@@ -978,7 +1024,7 @@ fn read_bounded_utf8_checked(
     read_bounded_utf8_file(file, size, limit)
 }
 
-fn read_bounded_utf8_file(file: File, size: u64, limit: u64) -> Res<String> {
+fn read_bounded_utf8_file(file: impl Read, size: u64, limit: u64) -> Res<String> {
     if size > limit {
         return Err(format!("文件超过 {} KiB 上限。", limit / 1024));
     }
@@ -1951,6 +1997,32 @@ mod tests {
         std::fs::remove_file(source.join("another.ps1")).unwrap();
         std::fs::remove_file(program).unwrap();
         assert_eq!(preflight_plugin_manifest(source).unwrap_err().0, "program_path");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn installed_preflight_checks_revision_before_program_paths() {
+        let temp = TempRoot::new("author-check-revision");
+        let canonical = temp.path().canonicalize().unwrap();
+        let path = strip_dos_verbatim_prefix(canonical.to_str().unwrap()).unwrap();
+        let root = Path::new(&path);
+        let plugin_dir = root.join("plugins");
+        std::fs::create_dir(&plugin_dir).unwrap();
+        let source = write_sample_pkg(&plugin_dir, "example", "test.revision", "作者测试");
+        let registry = crate::plugins::Registry::load(&crate::core::Settings::default(), root, root);
+        let revision = registry.external_manifest_revision("test.revision").unwrap();
+        assert_eq!(preflight_plugin_manifest_for_revision(&source, &revision).unwrap().id, "test.revision");
+
+        let manifest = source.join("plugin.json");
+        let raw = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(&manifest, format!("{raw} ")).unwrap();
+        std::fs::remove_file(source.join("bin/run.ps1")).unwrap();
+        assert_eq!(preflight_plugin_manifest_for_revision(&source, &revision).unwrap_err().0, "manifest_changed");
+        assert_eq!(preflight_plugin_manifest(&source).unwrap_err().0, "program_path");
+        assert_eq!(read_preflight_declaration_manifest(&source).unwrap(), format!("{raw} "));
+        let refreshed = crate::plugins::Registry::load(&crate::core::Settings::default(), root, root);
+        let declared = refreshed.external_declaration_snapshot("test.revision").unwrap().load().unwrap();
+        assert_eq!(declared.len(), 1); // Still available with the declared program absent.
     }
 
     #[test]
