@@ -7207,6 +7207,42 @@ impl App {
         format!("{}  [{}]", consent_identity(&saved.name, CONSENT_ACTION_UNITS), consent_identity(&saved.keyword, 80))
     }
 
+    fn open_pick_quick_workbench(&mut self, hit: &plugins::Match) -> Res<()> {
+        let stamp = self.action_stamp();
+        let session = self.pick_session;
+        let generation = self.pick_generation;
+        let origin = self.pick_origin;
+        let current = |app: &Self| {
+            stamp == app.action_stamp() && session == app.pick_session
+                && generation == app.pick_generation && origin == app.pick_origin
+                && app.pick_action_is_current() && !has_pending_pick_change(&app.hotkeys)
+                && !has_pending_session_event_since(0)
+                && matches!(app.pick_input(), Ok(HostInput::None))
+                && app.selection_item_kinds.is_empty()
+                && hit.id == plugins::PICK_QUICK_WORKBENCH && hit.plugin == plugins::SHORTCUTS
+                && hit.surface == Surface::Selection && hit.input_kind == InputKind::None
+                && hit.input.is_empty() && matches!(hit.run, Run::OpenQuickWorkbench)
+                && matches!(app.items.get(app.selected_row() as usize),
+                    Some((_, Action::Registered(row))) if row.as_ref() == hit)
+        };
+        let changed = || "原入口已改变，没有打开快捷指令。".to_owned();
+        if !current(self) { return Err(changed()); }
+        if !self.registry.enabled(plugins::SHORTCUTS)
+            || !Registry::enabled_on_disk(self.config.parent().ok_or_else(changed)?, plugins::SHORTCUTS, true)?
+        {
+            return Err("快捷指令已停用，请重新呼出面板。".into());
+        }
+        self.require_plugin_visible(plugins::SHORTCUTS, Surface::Selection)?;
+        if !current(self) || !self.focus_for_pick_action()
+            || unsafe { GetForegroundWindow() } != self.h || !current(self)
+        {
+            return Err(changed());
+        }
+        // Only reveal the existing Run page. The workbench has its own
+        // separate explicit run action, and keeps any parked editor draft.
+        self.open_quick_workbench()
+    }
+
     fn open_quick_workbench(&mut self) -> Res<()> {
         self.prepare_quick_output()?;
         let window = self.quick_settings.as_mut().ok_or("快捷指令窗口已关闭。")?;
@@ -9106,7 +9142,9 @@ impl App {
         if m.id == plugins::ASK_ABOUT_SELECTION && matches!(m.run, Run::AskAboutSelection) {
             return self.open_selection_question(&m);
         }
-        self.require_plugin_visible(&m.plugin, m.surface)?;
+        if !matches!(m.run, Run::OpenQuickWorkbench) {
+            self.require_plugin_visible(&m.plugin, m.surface)?;
+        }
         let opens_ui = match &m.run {
             Run::ObjectDetails | Run::System | Run::OpenSettings | Run::OpenConversation
                 | Run::Shortcut(_) | Run::ExternalWindow { .. } | Run::External { .. } => true,
@@ -9162,6 +9200,7 @@ impl App {
             }
             Run::OpenSettings => self.graphical_settings()?,
             Run::OpenConversation => self.open_ordinary_from_host(Some(&m))?,
+            Run::OpenQuickWorkbench => self.open_pick_quick_workbench(&m)?,
             Run::TextPreset(_) => self.status("请移到该文字预设后按 Enter，或点击该动作。"),
             Run::AskAboutSelection | Run::AskAboutClipboard =>
                 return Err("提问动作不可用，请重新选择。".into()),

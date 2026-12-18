@@ -122,6 +122,7 @@ pub enum Run {
     System,
     OpenSettings,
     OpenConversation,
+    OpenQuickWorkbench,
     AskAboutSelection,
     AskAboutClipboard,
     // A Selection NoInput template; only the host may bind its retained receipt.
@@ -1039,6 +1040,16 @@ impl Registry {
             }
         }
         if s.enabled(SHORTCUTS) {
+            // This opens the bundled workbench, not a user command. Keep the
+            // identity outside the user keyword namespace.
+            if !matches!(&s.state, EnabledState::Invalid) {
+                s.entries.push(Entry {
+                    id: PICK_QUICK_WORKBENCH.into(), plugin: SHORTCUTS.into(),
+                    title: "打开快捷指令".into(), surfaces: vec![Surface::Selection],
+                    rules: vec![(Rule::Input(InputKind::None), None)],
+                    preview: None, run: Run::OpenQuickWorkbench,
+                });
+            }
             let counts = settings.shortcut_history_id_counts();
             for v in &settings.shortcuts {
                 let history_id = v.history_id.clone().filter(|id| counts.get(id) == Some(&1));
@@ -1597,6 +1608,7 @@ pub(crate) const HOME_TRANSLATION_SETUP: &str = "core/home/configure-translation
 pub(crate) const PICK_TRANSLATION_SETUP: &str = "core/panel/configure-translation";
 pub(crate) const HOME_CLIPBOARD_QUESTION: &str = "core/home/clipboard-question";
 pub(crate) const ASK_ABOUT_SELECTION: &str = "core/panel/ask-about-selection";
+pub(crate) const PICK_QUICK_WORKBENCH: &str = "core/panel/open-quick-workbench";
 pub(crate) const COPY_FILE_STEMS: &str = "core/object/copy-file-stems";
 pub(crate) const COPY_SELECTION_TEXT: &str = "core/object/copy-selection-text";
 pub(crate) const SYSTEM_RESOURCE: &str = "core/sys";
@@ -1769,6 +1781,39 @@ mod tests {
         .unwrap();
         let r = Registry::load(&Settings::default(), &root, &root);
         (root, r)
+    }
+    #[test]
+    fn pick_quick_workbench_is_only_a_confirmed_empty_visible_shortcuts_entry() {
+        let (root, default) = fixture();
+        let matches = |registry: &Registry| registry.query_pick(&HostInput::None, &[])
+            .into_iter().filter(|hit| hit.id == PICK_QUICK_WORKBENCH).collect::<Vec<_>>();
+        let rows = matches(&default);
+        assert!(matches!(rows.as_slice(), [hit] if hit.plugin == SHORTCUTS
+            && hit.surface == Surface::Selection && hit.input_kind == InputKind::None
+            && hit.input.is_empty() && matches!(hit.run, Run::OpenQuickWorkbench)));
+        for (input, kinds) in [
+            (HostInput::text("打开快捷指令").unwrap(), vec![]),
+            (HostInput::image(crate::host_input::ImageMetadata::new(
+                2, 1, crate::host_input::ImageFormat::Dib).unwrap()), vec![]),
+            (HostInput::files(vec![root.join("fixture.txt")]).unwrap(), vec![ShellItemKind::File]),
+        ] {
+            assert!(default.query_pick(&input, &kinds).iter().all(|hit| hit.id != PICK_QUICK_WORKBENCH));
+            assert!(default.query_input(Surface::Launcher, &input, true)
+                .iter().all(|hit| hit.id != PICK_QUICK_WORKBENCH));
+        }
+        assert!(default.query_input(Surface::Launcher, &HostInput::None, true)
+            .iter().all(|hit| hit.id != PICK_QUICK_WORKBENCH));
+        let load = || Registry::load(&Settings::default(), &root, &root);
+        std::fs::write(root.join(VISIBILITY_FILE), r#"{"qingdock.shortcuts":{"HideLauncher":true}}"#).unwrap();
+        assert_eq!(matches(&load()).len(), 1);
+        std::fs::write(root.join(VISIBILITY_FILE), r#"{"qingdock.shortcuts":{"HideSelection":true}}"#).unwrap();
+        assert!(matches(&load()).is_empty());
+        std::fs::remove_file(root.join(VISIBILITY_FILE)).unwrap();
+        std::fs::write(root.join(ENABLED_FILE), r#"{"qingdock.shortcuts":false}"#).unwrap();
+        assert!(matches(&load()).is_empty());
+        std::fs::write(root.join(ENABLED_FILE), b"{").unwrap();
+        assert!(matches(&load()).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn portable_profile_copy_preserves_legacy_choices_without_opening_targets() {

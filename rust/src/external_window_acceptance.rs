@@ -450,6 +450,101 @@ fn exercise_pick_file_window(app: &mut App, child: &mut OwnedWindow, attempts: &
     eprintln!("external v1 Pick Files Window: mixed_batch=true order_and_kinds_frozen=true default_cancel_zero=true reordered_zero=true passive_first_click_one=true fixed_argv=true independent_hwnd=true dismissal=true closed=true");
 }
 
+// Scope the native test to an owned source. The fixture supplies the capture
+// outcome; it does not assert that UIA classified an actual app as empty.
+fn exercise_empty_pick_quick(app: &mut App, profile: &Path, original_jobs: u64) {
+    let source = PickSource::open().expect("owned native empty Pick source");
+    let config = ConfigRevision::read(&app.config).ok();
+    let no_job = |app: &App| app.next == original_jobs && app.busy.is_none()
+        && app.quick_process_output.is_none() && ConfigRevision::read(&app.config).ok() == config;
+    let is_quick_entry = |item: &Item| matches!(&item.1, Action::Registered(hit)
+        if hit.id == plugins::PICK_QUICK_WORKBENCH);
+    let summon = |app: &mut App, result: Res<Option<String>>, object: HostInput,
+                  kinds: Vec<ShellItemKind>, passive: bool| {
+        app.dismiss();
+        assert!(source.focus(source.selected), "empty Pick fixture must own source focus");
+        let origin = PickOrigin::read(source.root).expect("owned empty Pick origin");
+        app.finish_capture_with_focus(result, object, Some((520, 180)), kinds,
+            Some((origin, passive)), Some(source.selected as usize));
+        wake(app);
+        assert!(app.view == View::Pick && app.pick_origin == Some(origin)
+            && app.pick_is_passive() == passive, "empty Pick fixture did not present");
+    };
+
+    app.switch(View::Home);
+    app.reveal();
+    set(app.search, "");
+    wake(app);
+    assert!(!app.items.iter().any(is_quick_entry) && app.quick_settings.is_none(),
+        "empty-Pick Quick entry leaked into Home");
+    summon(app, Err("fixture capture unavailable".into()), HostInput::None, vec![], true);
+    assert!(app.selection_error.is_some() && !app.items.iter().any(is_quick_entry),
+        "unconfirmed empty capture offered Quick Commands");
+    summon(app, Ok(Some(PICK_TEXT.into())), HostInput::None, vec![], true);
+    assert!(!app.selection_input.is_empty() && !app.items.iter().any(is_quick_entry),
+        "text capture offered the empty-Pick Quick entry");
+    let fake = HostInput::files(vec![profile.join("empty-pick-not-a-source.txt")])
+        .expect("owned synthetic file descriptor");
+    summon(app, Ok(None), fake, vec![ShellItemKind::File], true);
+    assert!(app.selection_object.as_files().is_some() && !app.items.iter().any(is_quick_entry)
+        && app.quick_settings.is_none() && no_job(app), "file capture offered the empty-Pick Quick entry");
+
+    let row = |app: &App| -> usize {
+        let rows = app.items.iter().enumerate().filter(|(_, item)| is_quick_entry(item)).collect::<Vec<_>>();
+        assert_eq!(rows.len(), 1, "confirmed-empty Pick must expose exactly one Quick entry");
+        let (index, (_, Action::Registered(hit))) = rows[0] else { unreachable!() };
+        assert!(hit.surface == Surface::Selection && hit.plugin == plugins::SHORTCUTS
+            && hit.input_kind == InputKind::None && hit.input.is_empty()
+            && matches!(hit.run, Run::OpenQuickWorkbench), "wrong empty-Pick registration");
+        index
+    };
+    let workbench = |app: &App| -> Option<(HWND, HWND, HWND)> {
+        let window = app.quick_settings.as_ref()?;
+        let frame = window.frame.hwnd();
+        if window.page != QuickPage::Run || !window.frame.is_visible() || !window.frame.is_foreground()
+            || unsafe { GetAncestor(frame, GA_ROOT) != frame || !GetWindow(frame, GW_OWNER).is_null() }
+        { return None; }
+        let (query, _, run) = window.run.as_ref()?.controls.fixture_controls();
+        (unsafe { GetFocus() == query && IsWindowVisible(app.h) == 0 }).then_some((frame, query, run))
+    };
+
+    summon(app, Ok(None), HostInput::None, vec![], true);
+    let bounds = app.row_bounds(row(app)).expect("native Quick action row");
+    let point = (bounds.left + 12, (bounds.top + bounds.bottom) / 2);
+    let tick = 90000u32;
+    app.send_pick_mouse_fixture(WM_LBUTTONDOWN, point, tick);
+    assert!(app.pick_click.is_pressed() && unsafe { GetForegroundWindow() == source.root }
+        && app.quick_settings.is_none() && no_job(app), "press alone opened a Quick window");
+    app.send_pick_mouse_fixture(WM_LBUTTONUP, point, tick.wrapping_add(9));
+    assert!(app.pump_paste_test(1200, |app| workbench(app).is_some()),
+        "first native click did not open the independent Quick Workbench");
+    let (frame, query, run) = workbench(app).expect("usable independent Workbench controls");
+    assert!(get(query).is_empty()
+        && unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(run) == 0 }
+        && no_job(app), "opening Quick Workbench unexpectedly started or selected work");
+
+    let draft = "保留查询草稿 Ω";
+    set(query, draft);
+    wake(app);
+    send(query, EM_SETSEL, 1, 4);
+    assert!(get(query) == draft && edit_selection(query) == (1, 4), "could not create Workbench draft");
+    assert!(app.fixture_close_quick_settings().is_some(), "owned Workbench did not park");
+
+    summon(app, Ok(None), HostInput::None, vec![], false);
+    let selected = row(app);
+    app.select_row(selected);
+    let results = app.active_results();
+    unsafe { SetFocus(results); }
+    assert!(unsafe { GetFocus() == results && GetForegroundWindow() == app.h }
+        && app.selected_row() == selected as isize, "active Pick must own selected native row");
+    pick_enter(app);
+    assert!(app.pump_paste_test(1200, |app| workbench(app) == Some((frame, query, run)))
+        && get(query) == draft && edit_selection(query) == (1, 4) && no_job(app),
+        "Pick Enter did not reuse the Workbench with its exact query draft");
+    assert!(app.fixture_close_quick_settings().is_some(), "owned Workbench cleanup failed");
+    eprintln!("empty Pick Quick Workbench: only_confirmed_empty=true no_home_duplicate=true first_click=true active_enter=true independent_run=true exact_query_draft=true no_job_or_config_change=true");
+}
+
 #[test]
 #[ignore = "requires the isolated github-hosted Windows desktop"]
 fn opens_independent_v1_window() {
@@ -547,4 +642,5 @@ fn opens_independent_v1_window() {
     eprintln!("external v1 Window: import=true default_off=true enable_inert=true pick_match_only=true cancel_zero=true launcher_exact_one=true independent_hwnd=true dismissal=true closed=true");
     exercise_pick_window(&mut app, &mut child, &attempts, original_jobs);
     exercise_pick_file_window(&mut app, &mut child, &attempts, &root.0, original_jobs);
+    exercise_empty_pick_quick(&mut app, &root.0, original_jobs);
 }
