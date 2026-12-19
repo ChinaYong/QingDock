@@ -22,10 +22,12 @@
 - [ ] **S1.2 · P0｜补齐浮窗的焦点、取消与重唤回归。** 依赖 S1.1。先做托管夹具，实机结果在 S2 单独记录。
   - [ ] **L3 / E2：** 沿 [`App`](../rust/src/app.rs) 的 `dismiss`、`reveal_launcher`、`external_focus_changed` 验证 Home 的收起、重唤和所属视图边界。不要求恢复光标、滚动位置或旧弹出菜单。
     - [x] **Home 外部失焦与普通重唤（仅托管）。** [提交 `e1788dd99a6063fbbed688cdd63e43e48b98078f`](https://github.com/ChinaYong/QingDock/commit/e1788dd99a6063fbbed688cdd63e43e48b98078f) 的 [Windows #549 原生日志](https://github.com/ChinaYong/QingDock/actions/runs/50334185258/job/155269501963) 中，窗内 Tab 不收起；另一个进程的自有窗口确实取得前台，Home 经实际失焦消息收起。排队的普通重唤消息 `REOPEN_MSG` 保留合成筛选词、有效文件路径组及原来选中的非首项，焦点回到搜索框，不执行动作、不改剪贴板。未模拟物理热键或读取实际 Explorer 选区。
+    - [x] **切到已打开的独立插件窗口（仅托管）。** [提交 `b39b6d7a910d7e4c318169b481b87523952056e8`](https://github.com/ChinaYong/QingDock/commit/b39b6d7a910d7e4c318169b481b87523952056e8) 的 [Windows #555 原生日志](https://github.com/ChinaYong/QingDock/actions/runs/50365367199/job/155377954305) 验证：Home 切到快捷指令工作台后收起，重唤恢复查询、输入框选区和选中项，迟到的收起消息不影响已重唤的 Home；激活态 Pick 切到 Anywhere 编辑窗口后收起，编辑器保留焦点和草稿，不执行动作、不发请求。不涵盖实机操作、切窗后的选区晚回包或旧确认失效。
     - [ ] **所属菜单、确认框和报告返回。** 补验本次所属菜单／确认框临时移焦不是离开，真正切走后不能沿用旧确认；区别普通重唤的搜索框焦点与报告显式「返回搜索」时恢复的有效结果焦点。
   - [ ] **P1 / P2：** 复用侧键监听、被动浮窗及故意延迟的捕获。面板启用前先核验来源；来源或代次作废、按键或鼠标按下后换目标、关闭后晚回包均不得弹回、抢焦点或执行。区分 `mouse` 的非激活模式和热键模式，不加全局超时或扩大剪贴板回退来掩盖问题。[侧键事件](../rust/src/mouse.rs) · [单击与失效](../rust/src/pick_click.rs)
   - [ ] **P2 / E2：** 对照 [`native`](../rust/src/native.rs) 的旧式空白与已核验无选。建立“已确认空／未证实为空／部分失败／来源作废”的反例，不因空字符串或旧菜单放行。保留当前 P2 的同源译文重开与快捷指令既有回退各自的条件，不给未知选区增加捷径；若要更改兼容行为，先列出具体来源和受影响的动作，再单独判断。验收须有“过期确认零调用，有效确认一次”的计数。
     - [x] **部分文字选区不交付（仅托管）。** [提交 `e557722078ec07c5ec7ccac60f0bdf6d491de890`](https://github.com/ChinaYong/QingDock/commit/e557722078ec07c5ec7ccac60f0bdf6d491de890) 的 [Windows #553](https://github.com/ChinaYong/QingDock/actions/runs/50353531904) 回归覆盖：UIA 超出范围数或读取预算时不交付残段、不当作空选，也不换通道回退；合成剪贴板越限时拒绝残段并恢复原剪贴板文本。此项不代表实机复制（`WM_COPY`）、Tabbit 或 Explorer 已验，不包括切窗后的晚回包或旧确认失效。
+    - [x] **未确认空选区不显示快捷菜单（仅托管）。** [提交 `2ee7552e9233f4ac0e3cb505f1530315160e1c79`](https://github.com/ChinaYong/QingDock/commit/2ee7552e9233f4ac0e3cb505f1530315160e1c79) 的 [Windows #557 日志](https://github.com/ChinaYong/QingDock/actions/runs/50467092612/job/155719573390) 验证：同一原生分流在剪贴板回退开、关两种设置下，确认无选才进入空选分支；只观察到空值却不能确认时，提示回原窗口重选，不显示快捷菜单或手动恢复入口。Tabbit、Explorer 实机、切窗后的选区晚回包和旧确认失效仍待验。
 - [ ] **S1.3 · P0｜只收敛已复现的重复逻辑。** 若 S1.2 揭示多个分支重复校验却结果不同，从现有 [`HostInput`](../rust/src/host_input.rs)、候选合成与授权边界收拢一个可测的接缝。没有可复现差异就记录为何不拆。若有修改，必须验证没有复制注册表、改排序身份，或提前打开文件、启动程序、发网络请求。
 
 ## 阶段二：让两个入口能日用
