@@ -4,7 +4,7 @@
 
 | 历史材料 | 保留它是为了什么 | 今天去哪里 |
 | --- | --- | --- |
-| [原 S1–S5 实施清单](https://github.com/ChinaYong/QingDock/blob/b39b6d7a910d7e4c318169b481b87523952056e8/docs/implementation-plan.md) | 追溯过去的回归范围及 #546、#549、#553 记录。旧清单的「下一批」已失效 | [当前队列](../implementation-plan.md#当前队列) · [证据与缺口](../roadmap.md) · [稳定用例编号](../workflow-acceptance.md) |
+| [原 S1–S5 实施清单](https://github.com/ChinaYong/QingDock/blob/82d35d7c65780a77d938ca4a0bfab9845756bbe8/docs/implementation-plan.md) | 保留旧清单最后状态（13 项勾选、31 项未勾选），含 #546、#549、#553、#555 和 #557 的限定范围证据。旧清单的「下一批」已失效 | [当前队列](../implementation-plan.md#当前队列) · [证据与缺口](../roadmap.md) · [稳定用例编号](../workflow-acceptance.md) |
 | [早期 uTools 对照和 0.4–0.7 候选日志](https://github.com/ChinaYong/QingDock/blob/db7ad13df28de76fae1e39d5ee835aa5ee0ee9fe/docs/acceptance-utools.md) | 早期按版本累计的对照、已消失的旧编辑操作、原测量口径 | [同机比较](../quality.md)；便携包中的同名文件只供实测上手 |
 | [夜间重构矩阵](https://github.com/ChinaYong/QingDock/blob/db7ad13df28de76fae1e39d5ee835aa5ee0ee9fe/docs/acceptance-refactor.md) | 早期需求截图的文字映射、旧迭代与曾经的升级建议 | [当前整组选区与返回用例](../workflow-acceptance.md)、[保留旧目录的升级办法](../guide.md#升级与退回) |
 | [旧架构与构建证据](https://github.com/ChinaYong/QingDock/blob/db7ad13df28de76fae1e39d5ee835aa5ee0ee9fe/docs/architecture.md)、[逐项工程验收记录](https://github.com/ChinaYong/QingDock/blob/db7ad13df28de76fae1e39d5ee835aa5ee0ee9fe/docs/workflow-acceptance.md) | 追溯 H1–H3 的历史运行、曾经覆盖到的窄用例和未解限制 | [现行架构](../architecture.md)和同一提交的实际构建，不引用旧绿灯代验新修改 |

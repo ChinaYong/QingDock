@@ -22,6 +22,7 @@
 
 - **代码与测试。** [候选测试](../rust/src/host_candidates.rs)覆盖跨入口身份、整组筛选和无选凭据，[授权测试](../rust/src/action_session.rs)覆盖输入、目录代次及单次消费。H1–H3 覆盖已有路径，`App` 仍有专用分支。
 - **托管 Windows。** 同一提交的 [Windows #556 构建日志](https://github.com/ChinaYong/QingDock/actions/runs/50375297279/job/155412522137)记录常规测试 327 通过、0 失败、2 忽略。其中外部 Window 用例另跑 1 项通过，真实 Explorer 用例未跑。原生夹具覆盖 Home 重唤、独立工作台获焦后浮窗收起、部分选区拒绝、通用 v1 五次载荷核对、取消和失焦拒绝、入口隐藏和停用。回环请求、托盘采样、ZIP 解包校验通过。[本次运行](https://github.com/ChinaYong/QingDock/actions/runs/50375297279)跳过发布。
+- **两条托管证据的范围。** [#555 · `b39b6d7a`](https://github.com/ChinaYong/QingDock/actions/runs/50365367199/job/155377954305)：Home 切到快捷指令工作台后收起，重唤恢复查询和选中项；Pick 切到 Anywhere 编辑窗口后收起，不执行、不发送。[#557 · `2ee7552e`](https://github.com/ChinaYong/QingDock/actions/runs/50467092612/job/155719573390)：剪贴板回退开、关两种配置下，原生选区未经确认只提示重选，无快捷菜单或手动恢复入口。这两项都不能代验实机、切窗后的选区晚回包或旧确认失效。
 - **实机。** 上表待验证项没有对应本基线的通过记录。尤其要区分“确认框失焦后拒绝运行”与“捕获还没返回就切走”。后者的实验夹具[已撤回](https://github.com/ChinaYong/QingDock/commit/e557722078ec07c5ec7ccac60f0bdf6d491de890)，P2 仍待验证，不能从撤回推断产品发生了故障。
 
 ## 从预览到可日用
