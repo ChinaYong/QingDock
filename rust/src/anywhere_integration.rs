@@ -238,11 +238,7 @@ impl App {
             host => host.to_string(),
         };
         let port = endpoint.port().map_or_else(String::new, |port| format!(":{port}"));
-        let (model, model_cut) = consent_display(&provider.model, 96);
-        let (alias, alias_cut) = consent_display(&provider.id, 64);
-        if model_cut || alias_cut {
-            return Err("模型名或连接名过长，无法明确显示发送目标。可缩短名称或改用打开草稿。".into());
-        }
+        let (alias, model) = text_preset_direct_labels(provider)?;
         let (mode, source) = match hit.surface {
             Surface::Launcher => ("主页文字", "主页输入"),
             Surface::Selection => ("所选文字", "超级面板选区"),
@@ -2100,6 +2096,7 @@ impl App {
     }
 
     pub(super) fn exercise_text_preset_dispatch(&mut self) -> bool {
+        use windows_sys::Win32::{System::DataExchange::GetClipboardOwner, UI::Input::KeyboardAndMouse::IsWindowEnabled};
         if !self.test || self.user_job_active() { return false; }
         struct Profile(PathBuf);
         impl Drop for Profile {
@@ -2112,6 +2109,9 @@ impl App {
         const COMPOSE_SYSTEM: &str = "仅用于选区预设的合成文字提示。";
         const HOME_QUERY: &str = ">qd-direct 执行 🦊  ";
         const DIRECT_BODY: &str = "执行 🦊  ";
+        const COMPOSE_KEY: &str = "rw";
+        const PARITY_QUERY: &str = ">rw 今天开会";
+        const PARITY_BODY: &str = "今天开会";
         const PANEL_BODY: &str = "  已选文字 🪶\t\r\n尾行  ";
         const EXTRA: &str = "请核对措辞。";
         const COMPOSE_BODY: &str = concat!("问题：\n", "请核对措辞。",
@@ -2157,14 +2157,15 @@ impl App {
             self.settings.providers = vec![provider.clone()];
             self.settings.presets = vec![
                 preset("qd-direct", DIRECT_SYSTEM, core::TextDispatchMode::Direct, true, true),
-                preset("qd-compose", COMPOSE_SYSTEM, core::TextDispatchMode::Compose, false, true),
+                preset(COMPOSE_KEY, COMPOSE_SYSTEM, core::TextDispatchMode::Compose, true, true),
             ];
             self.settings.auto_translate = false;
             if hosted {
                 self.settings.vision_connections = vec![core::VisionConnection::for_provider(&provider).ok()?];
                 self.settings.presets[1].text_dispatch.as_mut()?.question_image = true;
             }
-            std::fs::write(&self.config, serde_json::to_vec(&self.settings).ok()?).ok()?;
+            let saved_config = serde_json::to_vec(&self.settings).ok()?;
+            std::fs::write(&self.config, &saved_config).ok()?;
             self.config_revision = ConfigRevision::read(&self.config).ok();
             self.registry = Registry::load(&self.settings, &profile.0, &profile.0);
             self.conv.draft = "应保留的旧草稿".into();
@@ -2173,6 +2174,90 @@ impl App {
             self.dispatch_native_message(&wake);
             let home_image_carry = !hosted || (self.exercise_home_vision_carry()
                 && probe.as_ref().is_some_and(smoke::LoopbackProbe::awaiting_first_request));
+            // Compare two actual draft opens before the first allowed exchange.
+            // Home's editor contains the body; Pick preserves it as context
+            // and leaves the question empty. Both permit editing, neither sends.
+            let saved_compose = self.settings.presets[1].clone();
+            let zero_requests = |app: &Self| app.next == start && app.busy.is_none()
+                && probe.as_ref().is_none_or(smoke::LoopbackProbe::awaiting_first_request);
+            let mut phase = "home_candidate";
+            let parity = (|| -> Option<bool> {
+                let mut home_id = None;
+                for (from, surface, initial) in [
+                    (PresetTextSource::Home, Surface::Launcher, PARITY_BODY),
+                    (PresetTextSource::SuperPanel, Surface::Selection, ""),
+                ] {
+                    self.reveal_launcher();
+                    if from == PresetTextSource::Home { set(self.search, PARITY_QUERY); }
+                    else {
+                        phase = "pick_candidate";
+                        self.capture_done(Ok(PARITY_BODY.into()));
+                    }
+                    self.dispatch_native_message(&wake);
+                    let (row, id) = self.items.iter().enumerate().find_map(|(row, (_, action))|
+                        match action {
+                            Action::Registered(hit) if hit.surface == surface && hit.input == PARITY_BODY
+                                && matches!(&hit.run, Run::TextPreset(preset) if preset == &saved_compose) =>
+                                Some((row, hit.id.clone())),
+                            _ => None,
+                        })?;
+                    if !zero_requests(self) { return None; }
+                    if from == PresetTextSource::Home { home_id = Some(id); }
+                    else if home_id.as_ref() != Some(&id) { return None; }
+                    phase = if from == PresetTextSource::Home { "home_open" } else { "pick_open" };
+                    self.select_row(row);
+                    if !key(self, self.active_results(), VK_RETURN) || !zero_requests(self) { return None; }
+                    let window = self.anywhere_question.as_ref()?;
+                    let (frame, edit) = (window.hwnd(), window.editor());
+                    let doc = window.document()?;
+                    if !window.foreground() || unsafe { GetFocus() != edit }
+                        || doc.text_preset() != Some((from, &saved_compose)) || doc.provider() != Some(&provider)
+                        || doc.context() != PARITY_BODY || doc.pending().is_some() || !doc.answer().is_empty()
+                        || window.raw_question().ok()?.as_str() != initial
+                    { return None; }
+                    let stamp = doc.stamp();
+                    phase = if from == PresetTextSource::Home { "home_edit" } else { "pick_edit" };
+                    send(edit, EM_SETSEL, 0, -1);
+                    send(edit, EM_REPLACESEL, 1, wide(EXTRA).as_ptr() as isize);
+                    if get(edit) != EXTRA || !zero_requests(self) { return None; }
+                    if hosted && from == PresetTextSource::Home {
+                        phase = "changed_connection";
+                        let button = window.action_control(QuestionAction::Send);
+                        let status = window.status_control_for_fixture();
+                        let prior_status = get(status);
+                        if unsafe { IsWindowVisible(button) == 0 || IsWindowEnabled(button) == 0 } {
+                            return None;
+                        }
+                        // Emulate a saved connection change while this draft is
+                        // open, without touching any non-fixture configuration.
+                        let mut changed = self.settings.clone();
+                        changed.providers[0].model = "fixture-replacement".into();
+                        std::fs::write(&self.config, serde_json::to_vec(&changed).ok()?).ok()?;
+                        let pressed = key(self, button, VK_RETURN);
+                        let notice = get(status);
+                        let refused = unsafe { IsWindowVisible(status) != 0 }
+                            && notice != prior_status && notice.contains("模型连接已改变");
+                        let no_send = zero_requests(self);
+                        let retained = self.anywhere_question.as_ref().is_some_and(|w|
+                            w.hwnd() == frame && w.document().is_some_and(|d|
+                                d.stamp() == stamp && d.pending().is_none() && d.answer().is_empty()));
+                        std::fs::write(&self.config, &saved_config).ok()?;
+                        Self::record_smoke(format_args!("text preset changed connection: guard_visible={refused} no_send={no_send} draft_retained={retained}"));
+                        if !(pressed && refused && no_send && retained) { return None; }
+                    }
+                    phase = if from == PresetTextSource::Home { "home_cancel" } else { "pick_cancel" };
+                    if !key(self, edit, VK_ESCAPE) || !zero_requests(self) || unsafe { IsWindowVisible(frame) != 0 }
+                        || !self.anywhere_question.as_ref().is_some_and(|w| w.document().is_none())
+                    { return None; }
+                }
+                Some(true)
+            })() == Some(true);
+            Self::record_smoke(format_args!("text preset Compose parity: same_preset_exact_body_editable_cancel_no_send={parity} changed_connection_checked={hosted} phase={}", if parity { "complete" } else { phase }));
+            if !parity { return Some(false); }
+            // The original Direct fixture observes that activation has not
+            // yet created a frame. Destroy only the closed Compose fixture.
+            self.anywhere_question = None;
+            self.reveal_launcher();
             set(self.search, HOME_QUERY);
             self.dispatch_native_message(&wake);
             let row = self.items.iter().position(|(_, action)| matches!(action, Action::Registered(hit)
@@ -2286,7 +2371,7 @@ impl App {
                 line.contains("预设提示词＋所选文字") && line.contains("127.0.0.1")
                     && get(self.hint) == line && unsafe { IsWindowVisible(self.hint) != 0 });
             let row = self.items.iter().position(|(_, action)| matches!(action, Action::Registered(hit)
-                if matches!(&hit.run, Run::TextPreset(preset) if preset.keyword == "qd-compose")))?;
+                if matches!(&hit.run, Run::TextPreset(preset) if preset == &saved_compose)))?;
             self.select_row(row);
             let invoked = key(self, self.active_results(), VK_RETURN);
             let (frame, edit, button) = self.anywhere_question.as_ref().map(|w|
@@ -2296,6 +2381,7 @@ impl App {
                     && w.document().is_some_and(|doc| doc.text_preset().is_some_and(|(from, _)| from == PresetTextSource::SuperPanel)
                         && doc.context() == PANEL_BODY && doc.pending().is_none() && doc.answer().is_empty()));
             let mut sent = None;
+            let mut copied_return = None;
             if let Some(probe) = probe {
                 let received = draft && direct == Some(true) && {
                     set(edit, EXTRA);
@@ -2306,6 +2392,20 @@ impl App {
                 let server = probe.finish(received);
                 sent = Some(received && server.state == "served");
                 Self::record_smoke(format_args!("text preset wire: received={received} server={}/{}", server.stage, server.state));
+                if sent == Some(true) {
+                    let copy = self.anywhere_question.as_ref()?.action_control(QuestionAction::CopyReply);
+                    let before = host_clipboard::launcher_clipboard_sequence();
+                    let copied = unsafe { IsWindowVisible(copy) != 0 && IsWindowEnabled(copy) != 0 }
+                        && key(self, copy, VK_RETURN);
+                    let after = host_clipboard::launcher_clipboard_sequence();
+                    let exact = copied && after != before && unsafe { GetClipboardOwner() == frame }
+                        && host_clipboard::read_question_clipboard_text(after).as_deref() == Some(smoke::SECOND);
+                    let returned = key(self, edit, VK_ESCAPE) && unsafe { IsWindowVisible(frame) == 0 }
+                        && self.anywhere_question.as_ref().is_some_and(|w| w.document().is_none())
+                        && self.next == start + 2 && self.busy.is_none();
+                    copied_return = Some(exact && returned);
+                    Self::record_smoke(format_args!("text preset Compose reply: exact_copy={exact} returned_no_resend={returned}"));
+                }
             }
             // Keep the clipboard owner and WIC work outside the text
             // loopback's existing response window.
@@ -2331,7 +2431,7 @@ impl App {
             ));
             Some(home_image_carry && pasted_image && exact_match && search_only && generic_refused && home_notice && panel_notice && keydown && repeat_refused
                 && moved_focus_refused && down_refused && wrong_release && draft && isolated && vision_mru
-                && (!hosted || (fallback == Some(true) && direct == Some(true) && sent == Some(true) && file_confirm == Some(true)
+                && (!hosted || (fallback == Some(true) && direct == Some(true) && sent == Some(true) && copied_return == Some(true) && file_confirm == Some(true)
                     && (!core::EXPLORER_DIRECT_PNG_PREVIEW_READY || png_confirm == Some(true))
                     && (!core::EXPLORER_DIRECT_JPEG_PREVIEW_READY || jpeg_confirm == Some(true)))))
         })() == Some(true);

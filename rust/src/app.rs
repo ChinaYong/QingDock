@@ -2159,6 +2159,16 @@ pub(crate) fn consent_identity(value: &str, max_units: usize) -> String {
     prefix
 }
 
+/// The same target must be readable in on-screen disclosure and in settings trial.
+pub(crate) fn text_preset_direct_labels(provider: &Provider) -> Res<(String, String)> {
+    let (model, model_cut) = consent_display(&provider.model, 96);
+    let (alias, alias_cut) = consent_display(&provider.id, 64);
+    if model_cut || alias_cut {
+        return Err("模型名或连接名过长，无法明确显示发送目标。可缩短名称或改用打开草稿。".into());
+    }
+    Ok((alias, model))
+}
+
 fn external_file_scope(paths: &[&str]) -> String {
     use std::fmt::Write as _;
 

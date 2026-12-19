@@ -1388,7 +1388,7 @@ impl Editor {
                         .is_some_and(|r| r.top >= 0 && r.bottom <= previous_height))
                     .then_some(field)
             } else { None };
-            let match_available = self.mode == Mode::Commands && self.index.is_some();
+            let match_available = matches!(self.mode, Mode::Commands | Mode::Agents) && self.index.is_some();
             let match_open = match_available && self.match_open;
             let dispatch_visible = self.mode == Mode::Agents && self.index.is_some();
             let dispatch_extra = if dispatch_visible {
@@ -1399,7 +1399,7 @@ impl Editor {
                     + if core::EXPLORER_LARGE_JPEG_PREVIEW_READY { 28 } else { 0 }
             } else { 0 };
             let vision_extra = if self.mode == Mode::Providers && self.index.is_some() { VISION_EXTRA_HEIGHT } else { 0 };
-            let extra = if match_open { MATCH_EXTRA_HEIGHT } else { dispatch_extra + vision_extra };
+            let extra = dispatch_extra + vision_extra + if match_open { MATCH_EXTRA_HEIGHT } else { 0 };
             let height = px(MIN_FORM_HEIGHT + extra).max(client.bottom);
             let previous = scroll_info(self.h, SIF_POS).nPos;
             let scroll = SCROLLINFO {
@@ -1596,7 +1596,7 @@ impl Editor {
                 show(field, match_open);
             }
             if match_open {
-                let top = h - 36;
+                let top = h + dispatch_extra - 36;
                 rect(self.match_toggle, w - 112, top, 96, 23);
                 rect(self.match_label, EDGE, top + 3, w - 136, 20);
                 rect(self.match_sample, EDGE, top + 27, w - 108, 52);
@@ -2481,22 +2481,157 @@ impl Editor {
         })
     }
 
+    // Parse the controls without applying them: Save and the sample inspect the same draft.
+    fn read_preset(&self, i: usize) -> Res<Preset> {
+        let name = self.one(0);
+        let keyword = self.one(1);
+        valid_keyword(&name, &keyword)?;
+        let web = norm(self.one(3));
+        let provider = self.provider_choices.get(self.provider_index).cloned()
+            .ok_or("请重新选择模型连接。")?;
+        if let Some(w) = &web {
+            let u = url::Url::parse(w).map_err(|_| "网页地址无效。")?;
+            if u.scheme() != "https"
+                || u.host().is_none()
+                || !u.username().is_empty()
+                || u.password().is_some()
+            {
+                return Err("只接受不带账号密码的 HTTPS 地址。".into());
+            }
+        }
+        let mode = self.dispatch_choice().ok_or("请确认预设使用方式后再继续。")?;
+        if mode.is_some() {
+            if web.is_some() {
+                return Err("网页预设不使用 API。请移除网页地址或选择「保持原行为」。".into());
+            }
+            crate::plugins::text_preset_provider(&self.general, provider.as_deref())?;
+        }
+        let question_image = mode.is_some() && self.checked(DISPATCH_IMAGE_FIELD);
+        if question_image && provider.as_deref().and_then(|id| self.general.vision_target(id)).is_none() {
+            return Err("请先在此预设的模型连接里明确启用图片输入。".into());
+        }
+        let previous = &self.general.presets[i];
+        let super_panel_file_body = if self.offer_file_body {
+            mode == Some(TextDispatchMode::Compose) && self.checked(DISPATCH_FILE_BODY_FIELD)
+        } else {
+            previous.provider == provider && previous.text_dispatch
+                .is_some_and(|prior| Some(prior.mode) == mode && prior.super_panel_file_body)
+        };
+        if self.offer_file_body && super_panel_file_body && !self.file_dispatch_provider_ready(provider.as_deref()) {
+            return Err("文件正文需要明确的 API 连接，地址不能带查询参数。".into());
+        }
+        // Keep legacy/imported dormant settings on the same eligible
+        // connection. Once visible, the new checkbox is the sole input.
+        let png_eligible = mode == Some(TextDispatchMode::Compose)
+            && provider.as_deref().and_then(|id| self.general.vision_target(id)).is_some();
+        let super_panel_png = png_eligible && if self.offer_panel_png {
+            self.checked(DISPATCH_PANEL_PNG_FIELD)
+        } else {
+            previous.provider == provider && previous.text_dispatch
+                .is_some_and(|prior| prior.mode == TextDispatchMode::Compose && prior.super_panel_png)
+        };
+        let super_panel_jpeg = png_eligible && if core::EXPLORER_JPEG_COMPOSE_PREVIEW_READY {
+            self.checked(DISPATCH_PANEL_JPEG_FIELD)
+        } else {
+            previous.provider == provider && previous.text_dispatch
+                .is_some_and(|prior| prior.mode == TextDispatchMode::Compose && prior.super_panel_jpeg)
+        };
+        let raw_prompt = plugin_edit_units(self.text_at(AGENT_PROMPT_FIELD))
+            .ok_or("请先完成系统提示词输入；过长的提示词不能在此编辑。")?;
+        let system_prompt = if self.loaded_plugin_fields.as_ref()
+            .and_then(|fields| fields.get(AGENT_PROMPT_FIELD))
+            .is_some_and(|prior| matches!(prior, PluginFieldValue::Text(raw) if raw == &raw_prompt))
+        {
+            // A dispatch-only edit must not rewrite untouched newlines.
+            self.general.presets[i].system_prompt.clone()
+        } else {
+            String::from_utf16(&raw_prompt).map_err(|_| "系统提示词包含无法识别的字符。")?
+        };
+        let direct_control = self.offer_file_body && core::EXPLORER_DIRECT_FILE_PREVIEW_READY;
+        let super_panel_file_direct = mode == Some(TextDispatchMode::Direct) && if direct_control {
+            self.checked(DISPATCH_FILE_BODY_FIELD)
+        } else {
+            previous.provider == provider && previous.text_dispatch
+                .is_some_and(|prior| prior.mode == TextDispatchMode::Direct && prior.super_panel_file_direct)
+        };
+        let direct_png_control = self.offer_panel_png && core::EXPLORER_DIRECT_PNG_PREVIEW_READY;
+        let super_panel_png_direct = mode == Some(TextDispatchMode::Direct) && if direct_png_control {
+            self.checked(DISPATCH_PANEL_PNG_FIELD)
+        } else {
+            previous.provider == provider && previous.text_dispatch.is_some_and(|prior|
+                prior.mode == TextDispatchMode::Direct && prior.super_panel_png_direct)
+        };
+        let super_panel_jpeg_direct = mode == Some(TextDispatchMode::Direct)
+            && if core::EXPLORER_DIRECT_JPEG_PREVIEW_READY {
+                self.checked(DISPATCH_PANEL_JPEG_FIELD)
+            } else {
+                previous.provider == provider && previous.text_dispatch.is_some_and(|prior|
+                    prior.mode == TextDispatchMode::Direct && prior.super_panel_jpeg_direct)
+            };
+        let super_panel_jpeg_downsample = (super_panel_jpeg || super_panel_jpeg_direct)
+            && if core::EXPLORER_LARGE_JPEG_PREVIEW_READY {
+                self.checked(DISPATCH_PANEL_LARGE_JPEG_FIELD)
+            } else {
+                previous.provider == provider && previous.text_dispatch.is_some_and(|prior|
+                    Some(prior.mode) == mode && prior.super_panel_jpeg_downsample)
+            };
+        let text_dispatch = mode.map(|mode| TextDispatch {
+            mode, home: self.checked(DISPATCH_HOME_FIELD), super_panel: self.checked(DISPATCH_PICK_FIELD),
+            question_image, super_panel_file_body, super_panel_file_direct, super_panel_png, super_panel_png_direct,
+            super_panel_jpeg, super_panel_jpeg_direct, super_panel_jpeg_downsample,
+        });
+        let draft = Preset {
+            history_id: previous.history_id.clone().filter(|_| previous.web_url.is_none()),
+            name,
+            keyword,
+            provider,
+            text_dispatch,
+            web_url: web,
+            system_prompt,
+            quick_reply: self.checked(5),
+        };
+        if direct_control && super_panel_file_direct {
+            use crate::anywhere_file_text::{FileContentRule, Profile};
+            let profile = self.direct_file_dispatch_provider(draft.provider.as_deref())
+                .and_then(|p| Profile::checked(FileContentRule::SingleUtf8Text, &draft, p))
+                .ok_or("TXT/MD 直发需要合规的非空系统提示词及唯一、有效、不带查询参数的 API 连接。")?;
+            crate::app::validate_direct_file_identity(&draft, profile.provider())?;
+        }
+        if direct_png_control && super_panel_png_direct {
+            let target = self.general.super_panel_direct_png_draft_target(&draft)
+                .ok_or("PNG 直发需要合规的非空系统提示词和已启用图片输入的有效连接。")?;
+            crate::app::validate_direct_file_identity(&draft, target.provider())?;
+        }
+        if core::EXPLORER_DIRECT_JPEG_PREVIEW_READY && super_panel_jpeg_direct {
+            let target = self.general.super_panel_direct_jpeg_draft_target(&draft)
+                .ok_or("JPEG 直发需要合规的非空系统提示词和已启用图片输入的有效连接。")?;
+            crate::app::validate_direct_file_identity(&draft, target.provider())?;
+        }
+        Ok(draft)
+    }
+
     fn clear_match_preview(&mut self) {
         self.match_open = false;
-        put(self.match_toggle, "测试匹配…");
+        put(self.match_toggle, if self.mode == Mode::Agents { "试配文字…" } else { "测试匹配…" });
         put(self.match_sample, "");
         msg(self.match_sample, EM_EMPTYUNDOBUFFER, 0, 0);
         put(self.match_result, "");
     }
 
     fn toggle_match_preview(&mut self) {
-        if self.mode != Mode::Commands || self.index.is_none() { return; }
+        if !matches!(self.mode, Mode::Commands | Mode::Agents) || self.index.is_none() { return; }
         if self.match_open {
             self.clear_match_preview();
         } else {
             self.match_open = true;
             put(self.match_toggle, "收起测试");
-            put(self.match_result, "输入样本后点「检查」。结果用 JSON 转义显示。");
+            if self.mode == Mode::Agents {
+                put(self.match_label, "输入样本文字（无需关键字；Ctrl+Enter 检查）");
+                put(self.match_result, "按此预设试配两种入口，不保存、不发送。");
+            } else {
+                put(self.match_label, "样本文字（仅本地；Ctrl+Enter 检查）");
+                put(self.match_result, "输入样本后点「检查」。结果用 JSON 转义显示。");
+            }
         }
         self.layout();
         if self.match_open {
@@ -2505,9 +2640,12 @@ impl Editor {
     }
 
     fn check_match_preview(&self) {
-        let Some(index) = self.index.filter(|_| self.mode == Mode::Commands && self.match_open) else { return; };
+        let Some(index) = self.index.filter(|_| matches!(self.mode, Mode::Commands | Mode::Agents) && self.match_open) else { return; };
         let preview = (|| -> Res<String> {
             let (sample, at_limit) = match_sample_text(self.match_sample)?;
+            if self.mode == Mode::Agents {
+                return self.check_preset_sample(index, &sample, at_limit);
+            }
             let shortcut = self.read_shortcut(index, false)?;
             let [home, panel] = crate::plugins::Registry::preview_shortcut(&shortcut, &sample)?;
             Ok(format_shortcut_preview(home.as_deref(), panel.as_deref(), shortcut.use_input,
@@ -2518,6 +2656,52 @@ impl Editor {
         msg(self.match_result, EM_SETSEL, 0, 0);
         msg(self.match_result, EM_SCROLLCARET, 0, 0);
         unsafe { make_field_visible(self.h, self.match_result); }
+    }
+
+    fn check_preset_sample(&self, index: usize, sample: &str, at_limit: bool) -> Res<String> {
+        if at_limit { return Err("样本已到输入上限，请缩短后重试，以免把截断的文字当作全文。".into()); }
+        if self.provider_drop.is_some() || msg(self.provider_picker, CB_GETDROPPEDSTATE, 0, 0) != 0
+            || msg(self.provider_picker, CB_GETCURSEL, 0, 0) != self.provider_index as isize {
+            return Err("请先确认模型连接，再检查样本。".into());
+        }
+        let p = self.read_preset(index)?;
+        if p.web_url.is_some() {
+            return Ok("网页预设：打开网页后需手动提交，不使用 API 文字分发。本次未复制、未打开网页。".into());
+        }
+        let Some(policy) = p.text_dispatch else {
+            let hint = match crate::plugins::text_preset_provider(&self.general, p.provider.as_deref()) {
+                Ok(_) => "选择「打开草稿」或「直接发送」，再勾选入口即可试配。".to_owned(),
+                Err(reason) => format!("{reason}请先配置有效的连接。"),
+            };
+            return Ok(format!("保持原行为：不试配旧版入口。{hint}"));
+        };
+        let folded = p.keyword.to_lowercase();
+        if self.general.presets.iter().enumerate().any(|(i, other)| i != index && other.keyword.to_lowercase() == folded)
+            || self.general.shortcuts.iter().any(|other| other.keyword.to_lowercase() == folded) {
+            return Err("关键字与其他预设或快捷指令重复，请修改后再试。".into());
+        }
+        let (provider, [home, pick]) = crate::plugins::Registry::preview_text_preset(&self.general, &p, sample)?;
+        let identity = |s: &str| crate::app::consent_identity(s, 64);
+        let home = match home {
+            Some(n) => format!(">{} 样本文字 → 正文 {n} 字符（不含关键字）", identity(&p.keyword)),
+            None if !policy.home => "未勾选此入口".into(),
+            None if sample.contains(['\r', '\n']) => "搜索框为单行，请换单行样本".into(),
+            None => "该输入未匹配".into(),
+        };
+        let pick = match pick {
+            Some(n) => format!("整段选区 → 上下文 {n} 字符"),
+            None if !policy.super_panel => "未勾选此入口".into(),
+            None => "该选区未匹配".into(),
+        };
+        let summary = match policy.mode {
+            TextDispatchMode::Compose => format!("打开草稿，手动发送 · {} / {}",
+                identity(&provider.id), identity(&provider.model)),
+            TextDispatchMode::Direct => match crate::app::text_preset_direct_labels(provider) {
+                Ok((alias, model)) => format!("直接发送（需要时先确认） · {alias} / {model}"),
+                Err(reason) => format!("直接发送不可用：{reason}"),
+            },
+        };
+        Ok(format!("按此预设试配：{summary}\r\n主页：{home}\r\n超级面板：{pick}"))
     }
 
     fn provider_draft(&self) -> Provider {
@@ -2703,128 +2887,7 @@ impl Editor {
                 self.general.clipboard_fallback = self.checked(6);
             }
             (Mode::Agents, Some(i)) => {
-                let name = self.one(0);
-                let keyword = self.one(1);
-                valid_keyword(&name, &keyword)?;
-                let web = norm(self.one(3));
-                let provider = self.provider_choices.get(self.provider_index).cloned()
-                    .ok_or("请重新选择模型连接。")?;
-                if let Some(w) = &web {
-                    let u = url::Url::parse(w).map_err(|_| "网页地址无效。")?;
-                    if u.scheme() != "https"
-                        || u.host().is_none()
-                        || !u.username().is_empty()
-                        || u.password().is_some()
-                    {
-                        return Err("只接受不带账号密码的 HTTPS 地址。".into());
-                    }
-                }
-                let mode = self.dispatch_choice().ok_or("请确认预设使用方式后再继续。")?;
-                if mode.is_some() && (web.is_some() || !self.dispatch_provider_ready(provider.as_deref())) {
-                    return Err("打开草稿或直接发送需要有效的 API 连接且不填写网页地址，也可选择「保持原行为」。".into());
-                }
-                let question_image = mode.is_some() && self.checked(DISPATCH_IMAGE_FIELD);
-                if question_image && provider.as_deref().and_then(|id| self.general.vision_target(id)).is_none() {
-                    return Err("请先在此预设的模型连接里明确启用图片输入。".into());
-                }
-                let previous = &self.general.presets[i];
-                let super_panel_file_body = if self.offer_file_body {
-                    mode == Some(TextDispatchMode::Compose) && self.checked(DISPATCH_FILE_BODY_FIELD)
-                } else {
-                    previous.provider == provider && previous.text_dispatch
-                        .is_some_and(|prior| Some(prior.mode) == mode && prior.super_panel_file_body)
-                };
-                if self.offer_file_body && super_panel_file_body && !self.file_dispatch_provider_ready(provider.as_deref()) {
-                    return Err("文件正文需要明确的 API 连接，地址不能带查询参数。".into());
-                }
-                // Keep legacy/imported dormant settings on the same eligible
-                // connection. Once visible, the new checkbox is the sole input.
-                let png_eligible = mode == Some(TextDispatchMode::Compose)
-                    && provider.as_deref().and_then(|id| self.general.vision_target(id)).is_some();
-                let super_panel_png = png_eligible && if self.offer_panel_png {
-                    self.checked(DISPATCH_PANEL_PNG_FIELD)
-                } else {
-                    previous.provider == provider && previous.text_dispatch
-                        .is_some_and(|prior| prior.mode == TextDispatchMode::Compose && prior.super_panel_png)
-                };
-                let super_panel_jpeg = png_eligible && if core::EXPLORER_JPEG_COMPOSE_PREVIEW_READY {
-                    self.checked(DISPATCH_PANEL_JPEG_FIELD)
-                } else {
-                    previous.provider == provider && previous.text_dispatch
-                        .is_some_and(|prior| prior.mode == TextDispatchMode::Compose && prior.super_panel_jpeg)
-                };
-                let raw_prompt = plugin_edit_units(self.text_at(AGENT_PROMPT_FIELD))
-                    .ok_or("请先完成系统提示词输入；过长的提示词不能在此编辑。")?;
-                let system_prompt = if self.loaded_plugin_fields.as_ref()
-                    .and_then(|fields| fields.get(AGENT_PROMPT_FIELD))
-                    .is_some_and(|prior| matches!(prior, PluginFieldValue::Text(raw) if raw == &raw_prompt))
-                {
-                    // A dispatch-only edit must not rewrite untouched newlines.
-                    self.general.presets[i].system_prompt.clone()
-                } else {
-                    String::from_utf16(&raw_prompt).map_err(|_| "系统提示词包含无法识别的字符。")?
-                };
-                let direct_control = self.offer_file_body && core::EXPLORER_DIRECT_FILE_PREVIEW_READY;
-                let super_panel_file_direct = mode == Some(TextDispatchMode::Direct) && if direct_control {
-                    self.checked(DISPATCH_FILE_BODY_FIELD)
-                } else {
-                    previous.provider == provider && previous.text_dispatch
-                        .is_some_and(|prior| prior.mode == TextDispatchMode::Direct && prior.super_panel_file_direct)
-                };
-                let direct_png_control = self.offer_panel_png && core::EXPLORER_DIRECT_PNG_PREVIEW_READY;
-                let super_panel_png_direct = mode == Some(TextDispatchMode::Direct) && if direct_png_control {
-                    self.checked(DISPATCH_PANEL_PNG_FIELD)
-                } else {
-                    previous.provider == provider && previous.text_dispatch.is_some_and(|prior|
-                        prior.mode == TextDispatchMode::Direct && prior.super_panel_png_direct)
-                };
-                let super_panel_jpeg_direct = mode == Some(TextDispatchMode::Direct)
-                    && if core::EXPLORER_DIRECT_JPEG_PREVIEW_READY {
-                        self.checked(DISPATCH_PANEL_JPEG_FIELD)
-                    } else {
-                        previous.provider == provider && previous.text_dispatch.is_some_and(|prior|
-                            prior.mode == TextDispatchMode::Direct && prior.super_panel_jpeg_direct)
-                    };
-                let super_panel_jpeg_downsample = (super_panel_jpeg || super_panel_jpeg_direct)
-                    && if core::EXPLORER_LARGE_JPEG_PREVIEW_READY {
-                        self.checked(DISPATCH_PANEL_LARGE_JPEG_FIELD)
-                    } else {
-                        previous.provider == provider && previous.text_dispatch.is_some_and(|prior|
-                            Some(prior.mode) == mode && prior.super_panel_jpeg_downsample)
-                    };
-                let text_dispatch = mode.map(|mode| TextDispatch {
-                    mode, home: self.checked(DISPATCH_HOME_FIELD), super_panel: self.checked(DISPATCH_PICK_FIELD),
-                    question_image, super_panel_file_body, super_panel_file_direct, super_panel_png, super_panel_png_direct,
-                    super_panel_jpeg, super_panel_jpeg_direct, super_panel_jpeg_downsample,
-                });
-                let draft = Preset {
-                    history_id: previous.history_id.clone().filter(|_| previous.web_url.is_none()),
-                    name,
-                    keyword,
-                    provider,
-                    text_dispatch,
-                    web_url: web,
-                    system_prompt,
-                    quick_reply: self.checked(5),
-                };
-                if direct_control && super_panel_file_direct {
-                    use crate::anywhere_file_text::{FileContentRule, Profile};
-                    let profile = self.direct_file_dispatch_provider(draft.provider.as_deref())
-                        .and_then(|p| Profile::checked(FileContentRule::SingleUtf8Text, &draft, p))
-                        .ok_or("TXT/MD 直发需要合规的非空系统提示词及唯一、有效、不带查询参数的 API 连接。")?;
-                    crate::app::validate_direct_file_identity(&draft, profile.provider())?;
-                }
-                if direct_png_control && super_panel_png_direct {
-                    let target = self.general.super_panel_direct_png_draft_target(&draft)
-                        .ok_or("PNG 直发需要合规的非空系统提示词和已启用图片输入的有效连接。")?;
-                    crate::app::validate_direct_file_identity(&draft, target.provider())?;
-                }
-                if core::EXPLORER_DIRECT_JPEG_PREVIEW_READY && super_panel_jpeg_direct {
-                    let target = self.general.super_panel_direct_jpeg_draft_target(&draft)
-                        .ok_or("JPEG 直发需要合规的非空系统提示词和已启用图片输入的有效连接。")?;
-                    crate::app::validate_direct_file_identity(&draft, target.provider())?;
-                }
-                self.general.presets[i] = draft;
+                self.general.presets[i] = self.read_preset(i)?;
             }
             (Mode::Commands, Some(i)) => {
                 // Leave a pristine neighbouring record exactly as loaded. The
@@ -3356,6 +3419,14 @@ impl Editor {
     }
 
     fn event(&mut self, e: Event) -> Res<()> {
+        if self.match_open && self.mode == Mode::Agents && match &e {
+            Event::Command(MATCH_SAMPLE | 200 | 201 | 203 | PARAGRAPH_EDIT, EDIT_CHANGED)
+            | Event::Command(225 | 227 | 228 | PRESET_IMAGE_CHECK | PRESET_FILE_BODY_CHECK | PRESET_PANEL_PNG_CHECK
+                | PRESET_PANEL_JPEG_CHECK | PRESET_PANEL_LARGE_JPEG_CHECK, 0) => true,
+            Event::Command(PRESET_PROVIDER | PRESET_TEXT_DISPATCH, n) =>
+                matches!(u32::from(*n), CBN_SELCHANGE | CBN_CLOSEUP),
+            _ => false,
+        } { put(self.match_result, "样本或预设已变更，点「检查」。"); }
         match e {
             Event::Close => self.done = true,
             Event::Resize => self.layout(),
@@ -3441,7 +3512,7 @@ impl Editor {
             Event::Command(MATCH_TOGGLE, 0) => self.toggle_match_preview(),
             Event::Command(MATCH_CHECK, 0) => self.check_match_preview(),
             Event::Command(MATCH_SAMPLE | 200 | 201 | 204 | 205, 0x0300)
-            | Event::Command(226 | 227, 0) if self.match_open => {
+            | Event::Command(226 | 227, 0) if self.match_open && self.mode == Mode::Commands => {
                 put(self.match_result, "样本或规则已变更，点「检查」。");
             }
             Event::Command(SAVE, 0) => {
@@ -5692,6 +5763,58 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
             && GetNextDlgTabItem(ui.h, ui.checks[DISPATCH_HOME_FIELD], 0) == ui.checks[DISPATCH_PICK_FIELD] }
         && !ui.pristine_plugin(&anywhere_seed)
         && ui.general.presets == anywhere_seed.presets;
+    let toggle = ui.match_toggle;
+    let sample = ui.match_sample;
+    let check = ui.match_check;
+    let output = ui.match_result;
+    ui.flag(DISPATCH_HOME_FIELD, true);
+    ui.flag(DISPATCH_PICK_FIELD, true);
+    msg(toggle, BM_CLICK, 0, 0);
+    let opened = anywhere.take_outcome().is_none() && anywhere.editor.match_open;
+    put(sample, "今天开会");
+    msg(check, BM_CLICK, 0, 0);
+    let checked = anywhere.take_outcome().is_none();
+    let shown = get(output);
+    let provider = &anywhere_seed.providers[0];
+    let staged_trial = opened && checked && shown.contains("打开草稿")
+        && shown.contains(&provider.id) && shown.contains(&provider.model)
+        && shown.contains("正文 4 字符") && shown.contains("上下文 4 字符")
+        && !shown.contains("今天开会") && !shown.contains(&provider.url)
+        && !shown.contains(&anywhere_seed.presets[0].system_prompt)
+        && anywhere.editor.general.presets == anywhere_seed.presets;
+    let editor_hwnd = anywhere.hwnd();
+    let stage_mode = |value| {
+        msg(mode, CB_SETCURSEL, value, 0);
+        msg(editor_hwnd, WM_COMMAND, PRESET_TEXT_DISPATCH as usize | (CBN_SELCHANGE as usize) << 16, mode as isize);
+    };
+    stage_mode(2); // Direct
+    msg(check, BM_CLICK, 0, 0);
+    let direct_trial = anywhere.take_outcome().is_none() && get(output).contains("直接发送（需要时先确认）");
+    // Valid connection, but its configured model cannot be fully disclosed for Direct.
+    let long_model = "n".repeat(97);
+    anywhere.editor.general.providers[0].model.clone_from(&long_model);
+    msg(check, BM_CLICK, 0, 0);
+    let blocked = anywhere.take_outcome().is_none();
+    let shown = get(output);
+    let long_target_blocked = blocked && shown.contains("直接发送不可用")
+        && shown.contains("无法明确显示发送目标") && shown.contains("正文 4 字符")
+        && shown.contains("上下文 4 字符") && !shown.contains(&long_model)
+        && anywhere.editor.general.providers[0].model == long_model
+        && anywhere.editor.general.presets == anywhere_seed.presets;
+    anywhere.editor.general.providers[0].model.clone_from(&provider.model);
+    stage_mode(1); // Compose for the rest of the settings smoke.
+    let compose_restored = anywhere.take_outcome().is_none()
+        && anywhere.editor.dispatch_choice() == Some(Some(TextDispatchMode::Compose));
+    msg(sample, EM_SETSEL, 0, 0);
+    let edit = wide("新");
+    msg(sample, windows_sys::Win32::UI::Controls::EM_REPLACESEL, 1, edit.as_ptr() as isize);
+    let fresh_required = anywhere.take_outcome().is_none() && get(output).contains("已变更");
+    msg(toggle, BM_CLICK, 0, 0);
+    let trial_ok = anywhere.take_outcome().is_none() && !anywhere.editor.match_open
+        && get(sample).is_empty() && staged_trial && direct_trial && long_target_blocked && compose_restored && fresh_required;
+    report(format_args!("preset staged local text trial: {trial_ok}; opened={opened} checked={checked} dual_entry={staged_trial} direct={direct_trial} long_target_blocked={long_target_blocked} compose_restored={compose_restored} invalidated={fresh_required}"));
+    let ui = &mut anywhere.editor;
+    ui.flag(DISPATCH_HOME_FIELD, false);
     ui.flag(DISPATCH_PICK_FIELD, true);
     let choose_row = |ui: &mut Editor, row| {
         msg(ui.list, LB_SETCURSEL, row, 0);
@@ -5720,7 +5843,7 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
     let ui = &mut anywhere.editor;
     let dispatch_retained = ui.dispatch_choice() == Some(Some(TextDispatchMode::Compose))
         && !ui.checked(DISPATCH_HOME_FIELD) && ui.checked(DISPATCH_PICK_FIELD);
-    let dispatch_ok = legacy_dispatch && no_commit && composing_dispatch && separate_dispatch && direct_edit
+    let dispatch_ok = trial_ok && legacy_dispatch && no_commit && composing_dispatch && separate_dispatch && direct_edit
         && incompatible_kept && back_to_compose && draft_parked && dispatch_retained;
     report(format_args!("preset text settings: legacy={legacy_dispatch} no_commit={no_commit} compose={composing_dispatch} separate={separate_dispatch} direct={direct_edit} incompatible_kept={incompatible_kept} row_return={back_to_compose} parked={draft_parked} retained={dispatch_retained}"));
     put(ui.texts[0], "CI 预设");

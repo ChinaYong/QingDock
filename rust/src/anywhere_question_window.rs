@@ -965,6 +965,8 @@ impl QuestionWindow {
         job
     }
     pub(crate) fn status(&self, value: &str) { set(self.status, value); }
+    // Hosted native smoke reads the same label as the user.
+    pub(crate) fn status_control_for_fixture(&self) -> HWND { self.status }
 
     pub(crate) fn changed(&self) {
         if self.page == Page::Ordinary {

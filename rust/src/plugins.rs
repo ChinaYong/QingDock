@@ -1151,6 +1151,32 @@ fn home_translation_body(raw: &str) -> Option<&str> {
         && !body.trim().is_empty()).then_some(body)
 }
 
+pub(crate) fn text_preset_provider<'a>(settings: &'a Settings, id: Option<&str>) -> Res<&'a core::Provider> {
+    let id = id.filter(|s| !s.trim().is_empty()).ok_or("未选择 API 连接。")?;
+    let mut candidates = settings.providers.iter().filter(|p| p.id.eq_ignore_ascii_case(id));
+    let provider = candidates.next().ok_or("找不到绑定的 API 连接，请重新选择。")?;
+    if candidates.next().is_some() { return Err("有同名 API 连接，不能确定发送目标。".into()); }
+    provider.endpoint().map_err(|_| "连接地址或模型名无效，请检查模型连接。".to_owned())?;
+    Ok(provider)
+}
+
+fn text_preset_entry(p: &Preset, policy: core::TextDispatch) -> Option<Entry> {
+    let mut surfaces = Vec::new();
+    if policy.home { surfaces.push(Surface::Launcher); }
+    if policy.super_panel { surfaces.push(Surface::Selection); }
+    if surfaces.is_empty() { return None; }
+    let verb = match policy.mode {
+        core::TextDispatchMode::Direct => "直接发送",
+        core::TextDispatchMode::Compose => "打开草稿",
+    };
+    Some(Entry {
+        id: anywhere_preset_id(&p.keyword),
+        plugin: ANYWHERE.into(), title: format!("{} · {verb}", p.name),
+        surfaces, rules: vec![(Rule::PresetText(p.keyword.clone()), None)],
+        preview: None, run: Run::TextPreset(p.clone()),
+    })
+}
+
 impl Registry {
     #[cfg(any(windows, test))]
     pub(crate) fn translation_binding(&self) -> Option<&TranslationBinding> { self.translation.as_ref() }
@@ -1174,6 +1200,25 @@ impl Registry {
             registry.query_input(Surface::Launcher, &home, command_only).pop().map(|hit| hit.input),
             registry.query_pick(&selection, &[]).pop().map(|hit| hit.input),
         ])
+    }
+
+    // Only this staged entry is in scope: no disk scan, global ranking, or invocation.
+    #[cfg(any(windows, test))]
+    pub(crate) fn preview_text_preset<'a>(settings: &'a Settings, preset: &Preset, sample: &str)
+        -> Res<(&'a core::Provider, [Option<usize>; 2])> {
+        if sample.trim().is_empty() { return Err("请输入要试配的样本文字。".into()); }
+        if preset.web_url.is_some() { return Err("网页预设不使用 API 文字分发。".into()); }
+        let policy = preset.text_dispatch.ok_or("此预设保持原行为，未设置文字分发。")?;
+        let target = text_preset_provider(settings, preset.provider.as_deref())?;
+        let registry = Self { entries: text_preset_entry(preset, policy).into_iter().collect(), ..Self::default() };
+        let text = |s: &str| HostInput::text(s).map_err(|e| e.to_string());
+        let selection = registry.query_pick(&text(sample)?, &[]).pop();
+        let home = if sample.contains(['\r', '\n']) { None } else {
+            let raw = format!(">{} {sample}", preset.keyword);
+            let (normalized, command_only) = launcher_text_query(&raw);
+            registry.query_launcher_input(&text(normalized)?, command_only, &raw).pop()
+        };
+        Ok((target, [home, selection].map(|hit| hit.map(|h| h.input.chars().count()))))
     }
 
     pub fn load(settings: &Settings, app_dir: &Path, user_dir: &Path) -> Self {
@@ -1281,22 +1326,9 @@ impl Registry {
             }
             for p in &settings.presets {
                 if let Some(policy) = p.text_dispatch.filter(|_| p.web_url.is_none()) {
-                    if p.provider.as_deref().and_then(|id| settings.provider(id).ok())
-                        .is_none_or(|provider| provider.endpoint().is_err()) { continue; }
-                    let mut surfaces = Vec::new();
-                    if policy.home { surfaces.push(Surface::Launcher); }
-                    if policy.super_panel { surfaces.push(Surface::Selection); }
-                    if surfaces.is_empty() { continue; }
-                    let verb = match policy.mode {
-                        core::TextDispatchMode::Direct => "直接发送",
-                        core::TextDispatchMode::Compose => "打开草稿",
-                    };
-                    s.entries.push(Entry {
-                        id: anywhere_preset_id(&p.keyword),
-                        plugin: ANYWHERE.into(), title: format!("{} · {verb}", p.name),
-                        surfaces, rules: vec![(Rule::PresetText(p.keyword.clone()), None)],
-                        preview: None, run: Run::TextPreset(p.clone()),
-                    });
+                    if text_preset_provider(settings, p.provider.as_deref()).is_ok() {
+                        s.entries.extend(text_preset_entry(p, policy));
+                    }
                     continue;
                 }
                 s.entries.push(builtin_entry(
@@ -3644,6 +3676,29 @@ mod text_preset_dispatch_tests {
         text_only.text_dispatch = Some(policy);
         settings.presets = vec![first, second, direct, text_only];
         settings
+    }
+
+    #[test]
+    fn staged_trial_uses_home_locator_and_preserves_pick_selection_without_registering_it() {
+        let settings = home_vision_settings();
+        let mut p = settings.presets[0].clone();
+        p.keyword = "unsaved".into();
+        p.text_dispatch.as_mut().unwrap().super_panel = true;
+        // Home consumes the locator and its separating whitespace. Pick consumes the entire selection.
+        let trial = |p: &Preset, sample| Registry::preview_text_preset(&settings, p, sample).map(|(_, rows)| rows);
+        assert_eq!(trial(&p, "  正🦊  ").unwrap(), [Some(4), Some(6)]);
+        assert_eq!(trial(&p, "甲\r\n乙").unwrap(), [None, Some(4)]);
+        p.text_dispatch.as_mut().unwrap().super_panel = false;
+        assert_eq!(trial(&p, "甲").unwrap(), [Some(1), None]);
+        p.text_dispatch.as_mut().unwrap().home = false;
+        assert_eq!(trial(&p, "甲").unwrap(), [None, None]);
+        assert!(trial(&p, "  ").is_err());
+        p.provider = None;
+        assert!(trial(&p, "甲").unwrap_err().contains("未选择"));
+        let mut ambiguous = settings.clone();
+        ambiguous.providers.push(settings.providers[0].clone());
+        assert!(Registry::preview_text_preset(&ambiguous, &settings.presets[0], "甲").unwrap_err().contains("同名"));
+        assert_ne!(p, settings.presets[0]);
     }
 
     #[test]
