@@ -373,6 +373,7 @@ fn settings_areas_keep_sibling_and_host_fields() {
 pub(crate) enum AppearanceChange {
     Theme(crate::launcher_theme::ThemeChoice),
     Layout(crate::result_layout::ResultLayout),
+    PanelGrid(bool),
     DoublePinyin(crate::search::ShuangpinScheme),
 }
 
@@ -381,6 +382,7 @@ impl AppearanceChange {
         match self {
             Self::Theme(_) => Self::Theme(settings.ui_theme),
             Self::Layout(_) => Self::Layout(settings.result_layout),
+            Self::PanelGrid(_) => Self::PanelGrid(settings.panel_grid),
             Self::DoublePinyin(_) => Self::DoublePinyin(settings.double_pinyin),
         }
     }
@@ -389,6 +391,7 @@ impl AppearanceChange {
         match self {
             Self::Theme(value) => value != settings.ui_theme,
             Self::Layout(value) => value != settings.result_layout,
+            Self::PanelGrid(value) => value != settings.panel_grid,
             Self::DoublePinyin(value) => value != settings.double_pinyin,
         }
     }
@@ -397,6 +400,7 @@ impl AppearanceChange {
         match self {
             Self::Theme(value) => settings.ui_theme = value,
             Self::Layout(value) => settings.result_layout = value,
+            Self::PanelGrid(value) => settings.panel_grid = value,
             Self::DoublePinyin(value) => settings.double_pinyin = value,
         }
     }
@@ -405,14 +409,11 @@ impl AppearanceChange {
         let (key, value) = match self {
             Self::Theme(value) => ("UiTheme", serde_json::to_string(&value)),
             Self::Layout(value) => ("ResultLayout", serde_json::to_string(&value)),
+            Self::PanelGrid(value) => ("PanelGrid", serde_json::to_string(&value)),
             Self::DoublePinyin(value) => ("DoublePinyin", serde_json::to_string(&value)),
         };
         patch_config_field(raw, key, &value.map_err(|e| e.to_string())?)
     }
-}
-
-pub(crate) fn patch_panel_grid(raw: &str, grouped: bool) -> Res<String> {
-    patch_config_field(raw, "PanelGrid", if grouped { "true" } else { "false" })
 }
 
 fn patch_config_field(raw: &str, key: &str, value: &str) -> Res<String> {
@@ -472,10 +473,17 @@ fn panel_grid_preference_round_trips_independently() {
     assert!(!Settings::default().panel_grid);
     assert!(!old.panel_grid);
 
-    let grouped_json = patch_panel_grid(legacy, true).unwrap();
+    let grouped = AppearanceChange::PanelGrid(true);
+    let grouped_json = grouped.update_json(legacy).unwrap();
     let reloaded = Settings::parse(&grouped_json).unwrap();
     assert!(reloaded.panel_grid);
     assert_eq!(reloaded.result_layout, ResultLayout::Grouped);
+    assert!(grouped.changes(&old));
+    let mut live = old.clone();
+    grouped.apply(&mut live);
+    assert!(!grouped.changes(&live));
+    assert!(matches!(grouped.current(&live), AppearanceChange::PanelGrid(true)));
+    assert_eq!(live.result_layout, old.result_layout);
 
     let mut parked_host = old;
     parked_host.result_layout = ResultLayout::List;
@@ -483,7 +491,7 @@ fn panel_grid_preference_round_trips_independently() {
     assert!(host_saved.panel_grid);
     assert_eq!(host_saved.result_layout, ResultLayout::List);
 
-    let list_json = patch_panel_grid(&grouped_json, false).unwrap();
+    let list_json = AppearanceChange::PanelGrid(false).update_json(&grouped_json).unwrap();
     assert_eq!(list_json, grouped_json.replacen("\"PanelGrid\":true", "\"PanelGrid\":false", 1));
     assert_eq!(grouped_json.replacen(",\"PanelGrid\":true", "", 1), legacy);
     let reloaded = Settings::parse(&list_json).unwrap();

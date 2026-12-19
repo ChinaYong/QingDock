@@ -81,7 +81,10 @@ const EDIT_CHANGED: u16 = 0x0300;
 const PRESET_PROVIDER_FIELD: usize = 2;
 const LIVE_THEME: u16 = 240;
 const LIVE_LAYOUT: u16 = 241;
-const LIVE_DOUBLE_PINYIN: u16 = 242;
+const LIVE_PANEL_LAYOUT: u16 = 242;
+const LIVE_DOUBLE_PINYIN: u16 = 243;
+const APPEARANCE_FIELDS: usize = 4;
+const fn appearance_slot(id: u16) -> usize { (id - LIVE_THEME) as usize }
 const EDIT_READ_LIMIT: usize = 25_000;
 const PARAGRAPH_EDIT: u16 = 260;
 const SHORTCUT_FIND_LIMIT: usize = 128;
@@ -137,6 +140,7 @@ const LAYOUT_CHOICES: [(ResultLayout, &str); 2] = [
     (ResultLayout::List, "单列列表"),
     (ResultLayout::Grouped, "聚合卡片"),
 ];
+const PANEL_LAYOUT_CHOICES: [(bool, &str); 2] = [(false, "单列列表"), (true, "四列聚合")];
 const SHUANGPIN_CHOICES: [(ShuangpinScheme, &str); 4] = [
     (ShuangpinScheme::Off, "不启用双拼（保留全拼和首字母）"),
     (ShuangpinScheme::Xiaohe, "小鹤双拼"),
@@ -193,7 +197,7 @@ impl Mode {
                 "主页：关键字 + 文字"
             }
             Self::Providers => "填完整推理 URL，含 /chat/completions。更换地址后请重填 API 密钥。",
-            Self::Appearance => "选择后立即保存。双拼仅用于应用名搜索，不影响 Windows 输入法。",
+            Self::Appearance => "确认选择后立即保存。双拼仅用于应用搜索。",
             Self::LocalLaunch => "把程序、文件或文件夹加入搜索，保存后生效。",
         }
     }
@@ -281,7 +285,8 @@ fn fields(m: Mode) -> &'static [Field] {
             const {
                 &[
                     field("启动器主题"),
-                    field("搜索结果布局"),
+                    field("快捷主页布局"),
+                    field("超级面板布局"),
                     field("双拼方案"),
                 ]
             }
@@ -694,7 +699,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
         }
     }
     let event = match m {
-        WM_COMMAND if (matches!(w as u16, CAT | TRANSLATION_PROVIDER | PRESET_PROVIDER | PRESET_TEXT_DISPATCH | FETCH_MODELS | MODEL_CATALOG | TEMPLATE_SHORTCUT | FIND_SHORTCUT | LIVE_THEME | LIVE_LAYOUT | LIVE_DOUBLE_PINYIN)
+        WM_COMMAND if (matches!(w as u16, CAT | TRANSLATION_PROVIDER | PRESET_PROVIDER | PRESET_TEXT_DISPATCH | FETCH_MODELS | MODEL_CATALOG | TEMPLATE_SHORTCUT | FIND_SHORTCUT | LIVE_THEME | LIVE_LAYOUT | LIVE_PANEL_LAYOUT | LIVE_DOUBLE_PINYIN)
             || (matches!(w as u16, LIST | ADD | REMOVE | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK)
                 && crate::plugin_frame::is_plugin_frame(GetAncestor(h, GA_ROOT)))
             || (matches!(w as u16, PROVIDER_VISION_CHECK | PRESET_IMAGE_CHECK | PRESET_FILE_BODY_CHECK | PRESET_PANEL_PNG_CHECK | PRESET_PANEL_JPEG_CHECK | PRESET_PANEL_LARGE_JPEG_CHECK)
@@ -935,8 +940,8 @@ struct Editor {
     catalog_drop: Option<bool>,
     catalog_password_target: Option<String>,
     checks: [HWND; FIELD_COUNT],
-    appearance: [HWND; 3],
-    appearance_labels: [HWND; 3],
+    appearance: [HWND; APPEARANCE_FIELDS],
+    appearance_labels: [HWND; APPEARANCE_FIELDS],
     general: Settings,
     area: SettingsArea,
     mode: Mode,
@@ -1139,7 +1144,7 @@ impl Editor {
         let checks = rows.map(|(_, _, check)| check);
         // A Static immediately precedes each ComboBox in native tab order, so
         // Windows accessibility can associate the visible label with its field.
-        let appearance_fields: [(HWND, HWND); 3] = std::array::from_fn(|i| {
+        let appearance_fields: [(HWND, HWND); APPEARANCE_FIELDS] = std::array::from_fn(|i| {
             let label = win(h, "Static", fields(Mode::Appearance)[i].name, 0, 0, 0);
             let combo = win(
                 h,
@@ -1310,7 +1315,8 @@ impl Editor {
         }
         add_choices(appearance[0], &THEME_CHOICES);
         add_choices(appearance[1], &LAYOUT_CHOICES);
-        add_choices(appearance[2], &SHUANGPIN_CHOICES);
+        add_choices(appearance[appearance_slot(LIVE_PANEL_LAYOUT)], &PANEL_LAYOUT_CHOICES);
+        add_choices(appearance[appearance_slot(LIVE_DOUBLE_PINYIN)], &SHUANGPIN_CHOICES);
         if area == SettingsArea::Anywhere {
             add_choices(dispatch_picker, &DISPATCH_CHOICES);
             if msg(dispatch_picker, CB_GETCOUNT, 0, 0) != DISPATCH_CHOICES.len() as isize {
@@ -1851,7 +1857,8 @@ impl Editor {
             (Mode::Appearance, _) => {
                 select_choice(self.appearance[0], &THEME_CHOICES, &self.general.ui_theme);
                 select_choice(self.appearance[1], &LAYOUT_CHOICES, &self.general.result_layout);
-                select_choice(self.appearance[2], &SHUANGPIN_CHOICES, &self.general.double_pinyin);
+                select_choice(self.appearance[appearance_slot(LIVE_PANEL_LAYOUT)], &PANEL_LAYOUT_CHOICES, &self.general.panel_grid);
+                select_choice(self.appearance[appearance_slot(LIVE_DOUBLE_PINYIN)], &SHUANGPIN_CHOICES, &self.general.double_pinyin);
             }
             (Mode::General, _) => {
                 self.values(&[
@@ -4017,7 +4024,7 @@ pub struct Panel {
     editor: Editor,
     last_focus: Cell<HWND>,
     revealed_focus: HWND,
-    appearance_drop: [Option<bool>; 3],
+    appearance_drop: [Option<bool>; APPEARANCE_FIELDS],
     pristine_when_parked: bool,
 }
 
@@ -4053,7 +4060,7 @@ impl Panel {
         let mut panel = Self {
             last_focus: Cell::new(editor.category()),
             revealed_focus: null_mut(),
-            appearance_drop: [None; 3],
+            appearance_drop: [None; APPEARANCE_FIELDS],
             pristine_when_parked: false,
             editor,
         };
@@ -4091,9 +4098,15 @@ impl Panel {
     pub(crate) fn resume(&mut self, current: &Settings) {
         let refresh_translation = self.area() == SettingsArea::Host
             && self.editor.mode == Mode::General && self.editor.general.providers != current.providers;
+        let refresh_panel_layout = self.area() == SettingsArea::Host && self.editor.general.panel_grid != current.panel_grid;
         self.editor.general = self.area().merge(current, &self.editor.general);
         self.editor.applied_theme = current.ui_theme;
         if refresh_translation { self.editor.fill_translation_picker(); }
+        if refresh_panel_layout {
+            // Pick can save its own layout while this editor is parked.
+            self.appearance_drop[appearance_slot(LIVE_PANEL_LAYOUT)] = None;
+            self.set_appearance(AppearanceChange::PanelGrid(current.panel_grid));
+        }
     }
 
     pub(crate) fn abandon_catalog(&mut self) {
@@ -4858,6 +4871,30 @@ impl Panel {
         true
     }
 
+    pub(crate) fn layout_controls_fixture(&self) -> Option<(HWND, HWND)> {
+        let editor = &self.editor;
+        let home_slot = appearance_slot(LIVE_LAYOUT);
+        let panel_slot = appearance_slot(LIVE_PANEL_LAYOUT);
+        let (home, panel) = (editor.appearance[home_slot], editor.appearance[panel_slot]);
+        // Win32 associates each control with the immediately preceding Static.
+        (editor.mode == Mode::Appearance && unsafe {
+            IsWindowVisible(home) != 0 && IsWindowVisible(panel) != 0
+                && GetWindow(home, GW_HWNDPREV) == editor.appearance_labels[home_slot]
+                && GetWindow(panel, GW_HWNDPREV) == editor.appearance_labels[panel_slot]
+                && GetNextDlgTabItem(editor.h, home, 0) == panel
+        } && get(editor.appearance_labels[home_slot]) == "快捷主页布局"
+           && get(editor.appearance_labels[panel_slot]) == "超级面板布局")
+            .then_some((home, panel))
+    }
+
+    pub(crate) fn layouts_fixture(&self, home: ResultLayout, panel: bool, error: &str) -> bool {
+        self.editor.mode == Mode::Appearance
+            && self.editor.general.result_layout == home && self.editor.general.panel_grid == panel
+            && current_choice(self.editor.appearance[appearance_slot(LIVE_LAYOUT)], &LAYOUT_CHOICES).ok() == Some(home)
+            && current_choice(self.editor.appearance[appearance_slot(LIVE_PANEL_LAYOUT)], &PANEL_LAYOUT_CHOICES).ok() == Some(panel)
+            && get(self.editor.err) == error
+    }
+
     pub(crate) fn focus_appearance_theme_fixture(&self) -> Option<HWND> {
         let editor = &self.editor;
         let theme = editor.appearance[0];
@@ -4876,13 +4913,14 @@ impl Panel {
         editor.mode == Mode::Appearance
             && current_choice(control, &THEME_CHOICES).ok() == Some(theme)
             && (msg(control, CB_GETDROPPEDSTATE, 0, 0) != 0) == dropped
-            && current_choice(editor.appearance[2], &SHUANGPIN_CHOICES).ok() == Some(editor.general.double_pinyin)
+            && current_choice(editor.appearance[appearance_slot(LIVE_DOUBLE_PINYIN)], &SHUANGPIN_CHOICES).ok()
+                == Some(editor.general.double_pinyin)
             && (dropped || unsafe { GetFocus() } == control)
             && get(editor.err) == error
     }
 
     pub(crate) fn focus_double_pinyin_fixture(&self) -> Option<HWND> {
-        let control = self.editor.appearance[2];
+        let control = self.editor.appearance[appearance_slot(LIVE_DOUBLE_PINYIN)];
         if self.editor.mode != Mode::Appearance || unsafe { IsWindowVisible(control) } == 0 {
             return None;
         }
@@ -4894,7 +4932,7 @@ impl Panel {
         &self, shown: ShuangpinScheme, accepted: ShuangpinScheme, dropped: bool, error: &str,
     ) -> bool {
         let editor = &self.editor;
-        let control = editor.appearance[2];
+        let control = editor.appearance[appearance_slot(LIVE_DOUBLE_PINYIN)];
         editor.mode == Mode::Appearance
             && current_choice(control, &SHUANGPIN_CHOICES).ok() == Some(shown)
             && editor.general.double_pinyin == accepted
@@ -4941,14 +4979,17 @@ impl Panel {
             AppearanceChange::Layout(layout) => {
                 select_choice(self.editor.appearance[1], &LAYOUT_CHOICES, &layout);
             }
+            AppearanceChange::PanelGrid(grouped) => {
+                select_choice(self.editor.appearance[appearance_slot(LIVE_PANEL_LAYOUT)], &PANEL_LAYOUT_CHOICES, &grouped);
+            }
             AppearanceChange::DoublePinyin(scheme) => {
-                select_choice(self.editor.appearance[2], &SHUANGPIN_CHOICES, &scheme);
+                select_choice(self.editor.appearance[appearance_slot(LIVE_DOUBLE_PINYIN)], &SHUANGPIN_CHOICES, &scheme);
             }
         }
     }
 
     fn appearance_notification(&mut self, id: u16, code: u16) -> Option<AppearanceChange> {
-        let slot = usize::from(id - LIVE_THEME);
+        let slot = appearance_slot(id);
         let control = self.editor.appearance[slot];
         let state = &mut self.appearance_drop[slot];
         let apply = match u32::from(code) {
@@ -4961,6 +5002,7 @@ impl Panel {
                     match id {
                         LIVE_THEME => select_choice(control, &THEME_CHOICES, &self.editor.general.ui_theme),
                         LIVE_LAYOUT => select_choice(control, &LAYOUT_CHOICES, &self.editor.general.result_layout),
+                        LIVE_PANEL_LAYOUT => select_choice(control, &PANEL_LAYOUT_CHOICES, &self.editor.general.panel_grid),
                         LIVE_DOUBLE_PINYIN => select_choice(control, &SHUANGPIN_CHOICES, &self.editor.general.double_pinyin),
                         _ => unreachable!(),
                     }
@@ -4975,6 +5017,7 @@ impl Panel {
         match id {
             LIVE_THEME => current_choice(control, &THEME_CHOICES).ok().map(AppearanceChange::Theme),
             LIVE_LAYOUT => current_choice(control, &LAYOUT_CHOICES).ok().map(AppearanceChange::Layout),
+            LIVE_PANEL_LAYOUT => current_choice(control, &PANEL_LAYOUT_CHOICES).ok().map(AppearanceChange::PanelGrid),
             LIVE_DOUBLE_PINYIN => current_choice(control, &SHUANGPIN_CHOICES).ok().map(AppearanceChange::DoublePinyin),
             _ => None,
         }
@@ -4991,7 +5034,7 @@ impl Panel {
                 self.discard_detached_events();
                 return None;
             }
-            if let Event::Command(id @ (LIVE_THEME | LIVE_LAYOUT | LIVE_DOUBLE_PINYIN), code) = event {
+            if let Event::Command(id @ (LIVE_THEME | LIVE_LAYOUT | LIVE_PANEL_LAYOUT | LIVE_DOUBLE_PINYIN), code) = event {
                 if self.editor.area == SettingsArea::Host {
                     if let Some(change) = self.appearance_notification(id, code) {
                         return Some(Outcome::Appearance(change));
@@ -5923,9 +5966,24 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
     if ui.event(Event::Command(CAT, ON_SEL)).is_err() || ui.mode != Mode::Appearance {
         return false;
     }
+    let panel_slot = appearance_slot(LIVE_PANEL_LAYOUT);
+    let panel_layout = ui.appearance[panel_slot];
+    // A parked editor must pick up the preference saved from Pick's menu,
+    // without touching the Home layout or committing a draft.
+    let mut after_pick = current.clone();
+    after_pick.panel_grid = !current.panel_grid;
+    panel.resume(&after_pick);
+    let resumed_layout = current_choice(panel_layout, &PANEL_LAYOUT_CHOICES).ok() == Some(after_pick.panel_grid)
+        && current_choice(panel.editor.appearance[1], &LAYOUT_CHOICES).ok() == Some(current.result_layout);
+    panel.resume(current);
+    if !resumed_layout || current_choice(panel_layout, &PANEL_LAYOUT_CHOICES).ok() != Some(current.panel_grid) {
+        return false;
+    }
+    let ui = &mut panel.editor;
     if msg(ui.appearance[0], CB_GETCOUNT, 0, 0) != 3
         || msg(ui.appearance[1], CB_GETCOUNT, 0, 0) != 2
-        || msg(ui.appearance[2], CB_GETCOUNT, 0, 0) != 4
+        || msg(panel_layout, CB_GETCOUNT, 0, 0) != 2
+        || msg(ui.appearance[appearance_slot(LIVE_DOUBLE_PINYIN)], CB_GETCOUNT, 0, 0) != 4
     {
         return false;
     }
@@ -5936,7 +5994,8 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
     } else {
         ShuangpinScheme::Microsoft
     };
-    select_choice(ui.appearance[2], &SHUANGPIN_CHOICES, &unsaved_scheme);
+    select_choice(panel_layout, &PANEL_LAYOUT_CHOICES, &!current.panel_grid);
+    select_choice(ui.appearance[appearance_slot(LIVE_DOUBLE_PINYIN)], &SHUANGPIN_CHOICES, &unsaved_scheme);
     if ui.event(Event::Command(SAVE, 0)).is_err() {
         return false;
     }
@@ -5946,6 +6005,7 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
         .is_some_and(|settings| {
             settings.ui_theme == current.ui_theme
                 && settings.result_layout == current.result_layout
+                && settings.panel_grid == current.panel_grid
                 && settings.double_pinyin == current.double_pinyin
         });
     let saved = matches!(panel.take_outcome(), Some(Outcome::Save(_)));
