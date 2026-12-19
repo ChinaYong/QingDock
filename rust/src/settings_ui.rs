@@ -77,6 +77,9 @@ const RESTORE_SHORTCUT: u16 = 120;
 const IMPORT_SHORTCUTS: u16 = 121;
 const TRANSLATION_PROVIDER: u16 = 122;
 const SEARCH_PRESET_MODEL: u16 = 123;
+const PICK_LOCAL_FILE: u16 = 124;
+const PICK_LOCAL_FOLDER: u16 = 125;
+const LOCAL_PATH_FIELD: usize = 1;
 const COMMAND_SCOPE: u16 = 126;
 const COMMAND_CATEGORY_FIELD: usize = 10;
 const SHORTCUT_ADD_PATH_REQUIRED: &str = "请先为新指令选择脚本或程序，或移除这条草稿。";
@@ -189,7 +192,7 @@ impl Mode {
             Self::Agents => "还没有预设。点「添加」创建一个。",
             Self::Commands => "还没有快捷指令。点「添加」配置一个。",
             Self::Providers => "还没有模型连接。点「添加」配置一个。",
-            Self::LocalLaunch => "暂无自定义入口。点「添加」，输入名称和本地路径。",
+            Self::LocalLaunch => "暂无自定义入口。点「添加」，再选择文件或文件夹，也可以粘贴路径。",
             _ => "",
         }
     }
@@ -204,7 +207,7 @@ impl Mode {
             }
             Self::Providers => "填完整推理 URL，含 /chat/completions。更换地址后请重填 API 密钥。",
             Self::Appearance => "确认选择后立即保存。双拼仅用于应用搜索。",
-            Self::LocalLaunch => "把程序、文件或文件夹加入搜索，保存后生效。",
+            Self::LocalLaunch => "选择或粘贴本地路径，显示名称可留空。保存后可在主页搜索。",
         }
     }
 }
@@ -299,7 +302,7 @@ fn fields(m: Mode) -> &'static [Field] {
             }
         }
         Mode::LocalLaunch => {
-            const { &[field("显示名称"), field("本地绝对路径")] }
+            const { &[field("显示名称（选填）"), field("本地绝对路径")] }
         }
         Mode::Providers => {
             const {
@@ -680,7 +683,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
             );
             return 1;
         }
-        WM_DRAWITEM if l != 0 && matches!(w as u16, ADD | REMOVE | TEMPLATE_SHORTCUT | RESTORE_SHORTCUT | IMPORT_SHORTCUTS | FIND_SHORTCUT | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK | OPEN_PLUGINS | FETCH_MODELS | SEARCH_PRESET_MODEL) => {
+        WM_DRAWITEM if l != 0 && matches!(w as u16, ADD | REMOVE | TEMPLATE_SHORTCUT | RESTORE_SHORTCUT | IMPORT_SHORTCUTS | FIND_SHORTCUT | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK | OPEN_PLUGINS | FETCH_MODELS | SEARCH_PRESET_MODEL | PICK_LOCAL_FILE | PICK_LOCAL_FOLDER) => {
             launcher_theme::draw_settings_button(
                 h, &*(l as *const DRAWITEMSTRUCT), chrome_palette(h), w == SAVE as usize,
             );
@@ -695,6 +698,16 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
     if m == WM_COMMAND {
         let command = w as u16;
         let notice = (w >> 16) as u16;
+        if matches!(command, PICK_LOCAL_FILE | PICK_LOCAL_FOLDER) {
+            let child = GetDlgItem(h, i32::from(command));
+            if notice == 0 && !child.is_null() && l as HWND == child && GetFocus() == child
+                && IsWindowEnabled(child) != 0 && IsWindowVisible(child) != 0
+            {
+                EVENTS.with(|events| events.borrow_mut().entry(h as usize).or_default()
+                    .push_back(Event::Command(command, notice)));
+            }
+            return 0;
+        }
         if matches!(command, RESTORE_SHORTCUT | IMPORT_SHORTCUTS) {
             let child = GetDlgItem(h, i32::from(command));
             if !child.is_null() && l as HWND == child && notice == 0
@@ -947,6 +960,7 @@ struct Editor {
     save: HWND,
     cancel: HWND,
     browse: HWND,
+    local_path_buttons: [HWND; 2],
     script_editor: HWND,
     match_toggle: HWND,
     match_label: HWND,
@@ -1141,6 +1155,7 @@ impl Editor {
         let mut password = null_mut();
         let mut password_label = null_mut();
         let mut browse = null_mut();
+        let mut local_path_buttons = [null_mut(); 2];
         let mut script_editor = null_mut();
         // Keep each native label just before its edit control so its accessible
         // Name describes the field, not another row's label or its value.
@@ -1157,6 +1172,12 @@ impl Editor {
             let label = win(h, "Static", "", 0, 0, 0);
             let edit = win(h, "Edit", "", WS_TABSTOP | ES_AUTOHSCROLL as u32,
                 WS_EX_CLIENTEDGE, 200 + i as u16);
+            if area == SettingsArea::Host && i == LOCAL_PATH_FIELD {
+                local_path_buttons = [
+                    win(h, "Button", "选择文件…", WS_TABSTOP | BS_OWNERDRAW as u32, 0, PICK_LOCAL_FILE),
+                    win(h, "Button", "选择文件夹…", WS_TABSTOP | BS_OWNERDRAW as u32, 0, PICK_LOCAL_FOLDER),
+                ];
+            }
             if i == PASSWORD_FIELD {
                 password_label = win(h, "Static", "", 0, 0, 0);
                 password = win(h, "Edit", "", WS_TABSTOP | (ES_PASSWORD | ES_AUTOHSCROLL) as u32,
@@ -1260,7 +1281,8 @@ impl Editor {
                 .any(|button| button.is_null() || SetWindowSubclass(
                     button, Some(shortcut_restore_button_proc), SHORTCUT_RESTORE_SUBCLASS, h as usize,
                 ) == 0)))
-            || (area == SettingsArea::Host && translation_picker.is_null())
+            || (area == SettingsArea::Host
+                && (translation_picker.is_null() || local_path_buttons.iter().any(|button| button.is_null())))
             || (area == SettingsArea::Anywhere
                 && [dispatch_picker, dispatch_label, dispatch_help, search_preset_model].iter().any(|field| field.is_null()))
         {
@@ -1309,6 +1331,7 @@ impl Editor {
             save,
             cancel,
             browse,
+            local_path_buttons,
             script_editor,
             match_toggle,
             match_label,
@@ -1581,7 +1604,7 @@ impl Editor {
                 for field in [self.template_shortcut, self.restore_shortcut, self.restore_shortcut_hint, self.import_shortcut,
                     self.command_scope, self.shortcut_find_label, self.shortcut_find_edit, self.shortcut_find_next,
                     self.translation_picker, self.dispatch_picker, self.dispatch_label, self.dispatch_help, self.search_preset_model]
-                    .into_iter().filter(|field| !field.is_null())
+                    .into_iter().chain(self.local_path_buttons).filter(|field| !field.is_null())
                 {
                     msg(field, WM_SETFONT, self.font as usize, 1);
                 }
@@ -1843,6 +1866,14 @@ impl Editor {
                         }
                     }
                     y += row_height + gap;
+                    if m == Mode::LocalLaunch && i == LOCAL_PATH_FIELD {
+                        let start = if w - EDGE - left - tag >= 208 { left + tag } else { left };
+                        let width = ((w - EDGE - start - 8) / 2).min(100);
+                        let height = row_height.max(22);
+                        rect(self.local_path_buttons[0], start, y, width, height);
+                        rect(self.local_path_buttons[1], start + width + 8, y, width, height);
+                        y += height + gap;
+                    }
                     if password_visible && i == MODEL_FIELD {
                         let button_width = tag - 7;
                         rect(self.fetch_models, left, y, button_width, row_height.max(22));
@@ -1861,6 +1892,9 @@ impl Editor {
                 self.refresh_dispatch_controls();
             }
             show(self.browse, m == Mode::Commands && self.index.is_some());
+            for button in self.local_path_buttons.into_iter().filter(|button| !button.is_null()) {
+                show(button, m == Mode::LocalLaunch && self.index.is_some());
+            }
             show(
                 self.script_editor,
                 m == Mode::Commands && self.index.is_some(),
@@ -2006,7 +2040,7 @@ impl Editor {
         // Win32 edit handles are shared by all modes. Clear unrelated cues
         // on mode switches so a local path example never appears in an AI form.
         let cues = if self.mode == Mode::LocalLaunch {
-            ["例如：我的编辑器", r"例如：D:\Apps\Editor.exe"]
+            ["留空时使用文件或文件夹名称", r"例如：D:\Apps\Editor.exe"]
         } else {
             ["", ""]
         };
@@ -3194,9 +3228,10 @@ impl Editor {
             }
             (Mode::LocalLaunch, Some(i)) => {
                 let name = self.one(0);
-                let path = self.one(1);
-                let entry = LocalLaunchEntry::new(name, PathBuf::from(unquote_windows_path(&path)))
-                    .map_err(|error| error.to_string())?;
+                let path = self.one(LOCAL_PATH_FIELD);
+                let entry = LocalLaunchEntry::from_editor(
+                    &name, Path::new(unquote_windows_path(&path)), local_plain_file,
+                ).map_err(|error| error.to_string())?;
                 let mut next = self.general.local_launch.as_slice().to_vec();
                 if let Some(old) = next.get_mut(i) {
                     *old = entry;
@@ -3566,6 +3601,50 @@ impl Editor {
         self.fill();
         Ok(())
     }
+
+    fn local_picker_context(&self, button: HWND) -> Option<(HWND, usize, String, String)> {
+        let row = self.index?;
+        if self.area != SettingsArea::Host || self.mode != Mode::LocalLaunch || self.done
+            || button.is_null() || msg(self.list, LB_GETCURSEL, 0, 0) != row as isize
+        {
+            return None;
+        }
+        let owner = unsafe { GetAncestor(self.h, GA_ROOT) };
+        let current = unsafe {
+            !owner.is_null() && GetForegroundWindow() == owner
+                && IsWindowVisible(button) != 0 && IsWindowEnabled(button) != 0
+        };
+        current.then(|| (owner, row, self.val(0), self.val(LOCAL_PATH_FIELD)))
+    }
+
+    fn choose_local_path(&self, folder: bool) -> Res<()> {
+        let button = self.local_path_buttons[usize::from(folder)];
+        let Some(context) = self.local_picker_context(button).filter(|_| unsafe { GetFocus() == button })
+            else { return Ok(()); };
+        let picked = pick_local_launch_path(context.0, folder);
+        // The native dialog pumps messages. Don't write to a closed editor
+        // or an edit/list row that is no longer current when it returns.
+        if self.local_picker_context(button).as_ref() != Some(&context)
+            || EVENTS.with(|events| events.borrow().get(&(self.h as usize)).is_some_and(|pending|
+                pending.iter().any(|event| matches!(event, Event::Close
+                    | Event::Command(CAT | CAT_RAIL | LIST | ADD | REMOVE | SAVE | CANCEL, _)))))
+        {
+            return Ok(());
+        }
+        self.stage_local_choice(picked?)
+    }
+
+    fn stage_local_choice(&self, path: Option<PathBuf>) -> Res<()> {
+        let Some(path) = path else { return Ok(()); };
+        let selected = LocalLaunchEntry::new("本地启动", path).map_err(|error| error.to_string())?;
+        if !crate::native::shortcut_files_on_local_drives(&[selected.path().to_path_buf()]) {
+            return Err("请选择本地磁盘上的文件或文件夹。".into());
+        }
+        put(self.texts[LOCAL_PATH_FIELD], selected.path().to_str().ok_or("无法读取所选本地路径。")?);
+        put(self.err, "");
+        Ok(())
+    }
+
     fn browse(&self) {
         unsafe {
             let mut b = vec![0u16; 4096];
@@ -3794,6 +3873,8 @@ impl Editor {
             Event::ImportShortcuts(seed) => self.start_shortcut_import(seed)?,
             Event::Command(FIND_SHORTCUT, 0) => self.find_next_shortcut()?,
             Event::Command(REMOVE, 0) => self.remove_item()?,
+            Event::Command(command @ (PICK_LOCAL_FILE | PICK_LOCAL_FOLDER), 0) =>
+                self.choose_local_path(command == PICK_LOCAL_FOLDER)?,
             Event::Command(BROWSE, 0) => self.browse(),
             Event::Command(SCRIPT_EDITOR, 0) => self.author_script()?,
             Event::Command(MATCH_TOGGLE, 0) => self.toggle_match_preview(),
@@ -3885,6 +3966,101 @@ fn relative_if_in_config(path: &Path, dir: &Path) -> PathBuf {
     path.to_owned()
 }
 // Explorer's "Copy as path" can add one pair of double quotes.
+fn local_plain_file(path: &Path) -> bool {
+    use std::{fs, os::windows::fs::MetadataExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetDriveTypeW, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+    // Called only for validated drive-absolute paths ending in .exe/.lnk.
+    // No contents read, no metadata for mapped network drives, and no
+    // deliberate traversal of links, mounted folders or online-only files.
+    let Some((drive, rest)) = path.to_str().and_then(|text| text.split_at_checked(3)) else { return false; };
+    if !matches!(unsafe { GetDriveTypeW(wide(drive).as_ptr()) }, 2 | 3) { return false; }
+    let mut current = PathBuf::from(drive);
+    let mut parts = rest.split('\\').peekable();
+    for _ in 0..96 {
+        let Some(part) = parts.next() else { return false; };
+        current.push(part);
+        let Ok(metadata) = fs::symlink_metadata(&current) else { return false; };
+        if metadata.file_attributes() & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return false;
+        }
+        if parts.peek().is_none() { return metadata.is_file(); }
+        if !metadata.is_dir() { return false; }
+    }
+    false
+}
+
+fn local_picker_root() -> Res<[u16; 4]> {
+    use windows_sys::Win32::{
+        Storage::FileSystem::GetDriveTypeW,
+        System::SystemInformation::GetSystemWindowsDirectoryW,
+    };
+    let mut system_path = [0; 260];
+    let len = unsafe { GetSystemWindowsDirectoryW(system_path.as_mut_ptr(), system_path.len() as u32) } as usize;
+    let root = [system_path[0], system_path[1], system_path[2], 0];
+    if !(3..system_path.len()).contains(&len) || !u8::try_from(root[0]).is_ok_and(|c| c.is_ascii_alphabetic())
+        || root[1..3] != [b':' as u16, b'\\' as u16]
+        || unsafe { GetDriveTypeW(root.as_ptr()) } != 3
+    {
+        return Err("无法确定本地磁盘的起始位置，可以直接粘贴本地路径。".into());
+    }
+    Ok(root)
+}
+
+fn pick_local_launch_path(owner: HWND, folder: bool) -> Res<Option<PathBuf>> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows::{
+        core::{HRESULT, PCWSTR},
+        Win32::{
+            Foundation::HWND as ComHwnd,
+            System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED},
+            UI::Shell::{FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
+                FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_HIDEMRUPLACES,
+                FOS_HIDEPINNEDPLACES, FOS_NOCHANGEDIR, FOS_NODEREFERENCELINKS, FOS_PATHMUSTEXIST,
+                FOS_PICKFOLDERS, SIGDN_FILESYSPATH},
+        },
+    };
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) { unsafe { CoUninitialize(); } }
+    }
+
+    let root = local_picker_root()?;
+    unsafe {
+        if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
+            return Err("无法初始化系统选择器，可以直接粘贴本地路径。".into());
+        }
+        let _apartment = Apartment;
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+                .map_err(|_| "无法打开系统选择器，可以直接粘贴本地路径。".to_owned())?;
+        let mode = if folder { FOS_PICKFOLDERS } else { FOS_FILEMUSTEXIST };
+        dialog.SetOptions(mode | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR
+            | FOS_DONTADDTORECENT | FOS_HIDEMRUPLACES | FOS_HIDEPINNEDPLACES | FOS_NODEREFERENCELINKS)
+            .map_err(|_| "无法配置系统选择器。".to_owned())?;
+        // Do not initialize the dialog from the edit box, the working
+        // directory, or the most recently used location (which may be UNC).
+        let start: IShellItem = SHCreateItemFromParsingName(PCWSTR(root.as_ptr()), None)
+            .map_err(|_| "无法读取本地磁盘的起始位置。".to_owned())?;
+        dialog.SetFolder(&start).map_err(|_| "无法设置本地磁盘的起始位置。".to_owned())?;
+        let title = wide(if folder { "选择本地文件夹" } else { "选择本地程序或文件" });
+        let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
+        match dialog.Show(Some(ComHwnd(owner))) {
+            Ok(()) => {}
+            Err(error) if error.code() == HRESULT::from_win32(1223) => return Ok(None),
+            Err(_) => return Err("系统选择器未能正常完成。".into()),
+        }
+        let display = dialog.GetResult().and_then(|item| item.GetDisplayName(SIGDN_FILESYSPATH))
+            .map_err(|_| "无法读取所选路径，请选择本地文件或文件夹。".to_owned())?;
+        if display.is_null() { return Err("无法读取所选路径。".into()); }
+        let path = OsString::from_wide(PCWSTR(display.0).as_wide());
+        CoTaskMemFree(Some(display.0.cast()));
+        Ok(Some(PathBuf::from(path)))
+    }
+}
+
 fn unquote_windows_path(path: &str) -> &str {
     path.strip_prefix('"').and_then(|p| p.strip_suffix('"')).unwrap_or(path)
 }
@@ -4614,7 +4790,9 @@ impl Panel {
             }
             return true;
         }
-        if focus == message.hwnd && [e.plugins, e.fetch_models, e.search_preset_model].contains(&focus)
+        if !focus.is_null() && focus == message.hwnd
+            && ([e.plugins, e.fetch_models, e.search_preset_model].contains(&focus)
+                || (e.mode == Mode::LocalLaunch && e.local_path_buttons.contains(&focus)))
             && message.message == WM_KEYDOWN && message.wParam == VK_RETURN as usize
         {
             if message.lParam & (1 << 30) == 0 {
@@ -6481,6 +6659,8 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
         && get(ui.heading) == "外观与搜索";
     let original_local = ui.general.local_launch.clone();
     let n = original_local.len();
+    let visible_style = |window| unsafe { GetWindowLongW(window, GWL_STYLE) as u32 & WS_VISIBLE != 0 };
+    if ui.local_path_buttons.into_iter().any(visible_style) { return false; }
     msg(ui.rail, LB_SETCURSEL, 2, 0);
     if ui.event(Event::Command(CAT_RAIL, ON_SEL)).is_err()
         || ui.mode != Mode::LocalLaunch
@@ -6488,6 +6668,7 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
         || ui.index != Some(n)
         || ui.general.local_launch != original_local
         || ui.capture().is_ok()
+        || !ui.local_path_buttons.into_iter().all(visible_style)
     {
         return false;
     }
@@ -6528,13 +6709,26 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
     if ui.event(Event::Command(ADD, 0)).is_err() {
         return false;
     }
-    put(ui.texts[0], "可检索入口");
-    put(ui.texts[1], r"C:\QingDock-CI\Local Launch Saved.txt");
+    let Ok(root) = local_picker_root() else { return false; };
+    let Ok(root) = String::from_utf16(&root[..3]) else { return false; };
+    let picked = PathBuf::from(root).join("QingDock-CI").join("Local Launch Saved.txt");
+    put(ui.texts[0], "保留自定义名称");
+    if ui.stage_local_choice(Some(picked.clone())).is_err()
+        || ui.stage_local_choice(None).is_err()
+        || ui.stage_local_choice(Some(PathBuf::from(r"\\test.invalid\share\do-not-read.txt"))).is_ok()
+        || ui.val(0) != "保留自定义名称"
+        || Path::new(&ui.val(LOCAL_PATH_FIELD)) != picked
+        || ui.general.local_launch != original_local || ui.done || ui.accept
+    {
+        return false;
+    }
+    put(ui.texts[0], "");
     if ui.event(Event::Command(SAVE, 0)).is_err() {
         return false;
     }
     let local_saved = matches!(panel.take_outcome(), Some(Outcome::Save(draft))
-        if draft.settings.local_launch.as_slice().get(n).is_some_and(|entry| entry.label() == "可检索入口"));
+        if draft.settings.local_launch.as_slice().get(n).is_some_and(|entry|
+            entry.label() == "Local Launch Saved.txt" && entry.path() == picked));
     drop(panel);
     let Ok(mut canceled) = Panel::open(parent, current, Path::new("."), Path::new(".")) else {
         return false;
@@ -6561,6 +6755,25 @@ mod tests {
         assert_eq!(unquote_windows_path(plain), plain);
         assert!(extension_ok(unquote_windows_path(quoted)));
         assert_eq!(unquote_windows_path(r#""C:\one.ps1"#), r#""C:\one.ps1"#);
+    }
+
+    #[test]
+    fn local_name_inference_distinguishes_an_executable_path_from_a_dotted_folder() {
+        let dir = std::env::temp_dir().join(format!("qingdock-local-name-{}", std::process::id()));
+        let file = dir.join("编辑器.EXE");
+        let folder = dir.join("工作区.exe");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&file, "fixture, never launched").unwrap();
+        let entry = LocalLaunchEntry::from_editor("", &file, local_plain_file).unwrap();
+        let inferred = LocalLaunchEntry::from_editor("", &folder, local_plain_file).unwrap();
+        let indexed = LocalLaunchEntries::new(vec![entry.clone(), inferred.clone()]).unwrap();
+        let removed = indexed.without(entry.path()).unwrap();
+        assert_eq!(entry.label(), "编辑器");
+        assert_eq!(inferred.label(), "工作区.exe");
+        assert_eq!(removed.as_slice(), &[inferred]);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "fixture, never launched");
+        assert!(folder.is_dir());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

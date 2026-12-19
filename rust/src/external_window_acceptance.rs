@@ -7,11 +7,13 @@ use std::{
     io::Write,
     os::windows::ffi::OsStrExt,
     process::Command,
+    sync::atomic::AtomicU8,
     time::{Duration, Instant},
 };
 
 const ID: &str = "example.external-v1-ci";
 const ACTION: &str = "example.external-v1-ci/open-window";
+const EMPTY_PROCESS: &str = "example.external-v1-ci/read-empty-process";
 const WINDOW_TITLE: &str = "QingDock External v1 Fixture Window";
 const ENABLE_TITLE: &str = "启用外部插件";
 const ENABLE_SCOPE: &str = concat!("启用「External v1 acceptance fixture」？\n\n",
@@ -56,6 +58,50 @@ struct Reply {
 
 thread_local! {
     static REPLY: RefCell<Option<Reply>> = const { RefCell::new(None) };
+    static NOINPUT_RECEIPT: RefCell<Option<Arc<NoInputProcessReceipt>>> = const { RefCell::new(None) };
+}
+
+// One observer, armed only for the fixture's approved NoInput Process. The
+// worker reports coarse lifecycle stages only, not its input or output.
+pub(super) struct NoInputProcessReceipt {
+    pub(super) job: u64,
+    stage: AtomicU8,
+}
+
+impl NoInputProcessReceipt {
+    const SPAWNED: u8 = 1;
+    const COLLECTING: u8 = 2;
+    const COLLECTED_OK: u8 = 3;
+    const COLLECTED_ERR: u8 = 4;
+
+    pub(super) fn collecting(&self) {
+        self.stage.store(Self::COLLECTING, Ordering::Release);
+    }
+
+    pub(super) fn collected(&self, ok: bool) {
+        self.stage.store(if ok { Self::COLLECTED_OK } else { Self::COLLECTED_ERR }, Ordering::Release);
+    }
+
+    fn stage(&self) -> &'static str {
+        match self.stage.load(Ordering::Acquire) {
+            Self::SPAWNED => "spawned",
+            Self::COLLECTING => "collecting",
+            Self::COLLECTED_OK => "collected_ok",
+            Self::COLLECTED_ERR => "collected_err",
+            _ => "spawn_not_observed",
+        }
+    }
+}
+
+pub(super) fn note_noinput_spawn(hit: &plugins::Match, previous_job: u64) -> Option<Arc<NoInputProcessReceipt>> {
+    if hit.id != EMPTY_PROCESS || hit.surface != Surface::Selection || hit.input_kind != InputKind::None
+        || !hit.input.is_empty()
+    { return None; }
+    NOINPUT_RECEIPT.with(|slot| {
+        let receipt = slot.borrow_mut().take_if(|receipt| previous_job.checked_add(1) == Some(receipt.job))?;
+        receipt.stage.store(NoInputProcessReceipt::SPAWNED, Ordering::Release);
+        Some(receipt)
+    })
 }
 
 unsafe extern "system" fn click_owned_dialog(owner: HWND, _: u32, _: usize, _: u32) {
@@ -716,7 +762,6 @@ fn exercise_empty_pick_quick(app: &mut App, profile: &Path, original_jobs: u64) 
 }
 
 fn exercise_pick_no_input(app: &mut App, child: &mut OwnedWindow, attempts: &Path, installed: &Path) {
-    const EMPTY_PROCESS: &str = "example.external-v1-ci/read-empty-process";
     const EMPTY_WINDOW: &str = "example.external-v1-ci/open-empty-window";
     const EMPTY_SCOPE: &str = "此次没有输入，不会收到搜索词或选区。\n程序以当前 Windows 用户权限运行。";
     let source = PickSource::open().expect("owned NoInput Pick source");
@@ -832,13 +877,25 @@ fn exercise_pick_no_input(app: &mut App, child: &mut OwnedWindow, attempts: &Pat
     empty(app, true);
     select(app, EMPTY_PROCESS);
     let process = DialogDriver::arm(app, ID, EMPTY_SCOPE, IDOK).expect("owned empty Process OK");
+    let receipt = Arc::new(NoInputProcessReceipt { job: jobs + 1, stage: AtomicU8::new(0) });
+    NOINPUT_RECEIPT.with(|slot| *slot.borrow_mut() = Some(Arc::clone(&receipt)));
     pick_enter(app);
     let queued = !app.external_action_idle_fixture();
+    let pump_started = queued.then(Instant::now);
     let settled = queued && wait_pick_idle(app);
+    let stage = receipt.stage();
+    let pump_elapsed_ms = pump_started.map(|start| start.elapsed().as_millis());
+    NOINPUT_RECEIPT.with(|slot| { slot.borrow_mut().take(); });
     let owner_gate_passed = settled && process.clicked();
     let expected_output = app.current_process_output().is_some_and(|out|
         out.text.contains("external-v1|Selection|confirmed-empty") && out.status == "完成。");
     process.record_noinput_process(app, jobs, queued, settled, expected_output);
+    if !owner_gate_passed {
+        let observed_job_active = app.busy.as_ref().is_some_and(|job|
+            job.id == receipt.job && job.kind == Job::Script(ProcessLane::Host));
+        eprintln!("external v1 Pick NoInput Process failure: pump_elapsed_ms={pump_elapsed_ms:?} \
+                   stage_at_snapshot={stage} expected_host_job_active={observed_job_active}");
+    }
     assert!(owner_gate_passed, "confirmed empty Process did not go through the shared owner");
     assert!(app.next == jobs + 1 && app.view == View::Log && app.busy.is_none()
         && expected_output, "NoInput Process did not receive exact empty v1 JSON once");
