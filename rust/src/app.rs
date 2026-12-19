@@ -141,6 +141,7 @@ const OUTPUT_FRAME_MS: u32 = 33;
 pub(crate) const REPLY_APPEND_UNITS: usize = 160_000;
 const REPLY_APPEND_BYTES_PER_FRAME: usize = 32_768;
 const CLIPBOARD_READING: &str = "正在读取剪贴板…";
+const CLIPBOARD_INCOMPLETE_FILES: &str = "无法读取完整文件列表。请重新复制整组文件后重试。";
 const TRANSLATION_UNAVAILABLE: &str = "翻译配置已改变或无法读取。请重新读取配置，或在「设置 → 通用」检查翻译连接。";
 const TRANSLATION_FAILED: &str = "翻译失败。检查模型服务，或在「设置 → 通用」更换翻译连接后重试。";
 const SELECTION_START_FAILED: &str = "读取未启动，请重试。";
@@ -5407,6 +5408,7 @@ impl App {
                 self.rebuild_home_edit();
                 self.status("已粘贴文本。");
             }
+            Some(LauncherClipboard::IncompleteFileList) => self.status(CLIPBOARD_INCOMPLETE_FILES),
             _ => self.status(if target.editor.is_some() {
                 "无法读取剪贴板，或内容已更改；请重试。"
             } else {
@@ -23289,13 +23291,26 @@ exit $Code
         Self::record_smoke(format_args!(
             "object action filter: pasted={filtered} undo={undo_filter} no_match={no_filter_match}"
         ));
-        let files = no_filter_match && paste(self, CF_HDROP, dropfiles)
+        let mut malformed = dropfiles.clone();
+        malformed[..4].fill(0); // Invalid pFiles offset, independent of allocation padding.
+        let previous_image = self.launcher_object.clone();
+        let preserved_range = self.search_selection();
+        let rejected = no_filter_match && paste(self, CF_HDROP, malformed)
+            && self.home_feedback.borrow().as_str() == CLIPBOARD_INCOMPLETE_FILES
+            && self.launcher_object == previous_image
+            && get(self.search) == "不会命中的夹具" && self.search_selection() == preserved_range
+            && self.items.is_empty() && self.selected_row() == -1
+            && self.next == previous_job && self.busy.is_none();
+        let files = rejected && paste(self, CF_HDROP, dropfiles)
             && get(self.search).is_empty() && send(self.search, EM_CANUNDO, 0, 0) == 0
             && self.launcher_object.as_files() == Some(expected_paths.as_slice())
             && INLINE_THUMBNAIL.with(|stored| stored.borrow().is_none())
             && actions(self, InputKind::FileList, &[
                 "core/object/files", "core/object/copy-paths", "core/object/copy-names",
             ]);
+        Self::record_smoke(format_args!(
+            "home file clipboard: incomplete_kept_object_and_filter={rejected} valid_retry={files}"
+        ));
         // Enter is allowed only for this built-in, which displays paths without opening them.
         let details_selected = files && self.items.get(self.selected_row() as usize)
             .is_some_and(|(_, action)| matches!(action, Action::Registered(hit)

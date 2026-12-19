@@ -44,6 +44,23 @@ fn with_current_clipboard<C, T>(
     read(&clipboard)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct IncompleteFileList;
+
+fn read_launcher_formats<T>(
+    files_offered: bool,
+    read_files: impl FnOnce() -> Option<T>,
+    read_image: impl FnOnce() -> Option<T>,
+    read_text: impl FnOnce() -> Option<T>,
+) -> Result<Option<T>, IncompleteFileList> {
+    if files_offered {
+        // An advertised file list is authoritative, even if its owner cannot
+        // deliver it. Never substitute an image or text from that same paste.
+        return read_files().map(Some).ok_or(IncompleteFileList);
+    }
+    Ok(read_image().or_else(read_text))
+}
+
 fn u16_le(data: &[u8], offset: usize) -> Option<u16> {
     Some(u16::from_le_bytes(data.get(offset..offset + 2)?.try_into().ok()?))
 }
@@ -178,7 +195,7 @@ pub(crate) use win32::{read_home_vision_clipboard, HomeVisionClipboard, PastedRa
 #[cfg(windows)]
 mod win32 {
     use super::{
-        decode_dropfiles, decode_unicode_text, dib_metadata, png_metadata, with_current_clipboard,
+        decode_dropfiles, decode_unicode_text, dib_metadata, png_metadata, read_launcher_formats, with_current_clipboard,
         MAX_CLIPBOARD_TEXT_UNITS, MAX_DIB_HEADER, MAX_DROP_BYTES, PNG_HEADER,
     };
     use crate::{host_input::HostInput, image_thumbnail::Thumbnail};
@@ -336,6 +353,7 @@ mod win32 {
         Object(HostInput, Option<Thumbnail>, Option<PastedRaster>),
         /// Exact UTF-16 without the trailing NUL; append one when passing to Win32.
         Text(Vec<u16>),
+        IncompleteFileList,
     }
 
     /// Capture this on the UI thread when the user asks to paste/import.
@@ -354,25 +372,32 @@ mod win32 {
             launcher_clipboard_sequence,
             Clipboard::open,
             |clipboard| {
-                if let Some((input, thumbnail, format)) = clipboard_object(clipboard) {
-                    // Ordinary paste still accepts delayed rendering. Only the
-                    // original unchanged sequence can authorize explicit reuse.
-                    let raster = format.filter(|_| launcher_clipboard_sequence() == expected_sequence)
-                        .map(|format| PastedRaster { sequence: expected_sequence, format });
-                    return Some(LauncherClipboard::Object(input, thumbnail, raster));
+                match read_launcher_formats(
+                    available(CF_HDROP),
+                    || clipboard.with_data(CF_HDROP, MAX_DROP_BYTES, false, files_from_drop_bytes)
+                        .map(|input| LauncherClipboard::Object(input, None, None)),
+                    || {
+                        let (input, thumbnail, format) = clipboard_image(clipboard)?;
+                        // Ordinary paste still accepts delayed rendering. Only the
+                        // original unchanged sequence can authorize explicit reuse.
+                        let raster = (launcher_clipboard_sequence() == expected_sequence)
+                            .then_some(PastedRaster { sequence: expected_sequence, format });
+                        Some(LauncherClipboard::Object(input, thumbnail, raster))
+                    },
+                    || {
+                        // Do not check text availability on object-only import.
+                        if !include_text || !available(CF_UNICODETEXT) { return None; }
+                        clipboard.with_data(
+                            CF_UNICODETEXT,
+                            (MAX_CLIPBOARD_TEXT_UNITS + 1) * 2,
+                            true,
+                            decode_unicode_text,
+                        ).map(LauncherClipboard::Text)
+                    },
+                ) {
+                    Ok(result) => result,
+                    Err(_) => Some(LauncherClipboard::IncompleteFileList),
                 }
-                // Short-circuit even checking text availability on object-only import.
-                if !include_text || !available(CF_UNICODETEXT) {
-                    return None;
-                }
-                clipboard
-                    .with_data(
-                        CF_UNICODETEXT,
-                        (MAX_CLIPBOARD_TEXT_UNITS + 1) * 2,
-                        true,
-                        decode_unicode_text,
-                    )
-                    .map(LauncherClipboard::Text)
             },
         )
     }
@@ -443,15 +468,10 @@ mod win32 {
         })
     }
 
-    fn clipboard_object(
+    fn clipboard_image(
         clipboard: &Clipboard,
-    ) -> Option<(HostInput, Option<Thumbnail>, Option<RasterFormat>)> {
+    ) -> Option<(HostInput, Option<Thumbnail>, RasterFormat)> {
         const PREVIEW_SOURCE_LIMIT: usize = 32 * 1024 * 1024;
-        if available(CF_HDROP) {
-            if let Some(input) = clipboard.with_data(CF_HDROP, MAX_DROP_BYTES, false, files_from_drop_bytes) {
-                return Some((input, None, None));
-            }
-        }
         let png = unsafe { RegisterClipboardFormatW(CF_PNG_NAME.as_ptr()) };
         let dib = clipboard.first_dib_format();
         let (image, format) = if available(png) {
@@ -470,7 +490,7 @@ mod win32 {
         // If shown, use the precise format that supplied the thumbnail, not
         // another advertised PNG/DIB that happens to share its dimensions.
         let format = if thumbnail.is_some() { RasterFormat::Dib(dib?) } else { format };
-        Some((HostInput::image(image), thumbnail, Some(format)))
+        Some((HostInput::image(image), thumbnail, format))
     }
 
 }
@@ -546,6 +566,43 @@ mod tests {
         }
         bytes.extend([0, 0]);
         bytes
+    }
+
+    #[test]
+    fn advertised_file_list_is_all_or_nothing_without_reading_other_formats() {
+        let paths = [r"C:\QingDock\带点目录.png", r"D:\资料\工作.txt"];
+        let whole = drop_wide(&paths);
+        let partial = &whole[..whole.len() - 2];
+        let overflow = drop_wide(&vec![r"C:\QingDock\item"; MAX_FILE_COUNT + 1]);
+        let paste = |block: Option<&[u8]>| read_launcher_formats(
+            true,
+            || decode_dropfiles(block?, |_| None),
+            || panic!("must not check a competing image format when files are advertised"),
+            || panic!("must not check a competing text format when files are advertised"),
+        );
+        assert_eq!(paste(None), Err(IncompleteFileList));
+        assert_eq!(paste(Some(partial)), Err(IncompleteFileList));
+        assert_eq!(paste(Some(&overflow)), Err(IncompleteFileList));
+        assert_eq!(paste(Some(&whole)).unwrap().unwrap(), paths);
+    }
+
+    #[test]
+    fn without_an_advertised_file_list_image_still_precedes_text() {
+        let absent_files = || panic!("must not request a file list that was not advertised");
+        let mut scanned_image = false;
+        let text = read_launcher_formats(
+            false,
+            absent_files,
+            || { scanned_image = true; None },
+            || Some("text"),
+        );
+        assert!(scanned_image);
+        assert_eq!(text, Ok(Some("text")));
+        assert_eq!(
+            read_launcher_formats(false, absent_files, || Some("image"), || panic!("image already won")),
+            Ok(Some("image")),
+        );
+        assert_eq!(read_launcher_formats(false, absent_files, || None, || None), Ok(None));
     }
 
     #[cfg(windows)]
