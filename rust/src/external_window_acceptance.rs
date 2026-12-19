@@ -29,6 +29,17 @@ impl Drop for Scratch {
     fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum DialogBlocker {
+    OwnerEnabled,
+    NotForeground,
+    WrongScope,
+    NotDefaultCancel,
+    InvalidButton,
+    FixtureEditFailed,
+    PostFailed,
+}
+
 struct Reply {
     title: &'static str,
     suffix: &'static str,
@@ -37,6 +48,9 @@ struct Reply {
     clicked: bool,
     failed: bool,
     seen: bool,
+    last_dialog: HWND,
+    last_blocker: Option<DialogBlocker>,
+    deadline_hit: bool,
     fixture_manifest: Option<PathBuf>,
 }
 
@@ -50,17 +64,31 @@ unsafe extern "system" fn click_owned_dialog(owner: HWND, _: u32, _: usize, _: u
         let Some(reply) = slot.as_mut() else { return; };
         let Some(dialog) = external_home::unique_owned_fixture_dialog(owner, reply.title) else { return; };
         reply.seen = true;
+        if !reply.clicked { reply.last_dialog = dialog; }
         if reply.failed || Instant::now() >= reply.deadline {
+            if !reply.failed { reply.deadline_hit = true; }
             reply.failed = true;
             external_home::post_owned_fixture_cancel(dialog);
             return;
         }
-        if reply.clicked || windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(owner) != 0
-            || GetForegroundWindow() != dialog
-            || !owned_dialog_scope_smoke(dialog, reply.suffix)
-        { return; }
+        if reply.clicked { return; }
+        if windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(owner) != 0 {
+            reply.last_blocker = Some(DialogBlocker::OwnerEnabled);
+            return;
+        }
+        if GetForegroundWindow() != dialog {
+            reply.last_blocker = Some(DialogBlocker::NotForeground);
+            return;
+        }
+        if !owned_dialog_scope_smoke(dialog, reply.suffix) {
+            reply.last_blocker = Some(DialogBlocker::WrongScope);
+            return;
+        }
         let default = send(dialog, DM_GETDEFID, 0, 0) as u32;
-        if default >> 16 != DC_HASDEFID || default & 0xffff != IDCANCEL as u32 { return; }
+        if default >> 16 != DC_HASDEFID || default & 0xffff != IDCANCEL as u32 {
+            reply.last_blocker = Some(DialogBlocker::NotDefaultCancel);
+            return;
+        }
         let button = GetDlgItem(dialog, reply.answer);
         if !button.is_null() && GetParent(button) == dialog && IsWindowVisible(button) != 0
             && windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(button) != 0
@@ -71,6 +99,7 @@ unsafe extern "system" fn click_owned_dialog(owner: HWND, _: u32, _: usize, _: u
                 if fs::OpenOptions::new().append(true).open(path)
                     .and_then(|mut file| file.write_all(b"\n")).is_err()
                 {
+                    reply.last_blocker = Some(DialogBlocker::FixtureEditFailed);
                     reply.failed = true;
                     external_home::post_owned_fixture_cancel(dialog);
                     return;
@@ -79,6 +108,9 @@ unsafe extern "system" fn click_owned_dialog(owner: HWND, _: u32, _: usize, _: u
             // The real native button sends its own BN_CLICKED. Do not close
             // the dialog by returning a synthetic IDOK to the application.
             reply.clicked = PostMessageW(button, BM_CLICK, 0, 0) != 0;
+            if !reply.clicked { reply.last_blocker = Some(DialogBlocker::PostFailed); }
+        } else {
+            reply.last_blocker = Some(DialogBlocker::InvalidButton);
         }
     });
 }
@@ -89,7 +121,8 @@ impl DialogDriver {
         assert!(REPLY.with(|slot| slot.borrow().is_none()), "fixture reply already armed");
         REPLY.with(|slot| *slot.borrow_mut() = Some(Reply {
             title, suffix, answer, deadline: Instant::now() + Duration::from_secs(2),
-            clicked: false, failed: false, seen: false, fixture_manifest: None,
+            clicked: false, failed: false, seen: false, last_dialog: null_mut(),
+            last_blocker: None, deadline_hit: false, fixture_manifest: None,
         }));
         let driver = Self(app.h);
         (unsafe { SetTimer(app.h, TIMER, 20, Some(click_owned_dialog)) } != 0).then_some(driver)
@@ -107,6 +140,33 @@ impl DialogDriver {
 
     fn clicked(&self) -> bool {
         REPLY.with(|slot| slot.borrow().as_ref().is_some_and(|reply| reply.clicked && !reply.failed))
+    }
+
+    fn record_noinput_process(&self, app: &App, jobs: u64, queued: bool, settled: bool,
+        expected_output: bool,
+    ) {
+        let (modal_seen, last_blocker, deadline_hit, button_posted, dialog_dismissed, driver_failed) =
+            REPLY.with(|slot| slot.borrow().as_ref().map_or(
+                (false, None, false, false, false, false),
+                |reply| (
+                    reply.seen, reply.last_blocker, reply.deadline_hit, reply.clicked,
+                    // Only report on the observed dialog (the posted-to one if a post succeeded).
+                    !reply.last_dialog.is_null() && unsafe { IsWindowVisible(reply.last_dialog) == 0 },
+                    reply.failed,
+                ),
+            ));
+        let external_idle = app.external_action_idle_fixture();
+        let app_busy = app.busy.is_some();
+        let host_process_busy = app.busy.as_ref().is_some_and(|job| job.kind == Job::Script(ProcessLane::Host));
+        let job_delta = app.next.saturating_sub(jobs);
+        let view = app.view;
+        eprintln!(
+            "external v1 Pick NoInput Process receipt: queued={queued} pump_attempted={queued} settled={settled} \
+             modal_seen={modal_seen} last_blocker={last_blocker:?} deadline_hit={deadline_hit} \
+             button_posted={button_posted} seen_dialog_dismissed={dialog_dismissed} driver_failed={driver_failed} \
+             external_idle={external_idle} app_busy={app_busy} host_process_busy={host_process_busy} \
+             job_delta={job_delta} view={view:?} expected_output={expected_output}"
+        );
     }
 }
 
@@ -773,11 +833,15 @@ fn exercise_pick_no_input(app: &mut App, child: &mut OwnedWindow, attempts: &Pat
     select(app, EMPTY_PROCESS);
     let process = DialogDriver::arm(app, ID, EMPTY_SCOPE, IDOK).expect("owned empty Process OK");
     pick_enter(app);
-    assert!(!app.external_action_idle_fixture() && wait_pick_idle(app) && process.clicked(),
-        "confirmed empty Process did not go through the shared owner");
+    let queued = !app.external_action_idle_fixture();
+    let settled = queued && wait_pick_idle(app);
+    let owner_gate_passed = settled && process.clicked();
+    let expected_output = app.current_process_output().is_some_and(|out|
+        out.text.contains("external-v1|Selection|confirmed-empty") && out.status == "完成。");
+    process.record_noinput_process(app, jobs, queued, settled, expected_output);
+    assert!(owner_gate_passed, "confirmed empty Process did not go through the shared owner");
     assert!(app.next == jobs + 1 && app.view == View::Log && app.busy.is_none()
-        && app.current_process_output().is_some_and(|out| out.text.contains("external-v1|Selection|confirmed-empty")
-            && out.status == "完成。"), "NoInput Process did not receive exact empty v1 JSON once");
+        && expected_output, "NoInput Process did not receive exact empty v1 JSON once");
     assert_attempts(attempts, baseline_count + 1);
     assert!(app.app_history.json().ok().as_deref() == Some(history.as_str())
         && host_clipboard::launcher_clipboard_sequence() == clipboard);
