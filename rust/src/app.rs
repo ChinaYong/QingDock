@@ -7923,7 +7923,7 @@ impl App {
         let (mut rows, mut status) = match result {
             Ok(rows) => {
                 let status = if rows.is_empty() { "没有可运行的指令；可去「设置」新增或检查规则。".into() }
-                    else { "选中后按 Enter 或点「运行所选指令」。".into() };
+                    else { "可先查看详情；按 Enter 运行所选指令。".into() };
                 (rows, status)
             }
             Err(error) => (Vec::new(), error),
@@ -7947,18 +7947,59 @@ impl App {
         self.refresh_quick_workbench();
         let queued = self.quick_settings.as_ref().and_then(|window| window.run.as_ref()?.controls.take_request());
         if let Some(request) = queued {
-            if let Err(error) = self.run_quick_workbench(request) {
+            let is_run = request.action == quick_workbench::Action::Run;
+            let result = if is_run { self.run_quick_workbench(request) }
+                else { self.quick_workbench_details(request) };
+            if let Err(error) = result {
                 if let Some(run) = self.quick_settings.as_ref().filter(|window|
                     window.page == QuickPage::Run && window.frame.is_foreground()).and_then(|window| window.run.as_ref())
                 {
+                    if !is_run {
+                        run.controls.leave_details(false);
+                        run.controls.clear_selection();
+                    }
                     run.controls.status(&error);
                 }
             }
         }
     }
 
+    fn quick_workbench_details(&self, request: quick_workbench::Request) -> Res<()> {
+        use quick_workbench::Action::{Back, Details};
+        let stale = || "窗口、查询或指令已改变，请重新选择。".to_owned();
+        let window = self.quick_settings.as_ref().filter(|window| window.page == QuickPage::Run).ok_or_else(stale)?;
+        let run = window.run.as_ref().ok_or_else(stale)?;
+        let hit = run.rows.get(request.row).ok_or_else(stale)?;
+        let current = || !self.quit && window.frame.is_foreground()
+            && !has_pending_session_event_since(0)
+            && !EVENTS.with(|events| events.borrow().iter().any(|event| matches!(event, Event::Tray(_))))
+            && !Self::quick_window_transition_pending(window.frame.hwnd())
+            && window.output.as_ref().is_some_and(|pane| !pane.has_pending_navigation())
+            && run.catalog == Some(self.catalog_revision) && run.controls.query().as_ref() == Some(&run.raw)
+            && run.controls.accepts(request);
+        if !matches!(request.action, Details | Back) || !current()
+            || !self.quick_workbench_matches(&run.raw)?.contains(hit)
+        {
+            return Err(stale());
+        }
+        // The stored path is disclosed as configuration only, never probed
+        // or resolved by this route. Only config and plug-in state are read.
+        self.ensure_config_revision()?;
+        let user = self.config.parent().ok_or_else(stale)?;
+        if !Registry::enabled_on_disk(user, plugins::SHORTCUTS, true)? || !current() {
+            return Err(stale());
+        }
+        if request.action == Back {
+            run.controls.leave_details(true);
+        } else if !run.controls.open_details(request, &quick_workbench::details_text(&hit.command, hit.input.len())) {
+            return Err(stale());
+        }
+        Ok(())
+    }
+
     fn run_quick_workbench(&mut self, request: quick_workbench::Request) -> Res<()> {
         let stale = || "窗口、查询或指令已改变，未运行。".to_owned();
+        if request.action != quick_workbench::Action::Run { return Err(stale()); }
         let window = self.quick_settings.as_ref().filter(|window| window.page == QuickPage::Run).ok_or_else(stale)?;
         let run = window.run.as_ref().ok_or_else(stale)?;
         let owner = window.frame.hwnd();
@@ -14774,7 +14815,7 @@ impl App {
         stale_ignored && home_hidden && restored && returned && untouched(self)
     }
 
-    fn exercise_quick_workbench(&mut self, command: &core::Shortcut) -> bool {
+    fn exercise_quick_workbench(&mut self, command: &core::Shortcut, other: &core::Shortcut) -> bool {
         const PAYLOAD: &str = "作业🦊  正文";
         const RECEIPT: &str = "合成运行页输出🦊";
         let before = self.next;
@@ -14786,7 +14827,7 @@ impl App {
         else { return false; };
         let visibility = root.join(plugins::VISIBILITY_FILE);
         let enabled = root.join("plugins-enabled.json");
-        if visibility.exists() || enabled.exists() { return false; }
+        if visibility.exists() || enabled.exists() || root.join(&other.path).exists() { return false; }
         let mut owns_visibility = false;
         let mut owns_enabled = false;
         SHORTCUT_HISTORY_SMOKE.set(true);
@@ -14825,6 +14866,7 @@ impl App {
             let frame = window.frame.hwnd();
             let page = window.run.as_ref()?;
             let (query, results, run_button) = page.controls.fixture_controls();
+            let (details, detail_text, back) = page.controls.fixture_details();
             // The typed Workbench rows can contain only saved Quick Commands.
             let empty_safe = self.next == before && page.rows.len() == 2
                 && unsafe { GetFocus() == query && IsWindowVisible(self.h) == 0
@@ -14853,6 +14895,78 @@ impl App {
                 unsafe { SetFocus(results); }
                 (unsafe { GetFocus() } == results && send(results, LB_GETCURSEL, 0, 0) == row as isize).then_some(())
             };
+            // Same display name, distinct saved identity and target. The
+            // second synthetic target was removed before this preview.
+            let history = self.app_history.json().ok()?;
+            let clipboard = host_clipboard::launcher_clipboard_sequence();
+            let detail_row = self.quick_settings.as_ref()?.run.as_ref()?.rows.iter()
+                .position(|hit| &hit.command == other && hit.input == PAYLOAD)?;
+            let focus = |child| unsafe { SetFocus(child); GetFocus() == child };
+            let detail_select = |app: &mut Self| {
+                send(results, LB_SETCURSEL, detail_row, 0);
+                send(unsafe { GetParent(results) }, WM_COMMAND, 202usize | (1usize << 16), results as isize);
+                deliver(app, host, WM_NULL, 0, 0);
+            };
+            detail_select(self);
+            if !focus(details) { return None; }
+            send(details, BM_CLICK, 0, 0);
+            deliver(self, host, WM_NULL, 0, 0);
+            let shown = get(detail_text);
+            let listed_second = detail_row != 0 && command.name == other.name
+                && unsafe { IsWindowVisible(detail_text) != 0 && IsWindowVisible(results) == 0
+                    && IsWindowVisible(run_button) == 0 && GetForegroundWindow() == frame && GetFocus() == back }
+                && shown.contains(&format!("名称：{}", other.name))
+                && shown.contains(&format!("关键字：{}", other.keyword))
+                && shown.contains(&format!("配置路径（未检查文件）：{}", other.path))
+                && !shown.contains(&command.path)
+                && shown.contains("分类：合成类别") && shown.contains("固定参数：2 项（不显示内容）")
+                && shown.contains("执行前确认：需要") && shown.contains("不传入搜索文字")
+                && !shown.contains(PAYLOAD) && !shown.contains(&other.args[0]);
+            // Neither Enter in the text nor a raw old Run notification
+            // can dispatch while the details page owns the frame.
+            if !focus(detail_text) { return None; }
+            key(self, detail_text, false);
+            send(unsafe { GetParent(run_button) }, WM_COMMAND, 203, run_button as isize);
+            deliver(self, host, WM_NULL, 0, 0);
+            let stayed_read_only = unsafe { IsWindowVisible(detail_text) != 0 && GetFocus() == detail_text }
+                && self.next == before && self.busy.is_none();
+            if !focus(back) { return None; }
+            key(self, back, false);
+            let restored_details_row = unsafe { GetFocus() == results && IsWindowVisible(results) != 0 }
+                && get(query) == raw && send(results, LB_GETCURSEL, 0, 0) == detail_row as isize;
+            select(self)?;
+            if !focus(details) { return None; }
+            key(self, details, false);
+            let projected = get(detail_text);
+            let exact_text_size = projected.contains(&format!("{} 个 UTF-8 字节", PAYLOAD.len()))
+                && projected.contains(&command.path) && !projected.contains(PAYLOAD)
+                && !projected.contains(&command.args[0]);
+            if !focus(back) { return None; }
+            send(back, BM_CLICK, 0, 0);
+            deliver(self, host, WM_NULL, 0, 0);
+
+            // An otherwise-current button receipt cannot use an old disk revision.
+            let bytes = std::fs::read(&self.config).ok()?;
+            let mut stale = bytes.clone();
+            stale.push(b'\n');
+            detail_select(self);
+            if !focus(details) { return None; }
+            send(details, BM_CLICK, 0, 0);
+            std::fs::write(&self.config, stale).ok()?;
+            deliver(self, host, WM_NULL, 0, 0);
+            let stale_details_refused = unsafe { IsWindowVisible(detail_text) == 0 }
+                && get(query) == raw && send(results, LB_GETCURSEL, 0, 0) == -1;
+            std::fs::write(&self.config, bytes).ok()?;
+            let detail_quiet = self.next == before && self.busy.is_none()
+                && ConfigRevision::read(&self.config).ok() == config
+                && self.app_history.json().ok().as_deref() == Some(history.as_str())
+                && host_clipboard::launcher_clipboard_sequence() == clipboard;
+            Self::record_smoke(format_args!(
+                "quick workbench details: second={listed_second} stale_run_quiet={stayed_read_only} return_exact={restored_details_row} text_size_only={exact_text_size} stale_disk_refused={stale_details_refused} no_effects={detail_quiet}"
+            ));
+            let details_ok = listed_second && stayed_read_only && restored_details_row
+                && exact_text_size && stale_details_refused && detail_quiet;
+
             #[derive(Clone, Copy)]
             enum Gesture { Enter, RepeatOnly, FocusRoundtrip, Button, Forged }
             let confirm = |app: &mut Self, choice, gesture, change| -> Option<(bool, QuickRunSmokeDialog, bool)> {
@@ -14966,7 +15080,7 @@ impl App {
                 cancel_receipt.default_cancel
             ));
             Some(home_hidden && disk_disabled && empty_safe && composition_left_alone && query_enter_only_moves_focus && repeat_ignored
-                && moved_focus_denied && forged_ignored && native_button && cancel_restored
+                && details_ok && moved_focus_denied && forged_ignored && native_button && cancel_restored
                 && stale_denied && exactly_one && same_output && editing_only && restore_edits && import_draft && run_draft_kept && plugin_focus && home)
         })();
         SHORTCUT_HISTORY_SMOKE.set(false);
@@ -15043,6 +15157,10 @@ exit $Code
             };
             let run = command(KEY, 0, true)?;
             let mut fail = command(FAIL, 7, false)?;
+            fail.name = run.name.clone();
+            fail.category = Some("合成类别".into());
+            fail.path = "other configured command.ps1".into();
+            std::fs::write(root.join(&fail.path), script).map_err(|e| e.to_string())?;
             // A deliberate secondary Launcher result. The existing Pick
             // matcher and the fixed test script's failure remain unchanged.
             fail.matchers.push(serde_json::from_value(serde_json::json!({
@@ -15390,7 +15508,8 @@ exit $Code
                 && get(self.search) == format!("{FAIL} receipt fixture") && self.next == hidden;
             let panel_reopen = self.exercise_pick_process_output();
             let translation_reopen = self.exercise_pick_translation_reopen();
-            let workbench = self.exercise_quick_workbench(&run);
+            std::fs::remove_file(root.join(&fail.path)).map_err(|e| e.to_string())?;
+            let workbench = self.exercise_quick_workbench(&run, &fail);
             Self::record_smoke(format_args!(
                 "process output ownership: wrong_id={wrong_id} duplicate_ignored={duplicate_ignored} home_unchanged={home_kept} success_history={success_history} success_reopened={success_reopened} newer_utility_unchanged={utility_kept} unrelated_cancel_blocked={unrelated_cannot_cancel} failure_reopened={failure_reopened} same_owner_menu={same_owner} hidden_kept={hidden_kept} hidden_recalled={hidden_recalled} back={hidden_back}"
             ));
