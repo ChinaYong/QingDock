@@ -1093,6 +1093,24 @@ pub(crate) fn selection_question_payload(question: &str, context: &str, source: 
     Ok(format!("{PREFIX}{question}{label}{context}"))
 }
 
+/// Printable shortcut draft. Only the existing hotkey grammar may round-trip.
+#[cfg(any(windows, test))]
+pub(crate) fn recorded_hotkey(mods: u32, key: u32, repeat: bool) -> Option<String> {
+    if repeat || !(1..=15).contains(&mods) { return None; }
+    let name = match key {
+        0x20 => "Space".into(),
+        0x30..=0x39 | 0x41..=0x5a => char::from_u32(key)?.to_string(),
+        0x70..=0x87 => format!("F{}", key - 0x6f),
+        _ => return None,
+    };
+    let mut text = String::new();
+    for (flag, label) in [(2, "Ctrl+"), (1, "Alt+"), (4, "Shift+"), (8, "Win+")] {
+        if mods & flag != 0 { text.push_str(label); }
+    }
+    text.push_str(&name);
+    Some(text)
+}
+
 pub fn hotkey(s: &str) -> Option<(u32, u32)> {
     let (m, k) = s.rsplit_once('+')?;
     let mut mods = 0x4000;
@@ -1500,6 +1518,17 @@ mod tests {
         assert_eq!(hotkey("ctrl+ctrl+q"), None);
         assert_eq!(hotkey("shift+F12"), Some((0x4004, 123)));
         assert_eq!(hotkey("shift+F25"), None);
+        assert_eq!(recorded_hotkey(7, 81, false).as_deref(), Some("Ctrl+Alt+Shift+Q"));
+        for mods in 1..=15 {
+            for key in (0x30..=0x39).chain(0x41..=0x5a).chain(0x70..=0x87).chain([0x20]) {
+                assert_eq!(recorded_hotkey(mods, key, false).as_deref().and_then(hotkey),
+                    Some((0x4000 | mods, key)));
+            }
+        }
+        for (mods, key, repeat) in [(0, 65, false), (16, 65, false), (2, 65, true),
+                                    (2, 0xe5, false), (2, 0x88, false)] {
+            assert!(recorded_hotkey(mods, key, repeat).is_none());
+        }
     }
     #[test]
     fn search() {

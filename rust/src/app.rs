@@ -907,6 +907,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             return DefWindowProcW(hwnd, msg, w, l);
         }
         WM_ACTIVATE if w as u16 == WA_INACTIVE as u16 => {
+            settings_ui::leave_hotkey_recorder(hwnd);
             if IsWindowVisible(GetDlgItem(hwnd, COPY_OFFLINE_TEXT as i32)) != 0 {
                 INPUT_EPOCH.with(InputEpoch::invalidate);
             }
@@ -919,6 +920,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             return DefWindowProcW(hwnd, msg, w, l);
         }
         WM_ACTIVATEAPP if w == 0 => {
+            settings_ui::leave_hotkey_recorder(hwnd);
             // The original foreground thread is expected only as the owned
             // dialog re-enables its owner. Loss while the dialog is open
             // invalidates consent even if the user returns before clicking OK.
@@ -930,6 +932,8 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             PostMessageW(hwnd, WM_NULL, 0, 0);
             return DefWindowProcW(hwnd, msg, w, l);
         }
+        settings_ui::RECORDER_DRAIN => { settings_ui::recorder_drain(hwnd, w); return 0; }
+        WM_HOTKEY if settings_ui::suppress_unrouted_hotkey(hwnd, GetMessageTime() as u32) => return 0,
         WM_HOTKEY => Event::Hot(w, l),
         registered if registered >= 0xc000 && TASKBAR_CREATED.with(|m| m.get() == registered) => {
             Event::TaskbarCreated
@@ -10955,6 +10959,11 @@ impl App {
             Event::Tray(_) => {}
             Event::TaskbarCreated if !self.test => self.tray(true),
             Event::TaskbarCreated => {}
+            // Sent/reentrant or previously queued internal events have no source
+            // MSG timestamp. Do not apply them to a new recorder or execute an
+            // action under it; only the exact fresh posted receipt may record.
+            Event::Hot(id, combo) if self.view == View::Settings && self.hotkeys.action(id, combo).is_some()
+                && self.settings_panel.as_ref().is_some_and(|p| p.recording_hotkey(self.h)) => {}
             Event::Hot(id, combo) if self.hotkeys.action(id, combo) == Some(0) => {
                 INPUT_EPOCH.with(InputEpoch::invalidate);
                 if self.view != View::Home && self.selection_question.is_none()
@@ -11859,6 +11868,11 @@ impl App {
     // The production and native smoke paths share this exact message routing.
     // Dialog preprocessing is only for UI interaction, not internal wakeups.
     fn dispatch_native_message(&mut self, message: &MSG) {
+        if settings_ui::expired_hotkey(self.h, message, &self.hotkeys) {
+            // A registered shortcut queued during a previous capture must not
+            // recall Home, sample a selection, or fill a newly opened field.
+            return;
+        }
         self.observe_keyboard_file_input(message);
         if matches!(message.message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_MBUTTONDOWN
             | WM_MOUSEWHEEL | WM_KILLFOCUS | WM_CANCELMODE)
@@ -11909,7 +11923,12 @@ impl App {
         } else {
             false
         };
-        let consumed = if cancelled_pasted_prompt {
+        let consumed = if self.view == View::Settings
+            && self.settings_panel.as_ref().is_some_and(|panel| panel.record_hotkey(self.h, message, &self.hotkeys))
+        {
+            // An explicitly armed, focused settings control owns this press, not Home/Pick.
+            true
+        } else if cancelled_pasted_prompt {
             true
         } else if in_anywhere {
             self.anywhere_question.as_ref().is_some_and(|window| window.preprocess(message))
@@ -12646,6 +12665,71 @@ impl App {
             && (!hosted || [click_blocked, command_blocked, native_selection_copy, answer_partial_copy]
                 .into_iter().all(|result| result == Some(true)))
     }
+    // Synthetic input sent to the real settings controls and production message
+    // pump. Do not install test bindings on a user's interactive desktop.
+    fn exercise_recorder_in_settings(&mut self) -> Option<bool> {
+        if !(self.test && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+            && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted")) { return Some(true); }
+        use windows_sys::Win32::System::SystemInformation::GetTickCount;
+        let tick = || unsafe { GetTickCount() };
+        let make = |h, kind, w, l, time| MSG { hwnd: h, message: kind, wParam: w, lParam: l, time,
+            ..unsafe { std::mem::zeroed() } };
+        let [(home, home_edit), (panel, panel_edit)] = self.settings_panel.as_ref()?.recorder_fixture_controls()?;
+        let old_fields = [get(home_edit), get(panel_edit)];
+        let epoch = INPUT_EPOCH.with(InputEpoch::current);
+        let temporary = self.hotkeys.empty();
+        if temporary { self.hotkeys.initial(self.h, [(0x4007, 0x86), (0x4007, 0x87)]); }
+        let check = (|| {
+            let hp = [self.hotkeys.fixture_message(0)?, self.hotkeys.fixture_message(1)?];
+            let arm = |app: &App, button: HWND| {
+                unsafe { SetFocus(button); }
+                send(button, BM_CLICK, 0, 0);
+                // Native timestamps can be coarser than 1 ms. The actual
+                // recorder requires a later tick to disambiguate rapid re-entry.
+                let now = tick();
+                let until = std::time::Instant::now() + std::time::Duration::from_millis(100);
+                while tick() == now && std::time::Instant::now() < until { std::thread::yield_now(); }
+                app.settings_panel.as_ref().is_some_and(|p| p.recording_hotkey(app.h))
+            };
+            if !arm(self, home) { return None; }
+            // A raw new combo goes to the focused field; native key state is
+            // thread-local and is restored before any subsequent assertion.
+            let mut saved = [0u8; 256];
+            if unsafe { GetKeyboardState(saved.as_mut_ptr()) } == 0 { return None; }
+            let mut keys = [0u8; 256];
+            keys[VK_CONTROL as usize] = 0x80;
+            if unsafe { SetKeyboardState(keys.as_ptr()) } == 0 { return None; }
+            self.dispatch_native_message(&make(home, WM_KEYDOWN, 0x77, 1, tick()));
+            if unsafe { SetKeyboardState(saved.as_ptr()) } == 0 { return None; }
+            let new_combo = get(home_edit) == "Ctrl+F8" && get(panel_edit) == old_fields[1];
+            if !arm(self, panel) { return None; }
+            self.dispatch_native_message(&make(panel, WM_KEYDOWN, VK_ESCAPE as usize, 1, tick()));
+            let cancel = self.view == View::Settings && get(panel_edit) == old_fields[1]
+                && !self.settings_panel.as_ref()?.recording_hotkey(self.h);
+            if !arm(self, panel) { return None; }
+            let queued = tick();
+            unsafe { SetFocus(panel_edit); }
+            self.dispatch_native_message(&make(self.h, WM_HOTKEY, hp[1].0, hp[1].1, queued));
+            let blur = self.view == View::Settings && get(panel_edit) == old_fields[1]
+                && INPUT_EPOCH.with(InputEpoch::current) == epoch;
+            for (slot, (button, edit)) in [(home, home_edit), (panel, panel_edit)].into_iter().enumerate() {
+                if !arm(self, button) { return None; }
+                let (id, packed) = hp[1 - slot];
+                let before = get(edit);
+                self.dispatch_native_message(&make(self.h, WM_HOTKEY, id, packed, queued));
+                if !self.settings_panel.as_ref()?.recording_hotkey(self.h) || before != get(edit) { return None; }
+                self.dispatch_native_message(&make(self.h, WM_HOTKEY, id, packed, tick()));
+                let expected = core::recorded_hotkey(packed as u32 & 15, packed as u32 >> 16, false)?;
+                if get(edit) != expected || self.settings_panel.as_ref()?.recording_hotkey(self.h) { return None; }
+            }
+            let quiet = self.view == View::Settings && epoch == INPUT_EPOCH.with(InputEpoch::current)
+                && hp == [self.hotkeys.fixture_message(0)?, self.hotkeys.fixture_message(1)?];
+            Self::record_smoke(format_args!("host hotkey recorder: native_draft={new_combo} esc={cancel} stale_after_blur={blur} owned_receipts_quiet={quiet}"));
+            Some(new_combo && cancel && blur && quiet)
+        })();
+        if temporary { self.hotkeys.clear(self.h); }
+        check
+    }
     fn exercise_config_conflict(&mut self) -> bool {
         let root = std::env::temp_dir().join(format!("QingDock config fixture {}", std::process::id()));
         if std::fs::create_dir(&root).is_err() { return false; }
@@ -12657,6 +12741,7 @@ impl App {
             self.config_revision = Some(ConfigRevision::File(baseline.clone()));
             let unchanged = self.ensure_config_revision().is_ok();
             self.graphical_settings().ok()?;
+            let recorder = self.exercise_recorder_in_settings()?;
             let mut external = self.settings.clone();
             external.target_language = "ja-JP".into();
             if external.target_language == self.settings.target_language {
@@ -12673,7 +12758,7 @@ impl App {
                 && self.view == View::Settings
                 && serde_json::to_string(&self.settings).ok()? == baseline;
             Self::record_smoke(format_args!("external config edit: unchanged_accepted={unchanged} disk_preserved={blocked} open_draft_protected={reload_blocked}"));
-            Some(unchanged && blocked && reload_blocked)
+            Some(recorder && unchanged && blocked && reload_blocked)
         })().unwrap_or(false);
         self.settings_panel = None;
         self.config = old_cfg;

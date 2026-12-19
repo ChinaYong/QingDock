@@ -1,3 +1,5 @@
+#[path = "hotkey_recorder.rs"]
+mod hotkey_recorder;
 #[path = "shortcut_transfer.rs"]
 mod shortcut_transfer;
 
@@ -81,6 +83,9 @@ const PICK_LOCAL_FILE: u16 = 124;
 const PICK_LOCAL_FOLDER: u16 = 125;
 const LOCAL_PATH_FIELD: usize = 1;
 const COMMAND_SCOPE: u16 = 126;
+const RECORD_HOME: u16 = 130;
+const RECORD_PANEL: u16 = 131;
+const RECORD_STATUS: u16 = 132;
 const COMMAND_CATEGORY_FIELD: usize = 10;
 const SHORTCUT_ADD_PATH_REQUIRED: &str = "请先为新指令选择脚本或程序，或移除这条草稿。";
 use crate::core::shortcut_library::{self, Scope};
@@ -683,7 +688,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
             );
             return 1;
         }
-        WM_DRAWITEM if l != 0 && matches!(w as u16, ADD | REMOVE | TEMPLATE_SHORTCUT | RESTORE_SHORTCUT | IMPORT_SHORTCUTS | FIND_SHORTCUT | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK | OPEN_PLUGINS | FETCH_MODELS | SEARCH_PRESET_MODEL | PICK_LOCAL_FILE | PICK_LOCAL_FOLDER) => {
+        WM_DRAWITEM if l != 0 && matches!(w as u16, ADD | REMOVE | TEMPLATE_SHORTCUT | RESTORE_SHORTCUT | IMPORT_SHORTCUTS | FIND_SHORTCUT | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK | OPEN_PLUGINS | FETCH_MODELS | SEARCH_PRESET_MODEL | PICK_LOCAL_FILE | PICK_LOCAL_FOLDER | RECORD_HOME | RECORD_PANEL) => {
             launcher_theme::draw_settings_button(
                 h, &*(l as *const DRAWITEMSTRUCT), chrome_palette(h), w == SAVE as usize,
             );
@@ -698,6 +703,12 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
     if m == WM_COMMAND {
         let command = w as u16;
         let notice = (w >> 16) as u16;
+        if matches!(command, RECORD_HOME | RECORD_PANEL) {
+            if notice == 0 && l != 0 && GetDlgItem(h, i32::from(command)) == l as HWND {
+                hotkey_recorder::clicked(h, l as HWND);
+            }
+            return 0;
+        }
         if matches!(command, PICK_LOCAL_FILE | PICK_LOCAL_FOLDER) {
             let child = GetDlgItem(h, i32::from(command));
             if notice == 0 && !child.is_null() && l as HWND == child && GetFocus() == child
@@ -961,6 +972,7 @@ struct Editor {
     cancel: HWND,
     browse: HWND,
     local_path_buttons: [HWND; 2],
+    record_keys: [HWND; 2],
     script_editor: HWND,
     match_toggle: HWND,
     match_label: HWND,
@@ -1156,6 +1168,7 @@ impl Editor {
         let mut password_label = null_mut();
         let mut browse = null_mut();
         let mut local_path_buttons = [null_mut(); 2];
+        let mut record_keys = [null_mut(); 2];
         let mut script_editor = null_mut();
         // Keep each native label just before its edit control so its accessible
         // Name describes the field, not another row's label or its value.
@@ -1172,6 +1185,10 @@ impl Editor {
             let label = win(h, "Static", "", 0, 0, 0);
             let edit = win(h, "Edit", "", WS_TABSTOP | ES_AUTOHSCROLL as u32,
                 WS_EX_CLIENTEDGE, 200 + i as u16);
+            if area == SettingsArea::Host && i < 2 {
+                record_keys[i] = win(h, "Button", hotkey_recorder::label(i), WS_TABSTOP | BS_OWNERDRAW as u32,
+                    0, [RECORD_HOME, RECORD_PANEL][i]);
+            }
             if area == SettingsArea::Host && i == LOCAL_PATH_FIELD {
                 local_path_buttons = [
                     win(h, "Button", "选择文件…", WS_TABSTOP | BS_OWNERDRAW as u32, 0, PICK_LOCAL_FILE),
@@ -1259,7 +1276,7 @@ impl Editor {
         } else {
             null_mut()
         };
-        let err = win(h, "Static", "", WS_VISIBLE, 0, 0);
+        let err = win(h, "Static", "", WS_VISIBLE, 0, RECORD_STATUS);
         let save = win(h, "Button", "保存", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, SAVE);
         let cancel = win(h, "Button", "取消", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, CANCEL);
         if [cat, rail, plugins, heading, empty, list, hint, err, add, remove, save, cancel, browse, script_editor, password, password_label,
@@ -1282,7 +1299,8 @@ impl Editor {
                     button, Some(shortcut_restore_button_proc), SHORTCUT_RESTORE_SUBCLASS, h as usize,
                 ) == 0)))
             || (area == SettingsArea::Host
-                && (translation_picker.is_null() || local_path_buttons.iter().any(|button| button.is_null())))
+                && (translation_picker.is_null() || local_path_buttons.iter().any(|button| button.is_null())
+                    || record_keys.into_iter().any(|button| !hotkey_recorder::attach(button))))
             || (area == SettingsArea::Anywhere
                 && [dispatch_picker, dispatch_label, dispatch_help, search_preset_model].iter().any(|field| field.is_null()))
         {
@@ -1332,6 +1350,7 @@ impl Editor {
             cancel,
             browse,
             local_path_buttons,
+            record_keys,
             script_editor,
             match_toggle,
             match_label,
@@ -1604,7 +1623,7 @@ impl Editor {
                 for field in [self.template_shortcut, self.restore_shortcut, self.restore_shortcut_hint, self.import_shortcut,
                     self.command_scope, self.shortcut_find_label, self.shortcut_find_edit, self.shortcut_find_next,
                     self.translation_picker, self.dispatch_picker, self.dispatch_label, self.dispatch_help, self.search_preset_model]
-                    .into_iter().chain(self.local_path_buttons).filter(|field| !field.is_null())
+                    .into_iter().chain(self.local_path_buttons).chain(self.record_keys).filter(|field| !field.is_null())
                 {
                     msg(field, WM_SETFONT, self.font as usize, 1);
                 }
@@ -1831,7 +1850,10 @@ impl Editor {
                         // In a narrow settings window, shrink the combo before
                         // hiding either way to choose a connection.
                         let search_width = (available / 2).clamp(70, 96);
-                        let reserved = if script && inline_script { 174 }
+                        let recorder = m == Mode::General && i < self.record_keys.len();
+                        let record_width = (available / 2).clamp(60, 104);
+                        if recorder { rect(self.record_keys[i], w - EDGE - record_width, y, record_width, row_height); }
+                        let reserved = if recorder { EDGE + record_width + 6 } else if script && inline_script { 174 }
                             else if has_model_search { EDGE + search_width + 6 } else { 18 };
                         rect(
                             if m == Mode::Appearance {
@@ -1892,6 +1914,9 @@ impl Editor {
                 self.refresh_dispatch_controls();
             }
             show(self.browse, m == Mode::Commands && self.index.is_some());
+            for button in self.record_keys.into_iter().filter(|b| !b.is_null()) {
+                show(button, m == Mode::General);
+            }
             for button in self.local_path_buttons.into_iter().filter(|button| !button.is_null()) {
                 show(button, m == Mode::LocalLaunch && self.index.is_some());
             }
@@ -4487,6 +4512,9 @@ pub struct Panel {
     pristine_when_parked: bool,
 }
 
+pub(crate) use hotkey_recorder::{expired_hotkey, leave_host as leave_hotkey_recorder, recorder_drain,
+    suppress_unrouted_hotkey, RECORDER_DRAIN};
+
 pub enum Outcome {
     Appearance(AppearanceChange),
     Cancel,
@@ -4701,6 +4729,7 @@ impl Panel {
     }
 
     pub(crate) fn park(&mut self, current: &Settings) {
+        hotkey_recorder::leave_panel(self.hwnd());
         let editor = &mut self.editor;
         editor.reset_scope_selection();
         if !editor.dispatch_picker.is_null()
@@ -4759,6 +4788,21 @@ impl Panel {
             }
             SetFocus(self.remembered_focus());
         }
+    }
+
+    pub(crate) fn recorder_fixture_controls(&self) -> Option<[(HWND, HWND); 2]> {
+        (self.editor.area == SettingsArea::Host && self.editor.mode == Mode::General)
+            .then(|| std::array::from_fn(|i| (self.editor.record_keys[i], self.editor.texts[i])))
+    }
+
+    pub(crate) fn recording_hotkey(&self, host: HWND) -> bool {
+        self.editor.area == SettingsArea::Host && self.editor.mode == Mode::General
+            && hotkey_recorder::armed_in(&self.editor, host)
+    }
+
+    pub(crate) fn record_hotkey(&self, host: HWND, message: &MSG, bindings: &crate::hotkeys::Hotkeys) -> bool {
+        self.editor.area == SettingsArea::Host && self.editor.mode == Mode::General
+            && hotkey_recorder::input(&self.editor, host, message, bindings)
     }
 
     pub fn preprocess(&self, message: &MSG) -> bool {
