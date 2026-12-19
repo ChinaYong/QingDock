@@ -252,6 +252,8 @@ pub struct Preset {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct Shortcut {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
     #[serde(default, deserialize_with = "read_shortcut_history_id", skip_serializing_if = "Option::is_none")]
     pub history_id: Option<String>,
     pub name: String,
@@ -268,6 +270,9 @@ pub struct Shortcut {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_extensions: Vec<String>,
 }
+#[path = "shortcut_library.rs"]
+pub(crate) mod shortcut_library;
+
 pub(crate) fn valid_shortcut_history_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
@@ -554,6 +559,7 @@ impl Default for Settings {
                 },
             ],
             shortcuts: vec![Shortcut {
+                category: None,
                 history_id: None,
                 name: "统计并回显输入".into(),
                 keyword: "echo".into(),
@@ -685,6 +691,7 @@ impl Settings {
             return Err("目标语言不能为空。".into());
         }
         for shortcut in &mut v.shortcuts {
+            shortcut.category = shortcut_library::category(shortcut.category.as_deref().unwrap_or_default())?;
             shortcut.file_extensions = shortcut_file_extensions(shortcut.file_extensions.iter().map(String::as_str))?;
             if !shortcut.file_extensions.is_empty() && !supported_file_shortcut(std::path::Path::new(&shortcut.path)) {
                 return Err("处理面板选中文件的快捷指令只支持 .ps1 或 .exe。".into());

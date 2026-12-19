@@ -14823,6 +14823,7 @@ exit $Code
             std::fs::write(root.join(file), script).map_err(|e| e.to_string())?;
             let command = |keyword: &str, code: u8, use_input| -> Res<core::Shortcut> {
                 Ok(core::Shortcut {
+                    category: None,
                     history_id: Some(native::new_shortcut_history_id()?),
                     name: format!("合成快捷指令 {keyword}"),
                     keyword: keyword.into(), path: file.into(),
@@ -18965,6 +18966,7 @@ exit $Code
             }];
             baseline.shortcuts = ["原指令", "第二条指令"].into_iter().enumerate().map(|(i, name)| {
                 core::Shortcut {
+                    category: None,
                     name: name.into(), keyword: format!("reload-shortcut-{i}"),
                     path: "fixture.ps1".into(), args: vec![], use_input: false, confirm: true,
                     matchers: vec![], history_id: None,

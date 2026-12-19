@@ -77,6 +77,10 @@ const RESTORE_SHORTCUT: u16 = 120;
 const IMPORT_SHORTCUTS: u16 = 121;
 const TRANSLATION_PROVIDER: u16 = 122;
 const SEARCH_PRESET_MODEL: u16 = 123;
+const COMMAND_SCOPE: u16 = 126;
+const COMMAND_CATEGORY_FIELD: usize = 10;
+const SHORTCUT_ADD_PATH_REQUIRED: &str = "请先为新指令选择脚本或程序，或移除这条草稿。";
+use crate::core::shortcut_library::{self, Scope};
 const TRANSLATION_PROVIDER_FIELD: usize = 4;
 const MODEL_FIELD: usize = 2;
 const EDIT_CHANGED: u16 = 0x0300;
@@ -280,6 +284,7 @@ fn fields(m: Mode) -> &'static [Field] {
                     check("传入 QINGDOCK_INPUT"),
                     check("执行前弹确认"),
                     field("面板文件后缀"),
+                    field("分类（选填）"),
                 ]
             }
         }
@@ -730,7 +735,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
         }
         // Observe only real mutations of the Quick form and its selected row.
         if restore_generation(h).is_some() && l != 0 && GetDlgItem(h, i32::from(command)) == l as HWND
-            && ((command == LIST && notice == ON_SEL)
+            && ((command == LIST && notice == ON_SEL) || (command == COMMAND_SCOPE && notice != 0)
                 || fields(Mode::Commands).iter().enumerate().any(|(i, field)| {
                     command == shortcut_field_id(i, field) && notice == (if field.check { 0 } else { EDIT_CHANGED })
                 }))
@@ -740,7 +745,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
     }
     if m == WM_CLOSE { invalidate_preset_search(h); }
     let event = match m {
-        WM_COMMAND if (matches!(w as u16, CAT | TRANSLATION_PROVIDER | PRESET_PROVIDER | PRESET_TEXT_DISPATCH | FETCH_MODELS | MODEL_CATALOG | TEMPLATE_SHORTCUT | FIND_SHORTCUT | LIVE_THEME | LIVE_LAYOUT | LIVE_PANEL_LAYOUT | LIVE_DOUBLE_PINYIN)
+        WM_COMMAND if (matches!(w as u16, CAT | COMMAND_SCOPE | TRANSLATION_PROVIDER | PRESET_PROVIDER | PRESET_TEXT_DISPATCH | FETCH_MODELS | MODEL_CATALOG | TEMPLATE_SHORTCUT | FIND_SHORTCUT | LIVE_THEME | LIVE_LAYOUT | LIVE_PANEL_LAYOUT | LIVE_DOUBLE_PINYIN)
             || (matches!(w as u16, LIST | ADD | REMOVE | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK)
                 && crate::plugin_frame::is_plugin_frame(GetAncestor(h, GA_ROOT)))
             || (matches!(w as u16, PROVIDER_VISION_CHECK | PRESET_IMAGE_CHECK | PRESET_FILE_BODY_CHECK | PRESET_PANEL_PNG_CHECK | PRESET_PANEL_JPEG_CHECK | PRESET_PANEL_LARGE_JPEG_CHECK)
@@ -921,6 +926,11 @@ struct Editor {
     heading: HWND,
     empty: HWND,
     list: HWND,
+    command_scope: HWND,
+    scope: Scope,
+    scope_choices: Vec<Scope>,
+    scope_drop: Cell<Option<bool>>,
+    command_rows: Vec<usize>,
     shortcut_find_label: HWND,
     shortcut_find_edit: HWND,
     shortcut_find_next: HWND,
@@ -992,6 +1002,9 @@ struct Editor {
     shortcut_restore_baseline: Option<ShortcutRestoreBaseline>,
     local_new: bool,
     shortcut_template: Option<ShortcutTemplate>,
+    // Keep provenance until a durable Save. Restore after a failed save can
+    // still reset a new command to its original, incomplete Add baseline.
+    shortcut_additions: Vec<usize>,
     accept: bool,
     done: bool,
 }
@@ -1089,6 +1102,9 @@ impl Editor {
             } else {
                 [null_mut(); 3]
             };
+        let command_scope = if area == SettingsArea::Shortcuts {
+            win(h, "ComboBox", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32, 0, COMMAND_SCOPE)
+        } else { null_mut() };
         let list = win(
             h,
             "ListBox",
@@ -1238,7 +1254,7 @@ impl Editor {
             .chain([match_toggle, match_label, match_sample, match_check, match_result])
             .any(|v| v.is_null())
             || (area == SettingsArea::Shortcuts
-                && [template_shortcut, shortcut_find_label, shortcut_find_edit, shortcut_find_next]
+                && [command_scope, template_shortcut, shortcut_find_label, shortcut_find_edit, shortcut_find_next]
                     .iter().any(|field| field.is_null()))
             || (has_restore && (restore_shortcut_hint.is_null() || [restore_shortcut, import_shortcut].into_iter()
                 .any(|button| button.is_null() || SetWindowSubclass(
@@ -1275,6 +1291,8 @@ impl Editor {
             heading,
             empty,
             list,
+            command_scope, scope: Scope::All, scope_choices: Vec::new(),
+            scope_drop: Cell::new(None), command_rows: Vec::new(),
             shortcut_find_label,
             shortcut_find_edit,
             shortcut_find_next,
@@ -1350,6 +1368,7 @@ impl Editor {
             shortcut_restore_baseline: None,
             local_new: false,
             shortcut_template: None,
+            shortcut_additions: Vec::new(),
             accept: false,
             done: false,
         };
@@ -1458,7 +1477,10 @@ impl Editor {
             } else { 0 };
             let vision_extra = if self.mode == Mode::Providers && self.index.is_some() { VISION_EXTRA_HEIGHT } else { 0 };
             let extra = dispatch_extra + vision_extra + if match_open { MATCH_EXTRA_HEIGHT } else { 0 };
-            let height = px(MIN_FORM_HEIGHT + extra).max(client.bottom);
+            // Below the width required for three legible flags on one line,
+            // keep the stacked controls and allow the form to scroll.
+            let min_form = if self.mode == Mode::Commands && client.right * 96 / dpi < 448 { 490 } else { MIN_FORM_HEIGHT };
+            let height = px(min_form + extra).max(client.bottom);
             let previous = scroll_info(self.h, SIF_POS).nPos;
             let scroll = SCROLLINFO {
                 cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
@@ -1479,7 +1501,7 @@ impl Editor {
             // Adding the vertical bar can change the available client width.
             GetClientRect(self.h, &mut client);
             let w = client.right * 96 / dpi;
-            let h = (client.bottom * 96 / dpi - extra).max(MIN_FORM_HEIGHT);
+            let h = (client.bottom * 96 / dpi - extra).max(min_form);
             let rail_mode = w >= RAIL_AT;
             let old_navigation = self.category();
             let nav_focused = GetFocus() == old_navigation;
@@ -1557,7 +1579,7 @@ impl Editor {
                     msg(h, WM_SETFONT, self.font as usize, 1);
                 }
                 for field in [self.template_shortcut, self.restore_shortcut, self.restore_shortcut_hint, self.import_shortcut,
-                    self.shortcut_find_label, self.shortcut_find_edit, self.shortcut_find_next,
+                    self.command_scope, self.shortcut_find_label, self.shortcut_find_edit, self.shortcut_find_next,
                     self.translation_picker, self.dispatch_picker, self.dispatch_label, self.dispatch_help, self.search_preset_model]
                     .into_iter().filter(|field| !field.is_null())
                 {
@@ -1628,7 +1650,13 @@ impl Editor {
                 }
             }
             let list_bottom = if m == Mode::Commands { action_y - 83 } else { action_y };
-            rect(self.list, content, form_top, collection, list_bottom - form_top - 8);
+            let list_top = if m == Mode::Commands {
+                rect(self.command_scope, content, form_top, collection, 180);
+                msg(self.command_scope, CB_SETDROPPEDWIDTH, px(collection.max(230)) as usize, 0);
+                show(self.command_scope, true);
+                form_top + 28
+            } else { form_top };
+            rect(self.list, content, list_top, collection, list_bottom - list_top - 8);
             if m == Mode::Commands {
                 rect(self.template_shortcut, content, action_y - 34, collection, 28);
                 show(self.template_shortcut, true);
@@ -1732,12 +1760,6 @@ impl Editor {
                 show(self.texts[i], standard_edit && !is_translation);
                 show(self.checks[i], f.is_some_and(|f| f.check));
                 if let Some(f) = f {
-                    if m == Mode::Commands && i == FILE_EXTENSIONS_FIELD {
-                        put(active_label, f.name);
-                        rect(active_label, content, list_bottom, collection, 18);
-                        rect(self.texts[i], content, list_bottom + 20, collection, 22);
-                        continue;
-                    }
                     let label = if compact && m == Mode::Commands && i == 5 {
                         "捕获组（选填）"
                     } else {
@@ -1763,6 +1785,17 @@ impl Editor {
                         f.tall
                     };
                     let script = i == 2 && m == Mode::Commands;
+                    if m == Mode::Commands && (6..=8).contains(&i) && w - left - EDGE >= 276 {
+                        // Keep the two text fields and all three flags usable in the
+                        // compact plugin window without overlapping the command list.
+                        let slots = ["匹配纯网址", "传入输入内容", "运行前确认"];
+                        let space = w - left - EDGE;
+                        let n = i as i32 - 6;
+                        put(self.checks[i], slots[n as usize]);
+                        rect(self.checks[i], left + space*n/3, y, space*(n+1)/3-space*n/3, row_height);
+                        if i == 8 { y += row_height + gap; }
+                        continue;
+                    }
                     if f.check {
                         rect(self.checks[i], left, y, w - left - 16, row_height);
                     } else {
@@ -1842,6 +1875,78 @@ impl Editor {
             }
         }
     }
+    // index always addresses the configuration draft. The native list and
+    // native activation receipts address only rows of the current projection.
+    fn visible_row(&self, doc: usize) -> Option<usize> {
+        if self.mode == Mode::Commands { self.command_rows.iter().position(|&i| i == doc) }
+        else { Some(doc) }
+    }
+    fn doc_row(&self, visible: usize) -> Option<usize> {
+        if self.mode == Mode::Commands { self.command_rows.get(visible).copied() }
+        else { Some(visible) }
+    }
+    fn fill_command_scope(&mut self) {
+        self.scope_choices = Scope::choices(&self.general.shortcuts);
+        let active = self.scope_choices.iter().position(|scope| scope == &self.scope).unwrap_or(0);
+        self.scope = self.scope_choices[active].clone();
+        self.scope_drop.set(None);
+        msg(self.command_scope, CB_RESETCONTENT, 0, 0);
+        for scope in &self.scope_choices {
+            msg(self.command_scope, CB_ADDSTRING, 0, wide(&scope.label()).as_ptr() as isize);
+        }
+        msg(self.command_scope, CB_SETCURSEL, active, 0);
+        self.command_rows = self.scope.rows(&self.general.shortcuts);
+    }
+    fn active_scope_choice(&self) -> usize {
+        self.scope_choices.iter().position(|s| s == &self.scope).unwrap_or(0)
+    }
+    fn reset_scope_selection(&self) {
+        if self.command_scope.is_null() { return; }
+        self.scope_drop.set(None);
+        if msg(self.command_scope, CB_GETDROPPEDSTATE, 0, 0) != 0 {
+            msg(self.command_scope, CB_SHOWDROPDOWN, 0, 0);
+        }
+        msg(self.command_scope, CB_SETCURSEL, self.active_scope_choice(), 0);
+    }
+    fn shortcut_path_missing(&self, row: usize) -> bool {
+        self.general.shortcuts.get(row).is_none_or(|item| !extension_ok(&item.path))
+    }
+    fn cannot_leave_shortcut_addition(&self, row: usize) -> bool {
+        self.shortcut_additions.contains(&row) && self.shortcut_path_missing(row)
+            && !extension_ok(unquote_windows_path(self.val(2).trim()))
+    }
+    fn scope_notification(&mut self, code: u16) -> Res<()> {
+        let old = self.active_scope_choice();
+        let apply = match u32::from(code) {
+            CBN_DROPDOWN => { self.scope_drop.set(Some(false)); false }
+            CBN_SELENDOK if self.scope_drop.get().is_some() => { self.scope_drop.set(Some(true)); false }
+            CBN_SELENDCANCEL if self.scope_drop.get().is_some() => { self.scope_drop.set(Some(false)); false }
+            CBN_CLOSEUP => match self.scope_drop.take() {
+                Some(true) => true,
+                Some(false) => { msg(self.command_scope, CB_SETCURSEL, old, 0); false }
+                None => false,
+            },
+            CBN_SELCHANGE => self.scope_drop.get().is_none() && msg(self.command_scope, CB_GETDROPPEDSTATE, 0, 0) == 0,
+            _ => false,
+        };
+        if !apply { return Ok(()); }
+        let choice = usize::try_from(msg(self.command_scope, CB_GETCURSEL, 0, 0)).ok()
+            .and_then(|i| self.scope_choices.get(i)).cloned();
+        if let Some(scope) = choice.filter(|s| s != &self.scope) {
+            if self.index.is_some_and(|row| self.cannot_leave_shortcut_addition(row)) {
+                msg(self.command_scope, CB_SETCURSEL, old, 0);
+                return Err(SHORTCUT_ADD_PATH_REQUIRED.into());
+            }
+            if !self.plugin_fields_unchanged() {
+                msg(self.command_scope, CB_SETCURSEL, old, 0);
+                return Err("请先保存或恢复当前指令的修改，再切换分类。".into());
+            }
+            self.scope = scope;
+            self.fill();
+            put(self.err, "");
+        }
+        Ok(())
+    }
     fn fill(&mut self) {
         invalidate_preset_search(self.h);
         self.cancel_shortcut_import();
@@ -1859,6 +1964,7 @@ impl Editor {
         put(self.hint, self.mode.hint());
         put(self.empty, self.mode.empty());
         msg(self.list, LB_RESETCONTENT, 0, 0);
+        if self.mode == Mode::Commands { self.fill_command_scope(); }
         let options: Vec<String> = match self.mode {
             Mode::General | Mode::Appearance => vec![],
             Mode::Agents => self
@@ -1867,10 +1973,7 @@ impl Editor {
                 .iter()
                 .map(|v| format!("{}   [{}]", v.name, v.keyword))
                 .collect(),
-            Mode::Commands => self
-                .general
-                .shortcuts
-                .iter()
+            Mode::Commands => self.command_rows.iter().map(|&i| &self.general.shortcuts[i])
                 .map(|v| if v.keyword.is_empty() { "新指令（未保存）".into() }
                     else { format!("{}   [{}]", v.name, v.keyword) })
                 .collect(),
@@ -1890,12 +1993,14 @@ impl Editor {
         for x in &options {
             msg(self.list, LB_ADDSTRING, 0, wide(x).as_ptr() as isize);
         }
-        self.index = if options.is_empty() {
+        self.index = if self.mode == Mode::Commands {
+            self.index.filter(|i| self.command_rows.contains(i)).or_else(|| self.command_rows.first().copied())
+        } else if options.is_empty() {
             None
         } else {
             Some(self.index.unwrap_or(0).min(options.len() - 1))
         };
-        if let Some(i) = self.index {
+        if let Some(i) = self.index.and_then(|doc| self.visible_row(doc)) {
             msg(self.list, LB_SETCURSEL, i, 0);
         }
         // Win32 edit handles are shared by all modes. Clear unrelated cues
@@ -1967,6 +2072,7 @@ impl Editor {
                 self.flag(6, url);
                 self.flag(7, v.use_input);
                 self.flag(8, v.confirm);
+                put(self.texts[COMMAND_CATEGORY_FIELD], v.category.as_deref().unwrap_or(""));
                 put(self.texts[FILE_EXTENSIONS_FIELD], &v.file_extensions.join(","));
                 msg(self.texts[FILE_EXTENSIONS_FIELD], 0x1501, 0, wide("例如 png,jpg").as_ptr() as isize);
             }
@@ -1997,6 +2103,9 @@ impl Editor {
         unsafe {
             EnableWindow(self.remove, self.index.is_some() as i32);
             if !self.template_shortcut.is_null() {
+                if self.index.is_none() && self.scope != Scope::All {
+                    put(self.empty, "本分类还没有指令。可添加一条，或切换到全部指令。");
+                }
                 let has_items = self.index.is_some();
                 EnableWindow(self.template_shortcut, (has_items && self.shortcut_template.is_none()) as i32);
                 EnableWindow(self.shortcut_find_edit, has_items as i32);
@@ -2006,7 +2115,7 @@ impl Editor {
         self.layout();
         self.loaded_plugin_fields = self.plugin_field_values();
         self.shortcut_restore_baseline = (|| {
-            if self.restore_shortcut.is_null() { return None; }
+            if self.mode != Mode::Commands { return None; }
             let row = self.index?;
             Some(ShortcutRestoreBaseline { row, record: self.general.shortcuts.get(row)?.clone(),
                 values: self.loaded_plugin_fields.as_ref()?.clone() })
@@ -2022,12 +2131,12 @@ impl Editor {
 
     fn plugin_field_values_at(&self, selected_list_row: Option<usize>) -> Option<Vec<PluginFieldValue>> {
         if self.area == SettingsArea::Host || self.category_drop.is_some()
-            || self.provider_drop.is_some() || self.catalog_drop.is_some() || self.dispatch_drop.is_some()
-            || [self.cat, self.provider_picker, self.model_catalog, self.dispatch_picker].into_iter()
+            || self.provider_drop.is_some() || self.catalog_drop.is_some() || self.dispatch_drop.is_some() || self.scope_drop.get().is_some()
+            || [self.cat, self.provider_picker, self.model_catalog, self.dispatch_picker, self.command_scope].into_iter()
                 .filter(|control| !control.is_null())
                 .any(|control| msg(control, CB_GETDROPPEDSTATE, 0, 0) != 0)
             || unsafe { IsWindow(self.list) } == 0
-            || msg(self.list, LB_GETCURSEL, 0, 0) != selected_list_row.map_or(-1, |row| row as isize)
+            || msg(self.list, LB_GETCURSEL, 0, 0) != selected_list_row.and_then(|doc| self.visible_row(doc)).map_or(-1, |row| row as isize)
             // A pending key is always a draft. Never copy its value.
             || edit_length(self.password)? != 0 || composing(self.password)
         {
@@ -2628,6 +2737,7 @@ impl Editor {
         let preserve_literal = self.shortcut_template.is_some();
         let args = self.val(3);
         Ok(Shortcut {
+            category: shortcut_library::category(&self.val(COMMAND_CATEGORY_FIELD))?,
             history_id: current.history_id.clone(),
             name,
             keyword,
@@ -3059,7 +3169,22 @@ impl Editor {
                 let pristine = self.shortcut_template.as_ref().is_some_and(|draft| draft.row != i)
                     && selected_list_row.is_some_and(|row| row < self.general.shortcuts.len())
                     && self.plugin_fields_unchanged_at(selected_list_row);
-                if !pristine {
+                // Organizing a command is metadata-only. The simple editor
+                // cannot reconstruct every legacy match/argument verbatim.
+                // Start from the original exact record, not a failed Save.
+                let category_only = self.shortcut_template.is_none().then(|| {
+                    let base = self.shortcut_restore_baseline.as_ref().filter(|base| base.row == i)?;
+                    let now = self.plugin_field_values_at(selected_list_row)?;
+                    (now.len() == base.values.len() && extension_ok(&base.record.path)
+                        && valid_keyword(&base.record.name, &base.record.keyword).is_ok()
+                        && now.iter().zip(&base.values).enumerate()
+                        .all(|(n, (a, b))| n == COMMAND_CATEGORY_FIELD || a == b))
+                        .then(|| base.record.clone())
+                }).flatten();
+                if let Some(mut exact) = category_only {
+                    exact.category = shortcut_library::category(&self.val(COMMAND_CATEGORY_FIELD))?;
+                    self.general.shortcuts[i] = exact;
+                } else if !pristine {
                     self.general.shortcuts[i] = self.read_shortcut(i, true)?;
                     if self.shortcut_template.is_some() {
                         // A failed Save can leave a newly staged row visible.
@@ -3174,7 +3299,9 @@ impl Editor {
                         .map(|x| x.keyword.as_str())
                         .chain(self.general.shortcuts.iter().map(|x| x.keyword.as_str())),
                 );
+                self.shortcut_additions.push(self.general.shortcuts.len());
                 self.general.shortcuts.push(Shortcut {
+                    category: self.scope.new_category(),
                     history_id: None,
                     name: "新指令".into(),
                     keyword: key,
@@ -3221,12 +3348,12 @@ impl Editor {
     fn restore_shortcut_fields(&mut self, receipt: ShortcutRestoreReceipt) -> Res<()> {
         if self.area != SettingsArea::Shortcuts || self.mode != Mode::Commands
             || !self.detached.is_some_and(crate::plugin_frame::Identity::accepts_ui)
-            || self.index != Some(receipt.row)
-            || msg(self.list, LB_GETCOUNT, 0, 0) != self.general.shortcuts.len() as isize
+            || self.index.is_none() || self.index != self.doc_row(receipt.row)
+            || msg(self.list, LB_GETCOUNT, 0, 0) != self.command_rows.len() as isize
             || composing(self.shortcut_find_edit) || composing(self.match_sample)
             || shortcut_restore_receipt(self.h, self.restore_shortcut).as_ref() != Some(&receipt)
         { return Ok(()); }
-        let row = receipt.row;
+        let row = self.index.expect("checked current document row");
         let Some(baseline) = self.shortcut_restore_baseline.as_ref().filter(|base| base.row == row)
             else { return Ok(()); };
         let Some(current_record) = self.general.shortcuts.get(row) else { return Ok(()); };
@@ -3293,18 +3420,15 @@ impl Editor {
             put(self.err, "请输入名称或关键字。");
             return Ok(());
         }
-        let count = self.general.shortcuts.len();
-        // Walk the staged records in native list order, wrapping once. The
-        // list is never filtered or remapped, even for an unsaved template.
-        let target = (current + 1..count).chain(0..=current).find(|&row| {
-            let record = &self.general.shortcuts[row];
-            record.name.to_lowercase().contains(&needle) || record.keyword.to_lowercase().contains(&needle)
-        });
-        let Some(target) = target else {
+        let count = self.command_rows.len();
+        let Some((visible, target)) = shortcut_library::find_next(&self.general.shortcuts, &self.command_rows, current, &needle) else {
             put(self.err, "没有匹配的快捷指令。");
             return Ok(());
         };
         if target != current {
+            if self.cannot_leave_shortcut_addition(current) {
+                return Err(SHORTCUT_ADD_PATH_REQUIRED.into());
+            }
             if !self.plugin_fields_unchanged() {
                 return Err("请先保存或恢复当前指令的修改，再查找其他指令。".into());
             }
@@ -3317,7 +3441,7 @@ impl Editor {
             // normal capture here would normalize an untouched regex or path.
             self.index = Some(target);
             self.fill();
-            if msg(self.list, LB_GETCURSEL, 0, 0) != target as isize
+            if msg(self.list, LB_GETCURSEL, 0, 0) != visible as isize
                 || msg(self.list, LB_GETCOUNT, 0, 0) != count as isize
             {
                 self.index = Some(current);
@@ -3325,7 +3449,7 @@ impl Editor {
                 return Err("无法定位这条指令，请重试。".into());
             }
         }
-        put(self.err, &format!("已定位列表中的第 {} 条指令。", target + 1));
+        put(self.err, &format!("已定位列表中的第 {} 条指令。", visible + 1));
         Ok(())
     }
 
@@ -3351,6 +3475,7 @@ impl Editor {
         }
         let row = self.general.shortcuts.len();
         let draft = Shortcut {
+            category: source.category.clone(),
             history_id: None,
             name: "新指令".into(),
             keyword: String::new(),
@@ -3414,6 +3539,11 @@ impl Editor {
             }
             Mode::Commands => {
                 self.general.shortcuts.remove(i);
+                self.shortcut_additions.retain_mut(|row| {
+                    if *row == i { return false; }
+                    *row -= usize::from(i < *row);
+                    true
+                });
                 if self.shortcut_template.as_ref().is_some_and(|draft| draft.row == i) {
                     self.shortcut_template = None;
                     put(self.err, "");
@@ -3470,6 +3600,7 @@ impl Editor {
             .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "ps1" | "cmd" | "bat"));
         if is_text_script {
             let draft = Shortcut {
+                category: None,
                 history_id: None,
                 name: String::new(),
                 keyword: String::new(),
@@ -3600,19 +3731,20 @@ impl Editor {
             }
             Event::Command(LIST, ON_SEL) => {
                 let n = msg(self.list, LB_GETCURSEL, 0, 0);
-                if n >= 0 && self.index != Some(n as usize) {
+                if let Some(doc) = usize::try_from(n).ok().and_then(|v| self.doc_row(v)).filter(|&doc| self.index != Some(doc)) {
                     // The native selection has moved, but these controls still display
                     // the old row until capture succeeds and fill loads the new one.
-                    if let Err(e) = self.capture_at(Some(n as usize)) {
-                        if let Some(i) = self.index {
+                    if let Err(e) = self.capture_at(Some(doc)) {
+                        if let Some(i) = self.index.and_then(|r| self.visible_row(r)) {
                             msg(self.list, LB_SETCURSEL, i, 0);
                         }
                         return Err(e);
                     }
-                    self.index = Some(n as usize);
+                    self.index = Some(doc);
                     self.fill();
                 }
             }
+            Event::Command(COMMAND_SCOPE, code) if self.mode == Mode::Commands => self.scope_notification(code)?,
             Event::Command(TRANSLATION_PROVIDER, code) if self.mode == Mode::General => {
                 self.translation_notification(code);
             }
@@ -3674,6 +3806,9 @@ impl Editor {
                 if self.mode == Mode::Providers { self.clear_catalog(); }
                 if self.area == SettingsArea::Host { self.verify_translation_binding_on_save()?; }
                 self.capture()?;
+                if self.shortcut_additions.iter().any(|&row| self.shortcut_path_missing(row)) {
+                    return Err(SHORTCUT_ADD_PATH_REQUIRED.into());
+                }
                 if let Some(template) = &self.shortcut_template {
                     let draft = self.general.shortcuts.get(template.row).ok_or("新指令草稿已失效，请重新新建。")?;
                     valid_keyword(&draft.name, &draft.keyword)?;
@@ -4238,8 +4373,8 @@ impl Panel {
 
     pub(crate) fn shortcut_selected(&self, row: usize, shortcut: &Shortcut) -> bool {
         self.editor.index == Some(row)
-            && msg(self.editor.list, LB_GETCOUNT, 0, 0) == self.editor.general.shortcuts.len() as isize
-            && msg(self.editor.list, LB_GETCURSEL, 0, 0) == row as isize
+            && msg(self.editor.list, LB_GETCOUNT, 0, 0) == self.editor.command_rows.len() as isize
+            && self.editor.visible_row(row).is_some_and(|visible| msg(self.editor.list, LB_GETCURSEL, 0, 0) == visible as isize)
             && self.editor.general.shortcuts.get(row) == Some(shortcut)
     }
 
@@ -4292,14 +4427,21 @@ impl Panel {
         // Publish the repaired identities from disk, not the pre-Save draft.
         self.editor.general = current.clone();
         self.editor.shortcut_template = None;
+        self.editor.shortcut_additions.clear();
+        if let Some(saved) = self.editor.index.and_then(|doc| current.shortcuts.get(doc)) {
+            if !self.editor.scope.includes(saved) {
+                self.editor.scope = saved.category.clone().map_or(Scope::Unfiled, Scope::Named);
+            }
+        }
         self.editor.fill();
         self.show_error("已保存快捷指令。");
     }
 
     pub(crate) fn discard_detached_events(&self) {
         shortcut_transfer::stop_pending(self.hwnd());
+        self.editor.reset_scope_selection();
         EVENTS.with(|events| events.borrow_mut().remove(&(self.hwnd() as usize)));
-        let row = self.editor.index.map_or(usize::MAX, |row| row);
+        let row = self.editor.index.and_then(|doc| self.editor.visible_row(doc)).unwrap_or(usize::MAX);
         let current = msg(self.editor.list, LB_GETCURSEL, 0, 0);
         if current != row as isize { msg(self.editor.list, LB_SETCURSEL, row, 0); }
     }
@@ -4357,6 +4499,7 @@ impl Panel {
 
     pub(crate) fn park(&mut self, current: &Settings) {
         let editor = &mut self.editor;
+        editor.reset_scope_selection();
         if !editor.dispatch_picker.is_null()
             && (editor.dispatch_drop.take().is_some() || msg(editor.dispatch_picker, CB_GETDROPPEDSTATE, 0, 0) != 0)
         {
@@ -4493,7 +4636,7 @@ impl Panel {
         }
         if message.message == WM_KEYDOWN
             && matches!(message.wParam as u16, VK_ESCAPE | VK_RETURN)
-            && [e.cat, e.translation_picker, e.provider_picker, e.model_catalog, e.dispatch_picker]
+            && [e.cat, e.translation_picker, e.provider_picker, e.model_catalog, e.dispatch_picker, e.command_scope]
                 .into_iter().chain(e.appearance)
                 .filter(|h| !h.is_null()).any(|h| msg(h, CB_GETDROPPEDSTATE, 0, 0) != 0)
         {
@@ -5541,9 +5684,114 @@ pub(crate) fn smoke_focused_footer_resize(parent: HWND, current: &Settings) -> R
     Ok(())
 }
 
+// Use the real plugin settings controls and Save/Cancel outcomes in the
+// existing Settings smoke. No scripts, process launch, clipboard or new runner.
+fn exercise_shortcut_categories(parent: HWND, dpi: i32) -> Result<(), &'static str> {
+    let mut seed = Settings::default();
+    let template = seed.shortcuts[0].clone();
+    seed.shortcuts = [("one", None), ("two", Some("工作")), ("three", Some("归档")), ("four", Some("工作"))]
+        .into_iter().enumerate().map(|(i,(keyword, group))| {
+            let mut item = template.clone();
+            item.name = "近似指令".into();
+            item.keyword = keyword.into();
+            item.category = group.map(str::to_owned);
+            item.history_id = Some(format!("{i:032x}"));
+            item
+        }).collect();
+    // A category-only edit must not normalize hidden, legacy argument structure.
+    seed.shortcuts[3].args = vec!["第一行\n第二行".into()];
+    let open = |settings: &Settings| -> Result<Panel, &'static str> {
+        let mut panel = Panel::open_area(parent, settings, Path::new("."), Path::new("."), SettingsArea::Shortcuts)
+            .map_err(|_| "open")?;
+        panel.set_bounds(0, 0, 720 * dpi / 96, 580 * dpi / 96);
+        Ok(panel)
+    };
+    let select_scope = |p: &mut Panel, scope: Scope| -> Result<(), &'static str> {
+        let index = p.editor.scope_choices.iter().position(|s| s == &scope).ok_or("choice missing")?;
+        let picker = p.editor.command_scope;
+        msg(picker, CB_SETCURSEL, index, 0);
+        msg(p.hwnd(), WM_COMMAND, usize::from(COMMAND_SCOPE) | (CBN_SELCHANGE as usize)<<16, picker as isize);
+        if p.take_outcome().is_some() { return Err("unexpected action selecting scope"); }
+        Ok(())
+    };
+    let named = Scope::Named("工作".into());
+    let mut panel = open(&seed)?;
+    select_scope(&mut panel, named.clone())?;
+    if !panel.shortcut_selected(1, &seed.shortcuts[1]) || panel.editor.command_rows != [1,3] { return Err("filter identity"); }
+    put(panel.editor.shortcut_find_edit, "three");
+    msg(panel.editor.shortcut_find_next, BM_CLICK, 0, 0);
+    if panel.take_outcome().is_some() || !panel.shortcut_selected(1, &seed.shortcuts[1]) { return Err("cross-category search"); }
+    put(panel.editor.shortcut_find_edit, "four");
+    msg(panel.editor.shortcut_find_next, BM_CLICK, 0, 0);
+    if panel.take_outcome().is_some() || !panel.shortcut_selected(3, &seed.shortcuts[3]) { return Err("in-category search"); }
+    let category = panel.editor.texts[COMMAND_CATEGORY_FIELD];
+    put(category, "新分类");
+    select_scope(&mut panel, Scope::All)?;
+    if panel.editor.scope != named || get(category) != "新分类" || panel.shortcut_draft_unchanged(&seed.shortcuts) {
+        return Err("dirty category lost");
+    }
+    msg(panel.editor.save, BM_CLICK, 0, 0);
+    let Some(Outcome::Save(draft)) = panel.take_outcome() else { return Err("save"); };
+    let mut expected = seed.shortcuts.clone();
+    expected[3].category = Some("新分类".into());
+    if expected != draft.settings.shortcuts { return Err("metadata-only edit changed wrong record"); }
+    let json = serde_json::to_string(&draft.settings).map_err(|_| "serialize")?;
+    let persisted = Settings::parse(&json).map_err(|_| "reload")?;
+    drop(panel);
+    let mut panel = open(&persisted)?;
+    select_scope(&mut panel, Scope::Named("新分类".into()))?;
+    if !panel.shortcut_selected(3, &expected[3]) { return Err("reload identity"); }
+    put(panel.editor.texts[COMMAND_CATEGORY_FIELD], "");
+    msg(panel.editor.cancel, BM_CLICK, 0, 0);
+    if !matches!(panel.take_outcome(),Some(Outcome::Cancel)) || persisted.shortcuts != expected { return Err("cancel"); }
+    drop(panel);
+    let mut panel = open(&persisted)?;
+    select_scope(&mut panel, Scope::Named("新分类".into()))?;
+    put(panel.editor.texts[COMMAND_CATEGORY_FIELD], "");
+    msg(panel.editor.save, BM_CLICK, 0, 0);
+    let Some(Outcome::Save(draft)) = panel.take_outcome() else { return Err("clear"); };
+    expected[3].category = None;
+    if draft.settings.shortcuts != expected { return Err("clear changed data"); }
+    panel.commit_shortcuts(&draft.settings);
+    if panel.editor.scope != Scope::Unfiled || !panel.shortcut_selected(3, &expected[3]) { return Err("clear selection"); }
+    select_scope(&mut panel, Scope::All)?;
+    if panel.editor.command_rows != [0,1,2,3] || !panel.shortcut_selected(3, &expected[3]) { return Err("all"); }
+    select_scope(&mut panel, named.clone())?;
+    msg(panel.editor.add, BM_CLICK, 0, 0);
+    if panel.take_outcome().is_some() || panel.editor.index != Some(4)
+        || panel.editor.command_rows != [1,4] || get(panel.editor.texts[COMMAND_CATEGORY_FIELD]) != "工作" {
+        return Err("new in category");
+    }
+    select_scope(&mut panel, Scope::Named("归档".into()))?;
+    if panel.editor.scope != named || panel.editor.index != Some(4)
+        || msg(panel.editor.command_scope, CB_GETCURSEL, 0, 0) != panel.editor.active_scope_choice() as isize
+        || get(panel.editor.err) != SHORTCUT_ADD_PATH_REQUIRED
+    {
+        return Err("incomplete Add switched category");
+    }
+    put(panel.editor.shortcut_find_edit, "two");
+    msg(panel.editor.shortcut_find_next, BM_CLICK, 0, 0);
+    if panel.take_outcome().is_some() || panel.editor.index != Some(4)
+        || get(panel.editor.err) != SHORTCUT_ADD_PATH_REQUIRED
+    {
+        return Err("incomplete Add moved by Find");
+    }
+    msg(panel.editor.save, BM_CLICK, 0, 0);
+    if panel.take_outcome().is_some() || !panel.editor.general.shortcuts[4].path.is_empty() {
+        return Err("incomplete Add submitted");
+    }
+    put(panel.editor.text_at(2), &template.path);
+    msg(panel.editor.save, BM_CLICK, 0, 0);
+    let Some(Outcome::Save(new)) = panel.take_outcome() else { return Err("save new"); };
+    if new.settings.shortcuts.len() != 5 || new.settings.shortcuts[..4] != expected[..]
+        || new.settings.shortcuts[4].category.as_deref() != Some("工作") { return Err("saved new identity"); }
+    Ok(())
+}
+
 fn exercise_shortcut_template(parent: HWND, dpi: i32, report: impl FnOnce(std::fmt::Arguments<'_>)) -> bool {
     let mut seed = Settings::default();
     seed.shortcuts = vec![Shortcut {
+        category: None,
         history_id: Some("3".repeat(32)),
         name: "CI 模板原件".into(),
         keyword: "qdoc-original".into(),
@@ -5940,7 +6188,7 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
         if GetWindowRect(ui.script_editor, &mut script) == 0
             || GetWindowRect(ui.save, &mut save) == 0
             || GetWindowRect(ui.err, &mut error_row) == 0
-            || GetWindowRect(ui.checks[8], &mut last) == 0
+            || GetWindowRect(ui.texts[COMMAND_CATEGORY_FIELD], &mut last) == 0
             || GetWindowRect(ui.texts[2], &mut path) == 0
             || path.right - path.left < 150 * dpi / 96
             || script.top < path.bottom
@@ -5992,6 +6240,9 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
                 && GetWindowLongW(ui.text_at(3), GWL_STYLE) & ES_MULTILINE as i32 != 0
         };
     drop(commands);
+    let categories = exercise_shortcut_categories(parent, dpi);
+    report(format_args!("settings shortcut categories: {categories:?}"));
+    if categories.is_err() { return false; }
     if !exercise_shortcut_template(parent, dpi, &report) { return false; }
 
     let mut anywhere_seed = Settings::default();

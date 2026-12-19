@@ -121,7 +121,7 @@ impl Batch {
             if visible_units > 520 {
                 return Err("程序路径太长，无法在确认框内完整核对。请拆成更小的配置。".into());
             }
-            commands.push(Shortcut { history_id: None, name, keyword, path, args, use_input: false,
+            commands.push(Shortcut { category: None, history_id: None, name, keyword, path, args, use_input: false,
                 confirm: true, matchers: Vec::new(), file_extensions: Vec::new() });
         }
         Ok(Self(commands))
@@ -219,7 +219,7 @@ impl Drop for Slot {
 fn queue_changed(owner: HWND) -> bool {
     EVENTS.with(|events| events.borrow().get(&(owner as usize)).is_some_and(|events| events.iter()
         .any(|event| matches!(event, Event::Close | Event::RestoreShortcut(_) | Event::ImportShortcuts(_)
-            | Event::Command(LIST, ON_SEL)
+            | Event::Command(LIST, ON_SEL) | Event::Command(COMMAND_SCOPE, _)
             | Event::Command(SAVE | CANCEL | ADD | REMOVE | TEMPLATE_SHORTCUT | FIND_SHORTCUT | BROWSE
                 | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK, 0)))))
 }
@@ -258,7 +258,10 @@ impl Editor {
             || !self.detached.is_some_and(crate::plugin_frame::Identity::accepts_ui) || queue_changed(self.h)
         { return None; }
         let snapshot = seed(self.h, self.import_shortcut, require_button)?;
-        (self.index == snapshot.row && self.general.shortcuts.len() == snapshot.count).then_some(snapshot)
+        (self.index == snapshot.row.and_then(|visible| self.doc_row(visible))
+            && self.command_rows.len() == snapshot.count
+            && self.scope_drop.get().is_none() && msg(self.command_scope, CB_GETDROPPEDSTATE, 0, 0) == 0
+        ).then_some(snapshot)
     }
 
     fn import_witness(&self) -> Option<Witness> {
@@ -424,9 +427,12 @@ impl Editor {
 
     fn append_shortcut_import(&mut self, batch: Batch) -> Res<()> {
         let count = batch.0.len();
-        let before = self.general.shortcuts.len();
+        let first_doc = self.general.shortcuts.len();
+        let before = self.command_rows.len();
+        let visible: Vec<_> = batch.0.iter().enumerate()
+            .filter(|(_, command)| self.scope.includes(command)).collect();
         let mut appended = 0;
-        for shortcut in &batch.0 {
+        for (_, shortcut) in &visible {
             let label = format!("{}   [{}]", shortcut.name, shortcut.keyword);
             let row = msg(self.list, LB_ADDSTRING, 0, wide(&label).as_ptr() as isize);
             if row != (before + appended) as isize {
@@ -439,11 +445,12 @@ impl Editor {
             }
             appended += 1;
         }
+        self.command_rows.extend(visible.into_iter().map(|(offset, _)| first_doc + offset));
         self.general.shortcuts.extend(batch.0);
         invalidate_restore(self.h);
         // Nonempty editors keep the exact active native fields (including
         // uncommitted text/checkboxes), selection, Find and test sample.
-        if before == 0 { self.fill(); }
+        if before == 0 && appended != 0 { self.fill(); }
         put(self.err, &format!("已加入 {count} 条指令草稿，点击「保存」才生效。"));
         Ok(())
     }
