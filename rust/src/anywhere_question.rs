@@ -380,6 +380,13 @@ impl Document {
     }
 
     #[cfg(windows)]
+    pub(crate) fn direct_image_snapshot(&self) -> Option<&Arc<NormalizedPng>> {
+        let vision = self.vision.as_ref()?;
+        (self.direct_file_waiting() && vision.source.is_panel_direct() && vision.source.enabled_in_preview())
+            .then_some(&vision.png)
+    }
+
+    #[cfg(windows)]
     pub(crate) fn scaled_jpeg_original(&self) -> Option<(u32, u32)> {
         self.vision.as_ref()?.png.scaled_jpeg_original()
     }

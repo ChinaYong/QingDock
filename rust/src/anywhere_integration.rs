@@ -969,6 +969,9 @@ impl App {
         {
             return self.send_text_compose(receipt, |path| ConfigRevision::read(path)?.settings());
         }
+        if receipt.action == QuestionAction::Preview && doc.direct_image_snapshot().is_some() {
+            return self.toggle_direct_image_preview(receipt);
+        }
         self.require_detached_document_scope(doc)?;
         if receipt.action == QuestionAction::Preview {
             if let Some((profile, _)) = doc.direct_text_details() {
@@ -1009,6 +1012,41 @@ impl App {
         }
     }
 
+    fn toggle_direct_image_preview(&mut self, receipt: Receipt) -> Res<()> {
+        let changed = "图片确认或接收方已改变。未发送。";
+        let Some(window) = self.anywhere_question.as_ref().filter(|w| w.current(receipt)) else { return Ok(()); };
+        let Some(doc) = window.document() else { return Ok(()); };
+        let Some(png) = doc.direct_image_snapshot().cloned() else { return Ok(()); };
+        let Some(stamp) = receipt.draft else { return Ok(()); };
+        if self.require_detached_document_scope(doc).is_err() {
+            self.retire_detached_question();
+            return Err(changed.into());
+        }
+        if !window.direct_image_details_open() && self.anywhere_png_preview.is_some() {
+            return Err("上次图片预览仍在处理。".into());
+        }
+        let (preset, target) = doc.vision_preset().ok_or(changed)?;
+        let (origin, model, alias) = attachment_destination(target.provider())?;
+        let recipient = format!("目标主机：{origin}\r\n模型：{model}\r\n连接：{alias}");
+        let (w, h) = doc.vision_size().ok_or(changed)?;
+        let summary = format!("发送 PNG：{w}×{h} 像素 · 下方仅为缩览");
+        let size_scope = doc.scaled_jpeg_scope().map(|scope| format!("{scope}。\r\n"))
+            .unwrap_or_else(|| match doc.vision_source() {
+                Some(VisionSource::SuperPanelJpegDirect) => "本地 JPEG 已按方向校正并转换为 PNG。\r\n".into(),
+                _ => String::new(),
+            });
+        let request = lines(&format!("{size_scope}固定问题：{DIRECT_IMAGE_INSTRUCTION}\n\n预设指令：\n{}", preset.system_prompt));
+        if has_pending_session_event_since(0) { return Ok(()); }
+        let window = self.anywhere_question.as_mut().ok_or(changed)?;
+        if window.toggle_direct_image_details(receipt, recipient, request, summary, &png)? {
+            if let Err(err) = self.start_png_preview(stamp, png) {
+                if let Some(w) = &mut self.anywhere_question { w.finish_direct_image_preview(stamp, None, true); }
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
     fn toggle_detached_png_preview(&mut self, receipt: Receipt) -> Res<()> {
         let Some(window) = self.anywhere_question.as_mut().filter(|w| w.current(receipt)) else { return Ok(()); };
         if window.hide_png_preview() { return Ok(()); }
@@ -1017,6 +1055,12 @@ impl App {
         if self.anywhere_png_preview.is_some() { return Err("上次图片预览仍在处理。".into()); }
         let Some(stamp) = receipt.draft else { return Ok(()); };
         let Some(image) = window.document().and_then(Document::vision_preview_image).cloned() else { return Ok(()); };
+        self.start_png_preview(stamp, image)?;
+        if let Some(w) = &mut self.anywhere_question { w.begin_png_preview(receipt); }
+        Ok(())
+    }
+
+    fn start_png_preview(&mut self, stamp: DraftStamp, image: Arc<crate::anywhere_wic::NormalizedPng>) -> Res<()> {
         let bridge = self.bridge.clone();
         if std::thread::Builder::new().name("qingdock-png-preview".into()).spawn(move || {
             let thumbnail = crate::anywhere_wic::draft_thumbnail(&image).ok();
@@ -1025,13 +1069,26 @@ impl App {
             return Err("无法开始生成图片预览。".into());
         }
         self.anywhere_png_preview = Some(stamp);
-        window.begin_png_preview(receipt);
         Ok(())
     }
 
     pub(super) fn finish_detached_png_preview(&mut self, stamp: DraftStamp, result: Option<Thumbnail>) {
         if self.anywhere_png_preview != Some(stamp) { return; }
         self.anywhere_png_preview = None;
+        if self.anywhere_question.as_ref().is_some_and(QuestionWindow::direct_image_details_open) {
+            let current = !self.quit && !has_pending_session_event_since(0)
+                && self.anywhere_question.as_ref().is_some_and(|w| w.direct_image_preview_current(stamp));
+            if current && self.anywhere_question.as_ref().and_then(QuestionWindow::document)
+                .is_none_or(|doc| self.require_detached_document_scope(doc).is_err())
+            {
+                self.retire_detached_question();
+                return;
+            }
+            if let Some(w) = self.anywhere_question.as_mut() {
+                w.finish_direct_image_preview(stamp, result, current && !has_pending_session_event_since(0));
+            }
+            return;
+        }
         let allowed = !self.quit && !has_pending_session_event_since(0)
             && self.anywhere_question.as_ref().filter(|w| w.png_preview_current(stamp))
                 .and_then(QuestionWindow::document)
@@ -1920,7 +1977,7 @@ impl App {
 impl App {
     /// Existing hosted smoke only. Start at the frozen-document boundary:
     /// this does not attest or read a real Explorer file.
-    fn exercise_owned_direct_file_confirmation(&mut self, root: &Path, image_source: Option<VisionSource>) -> Option<bool> {
+    fn exercise_owned_direct_file_confirmation(&mut self, root: &Path, image_source: Option<VisionSource>, large: bool) -> Option<bool> {
         use crate::anywhere_file_text::{Format, Utf8Text};
         use windows_sys::Win32::{System::SystemInformation::GetTickCount, UI::Input::KeyboardAndMouse::IsWindowEnabled};
         if !self.test || self.config != root.join("config.json") || self.user_job_active() { return None; }
@@ -1928,7 +1985,7 @@ impl App {
         let png = image_source == Some(VisionSource::SuperPanelPngDirect);
         let jpeg = image_source == Some(VisionSource::SuperPanelJpegDirect);
         let is_image = image_source.is_some();
-        let large = jpeg && core::EXPLORER_LARGE_JPEG_PREVIEW_READY;
+        if large && (!jpeg || !core::EXPLORER_LARGE_JPEG_PREVIEW_READY) { return None; }
         const SCALE: &str = "JPEG 原图（方向校正后）：3024×4032；发送缩小后 PNG：756×1008";
         const SYSTEM: &str = "只用于文件确认测试的合成预设指令。";
         // Longer than one viewport; preserve BOM, emoji, CRLF, tab and trailing spaces
@@ -1942,12 +1999,25 @@ impl App {
         self.retire_detached_question();
         self.switch(View::Home);
         self.reveal();
-        let scaled = large.then(|| crate::anywhere_wic::normalize_jpeg_for_scope(
-            crate::anywhere_wic::scaled_jpeg_baseline_fixture(true), true)).transpose().ok()?.map(Arc::new);
-        let (mut provider, probe) = (if let Some(png) = &scaled {
-            smoke::direct_png_exact_loopback(DIRECT_IMAGE_INSTRUCTION, SYSTEM, png.encoded().to_vec())
-        } else if is_image {
-            smoke::direct_png_loopback(DIRECT_IMAGE_INSTRUCTION, SYSTEM)
+        let frozen_image = if is_image {
+            let image = if large {
+                crate::anywhere_wic::normalize_jpeg_for_scope(crate::anywhere_wic::scaled_jpeg_baseline_fixture(true), true)
+            } else if jpeg {
+                crate::anywhere_wic::normalize_jpeg(crate::anywhere_wic::JPEG_FIXTURE.to_vec())
+            } else {
+                // Fixed owned 1×1, 24-bit BI_RGB. Only the normalized PNG is retained.
+                let mut dib = vec![0u8; 44];
+                dib[..4].copy_from_slice(&40u32.to_le_bytes());
+                dib[4..8].copy_from_slice(&1i32.to_le_bytes());
+                dib[8..12].copy_from_slice(&1i32.to_le_bytes());
+                dib[12..16].copy_from_slice(&[1, 0, 24, 0]);
+                dib[40..43].copy_from_slice(&[0x21, 0x65, 0xab]);
+                crate::anywhere_wic::normalize_plain_dib(dib)
+            };
+            Some(Arc::new(image.ok()?))
+        } else { None };
+        let (mut provider, probe) = (if let Some(image) = &frozen_image {
+            smoke::direct_png_exact_loopback(DIRECT_IMAGE_INSTRUCTION, SYSTEM, image.encoded().to_vec())
         } else { smoke::direct_file_loopback(USER.as_str(), SYSTEM) }).ok()?;
         if !is_image {
             // A long, distinct *saved alias*, not an HTTP header, route or model change.
@@ -1981,21 +2051,8 @@ impl App {
         self.config_revision = ConfigRevision::read(&self.config).ok();
         self.registry = Registry::load(&self.settings, root, root);
         let profile = FileProfile::checked(FileContentRule::SingleUtf8Text, &preset, &provider);
-        let image = if let Some(source) = image_source {
-            let target = source.configured_target(&self.settings, &preset)?;
-            let normalized = if let Some(frozen) = &scaled { frozen.clone() }
-            else if jpeg { Arc::new(crate::anywhere_wic::normalize_jpeg(crate::anywhere_wic::JPEG_FIXTURE.to_vec()).ok()?) }
-            else {
-                // Fixed owned 1×1, 24-bit BI_RGB. Only its normalized PNG is retained.
-                let mut dib = vec![0u8; 44];
-                dib[..4].copy_from_slice(&40u32.to_le_bytes());
-                dib[4..8].copy_from_slice(&1i32.to_le_bytes());
-                dib[8..12].copy_from_slice(&1i32.to_le_bytes());
-                dib[12..16].copy_from_slice(&[1, 0, 24, 0]);
-                dib[40..43].copy_from_slice(&[0x21, 0x65, 0xab]);
-                Arc::new(crate::anywhere_wic::normalize_plain_dib(dib).ok()?)
-            };
-            Some((target, normalized))
+        let image = if let (Some(source), Some(frozen)) = (image_source, frozen_image) {
+            Some((source.configured_target(&self.settings, &preset)?, frozen))
         } else { None };
         let next = self.next;
         let open = |app: &mut Self, after| -> Option<(HWND, HWND)> {
@@ -2165,10 +2222,97 @@ impl App {
                 && host_clipboard::launcher_clipboard_sequence() == clip && quiet(app))
         };
         let before = quiet(self);
-        let (send, canceled, stale, native_ready) = if is_image {
-            // TXT/MD already covers Cancel, old queued input, and repeat.
+        let (send, canceled, stale, native_ready) = if let Some((_, frozen)) = &image {
+            let preview = self.anywhere_question.as_ref()?.action_control(QuestionAction::Preview);
+            let enter = |app: &mut Self, button| {
+                unsafe { SetFocus(button); }
+                (unsafe { GetFocus() == button }) && post(button, WM_KEYDOWN, 0) && dispatch(app, button, WM_KEYDOWN, 0)
+            };
+            let expanded = before && get(preview) == "查看实际内容" && enter(self, preview)
+                && self.anywhere_question.as_ref().is_some_and(QuestionWindow::direct_image_details_open)
+                && quiet(self);
+            let canceled = expanded && unsafe { GetFocus() == cancel }
+                && post(cancel, WM_KEYDOWN, 0) && dispatch(self, cancel, WM_KEYDOWN, 0)
+                && self.pump_paste_test(1800, |app| app.anywhere_png_preview.is_none())
+                && quiet(self) && self.anywhere_question.as_ref().is_some_and(|w|
+                    w.document().is_none() && w.direct_thumbnail_fixture().is_none() && !w.frame_visible());
+            if !canceled {
+                Self::record_smoke(format_args!("owned direct image details: expanded={expanded} cancel_late_no_wire={canceled}"));
+                return Some(false);
+            }
+            self.reveal();
+            let (send, cancel) = open(self, unsafe { GetTickCount().wrapping_sub(32) })?;
+            let w = self.anywhere_question.as_ref()?;
+            let frame = w.hwnd();
+            let thumb = unsafe { FindWindowExW(frame, null_mut(), wide("Static").as_ptr(),
+                wide("图片预览（透明区域显示为浅灰）").as_ptr()) };
+            let visible = enter(self, preview) && self.pump_paste_test(2000, |app| app.anywhere_png_preview.is_none());
+            let (origin, model, alias) = attachment_destination(&provider).ok()?;
+            let destination = format!("目标主机：{origin}\r\n模型：{model}\r\n连接：{alias}");
+            let recipient = unsafe { GetDlgItem(frame, i32::from(crate::anywhere_question_window::DIRECT_RECIPIENT)) };
+            let prompt = unsafe { GetDlgItem(frame, i32::from(crate::anywhere_question_window::DIRECT_PROMPT)) };
+            let bounds = |child| {
+                let mut rect = RECT::default();
+                (unsafe { GetWindowRect(child, &mut rect) } != 0).then_some(rect)
+            };
+            let small_layout = if png && visible {
+                // Resize only the fixture's owned window after its worker completed. All
+                // displayed pixels, receipt and footer must still fit their own regions.
+                let outer = bounds(frame)?;
+                let mut client = RECT::default();
+                if unsafe { GetClientRect(frame, &mut client) == 0 } { return Some(false); }
+                let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(frame) }.max(96) as i32;
+                let resize = |w, h| unsafe { SetWindowPos(frame, null_mut(), 0, 0, w, h,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) != 0 };
+                let width = outer.right - outer.left;
+                let height = outer.bottom - outer.top;
+                if !resize(width - client.right + 380 * dpi / 96, height - client.bottom + 282 * dpi / 96) {
+                    return Some(false);
+                }
+                self.process_detached_question();
+                let geometry = (|| {
+                    let (image, target, return_button, cancel) = (bounds(thumb)?, bounds(recipient)?, bounds(preview)?, bounds(cancel)?);
+                    let mut bottom = POINT::default();
+                    if unsafe { GetClientRect(frame, &mut client) == 0 } { return None; }
+                    bottom.x = client.right;
+                    bottom.y = client.bottom;
+                    if unsafe { ClientToScreen(frame, &mut bottom) } == 0 { return None; }
+                    Some(image.bottom - image.top >= 48 * dpi / 96 && image.right > image.left
+                        && image.top >= target.bottom && image.bottom <= return_button.top && image.bottom <= cancel.top
+                        && cancel.right <= bottom.x && cancel.bottom <= bottom.y)
+                })() == Some(true);
+                if !resize(width, height) { return Some(false); }
+                self.process_detached_question();
+                geometry
+            } else { true };
+            let w = self.anywhere_question.as_ref()?;
+            let (width, height) = w.document()?.vision_size()?;
+            let lead = if large { format!("{SCALE}。\r\n") }
+                else if jpeg { "本地 JPEG 已按方向校正并转换为 PNG。\r\n".into() } else { String::new() };
+            let expected_prompt = format!("{lead}固定问题：{DIRECT_IMAGE_INSTRUCTION}\r\n\r\n预设指令：\r\n{SYSTEM}");
+            let thumbnail = w.direct_thumbnail_fixture();
+            let exact = visible && thumbnail.is_some_and(|(tw, th)| tw > 0 && th > 0 && tw <= 384 && th <= 240)
+                && thumbnail == Some(if large { (180, 240) } else if jpeg { (3, 2) } else { (1, 1) })
+                && small_layout && !thumb.is_null() && !recipient.is_null() && !prompt.is_null()
+                && unsafe { IsWindowVisible(thumb) != 0 && IsWindowVisible(recipient) != 0 && IsWindowVisible(cancel) != 0
+                    && IsWindowVisible(send) == 0 && IsWindowEnabled(send) == 0 }
+                && get(recipient) == destination
+                && get(w.status_control_for_fixture()).contains(&format!("{width}×{height}"))
+                && get(prompt) == expected_prompt && unsafe { GetWindowLongW(prompt, GWL_STYLE) & ES_READONLY != 0 }
+                && w.document().and_then(Document::direct_image_snapshot).is_some_and(|png| Arc::ptr_eq(png, frozen))
+                && !w.direct_scope_is_visible() && quiet(self);
+            let queued = exact && post(send, WM_KEYDOWN, 0) && post(send, WM_KEYUP, UP);
+            let returned = queued && get(preview) == "返回确认" && enter(self, preview)
+                && self.anywhere_question.as_ref().is_some_and(|w| w.direct_scope_is_visible()
+                    && !w.direct_image_details_open() && w.direct_thumbnail_fixture().is_none())
+                && unsafe { GetFocus() == cancel && IsWindowEnabled(send) != 0 && IsWindowVisible(thumb) == 0 };
             unsafe { SetFocus(send); }
-            (send, None, None, before && unsafe { GetFocus() == send })
+            let stale = returned && dispatch(self, send, WM_KEYDOWN, 0) && dispatch(self, send, WM_KEYUP, UP) && quiet(self);
+            let format = if large { "scaled JPEG" } else if jpeg { "JPEG" } else { "PNG" };
+            Self::record_smoke(format_args!(
+                "owned direct {format} details: expanded={expanded} cancel_late_no_wire={canceled} frozen_pixels_and_target={exact} small_layout={small_layout} returned_cancel_focused={returned} stale_no_wire={stale}"
+            ));
+            (send, None, None, stale)
         } else {
             // The original shortcut route still cancels without opening details.
             let plain_cancel = before && post(cancel, WM_KEYDOWN, 0) && dispatch(self, cancel, WM_KEYDOWN, 0)
@@ -2799,17 +2943,22 @@ impl App {
                 self.exercise_pasted_home_image() && self.exercise_home_offline_image()
                     && self.exercise_owned_home_pasted_compose(&profile.0)
             };
-            let file_confirm = if hosted { self.exercise_owned_direct_file_confirmation(&profile.0, None) } else { None };
+            let file_confirm = if hosted { self.exercise_owned_direct_file_confirmation(&profile.0, None, false) } else { None };
             let png_confirm = if hosted && core::EXPLORER_DIRECT_PNG_PREVIEW_READY && file_confirm == Some(true) {
-                self.exercise_owned_direct_file_confirmation(&profile.0, Some(VisionSource::SuperPanelPngDirect))
+                self.exercise_owned_direct_file_confirmation(&profile.0, Some(VisionSource::SuperPanelPngDirect), false)
             } else { None };
-            let jpeg_confirm = if hosted && core::EXPLORER_DIRECT_JPEG_PREVIEW_READY && png_confirm == Some(true) {
-                self.exercise_owned_direct_file_confirmation(&profile.0, Some(VisionSource::SuperPanelJpegDirect))
+            let jpeg_enabled = hosted && core::EXPLORER_DIRECT_JPEG_PREVIEW_READY && file_confirm == Some(true)
+                && (!core::EXPLORER_DIRECT_PNG_PREVIEW_READY || png_confirm == Some(true));
+            let jpeg_confirm = if jpeg_enabled {
+                self.exercise_owned_direct_file_confirmation(&profile.0, Some(VisionSource::SuperPanelJpegDirect), false)
+            } else { None };
+            let large_jpeg_confirm = if jpeg_enabled && core::EXPLORER_LARGE_JPEG_PREVIEW_READY && jpeg_confirm == Some(true) {
+                self.exercise_owned_direct_file_confirmation(&profile.0, Some(VisionSource::SuperPanelJpegDirect), true)
             } else { None };
             let vision_mru = !hosted || self.exercise_home_vision_use_completion(&profile.0);
             let isolated = self.conv.draft == "应保留的旧草稿" && self.conv.last.is_empty() && self.recent.list().count() == original_recent;
             Self::record_smoke(format_args!(
-                "text preset dispatch: exact_match={exact_match} search_only={search_only} generic_refused={generic_refused} home_notice={home_notice} panel_notice={panel_notice} keydown={keydown} repeat_refused={repeat_refused} moved_focus_refused={moved_focus_refused} down_refused={down_refused} wrong_release={wrong_release} fallback={fallback:?} direct={direct:?} compose_no_send={draft} composed_send={sent:?} separate_from_chat={isolated} file_confirm={file_confirm:?} png_confirm={png_confirm:?} jpeg_confirm={jpeg_confirm:?}"
+                "text preset dispatch: exact_match={exact_match} search_only={search_only} generic_refused={generic_refused} home_notice={home_notice} panel_notice={panel_notice} keydown={keydown} repeat_refused={repeat_refused} moved_focus_refused={moved_focus_refused} down_refused={down_refused} wrong_release={wrong_release} fallback={fallback:?} direct={direct:?} compose_no_send={draft} composed_send={sent:?} separate_from_chat={isolated} file_confirm={file_confirm:?} png_confirm={png_confirm:?} jpeg_confirm={jpeg_confirm:?} scaled_jpeg_confirm={large_jpeg_confirm:?}"
             ));
             let repaired = !hosted || {
                 let result = self.exercise_preset_repair(&saved_config, &profile.0);
@@ -2820,7 +2969,9 @@ impl App {
                 && moved_focus_refused && down_refused && wrong_release && draft && isolated && vision_mru
                 && (!hosted || (fallback == Some(true) && direct == Some(true) && sent == Some(true) && copied_return == Some(true) && file_confirm == Some(true)
                     && (!core::EXPLORER_DIRECT_PNG_PREVIEW_READY || png_confirm == Some(true))
-                    && (!core::EXPLORER_DIRECT_JPEG_PREVIEW_READY || jpeg_confirm == Some(true)))))
+                    && (!core::EXPLORER_DIRECT_JPEG_PREVIEW_READY || jpeg_confirm == Some(true))
+                    && (!(core::EXPLORER_DIRECT_JPEG_PREVIEW_READY && core::EXPLORER_LARGE_JPEG_PREVIEW_READY)
+                        || large_jpeg_confirm == Some(true)))))
         })() == Some(true);
         self.retire_detached_question();
         self.anywhere_question = original_window;

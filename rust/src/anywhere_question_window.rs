@@ -4,6 +4,7 @@ use crate::{
     app::{append_native_reply_tail, consent_identity, native_reply_write, paint_owned_thumbnail,
         reply_output_at_bottom, NativeReplyAppend, REPLY_APPEND_UNITS},
     app::anywhere_ordinary::{OrdinaryPaint, ReplyTarget, WorkspaceBookmark},
+    anywhere_wic::NormalizedPng,
     anywhere_question::{Document, DraftStamp, PresetTextSource, ReplyOwner, VisionSource},
     core::{self, AppearanceChange, Preset, Provider, QuestionContext, Res, Settings, SettingsArea, VisionConnection},
     settings_ui::{self, Panel},
@@ -11,7 +12,7 @@ use crate::{
     native::{self, wide},
     plugin_frame::{Frame, FrameEvent, Kind},
 };
-use std::{cell::RefCell, path::Path, ptr::{null, null_mut}};
+use std::{cell::RefCell, path::Path, ptr::{null, null_mut}, sync::Arc};
 use crate::anywhere_attachment_modal as attachment_modal;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
@@ -137,6 +138,7 @@ struct UiSlot {
     ime: ImeUiState,
     output_revision: u64,
     png_preview: Option<Thumbnail>,
+    direct_thumbnail: Option<Thumbnail>,
     png_focus_epoch: u64,
     press: Option<(Press, Receipt)>,
     attachment_enter: Option<Receipt>,
@@ -235,6 +237,7 @@ unsafe extern "system" fn frame_controls(
             s.png_focus_epoch = s.png_focus_epoch.wrapping_add(1);
             if s.direct_after.is_none() { return None; }
             s.direct_lost = true;
+            s.direct_thumbnail = None;
             s.direct_paint = None;
             s.direct_input = None;
             s.press = None;
@@ -260,7 +263,12 @@ unsafe extern "system" fn frame_controls(
     if msg == WM_DRAWITEM && w == usize::from(PNG_PREVIEW) && l != 0 {
         let item = &*(l as *const DRAWITEMSTRUCT);
         if item.hwndItem == GetDlgItem(hwnd, i32::from(PNG_PREVIEW)) && !item.hwndItem.is_null() {
-            with_slot(hwnd, |s| paint_owned_thumbnail(item, s.png_preview.as_ref()));
+            with_slot(hwnd, |s| {
+                let thumb = if s.page == Page::DirectDetails {
+                    (!s.direct_lost).then_some(s.direct_thumbnail.as_ref()).flatten()
+                } else { s.png_preview.as_ref() };
+                paint_owned_thumbnail(item, thumb);
+            });
             return 1;
         }
     }
@@ -469,7 +477,17 @@ pub(crate) struct SettingsReceipt {
     mode_epoch: u64,
 }
 
-struct DirectDetails { recipient: HWND, prompt: HWND }
+struct DirectDetails { recipient: HWND, prompt: HWND, image: Option<DirectImage> }
+
+struct DirectImage {
+    png: Arc<NormalizedPng>,
+    stamp: DraftStamp,
+    page_epoch: u64,
+    focus_epoch: u64,
+    pending: bool,
+    request: String,
+    summary: String,
+}
 
 pub(crate) struct QuestionWindow {
     // The child editor and its uncloned secret drafts drop before its root.
@@ -522,7 +540,7 @@ impl QuestionWindow {
         }
         UI.with(|slots| slots.borrow_mut().push(UiSlot { hwnd: h, wake, edit, doc: None, ordinary: None, page: Page::Use, page_epoch: 0,
             revision: 0, ime: ImeUiState::default(), output_revision: 0,
-            png_preview: None, png_focus_epoch: 0, press: None, attachment_enter: None,
+            png_preview: None, direct_thumbnail: None, png_focus_epoch: 0, press: None, attachment_enter: None,
             release: None, queued: None, direct_after: None, direct_lost: false,
             direct_input: None, direct_paints: 0, direct_paint: None }));
         let mut s = Self { settings: None, page: Page::Use, frame, title, hint, question_label, edit, output,
@@ -946,6 +964,7 @@ impl QuestionWindow {
         with_slot(self.hwnd(), |s| {
             s.page = page;
             s.page_epoch = s.page_epoch.wrapping_add(1);
+            s.direct_thumbnail = None;
             s.direct_paint = None;
             s.direct_input = None;
             s.press = None;
@@ -956,9 +975,32 @@ impl QuestionWindow {
     }
 
     pub(crate) fn toggle_direct_text_details(&mut self, receipt: Receipt, recipient: String) -> Res<()> {
+        if self.document.as_ref().and_then(Document::direct_text_details).is_none() { return Ok(()); }
+        self.toggle_direct_details(receipt, recipient, None)
+    }
+
+    pub(crate) fn direct_image_details_open(&self) -> bool {
+        self.direct_details.as_ref().is_some_and(|detail| detail.image.is_some())
+    }
+
+    pub(crate) fn toggle_direct_image_details(&mut self, receipt: Receipt, recipient: String, request: String,
+        summary: String, png: &Arc<NormalizedPng>) -> Res<bool>
+    {
+        let Some(stamp) = receipt.draft else { return Ok(false); };
+        if self.document.as_ref().and_then(Document::direct_image_snapshot).is_none_or(|frozen| !Arc::ptr_eq(frozen, png)) {
+            return Ok(false);
+        }
+        let Some((page_epoch, focus_epoch)) = with_slot(self.hwnd(), |s|
+            (s.page_epoch.wrapping_add(1), s.png_focus_epoch)) else { return Ok(false); };
+        self.toggle_direct_details(receipt, recipient, Some(DirectImage {
+            png: png.clone(), stamp, page_epoch, focus_epoch, pending: true, request, summary,
+        }))?;
+        Ok(self.direct_image_preview_current(stamp))
+    }
+
+    fn toggle_direct_details(&mut self, receipt: Receipt, recipient: String, image: Option<DirectImage>) -> Res<()> {
         if receipt.action != Action::Preview || self.direct_notice.is_none()
             || self.direct_confirmation_lost() || !self.current(receipt)
-            || self.document.as_ref().and_then(Document::direct_text_details).is_none()
         { return Ok(()); }
         if self.direct_details.is_some() {
             self.remove_direct_details();
@@ -985,13 +1027,43 @@ impl QuestionWindow {
                 Err(err) => { unsafe { DestroyWindow(target); } return Err(err); }
             };
             set(target, &recipient);
-            self.direct_details = Some(DirectDetails { recipient: target, prompt });
+            self.direct_details = Some(DirectDetails { recipient: target, prompt, image });
             self.set_direct_face(Page::DirectDetails);
         }
         self.changed();
         self.layout();
         if self.foreground() { unsafe { SetFocus(self.action_control(Action::Back)); } }
         Ok(())
+    }
+
+    pub(crate) fn direct_image_preview_current(&self, stamp: DraftStamp) -> bool {
+        let Some(image) = self.direct_details.as_ref().and_then(|detail| detail.image.as_ref()) else { return false; };
+        self.page == Page::DirectDetails && self.direct_notice.is_some()
+            && !self.direct_confirmation_lost() && image.pending && image.stamp == stamp
+            && self.document.as_ref().is_some_and(|doc| doc.stamp() == stamp
+                && doc.direct_image_snapshot().is_some_and(|png| Arc::ptr_eq(png, &image.png)))
+            && with_slot(self.hwnd(), |s| s.page == Page::DirectDetails && s.page_epoch == image.page_epoch
+                && s.png_focus_epoch == image.focus_epoch && !s.direct_lost).unwrap_or(false)
+    }
+
+    pub(crate) fn finish_direct_image_preview(&mut self, stamp: DraftStamp, result: Option<Thumbnail>, allowed: bool) {
+        let current = allowed && self.direct_image_preview_current(stamp);
+        let hwnd = self.hwnd();
+        let Some(image) = self.direct_details.as_mut().and_then(|detail| detail.image.as_mut())
+            .filter(|image| image.pending && image.stamp == stamp) else { return; };
+        image.pending = false;
+        if current && result.is_some() {
+            with_slot(hwnd, |s| s.direct_thumbnail = result);
+            set(self.status, &image.summary);
+            // Reschedule the existing bounded GDI renderer for the drawable child.
+            unsafe { RedrawWindow(self.png_preview_child, null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW); }
+        } else if !self.direct_confirmation_lost() {
+            self.status("未能显示图片。可返回确认后重新打开；未发送。");
+        }
+    }
+
+    pub(crate) fn direct_thumbnail_fixture(&self) -> Option<(u32, u32)> {
+        with_slot(self.hwnd(), |s| s.direct_thumbnail.as_ref().map(|thumb| (thumb.width, thumb.height))).flatten()
     }
 
     fn remove_direct_details(&mut self) {
@@ -1139,8 +1211,19 @@ impl QuestionWindow {
             };
             let text_file = self.document.as_ref().and_then(Document::direct_text_details);
             let details = self.direct_details.as_ref();
+            let available = self.document.as_ref().and_then(Document::direct_image_snapshot).is_some() || text_file.is_some();
             let preview = self.action_control(Action::Preview);
-            if let (Some(detail), Some((profile, body))) = (details, text_file) {
+            if let Some((detail, image)) = details.and_then(|detail| detail.image.as_ref().map(|image| (detail, image))) {
+                set(self.title, "核对本次发送 · 接收方（只读）");
+                show(self.hint, false);
+                show(self.question_label, true);
+                set(self.question_label, "固定问题与预设指令");
+                set(detail.prompt, &image.request);
+                self.status(&image.summary);
+                show(self.output, false);
+                show(self.png_preview_child, true);
+                set(preview, "返回确认");
+            } else if let (Some(detail), Some((profile, body))) = (details, text_file) {
                 set(self.title, "核对本次发送 · 接收方（只读）");
                 show(self.hint, false);
                 show(self.question_label, true);
@@ -1162,9 +1245,9 @@ impl QuestionWindow {
             }
             for (action, _) in Action::ROWS {
                 show(self.action_control(action), action == Action::Back || (action == Action::Send && details.is_none())
-                    || (action == Action::Preview && text_file.is_some()));
+                    || (action == Action::Preview && available));
             }
-            if text_file.is_some() {
+            if available {
                 unsafe { EnableWindow(preview, 1); }
             }
             set(self.action_control(Action::Send), "确认发送");
@@ -1642,7 +1725,7 @@ impl QuestionWindow {
             let mut y = gap;
             for (child, height) in [(self.title, label), (detail.recipient, target_h),
                 (self.question_label, label), (detail.prompt, prompt_h), (self.status, label),
-                (self.output, body_h)]
+                (if detail.image.is_some() { self.png_preview_child } else { self.output }, body_h)]
             {
                 move_to(child, gutter, y, width, height);
                 y += height + gap;
@@ -1657,7 +1740,7 @@ impl QuestionWindow {
             move_to(self.output, gutter, px(78), width, (bottom - px(172)).max(px(24)));
             move_to(self.action_control(Action::Send), gutter, bottom - px(74), px(108), px(30));
             move_to(self.action_control(Action::Back), gutter + px(120), bottom - px(74), px(96), px(30));
-            if self.document.as_ref().and_then(Document::direct_text_details).is_some() {
+            if self.document.as_ref().is_some_and(|d| d.direct_text_details().is_some() || d.direct_image_snapshot().is_some()) {
                 if width >= px(340) {
                     move_to(self.action_control(Action::Preview), gutter + px(228), bottom - px(74), px(112), px(30));
                 } else {
