@@ -126,6 +126,18 @@ enum ReplyPhase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PresetTextSource { Home, SuperPanel }
 
+/// A lookup hint for opening the settings editor, never an authorization to send.
+pub(crate) fn preset_repair_row(records: &[Preset], old: &Preset) -> Option<usize> {
+    let stable = old.history_id.as_deref();
+    if stable.is_some_and(|id| !core::valid_shortcut_history_id(id)) { return None; }
+    let mut rows = records.iter().enumerate().filter(|(_, p)| match stable {
+        Some(id) => p.history_id.as_deref() == Some(id),
+        None => *p == old,
+    });
+    let (row, selected) = rows.next()?;
+    (rows.next().is_none() && selected.web_url.is_none()).then_some(row)
+}
+
 pub(crate) struct Document {
     id: DocumentId,
     revision: u64,
@@ -134,6 +146,8 @@ pub(crate) struct Document {
     plugin_local: bool,
     provider: Option<Provider>,
     text_preset: Option<(PresetTextSource, Preset)>,
+    text_recovery_origin: bool,
+    text_recovery_required: bool,
     file_body: Option<FileDraft>,
     #[cfg(windows)]
     vision: Option<VisionDraft>,
@@ -160,7 +174,7 @@ impl Document {
         if let Some(p) = &provider { p.endpoint()?; }
         Ok(Self {
             id, revision: 0, background: text, source, plugin_local: false, provider, text_preset: None,
-            file_body: None, preview: false,
+            text_recovery_origin: false, text_recovery_required: false, file_body: None, preview: false,
             #[cfg(windows)]
             vision: None,
             phase: ReplyPhase::Draft, sent: false, answer: String::new(), retry_fallback: None,
@@ -441,8 +455,39 @@ impl Document {
     pub(crate) fn terminal_is_partial(&self) -> bool { self.phase == ReplyPhase::Partial }
     pub(crate) fn can_replace(&self) -> bool { !self.has_fixed_preset() && !self.sent && self.phase == ReplyPhase::Draft }
     pub(crate) fn can_copy_context(&self) -> bool { self.can_replace() && !self.preview }
+    pub(crate) fn track_text_repair_origin(&mut self, live: &core::Settings, disk: &core::Settings) {
+        self.text_recovery_origin = self.text_preset().is_some_and(|(_, old)|
+            [live, disk].iter().all(|s| preset_repair_row(&s.presets, old)
+                .and_then(|i| s.presets.get(i)) == Some(old)));
+    }
+    pub(crate) fn rejected_text_binding(&self) -> bool { self.text_recovery_required }
+    pub(crate) fn reject_text_binding(&mut self) { self.text_recovery_required = true; }
+    pub(crate) fn repair_target(&self) -> Option<&Preset> {
+        if !self.text_recovery_required || !self.text_recovery_origin { return None; }
+        self.text_preset().map(|(_, preset)| preset)
+    }
+    /// Inspect only a denied text Compose send. A change in prompt, presentation
+    /// or permission alone isn't a broken binding and must not direct the user here.
+    pub(crate) fn text_binding_drift(&self, settings: &core::Settings) -> bool {
+        let Some((from, old)) = self.text_preset() else { return false; };
+        let Some(expected) = self.provider() else { return false; };
+        if !old.text_dispatch.is_some_and(|p| p.mode == TextDispatchMode::Compose) { return false; }
+        let Some(row) = preset_repair_row(&settings.presets, old) else {
+            // A valid stored identity may have disappeared or become ambiguous.
+            // For a legacy edit (including permission changes) don't guess why
+            // its exact record disappeared: only a changed pinned provider is evidence.
+            return (old.history_id.is_some() && self.text_recovery_origin
+                    && !settings.presets.iter().any(|p| p.history_id == old.history_id && p.web_url.is_some()))
+                || settings.provider(&expected.id).ok().as_ref() != Some(expected);
+        };
+        let item = &settings.presets[row];
+        item.web_url.is_none() && item.text_dispatch.is_some_and(|p| p.mode == TextDispatchMode::Compose &&
+            match from { PresetTextSource::Home => p.home, PresetTextSource::SuperPanel => p.super_panel })
+            && item.provider.as_deref().and_then(|id| settings.provider(id).ok()).as_ref() != Some(expected)
+    }
+
     pub(crate) fn can_send(&self) -> bool {
-        self.provider.is_some() && matches!(self.phase, ReplyPhase::Draft | ReplyPhase::Partial)
+        !self.text_recovery_required && self.provider.is_some() && matches!(self.phase, ReplyPhase::Draft | ReplyPhase::Partial)
     }
     fn uses_compose_retry(&self) -> bool {
         if self.is_direct_file() { return false; }
@@ -511,7 +556,7 @@ impl Document {
     }
     pub(crate) fn prepare_send(&self, expected: DraftStamp, raw_question: &str, live: Option<&Provider>,
                                disk: Option<&Provider>) -> Res<PreparedSend> {
-        if self.confirm_attachment_send() || expected != self.stamp() || !matches!(self.phase, ReplyPhase::Draft | ReplyPhase::Partial) {
+        if self.text_recovery_required || self.confirm_attachment_send() || expected != self.stamp() || !matches!(self.phase, ReplyPhase::Draft | ReplyPhase::Partial) {
             return Err("提问或状态已改变，未发送。".into());
         }
         let configured = self.provider.as_ref().ok_or("未连接模型。可复制问题和背景，到网页提问。")?;
@@ -673,6 +718,42 @@ mod tests {
         assert!(doc.replace(doc.stamp(), "\t更新\n  ".into()).unwrap());
         assert!(doc.for_clipboard(initial, QUESTION).is_err());
         assert!(doc.for_clipboard(doc.stamp(), QUESTION).unwrap().ends_with("\t更新\n  "));
+    }
+
+    #[test]
+    fn stale_preset_recovers_by_unique_identity_but_never_retargets_old_document() {
+        let a = connection();
+        let mut b = a.clone(); b.id = "new".into();
+        let mut cfg = core::Settings::default();
+        let mut old: Preset = serde_json::from_str(r#"{"Name":"old","Keyword":"p","Provider":"synthetic"}"#).unwrap();
+        old.history_id = Some("a".repeat(32));
+        old.text_dispatch = Some(core::TextDispatch { mode: TextDispatchMode::Compose, home: true, super_panel: true,
+            question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false,
+            super_panel_png_direct: false, super_panel_jpeg: false, super_panel_jpeg_direct: false, super_panel_jpeg_downsample: false });
+        let mut beside = old.clone(); beside.history_id = Some("b".repeat(32)); beside.keyword = "beside".into();
+        cfg.providers = vec![a.clone(), b.clone()]; cfg.presets = vec![beside, old.clone()];
+        let mut id = 0;
+        let mut doc = Document::from_text_preset(DocumentId::allocate(&mut id).unwrap(), BACKGROUND.into(),
+            PresetTextSource::Home, old.clone(), a.clone()).unwrap();
+        doc.track_text_repair_origin(&cfg, &cfg);
+        let mut changed = cfg.clone(); changed.presets[1].provider = Some(b.id.clone());
+        assert!(doc.text_binding_drift(&changed));
+        changed.presets[1].text_dispatch.as_mut().unwrap().home = false;
+        assert!(!doc.text_binding_drift(&changed)); // Revoking this surface is not a binding repair.
+        changed.presets[1].text_dispatch.as_mut().unwrap().home = true;
+        doc.reject_text_binding();
+        assert_eq!(doc.context(), BACKGROUND);
+        assert_eq!(preset_repair_row(&changed.presets, doc.repair_target().unwrap()), Some(1));
+        assert!(!doc.can_send());
+        assert!(doc.prepare_send(doc.stamp(), QUESTION, Some(&a), Some(&a)).is_err());
+        assert!(doc.prepare_send(doc.stamp(), QUESTION, Some(&b), Some(&b)).is_err());
+        changed.presets[0].history_id = old.history_id.clone();
+        assert_eq!(preset_repair_row(&changed.presets, &old), None);
+        old.history_id = None;
+        assert_eq!(preset_repair_row(&[old.clone()], &old), Some(0));
+        assert_eq!(preset_repair_row(&[old.clone(), old.clone()], &old), None);
+        let mut replaced = old.clone(); replaced.system_prompt.push('!');
+        assert_eq!(preset_repair_row(&[replaced], &old), None);
     }
 
     #[test]

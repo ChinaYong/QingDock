@@ -65,6 +65,7 @@ thread_local! {
 // worker reports coarse lifecycle stages only, not its input or output.
 pub(super) struct NoInputProcessReceipt {
     pub(super) job: u64,
+    pub(super) collector: Arc<native::ProcessCollectorObservation>,
     stage: AtomicU8,
 }
 
@@ -877,7 +878,11 @@ fn exercise_pick_no_input(app: &mut App, child: &mut OwnedWindow, attempts: &Pat
     empty(app, true);
     select(app, EMPTY_PROCESS);
     let process = DialogDriver::arm(app, ID, EMPTY_SCOPE, IDOK).expect("owned empty Process OK");
-    let receipt = Arc::new(NoInputProcessReceipt { job: jobs + 1, stage: AtomicU8::new(0) });
+    let receipt = Arc::new(NoInputProcessReceipt {
+        job: jobs + 1,
+        collector: Arc::new(native::ProcessCollectorObservation::new(Instant::now())),
+        stage: AtomicU8::new(0),
+    });
     NOINPUT_RECEIPT.with(|slot| *slot.borrow_mut() = Some(Arc::clone(&receipt)));
     pick_enter(app);
     let queued = !app.external_action_idle_fixture();
@@ -887,14 +892,15 @@ fn exercise_pick_no_input(app: &mut App, child: &mut OwnedWindow, attempts: &Pat
     let pump_elapsed_ms = pump_started.map(|start| start.elapsed().as_millis());
     NOINPUT_RECEIPT.with(|slot| { slot.borrow_mut().take(); });
     let owner_gate_passed = settled && process.clicked();
+    let collector_snapshot = (!owner_gate_passed).then(|| receipt.collector.summary());
     let expected_output = app.current_process_output().is_some_and(|out|
         out.text.contains("external-v1|Selection|confirmed-empty") && out.status == "完成。");
     process.record_noinput_process(app, jobs, queued, settled, expected_output);
-    if !owner_gate_passed {
+    if let Some(collector_snapshot) = collector_snapshot {
         let observed_job_active = app.busy.as_ref().is_some_and(|job|
             job.id == receipt.job && job.kind == Job::Script(ProcessLane::Host));
         eprintln!("external v1 Pick NoInput Process failure: pump_elapsed_ms={pump_elapsed_ms:?} \
-                   stage_at_snapshot={stage} expected_host_job_active={observed_job_active}");
+                   stage_at_snapshot={stage} expected_host_job_active={observed_job_active} {collector_snapshot}");
     }
     assert!(owner_gate_passed, "confirmed empty Process did not go through the shared owner");
     assert!(app.next == jobs + 1 && app.view == View::Log && app.busy.is_none()

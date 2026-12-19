@@ -614,7 +614,13 @@ impl App {
                 let noinput_receipt = noinput_receipt.filter(|receipt| receipt.job == id);
                 thread::spawn(move || {
                     #[cfg(test)]
-                    if let Some(receipt) = &noinput_receipt { receipt.collecting(); }
+                    let result = if let Some(receipt) = &noinput_receipt {
+                        receipt.collecting();
+                        native::collect_process_observed(child, Some(payload), &stop, &receipt.collector)
+                    } else {
+                        native::collect_process(child, Some(payload), &stop)
+                    };
+                    #[cfg(not(test))]
                     let result = native::collect_process(child, Some(payload), &stop);
                     #[cfg(test)]
                     if let Some(receipt) = &noinput_receipt { receipt.collected(result.is_ok()); }

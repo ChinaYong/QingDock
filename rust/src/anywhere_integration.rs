@@ -56,6 +56,15 @@ const FILE_BODY_CONFIRM: &str = "确认发送文件正文";
 
 enum DirectFileSend { Text(PreparedSend), Vision(PreparedVisionSend) }
 
+enum ComposeSendRefusal { Other(String), BindingDrift }
+
+impl From<String> for ComposeSendRefusal {
+    fn from(message: String) -> Self { Self::Other(message) }
+}
+impl From<&str> for ComposeSendRefusal {
+    fn from(message: &str) -> Self { Self::Other(message.into()) }
+}
+
 pub(super) fn exact_attachment_identity(value: &str, max_units: usize) -> Res<&str> {
     // Image consent may show an abbreviated preview of the *input*, but
     // never a clipped, escaped, blank, or visually hidden destination.
@@ -297,6 +306,10 @@ impl App {
     }
 
     fn checked_text_preset_provider(&self, preset: &core::Preset, surface: Surface) -> Res<Provider> {
+        self.checked_text_preset_with_disk(preset, surface).map(|(provider, _)| provider)
+    }
+
+    fn checked_text_preset_with_disk(&self, preset: &core::Preset, surface: Surface) -> Res<(Provider, Settings)> {
         self.require_anywhere_use_enabled()?;
         self.require_plugin_visible(plugins::ANYWHERE, surface)?;
         let policy = preset.text_dispatch.ok_or("文字预设规则已改变。")?;
@@ -305,6 +318,11 @@ impl App {
             return Err("这个预设不接受来自当前入口的文字。".into());
         }
         let disk = ConfigRevision::read(&self.config)?.settings()?;
+        let provider = self.checked_text_preset_binding(preset, &disk)?;
+        Ok((provider, disk))
+    }
+
+    fn checked_text_preset_binding(&self, preset: &core::Preset, disk: &Settings) -> Res<Provider> {
         if !self.settings.presets.contains(preset) || !disk.presets.contains(preset) {
             return Err("文字预设已改变。请重新选择。".into());
         }
@@ -400,7 +418,7 @@ impl App {
             return Err("主页输入超过编辑器上限，未打开或发送。".into());
         }
         let id = DocumentId::allocate(&mut self.next_anywhere_document)?;
-        let doc = Document::from_text_preset(id, claim.hit.input.clone(), from, preset.clone(), provider.clone())?;
+        let mut doc = Document::from_text_preset(id, claim.hit.input.clone(), from, preset.clone(), provider.clone())?;
         let staged_send = if policy.mode == core::TextDispatchMode::Direct {
             Some(doc.prepare_preset_direct()?)
         } else { None };
@@ -413,7 +431,13 @@ impl App {
             target.abandon_unopened();
             return Err("未能保持当前动作和 AI Anywhere 前台。没有发送。".into());
         }
-        let still_allowed = self.checked_text_preset_provider(&preset, surface).as_ref() == Ok(&provider);
+        let still_allowed = self.checked_text_preset_with_disk(&preset, surface).is_ok_and(|(live, disk)| {
+            if live != provider { return false; }
+            if policy.mode == core::TextDispatchMode::Compose {
+                doc.track_text_repair_origin(&self.settings, &disk);
+            }
+            true
+        });
         if !still_allowed || !self.text_preset_activation_is_current(&claim) {
             self.anywhere_question.as_ref().unwrap().abandon_unopened();
             return Err(changed());
@@ -871,7 +895,38 @@ impl App {
                 return Ok(());
             }
             QuestionAction::Settings => {
+                let repair = window.document().is_some_and(Document::rejected_text_binding);
+                if repair {
+                    self.require_anywhere_use_enabled()?;
+                    let dirty = window.dirty_settings();
+                    let disk_current = self.ensure_config_revision().is_ok();
+                    if dirty {
+                        // Always let the user reach their existing dirty editor
+                        // and Cancel. Reload refuses this draft; Save still checks
+                        // the same disk revision and cannot overwrite external edits.
+                        if window.current(receipt) && !has_pending_session_event_since(0) {
+                            self.enter_anywhere_settings()?;
+                            if let Some(w) = &self.anywhere_question {
+                                w.settings_notice(if disk_current {
+                                    "保留未保存的设置，没有切换预设。请先保存或点「取消」，再回来检查。"
+                                } else {
+                                    "磁盘配置已改变，原草稿未覆盖。请点「取消」放弃这个设置草稿，再重载配置。"
+                                });
+                            }
+                        }
+                        return Ok(());
+                    }
+                    if !disk_current {
+                        return Err("配置已在外部改变。请先重载配置，再检查此预设；当前草稿未发送。".into());
+                    }
+                }
                 self.prepare_anywhere_settings()?;
+                if repair {
+                    self.ensure_config_revision()?;
+                    let w = self.anywhere_question.as_mut().ok_or("提问已关闭。")?;
+                    if !w.current(receipt) || has_pending_session_event_since(0) { return Ok(()); }
+                    w.select_repair_target(&self.settings)?;
+                }
                 return self.enter_anywhere_settings();
             }
             QuestionAction::Use => {
@@ -901,6 +956,18 @@ impl App {
         let Some(doc) = window.document() else { return Ok(()); };
         if receipt.action == QuestionAction::Send && doc.is_direct_file() {
             return self.confirm_direct_file_send(receipt);
+        }
+        if receipt.action == QuestionAction::Preview && doc.rejected_text_binding() {
+            // The original text is already in this user's draft. This path only
+            // toggles its local display, never re-authorizes a model or a plugin.
+            self.require_anywhere_use_enabled()?;
+            if let Some(w) = self.anywhere_question.as_mut().filter(|w| w.current(receipt)) { w.preview(); }
+            return Ok(());
+        }
+        if receipt.action == QuestionAction::Send && doc.text_preset().is_some_and(|(_, preset)|
+            preset.text_dispatch.is_some_and(|p| p.mode == core::TextDispatchMode::Compose))
+        {
+            return self.send_text_compose(receipt, |path| ConfigRevision::read(path)?.settings());
         }
         self.require_detached_document_scope(doc)?;
         match receipt.action {
@@ -961,6 +1028,68 @@ impl App {
                 .is_some_and(|doc| self.require_detached_document_scope(doc).is_ok());
         if let Some(w) = self.anywhere_question.as_mut() {
             w.finish_png_preview(stamp, result, allowed && !has_pending_session_event_since(0));
+        }
+    }
+
+    fn send_text_compose(&mut self, receipt: Receipt,
+                         mut read_disk: impl FnMut(&Path) -> Res<Settings>) -> Res<()> {
+        let attempt = (|| -> Result<PreparedSend, ComposeSendRefusal> {
+            if self.user_job_active() { return Err("已有操作执行中，可等待或取消。".into()); }
+            if self.anywhere_paste.is_some() { return Err("背景仍在读取，请稍后发送。".into()); }
+            let changed = "窗口或问题已改变，未发送。";
+            let window = self.anywhere_question.as_ref().filter(|w| w.current(receipt)).ok_or(changed)?;
+            let doc = window.document().ok_or(changed)?;
+            let stamp = receipt.draft.ok_or(changed)?;
+            let (source, preset) = doc.text_preset().ok_or(changed)?;
+            if !doc.can_send() || !preset.text_dispatch.is_some_and(|p| p.mode == core::TextDispatchMode::Compose) {
+                return Err(changed.into());
+            }
+            let surface = match source { PresetTextSource::Home => Surface::Launcher,
+                PresetTextSource::SuperPanel => Surface::Selection };
+            let raw = window.raw_question()?;
+            let current = || -> Res<()> {
+                if !window.current(receipt) || has_pending_session_event_since(0) || self.quit
+                    || window.raw_question()? != raw { return Err(changed.into()); }
+                Ok(())
+            };
+            let mut binding = || -> Result<Provider, ComposeSendRefusal> {
+                self.require_anywhere_use_enabled()?;
+                self.require_plugin_visible(plugins::ANYWHERE, surface)?;
+                let disk = read_disk(&self.config)?;
+                if doc.text_binding_drift(&self.settings) || doc.text_binding_drift(&disk) {
+                    return Err(ComposeSendRefusal::BindingDrift);
+                }
+                let provider = self.checked_text_preset_binding(preset, &disk)?;
+                if doc.provider() != Some(&provider) {
+                    return Err(ComposeSendRefusal::BindingDrift);
+                }
+                Ok(provider)
+            };
+            current()?;
+            let provider = binding()?;
+            // binding() already checked this exact provider against both snapshots.
+            let prepared = doc.prepare_send(stamp, &raw, Some(&provider), Some(&provider))?;
+            current()?;
+            binding()?; // A later refusal also permanently retires this exact draft.
+            current()?;
+            Ok(prepared)
+        })();
+        match attempt {
+            Ok(prepared) => self.start_detached_request(prepared, None),
+            Err(ComposeSendRefusal::Other(message)) => Err(message),
+            Err(ComposeSendRefusal::BindingDrift) => {
+                if !self.quit && !has_pending_session_event_since(0) {
+                    if let Some(window) = self.anywhere_question.as_mut().filter(|w| w.current(receipt)) {
+                        if let Some(doc) = window.document_mut().filter(|doc| Some(doc.stamp()) == receipt.draft) {
+                            doc.reject_text_binding();
+                            window.changed();
+                            window.layout();
+                            return Err("文字预设或模型连接已改变，未发送。点「检查此预设」；原草稿已保留。".into());
+                        }
+                    }
+                }
+                Err("窗口或问题已改变，未发送。".into())
+            }
         }
     }
 
@@ -2095,6 +2224,146 @@ impl App {
         result
     }
 
+    // Hosted A1: real Home/result, detached buttons and native settings Save. Both
+    // destinations are synthetic loopback sockets; neither is available to production.
+    fn exercise_preset_repair(&mut self, seeded: &[u8], profile: &std::path::Path) -> Res<()> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+        const BODY: &str = "只发送重新选择后的问题";
+        const EDITED: &str = "只留在旧草稿中的修改";
+        let first = std::net::TcpListener::bind("127.0.0.1:0").map_err(|_| "old listener")?;
+        first.set_nonblocking(true).map_err(|_| "old listener mode")?;
+        let old_silent = || matches!(first.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock);
+        self.settings = serde_json::from_slice(seeded).map_err(|_| "fixture config")?;
+        let a = Provider { id: "repair-a".into(), model: "original".into(),
+            url: format!("http://{}/v1/chat/completions", first.local_addr().map_err(|_| "old address")?), token_env: None };
+        let compose = self.settings.presets.get_mut(1).ok_or("fixture second preset")?;
+        compose.history_id = Some("a".repeat(32)); compose.provider = Some(a.id.clone());
+        let old = compose.clone();
+        let publish_peer = |app: &mut Self| -> Res<()> {
+            std::fs::write(&app.config, serde_json::to_vec(&app.settings).map_err(|_| "fixture json")?)
+                .map_err(|_| "fixture publish")?;
+            app.config_revision = Some(ConfigRevision::read(&app.config)?);
+            app.registry = Registry::load(&app.settings, profile, profile);
+            Ok(())
+        };
+        self.settings.providers.push(a);
+        publish_peer(self)?;
+        self.retire_detached_question();
+        let wake = MSG { hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } };
+        let key = |app: &mut Self, control: HWND, key: u16| -> Res<()> {
+            unsafe { SetFocus(control); }
+            if unsafe { GetFocus() } != control { return Err("fixture input not focused".into()); }
+            app.dispatch_native_message(&MSG { hwnd: control, message: WM_KEYDOWN, wParam: key as usize, ..wake });
+            Ok(())
+        };
+        let open = |app: &mut Self| -> Res<()> {
+            app.reveal_launcher();
+            set(app.search, &format!(">rw {BODY}")); app.dispatch_native_message(&wake);
+            let row = app.items.iter().position(|(_, action)| matches!(action, Action::Registered(hit)
+                if matches!(&hit.run, Run::TextPreset(p) if p.history_id == old.history_id))).ok_or("fresh Home row")?;
+            app.select_row(row);
+            key(app, app.active_results(), VK_RETURN)
+        };
+        let window = |app: &Self| app.anywhere_question.as_ref().map(|w|
+            (w.editor(), w.action_control(QuestionAction::Send), w.action_control(QuestionAction::Settings),
+                w.action_control(QuestionAction::Use))).ok_or("missing draft");
+        let before = self.next;
+        open(self)?;
+        let (edit, send_button, inspect, back) = window(self)?;
+        set(edit, EDITED);
+        // Capture the same native Send receipt, then change only the final disk
+        // snapshot. The first check and prepare pass; the last rejects and latches.
+        unsafe { SetFocus(send_button); }
+        let take_send = |app: &Self, control: HWND| -> Res<Receipt> {
+            let w = app.anywhere_question.as_ref().ok_or("fixture missing frame")?;
+            if !w.preprocess(&MSG { hwnd: control, message: WM_KEYDOWN, wParam: VK_RETURN as usize, ..wake }) {
+                return Err("fixture Send preprocess".into());
+            }
+            w.take_action().filter(|r| r.action == QuestionAction::Send).ok_or("fixture Send receipt".into())
+        };
+        let receipt = take_send(self, send_button)?;
+        let mut reads = 0;
+        let drift = self.send_text_compose(receipt, |path| {
+            reads += 1;
+            let mut disk = ConfigRevision::read(path)?.settings()?;
+            if reads == 2 {
+                disk.providers.last_mut().ok_or("missing A")?.model = "changed-old-model".into();
+            }
+            Ok(disk)
+        });
+        self.dispatch_native_message(&wake);
+        if reads != 2 || !drift.is_err_and(|e| e.contains("检查此预设"))
+            || get(inspect) != "检查此预设" || unsafe { IsWindowEnabled(send_button) } != 0
+            || self.next != before || !old_silent()
+        { return Err("final-snapshot drift not latched".into()); }
+
+        // Commit B as available without reauthorizing the old draft.
+        let (b, probe) = smoke::direct_file_loopback(BODY, "仅用于选区预设的合成文字提示。")?;
+        self.settings.providers.push(b.clone()); publish_peer(self)?;
+        key(self, inspect, VK_RETURN)?;
+        let panel = self.anywhere_question.as_ref().and_then(QuestionWindow::fixture_anywhere_panel).ok_or("missing preset editor")?;
+        if !panel.repair_preset_selected(&old) { return Err("not the second preset".into()); }
+        key(self, back, VK_RETURN)?;
+        if get(edit) != EDITED || !self.anywhere_question.as_ref().and_then(QuestionWindow::document)
+            .is_some_and(|d| d.context() == BODY && d.rejected_text_binding()) { return Err("old draft not preserved".into()); }
+        key(self, inspect, VK_RETURN)?;
+        let panel = self.anywhere_question.as_ref().and_then(QuestionWindow::fixture_anywhere_panel).ok_or("recheck")?;
+        if !panel.select_model_connections_fixture() { return Err("cannot open unrelated settings draft".into()); }
+        self.dispatch_native_message(&wake);
+        let field = self.anywhere_question.as_ref().and_then(QuestionWindow::fixture_anywhere_panel)
+            .and_then(settings_ui::Panel::model_draft_field_fixture).ok_or("missing unrelated field")?;
+        const UNSAVED: &str = "unsaved-sibling-model";
+        set(field, UNSAVED);
+        key(self, back, VK_RETURN)?;
+        let settings_bytes = std::fs::read(&self.config).map_err(|_| "fixture read disk")?;
+        let mut external = settings_bytes.clone(); external.push(b'\n');
+        std::fs::write(&self.config, &external).map_err(|_| "fixture external save")?;
+        if self.explicit_reload_blocker().is_none() { return Err("dirty reload guard missing".into()); }
+        key(self, inspect, VK_RETURN)?;
+        let panel = self.anywhere_question.as_ref().and_then(QuestionWindow::fixture_anywhere_panel)
+            .ok_or("dirty editor missing")?;
+        if panel.model_draft_field_fixture() != Some(field) || get(field) != UNSAVED
+            || !panel.stage_anywhere_save_fixture()
+        { return Err("dirty editor unavailable after external save".into()); }
+        self.dispatch_native_message(&wake);
+        if std::fs::read(&self.config).as_ref().ok() != Some(&external) || get(field) != UNSAVED {
+            return Err("dirty editor overwrote external save or lost fields".into());
+        }
+        self.anywhere_question.as_ref().and_then(QuestionWindow::fixture_anywhere_panel)
+            .ok_or("dirty editor cancel")?.cancel_builtin_fixture();
+        self.dispatch_native_message(&wake);
+        if self.explicit_reload_blocker().is_some() || get(edit) != EDITED { return Err("cancel did not unblock reload".into()); }
+        // Fixture stands in for explicitly reloading the now-clean copy.
+        self.config_revision = Some(ConfigRevision::read(&self.config)?);
+        key(self, inspect, VK_RETURN)?;
+        let panel = self.anywhere_question.as_ref().and_then(QuestionWindow::fixture_anywhere_panel).ok_or("after reload")?;
+        if !panel.stage_repair_connection_fixture(&old, &b.id) { return Err("cannot choose B".into()); }
+        self.dispatch_native_message(&wake);
+        let panel = self.anywhere_question.as_ref().and_then(QuestionWindow::fixture_anywhere_panel).ok_or("save editor")?;
+        if !panel.provider_picker_fixture_is(&b.id) || !panel.stage_anywhere_save_fixture() { return Err("B not staged".into()); }
+        self.dispatch_native_message(&wake);
+        let saved = ConfigRevision::read(&self.config)?.settings()?;
+        if saved.presets.get(1).and_then(|p| p.provider.as_ref()) != Some(&b.id)
+            || saved.presets[1].history_id != old.history_id { return Err("B not saved".into()); }
+        key(self, back, VK_RETURN)?;
+        if get(edit) != EDITED || unsafe { IsWindowEnabled(send_button) } != 0
+            || self.next != before || !old_silent() || !probe.awaiting_first_request() {
+            return Err("stale draft reauthorized or sent".into());
+        }
+        key(self, edit, VK_ESCAPE)?;
+        open(self)?;
+        let (_, fresh_send, _, _) = window(self)?;
+        if self.next != before || !probe.awaiting_first_request() || !self.anywhere_question.as_ref()
+            .and_then(QuestionWindow::document).is_some_and(|d| d.provider() == Some(&b) && d.context() == BODY)
+        { return Err("fresh draft not bound to B".into()); }
+        key(self, fresh_send, VK_RETURN)?;
+        let received = self.pump_paste_test(3500, |app| app.busy.is_none()) && self.next == before + 1
+            && self.anywhere_question.as_ref().and_then(QuestionWindow::document)
+                .is_some_and(|d| d.exportable_answer() == Some(smoke::FIRST));
+        if probe.finish(received).state != "served" || !received || !old_silent() { return Err("new send did not reach B exactly once".into()); }
+        Ok(())
+    }
+
     pub(super) fn exercise_text_preset_dispatch(&mut self) -> bool {
         use windows_sys::Win32::{System::DataExchange::GetClipboardOwner, UI::Input::KeyboardAndMouse::IsWindowEnabled};
         if !self.test || self.user_job_active() { return false; }
@@ -2429,7 +2698,12 @@ impl App {
             Self::record_smoke(format_args!(
                 "text preset dispatch: exact_match={exact_match} search_only={search_only} generic_refused={generic_refused} home_notice={home_notice} panel_notice={panel_notice} keydown={keydown} repeat_refused={repeat_refused} moved_focus_refused={moved_focus_refused} down_refused={down_refused} wrong_release={wrong_release} fallback={fallback:?} direct={direct:?} compose_no_send={draft} composed_send={sent:?} separate_from_chat={isolated} file_confirm={file_confirm:?} png_confirm={png_confirm:?} jpeg_confirm={jpeg_confirm:?}"
             ));
-            Some(home_image_carry && pasted_image && exact_match && search_only && generic_refused && home_notice && panel_notice && keydown && repeat_refused
+            let repaired = !hosted || {
+                let result = self.exercise_preset_repair(&saved_config, &profile.0);
+                Self::record_smoke(format_args!("Anywhere stale preset repair: {result:?}"));
+                result.is_ok()
+            };
+            Some(repaired && home_image_carry && pasted_image && exact_match && search_only && generic_refused && home_notice && panel_notice && keydown && repeat_refused
                 && moved_focus_refused && down_refused && wrong_release && draft && isolated && vision_mru
                 && (!hosted || (fallback == Some(true) && direct == Some(true) && sent == Some(true) && copied_return == Some(true) && file_confirm == Some(true)
                     && (!core::EXPLORER_DIRECT_PNG_PREVIEW_READY || png_confirm == Some(true))

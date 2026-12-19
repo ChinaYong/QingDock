@@ -723,8 +723,58 @@ fn process_command(
 const PROCESS_CANCELLED: &str = "指令已取消。其另行启动的进程不一定退出。";
 const PROCESS_TIMED_OUT: &str = "指令执行超时。其另行启动的进程不一定退出。";
 
+// One atomic stamp per stage; the low bits hold the observation tag, the
+// upper bits are milliseconds from just before the fixture submits Pick Enter.
+#[cfg(test)]
+pub(crate) struct ProcessCollectorObservation {
+    pick_started: Instant,
+    entered: AtomicU64,
+    stdin_dropped: AtomicU64,
+    last_try_wait: AtomicU64,
+}
+
+#[cfg(test)]
+impl ProcessCollectorObservation {
+    pub(crate) fn new(pick_started: Instant) -> Self {
+        Self { pick_started, entered: AtomicU64::new(0), stdin_dropped: AtomicU64::new(0),
+            last_try_wait: AtomicU64::new(0) }
+    }
+
+    fn record(&self, slot: &AtomicU64, tag: u64) {
+        let ms = self.pick_started.elapsed().as_millis().min(u128::from(u64::MAX >> 2)) as u64;
+        slot.store((ms << 2) | tag, Ordering::Relaxed);
+    }
+
+    pub(crate) fn summary(&self) -> String {
+        let read = |slot: &AtomicU64| {
+            let stamp = slot.load(Ordering::Relaxed);
+            ((stamp & 3) as usize, (stamp != 0).then_some(stamp >> 2))
+        };
+        let (_, entered_ms) = read(&self.entered);
+        let (stdin_status, stdin_ms) = read(&self.stdin_dropped);
+        let (wait_status, wait_ms) = read(&self.last_try_wait);
+        let stdin = ["not_observed", "written", "write_failed"][stdin_status];
+        let wait = ["not_observed", "pending", "exited", "error"][wait_status];
+        let pick_elapsed_ms = self.pick_started.elapsed().as_millis();
+        format!("pick_elapsed_ms={pick_elapsed_ms} collector_entered_ms={entered_ms:?} \
+                 stdin_dropped={stdin} stdin_dropped_ms={stdin_ms:?} \
+                 last_try_wait={wait} last_try_wait_ms={wait_ms:?}")
+    }
+}
+
 pub(crate) fn collect_process(child: Child, stdin: Option<Vec<u8>>, stop: &AtomicBool) -> Res<String> {
-    collect_process_with_deadline(child, stdin, stop, |elapsed| elapsed > Duration::from_secs(60))
+    let timed_out = |elapsed| elapsed > Duration::from_secs(60);
+    #[cfg(test)]
+    let result = collect_process_with_deadline(child, stdin, stop, timed_out, None);
+    #[cfg(not(test))]
+    let result = collect_process_with_deadline(child, stdin, stop, timed_out);
+    result
+}
+
+#[cfg(test)]
+pub(crate) fn collect_process_observed(child: Child, stdin: Option<Vec<u8>>, stop: &AtomicBool,
+    observation: &Arc<ProcessCollectorObservation>) -> Res<String> {
+    collect_process_with_deadline(child, stdin, stop, |elapsed| elapsed > Duration::from_secs(60), Some(observation))
 }
 
 fn collect_process_with_deadline(
@@ -732,15 +782,26 @@ fn collect_process_with_deadline(
     stdin: Option<Vec<u8>>,
     stop: &AtomicBool,
     mut timed_out: impl FnMut(Duration) -> bool,
+    #[cfg(test)] observation: Option<&Arc<ProcessCollectorObservation>>,
 ) -> Res<String> {
+    #[cfg(test)]
+    if let Some(observation) = observation { observation.record(&observation.entered, 1); }
     if stop.load(Ordering::Acquire) {
         let _ = child.kill();
         let _ = child.wait();
         return Err(PROCESS_CANCELLED.into());
     }
     if let (Some(mut pipe), Some(data)) = (child.stdin.take(), stdin) {
+        #[cfg(test)]
+        let writer_observation = observation.cloned();
         thread::spawn(move || {
-            let _ = pipe.write_all(&data);
+            let result = pipe.write_all(&data);
+            #[cfg(test)]
+            if let Some(observation) = writer_observation {
+                drop(pipe);
+                observation.record(&observation.stdin_dropped, if result.is_ok() { 1 } else { 2 });
+            }
+            let _ = result;
         });
     }
     let mut out = child.stdout.take().unwrap();
@@ -763,7 +824,13 @@ fn collect_process_with_deadline(
         }
         let stdout_progress = captured_out.poll(&mut out);
         let stderr_progress = captured_err.poll(&mut err);
-        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+        let waited = child.try_wait();
+        #[cfg(test)]
+        if let Some(observation) = observation {
+            let tag = match &waited { Ok(None) => 1, Ok(Some(_)) => 2, Err(_) => 3 };
+            observation.record(&observation.last_try_wait, tag);
+        }
+        if let Some(status) = waited.map_err(|e| e.to_string())? {
             // Collect anything written since the last poll. A second peek
             // distinguishes an open pipe from buffered output followed by EOF.
             for _ in 0..2 {
@@ -2124,7 +2191,7 @@ mod plugin_process_tests {
                 }
                 // Read one already-ready batch before interrupting the collector.
                 std::mem::replace(&mut polled, true)
-            }).unwrap_err();
+            }, None).unwrap_err();
             let reason = if cancel { PROCESS_CANCELLED } else { PROCESS_TIMED_OUT };
             if with_output {
                 assert!(error.starts_with(&format!("{reason}\n\n［未完成的输出］\nfirst line")));
