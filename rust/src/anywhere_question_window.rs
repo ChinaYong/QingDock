@@ -556,6 +556,21 @@ impl QuestionWindow {
         Ok(())
     }
 
+    pub(crate) fn settings_notice(&self, notice: &str) {
+        if self.settings_open() {
+            if let Some(editor) = &self.settings { editor.panel.show_error(notice); }
+        }
+    }
+    pub(crate) fn select_repair_target(&mut self, live: &Settings) -> Res<()> {
+        let expected = self.document.as_ref().and_then(Document::repair_target)
+            .ok_or("原预设无法唯一识别。可从「插件管理 → AI Anywhere → 设置」手动核对。未选择替代项。")?;
+        let editor = self.settings.as_mut().ok_or("未打开预设管理。")?;
+        if !editor.clean() || !editor.current(live) {
+            return Err("设置中有未保存或过期的草稿。请先处理原草稿；没有切换预设。".into());
+        }
+        editor.panel.select_repair_preset(expected)
+    }
+
     pub(crate) fn enter_settings(&mut self) -> bool {
         let Some(editor) = &self.settings else { return false; };
         // Restoring the frame can focus a default child before returning.
@@ -586,7 +601,12 @@ impl QuestionWindow {
     pub(crate) fn return_to_use(&mut self, current: &Settings, discard: bool) {
         self.park_settings(current);
         if discard { self.settings = None; }
-        if self.document.is_some() { self.focus_editor_on_recall(); }
+        if self.document.is_some() {
+            self.focus_editor_on_recall();
+            if self.document.as_ref().is_some_and(Document::rejected_text_binding) {
+                self.status("原草稿已保留，不会重发。关闭后请从原入口重新选择预设。");
+            }
+        }
         else if self.page == Page::Ordinary {
             self.focus_ordinary_after_recall();
         } else if self.foreground() {
@@ -658,6 +678,9 @@ impl QuestionWindow {
                     editor.presets = current.presets.clone();
                     editor.vision_connections = current.vision_connections.clone();
                     editor.panel.commit_anywhere(current);
+                    if self.document.as_ref().is_some_and(Document::rejected_text_binding) {
+                        editor.panel.show_error("已保存。原草稿不会重发；回到提问并关闭旧草稿后，从原入口重新选择预设。");
+                    }
                 }
                 Err(error) => editor.panel.show_error(&error),
             }
@@ -758,6 +781,7 @@ impl QuestionWindow {
 
     fn paint_ordinary(&self) {
         let Some(state) = &self.ordinary else { return; };
+        set(self.action_control(Action::Settings), "设置");
         for control in [self.title, self.hint, self.status, self.output] { show(control, true); }
         show(self.png_preview_child, false);
         for control in [self.question_label, self.edit] { show(control, !state.quick); }
@@ -993,6 +1017,8 @@ impl QuestionWindow {
             return;
         }
         let using = !self.settings_open();
+        let repair = using && self.document.as_ref().is_some_and(Document::rejected_text_binding);
+        set(self.action_control(Action::Settings), if repair { "检查此预设" } else { "设置" });
         let stamp = self.document.as_ref().filter(|_| using).map(Document::stamp);
         with_slot(self.hwnd(), |s| {
             if s.doc != stamp {
@@ -1468,7 +1494,7 @@ impl QuestionWindow {
         }
         let gutter = px(20);
         let width = (bounds.right - 2 * gutter).max(1);
-        let tabs = px(78);
+        let tabs = px(if self.document.as_ref().is_some_and(Document::rejected_text_binding) { 98 } else { 78 });
         let right = (gutter + width - tabs * 2 - px(8)).max(gutter);
         let bottom = bounds.bottom.max(px(282));
         let move_to = |c, x, y, w, height| unsafe { MoveWindow(c, x, y, w, height, 1); };

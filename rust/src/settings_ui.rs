@@ -4537,6 +4537,33 @@ impl Panel {
         self.editor.area
     }
 
+    /// Only called for a fresh or verified pristine editor. Never send or persist.
+    pub(crate) fn select_repair_preset(&mut self, old: &Preset) -> Res<()> {
+        if self.area() != SettingsArea::Anywhere { return Err("未打开预设管理。".into()); }
+        let row = crate::anywhere_question::preset_repair_row(&self.editor.general.presets, old)
+            .ok_or("原预设已删除或无法唯一识别。可从「插件管理 → AI Anywhere → 设置」手动核对。未选择替代项。")?;
+        let category = Mode::for_area(self.area()).iter().position(|m| *m == Mode::Agents)
+            .ok_or("未找到预设管理。")?;
+        self.editor.mode = Mode::Agents;
+        self.editor.select_category(category);
+        self.editor.index = Some(row);
+        self.editor.fill();
+        self.editor.layout();
+        if !self.repair_preset_selected(old) { return Err("未能定位原预设，请手动核对。".into()); }
+        let field = self.editor.search_preset_model;
+        self.last_focus.set(field);
+        DETACHED_EDITOR_FOCUS.with(|states| {
+            if let Some(state) = states.borrow_mut().get_mut(&(self.hwnd() as usize)) { state.child = field; }
+        });
+        self.show_error("检查此预设的模型连接。保存后，请从原入口重新选择预设；不会重发原草稿。");
+        Ok(())
+    }
+    pub(crate) fn repair_preset_selected(&self, old: &Preset) -> bool {
+        self.editor.mode == Mode::Agents && self.editor.index.is_some_and(|row|
+            crate::anywhere_question::preset_repair_row(&self.editor.general.presets, old) == Some(row)
+                && msg(self.editor.list, LB_GETCURSEL, 0, 0) == row as isize)
+    }
+
     pub(crate) fn select_initial_shortcut(&mut self, row: usize, shortcut: &Shortcut) -> bool {
         if self.area() != SettingsArea::Shortcuts || self.editor.mode != Mode::Commands
             || self.editor.general.shortcuts.get(row) != Some(shortcut) { return false; }
@@ -5131,6 +5158,17 @@ impl Panel {
         editor.mode == Mode::Agents
             && msg(editor.provider_picker, CB_GETCURSEL, 0, 0) == editor.provider_index as isize
             && editor.provider_choices.get(editor.provider_index).and_then(Option::as_deref) == Some(expected)
+    }
+
+    pub(crate) fn stage_repair_connection_fixture(&self, expected: &Preset, id: &str) -> bool {
+        if !self.repair_preset_selected(expected) { return false; }
+        let editor = &self.editor;
+        let Some(row) = editor.provider_choices.iter().position(|p| p.as_deref() == Some(id)) else { return false; };
+        let control = editor.provider_picker;
+        unsafe { SetFocus(control); }
+        if unsafe { GetFocus() } != control || msg(control, CB_SETCURSEL, row, 0) != row as isize { return false; }
+        msg(editor.h, WM_COMMAND, PRESET_PROVIDER as usize | ((CBN_SELCHANGE as usize) << 16), control as isize);
+        true
     }
 
     pub(crate) fn stage_anywhere_save_fixture(&self) -> bool {
