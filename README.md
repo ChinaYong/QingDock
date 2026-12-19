@@ -1,6 +1,8 @@
 # 轻坞 QingDock
 
-轻坞是一个原生 Windows 启动器。**知道要做什么，就呼出首页（搜索主窗口）；已经选好文字或文件，就用超级面板在原地挑动作。** 两个入口共用动作目录，本地功能不必先注册账号或配置模型。项目用 Rust + Win32 独立实现，目标是成为更轻、更高效、界面更清楚的 uTools 替代品，不兼容 uTools 插件包。
+轻坞的目标是做一款**轻量、高性能的 Windows uTools 替代品**。Rust + Win32 主程序提供搜索、选区识别、插件管理和调用。具体工具通过内置插件和按需运行的本地插件扩展。常用操作可离线完成，无需账号或模型，不兼容 uTools 插件包。
+
+**知道要做什么，就呼出首页搜索。已经选好文字或文件，就用超级面板在原地挑动作。** 两个入口共用动作目录。
 
 [下载 Windows x64 便携预览版](https://github.com/ChinaYong/QingDock/releases)。在对应版本的 **Assets** 下载 `QingDock-win-x64.zip`，不是 `Source code`。目标系统为 Windows 10 22H2 / Windows 11 x64。本文说明主线；下载版有哪些功能，以该版说明和包内版本为准。
 
@@ -26,12 +28,13 @@
 
 ## 项目文档
 
+**继续开发先看[实施计划的当前队列](https://github.com/ChinaYong/QingDock/blob/main/docs/implementation-plan.md#当前队列)。** 已有能力和待验证范围见[主线现状](https://github.com/ChinaYong/QingDock/blob/main/docs/roadmap.md)。要接入自己的工具，可直接看[插件作者指南](https://github.com/ChinaYong/QingDock/blob/main/docs/plugin-api.md)。
+
 | 要回答的问题 | 读这里 |
 | --- | --- |
-| 为什么做、哪些事有意不做？ | [产品需求](https://github.com/ChinaYong/QingDock/blob/main/docs/requirements.md) |
-| 代码里谁捕获、谁授权、谁执行？下个插件放哪里？ | [宿主架构与扩展边界](https://github.com/ChinaYong/QingDock/blob/main/docs/architecture.md) |
-| 下一批怎么做、每项怎样算完成？ | [实施计划](https://github.com/ChinaYong/QingDock/blob/main/docs/implementation-plan.md) |
-| 已经验证了什么，离日用还差哪一步？ | [阶段路线图](https://github.com/ChinaYong/QingDock/blob/main/docs/roadmap.md) · [双入口验收用例](https://github.com/ChinaYong/QingDock/blob/main/docs/workflow-acceptance.md) |
+| 要替代哪些日常任务，哪些事有意不做？ | [产品需求](https://github.com/ChinaYong/QingDock/blob/main/docs/requirements.md) |
+| 配置、插件、基座怎么选，在哪里改？ | [宿主架构与扩展边界](https://github.com/ChinaYong/QingDock/blob/main/docs/architecture.md) |
+| 这次改动要验哪些成功和失败场景？ | [工作流验收用例](https://github.com/ChinaYong/QingDock/blob/main/docs/workflow-acceptance.md) |
 | 怎么判定更快、省资源、好看？ | [同机任务与质量对照](https://github.com/ChinaYong/QingDock/blob/main/docs/quality.md) · [视觉与交互](https://github.com/ChinaYong/QingDock/blob/main/DESIGN.md) · [认可的 v03 原型](https://github.com/ChinaYong/QingDock/blob/main/docs/design/QingDock-UI-v03.pen) |
 
 ## 构建与验收
