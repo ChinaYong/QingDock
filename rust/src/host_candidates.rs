@@ -23,6 +23,8 @@ pub(crate) enum SurfaceInput<'a> {
     Pick { raw: &'a str, object: &'a HostInput, kinds: &'a [ShellItemKind], unavailable: bool },
 }
 
+pub(crate) const HOME_RECENT_FOLDED: usize = 12;
+
 pub(crate) struct SurfaceQuery<'a> {
     surface: Surface,
     raw: &'a str,
@@ -32,6 +34,7 @@ pub(crate) struct SurfaceQuery<'a> {
     command_only: bool,
     home_object: bool,
     confirmed_pick_empty: bool,
+    expanded_home_recents: bool,
 }
 
 impl<'a> SurfaceQuery<'a> {
@@ -58,11 +61,17 @@ impl<'a> SurfaceQuery<'a> {
         } else {
             HostInput::text(if launcher { query } else { raw }).ok()
         };
-        Self { surface, raw, query, payload, kinds, command_only, home_object, confirmed_pick_empty: false }
+        Self { surface, raw, query, payload, kinds, command_only, home_object,
+            confirmed_pick_empty: false, expanded_home_recents: false }
     }
 
     pub(crate) fn with_confirmed_pick_empty(mut self, confirmed: bool) -> Self {
         self.confirmed_pick_empty = confirmed;
+        self
+    }
+
+    pub(crate) fn with_expanded_home_recents(mut self, expanded: bool) -> Self {
+        self.expanded_home_recents = expanded;
         self
     }
 
@@ -129,6 +138,7 @@ type Ranked<T> = (i32, (String, Target<T>));
 pub(crate) struct Plan<T> {
     pub(crate) rows: Vec<(String, Target<T>)>,
     pub(crate) blank_home: bool,
+    pub(crate) home_recent_count: usize,
     pub(crate) filtered_out: bool,
     pub(crate) default_row: usize,
 }
@@ -138,6 +148,21 @@ pub(crate) fn plan<T>(
 ) -> Plan<T> {
     let Catalog { registry, pins, apps, history, settings, terminal_quick_output, terminal_pick_translation } = catalog;
     let launcher = q.surface == Surface::Launcher;
+    if launcher && !q.home_object && q.raw.trim().is_empty() {
+        // Blank Home is an MRU view, not a plugin or installed-app browse.
+        // Derive its total from the same already-indexed paths as the rows.
+        let mut recent: Vec<_> = apps.iter().filter_map(|app|
+            history.recent.iter().position(|path| path == &app.path).map(|rank| (rank, app))
+        ).collect();
+        recent.sort_by_key(|(rank, _)| *rank);
+        let home_recent_count = recent.len();
+        let limit = if q.expanded_home_recents { home_recent_count } else { HOME_RECENT_FOLDED };
+        let rows = recent.into_iter().take(limit).map(|(_, app)| {
+            let prefix = if history.launcher.contains(&app.path) { "★  " } else { "" };
+            (format!("{prefix}{}", app.label), Target::App(app.path.clone()))
+        }).collect();
+        return Plan { rows, blank_home: true, home_recent_count, filtered_out: false, default_row: 0 };
+    }
     // Unavailable is deliberately not HostInput::None; an error never
     // inherits generic no-selection shortcuts or pinned apps.
     let kind = q.payload.as_ref().map_or(InputKind::Text, HostInput::kind);
@@ -191,12 +216,12 @@ pub(crate) fn plan<T>(
         let searched = SearchQuery::new(q.query);
         for a in apps {
             let pinned = existing(if launcher { &history.launcher } else { &history.panel }, &a.path);
-            let recent = existing(&history.recent, &a.path);
             let score = if !launcher {
                 let Some(i) = pinned else { continue; };
                 90 - i as i32
             } else if empty_dashboard {
-                let Some(i) = recent else { continue; };
+                // Preserve the other (non-blank Home) object projections.
+                let Some(i) = existing(&history.recent, &a.path) else { continue; };
                 200 - i as i32
             } else {
                 let base = a.search.rank_query_with(&searched, settings.double_pinyin);
@@ -208,8 +233,7 @@ pub(crate) fn plan<T>(
         }
     }
 
-    let blank_home = launcher && !q.home_object && q.raw.trim().is_empty();
-    let limit = if blank_home || q.home_object { 12 } else { 80 };
+    let limit = if q.home_object { 12 } else { 80 };
     let mut default_row = 0;
     if launcher && !q.query.is_empty() && kind == InputKind::Text {
         let order = history.order();
@@ -253,7 +277,10 @@ pub(crate) fn plan<T>(
     } else {
         rows.sort_by_key(|row| Reverse(row.0));
     }
-    Plan { rows: rows.into_iter().take(limit).map(|row| row.1).collect(), blank_home, filtered_out, default_row }
+    Plan {
+        rows: rows.into_iter().take(limit).map(|row| row.1).collect(),
+        blank_home: false, home_recent_count: 0, filtered_out, default_row,
+    }
 }
 
 #[cfg(test)]
@@ -712,6 +739,61 @@ mod tests {
             assert_eq!(&files[3..], baseline.iter().filter(|id|
                 !launcher_history::valid_file_copy_id(id)).cloned().collect::<Vec<_>>());
         }
+    }
+
+    #[test]
+    fn blank_home_recents_expand_eligible_mru_without_changing_other_queries() {
+        let profile = Profile::create();
+        let settings = Settings::default();
+        let registry = Registry::load(&settings, &profile.0, &profile.0);
+        let pins = Pins::default();
+        let mut history = AppHistory::default();
+        let mut apps: Vec<_> = (1..=18).rev().map(|n| app(&format!("Fixture App {n:02}"))).collect();
+        for item in &apps { history.touch(&item.path); }
+        history.touch(Path::new("Fixture App 19 removed from index"));
+        history.launcher.push(apps[17].path.clone());
+        history.panel.push(apps[17].path.clone());
+        apps.push(app("Fixture App unlaunched"));
+        let before = history.json().unwrap();
+        let none = HostInput::None;
+        let files = HostInput::files(vec![profile.0.join("fixture.txt")]).unwrap();
+        let text_object = HostInput::text("explicit text object").unwrap();
+        let make = |input, expanded| plan(&SurfaceQuery::new(input).with_expanded_home_recents(expanded),
+            Catalog { registry: &registry, pins: &pins, apps: &apps, history: &history,
+                settings: &settings, terminal_quick_output: None, terminal_pick_translation: None },
+            [(300, ("fixture projected action".into(), ()))]);
+        let home = |raw, object| SurfaceInput::Home { raw, object };
+        let folded = make(home("", &none), false);
+        let expanded = make(home("", &none), true);
+        assert!(folded.blank_home && expanded.blank_home);
+        assert_eq!(folded.home_recent_count, 18);
+        assert_eq!(expanded.home_recent_count, 18);
+        let expected = apps[..18].iter().rev().map(|item| &item.path).collect::<Vec<_>>();
+        let assert_rows = |plan: &Plan<()>, count: usize| {
+            assert_eq!(plan.rows.len(), count);
+            for ((_, target), &path) in plan.rows.iter().zip(&expected) {
+                assert!(matches!(target, Target::App(found) if found == path));
+            }
+            assert_eq!(plan.rows[0].0, "★  Fixture App 01");
+        };
+        assert_rows(&folded, HOME_RECENT_FOLDED);
+        assert_rows(&expanded, 18);
+        let kinds = [ShellItemKind::File];
+        for input in [home("Fixture App", &none), home(">", &none), home("", &files),
+            home("", &text_object),
+            SurfaceInput::Pick { raw: "", object: &none, kinds: &kinds[..0], unavailable: false }]
+        {
+            let query = SurfaceQuery::new(input);
+            let catalog = || Catalog { registry: &registry, pins: &pins, apps: &apps, history: &history,
+                settings: &settings, terminal_quick_output: None, terminal_pick_translation: None };
+            let closed = plan(&query, catalog(), [(300, ("fixture projected action".into(), ()))]);
+            let open = plan(&query.with_expanded_home_recents(true), catalog(),
+                [(300, ("fixture projected action".into(), ()))]);
+            assert_eq!(labels(&open), labels(&closed));
+            assert_eq!(open.default_row, closed.default_row);
+            assert!(!open.blank_home && open.home_recent_count == 0);
+        }
+        assert_eq!(history.json().unwrap(), before);
     }
 
     #[test]

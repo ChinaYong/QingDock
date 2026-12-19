@@ -6,6 +6,8 @@ use anywhere_ordinary::{OrdinaryLane, ReplyTarget};
 pub(crate) use anywhere_integration::validate_direct_file_identity;
 #[path = "home_vision_acquire.rs"]
 mod home_vision_acquire;
+#[path = "shortcut_visibility_ui.rs"]
+mod shortcut_visibility_ui;
 #[path = "home_text_preview.rs"]
 mod home_text_preview;
 #[path = "pick_file_question.rs"]
@@ -202,6 +204,8 @@ const NAV_HOST_LOG: u16 = 145;
 const NAV_QUICK_RUN: u16 = 146;
 const NAV_PLUGIN_CHECK_FILES: u16 = 147;
 const COPY_OFFLINE_TEXT: u16 = 148;
+const NAV_SHORTCUT_VISIBILITY: u16 = 149;
+const NAV_HOME_RECENTS: u16 = 152;
 const SESSION_NEW: usize = 700;
 const SESSION_FIRST: usize = 710;
 const TRAY_ID: u32 = 1;
@@ -224,8 +228,10 @@ enum Event {
     ResultsScrolled,
     PreviewChange,
     HomeResultInvoke { row: usize, input: u64, rows: u64 },
+    HomeRecentToggle { input: u64, rows: u64 },
     HomePreviewInvoke(isize),
     PluginCheckFiles { row: isize, epoch: u64 },
+    ShortcutVisibility { row: isize, epoch: u64 },
     PickVisibilityTick,
     QuestionPasteTick,
     HomeVisionPasteTick,
@@ -742,8 +748,8 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         }
         WM_DRAWITEM if l != 0 && (w == NAV_HOME as usize || w == NAV_INLINE_OPEN as usize
             || w == NAV_CLEAR_INPUT as usize || w == COPY_QUESTION as usize
-            || w == COPY_OFFLINE_TEXT as usize
-            || matches!(w as u16, NAV_PLUGIN_IMPORT | NAV_PLUGIN_HOME_VISIBILITY | NAV_PLUGIN_PANEL_VISIBILITY | NAV_PLUGIN_CHECK_FILES)
+            || w == COPY_OFFLINE_TEXT as usize || w == NAV_HOME_RECENTS as usize
+            || matches!(w as u16, NAV_PLUGIN_IMPORT | NAV_PLUGIN_HOME_VISIBILITY | NAV_PLUGIN_PANEL_VISIBILITY | NAV_PLUGIN_CHECK_FILES | NAV_SHORTCUT_VISIBILITY)
             || (DO as usize..=PIN as usize).contains(&w)) =>
         {
             launcher_theme::draw_settings_button(hwnd, &*(l as *const DRAWITEMSTRUCT),
@@ -862,17 +868,25 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             Event::HomePreviewInvoke(token)
         }
         WM_COMMAND if w == NAV_CLEAR_SEARCH as usize && l as HWND != GetDlgItem(hwnd, NAV_CLEAR_SEARCH as i32) => return 0,
-        WM_COMMAND if w == NAV_PLUGIN_CHECK_FILES as usize => {
+        WM_COMMAND if w == NAV_HOME_RECENTS as usize => {
             let button = l as HWND;
-            if button.is_null() || button != GetDlgItem(hwnd, NAV_PLUGIN_CHECK_FILES as i32)
+            if button.is_null() || button != GetDlgItem(hwnd, NAV_HOME_RECENTS as i32)
+                || IsWindowVisible(button) == 0 || GetForegroundWindow() != hwnd || GetFocus() != button
+            { return 0; }
+            Event::HomeRecentToggle { input: INPUT_EPOCH.with(InputEpoch::current),
+                rows: HOME_RESULT_ROWS.with(Cell::get) }
+        }
+        WM_COMMAND if w == NAV_PLUGIN_CHECK_FILES as usize || w == NAV_SHORTCUT_VISIBILITY as usize => {
+            let button = l as HWND;
+            if button.is_null() || button != GetDlgItem(hwnd, w as i32)
                 || IsWindowVisible(button) == 0
             {
                 return 0;
             }
-            Event::PluginCheckFiles {
-                row: send(GetDlgItem(hwnd, LIST as i32), LB_GETCURSEL, 0, 0),
-                epoch: PLUGIN_DETAIL_EPOCH.with(Cell::get),
-            }
+            let row = send(GetDlgItem(hwnd, LIST as i32), LB_GETCURSEL, 0, 0);
+            let epoch = PLUGIN_DETAIL_EPOCH.with(Cell::get);
+            if w == NAV_SHORTCUT_VISIBILITY as usize { Event::ShortcutVisibility { row, epoch } }
+            else { Event::PluginCheckFiles { row, epoch } }
         }
         WM_COMMAND => {
             if w as u16 == LIST && (w >> 16) as u16 == 1 {
@@ -1811,6 +1825,8 @@ struct App {
     nav: [HWND; 1],
     more: HWND,
     home_help: HWND,
+    home_recent_toggle: HWND,
+    home_recents_expanded: bool,
     home_empty: HWND,
     home_object_chip: HWND,
     home_object_clear: HWND,
@@ -1881,6 +1897,7 @@ struct App {
     plugin_import_last_bench: Option<(u64, u64)>,
     plugin_settings_button: HWND,
     plugin_visibility_buttons: [HWND; 2],
+    shortcut_visibility_button: HWND,
     main_placement: Option<WINDOWPLACEMENT>,
     panel_reanchor: bool,
     panel_trigger_anchor: Option<(i32, i32)>,
@@ -2294,6 +2311,7 @@ unsafe fn owned_dialog_scope_smoke(dialog: HWND, suffix: &str) -> bool {
 thread_local! {
     static OWNED_ACTION_SMOKE: Cell<Option<OwnedActionSmokeDialog>> = const { Cell::new(None) };
     static QUICK_RUN_SMOKE: Cell<Option<QuickRunSmokeDialog>> = const { Cell::new(None) };
+    static SHORTCUT_HIDE_ON_CONFIRM: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     static SHORTCUT_HISTORY_SMOKE: Cell<bool> = const { Cell::new(false) };
     static OBJECT_COPY_SMOKE: RefCell<Option<ObjectCopySmokeGate>> = const { RefCell::new(None) };
     // owner, opens, accepted bytes, and a queued Back on the next picker return
@@ -2312,6 +2330,10 @@ unsafe extern "system" fn answer_owned_smoke_dialog(owner: HWND, _: u32, _: usiz
         let button = GetDlgItem(dialog, fixture.choice);
         if button.is_null() { return; }
         if fixture.title == "确认执行" {
+            if let Some(path) = SHORTCUT_HIDE_ON_CONFIRM.take() {
+                // Only armed in the isolated shortcut-history fixture. Win32 consent is still open.
+                let _ = std::fs::write(path, r#"{"22222222222222222222222222222222":{"HideLauncher":true}}"#);
+            }
             QUICK_RUN_SMOKE.with(|state| {
                 if let Some(mut run) = state.get().filter(|run|
                     run.frame == owner && IsChild(owner, run.query) != 0
@@ -2879,6 +2901,7 @@ impl App {
             0, NAV_PLUGIN_CHECK_FILES);
         let plugin_settings_button = ctl(h, "Button", "插件设置", WS_TABSTOP | BS_OWNERDRAW as u32,
             0, NAV_PLUGIN_SETTINGS);
+        let shortcut_visibility_button = ctl(h, "Button", "单条指令入口…", WS_TABSTOP | BS_OWNERDRAW as u32, 0, NAV_SHORTCUT_VISIBILITY);
         let plugin_visibility_buttons = [NAV_PLUGIN_HOME_VISIBILITY, NAV_PLUGIN_PANEL_VISIBILITY]
             .map(|id| ctl(h, "Button", "", WS_TABSTOP | BS_OWNERDRAW as u32, 0, id));
         let results = Results::new(h, RESULTS);
@@ -2886,6 +2909,8 @@ impl App {
         let home_help_name = format!("{HOME_HELP_TITLE}。{}", HOME_HELP_TEXT.replace("\r\n", " "));
         let home_help = ctl(h, "Button", &home_help_name,
             WS_TABSTOP | (BS_OWNERDRAW | BS_NOTIFY) as u32, 0, NAV_HOME_HELP);
+        let home_recent_toggle = ctl(h, "Button", "展开最近使用", WS_TABSTOP | BS_OWNERDRAW as u32,
+            0, NAV_HOME_RECENTS);
         let home_empty = ctl(h, "Static", "", SS_CENTER | SS_NOPREFIX_CODE, 0, 0);
         let home_object_chip = ctl(h, "Static", "", SS_NOPREFIX_CODE | SS_CENTERIMAGE_CODE
             | windows_sys::Win32::System::SystemServices::SS_ENDELLIPSIS, 0, 0);
@@ -2896,7 +2921,7 @@ impl App {
         if [title, hint, status, search_label, search, edit, list, text, results.hwnd(), preview_heading, preview_body, preview_open, preview_thumbnail]
             .into_iter()
             .chain(nav)
-            .chain([question_copy, offline_text_copy, more, home_help, home_empty, home_object_chip, home_object_clear, home_search_clear, plugin_import_button, plugin_settings_button, plugin_file_check_button])
+            .chain([question_copy, offline_text_copy, more, home_help, home_recent_toggle, home_empty, home_object_chip, home_object_clear, home_search_clear, plugin_import_button, plugin_settings_button, plugin_file_check_button, shortcut_visibility_button])
             .chain(buttons)
             .chain(plugin_visibility_buttons)
             .any(|x| x.is_null())
@@ -2908,6 +2933,7 @@ impl App {
         // Native dialog navigation follows the sibling Z order. Put Home's
         // results right after its search edit without moving the other controls.
         SetWindowPos(results.hwnd(), search, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(home_recent_toggle, results.hwnd(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         SetWindowPos(question_copy, buttons[0], 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         let tooltip = CreateWindowExW(
             WS_EX_TOPMOST, wide("tooltips_class32").as_ptr(), null(),
@@ -3008,6 +3034,8 @@ impl App {
             nav,
             more,
             home_help,
+            home_recent_toggle,
+            home_recents_expanded: false,
             home_empty,
             home_object_chip,
             home_object_clear,
@@ -3078,6 +3106,7 @@ impl App {
             plugin_import_last_bench: None,
             plugin_settings_button,
             plugin_visibility_buttons,
+            shortcut_visibility_button,
             main_placement: None,
             panel_reanchor: false,
             panel_trigger_anchor: None,
@@ -3369,10 +3398,11 @@ impl App {
         ]
         .into_iter()
         .chain(self.nav)
-        .chain([self.question_copy, self.offline_text_copy, self.more, self.home_help, self.home_empty, self.home_object_chip,
+        .chain([self.question_copy, self.offline_text_copy, self.more, self.home_help, self.home_recent_toggle, self.home_empty, self.home_object_chip,
             self.home_object_clear, self.home_search_clear, self.preview_heading, self.preview_body, self.preview_open,
             self.preview_thumbnail, self.plugin_import_button, self.plugin_settings_button, self.plugin_file_check_button])
         .chain(self.plugin_visibility_buttons)
+        .chain([self.shortcut_visibility_button])
         .chain(self.buttons)
     }
     fn layout(&mut self) {
@@ -3474,10 +3504,7 @@ impl App {
                     self.home_search_clear, i32::from(clear_width > 0));
                 self.update_home_search_clear();
                 MoveWindow(self.more, gutter + width - more_width, px(15), more_width, px(HOME_SETTINGS_DIP), 1);
-                let help_width = px(26).min(width);
-                MoveWindow(self.home_help, gutter + width - help_width, px(67), help_width, px(25), 1);
-                MoveWindow(self.hint, gutter + px(2), px(70),
-                    (width - help_width - px(8)).max(1), px(22), 1);
+                self.layout_home_caption(gutter, width, d);
                 if self.home_help_visible.get() { self.position_home_help(); }
                 let results_hwnd = self.results.hwnd();
                 let results_top = px(96);
@@ -3614,8 +3641,8 @@ impl App {
                 MoveWindow(self.list, gutter, px(top), sidebar, main, 1);
                 let details_x = gutter + sidebar + px(10);
                 let details_width = (width - sidebar - px(10)).max(1);
-                let button_width = ((details_width - px(8)) / 2).clamp(1, px(140));
-                for (i, button) in self.plugin_visibility_buttons.into_iter().enumerate() {
+                let button_width = ((details_width - px(16)) / 3).clamp(1, px(140));
+                for (i, button) in self.plugin_visibility_buttons.into_iter().chain([self.shortcut_visibility_button]).enumerate() {
                     MoveWindow(button, details_x + i as i32 * (button_width + px(8)), px(top),
                         button_width, px(28), 1);
                 }
@@ -4414,9 +4441,11 @@ impl App {
         show(self.plugin_file_check_button, false);
         show(self.plugin_settings_button, false);
         for button in self.plugin_visibility_buttons { show(button, false); }
+        show(self.shortcut_visibility_button, false);
         if view != View::Home {
             self.home_clear_undo = None;
             show(self.home_help, false);
+            show(self.home_recent_toggle, false);
             show(self.home_empty, false);
             show(self.home_object_chip, false);
             show(self.home_object_clear, false);
@@ -4871,9 +4900,42 @@ impl App {
         true
     }
 
-    fn update_home_results(&self, blank: bool, empty: bool, filtered_out: bool) {
+    fn layout_home_caption(&self, gutter: i32, width: i32, dpi: u32) {
+        let px = |a: i32| a * dpi as i32 / 96;
+        let help_width = px(26).min(width);
+        let help_left = gutter + width - help_width;
+        unsafe {
+            MoveWindow(self.home_help, help_left, px(67), help_width, px(25), 1);
+            let recent_width = if GetWindowLongW(self.home_recent_toggle, GWL_STYLE) as u32 & WS_VISIBLE != 0 {
+                let w = px(88).min((width - help_width - px(8)).max(1));
+                MoveWindow(self.home_recent_toggle, help_left - px(4) - w, px(67), w, px(25), 1);
+                w + px(4)
+            } else { 0 };
+            MoveWindow(self.hint, gutter + px(2), px(70),
+                (width - help_width - recent_width - px(8)).max(1), px(22), 1);
+        }
+    }
+
+    fn update_home_results(&self, blank: bool, empty: bool, filtered_out: bool, recent_count: usize) {
         use launcher_theme::HomeEmptyGlyph;
         self.update_home_search_clear();
+        let show_recents = blank && recent_count > host_candidates::HOME_RECENT_FOLDED;
+        if show_recents {
+            let label = if self.home_recents_expanded { "收起".to_owned() } else { format!("展开 ({recent_count})") };
+            if get(self.home_recent_toggle) != label { set(self.home_recent_toggle, &label); }
+        }
+        if (unsafe { GetWindowLongW(self.home_recent_toggle, GWL_STYLE) } as u32 & WS_VISIBLE != 0) != show_recents {
+            if !show_recents && unsafe { GetForegroundWindow() == self.h && GetFocus() == self.home_recent_toggle } {
+                self.focus();
+            }
+            show(self.home_recent_toggle, show_recents);
+            let mut client: RECT = unsafe { std::mem::zeroed() };
+            if unsafe { GetClientRect(self.h, &mut client) } != 0 {
+                let dpi = unsafe { GetDpiForWindow(self.h) }.max(96);
+                let gutter = 16 * dpi as i32 / 96;
+                self.layout_home_caption(gutter, (client.right - client.left - 2 * gutter).max(1), dpi);
+            }
+        }
         let mut glyph = None;
         if empty {
             self.show_focused_home_help(false);
@@ -4931,6 +4993,7 @@ impl App {
     fn rebuild_with_selection(&mut self, selection: RebuildSelection<'_>) {
         let mut visible_query = String::new();
         let mut blank_home = false;
+        let mut recent_count = 0;
         let mut filtered_out = false;
         let mut default_row = 0;
         let next: Vec<Item> = if self.view == View::Plugins {
@@ -4964,7 +5027,9 @@ impl App {
                 SurfaceInput::Pick { raw: &self.selection_input, object: &self.selection_object,
                     kinds: &self.selection_item_kinds, unavailable: self.selection_error.is_some() }
             };
-            let query = SurfaceQuery::new(input).with_confirmed_pick_empty(self.has_confirmed_empty_pick_input());
+            let query = SurfaceQuery::new(input)
+                .with_confirmed_pick_empty(self.has_confirmed_empty_pick_input())
+                .with_expanded_home_recents(self.home_recents_expanded);
             visible_query.push_str(query.home_highlight_query());
             let mut extras = Vec::new();
             if self.view == View::Home {
@@ -4991,6 +5056,7 @@ impl App {
                 terminal_pick_translation: self.owned_pick_translation_output_id() };
             let plan = host_candidates::plan(&query, catalog, extras);
             blank_home = plan.blank_home;
+            recent_count = plan.home_recent_count;
             filtered_out = plan.filtered_out;
             default_row = plan.default_row;
             plan.rows.into_iter().map(|(label, target)| (label, match target {
@@ -5003,7 +5069,7 @@ impl App {
         };
         if self.view == View::Home { self.launcher_history_dirty = false; }
         if self.view == View::Home {
-            self.update_home_results(blank_home, next.is_empty(), filtered_out);
+            self.update_home_results(blank_home, next.is_empty(), filtered_out, recent_count);
         }
         let same_pick_items = self.view == View::Pick
             && self.items_view == Some(View::Pick)
@@ -5639,6 +5705,7 @@ impl App {
         let target = self.plugin_detail_target();
         show(self.plugin_file_check_button, target.is_some());
         let package = self.selected_plugin_package();
+        show(self.shortcut_visibility_button, package.is_some_and(|p| p.id == plugins::SHORTCUTS && p.enabled && p.problem.is_none()));
         let editable = self.registry.can_edit_visibility()
             && package.is_some_and(|p| p.enabled && p.problem.is_none());
         for (button, surface, name) in [
@@ -5798,6 +5865,23 @@ impl App {
         self.view == View::Home && self.items_view == Some(View::Home)
             && self.launcher_object.kind() == InputKind::None && self.launcher_draft.is_none()
             && !self.home_vision_active() && get(self.search).trim().is_empty()
+    }
+
+    fn toggle_home_recents(&mut self, input: u64, rows: u64) {
+        let button = self.home_recent_toggle;
+        if !self.home_recent_scope() || has_pending_session_event_since(0)
+            || INPUT_EPOCH.with(InputEpoch::current) != input || HOME_RESULT_ROWS.with(Cell::get) != rows
+            || self.ime_blocks_focus(self.search) || unsafe {
+                GetForegroundWindow() != self.h || GetFocus() != button || IsWindowVisible(button) == 0
+            }
+        {
+            return;
+        }
+        let previous = self.items.get(self.selected_row() as usize).map(|(_, action)| action.clone());
+        self.home_recents_expanded = !self.home_recents_expanded;
+        // A folded-away selection must not turn the next Enter into a launch
+        // of a different result. Restore by action identity, or clear it.
+        self.rebuild_with_selection(RebuildSelection::Restore(previous.as_ref()));
     }
 
     fn home_recent_delete(&mut self, message: &MSG) -> bool {
@@ -6050,8 +6134,9 @@ impl App {
         }
         self.require_plugin_visible(plugins::SHORTCUTS, Surface::Launcher)?;
         let config_dir = self.config.parent().unwrap_or(&self.exe);
-        if !Registry::enabled_on_disk(config_dir, plugins::SHORTCUTS, true)? {
-            return Err("快捷指令已停用，请重新选择。".into());
+        if !Registry::enabled_on_disk(config_dir, plugins::SHORTCUTS, true)?
+            || !self.registry.shortcut_visible_on_disk(config_dir, target)? {
+            return Err("快捷指令已停用或入口已隐藏，请重新选择。".into());
         }
         let h = self.ensure_quick_settings_frame()?;
         let config_dir = self.config.parent().unwrap_or(&self.exe);
@@ -6605,7 +6690,7 @@ impl App {
                 PendingPluginImportOutcome::Imported { .. } => {
                     let focus = unsafe { GetFocus() };
                     let keep_detail_focus = focus == self.plugin_settings_button
-                        || self.plugin_visibility_buttons.contains(&focus);
+                        || self.plugin_visibility_buttons.contains(&focus) || focus == self.shortcut_visibility_button;
                     let prev_selected = if keep_detail_focus {
                         self.items.get(self.selected_row().max(0) as usize).and_then(|(_, action)| {
                             match action {
@@ -7139,6 +7224,16 @@ impl App {
         self.restore_home_layout_by(snapshot, Action::same_target)
     }
 
+    fn refresh_hidden_command_return(&mut self, layout: &HomeLayoutSnapshot) {
+        let Some(Action::Registered(hit)) = layout.selected.as_ref() else { return; };
+        if !matches!(hit.run, Run::Shortcut(_)) { return; }
+        if self.config.parent().is_none_or(|user|
+            !self.registry.shortcut_visible_on_disk(user, hit).unwrap_or(false)) {
+            self.refresh_registry();
+            self.rebuild();
+        }
+    }
+
     fn restore_home_layout_by(
         &mut self, snapshot: HomeLayoutSnapshot, selected_matches: impl Fn(&Action, &Action) -> bool,
     ) -> bool {
@@ -7447,6 +7542,7 @@ impl App {
         self.reveal();
         if self.action_window_is_current(Surface::Launcher) && self.launcher_object.kind() == InputKind::None {
             if let Some(saved) = self.command_home_return.take().filter(|saved| get_units(self.search) == saved.query) {
+                self.refresh_hidden_command_return(&saved.layout);
                 if self.restore_home_layout_by(saved.layout, Action::same_launcher_bookmark) {
                     self.status("原选中项已不在结果中，请重新选择。");
                 }
@@ -9487,7 +9583,8 @@ impl App {
         let user = self.config.parent().ok_or_else(invalid)?;
         let valid = match &hit.run {
             Run::Shortcut(_) => self.config_revision.as_ref() == Some(&ConfigRevision::read(&self.config)?)
-                && Registry::enabled_on_disk(user, plugins::SHORTCUTS, true)?,
+                && Registry::enabled_on_disk(user, plugins::SHORTCUTS, true)?
+                && self.registry.shortcut_visible_on_disk(user, hit)?,
             Run::External { .. } | Run::ExternalWindow { .. } =>
                 Registry::external_match_is_current(hit, input, kinds, user)?,
             _ => false,
@@ -9520,7 +9617,8 @@ impl App {
         let user = self.config.parent().ok_or_else(changed)?;
         self.require_plugin_visible(plugins::SHORTCUTS, Surface::Launcher)?;
         self.ensure_config_revision()?;
-        if !Registry::enabled_on_disk(user, plugins::SHORTCUTS, true)? || !is_current() {
+        if !Registry::enabled_on_disk(user, plugins::SHORTCUTS, true)?
+            || !self.registry.shortcut_visible_on_disk(user, hit)? || !is_current() {
             return Err(changed());
         }
         Ok(())
@@ -9748,7 +9846,13 @@ impl App {
         if m.id == plugins::ASK_ABOUT_SELECTION && matches!(m.run, Run::AskAboutSelection) {
             return self.open_selection_question(&m);
         }
-        if !matches!(m.run, Run::OpenQuickWorkbench) {
+        if matches!(m.run, Run::Shortcut(_)) {
+            // Reject a hidden frozen row before it opens any confirmation or output window.
+            let root = self.config.parent().ok_or("找不到配置目录。")?;
+            if !self.registry.shortcut_visible_on_disk(root, &m)? {
+                return Err("此入口已隐藏，请重新选择。".into());
+            }
+        } else if !matches!(m.run, Run::OpenQuickWorkbench) {
             self.require_plugin_visible(&m.plugin, m.surface)?;
         }
         let opens_ui = match &m.run {
@@ -10739,6 +10843,8 @@ impl App {
             Event::PreviewChange if self.view == View::Home => self.refresh_inline_preview(),
             Event::PreviewChange => {},
             Event::HomePreviewInvoke(token) => self.invoke_home_preview(token)?,
+            Event::ShortcutVisibility { row, epoch } => self.edit_shortcut_visibility(row, epoch)?,
+            Event::HomeRecentToggle { input, rows } => self.toggle_home_recents(input, rows),
             Event::PluginCheckFiles { row, epoch } => self.start_plugin_file_check(row, epoch),
             Event::HomeResultInvoke { row, input, rows } => {
                 if self.view == View::Home && self.items_view == Some(View::Home)
@@ -10952,6 +11058,7 @@ impl App {
                         self.action_window_is_current(Surface::Launcher) && self.launcher_object.kind() == InputKind::None
                             && get_units(self.search) == saved.query)
                     {
+                        self.refresh_hidden_command_return(&saved.layout);
                         // The same alias may now describe a different script.
                         // Restore only the exact formerly selected action.
                         let removed = self.restore_home_layout_by(saved.layout, |original, candidate|
@@ -11248,6 +11355,12 @@ impl App {
                 if m.lParam & (1 << 30) == 0 { self.launcher_menu(); }
                 return true;
             }
+            if self.view == View::Home && f == self.home_recent_toggle && key == VK_RETURN {
+                if plain && m.hwnd == f && m.lParam & (1 << 30) == 0 {
+                    send(f, BM_CLICK, 0, 0);
+                }
+                return true;
+            }
             if self.view == View::Home && f == self.home_help {
                 if key == VK_ESCAPE && plain {
                     self.show_focused_home_help(false);
@@ -11295,7 +11408,7 @@ impl App {
                 }
             }
             if self.view == View::Plugins && key == VK_RETURN && plain
-                && (self.plugin_visibility_buttons.contains(&f) || f == self.plugin_file_check_button)
+                && (self.plugin_visibility_buttons.contains(&f) || f == self.plugin_file_check_button || f == self.shortcut_visibility_button)
             {
                 if m.lParam & (1 << 30) == 0 {
                     send(f, BM_CLICK, 0, 0);
@@ -13002,6 +13115,7 @@ impl App {
                 })?;
                 app.select_row(row);
                 let before = app.next;
+                let hiding = SHORTCUT_HIDE_ON_CONFIRM.with(|p| p.borrow().is_some());
                 OWNED_ACTION_SMOKE.set(Some(OwnedActionSmokeDialog { title: "确认执行", choice, invalidate: false, replied: false }));
                 let timer = unsafe { SetTimer(app.h, OWNED_ACTION_SMOKE_TIMER, 25, Some(answer_owned_smoke_dialog)) };
                 if timer == 0 {
@@ -13017,7 +13131,7 @@ impl App {
                 SHORTCUT_HISTORY_SMOKE.set(false);
                 unsafe { KillTimer(app.h, OWNED_ACTION_SMOKE_TIMER); }
                 if !OWNED_ACTION_SMOKE.take()?.replied { return None; }
-                if choice == IDCANCEL {
+                if choice == IDCANCEL || hiding {
                     (before == app.next && app.busy.is_none()).then_some(None)
                 } else {
                     app.busy.as_ref().filter(|job| job.id > before).map(|job| Some(job.id))
@@ -13178,6 +13292,16 @@ impl App {
                 && !root.join("app-history.json").exists();
             stage = "cancel confirmation";
             let canceled = start(self, "fresh-old", false, IDCANCEL)?.is_none();
+
+            stage = "shortcut hidden during confirmation";
+            let prefs = root.join(plugins::SHORTCUT_VISIBILITY_FILE);
+            SHORTCUT_HIDE_ON_CONFIRM.set(Some(prefs.clone()));
+            let stopped = start(self, "unique", false, IDOK);
+            SHORTCUT_HIDE_ON_CONFIRM.take();
+            let blocked = stopped == Some(None) && prefs.is_file() && self.busy.is_none();
+            if prefs.exists() { std::fs::remove_file(&prefs).ok()?; }
+            Self::record_smoke(format_args!("shortcut visibility: hide_during_confirm_zero_launch={blocked}"));
+            if !blocked { return None; }
 
             stage = "legacy API preset";
             let before_save = self.app_history.json().ok()?;
@@ -15759,6 +15883,120 @@ exit $Code
         ok
     }
 
+    fn exercise_home_recent_expansion(&mut self) -> bool {
+        let paths: Vec<_> = (1..=18).map(|i|
+            PathBuf::from(format!(r"C:\QingDockFixture\Recent{i:02}.lnk"))
+        ).collect();
+        let make = |path: &Path| IndexedApp {
+            // Identical display labels force selection to rely on the path.
+            label: "QingDockRecentExpand".into(), search: SearchKey::new("QingDockRecentExpand"),
+            path: path.to_owned(),
+        };
+        let mut apps: Vec<_> = paths.iter().rev().map(|p| make(p)).collect();
+        apps.push(make(Path::new(r"C:\QingDockFixture\NeverOpened.lnk")));
+        let old_apps = std::mem::replace(&mut self.apps, apps);
+        let old_history = std::mem::take(&mut self.app_history);
+        let old_opens = self.result_reflow_opens.replace(Vec::new());
+        let old_layout = self.settings.result_layout;
+        let old_query = get(self.search);
+        let old_object = std::mem::replace(&mut self.launcher_object, HostInput::None);
+        let old_expanded = self.home_recents_expanded;
+        self.switch(View::Home);
+        self.reveal_launcher();
+        let search = self.search;
+        let button = self.home_recent_toggle;
+        let results = self.results.hwnd();
+
+        let dispatch = |app: &mut Self, hwnd, message, key, data| {
+            app.dispatch_native_message(&MSG { hwnd, message, wParam: key, lParam: data,
+                ..unsafe { std::mem::zeroed() } });
+        };
+        let edit = |app: &mut Self, text: &str| {
+            set(search, text);
+            app.rebuild();
+            let owner = app.h;
+            dispatch(app, owner, WM_NULL, 0, 0);
+        };
+        let visible = || unsafe { IsWindowVisible(button) != 0 };
+        let choices = |app: &Self, len: usize| app.items.len() == len
+            && app.items.iter().zip(&paths).all(|((_, item), path)|
+                matches!(item, Action::App(found) if found == path));
+        let chosen = |app: &Self, index: usize| matches!(app.items.get(app.selected_row() as usize),
+            Some((_, Action::App(found))) if found == &paths[index]);
+        let enter = |app: &mut Self, target: HWND, repeat| {
+            dispatch(app, target, WM_KEYDOWN, VK_RETURN as usize, if repeat { (1 << 30) | 1 } else { 1 });
+        };
+        let mouse = |app: &mut Self| {
+            let point = (8 << 16) | 8;
+            dispatch(app, button, WM_LBUTTONDOWN, 1, point);
+            dispatch(app, button, WM_LBUTTONUP, 0, point);
+        };
+        let focus = |hwnd| unsafe { SetFocus(hwnd); GetFocus() == hwnd };
+        let mut ok = true;
+        for mode in [ResultLayout::List, ResultLayout::Grouped] {
+            self.app_history = AppHistory::default();
+            for path in paths.iter().rev() { self.app_history.touch(path); }
+            self.app_history.touch(Path::new(r"C:\QingDockFixture\MissingFromIndex.lnk"));
+            let history = self.app_history.json().ok();
+            self.settings.result_layout = mode;
+            self.home_recents_expanded = false;
+            self.render();
+            edit(self, "");
+            self.focus();
+            let folded = matches!(history, Some(_)) && choices(self, 12)
+                && visible() && get(button) == "展开 (18)" && self.results.mode() == mode;
+            let tab = self.smoke_home_tab(false) == Some(results)
+                && self.smoke_home_tab(false) == Some(button);
+            enter(self, button, false);
+            enter(self, button, true);
+            let expanded = choices(self, 18) && chosen(self, 0) && get(button) == "收起"
+                && self.result_reflow_opens.as_ref().is_some_and(Vec::is_empty);
+
+            self.select_row(12);
+            let result_focus = focus(results);
+            enter(self, results, false);
+            let exact_open = result_focus
+                && self.result_reflow_opens.as_deref() == Some(&[(paths[12].clone(), false)]);
+            self.result_reflow_opens.as_mut().unwrap().clear();
+            mouse(self);
+            let collapse_cleared = choices(self, 12) && self.selected_row() < 0
+                && get(button) == "展开 (18)";
+            let focused_results = focus(results);
+            enter(self, results, false);
+            let no_fallback = focused_results && self.result_reflow_opens.as_ref().is_some_and(Vec::is_empty);
+
+            mouse(self);
+            let click_expanded = choices(self, 18);
+            edit(self, "QingDockRecentExpand");
+            let searching = !visible() && self.items.iter()
+                .filter(|(_, action)| matches!(action, Action::App(_))).count() == 19;
+            let files = HostInput::files(vec![PathBuf::from(r"C:\QingDockFixture\Body.txt")]).unwrap();
+            self.launcher_object = files;
+            edit(self, "");
+            let object = !visible() && self.items.iter().all(|(_, a)| !matches!(a, Action::App(_)));
+            self.launcher_object = HostInput::None;
+            edit(self, "");
+            let recall = visible() && choices(self, 18) && get(button) == "收起";
+            let quiet = history == self.app_history.json().ok()
+                && self.result_reflow_opens.as_ref().is_some_and(Vec::is_empty);
+            Self::record_smoke(format_args!(
+                "Home recent expansion: layout={mode:?} folded={folded} tab={tab} expanded={expanded} selected_13th_exact_open={exact_open} collapse_cleared={collapse_cleared} no_fallback={no_fallback} click_expanded={click_expanded} searching={searching} object={object} recall={recall} quiet={quiet}"
+            ));
+            ok &= folded && tab && expanded && exact_open && collapse_cleared && no_fallback
+                && click_expanded && searching && object && recall && quiet;
+        }
+        self.apps = old_apps;
+        self.app_history = old_history;
+        self.result_reflow_opens = old_opens;
+        self.settings.result_layout = old_layout;
+        self.home_recents_expanded = old_expanded;
+        self.launcher_object = old_object;
+        set(search, &old_query);
+        self.render();
+        self.focus();
+        ok
+    }
+
     fn exercise_index_selection(&mut self) -> bool {
         self.switch(View::Home);
         let old_mode = self.settings.result_layout;
@@ -17828,7 +18066,7 @@ exit $Code
             self.settings.result_layout = layout;
             for count in [0, 1, original_items.len()] {
                 self.items = original_items.iter().take(count).cloned().collect();
-                self.update_home_results(false, count == 0, false);
+                self.update_home_results(false, count == 0, false, 0);
                 self.results.reset(self.items.iter().map(|(name, _)| name.as_str()),
                     (count != 0).then_some(0));
                 self.refresh_inline_preview();
@@ -17852,7 +18090,7 @@ exit $Code
         }
         self.items = original_items;
         self.settings.result_layout = original_mode;
-        self.update_home_results(false, self.items.is_empty(), false);
+        self.update_home_results(false, self.items.is_empty(), false, 0);
         self.results.reset(self.items.iter().map(|(name, _)| name.as_str()), Some(0));
         self.refresh_inline_preview();
         resize(self, (original.right - original.left, original.bottom - original.top), false) && passed
@@ -25768,6 +26006,7 @@ exit $Code
             false
         });
         let home_recent_delete = self.exercise_home_recent_delete();
+        let home_recent_expansion = self.exercise_home_recent_expansion();
         let scroll = self.exercise_scroll_response();
         let panel = self.exercise_pick();
         let typed_input = self.exercise_typed_input();
@@ -25844,7 +26083,7 @@ exit $Code
         let home_clear = self.exercise_home_search_clear();
         let reply_append = self.exercise_reply_append();
         let reopen = Self::exercise_reopen_workflow();
-        navigation && resources && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && native_start_index && home_recent_delete && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && home_translation && side_button && selection_whitespace && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && reply_save && command && selection_question && detached_question && text_preset_dispatch && detached_anywhere_settings && ordinary_anywhere && reply_append && reopen
+        navigation && resources && launcher && home_help && home_clear && result_reflow && keyboard_app_menu && action_pins && index_selection && native_start_index && home_recent_delete && home_recent_expansion && scroll && panel && typed_input && file_drop && panel_click && plugin_management && url_candidates && translation_completion && home_translation && side_button && selection_whitespace && first_outside_click && async_paste && panel_execution && object_copy && basics && search_name && settings && settings_theme && config_conflict && sys_precedence && shortcut_history && launcher_recency && ai && recovery && reading_position && transcript && reply_save && command && selection_question && detached_question && text_preset_dispatch && detached_anywhere_settings && ordinary_anywhere && reply_append && reopen
     }
 }
 impl Drop for App {
