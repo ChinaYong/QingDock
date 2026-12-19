@@ -6,6 +6,8 @@ use anywhere_ordinary::{OrdinaryLane, ReplyTarget};
 pub(crate) use anywhere_integration::validate_direct_file_identity;
 #[path = "home_vision_acquire.rs"]
 mod home_vision_acquire;
+#[path = "shortcut_visibility_ui.rs"]
+mod shortcut_visibility_ui;
 #[path = "home_text_preview.rs"]
 mod home_text_preview;
 #[path = "pick_file_question.rs"]
@@ -202,6 +204,7 @@ const NAV_HOST_LOG: u16 = 145;
 const NAV_QUICK_RUN: u16 = 146;
 const NAV_PLUGIN_CHECK_FILES: u16 = 147;
 const COPY_OFFLINE_TEXT: u16 = 148;
+const NAV_SHORTCUT_VISIBILITY: u16 = 149;
 const SESSION_NEW: usize = 700;
 const SESSION_FIRST: usize = 710;
 const TRAY_ID: u32 = 1;
@@ -226,6 +229,7 @@ enum Event {
     HomeResultInvoke { row: usize, input: u64, rows: u64 },
     HomePreviewInvoke(isize),
     PluginCheckFiles { row: isize, epoch: u64 },
+    ShortcutVisibility { row: isize, epoch: u64 },
     PickVisibilityTick,
     QuestionPasteTick,
     HomeVisionPasteTick,
@@ -743,7 +747,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         WM_DRAWITEM if l != 0 && (w == NAV_HOME as usize || w == NAV_INLINE_OPEN as usize
             || w == NAV_CLEAR_INPUT as usize || w == COPY_QUESTION as usize
             || w == COPY_OFFLINE_TEXT as usize
-            || matches!(w as u16, NAV_PLUGIN_IMPORT | NAV_PLUGIN_HOME_VISIBILITY | NAV_PLUGIN_PANEL_VISIBILITY | NAV_PLUGIN_CHECK_FILES)
+            || matches!(w as u16, NAV_PLUGIN_IMPORT | NAV_PLUGIN_HOME_VISIBILITY | NAV_PLUGIN_PANEL_VISIBILITY | NAV_PLUGIN_CHECK_FILES | NAV_SHORTCUT_VISIBILITY)
             || (DO as usize..=PIN as usize).contains(&w)) =>
         {
             launcher_theme::draw_settings_button(hwnd, &*(l as *const DRAWITEMSTRUCT),
@@ -862,17 +866,17 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             Event::HomePreviewInvoke(token)
         }
         WM_COMMAND if w == NAV_CLEAR_SEARCH as usize && l as HWND != GetDlgItem(hwnd, NAV_CLEAR_SEARCH as i32) => return 0,
-        WM_COMMAND if w == NAV_PLUGIN_CHECK_FILES as usize => {
+        WM_COMMAND if w == NAV_PLUGIN_CHECK_FILES as usize || w == NAV_SHORTCUT_VISIBILITY as usize => {
             let button = l as HWND;
-            if button.is_null() || button != GetDlgItem(hwnd, NAV_PLUGIN_CHECK_FILES as i32)
+            if button.is_null() || button != GetDlgItem(hwnd, w as i32)
                 || IsWindowVisible(button) == 0
             {
                 return 0;
             }
-            Event::PluginCheckFiles {
-                row: send(GetDlgItem(hwnd, LIST as i32), LB_GETCURSEL, 0, 0),
-                epoch: PLUGIN_DETAIL_EPOCH.with(Cell::get),
-            }
+            let row = send(GetDlgItem(hwnd, LIST as i32), LB_GETCURSEL, 0, 0);
+            let epoch = PLUGIN_DETAIL_EPOCH.with(Cell::get);
+            if w == NAV_SHORTCUT_VISIBILITY as usize { Event::ShortcutVisibility { row, epoch } }
+            else { Event::PluginCheckFiles { row, epoch } }
         }
         WM_COMMAND => {
             if w as u16 == LIST && (w >> 16) as u16 == 1 {
@@ -1881,6 +1885,7 @@ struct App {
     plugin_import_last_bench: Option<(u64, u64)>,
     plugin_settings_button: HWND,
     plugin_visibility_buttons: [HWND; 2],
+    shortcut_visibility_button: HWND,
     main_placement: Option<WINDOWPLACEMENT>,
     panel_reanchor: bool,
     panel_trigger_anchor: Option<(i32, i32)>,
@@ -2294,6 +2299,7 @@ unsafe fn owned_dialog_scope_smoke(dialog: HWND, suffix: &str) -> bool {
 thread_local! {
     static OWNED_ACTION_SMOKE: Cell<Option<OwnedActionSmokeDialog>> = const { Cell::new(None) };
     static QUICK_RUN_SMOKE: Cell<Option<QuickRunSmokeDialog>> = const { Cell::new(None) };
+    static SHORTCUT_HIDE_ON_CONFIRM: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     static SHORTCUT_HISTORY_SMOKE: Cell<bool> = const { Cell::new(false) };
     static OBJECT_COPY_SMOKE: RefCell<Option<ObjectCopySmokeGate>> = const { RefCell::new(None) };
     // owner, opens, accepted bytes, and a queued Back on the next picker return
@@ -2312,6 +2318,10 @@ unsafe extern "system" fn answer_owned_smoke_dialog(owner: HWND, _: u32, _: usiz
         let button = GetDlgItem(dialog, fixture.choice);
         if button.is_null() { return; }
         if fixture.title == "确认执行" {
+            if let Some(path) = SHORTCUT_HIDE_ON_CONFIRM.take() {
+                // Only armed in the isolated shortcut-history fixture. Win32 consent is still open.
+                let _ = std::fs::write(path, r#"{"22222222222222222222222222222222":{"HideLauncher":true}}"#);
+            }
             QUICK_RUN_SMOKE.with(|state| {
                 if let Some(mut run) = state.get().filter(|run|
                     run.frame == owner && IsChild(owner, run.query) != 0
@@ -2879,6 +2889,7 @@ impl App {
             0, NAV_PLUGIN_CHECK_FILES);
         let plugin_settings_button = ctl(h, "Button", "插件设置", WS_TABSTOP | BS_OWNERDRAW as u32,
             0, NAV_PLUGIN_SETTINGS);
+        let shortcut_visibility_button = ctl(h, "Button", "单条指令入口…", WS_TABSTOP | BS_OWNERDRAW as u32, 0, NAV_SHORTCUT_VISIBILITY);
         let plugin_visibility_buttons = [NAV_PLUGIN_HOME_VISIBILITY, NAV_PLUGIN_PANEL_VISIBILITY]
             .map(|id| ctl(h, "Button", "", WS_TABSTOP | BS_OWNERDRAW as u32, 0, id));
         let results = Results::new(h, RESULTS);
@@ -2896,7 +2907,7 @@ impl App {
         if [title, hint, status, search_label, search, edit, list, text, results.hwnd(), preview_heading, preview_body, preview_open, preview_thumbnail]
             .into_iter()
             .chain(nav)
-            .chain([question_copy, offline_text_copy, more, home_help, home_empty, home_object_chip, home_object_clear, home_search_clear, plugin_import_button, plugin_settings_button, plugin_file_check_button])
+            .chain([question_copy, offline_text_copy, more, home_help, home_empty, home_object_chip, home_object_clear, home_search_clear, plugin_import_button, plugin_settings_button, plugin_file_check_button, shortcut_visibility_button])
             .chain(buttons)
             .chain(plugin_visibility_buttons)
             .any(|x| x.is_null())
@@ -3078,6 +3089,7 @@ impl App {
             plugin_import_last_bench: None,
             plugin_settings_button,
             plugin_visibility_buttons,
+            shortcut_visibility_button,
             main_placement: None,
             panel_reanchor: false,
             panel_trigger_anchor: None,
@@ -3373,6 +3385,7 @@ impl App {
             self.home_object_clear, self.home_search_clear, self.preview_heading, self.preview_body, self.preview_open,
             self.preview_thumbnail, self.plugin_import_button, self.plugin_settings_button, self.plugin_file_check_button])
         .chain(self.plugin_visibility_buttons)
+        .chain([self.shortcut_visibility_button])
         .chain(self.buttons)
     }
     fn layout(&mut self) {
@@ -3614,8 +3627,8 @@ impl App {
                 MoveWindow(self.list, gutter, px(top), sidebar, main, 1);
                 let details_x = gutter + sidebar + px(10);
                 let details_width = (width - sidebar - px(10)).max(1);
-                let button_width = ((details_width - px(8)) / 2).clamp(1, px(140));
-                for (i, button) in self.plugin_visibility_buttons.into_iter().enumerate() {
+                let button_width = ((details_width - px(16)) / 3).clamp(1, px(140));
+                for (i, button) in self.plugin_visibility_buttons.into_iter().chain([self.shortcut_visibility_button]).enumerate() {
                     MoveWindow(button, details_x + i as i32 * (button_width + px(8)), px(top),
                         button_width, px(28), 1);
                 }
@@ -4414,6 +4427,7 @@ impl App {
         show(self.plugin_file_check_button, false);
         show(self.plugin_settings_button, false);
         for button in self.plugin_visibility_buttons { show(button, false); }
+        show(self.shortcut_visibility_button, false);
         if view != View::Home {
             self.home_clear_undo = None;
             show(self.home_help, false);
@@ -5639,6 +5653,7 @@ impl App {
         let target = self.plugin_detail_target();
         show(self.plugin_file_check_button, target.is_some());
         let package = self.selected_plugin_package();
+        show(self.shortcut_visibility_button, package.is_some_and(|p| p.id == plugins::SHORTCUTS && p.enabled && p.problem.is_none()));
         let editable = self.registry.can_edit_visibility()
             && package.is_some_and(|p| p.enabled && p.problem.is_none());
         for (button, surface, name) in [
@@ -6050,8 +6065,9 @@ impl App {
         }
         self.require_plugin_visible(plugins::SHORTCUTS, Surface::Launcher)?;
         let config_dir = self.config.parent().unwrap_or(&self.exe);
-        if !Registry::enabled_on_disk(config_dir, plugins::SHORTCUTS, true)? {
-            return Err("快捷指令已停用，请重新选择。".into());
+        if !Registry::enabled_on_disk(config_dir, plugins::SHORTCUTS, true)?
+            || !self.registry.shortcut_visible_on_disk(config_dir, target)? {
+            return Err("快捷指令已停用或入口已隐藏，请重新选择。".into());
         }
         let h = self.ensure_quick_settings_frame()?;
         let config_dir = self.config.parent().unwrap_or(&self.exe);
@@ -6605,7 +6621,7 @@ impl App {
                 PendingPluginImportOutcome::Imported { .. } => {
                     let focus = unsafe { GetFocus() };
                     let keep_detail_focus = focus == self.plugin_settings_button
-                        || self.plugin_visibility_buttons.contains(&focus);
+                        || self.plugin_visibility_buttons.contains(&focus) || focus == self.shortcut_visibility_button;
                     let prev_selected = if keep_detail_focus {
                         self.items.get(self.selected_row().max(0) as usize).and_then(|(_, action)| {
                             match action {
@@ -7139,6 +7155,16 @@ impl App {
         self.restore_home_layout_by(snapshot, Action::same_target)
     }
 
+    fn refresh_hidden_command_return(&mut self, layout: &HomeLayoutSnapshot) {
+        let Some(Action::Registered(hit)) = layout.selected.as_ref() else { return; };
+        if !matches!(hit.run, Run::Shortcut(_)) { return; }
+        if self.config.parent().is_none_or(|user|
+            !self.registry.shortcut_visible_on_disk(user, hit).unwrap_or(false)) {
+            self.refresh_registry();
+            self.rebuild();
+        }
+    }
+
     fn restore_home_layout_by(
         &mut self, snapshot: HomeLayoutSnapshot, selected_matches: impl Fn(&Action, &Action) -> bool,
     ) -> bool {
@@ -7447,6 +7473,7 @@ impl App {
         self.reveal();
         if self.action_window_is_current(Surface::Launcher) && self.launcher_object.kind() == InputKind::None {
             if let Some(saved) = self.command_home_return.take().filter(|saved| get_units(self.search) == saved.query) {
+                self.refresh_hidden_command_return(&saved.layout);
                 if self.restore_home_layout_by(saved.layout, Action::same_launcher_bookmark) {
                     self.status("原选中项已不在结果中，请重新选择。");
                 }
@@ -9487,7 +9514,8 @@ impl App {
         let user = self.config.parent().ok_or_else(invalid)?;
         let valid = match &hit.run {
             Run::Shortcut(_) => self.config_revision.as_ref() == Some(&ConfigRevision::read(&self.config)?)
-                && Registry::enabled_on_disk(user, plugins::SHORTCUTS, true)?,
+                && Registry::enabled_on_disk(user, plugins::SHORTCUTS, true)?
+                && self.registry.shortcut_visible_on_disk(user, hit)?,
             Run::External { .. } | Run::ExternalWindow { .. } =>
                 Registry::external_match_is_current(hit, input, kinds, user)?,
             _ => false,
@@ -9520,7 +9548,8 @@ impl App {
         let user = self.config.parent().ok_or_else(changed)?;
         self.require_plugin_visible(plugins::SHORTCUTS, Surface::Launcher)?;
         self.ensure_config_revision()?;
-        if !Registry::enabled_on_disk(user, plugins::SHORTCUTS, true)? || !is_current() {
+        if !Registry::enabled_on_disk(user, plugins::SHORTCUTS, true)?
+            || !self.registry.shortcut_visible_on_disk(user, hit)? || !is_current() {
             return Err(changed());
         }
         Ok(())
@@ -9748,7 +9777,13 @@ impl App {
         if m.id == plugins::ASK_ABOUT_SELECTION && matches!(m.run, Run::AskAboutSelection) {
             return self.open_selection_question(&m);
         }
-        if !matches!(m.run, Run::OpenQuickWorkbench) {
+        if matches!(m.run, Run::Shortcut(_)) {
+            // Reject a hidden frozen row before it opens any confirmation or output window.
+            let root = self.config.parent().ok_or("找不到配置目录。")?;
+            if !self.registry.shortcut_visible_on_disk(root, &m)? {
+                return Err("此入口已隐藏，请重新选择。".into());
+            }
+        } else if !matches!(m.run, Run::OpenQuickWorkbench) {
             self.require_plugin_visible(&m.plugin, m.surface)?;
         }
         let opens_ui = match &m.run {
@@ -10739,6 +10774,7 @@ impl App {
             Event::PreviewChange if self.view == View::Home => self.refresh_inline_preview(),
             Event::PreviewChange => {},
             Event::HomePreviewInvoke(token) => self.invoke_home_preview(token)?,
+            Event::ShortcutVisibility { row, epoch } => self.edit_shortcut_visibility(row, epoch)?,
             Event::PluginCheckFiles { row, epoch } => self.start_plugin_file_check(row, epoch),
             Event::HomeResultInvoke { row, input, rows } => {
                 if self.view == View::Home && self.items_view == Some(View::Home)
@@ -10952,6 +10988,7 @@ impl App {
                         self.action_window_is_current(Surface::Launcher) && self.launcher_object.kind() == InputKind::None
                             && get_units(self.search) == saved.query)
                     {
+                        self.refresh_hidden_command_return(&saved.layout);
                         // The same alias may now describe a different script.
                         // Restore only the exact formerly selected action.
                         let removed = self.restore_home_layout_by(saved.layout, |original, candidate|
@@ -11295,7 +11332,7 @@ impl App {
                 }
             }
             if self.view == View::Plugins && key == VK_RETURN && plain
-                && (self.plugin_visibility_buttons.contains(&f) || f == self.plugin_file_check_button)
+                && (self.plugin_visibility_buttons.contains(&f) || f == self.plugin_file_check_button || f == self.shortcut_visibility_button)
             {
                 if m.lParam & (1 << 30) == 0 {
                     send(f, BM_CLICK, 0, 0);
@@ -13002,6 +13039,7 @@ impl App {
                 })?;
                 app.select_row(row);
                 let before = app.next;
+                let hiding = SHORTCUT_HIDE_ON_CONFIRM.with(|p| p.borrow().is_some());
                 OWNED_ACTION_SMOKE.set(Some(OwnedActionSmokeDialog { title: "确认执行", choice, invalidate: false, replied: false }));
                 let timer = unsafe { SetTimer(app.h, OWNED_ACTION_SMOKE_TIMER, 25, Some(answer_owned_smoke_dialog)) };
                 if timer == 0 {
@@ -13017,7 +13055,7 @@ impl App {
                 SHORTCUT_HISTORY_SMOKE.set(false);
                 unsafe { KillTimer(app.h, OWNED_ACTION_SMOKE_TIMER); }
                 if !OWNED_ACTION_SMOKE.take()?.replied { return None; }
-                if choice == IDCANCEL {
+                if choice == IDCANCEL || hiding {
                     (before == app.next && app.busy.is_none()).then_some(None)
                 } else {
                     app.busy.as_ref().filter(|job| job.id > before).map(|job| Some(job.id))
@@ -13178,6 +13216,16 @@ impl App {
                 && !root.join("app-history.json").exists();
             stage = "cancel confirmation";
             let canceled = start(self, "fresh-old", false, IDCANCEL)?.is_none();
+
+            stage = "shortcut hidden during confirmation";
+            let prefs = root.join(plugins::SHORTCUT_VISIBILITY_FILE);
+            SHORTCUT_HIDE_ON_CONFIRM.set(Some(prefs.clone()));
+            let stopped = start(self, "unique", false, IDOK);
+            SHORTCUT_HIDE_ON_CONFIRM.take();
+            let blocked = stopped == Some(None) && prefs.is_file() && self.busy.is_none();
+            if prefs.exists() { std::fs::remove_file(&prefs).ok()?; }
+            Self::record_smoke(format_args!("shortcut visibility: hide_during_confirm_zero_launch={blocked}"));
+            if !blocked { return None; }
 
             stage = "legacy API preset";
             let before_save = self.app_history.json().ok()?;

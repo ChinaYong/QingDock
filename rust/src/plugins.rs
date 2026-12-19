@@ -247,6 +247,8 @@ impl FileRule {
 
 #[derive(Clone)]
 struct Entry {
+    // A duplicate durable ID is only a reason to keep a hidden action hidden; it cannot be edited.
+    ambiguous_id: Option<std::sync::Arc<String>>,
     id: String,
     plugin: String,
     title: String,
@@ -447,6 +449,7 @@ impl ExternalDeclarationSnapshot {
 }
 
 const ENABLED_FILE: &str = "plugins-enabled.json";
+pub(crate) const SHORTCUT_VISIBILITY_FILE: &str = "shortcut-visibility.json";
 pub(crate) const VISIBILITY_FILE: &str = "plugin-visibility.json";
 
 #[derive(Default)]
@@ -467,14 +470,13 @@ impl EnabledState {
         metadata.file_type().is_file()
     }
 
-    fn read(user: &Path) -> Res<Self> {
-        let path = user.join(ENABLED_FILE);
+    fn regular_json(path: &Path) -> Res<Option<String>> {
         let meta = match path.symlink_metadata() {
             Ok(meta) => meta,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self::Missing),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.to_string()),
         };
-        if !Self::regular(&meta) { return Err("插件启停配置必须是普通文件。".into()); }
+        if !Self::regular(&meta) { return Err("配置文件必须是普通文件。".into()); }
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
         #[cfg(windows)]
@@ -483,14 +485,19 @@ impl EnabledState {
             use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
             options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
-        let file = options.open(&path).map_err(|error| error.to_string())?;
+        let file = options.open(path).map_err(|error| error.to_string())?;
         if !Self::regular(&file.metadata().map_err(|error| error.to_string())?) {
-            return Err("插件启停配置必须是普通文件。".into());
+            return Err("配置文件必须是普通文件。".into());
         }
         let mut raw = Vec::new();
         file.take(MANIFEST_MAX + 1).read_to_end(&mut raw).map_err(|error| error.to_string())?;
-        if raw.len() as u64 > MANIFEST_MAX { return Err("插件启停配置超过 128 KiB。".into()); }
-        let raw = String::from_utf8(raw).map_err(|_| "插件启停配置必须是 UTF-8。")?;
+        if raw.len() as u64 > MANIFEST_MAX { return Err("配置文件超过 128 KiB。".into()); }
+        let raw = String::from_utf8(raw).map_err(|_| "配置文件必须是 UTF-8。")?;
+        Ok(Some(raw))
+    }
+
+    fn read(user: &Path) -> Res<Self> {
+        let Some(raw) = Self::regular_json(&user.join(ENABLED_FILE))? else { return Ok(Self::Missing); };
         let values = parse_enabled_state_json(&raw)?;
         Ok(Self::Saved { raw, values })
     }
@@ -571,9 +578,20 @@ impl Visibility {
         let mut raw = String::new();
         file.take(MANIFEST_MAX + 1).read_to_string(&mut raw).map_err(|e| e.to_string())?;
         if raw.len() as u64 > MANIFEST_MAX { return Err("插件入口配置超过 128 KiB。".into()); }
+        Self::parse(raw, ident)
+    }
+
+    fn read_shortcuts(user: &Path) -> Res<Self> {
+        let Some(raw) = EnabledState::regular_json(&user.join(SHORTCUT_VISIBILITY_FILE))? else {
+            return Ok(Self::Missing);
+        };
+        Self::parse(raw, core::valid_shortcut_history_id)
+    }
+
+    fn parse(raw: String, valid: impl Fn(&str) -> bool) -> Res<Self> {
         let hidden: BTreeMap<String, HiddenSurfaces> =
             serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
-        if hidden.keys().any(|id| !ident(id)) { return Err("插件入口配置的 ID 无效。".into()); }
+        if hidden.keys().any(|id| !valid(id)) { return Err("插件入口配置的 ID 无效。".into()); }
         Ok(Self::Saved { raw, hidden })
     }
 
@@ -625,10 +643,12 @@ pub struct Registry {
     pub errors: Vec<String>,
     state: EnabledState,
     visibility: Visibility,
+    shortcut_visibility: Visibility,
     translation: Option<TranslationBinding>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Match {
+    ambiguous_id: Option<std::sync::Arc<String>>,
     pub id: String,
     pub title: String,
     pub plugin: String,
@@ -949,6 +969,7 @@ fn entry(a: &ActionDef, id: &str, root: &Path) -> Res<Entry> {
         }
     };
     Ok(Entry {
+        ambiguous_id: None,
         id: format!("{id}/{}", a.id),
         plugin: id.into(),
         title: a.title.clone(),
@@ -970,6 +991,7 @@ fn builtin_entry(plugin: &str, title: String, keyword: &str, run: Run, featured:
         rules.push((Rule::Featured, Some(vec![Surface::Launcher])));
     }
     Entry {
+        ambiguous_id: None,
         id: format!("{plugin}/{}", keyword.to_lowercase()),
         plugin: plugin.into(),
         title,
@@ -1170,6 +1192,7 @@ fn text_preset_entry(p: &Preset, policy: core::TextDispatch) -> Option<Entry> {
         core::TextDispatchMode::Compose => "打开草稿",
     };
     Some(Entry {
+        ambiguous_id: None,
         id: anywhere_preset_id(&p.keyword),
         plugin: ANYWHERE.into(), title: format!("{} · {verb}", p.name),
         surfaces, rules: vec![(Rule::PresetText(p.keyword.clone()), None)],
@@ -1231,11 +1254,16 @@ impl Registry {
             s.errors.push(format!("插件入口配置无法读取，已暂停显示插件动作：{error}"));
             Visibility::Invalid
         });
+        s.shortcut_visibility = Visibility::read_shortcuts(user_dir).unwrap_or_else(|error| {
+            s.errors.push(format!("快捷指令入口偏好无法读取，请修正后刷新：{error}"));
+            Visibility::Invalid
+        });
         for raw in [BUILTIN_ANYWHERE, BUILTIN_SHORTCUTS] {
             let m = manifest(raw).expect("bundled plugin manifest");
             s.package(&m, None, true);
         }
         s.entries.push(Entry {
+            ambiguous_id: None,
             id: SYSTEM_RESOURCE.into(),
             plugin: String::new(),
             title: "系统资源速览".into(),
@@ -1254,6 +1282,7 @@ impl Registry {
             ("core/panel/settings", "打开设置", Run::OpenSettings),
         ] {
             s.entries.push(Entry {
+                ambiguous_id: None,
                 id: id.into(), plugin: String::new(), title: title.into(),
                 surfaces: vec![Surface::Selection],
                 rules: vec![(Rule::Input(InputKind::None), None)],
@@ -1270,6 +1299,7 @@ impl Registry {
             ("core/object/reveal", "在资源管理器中定位", InputKind::FileList, Run::RevealLocalFile),
         ] {
             s.entries.push(Entry {
+                ambiguous_id: None,
                 id: id.into(), plugin: String::new(), title: title.into(),
                 surfaces: vec![Surface::Launcher, Surface::Selection],
                 rules: vec![(if kind == InputKind::FileList {
@@ -1280,6 +1310,7 @@ impl Registry {
             });
         }
         s.entries.push(Entry {
+            ambiguous_id: None,
             id: COPY_FILE_STEMS.into(),
             plugin: String::new(),
             title: "复制文件名（不含扩展名）".into(),
@@ -1289,6 +1320,7 @@ impl Registry {
             run: Run::CopyObject(ObjectCopy::FileStems),
         });
         s.entries.push(Entry {
+            ambiguous_id: None,
             id: COPY_SELECTION_TEXT.into(),
             plugin: String::new(),
             title: "复制所选文本".into(),
@@ -1300,11 +1332,13 @@ impl Registry {
         if s.enabled(ANYWHERE) {
             // Both composers also support explicit local copy without a provider.
             s.entries.push(Entry {
+                ambiguous_id: None,
                 id: ASK_ABOUT_SELECTION.into(), plugin: ANYWHERE.into(), title: "带上选区提问…".into(),
                 surfaces: vec![Surface::Selection], rules: vec![(Rule::Input(InputKind::Text), None)],
                 preview: None, run: Run::AskAboutSelection,
             });
             s.entries.push(Entry {
+                ambiguous_id: None,
                 id: HOME_CLIPBOARD_QUESTION.into(), plugin: ANYWHERE.into(), title: "用剪贴板背景提问…".into(),
                 surfaces: vec![Surface::Launcher], rules: vec![(Rule::HomeClipboardQuestion, None)],
                 preview: None, run: Run::AskAboutClipboard,
@@ -1320,6 +1354,7 @@ impl Registry {
                 (home, Surface::Launcher, Rule::HomeTranslation),
             ] {
                 s.entries.push(Entry {
+                    ambiguous_id: None,
                     id: id.into(), plugin: ANYWHERE.into(), title: title.clone(),
                     surfaces: vec![surface], rules: vec![(rule, None)], preview: None, run: run.clone(),
                 });
@@ -1345,6 +1380,7 @@ impl Registry {
             // identity outside the user keyword namespace.
             if !matches!(&s.state, EnabledState::Invalid) {
                 s.entries.push(Entry {
+                    ambiguous_id: None,
                     id: PICK_QUICK_WORKBENCH.into(), plugin: SHORTCUTS.into(),
                     title: "打开快捷指令".into(), surfaces: vec![Surface::Selection],
                     rules: vec![(Rule::Input(InputKind::None), None)],
@@ -1354,7 +1390,11 @@ impl Registry {
             let counts = settings.shortcut_history_id_counts();
             for v in &settings.shortcuts {
                 let history_id = v.history_id.clone().filter(|id| counts.get(id) == Some(&1));
-                s.entries.push(shortcut_entry(v, history_id, &mut s.errors));
+                let mut entry = shortcut_entry(v, history_id, &mut s.errors);
+                if let Some(id) = v.history_id.as_ref().filter(|id| counts.get(*id).is_some_and(|n| *n > 1)) {
+                    entry.ambiguous_id = Some(std::sync::Arc::new(id.clone()));
+                }
+                s.entries.push(entry);
             }
         }
         let mut roots = vec![user_dir.join("plugins"), app_dir.join("bundled-plugins")];
@@ -1636,8 +1676,67 @@ impl Registry {
         Ok(registry.query_with_kinds(hit.surface, input, false, kinds, None, None).contains(hit))
     }
 
+    fn command_allows(preferences: &Visibility, ambiguous_id: Option<&String>, run: &Run, surface: Surface) -> bool {
+        let Run::Shortcut(command) = run else { return true; };
+        if matches!(preferences, Visibility::Invalid) { return false; }
+        command.history_id.as_ref().or(ambiguous_id)
+            .is_none_or(|id| preferences.allows(id, surface))
+    }
+
+    fn host_entry_visible(&self, entry: &Entry, surface: Surface) -> bool {
+        self.plugin_visible(&entry.plugin, surface)
+            && Self::command_allows(&self.shortcut_visibility, entry.ambiguous_id.as_deref(), &entry.run, surface)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn shortcut_visible_on_disk(&self, user: &Path, hit: &Match) -> Res<bool> {
+        Ok(Self::visibility_on_disk(user, SHORTCUTS, hit.surface)?
+            && Self::command_allows(&Visibility::read_shortcuts(user)?, hit.ambiguous_id.as_deref(), &hit.run, hit.surface))
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn command_visibility_rows(&self) -> Vec<(&Shortcut, [bool; 2])> {
+        self.entries.iter().filter_map(|entry| {
+            let Run::Shortcut(cmd) = &entry.run else { return None; };
+            Some((cmd, [Surface::Launcher, Surface::Selection].map(|s|
+                Self::command_allows(&self.shortcut_visibility, entry.ambiguous_id.as_deref(), &entry.run, s))))
+        }).collect()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn set_command_visibility(&mut self, user: &Path, id: &str, surface: Surface,
+        show: bool, verify_config: impl Fn() -> Res<()>) -> Res<()> {
+        if !self.enabled(SHORTCUTS) || !core::valid_shortcut_history_id(id)
+            || self.command_visibility_rows().iter().filter(|(cmd, _)| cmd.history_id.as_deref() == Some(id)).count() != 1 {
+            return Err("指令身份已改变，请到快捷指令设置重新保存。".into());
+        }
+        let revision = self.shortcut_visibility.revision()?;
+        let verify = || {
+            if !Self::enabled_on_disk(user, SHORTCUTS, true)?
+                || Visibility::read_shortcuts(user)?.revision()? != revision {
+                return Err("插件状态或指令入口偏好已改变，请刷新后重试。".into());
+            }
+            verify_config()
+        };
+        verify()?;
+        if self.shortcut_visibility.allows(id, surface) == show { return Ok(()); }
+        let mut hidden = match &self.shortcut_visibility {
+            Visibility::Saved { hidden, .. } => hidden.clone(),
+            _ => BTreeMap::new(),
+        };
+        let choice = hidden.entry(id.into()).or_default();
+        match surface { Surface::Launcher => choice.hide_launcher = !show, Surface::Selection => choice.hide_selection = !show }
+        if !choice.hide_launcher && !choice.hide_selection { hidden.remove(id); }
+        let raw = serde_json::to_string_pretty(&hidden).map_err(|e| e.to_string())?;
+        if raw.len() as u64 > MANIFEST_MAX { return Err("指令入口偏好超过 128 KiB。".into()); }
+        std::fs::create_dir_all(user).map_err(|e| e.to_string())?;
+        crate::native::save_json_checked(user, SHORTCUT_VISIBILITY_FILE, &raw, verify)?;
+        self.shortcut_visibility = Visibility::Saved { raw, hidden };
+        Ok(())
+    }
+
     pub fn action_supports(&self, id: &str, surface: Surface) -> bool {
-        self.entries.iter().any(|entry| entry.id == id && self.plugin_visible(&entry.plugin, surface)
+        self.entries.iter().any(|entry| entry.id == id && self.host_entry_visible(entry, surface)
             && entry.rules_for(surface).next().is_some())
     }
     #[cfg(any(windows, test))]
@@ -1697,7 +1796,7 @@ impl Registry {
                 (Surface::Launcher, "主页", &browse, "输入 > 浏览"),
                 (Surface::Selection, "超级面板", &no_selection, "无选区"),
             ] {
-                if !self.plugin_visible(plugin, surface) {
+                if !self.host_entry_visible(entry, surface) {
                     lines.push(format!("{caption}：已隐藏"));
                     continue;
                 }
@@ -1902,6 +2001,7 @@ impl Registry {
         let t = input.as_text().unwrap_or("").trim();
         self.score_entries(QueryScope::Host(surface), input, command_only, kinds, translation_body, launcher_exact_text)
             .into_iter().map(|ScoredEntry { entry, score, input, rule }| Match {
+                ambiguous_id: entry.ambiguous_id.clone(),
                 id: entry.id.clone(),
                 score,
                 title: entry.title.clone(),
@@ -1939,7 +2039,7 @@ impl Registry {
         let mut result = vec![];
         for a in &self.entries {
             let visible = match scope {
-                QueryScope::Host(surface) => self.plugin_visible(&a.plugin, surface),
+                QueryScope::Host(surface) => self.host_entry_visible(a, surface),
                 #[cfg(any(windows, test))]
                 QueryScope::QuickWorkbench => a.plugin == SHORTCUTS && matches!(a.run, Run::Shortcut(_)),
             };
@@ -2599,6 +2699,105 @@ mod tests {
         }
     }
 
+    fn command_visibility_settings() -> Settings {
+        Settings::parse(r#"{"Shortcuts":[
+            {"Name":"相同显示名","Keyword":"clipa","Path":"never-run.exe","HistoryId":"11111111111111111111111111111111"},
+            {"Name":"相同显示名","Keyword":"clipb","Path":"never-run.exe","HistoryId":"22222222222222222222222222222222"}
+        ]}"#).unwrap()
+    }
+
+    #[test]
+    fn individual_visibility_filters_only_matching_host_entries_and_rechecks_old_hits() {
+        let (root, _) = fixture();
+        let settings = command_visibility_settings();
+        let load = || Registry::load(&settings, &root, &root);
+        let before = load();
+        let input = HostInput::text("clipa 正文").unwrap();
+        let rows = |r: &Registry| r.query_pick(&input, &[]);
+        let pick = rows(&before);
+        let old = pick.iter().find(|m| matches!(&m.run, Run::Shortcut(c) if c.keyword == "clipa")).unwrap();
+        let expected: Vec<_> = pick.iter().filter(|m| *m != old).cloned().collect();
+        let home = before.query_launcher_input(&input, false, "clipa 正文");
+        let home_hit = home.iter().find(|m| matches!(&m.run, Run::Shortcut(c) if c.keyword == "clipa")).unwrap();
+        let bench = before.query_quick_workbench(&HostInput::None, false);
+        assert_eq!(bench.len(), 2);
+        let prefs = root.join(SHORTCUT_VISIBILITY_FILE);
+        std::fs::write(&prefs, r#"{"11111111111111111111111111111111":{"HideSelection":true}}"#).unwrap();
+        let after = load();
+        assert_eq!(rows(&after), expected, "the other action, other plugins and their scores stay untouched");
+        assert!(expected.iter().any(|m| matches!(&m.run, Run::Shortcut(c) if c.keyword == "clipb")));
+        assert_eq!(after.query_launcher_input(&input, false, "clipa 正文"), home);
+        assert_eq!(after.query_quick_workbench(&HostInput::None, false), bench);
+        assert!(!before.shortcut_visible_on_disk(&root, old).unwrap());
+        assert!(before.shortcut_visible_on_disk(&root, home_hit).unwrap());
+        assert_eq!(after.command_visibility_rows()[0].1, [true, false]);
+        assert!(after.action_catalog(SHORTCUTS).iter().any(|s| s.contains("clipa") && s.contains("超级面板：已隐藏")));
+        std::fs::write(root.join(VISIBILITY_FILE), r#"{"qingdock.shortcuts":{"HideLauncher":true,"HideSelection":true}}"#).unwrap();
+        let hidden = load();
+        assert!(rows(&hidden).iter().all(|h| h.plugin != SHORTCUTS));
+        assert!(!after.shortcut_visible_on_disk(&root, home_hit).unwrap());
+        assert_eq!(hidden.query_quick_workbench(&HostInput::None, false), bench);
+        std::fs::remove_file(root.join(VISIBILITY_FILE)).unwrap();
+        assert_eq!(rows(&load()), expected);
+        std::fs::write(&prefs, "{}").unwrap();
+        assert_eq!(rows(&load()), pick);
+        assert!(before.shortcut_visible_on_disk(&root, old).unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn command_visibility_does_not_guess_or_repair_legacy_identity() {
+        let (root, _) = fixture();
+        let mut settings = command_visibility_settings();
+        settings.shortcuts[1].history_id = settings.shortcuts[0].history_id.clone();
+        let mut missing = settings.shortcuts[0].clone();
+        missing.keyword = "legacy".into();
+        missing.history_id = None;
+        settings.shortcuts.push(missing);
+        let input = HostInput::text("selection").unwrap();
+        let load = || Registry::load(&settings, &root, &root);
+        assert_eq!(load().query_pick(&input, &[]).iter().filter(|h| matches!(h.run, Run::Shortcut(_))).count(), 3);
+        std::fs::write(root.join(SHORTCUT_VISIBILITY_FILE),
+            r#"{"11111111111111111111111111111111":{"HideSelection":true}}"#).unwrap();
+        let r = load();
+        assert!(r.command_visibility_rows().iter().all(|(c, _)| c.history_id.is_none()));
+        assert_eq!(r.query_pick(&input, &[]).into_iter().filter_map(|h| if let Run::Shortcut(c) = h.run {
+            Some(c.keyword) } else { None }).collect::<Vec<_>>(), ["legacy"]);
+        std::fs::write(root.join(SHORTCUT_VISIBILITY_FILE), r#"{"legacy":{"HideSelection":true}}"#).unwrap();
+        let bad = load();
+        assert!(bad.query_pick(&input, &[]).iter().all(|h| !matches!(h.run, Run::Shortcut(_))));
+        assert_eq!(bad.query_quick_workbench(&HostInput::None, false).len(), 3);
+        assert!(bad.query_pick(&HostInput::None, &[]).iter().any(|h| matches!(h.run, Run::OpenQuickWorkbench)));
+        assert!(!root.join("config.json").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn saved_command_visibility_changes_only_its_file_and_detects_stale_writes() {
+        let (root, _) = fixture();
+        let settings = command_visibility_settings();
+        let id = settings.shortcuts[0].history_id.as_deref().unwrap();
+        let mut r = Registry::load(&settings, &root, &root);
+        let mut stale = Registry::load(&settings, &root, &root);
+        r.set_command_visibility(&root, id, Surface::Selection, false, || Ok(())).unwrap();
+        let file = root.join(SHORTCUT_VISIBILITY_FILE);
+        let hidden = std::fs::read(&file).unwrap();
+        assert!(stale.set_command_visibility(&root, id, Surface::Launcher, false, || Ok(())).is_err());
+        // A configuration change at staged rename must not overwrite a saved choice.
+        let visits = std::cell::Cell::new(0);
+        assert!(r.set_command_visibility(&root, id, Surface::Selection, true, || {
+            visits.set(visits.get() + 1); if visits.get() == 1 { Ok(()) } else { Err("changed".into()) }
+        }).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), hidden);
+        assert!(!root.join("config.json").exists() && !root.join(ENABLED_FILE).exists() && !root.join(VISIBILITY_FILE).exists());
+        let mut reopened = Registry::load(&settings, &root, &root);
+        assert_eq!(reopened.command_visibility_rows()[0].1, [true, false]);
+        reopened.set_command_visibility(&root, id, Surface::Selection, true, || Ok(())).unwrap();
+        assert_eq!(Registry::load(&settings, &root, &root).command_visibility_rows()[0].1, [true, true]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn workbench_has_its_own_scope_but_keeps_quick_command_rules() {
         let settings = Settings::parse(r#"{"Shortcuts":[
@@ -2958,6 +3157,7 @@ mod tests {
         let mut custom = Registry::default();
         let mut add = |id: &str, placements: Vec<Surface>, rule: Rule, scope: Option<Vec<Surface>>| {
             custom.entries.push(Entry {
+                ambiguous_id: None,
                 id: format!("fixture/{id}"), plugin: "fixture".into(), title: id.into(),
                 surfaces: placements, rules: vec![(rule, scope)], preview: None, run: Run::ObjectDetails,
             });
@@ -3161,6 +3361,7 @@ mod tests {
         let mut registry = Registry::load(&Settings::default(), &root, &root);
         // A normal plugin action should retain its existing default order.
         registry.entries.push(Entry {
+            ambiguous_id: None,
             id: "fixture/ordinary".into(), plugin: String::new(), title: "测试动作".into(),
             surfaces: vec![Surface::Selection], rules: vec![(Rule::Any, None)],
             preview: None, run: Run::ObjectDetails,
@@ -3191,6 +3392,7 @@ mod tests {
         let root = std::env::temp_dir().join("QingDock-stem-matching-fixture");
         let mut registry = Registry::load(&Settings::default(), &root, &root);
         registry.entries.push(Entry {
+            ambiguous_id: None,
             id: "fixture/whole-batch".into(),
             plugin: "fixture".into(),
             title: "原始路径".into(),
