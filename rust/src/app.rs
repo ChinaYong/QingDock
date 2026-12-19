@@ -5235,6 +5235,8 @@ impl App {
                         }).collect::<Vec<_>>().join("\r\n")
                     } else { Self::object_details(&self.launcher_object) };
                     Some((head, body, "查看详情"))
+                } else if self.launcher_object.kind() == InputKind::None {
+                    m.home_shortcut_usage().map(|body| ("快捷指令用法".into(), body, "运行指令"))
                 } else { None }
             })
         };
@@ -12676,6 +12678,9 @@ impl App {
                 "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\r\n",
                 "[Console]::Write('INPUT=[' + [Environment]::GetEnvironmentVariable('QINGDOCK_INPUT') + ']')\r\n",
             )).ok()?;
+            std::fs::create_dir(root.join("examples")).ok()?;
+            std::fs::write(root.join("examples/read-selection.ps1"),
+                include_bytes!("../../examples/read-selection.ps1")).ok()?;
             self.refresh_registry();
 
             let jobs = self.next;
@@ -12754,6 +12759,26 @@ impl App {
             set(self.search, "");
             self.dispatch_native_message(&wake);
             let empty_home = self.items.iter().all(|(_, a)| matches!(a, Action::App(_)));
+            let shortcut_row = |app: &Self, keyword: &str| app.items.iter().position(|(_, action)|
+                matches!(action, Action::Registered(hit) if matches!(&hit.run, Run::Shortcut(s) if s.keyword == keyword)));
+            let usage = |app: &Self, keyword: &str, effect: &str| app.preview_shown
+                && home_preview_token(app.preview_open) != 0 && get(app.preview_heading) == "快捷指令用法"
+                && get(app.preview_open) == "运行指令" && get(app.preview_body) ==
+                    format!("关键字：{keyword}\r\n{effect}\r\n执行前确认");
+            set(self.search, ">");
+            self.dispatch_native_message(&wake);
+            self.select_row(shortcut_row(self, "echo")?);
+            self.dispatch_native_message(&wake);
+            let browse = usage(self, "echo", "本次无文字，可输入关键字＋空格＋文字");
+            let browse_token = home_preview_token(self.preview_open);
+            set(self.search, "echo 轻坞");
+            self.dispatch_native_message(&wake);
+            self.select_row(shortcut_row(self, "echo")?);
+            self.dispatch_native_message(&wake);
+            let refreshed = usage(self, "echo", "传入关键字后的文字");
+            let home_preview_idle = browse_token != home_preview_token(self.preview_open)
+                && self.invoke_home_preview(browse_token).is_ok() && self.busy.is_none()
+                && self.next == jobs && self.app_history.json().ok()? == history_before;
             let has_input = |app: &Self, expected| app.items.iter().any(|(_, action)| {
                 matches!(action, Action::Registered(hit) if hit.input == expected
                     && matches!(&hit.run, Run::Shortcut(s) if s.keyword == "SyS" && s.use_input))
@@ -12764,19 +12789,32 @@ impl App {
                 self.dispatch_native_message(&wake);
                 has_input(self, expected)
             });
+            set(self.search, "票据：中文 样例");
+            self.dispatch_native_message(&wake);
+            self.select_row(shortcut_row(self, "SyS")?);
+            self.dispatch_native_message(&wake);
+            let capture_usage = usage(self, "SyS", "传入正则捕获的第 1 组");
+            set(self.search, "sy");
+            self.dispatch_native_message(&wake);
+            let system = self.items.iter().position(|(_, action)| matches!(action, Action::Registered(hit)
+                if hit.id == plugins::SYSTEM_RESOURCE && matches!(hit.run, Run::System)))?;
+            self.select_row(system);
+            self.dispatch_native_message(&wake);
+            let sys_token = home_preview_token(self.preview_open);
             set(self.search, "SYS tail");
             self.dispatch_native_message(&wake);
             let overridden = matches!(self.items.get(self.selected_row().max(0) as usize),
                 Some((_, Action::Registered(m))) if m.input == "tail"
                     && matches!(&m.run, Run::Shortcut(s) if s.keyword == "SyS" && s.confirm))
                 && self.items.iter().all(|(_, a)| !matches!(a, Action::Registered(m) if m.id == plugins::SYSTEM_RESOURCE))
-                && self.system_preview.is_none() && !self.preview_shown
-                && unsafe { IsWindowVisible(self.preview_open) == 0 };
+                && self.system_preview.is_none() && usage(self, "SyS", "传入关键字后的文字")
+                && sys_token != 0 && sys_token != home_preview_token(self.preview_open)
+                && self.invoke_home_preview(sys_token).is_ok() && self.view == View::Home && self.next == jobs;
             if !overridden || unsafe { GetForegroundWindow() != self.h || GetFocus() != self.search } {
                 return Some(false);
             }
 
-            let confirm = |app: &mut Self, choice| {
+            let confirm = |app: &mut Self, choice, from_preview| {
                 let target = match app.view {
                     View::Home => app.search,
                     View::Pick => app.active_results(),
@@ -12796,12 +12834,15 @@ impl App {
                 }));
                 let timer = unsafe { SetTimer(app.h, OWNED_ACTION_SMOKE_TIMER, 25, Some(answer_owned_smoke_dialog)) };
                 if timer != 0 {
-                    app.dispatch_native_message(&message);
+                    if from_preview {
+                        send(app.preview_open, BM_CLICK, 0, 0);
+                        app.dispatch_native_message(&wake);
+                    } else { app.dispatch_native_message(&message); }
                     unsafe { KillTimer(app.h, OWNED_ACTION_SMOKE_TIMER); }
                 }
                 OWNED_ACTION_SMOKE.take().is_some_and(|f| f.replied)
             };
-            let canceled = confirm(self, IDCANCEL) && self.view == View::Home
+            let canceled = confirm(self, IDCANCEL, false) && self.view == View::Home
                 && self.busy.is_none() && self.next == jobs && self.app_history.json().ok()? == history_before;
 
             self.capture_done(Ok(String::new()));
@@ -12816,7 +12857,7 @@ impl App {
                 has_input(self, expected) && unsafe { IsWindowVisible(self.edit) == 0 }
             });
 
-            let run_confirmed = |app: &mut Self, surface, query: &str, payload: &str| {
+            let run_confirmed = |app: &mut Self, surface, keyword: &str, query: &str, payload: &str, expected: &str| {
                 if app.busy.is_some() { return false; }
                 match surface {
                     Surface::Launcher => {
@@ -12829,16 +12870,18 @@ impl App {
                 }
                 let row = app.items.iter().position(|(_, action)| {
                     matches!(action, Action::Registered(hit) if hit.surface == surface && hit.input == payload
-                        && matches!(&hit.run, Run::Shortcut(s) if s.keyword == "SyS" && s.use_input
-                            && s.confirm && Path::new(&s.path) == command_path.as_path()))
+                        && matches!(&hit.run, Run::Shortcut(s) if s.keyword == keyword && s.use_input && s.confirm
+                            && if keyword == "echo" { s.path == "@app/examples/read-selection.ps1" }
+                                else { Path::new(&s.path) == command_path.as_path() }))
                 });
                 let Some(row) = row else {
                     Self::record_smoke(format_args!("shortcut setup run: surface={surface:?} matched=false"));
                     return false;
                 };
                 app.select_row(row);
+                app.dispatch_native_message(&wake);
                 let before = app.next;
-                let accepted = confirm(app, IDOK);
+                let accepted = confirm(app, IDOK, keyword == "echo");
                 let started = app.fixture_quick_output(before + 1).is_some() && app.next == before + 1
                     && app.busy.as_ref().is_some_and(|job| job.kind == Job::Script(ProcessLane::Quick));
                 let completed = app.pump_test_reply();
@@ -12846,18 +12889,28 @@ impl App {
                     if let Some(job) = &app.busy { job.cancel.store(true, Ordering::Relaxed); }
                     let _ = app.pump_test_reply();
                 }
-                let expected = format!("退出码：0\n\nINPUT=[{payload}]");
                 let exact_output = completed && started && app.fixture_quick_output(before + 1).is_some_and(|(frame, text, _)|
-                    unsafe { GetForegroundWindow() == frame && IsWindowVisible(text) != 0 } && get(text) == lines(&expected))
-                    && app.quick_process_output.as_ref().is_some_and(|output| output.text == expected);
+                    unsafe { GetForegroundWindow() == frame && IsWindowVisible(text) != 0 }
+                        && get(text).trim_end() == lines(expected).trim_end())
+                    && app.quick_process_output.as_ref().is_some_and(|output| lines(&output.text).trim_end() == lines(expected).trim_end());
+                let copy_ready = app.quick_settings.as_ref().and_then(|window| window.output.as_ref())
+                    .is_some_and(|pane| unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(
+                        pane.fixture_button(QuickOutputAction::Copy)) != 0 });
                 let returned = app.fixture_quick_button(QuickOutputAction::Home);
                 Self::record_smoke(format_args!(
                     "shortcut setup run: surface={surface:?} matched=true accepted={accepted} started_once={started} completed={completed} exact_output={exact_output}"
                 ));
-                accepted && started && completed && exact_output && returned
+                accepted && started && completed && exact_output && copy_ready && returned
             };
-            let ran_home = run_confirmed(self, Surface::Launcher, "票据：中文 样例", "中文 样例");
-            let ran_panel = run_confirmed(self, Surface::Selection, "票据：面板 样例", "面板 样例");
+            let ran_echo = run_confirmed(self, Surface::Launcher, "echo", "echo 轻坞", "轻坞",
+                "退出码：0\n\nCharacters: 2\nInput:\n轻坞");
+            let ran_home = run_confirmed(self, Surface::Launcher, "SyS", "票据：中文 样例", "中文 样例",
+                "退出码：0\n\nINPUT=[中文 样例]");
+            let ran_panel = run_confirmed(self, Surface::Selection, "SyS", "票据：面板 样例", "面板 样例",
+                "退出码：0\n\nINPUT=[面板 样例]");
+            Self::record_smoke(format_args!(
+                "home shortcut usage: browse={browse} refreshed={refreshed} stale_preview_no_run={home_preview_idle} capture_usage={capture_usage} echo_output={ran_echo}"
+            ));
 
             send(self.h, WM_COMMAND, NAV_PLUGINS as usize, 0);
             self.dispatch_native_message(&wake);
@@ -12880,7 +12933,8 @@ impl App {
                 "shortcut setup: default_consent={default_consent} quoted_path_saved={saved} home_rules={home_rules} panel_rules={panel_rules}"
             ));
             Some(invalid && saved && empty_home && overridden && canceled && panel_core && panel_text_filtered
-                && restored && home_rules && panel_rules && ran_home && ran_panel)
+                && restored && home_rules && panel_rules && ran_home && ran_panel
+                && browse && refreshed && home_preview_idle && capture_usage && ran_echo)
         })().unwrap_or(false);
 
         self.hotkeys.clear(self.h);

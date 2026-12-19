@@ -8,6 +8,7 @@ use std::{
 };
 
 const MANIFEST_MAX: u64 = 128 * 1024;
+const EXACT_KEYWORD_SCORE: i32 = 160;
 pub const ANYWHERE: &str = "qingdock.anywhere";
 pub const SHORTCUTS: &str = "qingdock.shortcuts";
 const BUILTIN_ANYWHERE: &str = include_str!("../assets/builtin/anywhere.json");
@@ -635,11 +636,47 @@ pub struct Match {
     pub input: String,
     pub preview: Option<InlinePreview>,
     pub input_kind: InputKind,
-    // A matching score and unchanged launch target do not preserve consent
-    // when the file rule that produced the candidate has changed.
-    file_rule: Option<FileRule>,
+    rule: MatchRule,
     pub run: Run,
     pub surface: Surface,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MatchRule {
+    Ordinary,
+    // An unchanged score and launch target do not preserve consent when
+    // the file rule that produced the candidate has changed.
+    Files(FileRule),
+    HomeShortcut(HomeShortcutText),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HomeShortcutText {
+    Empty,
+    KeywordTail,
+    AlternateKeyword(String),
+    WholeText,
+    RegexWholeInput,
+    RegexCapture(usize),
+    Url,
+}
+
+impl HomeShortcutText {
+    fn from_winner(rule: &Rule, input: &str, score: i32, primary: &str) -> Self {
+        if let Rule::Keyword(keyword) = rule {
+            if score == EXACT_KEYWORD_SCORE && !keyword.eq_ignore_ascii_case(primary) {
+                return Self::AlternateKeyword(keyword.clone());
+            }
+        }
+        if input.is_empty() { return Self::Empty; }
+        match rule {
+            Rule::Keyword(_) => Self::KeywordTail,
+            Rule::Regex(_, Some(group)) => Self::RegexCapture(*group),
+            Rule::Regex(_, None) => Self::RegexWholeInput,
+            Rule::Url => Self::Url,
+            _ => Self::WholeText,
+        }
+    }
 }
 // Internal typed lane: a Home text+image action is not a v1 Image or
 // ordinary Text match. The receipt contains no question or image bytes.
@@ -696,7 +733,7 @@ struct ScoredEntry<'entry, 'input> {
     entry: &'entry Entry,
     score: i32,
     input: &'input str,
-    file_rule: Option<&'entry FileRule>,
+    rule: &'entry Rule,
 }
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
@@ -995,8 +1032,43 @@ fn shortcut_paths<'a>(input: &'a HostInput, kinds: &[ShellItemKind], extensions:
 
 #[cfg(any(windows, test))]
 impl Match {
+    // Format only the selected Home row. The matching pass already picked the
+    // rule and extracted its text; never interpret that text as UI copy.
+    pub(crate) fn home_shortcut_usage(&self) -> Option<String> {
+        let (MatchRule::HomeShortcut(input), Run::Shortcut(command)) = (&self.rule, &self.run) else {
+            return None;
+        };
+        let effect = if !command.use_input {
+            "不传入搜索文字（已关闭）".into()
+        } else {
+            const EMPTY: &str = "本次无文字，可输入关键字＋空格＋文字";
+            match input {
+                HomeShortcutText::Empty => EMPTY.into(),
+                HomeShortcutText::AlternateKeyword(_) if self.input.is_empty() => EMPTY.into(),
+                HomeShortcutText::KeywordTail | HomeShortcutText::AlternateKeyword(_) => "传入关键字后的文字".into(),
+                HomeShortcutText::WholeText => "传入整段匹配文字".into(),
+                HomeShortcutText::RegexWholeInput => "传入整段输入，不限于正则命中部分".into(),
+                HomeShortcutText::RegexCapture(0) => "传入正则完整命中的文字".into(),
+                HomeShortcutText::RegexCapture(group) => format!("传入正则捕获的第 {group} 组"),
+                HomeShortcutText::Url => "传入完整网址".into(),
+            }
+        };
+        let confirm = if command.confirm { "执行前确认" } else { "不经确认直接执行" };
+        let (label, keyword) = match input {
+            HomeShortcutText::AlternateKeyword(keyword) => ("附加关键字", keyword),
+            _ => ("关键字", &command.keyword),
+        };
+        // A hand-edited config can have an arbitrarily long keyword or WIN32
+        // string terminators. Bound this display without changing matching.
+        let mut keyword = keyword.chars();
+        let shown: String = keyword.by_ref().take(48)
+            .map(|c| if c.is_control() { '�' } else { c }).collect();
+        let suffix = if keyword.next().is_some() { "…" } else { "" };
+        Some(format!("{label}：{shown}{suffix}\r\n{effect}\r\n{confirm}"))
+    }
+
     pub(crate) fn shortcut_file_paths<'a>(&self, input: &'a HostInput, kinds: &[ShellItemKind]) -> Option<&'a [PathBuf]> {
-        let Some(FileRule::ShortcutExtensions(extensions)) = &self.file_rule else { return None; };
+        let MatchRule::Files(FileRule::ShortcutExtensions(extensions)) = &self.rule else { return None; };
         if self.surface != Surface::Selection || self.input_kind != InputKind::FileList
             || self.plugin != SHORTCUTS || !matches!(self.run, Run::Shortcut(_))
         {
@@ -1797,7 +1869,7 @@ impl Registry {
         let kind = input.kind();
         let t = input.as_text().unwrap_or("").trim();
         self.score_entries(QueryScope::Host(surface), input, command_only, kinds, translation_body, launcher_exact_text)
-            .into_iter().map(|ScoredEntry { entry, score, input, file_rule }| Match {
+            .into_iter().map(|ScoredEntry { entry, score, input, rule }| Match {
                 id: entry.id.clone(),
                 score,
                 title: entry.title.clone(),
@@ -1811,7 +1883,12 @@ impl Registry {
                 },
                 preview: entry.preview.as_ref().and_then(|p| p.resolve(if input.is_empty() { t } else { input })),
                 input_kind: kind,
-                file_rule: file_rule.cloned(),
+                rule: match (rule, &entry.run) {
+                    (Rule::Files(rule), _) => MatchRule::Files(rule.clone()),
+                    (_, Run::Shortcut(command)) if surface == Surface::Launcher && matches!(kind, InputKind::None | InputKind::Text) =>
+                        MatchRule::HomeShortcut(HomeShortcutText::from_winner(rule, input, score, &command.keyword)),
+                    _ => MatchRule::Ordinary,
+                },
                 run: entry.run.clone(),
                 surface,
             }).collect()
@@ -1821,7 +1898,6 @@ impl Registry {
         &'entry self, scope: QueryScope, input: &'input HostInput, command_only: bool, kinds: &[ShellItemKind],
         translation_body: Option<&'input str>, launcher_exact_text: Option<(&'input str, bool)>,
     ) -> Vec<ScoredEntry<'entry, 'input>> {
-        const EXACT_KEYWORD_SCORE: i32 = 160;
         let surface = scope.rule_surface();
         let kind = input.kind();
         let raw = input.as_text().unwrap_or("");
@@ -1841,7 +1917,7 @@ impl Registry {
             {
                 continue;
             }
-            let mut best: Option<(i32, &str, Option<&FileRule>)> = None;
+            let mut best: Option<(i32, &str, &Rule)> = None;
             for r in a.rules_for(surface) {
                 let res = match r {
                     Rule::Keyword(k) if !head.is_empty() && head.eq_ignore_ascii_case(k) => {
@@ -1913,15 +1989,11 @@ impl Registry {
                 };
                 if let Some((score, input)) = res {
                     if best.is_none_or(|x| x.0 < score) {
-                        let file_rule = match r {
-                            Rule::Files(rule) => Some(rule),
-                            _ => None,
-                        };
-                        best = Some((score, input, file_rule));
+                        best = Some((score, input, r));
                     }
                 }
             }
-            if let Some((score, input, file_rule)) = best {
+            if let Some((score, input, rule)) = best {
                 if a.needs_url_payload() && crate::url_input::parse(input).is_none() {
                     continue;
                 }
@@ -1930,7 +2002,7 @@ impl Registry {
                     (Run::ConfigureTranslation, QueryScope::Host(Surface::Selection)) => score - 8,
                     _ => score,
                 };
-                result.push(ScoredEntry { entry: a, score, input, file_rule });
+                result.push(ScoredEntry { entry: a, score, input, rule });
             }
         }
         // An actually eligible existing exact keyword keeps its established meaning.

@@ -288,6 +288,66 @@ mod tests {
     }
 
     #[test]
+    fn home_shortcut_usage_follows_winning_rule_and_input_policy() {
+        let profile = Profile::create();
+        let settings = Settings::parse(r#"{"Shortcuts":[
+            {"Name":"回显","Keyword":"echo","Path":"private-program.ps1","UseInput":true},
+            {"Name":"票据","Keyword":"ticket","Path":"private-program.ps1","Args":["private-argument"],
+             "UseInput":true,"Confirm":false,"Match":[
+              {"Kind":"Regex","Value":"^票据：(前缀)/(.+)$","Capture":2},
+              {"Kind":"Regex","Value":"ID=[0-9]+"},
+              {"Kind":"Regex","Value":"^ticket (?:.+)(!)$","Capture":1},
+              {"Kind":"Keyword","Value":"tk"},
+              {"Kind":"Url"}]},
+            {"Name":"固定命令","Keyword":"fixed","Path":"private-program.ps1","Args":["private-argument"]}
+        ]}"#).unwrap();
+        let registry = Registry::load(&settings, &profile.0, &profile.0);
+        let pins = Pins::default();
+        let history = AppHistory::default();
+        let none = HostInput::None;
+        let make = |registry: &Registry, input| plan::<()>(&SurfaceQuery::new(input),
+            Catalog { registry, pins: &pins, apps: &[], history: &history,
+                settings: &settings, terminal_quick_output: None, terminal_pick_translation: None }, []);
+        const EMPTY: &str = "本次无文字，可输入关键字＋空格＋文字";
+        const CONFIRM: &str = "执行前确认";
+        const DIRECT: &str = "不经确认直接执行";
+        for (query, keyword, alias, payload, effect, confirmation) in [
+            (">", "echo", None, "", EMPTY, CONFIRM),
+            (">", "ticket", None, "", EMPTY, DIRECT),
+            ("ec", "echo", None, "", EMPTY, CONFIRM),
+            ("echo", "echo", None, "", EMPTY, CONFIRM),
+            ("echo 轻坞", "echo", None, "轻坞", "传入关键字后的文字", CONFIRM),
+            ("票据：前缀/合成示例", "ticket", None, "合成示例", "传入正则捕获的第 2 组", DIRECT),
+            ("前缀 ID=2048 尾部", "ticket", None, "前缀 ID=2048 尾部", "传入整段输入，不限于正则命中部分", DIRECT),
+            (RAW_URL, "ticket", None, RAW_URL, "传入完整网址", DIRECT),
+            ("ticket 合成示例!", "ticket", None, "合成示例!", "传入关键字后的文字", DIRECT),
+            ("tk", "ticket", Some("tk"), "", EMPTY, DIRECT),
+            ("TK 别名输入", "ticket", Some("tk"), "别名输入", "传入关键字后的文字", DIRECT),
+            ("fixed 合成示例", "fixed", None, "合成示例", "不传入搜索文字（已关闭）", CONFIRM),
+        ] {
+            let rows = make(&registry, SurfaceInput::Home { raw: query, object: &none });
+            let hit = rows.rows.iter().find_map(|(_, row)| match row {
+                Target::Registered(hit) if matches!(&hit.run, Run::Shortcut(s) if s.keyword == keyword) => Some(hit),
+                _ => None,
+            }).unwrap_or_else(|| panic!("missing {keyword} for {query}"));
+            assert_eq!(hit.input, payload);
+            let label = alias.map_or_else(|| format!("关键字：{keyword}"), |key| format!("附加关键字：{key}"));
+            assert_eq!(hit.home_shortcut_usage(), Some(format!("{label}\r\n{effect}\r\n{confirmation}")));
+        }
+
+        let pick = || SurfaceInput::Pick { raw: "票据：前缀/合成示例", object: &none, kinds: &[], unavailable: false };
+        assert!(make(&registry, pick()).rows.iter().any(|(_, row)| matches!(row, Target::Registered(hit)
+            if hit.id == "qingdock.shortcuts/ticket" && hit.input == "合成示例" && hit.home_shortcut_usage().is_none())));
+        std::fs::write(profile.0.join(plugins::VISIBILITY_FILE),
+            r#"{"qingdock.shortcuts":{"HideLauncher":true}}"#).unwrap();
+        let hidden = Registry::load(&settings, &profile.0, &profile.0);
+        assert!(!make(&hidden, SurfaceInput::Home { raw: ">", object: &none }).rows.iter().any(|(_, row)|
+            matches!(row, Target::Registered(hit) if hit.plugin == plugins::SHORTCUTS)));
+        assert!(make(&hidden, pick()).rows.iter().any(|(_, row)|
+            matches!(row, Target::Registered(hit) if hit.id == "qingdock.shortcuts/ticket")));
+    }
+
+    #[test]
     fn same_v1_action_id_and_exact_url_are_planned_for_home_and_pick() {
         let profile = Profile::create();
         let sample = profile.0.join("plugins/sample");
