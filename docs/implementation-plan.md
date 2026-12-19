@@ -20,6 +20,16 @@ T1 的主页用法提示、T2 的预设试配是首批可试成果，不等于�
 
 **v07 对齐的入队规则。** [最终原型](design/README.md)用于对照一条要交付的原生用户流程。先查[当前实现和证据](feature-matrix.md)，再选对应[验收用例](workflow-acceptance.md)。[待决功能](../DESIGN.md#v07-对齐与待决范围)不因原型可点击就加入当前优先级；先明确边界和授权，不用 CSS 或浏览器弹窗替代 Win32 行为。
 
+## v07 交付记录
+
+以下已合入主线。托管 Windows、规则测试与实机分开记；不据此判定相邻流程已验收。
+
+- **本地文档和独立布局**（`f111db2`，[#571](https://github.com/ChinaYong/QingDock/actions/runs/50517732716)、[#572](https://github.com/ChinaYong/QingDock/actions/runs/50518496152)）：Home 和 Pick 支持单个 TXT/MD 离线只读预览，显式复制正文；Home 返回恢复原搜索，Pick 关闭后下次重新取选区。原生烟测核对 Home 正文复制与返回，以及「外观与搜索」分别设置两处布局、面板就地切换、保留搜索目标；不代替真实 Explorer。
+- **独立对话临时换模型**（`4f82211`，[#573](https://github.com/ChinaYong/QingDock/actions/runs/50519199880)、[#574](https://github.com/ChinaYong/QingDock/actions/runs/50519838419)）：搜索连接和模型，键盘选中只影响本次对话；取消或选择不发请求，不改已保存的预设。
+- **编辑预设时搜索模型**（`1967db3`，[#575](https://github.com/ChinaYong/QingDock/actions/runs/50520193768)、[#576](https://github.com/ChinaYong/QingDock/actions/runs/50521076237)）：选择只改草稿，换目标清除原目标的附件允许项；取消不改绑定、不发送。另验显式保存和重开后的绑定。
+- **本地启动选择与自动取名**（`a47ab554`，[#580](https://github.com/ChinaYong/QingDock/actions/runs/50524273506)）：可选单个文件或文件夹，或手填本地绝对路径；可留空自动取名，显式保存才提交。托管设置烟测用模拟选择结果验证暂填、取消、拒收无效路径、保留自定义名称及自动取名后的保存草稿；未实测系统选择框或保存后从主页搜索并打开。Windows 主测试 335 通过、0 失败、2 跳过，单独的外部 v1 原生用例 1 通过、0 失败；[同提交测试包](https://github.com/ChinaYong/QingDock/actions/runs/50524273506/artifacts/17324527171)已校验，Release 作业跳过。
+- **快捷指令分类**（`39916ee`，[#578](https://github.com/ChinaYong/QingDock/actions/runs/50523025428)）：在分类内按名称／关键字找回原条目；验了保存配置后的重开、清除分类、取消和未完成新增的草稿保护。Windows 主测试 333 通过、0 失败、2 跳过；单独的外部 v1 原生用例 1 通过、0 失败。[同提交便携测试包](https://github.com/ChinaYong/QingDock/actions/runs/50523025428/artifacts/17323892345)通过校验，Release 作业跳过。
+
 ## 每项同时测性能
 
 改之前留一组样本，改后同条件复跑。按[质量协议](quality.md#随功能开发测什么)，T1 测候选和提示延迟，T2 测到草稿可编辑的时间，T3 区分触发、取词和动作执行。用[现有采样](../tools/Measure-Launcher.ps1)对照空闲、启用未调用、使用后收起三种状态。没有同机数据就标待测。首次留下基线和复跑命令，不单独搭监控平台。
