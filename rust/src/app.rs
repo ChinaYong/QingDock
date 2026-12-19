@@ -26,6 +26,7 @@ use crate::anywhere_question::ReplyOwner;
 use crate::anywhere_question_window::QuestionWindow;
 use crate::{
     action_session::{ActionStamp, Consent, InputEpoch, TranslationPermit},
+    quick_receipt::{Channel, Channels},
     quick_output::{self, Action as QuickOutputAction, Page as QuickPage, Phase as QuickOutputPhase},
     quick_workbench::{self, Workbench},
     conversation::{Conversation, Recent},
@@ -1085,6 +1086,15 @@ struct ProcessOutput {
     id: u64,
     text: String,
     status: String,
+    // Quick lane only, paired with this job's immutable terminal report.
+    quick: Option<(Box<Channels>, Channel)>,
+}
+
+impl ProcessOutput {
+    fn channel(&self) -> Channel { self.quick.as_ref().map_or(Channel::Report, |(_, ch)| *ch) }
+    fn stream(&self) -> Option<&crate::quick_receipt::Stream> {
+        self.quick.as_ref().and_then(|(streams, ch)| streams.stream(*ch))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1309,6 +1319,7 @@ enum Worker {
     SelectedObject(u64, Option<(i32, i32)>, Box<HostInput>, Vec<ShellItemKind>, Option<usize>),
     IndexReady(u64, Vec<IndexedApp>),
     Chunk(u64, String),
+    QuickDone(u64, native::QuickCompletion),
     Done(u64, Res<String>, bool), // final flag: qualifying assistant completion
     UrlFingerprint(u64, Res<u64>),
     ExternalActionEvidence(u64, std::time::Instant, Res<external_home_evidence::Evidence>),
@@ -8076,7 +8087,7 @@ impl App {
         self.open_running_quick_output(id, "正在运行……", home);
         if self.test && SHORTCUT_HISTORY_SMOKE.get() { return Ok(()); }
         let bridge = self.bridge.clone();
-        thread::spawn(move || bridge.send(Worker::Done(id, native::script(&command, &path, &input, &stop), false)));
+        thread::spawn(move || bridge.send(Worker::QuickDone(id, native::quick_script(&command, &path, &input, &stop))));
         Ok(())
     }
 
@@ -8098,7 +8109,7 @@ impl App {
     fn refresh_quick_output(&mut self) {
         let Some(pane) = self.quick_settings.as_mut().and_then(|window| window.output.as_mut()) else { return; };
         let Some(output) = &self.quick_process_output else {
-            pane.present(None, QuickOutputPhase::Terminal, "", "还没有快捷指令输出。");
+            pane.present(None, QuickOutputPhase::Terminal, Channel::Report, false, "", false, "还没有快捷指令输出。");
             return;
         };
         let running = self.busy.as_ref().filter(|job| job.id == output.id
@@ -8108,7 +8119,12 @@ impl App {
             Some(_) => QuickOutputPhase::Running,
             None => QuickOutputPhase::Terminal,
         };
-        pane.present(Some(output.id), phase, &output.text, &output.status);
+        let stream = output.stream();
+        let notice = stream.zip(output.quick.as_ref()).map(|(s, (channels, _))|
+            format!("{} {}", output.status, s.notice(channels.interrupted)));
+        pane.present(Some(output.id), phase, output.channel(), output.quick.is_some(),
+            stream.map_or(output.text.as_str(), |s| s.text.as_str()),
+            stream.map_or_else(|| !output.text.trim().is_empty(), |s| s.copyable()), notice.as_deref().unwrap_or(&output.status));
     }
 
     fn reveal_quick_output(&mut self) -> bool {
@@ -8183,6 +8199,14 @@ impl App {
         }
         let Some(output) = self.quick_process_output.as_ref().filter(|output|
             output.id == id && self.terminal_process_output_id(ProcessLane::Quick) == Some(id)) else { return Ok(()); };
+        if let QuickOutputAction::Channel(to) = request.action {
+            if Self::quick_window_transition_pending(owner) { return Ok(()); }
+            if let Some((_, selected)) = self.quick_process_output.as_mut().and_then(|out| out.quick.as_mut()) {
+                *selected = to;
+                self.refresh_quick_output();
+            }
+            return Ok(());
+        }
         let current = || {
             // A modal picker can return before a queued system Close/Minimize
             // reaches the outer pump. Do not consume or dispatch that request.
@@ -8193,7 +8217,19 @@ impl App {
         let notice = match request.action {
             QuickOutputAction::Copy => {
                 let sequence = host_clipboard::launcher_clipboard_sequence();
-                native::copy_if_unchanged(owner, &quick_output::windows_text(&output.text), sequence, || current())?;
+                if let Some(stream) = output.stream() {
+                    if !stream.copyable() { return Ok(()); }
+                    // CF_UNICODETEXT can preserve LF/CR verbatim. Only the native
+                    // Edit needs display normalization; never copy that projection.
+                    native::copy_if_unchanged(owner, &stream.text, sequence, current)?;
+                    if current() {
+                        if let (Some(pane), Some((channels, _))) = (&window.output, &output.quick) {
+                            pane.feedback(request, &format!("已复制该通道。{}", stream.notice(channels.interrupted)));
+                        }
+                    }
+                    return Ok(());
+                }
+                native::copy_if_unchanged(owner, &quick_output::windows_text(&output.text), sequence, current)?;
                 if !current() { return Ok(()); }
                 if output.text.contains('\0') {
                     "已复制输出；空字符显示为 ␀，保存输出可保留原文。".to_owned()
@@ -8203,8 +8239,11 @@ impl App {
             }
             QuickOutputAction::Save => {
                 if !self.choose_output_file(owner, &output.text, true, current)? { return Ok(()); }
-                if output.status == "完成。" { "已保存输出。".to_owned() }
-                else { format!("{}已保存输出。", output.status) }
+                match (output.stream(), &output.quick) {
+                    (Some(stream), Some((channels, _))) => format!("已保存完整报告。{}", stream.notice(channels.interrupted)),
+                    _ if output.status == "完成。" => "已保存输出。".to_owned(),
+                    _ => format!("{}已保存输出。", output.status),
+                }
             }
             _ => return Ok(()),
         };
@@ -8403,7 +8442,7 @@ impl App {
         });
         if anywhere.is_some() { return Ok((self.next, stop)); }
         if let Job::Script(lane) = kind {
-            let output = Some(ProcessOutput { id: self.next, text: String::new(), status: String::new() });
+            let output = Some(ProcessOutput { quick: None, id: self.next, text: String::new(), status: String::new() });
             match lane {
                 ProcessLane::Host => self.process_output = output,
                 ProcessLane::Quick => self.quick_process_output = output,
@@ -8473,7 +8512,7 @@ impl App {
         self.switch_with_log(View::Log, Some(id));
     }
 
-    fn finish_process(&mut self, job: Active, result: Res<String>) {
+    fn finish_process(&mut self, job: Active, result: Res<String>, channels: Option<Box<Channels>>) {
         let Job::Script(lane) = job.kind else { return; };
         if job.is_stale() { return; }
         let output_is_current = match lane {
@@ -8503,6 +8542,7 @@ impl App {
         };
         let Some(output) = output.filter(|output| output.id == job.id) else { return; };
         output.text = text;
+        output.quick = channels.map(|channels| (channels, Channel::Report));
         output.status = status;
         // The same output may be hidden. Update its controls without showing
         // or focusing the window, and never touch a different document.
@@ -9747,7 +9787,7 @@ impl App {
         };
         self.open_running_quick_output(id, "正在运行文件指令……", None);
         let bridge = self.bridge.clone();
-        thread::spawn(move || bridge.send(Worker::Done(id, native::collect_process(child, None, &stop), false)));
+        thread::spawn(move || bridge.send(Worker::QuickDone(id, native::collect_quick(child, &stop))));
         Ok(())
     }
 
@@ -10314,6 +10354,12 @@ impl App {
                         _ => {}
                     }
                 }
+                Worker::QuickDone(id, (report, channels)) => {
+                    if self.busy.as_ref().is_some_and(|job| job.id == id && job.kind == Job::Script(ProcessLane::Quick)) {
+                        let job = self.busy.take().unwrap();
+                        self.finish_process(job, report, channels);
+                    }
+                }
                 Worker::Done(id, v, complete_answer) => {
                     if self.busy.as_ref().is_none_or(|j| j.id != id) {
                         continue;
@@ -10341,7 +10387,7 @@ impl App {
                     }
                     if self.busy.as_ref().is_some_and(|j| matches!(j.kind, Job::Script(_))) {
                         let job = self.busy.take().unwrap();
-                        self.finish_process(job, v);
+                        self.finish_process(job, v, None);
                         continue;
                     }
                     if self.assistant_reply_in_flight() {
@@ -15117,7 +15163,7 @@ impl App {
         let parked_quick = self.quick_settings.take();
         const EXTERNAL: &str = "宿主插件自己的输出";
         let host_id = self.next;
-        let host_process = self.process_output.replace(ProcessOutput { id: host_id, text: EXTERNAL.into(), status: "完成。".into() });
+        let host_process = self.process_output.replace(ProcessOutput { quick: None, id: host_id, text: EXTERNAL.into(), status: "完成。".into() });
         let selection = (std::mem::take(&mut self.selection_input), self.selection_error.take(),
             std::mem::replace(&mut self.selection_object, HostInput::None), std::mem::take(&mut self.selection_item_kinds));
         let search = get(self.search);
@@ -15138,7 +15184,7 @@ $value = [Environment]::GetEnvironmentVariable('QINGDOCK_INPUT', [EnvironmentVar
 $receipt = if ($null -eq $value) { 'ABSENT' } else { As-Hex $value }
 $stdin = [Console]::OpenStandardInput().ReadByte()
 $text = [string][char]0x4e2d + [char]::ConvertFromUtf32(0x1f98a)
-[Console]::Write(('ARG={0};INPUT={1};STDIN={2};TEXT={3}' -f (As-Hex $Literal), $receipt, $stdin, $text))
+[Console]::Write(('{{"note":"[stderr]","detail":"ARG={0};INPUT={1};STDIN={2};TEXT={3}"}}' -f (As-Hex $Literal), $receipt, $stdin, $text) + [char]10)
 if ($Code -ne 0) { [Console]::Error.Write('qc-fixture-stderr') }
 exit $Code
 "#;
@@ -15262,7 +15308,9 @@ exit $Code
                 let completed = started && self.pump_test_reply() && self.next == before + 1;
                 let delivered = if expected.use_input { hex(payload) } else { "ABSENT".into() };
                 let stderr = if code == 0 { "" } else { "\n[stderr]\nqc-fixture-stderr" };
-                let expected_log = format!("退出码：{code}\n\nARG={};INPUT={delivered};STDIN=-1;TEXT=中🦊{stderr}", hex(ARG));
+                let detail = format!("ARG={};INPUT={delivered};STDIN=-1;TEXT=中🦊", hex(ARG));
+                let json = format!("{{\"note\":\"[stderr]\",\"detail\":\"{detail}\"}}\n");
+                let expected_log = format!("退出码：{code}\n\n{json}{stderr}");
                 let exact_log = completed
                     && self.quick_process_output.as_ref().is_some_and(|output| output.text == expected_log);
                 let visible = completed && shown.is_some_and(|(frame, text, _)| unsafe {
@@ -15280,6 +15328,49 @@ exit $Code
                     expected.use_input
                 ));
                 if !(accepted && exact_log && visible && focus_kept && status && history_ok) { return Ok(false); }
+
+                if back_layout.is_none() && ((code == 0 && surface == Surface::Launcher)
+                    || (code != 0 && surface == Surface::Selection)) {
+                    let Some((frame, body, _)) = shown else { return Ok(false); };
+                    let pick = |ch| QuickOutputAction::Channel(ch);
+                    let seq = host_clipboard::launcher_clipboard_sequence;
+                    let unattended_clipboard = std::env::var_os("QINGDOCK_CI_CAPTURE").is_some()
+                        && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+                        && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted");
+                    let initial = seq();
+                    let stdout = self.fixture_quick_button(pick(Channel::Stdout)) && get(body) == lines(&json);
+                    // Keep one *real* pending Copy activation. Switching views must retire its
+                    // presentation stamp before the clipboard handoff, even in the same job.
+                    let Some(pane) = self.quick_settings.as_ref().and_then(|w| w.output.as_ref()) else { return Ok(false); };
+                    send(pane.fixture_button(QuickOutputAction::Copy), BM_CLICK, 0, 0);
+                    let Some(old) = pane.take_request() else { return Ok(false); };
+                    let expected_err = if code == 0 { "" } else { "qc-fixture-stderr" };
+                    let stderr = self.fixture_quick_button(pick(Channel::Stderr)) && get(body) == expected_err;
+                    let stale = !self.quick_output_is_current(old);
+                    if unattended_clipboard {
+                        self.quick_output_action(old)?;
+                    }
+                    let empty_or_ready = self.quick_settings.as_ref().and_then(|w| w.output.as_ref()).is_some_and(|p| {
+                        let enabled = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(p.fixture_button(QuickOutputAction::Copy)) };
+                        (enabled != 0) == !expected_err.is_empty()
+                    });
+                    if code == 0 && !self.fixture_quick_button(pick(Channel::Stdout)) { return Ok(false); }
+                    let copy_text = if code == 0 { json.as_str() } else { expected_err };
+                    let untouched = !unattended_clipboard || seq() == initial;
+                    let copied = !unattended_clipboard || (self.fixture_quick_button(QuickOutputAction::Copy)
+                        && seq() != initial && matches!(host_clipboard::read_launcher_clipboard(seq(), true),
+                            Some(LauncherClipboard::Text(units)) if units == copy_text.encode_utf16().collect::<Vec<_>>()));
+                    REPLY_SAVE_SMOKE_PICKER.with(|f| *f.borrow_mut() = Some((frame, 0, String::new(), false)));
+                    let saved_report = self.fixture_quick_button(QuickOutputAction::Save)
+                        && REPLY_SAVE_SMOKE_PICKER.with(|f| f.borrow().as_ref().is_some_and(|e| e.1 == 1 && e.2 == expected_log));
+                    REPLY_SAVE_SMOKE_PICKER.with(|f| { f.borrow_mut().take(); });
+                    let report = self.fixture_quick_button(pick(Channel::Report)) && get(body) == lines(&expected_log);
+                    let once = self.next == before + 1 && self.busy.is_none();
+                    Self::record_smoke(format_args!("quick channels code={code} stdout={stdout} stderr={stderr} stale={stale} availability={empty_or_ready} clipboard_untouched={untouched} guarded_copy={unattended_clipboard}/{copied} saved_report={saved_report} report={report} no_rerun={once}"));
+                    if !(stdout && stderr && stale && empty_or_ready && untouched && copied && saved_report && report && once) {
+                        return Ok(false);
+                    }
+                }
 
                 if let Some(layout) = back_layout {
                     let indexed = self.apps.iter().any(|a| a.path == reflow_path);
@@ -15730,7 +15821,7 @@ exit $Code
         };
         let passed = (|| -> Option<bool> {
             let seed = |id, text: &str, status: &str| ProcessOutput {
-                id, text: text.into(), status: status.into(),
+                quick: None, id, text: text.into(), status: status.into(),
             };
             self.settings.panel_grid = false;
             empty(self);
@@ -20759,7 +20850,7 @@ exit $Code
         let saved_config = std::mem::replace(&mut self.config, path);
         let saved_revision = self.config_revision.replace(revision);
         let saved_registry = std::mem::take(&mut self.registry);
-        let saved_process = self.process_output.replace(ProcessOutput { id: 0, text: SCRIPT.into(), status: String::new() });
+        let saved_process = self.process_output.replace(ProcessOutput { quick: None, id: 0, text: SCRIPT.into(), status: String::new() });
         let saved_output = std::mem::take(&mut self.translation_output);
         self.registry = Registry::load(&self.settings, &root, &root);
         self.capture_done(Ok(smoke::QUESTION.into()));

@@ -215,19 +215,19 @@ pub fn script_path(s: &Shortcut, exe_dir: &Path, config_dir: &Path) -> Res<PathB
         Err("快捷指令支持本地 .ps1、.exe、.cmd 和 .bat。".into())
     }
 }
-fn decode_console(raw: &[u8]) -> String {
+// Preserve the legacy console decoding while marking text that was guessed or lossy.
+fn decode_console(raw: &[u8]) -> (String, bool) {
     if let Some(b) = raw.strip_prefix(&[0xff, 0xfe]) {
-        return String::from_utf16_lossy(
-            &b.as_chunks::<2>()
-                .0
-                .iter()
-                .map(|v| u16::from_le_bytes(*v))
-                .collect::<Vec<_>>(),
-        );
+        let units: Vec<_> = b.as_chunks::<2>().0.iter().map(|v| u16::from_le_bytes(*v)).collect();
+        let odd = b.len() % 2 != 0;
+        return match String::from_utf16(&units) {
+            Ok(text) => (text, odd),
+            Err(_) => (String::from_utf16_lossy(&units), true),
+        };
     }
     let raw = raw.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(raw);
     if let Ok(s) = std::str::from_utf8(raw) {
-        return s.into();
+        return (s.into(), false);
     }
     // Windows command shells may return OEM text. Try the system OEM code page after UTF-8.
     unsafe {
@@ -243,11 +243,11 @@ fn decode_console(raw: &[u8]) -> String {
                 n,
             );
             if written > 0 {
-                return String::from_utf16_lossy(&buf[..written as usize]);
+                return (String::from_utf16_lossy(&buf[..written as usize]), true);
             }
         }
     }
-    String::from_utf8_lossy(raw).into_owned()
+    (String::from_utf8_lossy(raw).into_owned(), true)
 }
 
 // Drain each pipe fairly on the existing process worker. A descendant can
@@ -298,20 +298,20 @@ impl PipeOutput {
         remaining < budget
     }
 
-    fn render(self, report_open_pipe: bool) -> String {
-        let mut text = decode_console(&self.bytes);
-        if self.truncated { text.push_str("\n［超出显示上限］"); }
-        if self.read_error {
-            text.push_str("\n［部分输出无法读取］");
-        } else if report_open_pipe && !self.finished {
-            text.push_str("\n［输出通道尚未关闭；仅显示指令退出时已收到的内容］");
-        }
-        text
+    fn decoded(self, report_open_pipe: bool) -> crate::quick_receipt::Stream {
+        let (text, uncertain_encoding) = decode_console(&self.bytes);
+        crate::quick_receipt::Stream { text, uncertain_encoding, truncated: self.truncated, read_error: self.read_error,
+            open: report_open_pipe && !self.finished && !self.read_error }
     }
 }
 
-pub fn script(s: &Shortcut, p: &Path, input: &str, stop: &AtomicBool) -> Res<String> {
-    execute(p, &s.args, s.use_input.then_some(input), None, &[], stop)
+pub(crate) type QuickCompletion = (Res<String>, Option<Box<crate::quick_receipt::Channels>>);
+
+pub(crate) fn quick_script(s: &Shortcut, p: &Path, input: &str, stop: &AtomicBool) -> QuickCompletion {
+    match spawn_process(p, &s.args, s.use_input.then_some(input), false, &[]) {
+        Ok(child) => collect_quick(child, stop),
+        Err(error) => (Err(error), None),
+    }
 }
 pub fn save_plugin_state(root: &Path, value: &str) -> Res<()> {
     save_json(root, "plugins-enabled.json", value)
@@ -778,12 +778,30 @@ pub(crate) fn collect_process_observed(child: Child, stdin: Option<Vec<u8>>, sto
 }
 
 fn collect_process_with_deadline(
+    child: Child,
+    stdin: Option<Vec<u8>>,
+    stop: &AtomicBool,
+    timed_out: impl FnMut(Duration) -> bool,
+    #[cfg(test)] observation: Option<&Arc<ProcessCollectorObservation>>,
+) -> Res<String> {
+    let (end, channels) = collect_captured(child, stdin, stop, timed_out, #[cfg(test)] observation)?;
+    channels.report(end)
+}
+
+pub(crate) fn collect_quick(child: Child, stop: &AtomicBool) -> QuickCompletion {
+    match collect_captured(child, None, stop, |elapsed| elapsed > Duration::from_secs(60), #[cfg(test)] None) {
+        Ok((end, channels)) => (channels.report(end), Some(Box::new(channels))),
+        Err(error) => (Err(error), None),
+    }
+}
+
+fn collect_captured(
     mut child: Child,
     stdin: Option<Vec<u8>>,
     stop: &AtomicBool,
     mut timed_out: impl FnMut(Duration) -> bool,
     #[cfg(test)] observation: Option<&Arc<ProcessCollectorObservation>>,
-) -> Res<String> {
+) -> Res<(crate::quick_receipt::End, crate::quick_receipt::Channels)> {
     #[cfg(test)]
     if let Some(observation) = observation { observation.record(&observation.entered, 1); }
     if stop.load(Ordering::Acquire) {
@@ -841,30 +859,13 @@ fn collect_process_with_deadline(
         }
         if !stdout_progress && !stderr_progress { thread::sleep(Duration::from_millis(15)); }
     };
-    let mut stdout = captured_out.render(outcome.is_ok());
-    let stderr = captured_err.render(outcome.is_ok());
-    if !stderr.is_empty() {
-        stdout.push_str("\n[stderr]\n");
-        stdout.push_str(&stderr);
-    }
-    let status = match outcome {
-        Ok(status) => status,
-        Err(reason) if stdout.is_empty() => return Err(reason.into()),
-        Err(reason) => return Err(format!("{reason}\n\n［未完成的输出］\n{stdout}")),
+    let interrupted = outcome.is_err();
+    let end = match outcome {
+        Ok(status) => crate::quick_receipt::End::Exit { code: status.code(), success: status.success() },
+        Err(reason) => crate::quick_receipt::End::Interrupted(reason),
     };
-    let report = format!(
-        "退出码：{}\n\n{}",
-        status
-            .code()
-            .map(|n| n.to_string())
-            .unwrap_or_else(|| "?".into()),
-        stdout
-    );
-    if status.success() {
-        Ok(report)
-    } else {
-        Err(report)
-    }
+    Ok((end, crate::quick_receipt::Channels { stdout: captured_out.decoded(!interrupted),
+        stderr: captured_err.decoded(!interrupted), interrupted }))
 }
 
 struct Clip;

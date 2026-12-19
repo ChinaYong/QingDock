@@ -68,6 +68,8 @@ mod plugins;
 mod settings_ui;
 #[cfg(windows)]
 mod plugin_frame;
+#[cfg(any(windows, test))]
+mod quick_receipt;
 #[cfg(windows)]
 mod quick_output;
 #[cfg(windows)]

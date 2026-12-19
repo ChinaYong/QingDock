@@ -1,5 +1,5 @@
 //! Read-only native projection for a single process receipt in the Quick Commands frame.
-use crate::{core::Res, native::wide, plugin_frame::{self, Identity}};
+use crate::{quick_receipt::Channel, core::Res, native::wide, plugin_frame::{self, Identity}};
 use std::{cell::{Cell, RefCell}, ptr::{null, null_mut}};
 use windows_sys::Win32::{
     Foundation::{GetLastError, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RECT, WPARAM},
@@ -33,6 +33,9 @@ const TAB_OUTPUT: u16 = 104;
 const TAB_SETTINGS: u16 = 105;
 const HOME: u16 = 106;
 const TAB_RUN: u16 = 107;
+const REPORT: u16 = 108;
+const STDOUT: u16 = 109;
+const STDERR: u16 = 110;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Page { Run, Output, Settings }
@@ -50,6 +53,7 @@ pub(crate) enum Phase {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Action {
+    Channel(Channel),
     Copy,
     Save,
     Cancel,
@@ -63,13 +67,18 @@ pub(crate) enum Action {
 struct Presented {
     job: u64,
     phase: Phase,
-    nonblank: bool,
+    channel: Channel,
+    has_channels: bool,
+    copyable: bool,
 }
 
 impl Presented {
     fn permits(self, action: Action) -> bool {
         match action {
-            Action::Copy | Action::Save => self.phase == Phase::Terminal && self.nonblank,
+            Action::Channel(to) => self.phase == Phase::Terminal && self.has_channels && self.channel != to,
+            Action::Copy => self.phase == Phase::Terminal && self.copyable,
+            // Typed receipts always have a full report, even for an empty channel.
+            Action::Save => self.phase == Phase::Terminal && (self.copyable || self.has_channels),
             Action::Cancel => self.phase == Phase::Running,
             _ => false,
         }
@@ -114,6 +123,9 @@ unsafe extern "system" fn wnd(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) ->
     match message {
         WM_COMMAND if (w >> 16) as u16 == 0 => {
             let action = match w as u16 {
+                REPORT => Action::Channel(Channel::Report),
+                STDOUT => Action::Channel(Channel::Stdout),
+                STDERR => Action::Channel(Channel::Stderr),
                 COPY_OUTPUT => Action::Copy,
                 SAVE_OUTPUT => Action::Save,
                 CANCEL_PROCESS => Action::Cancel,
@@ -170,7 +182,8 @@ pub(crate) struct Pane {
     copy: HWND,
     save: HWND,
     cancel: HWND,
-    projected: Option<(u64, bool)>,
+    channels: [HWND; 3],
+    projected: Option<(u64, bool, Channel)>,
 }
 
 impl Pane {
@@ -209,9 +222,12 @@ impl Pane {
                 WS_EX_CLIENTEDGE, 0);
             let state = child("Static", "", 0, 0, 0);
             let copy = child("Button", "复制输出", WS_TABSTOP, 0, COPY_OUTPUT);
-            let save = child("Button", "保存输出", WS_TABSTOP, 0, SAVE_OUTPUT);
+            let save = child("Button", "保存完整报告", WS_TABSTOP, 0, SAVE_OUTPUT);
             let cancel = child("Button", "取消运行", WS_TABSTOP, 0, CANCEL_PROCESS);
-            let children = [run_tab, output_tab, settings_tab, home, label, text, state, copy, save, cancel];
+            let channel_style = WS_TABSTOP | (BS_RADIOBUTTON | BS_PUSHLIKE) as u32;
+            let channels = [child("Button", "完整报告", channel_style, 0, REPORT),
+                child("Button", "标准输出", channel_style, 0, STDOUT), child("Button", "标准错误", channel_style, 0, STDERR)];
+            let children = [channels[0], channels[1], channels[2], run_tab, output_tab, settings_tab, home, label, text, state, copy, save, cancel];
             if children.iter().any(|child| child.is_null()) {
                 DestroyWindow(hwnd);
                 return Err("无法创建快捷指令输出控件。".into());
@@ -231,7 +247,7 @@ impl Pane {
             SLOTS.with(|slots| slots.borrow_mut().push(Slot {
                 hwnd, parent, instance, presentation: 0, displayed: None, page: None, pending: None, destroyed: false,
             }));
-            Ok(Self { hwnd, instance, run_tab, output_tab, settings_tab, home, label, text, state, copy, save, cancel, projected: None })
+            Ok(Self { hwnd, instance, run_tab, output_tab, settings_tab, home, label, text, state, copy, save, cancel, channels, projected: None })
         }
     }
 
@@ -256,8 +272,12 @@ impl Pane {
             for (i, field) in [self.run_tab, self.output_tab, self.settings_tab, self.home].into_iter().enumerate() {
                 MoveWindow(field, margin + i as i32 * (top_button + px(8)), px(7), top_button, px(27), 1);
             }
-            MoveWindow(self.label, margin, px(39), body_width, px(18), 1);
-            MoveWindow(self.text, margin, px(59), body_width, (footer - px(89)).max(1), 1);
+            let group_width = ((body_width - px(16)) / 3).clamp(1, px(100));
+            MoveWindow(self.label, margin, px(45), body_width, px(24), 1);
+            for (i, button) in self.channels.iter().enumerate() {
+                MoveWindow(*button, margin + i as i32 * (group_width + px(8)), px(40), group_width, px(27), 1);
+            }
+            MoveWindow(self.text, margin, px(72), body_width, (footer - px(102)).max(1), 1);
             MoveWindow(self.state, margin, footer - px(26), body_width, px(22), 1);
             for (i, field) in [self.copy, self.save, self.cancel].into_iter().enumerate() {
                 MoveWindow(field, margin + i as i32 * (button_width + px(8)), footer, button_width, px(27), 1);
@@ -280,6 +300,7 @@ impl Pane {
             for field in [self.label, self.text, self.state, self.copy, self.save, self.cancel] {
                 ShowWindow(field, if page == Page::Output { SW_SHOWNA } else { SW_HIDE });
             }
+            self.show_channels();
             ShowWindow(self.hwnd, SW_SHOWNA);
         }
     }
@@ -293,8 +314,19 @@ impl Pane {
         unsafe { ShowWindow(self.hwnd, SW_HIDE); }
     }
 
-    pub(crate) fn present(&mut self, job: Option<u64>, phase: Phase, text: &str, status: &str) {
-        let displayed = job.map(|job| Presented { job, phase, nonblank: !text.trim().is_empty() });
+    fn show_channels(&self) {
+        let Some((page, display)) = self.update_slot(|s| (s.page, s.displayed)) else { return; };
+        let output = page == Some(Page::Output);
+        let channels = output && display.is_some_and(|d| d.phase == Phase::Terminal && d.has_channels);
+        unsafe {
+            for button in self.channels { ShowWindow(button, if channels { SW_SHOWNA } else { SW_HIDE }); }
+            ShowWindow(self.label, if output && !channels { SW_SHOWNA } else { SW_HIDE });
+        }
+    }
+
+    pub(crate) fn present(&mut self, job: Option<u64>, phase: Phase, channel: Channel, has_channels: bool,
+        text: &str, copyable: bool, status: &str) {
+        let displayed = job.map(|job| Presented { job, phase, channel, has_channels, copyable });
         if self.update_slot(|slot| {
             if slot.displayed != displayed {
                 slot.presentation = slot.presentation.wrapping_add(1);
@@ -304,12 +336,21 @@ impl Pane {
         }).is_none() { return; }
         // Local script output is an initial notice + one exact terminal
         // receipt, never stream fragments. Keep native selection on relayout.
-        let projection = job.map(|job| (job, phase == Phase::Terminal));
+        let projection = job.map(|job| (job, phase == Phase::Terminal, channel));
+        self.show_channels();
         unsafe {
             if self.projected != projection {
                 let display = windows_text(text);
                 SetWindowTextW(self.text, wide(&display).as_ptr());
                 self.projected = projection;
+            }
+            SetWindowTextW(self.copy, wide(match channel {
+                Channel::Report => "复制完整报告", Channel::Stdout => "复制标准输出", Channel::Stderr => "复制标准错误",
+            }).as_ptr());
+            for (button, ch) in self.channels.into_iter().zip([Channel::Report, Channel::Stdout, Channel::Stderr]) {
+                // Leave the focused tab reachable. Pressing the current tab is a no-op;
+                // only a real channel change invalidates a queued presentation stamp.
+                SendMessageW(button, BM_SETCHECK, usize::from(ch == channel), 0);
             }
             SetWindowTextW(self.state, wide(status).as_ptr());
             for (control, action) in [(self.copy, Action::Copy), (self.save, Action::Save), (self.cancel, Action::Cancel)] {
@@ -342,7 +383,7 @@ impl Pane {
     }
 
     pub(crate) fn is_action_button(&self, button: HWND) -> bool {
-        [self.run_tab, self.output_tab, self.settings_tab, self.home, self.copy, self.save, self.cancel].contains(&button)
+        ([self.run_tab, self.output_tab, self.settings_tab, self.home, self.copy, self.save, self.cancel].contains(&button) || self.channels.contains(&button))
             && unsafe { GetParent(button) == self.hwnd && IsWindowVisible(button) != 0 && IsWindowEnabled(button) != 0 }
     }
 
@@ -362,6 +403,9 @@ impl Pane {
 
     pub(crate) fn fixture_button(&self, action: Action) -> HWND {
         match action {
+            Action::Channel(Channel::Report) => self.channels[0],
+            Action::Channel(Channel::Stdout) => self.channels[1],
+            Action::Channel(Channel::Stderr) => self.channels[2],
             Action::Copy => self.copy,
             Action::Save => self.save,
             Action::Cancel => self.cancel,
