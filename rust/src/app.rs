@@ -1106,6 +1106,7 @@ enum SaveOutput {
 #[derive(Clone)]
 enum Action {
     App(PathBuf),
+    Packaged(host_candidates::PackagedRow),
     Registered(Box<plugins::Match>),
     Vision(Box<home_vision_acquire::VisionCandidate>),
     PastedCompose(Box<home_vision_acquire::VisionCandidate>),
@@ -1124,6 +1125,7 @@ impl Action {
     fn same_target(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::App(a), Self::App(b)) => a == b,
+            (Self::Packaged(a), Self::Packaged(b)) => a == b,
             (Self::Vision(a), Self::Vision(b)) | (Self::PastedCompose(a), Self::PastedCompose(b)) => a == b,
             (Self::FileBody(a), Self::FileBody(b)) => a == b,
             (Self::OfflineHomeImage, Self::OfflineHomeImage) | (Self::PastedPrompt, Self::PastedPrompt) => true,
@@ -1143,6 +1145,7 @@ impl Action {
     fn same_launcher_bookmark(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::App(a), Self::App(b)) => a == b,
+            (Self::Packaged(a), Self::Packaged(b)) => a.same_bookmark(b),
             (Self::Vision(a), Self::Vision(b)) | (Self::PastedCompose(a), Self::PastedCompose(b)) => a == b,
             (Self::OfflineHomeImage, Self::OfflineHomeImage) | (Self::PastedPrompt, Self::PastedPrompt) => true,
             (Self::PrepareHomePng(a), Self::PrepareHomePng(b)) => a == b,
@@ -1150,6 +1153,14 @@ impl Action {
             (Self::OfflineHomeText(a), Self::OfflineHomeText(b)) => a == b,
             (Self::Registered(a), Self::Registered(b)) => a == b,
             _ => false,
+        }
+    }
+
+    fn same_home_packaged_position(&self, other: &Self) -> Option<bool> {
+        match (self, other) {
+            (Self::Packaged(old), Self::Packaged(live)) => Some(old.same_bookmark(live)),
+            (Self::Packaged(_), _) | (_, Self::Packaged(_)) => Some(false),
+            _ => None,
         }
     }
 
@@ -1318,6 +1329,7 @@ enum Worker {
     Selected(u64, Option<(i32, i32)>, Res<Option<String>>, bool), // positive complete-empty provenance
     SelectedObject(u64, Option<(i32, i32)>, Box<HostInput>, Vec<ShellItemKind>, Option<usize>),
     IndexReady(u64, Vec<IndexedApp>),
+    PackagedIndexReady(u64, host_candidates::PackagedIndex<crate::windows_apps::PackagedAppId>),
     Chunk(u64, String),
     QuickDone(u64, native::QuickCompletion),
     Done(u64, Res<String>, bool), // final flag: qualifying assistant completion
@@ -1955,6 +1967,8 @@ struct App {
     apps: Vec<IndexedApp>,
     index_gen: u64,
     index_scan_at: Option<std::time::Instant>,
+    packaged_index: host_candidates::PackagedIndex<crate::windows_apps::PackagedAppId>,
+    packaged_scan: Option<u64>,
     rx: Receiver<Worker>,
     bridge: Bridge,
     busy: Option<Active>,
@@ -3164,6 +3178,8 @@ impl App {
             apps: vec![],
             index_gen: 0,
             index_scan_at: None,
+            packaged_index: Default::default(),
+            packaged_scan: None,
             rx,
             bridge: Bridge {
                 tx,
@@ -5065,6 +5081,7 @@ impl App {
                 extras.push((100, ("用已复制的文字提问…".into(), Action::RecoverClipboardQuestion)));
             }
             let catalog = Catalog { registry: &self.registry, pins: &self.pins, apps: &self.apps,
+                packaged: self.packaged_index.apps(),
                 history: &self.app_history, settings: &self.settings,
                 terminal_quick_output: self.terminal_process_output_id(ProcessLane::Quick)
                     .filter(|_| self.selection_read.is_none()),
@@ -5076,6 +5093,7 @@ impl App {
             default_row = plan.default_row;
             plan.rows.into_iter().map(|(label, target)| (label, match target {
                 host_candidates::Target::App(path) => Action::App(path),
+                host_candidates::Target::Packaged(row) => Action::Packaged(row),
                 host_candidates::Target::Registered(hit) => Action::Registered(hit),
                 host_candidates::Target::Extra(action) => action,
             })).collect()
@@ -5184,7 +5202,7 @@ impl App {
                 }
                 Action::App(path) if self.app_history.launcher.contains(path) =>
                     (label.strip_prefix("★  ").unwrap_or(label), true, false),
-                Action::App(_) => (label.as_str(), false, false),
+                Action::App(_) | Action::Packaged(_) => (label.as_str(), false, false),
                 _ => ("", false, false),
             };
             (label.as_str(), title, pinned, compact)
@@ -5917,18 +5935,24 @@ impl App {
             return false;
         }
         let row = self.selected_row() as usize;
-        let Some((_, Action::App(path))) = self.items.get(row) else { return false; };
-        if !self.app_history.recent.contains(path) || self.results.visible_bounds(row).is_none() {
-            return false;
+        let Some((_, action)) = self.items.get(row) else { return false; };
+        let mut history = self.app_history.clone();
+        match action {
+            Action::App(path) if history.recent.contains(path) => history.forget_app(path),
+            Action::Packaged(target) => {
+                let Some((key, _)) = self.packaged_index.resolve(target) else { return false; };
+                if !history.has_packaged(key) { return false; }
+                history.forget_packaged(key);
+            }
+            _ => return false,
         }
+        if self.results.visible_bounds(row).is_none() { return false; }
         // Repeated keydown (including a batched repeat) must not remove the
         // successor. Leave all Delete handling outside these results to Win32.
         if message.lParam & (1 << 30) != 0 || message.lParam as u16 > 1 { return true; }
         let neighbour = self.items.get(row + 1)
             .or_else(|| row.checked_sub(1).and_then(|i| self.items.get(i)))
             .map(|(_, action)| action.clone());
-        let mut history = self.app_history.clone();
-        history.forget_app(path);
         if let Err(error) = self.save_app_history(history) {
             self.status(&error);
             return true;
@@ -6009,6 +6033,36 @@ impl App {
         self.hide_after_open();
         Ok(())
     }
+    fn packaged_activation_input(&self) -> Result<(), &'static str> {
+        host_candidates::packaged_activation_input(
+            self.launcher_object.kind(), self.paste_target.is_some(), self.paste_busy,
+        )
+    }
+
+    fn packaged_row_is_current(&self, row: usize, target: &host_candidates::PackagedRow) -> bool {
+        self.action_source_is_current(Surface::Launcher)
+            && !has_pending_session_event_since(0)
+            && self.items_view == Some(View::Home)
+            && self.packaged_activation_input().is_ok()
+            && self.selected_row() == row as isize
+            && matches!(self.items.get(row), Some((_, Action::Packaged(now))) if now == target)
+            && self.packaged_index.resolve(target).is_some()
+    }
+
+    fn open_packaged_app(&mut self, row: usize, target: &host_candidates::PackagedRow) -> Res<()> {
+        self.packaged_activation_input()?;
+        if !self.packaged_row_is_current(row, target) {
+            return Err("应用结果已改变，请重新选择。".into());
+        }
+        let Some((key, id)) = self.packaged_index.resolve(target) else { return Ok(()); };
+        crate::windows_apps::activate_packaged_app(id)?;
+        if self.app_history.complete_packaged(key, true) {
+            self.save_completed_use();
+        }
+        self.hide_after_open();
+        Ok(())
+    }
+
     fn ime_blocks_focus(&self, focus: HWND) -> bool {
         if focus.is_null() || (focus != self.search && focus != self.edit) {
             return false;
@@ -6264,6 +6318,35 @@ impl App {
                     }
                     return Ok(());
                 }
+                Action::Packaged(target) => {
+                    let target = target.clone();
+                    if !self.packaged_row_is_current(selected, &target) { return Ok(()); }
+                    let Some((key, _)) = self.packaged_index.resolve(&target) else { return Ok(()); };
+                    let state = context::MenuState { recent: self.app_history.has_packaged(key),
+                        recent_delete_shortcut: self.home_recent_scope(), virtual_item: true,
+                        ..Default::default() };
+                    let stamp = self.action_stamp();
+                    let rows = HOME_RESULT_ROWS.with(Cell::get);
+                    let observe = self.test.then_some(observe_menu_track as fn(Option<i32>));
+                    let chosen = context::show(self.h, pos, state, observe);
+                    if self.action_stamp() != stamp || HOME_RESULT_ROWS.with(Cell::get) != rows
+                        || !self.packaged_row_is_current(selected, &target)
+                    {
+                        return Ok(());
+                    }
+                    match chosen {
+                        Some(context::MenuAction::Open) => return self.open_packaged_app(selected, &target),
+                        Some(context::MenuAction::RemoveRecent) => {
+                            let mut next = self.app_history.clone();
+                            next.forget_packaged(key);
+                            self.save_app_history(next)?;
+                            self.rebuild();
+                            self.restore_home_search_after_menu(home_before, false);
+                        }
+                        _ => self.restore_home_search_after_menu(home_before, true),
+                    }
+                    return Ok(());
+                }
                 Action::App(path) => path.clone(),
                 _ => return Ok(()),
             };
@@ -6273,6 +6356,7 @@ impl App {
                 recent_delete_shortcut: self.home_recent_scope(),
                 launcher_pinned: next.launcher.contains(&path),
                 panel_pinned: next.panel.contains(&path),
+                virtual_item: false,
             };
             use context::MenuAction::*;
             let observe = self.test.then_some(observe_menu_track as fn(Option<i32>));
@@ -6914,6 +6998,24 @@ impl App {
         }).is_ok() {
             self.index_gen = idx;
             self.index_scan_at = Some(now);
+            self.request_packaged_index(idx);
+        }
+    }
+
+    fn request_packaged_index(&mut self, version: u64) {
+        // Do not block or suppress the normal Start-menu/.lnk worker. A scan
+        // in progress keeps its one slot even if desktop settings reload.
+        if self.test || self.packaged_scan.is_some() { return; }
+        let bridge = self.bridge.clone();
+        if thread::Builder::new().name("qingdock-packaged-index".into()).spawn(move || {
+            let entries = crate::windows_apps::enumerate_packaged_apps().unwrap_or_default();
+            let index = host_candidates::PackagedIndex::from_catalog(version, entries.into_iter().map(|app| {
+                let key = app.id.history_key();
+                (app.name, key, app.id)
+            }));
+            bridge.send(Worker::PackagedIndexReady(version, index));
+        }).is_ok() {
+            self.packaged_scan = Some(version);
         }
     }
 
@@ -7259,18 +7361,16 @@ impl App {
         &mut self, snapshot: HomeLayoutSnapshot, selected_matches: impl Fn(&Action, &Action) -> bool,
         anchor_matches: impl Fn(&Action, &Action) -> bool, anchor_after_preview: bool,
     ) -> bool {
-        let find = |target: &Action| {
-            self.items
-                .iter()
-                .position(|(_, action)| anchor_matches(target, action))
-        };
+        let find = |target: &Action| self.items.iter().position(|(_, action)|
+            target.same_home_packaged_position(action).unwrap_or_else(|| anchor_matches(target, action)));
         let viewport = snapshot.viewport.as_ref()
             .and_then(|(action, top)| find(action).map(|i| (i, *top)));
         if let Some((row, top)) = viewport.filter(|_| !anchor_after_preview) {
             self.results.restore_viewport(row, top);
         }
         let row = snapshot.selected.as_ref().and_then(|target| self.items.iter()
-            .position(|(_, action)| selected_matches(target, action)));
+            .position(|(_, action)|
+                target.same_home_packaged_position(action).unwrap_or_else(|| selected_matches(target, action))));
         if let Some(row) = row {
             self.results.select(row, snapshot.selected_visible && !(anchor_after_preview && viewport.is_some()));
         } else {
@@ -9867,6 +9967,15 @@ impl App {
         {
             return Err("输入对象正在改变，请重新选择。".into());
         }
+        // A packaged activation cannot consume any queued paste: dispatch
+        // before the legacy action path clears its generic paste target.
+        if self.view == View::Home {
+            let row = self.selected_row() as usize;
+            if let Some((_, Action::Packaged(target))) = self.items.get(row) {
+                let target = target.clone();
+                return self.open_packaged_app(row, &target);
+            }
+        }
         // Retain the pending clipboard state for guarded text actions before
         // clearing the generic paste target.
         let home_paste_pending = self.paste_target.is_some() || self.paste_busy;
@@ -9901,6 +10010,7 @@ impl App {
             Action::App(p) => {
                 return self.open_app(p, false);
             }
+            Action::Packaged(_) => return Ok(()), // Home dispatch is above the clipboard reset.
             Action::PluginToggle(id) => return self.toggle_plugin(&id),
             Action::PluginIssues | Action::Vision(_) | Action::PastedCompose(_) | Action::PastedPrompt
             | Action::FileBody(_) | Action::OfflineHomeImage | Action::PrepareHomePng(_)
@@ -10318,6 +10428,32 @@ impl App {
                     }
                 }
                 Worker::IndexReady(..) => {}
+                Worker::PackagedIndexReady(version, index) => {
+                    if self.packaged_scan != Some(version) { continue; }
+                    self.packaged_scan = None;
+                    if version != self.index_gen {
+                        // A later manual refresh or reload wins. Wake one
+                        // follow-up scan for that latest generation, never
+                        // display or clear the catalog with this old result.
+                        self.request_packaged_index(self.index_gen);
+                        continue;
+                    }
+                    let previous_index = std::mem::replace(&mut self.packaged_index, index);
+                    if self.view == View::Home {
+                        // If the old version's selected row disappeared or was
+                        // replaced, never leave Enter armed for a new identity.
+                        let previous = usize::try_from(self.selected_row()).ok()
+                            .and_then(|row| self.items.get(row)).map(|(_, action)| match action {
+                                Action::Packaged(target) => Action::Packaged(
+                                    self.packaged_index.restore_row(&previous_index, target).unwrap_or_else(|| target.clone())),
+                                _ => action.clone(),
+                            });
+                        let selection = if self.items_view == Some(View::Home) && !self.items.is_empty() {
+                            RebuildSelection::Restore(previous.as_ref())
+                        } else { RebuildSelection::First };
+                        self.rebuild_with_selection(selection);
+                    }
+                }
                 Worker::Chunk(id, s) => {
                     let Some(j) = self.busy.as_ref().filter(|j| j.id == id && !j.is_stale()) else {
                         continue;
@@ -11711,6 +11847,18 @@ impl App {
                 // A held key must not reopen a quick result or launch another action.
                 if m.lParam & (1 << 30) == 0 {
                     self.direct_preset_enter = None;
+                    if self.view == View::Home && matches!(
+                        self.items.get(self.selected_row() as usize), Some((_, Action::Packaged(_)))
+                    ) && (f == self.search || f == self.results.hwnd()) {
+                        if m.message == WM_KEYDOWN && m.hwnd == f && plain
+                            && !menu_ctrl && !menu_shift && !menu_alt
+                        {
+                            if let Err(error) = self.activate_home_result(true) { self.status(&error); }
+                        }
+                        // In particular, a run-as-admin chord never launches
+                        // a virtual app, not even via the normal activation.
+                        return true;
+                    }
                     if f == self.active_results() && matches!(self.view, View::Home | View::Pick)
                         && matches!(self.items.get(self.selected_row() as usize), Some((_, Action::Registered(hit)))
                             if Self::is_direct_text_preset(hit))

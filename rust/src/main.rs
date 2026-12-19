@@ -1,6 +1,8 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 #[cfg(windows)]
 mod app;
+#[cfg(windows)]
+mod windows_apps;
 mod build_info;
 #[cfg(any(windows, test))]
 mod action_session;

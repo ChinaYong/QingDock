@@ -26,6 +26,7 @@ pub struct MenuState {
     pub recent_delete_shortcut: bool,
     pub launcher_pinned: bool,
     pub panel_pinned: bool,
+    pub virtual_item: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -70,27 +71,29 @@ pub fn show(
                 else { "从最近使用中移除" });
         }
 
-        let pins = CreatePopupMenu();
-        if !pins.is_null() {
-            item(
-                pins,
-                3,
-                if state.launcher_pinned { "取消固定到搜索框" } else { "固定到搜索框" },
-            );
-            item(
-                pins,
-                4,
-                if state.panel_pinned { "取消固定到超级面板" } else { "固定到超级面板" },
-            );
-            if AppendMenuW(menu, MF_POPUP, pins as usize, native::wide("固定位置").as_ptr()) == 0 {
-                // Once attached, the parent owns it; otherwise we still do.
-                DestroyMenu(pins);
+        if !state.virtual_item {
+            let pins = CreatePopupMenu();
+            if !pins.is_null() {
+                item(
+                    pins,
+                    3,
+                    if state.launcher_pinned { "取消固定到搜索框" } else { "固定到搜索框" },
+                );
+                item(
+                    pins,
+                    4,
+                    if state.panel_pinned { "取消固定到超级面板" } else { "固定到超级面板" },
+                );
+                if AppendMenuW(menu, MF_POPUP, pins as usize, native::wide("固定位置").as_ptr()) == 0 {
+                    // Once attached, the parent owns it; otherwise we still do.
+                    DestroyMenu(pins);
+                }
             }
-        }
 
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        item(menu, 5, "打开文件位置（找不到目标时打开快捷方式目录）");
-        item(menu, 6, "以管理员身份打开");
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            item(menu, 5, "打开文件位置（找不到目标时打开快捷方式目录）");
+            item(menu, 6, "以管理员身份打开");
+        }
 
         if let Some(observe) = observe_track { observe(None); }
         let chosen = TrackPopupMenu(
@@ -105,7 +108,8 @@ pub fn show(
         if let Some(observe) = observe_track { observe(Some(chosen)); }
         DestroyMenu(menu);
         PostMessageW(owner, WM_NULL, 0, 0);
-        MenuAction::from_command(chosen as u32)
+        MenuAction::from_command(chosen as u32).filter(|action|
+            !state.virtual_item || matches!(action, MenuAction::Open | MenuAction::RemoveRecent))
     }
 }
 
