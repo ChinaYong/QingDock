@@ -950,7 +950,7 @@ fn read_and_restore_text(prev: &[(u32, Vec<u8>)]) -> Res<(Option<String>, bool)>
 
 enum Selection {
     Found(String),
-    Empty, // Legacy empty display, but not evidence of a complete capture.
+    Empty, // An empty observation, not proof that the active selection is empty.
     ConfirmedEmpty,
     Password,
     Unsupported,
@@ -991,6 +991,7 @@ fn selection_unavailable(selection: &Selection, fallback: bool) -> &'static str 
         Selection::Unsupported => "本次未取得文本选区接口。",
         Selection::RangeUnavailable => "应用未返回可读的选区范围。",
         Selection::Incomplete => INCOMPLETE_SELECTION,
+        Selection::Empty => "未确认选区，请在原窗口重选后再呼出。",
         Selection::FocusUnverified => "无法确认选区的焦点来源。",
         Selection::DocumentUnreadable(issue) => match issue {
             DocumentReadIssue::FocusUnverified => "未能确认同一文档的焦点。",
@@ -1026,14 +1027,15 @@ smoke_uia_codes!(SmokeUiaStage {
 });
 smoke_uia_codes!(SmokeUiaOutcome {
     NoReceipt, LeaseBusy, SpawnFailed, Timeout, Disconnected, FocusChanged,
-    Found, Empty, Password, Unsupported, Unknown,
+    Found, Empty, Password, Unsupported, Unknown, UnverifiedEmpty,
 });
 
 impl SmokeUiaOutcome {
     fn selected(selected: &Selection) -> Self {
         match selected {
             Selection::Found(_) => Self::Found,
-            Selection::Empty | Selection::ConfirmedEmpty => Self::Empty,
+            Selection::Empty => Self::UnverifiedEmpty,
+            Selection::ConfirmedEmpty => Self::Empty,
             Selection::Password => Self::Password,
             Selection::Unsupported => Self::Unsupported,
             Selection::TimedOut => Self::Timeout,
@@ -1501,12 +1503,9 @@ fn accessibility(
                 }
             }
             if matches!(selected, Selection::ConfirmedEmpty) {
-                // This read has already proved the legacy empty display.
-                // A provider that stalls during the added focus-identity
-                // check must not remove that display or confer permission.
-                // Only a result available within the original budget can
-                // serve as a legacy fallback. A late range read cannot replace
-                // a genuine timeout, nor can late focus metadata add proof.
+                // An empty range is not yet tied to the original focused element.
+                // If the recheck stalls, report that uncertainty within the original
+                // budget; a late identity check cannot open the shortcut menu.
                 if Instant::now() >= deadline { return Some(Selection::TimedOut); }
                 legacy_empty_ready.store(true, Ordering::Release);
                 SmokeUiaTrace::mark(trace, SmokeUiaStage::UiaFocusRecheck);
@@ -1681,7 +1680,7 @@ fn request_accessibility(
         let outcome = match &result {
             Ok(Some(selected)) => SmokeUiaOutcome::selected(selected),
             Ok(None) => SmokeUiaOutcome::FocusChanged,
-            Err(mpsc::RecvTimeoutError::Timeout) if empty_at_timeout => SmokeUiaOutcome::Empty,
+            Err(mpsc::RecvTimeoutError::Timeout) if empty_at_timeout => SmokeUiaOutcome::UnverifiedEmpty,
             Err(mpsc::RecvTimeoutError::Timeout) => SmokeUiaOutcome::Timeout,
             Err(mpsc::RecvTimeoutError::Disconnected) => SmokeUiaOutcome::Disconnected,
         };
@@ -1720,6 +1719,13 @@ pub(crate) fn selection_at_focus(
     cancel: &AtomicBool,
 ) -> Res<Option<String>> {
     selection_with_lease(source_id, owner_id, false, Some(focused), &UIA_BUSY, cancel, None, &mut false)
+}
+
+// No independent native selection is available. Only a focus-bound, complete
+// UIA read can produce an empty Pick input; a blank observation is not one.
+fn empty_or_unavailable(selected: &Selection, fallback: bool, confirmed_empty: &mut bool) -> Res<Option<String>> {
+    *confirmed_empty = matches!(selected, Selection::ConfirmedEmpty);
+    if *confirmed_empty { Ok(None) } else { Err(selection_unavailable(selected, fallback).into()) }
 }
 
 fn selection_with_lease(
@@ -1764,25 +1770,15 @@ fn selection_with_lease(
         | Selection::FocusUnverified | Selection::DocumentUnreadable(_) | Selection::TimedOut
         | Selection::Unknown | Selection::Busy => {}
     }
-    let no_selection = matches!(selected, Selection::Empty | Selection::ConfirmedEmpty);
-    let complete_uia_empty = matches!(selected, Selection::ConfirmedEmpty);
     if !fallback {
-        return if no_selection {
-            *confirmed_empty = complete_uia_empty;
-            Ok(None)
-        } else {
-            Err(selection_unavailable(&selected, false).into())
-        };
+        return empty_or_unavailable(&selected, false, confirmed_empty);
     }
     // A busy UIA provider does not prevent checking an independently verifiable
     // native edit. All the existing same-focus/clipboard safeguards still apply.
     match native_edit_selection(focused) {
         EditEvidence::Password => return Err("不读取密码字段。".into()),
         EditEvidence::Empty => { *confirmed_empty = true; return Ok(None); }
-        EditEvidence::Unknown if no_selection => { *confirmed_empty = complete_uia_empty; return Ok(None); }
-        EditEvidence::Unknown => {
-            return Err(selection_unavailable(&selected, true).into());
-        }
+        EditEvidence::Unknown => return empty_or_unavailable(&selected, true, confirmed_empty),
         EditEvidence::Selected => {}
     }
     unsafe {
@@ -2320,6 +2316,31 @@ mod plugin_window_tests {
 mod selection_tests {
     use super::*;
     use windows_sys::Win32::UI::Controls::EM_SETSEL;
+
+    #[test]
+    fn only_proven_empty_opens_pick_shortcuts_without_native_range_evidence() {
+        use crate::selection_panel::{build_view, PanelSnapshot, PanelState};
+
+        for fallback in [false, true] {
+            let mut proof = true;
+            for observation in [
+                scoped_text_selection([(false, Selection::ConfirmedEmpty)]),
+                bind_complete_empty(false),
+            ] {
+                let error = empty_or_unavailable(&observation, fallback, &mut proof).unwrap_err();
+                assert!(!proof && !document_failure_allows_manual_recovery(&error));
+                let view = build_view(&PanelSnapshot {
+                    text: "", object: &crate::host_input::HostInput::None,
+                    file_kinds: &[], error: Some(&error), has_items: true,
+                });
+                assert_eq!(view.state, PanelState::Unavailable);
+                assert_eq!(view.hint_text(), "未确认选区，请在原窗口重选后再呼出");
+                assert!(!view.show_list && !view.show_pin_button && !view.show_copy_button);
+            }
+            assert_eq!(empty_or_unavailable(&bind_complete_empty(true), fallback, &mut proof), Ok(None));
+            assert!(proof);
+        }
+    }
 
     #[test]
     fn empty_or_unavailable_text_run_does_not_hide_document_selection() {
