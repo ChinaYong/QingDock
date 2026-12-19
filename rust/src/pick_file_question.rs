@@ -172,7 +172,7 @@ impl Candidate {
             Self::OfflineImageInspect { action_id, .. } =>
                 *action_id == crate::offline_image::ACTION_ID,
             Self::Text { .. } | Self::Vision { .. } => self.is_keyboard_compose(),
-            Self::LocalImageCopy(_) => false,
+            Self::LocalImageCopy(LocalCopyFormat::Png | LocalCopyFormat::Jpeg) => true,
         }
     }
 
@@ -428,18 +428,17 @@ impl App {
     }
 
     pub(super) fn pick_local_image_row(&self, input: &HostInput) -> Option<(i32, Item)> {
-        if self.pick_file_body.keyboard.is_some() || self.passive_explorer_file_source().is_none() { return None; }
-        let (label, format) = Self::local_image_copy_choice(input, &self.selection_item_kinds)?;
-        Some((90, (label.into(), Action::FileBody(Box::new(Candidate::LocalImageCopy(format))))))
+        let keyboard = self.offline_file_surface()?;
+        Self::local_image_copy_row(input, &self.selection_item_kinds, keyboard)
     }
 
-    fn local_image_copy_choice(input: &HostInput, kinds: &[ShellItemKind]) -> Option<(&'static str, LocalCopyFormat)> {
+    fn local_image_copy_row(input: &HostInput, kinds: &[ShellItemKind], keyboard: bool) -> Option<(i32, Item)> {
         let format = if explorer_selection::png_file_candidate(input, kinds).is_some() {
             LocalCopyFormat::Png
         } else if explorer_selection::jpeg_file_candidate(input, kinds).is_some() {
             LocalCopyFormat::Jpeg
         } else { return None; };
-        Some((format.action_label(), format))
+        Self::offline_file_row(90, format.action_label(), Candidate::LocalImageCopy(format), keyboard)
     }
 
     fn offline_file_surface(&self) -> Option<bool> {
@@ -855,13 +854,44 @@ mod tests {
         }
         let mixed = HostInput::files(vec![PathBuf::from(r"C:\fixture\owned.md"), PathBuf::from(r"C:\fixture\folder")]).unwrap();
         assert!(!KeyboardSource::accepts_capture(&mixed, &[ShellItemKind::File, ShellItemKind::Folder]));
-        for denied in [Candidate::LocalImageCopy(LocalCopyFormat::Png), Candidate::LocalImageCopy(LocalCopyFormat::Jpeg),
-            Candidate::OfflineTextPreview { action_id: "wrong" },
+        for denied in [Candidate::OfflineTextPreview { action_id: "wrong" },
             Candidate::OfflineImageInspect { action_id: "wrong", kind: ImageFile::Png }]
         {
             assert!(!denied.accepts_keyboard_file());
             assert!(App::offline_file_row(104, "Offline", denied, true).is_none());
         }
+    }
+
+    #[test]
+    fn keyboard_local_image_copy_is_an_offline_whole_single_file_action() {
+        for (path, format, kind, label) in [
+            (r"C:\fixture\owned.PNG", LocalCopyFormat::Png, FileReadKind::LocalPngCopy, "压缩并另存副本…"),
+            (r"C:\fixture\owned.JpEg", LocalCopyFormat::Jpeg, FileReadKind::LocalJpegCopy, "有损压缩 JPEG 并另存…"),
+        ] {
+            let input = HostInput::files(vec![path.into()]).unwrap();
+            let file = [ShellItemKind::File];
+            assert!(KeyboardSource::accepts_capture(&input, &file));
+            for keyboard in [false, true] {
+                let Some((rank, (title, Action::FileBody(candidate)))) =
+                    App::local_image_copy_row(&input, &file, keyboard) else { panic!("expected an offline copy row") };
+                assert_eq!(rank, 90);
+                assert_eq!(title, if keyboard { format!("{label} · Enter") } else { label.into() });
+                assert!(*candidate == Candidate::LocalImageCopy(format) && candidate.read_kind() == kind);
+                assert!(candidate.accepts_keyboard_file() && !candidate.opens_anywhere_question()
+                    && !candidate.is_direct() && !candidate.is_keyboard_compose());
+            }
+            for kinds in [&[][..], &[ShellItemKind::Folder], &[ShellItemKind::Unknown]] {
+                assert!(App::local_image_copy_row(&input, kinds, true).is_none());
+            }
+        }
+        let one_file = [ShellItemKind::File];
+        for path in [r"C:\fixture\owned.webp", r"\\server\share\owned.png", r"C:\fixture\owned.png:other"] {
+            let input = HostInput::files(vec![path.into()]).unwrap();
+            assert!(App::local_image_copy_row(&input, &one_file, true).is_none());
+        }
+        let mixed = HostInput::files(vec![r"C:\fixture\owned.png".into(), r"C:\fixture\folder".into()]).unwrap();
+        assert!(App::local_image_copy_row(&mixed, &[ShellItemKind::File, ShellItemKind::Folder], true).is_none());
+        assert!(App::local_image_copy_row(&mixed, &[ShellItemKind::File, ShellItemKind::File], true).is_none());
     }
 
     #[test]
@@ -892,12 +922,6 @@ mod tests {
             let input = HostInput::files(vec![PathBuf::from(name)]).unwrap();
             let kinds = [ShellItemKind::File];
             assert!(panel_image_kind(&input, &kinds, true) == Some(expected_kind));
-            assert!(App::local_image_copy_choice(&input, &[ShellItemKind::Folder]).is_none());
-            let local = App::local_image_copy_choice(&input, &kinds);
-            assert!(local == Some(match expected_kind {
-                ImageFile::Png => ("压缩并另存副本…", LocalCopyFormat::Png),
-                ImageFile::Jpeg => ("有损压缩 JPEG 并另存…", LocalCopyFormat::Jpeg),
-            }));
             assert!(App::file_body_rows_for_source(&settings, &input, &[ShellItemKind::Folder], true).is_empty());
             let rows = App::file_body_rows_for_source(&settings, &input, &kinds, true);
             let [(_, (label, Action::FileBody(candidate)))] = rows.as_slice() else {
@@ -930,8 +954,6 @@ mod tests {
         let rows = App::file_body_rows_for_source(&settings, &text, &[ShellItemKind::File], true);
         assert!(matches!(rows.as_slice(), [(_, (_, Action::FileBody(candidate)))]
             if candidate.is_keyboard_compose() && matches!(candidate.as_ref(), Candidate::Text { .. })));
-        assert!(!Candidate::LocalImageCopy(LocalCopyFormat::Png).is_keyboard_compose());
-        assert!(!Candidate::LocalImageCopy(LocalCopyFormat::Jpeg).is_keyboard_compose());
     }
 
     #[test]
