@@ -34,6 +34,8 @@ use windows_sys::Win32::{
 
 const EDIT: u16 = 3010;
 const PNG_PREVIEW: u16 = 3011;
+pub(crate) const DIRECT_PROMPT: u16 = 3012;
+pub(crate) const DIRECT_RECIPIENT: u16 = 3013;
 const EDIT_CHANGE: u16 = 0x0300;
 const SS_NOPREFIX: u32 = 0x0080;
 const SS_OWNERDRAW: u32 = 0x000d;
@@ -80,6 +82,8 @@ impl Action {
     fn index(self) -> usize { self as usize - Self::Send as usize }
     fn allowed(self, page: Page, document: bool) -> bool {
         match (page, self) {
+            (Page::DirectDetails, Self::Preview | Self::Back) => true,
+            (Page::DirectDetails, _) => false,
             (Page::Settings, Self::Use) => true,
             (Page::Settings, _) => false,
             (Page::Use, Self::Settings | Self::Back) => true,
@@ -94,7 +98,7 @@ impl Action {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Page { Use, Settings, Ordinary }
+enum Page { Use, Settings, Ordinary, DirectDetails }
 
 #[derive(Clone, Copy)]
 pub(crate) struct Receipt {
@@ -394,9 +398,28 @@ unsafe extern "system" fn button_events(
     }
 }
 
+// This view is for reading and scrolling, not a clipboard/export action.
+unsafe fn detail_clipboard_input(msg: u32, w: WPARAM) -> bool {
+    matches!(msg, WM_COPY | WM_CUT | WM_PASTE | WM_CONTEXTMENU)
+        || (msg == WM_CHAR && matches!(w, 3 | 22 | 24))
+        || (msg == WM_KEYDOWN && ((GetKeyState(i32::from(VK_CONTROL)) < 0
+            && matches!(w, 0x43 | 0x56 | 0x58 | 0x2d)) // C, V, X, Insert
+            || (GetKeyState(i32::from(VK_SHIFT)) < 0 && matches!(w, 0x2d | 0x2e))))
+}
+unsafe extern "system" fn detail_readonly_events(
+    hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, id: usize, _: usize,
+) -> LRESULT {
+    if detail_clipboard_input(msg, w) { return 0; }
+    if msg == WM_NCDESTROY { RemoveWindowSubclass(hwnd, Some(detail_readonly_events), id); }
+    DefSubclassProc(hwnd, msg, w, l)
+}
+
 unsafe extern "system" fn observe_output(
     hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, id: usize, owner: usize,
 ) -> LRESULT {
+    if detail_clipboard_input(msg, w)
+        && with_slot(owner as HWND, |s| s.page == Page::DirectDetails).unwrap_or(false)
+    { return 0; }
     if native_reply_write(msg) {
         with_slot(owner as HWND, |s| s.output_revision = s.output_revision.wrapping_add(1));
     }
@@ -446,6 +469,8 @@ pub(crate) struct SettingsReceipt {
     mode_epoch: u64,
 }
 
+struct DirectDetails { recipient: HWND, prompt: HWND }
+
 pub(crate) struct QuestionWindow {
     // The child editor and its uncloned secret drafts drop before its root.
     settings: Option<AnywhereEditor>,
@@ -465,6 +490,8 @@ pub(crate) struct QuestionWindow {
     document: Option<Document>,
     ordinary: Option<OrdinaryPaint>,
     direct_notice: Option<String>,
+    // Created only while this one frozen TXT/MD confirmation is expanded.
+    direct_details: Option<DirectDetails>,
     output_before_preview: Option<PreviewRestore>,
     output_projection: Option<OutputProjection>,
     append_refused: Option<ReplyTarget>,
@@ -500,7 +527,7 @@ impl QuestionWindow {
             direct_input: None, direct_paints: 0, direct_paint: None }));
         let mut s = Self { settings: None, page: Page::Use, frame, title, hint, question_label, edit, output,
             png_preview_child, png_preview_pending: None, status, buttons,
-            font: null_mut(), dpi: 0, document: None, ordinary: None, direct_notice: None, output_before_preview: None,
+            font: null_mut(), dpi: 0, document: None, ordinary: None, direct_notice: None, direct_details: None, output_before_preview: None,
             output_projection: None, append_refused: None, appended_last_frame: false };
         let subclasses = unsafe { SetWindowSubclass(h, Some(frame_controls), CONTENT_SUBCLASS, 0) != 0
             && SetWindowSubclass(edit, Some(edit_events), EDIT_SUBCLASS, h as usize) != 0
@@ -912,8 +939,73 @@ impl QuestionWindow {
         Ok(())
     }
 
+    // A page change invalidates even a button press/queued Enter on the same
+    // document. Do not clear direct_lost or change the original intent floor.
+    fn set_direct_face(&mut self, page: Page) {
+        self.page = page;
+        with_slot(self.hwnd(), |s| {
+            s.page = page;
+            s.page_epoch = s.page_epoch.wrapping_add(1);
+            s.direct_paint = None;
+            s.direct_input = None;
+            s.press = None;
+            s.release = None;
+            s.attachment_enter = None;
+            s.queued = None;
+        });
+    }
+
+    pub(crate) fn toggle_direct_text_details(&mut self, receipt: Receipt, recipient: String) -> Res<()> {
+        if receipt.action != Action::Preview || self.direct_notice.is_none()
+            || self.direct_confirmation_lost() || !self.current(receipt)
+            || self.document.as_ref().and_then(Document::direct_text_details).is_none()
+        { return Ok(()); }
+        if self.direct_details.is_some() {
+            self.remove_direct_details();
+        } else {
+            // Each label precedes its true read-only Edit in the native tab/accessibility
+            // order. All three regions wrap and scroll independently; none is a draft.
+            let read_control = |id, label| -> Res<HWND> {
+                let h = unsafe { control(self.hwnd(), "Edit", "", id, WS_TABSTOP | WS_VSCROLL
+                    | (ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY) as u32, WS_EX_CLIENTEDGE) };
+                if h.is_null() { return Err("未能打开只读内容；尚未发送。".into()); }
+                if unsafe { SetWindowSubclass(h, Some(detail_readonly_events), CONTENT_SUBCLASS, 0) == 0
+                    || SetWindowPos(h, label, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE) == 0 }
+                {
+                    unsafe { DestroyWindow(h); }
+                    return Err("未能打开只读内容；尚未发送。".into());
+                }
+                send(h, WM_SETFONT, self.font as usize, 1);
+                send(h, EM_LIMITTEXT, REPLY_APPEND_UNITS, 0);
+                Ok(h)
+            };
+            let target = read_control(DIRECT_RECIPIENT, self.title)?;
+            let prompt = match read_control(DIRECT_PROMPT, self.question_label) {
+                Ok(prompt) => prompt,
+                Err(err) => { unsafe { DestroyWindow(target); } return Err(err); }
+            };
+            set(target, &recipient);
+            self.direct_details = Some(DirectDetails { recipient: target, prompt });
+            self.set_direct_face(Page::DirectDetails);
+        }
+        self.changed();
+        self.layout();
+        if self.foreground() { unsafe { SetFocus(self.action_control(Action::Back)); } }
+        Ok(())
+    }
+
+    fn remove_direct_details(&mut self) {
+        if let Some(detail) = self.direct_details.take() {
+            self.set_direct_face(Page::Use);
+            for h in [detail.recipient, detail.prompt] {
+                if self.frame.owns(h) { unsafe { DestroyWindow(h); } }
+            }
+            if self.frame.owns(self.question_label) { set(self.question_label, "问题（Ctrl+Enter 发送）"); }
+        }
+    }
+
     fn arm_direct_confirmation(&self) {
-        if !self.foreground()
+        if self.direct_details.is_some() || !self.foreground()
             || !with_slot(self.hwnd(), |s| !s.direct_lost && s.direct_after.is_some()
                 && s.direct_paint.is_none()).unwrap_or(false)
         { return; }
@@ -954,6 +1046,7 @@ impl QuestionWindow {
     pub(crate) fn direct_scope_is_visible(&self) -> bool {
         // Read-only native Edit: verify the full exact text and require its
         // last line inside the initial viewport before accepting the receipt.
+        if self.direct_details.is_some() { return false; }
         let Some(notice) = self.direct_notice.as_deref() else { return false; };
         let mut client = RECT::default();
         let px = |n| n * self.dpi.max(96) as i32 / 96;
@@ -975,6 +1068,7 @@ impl QuestionWindow {
 
     pub(crate) fn clear_direct_confirmation(&mut self) {
         if self.direct_notice.take().is_some() {
+            self.remove_direct_details();
             with_slot(self.hwnd(), |s| {
                 s.direct_after = None;
                 s.direct_lost = false;
@@ -1043,11 +1137,35 @@ impl QuestionWindow {
                 Some(VisionSource::SuperPanelJpegDirect) => "确认发送 JPEG 图片",
                 _ => "确认发送文件正文",
             };
-            set(self.title, title);
-            set(self.hint, "尚未发送。确认后才会连接所示模型。");
-            set(self.output, notice);
+            let text_file = self.document.as_ref().and_then(Document::direct_text_details);
+            let details = self.direct_details.as_ref();
+            let preview = self.action_control(Action::Preview);
+            if let (Some(detail), Some((profile, body))) = (details, text_file) {
+                set(self.title, "核对本次发送 · 接收方（只读）");
+                show(self.hint, false);
+                show(self.question_label, true);
+                set(self.question_label, "保存的预设指令");
+                // Separate read-only fields: content cannot forge a heading or alter
+                // the recipient chrome. Only presentation uses Windows line endings.
+                set(detail.prompt, &display_lines(&profile.preset().system_prompt));
+                self.status("选中文件的完整正文");
+                set(self.output, &display_lines(body));
+                set(preview, "返回确认");
+            } else {
+                set(self.title, title);
+                set(self.hint, "尚未发送。确认后才会连接所示模型。");
+                set(self.output, notice);
+                // An expanded body may have been scrolled to its end.
+                send(self.output, EM_SETSEL, 0, 0);
+                send(self.output, EM_LINESCROLL, 0, -send(self.output, EM_GETFIRSTVISIBLELINE, 0, 0));
+                set(preview, "查看实际内容");
+            }
             for (action, _) in Action::ROWS {
-                show(self.action_control(action), matches!(action, Action::Send | Action::Back));
+                show(self.action_control(action), action == Action::Back || (action == Action::Send && details.is_none())
+                    || (action == Action::Preview && text_file.is_some()));
+            }
+            if text_file.is_some() {
+                unsafe { EnableWindow(preview, 1); }
             }
             set(self.action_control(Action::Send), "确认发送");
             set(self.action_control(Action::Back), "取消");
@@ -1487,6 +1605,9 @@ impl QuestionWindow {
                 {
                     send(window, WM_SETFONT, font as usize, 1);
                 }
+                if let Some(detail) = &self.direct_details {
+                    for h in [detail.recipient, detail.prompt] { send(h, WM_SETFONT, font as usize, 1); }
+                }
                 if !self.font.is_null() { unsafe { DeleteObject(self.font); } }
                 self.font = font;
                 self.dpi = dpi;
@@ -1507,11 +1628,46 @@ impl QuestionWindow {
             }
             return;
         }
+        if let Some(detail) = &self.direct_details {
+            // Budget from the actual client height (not the short consent's minimum).
+            // Keep the footer on screen after a shrink. Overflow in any reading field
+            // is native wrapping/scrolling, never a shortened label or new action.
+            let controls = (bounds.bottom - px(38)).max(0);
+            let label = if controls >= px(120) { px(20) } else { 0 };
+            let gap = if controls >= px(90) { px(3) } else { 0 };
+            let available = (controls - 3 * label - 6 * gap).max(0);
+            let target_h = (available / 3).min(px(78));
+            let prompt_h = (available / 4).min(px(108));
+            let body_h = available - target_h - prompt_h;
+            let mut y = gap;
+            for (child, height) in [(self.title, label), (detail.recipient, target_h),
+                (self.question_label, label), (detail.prompt, prompt_h), (self.status, label),
+                (self.output, body_h)]
+            {
+                move_to(child, gutter, y, width, height);
+                y += height + gap;
+            }
+            let action_w = ((width - gap) / 2).clamp(1, px(112));
+            move_to(self.action_control(Action::Preview), gutter, controls, action_w, px(30));
+            move_to(self.action_control(Action::Back), gutter + action_w + gap, controls, action_w, px(30));
+            return;
+        }
         if self.direct_notice.is_some() {
             move_to(self.hint, gutter, px(48), width, px(24));
             move_to(self.output, gutter, px(78), width, (bottom - px(172)).max(px(24)));
             move_to(self.action_control(Action::Send), gutter, bottom - px(74), px(108), px(30));
             move_to(self.action_control(Action::Back), gutter + px(120), bottom - px(74), px(96), px(30));
+            if self.document.as_ref().and_then(Document::direct_text_details).is_some() {
+                if width >= px(340) {
+                    move_to(self.action_control(Action::Preview), gutter + px(228), bottom - px(74), px(112), px(30));
+                } else {
+                    // A second row instead of clipping a six-character action or narrowing consent.
+                    move_to(self.action_control(Action::Preview), gutter, bottom - px(40), px(112), px(30));
+                    move_to(self.status, gutter + px(119), bottom - px(40), (width - px(119)).max(1), px(36));
+                    self.arm_direct_confirmation();
+                    return;
+                }
+            }
             move_to(self.status, gutter, bottom - px(30), width, px(24));
             self.arm_direct_confirmation();
             return;
@@ -1536,6 +1692,7 @@ impl QuestionWindow {
 impl Drop for QuestionWindow {
     fn drop(&mut self) {
         self.settings = None;
+        self.remove_direct_details();
         UI.with(|slots| slots.borrow_mut().retain(|s| s.hwnd != self.hwnd()));
         if !self.font.is_null() {
             if self.frame.is_visible() || self.frame.owns(self.edit) {

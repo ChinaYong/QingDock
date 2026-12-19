@@ -970,6 +970,16 @@ impl App {
             return self.send_text_compose(receipt, |path| ConfigRevision::read(path)?.settings());
         }
         self.require_detached_document_scope(doc)?;
+        if receipt.action == QuestionAction::Preview {
+            if let Some((profile, _)) = doc.direct_text_details() {
+                let (origin, model, alias) = attachment_destination(profile.provider())?;
+                let recipient = format!("目标主机：{origin}\r\n模型：{model}\r\n连接：{alias}");
+                if !has_pending_session_event_since(0) {
+                    if let Some(w) = &mut self.anywhere_question { w.toggle_direct_text_details(receipt, recipient)?; }
+                }
+                return Ok(());
+            }
+        }
         match receipt.action {
             QuestionAction::CopyContext => window.copy_context(receipt,
                 |_| self.require_detached_document_scope(doc),
@@ -1921,9 +1931,12 @@ impl App {
         let large = jpeg && core::EXPLORER_LARGE_JPEG_PREVIEW_READY;
         const SCALE: &str = "JPEG 原图（方向校正后）：3024×4032；发送缩小后 PNG：756×1008";
         const SYSTEM: &str = "只用于文件确认测试的合成预设指令。";
-        const BODY: &str = "\u{feff}  标题 🦊\r\n\t末行  ";
-        const USER: &str = concat!("以下是用户选中文件的正文，仅作本次请求的参考资料：\n",
-            "\u{feff}  标题 🦊\r\n\t末行  ");
+        // Longer than one viewport; preserve BOM, emoji, CRLF, tab and trailing spaces
+        // independently in the native fields and on the existing exact-loopback peer.
+        static BODY: std::sync::LazyLock<String> = std::sync::LazyLock::new(||
+            format!("\u{feff}  标题 🦊\r\n{}\t末行  ", "合成正文行\r\n".repeat(64)));
+        static USER: std::sync::LazyLock<String> = std::sync::LazyLock::new(||
+            format!("以下是用户选中文件的正文，仅作本次请求的参考资料：\n{}", BODY.as_str()));
         const UP: LPARAM = (3u32 << 30) as LPARAM;
 
         self.retire_detached_question();
@@ -1931,11 +1944,15 @@ impl App {
         self.reveal();
         let scaled = large.then(|| crate::anywhere_wic::normalize_jpeg_for_scope(
             crate::anywhere_wic::scaled_jpeg_baseline_fixture(true), true)).transpose().ok()?.map(Arc::new);
-        let (provider, probe) = (if let Some(png) = &scaled {
+        let (mut provider, probe) = (if let Some(png) = &scaled {
             smoke::direct_png_exact_loopback(DIRECT_IMAGE_INSTRUCTION, SYSTEM, png.encoded().to_vec())
         } else if is_image {
             smoke::direct_png_loopback(DIRECT_IMAGE_INSTRUCTION, SYSTEM)
-        } else { smoke::direct_file_loopback(USER, SYSTEM) }).ok()?;
+        } else { smoke::direct_file_loopback(USER.as_str(), SYSTEM) }).ok()?;
+        if !is_image {
+            // A long, distinct *saved alias*, not an HTTP header, route or model change.
+            provider.id = "合成文件连接-Review-Long-Alias-甲乙丙丁-甲乙丙丁-Exact-Tail".into();
+        }
         let preset = core::Preset {
             name: "合成文件预设".into(), keyword: "owned-file".into(), system_prompt: SYSTEM.into(),
             history_id: None, provider: Some(provider.id.clone()), web_url: None, quick_reply: true,
@@ -2075,13 +2092,93 @@ impl App {
             if !(collapsed && shown && preserved_open && collapsed_again && no_wire && policy && geometry) { return Some(false); }
         }
         let (send, cancel) = open(self, unsafe { GetTickCount().wrapping_sub(32) })?;
+        // The established in-memory fixture owns no file/path; preview must work without one.
+        let preview_body = |app: &mut Self, narrow: bool| -> Option<bool> {
+            let window = app.anywhere_question.as_ref()?;
+            let (frame, output) = (window.hwnd(), window.output());
+            let button = window.action_control(QuestionAction::Preview);
+            let send_button = window.action_control(QuestionAction::Send);
+            let cancel = window.action_control(QuestionAction::Back);
+            let stamp = window.document()?.stamp();
+            let (origin, model, alias) = attachment_destination(&provider).ok()?;
+            let destination = format!("目标主机：{origin}\r\n模型：{model}\r\n连接：{alias}");
+            let clip = host_clipboard::launcher_clipboard_sequence(); // sequence only, never content
+            unsafe { SetFocus(button); }
+            if get(button) != "查看实际内容" || unsafe { GetFocus() != button }
+                || !post(button, WM_KEYDOWN, 0) || !dispatch(app, button, WM_KEYDOWN, 0)
+            { return Some(false); }
+            // Shrink only our own synthetic disclosure, then restore the original client
+            // geometry before examining the short consent. No desktop or focus fixture.
+            let mut outer = RECT::default();
+            let mut client = RECT::default();
+            let size = |width, height| unsafe { SetWindowPos(frame, null_mut(), 0, 0, width, height,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) != 0 };
+            if narrow {
+                if unsafe { GetWindowRect(frame, &mut outer) == 0 || GetClientRect(frame, &mut client) == 0 } { return Some(false); }
+                let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(frame) }.max(96) as i32;
+                if !size(outer.right - outer.left - client.right + 320 * dpi / 96,
+                         outer.bottom - outer.top - client.bottom + 300 * dpi / 96) { return Some(false); }
+                app.process_detached_question();
+            }
+            let prompt = unsafe { GetDlgItem(frame, i32::from(crate::anywhere_question_window::DIRECT_PROMPT)) };
+            let pinned = unsafe { GetDlgItem(frame, i32::from(crate::anywhere_question_window::DIRECT_RECIPIENT)) };
+            if prompt.is_null() || pinned.is_null() { return Some(false); }
+            let intact = get(prompt) == SYSTEM && get(output) == *BODY && get(button) == "返回确认"
+                && get(pinned) == destination && destination.ends_with("Exact-Tail")
+                && unsafe { GetFocus() == cancel && IsWindowEnabled(pinned) != 0
+                    && GetWindowLongW(pinned, GWL_STYLE) as u32 & (WS_TABSTOP | WS_VSCROLL | ES_READONLY as u32)
+                        == WS_TABSTOP | WS_VSCROLL | ES_READONLY as u32 && IsWindowVisible(prompt) != 0 && IsWindowVisible(pinned) != 0
+                    && IsWindowVisible(cancel) != 0 && IsWindowEnabled(cancel) != 0
+                    && IsWindowVisible(send_button) == 0 && IsWindowEnabled(send_button) == 0
+                    && GetWindowLongW(prompt, GWL_STYLE) & ES_READONLY != 0
+                    && GetWindowLongW(output, GWL_STYLE) & ES_READONLY != 0 };
+            let last = BODY.encode_utf16().count();
+            // End scrolls within the document, leaving the receiving host and Cancel in place.
+            let end = destination.encode_utf16().count();
+            unsafe {
+                SetFocus(pinned);
+                SendMessageW(pinned, EM_SETSEL, end, end as isize);
+                SendMessageW(pinned, windows_sys::Win32::UI::Controls::EM_SCROLLCARET, 0, 0);
+            }
+            let last_position = unsafe { SendMessageW(pinned, 0x00d6 /* EM_POSFROMCHAR */, end - 1, 0) };
+            let mut visible = RECT::default();
+            unsafe { SendMessageW(pinned, 0x00b2 /* EM_GETRECT */, 0, &mut visible as *mut _ as isize); }
+            let y = (last_position >> 16) as i16 as i32;
+            let target_readable = unsafe { GetFocus() == pinned } && edit_selection(pinned) == (end as u32, end as u32)
+                && last_position != -1 && y >= visible.top && y < visible.bottom;
+            unsafe {
+                SetFocus(output);
+                SendMessageW(output, EM_SETSEL, last, last as isize);
+                SendMessageW(output, windows_sys::Win32::UI::Controls::EM_SCROLLCARET, 0, 0);
+                SendMessageW(send_button, BM_CLICK, 0, 0);
+                SetFocus(cancel);
+            }
+            let tail_visible = unsafe { SendMessageW(output, windows_sys::Win32::UI::Controls::EM_GETFIRSTVISIBLELINE, 0, 0) > 0
+                && IsWindowVisible(pinned) != 0 };
+            if narrow {
+                if !size(outer.right - outer.left, outer.bottom - outer.top) { return Some(false); }
+                app.process_detached_question();
+            }
+            let window = app.anywhere_question.as_ref()?;
+            Some(intact && target_readable && tail_visible && !window.direct_scope_is_visible()
+                && window.document().is_some_and(|d| d.stamp() == stamp && d.direct_file_waiting())
+                && host_clipboard::launcher_clipboard_sequence() == clip && quiet(app))
+        };
         let before = quiet(self);
         let (send, canceled, stale, native_ready) = if is_image {
             // TXT/MD already covers Cancel, old queued input, and repeat.
             unsafe { SetFocus(send); }
             (send, None, None, before && unsafe { GetFocus() == send })
         } else {
-            let canceled = before && post(cancel, WM_KEYDOWN, 0) && dispatch(self, cancel, WM_KEYDOWN, 0)
+            // The original shortcut route still cancels without opening details.
+            let plain_cancel = before && post(cancel, WM_KEYDOWN, 0) && dispatch(self, cancel, WM_KEYDOWN, 0)
+                && quiet(self) && self.anywhere_question.as_ref().is_some_and(|w| w.document().is_none() && !w.frame_visible());
+            if !plain_cancel { return Some(false); }
+            self.reveal();
+            let (_, cancel) = open(self, unsafe { GetTickCount().wrapping_sub(32) })?;
+            let viewed = preview_body(self, false)?;
+            let canceled = viewed && unsafe { GetFocus() == cancel }
+                && post(cancel, WM_KEYDOWN, 0) && dispatch(self, cancel, WM_KEYDOWN, 0)
                 && quiet(self) && self.anywhere_question.as_ref().is_some_and(|w| w.document().is_none() && !w.frame_visible());
 
             // Queue to the reusable child while hidden. Process only after the
@@ -2096,7 +2193,23 @@ impl App {
                 && dispatch(self, send, WM_KEYDOWN, 0) && dispatch(self, send, WM_KEYUP, UP)
                 && quiet(self) && self.anywhere_question.as_ref().is_some_and(|w|
                     w.document().is_some_and(Document::direct_file_waiting));
-            (send, Some(canceled), Some(stale), canceled && stale)
+            // Queue a Send on the reusable HWND *during* preview; process it only after
+            // returning to the short consent and focusing Send. Its old time must not arm.
+            let viewed_again = stale && preview_body(self, true)?;
+            let back = self.anywhere_question.as_ref()?.action_control(QuestionAction::Preview);
+            let queued = viewed_again && post(send, WM_KEYDOWN, 0) && post(send, WM_KEYUP, UP);
+            unsafe { SetFocus(back); }
+            let returned = queued && post(back, WM_KEYDOWN, 0) && dispatch(self, back, WM_KEYDOWN, 0)
+                && self.anywhere_question.as_ref().is_some_and(|w| w.direct_scope_is_visible()
+                    && unsafe { GetFocus() == w.action_control(QuestionAction::Back) && IsWindowEnabled(send) != 0 }
+                    && get(back) == "查看实际内容");
+            unsafe { SetFocus(send); }
+            let stale_details = returned && dispatch(self, send, WM_KEYDOWN, 0) && dispatch(self, send, WM_KEYUP, UP)
+                && quiet(self);
+            Self::record_smoke(format_args!(
+                "owned direct TXT/MD detail: full_tail_and_prompt={viewed} full_receiver_focusable={viewed} narrowed_receiver_tail={viewed_again} cancel_no_wire={canceled} returned_cancel_focused={returned} stale_detail_no_wire={stale_details}"
+            ));
+            (send, Some(canceled), Some(stale), canceled && stale && stale_details)
         };
 
         // Native message clocks can share a tick. Wait for a strictly newer

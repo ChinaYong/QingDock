@@ -327,6 +327,12 @@ impl Document {
         self.is_direct_file() && !self.sent && self.phase == ReplyPhase::Draft
     }
 
+    /// Only the existing consent's in-memory TXT/MD snapshot; neither paths nor new reads.
+    pub(crate) fn direct_text_details(&self) -> Option<(&FileProfile, &str)> {
+        let file = self.file_body.as_ref()?;
+        self.direct_file_waiting().then_some((&file.profile, file.body.body()))
+    }
+
     pub(crate) fn prepare_confirmed_direct_file(&self, expected: DraftStamp, live: &FileProfile, disk: &FileProfile) -> Res<PreparedSend> {
         let file = self.file_body.as_ref().ok_or("文件确认已关闭。")?;
         if self.stamp() != expected || !self.direct_file_waiting() || self.preview {
@@ -1048,7 +1054,9 @@ mod tests {
     fn direct_file_is_one_confirmed_fixed_prompt_without_a_compose_grant() {
         use crate::anywhere_file_text::FileContentRule;
         let mut settings = core::Settings::default();
-        let encoded = "\u{feff}一行\r\n二行  ";
+        let head = "\u{feff}一行\r\n";
+        let tail = "\t二行  ";
+        let encoded = format!("{head}{}{tail}", "x".repeat(crate::anywhere_file_text::MAX_FILE_BYTES - head.len() - tail.len()));
         let policy: core::TextDispatch = serde_json::from_str(
             r#"{"Mode":"Direct","Home":false,"SuperPanel":false,"SuperPanelFileBody":true}"#).unwrap();
         settings.presets[0].text_dispatch = Some(policy);
@@ -1066,7 +1074,11 @@ mod tests {
         let stamp = doc.stamp();
         assert!(doc.direct_file_waiting() && doc.pending().is_none());
         assert!(doc.prepare_file_send(stamp, QUESTION, Some(&profile), Some(&profile)).is_err());
-        assert!(!doc.change_preview(true));
+        assert!(!doc.change_preview(true)); // ordinary draft preview is still forbidden
+        let (frozen, full) = doc.direct_text_details().unwrap();
+        assert_eq!(frozen.preset().system_prompt, preset.system_prompt);
+        assert_eq!(full.as_bytes(), encoded.as_bytes());
+        assert_eq!(doc.stamp(), stamp);
         let mut changed = settings.clone();
         changed.presets[0].system_prompt.push_str("改变");
         let changed = FileProfile::checked(FileContentRule::SingleUtf8Text, &changed.presets[0], &provider).unwrap();
@@ -1074,8 +1086,9 @@ mod tests {
         let plan = doc.prepare_confirmed_direct_file(stamp, &profile, &profile).unwrap();
         assert_eq!(plan.turns.len(), 2);
         assert_eq!(plan.turns[0].content, preset.system_prompt);
-        assert!(plan.turns[1].content.ends_with(encoded) && !plan.turns[1].content.contains(QUESTION));
+        assert!(plan.turns[1].content.ends_with(encoded.as_str()) && !plan.turns[1].content.contains(QUESTION));
         let owner = doc.begin(plan.owner, 29, Some(0)).unwrap();
+        assert!(doc.direct_text_details().is_none());
         assert!(doc.finish(owner, Err("本地合成失败".into()), Some(0)));
         assert!(doc.prepare_confirmed_direct_file(doc.stamp(), &profile, &profile).is_err());
     }
