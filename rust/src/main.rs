@@ -80,6 +80,8 @@ mod anywhere_wic;
 mod offline_image;
 #[cfg(windows)]
 mod anywhere_vision;
+#[cfg(any(windows, test))]
+mod anywhere_model_picker;
 #[cfg(windows)]
 mod anywhere_question_window;
 #[cfg(windows)]

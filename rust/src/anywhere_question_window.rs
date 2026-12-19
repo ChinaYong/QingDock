@@ -796,6 +796,25 @@ impl QuestionWindow {
         });
     }
 
+    pub(crate) fn choose_ordinary_model(
+        &self, receipt: Receipt, choices: &[crate::anywhere_model_picker::Choice],
+        selected: Option<usize>, fixture: Option<crate::anywhere_model_picker::Fixture>,
+    ) -> Res<Option<usize>> {
+        if self.page != Page::Ordinary || receipt.action != Action::Model
+            || receipt.focus != self.action_control(Action::Model) || !self.current(receipt)
+        { return Ok(None); }
+        let result = crate::anywhere_model_picker::choose(self.hwnd(), choices, selected, fixture);
+        // As with existing owned dialogs, a native return may focus the
+        // frame instead of its child. Restore only the exact same in-frame
+        // model button, never another page, child, or foreground window.
+        let returned = unsafe { GetFocus() };
+        if (returned == self.hwnd() || returned.is_null()) && self.bound_control(receipt) {
+            unsafe { SetFocus(receipt.focus); }
+        }
+        if !self.current(receipt) { return Ok(None); }
+        result
+    }
+
     pub(crate) fn ordinary_model_smoke_receipt(&self) -> Option<Receipt> {
         let model = self.action_control(Action::Model);
         if self.page != Page::Ordinary || unsafe { GetFocus() } != model { return None; }
