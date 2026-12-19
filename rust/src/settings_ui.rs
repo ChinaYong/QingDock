@@ -2,6 +2,7 @@
 mod shortcut_transfer;
 
 use crate::{
+    anywhere_model_picker::{self, Choice as ModelChoice, Fixture as ModelPickerFixture},
     core::{self, AppearanceChange, Preset, Provider, Res, Settings, SettingsArea, Shortcut,
         TextDispatch, TextDispatchMode, VisionConnection},
     credentials::{self, Changes},
@@ -75,6 +76,7 @@ const PRESET_TEXT_DISPATCH: u16 = 119;
 const RESTORE_SHORTCUT: u16 = 120;
 const IMPORT_SHORTCUTS: u16 = 121;
 const TRANSLATION_PROVIDER: u16 = 122;
+const SEARCH_PRESET_MODEL: u16 = 123;
 const TRANSLATION_PROVIDER_FIELD: usize = 4;
 const MODEL_FIELD: usize = 2;
 const EDIT_CHANGED: u16 = 0x0300;
@@ -314,6 +316,7 @@ enum Event {
     Command(u16, u16),
     RestoreShortcut(ShortcutRestoreReceipt),
     ImportShortcuts(shortcut_transfer::Activation),
+    SearchPresetModel(u64),
     Close,
     Resize,
 }
@@ -347,7 +350,22 @@ thread_local! {
     static EVENTS: RefCell<BTreeMap<usize, VecDeque<Event>>> = const { RefCell::new(BTreeMap::new()) };
     static CHROME: RefCell<BTreeMap<usize, Chrome>> = const { RefCell::new(BTreeMap::new()) };
     static DETACHED_EDITOR_FOCUS: RefCell<BTreeMap<usize, DetachedEditorFocus>> = const { RefCell::new(BTreeMap::new()) };
+    static PRESET_SEARCH_REVISION: RefCell<BTreeMap<usize, u64>> = const { RefCell::new(BTreeMap::new()) };
     static RESTORE_SENDER: Cell<usize> = const { Cell::new(0) };
+}
+
+fn preset_search_revision(editor: HWND) -> Option<u64> {
+    PRESET_SEARCH_REVISION.with(|values| values.borrow().get(&(editor as usize)).copied())
+}
+
+fn invalidate_preset_search(editor: HWND) {
+    PRESET_SEARCH_REVISION.with(|values| {
+        let mut values = values.borrow_mut();
+        if let Some(revision) = values.get_mut(&(editor as usize)) {
+            if let Some(next) = revision.checked_add(1) { *revision = next; }
+            else { values.remove(&(editor as usize)); }
+        }
+    });
 }
 
 const DETACHED_EDITOR_FOCUS_SUBCLASS: usize = 1;
@@ -657,7 +675,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
             );
             return 1;
         }
-        WM_DRAWITEM if l != 0 && matches!(w as u16, ADD | REMOVE | TEMPLATE_SHORTCUT | RESTORE_SHORTCUT | IMPORT_SHORTCUTS | FIND_SHORTCUT | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK | OPEN_PLUGINS | FETCH_MODELS) => {
+        WM_DRAWITEM if l != 0 && matches!(w as u16, ADD | REMOVE | TEMPLATE_SHORTCUT | RESTORE_SHORTCUT | IMPORT_SHORTCUTS | FIND_SHORTCUT | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK | OPEN_PLUGINS | FETCH_MODELS | SEARCH_PRESET_MODEL) => {
             launcher_theme::draw_settings_button(
                 h, &*(l as *const DRAWITEMSTRUCT), chrome_palette(h), w == SAVE as usize,
             );
@@ -688,6 +706,28 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
             }
             return 0;
         }
+        if command == SEARCH_PRESET_MODEL {
+            let child = GetDlgItem(h, i32::from(command));
+            if let Some(revision) = preset_search_revision(h).filter(|_| notice == 0
+                && !child.is_null() && l as HWND == child && GetFocus() == child
+                && IsWindowEnabled(child) != 0 && IsWindowVisible(child) != 0)
+            {
+                EVENTS.with(|events| events.borrow_mut().entry(h as usize).or_default()
+                    .push_back(Event::SearchPresetModel(revision)));
+            }
+            return 0;
+        }
+        if l != 0 && GetDlgItem(h, i32::from(command)) == l as HWND
+            && (matches!(command, CAT | LIST | CAT_RAIL | PRESET_PROVIDER | PRESET_TEXT_DISPATCH)
+                    && matches!(u32::from(notice), CBN_SELCHANGE | CBN_DROPDOWN | CBN_CLOSEUP)
+                || matches!(command, ADD | REMOVE | SAVE | CANCEL | MATCH_TOGGLE) && notice == 0
+                || matches!(command, 200 | 201 | 203 | PARAGRAPH_EDIT | MATCH_SAMPLE) && notice == EDIT_CHANGED
+                || matches!(command, 225 | 227 | 228 | PRESET_IMAGE_CHECK | PRESET_FILE_BODY_CHECK
+                    | PRESET_PANEL_PNG_CHECK | PRESET_PANEL_JPEG_CHECK | PRESET_PANEL_LARGE_JPEG_CHECK)
+                    && notice == 0)
+        {
+            invalidate_preset_search(h);
+        }
         // Observe only real mutations of the Quick form and its selected row.
         if restore_generation(h).is_some() && l != 0 && GetDlgItem(h, i32::from(command)) == l as HWND
             && ((command == LIST && notice == ON_SEL)
@@ -698,6 +738,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
             invalidate_restore(h);
         }
     }
+    if m == WM_CLOSE { invalidate_preset_search(h); }
     let event = match m {
         WM_COMMAND if (matches!(w as u16, CAT | TRANSLATION_PROVIDER | PRESET_PROVIDER | PRESET_TEXT_DISPATCH | FETCH_MODELS | MODEL_CATALOG | TEMPLATE_SHORTCUT | FIND_SHORTCUT | LIVE_THEME | LIVE_LAYOUT | LIVE_PANEL_LAYOUT | LIVE_DOUBLE_PINYIN)
             || (matches!(w as u16, LIST | ADD | REMOVE | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK)
@@ -921,6 +962,7 @@ struct Editor {
     translation_drop: Option<bool>,
     provider_picker: HWND,
     provider_label: HWND,
+    search_preset_model: HWND,
     provider_choices: Vec<Option<String>>,
     provider_index: usize,
     provider_drop: Option<bool>,
@@ -957,6 +999,7 @@ impl Drop for Editor {
     fn drop(&mut self) {
         unsafe {
             DETACHED_EDITOR_FOCUS.with(|states| states.borrow_mut().remove(&(self.h as usize)));
+            PRESET_SEARCH_REVISION.with(|values| values.borrow_mut().remove(&(self.h as usize)));
             // Keep paint brushes alive until Win32 destroys all child HWNDs.
             DestroyWindow(self.h);
             CHROME.with(|c| c.borrow_mut().remove(&(self.h as usize)));
@@ -1088,6 +1131,7 @@ impl Editor {
         let mut translation_picker = null_mut();
         let mut provider_picker = null_mut();
         let mut provider_label = null_mut();
+        let mut search_preset_model = null_mut();
         let mut dispatch_picker = null_mut();
         let mut dispatch_label = null_mut();
         let mut fetch_models = null_mut();
@@ -1122,6 +1166,10 @@ impl Editor {
                 provider_label = win(h, "Static", "", 0, 0, 0);
                 provider_picker = win(h, "ComboBox", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
                     0, PRESET_PROVIDER);
+                if area == SettingsArea::Anywhere {
+                    search_preset_model = win(h, "Button", "搜索模型…", WS_TABSTOP | BS_OWNERDRAW as u32,
+                        0, SEARCH_PRESET_MODEL);
+                }
             }
             if i == MODEL_FIELD {
                 fetch_models = win(h, "Button", "获取模型列表", WS_TABSTOP | BS_OWNERDRAW as u32, 0, FETCH_MODELS);
@@ -1198,7 +1246,7 @@ impl Editor {
                 ) == 0)))
             || (area == SettingsArea::Host && translation_picker.is_null())
             || (area == SettingsArea::Anywhere
-                && [dispatch_picker, dispatch_label, dispatch_help].iter().any(|field| field.is_null()))
+                && [dispatch_picker, dispatch_label, dispatch_help, search_preset_model].iter().any(|field| field.is_null()))
         {
             DETACHED_EDITOR_FOCUS.with(|states| states.borrow_mut().remove(&(h as usize)));
             DestroyWindow(h);
@@ -1207,6 +1255,9 @@ impl Editor {
         let custom_checks = checks.iter().all(|&h| {
             SetWindowSubclass(h, Some(check_subclass), CHECK_SUBCLASS, 0) != 0
         });
+        if area == SettingsArea::Anywhere {
+            PRESET_SEARCH_REVISION.with(|values| values.borrow_mut().insert(h as usize, 0));
+        }
         let mut editor = Self {
             h,
             detached,
@@ -1269,6 +1320,7 @@ impl Editor {
             translation_drop: None,
             provider_picker,
             provider_label,
+            search_preset_model,
             provider_choices: Vec::new(),
             provider_index: 0,
             provider_drop: None,
@@ -1506,7 +1558,7 @@ impl Editor {
                 }
                 for field in [self.template_shortcut, self.restore_shortcut, self.restore_shortcut_hint, self.import_shortcut,
                     self.shortcut_find_label, self.shortcut_find_edit, self.shortcut_find_next,
-                    self.translation_picker, self.dispatch_picker, self.dispatch_label, self.dispatch_help]
+                    self.translation_picker, self.dispatch_picker, self.dispatch_label, self.dispatch_help, self.search_preset_model]
                     .into_iter().filter(|field| !field.is_null())
                 {
                     msg(field, WM_SETFONT, self.font as usize, 1);
@@ -1670,6 +1722,9 @@ impl Editor {
                 if i == PRESET_PROVIDER_FIELD {
                     show(self.provider_label, is_provider && f.is_some());
                     show(self.provider_picker, is_provider && f.is_some());
+                    if !self.search_preset_model.is_null() {
+                        show(self.search_preset_model, is_provider && f.is_some());
+                    }
                 }
                 let standard_edit = m != Mode::Appearance && !is_password && !is_provider && !is_dispatch
                     && paragraph.is_none() && f.is_some_and(|f| !f.check);
@@ -1715,7 +1770,13 @@ impl Editor {
                             active_label,
                             left, y + 3, tag - 5, row_height,
                         );
-                        let reserved = if script && inline_script { 174 } else { 18 };
+                        let has_model_search = is_provider && !self.search_preset_model.is_null();
+                        let available = w - EDGE - left - tag;
+                        // In a narrow settings window, shrink the combo before
+                        // hiding either way to choose a connection.
+                        let search_width = (available / 2).clamp(70, 96);
+                        let reserved = if script && inline_script { 174 }
+                            else if has_model_search { EDGE + search_width + 6 } else { 18 };
                         rect(
                             if m == Mode::Appearance {
                                 self.appearance[i]
@@ -1735,6 +1796,11 @@ impl Editor {
                             w - left - tag - reserved,
                             if m == Mode::Appearance || is_provider || is_dispatch || is_translation { 176 } else { row_height },
                         );
+                        if has_model_search {
+                            rect(self.search_preset_model, w - EDGE - search_width, y,
+                                search_width, row_height.max(20));
+                            msg(self.provider_picker, CB_SETDROPPEDWIDTH, px(available.max(160)) as usize, 0);
+                        }
                         if script {
                             if !inline_script {
                                 y += row_height + gap;
@@ -1777,6 +1843,7 @@ impl Editor {
         }
     }
     fn fill(&mut self) {
+        invalidate_preset_search(self.h);
         self.cancel_shortcut_import();
         shortcut_transfer::record_enter(self.h, None);
         if !self.restore_shortcut.is_null() { invalidate_restore(self.h); }
@@ -2162,13 +2229,103 @@ impl Editor {
         };
         if apply {
             let index = msg(self.provider_picker, CB_GETCURSEL, 0, 0) as usize;
-            if index < self.provider_choices.len() && index != self.provider_index {
-                self.provider_index = index;
-                // A new destination must not inherit the explicit Explorer opt-ins.
-                if self.offer_file_body { self.flag(DISPATCH_FILE_BODY_FIELD, false); }
-                if self.offer_panel_png { self.flag(DISPATCH_PANEL_PNG_FIELD, false); }
-            }
+            self.apply_preset_provider(index);
         }
+        if self.index.is_some() { self.refresh_dispatch_controls(); }
+    }
+
+    fn apply_preset_provider(&mut self, index: usize) -> bool {
+        let Some(choice) = self.provider_choices.get(index) else { return false; };
+        let changed = Some(choice) != self.provider_choices.get(self.provider_index);
+        if index != self.provider_index {
+            // Preserve the combo's existing clearing of these opt-ins even
+            // when a legacy list has two rows with the very same ID.
+            if self.offer_file_body { self.flag(DISPATCH_FILE_BODY_FIELD, false); }
+            if self.offer_panel_png { self.flag(DISPATCH_PANEL_PNG_FIELD, false); }
+        }
+        self.provider_index = index;
+        if changed {
+            // The picker and the combo share the exact same remapping rule.
+            // A new destination may not inherit the old attachment opt-ins.
+            for field in [DISPATCH_IMAGE_FIELD, DISPATCH_FILE_BODY_FIELD, DISPATCH_PANEL_PNG_FIELD,
+                DISPATCH_PANEL_JPEG_FIELD, DISPATCH_PANEL_LARGE_JPEG_FIELD]
+            {
+                self.flag(field, false);
+            }
+            if self.match_open { put(self.match_result, "样本或预设已变更，点「检查」。"); }
+        }
+        changed
+    }
+
+    fn preset_search_current(&self, owner: HWND, revision: u64) -> bool {
+        self.area == SettingsArea::Anywhere && self.mode == Mode::Agents && self.index.is_some()
+            && !self.done && self.modal_return_is_current()
+            && preset_search_revision(self.h) == Some(revision)
+            && msg(self.provider_picker, CB_GETCOUNT, 0, 0) == self.provider_choices.len() as isize
+            && unsafe { GetForegroundWindow() == owner && GetAncestor(self.h, GA_ROOT) == owner
+                && IsWindowVisible(self.h) != 0 && IsWindowEnabled(self.h) != 0
+                && IsWindowVisible(self.search_preset_model) != 0 && IsWindowEnabled(self.search_preset_model) != 0 }
+    }
+
+    fn search_preset_provider(&mut self, revision: u64, fixture: Option<ModelPickerFixture>) -> Res<()> {
+        let owner = unsafe { GetAncestor(self.h, GA_ROOT) };
+        if !self.preset_search_current(owner, revision)
+            || unsafe { GetFocus() } != self.search_preset_model
+        { return Ok(()); }
+        let Some(row) = self.index else { return Ok(()); };
+        let Some(preset) = self.general.presets.get(row) else { return Ok(()); };
+        let Some(fields) = self.plugin_field_values() else { return Ok(()); };
+        let previous = self.provider_index;
+        let mut counts = BTreeMap::<String, usize>::new();
+        for provider in &self.general.providers {
+            *counts.entry(provider.id.to_lowercase()).or_default() += 1;
+        }
+        let (bindings, choices): (Vec<_>, Vec<_>) =
+            self.general.providers.iter().enumerate().filter_map(|(i, provider)| {
+                let combo_row = i + 1; // row 0 is explicitly unbound.
+                let id = self.provider_choices.get(combo_row)?.as_deref()?;
+                if !provider.id.eq_ignore_ascii_case(id) || counts.get(&provider.id.to_lowercase()) != Some(&1) {
+                    return None;
+                }
+                let endpoint = provider.endpoint().ok()?;
+                let (alias, model) = crate::app::text_preset_direct_labels(provider).ok()?;
+                if alias.is_empty() || alias != provider.id || model != provider.model
+                    || alias.trim() != alias || model.trim() != model || model.is_empty()
+                { return None; }
+                // Show only the canonical origin, never endpoint path,
+                // query, credential data, or environment variable name.
+                Some(((combo_row, provider), ModelChoice::new(&alias, &model, endpoint.origin().ascii_serialization())))
+            }).unzip();
+        if choices.is_empty() {
+            return Err("没有可搜索的有效模型连接。可在「模型连接」检查配置，或使用原下拉框。".into());
+        }
+        let selected = bindings.iter().position(|(combo_row, _)| *combo_row == previous);
+        let picked = anywhere_model_picker::choose_for_preset(owner, &choices, selected, fixture);
+        if !self.preset_search_current(owner, revision) || self.index != Some(row)
+            || self.general.presets.get(row) != Some(preset) || self.provider_index != previous
+            || self.plugin_field_values().as_ref() != Some(&fields)
+        { return Ok(()); }
+        // Win32 can return focus to the frame rather than its child. Restore
+        // only the exact still-current trigger, never another focused control.
+        let focus = unsafe { GetFocus() };
+        if focus == owner || focus == self.h || focus.is_null() {
+            unsafe { SetFocus(self.search_preset_model); }
+        }
+        if unsafe { GetFocus() } != self.search_preset_model || !self.preset_search_current(owner, revision) {
+            return Ok(());
+        }
+        let Some((combo_row, provider)) = picked?.and_then(|index| bindings.get(index).copied())
+            .filter(|(combo_row, _)| *combo_row != previous)
+        else { return Ok(()); };
+        if self.general.providers.get(combo_row - 1) != Some(provider)
+            || !self.provider_choices.get(combo_row).and_then(Option::as_deref)
+                .is_some_and(|id| provider.id.eq_ignore_ascii_case(id))
+            || msg(self.provider_picker, CB_SETCURSEL, combo_row, 0) != combo_row as isize
+        { return Ok(()); }
+
+        self.provider_notification(CBN_SELCHANGE as u16);
+        put(self.err, "已选入预设草稿。保存后生效；没有发送请求。");
+        Ok(())
     }
 
     fn invalidate_provider_vision_if_changed(&mut self) {
@@ -3460,18 +3617,9 @@ impl Editor {
                 self.translation_notification(code);
             }
             Event::Command(PRESET_PROVIDER, code) if self.mode == Mode::Agents => {
-                let before = self.provider_choices.get(self.provider_index).cloned();
                 self.provider_notification(code);
-                if before.as_ref() != self.provider_choices.get(self.provider_index) {
-                    // Remapping doesn't copy opted-in attachments to a new connection.
-                    self.flag(DISPATCH_IMAGE_FIELD, false);
-                    self.flag(DISPATCH_FILE_BODY_FIELD, false);
-                    self.flag(DISPATCH_PANEL_PNG_FIELD, false);
-                    self.flag(DISPATCH_PANEL_JPEG_FIELD, false);
-                    self.flag(DISPATCH_PANEL_LARGE_JPEG_FIELD, false);
-                }
-                if self.index.is_some() { self.refresh_dispatch_controls(); }
             }
+            Event::SearchPresetModel(revision) => self.search_preset_provider(revision, None)?,
             Event::Command(PRESET_TEXT_DISPATCH, code) if self.mode == Mode::Agents && self.index.is_some() => {
                 self.dispatch_notification(code);
             }
@@ -4323,7 +4471,7 @@ impl Panel {
             }
             return true;
         }
-        if focus == message.hwnd && [e.plugins, e.fetch_models].contains(&focus)
+        if focus == message.hwnd && [e.plugins, e.fetch_models, e.search_preset_model].contains(&focus)
             && message.message == WM_KEYDOWN && message.wParam == VK_RETURN as usize
         {
             if message.lParam & (1 << 30) == 0 {
@@ -4403,7 +4551,7 @@ impl Panel {
     }
 
     pub(crate) fn stage_connection_picker_fixture(&mut self) -> Result<String, &'static str> {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_F4};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_F4, VK_UP};
 
         let category = |panel: &mut Self, mode: Mode| {
             let editor = &panel.editor;
@@ -4420,10 +4568,12 @@ impl Panel {
             return Err("preset form");
         }
         let combo = self.editor.provider_picker;
-        if !smoke_accessible_name(combo, "模型连接") || unsafe {
-            GetNextDlgTabItem(self.hwnd(), self.editor.texts[1], 0) != combo
-                || GetNextDlgTabItem(self.hwnd(), combo, 0) != self.editor.texts[3]
-        } {
+        let search = self.editor.search_preset_model;
+        if !smoke_accessible_name(combo, "模型连接") || !smoke_accessible_name(search, "搜索模型…")
+            || unsafe { GetNextDlgTabItem(self.hwnd(), self.editor.texts[1], 0) != combo
+                || GetNextDlgTabItem(self.hwnd(), combo, 0) != search
+                || GetNextDlgTabItem(self.hwnd(), search, 0) != self.editor.texts[3] }
+        {
             return Err("connection label or tab order");
         }
         if !category(self, Mode::Providers) || self.editor.mode != Mode::Providers {
@@ -4463,10 +4613,73 @@ impl Panel {
             return Err("cancel temporary connection choice");
         }
         if !key(self, VK_DOWN) || !self.provider_picker_fixture_is("picker-fixture")
-            || unsafe { GetFocus() } != combo
+            || unsafe { GetFocus() } != combo || !key(self, VK_UP) || !self.provider_picker_fixture_is("local")
         {
             return Err("select staged connection");
         }
+
+        // The staged provider's catalog fixture has finished. These next
+        // interactions exercise only the local picker; nothing is saved here.
+        let presets = self.editor.general.presets.clone();
+        let providers = self.editor.general.providers.clone();
+        let vision = self.editor.general.vision_connections.clone();
+        let config = self.editor.config_dir.join("config.json");
+        let disk = std::fs::read(&config).map_err(|_| "read owned picker config")?;
+        let dispatch = self.editor.dispatch_picker;
+        msg(dispatch, CB_SETCURSEL, 1, 0);
+        msg(self.hwnd(), WM_COMMAND, PRESET_TEXT_DISPATCH as usize | (CBN_SELCHANGE as usize) << 16,
+            dispatch as isize);
+        if self.take_outcome().is_some() || self.editor.dispatch_choice() != Some(Some(TextDispatchMode::Compose)) {
+            return Err("stage picker policy");
+        }
+        let see_file = self.editor.checks[DISPATCH_FILE_BODY_FIELD];
+        if unsafe { IsWindowEnabled(see_file) } == 0 { return Err("stage authorized file control"); }
+        msg(see_file, BM_SETCHECK, BST_CHECKED as usize, 0);
+        self.editor.toggle_match_preview();
+        put(self.editor.match_sample, "保持这段本地试配样本");
+        if self.take_outcome().is_some() { return Err("stage local picker sample"); }
+        self.editor.check_match_preview();
+        let preview = get(self.editor.match_result);
+        let values = self.editor.plugin_field_values().ok_or("exact picker form")?;
+        let activate = |panel: &mut Self, fixture| -> Result<(), &'static str> {
+            unsafe { SetFocus(search); }
+            if unsafe { GetFocus() } != search || panel.take_outcome().is_some() {
+                return Err("focus preset model search");
+            }
+            msg(search, BM_CLICK, 0, 0);
+            // The real Button command must create a fresh editor activation.
+            // Select the deterministic modal driver only in this owned smoke.
+            let event = EVENTS.with(|events| events.borrow_mut().get_mut(&(panel.hwnd() as usize))
+                .and_then(VecDeque::pop_front));
+            let Some(Event::SearchPresetModel(revision)) = event else {
+                return Err("activate preset model search");
+            };
+            panel.editor.search_preset_provider(revision, Some(fixture)).map_err(|_| "run native preset search")?;
+            if unsafe { GetFocus() } != search || panel.take_outcome().is_some() {
+                return Err("return from preset model search");
+            }
+            Ok(())
+        };
+        for choice in [ModelPickerFixture::Cancel, ModelPickerFixture::SelectPreset("ＬＯＣＡＬ　ＦＩＸＴＵＲＥ")] {
+            activate(self, choice)?;
+            if self.editor.plugin_field_values().as_ref() != Some(&values)
+                || get(self.editor.match_result) != preview
+            { return Err("cancel or reselect preserves preset draft and opt-ins"); }
+        }
+        activate(self, ModelPickerFixture::SelectPreset("ＰＩＣＫＥＲ　ＥＸＡＣＴ"))?;
+        if !self.provider_picker_fixture_is("picker-fixture") || self.editor.checked(DISPATCH_FILE_BODY_FIELD)
+            || get(self.editor.match_sample) != "保持这段本地试配样本"
+            || !get(self.editor.match_result).contains("已变更")
+            || !get(self.editor.err).contains("保存后生效")
+            || self.editor.general.presets != presets || self.editor.general.providers != providers
+            || self.editor.general.vision_connections != vision || self.editor.catalog_read.is_some()
+            || std::fs::read(config).as_ref().ok() != Some(&disk)
+        { return Err("preset search only changes the local binding and resets the old opt-in"); }
+
+        // The caller keeps its existing explicit Save and history checks.
+        self.editor.clear_match_preview();
+        self.editor.fill_dispatch_picker(presets[0].text_dispatch);
+        self.editor.layout();
         Ok(endpoint)
     }
 

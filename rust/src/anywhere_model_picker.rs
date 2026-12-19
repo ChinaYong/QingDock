@@ -1,4 +1,4 @@
-//! Search only the destinations already supplied by the ordinary conversation.
+//! Search only the destinations supplied by the current editor or conversation.
 //! Labels are presentation; a choice returns its original snapshot index.
 pub(crate) struct Choice {
     pub(crate) alias: String,
@@ -86,7 +86,7 @@ mod win {
     const FIXTURE_TIMER: usize = 1;
 
     #[derive(Clone, Copy)]
-    pub(crate) enum Fixture { Cancel, Select }
+    pub(crate) enum Fixture { Cancel, Select, SelectPreset(&'static str) }
 
     #[derive(Clone, Copy, Default)]
     struct Controls {
@@ -103,7 +103,11 @@ mod win {
     #[derive(Clone, Copy, PartialEq, Eq)]
     struct EnterPress { focus: HWND, target: EnterTarget }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Use { Conversation, PresetDraft }
+
     struct Picker<'a> {
+        usage: Use,
         choices: &'a [Choice],
         current: Option<usize>,
         fixture: Option<Fixture>,
@@ -119,6 +123,18 @@ mod win {
     pub(crate) fn choose(
         owner: HWND, choices: &[Choice], current: Option<usize>, fixture: Option<Fixture>,
     ) -> Res<Option<usize>> {
+        choose_with(Use::Conversation, owner, choices, current, fixture)
+    }
+
+    pub(crate) fn choose_for_preset(
+        owner: HWND, choices: &[Choice], current: Option<usize>, fixture: Option<Fixture>,
+    ) -> Res<Option<usize>> {
+        choose_with(Use::PresetDraft, owner, choices, current, fixture)
+    }
+
+    fn choose_with(
+        usage: Use, owner: HWND, choices: &[Choice], current: Option<usize>, fixture: Option<Fixture>,
+    ) -> Res<Option<usize>> {
         if unsafe { GetForegroundWindow() } != owner { return Ok(None); }
         #[repr(C, align(4))]
         struct Template { header: DLGTEMPLATE, menu_class_title: [u16; 3] }
@@ -133,7 +149,7 @@ mod win {
         // entirely within this call. Callbacks only take shared references;
         // no pending RefCell borrow crosses a reentrant Win32 message.
         let picker = Picker {
-            choices, current, fixture, fixture_verified: Cell::default(),
+            usage, choices, current, fixture, fixture_verified: Cell::default(),
             controls: Cell::default(), rows: RefCell::default(), ime: Cell::default(),
             enter: Cell::default(), active: Cell::default(), ending: Cell::default(),
         };
@@ -161,7 +177,11 @@ mod win {
     }
 
     unsafe fn init(h: HWND, picker: &Picker<'_>) -> bool {
-        set(h, "选择本次对话的模型");
+        let (title, label, action) = match picker.usage {
+            Use::Conversation => ("选择本次对话的模型", "搜索提供商和模型（仅本次对话）", "使用所选模型"),
+            Use::PresetDraft => ("选择预设模型", "搜索已配置的连接和模型（保存后生效）", "选入预设草稿"),
+        };
+        set(h, title);
         let mut client = RECT::default();
         if GetClientRect(h, &mut client) == 0 { return false; }
         let dpi = GetDpiForWindow(h).max(96) as i32;
@@ -177,7 +197,7 @@ mod win {
             if !child.is_null() { send(child, WM_SETFONT, font, 0); }
             child
         };
-        let search_label = control("Static", "搜索提供商和模型（仅本次对话）", 0, 0, 0,
+        let search_label = control("Static", label, 0, 0, 0,
             margin, margin, width, px(17));
         let query = control("Edit", "", SEARCH, WS_TABSTOP | ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE,
             margin, margin + px(20), width, px(25));
@@ -190,7 +210,7 @@ mod win {
             | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32, WS_EX_CLIENTEDGE,
             margin, detail_y, width, px(64));
         let status = control("Static", "", 0, SS_NOPREFIX, 0, margin, bottom - px(51), width, px(19));
-        let apply = control("Button", "使用所选模型", APPLY, WS_TABSTOP | BS_PUSHBUTTON as u32, 0,
+        let apply = control("Button", action, APPLY, WS_TABSTOP | BS_PUSHBUTTON as u32, 0,
             margin + width - px(210), bottom - px(26), px(125), px(26));
         let cancel = control("Button", "取消", IDCANCEL, WS_TABSTOP | BS_PUSHBUTTON as u32, 0,
             margin + width - px(75), bottom - px(26), px(75), px(26));
@@ -222,9 +242,16 @@ mod win {
             if let Some(choice) = selected {
                 set(controls.detail, &format!("连接：{}\r\n模型：{}\r\n接收方：{}",
                     choice.alias, choice.model, choice.origin));
-                set(controls.status, &format!("{count} 个结果 · ↑↓ 选择 · Enter 切换 · 不会发送"));
+                let action = match self.usage {
+                    Use::Conversation => "Enter 切换 · 不会发送",
+                    Use::PresetDraft => "Enter 选入草稿 · 保存后生效",
+                };
+                set(controls.status, &format!("{count} 个结果 · ↑↓ 选择 · {action}"));
             } else {
-                set(controls.detail, "当前模型未改变。");
+                set(controls.detail, match self.usage {
+                    Use::Conversation => "当前模型未改变。",
+                    Use::PresetDraft => "预设草稿未改变。",
+                });
                 set(controls.status, "没有匹配的模型。改一下搜索词，或按 Esc 返回。");
             }
             unsafe { EnableWindow(controls.apply, i32::from(selected.is_some())); }
@@ -367,6 +394,17 @@ mod win {
                                 send(controls.query, WM_KEYDOWN, usize::from(VK_ESCAPE), 1);
                                 picker.fixture_verified.set(picker.ending.get());
                             }
+                            Some(Fixture::SelectPreset(query)) => {
+                                set(controls.query, query);
+                                let index = picker.selected();
+                                if picker.usage == Use::PresetDraft && picker.rows.borrow().len() == 1
+                                    && index.is_some()
+                                {
+                                    send(controls.query, WM_KEYDOWN, usize::from(VK_RETURN), 1);
+                                    send(controls.query, WM_KEYUP, usize::from(VK_RETURN), (3 << 30) | 1);
+                                    picker.fixture_verified.set(picker.ending.get());
+                                }
+                            }
                             Some(Fixture::Select) => {
                                 set(controls.query, "ＦＩＸＴＵＲＥ　ＱＩＮＧＤＯＣＫ");
                                 let first = picker.selected();
@@ -501,4 +539,4 @@ mod win {
 }
 
 #[cfg(windows)]
-pub(crate) use win::{choose, Fixture};
+pub(crate) use win::{choose, choose_for_preset, Fixture};
