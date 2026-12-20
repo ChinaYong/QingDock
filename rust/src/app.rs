@@ -3156,7 +3156,9 @@ impl App {
             let root = std::env::temp_dir().join("QingDock-CI-Empty");
             s.registry = Registry::load(&s.settings, &root, &root);
         }
-        s.switch(View::Home);
+        // Prepare the hidden launcher without letting SetFocus activate it.
+        // The first explicit reveal gives keyboard focus to the visible view.
+        s.render();
         Some(s)
     }
 
@@ -26186,6 +26188,28 @@ pub fn run(test: bool, tray_start: bool) -> bool {
 #[cfg(test)]
 mod tray_callback_tests {
     use super::*;
+
+    #[test]
+    fn hidden_startup_does_not_focus_the_home_search() {
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW, wide("Static").as_ptr(), null(), WS_OVERLAPPEDWINDOW,
+                0, 0, 680, 480, null_mut(), null_mut(), GetModuleHandleW(null()), null(),
+            );
+            assert!(!hwnd.is_null());
+            let previous_focus = GetFocus();
+            let Some(app) = App::new(hwnd, true, null_mut()) else {
+                DestroyWindow(hwnd);
+                panic!("failed to initialize hidden launcher");
+            };
+            let visible = IsWindowVisible(hwnd) != 0;
+            let startup_focus = GetFocus();
+            drop(app);
+
+            assert!(!visible);
+            assert_eq!(startup_focus, previous_focus);
+        }
+    }
 
     #[test]
     fn external_file_scope_escapes_meta_text_and_discloses_all_omissions() {
