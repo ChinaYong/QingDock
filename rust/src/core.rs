@@ -288,6 +288,7 @@ fn yes() -> bool {
 pub struct Settings {
     pub launcher_hotkey: String,
     pub ui_theme: crate::launcher_theme::ThemeChoice,
+    pub(crate) interface_font: crate::launcher_theme::InterfaceFont,
     pub result_layout: crate::result_layout::ResultLayout,
     pub panel_grid: bool,
     pub double_pinyin: crate::search::ShuangpinScheme,
@@ -321,6 +322,7 @@ impl SettingsArea {
             // These preferences are saved independently of the host draft.
             next.panel_grid = current.panel_grid;
             next.double_pinyin = current.double_pinyin;
+            next.interface_font.clone_from(&current.interface_font);
             next.providers.clone_from(&current.providers);
             next.vision_connections.clone_from(&current.vision_connections);
             next.presets.clone_from(&current.presets);
@@ -369,50 +371,56 @@ fn settings_areas_keep_sibling_and_host_fields() {
     assert_eq!(shortcuts.shortcuts.len(), draft.shortcuts.len());
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum AppearanceChange {
     Theme(crate::launcher_theme::ThemeChoice),
+    Font(crate::launcher_theme::InterfaceFont),
     Layout(crate::result_layout::ResultLayout),
+    PanelGrid(bool),
     DoublePinyin(crate::search::ShuangpinScheme),
 }
 
 impl AppearanceChange {
-    pub(crate) fn current(self, settings: &Settings) -> Self {
+    pub(crate) fn current(&self, settings: &Settings) -> Self {
         match self {
             Self::Theme(_) => Self::Theme(settings.ui_theme),
+            Self::Font(_) => Self::Font(settings.interface_font.clone()),
             Self::Layout(_) => Self::Layout(settings.result_layout),
+            Self::PanelGrid(_) => Self::PanelGrid(settings.panel_grid),
             Self::DoublePinyin(_) => Self::DoublePinyin(settings.double_pinyin),
         }
     }
 
-    pub(crate) fn changes(self, settings: &Settings) -> bool {
+    pub(crate) fn changes(&self, settings: &Settings) -> bool {
         match self {
-            Self::Theme(value) => value != settings.ui_theme,
-            Self::Layout(value) => value != settings.result_layout,
-            Self::DoublePinyin(value) => value != settings.double_pinyin,
+            Self::Theme(value) => *value != settings.ui_theme,
+            Self::Font(value) => value != &settings.interface_font,
+            Self::Layout(value) => *value != settings.result_layout,
+            Self::PanelGrid(value) => *value != settings.panel_grid,
+            Self::DoublePinyin(value) => *value != settings.double_pinyin,
         }
     }
 
-    pub(crate) fn apply(self, settings: &mut Settings) {
+    pub(crate) fn apply(&self, settings: &mut Settings) {
         match self {
-            Self::Theme(value) => settings.ui_theme = value,
-            Self::Layout(value) => settings.result_layout = value,
-            Self::DoublePinyin(value) => settings.double_pinyin = value,
+            Self::Theme(value) => settings.ui_theme = *value,
+            Self::Font(value) => settings.interface_font.clone_from(value),
+            Self::Layout(value) => settings.result_layout = *value,
+            Self::PanelGrid(value) => settings.panel_grid = *value,
+            Self::DoublePinyin(value) => settings.double_pinyin = *value,
         }
     }
 
-    pub(crate) fn update_json(self, raw: &str) -> Res<String> {
+    pub(crate) fn update_json(&self, raw: &str) -> Res<String> {
         let (key, value) = match self {
-            Self::Theme(value) => ("UiTheme", serde_json::to_string(&value)),
-            Self::Layout(value) => ("ResultLayout", serde_json::to_string(&value)),
-            Self::DoublePinyin(value) => ("DoublePinyin", serde_json::to_string(&value)),
+            Self::Theme(value) => ("UiTheme", serde_json::to_string(value)),
+            Self::Font(value) => ("InterfaceFont", serde_json::to_string(value)),
+            Self::Layout(value) => ("ResultLayout", serde_json::to_string(value)),
+            Self::PanelGrid(value) => ("PanelGrid", serde_json::to_string(value)),
+            Self::DoublePinyin(value) => ("DoublePinyin", serde_json::to_string(value)),
         };
         patch_config_field(raw, key, &value.map_err(|e| e.to_string())?)
     }
-}
-
-pub(crate) fn patch_panel_grid(raw: &str, grouped: bool) -> Res<String> {
-    patch_config_field(raw, "PanelGrid", if grouped { "true" } else { "false" })
 }
 
 fn patch_config_field(raw: &str, key: &str, value: &str) -> Res<String> {
@@ -461,6 +469,13 @@ fn appearance_patch_preserves_unrelated_bytes() {
     assert_eq!(Settings::parse(legacy).unwrap().double_pinyin, Xiaohe);
     let patched = AppearanceChange::DoublePinyin(Off).update_json(legacy).unwrap();
     assert_eq!(Settings::parse(&patched).unwrap().double_pinyin, Off);
+
+    let font = crate::launcher_theme::InterfaceFont { family: "等线".into(), size: 17 };
+    let patched = AppearanceChange::Font(font.clone()).update_json(legacy).unwrap();
+    assert_eq!(patched, legacy.replace('}', r#","InterfaceFont":{"Family":"等线","Size":17}}"#));
+    let current = Settings::parse(&patched).unwrap();
+    assert_eq!(current.interface_font, font);
+    assert_eq!(SettingsArea::Host.merge(&current, &Settings::default()).interface_font, font);
 }
 
 #[cfg(test)]
@@ -472,10 +487,17 @@ fn panel_grid_preference_round_trips_independently() {
     assert!(!Settings::default().panel_grid);
     assert!(!old.panel_grid);
 
-    let grouped_json = patch_panel_grid(legacy, true).unwrap();
+    let grouped = AppearanceChange::PanelGrid(true);
+    let grouped_json = grouped.update_json(legacy).unwrap();
     let reloaded = Settings::parse(&grouped_json).unwrap();
     assert!(reloaded.panel_grid);
     assert_eq!(reloaded.result_layout, ResultLayout::Grouped);
+    assert!(grouped.changes(&old));
+    let mut live = old.clone();
+    grouped.apply(&mut live);
+    assert!(!grouped.changes(&live));
+    assert!(matches!(grouped.current(&live), AppearanceChange::PanelGrid(true)));
+    assert_eq!(live.result_layout, old.result_layout);
 
     let mut parked_host = old;
     parked_host.result_layout = ResultLayout::List;
@@ -483,7 +505,7 @@ fn panel_grid_preference_round_trips_independently() {
     assert!(host_saved.panel_grid);
     assert_eq!(host_saved.result_layout, ResultLayout::List);
 
-    let list_json = patch_panel_grid(&grouped_json, false).unwrap();
+    let list_json = AppearanceChange::PanelGrid(false).update_json(&grouped_json).unwrap();
     assert_eq!(list_json, grouped_json.replacen("\"PanelGrid\":true", "\"PanelGrid\":false", 1));
     assert_eq!(grouped_json.replacen(",\"PanelGrid\":true", "", 1), legacy);
     let reloaded = Settings::parse(&list_json).unwrap();
@@ -496,6 +518,7 @@ impl Default for Settings {
         Self {
             launcher_hotkey: "Ctrl+Shift+Space".into(),
             ui_theme: Default::default(),
+            interface_font: Default::default(),
             result_layout: Default::default(),
             panel_grid: false,
             double_pinyin: Default::default(),
@@ -1078,6 +1101,24 @@ pub(crate) fn selection_question_payload(question: &str, context: &str, source: 
     Ok(format!("{PREFIX}{question}{label}{context}"))
 }
 
+/// Printable shortcut draft. Only the existing hotkey grammar may round-trip.
+#[cfg(any(windows, test))]
+pub(crate) fn recorded_hotkey(mods: u32, key: u32, repeat: bool) -> Option<String> {
+    if repeat || !(1..=15).contains(&mods) { return None; }
+    let name = match key {
+        0x20 => "Space".into(),
+        0x30..=0x39 | 0x41..=0x5a => char::from_u32(key)?.to_string(),
+        0x70..=0x87 => format!("F{}", key - 0x6f),
+        _ => return None,
+    };
+    let mut text = String::new();
+    for (flag, label) in [(2, "Ctrl+"), (1, "Alt+"), (4, "Shift+"), (8, "Win+")] {
+        if mods & flag != 0 { text.push_str(label); }
+    }
+    text.push_str(&name);
+    Some(text)
+}
+
 pub fn hotkey(s: &str) -> Option<(u32, u32)> {
     let (m, k) = s.rsplit_once('+')?;
     let mut mods = 0x4000;
@@ -1485,6 +1526,17 @@ mod tests {
         assert_eq!(hotkey("ctrl+ctrl+q"), None);
         assert_eq!(hotkey("shift+F12"), Some((0x4004, 123)));
         assert_eq!(hotkey("shift+F25"), None);
+        assert_eq!(recorded_hotkey(7, 81, false).as_deref(), Some("Ctrl+Alt+Shift+Q"));
+        for mods in 1..=15 {
+            for key in (0x30..=0x39).chain(0x41..=0x5a).chain(0x70..=0x87).chain([0x20]) {
+                assert_eq!(recorded_hotkey(mods, key, false).as_deref().and_then(hotkey),
+                    Some((0x4000 | mods, key)));
+            }
+        }
+        for (mods, key, repeat) in [(0, 65, false), (16, 65, false), (2, 65, true),
+                                    (2, 0xe5, false), (2, 0x88, false)] {
+            assert!(recorded_hotkey(mods, key, repeat).is_none());
+        }
     }
     #[test]
     fn search() {

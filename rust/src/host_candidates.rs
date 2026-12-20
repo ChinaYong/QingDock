@@ -23,6 +23,8 @@ pub(crate) enum SurfaceInput<'a> {
     Pick { raw: &'a str, object: &'a HostInput, kinds: &'a [ShellItemKind], unavailable: bool },
 }
 
+pub(crate) const HOME_RECENT_FOLDED: usize = 12;
+
 pub(crate) struct SurfaceQuery<'a> {
     surface: Surface,
     raw: &'a str,
@@ -32,6 +34,7 @@ pub(crate) struct SurfaceQuery<'a> {
     command_only: bool,
     home_object: bool,
     confirmed_pick_empty: bool,
+    expanded_home_recents: bool,
 }
 
 impl<'a> SurfaceQuery<'a> {
@@ -58,11 +61,19 @@ impl<'a> SurfaceQuery<'a> {
         } else {
             HostInput::text(if launcher { query } else { raw }).ok()
         };
-        Self { surface, raw, query, payload, kinds, command_only, home_object, confirmed_pick_empty: false }
+        Self {
+            surface, raw, query, payload, kinds, command_only, home_object,
+            confirmed_pick_empty: false, expanded_home_recents: false,
+        }
     }
 
     pub(crate) fn with_confirmed_pick_empty(mut self, confirmed: bool) -> Self {
         self.confirmed_pick_empty = confirmed;
+        self
+    }
+
+    pub(crate) fn with_expanded_home_recents(mut self, expanded: bool) -> Self {
+        self.expanded_home_recents = expanded;
         self
     }
 
@@ -129,6 +140,7 @@ type Ranked<T> = (i32, (String, Target<T>));
 pub(crate) struct Plan<T> {
     pub(crate) rows: Vec<(String, Target<T>)>,
     pub(crate) blank_home: bool,
+    pub(crate) home_recent_count: usize,
     pub(crate) filtered_out: bool,
     pub(crate) default_row: usize,
 }
@@ -209,7 +221,10 @@ pub(crate) fn plan<T>(
     }
 
     let blank_home = launcher && !q.home_object && q.raw.trim().is_empty();
-    let limit = if blank_home || q.home_object { 12 } else { 80 };
+    let home_recent_count = if blank_home { rows.len() } else { 0 };
+    let limit = if blank_home {
+        if q.expanded_home_recents { home_recent_count } else { HOME_RECENT_FOLDED }
+    } else if q.home_object { 12 } else { 80 };
     let mut default_row = 0;
     if launcher && !q.query.is_empty() && kind == InputKind::Text {
         let order = history.order();
@@ -253,7 +268,10 @@ pub(crate) fn plan<T>(
     } else {
         rows.sort_by_key(|row| Reverse(row.0));
     }
-    Plan { rows: rows.into_iter().take(limit).map(|row| row.1).collect(), blank_home, filtered_out, default_row }
+    Plan {
+        rows: rows.into_iter().take(limit).map(|row| row.1).collect(),
+        blank_home, home_recent_count, filtered_out, default_row,
+    }
 }
 
 #[cfg(test)]
@@ -285,6 +303,35 @@ mod tests {
 
     fn labels<T>(output: &Plan<T>) -> Vec<&str> {
         output.rows.iter().map(|(label, _)| label.as_str()).collect()
+    }
+
+    #[test]
+    fn expanding_recent_apps_keeps_mru_and_does_not_change_search() {
+        let profile = Profile::create();
+        let settings = Settings::default();
+        let registry = Registry::load(&settings, &profile.0, &profile.0);
+        let pins = Pins::default();
+        let mut history = AppHistory::default();
+        let mut apps: Vec<_> = (1..=15).map(|n| app(&format!("Fixture App {n:02}"))).collect();
+        for item in &apps { history.touch(&item.path); }
+        history.touch(Path::new("Missing From Index"));
+        apps.push(app("Fixture App Unopened"));
+        let none = HostInput::None;
+        let plan_home = |raw, expanded| plan::<()>(
+            &SurfaceQuery::new(SurfaceInput::Home { raw, object: &none }).with_expanded_home_recents(expanded),
+            Catalog { registry: &registry, pins: &pins, apps: &apps, history: &history,
+                settings: &settings, terminal_quick_output: None, terminal_pick_translation: None },
+            [],
+        );
+        let folded = plan_home("", false);
+        let expanded = plan_home("", true);
+        assert_eq!(folded.home_recent_count, 15);
+        assert_eq!(folded.rows.len(), 12);
+        assert_eq!(expanded.rows.len(), 15);
+        assert_eq!(labels(&folded), &labels(&expanded)[..12]);
+        assert_eq!(labels(&expanded)[0], "Fixture App 15");
+        assert_eq!(labels(&expanded)[14], "Fixture App 01");
+        assert_eq!(labels(&plan_home("Fixture App", false)), labels(&plan_home("Fixture App", true)));
     }
 
     #[test]

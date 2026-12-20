@@ -8,6 +8,32 @@ pub enum ThemeChoice {
     System,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub(crate) struct InterfaceFont {
+    pub family: String,
+    pub size: i32,
+}
+
+impl Default for InterfaceFont {
+    fn default() -> Self {
+        Self { family: String::new(), size: 15 }
+    }
+}
+
+impl InterfaceFont {
+    pub(crate) fn size(&self) -> i32 { self.size.clamp(13, 17) }
+
+    pub(crate) fn family(&self) -> &str {
+        let family = self.family.trim();
+        if family.encode_utf16().count() < 32 && !family.chars().any(char::is_control) {
+            family
+        } else {
+            ""
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Palette {
     pub background: u32,
@@ -77,15 +103,6 @@ pub(crate) fn search_clear_widths(available: i32, dpi: u32) -> (i32, i32) {
     }
 }
 
-/// Reserve two adjacent controls and their trailing gap only when the existing
-/// object chip, search field and clear targets can retain a usable width.
-pub(crate) fn home_layout_strip_width(search_width: i32, dpi: u32) -> i32 {
-    let px = |dip: i32| dip * dpi.max(96) as i32 / 96;
-    let strip = 2 * px(32) + px(8);
-    let search_and_object = px(160) + px(76) + 2 * px(6) + px(72) + px(4) + px(28);
-    if search_width >= strip + search_and_object { strip } else { 0 }
-}
-
 // Keep decoration below the content heading and above the unchanged native text.
 #[cfg(any(windows, test))]
 fn home_empty_badge(left: i32, width: i32, content_top: i32, label_top: i32, dpi: u32) -> Option<[i32; 4]> {
@@ -100,7 +117,7 @@ fn home_empty_badge(left: i32, width: i32, content_top: i32, label_top: i32, dpi
 
 #[cfg(windows)]
 mod win {
-    use super::{home_empty_badge, resolve_palette, rgb, Palette, ThemeChoice};
+    use super::{home_empty_badge, resolve_palette, rgb, InterfaceFont, Palette, ThemeChoice};
     use crate::native::wide;
     use std::{cell::{Cell, RefCell}, ptr::{null, null_mut}};
     use windows_sys::Win32::{
@@ -147,6 +164,33 @@ mod win {
     }
     pub fn palette() -> Option<Palette> {
         ACTIVE.with(Cell::get)
+    }
+
+    pub(crate) unsafe fn create_interface_font(preference: &InterfaceFont, height: i32, weight: i32) -> HFONT {
+        let create = |face: &str| CreateFontW(
+            -height.max(1), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET as u32,
+            0, 0, 5, 0, wide(face).as_ptr(),
+        );
+        let requested = preference.family();
+        if !requested.is_empty() {
+            let candidate = create(requested);
+            if !candidate.is_null() {
+                let dc = CreateCompatibleDC(null_mut());
+                if !dc.is_null() {
+                    let previous = SelectObject(dc, candidate);
+                    let mut face = [0u16; LF_FACESIZE as usize];
+                    let count = GetTextFaceW(dc, face.len() as i32, face.as_mut_ptr());
+                    if !previous.is_null() { SelectObject(dc, previous); }
+                    DeleteDC(dc);
+                    let end = face.iter().position(|unit| *unit == 0).unwrap_or(face.len());
+                    if count > 0 && String::from_utf16_lossy(&face[..end]).to_lowercase() == requested.to_lowercase() {
+                        return candidate;
+                    }
+                }
+                DeleteObject(candidate);
+            }
+        }
+        create("Microsoft YaHei UI")
     }
 
     fn system_prefers_light() -> bool {
@@ -423,7 +467,7 @@ mod win {
     }
 
     #[derive(Clone, Copy)]
-    enum ButtonIcon { Glyph(u16), Layout { grouped: bool }, SettingsSliders }
+    enum ButtonIcon { Glyph(u16), SettingsSliders }
 
     /// Native Button HWNDs keep their keyboard/notification behavior; only
     /// the paint is replaced, including a system-color fallback.
@@ -435,10 +479,6 @@ mod win {
 
     pub unsafe fn draw_glyph_button(owner: HWND, item: &DRAWITEMSTRUCT, glyph: u16) {
         draw_button(owner, item, palette(), false, Some(ButtonIcon::Glyph(glyph)));
-    }
-
-    pub unsafe fn draw_layout_button(owner: HWND, item: &DRAWITEMSTRUCT, grouped: bool, active: bool) {
-        draw_button(owner, item, palette(), active, Some(ButtonIcon::Layout { grouped }));
     }
 
     pub unsafe fn draw_home_settings(owner: HWND, item: &DRAWITEMSTRUCT) {
@@ -457,7 +497,6 @@ mod win {
         let focused = item.itemState & ODS_FOCUS != 0;
         let disabled = item.itemState & ODS_DISABLED != 0;
         let sliders = matches!(icon, Some(ButtonIcon::SettingsSliders));
-        let layout_active = primary && matches!(icon, Some(ButtonIcon::Layout { .. }));
         let text_color = if let Some(p) = p {
             fill(dc, &rc, p.background);
             let mut outer = rc;
@@ -472,40 +511,20 @@ mod win {
             if pressed { flags |= DFCS_PUSHED; }
             if disabled { flags |= DFCS_INACTIVE; }
             DrawFrameControl(dc, &mut frame, DFC_BUTTON, flags);
-            if layout_active && !disabled {
-                InflateRect(&mut frame, -px(3), -px(3));
-                FillRect(dc, &frame, GetSysColorBrush(COLOR_HIGHLIGHT));
-                GetSysColor(COLOR_HIGHLIGHTTEXT)
-            } else {
-                GetSysColor(if disabled { COLOR_GRAYTEXT } else { COLOR_BTNTEXT })
-            }
+            GetSysColor(if disabled { COLOR_GRAYTEXT } else { COLOR_BTNTEXT })
         };
-        if matches!(icon, Some(ButtonIcon::Layout { .. } | ButtonIcon::SettingsSliders)) {
-            let side = if sliders { 20 } else { 16 };
+        if sliders {
+            let side = 20;
             let x = (rc.left + rc.right - px(side)) / 2;
             let y = (rc.top + rc.bottom - px(side)) / 2;
             let mark = |left, top, width, height| {
                 fill(dc, &RECT { left: x + px(left), top: y + px(top),
                     right: x + px(left + width), bottom: y + px(top + height) }, text_color);
             };
-            match icon {
-                Some(ButtonIcon::SettingsSliders) => {
-                    // v03's three vertical tracks with independent offset knobs.
-                    for (left, knob) in [(1, 11), (7, 6), (13, 13)] {
-                        mark(left + 2, 2, 2, 16);
-                        mark(left, knob, 6, 2);
-                    }
-                }
-                Some(ButtonIcon::Layout { grouped: true }) => {
-                    for (left, top) in [(0, 0), (9, 0), (0, 9), (9, 9)] { mark(left, top, 7, 7); }
-                }
-                Some(ButtonIcon::Layout { grouped: false }) => {
-                    for top in [1, 7, 13] {
-                        mark(0, top, 2, 2);
-                        mark(5, top, 11, 2);
-                    }
-                }
-                _ => unreachable!(),
+            // Three vertical tracks with independent offset knobs.
+            for (left, knob) in [(1, 11), (7, 6), (13, 13)] {
+                mark(left + 2, 2, 2, 16);
+                mark(left, knob, 6, 2);
             }
         } else {
             let f = SendMessageW(item.hwndItem, WM_GETFONT, 0, 0);
@@ -713,19 +732,6 @@ mod tests {
             }
             let narrow = px(72) + px(4) + px(28) - 1;
             assert_eq!(search_clear_widths(narrow, dpi), (narrow, 0));
-        }
-    }
-
-    #[test]
-    fn home_layout_strip_yields_to_the_object_chip_and_clear_button() {
-        for dpi in [96, 120, 144, 192] {
-            let px = |dip: i32| dip * dpi as i32 / 96;
-            let strip = 2 * px(32) + px(8);
-            let object = px(160) + px(76) + 2 * px(6);
-            let room = object + px(72) + px(4) + px(28);
-            assert_eq!(home_layout_strip_width(room + strip - 1, dpi), 0);
-            assert_eq!(home_layout_strip_width(room + strip, dpi), strip);
-            assert_eq!(search_clear_widths(room - object, dpi), (px(72), px(28)));
         }
     }
 

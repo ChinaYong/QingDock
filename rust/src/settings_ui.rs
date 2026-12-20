@@ -1,3 +1,5 @@
+#[path = "hotkey_recorder.rs"]
+mod hotkey_recorder;
 #[path = "shortcut_transfer.rs"]
 mod shortcut_transfer;
 
@@ -5,7 +7,7 @@ use crate::{
     core::{self, AppearanceChange, Preset, Provider, Res, Settings, SettingsArea, Shortcut,
         TextDispatch, TextDispatchMode, VisionConnection},
     credentials::{self, Changes},
-    launcher_theme::{self, Palette, ThemeChoice},
+    launcher_theme::{self, InterfaceFont, Palette, ThemeChoice},
     local_launch::{LocalLaunchEntries, LocalLaunchEntry, MAX_LOCAL_ENTRIES},
     native::wide,
     plugins::{CheckedShortcutSample, Surface},
@@ -26,11 +28,11 @@ use windows_sys::Win32::UI::Input::Ime::{
 use windows_sys::Win32::{
     Foundation::{GetLastError, SetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{
-        BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
+        BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
         FillRect, GetStockObject, GetSysColorBrush, InvalidateRect, InflateRect, LineTo, MapWindowPoints, MoveToEx,
         DT_SINGLELINE, DT_VCENTER, DT_END_ELLIPSIS, DT_NOPREFIX,
         RestoreDC, SaveDC, SelectObject, SetBkColor, SetBkMode, SetDCPenColor,
-        SetTextColor, COLOR_WINDOW, DC_PEN, DEFAULT_CHARSET, HBRUSH, HDC, PAINTSTRUCT,
+        SetTextColor, COLOR_WINDOW, DC_PEN, HBRUSH, HDC, PAINTSTRUCT,
         TRANSPARENT,
     },
     System::{LibraryLoader::GetModuleHandleW, SystemServices::{SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_NOPREFIX}},
@@ -48,7 +50,7 @@ use windows_sys::Win32::{
             EnableWindow, GetAsyncKeyState, GetFocus, GetKeyState, IsWindowEnabled, SetFocus, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_RETURN,
             VK_MENU, VK_RWIN, VK_SHIFT, VK_SPACE,
         },
-        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        Shell::{DefSubclassProc, DragAcceptFiles, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
     },
 };
@@ -78,13 +80,28 @@ const IMPORT_SHORTCUTS: u16 = 121;
 const TRANSLATION_PROVIDER: u16 = 122;
 const TRIAL_HOME: u16 = 123;
 const TRIAL_PICK: u16 = 124;
+const PICK_LOCAL_FILE: u16 = 125;
+const PICK_LOCAL_FOLDER: u16 = 126;
+const LOCAL_PATH_FIELD: usize = 1;
+const RECORD_HOME: u16 = 130;
+const RECORD_PANEL: u16 = 131;
+const RECORD_STATUS: u16 = 132;
 const TRANSLATION_PROVIDER_FIELD: usize = 4;
 const MODEL_FIELD: usize = 2;
 const EDIT_CHANGED: u16 = 0x0300;
 const PRESET_PROVIDER_FIELD: usize = 2;
 const LIVE_THEME: u16 = 240;
 const LIVE_LAYOUT: u16 = 241;
-const LIVE_DOUBLE_PINYIN: u16 = 242;
+const LIVE_PANEL_LAYOUT: u16 = 242;
+const LIVE_DOUBLE_PINYIN: u16 = 243;
+const FONT_FAMILY: u16 = 244;
+const FONT_SIZE: u16 = 245;
+const APPLY_FONT: u16 = 246;
+const RESET_FONT: u16 = 247;
+const SYSTEM_FONT: &str = "跟随系统";
+const FONT_SIZES: [(i32, &str); 5] = [(13, "13 px"), (14, "14 px"), (15, "15 px"), (16, "16 px"), (17, "17 px")];
+const APPEARANCE_FIELDS: usize = 6;
+const fn appearance_slot(id: u16) -> usize { (id - LIVE_THEME) as usize }
 const EDIT_READ_LIMIT: usize = 25_000;
 const PARAGRAPH_EDIT: u16 = 260;
 const SHORTCUT_FIND_LIMIT: usize = 128;
@@ -140,6 +157,7 @@ const LAYOUT_CHOICES: [(ResultLayout, &str); 2] = [
     (ResultLayout::List, "单列列表"),
     (ResultLayout::Grouped, "聚合卡片"),
 ];
+const PANEL_LAYOUT_CHOICES: [(bool, &str); 2] = [(false, "单列列表"), (true, "四列聚合")];
 const SHUANGPIN_CHOICES: [(ShuangpinScheme, &str); 4] = [
     (ShuangpinScheme::Off, "不启用双拼（保留全拼和首字母）"),
     (ShuangpinScheme::Xiaohe, "小鹤双拼"),
@@ -182,7 +200,7 @@ impl Mode {
             Self::Agents => "还没有预设。点「添加」创建一个。",
             Self::Commands => "还没有快捷指令。点「添加」配置一个。",
             Self::Providers => "还没有模型连接。点「添加」配置一个。",
-            Self::LocalLaunch => "暂无自定义入口。点「添加」，输入名称和本地路径。",
+            Self::LocalLaunch => "暂无自定义入口。点「添加」，再选择文件或文件夹，也可以粘贴路径。",
             _ => "",
         }
     }
@@ -196,8 +214,8 @@ impl Mode {
                 "主页：关键字 + 文字"
             }
             Self::Providers => "填完整推理 URL，含 /chat/completions。更换地址后请重填 API 密钥。",
-            Self::Appearance => "选择后立即保存。双拼仅用于应用名搜索，不影响 Windows 输入法。",
-            Self::LocalLaunch => "把程序、文件或文件夹加入搜索，保存后生效。",
+            Self::Appearance => "确认选择后立即保存。双拼仅用于应用搜索。",
+            Self::LocalLaunch => "可批量拖入文件或文件夹，也可选择或粘贴路径。保存后可在主页搜索。",
         }
     }
 }
@@ -284,13 +302,16 @@ fn fields(m: Mode) -> &'static [Field] {
             const {
                 &[
                     field("启动器主题"),
-                    field("搜索结果布局"),
+                    field("快捷主页布局"),
+                    field("超级面板布局"),
                     field("双拼方案"),
+                    field("界面字体"),
+                    field("界面字号"),
                 ]
             }
         }
         Mode::LocalLaunch => {
-            const { &[field("显示名称"), field("本地绝对路径")] }
+            const { &[field("显示名称（选填）"), field("本地绝对路径")] }
         }
         Mode::Providers => {
             const {
@@ -310,6 +331,7 @@ fn fields(m: Mode) -> &'static [Field] {
 
 enum Event {
     Command(u16, u16),
+    LocalDrop(Option<crate::host_input::HostInput>),
     RestoreShortcut(ShortcutRestoreReceipt),
     ImportShortcuts(shortcut_transfer::Activation),
     Close,
@@ -655,7 +677,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
             );
             return 1;
         }
-        WM_DRAWITEM if l != 0 && matches!(w as u16, ADD | REMOVE | TEMPLATE_SHORTCUT | RESTORE_SHORTCUT | IMPORT_SHORTCUTS | FIND_SHORTCUT | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK | TRIAL_HOME | TRIAL_PICK | OPEN_PLUGINS | FETCH_MODELS) => {
+        WM_DRAWITEM if l != 0 && matches!(w as u16, ADD | REMOVE | TEMPLATE_SHORTCUT | RESTORE_SHORTCUT | IMPORT_SHORTCUTS | FIND_SHORTCUT | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK | TRIAL_HOME | TRIAL_PICK | OPEN_PLUGINS | FETCH_MODELS | PICK_LOCAL_FILE | PICK_LOCAL_FOLDER | RECORD_HOME | RECORD_PANEL | APPLY_FONT | RESET_FONT) => {
             launcher_theme::draw_settings_button(
                 h, &*(l as *const DRAWITEMSTRUCT), chrome_palette(h), w == SAVE as usize,
             );
@@ -670,6 +692,22 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
     if m == WM_COMMAND {
         let command = w as u16;
         let notice = (w >> 16) as u16;
+        if matches!(command, RECORD_HOME | RECORD_PANEL) {
+            if notice == 0 && l != 0 && GetDlgItem(h, i32::from(command)) == l as HWND {
+                hotkey_recorder::clicked(h, l as HWND);
+            }
+            return 0;
+        }
+        if matches!(command, PICK_LOCAL_FILE | PICK_LOCAL_FOLDER) {
+            let child = GetDlgItem(h, i32::from(command));
+            if notice == 0 && !child.is_null() && l as HWND == child && GetFocus() == child
+                && IsWindowEnabled(child) != 0 && IsWindowVisible(child) != 0
+            {
+                EVENTS.with(|events| events.borrow_mut().entry(h as usize).or_default()
+                    .push_back(Event::Command(command, notice)));
+            }
+            return 0;
+        }
         if matches!(command, RESTORE_SHORTCUT | IMPORT_SHORTCUTS) {
             let child = GetDlgItem(h, i32::from(command));
             if !child.is_null() && l as HWND == child && notice == 0
@@ -697,7 +735,16 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
         }
     }
     let event = match m {
-        WM_COMMAND if (matches!(w as u16, CAT | TRANSLATION_PROVIDER | PRESET_PROVIDER | PRESET_TEXT_DISPATCH | FETCH_MODELS | MODEL_CATALOG | TEMPLATE_SHORTCUT | FIND_SHORTCUT | LIVE_THEME | LIVE_LAYOUT | LIVE_DOUBLE_PINYIN | TRIAL_HOME | TRIAL_PICK)
+        WM_DROPFILES => {
+            let input = crate::host_clipboard::take_shell_drop(w);
+            if IsWindowVisible(h) == 0 || IsWindowEnabled(h) == 0
+                || GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_ACCEPTFILES == 0
+            {
+                return 0;
+            }
+            Event::LocalDrop(input)
+        }
+        WM_COMMAND if (matches!(w as u16, CAT | TRANSLATION_PROVIDER | PRESET_PROVIDER | PRESET_TEXT_DISPATCH | FETCH_MODELS | MODEL_CATALOG | TEMPLATE_SHORTCUT | FIND_SHORTCUT | LIVE_THEME | LIVE_LAYOUT | LIVE_PANEL_LAYOUT | LIVE_DOUBLE_PINYIN | APPLY_FONT | RESET_FONT | TRIAL_HOME | TRIAL_PICK)
             || (matches!(w as u16, LIST | ADD | REMOVE | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK)
                 && crate::plugin_frame::is_plugin_frame(GetAncestor(h, GA_ROOT)))
             || (matches!(w as u16, PROVIDER_VISION_CHECK | PRESET_IMAGE_CHECK | PRESET_FILE_BODY_CHECK | PRESET_PANEL_PNG_CHECK | PRESET_PANEL_JPEG_CHECK | PRESET_PANEL_LARGE_JPEG_CHECK)
@@ -904,6 +951,8 @@ struct Editor {
     save: HWND,
     cancel: HWND,
     browse: HWND,
+    local_path_buttons: [HWND; 2],
+    record_keys: [HWND; 2],
     script_editor: HWND,
     match_toggle: HWND,
     match_label: HWND,
@@ -950,8 +999,9 @@ struct Editor {
     catalog_drop: Option<bool>,
     catalog_password_target: Option<String>,
     checks: [HWND; FIELD_COUNT],
-    appearance: [HWND; 3],
-    appearance_labels: [HWND; 3],
+    appearance: [HWND; APPEARANCE_FIELDS],
+    appearance_labels: [HWND; APPEARANCE_FIELDS],
+    font_actions: [HWND; 2],
     general: Settings,
     area: SettingsArea,
     mode: Mode,
@@ -1092,6 +1142,8 @@ impl Editor {
         let mut password = null_mut();
         let mut password_label = null_mut();
         let mut browse = null_mut();
+        let mut local_path_buttons = [null_mut(); 2];
+        let mut record_keys = [null_mut(); 2];
         let mut script_editor = null_mut();
         // Keep each native label just before its edit control so its accessible
         // Name describes the field, not another row's label or its value.
@@ -1107,6 +1159,16 @@ impl Editor {
             let label = win(h, "Static", "", 0, 0, 0);
             let edit = win(h, "Edit", "", WS_TABSTOP | ES_AUTOHSCROLL as u32,
                 WS_EX_CLIENTEDGE, 200 + i as u16);
+            if area == SettingsArea::Host && i < 2 {
+                record_keys[i] = win(h, "Button", hotkey_recorder::label(i), WS_TABSTOP | BS_OWNERDRAW as u32,
+                    0, [RECORD_HOME, RECORD_PANEL][i]);
+            }
+            if area == SettingsArea::Host && i == LOCAL_PATH_FIELD {
+                local_path_buttons = [
+                    win(h, "Button", "选择文件…", WS_TABSTOP | BS_OWNERDRAW as u32, 0, PICK_LOCAL_FILE),
+                    win(h, "Button", "选择文件夹…", WS_TABSTOP | BS_OWNERDRAW as u32, 0, PICK_LOCAL_FOLDER),
+                ];
+            }
             if i == PASSWORD_FIELD {
                 password_label = win(h, "Static", "", 0, 0, 0);
                 password = win(h, "Edit", "", WS_TABSTOP | (ES_PASSWORD | ES_AUTOHSCROLL) as u32,
@@ -1154,20 +1216,26 @@ impl Editor {
         let checks = rows.map(|(_, _, check)| check);
         // A Static immediately precedes each ComboBox in native tab order, so
         // Windows accessibility can associate the visible label with its field.
-        let appearance_fields: [(HWND, HWND); 3] = std::array::from_fn(|i| {
+        let appearance_fields: [(HWND, HWND); APPEARANCE_FIELDS] = std::array::from_fn(|i| {
             let label = win(h, "Static", fields(Mode::Appearance)[i].name, 0, 0, 0);
+            let id = LIVE_THEME + i as u16;
+            let style = if id == FONT_FAMILY { CBS_DROPDOWN } else { CBS_DROPDOWNLIST };
             let combo = win(
                 h,
                 "ComboBox",
                 "",
-                WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+                WS_TABSTOP | WS_VSCROLL | style as u32,
                 0,
-                LIVE_THEME + i as u16,
+                id,
             );
             (label, combo)
         });
         let appearance_labels = appearance_fields.map(|(label, _)| label);
         let appearance = appearance_fields.map(|(_, combo)| combo);
+        let font_actions = [
+            win(h, "Button", "应用字体", WS_TABSTOP | BS_OWNERDRAW as u32, 0, APPLY_FONT),
+            win(h, "Button", "恢复默认", WS_TABSTOP | BS_OWNERDRAW as u32, 0, RESET_FONT),
+        ];
         let match_toggle = win(h, "Button", "测试匹配…", WS_TABSTOP | BS_OWNERDRAW as u32, 0, MATCH_TOGGLE);
         let match_label = win(h, "Static", "样本文字（仅本地；Ctrl+Enter 检查）", SS_NOPREFIX, 0, 0);
         let match_sample = win(h, "Edit", "",
@@ -1186,7 +1254,7 @@ impl Editor {
         } else {
             null_mut()
         };
-        let err = win(h, "Static", "", WS_VISIBLE, 0, 0);
+        let err = win(h, "Static", "", WS_VISIBLE, 0, RECORD_STATUS);
         let save = win(h, "Button", "保存", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, SAVE);
         let cancel = win(h, "Button", "取消", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, CANCEL);
         if [cat, rail, plugins, heading, empty, list, hint, err, add, remove, save, cancel, browse, script_editor, password, password_label,
@@ -1199,6 +1267,7 @@ impl Editor {
             .chain(checks)
             .chain(appearance)
             .chain(appearance_labels)
+            .chain(font_actions)
             .chain([match_toggle, match_label, match_sample, match_check, match_result])
             .chain(trial_buttons)
             .any(|v| v.is_null())
@@ -1209,7 +1278,9 @@ impl Editor {
                 .any(|button| button.is_null() || SetWindowSubclass(
                     button, Some(shortcut_restore_button_proc), SHORTCUT_RESTORE_SUBCLASS, h as usize,
                 ) == 0)))
-            || (area == SettingsArea::Host && translation_picker.is_null())
+            || (area == SettingsArea::Host
+                && (translation_picker.is_null() || local_path_buttons.iter().any(|button| button.is_null())
+                    || record_keys.into_iter().any(|button| !hotkey_recorder::attach(button))))
             || (area == SettingsArea::Anywhere
                 && [dispatch_picker, dispatch_label, dispatch_help].iter().any(|field| field.is_null()))
         {
@@ -1253,6 +1324,8 @@ impl Editor {
             save,
             cancel,
             browse,
+            local_path_buttons,
+            record_keys,
             script_editor,
             match_toggle,
             match_label,
@@ -1305,6 +1378,7 @@ impl Editor {
             checks,
             appearance,
             appearance_labels,
+            font_actions,
             general: current.clone(),
             area,
             mode: Mode::for_area(area)[0],
@@ -1330,7 +1404,13 @@ impl Editor {
         }
         add_choices(appearance[0], &THEME_CHOICES);
         add_choices(appearance[1], &LAYOUT_CHOICES);
-        add_choices(appearance[2], &SHUANGPIN_CHOICES);
+        add_choices(appearance[appearance_slot(LIVE_PANEL_LAYOUT)], &PANEL_LAYOUT_CHOICES);
+        add_choices(appearance[appearance_slot(LIVE_DOUBLE_PINYIN)], &SHUANGPIN_CHOICES);
+        let family = appearance[appearance_slot(FONT_FAMILY)];
+        for name in [SYSTEM_FONT, "Microsoft YaHei UI", "DengXian", "Source Han Sans SC", "SimSun"] {
+            msg(family, CB_ADDSTRING, 0, wide(name).as_ptr() as isize);
+        }
+        add_choices(appearance[appearance_slot(FONT_SIZE)], &FONT_SIZES);
         if area == SettingsArea::Anywhere {
             add_choices(dispatch_picker, &DISPATCH_CHOICES);
             if msg(dispatch_picker, CB_GETCOUNT, 0, 0) != DISPATCH_CHOICES.len() as isize {
@@ -1421,7 +1501,8 @@ impl Editor {
             } else { 0 };
             let vision_extra = if self.mode == Mode::Providers && self.index.is_some() { VISION_EXTRA_HEIGHT } else { 0 };
             let extra = dispatch_extra + vision_extra + if match_open { MATCH_EXTRA_HEIGHT } else { 0 }
-                + if trial_visible { 28 } else { 0 };
+                + if trial_visible { 28 } else { 0 }
+                + if self.mode == Mode::Appearance { 44 } else { 0 };
             let height = px(MIN_FORM_HEIGHT + extra).max(client.bottom);
             let previous = scroll_info(self.h, SIF_POS).nPos;
             let scroll = SCROLLINFO {
@@ -1457,25 +1538,11 @@ impl Editor {
             self.rail_mode = rail_mode;
             let compact = w < 620 || h < 510;
             let short = h < 388;
-            let font_height = px(if compact { 13 } else { 15 });
+            let preference = &self.general.interface_font;
+            let font_height = px((preference.size() - if compact { 2 } else { 0 }).max(13));
             if self.font.is_null() || self.font_height != font_height {
                 let prior = self.font;
-                let font = CreateFontW(
-                    -font_height,
-                    0,
-                    0,
-                    0,
-                    400,
-                    0,
-                    0,
-                    0,
-                    DEFAULT_CHARSET as u32,
-                    0,
-                    0,
-                    5,
-                    0,
-                    wide("Microsoft YaHei UI").as_ptr(),
-                );
+                let font = launcher_theme::create_interface_font(preference, font_height, 400);
                 if !font.is_null() {
                     self.font = font;
                     self.font_height = font_height;
@@ -1518,19 +1585,19 @@ impl Editor {
                 .chain(self.trial_buttons)
                 .chain(self.appearance)
                 .chain(self.appearance_labels)
+                .chain(self.font_actions)
                 {
                     msg(h, WM_SETFONT, self.font as usize, 1);
                 }
                 for field in [self.template_shortcut, self.restore_shortcut, self.restore_shortcut_hint, self.import_shortcut,
                     self.shortcut_find_label, self.shortcut_find_edit, self.shortcut_find_next,
                     self.translation_picker, self.dispatch_picker, self.dispatch_label, self.dispatch_help]
-                    .into_iter().filter(|field| !field.is_null())
+                    .into_iter().chain(self.local_path_buttons).chain(self.record_keys).filter(|field| !field.is_null())
                 {
                     msg(field, WM_SETFONT, self.font as usize, 1);
                 }
-                let title_font = CreateFontW(
-                    -px(20), 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET as u32,
-                    0, 0, 5, 0, wide("Microsoft YaHei UI").as_ptr(),
+                let title_font = launcher_theme::create_interface_font(
+                    preference, px(20 + preference.size() - 15), 600,
                 );
                 if !title_font.is_null() {
                     msg(self.heading, WM_SETFONT, title_font as usize, 1);
@@ -1663,7 +1730,7 @@ impl Editor {
                 show(paragraph, visible);
                 show(self.paragraph_labels[j], visible);
             }
-            for h in self.appearance.into_iter().chain(self.appearance_labels) {
+            for h in self.appearance.into_iter().chain(self.appearance_labels).chain(self.font_actions) {
                 show(h, m == Mode::Appearance);
             }
             for i in 0..FIELD_COUNT {
@@ -1738,7 +1805,15 @@ impl Editor {
                             active_label,
                             left, y + 3, tag - 5, row_height,
                         );
-                        let reserved = if script && inline_script { 174 } else { 18 };
+                        let recorder = m == Mode::General && i < self.record_keys.len();
+                        let record_width = ((w - EDGE - left - tag) / 2).clamp(60, 104);
+                        if recorder { rect(self.record_keys[i], w - EDGE - record_width, y, record_width, row_height); }
+                        let font_action = (m == Mode::Appearance).then(|| i.checked_sub(appearance_slot(FONT_FAMILY)))
+                            .flatten().and_then(|index| self.font_actions.get(index)).copied();
+                        if let Some(button) = font_action { rect(button, w - EDGE - 76, y, 76, row_height); }
+                        let reserved = if recorder { EDGE + record_width + 6 }
+                            else if font_action.is_some() { EDGE + 82 }
+                            else if script && inline_script { 174 } else { 18 };
                         rect(
                             if m == Mode::Appearance {
                                 self.appearance[i]
@@ -1767,6 +1842,14 @@ impl Editor {
                         }
                     }
                     y += row_height + gap;
+                    if m == Mode::LocalLaunch && i == LOCAL_PATH_FIELD {
+                        let start = if w - EDGE - left - tag >= 208 { left + tag } else { left };
+                        let width = ((w - EDGE - start - 8) / 2).min(100);
+                        let height = row_height.max(22);
+                        rect(self.local_path_buttons[0], start, y, width, height);
+                        rect(self.local_path_buttons[1], start + width + 8, y, width, height);
+                        y += height + gap;
+                    }
                     if password_visible && i == MODEL_FIELD {
                         let button_width = tag - 7;
                         rect(self.fetch_models, left, y, button_width, row_height.max(22));
@@ -1785,6 +1868,13 @@ impl Editor {
                 self.refresh_dispatch_controls();
             }
             show(self.browse, m == Mode::Commands && self.index.is_some());
+            for button in self.record_keys.into_iter().filter(|b| !b.is_null()) {
+                show(button, m == Mode::General);
+            }
+            for button in self.local_path_buttons.into_iter().filter(|button| !button.is_null()) {
+                show(button, m == Mode::LocalLaunch && self.index.is_some());
+            }
+            DragAcceptFiles(self.h, i32::from(m == Mode::LocalLaunch));
             show(
                 self.script_editor,
                 m == Mode::Commands && self.index.is_some(),
@@ -1857,7 +1947,7 @@ impl Editor {
         // Win32 edit handles are shared by all modes. Clear unrelated cues
         // on mode switches so a local path example never appears in an AI form.
         let cues = if self.mode == Mode::LocalLaunch {
-            ["例如：我的编辑器", r"例如：D:\Apps\Editor.exe"]
+            ["留空时使用文件或文件夹名称", r"例如：D:\Apps\Editor.exe"]
         } else {
             ["", ""]
         };
@@ -1880,7 +1970,9 @@ impl Editor {
             (Mode::Appearance, _) => {
                 select_choice(self.appearance[0], &THEME_CHOICES, &self.general.ui_theme);
                 select_choice(self.appearance[1], &LAYOUT_CHOICES, &self.general.result_layout);
-                select_choice(self.appearance[2], &SHUANGPIN_CHOICES, &self.general.double_pinyin);
+                select_choice(self.appearance[appearance_slot(LIVE_PANEL_LAYOUT)], &PANEL_LAYOUT_CHOICES, &self.general.panel_grid);
+                select_choice(self.appearance[appearance_slot(LIVE_DOUBLE_PINYIN)], &SHUANGPIN_CHOICES, &self.general.double_pinyin);
+                self.show_font_preferences();
             }
             (Mode::General, _) => {
                 self.values(&[
@@ -2960,9 +3052,10 @@ impl Editor {
             }
             (Mode::LocalLaunch, Some(i)) => {
                 let name = self.one(0);
-                let path = self.one(1);
-                let entry = LocalLaunchEntry::new(name, PathBuf::from(unquote_windows_path(&path)))
-                    .map_err(|error| error.to_string())?;
+                let path = self.one(LOCAL_PATH_FIELD);
+                let entry = LocalLaunchEntry::from_editor(
+                    &name, Path::new(unquote_windows_path(&path)), local_plain_file,
+                ).map_err(|error| error.to_string())?;
                 let mut next = self.general.local_launch.as_slice().to_vec();
                 if let Some(old) = next.get_mut(i) {
                     *old = entry;
@@ -3328,6 +3421,104 @@ impl Editor {
         self.fill();
         Ok(())
     }
+
+    fn local_picker_context(&self, button: HWND) -> Option<(HWND, usize, String, String)> {
+        let row = self.index?;
+        if self.area != SettingsArea::Host || self.mode != Mode::LocalLaunch || self.done
+            || button.is_null() || msg(self.list, LB_GETCURSEL, 0, 0) != row as isize
+        {
+            return None;
+        }
+        let owner = unsafe { GetAncestor(self.h, GA_ROOT) };
+        let current = unsafe {
+            !owner.is_null() && GetForegroundWindow() == owner
+                && IsWindowVisible(button) != 0 && IsWindowEnabled(button) != 0
+        };
+        current.then(|| (owner, row, self.val(0), self.val(LOCAL_PATH_FIELD)))
+    }
+
+    fn choose_local_path(&self, folder: bool) -> Res<()> {
+        let button = self.local_path_buttons[usize::from(folder)];
+        let Some(context) = self.local_picker_context(button).filter(|_| unsafe { GetFocus() == button })
+            else { return Ok(()); };
+        let picked = pick_local_launch_path(context.0, folder);
+        // The native dialog pumps messages. Don't write to a closed editor
+        // or an edit/list row that is no longer current when it returns.
+        if self.local_picker_context(button).as_ref() != Some(&context)
+            || EVENTS.with(|events| events.borrow().get(&(self.h as usize)).is_some_and(|pending|
+                pending.iter().any(|event| matches!(event, Event::Close
+                    | Event::Command(CAT | CAT_RAIL | LIST | ADD | REMOVE | SAVE | CANCEL, _)))))
+        {
+            return Ok(());
+        }
+        self.stage_local_choice(picked?)
+    }
+
+    fn stage_local_choice(&self, path: Option<PathBuf>) -> Res<()> {
+        let Some(path) = path else { return Ok(()); };
+        let selected = LocalLaunchEntry::new("本地启动", path).map_err(|error| error.to_string())?;
+        if !crate::native::shortcut_files_on_local_drives(&[selected.path().to_path_buf()]) {
+            return Err("请选择本地磁盘上的文件或文件夹。".into());
+        }
+        put(self.texts[LOCAL_PATH_FIELD], selected.path().to_str().ok_or("无法读取所选本地路径。")?);
+        put(self.err, "");
+        Ok(())
+    }
+
+    fn show_font_preferences(&self) {
+        let current = &self.general.interface_font;
+        let family = current.family();
+        put(self.appearance[appearance_slot(FONT_FAMILY)], if family.is_empty() { SYSTEM_FONT } else { family });
+        select_choice(self.appearance[appearance_slot(FONT_SIZE)], &FONT_SIZES, &current.size());
+    }
+
+    fn font_preference(&self) -> Res<InterfaceFont> {
+        let input = get(self.appearance[appearance_slot(FONT_FAMILY)]);
+        let family = input.trim();
+        let size = current_choice(self.appearance[appearance_slot(FONT_SIZE)], &FONT_SIZES)?;
+        let preference = InterfaceFont {
+            family: if family == SYSTEM_FONT { String::new() } else { family.to_owned() },
+            size,
+        };
+        if preference.family() != preference.family {
+            return Err("字体名称最多 31 个 UTF-16 字符，且不能包含控制字符。".into());
+        }
+        Ok(preference)
+    }
+
+    fn stage_local_batch(&mut self, input: Option<crate::host_input::HostInput>) -> Res<()> {
+        let paths = input.as_ref().and_then(|input| input.as_files())
+            .ok_or("无法完整读取拖入的项目。每次最多拖入 32 项。")?;
+        if !crate::native::shortcut_files_on_local_drives(paths) {
+            return Err("请拖入本地磁盘上的文件或文件夹。".into());
+        }
+        let entries = paths.iter().map(|path| LocalLaunchEntry::from_editor("", path, local_plain_file))
+            .collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
+
+        let blank_new = self.local_new && self.one(0).trim().is_empty()
+            && self.one(LOCAL_PATH_FIELD).trim().is_empty();
+        if !blank_new { self.capture()?; }
+        let old_len = self.general.local_launch.len();
+        let (next, duplicates) = self.general.local_launch.with_added(entries)
+            .map_err(|error| error.to_string())?;
+        let added = next.len() - old_len;
+        if added != 0 {
+            self.general.local_launch = next;
+            self.local_new = false;
+            self.index = Some(old_len);
+            self.fill();
+        }
+        let status = if added == 0 {
+            "这些路径已在本地启动列表中。".to_owned()
+        } else if duplicates == 0 {
+            format!("已添加 {added} 项到草稿。点「保存」使入口生效。")
+        } else {
+            format!("已添加 {added} 项到草稿，跳过 {duplicates} 项重复路径。点「保存」使入口生效。")
+        };
+        put(self.err, &status);
+        Ok(())
+    }
+
     fn browse(&self) {
         unsafe {
             let mut b = vec![0u16; 4096];
@@ -3563,6 +3754,10 @@ impl Editor {
             Event::ImportShortcuts(seed) => self.start_shortcut_import(seed)?,
             Event::Command(FIND_SHORTCUT, 0) => self.find_next_shortcut()?,
             Event::Command(REMOVE, 0) => self.remove_item()?,
+            Event::LocalDrop(input) if self.area == SettingsArea::Host && self.mode == Mode::LocalLaunch
+                && !self.done && unsafe { IsWindowVisible(self.h) } != 0 => self.stage_local_batch(input)?,
+            Event::Command(command @ (PICK_LOCAL_FILE | PICK_LOCAL_FOLDER), 0) =>
+                self.choose_local_path(command == PICK_LOCAL_FOLDER)?,
             Event::Command(BROWSE, 0) => self.browse(),
             Event::Command(SCRIPT_EDITOR, 0) => self.author_script()?,
             Event::Command(MATCH_TOGGLE, 0) => self.toggle_match_preview(),
@@ -3652,6 +3847,101 @@ fn relative_if_in_config(path: &Path, dir: &Path) -> PathBuf {
     path.to_owned()
 }
 // Explorer's "Copy as path" can add one pair of double quotes.
+fn local_plain_file(path: &Path) -> bool {
+    use std::{fs, os::windows::fs::MetadataExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetDriveTypeW, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+    // Called only for validated drive-absolute paths ending in .exe/.lnk.
+    // No contents read, no metadata for mapped network drives, and no
+    // deliberate traversal of links, mounted folders or online-only files.
+    let Some((drive, rest)) = path.to_str().and_then(|text| text.split_at_checked(3)) else { return false; };
+    if !matches!(unsafe { GetDriveTypeW(wide(drive).as_ptr()) }, 2 | 3) { return false; }
+    let mut current = PathBuf::from(drive);
+    let mut parts = rest.split('\\').peekable();
+    for _ in 0..96 {
+        let Some(part) = parts.next() else { return false; };
+        current.push(part);
+        let Ok(metadata) = fs::symlink_metadata(&current) else { return false; };
+        if metadata.file_attributes() & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return false;
+        }
+        if parts.peek().is_none() { return metadata.is_file(); }
+        if !metadata.is_dir() { return false; }
+    }
+    false
+}
+
+fn local_picker_root() -> Res<[u16; 4]> {
+    use windows_sys::Win32::{
+        Storage::FileSystem::GetDriveTypeW,
+        System::SystemInformation::GetSystemWindowsDirectoryW,
+    };
+    let mut system_path = [0; 260];
+    let len = unsafe { GetSystemWindowsDirectoryW(system_path.as_mut_ptr(), system_path.len() as u32) } as usize;
+    let root = [system_path[0], system_path[1], system_path[2], 0];
+    if !(3..system_path.len()).contains(&len) || !u8::try_from(root[0]).is_ok_and(|c| c.is_ascii_alphabetic())
+        || root[1..3] != [b':' as u16, b'\\' as u16]
+        || unsafe { GetDriveTypeW(root.as_ptr()) } != 3
+    {
+        return Err("无法确定本地磁盘的起始位置，可以直接粘贴本地路径。".into());
+    }
+    Ok(root)
+}
+
+fn pick_local_launch_path(owner: HWND, folder: bool) -> Res<Option<PathBuf>> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows::{
+        core::{HRESULT, PCWSTR},
+        Win32::{
+            Foundation::HWND as ComHwnd,
+            System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED},
+            UI::Shell::{FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
+                FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_HIDEMRUPLACES,
+                FOS_HIDEPINNEDPLACES, FOS_NOCHANGEDIR, FOS_NODEREFERENCELINKS, FOS_PATHMUSTEXIST,
+                FOS_PICKFOLDERS, SIGDN_FILESYSPATH},
+        },
+    };
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) { unsafe { CoUninitialize(); } }
+    }
+
+    let root = local_picker_root()?;
+    unsafe {
+        if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
+            return Err("无法初始化系统选择器，可以直接粘贴本地路径。".into());
+        }
+        let _apartment = Apartment;
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+                .map_err(|_| "无法打开系统选择器，可以直接粘贴本地路径。".to_owned())?;
+        let mode = if folder { FOS_PICKFOLDERS } else { FOS_FILEMUSTEXIST };
+        dialog.SetOptions(mode | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR
+            | FOS_DONTADDTORECENT | FOS_HIDEMRUPLACES | FOS_HIDEPINNEDPLACES | FOS_NODEREFERENCELINKS)
+            .map_err(|_| "无法配置系统选择器。".to_owned())?;
+        // Do not initialize the dialog from the edit box, the working
+        // directory, or the most recently used location (which may be UNC).
+        let start: IShellItem = SHCreateItemFromParsingName(PCWSTR(root.as_ptr()), None)
+            .map_err(|_| "无法读取本地磁盘的起始位置。".to_owned())?;
+        dialog.SetFolder(&start).map_err(|_| "无法设置本地磁盘的起始位置。".to_owned())?;
+        let title = wide(if folder { "选择本地文件夹" } else { "选择本地程序或文件" });
+        let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
+        match dialog.Show(Some(ComHwnd(owner))) {
+            Ok(()) => {}
+            Err(error) if error.code() == HRESULT::from_win32(1223) => return Ok(None),
+            Err(_) => return Err("系统选择器未能正常完成。".into()),
+        }
+        let display = dialog.GetResult().and_then(|item| item.GetDisplayName(SIGDN_FILESYSPATH))
+            .map_err(|_| "无法读取所选路径，请选择本地文件或文件夹。".to_owned())?;
+        if display.is_null() { return Err("无法读取所选路径。".into()); }
+        let path = OsString::from_wide(PCWSTR(display.0).as_wide());
+        CoTaskMemFree(Some(display.0.cast()));
+        Ok(Some(PathBuf::from(path)))
+    }
+}
+
 fn unquote_windows_path(path: &str) -> &str {
     path.strip_prefix('"').and_then(|p| p.strip_suffix('"')).unwrap_or(path)
 }
@@ -4074,9 +4364,12 @@ pub struct Panel {
     editor: Editor,
     last_focus: Cell<HWND>,
     revealed_focus: HWND,
-    appearance_drop: [Option<bool>; 3],
+    appearance_drop: [Option<bool>; APPEARANCE_FIELDS],
     pristine_when_parked: bool,
 }
+
+pub(crate) use hotkey_recorder::{expired_hotkey, leave_host as leave_hotkey_recorder, recorder_drain,
+    suppress_unrouted_hotkey, RECORDER_DRAIN};
 
 pub enum Outcome {
     Appearance(AppearanceChange),
@@ -4121,7 +4414,7 @@ impl Panel {
         let mut panel = Self {
             last_focus: Cell::new(editor.category()),
             revealed_focus: null_mut(),
-            appearance_drop: [None; 3],
+            appearance_drop: [None; APPEARANCE_FIELDS],
             pristine_when_parked: false,
             editor,
         };
@@ -4159,9 +4452,21 @@ impl Panel {
     pub(crate) fn resume(&mut self, current: &Settings) {
         let refresh_translation = self.area() == SettingsArea::Host
             && self.editor.mode == Mode::General && self.editor.general.providers != current.providers;
+        let refresh_panel_layout = self.area() == SettingsArea::Host && self.editor.general.panel_grid != current.panel_grid;
+        let refresh_font = self.editor.general.interface_font != current.interface_font;
         self.editor.general = self.area().merge(current, &self.editor.general);
         self.editor.applied_theme = current.ui_theme;
         if refresh_translation { self.editor.fill_translation_picker(); }
+        if refresh_panel_layout {
+            // Pick can save its own layout while this editor is parked.
+            self.appearance_drop[appearance_slot(LIVE_PANEL_LAYOUT)] = None;
+            self.set_appearance(AppearanceChange::PanelGrid(current.panel_grid));
+        }
+        if refresh_font {
+            self.editor.font_height = 0;
+            self.set_appearance(AppearanceChange::Font(current.interface_font.clone()));
+            self.editor.layout();
+        }
     }
 
     pub(crate) fn abandon_catalog(&mut self) {
@@ -4274,6 +4579,7 @@ impl Panel {
     }
 
     pub(crate) fn park(&mut self, current: &Settings) {
+        hotkey_recorder::leave_panel(self.hwnd());
         let editor = &mut self.editor;
         if !editor.dispatch_picker.is_null()
             && (editor.dispatch_drop.take().is_some() || msg(editor.dispatch_picker, CB_GETDROPPEDSTATE, 0, 0) != 0)
@@ -4333,6 +4639,21 @@ impl Panel {
         }
     }
 
+    pub(crate) fn recorder_fixture_controls(&self) -> Option<[(HWND, HWND); 2]> {
+        (self.editor.area == SettingsArea::Host && self.editor.mode == Mode::General)
+            .then(|| std::array::from_fn(|i| (self.editor.record_keys[i], self.editor.texts[i])))
+    }
+
+    pub(crate) fn recording_hotkey(&self, host: HWND) -> bool {
+        self.editor.area == SettingsArea::Host && self.editor.mode == Mode::General
+            && hotkey_recorder::armed_in(&self.editor, host)
+    }
+
+    pub(crate) fn record_hotkey(&self, host: HWND, message: &MSG, bindings: &crate::hotkeys::Hotkeys) -> bool {
+        self.editor.area == SettingsArea::Host && self.editor.mode == Mode::General
+            && hotkey_recorder::input(&self.editor, host, message, bindings)
+    }
+
     pub fn preprocess(&self, message: &MSG) -> bool {
         let focus = unsafe { GetFocus() };
         if focus != self.hwnd() && self.owns(focus) {
@@ -4389,7 +4710,10 @@ impl Panel {
             }
             return true;
         }
-        if focus == message.hwnd && [e.plugins, e.fetch_models].into_iter().chain(e.trial_buttons).any(|h| h == focus)
+        if !focus.is_null() && focus == message.hwnd
+            && ([e.plugins, e.fetch_models].into_iter().chain(e.trial_buttons).any(|h| h == focus)
+                || (e.mode == Mode::LocalLaunch && e.local_path_buttons.contains(&focus))
+                || (e.mode == Mode::Appearance && e.font_actions.contains(&focus)))
             && message.message == WM_KEYDOWN && message.wParam == VK_RETURN as usize
         {
             if message.lParam & (1 << 30) == 0 {
@@ -4943,6 +5267,30 @@ impl Panel {
         true
     }
 
+    pub(crate) fn layout_controls_fixture(&self) -> Option<(HWND, HWND)> {
+        let editor = &self.editor;
+        let home_slot = appearance_slot(LIVE_LAYOUT);
+        let panel_slot = appearance_slot(LIVE_PANEL_LAYOUT);
+        let (home, panel) = (editor.appearance[home_slot], editor.appearance[panel_slot]);
+        // Win32 associates each control with the immediately preceding Static.
+        (editor.mode == Mode::Appearance && unsafe {
+            IsWindowVisible(home) != 0 && IsWindowVisible(panel) != 0
+                && GetWindow(home, GW_HWNDPREV) == editor.appearance_labels[home_slot]
+                && GetWindow(panel, GW_HWNDPREV) == editor.appearance_labels[panel_slot]
+                && GetNextDlgTabItem(editor.h, home, 0) == panel
+        } && get(editor.appearance_labels[home_slot]) == "快捷主页布局"
+           && get(editor.appearance_labels[panel_slot]) == "超级面板布局")
+            .then_some((home, panel))
+    }
+
+    pub(crate) fn layouts_fixture(&self, home: ResultLayout, panel: bool, error: &str) -> bool {
+        self.editor.mode == Mode::Appearance
+            && self.editor.general.result_layout == home && self.editor.general.panel_grid == panel
+            && current_choice(self.editor.appearance[appearance_slot(LIVE_LAYOUT)], &LAYOUT_CHOICES).ok() == Some(home)
+            && current_choice(self.editor.appearance[appearance_slot(LIVE_PANEL_LAYOUT)], &PANEL_LAYOUT_CHOICES).ok() == Some(panel)
+            && get(self.editor.err) == error
+    }
+
     pub(crate) fn focus_appearance_theme_fixture(&self) -> Option<HWND> {
         let editor = &self.editor;
         let theme = editor.appearance[0];
@@ -4961,13 +5309,14 @@ impl Panel {
         editor.mode == Mode::Appearance
             && current_choice(control, &THEME_CHOICES).ok() == Some(theme)
             && (msg(control, CB_GETDROPPEDSTATE, 0, 0) != 0) == dropped
-            && current_choice(editor.appearance[2], &SHUANGPIN_CHOICES).ok() == Some(editor.general.double_pinyin)
+            && current_choice(editor.appearance[appearance_slot(LIVE_DOUBLE_PINYIN)], &SHUANGPIN_CHOICES).ok()
+                == Some(editor.general.double_pinyin)
             && (dropped || unsafe { GetFocus() } == control)
             && get(editor.err) == error
     }
 
     pub(crate) fn focus_double_pinyin_fixture(&self) -> Option<HWND> {
-        let control = self.editor.appearance[2];
+        let control = self.editor.appearance[appearance_slot(LIVE_DOUBLE_PINYIN)];
         if self.editor.mode != Mode::Appearance || unsafe { IsWindowVisible(control) } == 0 {
             return None;
         }
@@ -4979,7 +5328,7 @@ impl Panel {
         &self, shown: ShuangpinScheme, accepted: ShuangpinScheme, dropped: bool, error: &str,
     ) -> bool {
         let editor = &self.editor;
-        let control = editor.appearance[2];
+        let control = editor.appearance[appearance_slot(LIVE_DOUBLE_PINYIN)];
         editor.mode == Mode::Appearance
             && current_choice(control, &SHUANGPIN_CHOICES).ok() == Some(shown)
             && editor.general.double_pinyin == accepted
@@ -5017,23 +5366,35 @@ impl Panel {
     }
 
     pub(crate) fn set_appearance(&mut self, value: AppearanceChange) {
+        let changed = value.changes(&self.editor.general);
         value.apply(&mut self.editor.general);
         match value {
             AppearanceChange::Theme(theme) => {
                 self.editor.applied_theme = theme;
                 select_choice(self.editor.appearance[0], &THEME_CHOICES, &theme);
             }
+            AppearanceChange::Font(_) => {
+                self.editor.show_font_preferences();
+                put(self.editor.err, "");
+                if changed {
+                    self.editor.font_height = 0;
+                    self.editor.layout();
+                }
+            }
             AppearanceChange::Layout(layout) => {
                 select_choice(self.editor.appearance[1], &LAYOUT_CHOICES, &layout);
             }
+            AppearanceChange::PanelGrid(grouped) => {
+                select_choice(self.editor.appearance[appearance_slot(LIVE_PANEL_LAYOUT)], &PANEL_LAYOUT_CHOICES, &grouped);
+            }
             AppearanceChange::DoublePinyin(scheme) => {
-                select_choice(self.editor.appearance[2], &SHUANGPIN_CHOICES, &scheme);
+                select_choice(self.editor.appearance[appearance_slot(LIVE_DOUBLE_PINYIN)], &SHUANGPIN_CHOICES, &scheme);
             }
         }
     }
 
     fn appearance_notification(&mut self, id: u16, code: u16) -> Option<AppearanceChange> {
-        let slot = usize::from(id - LIVE_THEME);
+        let slot = appearance_slot(id);
         let control = self.editor.appearance[slot];
         let state = &mut self.appearance_drop[slot];
         let apply = match u32::from(code) {
@@ -5046,6 +5407,7 @@ impl Panel {
                     match id {
                         LIVE_THEME => select_choice(control, &THEME_CHOICES, &self.editor.general.ui_theme),
                         LIVE_LAYOUT => select_choice(control, &LAYOUT_CHOICES, &self.editor.general.result_layout),
+                        LIVE_PANEL_LAYOUT => select_choice(control, &PANEL_LAYOUT_CHOICES, &self.editor.general.panel_grid),
                         LIVE_DOUBLE_PINYIN => select_choice(control, &SHUANGPIN_CHOICES, &self.editor.general.double_pinyin),
                         _ => unreachable!(),
                     }
@@ -5060,6 +5422,7 @@ impl Panel {
         match id {
             LIVE_THEME => current_choice(control, &THEME_CHOICES).ok().map(AppearanceChange::Theme),
             LIVE_LAYOUT => current_choice(control, &LAYOUT_CHOICES).ok().map(AppearanceChange::Layout),
+            LIVE_PANEL_LAYOUT => current_choice(control, &PANEL_LAYOUT_CHOICES).ok().map(AppearanceChange::PanelGrid),
             LIVE_DOUBLE_PINYIN => current_choice(control, &SHUANGPIN_CHOICES).ok().map(AppearanceChange::DoublePinyin),
             _ => None,
         }
@@ -5076,10 +5439,21 @@ impl Panel {
                 self.discard_detached_events();
                 return None;
             }
-            if let Event::Command(id @ (LIVE_THEME | LIVE_LAYOUT | LIVE_DOUBLE_PINYIN), code) = event {
+            if let Event::Command(id @ (LIVE_THEME | LIVE_LAYOUT | LIVE_PANEL_LAYOUT | LIVE_DOUBLE_PINYIN), code) = event {
                 if self.editor.area == SettingsArea::Host {
                     if let Some(change) = self.appearance_notification(id, code) {
                         return Some(Outcome::Appearance(change));
+                    }
+                }
+                continue;
+            }
+            if let Event::Command(id @ (APPLY_FONT | RESET_FONT), 0) = event {
+                if self.editor.area == SettingsArea::Host && self.editor.mode == Mode::Appearance {
+                    let preference = if id == RESET_FONT { Ok(InterfaceFont::default()) }
+                        else { self.editor.font_preference() };
+                    match preference {
+                        Ok(value) => return Some(Outcome::Appearance(AppearanceChange::Font(value))),
+                        Err(error) => self.show_error(&error),
                     }
                 }
                 continue;
@@ -6019,9 +6393,24 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
     if ui.event(Event::Command(CAT, ON_SEL)).is_err() || ui.mode != Mode::Appearance {
         return false;
     }
+    let panel_slot = appearance_slot(LIVE_PANEL_LAYOUT);
+    let panel_layout = ui.appearance[panel_slot];
+    // A parked editor must pick up the preference saved from Pick's menu,
+    // without touching the Home layout or committing a draft.
+    let mut after_pick = current.clone();
+    after_pick.panel_grid = !current.panel_grid;
+    panel.resume(&after_pick);
+    let resumed_layout = current_choice(panel_layout, &PANEL_LAYOUT_CHOICES).ok() == Some(after_pick.panel_grid)
+        && current_choice(panel.editor.appearance[1], &LAYOUT_CHOICES).ok() == Some(current.result_layout);
+    panel.resume(current);
+    if !resumed_layout || current_choice(panel_layout, &PANEL_LAYOUT_CHOICES).ok() != Some(current.panel_grid) {
+        return false;
+    }
+    let ui = &mut panel.editor;
     if msg(ui.appearance[0], CB_GETCOUNT, 0, 0) != 3
         || msg(ui.appearance[1], CB_GETCOUNT, 0, 0) != 2
-        || msg(ui.appearance[2], CB_GETCOUNT, 0, 0) != 4
+        || msg(panel_layout, CB_GETCOUNT, 0, 0) != 2
+        || msg(ui.appearance[appearance_slot(LIVE_DOUBLE_PINYIN)], CB_GETCOUNT, 0, 0) != 4
     {
         return false;
     }
@@ -6032,7 +6421,8 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
     } else {
         ShuangpinScheme::Microsoft
     };
-    select_choice(ui.appearance[2], &SHUANGPIN_CHOICES, &unsaved_scheme);
+    select_choice(panel_layout, &PANEL_LAYOUT_CHOICES, &!current.panel_grid);
+    select_choice(ui.appearance[appearance_slot(LIVE_DOUBLE_PINYIN)], &SHUANGPIN_CHOICES, &unsaved_scheme);
     if ui.event(Event::Command(SAVE, 0)).is_err() {
         return false;
     }
@@ -6042,6 +6432,7 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
         .is_some_and(|settings| {
             settings.ui_theme == current.ui_theme
                 && settings.result_layout == current.result_layout
+                && settings.panel_grid == current.panel_grid
                 && settings.double_pinyin == current.double_pinyin
         });
     let saved = matches!(panel.take_outcome(), Some(Outcome::Save(_)));
@@ -6053,6 +6444,8 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
         && get(ui.heading) == "外观与搜索";
     let original_local = ui.general.local_launch.clone();
     let n = original_local.len();
+    let visible_style = |window| unsafe { GetWindowLongW(window, GWL_STYLE) as u32 & WS_VISIBLE != 0 };
+    if ui.local_path_buttons.into_iter().any(visible_style) { return false; }
     msg(ui.rail, LB_SETCURSEL, 2, 0);
     if ui.event(Event::Command(CAT_RAIL, ON_SEL)).is_err()
         || ui.mode != Mode::LocalLaunch
@@ -6060,6 +6453,7 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
         || ui.index != Some(n)
         || ui.general.local_launch != original_local
         || ui.capture().is_ok()
+        || !ui.local_path_buttons.into_iter().all(visible_style)
     {
         return false;
     }
@@ -6100,13 +6494,37 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
     if ui.event(Event::Command(ADD, 0)).is_err() {
         return false;
     }
-    put(ui.texts[0], "可检索入口");
-    put(ui.texts[1], r"C:\QingDock-CI\Local Launch Saved.txt");
+    let Ok(root) = local_picker_root() else { return false; };
+    let Ok(root) = String::from_utf16(&root[..3]) else { return false; };
+    let picked = PathBuf::from(root).join("QingDock-CI").join("Local Launch Saved.txt");
+    let batch_path = picked.with_file_name("拖入文件夹");
+    let batch = crate::host_input::HostInput::files(vec![batch_path.clone(), batch_path.clone()]).ok();
+    if ui.stage_local_batch(batch).is_err() || ui.local_new || ui.done || ui.accept
+        || !ui.general.local_launch.as_slice().get(n).is_some_and(|entry| entry.path() == batch_path)
+        || ui.general.local_launch.len() != n + 1
+        || ui.remove_local_item(n).is_err() || ui.general.local_launch != original_local
+    {
+        return false;
+    }
+    ui.fill();
+    if ui.event(Event::Command(ADD, 0)).is_err() { return false; }
+    put(ui.texts[0], "保留自定义名称");
+    if ui.stage_local_choice(Some(picked.clone())).is_err()
+        || ui.stage_local_choice(None).is_err()
+        || ui.stage_local_choice(Some(PathBuf::from(r"\\test.invalid\share\do-not-read.txt"))).is_ok()
+        || ui.val(0) != "保留自定义名称"
+        || Path::new(&ui.val(LOCAL_PATH_FIELD)) != picked
+        || ui.general.local_launch != original_local || ui.done || ui.accept
+    {
+        return false;
+    }
+    put(ui.texts[0], "");
     if ui.event(Event::Command(SAVE, 0)).is_err() {
         return false;
     }
     let local_saved = matches!(panel.take_outcome(), Some(Outcome::Save(draft))
-        if draft.settings.local_launch.as_slice().get(n).is_some_and(|entry| entry.label() == "可检索入口"));
+        if draft.settings.local_launch.as_slice().get(n).is_some_and(|entry|
+            entry.label() == "Local Launch Saved.txt" && entry.path() == picked));
     drop(panel);
     let Ok(mut canceled) = Panel::open(parent, current, Path::new("."), Path::new(".")) else {
         return false;
@@ -6144,6 +6562,25 @@ mod tests {
         assert_eq!(unquote_windows_path(plain), plain);
         assert!(extension_ok(unquote_windows_path(quoted)));
         assert_eq!(unquote_windows_path(r#""C:\one.ps1"#), r#""C:\one.ps1"#);
+    }
+
+    #[test]
+    fn local_name_inference_distinguishes_an_executable_path_from_a_dotted_folder() {
+        let dir = std::env::temp_dir().join(format!("qingdock-local-name-{}", std::process::id()));
+        let file = dir.join("编辑器.EXE");
+        let folder = dir.join("工作区.exe");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&file, "fixture, never launched").unwrap();
+        let entry = LocalLaunchEntry::from_editor("", &file, local_plain_file).unwrap();
+        let inferred = LocalLaunchEntry::from_editor("", &folder, local_plain_file).unwrap();
+        let indexed = LocalLaunchEntries::new(vec![entry.clone(), inferred.clone()]).unwrap();
+        let removed = indexed.without(entry.path()).unwrap();
+        assert_eq!(entry.label(), "编辑器");
+        assert_eq!(inferred.label(), "工作区.exe");
+        assert_eq!(removed.as_slice(), &[inferred]);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "fixture, never launched");
+        assert!(folder.is_dir());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
