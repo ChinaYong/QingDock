@@ -5764,7 +5764,13 @@ impl App {
         let target = self.plugin_detail_target();
         show(self.plugin_file_check_button, target.is_some());
         let package = self.selected_plugin_package();
-        show(self.shortcut_visibility_button, package.is_some_and(|p| p.id == plugins::SHORTCUTS && p.enabled && p.problem.is_none()));
+        let entry_visibility = package.filter(|p| p.enabled && p.problem.is_none()
+            && matches!(p.id.as_str(), plugins::SHORTCUTS | plugins::ANYWHERE));
+        if let Some(package) = entry_visibility {
+            let label = if package.id == plugins::ANYWHERE { "单条预设文字入口…" } else { "单条指令入口…" };
+            if get(self.shortcut_visibility_button) != label { set(self.shortcut_visibility_button, label); }
+        }
+        show(self.shortcut_visibility_button, entry_visibility.is_some());
         let editable = self.registry.can_edit_visibility()
             && package.is_some_and(|p| p.enabled && p.problem.is_none());
         for (button, surface, name) in [

@@ -650,7 +650,7 @@ impl Settings {
     }
 
     #[cfg(any(windows, test))]
-    fn preset_history_id_counts(&self) -> std::collections::HashMap<String, usize> {
+    pub(crate) fn preset_history_id_counts(&self) -> std::collections::HashMap<String, usize> {
         let mut counts = std::collections::HashMap::new();
         for id in self.presets.iter().filter_map(|preset| preset.history_id.as_ref())
             .filter(|id| valid_shortcut_history_id(id))

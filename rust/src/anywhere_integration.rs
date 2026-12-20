@@ -322,6 +322,16 @@ impl App {
         Ok((provider, disk))
     }
 
+    // Individual entry visibility gates new host activations only. An already
+    // opened draft retains the existing binding/consent checks, not this preference.
+    fn require_text_preset_entry_visible(&self, preset: &core::Preset, surface: Surface) -> Res<()> {
+        let user = self.config.parent().ok_or("找不到配置目录。")?;
+        if !Registry::text_preset_visible_on_disk(user, preset, surface)? {
+            return Err("这个预设的文字入口已隐藏，请重新选择。".into());
+        }
+        Ok(())
+    }
+
     fn checked_text_preset_binding(&self, preset: &core::Preset, disk: &Settings) -> Res<Provider> {
         if !self.settings.presets.contains(preset) || !disk.presets.contains(preset) {
             return Err("文字预设已改变。请重新选择。".into());
@@ -400,6 +410,7 @@ impl App {
         let from = match surface { Surface::Launcher => PresetTextSource::Home, Surface::Selection => PresetTextSource::SuperPanel };
         let claim = TextPresetActivation { hit, row, stamp: self.action_stamp(), source };
         if !self.text_preset_activation_is_current(&claim) { return Err(changed()); }
+        self.require_text_preset_entry_visible(&preset, surface)?;
         let provider = self.checked_text_preset_provider(&preset, surface)?;
         if policy.mode == core::TextDispatchMode::Direct {
             use windows_sys::Win32::UI::WindowsAndMessaging::{MB_DEFBUTTON2, MB_ICONQUESTION, MB_OKCANCEL};
@@ -412,6 +423,7 @@ impl App {
             if !self.text_preset_activation_is_current(&claim) || !Self::text_preset_plain_modifiers()
                 || unsafe { GetForegroundWindow() != self.h }
                 || self.checked_text_preset_provider(&preset, surface).as_ref() != Ok(&provider)
+                || self.require_text_preset_entry_visible(&preset, surface).is_err()
             { return Err(changed()); }
         }
         if from == PresetTextSource::Home && lines(&claim.hit.input).encode_utf16().count() > core::MAX_TEXT {
@@ -438,7 +450,8 @@ impl App {
             }
             true
         });
-        if !still_allowed || !self.text_preset_activation_is_current(&claim) {
+        if !still_allowed || self.require_text_preset_entry_visible(&preset, surface).is_err()
+            || !self.text_preset_activation_is_current(&claim) {
             self.anywhere_question.as_ref().unwrap().abandon_unopened();
             return Err(changed());
         }
@@ -457,7 +470,8 @@ impl App {
         }
         if let Some(prepared) = staged_send {
             let current_provider = self.checked_text_preset_provider(&preset, surface).as_ref() == Ok(&provider);
-            if !current_provider || !self.text_preset_activation_is_current(&claim)
+            if !current_provider || self.require_text_preset_entry_visible(&preset, surface).is_err()
+                || !self.text_preset_activation_is_current(&claim)
                 || !self.anywhere_question.as_ref().is_some_and(|window| window.foreground()
                     && unsafe { GetFocus() == window.editor() }
                     && window.document().is_some_and(|doc| doc.stamp() == prepared.owner))
@@ -2628,6 +2642,7 @@ impl App {
         impl Drop for Profile {
             fn drop(&mut self) {
                 let _ = std::fs::remove_file(self.0.join("config.json"));
+                let _ = std::fs::remove_file(self.0.join(plugins::TEXT_PRESET_VISIBILITY_FILE));
                 let _ = std::fs::remove_dir(&self.0);
             }
         }
@@ -2685,6 +2700,9 @@ impl App {
                 preset("qd-direct", DIRECT_SYSTEM, core::TextDispatchMode::Direct, true, true),
                 preset(COMPOSE_KEY, COMPOSE_SYSTEM, core::TextDispatchMode::Compose, true, true),
             ];
+            let compose_id = "a".repeat(32);
+            self.settings.presets[1].history_id = Some(compose_id.clone());
+            let visibility = profile.0.join(plugins::TEXT_PRESET_VISIBILITY_FILE);
             self.settings.auto_translate = false;
             if hosted {
                 self.settings.vision_connections = vec![core::VisionConnection::for_provider(&provider).ok()?];
@@ -2732,7 +2750,18 @@ impl App {
                     else if home_id.as_ref() != Some(&id) { return None; }
                     phase = if from == PresetTextSource::Home { "home_open" } else { "pick_open" };
                     self.select_row(row);
-                    if !key(self, self.active_results(), VK_RETURN) || !zero_requests(self) { return None; }
+                    // The highlight belongs to the previous catalog. A preference
+                    // saved by another instance must stop this old activation.
+                    let hidden_field = if surface == Surface::Launcher { "HideLauncher" } else { "HideSelection" };
+                    std::fs::write(&visibility, format!(r#"{{"{compose_id}":{{"{hidden_field}":true}}}}"#)).ok()?;
+                    unsafe { SetFocus(self.active_results()); }
+                    let blocked = self.activate_text_preset(surface, false, true)
+                        .is_err_and(|error| error.contains("文字入口已隐藏"))
+                        && zero_requests(self)
+                        && self.anywhere_question.as_ref().is_none_or(|w| w.document().is_none());
+                    std::fs::remove_file(&visibility).ok()?;
+                    Self::record_smoke(format_args!("Anywhere individual text visibility: {hidden_field} stale_blocked={blocked}"));
+                    if !blocked || !key(self, self.active_results(), VK_RETURN) || !zero_requests(self) { return None; }
                     let window = self.anywhere_question.as_ref()?;
                     let (frame, edit) = (window.hwnd(), window.editor());
                     let doc = window.document()?;

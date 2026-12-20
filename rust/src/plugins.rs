@@ -451,6 +451,7 @@ impl ExternalDeclarationSnapshot {
 const ENABLED_FILE: &str = "plugins-enabled.json";
 pub(crate) const SHORTCUT_VISIBILITY_FILE: &str = "shortcut-visibility.json";
 pub(crate) const VISIBILITY_FILE: &str = "plugin-visibility.json";
+pub(crate) const TEXT_PRESET_VISIBILITY_FILE: &str = "anywhere-text-visibility.json";
 
 #[derive(Default)]
 enum EnabledState {
@@ -588,6 +589,13 @@ impl Visibility {
         Self::parse(raw, core::valid_shortcut_history_id)
     }
 
+    fn read_text_presets(user: &Path) -> Res<Self> {
+        let Some(raw) = EnabledState::regular_json(&user.join(TEXT_PRESET_VISIBILITY_FILE), "Anywhere 文字入口偏好")? else {
+            return Ok(Self::Missing);
+        };
+        Self::parse(raw, core::valid_shortcut_history_id)
+    }
+
     fn parse(raw: String, valid: impl Fn(&str) -> bool) -> Res<Self> {
         let hidden: BTreeMap<String, HiddenSurfaces> =
             serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
@@ -605,6 +613,24 @@ impl Visibility {
                 Surface::Selection => !visibility.hide_selection,
             }),
         }
+    }
+
+    #[cfg(any(windows, test))]
+    fn entry_update(&self, id: &str, surface: Surface, show: bool) -> Res<(String, BTreeMap<String, HiddenSurfaces>)> {
+        let mut hidden = match self {
+            Self::Saved { hidden, .. } => hidden.clone(),
+            Self::Missing => BTreeMap::new(),
+            Self::Invalid => return Err("入口偏好无法读取，请修正后刷新插件。".into()),
+        };
+        let choice = hidden.entry(id.into()).or_default();
+        match surface {
+            Surface::Launcher => choice.hide_launcher = !show,
+            Surface::Selection => choice.hide_selection = !show,
+        }
+        if !choice.hide_launcher && !choice.hide_selection { hidden.remove(id); }
+        let raw = serde_json::to_string_pretty(&hidden).map_err(|error| error.to_string())?;
+        if raw.len() as u64 > MANIFEST_MAX { return Err("入口偏好超过 128 KiB。".into()); }
+        Ok((raw, hidden))
     }
 
     #[cfg(windows)]
@@ -644,6 +670,7 @@ pub struct Registry {
     state: EnabledState,
     visibility: Visibility,
     shortcut_visibility: Visibility,
+    text_preset_visibility: Visibility,
     translation: Option<TranslationBinding>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1279,6 +1306,10 @@ impl Registry {
             s.errors.push(format!("快捷指令入口偏好无法读取，请修正后刷新：{error}"));
             Visibility::Invalid
         });
+        s.text_preset_visibility = Visibility::read_text_presets(user_dir).unwrap_or_else(|error| {
+            s.errors.push(format!("Anywhere 文字入口偏好无法读取，请修正后刷新：{error}"));
+            Visibility::Invalid
+        });
         for raw in [BUILTIN_ANYWHERE, BUILTIN_SHORTCUTS] {
             let m = manifest(raw).expect("bundled plugin manifest");
             s.package(&m, None, true);
@@ -1707,6 +1738,64 @@ impl Registry {
     fn host_entry_visible(&self, entry: &Entry, surface: Surface) -> bool {
         self.plugin_visible(&entry.plugin, surface)
             && Self::command_allows(&self.shortcut_visibility, entry.ambiguous_id.as_deref(), &entry.run, surface)
+            && match &entry.run {
+                Run::TextPreset(preset) => Self::text_preset_allows(&self.text_preset_visibility, preset, surface),
+                _ => true,
+            }
+    }
+
+    fn text_preset_allows(preferences: &Visibility, preset: &Preset, surface: Surface) -> bool {
+        // Old presets lacking an identity cannot have an individual preference.
+        // A duplicated ID still inherits a hidden flag; it cannot be edited.
+        preset.history_id.as_deref().is_none_or(|id| preferences.allows(id, surface))
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn text_preset_visible_on_disk(user: &Path, preset: &Preset, surface: Surface) -> Res<bool> {
+        if preset.history_id.is_none() { return Ok(true); }
+        Ok(Self::text_preset_allows(&Visibility::read_text_presets(user)?, preset, surface))
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn text_preset_visibility_rows<'a>(&'a self, settings: &Settings)
+        -> Vec<(&'a Preset, bool, [Option<bool>; 2])> {
+        let counts = settings.preset_history_id_counts();
+        self.entries.iter().filter_map(|entry| {
+            let Run::TextPreset(preset) = &entry.run else { return None; };
+            let editable = preset.history_id.as_ref().is_some_and(|id| counts.get(id) == Some(&1));
+            let allowed = [Surface::Launcher, Surface::Selection].map(|surface| {
+                entry.surfaces.contains(&surface)
+                    .then(|| Self::text_preset_allows(&self.text_preset_visibility, preset, surface))
+            });
+            Some((preset, editable, allowed))
+        }).collect()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn set_text_preset_visibility(&mut self, user: &Path, preset: &Preset, surface: Surface,
+        show: bool, settings: &Settings, verify_config: impl Fn() -> Res<()>) -> Res<()> {
+        let Some(id) = preset.history_id.as_deref() else { return Err("缺少预设标识。".into()); };
+        let Some((_, _, [home, pick])) = self.text_preset_visibility_rows(settings).into_iter()
+            .find(|(current, editable, _)| *current == preset && *editable) else {
+            return Err("预设已改变，请刷新插件后重试。".into());
+        };
+        let allowed = match surface { Surface::Launcher => home, Surface::Selection => pick }
+            .ok_or("预设未配置这个文字入口，不能在这里启用。")?;
+        let revision = self.text_preset_visibility.revision()?;
+        let verify = || {
+            if !Self::enabled_on_disk(user, ANYWHERE, true)?
+                || Visibility::read_text_presets(user)?.revision()? != revision {
+                return Err("插件状态或文字入口偏好已改变，请刷新后重试。".into());
+            }
+            verify_config()
+        };
+        verify()?;
+        if allowed == show { return Ok(()); }
+        let (raw, hidden) = self.text_preset_visibility.entry_update(id, surface, show)?;
+        std::fs::create_dir_all(user).map_err(|error| error.to_string())?;
+        crate::native::save_json_checked(user, TEXT_PRESET_VISIBILITY_FILE, &raw, verify)?;
+        self.text_preset_visibility = Visibility::Saved { raw, hidden };
+        Ok(())
     }
 
     #[cfg(any(windows, test))]
@@ -3952,6 +4041,127 @@ mod text_preset_dispatch_tests {
         text_only.text_dispatch = Some(policy);
         settings.presets = vec![first, second, direct, text_only];
         settings
+    }
+
+    fn text_visibility_root() -> PathBuf {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("qd-text-visibility-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        root
+    }
+
+    fn text_visibility_settings() -> Settings {
+        let mut settings = home_vision_settings();
+        let (a, b, c) = ("1".repeat(32), "2".repeat(32), "3".repeat(32));
+        for preset in &mut settings.presets[..3] {
+            preset.name = "同名预设".into();
+        }
+        settings.presets[0].history_id = Some(a);
+        settings.presets[0].text_dispatch.as_mut().unwrap().super_panel = true;
+        settings.presets[1].history_id = Some(b);
+        settings.presets[1].text_dispatch.as_mut().unwrap().super_panel = true;
+        settings.presets[2].history_id = Some(c);
+        settings.presets[2].text_dispatch.as_mut().unwrap().super_panel = false;
+        settings.presets[3].text_dispatch = None; // unchanged legacy API route
+        settings
+    }
+
+    #[test]
+    fn individual_text_visibility_is_per_surface_and_preserves_nontext_routes() {
+        let root = text_visibility_root();
+        let settings = text_visibility_settings();
+        let before = settings.presets.clone();
+        let load = || Registry::load(&settings, &root, &root);
+        let input = HostInput::text("合成文字").unwrap();
+        let hits = |registry: &Registry, surface| registry.query_input(surface, &input, false);
+        let visible = |registry: &Registry, i: usize, surface| hits(registry, surface).iter()
+            .any(|hit| matches!(&hit.run, Run::TextPreset(p) if p == &settings.presets[i]));
+        let (home, pick) = (Surface::Launcher, Surface::Selection);
+        let active = load();
+        assert!(visible(&active, 0, home) && visible(&active, 0, pick));
+        assert!(visible(&active, 1, home) && visible(&active, 1, pick));
+        assert!(visible(&active, 2, home) && !visible(&active, 2, pick));
+        assert_eq!(active.text_preset_visibility_rows(&settings)[2].2, [Some(true), None]);
+        let identity = |text: &str, _: usize| text.to_owned();
+        let vision = active.query_home_vision(&settings, HomeVisionScope::QuestionAndImage, "", identity);
+        assert!(!vision.is_empty());
+        let legacy = HostInput::text(&format!("{} 问题", settings.presets[3].keyword)).unwrap();
+        let has_legacy = |r: &Registry| r.query_input(home, &legacy, false).iter().any(|hit|
+            matches!(&hit.run, Run::Preset(p) if p == &settings.presets[3]));
+        assert!(has_legacy(&active));
+        let file = root.join(TEXT_PRESET_VISIBILITY_FILE);
+        let change = |id: &str, surface, show| {
+            let previous = Visibility::read_text_presets(&root).unwrap();
+            std::fs::write(&file, previous.entry_update(id, surface, show).unwrap().0).unwrap();
+        };
+        let id = |i: usize| settings.presets[i].history_id.as_deref().unwrap();
+        change(id(0), home, false);
+        change(id(1), pick, false);
+        let hidden = load();
+        assert!(!visible(&hidden, 0, home) && visible(&hidden, 0, pick));
+        assert!(visible(&hidden, 1, home) && !visible(&hidden, 1, pick));
+        assert!(visible(&hidden, 2, home) && !visible(&hidden, 2, pick));
+        assert!(hidden.query_home_vision(&settings, HomeVisionScope::QuestionAndImage, "", identity) == vision);
+        assert!(has_legacy(&hidden));
+        assert!(visible(&active, 0, home));
+        assert!(!Registry::text_preset_visible_on_disk(&root, &settings.presets[0], home).unwrap());
+        assert!(Registry::text_preset_visible_on_disk(&root, &settings.presets[0], pick).unwrap());
+
+        let enabled = root.join(ENABLED_FILE);
+        std::fs::write(&enabled, r#"{"qingdock.anywhere":false}"#).unwrap();
+        assert!(!visible(&load(), 0, pick));
+        std::fs::write(&enabled, "{}").unwrap();
+        assert!(!visible(&load(), 0, home) && !visible(&load(), 1, pick));
+        let global = root.join(VISIBILITY_FILE);
+        std::fs::write(&global, r#"{"qingdock.anywhere":{"HideSelection":true}}"#).unwrap();
+        change(id(0), home, true);
+        change(id(1), pick, true);
+        assert!(visible(&load(), 0, home) && !visible(&load(), 1, pick));
+        std::fs::remove_file(global).unwrap();
+        assert!(visible(&load(), 0, pick) && visible(&load(), 1, pick));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}");
+        assert_eq!(settings.presets, before);
+        assert!(!root.join("config.json").exists() && !root.join(SHORTCUT_VISIBILITY_FILE).exists());
+
+        let mut collision = settings.clone();
+        collision.presets[3].history_id = collision.presets[0].history_id.clone();
+        assert!(!Registry::load(&collision, &root, &root).text_preset_visibility_rows(&collision)[0].1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn saved_text_preset_visibility_reopens_without_changing_config_or_bypassing_conflicts() {
+        let root = text_visibility_root();
+        let settings = text_visibility_settings();
+        let config = root.join("config.json");
+        let raw = serde_json::to_vec(&settings).unwrap();
+        std::fs::write(&config, &raw).unwrap();
+        let mut registry = Registry::load(&settings, &root, &root);
+        let mut stale = Registry::load(&settings, &root, &root);
+        let first = &settings.presets[0];
+        let home_only = &settings.presets[2];
+        let (home, pick) = (Surface::Launcher, Surface::Selection);
+        let file = root.join(TEXT_PRESET_VISIBILITY_FILE);
+        assert!(registry.set_text_preset_visibility(&root, home_only, pick, true, &settings, || Ok(())).is_err());
+        assert!(!file.exists());
+        registry.set_text_preset_visibility(&root, first, home, false, &settings, || Ok(())).unwrap();
+        let saved = std::fs::read(&file).unwrap();
+        assert!(stale.set_text_preset_visibility(&root, first, pick, false, &settings, || Ok(())).is_err());
+        let visits = std::cell::Cell::new(0);
+        assert!(registry.set_text_preset_visibility(&root, first, home, true, &settings, || {
+            visits.set(visits.get() + 1);
+            if visits.get() == 1 { Ok(()) } else { Err("changed".into()) }
+        }).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), saved);
+        let mut reopened = Registry::load(&settings, &root, &root);
+        assert_eq!(reopened.text_preset_visibility_rows(&settings)[0].2, [Some(false), Some(true)]);
+        reopened.set_text_preset_visibility(&root, first, home, true, &settings, || Ok(())).unwrap();
+        assert_eq!(Registry::load(&settings, &root, &root).text_preset_visibility_rows(&settings)[0].2,
+            [Some(true), Some(true)]);
+        assert_eq!(std::fs::read(config).unwrap(), raw);
+        assert!(!root.join(ENABLED_FILE).exists() && !root.join(VISIBILITY_FILE).exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
