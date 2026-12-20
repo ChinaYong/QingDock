@@ -13,7 +13,8 @@ use windows::{
         },
         UI::Shell::{
             ApplicationActivationManager, IApplicationActivationManager, IEnumShellItems, IShellItem, IShellItem2,
-            SHGetKnownFolderItem, AO_NONE, BHID_EnumItems, FOLDERID_AppsFolder, KF_FLAG_DEFAULT,
+            SHCreateItemFromRelativeName, SHGetKnownFolderItem, AO_NONE, BHID_EnumItems,
+            FOLDERID_AppsFolder, KF_FLAG_DEFAULT,
         },
     },
     core::{GUID, HSTRING, Interface, PCWSTR, PWSTR},
@@ -38,6 +39,15 @@ pub(crate) struct PackagedAppId(String);
 
 impl PackagedAppId {
     pub(crate) fn as_str(&self) -> &str { &self.0 }
+
+    #[cfg(test)]
+    pub(crate) fn icon_test_identity(value: &str) -> Self { Self(value.into()) }
+
+    // Fixed synthetic identities only, for the hosted result-paint fixture.
+    pub(crate) fn icon_smoke_identities() -> [Self; 2] {
+        ["QdIcon.First_123456789abcd!App", "QdIcon.Second_123456789abcd!App"]
+            .map(|name| Self(name.into()))
+    }
 
     /// Persistence key only. A caller may resolve it against a live catalog;
     /// it is never an activation input on its own.
@@ -111,6 +121,29 @@ fn app_from_shell_item(item: IShellItem) -> Option<PackagedApp> {
     let name = decoded.trim();
     if name.is_empty() || name.chars().any(char::is_control) { return None; }
     Some(PackagedApp { name: name.into(), id })
+}
+
+/// Resolve only the already-indexed package identity, never a display name,
+/// file path or free-form Shell parsing string. Called off the UI thread.
+pub(crate) fn icon_item(id: &PackagedAppId) -> Option<IShellItem2> {
+    let name = id.as_str();
+    // Relative AppsFolder parser: accept only a single application name,
+    // with no namespace, path, URI, whitespace or traversal syntax.
+    if !id_is_bounded(name) || !name.bytes().all(|b|
+        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'!'))
+        || name.split_once('!').is_none_or(|(family, app)|
+            family.is_empty() || app.is_empty() || app.contains('!'))
+    {
+        return None;
+    }
+    let _apartment = Apartment::enter().ok()?;
+    let (registered, _) = registered_app(name).ok()??;
+    if &registered != id { return None; }
+    let folder: IShellItem = unsafe { SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None) }.ok()?;
+    let relative: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let item: IShellItem2 = unsafe { SHCreateItemFromRelativeName(&folder, PCWSTR(relative.as_ptr()), None) }.ok()?;
+    let reported = shell_text(unsafe { item.GetString(&APP_USER_MODEL_ID) }.ok()?, MAX_AUMID)?;
+    reported.eq_ignore_ascii_case(name).then_some(item)
 }
 
 /// Run on an independent optional catalog worker, never on the hotkey/UI

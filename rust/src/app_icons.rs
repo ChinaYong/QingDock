@@ -1,7 +1,8 @@
-//! Application icons for the launcher. Only request indexed Start-menu links.
+//! Application icons for indexed Start-menu links and registered packaged apps.
 //! The UI side does not touch the file system or shell, including during paint.
-use crate::native;
+use crate::{native, windows_apps::{self, PackagedAppId}};
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     ffi::{OsStr, OsString},
     fs,
@@ -25,7 +26,8 @@ use windows::{
     },
 };
 use windows_sys::Win32::UI::{
-    Shell::ExtractIconExW,
+    Shell::{ExtractIconExW, ILFree, SHGetFileInfoW, SHGetIDListFromObject, SHFILEINFOW,
+        SHGFI_ICON, SHGFI_LARGEICON, SHGFI_PIDL},
     WindowsAndMessaging::{DestroyIcon, PostMessageW, HICON, WM_APP},
 };
 use windows_sys::Win32::Foundation::HWND;
@@ -37,7 +39,7 @@ const MISS_RETRY_AFTER: Duration = Duration::from_secs(30);
 const MAX_LINK_BYTES: u64 = 256 * 1024;
 const MAX_ICON_SOURCE_BYTES: u64 = 768 * 1024 * 1024;
 
-// Non-shared icon from ExtractIconExW, transferable within this process.
+// Non-shared icon from the Shell, transferable within this process.
 // Retaining the handle as an integer keeps Win32 pointer types out of the
 // worker message, while Drop ensures exactly one DestroyIcon per handle.
 struct Icon(usize);
@@ -52,8 +54,32 @@ impl Drop for Icon {
     }
 }
 
+/// Lookup uses the same typed identity at request time, on the worker and
+/// when attaching to *current* rows. Borrowed lookup does not allocate per row.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum IconTarget<'a> {
+    Link(Cow<'a, Path>),
+    Packaged(Cow<'a, PackagedAppId>),
+}
+
+type IconKey = IconTarget<'static>;
+
+impl IconTarget<'_> {
+    fn into_key(self) -> IconKey {
+        match self {
+            Self::Link(path) => IconTarget::Link(Cow::Owned(path.into_owned())),
+            Self::Packaged(id) => IconTarget::Packaged(Cow::Owned(id.into_owned())),
+        }
+    }
+}
+
+impl<'a> IconTarget<'a> {
+    pub(crate) fn link(path: &'a Path) -> Self { Self::Link(Cow::Borrowed(path)) }
+    pub(crate) fn packaged(id: &'a PackagedAppId) -> Self { Self::Packaged(Cow::Borrowed(id)) }
+}
+
 struct Lru<T> {
-    entries: HashMap<PathBuf, (T, u64)>,
+    entries: HashMap<IconKey, (T, u64)>,
     clock: u64,
 }
 
@@ -64,46 +90,47 @@ impl<T> Default for Lru<T> {
 }
 
 impl<T> Lru<T> {
-    fn get(&self, path: &Path) -> Option<&T> {
-        self.entries.get(path).map(|(value, _)| value)
+    fn get<'a>(&'a self, target: &IconTarget<'a>) -> Option<&'a T> {
+        let entries: &HashMap<IconTarget<'a>, _> = &self.entries;
+        entries.get(target).map(|(value, _)| value)
     }
 
-    fn touch(&mut self, path: &Path) -> bool {
-        let Some((_, last)) = self.entries.get_mut(path) else { return false };
+    fn touch(&mut self, target: &IconKey) -> bool {
+        let Some((_, last)) = self.entries.get_mut(target) else { return false };
         self.clock = self.clock.saturating_add(1);
         *last = self.clock;
         true
     }
 
     fn insert(
-        &mut self, path: PathBuf, value: T, limit: usize, protected: impl Fn(&Path) -> bool,
+        &mut self, target: IconKey, value: T, limit: usize, protected: impl Fn(&IconKey) -> bool,
     ) -> bool {
-        if self.entries.len() >= limit && !self.entries.contains_key(&path) {
-            let victim = self.entries.iter().filter(|(path, _)| !protected(path))
-                .min_by_key(|(_, (_, last))| *last).map(|(path, _)| path.clone());
+        if self.entries.len() >= limit && !self.entries.contains_key(&target) {
+            let victim = self.entries.iter().filter(|(key, _)| !protected(key))
+                .min_by_key(|(_, (_, last))| *last).map(|(key, _)| key.clone());
             let Some(victim) = victim else { return false; };
             // Dropping a positive entry also releases its owned HICON.
             self.entries.remove(&victim);
         }
         self.clock = self.clock.saturating_add(1);
-        self.entries.insert(path, (value, self.clock));
+        self.entries.insert(target, (value, self.clock));
         true
     }
 }
 
 #[derive(Default)]
 struct Work {
-    wanted: HashSet<PathBuf>,
-    todo: VecDeque<PathBuf>,
-    working: Option<PathBuf>,
-    done: Vec<(PathBuf, Option<Icon>)>,
+    wanted: HashSet<IconKey>,
+    todo: VecDeque<IconKey>,
+    working: Option<IconKey>,
+    done: Vec<(IconKey, Option<Icon>)>,
     closed: bool,
 }
 
 impl Work {
     // Coalesce in-flight updates without dropping a current viewport result
     // in favor of work completed for an earlier query.
-    fn publish(&mut self, path: PathBuf, icon: Option<Icon>) -> bool {
+    fn publish(&mut self, path: IconKey, icon: Option<Icon>) -> bool {
         if icon.is_none() && !self.wanted.contains(&path) {
             return false;
         }
@@ -137,7 +164,7 @@ pub struct IconCache {
     fixture_root: Option<PathBuf>,
     inbox: Arc<Inbox>,
     worker_started: bool,
-    desired: Vec<PathBuf>,
+    desired: Vec<IconKey>,
     icons: Lru<Icon>,
     // Cache misses independently; they never take an owned icon's slot.
     misses: Lru<Instant>,
@@ -164,19 +191,24 @@ impl IconCache {
         cache
     }
 
-    /// Pass indexed app paths in viewport / prefetch order; ignore extra items.
-    /// Never called from paint. The list is coalesced to the latest request.
-    pub fn request<'a>(&mut self, paths: impl IntoIterator<Item = &'a Path>) {
-        self.request_at(paths, Instant::now());
+    /// Pass indexed app targets in viewport / prefetch order; ignore extra
+    /// items. Never called from paint. Coalesce to the latest request.
+    pub(crate) fn request<'a>(&mut self, targets: impl IntoIterator<Item = IconTarget<'a>>) {
+        self.request_at(targets, Instant::now());
     }
 
-    fn request_at<'a>(&mut self, paths: impl IntoIterator<Item = &'a Path>, now: Instant) {
+    fn request_at<'a>(&mut self, targets: impl IntoIterator<Item = IconTarget<'a>>, now: Instant) {
         let retry_due = |failed: &Instant| now.saturating_duration_since(*failed) >= MISS_RETRY_AFTER;
         let mut seen = HashSet::new();
         let mut next = Vec::new();
-        for path in paths.into_iter().take(CACHE_LIMIT * 2) {
-            if extension_is(path, "lnk") && seen.insert(path) {
-                next.push(path);
+        for target in targets.into_iter().take(CACHE_LIMIT * 2) {
+            let valid = match &target {
+                IconTarget::Link(path) => extension_is(path, "lnk"),
+                // Never touch an installed app in the smoke-only link worker.
+                IconTarget::Packaged(_) => self.fixture_root.is_none(),
+            };
+            if valid && seen.insert(target.clone()) {
+                next.push(target);
                 if next.len() == CACHE_LIMIT {
                     break;
                 }
@@ -184,8 +216,8 @@ impl IconCache {
         }
         // A reopened launcher or a repeated query can have exactly the same
         // viewport. Only reconsider its cached misses when the cooldown expires.
-        if next.iter().copied().eq(self.desired.iter().map(PathBuf::as_path))
-            && !next.iter().any(|path| self.misses.get(path).is_some_and(retry_due))
+        if next == self.desired
+            && !next.iter().any(|target| self.misses.get(target).is_some_and(retry_due))
         {
             return;
         }
@@ -207,8 +239,8 @@ impl IconCache {
         if work.closed {
             return;
         }
-        let next: Vec<PathBuf> = next.into_iter().map(Path::to_path_buf).collect();
-        let wanted: HashSet<PathBuf> = next.iter().cloned().collect();
+        let next: Vec<IconKey> = next.into_iter().map(IconTarget::into_key).collect();
+        let wanted: HashSet<_> = next.iter().cloned().collect();
         // Current candidates govern what work starts, not what icons live.
         // Mark visible/near paths last so a later prefetch is oldest first.
         let mut todo = VecDeque::new();
@@ -234,7 +266,7 @@ impl IconCache {
     pub fn collect(&mut self) -> bool {
         let done = std::mem::take(&mut self.inbox.lock().done);
         if done.is_empty() { return false; }
-        let wanted: HashSet<_> = self.desired.iter().map(PathBuf::as_path).collect();
+        let wanted: HashSet<_> = self.desired.iter().collect();
         let mut changed = false;
         for (path, icon) in done {
             if let Some(icon) = icon {
@@ -247,9 +279,25 @@ impl IconCache {
         changed
     }
 
+    /// Put a generated fixture icon through the ordinary owned mailbox. A
+    /// fixture cache has no access to package assets or installed shortcuts.
+    pub(crate) fn publish_packaged_fixture(&mut self, id: &PackagedAppId) -> bool {
+        let Some(root) = &self.fixture_root else { return false; };
+        let Some(icon) = extract_resource(&root.join("fixture.ico"), 0) else { return false; };
+        let key = IconTarget::packaged(id).into_key();
+        let mut work = self.inbox.lock();
+        work.publish(key.clone(), Some(icon));
+        work.done.iter().any(|(target, icon)| *target == key && icon.is_some())
+    }
+
     /// Non-owning HICON; use immediately, before the next update or shutdown.
+    pub(crate) fn icon(&self, target: &IconTarget<'_>) -> Option<HICON> {
+        self.icons.get(target).map(Icon::handle)
+    }
+
+    // Existing Start-menu smoke scenarios only have paths.
     pub fn get(&self, path: &Path) -> Option<HICON> {
-        self.icons.get(path).map(Icon::handle)
+        self.icon(&IconTarget::link(path))
     }
 
     pub fn shutdown(&mut self) {
@@ -338,7 +386,10 @@ fn worker(inbox: Arc<Inbox>, notify: usize, fixture_root: Option<PathBuf>) {
                 work = inbox.available.wait(work).unwrap_or_else(|p| p.into_inner());
             }
         };
-        let icon = extract_link(&path, &roots);
+        let icon = match &path {
+            IconTarget::Link(path) => extract_link(path, &roots),
+            IconTarget::Packaged(id) => extract_packaged(id),
+        };
         let mut work = inbox.lock();
         work.working = None;
         if work.closed {
@@ -351,6 +402,25 @@ fn worker(inbox: Arc<Inbox>, notify: usize, fixture_root: Option<PathBuf>) {
             // Posting under this lock orders it before shutdown closes it.
             unsafe { PostMessageW(notify as HWND, ICONS_READY, 0, 0) };
         }
+    }
+}
+
+fn extract_packaged(id: &PackagedAppId) -> Option<Icon> {
+    let item = windows_apps::icon_item(id)?;
+    let mut pidl = null_mut();
+    // SHGetIDListFromObject returns the exact item's fully-qualified Shell
+    // identifier. The Shell is not asked to interpret a file-system path.
+    unsafe {
+        if SHGetIDListFromObject(item.as_raw(), &mut pidl) < 0 || pidl.is_null() {
+            if !pidl.is_null() { ILFree(pidl); }
+            return None;
+        }
+        let mut info = SHFILEINFOW::default();
+        let ok = SHGetFileInfoW(pidl.cast(), 0, &mut info,
+            std::mem::size_of::<SHFILEINFOW>() as u32, SHGFI_PIDL | SHGFI_ICON | SHGFI_LARGEICON);
+        ILFree(pidl);
+        let owned = (!info.hIcon.is_null()).then(|| Icon(info.hIcon as usize));
+        if ok != 0 { owned } else { None }
     }
 }
 
@@ -480,18 +550,24 @@ fn extract_resource(path: &Path, index: i32) -> Option<Icon> {
 mod tests {
     use super::*;
 
+    fn link_key(path: &Path) -> IconKey { IconTarget::link(path).into_key() }
+
+    fn request_links<'a>(cache: &mut IconCache, paths: impl IntoIterator<Item = &'a Path>) {
+        cache.request(paths.into_iter().map(IconTarget::link));
+    }
+
     #[test]
     fn positive_lru_is_bounded_and_a_recent_hit_survives() {
         let mut cache = Lru::default();
         let path = |i| PathBuf::from(format!("App{i}.lnk"));
         for i in 0..CACHE_LIMIT {
-            cache.insert(path(i), i, CACHE_LIMIT, |_| false);
+            cache.insert(link_key(&path(i)), i, CACHE_LIMIT, |_| false);
         }
-        assert!(cache.touch(&path(0)));
-        cache.insert(path(CACHE_LIMIT), CACHE_LIMIT, CACHE_LIMIT, |_| false);
+        assert!(cache.touch(&link_key(&path(0))));
+        cache.insert(link_key(&path(CACHE_LIMIT)), CACHE_LIMIT, CACHE_LIMIT, |_| false);
         assert_eq!(cache.entries.len(), CACHE_LIMIT);
-        assert_eq!(cache.get(&path(0)), Some(&0));
-        assert_eq!(cache.get(&path(1)), None);
+        assert_eq!(cache.get(&IconTarget::link(&path(0))), Some(&0));
+        assert_eq!(cache.get(&IconTarget::link(&path(1))), None);
     }
 
     #[test]
@@ -505,12 +581,12 @@ mod tests {
         cache.worker_started = true; // Exercise the exact mailbox without spawning a worker.
 
         // Search "vs", then clear the query while the VSC extraction is in flight.
-        cache.request([visual_studio.as_path(), vsc.as_path()]);
-        cache.request(std::iter::empty::<&Path>());
-        assert!(cache.inbox.lock().publish(vsc.clone(), Some(Icon(h as usize))));
+        request_links(&mut cache, [visual_studio.as_path(), vsc.as_path()]);
+        request_links(&mut cache, std::iter::empty::<&Path>());
+        assert!(cache.inbox.lock().publish(link_key(&vsc), Some(Icon(h as usize))));
 
         // A narrow query must reuse the still-pending completed icon.
-        cache.request([vsc.as_path()]);
+        request_links(&mut cache, [vsc.as_path()]);
         assert!(cache.inbox.lock().todo.is_empty());
         assert!(cache.collect());
         assert_eq!(cache.get(&vsc), Some(h));
@@ -518,12 +594,12 @@ mod tests {
         // Scrolling among many unavailable apps must not evict the good result.
         for i in 0..(MISS_LIMIT + 8) {
             let missing = PathBuf::from(format!("Missing{i}.lnk"));
-            cache.request([missing.as_path()]);
-            assert!(cache.inbox.lock().publish(missing, None));
+            request_links(&mut cache, [missing.as_path()]);
+            assert!(cache.inbox.lock().publish(link_key(&missing), None));
             assert!(!cache.collect());
         }
-        cache.request(std::iter::empty::<&Path>());
-        cache.request([vsc.as_path()]);
+        request_links(&mut cache, std::iter::empty::<&Path>());
+        request_links(&mut cache, [vsc.as_path()]);
         assert_eq!(cache.get(&vsc), Some(h));
         assert!(cache.inbox.lock().todo.is_empty());
         assert_eq!(cache.misses.entries.len(), MISS_LIMIT);
@@ -537,38 +613,77 @@ mod tests {
     }
 
     #[test]
+    fn late_package_icon_stays_with_its_original_id_and_missing_uses_placeholder() {
+        let first = PackagedAppId::icon_test_identity("Fixture.First_123456789abcd!App");
+        let other = PackagedAppId::icon_test_identity("Fixture.Other_123456789abcd!App");
+        let first = IconTarget::packaged(&first);
+        let other = IconTarget::packaged(&other);
+        // Both IDs may be displayed as "App", along with a desktop shortcut.
+        let link = IconTarget::link(Path::new("App.lnk"));
+        let mut cache = IconCache::new(null_mut());
+        cache.worker_started = true; // Simulate completion, no real catalog or application.
+        cache.request([first.clone()]);
+        let in_flight = cache.inbox.lock().todo.pop_front().unwrap();
+        cache.inbox.lock().working = Some(in_flight.clone());
+
+        cache.request([other.clone(), link.clone()]);
+        assert!(cache.icon(&other).is_none() && cache.icon(&link).is_none());
+        let icon = fixture_icon();
+        let handle = icon.handle();
+        {
+            let mut work = cache.inbox.lock();
+            assert_eq!(work.todo.pop_front(), Some(other.clone().into_key()));
+            assert_eq!(work.todo.pop_front(), Some(link.clone().into_key()));
+            work.working = None;
+            assert!(work.publish(in_flight, Some(icon)));
+            work.publish(other.clone().into_key(), None);
+        }
+        assert!(cache.collect());
+        assert_eq!(cache.icon(&first), Some(handle));
+        assert!(cache.icon(&other).is_none() && cache.icon(&link).is_none());
+
+        // The former exact app reappears in the viewport (including when
+        // switching layout); it is warm and does not start another lookup.
+        cache.request([link.clone(), first.clone(), other.clone()]);
+        assert_eq!(cache.icon(&first), Some(handle));
+        assert!(cache.icon(&other).is_none());
+        assert_eq!(cache.inbox.lock().todo.front(), Some(&link.into_key()));
+        assert_eq!(cache.inbox.lock().todo.len(), 1);
+    }
+
+    #[test]
     fn current_completion_survives_an_older_full_mailbox() {
         let app = PathBuf::from("Visual Studio Code.lnk");
         let other = PathBuf::from("Visual Studio.lnk");
         let old: Vec<_> = (1..CACHE_LIMIT).map(|i| PathBuf::from(format!("Old{i}.lnk"))).collect();
         let mut cache = IconCache::new(null_mut());
         cache.worker_started = true;
-        cache.request(std::iter::once(app.as_path()).chain(old.iter().map(PathBuf::as_path)));
+        request_links(&mut cache, std::iter::once(app.as_path()).chain(old.iter().map(PathBuf::as_path)));
 
         let icon = fixture_icon();
         let original = icon.handle();
         {
             let mut work = cache.inbox.lock();
-            assert_eq!(work.todo.pop_front().as_ref(), Some(&app));
-            assert!(work.publish(app.clone(), Some(icon)));
+            assert_eq!(work.todo.pop_front().as_ref(), Some(&link_key(&app)));
+            assert!(work.publish(link_key(&app), Some(icon)));
             for path in old {
-                assert_eq!(work.todo.pop_front().as_ref(), Some(&path));
-                work.publish(path, Some(fixture_icon()));
+                assert_eq!(work.todo.pop_front().as_ref(), Some(&link_key(&path)));
+                work.publish(link_key(&path), Some(fixture_icon()));
             }
         }
-        cache.request([other.as_path(), app.as_path()]);
+        request_links(&mut cache, [other.as_path(), app.as_path()]);
 
         {
             let mut work = cache.inbox.lock();
-            assert_eq!(work.todo.pop_front().as_ref(), Some(&other));
+            assert_eq!(work.todo.pop_front().as_ref(), Some(&link_key(&other)));
             assert!(work.todo.is_empty());
-            work.publish(other.clone(), Some(fixture_icon()));
+            work.publish(link_key(&other), Some(fixture_icon()));
             assert_eq!(work.done.len(), CACHE_LIMIT);
         }
         assert!(cache.collect());
         assert_eq!(cache.get(&app), Some(original));
         assert!(cache.get(&other).is_some());
-        cache.request([app.as_path()]);
+        request_links(&mut cache, [app.as_path()]);
         assert!(cache.inbox.lock().todo.is_empty());
     }
 
@@ -579,30 +694,30 @@ mod tests {
         let old: Vec<_> = (0..CACHE_LIMIT).map(|i| PathBuf::from(format!("Old{i}.lnk"))).collect();
         let mut cache = IconCache::new(null_mut());
         cache.worker_started = true;
-        cache.request([app.as_path()]);
+        request_links(&mut cache, [app.as_path()]);
         let icon = fixture_icon();
         let original = icon.handle();
         {
             let mut work = cache.inbox.lock();
-            assert_eq!(work.todo.pop_front().as_ref(), Some(&app));
-            work.publish(app.clone(), Some(icon));
+            assert_eq!(work.todo.pop_front().as_ref(), Some(&link_key(&app)));
+            work.publish(link_key(&app), Some(icon));
         }
         assert!(cache.collect());
 
-        cache.request(old.iter().map(PathBuf::as_path));
+        request_links(&mut cache, old.iter().map(PathBuf::as_path));
         {
             let mut work = cache.inbox.lock();
             for path in &old {
-                assert_eq!(work.todo.pop_front().as_ref(), Some(path));
-                work.publish(path.clone(), Some(fixture_icon()));
+                assert_eq!(work.todo.pop_front().as_ref(), Some(&link_key(path)));
+                work.publish(link_key(path), Some(fixture_icon()));
             }
         }
-        cache.request([app.as_path()]);
+        request_links(&mut cache, [app.as_path()]);
         assert!(cache.collect());
         assert_eq!(cache.get(&app), Some(original));
         assert_eq!(cache.icons.entries.len(), CACHE_LIMIT);
-        cache.request([app.as_path(), other.as_path()]);
-        assert_eq!(cache.inbox.lock().todo.front(), Some(&other));
+        request_links(&mut cache, [app.as_path(), other.as_path()]);
+        assert_eq!(cache.inbox.lock().todo.front(), Some(&link_key(&other)));
         assert_eq!(cache.get(&app), Some(original));
     }
 
@@ -637,23 +752,23 @@ mod tests {
 
         let mut cache = IconCache::for_fixture(null_mut(), &root);
         let paths = [bad.as_path(), good.as_path()];
-        cache.request(paths);
-        wait_for(&mut cache, |cache| cache.misses.get(&bad).is_some() && cache.get(&good).is_some());
+        request_links(&mut cache, paths);
+        wait_for(&mut cache, |cache| cache.misses.get(&IconTarget::link(&bad)).is_some() && cache.get(&good).is_some());
         assert!(cache.get(&bad).is_none());
-        let failed = *cache.misses.get(&bad).unwrap();
+        let failed = *cache.misses.get(&IconTarget::link(&bad)).unwrap();
         let icon = cache.get(&good);
         fs::write(&source, saved).unwrap();
 
         for _ in 0..16 {
-            cache.request_at(paths, failed + MISS_RETRY_AFTER - Duration::from_millis(1));
+            cache.request_at(paths.into_iter().map(IconTarget::link), failed + MISS_RETRY_AFTER - Duration::from_millis(1));
         }
-        assert_eq!(cache.misses.get(&bad), Some(&failed));
+        assert_eq!(cache.misses.get(&IconTarget::link(&bad)), Some(&failed));
         assert!(cache.inbox.lock().todo.is_empty());
         assert_eq!(cache.get(&good), icon);
 
-        cache.request_at(paths, failed + MISS_RETRY_AFTER);
+        cache.request_at(paths.into_iter().map(IconTarget::link), failed + MISS_RETRY_AFTER);
         wait_for(&mut cache, |cache| cache.get(&bad).is_some());
-        assert!(cache.misses.get(&bad).is_none());
+        assert!(cache.misses.get(&IconTarget::link(&bad)).is_none());
         assert_eq!(cache.get(&good), icon);
     }
 
