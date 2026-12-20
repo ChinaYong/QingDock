@@ -731,6 +731,27 @@ pub(crate) struct QuickWorkbenchMatch {
     pub(crate) input: String,
 }
 
+// Count visible labels across the entire saved library. Neither filtering
+// by text nor hiding another category can make a clipped label unambiguous.
+#[cfg(any(windows, test))]
+pub(crate) fn quick_workbench_label_counts(
+    commands: &[Shortcut], visible_identity: impl Fn(&Shortcut) -> String,
+) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for command in commands { *counts.entry(visible_identity(command)).or_insert(0) += 1; }
+    counts
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn scope_quick_workbench_rows(
+    mut rows: Vec<QuickWorkbenchMatch>, scope: &core::shortcut_library::Scope,
+    counts: &BTreeMap<String, usize>, visible_identity: impl Fn(&Shortcut) -> String,
+) -> Vec<QuickWorkbenchMatch> {
+    rows.retain(|hit| scope.includes(&hit.command) && counts.get(&visible_identity(&hit.command)) == Some(&1));
+    rows.truncate(80);
+    rows
+}
+
 #[derive(Clone, Copy)]
 enum QueryScope {
     Host(Surface),
@@ -2811,6 +2832,44 @@ mod tests {
         reopened.set_command_visibility(&root, id, Surface::Selection, true, || Ok(())).unwrap();
         assert_eq!(Registry::load(&settings, &root, &root).command_visibility_rows()[0].1, [true, true]);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn workbench_category_filters_before_limit_without_unmasking_ambiguous_commands() {
+        use crate::core::shortcut_library::Scope;
+        let seed = Settings::default().shortcuts.remove(0);
+        let hit = |i: usize, category: Option<&str>| {
+            let mut command = seed.clone();
+            command.name = "同名指令".into();
+            command.history_id = Some(format!("{i:032x}"));
+            command.keyword = format!("key-{i}");
+            command.category = category.map(str::to_owned);
+            QuickWorkbenchMatch { id: format!("id-{i}"), score: 100,
+                input_kind: InputKind::Text, command, input: "正文".into() }
+        };
+        let mut rows = (0..81).map(|i| hit(i, None)).collect::<Vec<_>>();
+        let target = hit(81, Some("工具"));
+        let prefix = "k".repeat(80);
+        let mut ambiguous = hit(82, Some("工具"));
+        ambiguous.command.keyword = format!("{prefix}1");
+        let mut hidden = hit(83, None);
+        hidden.command.keyword = format!("{prefix}2");
+        hidden.command.path = "different.exe".into();
+        rows.extend([target.clone(), ambiguous]);
+        // The distinct saved keyword in another category is not a result of
+        // this query, but clipping makes its visible identity ambiguous.
+        let commands = rows.iter().chain(std::iter::once(&hidden))
+            .map(|row| row.command.clone()).collect::<Vec<_>>();
+        let label = |entry: &Shortcut| format!("{} [{}]", entry.name,
+            entry.keyword.chars().take(80).collect::<String>()).to_lowercase();
+        let counts = quick_workbench_label_counts(&commands, label);
+        let project = |scope: Scope| scope_quick_workbench_rows(rows.clone(), &scope, &counts, label);
+        assert_eq!(project(Scope::Named("工具".into())), [target.clone()]);
+        let all = project(Scope::All);
+        assert_eq!(all.len(), 80);
+        assert!(!all.contains(&target) && all.iter().all(|row| row.command.category.is_none()));
+        assert_eq!(project(Scope::Unfiled), all);
+        assert!(project(Scope::Named("不存在".into())).is_empty());
     }
 
     #[test]

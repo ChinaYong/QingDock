@@ -22,6 +22,7 @@ const DETAILS: i32 = 204;
 const DETAIL_TEXT: i32 = 205;
 const BACK: i32 = 206;
 const EDIT: i32 = 207;
+const CATEGORY: i32 = 208;
 const EN_CHANGED: u16 = 0x0300;
 const SELECTION_CHANGED: u16 = 1;
 const CONTROL_SUBCLASS: usize = 1;
@@ -56,6 +57,7 @@ struct Slot {
     dirty: bool,
     shown: bool,
     details: Option<usize>,
+    category_popup: Option<(Option<usize>, bool)>,
     pending: Option<Request>,
     held: Option<Press>,
     button_release: Option<Request>,
@@ -87,6 +89,51 @@ unsafe fn selected_row(pane: HWND) -> Option<usize> {
     usize::try_from(SendMessageW(list, LB_GETCURSEL, 0, 0)).ok()
 }
 
+unsafe fn combo_index(combo: HWND) -> Option<usize> {
+    usize::try_from(SendMessageW(combo, CB_GETCURSEL, 0, 0)).ok()
+}
+
+fn invalidate_rows(slot: &mut Slot, dirty: bool) {
+    slot.revision = slot.revision.wrapping_add(1);
+    slot.pending = None;
+    slot.held = None;
+    slot.button_release = None;
+    slot.dirty |= dirty;
+}
+
+unsafe fn category_notification(pane: HWND, combo: HWND, code: u32) {
+    let index = combo_index(combo);
+    let Some((restore, notify)) = slot_for(pane, |slot| {
+        if !slot.shown || slot.details.is_some() { return (None, false); }
+        match code {
+            CBN_DROPDOWN => {
+                slot.category_popup = Some((index, false));
+                invalidate_rows(slot, false);
+                (None, true)
+            }
+            CBN_SELENDOK | CBN_SELENDCANCEL => {
+                if let Some((_, accepted)) = &mut slot.category_popup { *accepted = code == CBN_SELENDOK; }
+                (None, false)
+            }
+            CBN_CLOSEUP => match slot.category_popup.take() {
+                Some((prior, true)) => { invalidate_rows(slot, prior != index); (None, true) }
+                Some((prior, false)) => (Some(prior), true),
+                None => (None, false),
+            },
+            // Arrow keys with the popup closed immediately change the category.
+            CBN_SELCHANGE if slot.category_popup.is_none() => {
+                invalidate_rows(slot, true);
+                (None, true)
+            }
+            _ => (None, false),
+        }
+    }) else { return; };
+    if let Some(prior) = restore { SendMessageW(combo, CB_SETCURSEL, prior.unwrap_or(usize::MAX), 0); }
+    if notify {
+        if let Some(frame) = slot_for(pane, |slot| slot.frame.hwnd) { PostMessageW(frame, WM_NULL, 0, 0); }
+    }
+}
+
 unsafe fn plain_space() -> bool {
     [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN].into_iter().all(|key| GetKeyState(i32::from(key)) >= 0)
 }
@@ -116,7 +163,7 @@ unsafe fn press(pane: HWND, from: HWND, source: PressSource, action: Action) {
         selected_row(pane).zip(read_query(head))
     } else { None };
     slot_for(pane, |slot| {
-        slot.held = candidate.filter(|(row, _)| slot.shown && !slot.dirty && slot.pending.is_none()
+        slot.held = candidate.filter(|(row, _)| slot.shown && !slot.dirty && slot.category_popup.is_none() && slot.pending.is_none()
             && slot.frame.accepts_ui() && in_scope(slot, action, *row))
             .map(|(row, raw)| Press {
                 source, request: Request { action, editor: slot.id, revision: slot.revision, from, row }, raw,
@@ -135,14 +182,14 @@ unsafe fn release(pane: HWND, from: HWND, source: PressSource) -> Option<Request
     let current = GetFocus() == from && IsWindowVisible(from) != 0 && IsWindowEnabled(from) != 0
         && !crate::app::probe_ime(head).is_active()
         && selected_row(pane) == Some(request.row) && read_query(head).as_ref() == Some(&press.raw);
-    (current && slot_for(pane, |slot| slot.shown && !slot.dirty && slot.pending.is_none()
+    (current && slot_for(pane, |slot| slot.shown && !slot.dirty && slot.category_popup.is_none() && slot.pending.is_none()
         && in_scope(slot, request.action, request.row) && slot.id == request.editor && slot.revision == request.revision && slot.frame.accepts_ui()).unwrap_or(false))
         .then_some(request)
 }
 
 fn queue_action(pane: HWND, request: Request) {
     slot_for(pane, |slot| {
-        if slot.shown && !slot.dirty && slot.pending.is_none()
+        if slot.shown && !slot.dirty && slot.category_popup.is_none() && slot.pending.is_none()
             && in_scope(slot, request.action, request.row) && slot.id == request.editor && slot.revision == request.revision && slot.frame.accepts_ui()
             && unsafe { GetFocus() } == request.from
         {
@@ -210,16 +257,14 @@ unsafe extern "system" fn wnd(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) ->
             let code = (w >> 16) as u16;
             let from = l as HWND;
             if from.is_null() || GetParent(from) != hwnd || GetDlgItem(hwnd, id) != from { return 0; }
-            if matches!((id, code), (SEARCH, EN_CHANGED) | (RESULTS, SELECTION_CHANGED)) {
+            if id == CATEGORY {
+                category_notification(hwnd, from, u32::from(code));
+            } else if matches!((id, code), (SEARCH, EN_CHANGED) | (RESULTS, SELECTION_CHANGED)) {
                 // Invalidate before the outer pump can consume a previously
                 // displayed row or a confirmation returns from its own pump.
                 SLOTS.with(|slots| {
                     if let Some(slot) = slots.borrow_mut().iter_mut().find(|s| s.hwnd == hwnd && !s.destroyed && s.shown) {
-                        slot.revision = slot.revision.wrapping_add(1);
-                        slot.pending = None;
-                        slot.held = None;
-                        slot.button_release = None;
-                        if id == SEARCH { slot.dirty = true; }
+                        invalidate_rows(slot, id == SEARCH);
                         PostMessageW(slot.frame.hwnd, WM_NULL, 0, 0);
                     }
                 });
@@ -254,6 +299,8 @@ pub(crate) struct Workbench {
     hwnd: HWND,
     generation: u64,
     search: HWND,
+    category_label: HWND,
+    category: HWND,
     results: HWND,
     run: HWND,
     details: HWND,
@@ -291,6 +338,8 @@ impl Workbench {
             );
             let label = child("Static", "名称或关键字", 0, 0, 0);
             let search = child("Edit", "", WS_TABSTOP | ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, SEARCH);
+            let category_label = child("Static", "分类", 0, 0, 0);
+            let category = child("ComboBox", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32, 0, CATEGORY);
             let results = child("ListBox", "", WS_TABSTOP | WS_VSCROLL | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32,
                 WS_EX_CLIENTEDGE, RESULTS);
             let run = child("Button", "运行所选指令", WS_TABSTOP, 0, RUN);
@@ -300,7 +349,7 @@ impl Workbench {
                 | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32, WS_EX_CLIENTEDGE, DETAIL_TEXT);
             let back = child("Button", "返回列表", WS_TABSTOP, 0, BACK);
             let edit = child("Button", "编辑此指令…", WS_TABSTOP, 0, EDIT);
-            let fields = [label, search, results, run, details, status, detail_text, back, edit];
+            let fields = [label, search, category_label, category, results, run, details, status, detail_text, back, edit];
             if fields.iter().any(|field| field.is_null())
                 || [search, results, run, details, detail_text, back, edit].into_iter().any(|field|
                     SetWindowSubclass(field, Some(control_proc), CONTROL_SUBCLASS, hwnd as usize) == 0)
@@ -322,10 +371,11 @@ impl Workbench {
                 value
             });
             SLOTS.with(|slots| slots.borrow_mut().push(Slot {
-                hwnd, frame, id: generation, revision: 0, dirty: true, shown: false, details: None, pending: None,
+                hwnd, frame, id: generation, revision: 0, dirty: true, shown: false, details: None,
+                category_popup: None, pending: None,
                 held: None, button_release: None, destroyed: false,
             }));
-            Ok(Self { hwnd, generation, search, results, run, details, detail_text, back, edit, label, status })
+            Ok(Self { hwnd, generation, search, category_label, category, results, run, details, detail_text, back, edit, label, status })
         }
     }
 
@@ -341,12 +391,16 @@ impl Workbench {
             let h = (bounds.bottom - bounds.top).max(1);
             let px = |n| n * dpi.max(96) as i32 / 96;
             let margin = px(16);
-            let line = (h - px(44)).max(px(92));
+            let line = (h - px(44)).max(px(132));
             let width = (w - 2 * margin).max(1);
             MoveWindow(self.hwnd, bounds.left, bounds.top, w, h, 1);
             MoveWindow(self.label, margin, px(8), width, px(20), 1);
             MoveWindow(self.search, margin, px(32), width, px(28), 1);
-            MoveWindow(self.results, margin, px(68), width, (line - px(76)).max(1), 1);
+            let category_label_width = px(48).min(width / 2);
+            MoveWindow(self.category_label, margin, px(74), category_label_width, px(20), 1);
+            MoveWindow(self.category, margin + category_label_width, px(68),
+                (width - category_label_width).max(1), px(220), 1);
+            MoveWindow(self.results, margin, px(104), width, (line - px(112)).max(1), 1);
             MoveWindow(self.run, margin, line, px(120).min(width), px(28), 1);
             MoveWindow(self.details, margin + px(128), line, px(96), px(28), 1);
             MoveWindow(self.status, margin + px(232), line, (width - px(232)).max(1), px(32), 1);
@@ -360,14 +414,18 @@ impl Workbench {
     }
 
     pub(crate) fn hide(&self) {
-        self.slot(|s| {
-            s.shown = false;
-            s.revision = s.revision.wrapping_add(1);
-            s.pending = None;
-            s.held = None;
-            s.button_release = None;
-        });
-        unsafe { ShowWindow(self.hwnd, SW_HIDE); }
+        let popup = self.slot(|slot| {
+            slot.shown = false;
+            invalidate_rows(slot, false);
+            slot.category_popup.take()
+        }).flatten();
+        unsafe {
+            if let Some((prior, _)) = popup {
+                SendMessageW(self.category, CB_SHOWDROPDOWN, 0, 0);
+                SendMessageW(self.category, CB_SETCURSEL, prior.unwrap_or(usize::MAX), 0);
+            }
+            ShowWindow(self.hwnd, SW_HIDE);
+        }
         self.leave_details(true);
     }
 
@@ -377,6 +435,29 @@ impl Workbench {
 
     pub(crate) fn query(&self) -> Option<Vec<u16>> {
         unsafe { read_query(self.search) }
+    }
+
+    pub(crate) fn category_popup_open(&self) -> bool {
+        self.slot(|slot| slot.category_popup.is_some()).unwrap_or(false)
+    }
+
+    pub(crate) fn category_index(&self) -> Option<usize> {
+        (!self.category_popup_open()).then(|| unsafe { combo_index(self.category) }).flatten()
+    }
+
+    pub(crate) fn publish_categories(&self, labels: &[String], selected: usize) -> bool {
+        if self.category_popup_open() { return false; }
+        self.slot(|slot| invalidate_rows(slot, true));
+        unsafe {
+            SendMessageW(self.category, CB_RESETCONTENT, 0, 0);
+            let ok = labels.iter().enumerate().all(|(idx, label)|
+                SendMessageW(self.category, CB_ADDSTRING, 0, wide(label).as_ptr() as isize) == idx as isize);
+            if !ok {
+                SendMessageW(self.category, CB_RESETCONTENT, 0, 0);
+                return false;
+            }
+            SendMessageW(self.category, CB_SETCURSEL, selected, 0) == selected as isize
+        }
     }
 
     pub(crate) fn publish(&self, labels: &[String], selection: Option<usize>) -> bool {
@@ -401,7 +482,7 @@ impl Workbench {
     }
 
     pub(crate) fn sync_run(&self) {
-        let enabled = self.slot(|s| s.shown && !s.dirty && s.details.is_none()).unwrap_or(false)
+        let enabled = self.slot(|s| s.shown && !s.dirty && s.details.is_none() && s.category_popup.is_none()).unwrap_or(false)
             && self.selected().is_some();
         unsafe {
             EnableWindow(self.run, i32::from(enabled));
@@ -411,7 +492,7 @@ impl Workbench {
 
     fn show_details_controls(&self, details: bool) {
         unsafe {
-            for control in [self.label, self.search, self.results, self.run, self.details, self.status] {
+            for control in [self.label, self.search, self.category_label, self.category, self.results, self.run, self.details, self.status] {
                 ShowWindow(control, if details { SW_HIDE } else { SW_SHOWNA });
             }
             for control in [self.detail_text, self.back, self.edit] {
@@ -545,7 +626,7 @@ impl Workbench {
     }
 
     fn owns_request(&self, request: Request) -> bool {
-        self.slot(|s| s.shown && !s.dirty && s.pending.is_none() && s.frame.accepts_ui()
+        self.slot(|s| s.shown && !s.dirty && s.category_popup.is_none() && s.pending.is_none() && s.frame.accepts_ui()
             && in_scope(s, request.action, request.row)
             && s.id == request.editor && s.revision == request.revision).unwrap_or(false)
             && unsafe { action_source(self.hwnd, request.from, request.action) }
@@ -571,8 +652,17 @@ impl Workbench {
     }
 
     pub(crate) fn fixture_controls(&self) -> (HWND, HWND, HWND) { (self.search, self.results, self.run) }
+    pub(crate) fn fixture_category(&self) -> HWND { self.category }
     pub(crate) fn fixture_edit(&self) -> HWND { self.edit }
     pub(crate) fn fixture_details(&self) -> (HWND, HWND, HWND) { (self.details, self.detail_text, self.back) }
+}
+
+pub(crate) unsafe fn fixture_choose_category(combo: HWND, index: usize) -> bool {
+    if GetDlgCtrlID(combo) != CATEGORY || SendMessageW(combo, CB_SETCURSEL, index, 0) != index as isize {
+        return false;
+    }
+    SendMessageW(GetParent(combo), WM_COMMAND, CATEGORY as usize | ((CBN_SELCHANGE as usize) << 16), combo as isize);
+    true
 }
 
 impl Drop for Workbench {

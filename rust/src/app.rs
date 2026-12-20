@@ -1758,15 +1758,27 @@ struct SystemPreviewFixture {
     reads: usize,
 }
 
+type QuickCommandScope = core::shortcut_library::Scope;
+
 struct QuickRunPage {
     controls: Workbench,
     rows: Vec<plugins::QuickWorkbenchMatch>,
     raw: Vec<u16>,
+    scope: QuickCommandScope,
+    scope_choices: Vec<QuickCommandScope>,
+    label_counts: std::collections::BTreeMap<String, usize>,
     catalog: Option<u64>,
+}
+
+impl QuickRunPage {
+    fn native_scope(&self) -> Option<&QuickCommandScope> {
+        self.scope_choices.get(self.controls.category_index()?)
+    }
 }
 
 struct QuickEditReturn {
     raw: Vec<u16>,
+    scope: QuickCommandScope,
     range: (u32, u32),
     shortcut: core::Shortcut,
 }
@@ -2306,6 +2318,7 @@ struct QuickRunSmokeDialog {
     frame: HWND,
     query: HWND,
     change_query: bool,
+    change_category: Option<(HWND, usize)>,
     default_cancel: bool,
 }
 
@@ -2382,6 +2395,11 @@ unsafe extern "system" fn answer_owned_smoke_dialog(owner: HWND, _: u32, _: usiz
                         && default & 0xffff == IDCANCEL as u32 && !cancel.is_null()
                         && IsWindowVisible(cancel) != 0;
                     if run.change_query { set(run.query, "不再是原输入"); }
+                    if let Some((combo, index)) = run.change_category.filter(|(combo, _)|
+                        IsChild(owner, *combo) != 0 && GetWindowThreadProcessId(*combo, null_mut()) == GetCurrentThreadId())
+                    {
+                        quick_workbench::fixture_choose_category(combo, index);
+                    }
                     state.set(Some(run));
                 }
             });
@@ -7960,19 +7978,18 @@ impl App {
         let kinds = input.as_files().map_or_else(Vec::new, |paths| vec![ShellItemKind::Unknown; paths.len()]);
         self.finish_capture(Ok(None), input, None, kinds, None);
     }
-    fn quick_workbench_matches(&self, raw: &[u16]) -> Res<Vec<plugins::QuickWorkbenchMatch>> {
+    fn quick_workbench_matches(&self, raw: &[u16], scope: &QuickCommandScope,
+        label_counts: &std::collections::BTreeMap<String, usize>) -> Res<Vec<plugins::QuickWorkbenchMatch>>
+    {
         let raw = String::from_utf16(raw).map_err(|_| "输入包含无法识别的文字。")?;
         let (text, command_only) = plugins::launcher_text_query(&raw);
         let input = if text.is_empty() { HostInput::None } else { HostInput::text(text).map_err(|e| e.to_string())? };
-        let mut rows = self.registry.query_quick_workbench(&input, command_only);
-        // A legacy duplicate may have the same visible name and keyword but
-        // a different program. Do not make an indistinguishable row runnable.
-        let identity = |hit: &plugins::QuickWorkbenchMatch| Self::quick_workbench_label(&hit.command).to_lowercase();
-        let mut counts = std::collections::BTreeMap::new();
-        for hit in &rows { *counts.entry(identity(hit)).or_insert(0usize) += 1; }
-        rows.retain(|hit| counts.get(&identity(hit)) == Some(&1));
-        rows.truncate(80);
-        Ok(rows)
+        let rows = self.registry.query_quick_workbench(&input, command_only);
+        Ok(plugins::scope_quick_workbench_rows(rows, scope, label_counts, Self::quick_workbench_label_key))
+    }
+
+    fn quick_workbench_label_key(command: &core::Shortcut) -> String {
+        Self::quick_workbench_label(command).to_lowercase()
     }
 
     fn quick_workbench_label(saved: &core::Shortcut) -> String {
@@ -8022,7 +8039,8 @@ impl App {
         if window.page == QuickPage::Run && from_quick { return Ok(()); }
         if window.run.is_none() {
             window.run = Some(QuickRunPage {
-                controls: Workbench::create(window.frame.hwnd())?, rows: Vec::new(), raw: Vec::new(), catalog: None,
+                controls: Workbench::create(window.frame.hwnd())?, rows: Vec::new(), raw: Vec::new(),
+                scope: QuickCommandScope::All, scope_choices: Vec::new(), label_counts: Default::default(), catalog: None,
             });
         }
         if window.page == QuickPage::Settings { window.park_editor(&self.settings); }
@@ -8039,15 +8057,29 @@ impl App {
 
     fn refresh_quick_workbench(&mut self) {
         let Some(run) = self.quick_settings.as_ref().and_then(|window| window.run.as_ref()) else { return; };
-        let raw = run.controls.query();
-        if run.catalog == Some(self.catalog_revision) && raw.as_ref() == Some(&run.raw)
-            && !run.controls.needs_rows()
-        {
+        if run.controls.category_popup_open() {
             run.controls.sync_run();
             return;
         }
+        let raw = run.controls.query();
+        let same_query = raw.as_ref() == Some(&run.raw);
+        let published = run.catalog == Some(self.catalog_revision) && !run.scope_choices.is_empty();
+        let native_scope = run.native_scope();
+        if published && same_query && native_scope == Some(&run.scope) && !run.controls.needs_rows() {
+            run.controls.sync_run();
+            return;
+        }
+        let requested_scope = native_scope.unwrap_or(&run.scope);
+        let choices = (!published).then(|| QuickCommandScope::choices(&self.settings.shortcuts));
+        let scopes = choices.as_ref().unwrap_or(&run.scope_choices);
+        let index = scopes.iter().position(|candidate| candidate == requested_scope);
+        let scope = scopes[index.unwrap_or(0)].clone();
+        let selection = (same_query && index.is_some() && (!published || requested_scope != &run.scope))
+            .then(|| run.controls.selected().and_then(|row| run.rows.get(row))).flatten();
+        let counts = (!published).then(|| plugins::quick_workbench_label_counts(
+            &self.settings.shortcuts, Self::quick_workbench_label_key));
         let result = raw.as_ref().ok_or_else(|| "查询超出可读取范围。".to_owned())
-            .and_then(|raw| self.quick_workbench_matches(raw));
+            .and_then(|raw| self.quick_workbench_matches(raw, &scope, counts.as_ref().unwrap_or(&run.label_counts)));
         let (mut rows, mut status) = match result {
             Ok(rows) => {
                 let status = if rows.is_empty() { "没有可运行的指令；可去「设置」新增或检查规则。".into() }
@@ -8057,12 +8089,27 @@ impl App {
             Err(error) => (Vec::new(), error),
         };
         let labels: Vec<_> = rows.iter().map(|hit| Self::quick_workbench_label(&hit.command)).collect();
+        let selection = selection.and_then(|old| rows.iter().position(|hit| hit == old));
         let Some(run) = self.quick_settings.as_mut().and_then(|window| window.run.as_mut()) else { return; };
-        if !run.controls.publish(&labels, None) {
+        let categories_ok = if let Some(choices) = choices {
+            let labels = choices.iter().map(QuickCommandScope::label).collect::<Vec<_>>();
+            if run.controls.publish_categories(&labels, index.unwrap_or(0)) {
+                run.scope_choices = choices;
+                true
+            } else {
+                run.scope_choices.clear();
+                false
+            }
+        } else { run.native_scope() == Some(&scope) };
+        let rows_ok = if categories_ok { run.controls.publish(&labels, selection) }
+            else { run.controls.publish(&[], None); false };
+        if !rows_ok {
             rows.clear();
-            status = "无法显示指令结果，请重新输入。".into();
+            status = "无法显示指令分类或结果，请重新打开运行页。".into();
         }
         run.raw = raw.unwrap_or_default();
+        run.scope = scope;
+        if let Some(counts) = counts { run.label_counts = counts; }
         run.catalog = Some(self.catalog_revision);
         run.rows = rows;
         run.controls.status(&status);
@@ -8108,8 +8155,8 @@ impl App {
             && !Self::quick_window_transition_pending(window.frame.hwnd())
             && window.output.as_ref().is_some_and(|pane| !pane.has_pending_navigation())
             && run.catalog == Some(self.catalog_revision) && run.controls.query().as_ref() == Some(&run.raw)
-            && run.controls.accepts(request);
-        if !current() || !self.quick_workbench_matches(&run.raw)?.contains(hit)
+            && run.native_scope() == Some(&run.scope) && run.controls.accepts(request);
+        if !current() || !self.quick_workbench_matches(&run.raw, &run.scope, &run.label_counts)?.contains(hit)
         {
             return Err(stale());
         }
@@ -8144,7 +8191,9 @@ impl App {
         }
         let shortcut = &hit.command;
         let row = core::shortcut_library::edit_row(&self.settings.shortcuts, shortcut).ok_or_else(changed)?;
-        let bookmark = QuickEditReturn { raw: run.raw.clone(), range: run.controls.query_range(), shortcut: shortcut.clone() };
+        let bookmark = QuickEditReturn {
+            raw: run.raw.clone(), scope: run.scope.clone(), range: run.controls.query_range(), shortcut: shortcut.clone(),
+        };
         let config_dir = self.config.parent().ok_or_else(changed)?;
         let mut editor = settings_ui::Panel::open_area_hidden(
             window.frame.hwnd(), &self.settings, config_dir, &self.exe, SettingsArea::Shortcuts)?;
@@ -8173,7 +8222,8 @@ impl App {
             .and_then(|window| window.run.as_ref()) else { return; };
         let same_query = run.controls.query().as_ref() == Some(&bookmark.raw);
         if same_query { run.controls.restore_query_range(bookmark.range); }
-        let selection = row.filter(|_| same_query && run.raw == bookmark.raw)
+        let selection = row.filter(|_| same_query && run.raw == bookmark.raw && run.scope == bookmark.scope
+            && run.native_scope() == Some(&bookmark.scope))
             .and_then(|shortcut| run.rows.iter().position(|hit| &hit.command == shortcut));
         if run.controls.restore_selection(selection) {
             run.controls.status(notice);
@@ -8190,6 +8240,7 @@ impl App {
         let owner = window.frame.hwnd();
         let hit = run.rows.get(request.row).cloned().ok_or_else(stale)?;
         let raw = run.raw.clone();
+        let scope = run.scope.clone();
         let catalog = self.catalog_revision;
         let command = hit.command.clone();
         let is_current = |app: &Self| {
@@ -8201,12 +8252,15 @@ impl App {
                         && window.output.as_ref().is_some_and(|pane| !pane.has_pending_navigation())
                         && window.run.as_ref().is_some_and(|run| run.catalog == Some(catalog)
                             && run.raw == raw && run.controls.query().as_ref() == Some(&raw)
+                            && run.scope == scope && run.native_scope() == Some(&scope)
                             && run.controls.accepts(request) && run.rows.get(request.row) == Some(&hit)))
         };
         let verify = |app: &Self| -> Res<()> {
             if app.user_job_active() { return Err("已有操作在运行，可去「输出」查看或取消。".into()); }
             if !app.registry.quick_workbench_enabled() { return Err("快捷指令未启用或无法核对启停状态。".into()); }
-            if !is_current(app) || !app.quick_workbench_matches(&raw)?.contains(&hit) { return Err(stale()); }
+            if !is_current(app) { return Err(stale()); }
+            let counts = &app.quick_settings.as_ref().and_then(|window| window.run.as_ref()).ok_or_else(stale)?.label_counts;
+            if !app.quick_workbench_matches(&raw, &scope, counts)?.contains(&hit) { return Err(stale()); }
             let user = app.config.parent().ok_or_else(stale)?;
             app.ensure_config_revision()?;
             if !Registry::enabled_on_disk(user, plugins::SHORTCUTS, true)? || !is_current(app) {
@@ -8227,7 +8281,8 @@ impl App {
                     window.page == QuickPage::Run && window.frame.hwnd() == owner && window.frame.is_foreground()
                         && window.output.as_ref().is_some_and(|pane| !pane.has_pending_navigation()))
                     .and_then(|window| window.run.as_ref()).filter(|run|
-                        run.raw == raw && run.controls.query().as_ref() == Some(&raw))
+                        run.raw == raw && run.controls.query().as_ref() == Some(&raw)
+                            && run.scope == scope && run.native_scope() == Some(&scope))
                 {
                     run.controls.restore_dialog_focus(request, owner);
                 }
@@ -8468,6 +8523,13 @@ impl App {
         if window.page != QuickPage::Settings && message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE as usize
             && !unsafe { probe_ime(message.hwnd) }.is_active()
         {
+            // Escape cancels a native category popup before it can close
+            // the Workbench. Let the combo handle its own cancellation.
+            if window.page == QuickPage::Run && window.run.as_ref().is_some_and(|run|
+                run.controls.category_popup_open())
+            {
+                return false;
+            }
             if message.lParam & (1 << 30) == 0 {
                 unsafe { PostMessageW(window.frame.hwnd(), WM_CLOSE, 0, 0); }
             }
@@ -15384,7 +15446,7 @@ impl App {
                     title: "确认执行", choice, invalidate: false, replied: false,
                 }));
                 QUICK_RUN_SMOKE.set(Some(QuickRunSmokeDialog {
-                    frame, query, change_query: change, default_cancel: false,
+                    frame, query, change_query: change, change_category: None, default_cancel: false,
                 }));
                 let timer = unsafe { SetTimer(frame, OWNED_ACTION_SMOKE_TIMER, 25, Some(answer_owned_smoke_dialog)) };
                 let mut before_release = timer != 0;
@@ -15504,6 +15566,138 @@ impl App {
         let clean_visibility = !owns_visibility || std::fs::remove_file(&visibility).is_ok();
         if owns_visibility && clean_visibility { self.refresh_registry(); }
         clean_enabled && clean_visibility && observed == Some(true)
+    }
+
+    // Reuse the existing Workbench and fixed synthetic PowerShell script;
+    // this adds one real, explicit local run to the temporary QA profile.
+    fn exercise_quick_workbench_category(&mut self, saved: &core::Shortcut) -> Res<bool> {
+        const QUERY: &str = "category-probe";
+        const CATEGORY: &str = "合成运行分类";
+        const TARGET: &str = "category-actual-target";
+        const MARKER: &str = "63617465676F72792D61637475616C2D746172676574";
+        let wake = |app: &mut Self| app.dispatch_native_message(&MSG {
+            hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+        });
+        let root = self.config.parent().filter(|path|
+            path.file_name().and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("QingDock-CommandSmoke-"))
+        ).ok_or("测试目录不存在。")?.to_owned();
+        let save = |app: &mut Self| -> Res<()> {
+            native::save_json(&root, "config.json", &serde_json::to_string(&app.settings).map_err(|e| e.to_string())?)?;
+            app.config_revision = Some(ConfigRevision::read(&app.config)?);
+            app.refresh_registry();
+            Ok(())
+        };
+        let mut target = saved.clone();
+        target.name = QUERY.into();
+        target.keyword = TARGET.into();
+        target.history_id = Some(format!("{:032x}", 81));
+        target.category = Some(CATEGORY.into());
+        target.args = vec![TARGET.into(), "0".into()];
+        target.use_input = false;
+        self.settings.shortcuts = (0..81).map(|i| {
+            let mut other = target.clone();
+            other.history_id = Some(format!("{i:032x}"));
+            other.keyword = format!("category-other-{i}");
+            other.category = None;
+            other.args[0] = "not-the-target".into();
+            other
+        }).chain(std::iter::once(target.clone())).collect();
+        save(self)?;
+        let before = self.next;
+        let config = std::fs::read(&self.config).map_err(|e| e.to_string())?;
+        self.open_quick_workbench()?;
+        let bindings = self.quick_settings.as_ref().filter(|window| window.page == QuickPage::Run
+            && window.frame.is_foreground()).and_then(|window| {
+                let wb = window.run.as_ref()?;
+                let (query, results, _) = wb.controls.fixture_controls();
+                Some((window.frame.hwnd(), query, results, wb.controls.fixture_category()))
+            });
+        let Some((frame, query, results, combo)) = bindings else { return Ok(false); };
+        let category = QuickCommandScope::Named(CATEGORY.into());
+        let named = self.quick_settings.as_ref().and_then(|w| w.run.as_ref()).and_then(|p|
+            p.scope_choices.iter().position(|scope| scope == &category));
+        let Some(named) = named else { return Ok(false); };
+        let choose = |app: &mut Self, index| {
+            let changed = unsafe { quick_workbench::fixture_choose_category(combo, index) };
+            wake(app);
+            changed
+        };
+        if !choose(self, 0) { return Ok(false); }
+        set(query, QUERY);
+        wake(self);
+        let all_bounded = self.quick_settings.as_ref().and_then(|w| w.run.as_ref()).is_some_and(|p|
+            p.rows.len() == 80 && p.rows.iter().all(|row| row.command.name == target.name
+                && row.command.keyword != target.keyword) && p.native_scope() == Some(&QuickCommandScope::All));
+        let category_before_cap = choose(self, named) && get(query) == QUERY
+            && self.quick_settings.as_ref().and_then(|w| w.run.as_ref()).is_some_and(|p|
+                p.native_scope() == Some(&category) && p.rows.len() == 1
+                    && p.rows[0].command == target && p.controls.selected().is_none());
+        if !category_before_cap { return Ok(false); }
+
+        let confirm = |app: &mut Self, choice, change_category| {
+            send(results, LB_SETCURSEL, 0, 0);
+            let pane = unsafe { GetParent(results) };
+            send(pane, WM_COMMAND, 202usize | (1usize << 16), results as isize);
+            wake(app);
+            let focused = unsafe { SetFocus(results); GetFocus() == results && GetForegroundWindow() == frame };
+            if !focused { return false; }
+            OWNED_ACTION_SMOKE.set(Some(OwnedActionSmokeDialog {
+                title: "确认执行", choice, invalidate: false, replied: false,
+            }));
+            QUICK_RUN_SMOKE.set(Some(QuickRunSmokeDialog {
+                frame, query, change_query: false, change_category, default_cancel: false,
+            }));
+            let timer = unsafe { SetTimer(frame, OWNED_ACTION_SMOKE_TIMER, 25, Some(answer_owned_smoke_dialog)) };
+            if timer != 0 {
+                for (message, l_param) in [(WM_KEYDOWN, 1), (WM_KEYUP, 1 | (3isize << 30))] {
+                    app.dispatch_native_message(&MSG {
+                        hwnd: results, message, wParam: VK_RETURN as usize, lParam: l_param, ..unsafe { std::mem::zeroed() }
+                    });
+                }
+                unsafe { KillTimer(frame, OWNED_ACTION_SMOKE_TIMER); }
+            }
+            let answered = OWNED_ACTION_SMOKE.take().is_some_and(|obs| obs.replied);
+            let default_cancel = QUICK_RUN_SMOKE.take().is_some_and(|obs| obs.default_cancel);
+            timer != 0 && answered && default_cancel
+        };
+        let canceled = confirm(self, IDCANCEL, None) && self.next == before && self.busy.is_none();
+        let stale = confirm(self, IDOK, Some((combo, 0))) && self.next == before && self.busy.is_none();
+        wake(self);
+        let changed = self.quick_settings.as_ref().and_then(|w| w.run.as_ref()).is_some_and(|p|
+            p.native_scope() == Some(&QuickCommandScope::All) && p.controls.selected().is_none())
+            && get(query) == QUERY;
+        if !(all_bounded && canceled && stale && changed && choose(self, named)) {
+            Self::record_smoke(format_args!(
+                "quick workbench category: cap={all_bounded} scoped={category_before_cap} cancel={canceled} stale={stale} changed={changed}"
+            ));
+            return Ok(false);
+        }
+        send(query, EM_SETSEL, 1, 4);
+        let explicit = confirm(self, IDOK, None);
+        let started = explicit && self.next == before + 1
+            && self.busy.as_ref().is_some_and(|job| job.id == before + 1 && job.kind == Job::Script(ProcessLane::Quick));
+        let output = started && self.pump_test_reply() && self.quick_process_output.as_ref().is_some_and(|o|
+            o.id == before + 1 && o.status == "完成。" && o.text.contains(&format!("ARG={MARKER};INPUT=ABSENT;STDIN=-1")));
+        let returned = output && self.fixture_quick_button(QuickOutputAction::RunPage)
+            && get(query) == QUERY && edit_selection(query) == (1, 4)
+            && self.quick_settings.as_ref().and_then(|w| w.run.as_ref()).is_some_and(|p|
+                p.native_scope() == Some(&category) && p.controls.selected()
+                    .and_then(|row| p.rows.get(row)).is_some_and(|hit| hit.command == target));
+        let unchanged = std::fs::read(&self.config).map_err(|e| e.to_string())? == config;
+        // A newer saved catalog removes the selected category. Return to All,
+        // keep the query, and never select a same-name neighboring command.
+        self.settings.shortcuts.last_mut().ok_or("测试指令不存在。")?.category = None;
+        save(self)?;
+        wake(self);
+        let missing = self.next == before + 1 && self.busy.is_none() && get(query) == QUERY
+            && self.quick_settings.as_ref().and_then(|w| w.run.as_ref()).is_some_and(|p|
+                p.native_scope() == Some(&QuickCommandScope::All) && p.controls.selected().is_none()
+                    && !p.scope_choices.contains(&category));
+        Self::record_smoke(format_args!(
+            "quick workbench category: cap={all_bounded} scoped={category_before_cap} cancel={canceled} stale={stale} changed={changed} output={output} returned={returned} unchanged={unchanged} missing={missing}"
+        ));
+        Ok(returned && unchanged && missing)
     }
 
     fn exercise_command_workflow(&mut self) -> Res<bool> {
@@ -15965,6 +16159,7 @@ exit $Code
             let translation_reopen = self.exercise_pick_translation_reopen();
             std::fs::remove_file(root.join(&fail.path)).map_err(|e| e.to_string())?;
             let workbench = self.exercise_quick_workbench(&run, &fail);
+            let categories = workbench && self.exercise_quick_workbench_category(&run)?;
             Self::record_smoke(format_args!(
                 "process output ownership: wrong_id={wrong_id} duplicate_ignored={duplicate_ignored} home_unchanged={home_kept} success_history={success_history} success_reopened={success_reopened} newer_utility_unchanged={utility_kept} unrelated_cancel_blocked={unrelated_cannot_cancel} failure_reopened={failure_reopened} same_owner_menu={same_owner} hidden_kept={hidden_kept} hidden_recalled={hidden_recalled} back={hidden_back}"
             ));
@@ -15974,7 +16169,7 @@ exit $Code
             Ok(wrong_id && duplicate_ignored && home_kept && success_history && success_reopened && utility_kept
                 && unrelated_cannot_cancel && failure_reopened && same_owner && hidden_kept && hidden_recalled && hidden_back
                 && panel_reopen && translation_reopen && header_enter && held_enter_ignored && external_intact && running_save_blocked && saved
-                && stale_picker && copied.unwrap_or(true) && workbench)
+                && stale_picker && copied.unwrap_or(true) && workbench && categories)
         })();
         if let Some(job) = &self.busy {
             job.cancel.store(true, Ordering::Relaxed);
