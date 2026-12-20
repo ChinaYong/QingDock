@@ -7297,7 +7297,7 @@ impl App {
         self.config_revision = Some(ConfigRevision::File(data));
         let refresh_apps = self.settings.local_launch != draft.local_launch;
         let choose_translation = self.settings.host_providers != draft.host_providers
-            && !self.settings.translation_provider.is_empty() && draft.translation_provider.is_empty();
+            && !self.settings.translation_provider_id().is_empty() && draft.translation_provider_id().is_empty();
         let home_snapshot = self.settings_home_layout.take()
             .or_else(|| (self.settings.result_layout != draft.result_layout)
                 .then(|| self.home_layout_snapshot()).flatten());
@@ -20810,6 +20810,7 @@ exit $Code
         let saved_panel = self.settings_panel.take();
         let saved_layout = self.settings_home_layout.take();
         self.settings.translation_provider.clear();
+        self.settings.host_translation_provider.clear();
         self.settings.host_providers = Some(vec![core::HostProvider { provider: provider.clone(), enabled: true }]);
         self.settings.target_language = "ja-JP".into();
         let initial = serde_json::to_vec(&self.settings).ok().and_then(|bytes| {
@@ -20864,7 +20865,7 @@ exit $Code
                 }
             }
             let staged = native_combo && send(combo, CB_GETCURSEL, 0, 0) == 1
-                && self.settings.translation_provider.is_empty()
+                && self.settings.translation_provider_id().is_empty()
                 && std::fs::read(&self.config).ok().as_ref() == Some(initial)
                 && self.next == next && self.busy.is_none() && probe.awaiting_first_request();
             let save = unsafe { GetDlgItem(hwnd, 104) };
@@ -20875,9 +20876,9 @@ exit $Code
                     self.dispatch_native_message(&wake);
                 }
             }
-            let published = staged && dormant(self) && self.settings.translation_provider == provider.id
+            let published = staged && dormant(self) && self.settings.translation_provider_id() == provider.id
                 && ConfigRevision::read(&self.config).ok().and_then(|rev| rev.settings().ok())
-                    .is_some_and(|disk| disk.translation_provider == provider.id
+                    .is_some_and(|disk| disk.translation_provider.is_empty() && disk.host_translation_provider == provider.id
                         && disk.translation_providers().eq([&provider]));
             Self::record_smoke(format_args!(
                 "translation setup: idle={idle} opened_no_request={opened_settings} native_combo={native_combo} selected_draft_only={staged} saved_explicit_binding={published}"

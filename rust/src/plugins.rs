@@ -608,7 +608,7 @@ pub(crate) struct TranslationBinding {
 
 impl TranslationBinding {
     pub(crate) fn from_settings(settings: &Settings) -> Option<Self> {
-        let id = &settings.translation_provider;
+        let id = settings.translation_provider_id();
         if id.trim().is_empty() || settings.target_language.trim().is_empty() { return None; }
         let mut matching = settings.translation_providers().filter(|provider| provider.id.eq_ignore_ascii_case(id));
         let provider = matching.next()?;
@@ -3077,6 +3077,7 @@ mod tests {
         std::fs::write(profile.join("plugins-enabled.json"), r#"{"qingdock.anywhere":false}"#).unwrap();
         let mut settings = Settings::parse(r#"{
             "TranslationProvider":"same",
+            "HostTranslationProvider":"same",
             "Providers":[{"Id":"same","Url":"https://example.invalid/shared","Model":"shared"}],
             "HostProviders":[{"Id":"same","Url":"https://example.invalid/host","Model":"host","Enabled":true}]
         }"#).unwrap();
@@ -3103,6 +3104,9 @@ mod tests {
         assert!(binding.host);
         assert_eq!(binding.provider.model, "host");
         assert_eq!(settings.provider("same").unwrap().model, "shared");
+        let serialized = serde_json::to_value(&settings).unwrap();
+        assert_eq!(serialized["TranslationProvider"], "");
+        assert_eq!(serialized["HostTranslationProvider"], "same");
 
         let mut plugin_draft = settings.clone();
         plugin_draft.providers[0].model = "anywhere-only draft".into();

@@ -1389,7 +1389,7 @@ impl Editor {
             translation_picker,
             translation_choices: vec![],
             legacy_translation_draft: None,
-            translation_binding: TranslationBinding::Original(current.translation_provider.clone()),
+            translation_binding: TranslationBinding::Original(current.translation_provider_id().to_owned()),
             translation_index: 0,
             translation_drop: None,
             provider_picker,
@@ -3115,7 +3115,7 @@ impl Editor {
                 self.general.selection_hotkey = selection;
                 self.general.mouse_side_button = side;
                 self.general.mouse_hold_ms = hold;
-                self.general.translation_provider = provider;
+                self.general.select_translation_provider(provider);
                 self.general.target_language = lang;
                 self.general.clipboard_fallback = self.checked(6);
             }
@@ -3198,6 +3198,7 @@ impl Editor {
 
     fn clear_host_translation(&mut self) {
         self.general.translation_provider.clear();
+        self.general.host_translation_provider.clear();
         self.translation_binding = TranslationBinding::Unbound;
     }
 
@@ -3213,7 +3214,7 @@ impl Editor {
         {
             return Err("主程序连接 ID 已被使用，请换一个。".into());
         }
-        let unbind = prior != &entry && prior.provider.id.eq_ignore_ascii_case(&self.general.translation_provider);
+        let unbind = prior != &entry && prior.provider.id.eq_ignore_ascii_case(self.general.translation_provider_id());
         let password = get(self.password).trim().to_owned();
         let remove = self.checked(REMOVE_PASSWORD_FIELD);
         if remove && !password.is_empty() {
@@ -3579,7 +3580,7 @@ impl Editor {
                 if i >= entries.len() { return Err("主程序连接已失效。".into()); }
                 let entry = entries.remove(i);
                 let empty = entries.is_empty();
-                if entry.provider.id.eq_ignore_ascii_case(&self.general.translation_provider) {
+                if entry.provider.id.eq_ignore_ascii_case(self.general.translation_provider_id()) {
                     self.clear_host_translation();
                 }
                 if empty {

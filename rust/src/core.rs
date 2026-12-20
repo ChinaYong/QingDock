@@ -332,6 +332,8 @@ pub struct Settings {
     pub auto_translate: bool,
     pub allow_remote_auto_translate: bool,
     pub translation_provider: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub(crate) host_translation_provider: String,
     pub target_language: String,
     pub providers: Vec<Provider>,
     // None retains the legacy translation connection. An explicit empty
@@ -567,6 +569,7 @@ impl Default for Settings {
             allow_remote_auto_translate: false,
             // Offering a starter connection is not a saved choice to use it.
             translation_provider: String::new(),
+            host_translation_provider: String::new(),
             target_language: "zh-CN".into(),
             host_providers: None,
             providers: vec![Provider {
@@ -735,6 +738,9 @@ impl Settings {
         }
         keys.clear();
         if let Some(providers) = &v.host_providers {
+            // A previous binary only interprets TranslationProvider against
+            // the shared list. An opted-in host must never leave a legacy ID.
+            v.translation_provider.clear();
             if providers.len() > 64 { return Err("主程序最多可保存 64 个 AI 提供商。".into()); }
             for entry in providers {
                 entry.validate()?;
@@ -772,6 +778,21 @@ impl Settings {
 
     pub(crate) fn uses_legacy_translation(&self) -> bool {
         self.host_providers.is_none() && !self.translation_provider.trim().is_empty()
+    }
+
+    pub(crate) fn translation_provider_id(&self) -> &str {
+        if self.host_providers.is_some() { &self.host_translation_provider } else { &self.translation_provider }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn select_translation_provider(&mut self, id: String) {
+        if self.host_providers.is_some() {
+            self.translation_provider.clear();
+            self.host_translation_provider = id;
+        } else {
+            self.host_translation_provider.clear();
+            self.translation_provider = id;
+        }
     }
     pub(crate) fn vision_target(&self, id: &str) -> Option<VisionTarget> {
         if self.vision_connections.len() > 64 || id.is_empty() || id.len() > 128 { return None; }
@@ -942,7 +963,7 @@ impl Settings {
                 "把用户内容翻译为 {}。保留结构和专有名词，只输出译文。",
                 self.target_language
             ),
-            provider: Some(self.translation_provider.clone()),
+            provider: Some(self.translation_provider_id().to_owned()),
             web_url: None,
             quick_reply: false,
             text_dispatch: None,
