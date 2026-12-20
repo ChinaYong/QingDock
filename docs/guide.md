@@ -54,4 +54,4 @@
 1. 从托盘彻底退出。保留旧目录，将新 ZIP 完整解压到**另一个目录**；两版不要共用配置或同时运行。新程序、`portable.flag`、`build-info.json` 及 `bundled-plugins/` 使用新包自己的文件。
 2. 可先不复制数据，测试离线动作。要保留设置，可复制旧 `config.json`，按需带上 `app-history.json`、`pinned-actions.json`、`plugin-visibility.json`、`shortcut-visibility.json`（单条指令的入口偏好）、`anywhere-text-visibility.json`（单条 AI Anywhere 文字预设的入口偏好，不含模型凭据）；只迁移自己信任的 `plugins/` 和脚本。相对配置路径保持结构，`@app/` 相对程序目录；绝对路径变动后需更新。
 3. `plugins-enabled.json` 按 ID 记启停，**不能证明程序还是原文件**。不确定就不要复制，重新核验并逐个启用外部包；没有它时默认内置开启、外部关闭。新目录绑定不了旧凭据，需用 AI 时再填密钥，不把旧密钥写进配置或复制给别人。外观与搜索的确认可立即生效，其他表单显式保存；遇配置冲突先保留草稿，不覆盖磁盘。
-4. 要退回，退出新版再启动保留下来的旧目录，不把新版配置反灌过去。当前会话与未保存结果默认不落盘，需保留的内容应在退出前自行导出。有 `portable.flag` 时配置在程序旁，否则默认 `%LOCALAPPDATA%\QingDock`。
+4. 要退回，退出新版，再用旧目录里的旧版 EXE 和原来的配置；不要把新版配置反灌过去。旧版可能忽略 `PanelFilesOnly`，使原本仅在文件选区显示的指令重新出现在文字选区；读取配置不会自动运行指令。当前会话与未保存结果默认不落盘，需保留的内容应在退出前自行导出。有 `portable.flag` 时配置在程序旁，否则默认 `%LOCALAPPDATA%\QingDock`。
