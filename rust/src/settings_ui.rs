@@ -983,6 +983,7 @@ struct Editor {
     password: HWND,
     credentials: Changes,
     original_targets: BTreeSet<String>,
+    saved_preset_connections: BTreeSet<String>,
     vision_draft: Option<(VisionConnection, Option<String>)>,
     config_dir: PathBuf,
     exe_dir: PathBuf,
@@ -1360,6 +1361,9 @@ impl Editor {
             match_open: false,
             password,
             credentials: Changes::default(),
+            saved_preset_connections: if area == SettingsArea::Anywhere {
+                current.saved_preset_connections()
+            } else { BTreeSet::new() },
             original_targets: if area == SettingsArea::Anywhere {
                 current.providers.iter().filter_map(|p| credentials::target(config_dir, p).ok()).collect()
             } else {
@@ -3596,11 +3600,84 @@ impl Editor {
         self.detached.is_none_or(crate::plugin_frame::Identity::accepts_ui)
     }
 
+    fn provider_removal_still_current(&self, i: usize) -> bool {
+        self.area == SettingsArea::Anywhere && self.mode == Mode::Providers
+            && self.index == Some(i) && self.modal_return_is_current() && !self.done
+            && msg(self.list, LB_GETCURSEL, 0, 0) == i as isize
+            && !EVENTS.with(|q| q.borrow().get(&(self.h as usize)).is_some_and(|events|
+                events.iter().any(|event| matches!(event, Event::Close |
+                    Event::Command(LIST | CAT_RAIL, ON_SEL) | Event::Command(CAT, _) |
+                    Event::Command(ADD | REMOVE | SAVE | CANCEL, 0)))))
+    }
+
+    // Return true if the removal was handled without staging a deletion.
+    fn inspect_connection_removal(&mut self, i: usize, pick: impl FnOnce(HWND, HMENU, RECT) -> usize) -> Res<bool> {
+        let Some(provider) = self.general.providers.get(i) else { return Ok(true); };
+        let rows = match self.general.connection_removal(&provider.id, &self.saved_preset_connections) {
+            core::ConnectionRemoval::Confirm => return Ok(false),
+            core::ConnectionRemoval::SaveBindingsFirst => {
+                return Err("预设绑定已在草稿中更改。请先保存设置，再移除这个连接。".into());
+            }
+            core::ConnectionRemoval::Rebind(rows) => rows,
+        };
+        // Open the existing preset editor, not a second settings window. No
+        // capture on cancel or navigation: it could stage a key or change grants.
+        let owner = self.modal_owner();
+        if !self.provider_removal_still_current(i) { return Ok(true); }
+        let caption = |value: &str| compact_match_text(value, 64).replace('&', "&&");
+        let chosen = unsafe {
+            let mut rect = RECT::default();
+            if GetWindowRect(self.remove, &mut rect) == 0 { return Err("无法定位移除按钮。".into()); }
+            let menu = CreatePopupMenu();
+            if menu.is_null() { return Err("无法列出使用此连接的预设。".into()); }
+            let add = |flags, id, text: &str| AppendMenuW(menu, flags, id, wide(text).as_ptr()) != 0;
+            let title = format!("「{}」仍被 {} 个预设使用，选择一项修改绑定", caption(&provider.id), rows.len());
+            let ok = add(MF_GRAYED, 0, &title) && add(MF_SEPARATOR, 0, "") &&
+                rows.iter().enumerate().all(|(n, &row)| {
+                    let p = &self.general.presets[row];
+                    add(MF_STRING, n + 1, &format!("第 {} 项 · {}  [{}]", row + 1, caption(&p.name), caption(&p.keyword)))
+                }) && add(MF_SEPARATOR, 0, "") && add(MF_STRING, rows.len() + 1, "取消，保留连接");
+            let picked = if ok { pick(owner, menu, rect) } else { 0 };
+            DestroyMenu(menu);
+            if !ok { return Err("无法完整列出使用此连接的预设。连接未移除。".into()); }
+            picked
+        };
+        let Some(&row) = chosen.checked_sub(1).and_then(|pos| rows.get(pos)) else { return Ok(true); };
+        // The menu pumps native messages. Never jump from an editor that was
+        // closed/switched underneath it, or discard pending provider edits.
+        if !self.provider_removal_still_current(i) { return Ok(true); }
+        if !self.plugin_fields_unchanged() {
+            return Err("连接有未保存的修改。请先保存或恢复这些修改，再定位预设。".into());
+        }
+        let category = Mode::for_area(self.area).iter().position(|m| *m == Mode::Agents)
+            .ok_or("未找到预设管理。连接未移除。")?;
+        self.select_category(category);
+        self.mode = Mode::Agents;
+        self.index = Some(row);
+        self.fill();
+        put(self.err, "连接未移除。请核对本预设，手动更改绑定并保存。");
+        unsafe { make_field_visible(self.h, self.provider_picker); SetFocus(self.provider_picker); }
+        Ok(true)
+    }
+
     fn remove_item(&mut self) -> Res<()> {
+        self.remove_item_with(|owner, menu, rect| unsafe {
+            TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                rect.left, rect.bottom, 0, owner, null()) as usize
+        }, confirm)
+    }
+
+    fn remove_item_with(&mut self, pick: impl FnOnce(HWND, HMENU, RECT) -> usize,
+        confirm: impl FnOnce(HWND, &str) -> bool) -> Res<()> {
         let Some(i) = self.index else {
             return Ok(());
         };
-        if !(self.mode == Mode::LocalLaunch && self.local_new)
+        if self.mode == Mode::Providers {
+            if !self.provider_removal_still_current(i) || self.inspect_connection_removal(i, pick)? { return Ok(()); }
+            let Some(provider) = self.general.providers.get(i) else { return Ok(()); };
+            let title = format!("从本次草稿移除模型连接「{}」？保存设置后才会生效。", provider.id);
+            if !confirm(self.modal_owner(), &title) || !self.provider_removal_still_current(i) { return Ok(()); }
+        } else if !(self.mode == Mode::LocalLaunch && self.local_new)
             && !confirm(self.modal_owner(), "从本次配置草稿移除这一项？不会删除本地文件。")
         {
             return Ok(());
@@ -3944,7 +4021,7 @@ impl Editor {
                 if self.area == SettingsArea::Anywhere {
                     for a in &self.general.presets {
                         if a.web_url.is_none() {
-                            let Some(id) = a.provider.as_deref() else {
+                            let Some(id) = a.api_binding() else {
                                 return Err(format!("请为预设「{}」选择模型连接，或填写 HTTPS 网页地址。", a.name));
                             };
                             let provider = self.general.provider(id).map_err(|_| {
@@ -4662,6 +4739,7 @@ impl Panel {
         // set. A reused editor must not replay a previous secret mutation.
         self.editor.general = current.clone();
         self.editor.credentials = Changes::default();
+        self.editor.saved_preset_connections = current.saved_preset_connections();
         self.editor.original_targets = current.providers.iter()
             .filter_map(|provider| credentials::target(&self.editor.config_dir, provider).ok()).collect();
         put(self.editor.password, "");
@@ -6844,6 +6922,91 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Real controls, native menu strings and Settings Save handler; only the
+    // two blocking OS dialog choices are supplied. Never send desktop input.
+    #[test]
+    fn remove_shared_connection_uses_exact_row_and_existing_save() {
+        struct Owner(HWND);
+        impl Drop for Owner { fn drop(&mut self) { unsafe { DestroyWindow(self.0); } } }
+        let owner = Owner(unsafe { CreateWindowExW(0, wide("STATIC").as_ptr(), wide("fixture").as_ptr(),
+            WS_POPUP, 0, 0, 700, 720, null_mut(), null_mut(), GetModuleHandleW(null()), null()) });
+        assert!(!owner.0.is_null());
+        let mut seed = Settings::default();
+        let make_provider = |id: &str| Provider { id: id.into(), url: "https://fixture.invalid/v1/chat/completions".into(),
+            model: "offline-fixture".into(), token_env: None };
+        seed.providers = ["A", "B", "C"].map(make_provider).into();
+        for (row, p) in seed.presets.iter_mut().take(3).enumerate() {
+            p.provider = Some(if row == 2 { "C" } else { "A" }.into());
+            if row < 2 { p.name = "同名".into(); }
+        }
+        seed.presets[0].text_dispatch = Some(serde_json::from_str(
+            r#"{"Mode":"Compose","Home":true,"SuperPanel":true}"#).unwrap());
+        let scope = std::env::temp_dir().join("QingDock-tests-synthetic-retire");
+        let open = |cfg: &Settings| {
+            let mut panel = Panel::open_area(owner.0, cfg, &scope, &scope, SettingsArea::Anywhere).unwrap();
+            panel.set_bounds(0, 0, 700, 720);
+            panel.editor.change_category(1).unwrap();
+            assert!(panel.take_outcome().is_none());
+            panel
+        };
+        let pick = |p: &mut Panel, labels: &[&str], command: usize| {
+            p.editor.remove_item_with(|_, menu, _| {
+                assert_eq!(unsafe { GetMenuItemCount(menu) }, labels.len() as i32 + 4);
+                for (i, keyword) in labels.iter().enumerate() {
+                    let mut text = [0; 200];
+                    let len = unsafe { GetMenuStringW(menu, i as u32 + 1, text.as_mut_ptr(), 200, MF_BYCOMMAND) };
+                    let text = String::from_utf16(&text[..len as usize]).unwrap();
+                    assert!(text.contains("同名") && text.contains(keyword));
+                }
+                command
+            }, |_, _| panic!("a referenced connection cannot reach confirmation"))
+        };
+        let bind = |p: &mut Panel, row| {
+            assert!(p.editor.mode == Mode::Agents && p.editor.index == Some(row));
+            assert_eq!(msg(p.editor.list, LB_GETCURSEL, 0, 0), row as isize);
+            let field = p.editor.provider_picker;
+            msg(field, CB_SETCURSEL, 2, 0); // None, A, B, C
+            msg(p.hwnd(), WM_COMMAND, PRESET_PROVIDER as usize | (CBN_SELCHANGE as usize) << 16, field as isize);
+            assert!(p.take_outcome().is_none());
+            p.editor.change_category(1).unwrap();
+            assert!(p.take_outcome().is_none());
+        };
+        let save = |p: &mut Panel| {
+            msg(p.editor.save, BM_CLICK, 0, 0);
+            match p.take_outcome() { Some(Outcome::Save(d)) => d.settings, _ => panic!("expected normal Settings Save") }
+        };
+        let mut p = open(&seed);
+        pick(&mut p, &["[tr]", "[rw]"], 0).unwrap();
+        assert!(p.editor.mode == Mode::Providers && p.editor.general.presets == seed.presets
+            && p.editor.general.providers == seed.providers && p.editor.credentials.is_empty());
+        put(p.editor.text_at(MODEL_FIELD), "unsaved edit");
+        assert!(p.take_outcome().is_none());
+        assert!(pick(&mut p, &["[tr]", "[rw]"], 2).is_err());
+        assert_eq!(p.editor.val(MODEL_FIELD), "unsaved edit");
+        put(p.editor.text_at(MODEL_FIELD), "offline-fixture");
+        assert!(p.take_outcome().is_none());
+        pick(&mut p, &["[tr]", "[rw]"], 2).unwrap();
+        bind(&mut p, 1);
+        pick(&mut p, &["[tr]"], 1).unwrap();
+        bind(&mut p, 0);
+        let no_menu = |_, _, _| panic!("no dependent menu expected");
+        assert!(p.editor.remove_item_with(no_menu, |_, _| panic!("save bindings first")).is_err());
+        let rebound = save(&mut p);
+        // A failed/declined durable save must not unlock removal. Reuse the
+        // same native editor, just as the production success callback does.
+        assert!(p.editor.remove_item_with(no_menu, |_, _| panic!("not committed")).is_err());
+        p.commit_anywhere(&rebound);
+        assert!(p.take_outcome().is_none());
+        p.editor.remove_item_with(no_menu, |_, title| { assert!(title.contains("「A」")); false }).unwrap();
+        assert!(p.editor.general.providers == seed.providers && p.editor.credentials.is_empty());
+        p.editor.remove_item_with(no_menu, |_, _| true).unwrap();
+        let final_cfg = save(&mut p);
+        let mut expected = seed.presets;
+        for preset in &mut expected[..2] { preset.provider = Some("B".into()); }
+        assert_eq!(final_cfg.presets, expected);
+        assert_eq!(final_cfg.providers, seed.providers[1..]);
+    }
+
     #[test]
     fn copied_shortcut_path_preserves_spaces_and_unicode() {
         let quoted = r#""C:\示例 目录\本地 指令.ps1""#;

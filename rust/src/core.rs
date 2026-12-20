@@ -249,6 +249,38 @@ pub struct Preset {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) text_dispatch: Option<TextDispatch>,
 }
+// Mirrors the Anywhere save contract: a web route does not require an API
+// connection. Old API presets without a TextDispatch still require theirs.
+impl Preset {
+    pub(crate) fn api_binding(&self) -> Option<&str> {
+        self.provider.as_deref().filter(|_| self.web_url.is_none())
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ConnectionRemoval {
+    Rebind(Vec<usize>),
+    SaveBindingsFirst,
+    Confirm,
+}
+
+#[cfg(any(windows, test))]
+impl Settings {
+    pub(crate) fn saved_preset_connections(&self) -> std::collections::BTreeSet<String> {
+        self.presets.iter().filter_map(Preset::api_binding).map(str::to_ascii_lowercase).collect()
+    }
+
+    pub(crate) fn connection_removal(&self, id: &str, saved: &std::collections::BTreeSet<String>) -> ConnectionRemoval {
+        let rows: Vec<_> = self.presets.iter().enumerate().filter_map(|(row, preset)|
+            preset.api_binding().is_some_and(|target| target.eq_ignore_ascii_case(id)).then_some(row)
+        ).collect();
+        if !rows.is_empty() { ConnectionRemoval::Rebind(rows) }
+        else if saved.contains(&id.to_ascii_lowercase()) { ConnectionRemoval::SaveBindingsFirst }
+        else { ConnectionRemoval::Confirm }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct Shortcut {

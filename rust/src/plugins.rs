@@ -4050,6 +4050,50 @@ mod text_preset_dispatch_tests {
     }
 
     #[test]
+    fn retiring_shared_connection_preserves_exact_preset_routes_until_explicit_rebind_and_save() {
+        use crate::core::ConnectionRemoval::{Confirm, Rebind, SaveBindingsFirst};
+        let mut s = Settings::default();
+        let a = s.providers[0].clone();
+        let b = core::Provider { id: "new".into(), ..a.clone() };
+        let c = core::Provider { id: "other".into(), ..a.clone() };
+        s.providers.extend([b.clone(), c.clone()]);
+        s.presets[0].name = "同名".into();
+        s.presets[0].provider = Some(a.id.to_ascii_uppercase());
+        s.presets[0].text_dispatch = Some(serde_json::from_str(
+            r#"{"Mode":"Compose","Home":true,"SuperPanel":true}"#).unwrap());
+        s.presets[1].name = "同名".into();
+        s.presets[1].provider = Some(a.id.clone()); // legacy API route
+        s.presets[2].provider = Some(c.id.clone());
+        s.presets[3].provider = Some(a.id.clone()); // web route, not an API dependency
+        let original = s.clone();
+        let saved = s.saved_preset_connections();
+        assert_eq!(s.connection_removal(&a.id, &saved), Rebind(vec![0, 1]));
+        assert_eq!(s.presets, original.presets); // inspect, then dismiss without selecting
+        assert_eq!(s.providers, original.providers);
+        assert_ne!(s.presets[0].keyword, s.presets[1].keyword);
+        s.presets[1].provider = Some(b.id.clone());
+        assert_eq!(s.connection_removal(&a.id, &saved), Rebind(vec![0]));
+        s.presets[0].provider = Some(b.id.clone());
+        assert_eq!(s.connection_removal(&a.id, &saved), SaveBindingsFirst);
+        let mut reopened = Settings::parse(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(reopened.connection_removal(&a.id, &reopened.saved_preset_connections()), Confirm);
+        reopened.providers.remove(0);
+        let final_config = Settings::parse(&serde_json::to_string(&reopened).unwrap()).unwrap();
+        assert_eq!(final_config.providers, [b.clone(), c]);
+        let mut expected = original.presets;
+        expected[0].provider = Some(b.id.clone());
+        expected[1].provider = Some(b.id);
+        assert_eq!(final_config.presets, expected);
+        let empty = std::env::temp_dir().join("QingDock-CI-Empty");
+        let registry = Registry::load(&final_config, &empty, &empty);
+        let input = HostInput::text("例子").unwrap();
+        let correct = |hits: Vec<Match>| hits.iter().any(|hit|
+            matches!(&hit.run, Run::TextPreset(p) if p == &expected[0]));
+        assert!(correct(registry.query_launcher_input(&input, true, ">tr 例子")));
+        assert!(correct(registry.query_pick(&input, &[])));
+    }
+
+    #[test]
     fn opted_in_text_dispatch_respects_surfaces_non_text_and_legacy_actions() {
         let mut settings = Settings::default();
         settings.providers[0].model = "owned-text-fixture".into();
