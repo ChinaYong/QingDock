@@ -270,8 +270,11 @@ impl Entry {
     }
 
     fn rules_for(&self, surface: Surface) -> impl Iterator<Item = &Rule> {
+        let files_only = surface == Surface::Selection
+            && matches!(&self.run, Run::Shortcut(command) if command.panel_files_only);
         self.rules.iter().filter_map(move |(rule, only)| {
-            (self.surfaces.contains(&surface) && only.as_ref().is_none_or(|set| set.contains(&surface)))
+            (self.surfaces.contains(&surface) && only.as_ref().is_none_or(|set| set.contains(&surface))
+                && (!files_only || matches!(rule, Rule::Files(FileRule::ShortcutExtensions(_)))))
                 .then_some(rule)
         })
     }
@@ -1165,13 +1168,14 @@ fn shortcut_entry(v: &Shortcut, history_id: Option<String>, errors: &mut Vec<Str
     }) {
         item.rules.retain(|(r, _)| !matches!(r, Rule::Any));
     }
-    if !v.file_extensions.is_empty() {
-        match core::shortcut_file_extensions(v.file_extensions.iter().map(String::as_str)) {
-            Ok(extensions) if core::supported_file_shortcut(Path::new(&v.path)) => {
-                item.rules.push((Rule::Files(FileRule::ShortcutExtensions(extensions)), Some(vec![Surface::Selection])));
-            }
-            _ => errors.push(format!("快捷指令 {}：面板文件规则仅支持普通后缀及 .ps1 / .exe。", v.name)),
+    match core::shortcut_panel_file_extensions(
+        Path::new(&v.path), v.panel_files_only, v.file_extensions.iter().map(String::as_str),
+    ) {
+        Ok(extensions) if !extensions.is_empty() => {
+            item.rules.push((Rule::Files(FileRule::ShortcutExtensions(extensions)), Some(vec![Surface::Selection])));
         }
+        Err(error) => errors.push(format!("快捷指令 {}：{error}", v.name)),
+        Ok(_) => {}
     }
     for rule in v.matchers.iter().take(12) {
         if matches!(rule.kind, RuleKind::NoInput | RuleKind::Image | RuleKind::Files) {
@@ -2424,6 +2428,56 @@ mod tests {
         {
             let network = HostInput::files(vec![PathBuf::from(r"\\example.invalid\fixture\not-local.png")]).unwrap();
             assert!(registry.query_pick(&network, &[File]).iter().all(|m| m.id != typed));
+        }
+    }
+
+    #[test]
+    fn shortcut_panel_files_only_preserves_explicit_text_routes_and_rejects_stale_panel_text() {
+        let mut settings = Settings::parse(r#"{"Shortcuts":[
+            {"Name":"File fixture","Keyword":"files-fixture","Path":"fixture.ps1",
+             "UseInput":true,"FileExtensions":[".PNG","jpg"],
+             "Match":[{"Kind":"Regex","Value":"^typed (.+)$","Capture":1},
+                      {"Kind":"Url","Surfaces":["Selection"]}]}
+        ]}"#).unwrap();
+        let root = Path::new("synthetic-panel-file-only");
+        let id = format!("{SHORTCUTS}/files-fixture");
+        let before = Registry::load(&settings, root, root);
+        let text = HostInput::text("typed argument").unwrap();
+        let url = HostInput::text("https://example.invalid/test").unwrap();
+        let prior_text = before.query_pick(&text, &[]).into_iter().find(|hit| hit.id == id).unwrap();
+        assert!(before.query_pick(&url, &[]).iter().any(|hit| hit.id == id));
+        assert!(!serde_json::to_string(&settings).unwrap().contains("PanelFilesOnly"));
+
+        settings.shortcuts[0].panel_files_only = true;
+        let settings = Settings::parse(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert!(settings.shortcuts[0].panel_files_only);
+        let after = Registry::load(&settings, root, root);
+        let refreshed = after.query_pick(&text, &[]);
+        assert!(!refreshed.contains(&prior_text) && refreshed.iter().all(|hit| hit.id != id));
+        assert!(after.query_pick(&url, &[]).iter().all(|hit| hit.id != id));
+        assert!(after.query_pick(&HostInput::None, &[]).iter().all(|hit| hit.id != id));
+        for (query, wanted) in [("files-fixture argument", "argument"), ("typed argument", "argument")] {
+            let input = HostInput::text(query).unwrap();
+            assert!(after.query_launcher_input(&input, true, &format!(">{query}"))
+                .iter().any(|hit| hit.id == id && hit.input == wanted));
+            assert!(after.query_quick_workbench(&input, true).iter().any(|hit| hit.id == id && hit.input == wanted));
+        }
+        assert_eq!(Registry::preview_shortcut(&settings.shortcuts[0], ">files-fixture argument").unwrap(),
+            [Some("argument".into()), None]);
+
+        use ShellItemKind::{File, Folder};
+        let local = if cfg!(windows) { Path::new(r"C:\QingDock-Fixture") } else { Path::new("/qingdock-fixture") };
+        let paths = vec![local.join("first.PNG"), local.join("second.jpg")];
+        let input = HostInput::files(paths.clone()).unwrap();
+        let files = after.query_pick(&input, &[File, File]).into_iter().find(|hit| hit.id == id).unwrap();
+        assert_eq!(files.shortcut_file_paths(&input, &[File, File]), Some(paths.as_slice()));
+        assert!(after.query_pick(&input, &[File, Folder]).iter().all(|hit| hit.id != id));
+        let wrong = HostInput::files(vec![paths[0].clone(), local.join("second.pdf")]).unwrap();
+        assert!(after.query_pick(&wrong, &[File, File]).iter().all(|hit| hit.id != id));
+
+        for (path, extensions) in [("fixture.exe", "[]"), ("fixture.exe", r#"["lnk"]"#), ("fixture.cmd", r#"["png"]"#)] {
+            assert!(Settings::parse(&format!(r#"{{"Shortcuts":[{{"Name":"Invalid","Keyword":"bad",
+                "Path":"{path}","PanelFilesOnly":true,"FileExtensions":{extensions}}}]}}"#)).is_err());
         }
     }
 

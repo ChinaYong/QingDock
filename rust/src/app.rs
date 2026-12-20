@@ -15763,6 +15763,7 @@ exit $Code
                     args: vec![ARG.into(), code.to_string()], use_input, confirm: true,
                     matchers: vec![],
                     file_extensions: vec![],
+                    panel_files_only: false,
                 })
             };
             let run = command(KEY, 0, true)?;
@@ -20069,6 +20070,7 @@ exit $Code
                     path: "fixture.ps1".into(), args: vec![], use_input: false, confirm: true,
                     matchers: vec![], history_id: None,
                     file_extensions: vec![],
+                    panel_files_only: false,
                 }
             }).collect();
             let write = |app: &Self, settings: &Settings| {

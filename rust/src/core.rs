@@ -301,6 +301,8 @@ pub struct Shortcut {
     pub matchers: Vec<crate::plugins::RuleDef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_extensions: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub panel_files_only: bool,
 }
 #[path = "shortcut_library.rs"]
 pub(crate) mod shortcut_library;
@@ -601,6 +603,7 @@ impl Default for Settings {
                 confirm: true,
                 matchers: vec![],
                 file_extensions: vec![],
+                panel_files_only: false,
             }],
         }
     }
@@ -724,10 +727,10 @@ impl Settings {
         }
         for shortcut in &mut v.shortcuts {
             shortcut.category = shortcut_library::category(shortcut.category.as_deref().unwrap_or_default())?;
-            shortcut.file_extensions = shortcut_file_extensions(shortcut.file_extensions.iter().map(String::as_str))?;
-            if !shortcut.file_extensions.is_empty() && !supported_file_shortcut(std::path::Path::new(&shortcut.path)) {
-                return Err("处理面板选中文件的快捷指令只支持 .ps1 或 .exe。".into());
-            }
+            shortcut.file_extensions = shortcut_panel_file_extensions(
+                std::path::Path::new(&shortcut.path), shortcut.panel_files_only,
+                shortcut.file_extensions.iter().map(String::as_str),
+            )?;
         }
         Ok(v)
     }
@@ -1173,7 +1176,22 @@ pub fn hotkey(s: &str) -> Option<(u32, u32)> {
     };
     Some((mods, code))
 }
-pub(crate) fn shortcut_file_extensions<'a>(values: impl IntoIterator<Item = &'a str>) -> Res<Vec<String>> {
+pub(crate) fn shortcut_panel_file_extensions<'a>(
+    path: &std::path::Path,
+    files_only: bool,
+    values: impl IntoIterator<Item = &'a str>,
+) -> Res<Vec<String>> {
+    let extensions = shortcut_file_extensions(values)?;
+    if files_only && extensions.is_empty() {
+        return Err("勾选「超级面板仅文件」时，请至少填写一个有效面板文件后缀。".into());
+    }
+    if !extensions.is_empty() && !supported_file_shortcut(path) {
+        return Err("处理面板选中文件的快捷指令只支持 .ps1 或 .exe。".into());
+    }
+    Ok(extensions)
+}
+
+fn shortcut_file_extensions<'a>(values: impl IntoIterator<Item = &'a str>) -> Res<Vec<String>> {
     let mut result = Vec::new();
     for (index, value) in values.into_iter().enumerate() {
         let token = value.strip_prefix('.').unwrap_or(value);

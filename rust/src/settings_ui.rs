@@ -86,7 +86,9 @@ const COMMAND_SCOPE: u16 = 126;
 const RECORD_HOME: u16 = 130;
 const RECORD_PANEL: u16 = 131;
 const RECORD_STATUS: u16 = 132;
-const COMMAND_CATEGORY_FIELD: usize = 10;
+const COMMAND_PANEL_FILES_ONLY_FIELD: usize = 10;
+const COMMAND_CATEGORY_FIELD: usize = 11;
+const COMMAND_PANEL_FILES_ONLY_CHECK: u16 = 220 + COMMAND_PANEL_FILES_ONLY_FIELD as u16;
 const SHORTCUT_ADD_PATH_REQUIRED: &str = "请先为新指令选择脚本或程序，或移除这条草稿。";
 use crate::core::shortcut_library::{self, Scope};
 const TRANSLATION_PROVIDER_FIELD: usize = 4;
@@ -292,6 +294,7 @@ fn fields(m: Mode) -> &'static [Field] {
                     check("传入 QINGDOCK_INPUT"),
                     check("执行前弹确认"),
                     field("面板文件后缀"),
+                    check("超级面板仅文件"),
                     field("分类（选填）"),
                 ]
             }
@@ -1744,6 +1747,10 @@ impl Editor {
                 SetFocus(self.category());
             }
             let mut y = form_top;
+            let file_scope_label = if compact { 86 } else { 104 };
+            let file_scope_check = if compact { 114 } else { 136 };
+            let inline_file_scope = m == Mode::Commands
+                && w - left - EDGE >= file_scope_label + file_scope_check + 78;
             let gap = if compact {
                 2
             } else if h < 530 {
@@ -1831,6 +1838,18 @@ impl Editor {
                         f.tall
                     };
                     let script = i == 2 && m == Mode::Commands;
+                    if inline_file_scope && i == COMMAND_PANEL_FILES_ONLY_FIELD { continue; }
+                    if inline_file_scope && i == FILE_EXTENSIONS_FIELD {
+                        // Keep the opt-in next to its rule, without displacing the footer
+                        // of the compact window. Narrow forms stack and already scroll.
+                        let check_x = w - EDGE - file_scope_check;
+                        rect(active_label, left, y + 3, file_scope_label - 4, row_height);
+                        rect(self.text_at(i), left + file_scope_label, y,
+                            check_x - left - file_scope_label - 8, row_height);
+                        rect(self.checks[COMMAND_PANEL_FILES_ONLY_FIELD], check_x, y, file_scope_check, row_height);
+                        y += row_height + gap;
+                        continue;
+                    }
                     if m == Mode::Commands && (6..=8).contains(&i) && w - left - EDGE >= 276 {
                         // Keep the two text fields and all three flags usable in the
                         // compact plugin window without overlapping the command list.
@@ -2135,6 +2154,7 @@ impl Editor {
                 self.flag(6, url);
                 self.flag(7, v.use_input);
                 self.flag(8, v.confirm);
+                self.flag(COMMAND_PANEL_FILES_ONLY_FIELD, v.panel_files_only);
                 put(self.texts[COMMAND_CATEGORY_FIELD], v.category.as_deref().unwrap_or(""));
                 put(self.texts[FILE_EXTENSIONS_FIELD], &v.file_extensions.join(","));
                 msg(self.texts[FILE_EXTENSIONS_FIELD], 0x1501, 0, wide("例如 png,jpg").as_ptr() as isize);
@@ -2786,16 +2806,7 @@ impl Editor {
         if require_path && (path.is_empty() || !extension_ok(path)) {
             return Err("请选择 .ps1、.exe、.cmd 或 .bat 文件。".into());
         }
-        let raw_extensions = self.val(FILE_EXTENSIONS_FIELD);
-        if raw_extensions.len() > 192 {
-            return Err("面板文件后缀输入过长。".into());
-        }
-        let file_extensions = core::shortcut_file_extensions(raw_extensions
-            .split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | '，' | '、'))
-            .filter(|part| !part.is_empty()))?;
-        if !file_extensions.is_empty() && !core::supported_file_shortcut(Path::new(path)) {
-            return Err("处理面板选中文件的快捷指令只支持 .ps1 或 .exe。".into());
-        }
+        let (panel_files_only, file_extensions) = self.read_shortcut_panel_files(path)?;
         let current = &self.general.shortcuts[index];
         let preserve_literal = self.shortcut_template.is_some();
         let args_units = plugin_edit_units(self.text_at(COMMAND_ARGUMENTS_FIELD))
@@ -2824,9 +2835,38 @@ impl Editor {
             args,
             use_input: self.checked(7),
             confirm: self.checked(8),
-            matchers: merge_simple(&current.matchers, &self.one(4), &self.one(5), self.checked(6))?,
+            matchers: self.read_shortcut_text_matchers(index)?,
             file_extensions,
+            panel_files_only,
         })
+    }
+
+    fn read_shortcut_panel_files(&self, path: &str) -> Res<(bool, Vec<String>)> {
+        let raw_extensions = self.val(FILE_EXTENSIONS_FIELD);
+        if raw_extensions.len() > 192 {
+            return Err("面板文件后缀输入过长。".into());
+        }
+        let files_only = self.checked(COMMAND_PANEL_FILES_ONLY_FIELD);
+        let extensions = core::shortcut_panel_file_extensions(
+            Path::new(path), files_only, raw_extensions
+                .split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | '，' | '、'))
+                .filter(|part| !part.is_empty()),
+        )?;
+        Ok((files_only, extensions))
+    }
+
+    fn read_shortcut_text_matchers(&self, index: usize) -> Res<Vec<crate::plugins::RuleDef>> {
+        // File-scope edits must not trim or reconstruct untouched text
+        // rules. An unscoped regex can also be used by Home and Workbench.
+        if let Some(base) = self.shortcut_restore_baseline.as_ref().filter(|base| base.row == index) {
+            let unchanged = [4, 5].into_iter().all(|i| {
+                matches!(base.values.get(i), Some(PluginFieldValue::Text(units))
+                    if plugin_edit_units(self.text_at(i)).as_ref() == Some(units))
+            }) && matches!(base.values.get(6), Some(PluginFieldValue::Choice(choice))
+                if (*choice == BST_CHECKED as isize) == self.checked(6));
+            if unchanged { return Ok(base.record.matchers.clone()); }
+        }
+        merge_simple(&self.general.shortcuts[index].matchers, &self.one(4), &self.one(5), self.checked(6))
     }
 
     // Parse the controls without applying them: Save and the sample inspect the same draft.
@@ -2997,7 +3037,7 @@ impl Editor {
             let shortcut = self.read_shortcut(index, false)?;
             let [home, panel] = crate::plugins::Registry::preview_shortcut(&shortcut, &sample)?;
             Ok(format_shortcut_preview(home.as_deref(), panel.as_deref(), shortcut.use_input,
-                sample.contains(['\r', '\n']), at_limit))
+                shortcut.panel_files_only, sample.contains(['\r', '\n']), at_limit))
         })();
         let shown = preview.unwrap_or_else(|error| compact_match_text(&error, 72));
         put(self.match_result, &shown);
@@ -3243,24 +3283,25 @@ impl Editor {
                 let pristine = self.shortcut_template.as_ref().is_some_and(|draft| draft.row != i)
                     && selected_list_row.is_some_and(|row| row < self.general.shortcuts.len())
                     && self.plugin_fields_unchanged_at(selected_list_row);
-                // A label/category change must not round-trip the command
-                // payload through controls that cannot represent every
-                // legacy argument or match verbatim.
-                let metadata_only = self.shortcut_template.is_none().then(|| {
+                // Label, category and panel file rules may be edited
+                // without round-tripping the unrelated command payload.
+                let metadata_or_file_scope = self.shortcut_template.is_none().then(|| {
                     let base = self.shortcut_restore_baseline.as_ref().filter(|base| base.row == i)?;
                     let now = self.plugin_field_values_at(selected_list_row)?;
                     (now.len() == base.values.len() && extension_ok(&base.record.path)
                         && valid_keyword(&base.record.name, &base.record.keyword).is_ok()
                         && now.iter().zip(&base.values).enumerate()
-                        .all(|(n, (a, b))| matches!(n, 0 | COMMAND_CATEGORY_FIELD) || a == b))
+                        .all(|(n, (a, b))| matches!(n, 0 | COMMAND_CATEGORY_FIELD
+                            | FILE_EXTENSIONS_FIELD | COMMAND_PANEL_FILES_ONLY_FIELD) || a == b))
                         .then(|| (base.record.clone(), now.first() != base.values.first()))
                 }).flatten();
-                if let Some((mut exact, renamed)) = metadata_only {
+                if let Some((mut exact, renamed)) = metadata_or_file_scope {
                     if renamed {
                         exact.name = self.one(0);
                         valid_keyword(&exact.name, &exact.keyword)?;
                     }
                     exact.category = shortcut_library::category(&self.val(COMMAND_CATEGORY_FIELD))?;
+                    (exact.panel_files_only, exact.file_extensions) = self.read_shortcut_panel_files(&exact.path)?;
                     self.general.shortcuts[i] = exact;
                 } else if !pristine {
                     self.general.shortcuts[i] = self.read_shortcut(i, true)?;
@@ -3390,6 +3431,7 @@ impl Editor {
                     confirm: true,
                     matchers: vec![],
                     file_extensions: vec![],
+                    panel_files_only: false,
                 });
                 self.general.shortcuts.len()
             }
@@ -3543,6 +3585,9 @@ impl Editor {
         if !self.plugin_fields_unchanged() {
             return Err("请先保存或恢复这条指令的修改，再新建。".into());
         }
+        if source.panel_files_only {
+            return Err("不能从仅文件指令派生模板；请用「添加」新建，再配置面板文件规则。".into());
+        }
         // One native line per argument cannot honestly display a stored embedded newline.
         let projected_args = shortcut_args_text(&source.args, true);
         let native_units = projected_args.encode_utf16().count() + projected_args.bytes().filter(|&b| b == b'\n').count();
@@ -3564,6 +3609,7 @@ impl Editor {
             confirm: true,
             matchers: vec![],
             file_extensions: vec![],
+            panel_files_only: false,
         };
         let original_keyword = source.keyword.to_lowercase();
         self.general.shortcuts.push(draft);
@@ -3806,6 +3852,7 @@ impl Editor {
                 confirm: true,
                 matchers: vec![],
                 file_extensions: vec![],
+                panel_files_only: false,
             };
             if let Ok(found) = crate::native::script_path(&draft, &self.exe_dir, &self.config_dir) {
                 return self.open_as_text(&found);
@@ -3996,8 +4043,9 @@ impl Editor {
             Event::Command(SCRIPT_EDITOR, 0) => self.author_script()?,
             Event::Command(MATCH_TOGGLE, 0) => self.toggle_match_preview(),
             Event::Command(MATCH_CHECK, 0) => self.check_match_preview(),
-            Event::Command(MATCH_SAMPLE | 200 | 201 | 204 | 205, 0x0300)
-            | Event::Command(226 | 227, 0) if self.match_open && self.mode == Mode::Commands => {
+            Event::Command(MATCH_SAMPLE | 200 | 201 | 202 | 204 | 205 | 209, EDIT_CHANGED)
+            | Event::Command(226 | 227 | COMMAND_PANEL_FILES_ONLY_CHECK, 0)
+                if self.match_open && self.mode == Mode::Commands => {
                 put(self.match_result, "样本或规则已变更，点「检查」。");
             }
             Event::Command(SAVE, 0) => {
@@ -4237,11 +4285,15 @@ fn describe_shortcut_match(input: Option<&str>, opt_in: bool) -> String {
     }
 }
 
-fn format_shortcut_preview(home: Option<&str>, panel: Option<&str>, opt_in: bool, multiline: bool, at_limit: bool) -> String {
+fn format_shortcut_preview(
+    home: Option<&str>, panel: Option<&str>, opt_in: bool, panel_files_only: bool, multiline: bool, at_limit: bool,
+) -> String {
     let home = home.filter(|_| !multiline);
     let home_status = if multiline { "多行样本未检查（主页搜索框为单行）".into() }
         else { describe_shortcut_match(home, opt_in) };
-    let mut result = format!("主页：{home_status}\r\n面板：{}", describe_shortcut_match(panel, opt_in));
+    let panel_status = if panel_files_only { "仅文件（不匹配文字）".into() }
+        else { describe_shortcut_match(panel, opt_in) };
+    let mut result = format!("主页：{home_status}\r\n面板：{panel_status}");
     if at_limit { result.push_str("\r\n已到 512 个 UTF-16 码元上限；只检查框内文字。"); }
     if opt_in {
         let fields = [("主页传入", home), ("面板传入", panel)];
@@ -6141,6 +6193,65 @@ fn exercise_shortcut_categories(parent: HWND, dpi: i32) -> Result<(), &'static s
     Ok(())
 }
 
+fn exercise_shortcut_panel_files_only(parent: HWND, dpi: i32) -> Result<(), &'static str> {
+    let mut seed = Settings::default();
+    seed.shortcuts[0].args = vec!["literal\nargument".into(), String::new()];
+    seed.shortcuts[0].matchers = serde_json::from_str(r#"[
+        {"Kind":"Regex","Value":" ^ do not trim $ "},
+        {"Kind":"Url","Surfaces":["Selection"]}
+    ]"#).map_err(|_| "fixture matchers")?;
+    let mut panel = Panel::open_area(parent, &seed, Path::new("."), Path::new("."), SettingsArea::Shortcuts)
+        .map_err(|_| "open command Settings")?;
+    panel.set_bounds(0, 0, 490 * dpi / 96, 361 * dpi / 96);
+    let editor = &panel.editor;
+    let (check, extensions, save) = (editor.checks[COMMAND_PANEL_FILES_ONLY_FIELD],
+        editor.texts[FILE_EXTENSIONS_FIELD], editor.save);
+    let check_fits = unsafe {
+        IsWindowVisible(check) != 0 && IsWindowEnabled(check) != 0
+            && settings_child_rect(editor.h, check).zip(settings_child_rect(editor.h, extensions))
+                .zip(settings_child_rect(editor.h, editor.err)).is_some_and(|((check, ext), err)|
+                    ext.right <= check.left && ext.top == check.top && check.bottom <= err.top)
+    };
+    if !check_fits || get(check) != "超级面板仅文件" || editor.checked(COMMAND_PANEL_FILES_ONLY_FIELD) {
+        return Err("default off and compact layout");
+    }
+    msg(check, BM_CLICK, 0, 0);
+    msg(save, BM_CLICK, 0, 0);
+    if panel.take_outcome().is_some() || panel.editor.general.shortcuts != seed.shortcuts
+        || !get(panel.editor.err).contains("至少填写一个有效面板文件后缀")
+    {
+        return Err("reject invalid draft without saving");
+    }
+    put(extensions, ".PNG，jpg,png");
+    msg(panel.editor.match_toggle, BM_CLICK, 0, 0);
+    let _ = panel.take_outcome();
+    put(panel.editor.match_sample, ">echo fixture");
+    msg(panel.editor.match_check, BM_CLICK, 0, 0);
+    let preview = panel.take_outcome().is_none() && {
+        let text = get(panel.editor.match_result);
+        text.contains("主页：匹配") && text.contains("面板：仅文件（不匹配文字）")
+    };
+    if !preview { return Err("preview shows Home unchanged and panel files only"); }
+    msg(save, BM_CLICK, 0, 0);
+    let Some(Outcome::Save(draft)) = panel.take_outcome() else { return Err("valid save"); };
+    let mut expected = seed.shortcuts;
+    expected[0].panel_files_only = true;
+    expected[0].file_extensions = vec!["jpg".into(), "png".into()];
+    if draft.settings.shortcuts != expected { return Err("only saves normalized rule and opt-in"); }
+    drop(panel);
+    let mut reopened = Panel::open_area(parent, &draft.settings, Path::new("."), Path::new("."), SettingsArea::Shortcuts)
+        .map_err(|_| "reopen")?;
+    reopened.set_bounds(0, 0, 490 * dpi / 96, 361 * dpi / 96);
+    if !reopened.editor.checked(COMMAND_PANEL_FILES_ONLY_FIELD) { return Err("restores opt-in"); }
+    msg(reopened.editor.template_shortcut, BM_CLICK, 0, 0);
+    if reopened.take_outcome().is_some() || reopened.editor.general.shortcuts != expected
+        || !get(reopened.editor.err).contains("不能从仅文件指令派生模板")
+    {
+        return Err("template does not silently drop file-only restriction");
+    }
+    Ok(())
+}
+
 fn exercise_shortcut_template(parent: HWND, dpi: i32, report: impl FnOnce(std::fmt::Arguments<'_>)) -> bool {
     let mut seed = Settings::default();
     seed.shortcuts = vec![Shortcut {
@@ -6159,6 +6270,7 @@ fn exercise_shortcut_template(parent: HWND, dpi: i32, report: impl FnOnce(std::f
             {"Kind":"Url","Surfaces":["Selection"]}
         ]"#).expect("owned fixture rules"),
         file_extensions: vec!["png".into()],
+        panel_files_only: false,
     }];
     let another = Shortcut {
         history_id: Some("4".repeat(32)),
@@ -6597,6 +6709,9 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
     report(format_args!("settings shortcut categories: {categories:?}"));
     if categories.is_err() { return false; }
     if !exercise_shortcut_template(parent, dpi, &report) { return false; }
+    let panel_files_only = exercise_shortcut_panel_files_only(parent, dpi);
+    report(format_args!("settings shortcut panel files only: {panel_files_only:?}"));
+    if panel_files_only.is_err() { return false; }
 
     let mut anywhere_seed = Settings::default();
     let literal_prompt = "CI 第一行\r\n原换行与尾空格  🦊";

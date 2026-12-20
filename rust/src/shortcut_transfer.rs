@@ -27,6 +27,8 @@ struct SourceCommand {
     keyword: String,
     path: String,
     args: Option<Capped<String, 64>>,
+    #[serde(default)]
+    panel_files_only: bool,
     #[serde(default, rename = "Match")]
     matchers: Vec<serde::de::IgnoredAny>,
 }
@@ -96,7 +98,10 @@ impl Batch {
         let mut keys = BTreeSet::new();
         let mut visible_units = 0usize;
         for command in source.shortcuts.0 {
-            let SourceCommand { name, keyword, path, args, matchers } = command;
+            let SourceCommand { name, keyword, path, args, matchers, panel_files_only } = command;
+            if panel_files_only {
+                return Err("来源含「超级面板仅文件」指令，现有导入不支持保留此限制；未导入任何指令。".into());
+            }
             if !matchers.is_empty() {
                 return Err("来源含自定义匹配规则，未导入。可先在配置副本移除这些规则。".into());
             }
@@ -122,7 +127,7 @@ impl Batch {
                 return Err("程序路径太长，无法在确认框内完整核对。请拆成更小的配置。".into());
             }
             commands.push(Shortcut { category: None, history_id: None, name, keyword, path, args, use_input: false,
-                confirm: true, matchers: Vec::new(), file_extensions: Vec::new() });
+                confirm: true, matchers: Vec::new(), file_extensions: Vec::new(), panel_files_only: false });
         }
         Ok(Self(commands))
     }
@@ -493,6 +498,12 @@ mod tests {
         let mut bad = good.clone();
         bad["Keyword"] = serde_json::json!("ONE");
         assert!(Batch::parse(serde_json::json!({"Shortcuts":[good.clone(),bad]}).to_string().as_bytes()).is_err());
+        let mut files_only = good.clone();
+        files_only["Keyword"] = serde_json::json!("two");
+        files_only["PanelFilesOnly"] = serde_json::json!(true);
+        files_only["FileExtensions"] = serde_json::json!(["png"]);
+        assert!(Batch::parse(serde_json::json!({"Shortcuts":[good.clone(), files_only]}).to_string().as_bytes())
+            .err().is_some_and(|error| error.contains("不支持保留此限制")));
         let mut matcher = good;
         matcher["Match"] = serde_json::json!([{"Kind":"Url"}]);
         assert!(Batch::parse(serde_json::json!({"Shortcuts":[matcher]}).to_string().as_bytes()).is_err());
