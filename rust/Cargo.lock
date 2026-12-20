@@ -193,6 +193,7 @@ dependencies = [
  "serde_json",
  "url",
  "windows",
+ "windows-core",
  "windows-sys",
 ]
 

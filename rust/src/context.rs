@@ -26,6 +26,7 @@ pub struct MenuState {
     pub recent_delete_shortcut: bool,
     pub launcher_pinned: bool,
     pub panel_pinned: bool,
+    pub can_elevate: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -39,7 +40,7 @@ pub enum MenuAction {
 }
 
 impl MenuAction {
-    fn from_command(id: u32) -> Option<Self> {
+    pub(crate) fn from_command(id: u32) -> Option<Self> {
         match id {
             1 => Some(Self::Open),
             2 => Some(Self::RemoveRecent),
@@ -57,7 +58,8 @@ unsafe fn item(menu: HMENU, id: usize, text: &str) {
 }
 
 pub fn show(
-    owner: HWND, at: POINT, state: MenuState, observe_track: Option<fn(Option<i32>)>,
+    owner: HWND, at: POINT, state: MenuState, font: &crate::launcher_theme::InterfaceFont,
+    observe_track: Option<fn(Option<i32>)>,
 ) -> Option<MenuAction> {
     unsafe {
         let menu = CreatePopupMenu();
@@ -90,12 +92,13 @@ pub fn show(
 
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         item(menu, 5, "打开文件位置（找不到目标时打开快捷方式目录）");
-        item(menu, 6, "以管理员身份打开");
+        if state.can_elevate { item(menu, 6, "以管理员身份打开"); }
 
+        let style = crate::result_menu_style::MenuStyle::install(owner, menu, font, true);
         if let Some(observe) = observe_track { observe(None); }
         let chosen = TrackPopupMenu(
             menu,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | if style.is_none() { TPM_NONOTIFY } else { 0 },
             at.x,
             at.y,
             0,
@@ -105,7 +108,7 @@ pub fn show(
         if let Some(observe) = observe_track { observe(Some(chosen)); }
         DestroyMenu(menu);
         PostMessageW(owner, WM_NULL, 0, 0);
-        MenuAction::from_command(chosen as u32)
+        MenuAction::from_command(chosen as u32).filter(|action| *action != MenuAction::RunAdmin || state.can_elevate)
     }
 }
 
@@ -154,13 +157,15 @@ fn registered_target(command: i32, state: RegisteredMenu) -> Option<RegisteredMe
 }
 
 pub fn show_registered(
-    owner: HWND, at: POINT, state: RegisteredMenu, observe_track: Option<fn(Option<i32>)>,
+    owner: HWND, at: POINT, state: RegisteredMenu, font: &crate::launcher_theme::InterfaceFont,
+    observe_track: Option<fn(Option<i32>)>,
 ) -> Option<RegisteredMenuAction> {
     unsafe {
         let menu = build_registered_menu(state);
         if menu.is_null() { return None; }
+        let style = crate::result_menu_style::MenuStyle::install(owner, menu, font, false);
         if let Some(observe) = observe_track { observe(None); }
-        let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON | if state.edit_shortcut { 0 } else { TPM_NONOTIFY };
+        let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON | if state.edit_shortcut || style.is_some() { 0 } else { TPM_NONOTIFY };
         let command = TrackPopupMenu(menu, flags, at.x, at.y, 0, owner, null());
         if let Some(observe) = observe_track { observe(Some(command)); }
         DestroyMenu(menu);
@@ -175,10 +180,14 @@ fn extension_is(path: &Path, ext: &str) -> bool {
         .is_some_and(|s| s.eq_ignore_ascii_case(ext))
 }
 
+pub(crate) fn supports_elevation(path: &Path) -> bool {
+    path.is_absolute() && (extension_is(path, "lnk") || extension_is(path, "exe"))
+}
+
 /// Ask the Windows shell to elevate exactly the selected app, through UAC.
 /// Leave shortcut arguments and working directory to the shell; never construct a command line.
 pub fn run_admin(path: &Path) -> Res<()> {
-    if !path.is_absolute() || !(extension_is(path, "lnk") || extension_is(path, "exe")) {
+    if !supports_elevation(path) {
         return Err("只能以管理员身份打开已索引的应用。".into());
     }
     let target = native::wide_os(path.as_os_str())?;

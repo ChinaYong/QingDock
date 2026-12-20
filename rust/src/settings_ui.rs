@@ -1,10 +1,12 @@
 #[path = "hotkey_recorder.rs"]
 mod hotkey_recorder;
+#[path = "local_drop_target.rs"]
+mod local_drop_target;
 #[path = "shortcut_transfer.rs"]
 mod shortcut_transfer;
 
 use crate::{
-    core::{self, AppearanceChange, Preset, Provider, Res, Settings, SettingsArea, Shortcut,
+    core::{self, AppearanceChange, HostProvider, Preset, Provider, Res, Settings, SettingsArea, Shortcut,
         TextDispatch, TextDispatchMode, VisionConnection},
     credentials::{self, Changes},
     launcher_theme::{self, InterfaceFont, Palette, ThemeChoice},
@@ -35,7 +37,7 @@ use windows_sys::Win32::{
         SetTextColor, COLOR_WINDOW, DC_PEN, HBRUSH, HDC, PAINTSTRUCT,
         TRANSPARENT,
     },
-    System::{LibraryLoader::GetModuleHandleW, SystemServices::{SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_NOPREFIX}},
+    System::{LibraryLoader::GetModuleHandleW, SystemServices::{SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_NOPREFIX, SS_OWNERDRAW}},
     UI::{
         Controls::{
             Dialogs::{
@@ -131,6 +133,7 @@ const DISPATCH_HOME_FIELD: usize = 7;
 const DISPATCH_PICK_FIELD: usize = 8;
 const DISPATCH_IMAGE_FIELD: usize = 9;
 const PROVIDER_VISION_FIELD: usize = 6;
+const HOST_PROVIDER_ENABLED_FIELD: usize = 6;
 const PRESET_IMAGE_CHECK: u16 = 220 + DISPATCH_IMAGE_FIELD as u16;
 const PROVIDER_VISION_CHECK: u16 = 220 + PROVIDER_VISION_FIELD as u16;
 const DISPATCH_FILE_BODY_FIELD: usize = 10;
@@ -171,6 +174,7 @@ enum Mode {
     Agents,
     Commands,
     Providers,
+    HostProviders,
     Appearance,
     LocalLaunch,
     About,
@@ -178,13 +182,16 @@ enum Mode {
 impl Mode {
     fn for_area(area: SettingsArea) -> &'static [Mode] {
         match area {
-            SettingsArea::Host => &[Self::General, Self::Appearance, Self::LocalLaunch, Self::About],
+            SettingsArea::Host => &[Self::General, Self::Appearance, Self::LocalLaunch, Self::HostProviders, Self::About],
             SettingsArea::Anywhere => &[Self::Agents, Self::Providers],
             SettingsArea::Shortcuts => &[Self::Commands],
         }
     }
     fn has_items(self) -> bool {
-        matches!(self, Self::Agents | Self::Commands | Self::Providers | Self::LocalLaunch)
+        self.is_provider() || matches!(self, Self::Agents | Self::Commands | Self::LocalLaunch)
+    }
+    fn is_provider(self) -> bool {
+        matches!(self, Self::Providers | Self::HostProviders)
     }
     fn label(self) -> &'static str {
         match self {
@@ -192,6 +199,7 @@ impl Mode {
             Self::Agents => "预设",
             Self::Commands => "快捷指令",
             Self::Providers => "模型连接",
+            Self::HostProviders => "AI 提供商",
             Self::Appearance => "外观与搜索",
             Self::LocalLaunch => "本地启动",
             Self::About => "关于",
@@ -202,6 +210,7 @@ impl Mode {
             Self::Agents => "还没有预设。点「添加」创建一个。",
             Self::Commands => "还没有快捷指令。点「添加」配置一个。",
             Self::Providers => "还没有模型连接。点「添加」配置一个。",
+            Self::HostProviders => "还没有主程序连接。添加并保存后，在「快捷键与翻译」选择翻译连接。",
             Self::LocalLaunch => "暂无自定义入口。点「添加」，再选择文件或文件夹，也可以粘贴路径。",
             _ => "",
         }
@@ -216,6 +225,7 @@ impl Mode {
                 "主页：关键字 + 文字"
             }
             Self::Providers => "填完整推理 URL，含 /chat/completions。更换地址后请重填 API 密钥。",
+            Self::HostProviders => "供内置翻译使用。填写 OpenAI 兼容推理地址，密钥保存在 Windows 凭据管理器。",
             Self::Appearance => "布局和双拼确认后生效。应用字体时，缺少的字体会回退到系统字体。",
             Self::LocalLaunch => "可批量拖入文件或文件夹，也可选择或粘贴路径。保存后可在主页搜索。",
             Self::About => "轻坞 QingDock · Windows 快捷启动与选区工具",
@@ -330,6 +340,15 @@ fn fields(m: Mode) -> &'static [Field] {
                 ]
             }
         }
+        Mode::HostProviders => const { &[
+            field("连接 ID（自定义）"),
+            field("完整推理 URL"),
+            field("模型名（服务商）"),
+            field("API 密钥"),
+            field("密钥环境变量（可选）"),
+            check("移除已保存密钥（保存后生效）"),
+            check("启用此提供商"),
+        ] },
     }
 }
 
@@ -681,6 +700,10 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
             );
             return 1;
         }
+        WM_DRAWITEM if l != 0 && w == local_drop_target::DROP_HINT as usize => {
+            local_drop_target::draw(h, &*(l as *const DRAWITEMSTRUCT));
+            return 1;
+        }
         WM_DRAWITEM if l != 0 && matches!(w as u16, ADD | REMOVE | TEMPLATE_SHORTCUT | RESTORE_SHORTCUT | IMPORT_SHORTCUTS | FIND_SHORTCUT | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK | TRIAL_HOME | TRIAL_PICK | OPEN_PLUGINS | FETCH_MODELS | PICK_LOCAL_FILE | PICK_LOCAL_FOLDER | RECORD_HOME | RECORD_PANEL | APPLY_FONT | RESET_FONT) => {
             launcher_theme::draw_settings_button(
                 h, &*(l as *const DRAWITEMSTRUCT), chrome_palette(h), w == SAVE as usize,
@@ -924,6 +947,7 @@ struct ShortcutTemplate {
 
 struct Editor {
     h: HWND,
+    local_drop: Option<local_drop_target::LocalDropTarget>,
     detached: Option<crate::plugin_frame::Identity>,
     font: *mut std::ffi::c_void,
     title_font: *mut std::ffi::c_void,
@@ -980,6 +1004,7 @@ struct Editor {
     password_label: HWND,
     translation_picker: HWND,
     translation_choices: Vec<TranslationBinding>,
+    legacy_translation_draft: Option<(String, TranslationBinding)>,
     translation_binding: TranslationBinding,
     translation_index: usize,
     translation_drop: Option<bool>,
@@ -1020,6 +1045,7 @@ struct Editor {
 }
 impl Drop for Editor {
     fn drop(&mut self) {
+        self.local_drop.take();
         unsafe {
             DETACHED_EDITOR_FOCUS.with(|states| states.borrow_mut().remove(&(self.h as usize)));
             // Keep paint brushes alive until Win32 destroys all child HWNDs.
@@ -1298,6 +1324,7 @@ impl Editor {
         });
         let mut editor = Self {
             h,
+            local_drop: None,
             detached,
             font: null_mut(),
             title_font: null_mut(),
@@ -1343,10 +1370,13 @@ impl Editor {
             checked_sample: None,
             password,
             credentials: Changes::default(),
-            original_targets: if area == SettingsArea::Anywhere {
-                current.providers.iter().filter_map(|p| credentials::target(config_dir, p).ok()).collect()
-            } else {
-                BTreeSet::new()
+            original_targets: match area {
+                SettingsArea::Anywhere => current.providers.iter()
+                    .filter_map(|p| credentials::target(config_dir, p).ok()).collect(),
+                SettingsArea::Host => current.host_providers.iter().flatten()
+                    .filter_map(|entry| credentials::target_in(config_dir, &entry.provider, credentials::Namespace::Host).ok())
+                    .collect(),
+                SettingsArea::Shortcuts => BTreeSet::new(),
             },
             vision_draft: None,
             config_dir: config_dir.into(),
@@ -1358,6 +1388,7 @@ impl Editor {
             password_label,
             translation_picker,
             translation_choices: vec![],
+            legacy_translation_draft: None,
             translation_binding: TranslationBinding::Original(current.translation_provider.clone()),
             translation_index: 0,
             translation_drop: None,
@@ -1732,7 +1763,7 @@ impl Editor {
             } else {
                 9
             };
-            let password_visible = m == Mode::Providers && self.index.is_some();
+            let password_visible = m.is_provider() && self.index.is_some();
             show(self.password, password_visible);
             show(self.password_label, password_visible);
             show(self.fetch_models, password_visible);
@@ -1749,7 +1780,7 @@ impl Editor {
                 show(h, m == Mode::Appearance);
             }
             for i in 0..FIELD_COUNT {
-                let is_password = m == Mode::Providers && i == PASSWORD_FIELD;
+                let is_password = m.is_provider() && i == PASSWORD_FIELD;
                 let is_provider = m == Mode::Agents && i == PRESET_PROVIDER_FIELD;
                 let is_dispatch = m == Mode::Agents && i == DISPATCH_MODE_FIELD;
                 let is_translation = m == Mode::General && i == TRANSLATION_PROVIDER_FIELD
@@ -1889,7 +1920,18 @@ impl Editor {
             for button in self.local_path_buttons.into_iter().filter(|button| !button.is_null()) {
                 show(button, m == Mode::LocalLaunch && self.index.is_some());
             }
-            DragAcceptFiles(self.h, i32::from(m == Mode::LocalLaunch));
+            if m == Mode::LocalLaunch {
+                if self.local_drop.is_none() { self.local_drop = local_drop_target::LocalDropTarget::register(self.h); }
+                if let Some(drop) = &self.local_drop {
+                    let left = px(content);
+                    let top = px(42).min(client.bottom);
+                    drop.position(left, top, client.right - left - px(EDGE), client.bottom - top - px(48), self.font);
+                }
+                DragAcceptFiles(self.h, i32::from(self.local_drop.is_none()));
+            } else {
+                self.local_drop.take();
+                DragAcceptFiles(self.h, 0);
+            }
             show(
                 self.script_editor,
                 m == Mode::Commands && self.index.is_some(),
@@ -1939,12 +1981,10 @@ impl Editor {
                 .map(|v| if v.keyword.is_empty() { "新指令（未保存）".into() }
                     else { format!("{}   [{}]", v.name, v.keyword) })
                 .collect(),
-            Mode::Providers => self
-                .general
-                .providers
-                .iter()
-                .map(|v| v.id.clone())
-                .collect(),
+            Mode::Providers => self.general.providers.iter().map(|v| v.id.clone()).collect(),
+            Mode::HostProviders => self.general.host_providers.iter().flatten().map(|entry| {
+                if entry.enabled { entry.provider.id.clone() } else { format!("{}（已停用）", entry.provider.id) }
+            }).collect(),
             Mode::LocalLaunch => {
                 let mut labels: Vec<_> = self.general.local_launch.as_slice().iter()
                     .map(|entry| entry.label().to_owned()).collect();
@@ -1970,13 +2010,13 @@ impl Editor {
         } else {
             ["", ""]
         };
-        let cues = if self.mode == Mode::Providers {
+        let cues = if self.mode.is_provider() {
             ["例如：my-connection", "例如：https://example.com/v1/chat/completions", "例如：qwen2.5:3b"]
         } else {
             [cues[0], cues[1], ""]
         };
         for (i, cue) in cues.into_iter().enumerate() {
-            msg(self.texts[i], 0x1501, usize::from(self.mode == Mode::Providers), wide(cue).as_ptr() as isize);
+            msg(self.texts[i], 0x1501, usize::from(self.mode.is_provider()), wide(cue).as_ptr() as isize);
         }
         match (self.mode, self.index) {
             (Mode::LocalLaunch, Some(i)) => {
@@ -2058,6 +2098,21 @@ impl Editor {
                     .unwrap_or("可直接粘贴 API 密钥");
                 msg(self.password, 0x1501, 1, wide(cue).as_ptr() as isize); // EM_SETCUEBANNER
             }
+            (Mode::HostProviders, Some(i)) => {
+                let entry = &self.general.host_providers.as_deref().unwrap_or_default()[i];
+                let provider = &entry.provider;
+                self.values(&[provider.id.clone(), provider.url.clone(), provider.model.clone()]);
+                put(self.texts[ENV_FIELD], provider.token_env.as_deref().unwrap_or_default());
+                self.flag(HOST_PROVIDER_ENABLED_FIELD, entry.enabled);
+                let cue = credentials::target_in(&self.config_dir, provider, credentials::Namespace::Host)
+                    .ok().map(|target| match self.credentials.lookup(&target) {
+                        Some(Some(_)) => "新密钥待保存",
+                        Some(None) => "密钥将在保存时移除",
+                        None if credentials::exists(&target) => "已保存，留空不变",
+                        None => "可直接粘贴 API 密钥",
+                    }).unwrap_or("可直接粘贴 API 密钥");
+                msg(self.password, 0x1501, 1, wide(cue).as_ptr() as isize);
+            }
             _ => {}
         }
         unsafe {
@@ -2117,7 +2172,7 @@ impl Editor {
                 let check = msg(control, BM_GETCHECK, 0, 0);
                 if check != 0 && check != BST_CHECKED as isize { return None; }
                 PluginFieldValue::Choice(check)
-            } else if self.mode == Mode::Providers && i == PASSWORD_FIELD {
+            } else if self.mode.is_provider() && i == PASSWORD_FIELD {
                 continue;
             } else if self.mode == Mode::Agents && i == PRESET_PROVIDER_FIELD {
                 if unsafe { IsWindow(self.provider_picker) } == 0 { return None; }
@@ -2168,7 +2223,8 @@ impl Editor {
         }
         self.translation_choices.clear();
         msg(combo, CB_RESETCONTENT, 0, 0);
-        let (options, selected) = translation_choices(&self.general.providers, &self.translation_binding);
+        let providers: Vec<_> = self.general.translation_providers().cloned().collect();
+        let (options, selected) = translation_choices(&providers, &self.translation_binding);
         for (choice, label) in options {
             if msg(combo, CB_ADDSTRING, 0, wide(&label).as_ptr() as isize)
                 != self.translation_choices.len() as isize
@@ -2219,14 +2275,17 @@ impl Editor {
         {
             return Err("请选择有效的翻译连接，或选「不绑定翻译连接」。".into());
         }
-        translation_value(&self.translation_binding, &self.general.providers)
+        let providers: Vec<_> = self.general.translation_providers().cloned().collect();
+        translation_value(&self.translation_binding, &providers)
     }
 
     fn verify_translation_binding_on_save(&self) -> Res<()> {
         use std::io::Read;
         let TranslationBinding::Model(model) = &self.translation_binding else { return Ok(()); };
-        translation_value(&self.translation_binding, &self.general.providers)?;
+        let providers: Vec<_> = self.general.translation_providers().cloned().collect();
+        translation_value(&self.translation_binding, &providers)?;
         if self.mode == Mode::General { self.capture_translation_binding()?; }
+        if self.general.host_providers.is_some() { return Ok(()); }
         // A separate Anywhere settings window can publish while this Host
         // form is parked. Only newly chosen destinations need this check.
         // The ordinary Host publication still owns the config revision CAS.
@@ -2880,7 +2939,7 @@ impl Editor {
     }
 
     fn show_catalog(&self) {
-        let visible = self.mode == Mode::Providers && self.index.is_some() && !self.catalog_models.is_empty();
+        let visible = self.mode.is_provider() && self.index.is_some() && !self.catalog_models.is_empty();
         show(self.catalog_label, visible);
         show(self.model_catalog, visible);
     }
@@ -2897,13 +2956,21 @@ impl Editor {
     fn catalog_target(&self) -> Res<(Provider, url::Url, String)> {
         let provider = self.provider_draft();
         let row = self.index.ok_or("请先选择模型连接。")?;
-        if provider.id.is_empty() || self.general.providers.iter().enumerate()
+        let host = self.mode == Mode::HostProviders;
+        let peers = self.general.providers.iter().filter(|_| !host).chain(
+            self.general.host_providers.iter().flatten().filter(|_| host).map(|entry| &entry.provider),
+        );
+        if provider.id.is_empty() || peers.enumerate()
             .any(|(i, other)| i != row && other.id.to_lowercase() == provider.id.to_lowercase())
         {
             return Err("请填写唯一的连接 ID，或手动填写模型名。".into());
         }
         let (endpoint, models) = core::catalog_urls(&provider)?;
-        let target = credentials::target_for_endpoint(&self.config_dir, &provider.id, &endpoint)?;
+        let target = if host {
+            credentials::target_for_endpoint_in(&self.config_dir, &provider.id, &endpoint, credentials::Namespace::Host)?
+        } else {
+            credentials::target_for_endpoint(&self.config_dir, &provider.id, &endpoint)?
+        };
         Ok((provider, models, target))
     }
 
@@ -2965,7 +3032,7 @@ impl Editor {
             Err(mpsc::TryRecvError::Disconnected) => Err("无法读取模型列表。请手动填写模型名。".into()),
         };
         self.clear_catalog();
-        if self.mode != Mode::Providers || unsafe { IsWindowVisible(self.h) } == 0 { return; }
+        if !self.mode.is_provider() || unsafe { IsWindowVisible(self.h) } == 0 { return; }
         match result {
             Ok(catalog) => {
                 for id in catalog.models {
@@ -3123,12 +3190,56 @@ impl Editor {
                 }
                 self.general.providers[i] = v;
             }
+            (Mode::HostProviders, Some(i)) => self.capture_host_provider(i)?,
             _ => {}
         }
         Ok(())
     }
+
+    fn clear_host_translation(&mut self) {
+        self.general.translation_provider.clear();
+        self.translation_binding = TranslationBinding::Unbound;
+    }
+
+    fn capture_host_provider(&mut self, row: usize) -> Res<()> {
+        let entry = HostProvider {
+            provider: self.provider_draft(), enabled: self.checked(HOST_PROVIDER_ENABLED_FIELD),
+        };
+        entry.validate()?;
+        let entries = self.general.host_providers.as_deref().ok_or("主程序连接已失效。")?;
+        let prior = entries.get(row).ok_or("主程序连接已失效。")?;
+        if entries.iter().enumerate().any(|(index, old)| index != row
+            && old.provider.id.to_lowercase() == entry.provider.id.to_lowercase())
+        {
+            return Err("主程序连接 ID 已被使用，请换一个。".into());
+        }
+        let unbind = prior != &entry && prior.provider.id.eq_ignore_ascii_case(&self.general.translation_provider);
+        let password = get(self.password).trim().to_owned();
+        let remove = self.checked(REMOVE_PASSWORD_FIELD);
+        if remove && !password.is_empty() {
+            return Err("请只选择填写新密钥或移除已保存密钥。".into());
+        }
+        if remove || !password.is_empty() {
+            let target = credentials::target_in(&self.config_dir, &entry.provider, credentials::Namespace::Host)?;
+            if remove {
+                self.credentials.remove(target);
+            } else {
+                if self.catalog_password_target.as_deref() != Some(target.as_str()) {
+                    return Err("连接地址或 ID 已改变。请为这个连接重新输入密钥。".into());
+                }
+                credentials::validate(&password)?;
+                self.credentials.set(target, password);
+            }
+        }
+        self.general.host_providers.as_mut().ok_or("主程序连接已失效。")?[row] = entry;
+        if unbind { self.clear_host_translation(); }
+        Ok(())
+    }
+
     fn add_item(&mut self) -> Res<()> {
         self.capture()?;
+        let leaves_legacy_translation = self.mode == Mode::HostProviders
+            && self.general.host_providers.is_none() && !self.general.translation_provider.is_empty();
         let n = match self.mode {
             Mode::General | Mode::Appearance | Mode::About => return Ok(()),
             Mode::Agents => {
@@ -3197,9 +3308,29 @@ impl Editor {
                 });
                 self.general.providers.len()
             }
+            Mode::HostProviders => {
+                if self.general.host_providers.is_none() {
+                    self.legacy_translation_draft = Some((
+                        self.general.translation_provider.clone(), self.translation_binding.clone(),
+                    ));
+                    self.clear_host_translation();
+                }
+                let entries = self.general.host_providers.get_or_insert_with(Vec::new);
+                if entries.len() >= 64 { return Err("主程序最多可保存 64 个 AI 提供商。".into()); }
+                let id = unique("model", entries.iter().map(|entry| entry.provider.id.as_str()));
+                entries.push(HostProvider {
+                    provider: Provider { id, url: "http://127.0.0.1:11434/v1/chat/completions".into(),
+                        model: "qwen2.5:3b".into(), token_env: None },
+                    enabled: true,
+                });
+                entries.len()
+            }
         };
         self.index = Some(n - 1);
         self.fill();
+        if leaves_legacy_translation {
+            put(self.err, "保存主程序连接后，请在「快捷键与翻译」重新选择翻译连接。");
+        }
         unsafe {
             SetFocus(self.texts[0]);
         }
@@ -3406,8 +3537,13 @@ impl Editor {
         let Some(i) = self.index else {
             return Ok(());
         };
+        let prompt = if self.mode == Mode::HostProviders {
+            "从草稿移除此提供商？保存后将移除它的主程序密钥，并解除使用它的翻译绑定。"
+        } else {
+            "从本次配置草稿移除这一项？不会删除本地文件。"
+        };
         if !(self.mode == Mode::LocalLaunch && self.local_new)
-            && !confirm(self.modal_owner(), "从本次配置草稿移除这一项？不会删除本地文件。")
+            && !confirm(self.modal_owner(), prompt)
         {
             return Ok(());
         }
@@ -3436,6 +3572,25 @@ impl Editor {
                     if self.original_targets.contains(&target) {
                         self.credentials.remove(target);
                     }
+                }
+            }
+            Mode::HostProviders => {
+                let entries = self.general.host_providers.as_mut().ok_or("主程序连接已失效。")?;
+                if i >= entries.len() { return Err("主程序连接已失效。".into()); }
+                let entry = entries.remove(i);
+                let empty = entries.is_empty();
+                if entry.provider.id.eq_ignore_ascii_case(&self.general.translation_provider) {
+                    self.clear_host_translation();
+                }
+                if empty {
+                    if let Some((id, binding)) = self.legacy_translation_draft.take() {
+                        self.general.host_providers = None;
+                        self.general.translation_provider = id;
+                        self.translation_binding = binding;
+                    }
+                }
+                if let Ok(target) = credentials::target_in(&self.config_dir, &entry.provider, credentials::Namespace::Host) {
+                    self.credentials.discard(&target);
                 }
             }
         }
@@ -3745,32 +3900,34 @@ impl Editor {
                 if self.mode == Mode::Agents && self.index.is_some() => self.refresh_dispatch_controls(),
             Event::Command(PROVIDER_VISION_CHECK, 0) if self.mode == Mode::Providers && self.index.is_some() =>
                 self.check_provider_vision()?,
-            Event::Command(FETCH_MODELS, 0) if self.mode == Mode::Providers && self.catalog_read.is_none()
+            Event::Command(FETCH_MODELS, 0) if self.mode.is_provider() && self.catalog_read.is_none()
                 && unsafe { IsWindowVisible(self.fetch_models) } != 0 =>
             {
                 if let Err(error) = self.start_catalog() {
                     put(self.catalog_status, &error);
                 }
             }
-            Event::Command(MODEL_CATALOG, code) if self.mode == Mode::Providers => self.catalog_notification(code),
-            Event::Command(PASSWORD, EDIT_CHANGED) if self.mode == Mode::Providers => {
+            Event::Command(MODEL_CATALOG, code) if self.mode.is_provider() => self.catalog_notification(code),
+            Event::Command(PASSWORD, EDIT_CHANGED) if self.mode.is_provider() => {
                 self.clear_catalog();
                 self.catalog_password_target = if get(self.password).trim().is_empty() {
                     None
+                } else if self.mode == Mode::HostProviders {
+                    credentials::target_in(&self.config_dir, &self.provider_draft(), credentials::Namespace::Host).ok()
                 } else {
                     self.catalog_target().ok().map(|(_, _, target)| target)
                 };
             }
-            Event::Command(200 | 201, EDIT_CHANGED) if self.mode == Mode::Providers => {
+            Event::Command(200 | 201, EDIT_CHANGED) if self.mode.is_provider() => {
                 self.clear_catalog();
                 self.catalog_password_target = None;
-                self.invalidate_provider_vision_if_changed();
+                if self.mode == Mode::Providers { self.invalidate_provider_vision_if_changed(); }
             }
-            Event::Command(202 | 204, EDIT_CHANGED) if self.mode == Mode::Providers => {
+            Event::Command(202 | 204, EDIT_CHANGED) if self.mode.is_provider() => {
                 self.clear_catalog();
-                self.invalidate_provider_vision_if_changed();
+                if self.mode == Mode::Providers { self.invalidate_provider_vision_if_changed(); }
             }
-            Event::Command(225, 0) if self.mode == Mode::Providers => self.clear_catalog(),
+            Event::Command(225, 0) if self.mode.is_provider() => self.clear_catalog(),
             Event::Command(ADD, 0) => self.add_item()?,
             Event::Command(TEMPLATE_SHORTCUT, 0) => self.add_shortcut_from_template()?,
             Event::RestoreShortcut(receipt) => self.restore_shortcut_fields(receipt)?,
@@ -3791,9 +3948,9 @@ impl Editor {
                 put(self.match_result, "样本或规则已变更，点「检查」。");
             }
             Event::Command(SAVE, 0) => {
-                if self.mode == Mode::Providers { self.clear_catalog(); }
-                if self.area == SettingsArea::Host { self.verify_translation_binding_on_save()?; }
+                if self.mode.is_provider() { self.clear_catalog(); }
                 self.capture()?;
+                if self.area == SettingsArea::Host { self.verify_translation_binding_on_save()?; }
                 if let Some(template) = &self.shortcut_template {
                     let draft = self.general.shortcuts.get(template.row).ok_or("新指令草稿已失效，请重新新建。")?;
                     valid_keyword(&draft.name, &draft.keyword)?;
@@ -3821,6 +3978,12 @@ impl Editor {
                     }
                     let current_targets = self.general.providers.iter()
                         .filter_map(|p| credentials::target(&self.config_dir, p).ok())
+                        .collect();
+                    self.credentials.reconcile(&self.original_targets, &current_targets);
+                }
+                if self.area == SettingsArea::Host {
+                    let current_targets = self.general.host_providers.iter().flatten().filter_map(|entry|
+                        credentials::target_in(&self.config_dir, &entry.provider, credentials::Namespace::Host).ok())
                         .collect();
                     self.credentials.reconcile(&self.original_targets, &current_targets);
                 }
@@ -4198,7 +4361,7 @@ fn translation_choices(providers: &[Provider], staged: &TranslationBinding)
     let eligible = providers.iter().filter(|provider| !provider.id.trim().is_empty()
         && counts.get(&provider.id.to_ascii_lowercase()) == Some(&1)
         && provider.endpoint().is_ok()).collect::<Vec<_>>();
-    let none = if eligible.is_empty() { "不绑定（可到 AI Anywhere 添加模型）" } else { "不绑定翻译连接" };
+    let none = if eligible.is_empty() { "不绑定（可到「AI 提供商」添加模型）" } else { "不绑定翻译连接" };
     let mut rows = vec![(TranslationBinding::Unbound, none.into())];
     let mut selected = match staged {
         TranslationBinding::Original(raw) if raw.is_empty() => Some(0),
@@ -4222,7 +4385,7 @@ fn translation_choices(providers: &[Provider], staged: &TranslationBinding)
     // endpoint is invalid, or a newly chosen same-ID destination has changed.
     let selected = selected.unwrap_or_else(|| {
         let label = match staged {
-            TranslationBinding::Original(_) if eligible.is_empty() => "原连接不可用（到 AI Anywhere 配置）",
+            TranslationBinding::Original(_) if eligible.is_empty() => "原连接不可用（可到「AI 提供商」配置）",
             TranslationBinding::Original(_) => "原连接不可用（保留原设置）",
             TranslationBinding::Model(_) => "所选连接已改变，请重新选择",
             TranslationBinding::Unbound => unreachable!(),
@@ -4604,6 +4767,7 @@ impl Panel {
     pub(crate) fn park(&mut self, current: &Settings) {
         hotkey_recorder::leave_panel(self.hwnd());
         let editor = &mut self.editor;
+        editor.local_drop.take();
         if !editor.dispatch_picker.is_null()
             && (editor.dispatch_drop.take().is_some() || msg(editor.dispatch_picker, CB_GETDROPPEDSTATE, 0, 0) != 0)
         {
@@ -6585,6 +6749,48 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_provider_settings_save_a_separate_native_editor_draft() {
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) { unsafe { DestroyWindow(self.0); } }
+        }
+        let owner = TestWindow(unsafe {
+            CreateWindowExW(0, wide("Static").as_ptr(), null(), WS_OVERLAPPEDWINDOW,
+                0, 0, 760, 480, null_mut(), null_mut(), GetModuleHandleW(null()), null())
+        });
+        assert!(!owner.0.is_null());
+        let current = Settings::default();
+        let profile = Path::new("qingdock-host-provider-native-fixture");
+        let mut panel = Panel::open(owner.0, &current, profile, profile).unwrap();
+        panel.set_bounds(0, 0, 760, 480);
+        let category = Mode::for_area(SettingsArea::Host).iter()
+            .position(|mode| *mode == Mode::HostProviders).unwrap();
+        panel.editor.change_category(category).unwrap();
+        assert_eq!(get(panel.editor.heading), "AI 提供商");
+        msg(panel.editor.add, BM_CLICK, 0, 0);
+        assert!(panel.take_outcome().is_none());
+        let provider = &current.providers[0];
+        put(panel.editor.texts[0], &provider.id);
+        put(panel.editor.texts[1], &provider.url);
+        put(panel.editor.texts[MODEL_FIELD], "host-native-fixture");
+        put(panel.editor.password, "synthetic-fixture-key");
+        assert!(panel.take_outcome().is_none());
+        msg(panel.editor.save, BM_CLICK, 0, 0);
+        let Some(Outcome::Save(draft)) = panel.take_outcome() else {
+            panic!("host provider draft did not save: {}", get(panel.editor.err));
+        };
+        assert_eq!(draft.settings.providers, current.providers);
+        let entries = draft.settings.host_providers.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].enabled);
+        assert_eq!(entries[0].provider.model, "host-native-fixture");
+        let host = credentials::target_in(profile, &entries[0].provider, credentials::Namespace::Host).unwrap();
+        assert!(draft.credentials.lookup(&host).is_some_and(|key| key.is_some()));
+        let legacy = credentials::target(profile, provider).unwrap();
+        assert!(draft.credentials.lookup(&legacy).is_none());
+    }
 
     #[test]
     fn shortcut_trial_details_make_invisible_input_and_empty_arguments_visible() {

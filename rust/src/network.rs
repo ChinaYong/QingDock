@@ -103,6 +103,15 @@ pub fn ask_scoped(
     ask_inner(provider, saved_key, turns, cancel, auto, require_remote_key, on_delta)
 }
 
+pub(crate) fn ask_host_translation(
+    provider: &Provider, scope: &Path, turns: &[Turn], cancel: &AtomicBool,
+    on_delta: impl FnMut(&str) -> Res<()>,
+) -> Res<core::Reply> {
+    let target = credentials::target_in(scope, provider, credentials::Namespace::Host)?;
+    let saved_key = credentials::read(&target)?;
+    ask_inner(provider, saved_key, turns, cancel, None, false, on_delta)
+}
+
 /// Explicit Anywhere worker only. Keep the existing detached-reply policy
 /// separate from the decoder's positive terminal evidence for launcher MRU.
 pub(crate) struct VisionReply {

@@ -603,16 +603,22 @@ impl Visibility {
 pub(crate) struct TranslationBinding {
     pub(crate) provider: core::Provider,
     pub(crate) instructions: String,
+    pub(crate) host: bool,
 }
 
 impl TranslationBinding {
     pub(crate) fn from_settings(settings: &Settings) -> Option<Self> {
         let id = &settings.translation_provider;
         if id.trim().is_empty() || settings.target_language.trim().is_empty() { return None; }
-        let mut matching = settings.providers.iter().filter(|provider| provider.id.eq_ignore_ascii_case(id));
+        let mut matching = settings.translation_providers().filter(|provider| provider.id.eq_ignore_ascii_case(id));
         let provider = matching.next()?;
         if matching.next().is_some() || provider.endpoint().is_err() { return None; }
-        Some(Self { provider: provider.clone(), instructions: settings.translation().system_prompt })
+        Some(Self { provider: provider.clone(), instructions: settings.translation().system_prompt,
+            host: !settings.uses_legacy_translation() })
+    }
+
+    pub(crate) fn plugin(settings: &Settings) -> &'static str {
+        if settings.uses_legacy_translation() { ANYWHERE } else { "" }
     }
 }
 
@@ -1348,6 +1354,9 @@ impl Registry {
                 surfaces: vec![Surface::Launcher], rules: vec![(Rule::HomeClipboardQuestion, None)],
                 preview: None, run: Run::AskAboutClipboard,
             });
+        }
+        let translation_plugin = TranslationBinding::plugin(settings);
+        if translation_plugin.is_empty() || s.enabled(translation_plugin) {
             s.translation = TranslationBinding::from_settings(settings);
             let (home, panel, title, run) = if s.translation.is_some() {
                 (HOME_TRANSLATION, PICK_TRANSLATION, format!("翻译 → {}", settings.target_language), Run::Translation)
@@ -1359,10 +1368,12 @@ impl Registry {
                 (home, Surface::Launcher, Rule::HomeTranslation),
             ] {
                 s.entries.push(Entry {
-                    id: id.into(), plugin: ANYWHERE.into(), title: title.clone(),
+                    id: id.into(), plugin: translation_plugin.into(), title: title.clone(),
                     surfaces: vec![surface], rules: vec![(rule, None)], preview: None, run: run.clone(),
                 });
             }
+        }
+        if s.enabled(ANYWHERE) {
             for p in &settings.presets {
                 if let Some(policy) = p.text_dispatch.filter(|_| p.web_url.is_none()) {
                     if text_preset_provider(settings, p.provider.as_deref()).is_ok() {
@@ -1983,7 +1994,7 @@ impl Registry {
                 QueryScope::QuickWorkbench => a.plugin == SHORTCUTS && matches!(a.run, Run::Shortcut(_)),
             };
             if !visible || !a.surfaces.contains(&surface)
-                || (command_only && a.plugin.is_empty())
+                || (command_only && a.plugin.is_empty() && !matches!(a.run, Run::Translation | Run::ConfigureTranslation))
                 || (matches!(a.run, Run::RevealLocalFile) && crate::local_reveal::candidate(input).is_none())
             {
                 continue;
@@ -3058,6 +3069,56 @@ mod tests {
             enabled.query_input(surface, &url, false).iter().any(|hit| hit.plugin == sample_id)
         ));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn host_translation_uses_its_enabled_provider_without_anywhere() {
+        let (profile, _) = fixture();
+        std::fs::write(profile.join("plugins-enabled.json"), r#"{"qingdock.anywhere":false}"#).unwrap();
+        let mut settings = Settings::parse(r#"{
+            "TranslationProvider":"same",
+            "Providers":[{"Id":"same","Url":"https://example.invalid/shared","Model":"shared"}],
+            "HostProviders":[{"Id":"same","Url":"https://example.invalid/host","Model":"host","Enabled":true}]
+        }"#).unwrap();
+        let actions = |settings: &Settings| {
+            let registry = Registry::load(settings, &profile, &profile);
+            let raw = ">fy synthetic text";
+            let input = HostInput::text(launcher_text_query(raw).0).unwrap();
+            let find = |hits: Vec<Match>| hits.into_iter()
+                .find(|hit| matches!(hit.run, Run::Translation | Run::ConfigureTranslation)).unwrap();
+            let home = find(registry.query_launcher_input(&input, true, raw));
+            let pick = find(registry.query_pick(&HostInput::text("synthetic text").unwrap(), &[]));
+            ([home, pick], registry.translation_binding().cloned())
+        };
+        let (fresh, starter) = actions(&Settings::default());
+        assert!(fresh.iter().all(|hit| hit.plugin.is_empty() && hit.run == Run::ConfigureTranslation));
+        assert!(starter.is_none());
+        let (hits, binding) = actions(&settings);
+        for hit in hits {
+            assert_eq!(hit.run, Run::Translation);
+            assert!(hit.plugin.is_empty());
+            assert_eq!(hit.input, "synthetic text");
+        }
+        let binding = binding.unwrap();
+        assert!(binding.host);
+        assert_eq!(binding.provider.model, "host");
+        assert_eq!(settings.provider("same").unwrap().model, "shared");
+
+        let mut plugin_draft = settings.clone();
+        plugin_draft.providers[0].model = "anywhere-only draft".into();
+        plugin_draft.host_providers = None;
+        let saved = core::SettingsArea::Anywhere.merge(&settings, &plugin_draft);
+        assert!(actions(&saved).1.is_some_and(|current| current == binding));
+        assert_eq!(saved.provider("same").unwrap().model, "anywhere-only draft");
+
+        settings.host_providers.as_mut().unwrap()[0].enabled = false;
+        let (hits, binding) = actions(&settings);
+        for hit in hits {
+            assert_eq!(hit.run, Run::ConfigureTranslation);
+            assert!(hit.input.is_empty());
+        }
+        assert!(binding.is_none());
+        let _ = std::fs::remove_dir_all(profile);
     }
 
     #[test]

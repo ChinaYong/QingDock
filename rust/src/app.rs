@@ -729,6 +729,16 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             }
             return hit;
         }
+        WM_MEASUREITEM if w == 0 && l != 0 => {
+            if crate::result_menu_style::measure(hwnd, &mut *(l as *mut windows_sys::Win32::UI::Controls::MEASUREITEMSTRUCT)) {
+                return 1;
+            }
+            return DefWindowProcW(hwnd, msg, w, l);
+        }
+        WM_DRAWITEM if w == 0 && l != 0 => {
+            if crate::result_menu_style::draw(hwnd, &*(l as *const DRAWITEMSTRUCT)) { return 1; }
+            return DefWindowProcW(hwnd, msg, w, l);
+        }
         WM_MEASUREITEM if (w == LIST as usize || w == NAV_MORE as usize) && l != 0 => {
             launcher_theme::measure(hwnd, l, w == LIST as usize);
             return 1;
@@ -1039,12 +1049,13 @@ struct PickTranslationOutput {
     id: u64,
     origin: PickOrigin,
     complete: bool,
+    host: bool,
 }
 
 impl TranslationOutput {
-    fn start(id: u64, origin: Option<PickOrigin>) -> Self {
+    fn start(id: u64, origin: Option<PickOrigin>, host: bool) -> Self {
         Self { text: String::new(), status: "正在翻译…".into(),
-            pick_receipt: origin.map(|origin| PickTranslationOutput { id, origin, complete: false }) }
+            pick_receipt: origin.map(|origin| PickTranslationOutput { id, origin, complete: false, host }) }
     }
 }
 
@@ -1287,6 +1298,7 @@ struct PasteTarget {
 }
 enum QuestionWire {
     Text { provider: Provider, messages: Vec<Turn>, automatic: Option<TranslationPermit>, attachment: bool },
+    HostTranslation { provider: Provider, messages: Vec<Turn> },
     Vision { request: crate::anywhere_vision::PreparedVision, track_launcher_use: bool },
 }
 enum Worker {
@@ -6211,7 +6223,7 @@ impl App {
                     let observe = self.test.then_some(observe_menu_track as fn(Option<i32>));
                     // Recheck before the intentional foreground return to the source.
                     match self.with_pick_menu(|app| {
-                        context::show_registered(app.h, pos, targets, observe).filter(|_| {
+                        context::show_registered(app.h, pos, targets, &app.settings.interface_font, observe).filter(|_| {
                             same_grid(app) && (!pick || (stamp == app.action_stamp() && session == app.pick_session
                                 && app.pick_pin_is_current()))
                         })
@@ -6240,10 +6252,11 @@ impl App {
                 recent_delete_shortcut: self.home_recent_scope(),
                 launcher_pinned: next.launcher.contains(&path),
                 panel_pinned: next.panel.contains(&path),
+                can_elevate: context::supports_elevation(&path),
             };
             use context::MenuAction::*;
             let observe = self.test.then_some(observe_menu_track as fn(Option<i32>));
-            match self.with_pick_menu(|app| context::show(app.h, pos, state, observe).filter(|_| same_grid(app))) {
+            match self.with_pick_menu(|app| context::show(app.h, pos, state, &app.settings.interface_font, observe).filter(|_| same_grid(app))) {
                 Some(Open) => return self.open_app(path, false),
                 Some(OpenLocation) => return context::open_location(&path),
                 Some(RunAdmin) => return self.open_app(path, true),
@@ -7272,13 +7285,19 @@ impl App {
         let config = &self.config;
         let previous = &self.config_revision;
         self.hotkeys.replace(self.h, Hotkeys::desired(&draft)?, || {
-            if previous.as_ref() != Some(&ConfigRevision::read(config)?) {
-                return Err(SETTINGS_FILE_CONFLICT.into());
-            }
-            native::save_json(parent, "config.json", &data)
+            let verify_revision = || {
+                if previous.as_ref() != Some(&ConfigRevision::read(config)?) {
+                    return Err(SETTINGS_FILE_CONFLICT.into());
+                }
+                Ok(())
+            };
+            verify_revision()?;
+            edit.credentials.commit_with(|| native::save_json_checked(parent, "config.json", &data, verify_revision))
         })?;
         self.config_revision = Some(ConfigRevision::File(data));
         let refresh_apps = self.settings.local_launch != draft.local_launch;
+        let choose_translation = self.settings.host_providers != draft.host_providers
+            && !self.settings.translation_provider.is_empty() && draft.translation_provider.is_empty();
         let home_snapshot = self.settings_home_layout.take()
             .or_else(|| (self.settings.result_layout != draft.result_layout)
                 .then(|| self.home_layout_snapshot()).flatten());
@@ -7289,7 +7308,9 @@ impl App {
         self.switch(View::Home);
         self.refresh_configuration(false, refresh_apps);
         let removed = home_snapshot.is_some_and(|snapshot| self.restore_home_layout(snapshot));
-        self.status(if removed {
+        self.status(if choose_translation {
+            "配置已保存。请在「快捷键与翻译」重新选择翻译连接。"
+        } else if removed {
             "配置已保存。原选中项已不在结果中，请重新选择。"
         } else {
             self.mouse_registration_issue.unwrap_or("配置已保存。")
@@ -8337,8 +8358,8 @@ impl App {
         let receipt = self.translation_output.pick_receipt.as_ref()?;
         (self.has_confirmed_empty_pick_input() && self.pick_origin == Some(receipt.origin)
             && receipt.origin.target().is_some() && receipt.complete
-            && self.registry.enabled(plugins::ANYWHERE)
-            && self.registry.plugin_visible(plugins::ANYWHERE, Surface::Selection)
+            && (receipt.host || (self.registry.enabled(plugins::ANYWHERE)
+                && self.registry.plugin_visible(plugins::ANYWHERE, Surface::Selection)))
             && !self.busy.as_ref().is_some_and(|job| job.kind == Job::Translation))
             .then_some(receipt.id)
     }
@@ -8369,10 +8390,12 @@ impl App {
                 }
             }
             plugins::ReopenOutput::Translation(_) => {
-                self.require_plugin_visible(plugins::ANYWHERE, Surface::Selection)?;
-                let user = self.config.parent().ok_or(TRANSLATION_UNAVAILABLE)?;
-                if !Registry::enabled_on_disk(user, plugins::ANYWHERE, true)? {
-                    return Err("AI Anywhere 已停用，请刷新插件。".into());
+                if self.translation_output.pick_receipt.as_ref().is_some_and(|receipt| !receipt.host) {
+                    self.require_plugin_visible(plugins::ANYWHERE, Surface::Selection)?;
+                    let user = self.config.parent().ok_or(TRANSLATION_UNAVAILABLE)?;
+                    if !Registry::enabled_on_disk(user, plugins::ANYWHERE, true)? {
+                        return Err("AI Anywhere 已停用，请刷新插件。".into());
+                    }
                 }
                 if is_current(self) && unsafe { GetForegroundWindow() == self.h } {
                     self.switch(View::Translation);
@@ -8602,6 +8625,9 @@ impl App {
                 QuestionWire::Text { provider, messages, automatic, attachment } =>
                     network::ask_scoped(&provider, &credential_scope, &messages, &stop, automatic.as_ref(), attachment, &mut delta)
                         .map(|reply| (reply.text, reply.complete_for_history)),
+                QuestionWire::HostTranslation { provider, messages } =>
+                    network::ask_host_translation(&provider, &credential_scope, &messages, &stop, &mut delta)
+                        .map(|reply| (reply.text, reply.complete_for_history)),
                 QuestionWire::Vision { request, track_launcher_use } =>
                     network::ask_vision_scoped(&credential_scope, request, &stop, &mut delta)
                         .map(|reply| (reply.reply.text, track_launcher_use && reply.positive_terminal)),
@@ -8632,13 +8658,13 @@ impl App {
             Run::ConfigureTranslation => hit.id == setup_id && expected.is_none() && hit.input.is_empty(),
             _ => false,
         };
-        if !admitted || hit.plugin != plugins::ANYWHERE || hit.input_kind != InputKind::Text {
+        if !admitted || hit.plugin != plugins::TranslationBinding::plugin(&self.settings) || hit.input_kind != InputKind::Text {
             return Err(TRANSLATION_UNAVAILABLE.into());
         }
-        self.require_plugin_visible(plugins::ANYWHERE, hit.surface)?;
+        self.require_plugin_visible(&hit.plugin, hit.surface)?;
         let user = self.config.parent().ok_or(TRANSLATION_UNAVAILABLE)?;
-        if !self.registry.enabled(plugins::ANYWHERE)
-            || !Registry::enabled_on_disk(user, plugins::ANYWHERE, true).map_err(|_| TRANSLATION_UNAVAILABLE)?
+        if !hit.plugin.is_empty() && (!self.registry.enabled(&hit.plugin)
+            || !Registry::enabled_on_disk(user, &hit.plugin, true).map_err(|_| TRANSLATION_UNAVAILABLE)?)
         {
             return Err("AI Anywhere 已停用，请刷新插件。".into());
         }
@@ -8648,7 +8674,8 @@ impl App {
             return Err(TRANSLATION_UNAVAILABLE.into());
         }
         let disk = revision.settings().map_err(|_| TRANSLATION_UNAVAILABLE)?;
-        if plugins::TranslationBinding::from_settings(&self.settings).as_ref() != expected
+        if plugins::TranslationBinding::plugin(&disk) != hit.plugin
+            || plugins::TranslationBinding::from_settings(&self.settings).as_ref() != expected
             || plugins::TranslationBinding::from_settings(&disk).as_ref() != expected
         {
             return Err(TRANSLATION_UNAVAILABLE.into());
@@ -8699,7 +8726,7 @@ impl App {
         {
             return Err(changed());
         }
-        self.require_plugin_visible(plugins::ANYWHERE, Surface::Selection)?;
+        self.require_plugin_visible(&hit.plugin, Surface::Selection)?;
         if !current(self) { return Err(changed()); }
         if !self.focus_for_pick_action() { return Ok(()); }
         if !current(self) || unsafe { GetForegroundWindow() } != self.h { return Err(changed()); }
@@ -8714,8 +8741,16 @@ impl App {
             (Run::Translation, Some(binding)) => {
                 let turns = vec![Turn::new("system", &binding.instructions), Turn::new("user", &hit.input)];
                 let origin = (hit.surface == Surface::Selection).then_some(self.pick_origin).flatten();
-                self.ask(Job::Translation, binding.provider, String::new(), turns, None, false)?;
-                self.translation_output = TranslationOutput::start(self.next, origin);
+                if binding.host {
+                    let (id, stop) = self.begin(Job::Translation, String::new(), None)?;
+                    self.status(&format!("连接 {}……", binding.provider.id));
+                    self.spawn_question_wire(Job::Translation, QuestionWire::HostTranslation {
+                        provider: binding.provider, messages: turns,
+                    }, id, stop);
+                } else {
+                    self.ask(Job::Translation, binding.provider, String::new(), turns, None, false)?;
+                }
+                self.translation_output = TranslationOutput::start(self.next, origin, binding.host);
                 self.switch(View::Translation);
                 self.refresh_output(true);
                 Ok(())
@@ -15640,7 +15675,7 @@ exit $Code
         };
         let start = |app: &mut Self, origin| {
             let (id, stop) = app.begin(Job::Translation, String::new(), None).ok()?;
-            app.translation_output = TranslationOutput::start(id, origin);
+            app.translation_output = TranslationOutput::start(id, origin, false);
             Some((id, stop))
         };
         let finish = |app: &mut Self, id, body: &str, complete| {
@@ -20775,7 +20810,7 @@ exit $Code
         let saved_panel = self.settings_panel.take();
         let saved_layout = self.settings_home_layout.take();
         self.settings.translation_provider.clear();
-        self.settings.providers = vec![provider.clone()];
+        self.settings.host_providers = Some(vec![core::HostProvider { provider: provider.clone(), enabled: true }]);
         self.settings.target_language = "ja-JP".into();
         let initial = serde_json::to_vec(&self.settings).ok().and_then(|bytes| {
             std::fs::write(&self.config, &bytes).ok()?;
@@ -20842,7 +20877,8 @@ exit $Code
             }
             let published = staged && dormant(self) && self.settings.translation_provider == provider.id
                 && ConfigRevision::read(&self.config).ok().and_then(|rev| rev.settings().ok())
-                    .is_some_and(|disk| disk.translation_provider == provider.id && disk.providers == [provider.clone()]);
+                    .is_some_and(|disk| disk.translation_provider == provider.id
+                        && disk.translation_providers().eq([&provider]));
             Self::record_smoke(format_args!(
                 "translation setup: idle={idle} opened_no_request={opened_settings} native_combo={native_combo} selected_draft_only={staged} saved_explicit_binding={published}"
             ));
@@ -20871,12 +20907,18 @@ exit $Code
             self.paste_busy = was_busy;
 
             let enabled = root.join("plugins-enabled.json");
+            let hit = match &self.items.get(current)?.1 {
+                Action::Registered(hit) => hit.clone(),
+                _ => return None,
+            };
             std::fs::write(&enabled, r#"{"qingdock.anywhere":false}"#).ok()?;
-            let disabled = self.activate().is_err() && dormant(self);
+            let disabled = self.check_translation_target(&hit).is_ok_and(|binding|
+                binding.is_some_and(|binding| binding.host)) && dormant(self);
             std::fs::remove_file(enabled).ok()?;
             let visibility = root.join(plugins::VISIBILITY_FILE);
             std::fs::write(&visibility, r#"{"qingdock.anywhere":{"HideLauncher":true}}"#).ok()?;
-            let hidden = self.activate().is_err() && dormant(self);
+            let hidden = self.check_translation_target(&hit).is_ok_and(|binding|
+                binding.is_some_and(|binding| binding.host)) && dormant(self);
             std::fs::remove_file(visibility).ok()?;
             let bound = std::fs::read(&self.config).ok()?;
             std::fs::remove_file(&self.config).ok()?;

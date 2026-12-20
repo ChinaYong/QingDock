@@ -18,6 +18,38 @@ pub struct Provider {
     #[serde(default)]
     pub token_env: Option<String>,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct HostProvider {
+    #[serde(flatten)]
+    pub provider: Provider,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
+impl HostProvider {
+    pub(crate) fn validate(&self) -> Res<()> {
+        let provider = &self.provider;
+        if provider.id.trim().is_empty() || provider.id.len() > 128 || provider.id.chars().any(char::is_control) {
+            return Err("连接 ID 必须是 1–128 字节的名称。".into());
+        }
+        if provider.url.len() > 4096 || provider.url.contains('\\')
+            || provider.url.chars().any(|c| c.is_control() || c.is_whitespace())
+            || !provider.endpoint().is_ok_and(|url| url.query().is_none())
+            || provider.model.len() > 1024
+            || provider.model.chars().any(char::is_control)
+        {
+            return Err("请填写无查询参数的 HTTPS 或本机 HTTP 推理地址，以及有效模型名。".into());
+        }
+        if provider.token_env.as_ref().is_some_and(|name|
+            name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+        {
+            return Err("密钥环境变量只接受字母、数字和下划线。".into());
+        }
+        Ok(())
+    }
+}
 impl Provider {
     pub fn endpoint(&self) -> Res<Url> {
         let u = self.endpoint_url()?;
@@ -302,6 +334,10 @@ pub struct Settings {
     pub translation_provider: String,
     pub target_language: String,
     pub providers: Vec<Provider>,
+    // None retains the legacy translation connection. An explicit empty
+    // collection means the host has opted in to its own provider namespace.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) host_providers: Option<Vec<HostProvider>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) vision_connections: Vec<VisionConnection>,
     pub presets: Vec<Preset>,
@@ -532,6 +568,7 @@ impl Default for Settings {
             // Offering a starter connection is not a saved choice to use it.
             translation_provider: String::new(),
             target_language: "zh-CN".into(),
+            host_providers: None,
             providers: vec![Provider {
                 id: "local".into(),
                 url: "http://127.0.0.1:11434/v1/chat/completions".into(),
@@ -696,6 +733,16 @@ impl Settings {
                 return Err("模型连接 ID 不得为空或重复。".into());
             }
         }
+        keys.clear();
+        if let Some(providers) = &v.host_providers {
+            if providers.len() > 64 { return Err("主程序最多可保存 64 个 AI 提供商。".into()); }
+            for entry in providers {
+                entry.validate()?;
+                if !keys.insert(entry.provider.id.trim().to_lowercase()) {
+                    return Err("主程序 AI 提供商的连接 ID 不得重复。".into());
+                }
+            }
+        }
         if v.target_language.trim().is_empty() {
             return Err("目标语言不能为空。".into());
         }
@@ -713,6 +760,18 @@ impl Settings {
             .find(|p| p.id.eq_ignore_ascii_case(id))
             .cloned()
             .ok_or_else(|| format!("未找到模型连接「{id}」。"))
+    }
+
+    pub(crate) fn translation_providers(&self) -> impl Iterator<Item = &Provider> {
+        self.providers.iter().filter(|provider| self.uses_legacy_translation()
+            && provider.id.eq_ignore_ascii_case(&self.translation_provider)).chain(
+            self.host_providers.iter().flatten().filter(|entry| entry.enabled)
+                .map(|entry| &entry.provider),
+        )
+    }
+
+    pub(crate) fn uses_legacy_translation(&self) -> bool {
+        self.host_providers.is_none() && !self.translation_provider.trim().is_empty()
     }
     pub(crate) fn vision_target(&self, id: &str) -> Option<VisionTarget> {
         if self.vision_connections.len() > 64 || id.is_empty() || id.len() > 128 { return None; }

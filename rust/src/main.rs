@@ -17,6 +17,8 @@ mod app_icons;
 #[cfg(windows)]
 mod context;
 #[cfg(windows)]
+mod result_menu_style;
+#[cfg(windows)]
 mod credentials;
 #[cfg(any(windows, test))]
 mod search;

@@ -190,6 +190,8 @@ pub use win32::{
     launcher_clipboard_sequence, read_launcher_clipboard, read_question_clipboard_text, take_shell_drop, LauncherClipboard,
 };
 #[cfg(windows)]
+pub(crate) use win32::read_drop_data;
+#[cfg(windows)]
 pub(crate) use win32::{read_home_vision_clipboard, HomeVisionClipboard, PastedRaster};
 
 #[cfg(windows)]
@@ -325,6 +327,11 @@ mod win32 {
     fn files_from_drop_bytes(bytes: &[u8]) -> Option<HostInput> {
         let paths = decode_dropfiles(bytes, decode_ansi)?;
         HostInput::files(paths.into_iter().map(PathBuf::from).collect()).ok()
+    }
+
+    /// Borrows the HGLOBAL from an OLE STGMEDIUM. Its owner releases it.
+    pub(crate) fn read_drop_data(memory: HGLOBAL) -> Option<HostInput> {
+        with_global_bytes(memory, MAX_DROP_BYTES, false, files_from_drop_bytes)
     }
 
     /// Consumes a shell drop handle, including on malformed input.

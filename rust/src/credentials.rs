@@ -20,17 +20,33 @@ use windows_sys::Win32::{
 
 pub const MAX_KEY_LEN: usize = 2560;
 
+#[derive(Clone, Copy)]
+pub(crate) enum Namespace { Shared, Host }
+
 // The Credential Manager target name comparison is case-insensitive. Encode the
 // exact endpoint and delimit all components, so two case-sensitive paths and
 // two different configurations cannot inadvertently share authorization.
 pub fn target(scope: &Path, provider: &Provider) -> Res<String> {
+    target_in(scope, provider, Namespace::Shared)
+}
+
+pub(crate) fn target_in(scope: &Path, provider: &Provider, namespace: Namespace) -> Res<String> {
     let url = provider.endpoint()?;
-    target_for_endpoint(scope, &provider.id, &url)
+    target_for_endpoint_in(scope, &provider.id, &url, namespace)
 }
 
 pub(crate) fn target_for_endpoint(scope: &Path, id: &str, endpoint: &url::Url) -> Res<String> {
+    target_for_endpoint_in(scope, id, endpoint, Namespace::Shared)
+}
+
+pub(crate) fn target_for_endpoint_in(
+    scope: &Path, id: &str, endpoint: &url::Url, namespace: Namespace,
+) -> Res<String> {
     use std::fmt::Write;
-    let mut key = String::from("QingDock/API/v1/");
+    let mut key = String::from(match namespace {
+        Namespace::Shared => "QingDock/API/v1/",
+        Namespace::Host => "QingDock/HostAPI/v1/",
+    });
     for n in scope.as_os_str().encode_wide() {
         let _ = write!(key, "{n:04x}");
     }
@@ -213,6 +229,19 @@ impl Changes {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn host_credentials_have_a_separate_target_even_for_identical_connections() {
+        let provider = Provider {
+            id: "same".into(), model: "same-model".into(),
+            url: "https://example.invalid/v1/chat/completions".into(), token_env: None,
+        };
+        let profile = Path::new("fixture-profile");
+        let shared = target(profile, &provider).unwrap();
+        let host = target_in(profile, &provider, Namespace::Host).unwrap();
+        assert_ne!(host, shared);
+        assert_eq!(target(profile, &provider).unwrap(), shared);
+    }
 
     #[test]
     fn targets_are_bound_to_scope_and_exact_endpoint() {
