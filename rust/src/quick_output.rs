@@ -33,12 +33,87 @@ const TAB_OUTPUT: u16 = 104;
 const TAB_SETTINGS: u16 = 105;
 const HOME: u16 = 106;
 const TAB_RUN: u16 = 107;
+const TAB_TRIAL: u16 = 108;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Page { Run, Output, Settings }
+pub(crate) enum Page { Run, Output, TrialOutput, Settings }
+
+impl Page {
+    pub(crate) fn shows_output(self) -> bool {
+        matches!(self, Self::Output | Self::TrialOutput)
+    }
+}
 
 pub(crate) fn header_height(frame: HWND) -> i32 {
     unsafe { 42 * GetDpiForWindow(frame).max(96) as i32 / 96 }
+}
+
+pub(crate) fn confirm_trial(owner: HWND, details: &str) -> bool {
+    // A multiline Edit keeps long paths, argument lists and input inspectable.
+    #[repr(C, align(4))]
+    struct Template {
+        header: DLGTEMPLATE,
+        menu_class_title: [u16; 3],
+    }
+
+    unsafe extern "system" fn dialog_proc(h: HWND, message: u32, w: WPARAM, l: LPARAM) -> isize {
+        match message {
+            WM_INITDIALOG => {
+                let mut bounds = RECT::default();
+                GetClientRect(h, &mut bounds);
+                let instance = GetModuleHandleW(null());
+                let dpi = GetDpiForWindow(h).max(96) as i32;
+                let px = |dp| dp * dpi / 96;
+                let margin = px(12);
+                let footer = bounds.bottom - px(42);
+                let body = CreateWindowExW(WS_EX_CLIENTEDGE, wide("Edit").as_ptr(), l as *const u16,
+                    WS_VISIBLE | WS_CHILD | WS_TABSTOP | WS_VSCROLL
+                        | (ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | ES_WANTRETURN) as u32,
+                    margin, margin, bounds.right - 2 * margin, footer - 2 * margin,
+                    h, null_mut(), instance, null());
+                let button = |text: &str, id: i32, offset, style| CreateWindowExW(
+                    0, wide("Button").as_ptr(), wide(text).as_ptr(), WS_VISIBLE | WS_CHILD | WS_TABSTOP | style,
+                    bounds.right - px(offset), footer, px(80), px(28), h, id as usize as _, instance, null(),
+                );
+                let run = button("确认试运行", IDOK, 180, BS_PUSHBUTTON as u32);
+                let cancel = button("取消", IDCANCEL, 92, BS_DEFPUSHBUTTON as u32);
+                if [body, run, cancel].into_iter().any(|control| control.is_null()) {
+                    EndDialog(h, IDCANCEL as isize);
+                    return 1;
+                }
+                let font = GetStockObject(DEFAULT_GUI_FONT);
+                for control in [body, run, cancel] { SendMessageW(control, WM_SETFONT, font as usize, 1); }
+                SetWindowTextW(h, wide("确认快捷指令试运行").as_ptr());
+                SendMessageW(h, DM_SETDEFID, IDCANCEL as usize, 0);
+                SetFocus(body);
+                0
+            }
+            WM_COMMAND if w as u16 == IDOK as u16 && l as HWND == GetDlgItem(h, IDOK) && l != 0 => {
+                EndDialog(h, IDOK as isize);
+                1
+            }
+            WM_CLOSE | WM_COMMAND if message == WM_CLOSE || w as u16 == IDCANCEL as u16 => {
+                EndDialog(h, IDCANCEL as isize);
+                1
+            }
+            _ => 0,
+        }
+    }
+
+    let template = Template {
+        header: DLGTEMPLATE {
+            style: WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME as u32 | DS_CENTER as u32,
+            dwExtendedStyle: 0,
+            cdit: 0,
+            x: 0, y: 0, cx: 282, cy: 168,
+        },
+        menu_class_title: [0; 3],
+    };
+    let details = wide(details);
+    unsafe {
+        DialogBoxIndirectParamW(GetModuleHandleW(null()), &template.header, owner,
+            Some(dialog_proc), details.as_ptr() as LPARAM) == IDOK as isize
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,6 +129,7 @@ pub(crate) enum Action {
     Save,
     Cancel,
     Output,
+    TrialOutput,
     Settings,
     RunPage,
     Home,
@@ -99,8 +175,8 @@ impl Slot {
     fn permits(&self, action: Action) -> bool {
         let Some(page) = self.page else { return false; };
         match action {
-            Action::Output | Action::Settings | Action::RunPage | Action::Home => true,
-            _ => page == Page::Output && self.displayed.is_some_and(|display| display.permits(action)),
+            Action::Output | Action::TrialOutput | Action::Settings | Action::RunPage | Action::Home => true,
+            _ => page.shows_output() && self.displayed.is_some_and(|display| display.permits(action)),
         }
     }
 }
@@ -118,6 +194,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) ->
                 SAVE_OUTPUT => Action::Save,
                 CANCEL_PROCESS => Action::Cancel,
                 TAB_OUTPUT => Action::Output,
+                TAB_TRIAL => Action::TrialOutput,
                 TAB_SETTINGS => Action::Settings,
                 TAB_RUN => Action::RunPage,
                 HOME => Action::Home,
@@ -162,6 +239,7 @@ pub(crate) struct Pane {
     instance: u64,
     run_tab: HWND,
     output_tab: HWND,
+    trial_tab: HWND,
     settings_tab: HWND,
     home: HWND,
     label: HWND,
@@ -171,6 +249,7 @@ pub(crate) struct Pane {
     save: HWND,
     cancel: HWND,
     projected: Option<(u64, bool)>,
+    trial_available: bool,
 }
 
 impl Pane {
@@ -201,6 +280,7 @@ impl Pane {
             );
             let run_tab = child("Button", "运行", WS_TABSTOP, 0, TAB_RUN);
             let output_tab = child("Button", "输出", WS_TABSTOP, 0, TAB_OUTPUT);
+            let trial_tab = child("Button", "试运行输出", WS_TABSTOP, 0, TAB_TRIAL);
             let settings_tab = child("Button", "设置", WS_TABSTOP, 0, TAB_SETTINGS);
             let home = child("Button", "返回轻坞", WS_TABSTOP, 0, HOME);
             let label = child("Static", "指令输出", 0, 0, 0);
@@ -211,7 +291,7 @@ impl Pane {
             let copy = child("Button", "复制输出", WS_TABSTOP, 0, COPY_OUTPUT);
             let save = child("Button", "保存输出", WS_TABSTOP, 0, SAVE_OUTPUT);
             let cancel = child("Button", "取消运行", WS_TABSTOP, 0, CANCEL_PROCESS);
-            let children = [run_tab, output_tab, settings_tab, home, label, text, state, copy, save, cancel];
+            let children = [run_tab, output_tab, trial_tab, settings_tab, home, label, text, state, copy, save, cancel];
             if children.iter().any(|child| child.is_null()) {
                 DestroyWindow(hwnd);
                 return Err("无法创建快捷指令输出控件。".into());
@@ -223,6 +303,7 @@ impl Pane {
             EnableWindow(copy, 0);
             EnableWindow(save, 0);
             EnableWindow(cancel, 0);
+            ShowWindow(trial_tab, SW_HIDE);
             let instance = NEXT_PANE.with(|next| {
                 let instance = next.get().wrapping_add(1);
                 next.set(instance);
@@ -231,7 +312,8 @@ impl Pane {
             SLOTS.with(|slots| slots.borrow_mut().push(Slot {
                 hwnd, parent, instance, presentation: 0, displayed: None, page: None, pending: None, destroyed: false,
             }));
-            Ok(Self { hwnd, instance, run_tab, output_tab, settings_tab, home, label, text, state, copy, save, cancel, projected: None })
+            Ok(Self { hwnd, instance, run_tab, output_tab, trial_tab, settings_tab, home, label, text, state,
+                copy, save, cancel, projected: None, trial_available: false })
         }
     }
 
@@ -243,7 +325,7 @@ impl Pane {
     pub(crate) fn layout(&self, bounds: RECT, page: Page) {
         unsafe {
             let width = (bounds.right - bounds.left).max(1);
-            let height = if page == Page::Output { (bounds.bottom - bounds.top).max(1) }
+            let height = if page.shows_output() { (bounds.bottom - bounds.top).max(1) }
                 else { header_height(self.hwnd) };
             let dpi = GetDpiForWindow(self.hwnd).max(96) as i32;
             let px = |dp| dp * dpi / 96;
@@ -252,8 +334,11 @@ impl Pane {
             let button_width = ((width - px(40)) / 3).clamp(1, px(112));
             let body_width = (width - margin * 2).max(1);
             MoveWindow(self.hwnd, bounds.left, bounds.top, width, height, 1);
-            let top_button = ((width - px(48)) / 4).clamp(1, px(98));
-            for (i, field) in [self.run_tab, self.output_tab, self.settings_tab, self.home].into_iter().enumerate() {
+            let columns = if self.trial_available { 5 } else { 4 };
+            let top_button = ((width - px(16 + 8 * columns)) / columns).clamp(1, px(98));
+            for (i, field) in [self.run_tab, self.output_tab, self.trial_tab, self.settings_tab, self.home]
+                .into_iter().filter(|field| *field != self.trial_tab || self.trial_available).enumerate()
+            {
                 MoveWindow(field, margin + i as i32 * (top_button + px(8)), px(7), top_button, px(27), 1);
             }
             MoveWindow(self.label, margin, px(39), body_width, px(18), 1);
@@ -276,12 +361,20 @@ impl Pane {
         unsafe {
             SetWindowTextW(self.run_tab, wide(if page == Page::Run { "运行（当前）" } else { "运行" }).as_ptr());
             SetWindowTextW(self.output_tab, wide(if page == Page::Output { "输出（当前）" } else { "输出" }).as_ptr());
-            SetWindowTextW(self.settings_tab, wide(if page == Page::Settings { "设置（当前）" } else { "设置" }).as_ptr());
+            SetWindowTextW(self.trial_tab, wide(if page == Page::TrialOutput { "试运行（当前）" } else { "试运行输出" }).as_ptr());
+            let settings = match page { Page::Settings => "设置（当前）", Page::TrialOutput => "返回编辑", _ => "设置" };
+            SetWindowTextW(self.settings_tab, wide(settings).as_ptr());
             for field in [self.label, self.text, self.state, self.copy, self.save, self.cancel] {
-                ShowWindow(field, if page == Page::Output { SW_SHOWNA } else { SW_HIDE });
+                ShowWindow(field, if page.shows_output() { SW_SHOWNA } else { SW_HIDE });
             }
             ShowWindow(self.hwnd, SW_SHOWNA);
         }
+    }
+
+    pub(crate) fn set_trial_available(&mut self, available: bool) {
+        if self.trial_available == available { return; }
+        self.trial_available = available;
+        unsafe { ShowWindow(self.trial_tab, if available { SW_SHOWNA } else { SW_HIDE }); }
     }
 
     pub(crate) fn hide(&self) {
@@ -293,7 +386,7 @@ impl Pane {
         unsafe { ShowWindow(self.hwnd, SW_HIDE); }
     }
 
-    pub(crate) fn present(&mut self, job: Option<u64>, phase: Phase, text: &str, status: &str) {
+    pub(crate) fn present(&mut self, job: Option<u64>, phase: Phase, title: &str, text: &str, status: &str) {
         let displayed = job.map(|job| Presented { job, phase, nonblank: !text.trim().is_empty() });
         if self.update_slot(|slot| {
             if slot.displayed != displayed {
@@ -309,6 +402,7 @@ impl Pane {
             if self.projected != projection {
                 let display = windows_text(text);
                 SetWindowTextW(self.text, wide(&display).as_ptr());
+                SetWindowTextW(self.label, wide(title).as_ptr());
                 self.projected = projection;
             }
             SetWindowTextW(self.state, wide(status).as_ptr());
@@ -342,13 +436,13 @@ impl Pane {
     }
 
     pub(crate) fn is_action_button(&self, button: HWND) -> bool {
-        [self.run_tab, self.output_tab, self.settings_tab, self.home, self.copy, self.save, self.cancel].contains(&button)
+        [self.run_tab, self.output_tab, self.trial_tab, self.settings_tab, self.home, self.copy, self.save, self.cancel].contains(&button)
             && unsafe { GetParent(button) == self.hwnd && IsWindowVisible(button) != 0 && IsWindowEnabled(button) != 0 }
     }
 
     pub(crate) fn has_pending_navigation(&self) -> bool {
         self.update_slot(|slot| slot.pending.is_some_and(|request|
-            matches!(request.action, Action::RunPage | Action::Output | Action::Settings | Action::Home)))
+            matches!(request.action, Action::RunPage | Action::Output | Action::TrialOutput | Action::Settings | Action::Home)))
             .unwrap_or(true)
     }
 
@@ -366,6 +460,7 @@ impl Pane {
             Action::Save => self.save,
             Action::Cancel => self.cancel,
             Action::Output => self.output_tab,
+            Action::TrialOutput => self.trial_tab,
             Action::RunPage => self.run_tab,
             Action::Settings => self.settings_tab,
             Action::Home => self.home,

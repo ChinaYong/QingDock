@@ -8,6 +8,7 @@ use crate::{
     launcher_theme::{self, Palette, ThemeChoice},
     local_launch::{LocalLaunchEntries, LocalLaunchEntry, MAX_LOCAL_ENTRIES},
     native::wide,
+    plugins::{CheckedShortcutSample, Surface},
     result_layout::ResultLayout,
     search::ShuangpinScheme,
 };
@@ -75,6 +76,8 @@ const PRESET_TEXT_DISPATCH: u16 = 119;
 const RESTORE_SHORTCUT: u16 = 120;
 const IMPORT_SHORTCUTS: u16 = 121;
 const TRANSLATION_PROVIDER: u16 = 122;
+const TRIAL_HOME: u16 = 123;
+const TRIAL_PICK: u16 = 124;
 const TRANSLATION_PROVIDER_FIELD: usize = 4;
 const MODEL_FIELD: usize = 2;
 const EDIT_CHANGED: u16 = 0x0300;
@@ -652,7 +655,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
             );
             return 1;
         }
-        WM_DRAWITEM if l != 0 && matches!(w as u16, ADD | REMOVE | TEMPLATE_SHORTCUT | RESTORE_SHORTCUT | IMPORT_SHORTCUTS | FIND_SHORTCUT | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK | OPEN_PLUGINS | FETCH_MODELS) => {
+        WM_DRAWITEM if l != 0 && matches!(w as u16, ADD | REMOVE | TEMPLATE_SHORTCUT | RESTORE_SHORTCUT | IMPORT_SHORTCUTS | FIND_SHORTCUT | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK | TRIAL_HOME | TRIAL_PICK | OPEN_PLUGINS | FETCH_MODELS) => {
             launcher_theme::draw_settings_button(
                 h, &*(l as *const DRAWITEMSTRUCT), chrome_palette(h), w == SAVE as usize,
             );
@@ -694,7 +697,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
         }
     }
     let event = match m {
-        WM_COMMAND if (matches!(w as u16, CAT | TRANSLATION_PROVIDER | PRESET_PROVIDER | PRESET_TEXT_DISPATCH | FETCH_MODELS | MODEL_CATALOG | TEMPLATE_SHORTCUT | FIND_SHORTCUT | LIVE_THEME | LIVE_LAYOUT | LIVE_DOUBLE_PINYIN)
+        WM_COMMAND if (matches!(w as u16, CAT | TRANSLATION_PROVIDER | PRESET_PROVIDER | PRESET_TEXT_DISPATCH | FETCH_MODELS | MODEL_CATALOG | TEMPLATE_SHORTCUT | FIND_SHORTCUT | LIVE_THEME | LIVE_LAYOUT | LIVE_DOUBLE_PINYIN | TRIAL_HOME | TRIAL_PICK)
             || (matches!(w as u16, LIST | ADD | REMOVE | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK)
                 && crate::plugin_frame::is_plugin_frame(GetAncestor(h, GA_ROOT)))
             || (matches!(w as u16, PROVIDER_VISION_CHECK | PRESET_IMAGE_CHECK | PRESET_FILE_BODY_CHECK | PRESET_PANEL_PNG_CHECK | PRESET_PANEL_JPEG_CHECK | PRESET_PANEL_LARGE_JPEG_CHECK)
@@ -898,6 +901,8 @@ struct Editor {
     match_check: HWND,
     match_result: HWND,
     match_open: bool,
+    trial_buttons: [HWND; 2],
+    checked_sample: Option<CheckedShortcutSample>,
     password: HWND,
     credentials: Changes,
     original_targets: BTreeSet<String>,
@@ -1163,6 +1168,8 @@ impl Editor {
         let match_result = win(h, "Edit", "",
             WS_TABSTOP | WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | ES_WANTRETURN) as u32,
             WS_EX_CLIENTEDGE, 0);
+        let trial_buttons = [(TRIAL_HOME, "试运行（首页）"), (TRIAL_PICK, "试运行（面板）")]
+            .map(|(id, label)| win(h, "Button", label, WS_TABSTOP | BS_OWNERDRAW as u32, 0, id));
         let catalog_status = win(h, "Static", "", SS_NOPREFIX, 0, 0);
         let dispatch_help = if area == SettingsArea::Anywhere {
             win(h, "Static", "", SS_NOPREFIX, 0, 0)
@@ -1183,6 +1190,7 @@ impl Editor {
             .chain(appearance)
             .chain(appearance_labels)
             .chain([match_toggle, match_label, match_sample, match_check, match_result])
+            .chain(trial_buttons)
             .any(|v| v.is_null())
             || (area == SettingsArea::Shortcuts
                 && [template_shortcut, shortcut_find_label, shortcut_find_edit, shortcut_find_next]
@@ -1242,6 +1250,8 @@ impl Editor {
             match_check,
             match_result,
             match_open: false,
+            trial_buttons,
+            checked_sample: None,
             password,
             credentials: Changes::default(),
             original_targets: if area == SettingsArea::Anywhere {
@@ -1390,6 +1400,7 @@ impl Editor {
             } else { None };
             let match_available = matches!(self.mode, Mode::Commands | Mode::Agents) && self.index.is_some();
             let match_open = match_available && self.match_open;
+            let trial_visible = match_open && self.mode == Mode::Commands && self.detached.is_some();
             let dispatch_visible = self.mode == Mode::Agents && self.index.is_some();
             let dispatch_extra = if dispatch_visible {
                 DISPATCH_EXTRA_HEIGHT
@@ -1399,7 +1410,8 @@ impl Editor {
                     + if core::EXPLORER_LARGE_JPEG_PREVIEW_READY { 28 } else { 0 }
             } else { 0 };
             let vision_extra = if self.mode == Mode::Providers && self.index.is_some() { VISION_EXTRA_HEIGHT } else { 0 };
-            let extra = dispatch_extra + vision_extra + if match_open { MATCH_EXTRA_HEIGHT } else { 0 };
+            let extra = dispatch_extra + vision_extra + if match_open { MATCH_EXTRA_HEIGHT } else { 0 }
+                + if trial_visible { 28 } else { 0 };
             let height = px(MIN_FORM_HEIGHT + extra).max(client.bottom);
             let previous = scroll_info(self.h, SIF_POS).nPos;
             let scroll = SCROLLINFO {
@@ -1493,6 +1505,7 @@ impl Editor {
                 .chain(self.paragraphs)
                 .chain(self.paragraph_labels)
                 .chain(self.checks)
+                .chain(self.trial_buttons)
                 .chain(self.appearance)
                 .chain(self.appearance_labels)
                 {
@@ -1595,6 +1608,7 @@ impl Editor {
             for field in [self.match_label, self.match_sample, self.match_check, self.match_result] {
                 show(field, match_open);
             }
+            for button in self.trial_buttons { show(button, trial_visible); }
             if match_open {
                 let top = h + dispatch_extra - 36;
                 rect(self.match_toggle, w - 112, top, 96, 23);
@@ -1602,6 +1616,11 @@ impl Editor {
                 rect(self.match_sample, EDGE, top + 27, w - 108, 52);
                 rect(self.match_check, w - 84, top + 27, 68, 24);
                 rect(self.match_result, EDGE, top + 85, w - EDGE * 2, 72);
+                if trial_visible {
+                    for (i, button) in self.trial_buttons.into_iter().enumerate() {
+                        rect(button, EDGE + i as i32 * 128, top + 160, 120, 26);
+                    }
+                }
             } else if match_available {
                 rect(self.match_toggle, w - 282, footer, 98, 28);
             }
@@ -2612,6 +2631,7 @@ impl Editor {
 
     fn clear_match_preview(&mut self) {
         self.match_open = false;
+        self.set_checked_sample(None);
         put(self.match_toggle, if self.mode == Mode::Agents { "试配文字…" } else { "测试匹配…" });
         put(self.match_sample, "");
         msg(self.match_sample, EM_EMPTYUNDOBUFFER, 0, 0);
@@ -2639,23 +2659,47 @@ impl Editor {
         }
     }
 
-    fn check_match_preview(&self) {
+    fn set_checked_sample(&mut self, checked: Option<CheckedShortcutSample>) {
+        for (i, button) in self.trial_buttons.into_iter().enumerate() {
+            unsafe { EnableWindow(button, checked.as_ref().is_some_and(|value| value.inputs[i].is_some()) as i32); }
+        }
+        self.checked_sample = checked;
+    }
+
+    fn check_match_preview(&mut self) {
         let Some(index) = self.index.filter(|_| matches!(self.mode, Mode::Commands | Mode::Agents) && self.match_open) else { return; };
+        self.set_checked_sample(None);
         let preview = (|| -> Res<String> {
             let (sample, at_limit) = match_sample_text(self.match_sample)?;
             if self.mode == Mode::Agents {
                 return self.check_preset_sample(index, &sample, at_limit);
             }
             let shortcut = self.read_shortcut(index, false)?;
-            let [home, panel] = crate::plugins::Registry::preview_shortcut(&shortcut, &sample)?;
-            Ok(format_shortcut_preview(home.as_deref(), panel.as_deref(), shortcut.use_input,
-                sample.contains(['\r', '\n']), at_limit))
+            let checked = CheckedShortcutSample::check(&shortcut, &sample)?;
+            let [home, panel] = &checked.inputs;
+            let preview = format_shortcut_preview(home.as_deref(), panel.as_deref(), shortcut.use_input,
+                sample.contains(['\r', '\n']), at_limit);
+            self.set_checked_sample(Some(checked));
+            Ok(preview)
         })();
         let shown = preview.unwrap_or_else(|error| compact_match_text(&error, 72));
         put(self.match_result, &shown);
         msg(self.match_result, EM_SETSEL, 0, 0);
         msg(self.match_result, EM_SCROLLCARET, 0, 0);
         unsafe { make_field_visible(self.h, self.match_result); }
+    }
+
+    fn shortcut_trial(&self, surface: Surface) -> Res<ShortcutTrial> {
+        let stale = || "样本或规则已变更，请重新检查。".to_owned();
+        let row = self.index.filter(|&row| self.area == SettingsArea::Shortcuts && self.match_open
+            && self.mode == Mode::Commands && self.detached.is_some()
+            && msg(self.list, LB_GETCURSEL, 0, 0) == row as isize).ok_or_else(stale)?;
+        if composing(self.match_sample) { return Err("请完成输入法组字后再试运行。".into()); }
+        let (sample, _) = match_sample_text(self.match_sample)?;
+        let draft = self.read_shortcut(row, true)?;
+        let input = self.checked_sample.as_ref().and_then(|checked| checked.input(&draft, &sample, surface))
+            .ok_or_else(stale)?.to_owned();
+        Ok(ShortcutTrial { editor: self.h, row, draft, surface, sample, input })
     }
 
     fn check_preset_sample(&self, index: usize, sample: &str, at_limit: bool) -> Res<String> {
@@ -3103,6 +3147,7 @@ impl Editor {
         self.general.shortcuts[row] = baseline.record.clone();
         self.loaded_plugin_fields = Some(baseline.values.clone());
         if self.match_open {
+            self.set_checked_sample(None);
             put(self.match_result, "字段已恢复，点「检查」重新预览。");
         }
         put(self.err, "已恢复进入本条指令时的字段，其他草稿不变。");
@@ -3511,8 +3556,9 @@ impl Editor {
             Event::Command(SCRIPT_EDITOR, 0) => self.author_script()?,
             Event::Command(MATCH_TOGGLE, 0) => self.toggle_match_preview(),
             Event::Command(MATCH_CHECK, 0) => self.check_match_preview(),
-            Event::Command(MATCH_SAMPLE | 200 | 201 | 204 | 205, 0x0300)
+            Event::Command(MATCH_SAMPLE | 200 | 201 | 204 | 205 | 209, EDIT_CHANGED)
             | Event::Command(226 | 227, 0) if self.match_open && self.mode == Mode::Commands => {
+                self.set_checked_sample(None);
                 put(self.match_result, "样本或规则已变更，点「检查」。");
             }
             Event::Command(SAVE, 0) => {
@@ -3617,7 +3663,7 @@ fn match_sample_text(sample: HWND) -> Res<(String, bool)> {
     Ok((text, got == MATCH_SAMPLE_LIMIT))
 }
 
-fn shortcut_payload_json(input: &str) -> String {
+pub(crate) fn shortcut_payload_json(input: &str) -> String {
     use std::fmt::Write as _;
     let first = input.len() - input.trim_start_matches(' ').len();
     let end = input.trim_end_matches(' ').len();
@@ -4027,6 +4073,17 @@ pub enum Outcome {
     OpenPlugins,
     Back,
     Save(SettingsDraft),
+    Trial(ShortcutTrial),
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct ShortcutTrial {
+    editor: HWND,
+    row: usize,
+    sample: String,
+    pub(crate) draft: Shortcut,
+    pub(crate) surface: Surface,
+    pub(crate) input: String,
 }
 
 impl Panel {
@@ -4105,6 +4162,17 @@ impl Panel {
     pub(crate) fn shortcut_draft_unchanged(&self, baseline: &[Shortcut]) -> bool {
         self.area() == SettingsArea::Shortcuts && self.editor.general.shortcuts == baseline
             && self.editor.plugin_fields_unchanged()
+    }
+
+    pub(crate) fn shortcut_trial_is_current(&self, trial: &ShortcutTrial) -> bool {
+        let pending = EVENTS.with(|events| events.borrow().get(&(self.hwnd() as usize)).is_some_and(|events|
+            events.iter().any(|event| match event {
+                Event::Resize => false,
+                Event::Command(id, code) => *code == EDIT_CHANGED || *code == 0 || (*id == LIST && *code == ON_SEL),
+                _ => true,
+            })));
+        !pending && self.editor.modal_return_is_current()
+            && self.editor.shortcut_trial(trial.surface).is_ok_and(|current| &current == trial)
     }
 
     pub(crate) fn anywhere_draft_unchanged(&self, providers: &[Provider], presets: &[Preset],
@@ -4310,7 +4378,7 @@ impl Panel {
             }
             return true;
         }
-        if focus == message.hwnd && [e.plugins, e.fetch_models].contains(&focus)
+        if focus == message.hwnd && [e.plugins, e.fetch_models].into_iter().chain(e.trial_buttons).any(|h| h == focus)
             && message.message == WM_KEYDOWN && message.wParam == VK_RETURN as usize
         {
             if message.lParam & (1 << 30) == 0 {
@@ -4707,6 +4775,12 @@ impl Panel {
         opened && checked && self.take_outcome().is_none() && !self.editor.match_open
     }
 
+    pub(crate) fn shortcut_trial_fixture_controls(&self) -> ([HWND; 6], [HWND; 2]) {
+        let editor = &self.editor;
+        ([editor.match_toggle, editor.match_sample, editor.match_check, editor.text_at(3),
+            editor.text_at(0), editor.checks[8]], editor.trial_buttons)
+    }
+
     pub(crate) fn sys_shortcut_default_consent_fixture(&self) -> bool {
         let editor = &self.editor;
         editor.mode == Mode::Commands && editor.index.is_some()
@@ -5009,6 +5083,18 @@ impl Panel {
                 self.last_focus.set(self.editor.plugins);
                 EVENTS.with(|v| v.borrow_mut().remove(&owner));
                 return Some(Outcome::OpenPlugins);
+            }
+            if let Event::Command(id @ (TRIAL_HOME | TRIAL_PICK), 0) = event {
+                let i = usize::from(id == TRIAL_PICK);
+                let button = self.editor.trial_buttons[i];
+                if unsafe { IsWindowVisible(button) != 0 && IsWindowEnabled(button) != 0 } {
+                    let surface = [Surface::Launcher, Surface::Selection][i];
+                    match self.editor.shortcut_trial(surface) {
+                        Ok(trial) => return Some(Outcome::Trial(trial)),
+                        Err(error) => self.show_error(&error),
+                    }
+                }
+                continue;
             }
             if let Err(error) = self.editor.event(event) {
                 put(self.editor.err, &error);

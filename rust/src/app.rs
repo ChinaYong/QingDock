@@ -1003,7 +1003,7 @@ impl View {
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ProcessLane { Quick, Host }
+enum ProcessLane { Quick, ShortcutTrial, Host }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Job {
@@ -1076,6 +1076,7 @@ struct ProcessOutput {
     id: u64,
     text: String,
     status: String,
+    title: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -1779,7 +1780,7 @@ impl QuickSettingsWindow {
                     run.controls.show(bounds, unsafe { GetDpiForWindow(self.frame.hwnd()) });
                 }
             }
-            QuickPage::Output => {}
+            QuickPage::Output | QuickPage::TrialOutput => {}
         }
     }
 }
@@ -1903,6 +1904,7 @@ struct App {
     log: String,
     process_output: Option<ProcessOutput>, // Host lane only.
     quick_process_output: Option<ProcessOutput>,
+    shortcut_trial_output: Option<ProcessOutput>,
     log_process: Option<u64>,
     image_copy_report: Option<ImageCopyReport>,
     home_image_inspection: Option<HomeImageInspection>,
@@ -2320,7 +2322,7 @@ unsafe extern "system" fn answer_owned_smoke_dialog(owner: HWND, _: u32, _: usiz
         }
         let button = GetDlgItem(dialog, fixture.choice);
         if button.is_null() { return; }
-        if fixture.title == "确认执行" {
+        if matches!(fixture.title, "确认执行" | "确认快捷指令试运行") {
             QUICK_RUN_SMOKE.with(|state| {
                 if let Some(mut run) = state.get().filter(|run|
                     run.frame == owner && IsChild(owner, run.query) != 0
@@ -3104,6 +3106,7 @@ impl App {
             log: String::new(),
             process_output: None,
             quick_process_output: None,
+            shortcut_trial_output: None,
             log_process: None,
             image_copy_report: None,
             home_image_inspection: None,
@@ -7095,6 +7098,16 @@ impl App {
                     }
                 }
             }
+            settings_ui::Outcome::Trial(trial) => {
+                if let Err(error) = self.run_shortcut_trial(trial) {
+                    if let Some(editor) = self.quick_settings.as_ref()
+                        .filter(|window| window.page == QuickPage::Settings && window.frame.is_foreground())
+                        .and_then(|window| window.editor.as_ref())
+                    {
+                        editor.show_error(&error);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -7410,7 +7423,7 @@ impl App {
                         self.refresh_theme();
                     }
                 }
-                settings_ui::Outcome::Appearance(_) => {}
+                settings_ui::Outcome::Appearance(_) | settings_ui::Outcome::Trial(_) => {}
                 settings_ui::Outcome::Back => self.return_to_plugins(true),
                 settings_ui::Outcome::Cancel if area.is_some() => self.return_to_plugins(false),
                 settings_ui::Outcome::Cancel => {
@@ -8004,6 +8017,75 @@ impl App {
         format!("执行本地指令「{}」？\n{}\n\n{notice}", command.name, path.display())
     }
 
+    fn run_shortcut_trial(&mut self, trial: settings_ui::ShortcutTrial) -> Res<()> {
+        let stale = || "编辑会话、样本或执行条件已改变，未试运行。".to_owned();
+        let owner = self.quick_settings.as_ref().ok_or_else(stale)?.frame.hwnd();
+        let catalog = self.catalog_revision;
+        let current = |app: &Self| {
+            !app.quit && catalog == app.catalog_revision && !has_pending_session_event_since(0)
+                && !EVENTS.with(|events| events.borrow().iter().any(|event| matches!(event, Event::Tray(_))))
+                && !Self::quick_window_transition_pending(owner)
+                && app.quick_settings.as_ref().is_some_and(|window|
+                    window.frame.hwnd() == owner && window.frame.is_foreground() && window.page == QuickPage::Settings
+                        && window.output.as_ref().is_none_or(|pane| !pane.has_pending_navigation())
+                        && window.editor.as_ref().is_some_and(|editor| editor.shortcut_trial_is_current(&trial)))
+        };
+        let verify = |app: &Self| -> Res<()> {
+            if !current(app) { return Err(stale()); }
+            if app.user_job_active() { return Err("已有操作在运行，请先查看输出或取消。".into()); }
+            let user = app.config.parent().ok_or("配置目录不存在。")?;
+            if !app.registry.quick_workbench_enabled() || !Registry::enabled_on_disk(user, plugins::SHORTCUTS, true)? {
+                return Err("快捷指令已停用，请启用后再试运行。".into());
+            }
+            app.ensure_config_revision()?;
+            if !current(app) { return Err(stale()); }
+            Ok(())
+        };
+        verify(self)?;
+        let user = self.config.parent().ok_or("配置目录不存在。")?;
+        let program = native::script_path(&trial.draft, &self.exe, user)?;
+        let identity = native::shortcut_program_identity(&program)?;
+        let program_text = program.to_str().ok_or("无法完整显示指令程序路径。")?;
+        let surface = match trial.surface {
+            Surface::Launcher => "首页",
+            Surface::Selection => "超级面板（样本文字）",
+        };
+        let title = format!("试运行 · {} · {surface}", consent_identity(&trial.draft.name, CONSENT_ACTION_UNITS));
+        let args = trial.draft.args.iter().map(|arg| settings_ui::shortcut_payload_json(arg)).collect::<Vec<_>>().join(", ");
+        let input = if trial.draft.use_input {
+            settings_ui::shortcut_payload_json(&trial.input)
+        } else {
+            "不传入文字".into()
+        };
+        let program_label = consent_display(program_text, usize::MAX).0;
+        let details = format!("{title}\r\n\r\n程序路径\r\n{program_label}\r\n\r\n固定参数（JSON）\r\n[{args}]\r\n\r\n实际传入值（QINGDOCK_INPUT）\r\n{input}");
+        if !quick_output::confirm_trial(owner, &details) { return Ok(()); }
+        if native::script_path(&trial.draft, &self.exe, user)? != program
+            || native::shortcut_program_identity(&program)? != identity
+        {
+            return Err("指令程序已变化，请重新确认。".into());
+        }
+        self.prepare_quick_output()?;
+        verify(self)?;
+        let (id, stop) = self.begin(Job::Script(ProcessLane::ShortcutTrial), trial.input.clone(), None)?;
+        if let Some(output) = &mut self.shortcut_trial_output {
+            output.text = "正在试运行……".into();
+            output.status = "指令执行中。".into();
+            output.title = Some(title);
+        }
+        self.reveal_quick_output_page(QuickPage::TrialOutput);
+        let bridge = self.bridge.clone();
+        thread::spawn(move || {
+            let result = match native::shortcut_program_identity(&program) {
+                Ok(current) if current == identity && !stop.load(Ordering::Acquire) =>
+                    native::script(&trial.draft, &program, &trial.input, &stop),
+                _ => Err("试运行已取消或指令程序已变化。".into()),
+            };
+            bridge.send(Worker::Done(id, result, false));
+        });
+        Ok(())
+    }
+
     fn start_quick_text_script(&mut self, command: core::Shortcut, path: PathBuf, input: String,
         home: Option<CommandHomeReturn>) -> Res<()> {
         let launcher_use = command.history_id.as_ref()
@@ -8029,34 +8111,48 @@ impl App {
         let owner = self.ensure_quick_settings_frame()?;
         let window = self.quick_settings.as_mut().ok_or("快捷指令窗口已关闭。")?;
         if window.output.is_none() { window.output = Some(quick_output::Pane::create(owner)?); }
+        if let Some(output) = &mut window.output { output.set_trial_available(self.shortcut_trial_output.is_some()); }
         Ok(())
     }
 
     fn refresh_quick_output(&mut self) {
-        let Some(pane) = self.quick_settings.as_mut().and_then(|window| window.output.as_mut()) else { return; };
-        let Some(output) = &self.quick_process_output else {
-            pane.present(None, QuickOutputPhase::Terminal, "", "还没有快捷指令输出。");
+        let Some(window) = &mut self.quick_settings else { return; };
+        let Some(pane) = &mut window.output else { return; };
+        let (lane, output) = if window.page == QuickPage::TrialOutput {
+            (ProcessLane::ShortcutTrial, &self.shortcut_trial_output)
+        } else {
+            (ProcessLane::Quick, &self.quick_process_output)
+        };
+        pane.set_trial_available(self.shortcut_trial_output.is_some());
+        let Some(output) = output else {
+            pane.present(None, QuickOutputPhase::Terminal, "指令输出", "", "还没有快捷指令输出。");
             return;
         };
         let running = self.busy.as_ref().filter(|job| job.id == output.id
-            && job.kind == Job::Script(ProcessLane::Quick) && !job.is_stale());
+            && job.kind == Job::Script(lane) && !job.is_stale());
         let phase = match running {
             Some(job) if job.cancel.load(Ordering::Relaxed) => QuickOutputPhase::CancelPending,
             Some(_) => QuickOutputPhase::Running,
             None => QuickOutputPhase::Terminal,
         };
-        pane.present(Some(output.id), phase, &output.text, &output.status);
+        pane.present(Some(output.id), phase, output.title.as_deref().unwrap_or("指令输出"), &output.text, &output.status);
     }
 
     fn reveal_quick_output(&mut self) -> bool {
-        self.refresh_quick_output();
+        self.reveal_quick_output_page(QuickPage::Output)
+    }
+
+    fn reveal_quick_output_page(&mut self, page: QuickPage) -> bool {
         let Some(window) = &mut self.quick_settings else { return false; };
         if window.output.is_none() || window.frame.has_close_pending() { return false; }
         let from_quick = window.frame.is_foreground();
-        if window.page == QuickPage::Output && from_quick { return true; }
+        let already_visible = window.page == page && from_quick;
         if window.page == QuickPage::Settings { window.park_editor(&self.settings); }
         if let Some(run) = &window.run { run.controls.hide(); }
-        window.page = QuickPage::Output;
+        window.page = page;
+        self.refresh_quick_output();
+        if already_visible { return true; }
+        let Some(window) = &mut self.quick_settings else { return false; };
         window.frame.reveal();
         window.layout();
         if !window.frame.is_foreground() { return false; }
@@ -8087,9 +8183,15 @@ impl App {
         if !self.quick_output_is_current(request) { return Ok(()); }
         match request.action {
             QuickOutputAction::Output => { self.reveal_quick_output(); return Ok(()); }
+            QuickOutputAction::TrialOutput => {
+                if self.shortcut_trial_output.is_some() { self.reveal_quick_output_page(QuickPage::TrialOutput); }
+                return Ok(());
+            }
             QuickOutputAction::RunPage => return self.open_quick_workbench(),
             QuickOutputAction::Settings => {
-                if self.quick_settings.as_ref().is_some_and(|window| window.page != QuickPage::Settings) {
+                if self.quick_settings.as_ref().is_some_and(|window| window.page == QuickPage::TrialOutput && window.editor.is_some()) {
+                    self.reveal_quick_settings();
+                } else if self.quick_settings.as_ref().is_some_and(|window| window.page != QuickPage::Settings) {
                     self.open_quick_settings()?;
                 }
                 return Ok(());
@@ -8103,14 +8205,15 @@ impl App {
         }
         let Some(id) = request.job else { return Ok(()); };
         let Some(window) = &self.quick_settings else { return Ok(()); };
-        if window.page != QuickPage::Output { return Ok(()); }
+        if !window.page.shows_output() { return Ok(()); }
+        let lane = if window.page == QuickPage::TrialOutput { ProcessLane::ShortcutTrial } else { ProcessLane::Quick };
         let owner = window.frame.hwnd();
         if request.action == QuickOutputAction::Cancel {
             if let Some(job) = self.busy.as_ref().filter(|job| job.id == id && !job.is_stale()
-                && job.kind == Job::Script(ProcessLane::Quick))
+                && job.kind == Job::Script(lane))
             {
                 if !job.cancel.swap(true, Ordering::Relaxed) {
-                    if let Some(output) = self.quick_process_output.as_mut().filter(|output| output.id == id) {
+                    if let Some(output) = self.process_receipt_mut(lane).as_mut().filter(|output| output.id == id) {
                         output.status = "正在取消；等待指令退出。".into();
                     }
                     self.refresh_quick_output();
@@ -8118,14 +8221,14 @@ impl App {
             }
             return Ok(());
         }
-        let Some(output) = self.quick_process_output.as_ref().filter(|output|
-            output.id == id && self.terminal_process_output_id(ProcessLane::Quick) == Some(id)) else { return Ok(()); };
+        let Some(output) = self.process_receipt(lane).filter(|output|
+            output.id == id && self.terminal_process_output_id(lane) == Some(id)) else { return Ok(()); };
         let current = || {
             // A modal picker can return before a queued system Close/Minimize
             // reaches the outer pump. Do not consume or dispatch that request.
             let transition_pending = Self::quick_window_transition_pending(owner);
             !transition_pending && self.quick_output_is_current(request) && self.selection_read.is_none()
-                && self.terminal_process_output_id(ProcessLane::Quick) == Some(id)
+                && self.terminal_process_output_id(lane) == Some(id)
         };
         let notice = match request.action {
             QuickOutputAction::Copy => {
@@ -8214,11 +8317,24 @@ impl App {
         self.process_output.as_ref().filter(|output| self.log_process == Some(output.id))
     }
 
-    fn terminal_process_output_id(&self, lane: ProcessLane) -> Option<u64> {
-        let output = match lane {
+    fn process_receipt(&self, lane: ProcessLane) -> Option<&ProcessOutput> {
+        match lane {
             ProcessLane::Host => self.process_output.as_ref(),
             ProcessLane::Quick => self.quick_process_output.as_ref(),
-        }?;
+            ProcessLane::ShortcutTrial => self.shortcut_trial_output.as_ref(),
+        }
+    }
+
+    fn process_receipt_mut(&mut self, lane: ProcessLane) -> &mut Option<ProcessOutput> {
+        match lane {
+            ProcessLane::Host => &mut self.process_output,
+            ProcessLane::Quick => &mut self.quick_process_output,
+            ProcessLane::ShortcutTrial => &mut self.shortcut_trial_output,
+        }
+    }
+
+    fn terminal_process_output_id(&self, lane: ProcessLane) -> Option<u64> {
+        let output = self.process_receipt(lane)?;
         // Cancel also sets a status before Done; it is not a terminal receipt.
         (!output.status.is_empty() && !output.text.trim().is_empty()
             && !self.busy.as_ref().is_some_and(|job| job.kind == Job::Script(lane) && job.id == output.id))
@@ -8289,7 +8405,7 @@ impl App {
         self.busy.as_ref().is_some_and(|job| {
             job.anywhere.is_none() && !job.is_stale() && match job.kind {
                 Job::Script(ProcessLane::Host) => self.owns_process_log(job.id),
-                Job::Script(ProcessLane::Quick) => false,
+                Job::Script(ProcessLane::Quick | ProcessLane::ShortcutTrial) => false,
                 kind => (kind == Job::Translation) == (self.view == View::Translation),
             }
         })
@@ -8340,11 +8456,9 @@ impl App {
         });
         if anywhere.is_some() { return Ok((self.next, stop)); }
         if let Job::Script(lane) = kind {
-            let output = Some(ProcessOutput { id: self.next, text: String::new(), status: String::new() });
-            match lane {
-                ProcessLane::Host => self.process_output = output,
-                ProcessLane::Quick => self.quick_process_output = output,
-            }
+            *self.process_receipt_mut(lane) = Some(ProcessOutput {
+                id: self.next, text: String::new(), status: String::new(), title: None,
+            });
         }
         if self.view == View::Pick {
             self.refresh_pick();
@@ -8413,10 +8527,7 @@ impl App {
     fn finish_process(&mut self, job: Active, result: Res<String>) {
         let Job::Script(lane) = job.kind else { return; };
         if job.is_stale() { return; }
-        let output_is_current = match lane {
-            ProcessLane::Host => self.process_output.as_ref(),
-            ProcessLane::Quick => self.quick_process_output.as_ref(),
-        }.is_some_and(|output| output.id == job.id);
+        let output_is_current = self.process_receipt(lane).is_some_and(|output| output.id == job.id);
         if !output_is_current { return; }
         let succeeded = result.is_ok() && !job.cancel.load(Ordering::Relaxed);
         let (text, mut status) = match result {
@@ -8434,17 +8545,17 @@ impl App {
         if let Err(error) = saved {
             status = format!("操作已完成；最近使用未保存：{error}");
         }
-        let output = match lane {
-            ProcessLane::Host => self.process_output.as_mut(),
-            ProcessLane::Quick => self.quick_process_output.as_mut(),
-        };
+        let output = self.process_receipt_mut(lane).as_mut();
         let Some(output) = output.filter(|output| output.id == job.id) else { return; };
         output.text = text;
         output.status = status;
         // The same output may be hidden. Update its controls without showing
         // or focusing the window, and never touch a different document.
-        if lane == ProcessLane::Quick {
-            self.refresh_quick_output();
+        if lane != ProcessLane::Host {
+            let page = if lane == ProcessLane::Quick { QuickPage::Output } else { QuickPage::TrialOutput };
+            if self.quick_settings.as_ref().is_some_and(|window| window.page == page) {
+                self.refresh_quick_output();
+            }
         } else if self.owns_process_log(job.id) {
             show(self.buttons[3], false);
             self.update_process_save_action();
@@ -14650,6 +14761,97 @@ impl App {
         stale_ignored && home_hidden && restored && returned && untouched(self)
     }
 
+    fn exercise_shortcut_trial(&mut self, command: &core::Shortcut) -> bool {
+        let result = (|| -> Option<bool> {
+            let formal_id = self.terminal_process_output_id(ProcessLane::Quick)?;
+            let history = self.app_history.json().ok()?;
+            let revision = ConfigRevision::read(&self.config).ok()?;
+            let before = self.next;
+            let sample = format!("{} 苹果", command.keyword);
+            let draft_name = "未保存的回显";
+            let drain = |app: &mut Self| app.dispatch_native_message(&MSG {
+                hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+            });
+            self.quick_settings.as_mut()?.editor = None;
+            self.open_quick_settings().ok()?;
+            let window = self.quick_settings.as_mut()?;
+            let frame = window.frame.hwnd();
+            let editor = window.editor.as_mut()?;
+            editor.select_initial_shortcut(0, command).then_some(())?;
+            let ([toggle, sample_field, check, args, name, confirm], [home, pick]) = editor.shortcut_trial_fixture_controls();
+            set(name, draft_name);
+            send(confirm, BM_CLICK, 0, 0);
+            send(toggle, BM_CLICK, 0, 0);
+            drain(self);
+            let check_sample = |app: &mut Self| {
+                set(sample_field, &sample);
+                send(check, BM_CLICK, 0, 0);
+                drain(app);
+            };
+            check_sample(self);
+            if self.next != before || self.busy.is_some() { return Some(false); }
+            set(args, "trial-argument\r\n0");
+            drain(self);
+            let answer = |app: &mut Self, button, choice, change_sample| {
+                OWNED_ACTION_SMOKE.set(Some(OwnedActionSmokeDialog {
+                    title: "确认快捷指令试运行", choice, invalidate: false, replied: false,
+                }));
+                QUICK_RUN_SMOKE.set(Some(QuickRunSmokeDialog {
+                    frame, query: sample_field, change_query: change_sample, default_cancel: false,
+                }));
+                let armed = unsafe { SetTimer(frame, OWNED_ACTION_SMOKE_TIMER, 15, Some(answer_owned_smoke_dialog)) } != 0;
+                if armed {
+                    send(button, BM_CLICK, 0, 0);
+                    drain(app);
+                }
+                unsafe { KillTimer(frame, OWNED_ACTION_SMOKE_TIMER); }
+                let replied = OWNED_ACTION_SMOKE.take().is_some_and(|state| state.replied);
+                let default_cancel = QUICK_RUN_SMOKE.take().is_some_and(|state| state.default_cancel);
+                armed && replied && default_cancel
+            };
+            let cancelled = answer(self, home, IDCANCEL, false) && self.next == before;
+            let stale = answer(self, home, IDOK, true) && self.next == before && self.busy.is_none();
+            check_sample(self);
+            let mut inputs_ok = true;
+            let mut other_draft_kept = false;
+            for (number, button, text, surface) in [(1, home, "苹果", "首页"), (2, pick, sample.as_str(), "超级面板")] {
+                let id = before + number;
+                let running = answer(self, button, IDOK, false) && self.next == id
+                    && self.busy.as_ref().is_some_and(|job| job.id == id && job.input == text);
+                let returned = running && self.fixture_quick_button(QuickOutputAction::Settings)
+                    && get(name) == draft_name && get(sample_field) == sample;
+                if number == 2 && returned {
+                    self.quick_settings.as_ref()?.editor.as_ref()?.select_shortcut_history_row_fixture(1).then_some(())?;
+                    drain(self);
+                    set(name, "另一条未保存的草稿");
+                    unsafe { SetFocus(name); }
+                }
+                let completed = self.pump_test_reply();
+                let hex = |value: &str| value.as_bytes().iter().map(|byte| format!("{byte:02X}")).collect::<String>();
+                let expected = format!("退出码：0\n\nARG={};INPUT={};STDIN=-1;TEXT=中🦊", hex("trial-argument"), hex(text));
+                inputs_ok &= returned && completed && self.shortcut_trial_output.as_ref().is_some_and(|output|
+                    output.id == id && output.text == expected && output.title.as_ref().is_some_and(|title|
+                        title.contains(draft_name) && title.contains(surface)));
+                if number == 2 {
+                    other_draft_kept = unsafe { GetFocus() == name }
+                        && self.fixture_quick_button(QuickOutputAction::TrialOutput)
+                        && self.fixture_quick_button(QuickOutputAction::Settings)
+                        && get(name) == "另一条未保存的草稿";
+                }
+            }
+            let routed = self.fixture_quick_button(QuickOutputAction::Output) && self.fixture_quick_output(formal_id).is_some()
+                && self.fixture_quick_button(QuickOutputAction::TrialOutput)
+                && self.quick_settings.as_ref().is_some_and(|window| window.page == QuickPage::TrialOutput);
+            let isolated = self.terminal_process_output_id(ProcessLane::Quick) == Some(formal_id)
+                && self.app_history.json().ok() == Some(history)
+                && ConfigRevision::read(&self.config).ok().as_ref() == Some(&revision)
+                && self.config_revision.as_ref() == Some(&revision) && self.settings.shortcuts.first() == Some(command);
+            Self::record_smoke(format_args!("shortcut trial: cancelled={cancelled} stale={stale} exact_inputs={inputs_ok} other_draft_kept={other_draft_kept} routed={routed} isolated={isolated}"));
+            Some(cancelled && stale && inputs_ok && other_draft_kept && routed && isolated)
+        })();
+        result.unwrap_or(false)
+    }
+
     fn exercise_quick_workbench(&mut self, command: &core::Shortcut) -> bool {
         const PAYLOAD: &str = "作业🦊  正文";
         const RECEIPT: &str = "合成运行页输出🦊";
@@ -14876,10 +15078,11 @@ impl App {
         let dirty = self.launcher_history_dirty;
         let log = std::mem::take(&mut self.log);
         let process = self.quick_process_output.take();
+        let trial = self.shortcut_trial_output.take();
         let parked_quick = self.quick_settings.take();
         const EXTERNAL: &str = "宿主插件自己的输出";
         let host_id = self.next;
-        let host_process = self.process_output.replace(ProcessOutput { id: host_id, text: EXTERNAL.into(), status: "完成。".into() });
+        let host_process = self.process_output.replace(ProcessOutput { id: host_id, text: EXTERNAL.into(), status: "完成。".into(), title: None });
         let selection = (std::mem::take(&mut self.selection_input), self.selection_error.take(),
             std::mem::replace(&mut self.selection_object, HostInput::None), std::mem::take(&mut self.selection_item_kinds));
         let search = get(self.search);
@@ -15266,6 +15469,7 @@ exit $Code
             let panel_reopen = self.exercise_pick_process_output();
             let translation_reopen = self.exercise_pick_translation_reopen();
             let workbench = self.exercise_quick_workbench(&run);
+            let shortcut_trial = self.busy.is_none() && self.exercise_shortcut_trial(&run);
             Self::record_smoke(format_args!(
                 "process output ownership: wrong_id={wrong_id} duplicate_ignored={duplicate_ignored} home_unchanged={home_kept} success_history={success_history} success_reopened={success_reopened} newer_utility_unchanged={utility_kept} unrelated_cancel_blocked={unrelated_cannot_cancel} failure_reopened={failure_reopened} same_owner_menu={same_owner} hidden_kept={hidden_kept} hidden_recalled={hidden_recalled} back={hidden_back}"
             ));
@@ -15275,7 +15479,7 @@ exit $Code
             Ok(wrong_id && duplicate_ignored && home_kept && success_history && success_reopened && utility_kept
                 && unrelated_cannot_cancel && failure_reopened && same_owner && hidden_kept && hidden_recalled && hidden_back
                 && panel_reopen && translation_reopen && header_enter && held_enter_ignored && external_intact && running_save_blocked && saved
-                && stale_picker && copied.unwrap_or(true) && workbench)
+                && stale_picker && copied.unwrap_or(true) && workbench && shortcut_trial)
         })();
         if let Some(job) = &self.busy {
             job.cancel.store(true, Ordering::Relaxed);
@@ -15294,6 +15498,7 @@ exit $Code
         self.app_history = history;
         self.log = log;
         self.quick_process_output = process;
+        self.shortcut_trial_output = trial;
         self.process_output = host_process;
         self.quick_settings = parked_quick;
         (self.selection_input, self.selection_error, self.selection_object, self.selection_item_kinds) = selection;
@@ -15486,7 +15691,7 @@ exit $Code
         };
         let passed = (|| -> Option<bool> {
             let seed = |id, text: &str, status: &str| ProcessOutput {
-                id, text: text.into(), status: status.into(),
+                id, text: text.into(), status: status.into(), title: None,
             };
             self.settings.panel_grid = false;
             empty(self);
@@ -20400,7 +20605,7 @@ exit $Code
         let saved_config = std::mem::replace(&mut self.config, path);
         let saved_revision = self.config_revision.replace(revision);
         let saved_registry = std::mem::take(&mut self.registry);
-        let saved_process = self.process_output.replace(ProcessOutput { id: 0, text: SCRIPT.into(), status: String::new() });
+        let saved_process = self.process_output.replace(ProcessOutput { id: 0, text: SCRIPT.into(), status: String::new(), title: None });
         let saved_output = std::mem::take(&mut self.translation_output);
         self.registry = Registry::load(&self.settings, &root, &root);
         self.capture_done(Ok(smoke::QUESTION.into()));

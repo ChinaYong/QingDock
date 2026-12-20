@@ -1117,6 +1117,41 @@ fn shortcut_entry(v: &Shortcut, history_id: Option<String>, errors: &mut Vec<Str
 }
 
 #[cfg(any(windows, test))]
+pub(crate) struct CheckedShortcutSample {
+    sample: String,
+    keyword: String,
+    matchers: Vec<RuleDef>,
+    file_extensions: Vec<String>,
+    use_input: bool,
+    pub(crate) inputs: [Option<String>; 2],
+}
+
+#[cfg(any(windows, test))]
+impl CheckedShortcutSample {
+    pub(crate) fn check(draft: &Shortcut, sample: &str) -> Res<Self> {
+        let mut inputs = Registry::preview_shortcut(draft, sample)?;
+        if sample.contains(['\r', '\n']) { inputs[0] = None; }
+        Ok(Self {
+            sample: sample.into(),
+            keyword: draft.keyword.clone(),
+            matchers: draft.matchers.clone(),
+            file_extensions: draft.file_extensions.clone(),
+            use_input: draft.use_input,
+            inputs,
+        })
+    }
+
+    pub(crate) fn input(&self, draft: &Shortcut, sample: &str, surface: Surface) -> Option<&str> {
+        if self.sample != sample || self.keyword != draft.keyword || self.matchers != draft.matchers
+            || self.file_extensions != draft.file_extensions || self.use_input != draft.use_input
+        {
+            return None;
+        }
+        self.inputs[match surface { Surface::Launcher => 0, Surface::Selection => 1 }].as_deref()
+    }
+}
+
+#[cfg(any(windows, test))]
 pub(crate) fn launcher_text_query(raw: &str) -> (&str, bool) {
     let query = raw.trim();
     let command_only = query.starts_with('>');
@@ -2142,6 +2177,27 @@ pub(crate) fn parse_enabled_state_json(raw: &str) -> Res<BTreeMap<String, bool>>
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn shortcut_trial_uses_checked_surface_input_and_latest_program_fields() {
+        let settings = Settings::parse(r#"{"Shortcuts":[
+            {"Name":"回显","Keyword":"echo","Path":"old.ps1","UseInput":true,"Confirm":false}
+        ]}"#).unwrap();
+        let mut draft = settings.shortcuts[0].clone();
+        let sample = "echo 苹果";
+        let checked = CheckedShortcutSample::check(&draft, sample).unwrap();
+        draft.path = "new.ps1".into();
+        draft.args = vec!["--trial".into()];
+
+        assert_eq!(checked.input(&draft, sample, Surface::Launcher), Some("苹果"));
+        assert_eq!(checked.input(&draft, sample, Surface::Selection), Some(sample));
+        assert_eq!(checked.input(&draft, "echo 梨", Surface::Selection), None);
+        draft.use_input = false;
+        assert_eq!(checked.input(&draft, sample, Surface::Selection), None);
+        draft.use_input = true;
+        draft.keyword = "other".into();
+        assert_eq!(checked.input(&draft, sample, Surface::Selection), None);
+    }
 
     #[test]
     fn ambiguous_shortcut_history_ids_do_not_remove_candidates() {

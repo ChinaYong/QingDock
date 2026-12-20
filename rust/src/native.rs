@@ -475,6 +475,15 @@ pub(crate) fn plugin_path_identity(file: &std::fs::File) -> Res<ExecutableIdenti
     path_identity(file, "无法确认插件文件身份")
 }
 
+pub(crate) fn shortcut_program_identity(path: &Path) -> Res<ExecutableIdentity> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+
+    let file = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).open(path)
+        .map_err(|error| format!("无法核对指令程序：{error}"))?;
+    path_identity(&file, "无法确认指令程序身份")
+}
+
 fn executable_identity(file: &std::fs::File) -> Res<ExecutableIdentity> {
     let identity = path_identity(file, "无法确认样例文件身份")?;
     if identity.length > 8 * 1024 * 1024 {
