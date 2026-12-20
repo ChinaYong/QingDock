@@ -1,0 +1,23 @@
+{
+  "ApiVersion": 1,
+  "Id": "example.json-format",
+  "Name": "JSON 格式化",
+  "Version": "1.0.0",
+  "Description": "离线校验并整理 JSON 缩进，不读取文件或联网。",
+  "Actions": [
+    {
+      "Id": "format",
+      "Title": "格式化 JSON",
+      "Surfaces": ["Launcher", "Selection"],
+      "Match": [
+        {"Kind": "Keyword", "Value": "json", "Surfaces": ["Launcher"]},
+        {"Kind": "Regex", "Value": "\\A(?:\\{[ \\t\\r\\n]*(?:\"[\\s\\S]*)?\\}|\\[[ \\t\\r\\n]*(?:(?:[\\[{\"0-9-]|true\\b|false\\b|null\\b)[\\s\\S]*)?\\])\\z", "Surfaces": ["Selection"]}
+      ],
+      "Preview": {
+        "Heading": "本地 JSON 格式化",
+        "Lines": ["主页输入 >json 和一段 JSON；超级面板匹配对象或数组。", "确认后离线校验并整理缩进，不改原文。"]
+      },
+      "Run": {"Kind": "Process", "Path": "json-format.exe"}
+    }
+  ]
+}
