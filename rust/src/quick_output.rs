@@ -4,7 +4,7 @@ use std::{cell::{Cell, RefCell}, ptr::{null, null_mut}};
 use windows_sys::Win32::{
     Foundation::{GetLastError, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Gdi::{GetStockObject, GetSysColorBrush, COLOR_WINDOW, DEFAULT_GUI_FONT},
-    System::LibraryLoader::GetModuleHandleW,
+    System::{LibraryLoader::GetModuleHandleW, SystemServices::SS_ENDELLIPSIS},
     UI::{HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, SetFocus},
         WindowsAndMessaging::*},
 };
@@ -56,7 +56,19 @@ pub(crate) fn confirm_trial(owner: HWND, details: &str) -> bool {
         menu_class_title: [u16; 3],
     }
 
+    struct Confirmation<'a> {
+        details: &'a [u16],
+        active: Cell<bool>,
+        closing: Cell<bool>,
+    }
+
     unsafe extern "system" fn dialog_proc(h: HWND, message: u32, w: WPARAM, l: LPARAM) -> isize {
+        if message == WM_INITDIALOG { SetWindowLongPtrW(h, GWLP_USERDATA, l); }
+        let Some(confirmation) = (GetWindowLongPtrW(h, GWLP_USERDATA) as *const Confirmation<'_>).as_ref() else { return 0; };
+        let close = |answer: i32| {
+            if !confirmation.closing.replace(true) { EndDialog(h, answer as isize); }
+            1
+        };
         match message {
             WM_INITDIALOG => {
                 let mut bounds = RECT::default();
@@ -66,7 +78,7 @@ pub(crate) fn confirm_trial(owner: HWND, details: &str) -> bool {
                 let px = |dp| dp * dpi / 96;
                 let margin = px(12);
                 let footer = bounds.bottom - px(42);
-                let body = CreateWindowExW(WS_EX_CLIENTEDGE, wide("Edit").as_ptr(), l as *const u16,
+                let body = CreateWindowExW(WS_EX_CLIENTEDGE, wide("Edit").as_ptr(), confirmation.details.as_ptr(),
                     WS_VISIBLE | WS_CHILD | WS_TABSTOP | WS_VSCROLL
                         | (ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | ES_WANTRETURN) as u32,
                     margin, margin, bounds.right - 2 * margin, footer - 2 * margin,
@@ -77,9 +89,10 @@ pub(crate) fn confirm_trial(owner: HWND, details: &str) -> bool {
                 );
                 let run = button("确认试运行", IDOK, 180, BS_PUSHBUTTON as u32);
                 let cancel = button("取消", IDCANCEL, 92, BS_DEFPUSHBUTTON as u32);
-                if [body, run, cancel].into_iter().any(|control| control.is_null()) {
-                    EndDialog(h, IDCANCEL as isize);
-                    return 1;
+                if [body, run, cancel].into_iter().any(|control| control.is_null())
+                    || GetWindowTextLengthW(body) as usize != confirmation.details.len() - 1
+                {
+                    return close(IDCANCEL);
                 }
                 let font = GetStockObject(DEFAULT_GUI_FONT);
                 for control in [body, run, cancel] { SendMessageW(control, WM_SETFONT, font as usize, 1); }
@@ -88,14 +101,16 @@ pub(crate) fn confirm_trial(owner: HWND, details: &str) -> bool {
                 SetFocus(body);
                 0
             }
-            WM_COMMAND if w as u16 == IDOK as u16 && l as HWND == GetDlgItem(h, IDOK) && l != 0 => {
-                EndDialog(h, IDOK as isize);
-                1
+            WM_ACTIVATE if w as u16 != WA_INACTIVE as u16 => {
+                confirmation.active.set(true);
+                0
             }
-            WM_CLOSE | WM_COMMAND if message == WM_CLOSE || w as u16 == IDCANCEL as u16 => {
-                EndDialog(h, IDCANCEL as isize);
-                1
+            // WM_ACTIVATEAPP alone misses switches between same-thread frames.
+            WM_ACTIVATE if confirmation.active.get() => close(IDCANCEL),
+            WM_COMMAND if w == IDOK as usize && l as HWND == GetDlgItem(h, IDOK) && l != 0 => {
+                close(if GetForegroundWindow() == h { IDOK } else { IDCANCEL })
             }
+            WM_CLOSE | WM_COMMAND if message == WM_CLOSE || w as u16 == IDCANCEL as u16 => close(IDCANCEL),
             _ => 0,
         }
     }
@@ -110,9 +125,10 @@ pub(crate) fn confirm_trial(owner: HWND, details: &str) -> bool {
         menu_class_title: [0; 3],
     };
     let details = wide(details);
+    let confirmation = Confirmation { details: &details, active: Cell::new(false), closing: Cell::new(false) };
     unsafe {
         DialogBoxIndirectParamW(GetModuleHandleW(null()), &template.header, owner,
-            Some(dialog_proc), details.as_ptr() as LPARAM) == IDOK as isize
+            Some(dialog_proc), &confirmation as *const Confirmation<'_> as LPARAM) == IDOK as isize
     }
 }
 
@@ -283,7 +299,7 @@ impl Pane {
             let trial_tab = child("Button", "试运行输出", WS_TABSTOP, 0, TAB_TRIAL);
             let settings_tab = child("Button", "设置", WS_TABSTOP, 0, TAB_SETTINGS);
             let home = child("Button", "返回轻坞", WS_TABSTOP, 0, HOME);
-            let label = child("Static", "指令输出", 0, 0, 0);
+            let label = child("Static", "指令输出", SS_ENDELLIPSIS, 0, 0);
             let text = child("Edit", "", WS_TABSTOP | WS_VSCROLL | WS_HSCROLL
                 | (ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_WANTRETURN) as u32,
                 WS_EX_CLIENTEDGE, 0);

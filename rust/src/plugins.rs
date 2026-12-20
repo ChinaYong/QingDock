@@ -1123,7 +1123,7 @@ pub(crate) struct CheckedShortcutSample {
     matchers: Vec<RuleDef>,
     file_extensions: Vec<String>,
     use_input: bool,
-    pub(crate) inputs: [Option<String>; 2],
+    inputs: [Option<String>; 2],
 }
 
 #[cfg(any(windows, test))]
@@ -1147,6 +1147,10 @@ impl CheckedShortcutSample {
         {
             return None;
         }
+        self.matched_input(surface)
+    }
+
+    pub(crate) fn matched_input(&self, surface: Surface) -> Option<&str> {
         self.inputs[match surface { Surface::Launcher => 0, Surface::Selection => 1 }].as_deref()
     }
 }

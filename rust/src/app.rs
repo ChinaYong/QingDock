@@ -8050,7 +8050,7 @@ impl App {
             Surface::Launcher => "首页",
             Surface::Selection => "超级面板（样本文字）",
         };
-        let title = format!("试运行 · {} · {surface}", consent_identity(&trial.draft.name, CONSENT_ACTION_UNITS));
+        let title = format!("试运行 · {surface} · {}", consent_identity(&trial.draft.name, CONSENT_ACTION_UNITS));
         let args = trial.draft.args.iter().map(|arg| settings_ui::shortcut_payload_json(arg)).collect::<Vec<_>>().join(", ");
         let input = if trial.draft.use_input {
             settings_ui::shortcut_payload_json(&trial.input)
@@ -14772,6 +14772,7 @@ impl App {
             let drain = |app: &mut Self| app.dispatch_native_message(&MSG {
                 hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
             });
+            self.prepare_quick_output().ok()?;
             self.quick_settings.as_mut()?.editor = None;
             self.open_quick_settings().ok()?;
             let window = self.quick_settings.as_mut()?;
@@ -14841,7 +14842,8 @@ impl App {
             }
             let routed = self.fixture_quick_button(QuickOutputAction::Output) && self.fixture_quick_output(formal_id).is_some()
                 && self.fixture_quick_button(QuickOutputAction::TrialOutput)
-                && self.quick_settings.as_ref().is_some_and(|window| window.page == QuickPage::TrialOutput);
+                && self.quick_settings.as_ref().is_some_and(|window| window.page == QuickPage::TrialOutput)
+                && self.fixture_quick_button(QuickOutputAction::Home) && self.view == View::Home;
             let isolated = self.terminal_process_output_id(ProcessLane::Quick) == Some(formal_id)
                 && self.app_history.json().ok() == Some(history)
                 && ConfigRevision::read(&self.config).ok().as_ref() == Some(&revision)
@@ -15466,10 +15468,10 @@ exit $Code
             let returned_home = self.fixture_quick_button(QuickOutputAction::Home);
             let hidden_back = returned_home && self.view == View::Home && self.command_home_return.is_none()
                 && get(self.search) == format!("{FAIL} receipt fixture") && self.next == hidden;
-            let panel_reopen = self.exercise_pick_process_output();
             let translation_reopen = self.exercise_pick_translation_reopen();
             let workbench = self.exercise_quick_workbench(&run);
             let shortcut_trial = self.busy.is_none() && self.exercise_shortcut_trial(&run);
+            let panel_reopen = self.exercise_pick_process_output();
             Self::record_smoke(format_args!(
                 "process output ownership: wrong_id={wrong_id} duplicate_ignored={duplicate_ignored} home_unchanged={home_kept} success_history={success_history} success_reopened={success_reopened} newer_utility_unchanged={utility_kept} unrelated_cancel_blocked={unrelated_cannot_cancel} failure_reopened={failure_reopened} same_owner_menu={same_owner} hidden_kept={hidden_kept} hidden_recalled={hidden_recalled} back={hidden_back}"
             ));

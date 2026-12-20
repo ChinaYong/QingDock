@@ -756,6 +756,16 @@ fn get(h: HWND) -> String {
         String::from_utf16_lossy(&b[..n as usize]).replace("\r\n", "\n")
     }
 }
+
+fn read_shortcut_text(h: HWND) -> Res<String> {
+    let unreadable = || "无法完整读取指令路径或参数。".to_owned();
+    let length = edit_length(h).ok_or_else(unreadable)?;
+    let capacity = i32::try_from(length + 1).map_err(|_| unreadable())?;
+    let mut units = vec![0; capacity as usize];
+    let read = unsafe { GetWindowTextW(h, units.as_mut_ptr(), capacity) };
+    if read as usize != length { return Err(unreadable()); }
+    String::from_utf16(&units[..length]).map(|text| text.replace("\r\n", "\n")).map_err(|_| unreadable())
+}
 fn show(h: HWND, v: bool) {
     unsafe {
         ShowWindow(h, if v { SW_SHOW } else { SW_HIDE });
@@ -1905,7 +1915,7 @@ impl Editor {
                     v.name.clone(),
                     v.keyword.clone(),
                     v.path.clone(),
-                    shortcut_args_text(&v.args, self.shortcut_template.as_ref().is_some_and(|draft| draft.row == i)),
+                    shortcut_args_text(&v.args),
                     regex,
                     capture,
                 ]);
@@ -2464,7 +2474,7 @@ impl Editor {
         {
             return Err("新指令的路径或参数超过设置框支持的长度。".into());
         }
-        let raw_path = self.val(2);
+        let raw_path = read_shortcut_text(self.text_at(2))?;
         let path = unquote_windows_path(raw_path.trim());
         if require_path && (path.is_empty() || !extension_ok(path)) {
             return Err("请选择 .ps1、.exe、.cmd 或 .bat 文件。".into());
@@ -2481,14 +2491,14 @@ impl Editor {
         }
         let current = &self.general.shortcuts[index];
         let preserve_literal = self.shortcut_template.is_some();
-        let args = self.val(3);
+        let args = read_shortcut_text(self.text_at(3))?;
         Ok(Shortcut {
             history_id: current.history_id.clone(),
             name,
             keyword,
             path: if preserve_literal && raw_path == current.path { current.path.clone() } else { path.to_owned() },
-            // While a template is staged, unchanged text retains the exact argument structure.
-            args: if preserve_literal && args == shortcut_args_text(&current.args, template) {
+            // Preserve stored argument boundaries when only other fields were edited.
+            args: if args == shortcut_args_text(&current.args) {
                 current.args.clone()
             } else {
                 args.lines().map(str::to_owned).collect()
@@ -2660,8 +2670,9 @@ impl Editor {
     }
 
     fn set_checked_sample(&mut self, checked: Option<CheckedShortcutSample>) {
-        for (i, button) in self.trial_buttons.into_iter().enumerate() {
-            unsafe { EnableWindow(button, checked.as_ref().is_some_and(|value| value.inputs[i].is_some()) as i32); }
+        for (surface, button) in [Surface::Launcher, Surface::Selection].into_iter().zip(self.trial_buttons) {
+            let matched = checked.as_ref().and_then(|value| value.matched_input(surface)).is_some();
+            unsafe { EnableWindow(button, matched as i32); }
         }
         self.checked_sample = checked;
     }
@@ -2676,8 +2687,8 @@ impl Editor {
             }
             let shortcut = self.read_shortcut(index, false)?;
             let checked = CheckedShortcutSample::check(&shortcut, &sample)?;
-            let [home, panel] = &checked.inputs;
-            let preview = format_shortcut_preview(home.as_deref(), panel.as_deref(), shortcut.use_input,
+            let preview = format_shortcut_preview(checked.matched_input(Surface::Launcher),
+                checked.matched_input(Surface::Selection), shortcut.use_input,
                 sample.contains(['\r', '\n']), at_limit);
             self.set_checked_sample(Some(checked));
             Ok(preview)
@@ -3222,11 +3233,11 @@ impl Editor {
             return Err("请先保存或恢复这条指令的修改，再新建。".into());
         }
         // One native line per argument cannot honestly display a stored embedded newline.
-        let projected_args = shortcut_args_text(&source.args, true);
+        let projected_args = shortcut_args_text(&source.args);
         let native_units = projected_args.encode_utf16().count() + projected_args.bytes().filter(|&b| b == b'\n').count();
         if native_units > EDIT_READ_LIMIT || source.path.contains(['\r', '\n', '\0']) || !extension_ok(&source.path)
             || source.args.iter().any(|argument| argument.contains(['\r', '\n', '\0']))
-            || self.val(2) != source.path || self.val(3) != shortcut_args_text(&source.args, false)
+            || self.val(2) != source.path || self.val(3) != projected_args
         {
             return Err("无法原样显示这条指令的路径或参数。请用「添加」新建。".into());
         }
@@ -3678,8 +3689,8 @@ pub(crate) fn shortcut_payload_json(input: &str) -> String {
             '\t' => encoded.push_str("\\t"),
             ' ' if i < first || i >= end => encoded.push_str("\\u0020"),
             c if c.is_control() || (c != ' ' && c.is_whitespace())
-                || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                    | '\u{2066}'..='\u{2069}' | '\u{feff}') =>
+                || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}') =>
             {
                 let mut units = [0; 2];
                 for unit in c.encode_utf16(&mut units).iter().copied() { let _ = write!(encoded, "\\u{unit:04x}"); }
@@ -3720,11 +3731,11 @@ fn format_shortcut_preview(home: Option<&str>, panel: Option<&str>, opt_in: bool
     result
 }
 
-fn shortcut_args_text(args: &[String], template: bool) -> String {
+fn shortcut_args_text(args: &[String]) -> String {
     let mut text = args.join("\n");
     // The terminating empty line makes a last empty argument (including a
     // single empty argument) visible and distinct from no arguments in the draft.
-    if template && args.last().is_some_and(String::is_empty) { text.push('\n'); }
+    if args.last().is_some_and(String::is_empty) { text.push('\n'); }
     text
 }
 
@@ -5085,10 +5096,9 @@ impl Panel {
                 return Some(Outcome::OpenPlugins);
             }
             if let Event::Command(id @ (TRIAL_HOME | TRIAL_PICK), 0) = event {
-                let i = usize::from(id == TRIAL_PICK);
-                let button = self.editor.trial_buttons[i];
+                let button = unsafe { GetDlgItem(self.hwnd(), i32::from(id)) };
                 if unsafe { IsWindowVisible(button) != 0 && IsWindowEnabled(button) != 0 } {
-                    let surface = [Surface::Launcher, Surface::Selection][i];
+                    let surface = if id == TRIAL_PICK { Surface::Selection } else { Surface::Launcher };
                     match self.editor.shortcut_trial(surface) {
                         Ok(trial) => return Some(Outcome::Trial(trial)),
                         Err(error) => self.show_error(&error),
@@ -6115,6 +6125,17 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_trial_details_make_invisible_input_and_empty_arguments_visible() {
+        let values = vec!["value".into(), String::new()];
+        assert_eq!(shortcut_args_text(&values).lines().collect::<Vec<_>>(), ["value", ""]);
+        let text = "a\u{200b}b\u{2060}c\u{00ad}d";
+        let preview = shortcut_payload_json(text);
+        assert_eq!(preview, r#""a\u200bb\u2060c\u00add""#);
+        assert_eq!(serde_json::from_str::<String>(&preview).unwrap(), text);
+    }
+
     #[test]
     fn copied_shortcut_path_preserves_spaces_and_unicode() {
         let quoted = r#""C:\示例 目录\本地 指令.ps1""#;
