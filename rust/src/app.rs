@@ -1824,6 +1824,17 @@ impl QuickSettingsWindow {
     }
 }
 
+fn home_icon_target<'a>(
+    action: &'a Action,
+    catalog: &'a host_candidates::PackagedIndex<crate::windows_apps::PackagedAppId>,
+) -> Option<app_icons::IconTarget<'a>> {
+    match action {
+        Action::App(path) => Some(app_icons::IconTarget::link(path)),
+        Action::Packaged(row) => catalog.resolve(row).map(|(_, id)| app_icons::IconTarget::packaged(id)),
+        _ => None,
+    }
+}
+
 struct App {
     h: HWND,
     font: *mut std::ffi::c_void,
@@ -5830,22 +5841,17 @@ impl App {
             return;
         }
         let order = self.results.icon_rows();
-        self.icons.request(order.into_iter().filter_map(|index| {
-            match self.items.get(index) {
-                Some((_, Action::App(path))) => Some(path.as_path()),
-                _ => None,
-            }
-        }));
+        let (items, catalog) = (&self.items, &self.packaged_index);
+        self.icons.request(order.into_iter().filter_map(|index|
+            items.get(index).and_then(|(_, action)| home_icon_target(action, catalog))));
     }
     fn refresh_result_icons(&self, refresh: bool) {
         if self.view != View::Home || (!refresh && self.dpi == 0) {
             return;
         }
         self.results.update_icons(self.items.iter().enumerate().filter_map(|(row, (_, action))| {
-            match action {
-                Action::App(path) => self.icons.get(path).map(|icon| (row, icon)),
-                _ => None,
-            }
+            let target = home_icon_target(action, &self.packaged_index)?;
+            self.icons.icon(&target).map(|icon| (row, icon))
         }));
     }
     fn active_results(&self) -> HWND {
@@ -17476,7 +17482,8 @@ exit $Code
             let double_pinyin = self.exercise_live_double_pinyin(&root)?;
             resize(self, 980 * dpi / 96);
             let compact_titles = self.exercise_grouped_action_titles(&root)?;
-            Some(hit_paint && layout_settings && double_pinyin && compact_titles
+            let package_icons = self.exercise_packaged_result_icons();
+            Some(hit_paint && layout_settings && double_pinyin && compact_titles && package_icons
                 && self.result_reflow_opens.as_ref()?.is_empty())
         })();
         if let Some(icons) = previous_icons {
@@ -17504,6 +17511,84 @@ exit $Code
         resize(self, window.right - window.left);
         let _ = std::fs::remove_dir_all(root);
         observed.unwrap_or(false)
+    }
+
+    fn exercise_packaged_result_icons(&mut self) -> bool {
+        use windows_sys::Win32::UI::Controls::{LVIF_IMAGE, LVITEMW, LVM_GETITEMW};
+        const LABEL: &str = "QdIconTwinFixture";
+        const COLOR: u32 = 0x0060_a0ff; // the owned scroll fixture's BGRA color
+        let [first, same_name] = crate::windows_apps::PackagedAppId::icon_smoke_identities();
+        let previous = std::mem::replace(&mut self.packaged_index,
+            host_candidates::PackagedIndex::from_catalog(self.index_gen, [&first, &same_name].map(|id|
+                (LABEL.into(), id.history_key(), id.clone()))));
+        let passed = (|| {
+            let row = |app: &Self, id| app.items.iter().position(|(_, action)|
+                home_icon_target(action, &app.packaged_index) == Some(app_icons::IconTarget::packaged(id)));
+            let image = |app: &Self, row: usize| {
+                let mut i = LVITEMW { mask: LVIF_IMAGE, iItem: row as i32, ..unsafe { std::mem::zeroed() } };
+                (send(app.results.hwnd(), LVM_GETITEMW, 0, &mut i as *mut LVITEMW as isize) != 0)
+                    .then_some(i.iImage)
+            };
+            self.switch(View::Home);
+            set(self.search, LABEL);
+            self.rebuild();
+            let (wanted, sibling) = (row(self, &first)?, row(self, &same_name)?);
+            let cold = wanted != sibling && image(self, wanted) == Some(0) && image(self, sibling) == Some(0);
+            if !self.icons.publish_packaged_fixture(&first) || !self.icons.collect() { return Some(false); }
+            self.refresh_result_icons(true);
+            let handle = Some(self.icons.icon(&app_icons::IconTarget::packaged(&first))?);
+            let paints = |app: &Self, phase, layout, wants_sibling| {
+                let target = row(app, &first);
+                let sibling = row(app, &same_name);
+                let sibling_image = sibling.and_then(|r| image(app, r));
+                let sibling_ok = if wants_sibling { sibling_image == Some(0) } else { sibling.is_none() };
+                let warm = app.icons.icon(&app_icons::IconTarget::packaged(&first)) == handle;
+                let (painted, paint) = target.map_or((false, "target is not in the current result set".into()),
+                    |r| app.results.smoke_icon_diagnostics(r, COLOR, handle));
+                let mut client = RECT::default();
+                unsafe { GetClientRect(app.results.hwnd(), &mut client); }
+                let mode = app.results.mode();
+                let selected = app.selected_row();
+                let first_visible = app.results.first_visible();
+                let theme = app.settings.ui_theme;
+                let bounds = target.and_then(|r| app.results.bounds(r))
+                    .map(|r| (r.left, r.top, r.right, r.bottom));
+                Self::record_smoke(format_args!(
+                    "packaged icon detail: phase={phase} mode={mode:?} theme={theme:?} target={target:?} sibling={sibling:?} sibling_image={sibling_image:?} warm={warm} selected={selected} first_visible={first_visible} client={}x{} bounds={bounds:?} {paint}",
+                    client.right - client.left, client.bottom - client.top,
+                ));
+                mode == layout && warm && painted && sibling_ok
+            };
+            self.settings.result_layout = ResultLayout::List;
+            self.layout();
+            let list = paints(self, "list", ResultLayout::List, true);
+            self.settings.result_layout = ResultLayout::Grouped;
+            self.layout();
+            let grouped = paints(self, "grouped", ResultLayout::Grouped, true);
+
+            // Recent rows use the same identity; no package was executed.
+            let noted = self.app_history.complete_packaged(&first.history_key(), true);
+            let history_found = self.app_history.has_packaged(&first.history_key());
+            set(self.search, "");
+            self.rebuild();
+            let recent = paints(self, "recent", ResultLayout::Grouped, false);
+            Self::record_smoke(format_args!(
+                "packaged result icon: cold={cold} list={list} grouped={grouped} recent={recent} noted={noted} history_found={history_found}"
+            ));
+            if !(grouped && recent) {
+                // Diagnostic control only. This does not replace either
+                // required Dark paint receipt or change its color tolerance.
+                self.settings.ui_theme = launcher_theme::ThemeChoice::Light;
+                self.refresh_theme();
+                paints(self, "recent_light_control", ResultLayout::Grouped, false);
+                set(self.search, LABEL);
+                self.rebuild();
+                paints(self, "grouped_light_control", ResultLayout::Grouped, true);
+            }
+            Some(cold && list && grouped && recent && noted && history_found)
+        })();
+        self.packaged_index = previous;
+        passed.unwrap_or(false)
     }
 
     fn exercise_grouped_action_titles(&mut self, root: &Path) -> Option<bool> {
