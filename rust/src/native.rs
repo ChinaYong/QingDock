@@ -1479,6 +1479,10 @@ fn accessibility(
                 Err(Selection::Unknown) => return Some(Selection::FocusUnverified),
                 Err(result) => return Some(result),
             };
+            // The source can lose foreground while UIA walks a deep tree.
+            if !same_capture_focus(source, native_focus) {
+                return Some(Selection::FocusUnverified);
+            }
             let mut document = None;
             let selected = scoped_text_selection(path.iter().map(|element| {
                 if Instant::now() >= deadline { return (true, Selection::TimedOut); }
