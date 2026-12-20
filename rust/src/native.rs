@@ -1265,6 +1265,9 @@ fn access_budget_open(deadline: Option<Instant>) -> bool {
     deadline.is_none_or(|deadline| Instant::now() < deadline)
 }
 
+// Browser content can sit dozens of raw UIA nodes below the window provider.
+const MAX_UIA_FOCUS_ANCESTORS: usize = 96;
+
 unsafe fn focused_path(
     automation: &IUIAutomation,
     source: HWND,
@@ -1282,7 +1285,7 @@ unsafe fn focused_path(
     // The focus element may not have a HWND (e.g. a text run inside a web
     // document). Prove it belongs to the captured foreground window before
     // reading a single range. Never search sibling trees, tabs or the pointer.
-    for _ in 0..24 {
+    for _ in 0..MAX_UIA_FOCUS_ANCESTORS {
         if !access_budget_open(deadline) { return Err(Selection::TimedOut); }
         let hwnd = current.CurrentNativeWindowHandle().map_err(|_| Selection::Unknown)?.0;
         if !hwnd.is_null() && GetAncestor(hwnd, GA_ROOT) != source {
@@ -1295,6 +1298,7 @@ unsafe fn focused_path(
         if !access_budget_open(deadline) { return Err(Selection::TimedOut); }
         let is_root = automation.CompareElements(&current, &root)
             .map_err(|_| Selection::Unknown)?.as_bool();
+        if !access_budget_open(deadline) { return Err(Selection::TimedOut); }
         if nearest_window.is_null() && (!is_root || path.is_empty()) {
             nearest_window = hwnd;
         }
@@ -1306,7 +1310,6 @@ unsafe fn focused_path(
             }
             return Ok((path, nearest_window));
         }
-        if !access_budget_open(deadline) { return Err(Selection::TimedOut); }
         let parent = walker.GetParentElement(&current).map_err(|_| Selection::Unknown)?;
         path.push(current);
         current = parent;
@@ -1471,16 +1474,18 @@ fn accessibility(
             SmokeUiaTrace::mark(trace, SmokeUiaStage::UiaFocus);
             let Ok(focused) = u.GetFocusedElement() else { return Some(Selection::FocusUnverified); };
             SmokeUiaTrace::mark(trace, SmokeUiaStage::Ancestry);
-            let (path, nearest_window) = match focused_path(&u, source, &focused, None) {
+            let (path, nearest_window) = match focused_path(&u, source, &focused, Some(deadline)) {
                 Ok(path) => path,
                 Err(Selection::Unknown) => return Some(Selection::FocusUnverified),
                 Err(result) => return Some(result),
             };
             let mut document = None;
             let selected = scoped_text_selection(path.iter().map(|element| {
+                if Instant::now() >= deadline { return (true, Selection::TimedOut); }
                 let Ok(role) = element.CurrentControlType() else {
                     return (true, Selection::Unknown);
                 };
+                if Instant::now() >= deadline { return (true, Selection::TimedOut); }
                 if role == UIA_DocumentControlTypeId { document = Some(element); }
                 let at_text_boundary = role == UIA_EditControlTypeId || role == UIA_DocumentControlTypeId;
                 (at_text_boundary, text_pattern_selection(element, trace))
@@ -2404,6 +2409,45 @@ mod selection_tests {
             (0, 2, &[b'a' as u16][..]), (0, i32::MAX, &[b'a' as u16][..])]
         {
             assert!(exact_ia2_range_text(start, end, units).is_err());
+        }
+    }
+
+    #[test]
+    fn verifies_a_focus_path_beyond_twenty_four_ancestors() {
+        struct SourceWindow(HWND);
+        impl Drop for SourceWindow {
+            fn drop(&mut self) {
+                unsafe {
+                    DestroyWindow(self.0);
+                    CoUninitialize();
+                }
+            }
+        }
+
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+            let create = |class, style, parent| CreateWindowExW(
+                0, wide(class).as_ptr(), wide("Selection fixture").as_ptr(), style,
+                0, 0, 80, 24, parent, null_mut(), null_mut(), null(),
+            );
+            let source = SourceWindow(create("Static", 0, null_mut()));
+            assert!(!source.0.is_null());
+            let mut parent = source.0;
+            for _ in 0..32 {
+                parent = create("Static", WS_CHILD | WS_VISIBLE, parent);
+                assert!(!parent.is_null());
+            }
+            let edit = create("Edit", WS_CHILD | WS_VISIBLE, parent);
+            assert!(!edit.is_null());
+
+            let automation: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap();
+            let element = automation.ElementFromHandle(windows::Win32::Foundation::HWND(edit)).unwrap();
+            let path = focused_path(&automation, source.0, &element, Some(Instant::now() + UIA_WAIT));
+            assert!(matches!(path, Ok((path, nearest)) if path.len() > 24 && nearest == edit));
+            assert!(matches!(focused_path(&automation, source.0, &element, Some(Instant::now())),
+                Err(Selection::TimedOut)));
+            assert!(matches!(focused_path(&automation, parent, &element, Some(Instant::now() + UIA_WAIT)),
+                Err(Selection::Unknown)));
         }
     }
 
