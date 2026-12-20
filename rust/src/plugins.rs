@@ -1149,6 +1149,17 @@ impl Match {
         }
         shortcut_paths(input, kinds, extensions)
     }
+
+    pub(crate) fn file_shortcut_history_id(&self) -> Option<&str> {
+        let Run::Shortcut(command) = &self.run else { return None; };
+        if self.surface != Surface::Selection || self.input_kind != InputKind::FileList
+            || self.plugin != SHORTCUTS
+            || !matches!(self.rule, MatchRule::Files(FileRule::ShortcutExtensions(_)))
+        {
+            return None;
+        }
+        command.history_id.as_deref().filter(|id| core::valid_shortcut_history_id(id))
+    }
 }
 
 fn shortcut_entry(v: &Shortcut, history_id: Option<String>, errors: &mut Vec<String>) -> Entry {
@@ -1875,6 +1886,18 @@ impl Registry {
             matches!(&entry.run, Run::Shortcut(shortcut) if shortcut.history_id.as_deref() == Some(id))
                 && entry.rules_for(Surface::Launcher).any(|rule| matches!(rule, Rule::Keyword(_)))
         })
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn file_shortcut_history_eligible(&self, user: &Path, id: &str) -> bool {
+        let surface = Surface::Selection;
+        self.entries.iter().any(|entry| entry.plugin == SHORTCUTS
+            && matches!(&entry.run, Run::Shortcut(command) if command.history_id.as_deref() == Some(id))
+            && self.host_entry_visible(entry, surface)
+            && entry.rules_for(surface).any(|rule| matches!(rule, Rule::Files(FileRule::ShortcutExtensions(_)))))
+            && Self::enabled_on_disk(user, SHORTCUTS, true) == Ok(true)
+            && Self::visibility_on_disk(user, SHORTCUTS, surface) == Ok(true)
+            && Visibility::read_shortcuts(user).is_ok_and(|prefs| prefs.allows(id, surface))
     }
 
     #[cfg(any(windows, test))]

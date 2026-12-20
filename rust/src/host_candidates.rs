@@ -384,7 +384,8 @@ pub(crate) fn plan<T>(
                 Target::Registered(hit) => launcher_history::file_copy_action_id(hit)
                     .and_then(|id| order.action((launcher_history::FILE_COPY_HISTORY, id)))
                     .or_else(|| launcher_history::file_process_key(hit)
-                        .and_then(|(group, id)| order.action((&group, &id)))),
+                        .and_then(|(group, id)| order.action((&group, &id))))
+                    .or_else(|| launcher_history::file_shortcut_key(hit).and_then(|key| order.action(key))),
                 _ => None,
             };
             launcher_history::sort_key(rank, *score)
@@ -878,6 +879,84 @@ mod tests {
         assert_eq!(id(&text, 0), format!("{PACKAGE}/file-01"));
         assert!(registry.query_launcher_input(&HostInput::text("dual a fixture").unwrap(), false, "dual a fixture")
             .iter().all(|hit| launcher_history::file_process_key(hit).is_none()));
+    }
+
+    #[test]
+    fn file_shortcuts_share_file_order_only_after_matching_the_whole_group() {
+        const FIRST: &str = "11111111111111111111111111111111";
+        const SECOND: &str = "22222222222222222222222222222222";
+        let profile = Profile::create();
+        let settings = Settings::parse(&format!(r#"{{"Shortcuts":[
+            {{"Name":"Same name","Keyword":"first","Path":"do-not-run.ps1","HistoryId":"{FIRST}","FileExtensions":["png"]}},
+            {{"Name":"Same name","Keyword":"second","Path":"do-not-run.ps1","HistoryId":"{SECOND}","FileExtensions":["png","jpg"]}},
+            {{"Name":"Old command","Keyword":"legacy","Path":"do-not-run.ps1","FileExtensions":["png"]}}
+        ]}}"#)).unwrap();
+        let registry = Registry::load(&settings, &profile.0, &profile.0);
+        let pins = Pins::default();
+        let local = Path::new(if cfg!(windows) { r"C:\QingDock-Fixture" } else { "/qingdock-fixture" });
+        let files = HostInput::files(["private-one.png", "private-two.png"].map(|name| local.join(name)).into()).unwrap();
+        let mixed_extensions = HostInput::files(["private-one.png", "private-two.jpg"].map(|name| local.join(name)).into()).unwrap();
+        let both_files = [ShellItemKind::File; 2];
+        let first = format!("{}/first", plugins::SHORTCUTS);
+        let second = format!("{}/second", plugins::SHORTCUTS);
+        let legacy = format!("{}/legacy", plugins::SHORTCUTS);
+        let hits = registry.query_pick(&files, &both_files);
+        let key_for = |action: &str| hits.iter().find(|hit| hit.id == action)
+            .and_then(launcher_history::file_shortcut_key);
+        let key = key_for(&first).unwrap();
+        let other = key_for(&second).unwrap();
+        assert_eq!((key.1, other.1), (FIRST, SECOND));
+        assert_ne!(key.0, plugins::SHORTCUTS);
+        assert!(hits.iter().any(|hit| hit.id == legacy));
+        assert_eq!(key_for(&legacy), None);
+        let own = |(group, id): (&str, &str)| (group.to_owned(), id.to_owned());
+        let render = |registry: &Registry, input: SurfaceInput<'_>, history: &AppHistory| plan(&SurfaceQuery::new(input),
+            Catalog { registry, pins: &pins, apps: &[], packaged: &[], history, settings: &settings,
+                terminal_quick_output: None, terminal_pick_translation: None },
+            std::iter::empty::<(i32, (String, ()))>());
+        let pick = |object, kinds| SurfaceInput::Pick { raw: "", object, kinds, unavailable: false };
+        let row_ids = |plan: &Plan<()>| plan.rows.iter().filter_map(|(_, row)| match row {
+            Target::Registered(hit) => Some(hit.id.clone()),
+            _ => None,
+        }).collect::<Vec<_>>();
+
+        let mut history = AppHistory::default();
+        let input = || pick(&files, &both_files);
+        let baseline = render(&registry, input(), &history);
+        assert!(history.complete_action(Some(own((plugins::SHORTCUTS, SECOND))), true));
+        assert_eq!(row_ids(&render(&registry, input(), &history)), row_ids(&baseline));
+        assert!(history.complete_action(Some(own((launcher_history::FILE_COPY_HISTORY, plugins::COPY_FILE_NAMES))), true));
+        assert!(history.complete_action(Some(own(other)), true));
+        assert!(history.complete_action(Some(own(key)), true));
+        assert!(!history.complete_action(Some(own(other)), false));
+        let serialized = history.json().unwrap();
+        for sensitive in ["private-one", "private-two", "Same name", "do-not-run"] {
+            assert!(!serialized.contains(sensitive));
+        }
+        let history = AppHistory::read(serialized.as_bytes()).unwrap();
+        let ranked = render(&registry, input(), &history);
+        let ranked_ids = row_ids(&ranked);
+        assert_eq!(&ranked_ids[..3], &[first.as_str(), second.as_str(), plugins::COPY_FILE_NAMES]);
+        assert_eq!(ranked_ids[ranked.default_row], row_ids(&baseline)[baseline.default_row]);
+        let mixed = row_ids(&render(&registry, pick(&mixed_extensions, &both_files), &history));
+        assert_eq!(mixed[0], second);
+        assert!(!mixed.contains(&first));
+        let folder = row_ids(&render(&registry, pick(&files, &[ShellItemKind::File, ShellItemKind::Folder]), &history));
+        assert!(!folder.contains(&first) && !folder.contains(&second));
+        let home = row_ids(&render(&registry, SurfaceInput::Home { raw: "", object: &files }, &history));
+        assert!(!home.contains(&first) && !home.contains(&second));
+        let text = HostInput::text("selected text").unwrap();
+        assert!(registry.query_pick(&text, &[]).iter().all(|hit| launcher_history::file_shortcut_key(hit).is_none()));
+
+        let visibility = profile.0.join(plugins::SHORTCUT_VISIBILITY_FILE);
+        assert!(registry.file_shortcut_history_eligible(&profile.0, FIRST));
+        std::fs::write(&visibility, format!(r#"{{"{FIRST}":{{"HideSelection":true}}}}"#)).unwrap();
+        assert!(!registry.file_shortcut_history_eligible(&profile.0, FIRST));
+        assert!(registry.file_shortcut_history_eligible(&profile.0, SECOND));
+        let hidden = Registry::load(&settings, &profile.0, &profile.0);
+        assert!(!row_ids(&render(&hidden, input(), &history)).contains(&first));
+        std::fs::write(profile.0.join("plugins-enabled.json"), r#"{"qingdock.shortcuts":false}"#).unwrap();
+        assert!(!registry.file_shortcut_history_eligible(&profile.0, SECOND));
     }
 
     #[test]

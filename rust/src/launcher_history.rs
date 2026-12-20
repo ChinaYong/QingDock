@@ -24,6 +24,7 @@ pub(crate) fn valid_packaged_key(key: &str) -> bool {
 
 const FILE_PROCESS_PREFIX: &str = "file-list/";
 pub(crate) const FILE_COPY_HISTORY: &str = "qingdock.host.file-copy";
+const FILE_SHORTCUT_HISTORY: &str = "host/file-shortcut";
 pub(crate) const PRESET_HISTORY: &str = "qingdock.anywhere.history";
 pub(crate) const HOME_VISION_HISTORY: &str = "qingdock.anywhere.home-vision-direct";
 
@@ -70,6 +71,10 @@ pub(crate) fn file_process_key(hit: &Match) -> Option<RegisteredId> {
     let Run::External { plugin, action, .. } = &hit.run else { return None; };
     (hit.input_kind == InputKind::FileList && hit.plugin == *plugin)
         .then(|| (format!("{FILE_PROCESS_PREFIX}{plugin}"), action.clone()))
+}
+
+pub(crate) fn file_shortcut_key(hit: &Match) -> Option<(&'static str, &str)> {
+    hit.file_shortcut_history_id().map(|id| (FILE_SHORTCUT_HISTORY, id))
 }
 
 // Manifest actions and shortcuts each have their own persistent identity.
@@ -127,7 +132,8 @@ impl AppHistory {
             UsedTarget::Registered((group, action)) if group.starts_with(FILE_PROCESS_PREFIX) =>
                 group.strip_prefix(FILE_PROCESS_PREFIX).is_some_and(plugins::ident) && plugins::ident(action),
             UsedTarget::App(path) => history.recent.contains(path),
-            UsedTarget::Registered((plugin, action)) if plugin == crate::plugins::SHORTCUTS || plugin == PRESET_HISTORY || plugin == HOME_VISION_HISTORY => {
+            UsedTarget::Registered((plugin, action)) if plugin == crate::plugins::SHORTCUTS
+                || plugin == FILE_SHORTCUT_HISTORY || plugin == PRESET_HISTORY || plugin == HOME_VISION_HISTORY => {
                 crate::core::valid_shortcut_history_id(action)
             }
             UsedTarget::Registered((plugin, action)) => {
@@ -232,7 +238,9 @@ mod tests {
             {"Registered":["qingdock.shortcuts","sys"]},
             {"Registered":["qingdock.shortcuts","AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"]},
             {"Registered":["qingdock.shortcuts","11111111111111111111111111111111"]},
-            {"Registered":["example.plugin","inspect"]}
+            {"Registered":["example.plugin","inspect"]},
+            {"Registered":["host/file-shortcut","test-command"]},
+            {"Registered":["host/file-shortcut","22222222222222222222222222222222"]}
         ]}"#;
         let history = AppHistory::read(raw.as_slice()).unwrap();
         let order = history.order();
@@ -240,6 +248,8 @@ mod tests {
         assert_eq!(order.action((crate::plugins::SHORTCUTS, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")), None);
         assert_eq!(order.action((crate::plugins::SHORTCUTS, "11111111111111111111111111111111")), Some(0));
         assert_eq!(order.action(("example.plugin", "inspect")), Some(1));
+        assert_eq!(order.action((FILE_SHORTCUT_HISTORY, "test-command")), None);
+        assert_eq!(order.action((FILE_SHORTCUT_HISTORY, "22222222222222222222222222222222")), Some(2));
     }
     use super::*;
     use crate::{core::Settings, host_input::HostInput, plugins::{Registry, Surface}, search::SearchKey};

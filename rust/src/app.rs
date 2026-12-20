@@ -1416,6 +1416,11 @@ struct FileProcessUse {
     manifest: plugins::ExternalManifestRevision,
 }
 
+struct FileShortcutUse {
+    key: RegisteredId,
+    catalog: u64,
+}
+
 struct Active {
     anywhere: Option<ReplyTarget>,
     id: u64,
@@ -1427,6 +1432,7 @@ struct Active {
     launcher_use: Option<RegisteredId>,
     home_vision_use: Option<Box<anywhere_integration::HomeVisionUse>>,
     file_process_use: Option<FileProcessUse>,
+    file_shortcut_use: Option<FileShortcutUse>,
 }
 
 impl Active {
@@ -8682,6 +8688,7 @@ impl App {
             launcher_use: None,
             home_vision_use: None,
             file_process_use: None,
+            file_shortcut_use: None,
         });
         if anywhere.is_some() { return Ok((self.next, stop)); }
         if let Job::Script(lane) = kind {
@@ -8710,22 +8717,22 @@ impl App {
         Ok(worker)
     }
 
-    fn pending_file_process_revocation(&self, job_id: u64, credit: &FileProcessUse) -> bool {
+    fn pending_file_process_revocation(&self, job_id: u64, plugin: &str, credit_surface: Surface) -> bool {
         EVENTS.with(|events| events.borrow().iter().any(|event| match event {
             Event::Shutdown | Event::Command(EXIT, 0) => true,
             Event::Command(CANCEL, 0) => self.owns_process_log(job_id) && self.offline_text_report.is_none(),
             Event::Command(NAV_RELOAD, 0) => self.explicit_reload_blocker().is_none(),
             Event::Command(SAVE, 0) => self.view == View::Plugins,
             Event::Command(DO, 0) | Event::Command(LIST, LBN_DBLCLK_CODE) if self.view == View::Plugins =>
-                self.selected_plugin_package().is_some_and(|p| p.id == credit.plugin && p.enabled),
+                self.selected_plugin_package().is_some_and(|p| p.id == plugin && p.enabled),
             Event::Command(id @ (NAV_PLUGIN_HOME_VISIBILITY | NAV_PLUGIN_PANEL_VISIBILITY), 0)
                 if self.view == View::Plugins =>
             {
                 let (surface, button) = if *id == NAV_PLUGIN_HOME_VISIBILITY {
                     (Surface::Launcher, self.plugin_visibility_buttons[0])
                 } else { (Surface::Selection, self.plugin_visibility_buttons[1]) };
-                surface == credit.surface && unsafe { IsWindowVisible(button) != 0 }
-                    && self.selected_plugin_package().is_some_and(|p| p.id == credit.plugin)
+                surface == credit_surface && unsafe { IsWindowVisible(button) != 0 }
+                    && self.selected_plugin_package().is_some_and(|p| p.id == plugin)
             }
             _ => false,
         }))
@@ -8769,8 +8776,22 @@ impl App {
             Err(reason) => (reason, "指令未成功。详情见「输出」。".to_owned()),
         };
         let saved = if let Some(file) = job.file_process_use {
-            if succeeded && !self.quit && !self.pending_file_process_revocation(job.id, &file)
+            if succeeded && !self.quit && !self.pending_file_process_revocation(job.id, &file.plugin, file.surface)
                 && self.file_process_use_is_current(&file)
+                && self.app_history.complete_action(Some(file.key), true)
+            {
+                self.persist_completed_use()
+            } else { Ok(()) }
+        } else if let Some(file) = job.file_shortcut_use {
+            // This receipt binds success to the exact authorized command
+            // generation, not to the input paths or the latest output page.
+            if succeeded && lane == ProcessLane::Quick
+                && channels.as_ref().is_some_and(|channels| !channels.interrupted)
+                && !self.quit && file.catalog == self.catalog_revision
+                && !self.pending_file_process_revocation(job.id, plugins::SHORTCUTS, Surface::Selection)
+                && self.ensure_config_revision().is_ok()
+                && self.config.parent().is_some_and(|user|
+                    self.registry.file_shortcut_history_eligible(user, &file.key.1))
                 && self.app_history.complete_action(Some(file.key), true)
             {
                 self.persist_completed_use()
@@ -10018,6 +10039,10 @@ impl App {
         let secret_vars = self.settings.providers.iter().filter_map(|provider| provider.token_env.clone()).collect::<Vec<_>>();
         self.prepare_quick_output()?;
         verify(self)?;
+        let history = launcher_history::file_shortcut_key(hit).map(|(group, id)| FileShortcutUse {
+            key: (group.into(), id.into()),
+            catalog: self.catalog_revision,
+        });
         // No queue hop between the final frozen-input check and the native spawn.
         let mut child = native::spawn_file_shortcut(&program, &command.args, &json, &secret_vars)?;
         let (id, stop) = match self.begin_registered_process(ProcessLane::Quick, String::new(), None) {
@@ -10028,6 +10053,9 @@ impl App {
                 return Err(error);
             }
         };
+        if let Some(active) = &mut self.busy {
+            active.file_shortcut_use = history;
+        }
         self.open_running_quick_output(id, "正在运行文件指令……", None);
         let bridge = self.bridge.clone();
         thread::spawn(move || bridge.send(Worker::QuickDone(id, native::collect_quick(child, &stop))));
@@ -16397,7 +16425,8 @@ exit $Code
             self.busy = Some(Active {
                 anywhere: None,
                 id: owned_pending, kind: Job::Script(ProcessLane::Quick), automatic: None, cancel: cancel.clone(),
-                input: String::new(), stale: false, launcher_use: None, home_vision_use: None, file_process_use: None,
+                input: String::new(), stale: false, launcher_use: None, home_vision_use: None,
+                file_process_use: None, file_shortcut_use: None,
             });
             empty(self);
             let running = row(self, None).is_none();
