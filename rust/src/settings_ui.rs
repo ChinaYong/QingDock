@@ -2794,19 +2794,30 @@ impl Editor {
         }
         let current = &self.general.shortcuts[index];
         let preserve_literal = self.shortcut_template.is_some();
-        let args = self.val(3);
+        let args_units = plugin_edit_units(self.text_at(COMMAND_ARGUMENTS_FIELD))
+            .ok_or("无法完整读取静态参数，请结束输入法组字或缩短参数。")?;
+        let loaded_args = self.shortcut_restore_baseline.as_ref().filter(|base|
+            base.row == index && matches!(base.values.get(COMMAND_ARGUMENTS_FIELD),
+                Some(PluginFieldValue::Text(units)) if units == &args_units));
+        let args = if let Some(base) = loaded_args {
+            // Win32's multiline text cannot distinguish a line break inside
+            // an argument from a delimiter. Unedited text is not a new argv.
+            base.record.args.clone()
+        } else {
+            let text = String::from_utf16(&args_units).map_err(|_| "静态参数包含无法识别的文字。")?;
+            if preserve_literal && text == shortcut_args_text(&current.args, template) {
+                current.args.clone()
+            } else {
+                text.lines().map(str::to_owned).collect()
+            }
+        };
         Ok(Shortcut {
             category: shortcut_library::category(&self.val(COMMAND_CATEGORY_FIELD))?,
             history_id: current.history_id.clone(),
             name,
             keyword,
             path: if preserve_literal && raw_path == current.path { current.path.clone() } else { path.to_owned() },
-            // While a template is staged, unchanged text retains the exact argument structure.
-            args: if preserve_literal && args == shortcut_args_text(&current.args, template) {
-                current.args.clone()
-            } else {
-                args.lines().map(str::to_owned).collect()
-            },
+            args,
             use_input: self.checked(7),
             confirm: self.checked(8),
             matchers: merge_simple(&current.matchers, &self.one(4), &self.one(5), self.checked(6))?,
@@ -3228,19 +3239,23 @@ impl Editor {
                 let pristine = self.shortcut_template.as_ref().is_some_and(|draft| draft.row != i)
                     && selected_list_row.is_some_and(|row| row < self.general.shortcuts.len())
                     && self.plugin_fields_unchanged_at(selected_list_row);
-                // Organizing a command is metadata-only. The simple editor
-                // cannot reconstruct every legacy match/argument verbatim.
-                // Start from the original exact record, not a failed Save.
-                let category_only = self.shortcut_template.is_none().then(|| {
+                // A label/category change must not round-trip the command
+                // payload through controls that cannot represent every
+                // legacy argument or match verbatim.
+                let metadata_only = self.shortcut_template.is_none().then(|| {
                     let base = self.shortcut_restore_baseline.as_ref().filter(|base| base.row == i)?;
                     let now = self.plugin_field_values_at(selected_list_row)?;
                     (now.len() == base.values.len() && extension_ok(&base.record.path)
                         && valid_keyword(&base.record.name, &base.record.keyword).is_ok()
                         && now.iter().zip(&base.values).enumerate()
-                        .all(|(n, (a, b))| n == COMMAND_CATEGORY_FIELD || a == b))
-                        .then(|| base.record.clone())
+                        .all(|(n, (a, b))| matches!(n, 0 | COMMAND_CATEGORY_FIELD) || a == b))
+                        .then(|| (base.record.clone(), now.first() != base.values.first()))
                 }).flatten();
-                if let Some(mut exact) = category_only {
+                if let Some((mut exact, renamed)) = metadata_only {
+                    if renamed {
+                        exact.name = self.one(0);
+                        valid_keyword(&exact.name, &exact.keyword)?;
+                    }
                     exact.category = shortcut_library::category(&self.val(COMMAND_CATEGORY_FIELD))?;
                     self.general.shortcuts[i] = exact;
                 } else if !pristine {

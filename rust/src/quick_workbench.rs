@@ -21,13 +21,14 @@ const RUN: i32 = 203;
 const DETAILS: i32 = 204;
 const DETAIL_TEXT: i32 = 205;
 const BACK: i32 = 206;
+const EDIT: i32 = 207;
 const EN_CHANGED: u16 = 0x0300;
 const SELECTION_CHANGED: u16 = 1;
 const CONTROL_SUBCLASS: usize = 1;
 pub(crate) const QUERY_LIMIT: usize = 2048;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Action { Run, Details, Back }
+pub(crate) enum Action { Run, Details, Edit, Back }
 
 #[derive(Clone, Copy)]
 pub(crate) struct Request {
@@ -95,13 +96,14 @@ unsafe fn action_source(pane: HWND, from: HWND, action: Action) -> bool {
         Action::Run => [RESULTS, RUN].into_iter().any(|id| GetDlgItem(pane, id) == from),
         Action::Details => GetDlgItem(pane, DETAILS) == from,
         Action::Back => GetDlgItem(pane, BACK) == from,
+        Action::Edit => GetDlgItem(pane, EDIT) == from,
     }
 }
 
 fn in_scope(slot: &Slot, action: Action, row: usize) -> bool {
     match action {
         Action::Run | Action::Details => slot.details.is_none(),
-        Action::Back => slot.details == Some(row),
+        Action::Edit | Action::Back => slot.details == Some(row),
     }
 }
 
@@ -156,6 +158,7 @@ unsafe extern "system" fn control_proc(hwnd: HWND, message: u32, w: WPARAM, l: L
         RUN => Some(Action::Run),
         DETAILS => Some(Action::Details),
         BACK => Some(Action::Back),
+        EDIT => Some(Action::Edit),
         _ => None,
     };
     if matches!(message, WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION
@@ -220,7 +223,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) ->
                         PostMessageW(slot.frame.hwnd, WM_NULL, 0, 0);
                     }
                 });
-            } else if code == 0 && [RUN, DETAILS, BACK].contains(&id) && GetFocus() == from
+            } else if code == 0 && [RUN, DETAILS, BACK, EDIT].contains(&id) && GetFocus() == from
                 && IsWindowVisible(from) != 0 && IsWindowEnabled(from) != 0
             {
                 if let Some(request) = slot_for(hwnd, |slot|
@@ -256,6 +259,7 @@ pub(crate) struct Workbench {
     details: HWND,
     detail_text: HWND,
     back: HWND,
+    edit: HWND,
     label: HWND,
     status: HWND,
 }
@@ -295,9 +299,10 @@ impl Workbench {
             let detail_text = child("Edit", "", WS_TABSTOP | WS_VSCROLL
                 | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32, WS_EX_CLIENTEDGE, DETAIL_TEXT);
             let back = child("Button", "返回列表", WS_TABSTOP, 0, BACK);
-            let fields = [label, search, results, run, details, status, detail_text, back];
+            let edit = child("Button", "编辑此指令…", WS_TABSTOP, 0, EDIT);
+            let fields = [label, search, results, run, details, status, detail_text, back, edit];
             if fields.iter().any(|field| field.is_null())
-                || [search, results, run, details, detail_text, back].into_iter().any(|field|
+                || [search, results, run, details, detail_text, back, edit].into_iter().any(|field|
                     SetWindowSubclass(field, Some(control_proc), CONTROL_SUBCLASS, hwnd as usize) == 0)
             {
                 DestroyWindow(hwnd);
@@ -310,6 +315,7 @@ impl Workbench {
             EnableWindow(details, 0);
             ShowWindow(detail_text, SW_HIDE);
             ShowWindow(back, SW_HIDE);
+            ShowWindow(edit, SW_HIDE);
             let generation = NEXT.with(|next| {
                 let value = next.get().wrapping_add(1);
                 next.set(value);
@@ -319,7 +325,7 @@ impl Workbench {
                 hwnd, frame, id: generation, revision: 0, dirty: true, shown: false, details: None, pending: None,
                 held: None, button_release: None, destroyed: false,
             }));
-            Ok(Self { hwnd, generation, search, results, run, details, detail_text, back, label, status })
+            Ok(Self { hwnd, generation, search, results, run, details, detail_text, back, edit, label, status })
         }
     }
 
@@ -345,7 +351,10 @@ impl Workbench {
             MoveWindow(self.details, margin + px(128), line, px(96), px(28), 1);
             MoveWindow(self.status, margin + px(232), line, (width - px(232)).max(1), px(32), 1);
             MoveWindow(self.detail_text, margin, px(8), width, (line - px(16)).max(1), 1);
-            MoveWindow(self.back, margin, line, px(100).min(width), px(28), 1);
+            let back_width = px(100).min((width / 2).max(1));
+            MoveWindow(self.back, margin, line, back_width, px(28), 1);
+            MoveWindow(self.edit, margin + back_width + px(8), line,
+                px(116).min((width - back_width - px(8)).max(1)), px(28), 1);
             ShowWindow(self.hwnd, SW_SHOWNA);
         }
     }
@@ -405,7 +414,7 @@ impl Workbench {
             for control in [self.label, self.search, self.results, self.run, self.details, self.status] {
                 ShowWindow(control, if details { SW_HIDE } else { SW_SHOWNA });
             }
-            for control in [self.detail_text, self.back] {
+            for control in [self.detail_text, self.back, self.edit] {
                 ShowWindow(control, if details { SW_SHOWNA } else { SW_HIDE });
             }
         }
@@ -460,6 +469,26 @@ impl Workbench {
         self.sync_run();
     }
 
+    // Return bookmarks select for display only, never for an old action receipt.
+    pub(crate) fn restore_selection(&self, selection: Option<usize>) -> bool {
+        self.clear_selection();
+        let Some(row) = selection else { return false; };
+        if unsafe { SendMessageW(self.results, LB_SETCURSEL, row, 0) } != row as isize {
+            return false;
+        }
+        self.sync_run();
+        if self.slot(|s| s.shown && s.frame.accepts_ui()).unwrap_or(false) {
+            unsafe { SetFocus(self.results); }
+        }
+        true
+    }
+
+    pub(crate) fn query_range(&self) -> (u32, u32) { crate::app::edit_selection(self.search) }
+
+    pub(crate) fn restore_query_range(&self, range: (u32, u32)) {
+        unsafe { SendMessageW(self.search, EM_SETSEL, range.0 as usize, range.1 as isize); }
+    }
+
     pub(crate) fn selected(&self) -> Option<usize> {
         usize::try_from(unsafe { SendMessageW(self.results, LB_GETCURSEL, 0, 0) }).ok()
     }
@@ -484,7 +513,7 @@ impl Workbench {
 
     pub(crate) fn handle_enter(&self, child: HWND, key_up: bool, repeated: bool) -> bool {
         if unsafe { GetFocus() != child || IsWindowVisible(child) == 0 }
-            || ![self.search, self.results, self.run, self.details, self.detail_text, self.back].contains(&child)
+            || ![self.search, self.results, self.run, self.details, self.detail_text, self.back, self.edit].contains(&child)
             || !self.slot(|s| s.shown && s.frame.accepts_ui()).unwrap_or(false)
         {
             self.cancel_enter();
@@ -503,7 +532,8 @@ impl Workbench {
                 }
             } else if child != self.detail_text {
                 let action = if child == self.details { Action::Details }
-                    else if child == self.back { Action::Back } else { Action::Run };
+                    else if child == self.back { Action::Back }
+                    else if child == self.edit { Action::Edit } else { Action::Run };
                 unsafe { press(self.hwnd, child, PressSource::Enter, action); }
             }
         }
@@ -541,6 +571,7 @@ impl Workbench {
     }
 
     pub(crate) fn fixture_controls(&self) -> (HWND, HWND, HWND) { (self.search, self.results, self.run) }
+    pub(crate) fn fixture_edit(&self) -> HWND { self.edit }
     pub(crate) fn fixture_details(&self) -> (HWND, HWND, HWND) { (self.details, self.detail_text, self.back) }
 }
 

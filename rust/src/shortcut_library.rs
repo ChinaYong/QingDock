@@ -66,9 +66,50 @@ pub(crate) fn find_next(commands: &[Shortcut], rows: &[usize], current: usize, n
     })
 }
 
+// Discovery can use a keyword alias, but editing a saved command must still
+// match its whole current record and a unique identity in the full library.
+#[cfg(any(windows, test))]
+pub(crate) fn edit_row(commands: &[Shortcut], active: &Shortcut) -> Option<usize> {
+    return_row(commands, active).filter(|&row| &commands[row] == active)
+}
+
+// This is a view bookmark only, not an authorization to edit or run.
+#[cfg(any(windows, test))]
+pub(crate) fn return_row(commands: &[Shortcut], old: &Shortcut) -> Option<usize> {
+    let mut matches = commands.iter().enumerate().filter(|(_, item)| match old.history_id.as_ref() {
+        Some(id) => super::valid_shortcut_history_id(id) && item.history_id.as_ref() == Some(id),
+        None => item.keyword.to_lowercase() == old.keyword.to_lowercase(),
+    });
+    let (row, item) = matches.next()?;
+    (matches.next().is_none() && (old.history_id.is_some() || item == old)).then_some(row)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn editor_requires_whole_saved_record_and_return_requires_same_identity() {
+        let mut saved = super::super::Settings::default().shortcuts.remove(0);
+        saved.history_id = Some("c".repeat(32));
+        let mut other = saved.clone();
+        other.history_id = Some("d".repeat(32));
+        other.keyword = "similar".into();
+        assert_eq!(edit_row(&[other.clone(), saved.clone()], &saved), Some(1));
+        let mut changed = saved.clone();
+        changed.name = "New name".into();
+        assert_eq!(edit_row(&[other.clone(), changed.clone()], &saved), None);
+        assert_eq!(return_row(&[other.clone(), changed.clone()], &saved), Some(1));
+        assert_eq!(return_row(&[other.clone()], &saved), None);
+        assert_eq!(return_row(&[saved.clone(), changed], &saved), None);
+
+        saved.history_id = None;
+        assert_eq!(edit_row(&[other.clone(), saved.clone()], &saved), Some(1));
+        other.keyword = saved.keyword.to_uppercase();
+        assert_eq!(edit_row(&[other.clone(), saved.clone()], &saved), None);
+        other.history_id = None;
+        assert_eq!(return_row(&[other], &saved), None);
+    }
+
     #[test]
     fn optional_category_roundtrip_scoped_identity_and_order() {
         let mut seed = super::super::Settings::default();

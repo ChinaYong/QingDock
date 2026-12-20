@@ -583,7 +583,7 @@ unsafe extern "system" fn launcher_edit_proc(
     }
     DefSubclassProc(hwnd, message, w, l)
 }
-fn edit_selection(edit: HWND) -> (u32, u32) {
+pub(crate) fn edit_selection(edit: HWND) -> (u32, u32) {
     let (mut first, mut last) = (0u32, 0u32);
     send(edit, EM_GETSEL, (&mut first as *mut u32) as usize, (&mut last as *mut u32) as isize);
     (first, last)
@@ -1765,7 +1765,14 @@ struct QuickRunPage {
     catalog: Option<u64>,
 }
 
+struct QuickEditReturn {
+    raw: Vec<u16>,
+    range: (u32, u32),
+    shortcut: core::Shortcut,
+}
+
 struct QuickSettingsWindow {
+    edit_return: Option<QuickEditReturn>,
     editor: Option<settings_ui::Panel>,
     output: Option<quick_output::Pane>,
     run: Option<QuickRunPage>,
@@ -1784,6 +1791,7 @@ impl QuickSettingsWindow {
     }
 
     fn park(&mut self, settings: &Settings) {
+        self.edit_return = None;
         self.park_editor(settings);
         if let Some(run) = &self.run { run.controls.hide(); }
         if let Some(output) = &self.output { output.hide(); }
@@ -6148,20 +6156,7 @@ impl App {
             || !self.registry.packages.iter().any(|p| p.id == plugins::SHORTCUTS && p.enabled && p.root.is_none())
         { return None; }
 
-        // A published entry ID is just a keyword alias. Resolve its whole
-        // saved record, including identity; duplicate or stripped IDs never match.
-        let mut exact = self.settings.shortcuts.iter().enumerate().filter(|(_, command)| *command == active);
-        let (index, _) = exact.next()?;
-        if exact.next().is_some() { return None; }
-        let distinct = if let Some(id) = &active.history_id {
-            core::valid_shortcut_history_id(id) && self.settings.shortcuts.iter()
-                .filter(|command| command.history_id.as_ref() == Some(id)).count() == 1
-        } else {
-            // Old saved commands without IDs must also have a unique published alias.
-            let keyword = active.keyword.to_lowercase();
-            self.settings.shortcuts.iter().filter(|command| command.keyword.to_lowercase() == keyword).count() == 1
-        };
-        distinct.then_some(index)
+        core::shortcut_library::edit_row(&self.settings.shortcuts, active)
     }
 
     fn home_shortcut_edit_witness(&self, row: usize, target: &plugins::Match) -> Option<HomeShortcutEdit> {
@@ -6217,6 +6212,7 @@ impl App {
         }
         self.ensure_config_revision()?;
         let window = self.quick_settings.as_mut().ok_or_else(changed)?;
+        window.edit_return = None;
         window.editor = Some(editor); // Only a proved pristine editor can be replaced.
         window.baseline = self.settings.shortcuts.clone();
         self.reveal_quick_settings();
@@ -7158,7 +7154,8 @@ impl App {
         if self.quick_settings.is_none() {
             let frame = plugin_frame::Frame::create(plugin_frame::Kind::Shortcuts, self.h, self.icon)?;
             self.quick_settings = Some(QuickSettingsWindow {
-                editor: None, output: None, run: None, page: QuickPage::Settings, baseline: Vec::new(), frame,
+                edit_return: None, editor: None, output: None, run: None, page: QuickPage::Settings,
+                baseline: Vec::new(), frame,
             });
         }
         self.quick_settings.as_ref().filter(|window| !window.frame.has_close_pending())
@@ -7247,23 +7244,42 @@ impl App {
             return;
         }
         match outcome {
-            settings_ui::Outcome::Back => window.park(&self.settings),
+            settings_ui::Outcome::Back => {
+                if let Some(bookmark) = window.edit_return.take() {
+                    let dirty = !editor.shortcut_draft_unchanged(&window.baseline);
+                    self.return_from_quick_edit(bookmark, if dirty {
+                        "草稿已保留，可从「设置」继续编辑。"
+                    } else { "未修改指令。" });
+                } else {
+                    window.park(&self.settings);
+                }
+            }
             settings_ui::Outcome::Cancel => {
-                window.park(&self.settings);
-                window.editor = None;
+                if let Some(bookmark) = window.edit_return.take() {
+                    window.editor = None;
+                    self.return_from_quick_edit(bookmark, "已取消，未保存本次修改。");
+                } else {
+                    window.park(&self.settings);
+                    window.editor = None;
+                }
             }
             settings_ui::Outcome::Save(edit) => {
                 let result = self.publish_builtin_settings(SettingsArea::Shortcuts, edit, true);
+                let mut bookmark = None;
                 if let Some(window) = &mut self.quick_settings {
                     if let Some(editor) = &mut window.editor {
                         match result {
                             Ok(()) => {
                                 window.baseline = self.settings.shortcuts.clone();
                                 editor.commit_shortcuts(&self.settings);
+                                bookmark = window.edit_return.take();
                             }
                             Err(error) => editor.show_error(&error),
                         }
                     }
+                }
+                if let Some(bookmark) = bookmark {
+                    self.return_from_quick_edit(bookmark, "已保存指令。");
                 }
             }
             _ => {}
@@ -8010,6 +8026,7 @@ impl App {
             });
         }
         if window.page == QuickPage::Settings { window.park_editor(&self.settings); }
+        window.edit_return = None;
         window.page = QuickPage::Run;
         window.frame.reveal();
         window.layout();
@@ -8034,7 +8051,7 @@ impl App {
         let (mut rows, mut status) = match result {
             Ok(rows) => {
                 let status = if rows.is_empty() { "没有可运行的指令；可去「设置」新增或检查规则。".into() }
-                    else { "可先查看详情；按 Enter 运行所选指令。".into() };
+                    else { "可从详情编辑；按 Enter 运行所选指令。".into() };
                 (rows, status)
             }
             Err(error) => (Vec::new(), error),
@@ -8059,8 +8076,11 @@ impl App {
         let queued = self.quick_settings.as_ref().and_then(|window| window.run.as_ref()?.controls.take_request());
         if let Some(request) = queued {
             let is_run = request.action == quick_workbench::Action::Run;
-            let result = if is_run { self.run_quick_workbench(request) }
-                else { self.quick_workbench_details(request) };
+            let result = match request.action {
+                quick_workbench::Action::Run => self.run_quick_workbench(request),
+                quick_workbench::Action::Edit => self.open_quick_workbench_editor(request),
+                _ => self.quick_workbench_details(request),
+            };
             if let Err(error) = result {
                 if let Some(run) = self.quick_settings.as_ref().filter(|window|
                     window.page == QuickPage::Run && window.frame.is_foreground()).and_then(|window| window.run.as_ref())
@@ -8075,8 +8095,9 @@ impl App {
         }
     }
 
-    fn quick_workbench_details(&self, request: quick_workbench::Request) -> Res<()> {
-        use quick_workbench::Action::{Back, Details};
+    fn checked_quick_workbench_row(&self, request: quick_workbench::Request)
+        -> Res<(&QuickSettingsWindow, &QuickRunPage, &plugins::QuickWorkbenchMatch)>
+    {
         let stale = || "窗口、查询或指令已改变，请重新选择。".to_owned();
         let window = self.quick_settings.as_ref().filter(|window| window.page == QuickPage::Run).ok_or_else(stale)?;
         let run = window.run.as_ref().ok_or_else(stale)?;
@@ -8088,24 +8109,77 @@ impl App {
             && window.output.as_ref().is_some_and(|pane| !pane.has_pending_navigation())
             && run.catalog == Some(self.catalog_revision) && run.controls.query().as_ref() == Some(&run.raw)
             && run.controls.accepts(request);
-        if !matches!(request.action, Details | Back) || !current()
-            || !self.quick_workbench_matches(&run.raw)?.contains(hit)
+        if !current() || !self.quick_workbench_matches(&run.raw)?.contains(hit)
         {
             return Err(stale());
         }
-        // The stored path is disclosed as configuration only, never probed
-        // or resolved by this route. Only config and plug-in state are read.
+        // Details and editing do not resolve or check a command's executable.
         self.ensure_config_revision()?;
         let user = self.config.parent().ok_or_else(stale)?;
         if !Registry::enabled_on_disk(user, plugins::SHORTCUTS, true)? || !current() {
             return Err(stale());
         }
+        Ok((window, run, hit))
+    }
+
+    fn quick_workbench_details(&self, request: quick_workbench::Request) -> Res<()> {
+        use quick_workbench::Action::{Back, Details};
+        let stale = || "窗口、查询或指令已改变，请重新选择。".to_owned();
+        if !matches!(request.action, Details | Back) { return Err(stale()); }
+        let (_, run, hit) = self.checked_quick_workbench_row(request)?;
         if request.action == Back {
             run.controls.leave_details(true);
         } else if !run.controls.open_details(request, &quick_workbench::details_text(&hit.command, hit.input.len())) {
             return Err(stale());
         }
         Ok(())
+    }
+
+    fn open_quick_workbench_editor(&mut self, request: quick_workbench::Request) -> Res<()> {
+        let changed = || "窗口、查询或指令已改变；未打开编辑。".to_owned();
+        if request.action != quick_workbench::Action::Edit { return Err(changed()); }
+        let (window, run, hit) = self.checked_quick_workbench_row(request)?;
+        if window.editor.as_ref().is_some_and(|panel| !panel.shortcut_draft_unchanged(&window.baseline)) {
+            return Err("还有未保存的指令草稿，请先在「设置」里保存或取消。".into());
+        }
+        let shortcut = &hit.command;
+        let row = core::shortcut_library::edit_row(&self.settings.shortcuts, shortcut).ok_or_else(changed)?;
+        let bookmark = QuickEditReturn { raw: run.raw.clone(), range: run.controls.query_range(), shortcut: shortcut.clone() };
+        let config_dir = self.config.parent().ok_or_else(changed)?;
+        let mut editor = settings_ui::Panel::open_area_hidden(
+            window.frame.hwnd(), &self.settings, config_dir, &self.exe, SettingsArea::Shortcuts)?;
+        if !editor.select_initial_shortcut(row, shortcut) || self.checked_quick_workbench_row(request).is_err() {
+            return Err(changed());
+        }
+        let window = self.quick_settings.as_mut().ok_or_else(changed)?;
+        window.editor = Some(editor);
+        window.baseline = self.settings.shortcuts.clone();
+        window.edit_return = Some(bookmark);
+        self.reveal_quick_settings();
+        Ok(())
+    }
+
+    fn return_from_quick_edit(&mut self, bookmark: QuickEditReturn, notice: &str) {
+        if self.open_quick_workbench().is_err() { return; }
+        // Do not restore a selection from an old config, or highlight another
+        // command merely because it has a similar name or occupies the same row.
+        let verified = self.ensure_config_revision().is_ok() && self.config.parent().is_some_and(|user|
+            Registry::enabled_on_disk(user, plugins::SHORTCUTS, true).unwrap_or(false));
+        let row = verified.then(|| core::shortcut_library::return_row(
+            &self.settings.shortcuts, &bookmark.shortcut)).flatten()
+            .and_then(|index| self.settings.shortcuts.get(index));
+        let Some(run) = self.quick_settings.as_ref().filter(|window|
+            window.page == QuickPage::Run && window.frame.is_foreground())
+            .and_then(|window| window.run.as_ref()) else { return; };
+        let same_query = run.controls.query().as_ref() == Some(&bookmark.raw);
+        if same_query { run.controls.restore_query_range(bookmark.range); }
+        let selection = row.filter(|_| same_query && run.raw == bookmark.raw)
+            .and_then(|shortcut| run.rows.iter().position(|hit| &hit.command == shortcut));
+        if run.controls.restore_selection(selection) {
+            run.controls.status(notice);
+        } else {
+            run.controls.status(&format!("{notice} 原选中项无法恢复，请重新选择。"));
+        }
     }
 
     fn run_quick_workbench(&mut self, request: quick_workbench::Request) -> Res<()> {
@@ -8235,6 +8309,7 @@ impl App {
         if window.page == QuickPage::Output && from_quick { return true; }
         if window.page == QuickPage::Settings { window.park_editor(&self.settings); }
         if let Some(run) = &window.run { run.controls.hide(); }
+        window.edit_return = None;
         window.page = QuickPage::Output;
         window.frame.reveal();
         window.layout();
@@ -15009,6 +15084,146 @@ impl App {
         stale_ignored && home_hidden && restored && returned && untouched(self)
     }
 
+    fn exercise_quick_workbench_edit(&mut self, other: &core::Shortcut, frame: HWND) -> Option<bool> {
+        const RENAMED: &str = "第二条：已改名🦊";
+        const DRAFT: &str = "第二条：未保存";
+        let wake = |app: &mut Self| app.dispatch_native_message(&MSG {
+            hwnd: app.h, message: WM_NULL, ..unsafe { std::mem::zeroed() }
+        });
+        let focus = |child| unsafe { SetFocus(child); GetFocus() == child };
+        let before = std::fs::read(&self.config).ok()?;
+        let original = self.settings.shortcuts.clone();
+        let row = core::shortcut_library::edit_row(&original, other)?;
+        let mut exact = other.clone();
+        exact.args.extend(["one\r\nargument".into(), String::new()]);
+        let mut baseline = original.clone();
+        baseline[row] = exact.clone();
+        let next = self.next;
+        let history = self.app_history.json().ok()?;
+        let clipboard = host_clipboard::launcher_clipboard_sequence();
+        let page = self.quick_settings.as_ref()?.run.as_ref()?;
+        let raw = page.raw.clone();
+        let (query, results, _) = page.controls.fixture_controls();
+        let edit = page.controls.fixture_edit();
+        let (details, _, _) = page.controls.fixture_details();
+        let range = edit_selection(query);
+        let open = |app: &mut Self, shortcut: &core::Shortcut| -> Option<()> {
+            let page = app.quick_settings.as_ref()?.run.as_ref()?;
+            let listed = page.rows.iter().position(|hit| &hit.command == shortcut)?;
+            send(results, LB_SETCURSEL, listed, 0);
+            send(unsafe { GetParent(results) }, WM_COMMAND, 202usize | (1usize << 16), results as isize);
+            wake(app);
+            if !focus(details) { return None; }
+            send(details, BM_CLICK, 0, 0);
+            wake(app);
+            if !focus(edit) { return None; }
+            send(edit, BM_CLICK, 0, 0);
+            wake(app);
+            Some(())
+        };
+        let fields = |app: &Self, target: &core::Shortcut| -> Option<(HWND, HWND, HWND, HWND)> {
+            let window = app.quick_settings.as_ref().filter(|window| window.page == QuickPage::Settings
+                && window.frame.hwnd() == frame && window.frame.is_foreground())?;
+            let panel = window.editor.as_ref().filter(|panel| panel.shortcut_selected(row, target))?;
+            let child = |id| unsafe { GetDlgItem(panel.hwnd(), id) };
+            let (name, save, cancel) = (child(200), child(104), child(105));
+            [name, save, cancel].iter().all(|&hwnd| !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) != 0 })
+                .then_some((panel.hwnd(), name, save, cancel))
+        };
+        let returned = |app: &Self, target: &core::Shortcut| app.quick_settings.as_ref()
+            .filter(|window| window.page == QuickPage::Run && window.frame.hwnd() == frame && window.frame.is_foreground())
+            .and_then(|window| window.run.as_ref()).is_some_and(|page|
+                page.controls.selected().and_then(|row| page.rows.get(row)).is_some_and(|hit| &hit.command == target)
+                    && unsafe { GetFocus() == results && IsWindowVisible(edit) == 0 }
+                    && get_units(query) == raw && edit_selection(query) == range);
+        let observed = (|| -> Option<bool> {
+            // Only in the existing disposable CommandSmoke profile: the
+            // normal field projections cannot round-trip these two arguments.
+            let mut config = ConfigRevision::read(&self.config).ok()?.settings().ok()?;
+            config.shortcuts = baseline.clone();
+            std::fs::write(&self.config, serde_json::to_vec(&config).ok()?).ok()?;
+            self.config_revision = ConfigRevision::read(&self.config).ok();
+            self.settings.shortcuts = baseline.clone();
+            self.refresh_registry();
+            wake(self);
+            open(self, &exact)?;
+            let (_, name, save, _) = fields(self, &exact)?;
+            if !focus(name) { return None; }
+            set(name, RENAMED);
+            if !focus(save) { return None; }
+            send(save, BM_CLICK, 0, 0);
+            wake(self);
+            let mut renamed = exact.clone();
+            renamed.name = RENAMED.into();
+            let mut expected = baseline.clone();
+            expected[row] = renamed.clone();
+            let persisted = ConfigRevision::read(&self.config).ok()?.settings().ok()?.shortcuts == expected;
+            let saved_back = persisted && self.settings.shortcuts == expected && returned(self, &renamed);
+            if !saved_back {
+                Self::record_smoke(format_args!("quick workbench edit: persisted={persisted} saved_back=false"));
+                return Some(false);
+            }
+            // Confirmation is a normal, non-metadata edit. It must not
+            // reconstruct or change the unchanged literal argument vector.
+            open(self, &renamed)?;
+            let (editor, _, save, _) = fields(self, &renamed)?;
+            let confirm = unsafe { GetDlgItem(editor, 228) };
+            if confirm.is_null() || !focus(confirm) { return None; }
+            send(confirm, BM_CLICK, 0, 0);
+            if send(confirm, BM_GETCHECK, 0, 0) != 0 || !focus(save) { return None; }
+            send(save, BM_CLICK, 0, 0);
+            wake(self);
+            renamed.confirm = false;
+            expected[row] = renamed.clone();
+            let confirm_kept_args = ConfigRevision::read(&self.config).ok()?.settings().ok()?.shortcuts == expected
+                && self.settings.shortcuts == expected && returned(self, &renamed);
+            if !confirm_kept_args {
+                Self::record_smoke(format_args!("quick workbench edit: persisted={persisted} saved_back={saved_back} confirm_kept_args=false"));
+                return Some(false);
+            }
+            let saved = std::fs::read(&self.config).ok()?;
+            open(self, &renamed)?;
+            let (_, name, _, cancel) = fields(self, &renamed)?;
+            if !focus(name) { return None; }
+            set(name, DRAFT);
+            if !focus(cancel) { return None; }
+            send(cancel, BM_CLICK, 0, 0);
+            wake(self);
+            let canceled_back = returned(self, &renamed) && std::fs::read(&self.config).ok()? == saved;
+            open(self, &renamed)?;
+            let (selected_editor, name, _, _) = fields(self, &renamed)?;
+            if !focus(name) { return None; }
+            set(name, DRAFT);
+            if !self.fixture_quick_button(QuickOutputAction::RunPage) { return None; }
+            open(self, &renamed)?;
+            let refused_dirty = self.quick_settings.as_ref().is_some_and(|window|
+                window.page == QuickPage::Run && window.editor.as_ref().is_some_and(|editor|
+                    editor.hwnd() == selected_editor && get(name) == DRAFT))
+                && std::fs::read(&self.config).ok()? == saved;
+            let no_effects = self.next == next && self.busy.is_none()
+                && self.app_history.json().ok()? == history
+                && host_clipboard::launcher_clipboard_sequence() == clipboard;
+            Self::record_smoke(format_args!(
+                "quick workbench edit: persisted={persisted} saved_back={saved_back} confirm_kept_args={confirm_kept_args} dirty_refused={refused_dirty} canceled_back={canceled_back} no_effects={no_effects}"
+            ));
+            Some(saved_back && refused_dirty && canceled_back && no_effects)
+        })();
+        // The enclosing smoke owns this temporary config. Restore it before
+        // exercising the older execution/confirmation scenarios.
+        if std::fs::read(&self.config).ok()?.as_slice() != before {
+            std::fs::write(&self.config, before).ok()?;
+        }
+        self.config_revision = ConfigRevision::read(&self.config).ok();
+        self.settings.shortcuts = original;
+        self.refresh_registry();
+        let window = self.quick_settings.as_mut()?;
+        window.editor = None;
+        window.edit_return = None;
+        self.open_quick_workbench().ok()?;
+        wake(self);
+        observed
+    }
+
     fn exercise_quick_workbench(&mut self, command: &core::Shortcut, other: &core::Shortcut) -> bool {
         const PAYLOAD: &str = "作业🦊  正文";
         const RECEIPT: &str = "合成运行页输出🦊";
@@ -15160,6 +15375,7 @@ impl App {
             ));
             let details_ok = listed_second && stayed_read_only && restored_details_row
                 && exact_text_size && stale_details_refused && detail_quiet;
+            let edit_ok = self.exercise_quick_workbench_edit(other, frame)?;
 
             #[derive(Clone, Copy)]
             enum Gesture { Enter, RepeatOnly, FocusRoundtrip, Button, Forged }
@@ -15274,7 +15490,7 @@ impl App {
                 cancel_receipt.default_cancel
             ));
             Some(home_hidden && disk_disabled && empty_safe && composition_left_alone && query_enter_only_moves_focus && repeat_ignored
-                && details_ok && moved_focus_denied && forged_ignored && native_button && cancel_restored
+                && details_ok && edit_ok && moved_focus_denied && forged_ignored && native_button && cancel_restored
                 && stale_denied && exactly_one && same_output && editing_only && restore_edits && import_draft && run_draft_kept && plugin_focus && home)
         })();
         SHORTCUT_HISTORY_SMOKE.set(false);
