@@ -11684,7 +11684,7 @@ impl App {
                     return true;
                 }
             }
-            if key == VK_RETURN && ctrl && shift && !alt && matches!(self.view, View::Home | View::Pick)
+            if key == VK_RETURN && menu_ctrl && menu_shift && !menu_alt && matches!(self.view, View::Home | View::Pick)
                 && (f == self.search || f == self.active_results())
                 && matches!(self.items.get(self.selected_row() as usize), Some((_, Action::App(_))))
             {
