@@ -116,10 +116,6 @@ impl Hotkeys {
         Ok(())
     }
 
-    pub(crate) fn holds(&self, mods: u32, key: u32) -> bool {
-        self.held.iter().flatten().any(|b| (b.combo.0 & 15, b.combo.1) == (mods, key))
-    }
-
     pub fn action(&self, id: usize, packed: isize) -> Option<usize> {
         let mods = packed as u32 & 0xf;
         let key = (packed as u32 >> 16) & 0xffff;

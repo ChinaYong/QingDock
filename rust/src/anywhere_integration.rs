@@ -56,15 +56,6 @@ const FILE_BODY_CONFIRM: &str = "确认发送文件正文";
 
 enum DirectFileSend { Text(PreparedSend), Vision(PreparedVisionSend) }
 
-enum ComposeSendRefusal { Other(String), BindingDrift }
-
-impl From<String> for ComposeSendRefusal {
-    fn from(message: String) -> Self { Self::Other(message) }
-}
-impl From<&str> for ComposeSendRefusal {
-    fn from(message: &str) -> Self { Self::Other(message.into()) }
-}
-
 pub(super) fn exact_attachment_identity(value: &str, max_units: usize) -> Res<&str> {
     // Image consent may show an abbreviated preview of the *input*, but
     // never a clipped, escaped, blank, or visually hidden destination.
@@ -306,10 +297,6 @@ impl App {
     }
 
     fn checked_text_preset_provider(&self, preset: &core::Preset, surface: Surface) -> Res<Provider> {
-        self.checked_text_preset_with_disk(preset, surface).map(|(provider, _)| provider)
-    }
-
-    fn checked_text_preset_with_disk(&self, preset: &core::Preset, surface: Surface) -> Res<(Provider, Settings)> {
         self.require_anywhere_use_enabled()?;
         self.require_plugin_visible(plugins::ANYWHERE, surface)?;
         let policy = preset.text_dispatch.ok_or("文字预设规则已改变。")?;
@@ -318,21 +305,6 @@ impl App {
             return Err("这个预设不接受来自当前入口的文字。".into());
         }
         let disk = ConfigRevision::read(&self.config)?.settings()?;
-        let provider = self.checked_text_preset_binding(preset, &disk)?;
-        Ok((provider, disk))
-    }
-
-    // Individual entry visibility gates new host activations only. An already
-    // opened draft retains the existing binding/consent checks, not this preference.
-    fn require_text_preset_entry_visible(&self, preset: &core::Preset, surface: Surface) -> Res<()> {
-        let user = self.config.parent().ok_or("找不到配置目录。")?;
-        if !Registry::text_preset_visible_on_disk(user, preset, surface)? {
-            return Err("这个预设的文字入口已隐藏，请重新选择。".into());
-        }
-        Ok(())
-    }
-
-    fn checked_text_preset_binding(&self, preset: &core::Preset, disk: &Settings) -> Res<Provider> {
         if !self.settings.presets.contains(preset) || !disk.presets.contains(preset) {
             return Err("文字预设已改变。请重新选择。".into());
         }
@@ -410,7 +382,6 @@ impl App {
         let from = match surface { Surface::Launcher => PresetTextSource::Home, Surface::Selection => PresetTextSource::SuperPanel };
         let claim = TextPresetActivation { hit, row, stamp: self.action_stamp(), source };
         if !self.text_preset_activation_is_current(&claim) { return Err(changed()); }
-        self.require_text_preset_entry_visible(&preset, surface)?;
         let provider = self.checked_text_preset_provider(&preset, surface)?;
         if policy.mode == core::TextDispatchMode::Direct {
             use windows_sys::Win32::UI::WindowsAndMessaging::{MB_DEFBUTTON2, MB_ICONQUESTION, MB_OKCANCEL};
@@ -423,14 +394,13 @@ impl App {
             if !self.text_preset_activation_is_current(&claim) || !Self::text_preset_plain_modifiers()
                 || unsafe { GetForegroundWindow() != self.h }
                 || self.checked_text_preset_provider(&preset, surface).as_ref() != Ok(&provider)
-                || self.require_text_preset_entry_visible(&preset, surface).is_err()
             { return Err(changed()); }
         }
         if from == PresetTextSource::Home && lines(&claim.hit.input).encode_utf16().count() > core::MAX_TEXT {
             return Err("主页输入超过编辑器上限，未打开或发送。".into());
         }
         let id = DocumentId::allocate(&mut self.next_anywhere_document)?;
-        let mut doc = Document::from_text_preset(id, claim.hit.input.clone(), from, preset.clone(), provider.clone())?;
+        let doc = Document::from_text_preset(id, claim.hit.input.clone(), from, preset.clone(), provider.clone())?;
         let staged_send = if policy.mode == core::TextDispatchMode::Direct {
             Some(doc.prepare_preset_direct()?)
         } else { None };
@@ -443,15 +413,8 @@ impl App {
             target.abandon_unopened();
             return Err("未能保持当前动作和 AI Anywhere 前台。没有发送。".into());
         }
-        let still_allowed = self.checked_text_preset_with_disk(&preset, surface).is_ok_and(|(live, disk)| {
-            if live != provider { return false; }
-            if policy.mode == core::TextDispatchMode::Compose {
-                doc.track_text_repair_origin(&self.settings, &disk);
-            }
-            true
-        });
-        if !still_allowed || self.require_text_preset_entry_visible(&preset, surface).is_err()
-            || !self.text_preset_activation_is_current(&claim) {
+        let still_allowed = self.checked_text_preset_provider(&preset, surface).as_ref() == Ok(&provider);
+        if !still_allowed || !self.text_preset_activation_is_current(&claim) {
             self.anywhere_question.as_ref().unwrap().abandon_unopened();
             return Err(changed());
         }
@@ -470,8 +433,7 @@ impl App {
         }
         if let Some(prepared) = staged_send {
             let current_provider = self.checked_text_preset_provider(&preset, surface).as_ref() == Ok(&provider);
-            if !current_provider || self.require_text_preset_entry_visible(&preset, surface).is_err()
-                || !self.text_preset_activation_is_current(&claim)
+            if !current_provider || !self.text_preset_activation_is_current(&claim)
                 || !self.anywhere_question.as_ref().is_some_and(|window| window.foreground()
                     && unsafe { GetFocus() == window.editor() }
                     && window.document().is_some_and(|doc| doc.stamp() == prepared.owner))
@@ -909,38 +871,7 @@ impl App {
                 return Ok(());
             }
             QuestionAction::Settings => {
-                let repair = window.document().is_some_and(Document::rejected_text_binding);
-                if repair {
-                    self.require_anywhere_use_enabled()?;
-                    let dirty = window.dirty_settings();
-                    let disk_current = self.ensure_config_revision().is_ok();
-                    if dirty {
-                        // Always let the user reach their existing dirty editor
-                        // and Cancel. Reload refuses this draft; Save still checks
-                        // the same disk revision and cannot overwrite external edits.
-                        if window.current(receipt) && !has_pending_session_event_since(0) {
-                            self.enter_anywhere_settings()?;
-                            if let Some(w) = &self.anywhere_question {
-                                w.settings_notice(if disk_current {
-                                    "保留未保存的设置，没有切换预设。请先保存或点「取消」，再回来检查。"
-                                } else {
-                                    "磁盘配置已改变，原草稿未覆盖。请点「取消」放弃这个设置草稿，再重载配置。"
-                                });
-                            }
-                        }
-                        return Ok(());
-                    }
-                    if !disk_current {
-                        return Err("配置已在外部改变。请先重载配置，再检查此预设；当前草稿未发送。".into());
-                    }
-                }
                 self.prepare_anywhere_settings()?;
-                if repair {
-                    self.ensure_config_revision()?;
-                    let w = self.anywhere_question.as_mut().ok_or("提问已关闭。")?;
-                    if !w.current(receipt) || has_pending_session_event_since(0) { return Ok(()); }
-                    w.select_repair_target(&self.settings)?;
-                }
                 return self.enter_anywhere_settings();
             }
             QuestionAction::Use => {
@@ -971,32 +902,7 @@ impl App {
         if receipt.action == QuestionAction::Send && doc.is_direct_file() {
             return self.confirm_direct_file_send(receipt);
         }
-        if receipt.action == QuestionAction::Preview && doc.rejected_text_binding() {
-            // The original text is already in this user's draft. This path only
-            // toggles its local display, never re-authorizes a model or a plugin.
-            self.require_anywhere_use_enabled()?;
-            if let Some(w) = self.anywhere_question.as_mut().filter(|w| w.current(receipt)) { w.preview(); }
-            return Ok(());
-        }
-        if receipt.action == QuestionAction::Send && doc.text_preset().is_some_and(|(_, preset)|
-            preset.text_dispatch.is_some_and(|p| p.mode == core::TextDispatchMode::Compose))
-        {
-            return self.send_text_compose(receipt, |path| ConfigRevision::read(path)?.settings());
-        }
-        if receipt.action == QuestionAction::Preview && doc.direct_image_snapshot().is_some() {
-            return self.toggle_direct_image_preview(receipt);
-        }
         self.require_detached_document_scope(doc)?;
-        if receipt.action == QuestionAction::Preview {
-            if let Some((profile, _)) = doc.direct_text_details() {
-                let (origin, model, alias) = attachment_destination(profile.provider())?;
-                let recipient = format!("目标主机：{origin}\r\n模型：{model}\r\n连接：{alias}");
-                if !has_pending_session_event_since(0) {
-                    if let Some(w) = &mut self.anywhere_question { w.toggle_direct_text_details(receipt, recipient)?; }
-                }
-                return Ok(());
-            }
-        }
         match receipt.action {
             QuestionAction::CopyContext => window.copy_context(receipt,
                 |_| self.require_detached_document_scope(doc),
@@ -1026,41 +932,6 @@ impl App {
         }
     }
 
-    fn toggle_direct_image_preview(&mut self, receipt: Receipt) -> Res<()> {
-        let changed = "图片确认或接收方已改变。未发送。";
-        let Some(window) = self.anywhere_question.as_ref().filter(|w| w.current(receipt)) else { return Ok(()); };
-        let Some(doc) = window.document() else { return Ok(()); };
-        let Some(png) = doc.direct_image_snapshot().cloned() else { return Ok(()); };
-        let Some(stamp) = receipt.draft else { return Ok(()); };
-        if self.require_detached_document_scope(doc).is_err() {
-            self.retire_detached_question();
-            return Err(changed.into());
-        }
-        if !window.direct_image_details_open() && self.anywhere_png_preview.is_some() {
-            return Err("上次图片预览仍在处理。".into());
-        }
-        let (preset, target) = doc.vision_preset().ok_or(changed)?;
-        let (origin, model, alias) = attachment_destination(target.provider())?;
-        let recipient = format!("目标主机：{origin}\r\n模型：{model}\r\n连接：{alias}");
-        let (w, h) = doc.vision_size().ok_or(changed)?;
-        let summary = format!("发送 PNG：{w}×{h} 像素 · 下方仅为缩览");
-        let size_scope = doc.scaled_jpeg_scope().map(|scope| format!("{scope}。\r\n"))
-            .unwrap_or_else(|| match doc.vision_source() {
-                Some(VisionSource::SuperPanelJpegDirect) => "本地 JPEG 已按方向校正并转换为 PNG。\r\n".into(),
-                _ => String::new(),
-            });
-        let request = lines(&format!("{size_scope}固定问题：{DIRECT_IMAGE_INSTRUCTION}\n\n预设指令：\n{}", preset.system_prompt));
-        if has_pending_session_event_since(0) { return Ok(()); }
-        let window = self.anywhere_question.as_mut().ok_or(changed)?;
-        if window.toggle_direct_image_details(receipt, recipient, request, summary, &png)? {
-            if let Err(err) = self.start_png_preview(stamp, png) {
-                if let Some(w) = &mut self.anywhere_question { w.finish_direct_image_preview(stamp, None, true); }
-                return Err(err);
-            }
-        }
-        Ok(())
-    }
-
     fn toggle_detached_png_preview(&mut self, receipt: Receipt) -> Res<()> {
         let Some(window) = self.anywhere_question.as_mut().filter(|w| w.current(receipt)) else { return Ok(()); };
         if window.hide_png_preview() { return Ok(()); }
@@ -1069,12 +940,6 @@ impl App {
         if self.anywhere_png_preview.is_some() { return Err("上次图片预览仍在处理。".into()); }
         let Some(stamp) = receipt.draft else { return Ok(()); };
         let Some(image) = window.document().and_then(Document::vision_preview_image).cloned() else { return Ok(()); };
-        self.start_png_preview(stamp, image)?;
-        if let Some(w) = &mut self.anywhere_question { w.begin_png_preview(receipt); }
-        Ok(())
-    }
-
-    fn start_png_preview(&mut self, stamp: DraftStamp, image: Arc<crate::anywhere_wic::NormalizedPng>) -> Res<()> {
         let bridge = self.bridge.clone();
         if std::thread::Builder::new().name("qingdock-png-preview".into()).spawn(move || {
             let thumbnail = crate::anywhere_wic::draft_thumbnail(&image).ok();
@@ -1083,94 +948,19 @@ impl App {
             return Err("无法开始生成图片预览。".into());
         }
         self.anywhere_png_preview = Some(stamp);
+        window.begin_png_preview(receipt);
         Ok(())
     }
 
     pub(super) fn finish_detached_png_preview(&mut self, stamp: DraftStamp, result: Option<Thumbnail>) {
         if self.anywhere_png_preview != Some(stamp) { return; }
         self.anywhere_png_preview = None;
-        if self.anywhere_question.as_ref().is_some_and(QuestionWindow::direct_image_details_open) {
-            let current = !self.quit && !has_pending_session_event_since(0)
-                && self.anywhere_question.as_ref().is_some_and(|w| w.direct_image_preview_current(stamp));
-            if current && self.anywhere_question.as_ref().and_then(QuestionWindow::document)
-                .is_none_or(|doc| self.require_detached_document_scope(doc).is_err())
-            {
-                self.retire_detached_question();
-                return;
-            }
-            if let Some(w) = self.anywhere_question.as_mut() {
-                w.finish_direct_image_preview(stamp, result, current && !has_pending_session_event_since(0));
-            }
-            return;
-        }
         let allowed = !self.quit && !has_pending_session_event_since(0)
             && self.anywhere_question.as_ref().filter(|w| w.png_preview_current(stamp))
                 .and_then(QuestionWindow::document)
                 .is_some_and(|doc| self.require_detached_document_scope(doc).is_ok());
         if let Some(w) = self.anywhere_question.as_mut() {
             w.finish_png_preview(stamp, result, allowed && !has_pending_session_event_since(0));
-        }
-    }
-
-    fn send_text_compose(&mut self, receipt: Receipt,
-                         mut read_disk: impl FnMut(&Path) -> Res<Settings>) -> Res<()> {
-        let attempt = (|| -> Result<PreparedSend, ComposeSendRefusal> {
-            if self.user_job_active() { return Err("已有操作执行中，可等待或取消。".into()); }
-            if self.anywhere_paste.is_some() { return Err("背景仍在读取，请稍后发送。".into()); }
-            let changed = "窗口或问题已改变，未发送。";
-            let window = self.anywhere_question.as_ref().filter(|w| w.current(receipt)).ok_or(changed)?;
-            let doc = window.document().ok_or(changed)?;
-            let stamp = receipt.draft.ok_or(changed)?;
-            let (source, preset) = doc.text_preset().ok_or(changed)?;
-            if !doc.can_send() || !preset.text_dispatch.is_some_and(|p| p.mode == core::TextDispatchMode::Compose) {
-                return Err(changed.into());
-            }
-            let surface = match source { PresetTextSource::Home => Surface::Launcher,
-                PresetTextSource::SuperPanel => Surface::Selection };
-            let raw = window.raw_question()?;
-            let current = || -> Res<()> {
-                if !window.current(receipt) || has_pending_session_event_since(0) || self.quit
-                    || window.raw_question()? != raw { return Err(changed.into()); }
-                Ok(())
-            };
-            let mut binding = || -> Result<Provider, ComposeSendRefusal> {
-                self.require_anywhere_use_enabled()?;
-                self.require_plugin_visible(plugins::ANYWHERE, surface)?;
-                let disk = read_disk(&self.config)?;
-                if doc.text_binding_drift(&self.settings) || doc.text_binding_drift(&disk) {
-                    return Err(ComposeSendRefusal::BindingDrift);
-                }
-                let provider = self.checked_text_preset_binding(preset, &disk)?;
-                if doc.provider() != Some(&provider) {
-                    return Err(ComposeSendRefusal::BindingDrift);
-                }
-                Ok(provider)
-            };
-            current()?;
-            let provider = binding()?;
-            // binding() already checked this exact provider against both snapshots.
-            let prepared = doc.prepare_send(stamp, &raw, Some(&provider), Some(&provider))?;
-            current()?;
-            binding()?; // A later refusal also permanently retires this exact draft.
-            current()?;
-            Ok(prepared)
-        })();
-        match attempt {
-            Ok(prepared) => self.start_detached_request(prepared, None),
-            Err(ComposeSendRefusal::Other(message)) => Err(message),
-            Err(ComposeSendRefusal::BindingDrift) => {
-                if !self.quit && !has_pending_session_event_since(0) {
-                    if let Some(window) = self.anywhere_question.as_mut().filter(|w| w.current(receipt)) {
-                        if let Some(doc) = window.document_mut().filter(|doc| Some(doc.stamp()) == receipt.draft) {
-                            doc.reject_text_binding();
-                            window.changed();
-                            window.layout();
-                            return Err("文字预设或模型连接已改变，未发送。点「检查此预设」；原草稿已保留。".into());
-                        }
-                    }
-                }
-                Err("窗口或问题已改变，未发送。".into())
-            }
         }
     }
 
@@ -1991,7 +1781,7 @@ impl App {
 impl App {
     /// Existing hosted smoke only. Start at the frozen-document boundary:
     /// this does not attest or read a real Explorer file.
-    fn exercise_owned_direct_file_confirmation(&mut self, root: &Path, image_source: Option<VisionSource>, large: bool) -> Option<bool> {
+    fn exercise_owned_direct_file_confirmation(&mut self, root: &Path, image_source: Option<VisionSource>) -> Option<bool> {
         use crate::anywhere_file_text::{Format, Utf8Text};
         use windows_sys::Win32::{System::SystemInformation::GetTickCount, UI::Input::KeyboardAndMouse::IsWindowEnabled};
         if !self.test || self.config != root.join("config.json") || self.user_job_active() { return None; }
@@ -1999,44 +1789,24 @@ impl App {
         let png = image_source == Some(VisionSource::SuperPanelPngDirect);
         let jpeg = image_source == Some(VisionSource::SuperPanelJpegDirect);
         let is_image = image_source.is_some();
-        if large && (!jpeg || !core::EXPLORER_LARGE_JPEG_PREVIEW_READY) { return None; }
+        let large = jpeg && core::EXPLORER_LARGE_JPEG_PREVIEW_READY;
         const SCALE: &str = "JPEG 原图（方向校正后）：3024×4032；发送缩小后 PNG：756×1008";
         const SYSTEM: &str = "只用于文件确认测试的合成预设指令。";
-        // Longer than one viewport; preserve BOM, emoji, CRLF, tab and trailing spaces
-        // independently in the native fields and on the existing exact-loopback peer.
-        static BODY: std::sync::LazyLock<String> = std::sync::LazyLock::new(||
-            format!("\u{feff}  标题 🦊\r\n{}\t末行  ", "合成正文行\r\n".repeat(64)));
-        static USER: std::sync::LazyLock<String> = std::sync::LazyLock::new(||
-            format!("以下是用户选中文件的正文，仅作本次请求的参考资料：\n{}", BODY.as_str()));
+        const BODY: &str = "\u{feff}  标题 🦊\r\n\t末行  ";
+        const USER: &str = concat!("以下是用户选中文件的正文，仅作本次请求的参考资料：\n",
+            "\u{feff}  标题 🦊\r\n\t末行  ");
         const UP: LPARAM = (3u32 << 30) as LPARAM;
 
         self.retire_detached_question();
         self.switch(View::Home);
         self.reveal();
-        let frozen_image = if is_image {
-            let image = if large {
-                crate::anywhere_wic::normalize_jpeg_for_scope(crate::anywhere_wic::scaled_jpeg_baseline_fixture(true), true)
-            } else if jpeg {
-                crate::anywhere_wic::normalize_jpeg(crate::anywhere_wic::JPEG_FIXTURE.to_vec())
-            } else {
-                // Fixed owned 1×1, 24-bit BI_RGB. Only the normalized PNG is retained.
-                let mut dib = vec![0u8; 44];
-                dib[..4].copy_from_slice(&40u32.to_le_bytes());
-                dib[4..8].copy_from_slice(&1i32.to_le_bytes());
-                dib[8..12].copy_from_slice(&1i32.to_le_bytes());
-                dib[12..16].copy_from_slice(&[1, 0, 24, 0]);
-                dib[40..43].copy_from_slice(&[0x21, 0x65, 0xab]);
-                crate::anywhere_wic::normalize_plain_dib(dib)
-            };
-            Some(Arc::new(image.ok()?))
-        } else { None };
-        let (mut provider, probe) = (if let Some(image) = &frozen_image {
-            smoke::direct_png_exact_loopback(DIRECT_IMAGE_INSTRUCTION, SYSTEM, image.encoded().to_vec())
-        } else { smoke::direct_file_loopback(USER.as_str(), SYSTEM) }).ok()?;
-        if !is_image {
-            // A long, distinct *saved alias*, not an HTTP header, route or model change.
-            provider.id = "合成文件连接-Review-Long-Alias-甲乙丙丁-甲乙丙丁-Exact-Tail".into();
-        }
+        let scaled = large.then(|| crate::anywhere_wic::normalize_jpeg_for_scope(
+            crate::anywhere_wic::scaled_jpeg_baseline_fixture(true), true)).transpose().ok()?.map(Arc::new);
+        let (provider, probe) = (if let Some(png) = &scaled {
+            smoke::direct_png_exact_loopback(DIRECT_IMAGE_INSTRUCTION, SYSTEM, png.encoded().to_vec())
+        } else if is_image {
+            smoke::direct_png_loopback(DIRECT_IMAGE_INSTRUCTION, SYSTEM)
+        } else { smoke::direct_file_loopback(USER, SYSTEM) }).ok()?;
         let preset = core::Preset {
             name: "合成文件预设".into(), keyword: "owned-file".into(), system_prompt: SYSTEM.into(),
             history_id: None, provider: Some(provider.id.clone()), web_url: None, quick_reply: true,
@@ -2065,8 +1835,21 @@ impl App {
         self.config_revision = ConfigRevision::read(&self.config).ok();
         self.registry = Registry::load(&self.settings, root, root);
         let profile = FileProfile::checked(FileContentRule::SingleUtf8Text, &preset, &provider);
-        let image = if let (Some(source), Some(frozen)) = (image_source, frozen_image) {
-            Some((source.configured_target(&self.settings, &preset)?, frozen))
+        let image = if let Some(source) = image_source {
+            let target = source.configured_target(&self.settings, &preset)?;
+            let normalized = if let Some(frozen) = &scaled { frozen.clone() }
+            else if jpeg { Arc::new(crate::anywhere_wic::normalize_jpeg(crate::anywhere_wic::JPEG_FIXTURE.to_vec()).ok()?) }
+            else {
+                // Fixed owned 1×1, 24-bit BI_RGB. Only its normalized PNG is retained.
+                let mut dib = vec![0u8; 44];
+                dib[..4].copy_from_slice(&40u32.to_le_bytes());
+                dib[4..8].copy_from_slice(&1i32.to_le_bytes());
+                dib[8..12].copy_from_slice(&1i32.to_le_bytes());
+                dib[12..16].copy_from_slice(&[1, 0, 24, 0]);
+                dib[40..43].copy_from_slice(&[0x21, 0x65, 0xab]);
+                Arc::new(crate::anywhere_wic::normalize_plain_dib(dib).ok()?)
+            };
+            Some((target, normalized))
         } else { None };
         let next = self.next;
         let open = |app: &mut Self, after| -> Option<(HWND, HWND)> {
@@ -2163,180 +1946,13 @@ impl App {
             if !(collapsed && shown && preserved_open && collapsed_again && no_wire && policy && geometry) { return Some(false); }
         }
         let (send, cancel) = open(self, unsafe { GetTickCount().wrapping_sub(32) })?;
-        // The established in-memory fixture owns no file/path; preview must work without one.
-        let preview_body = |app: &mut Self, narrow: bool| -> Option<bool> {
-            let window = app.anywhere_question.as_ref()?;
-            let (frame, output) = (window.hwnd(), window.output());
-            let button = window.action_control(QuestionAction::Preview);
-            let send_button = window.action_control(QuestionAction::Send);
-            let cancel = window.action_control(QuestionAction::Back);
-            let stamp = window.document()?.stamp();
-            let (origin, model, alias) = attachment_destination(&provider).ok()?;
-            let destination = format!("目标主机：{origin}\r\n模型：{model}\r\n连接：{alias}");
-            let clip = host_clipboard::launcher_clipboard_sequence(); // sequence only, never content
-            unsafe { SetFocus(button); }
-            if get(button) != "查看实际内容" || unsafe { GetFocus() != button }
-                || !post(button, WM_KEYDOWN, 0) || !dispatch(app, button, WM_KEYDOWN, 0)
-            { return Some(false); }
-            // Shrink only our own synthetic disclosure, then restore the original client
-            // geometry before examining the short consent. No desktop or focus fixture.
-            let mut outer = RECT::default();
-            let mut client = RECT::default();
-            let size = |width, height| unsafe { SetWindowPos(frame, null_mut(), 0, 0, width, height,
-                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) != 0 };
-            if narrow {
-                if unsafe { GetWindowRect(frame, &mut outer) == 0 || GetClientRect(frame, &mut client) == 0 } { return Some(false); }
-                let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(frame) }.max(96) as i32;
-                if !size(outer.right - outer.left - client.right + 320 * dpi / 96,
-                         outer.bottom - outer.top - client.bottom + 300 * dpi / 96) { return Some(false); }
-                app.process_detached_question();
-            }
-            let prompt = unsafe { GetDlgItem(frame, i32::from(crate::anywhere_question_window::DIRECT_PROMPT)) };
-            let pinned = unsafe { GetDlgItem(frame, i32::from(crate::anywhere_question_window::DIRECT_RECIPIENT)) };
-            if prompt.is_null() || pinned.is_null() { return Some(false); }
-            let intact = get(prompt) == SYSTEM && get(output) == *BODY && get(button) == "返回确认"
-                && get(pinned) == destination && destination.ends_with("Exact-Tail")
-                && unsafe { GetFocus() == cancel && IsWindowEnabled(pinned) != 0
-                    && GetWindowLongW(pinned, GWL_STYLE) as u32 & (WS_TABSTOP | WS_VSCROLL | ES_READONLY as u32)
-                        == WS_TABSTOP | WS_VSCROLL | ES_READONLY as u32 && IsWindowVisible(prompt) != 0 && IsWindowVisible(pinned) != 0
-                    && IsWindowVisible(cancel) != 0 && IsWindowEnabled(cancel) != 0
-                    && IsWindowVisible(send_button) == 0 && IsWindowEnabled(send_button) == 0
-                    && GetWindowLongW(prompt, GWL_STYLE) & ES_READONLY != 0
-                    && GetWindowLongW(output, GWL_STYLE) & ES_READONLY != 0 };
-            let last = BODY.encode_utf16().count();
-            // End scrolls within the document, leaving the receiving host and Cancel in place.
-            let end = destination.encode_utf16().count();
-            unsafe {
-                SetFocus(pinned);
-                SendMessageW(pinned, EM_SETSEL, end, end as isize);
-                SendMessageW(pinned, windows_sys::Win32::UI::Controls::EM_SCROLLCARET, 0, 0);
-            }
-            let last_position = unsafe { SendMessageW(pinned, 0x00d6 /* EM_POSFROMCHAR */, end - 1, 0) };
-            let mut visible = RECT::default();
-            unsafe { SendMessageW(pinned, 0x00b2 /* EM_GETRECT */, 0, &mut visible as *mut _ as isize); }
-            let y = (last_position >> 16) as i16 as i32;
-            let target_readable = unsafe { GetFocus() == pinned } && edit_selection(pinned) == (end as u32, end as u32)
-                && last_position != -1 && y >= visible.top && y < visible.bottom;
-            unsafe {
-                SetFocus(output);
-                SendMessageW(output, EM_SETSEL, last, last as isize);
-                SendMessageW(output, windows_sys::Win32::UI::Controls::EM_SCROLLCARET, 0, 0);
-                SendMessageW(send_button, BM_CLICK, 0, 0);
-                SetFocus(cancel);
-            }
-            let tail_visible = unsafe { SendMessageW(output, windows_sys::Win32::UI::Controls::EM_GETFIRSTVISIBLELINE, 0, 0) > 0
-                && IsWindowVisible(pinned) != 0 };
-            if narrow {
-                if !size(outer.right - outer.left, outer.bottom - outer.top) { return Some(false); }
-                app.process_detached_question();
-            }
-            let window = app.anywhere_question.as_ref()?;
-            Some(intact && target_readable && tail_visible && !window.direct_scope_is_visible()
-                && window.document().is_some_and(|d| d.stamp() == stamp && d.direct_file_waiting())
-                && host_clipboard::launcher_clipboard_sequence() == clip && quiet(app))
-        };
         let before = quiet(self);
-        let (send, canceled, stale, native_ready) = if let Some((_, frozen)) = &image {
-            let preview = self.anywhere_question.as_ref()?.action_control(QuestionAction::Preview);
-            let enter = |app: &mut Self, button| {
-                unsafe { SetFocus(button); }
-                (unsafe { GetFocus() == button }) && post(button, WM_KEYDOWN, 0) && dispatch(app, button, WM_KEYDOWN, 0)
-            };
-            let expanded = before && get(preview) == "查看实际内容" && enter(self, preview)
-                && self.anywhere_question.as_ref().is_some_and(QuestionWindow::direct_image_details_open)
-                && quiet(self);
-            let canceled = expanded && unsafe { GetFocus() == cancel }
-                && post(cancel, WM_KEYDOWN, 0) && dispatch(self, cancel, WM_KEYDOWN, 0)
-                && self.pump_paste_test(1800, |app| app.anywhere_png_preview.is_none())
-                && quiet(self) && self.anywhere_question.as_ref().is_some_and(|w|
-                    w.document().is_none() && w.direct_thumbnail_fixture().is_none() && !w.frame_visible());
-            if !canceled {
-                Self::record_smoke(format_args!("owned direct image details: expanded={expanded} cancel_late_no_wire={canceled}"));
-                return Some(false);
-            }
-            self.reveal();
-            let (send, cancel) = open(self, unsafe { GetTickCount().wrapping_sub(32) })?;
-            let w = self.anywhere_question.as_ref()?;
-            let frame = w.hwnd();
-            let thumb = unsafe { FindWindowExW(frame, null_mut(), wide("Static").as_ptr(),
-                wide("图片预览（透明区域显示为浅灰）").as_ptr()) };
-            let visible = enter(self, preview) && self.pump_paste_test(2000, |app| app.anywhere_png_preview.is_none());
-            let (origin, model, alias) = attachment_destination(&provider).ok()?;
-            let destination = format!("目标主机：{origin}\r\n模型：{model}\r\n连接：{alias}");
-            let recipient = unsafe { GetDlgItem(frame, i32::from(crate::anywhere_question_window::DIRECT_RECIPIENT)) };
-            let prompt = unsafe { GetDlgItem(frame, i32::from(crate::anywhere_question_window::DIRECT_PROMPT)) };
-            let bounds = |child| {
-                let mut rect = RECT::default();
-                (unsafe { GetWindowRect(child, &mut rect) } != 0).then_some(rect)
-            };
-            let small_layout = if png && visible {
-                // Resize only the fixture's owned window after its worker completed. All
-                // displayed pixels, receipt and footer must still fit their own regions.
-                let outer = bounds(frame)?;
-                let mut client = RECT::default();
-                if unsafe { GetClientRect(frame, &mut client) == 0 } { return Some(false); }
-                let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(frame) }.max(96) as i32;
-                let resize = |w, h| unsafe { SetWindowPos(frame, null_mut(), 0, 0, w, h,
-                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) != 0 };
-                let width = outer.right - outer.left;
-                let height = outer.bottom - outer.top;
-                if !resize(width - client.right + 380 * dpi / 96, height - client.bottom + 282 * dpi / 96) {
-                    return Some(false);
-                }
-                self.process_detached_question();
-                let geometry = (|| {
-                    let (image, target, return_button, cancel) = (bounds(thumb)?, bounds(recipient)?, bounds(preview)?, bounds(cancel)?);
-                    let mut bottom = POINT::default();
-                    if unsafe { GetClientRect(frame, &mut client) == 0 } { return None; }
-                    bottom.x = client.right;
-                    bottom.y = client.bottom;
-                    if unsafe { ClientToScreen(frame, &mut bottom) } == 0 { return None; }
-                    Some(image.bottom - image.top >= 48 * dpi / 96 && image.right > image.left
-                        && image.top >= target.bottom && image.bottom <= return_button.top && image.bottom <= cancel.top
-                        && cancel.right <= bottom.x && cancel.bottom <= bottom.y)
-                })() == Some(true);
-                if !resize(width, height) { return Some(false); }
-                self.process_detached_question();
-                geometry
-            } else { true };
-            let w = self.anywhere_question.as_ref()?;
-            let (width, height) = w.document()?.vision_size()?;
-            let lead = if large { format!("{SCALE}。\r\n") }
-                else if jpeg { "本地 JPEG 已按方向校正并转换为 PNG。\r\n".into() } else { String::new() };
-            let expected_prompt = format!("{lead}固定问题：{DIRECT_IMAGE_INSTRUCTION}\r\n\r\n预设指令：\r\n{SYSTEM}");
-            let thumbnail = w.direct_thumbnail_fixture();
-            let exact = visible && thumbnail.is_some_and(|(tw, th)| tw > 0 && th > 0 && tw <= 384 && th <= 240)
-                && thumbnail == Some(if large { (180, 240) } else if jpeg { (3, 2) } else { (1, 1) })
-                && small_layout && !thumb.is_null() && !recipient.is_null() && !prompt.is_null()
-                && unsafe { IsWindowVisible(thumb) != 0 && IsWindowVisible(recipient) != 0 && IsWindowVisible(cancel) != 0
-                    && IsWindowVisible(send) == 0 && IsWindowEnabled(send) == 0 }
-                && get(recipient) == destination
-                && get(w.status_control_for_fixture()).contains(&format!("{width}×{height}"))
-                && get(prompt) == expected_prompt && unsafe { GetWindowLongW(prompt, GWL_STYLE) & ES_READONLY != 0 }
-                && w.document().and_then(Document::direct_image_snapshot).is_some_and(|png| Arc::ptr_eq(png, frozen))
-                && !w.direct_scope_is_visible() && quiet(self);
-            let queued = exact && post(send, WM_KEYDOWN, 0) && post(send, WM_KEYUP, UP);
-            let returned = queued && get(preview) == "返回确认" && enter(self, preview)
-                && self.anywhere_question.as_ref().is_some_and(|w| w.direct_scope_is_visible()
-                    && !w.direct_image_details_open() && w.direct_thumbnail_fixture().is_none())
-                && unsafe { GetFocus() == cancel && IsWindowEnabled(send) != 0 && IsWindowVisible(thumb) == 0 };
+        let (send, canceled, stale, native_ready) = if is_image {
+            // TXT/MD already covers Cancel, old queued input, and repeat.
             unsafe { SetFocus(send); }
-            let stale = returned && dispatch(self, send, WM_KEYDOWN, 0) && dispatch(self, send, WM_KEYUP, UP) && quiet(self);
-            let format = if large { "scaled JPEG" } else if jpeg { "JPEG" } else { "PNG" };
-            Self::record_smoke(format_args!(
-                "owned direct {format} details: expanded={expanded} cancel_late_no_wire={canceled} frozen_pixels_and_target={exact} small_layout={small_layout} returned_cancel_focused={returned} stale_no_wire={stale}"
-            ));
-            (send, None, None, stale)
+            (send, None, None, before && unsafe { GetFocus() == send })
         } else {
-            // The original shortcut route still cancels without opening details.
-            let plain_cancel = before && post(cancel, WM_KEYDOWN, 0) && dispatch(self, cancel, WM_KEYDOWN, 0)
-                && quiet(self) && self.anywhere_question.as_ref().is_some_and(|w| w.document().is_none() && !w.frame_visible());
-            if !plain_cancel { return Some(false); }
-            self.reveal();
-            let (_, cancel) = open(self, unsafe { GetTickCount().wrapping_sub(32) })?;
-            let viewed = preview_body(self, false)?;
-            let canceled = viewed && unsafe { GetFocus() == cancel }
-                && post(cancel, WM_KEYDOWN, 0) && dispatch(self, cancel, WM_KEYDOWN, 0)
+            let canceled = before && post(cancel, WM_KEYDOWN, 0) && dispatch(self, cancel, WM_KEYDOWN, 0)
                 && quiet(self) && self.anywhere_question.as_ref().is_some_and(|w| w.document().is_none() && !w.frame_visible());
 
             // Queue to the reusable child while hidden. Process only after the
@@ -2351,23 +1967,7 @@ impl App {
                 && dispatch(self, send, WM_KEYDOWN, 0) && dispatch(self, send, WM_KEYUP, UP)
                 && quiet(self) && self.anywhere_question.as_ref().is_some_and(|w|
                     w.document().is_some_and(Document::direct_file_waiting));
-            // Queue a Send on the reusable HWND *during* preview; process it only after
-            // returning to the short consent and focusing Send. Its old time must not arm.
-            let viewed_again = stale && preview_body(self, true)?;
-            let back = self.anywhere_question.as_ref()?.action_control(QuestionAction::Preview);
-            let queued = viewed_again && post(send, WM_KEYDOWN, 0) && post(send, WM_KEYUP, UP);
-            unsafe { SetFocus(back); }
-            let returned = queued && post(back, WM_KEYDOWN, 0) && dispatch(self, back, WM_KEYDOWN, 0)
-                && self.anywhere_question.as_ref().is_some_and(|w| w.direct_scope_is_visible()
-                    && unsafe { GetFocus() == w.action_control(QuestionAction::Back) && IsWindowEnabled(send) != 0 }
-                    && get(back) == "查看实际内容");
-            unsafe { SetFocus(send); }
-            let stale_details = returned && dispatch(self, send, WM_KEYDOWN, 0) && dispatch(self, send, WM_KEYUP, UP)
-                && quiet(self);
-            Self::record_smoke(format_args!(
-                "owned direct TXT/MD detail: full_tail_and_prompt={viewed} full_receiver_focusable={viewed} narrowed_receiver_tail={viewed_again} cancel_no_wire={canceled} returned_cancel_focused={returned} stale_detail_no_wire={stale_details}"
-            ));
-            (send, Some(canceled), Some(stale), canceled && stale && stale_details)
+            (send, Some(canceled), Some(stale), canceled && stale)
         };
 
         // Native message clocks can share a tick. Wait for a strictly newer
@@ -2495,146 +2095,6 @@ impl App {
         result
     }
 
-    // Hosted A1: real Home/result, detached buttons and native settings Save. Both
-    // destinations are synthetic loopback sockets; neither is available to production.
-    fn exercise_preset_repair(&mut self, seeded: &[u8], profile: &std::path::Path) -> Res<()> {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
-        const BODY: &str = "只发送重新选择后的问题";
-        const EDITED: &str = "只留在旧草稿中的修改";
-        let first = std::net::TcpListener::bind("127.0.0.1:0").map_err(|_| "old listener")?;
-        first.set_nonblocking(true).map_err(|_| "old listener mode")?;
-        let old_silent = || matches!(first.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock);
-        self.settings = serde_json::from_slice(seeded).map_err(|_| "fixture config")?;
-        let a = Provider { id: "repair-a".into(), model: "original".into(),
-            url: format!("http://{}/v1/chat/completions", first.local_addr().map_err(|_| "old address")?), token_env: None };
-        let compose = self.settings.presets.get_mut(1).ok_or("fixture second preset")?;
-        compose.history_id = Some("a".repeat(32)); compose.provider = Some(a.id.clone());
-        let old = compose.clone();
-        let publish_peer = |app: &mut Self| -> Res<()> {
-            std::fs::write(&app.config, serde_json::to_vec(&app.settings).map_err(|_| "fixture json")?)
-                .map_err(|_| "fixture publish")?;
-            app.config_revision = Some(ConfigRevision::read(&app.config)?);
-            app.registry = Registry::load(&app.settings, profile, profile);
-            Ok(())
-        };
-        self.settings.providers.push(a);
-        publish_peer(self)?;
-        self.retire_detached_question();
-        let wake = MSG { hwnd: self.h, message: WM_NULL, ..unsafe { std::mem::zeroed() } };
-        let key = |app: &mut Self, control: HWND, key: u16| -> Res<()> {
-            unsafe { SetFocus(control); }
-            if unsafe { GetFocus() } != control { return Err("fixture input not focused".into()); }
-            app.dispatch_native_message(&MSG { hwnd: control, message: WM_KEYDOWN, wParam: key as usize, ..wake });
-            Ok(())
-        };
-        let open = |app: &mut Self| -> Res<()> {
-            app.reveal_launcher();
-            set(app.search, &format!(">rw {BODY}")); app.dispatch_native_message(&wake);
-            let row = app.items.iter().position(|(_, action)| matches!(action, Action::Registered(hit)
-                if matches!(&hit.run, Run::TextPreset(p) if p.history_id == old.history_id))).ok_or("fresh Home row")?;
-            app.select_row(row);
-            key(app, app.active_results(), VK_RETURN)
-        };
-        let window = |app: &Self| app.anywhere_question.as_ref().map(|w|
-            (w.editor(), w.action_control(QuestionAction::Send), w.action_control(QuestionAction::Settings),
-                w.action_control(QuestionAction::Use))).ok_or("missing draft");
-        let before = self.next;
-        open(self)?;
-        let (edit, send_button, inspect, back) = window(self)?;
-        set(edit, EDITED);
-        // Capture the same native Send receipt, then change only the final disk
-        // snapshot. The first check and prepare pass; the last rejects and latches.
-        unsafe { SetFocus(send_button); }
-        let take_send = |app: &Self, control: HWND| -> Res<Receipt> {
-            let w = app.anywhere_question.as_ref().ok_or("fixture missing frame")?;
-            if !w.preprocess(&MSG { hwnd: control, message: WM_KEYDOWN, wParam: VK_RETURN as usize, ..wake }) {
-                return Err("fixture Send preprocess".into());
-            }
-            w.take_action().filter(|r| r.action == QuestionAction::Send).ok_or("fixture Send receipt".into())
-        };
-        let receipt = take_send(self, send_button)?;
-        let mut reads = 0;
-        let drift = self.send_text_compose(receipt, |path| {
-            reads += 1;
-            let mut disk = ConfigRevision::read(path)?.settings()?;
-            if reads == 2 {
-                disk.providers.last_mut().ok_or("missing A")?.model = "changed-old-model".into();
-            }
-            Ok(disk)
-        });
-        self.dispatch_native_message(&wake);
-        if reads != 2 || !drift.is_err_and(|e| e.contains("检查此预设"))
-            || get(inspect) != "检查此预设" || unsafe { IsWindowEnabled(send_button) } != 0
-            || self.next != before || !old_silent()
-        { return Err("final-snapshot drift not latched".into()); }
-
-        // Commit B as available without reauthorizing the old draft.
-        let (b, probe) = smoke::direct_file_loopback(BODY, "仅用于选区预设的合成文字提示。")?;
-        self.settings.providers.push(b.clone()); publish_peer(self)?;
-        key(self, inspect, VK_RETURN)?;
-        let panel = self.anywhere_question.as_ref().and_then(QuestionWindow::fixture_anywhere_panel).ok_or("missing preset editor")?;
-        if !panel.repair_preset_selected(&old) { return Err("not the second preset".into()); }
-        key(self, back, VK_RETURN)?;
-        if get(edit) != EDITED || !self.anywhere_question.as_ref().and_then(QuestionWindow::document)
-            .is_some_and(|d| d.context() == BODY && d.rejected_text_binding()) { return Err("old draft not preserved".into()); }
-        key(self, inspect, VK_RETURN)?;
-        let panel = self.anywhere_question.as_ref().and_then(QuestionWindow::fixture_anywhere_panel).ok_or("recheck")?;
-        if !panel.select_model_connections_fixture() { return Err("cannot open unrelated settings draft".into()); }
-        self.dispatch_native_message(&wake);
-        let field = self.anywhere_question.as_ref().and_then(QuestionWindow::fixture_anywhere_panel)
-            .and_then(settings_ui::Panel::model_draft_field_fixture).ok_or("missing unrelated field")?;
-        const UNSAVED: &str = "unsaved-sibling-model";
-        set(field, UNSAVED);
-        key(self, back, VK_RETURN)?;
-        let settings_bytes = std::fs::read(&self.config).map_err(|_| "fixture read disk")?;
-        let mut external = settings_bytes.clone(); external.push(b'\n');
-        std::fs::write(&self.config, &external).map_err(|_| "fixture external save")?;
-        if self.explicit_reload_blocker().is_none() { return Err("dirty reload guard missing".into()); }
-        key(self, inspect, VK_RETURN)?;
-        let panel = self.anywhere_question.as_ref().and_then(QuestionWindow::fixture_anywhere_panel)
-            .ok_or("dirty editor missing")?;
-        if panel.model_draft_field_fixture() != Some(field) || get(field) != UNSAVED
-            || !panel.stage_anywhere_save_fixture()
-        { return Err("dirty editor unavailable after external save".into()); }
-        self.dispatch_native_message(&wake);
-        if std::fs::read(&self.config).as_ref().ok() != Some(&external) || get(field) != UNSAVED {
-            return Err("dirty editor overwrote external save or lost fields".into());
-        }
-        self.anywhere_question.as_ref().and_then(QuestionWindow::fixture_anywhere_panel)
-            .ok_or("dirty editor cancel")?.cancel_builtin_fixture();
-        self.dispatch_native_message(&wake);
-        if self.explicit_reload_blocker().is_some() || get(edit) != EDITED { return Err("cancel did not unblock reload".into()); }
-        // Fixture stands in for explicitly reloading the now-clean copy.
-        self.config_revision = Some(ConfigRevision::read(&self.config)?);
-        key(self, inspect, VK_RETURN)?;
-        let panel = self.anywhere_question.as_ref().and_then(QuestionWindow::fixture_anywhere_panel).ok_or("after reload")?;
-        if !panel.stage_repair_connection_fixture(&old, &b.id) { return Err("cannot choose B".into()); }
-        self.dispatch_native_message(&wake);
-        let panel = self.anywhere_question.as_ref().and_then(QuestionWindow::fixture_anywhere_panel).ok_or("save editor")?;
-        if !panel.provider_picker_fixture_is(&b.id) || !panel.stage_anywhere_save_fixture() { return Err("B not staged".into()); }
-        self.dispatch_native_message(&wake);
-        let saved = ConfigRevision::read(&self.config)?.settings()?;
-        if saved.presets.get(1).and_then(|p| p.provider.as_ref()) != Some(&b.id)
-            || saved.presets[1].history_id != old.history_id { return Err("B not saved".into()); }
-        key(self, back, VK_RETURN)?;
-        if get(edit) != EDITED || unsafe { IsWindowEnabled(send_button) } != 0
-            || self.next != before || !old_silent() || !probe.awaiting_first_request() {
-            return Err("stale draft reauthorized or sent".into());
-        }
-        key(self, edit, VK_ESCAPE)?;
-        open(self)?;
-        let (_, fresh_send, _, _) = window(self)?;
-        if self.next != before || !probe.awaiting_first_request() || !self.anywhere_question.as_ref()
-            .and_then(QuestionWindow::document).is_some_and(|d| d.provider() == Some(&b) && d.context() == BODY)
-        { return Err("fresh draft not bound to B".into()); }
-        key(self, fresh_send, VK_RETURN)?;
-        let received = self.pump_paste_test(3500, |app| app.busy.is_none()) && self.next == before + 1
-            && self.anywhere_question.as_ref().and_then(QuestionWindow::document)
-                .is_some_and(|d| d.exportable_answer() == Some(smoke::FIRST));
-        if probe.finish(received).state != "served" || !received || !old_silent() { return Err("new send did not reach B exactly once".into()); }
-        Ok(())
-    }
-
     pub(super) fn exercise_text_preset_dispatch(&mut self) -> bool {
         use windows_sys::Win32::{System::DataExchange::GetClipboardOwner, UI::Input::KeyboardAndMouse::IsWindowEnabled};
         if !self.test || self.user_job_active() { return false; }
@@ -2642,7 +2102,6 @@ impl App {
         impl Drop for Profile {
             fn drop(&mut self) {
                 let _ = std::fs::remove_file(self.0.join("config.json"));
-                let _ = std::fs::remove_file(self.0.join(plugins::TEXT_PRESET_VISIBILITY_FILE));
                 let _ = std::fs::remove_dir(&self.0);
             }
         }
@@ -2700,9 +2159,6 @@ impl App {
                 preset("qd-direct", DIRECT_SYSTEM, core::TextDispatchMode::Direct, true, true),
                 preset(COMPOSE_KEY, COMPOSE_SYSTEM, core::TextDispatchMode::Compose, true, true),
             ];
-            let compose_id = "a".repeat(32);
-            self.settings.presets[1].history_id = Some(compose_id.clone());
-            let visibility = profile.0.join(plugins::TEXT_PRESET_VISIBILITY_FILE);
             self.settings.auto_translate = false;
             if hosted {
                 self.settings.vision_connections = vec![core::VisionConnection::for_provider(&provider).ok()?];
@@ -2750,18 +2206,7 @@ impl App {
                     else if home_id.as_ref() != Some(&id) { return None; }
                     phase = if from == PresetTextSource::Home { "home_open" } else { "pick_open" };
                     self.select_row(row);
-                    // The highlight belongs to the previous catalog. A preference
-                    // saved by another instance must stop this old activation.
-                    let hidden_field = if surface == Surface::Launcher { "HideLauncher" } else { "HideSelection" };
-                    std::fs::write(&visibility, format!(r#"{{"{compose_id}":{{"{hidden_field}":true}}}}"#)).ok()?;
-                    unsafe { SetFocus(self.active_results()); }
-                    let blocked = self.activate_text_preset(surface, false, true)
-                        .is_err_and(|error| error.contains("文字入口已隐藏"))
-                        && zero_requests(self)
-                        && self.anywhere_question.as_ref().is_none_or(|w| w.document().is_none());
-                    std::fs::remove_file(&visibility).ok()?;
-                    Self::record_smoke(format_args!("Anywhere individual text visibility: {hidden_field} stale_blocked={blocked}"));
-                    if !blocked || !key(self, self.active_results(), VK_RETURN) || !zero_requests(self) { return None; }
+                    if !key(self, self.active_results(), VK_RETURN) || !zero_requests(self) { return None; }
                     let window = self.anywhere_question.as_ref()?;
                     let (frame, edit) = (window.hwnd(), window.editor());
                     let doc = window.document()?;
@@ -2972,35 +2417,23 @@ impl App {
                 self.exercise_pasted_home_image() && self.exercise_home_offline_image()
                     && self.exercise_owned_home_pasted_compose(&profile.0)
             };
-            let file_confirm = if hosted { self.exercise_owned_direct_file_confirmation(&profile.0, None, false) } else { None };
+            let file_confirm = if hosted { self.exercise_owned_direct_file_confirmation(&profile.0, None) } else { None };
             let png_confirm = if hosted && core::EXPLORER_DIRECT_PNG_PREVIEW_READY && file_confirm == Some(true) {
-                self.exercise_owned_direct_file_confirmation(&profile.0, Some(VisionSource::SuperPanelPngDirect), false)
+                self.exercise_owned_direct_file_confirmation(&profile.0, Some(VisionSource::SuperPanelPngDirect))
             } else { None };
-            let jpeg_enabled = hosted && core::EXPLORER_DIRECT_JPEG_PREVIEW_READY && file_confirm == Some(true)
-                && (!core::EXPLORER_DIRECT_PNG_PREVIEW_READY || png_confirm == Some(true));
-            let jpeg_confirm = if jpeg_enabled {
-                self.exercise_owned_direct_file_confirmation(&profile.0, Some(VisionSource::SuperPanelJpegDirect), false)
-            } else { None };
-            let large_jpeg_confirm = if jpeg_enabled && core::EXPLORER_LARGE_JPEG_PREVIEW_READY && jpeg_confirm == Some(true) {
-                self.exercise_owned_direct_file_confirmation(&profile.0, Some(VisionSource::SuperPanelJpegDirect), true)
+            let jpeg_confirm = if hosted && core::EXPLORER_DIRECT_JPEG_PREVIEW_READY && png_confirm == Some(true) {
+                self.exercise_owned_direct_file_confirmation(&profile.0, Some(VisionSource::SuperPanelJpegDirect))
             } else { None };
             let vision_mru = !hosted || self.exercise_home_vision_use_completion(&profile.0);
             let isolated = self.conv.draft == "应保留的旧草稿" && self.conv.last.is_empty() && self.recent.list().count() == original_recent;
             Self::record_smoke(format_args!(
-                "text preset dispatch: exact_match={exact_match} search_only={search_only} generic_refused={generic_refused} home_notice={home_notice} panel_notice={panel_notice} keydown={keydown} repeat_refused={repeat_refused} moved_focus_refused={moved_focus_refused} down_refused={down_refused} wrong_release={wrong_release} fallback={fallback:?} direct={direct:?} compose_no_send={draft} composed_send={sent:?} separate_from_chat={isolated} file_confirm={file_confirm:?} png_confirm={png_confirm:?} jpeg_confirm={jpeg_confirm:?} scaled_jpeg_confirm={large_jpeg_confirm:?}"
+                "text preset dispatch: exact_match={exact_match} search_only={search_only} generic_refused={generic_refused} home_notice={home_notice} panel_notice={panel_notice} keydown={keydown} repeat_refused={repeat_refused} moved_focus_refused={moved_focus_refused} down_refused={down_refused} wrong_release={wrong_release} fallback={fallback:?} direct={direct:?} compose_no_send={draft} composed_send={sent:?} separate_from_chat={isolated} file_confirm={file_confirm:?} png_confirm={png_confirm:?} jpeg_confirm={jpeg_confirm:?}"
             ));
-            let repaired = !hosted || {
-                let result = self.exercise_preset_repair(&saved_config, &profile.0);
-                Self::record_smoke(format_args!("Anywhere stale preset repair: {result:?}"));
-                result.is_ok()
-            };
-            Some(repaired && home_image_carry && pasted_image && exact_match && search_only && generic_refused && home_notice && panel_notice && keydown && repeat_refused
+            Some(home_image_carry && pasted_image && exact_match && search_only && generic_refused && home_notice && panel_notice && keydown && repeat_refused
                 && moved_focus_refused && down_refused && wrong_release && draft && isolated && vision_mru
                 && (!hosted || (fallback == Some(true) && direct == Some(true) && sent == Some(true) && copied_return == Some(true) && file_confirm == Some(true)
                     && (!core::EXPLORER_DIRECT_PNG_PREVIEW_READY || png_confirm == Some(true))
-                    && (!core::EXPLORER_DIRECT_JPEG_PREVIEW_READY || jpeg_confirm == Some(true))
-                    && (!(core::EXPLORER_DIRECT_JPEG_PREVIEW_READY && core::EXPLORER_LARGE_JPEG_PREVIEW_READY)
-                        || large_jpeg_confirm == Some(true)))))
+                    && (!core::EXPLORER_DIRECT_JPEG_PREVIEW_READY || jpeg_confirm == Some(true)))))
         })() == Some(true);
         self.retire_detached_question();
         self.anywhere_question = original_window;

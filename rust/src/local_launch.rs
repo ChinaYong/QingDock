@@ -33,24 +33,6 @@ impl LocalLaunchEntry {
         Ok(Self { label: label.to_owned(), path })
     }
 
-    /// The Settings editor may leave the display name blank. Persisted
-    /// entries still always have a valid name; this isn't a JSON fallback.
-    #[cfg(any(windows, test))]
-    pub(crate) fn from_editor(
-        label: &str, path: &Path, is_plain_file: impl FnOnce(&Path) -> bool,
-    ) -> Result<Self, LocalLaunchError> {
-        if !label.trim().is_empty() {
-            return Self::new(label, path);
-        }
-        let path = normalized_path(path)?;
-        let text = path.to_str().expect("validated Unicode path");
-        let leaf = text.rsplit('\\').next().filter(|s| !s.is_empty()).unwrap_or(text);
-        // Folders can end in .exe or .lnk as well. Strip only for a
-        // confirmed local file, never from an unknown or inaccessible item.
-        let name = executable_stem(leaf).filter(|_| is_plain_file(&path)).unwrap_or(leaf);
-        Self::new(name, &path)
-    }
-
     pub fn label(&self) -> &str { &self.label }
 
     pub fn path(&self) -> &Path { &self.path }
@@ -59,18 +41,18 @@ impl LocalLaunchEntry {
     /// drive letter or full path is folded into the alias.
     pub fn search_alias(&self) -> Option<&str> {
         let leaf = self.path_text().rsplit('\\').next().filter(|s| !s.is_empty())?;
-        Some(executable_stem(leaf).unwrap_or(leaf))
+        if let Some((stem, ext)) = leaf.rsplit_once('.') {
+            if !stem.is_empty() && (ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("lnk")) {
+                return Some(stem);
+            }
+        }
+        Some(leaf)
     }
 
     fn path_text(&self) -> &str {
         // The constructor and custom deserializer only create Unicode paths.
         self.path.to_str().expect("validated Unicode path")
     }
-}
-
-fn executable_stem(leaf: &str) -> Option<&str> {
-    let (stem, ext) = leaf.rsplit_once('.')?;
-    (!stem.is_empty() && (ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("lnk"))).then_some(stem)
 }
 
 impl fmt::Debug for LocalLaunchEntry {
@@ -292,26 +274,6 @@ mod tests {
 
     fn entry(label: &str, target: &str) -> LocalLaunchEntry {
         LocalLaunchEntry::new(label, target).unwrap()
-    }
-
-    #[test]
-    fn editor_derives_labels_for_local_files_without_overriding_folders_or_custom_names() {
-        for (raw, file, expected) in [
-            (r"d:/工具/编辑器.EXE", true, "编辑器"),
-            (r"D:\Tools\Useful App.lnk", true, "Useful App"),
-            (r"e:\Tools\Project.exe\", false, "Project.exe"),
-            (r"C:\资料\手册.pdf", true, "手册.pdf"),
-            (r"f:/", false, r"F:\"),
-        ] {
-            let candidate = LocalLaunchEntry::from_editor(" ", Path::new(raw), |_| file).unwrap();
-            assert_eq!(candidate.label(), expected);
-        }
-        let candidate = LocalLaunchEntry::from_editor(" 自定义名称 ", Path::new(r"D:\Tools\test.exe"),
-            |_| panic!("an explicit name needs no filesystem check")).unwrap();
-        assert_eq!(candidate.label(), "自定义名称");
-        assert_eq!(LocalLaunchEntry::from_editor("", Path::new(r"\\test.invalid\share\test.exe"),
-            |_| panic!("an invalid path must not be probed")), Err(LocalLaunchError::InvalidPath));
-        assert!(LocalLaunchEntries::parse_json(r#"[{"Label":"","Path":"D:\\Tools\\test.exe"}]"#).is_err());
     }
 
     #[test]

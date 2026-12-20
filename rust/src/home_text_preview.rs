@@ -40,26 +40,6 @@ impl Source {
     }
 }
 
-pub(super) struct Report {
-    body: String,
-    home: Option<HomeReturn>,
-}
-
-struct HomeReturn {
-    source: Source,
-    query: Vec<u16>,
-    layout: HomeLayoutSnapshot,
-}
-
-impl Report {
-    pub(super) fn from_pick(preview: OfflineTextPreview) -> Self {
-        Self { body: preview.into_body(), home: None }
-    }
-
-    pub(super) fn body(&self) -> &str { &self.body }
-    pub(super) fn is_home(&self) -> bool { self.home.is_some() }
-}
-
 #[derive(PartialEq, Eq)]
 pub(super) struct Gesture {
     source: Source,
@@ -276,72 +256,11 @@ impl App {
         match result {
             Ok(preview) => {
                 if self.home_feedback.borrow().as_str() == READING { self.status(HOME_OBJECT_READY); }
-                let Some(layout) = self.home_layout_snapshot() else { return; };
-                self.show_offline_text_preview(Report {
-                    body: preview.into_body(),
-                    home: Some(HomeReturn {
-                        source: read.gesture.source,
-                        query: read.gesture.query,
-                        layout,
-                    }),
-                });
+                self.show_offline_text_preview(preview);
             }
             Err(_) if self.home_feedback.borrow().as_str() == READING => self.status(UNAVAILABLE),
             Err(_) => {}
         }
-    }
-
-    pub(super) fn copy_offline_text(&self, token: isize, sequence: u32) -> Res<()> {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
-        let Some(report) = self.offline_text_report.as_ref() else { return Ok(()); };
-        let current = || {
-            // Token belongs to this displayed report, not another Log or an
-            // old clipboard action. The native writer checks again before EmptyClipboard.
-            token != 0 && token == guarded_clipboard_button_token()
-                && self.view == View::Log && !self.quit && self.selection_read.is_none()
-                && !self.paste_busy && !self.object_copy_busy && self.question_paste.is_none()
-                && !has_pending_session_event_since(0)
-                && !EVENTS.with(|events| events.borrow().iter().any(|event|
-                    matches!(event, Event::Tray(_) | Event::RecheckPluginFocus(_))))
-                && unsafe { GetForegroundWindow() == self.h && GetFocus() == self.offline_text_copy
-                    && IsIconic(self.h) == 0 && IsWindowVisible(self.text) != 0
-                    && IsWindowVisible(self.offline_text_copy) != 0
-                    && IsWindowEnabled(self.h) != 0 && IsWindowEnabled(self.offline_text_copy) != 0 }
-        };
-        if !current() { return Ok(()); }
-        // Use the frozen UTF-8 body decoded at open time, not the visible Edit's
-        // display CRLF conversion, path, heading or another disk read.
-        native::copy_if_unchanged(self.h, report.body(), sequence, current)?;
-        self.status("已复制正文。");
-        Ok(())
-    }
-
-    pub(super) fn return_from_offline_text_preview(&mut self) -> bool {
-        if self.view != View::Log || self.offline_text_report.is_none() { return false; }
-        if self.quit || has_pending_session_event_since(0)
-            || unsafe { GetForegroundWindow() != self.h || IsWindowVisible(self.h) == 0 || IsIconic(self.h) != 0 }
-        { return true; }
-        let home = self.offline_text_report.as_mut().and_then(|report| report.home.take());
-        let Some(home) = home else {
-            // A new Pick gesture must capture anew; never rebuild its cached rows.
-            self.dismiss();
-            return true;
-        };
-        self.switch(View::Home);
-        // Same path alone is not enough: a replacement has a different receipt.
-        // Changing the clipboard through Copy does not invalidate a frozen FileList.
-        if self.action_window_is_current(Surface::Launcher)
-            && self.home_text_preview.published.as_ref() == Some(&home.source)
-            && home.source.matches_object(&self.launcher_object)
-            && get_units(self.search) == home.query
-        {
-            let removed = self.restore_home_layout(home.layout);
-            if removed { self.status("原预览动作已不可用，请重新选择。"); }
-            else if unsafe { IsWindowVisible(self.results.hwnd()) != 0 } {
-                unsafe { SetFocus(self.results.hwnd()); }
-            }
-        }
-        true
     }
 }
 
@@ -383,7 +302,6 @@ impl App {
         { return true; }
         const BODY: &str = "\u{feff}  # 本地草稿 🦊\r\n\t末尾  \n";
         const FILTER: &str = "文本";
-        const UPDATED_FILE: &str = "预览打开后由测试改写的文件";
         const CF_HDROP: u32 = 15;
         let root = std::env::temp_dir().join(format!("QingDock-OfflineText-{}", std::process::id()));
         if fs::create_dir(&root).is_err() { return false; }
@@ -420,7 +338,7 @@ impl App {
                 true
             };
             let idle = |app: &Self| app.home_text_preview.serial == serial && app.home_text_preview.read.is_none()
-                && app.offline_text_report.is_none() && app.next == jobs && app.busy.is_none();
+                && app.offline_text_body.is_none() && app.next == jobs && app.busy.is_none();
             if self.view != View::Home || self.launcher_object.kind() != InputKind::None
                 || unsafe { GetForegroundWindow() != host || GetFocus() != search }
             { return None; }
@@ -446,47 +364,27 @@ impl App {
             let committed = fresh_down && key(self, result_hwnd, WM_KEYUP, VK_RETURN)
                 && Some(self.home_text_preview.serial) == serial.checked_add(1);
             let ready = committed && self.pump_paste_test(1200, |app| app.home_text_preview.read.is_none());
-            let exact = ready && self.view == View::Log
-                && self.offline_text_report.as_ref().is_some_and(|report| report.is_home() && report.body() == BODY)
+            let exact = ready && self.view == View::Log && self.offline_text_body.as_deref() == Some(BODY)
                 && get(self.text) == lines(BODY) && self.export_text().is_none()
                 && unsafe { GetFocus() == self.text && GetWindowLongW(self.text, GWL_STYLE) as u32
-                    & ES_READONLY as u32 != 0 && IsWindowVisible(self.offline_text_copy) != 0 }
+                    & ES_READONLY as u32 != 0 }
                 && self.buttons[..4].iter().all(|&button| unsafe { IsWindowVisible(button) == 0 });
-            let button = self.offline_text_copy;
-            let token = guarded_clipboard_button_token();
-            // Even a raw notification with the right focused HWND isn't a complete gesture.
-            let inert = exact && focus(button) && {
-                send(host, WM_COMMAND, COPY_OFFLINE_TEXT as usize, button as isize);
-                self.dispatch_native_message(&wake);
-                unsafe { GetClipboardSequenceNumber() == clipboard }
-            };
-            let changed_on_disk = inert && fs::read(&file).is_ok_and(|raw| raw.as_slice() == BODY.as_bytes())
-                && fs::write(&file, UPDATED_FILE).is_ok();
-            let requested = changed_on_disk && key(self, button, WM_KEYDOWN, VK_RETURN);
-            let written = unsafe { GetClipboardSequenceNumber() };
-            let copied = requested && written != clipboard
-                && host_clipboard::read_question_clipboard_text(written).as_deref() == Some(BODY)
-                && get(self.status) == "已复制正文。";
-            let back = copied && focus(output) && key(self, output, WM_KEYDOWN, VK_ESCAPE) && self.view == View::Home
-                && self.offline_text_report.is_none() && !get(self.text).contains("本地草稿")
+            let back = exact && key(self, output, WM_KEYDOWN, VK_ESCAPE) && self.view == View::Home
+                && self.offline_text_body.is_none() && !get(self.text).contains("本地草稿")
                 && get(search) == FILTER && self.search_selection() == (0, 1)
-                && unsafe { GetFocus() == result_hwnd } && self.home_feedback.borrow().as_str() != READING
-                && matches!(self.items.get(self.selected_row() as usize), Some((_, Action::OfflineHomeText(source)))
-                    if self.home_text_preview.published.as_ref() == Some(source))
+                && unsafe { GetFocus() == search } && self.home_feedback.borrow().as_str() != READING
                 && self.launcher_object.as_files().is_some_and(|paths| matches!(paths, [p]
                     if p.as_os_str() == file.as_os_str()));
-            let late_refused = back && self.event(Event::CopyOfflineText { token, sequence: written }).is_ok()
-                && unsafe { GetClipboardSequenceNumber() == written };
             let no_effects = self.next == jobs && self.busy.is_none() && self.log == prior_log
                 && self.app_history.json().ok().as_deref() == Some(history.as_str())
                 && self.launcher_history_dirty == history_dirty
                 && ConfigRevision::read(&self.config).ok().as_ref() == Some(&disk)
-                && fs::read(&file).is_ok_and(|raw| raw.as_slice() == UPDATED_FILE.as_bytes());
+                && unsafe { GetClipboardSequenceNumber() } == clipboard
+                && fs::read(&file).is_ok_and(|raw| raw.as_slice() == BODY.as_bytes());
             Self::record_smoke(format_args!(
-                "offline text Home: pasted={pasted} search_only={search_only} stale_refused={stale} down_is_quiet={fresh_down} committed={committed} exact_readonly={exact} no_implicit_copy={inert} copied_exact_snapshot={copied} back={back} late_refused={late_refused} no_effects={no_effects}"
+                "offline text Home: pasted={pasted} search_only={search_only} stale_refused={stale} down_is_quiet={fresh_down} committed={committed} exact_readonly={exact} back={back} no_effects={no_effects}"
             ));
-            Some(pasted && search_only && stale && fresh_down && committed && exact
-                && inert && copied && back && late_refused && no_effects)
+            Some(pasted && search_only && stale && fresh_down && committed && exact && back && no_effects)
         })();
         self.cancel_home_text_preview();
         if self.view != View::Home { self.switch(View::Home); }

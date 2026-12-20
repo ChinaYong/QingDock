@@ -597,8 +597,6 @@ impl App {
                     Ok(child) => { claim.trace(self, "spawned"); child }
                     Err(error) => { claim.trace(self, "native_spawn_failed"); return Err(error); }
                 };
-                #[cfg(test)]
-                let noinput_receipt = external_window_acceptance::note_noinput_spawn(&claim.hit, self.next);
                 let (id, stop) = match self.begin_registered_process(ProcessLane::Host, String::new(), credit) {
                     Ok(lane) => lane,
                     Err(error) => {
@@ -610,21 +608,8 @@ impl App {
                 if let Some(active) = &mut self.busy { active.file_process_use = file_credit; }
                 self.open_running_process(id, format!("正在运行「{}」……", claim.hit.title));
                 let bridge = self.bridge.clone();
-                #[cfg(test)]
-                let noinput_receipt = noinput_receipt.filter(|receipt| receipt.job == id);
                 thread::spawn(move || {
-                    #[cfg(test)]
-                    let result = if let Some(receipt) = &noinput_receipt {
-                        receipt.collecting();
-                        native::collect_process_observed(child, Some(payload), &stop, &receipt.collector)
-                    } else {
-                        native::collect_process(child, Some(payload), &stop)
-                    };
-                    #[cfg(not(test))]
-                    let result = native::collect_process(child, Some(payload), &stop);
-                    #[cfg(test)]
-                    if let Some(receipt) = &noinput_receipt { receipt.collected(result.is_ok()); }
-                    bridge.send(Worker::Done(id, result, false));
+                    bridge.send(Worker::Done(id, native::collect_process(child, Some(payload), &stop), false));
                 });
             }
             _ => return Err(STALE.into()),

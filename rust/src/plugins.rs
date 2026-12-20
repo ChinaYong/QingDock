@@ -247,8 +247,6 @@ impl FileRule {
 
 #[derive(Clone)]
 struct Entry {
-    // A duplicate durable ID is only a reason to keep a hidden action hidden; it cannot be edited.
-    ambiguous_id: Option<std::sync::Arc<String>>,
     id: String,
     plugin: String,
     title: String,
@@ -270,11 +268,8 @@ impl Entry {
     }
 
     fn rules_for(&self, surface: Surface) -> impl Iterator<Item = &Rule> {
-        let files_only = surface == Surface::Selection
-            && matches!(&self.run, Run::Shortcut(command) if command.panel_files_only);
         self.rules.iter().filter_map(move |(rule, only)| {
-            (self.surfaces.contains(&surface) && only.as_ref().is_none_or(|set| set.contains(&surface))
-                && (!files_only || matches!(rule, Rule::Files(FileRule::ShortcutExtensions(_)))))
+            (self.surfaces.contains(&surface) && only.as_ref().is_none_or(|set| set.contains(&surface)))
                 .then_some(rule)
         })
     }
@@ -452,9 +447,7 @@ impl ExternalDeclarationSnapshot {
 }
 
 const ENABLED_FILE: &str = "plugins-enabled.json";
-pub(crate) const SHORTCUT_VISIBILITY_FILE: &str = "shortcut-visibility.json";
 pub(crate) const VISIBILITY_FILE: &str = "plugin-visibility.json";
-pub(crate) const TEXT_PRESET_VISIBILITY_FILE: &str = "anywhere-text-visibility.json";
 
 #[derive(Default)]
 enum EnabledState {
@@ -474,13 +467,14 @@ impl EnabledState {
         metadata.file_type().is_file()
     }
 
-    fn regular_json(path: &Path, label: &str) -> Res<Option<String>> {
+    fn read(user: &Path) -> Res<Self> {
+        let path = user.join(ENABLED_FILE);
         let meta = match path.symlink_metadata() {
             Ok(meta) => meta,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self::Missing),
             Err(error) => return Err(error.to_string()),
         };
-        if !Self::regular(&meta) { return Err(format!("{label}必须是普通文件。")); }
+        if !Self::regular(&meta) { return Err("插件启停配置必须是普通文件。".into()); }
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
         #[cfg(windows)]
@@ -489,19 +483,14 @@ impl EnabledState {
             use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
             options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
-        let file = options.open(path).map_err(|error| error.to_string())?;
+        let file = options.open(&path).map_err(|error| error.to_string())?;
         if !Self::regular(&file.metadata().map_err(|error| error.to_string())?) {
-            return Err(format!("{label}必须是普通文件。"));
+            return Err("插件启停配置必须是普通文件。".into());
         }
         let mut raw = Vec::new();
         file.take(MANIFEST_MAX + 1).read_to_end(&mut raw).map_err(|error| error.to_string())?;
-        if raw.len() as u64 > MANIFEST_MAX { return Err(format!("{label}超过 128 KiB。")); }
-        let raw = String::from_utf8(raw).map_err(|_| format!("{label}必须是 UTF-8。"))?;
-        Ok(Some(raw))
-    }
-
-    fn read(user: &Path) -> Res<Self> {
-        let Some(raw) = Self::regular_json(&user.join(ENABLED_FILE), "插件启停配置")? else { return Ok(Self::Missing); };
+        if raw.len() as u64 > MANIFEST_MAX { return Err("插件启停配置超过 128 KiB。".into()); }
+        let raw = String::from_utf8(raw).map_err(|_| "插件启停配置必须是 UTF-8。")?;
         let values = parse_enabled_state_json(&raw)?;
         Ok(Self::Saved { raw, values })
     }
@@ -582,27 +571,9 @@ impl Visibility {
         let mut raw = String::new();
         file.take(MANIFEST_MAX + 1).read_to_string(&mut raw).map_err(|e| e.to_string())?;
         if raw.len() as u64 > MANIFEST_MAX { return Err("插件入口配置超过 128 KiB。".into()); }
-        Self::parse(raw, ident)
-    }
-
-    fn read_shortcuts(user: &Path) -> Res<Self> {
-        let Some(raw) = EnabledState::regular_json(&user.join(SHORTCUT_VISIBILITY_FILE), "快捷指令入口偏好")? else {
-            return Ok(Self::Missing);
-        };
-        Self::parse(raw, core::valid_shortcut_history_id)
-    }
-
-    fn read_text_presets(user: &Path) -> Res<Self> {
-        let Some(raw) = EnabledState::regular_json(&user.join(TEXT_PRESET_VISIBILITY_FILE), "Anywhere 文字入口偏好")? else {
-            return Ok(Self::Missing);
-        };
-        Self::parse(raw, core::valid_shortcut_history_id)
-    }
-
-    fn parse(raw: String, valid: impl Fn(&str) -> bool) -> Res<Self> {
         let hidden: BTreeMap<String, HiddenSurfaces> =
             serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
-        if hidden.keys().any(|id| !valid(id)) { return Err("插件入口配置的 ID 无效。".into()); }
+        if hidden.keys().any(|id| !ident(id)) { return Err("插件入口配置的 ID 无效。".into()); }
         Ok(Self::Saved { raw, hidden })
     }
 
@@ -616,24 +587,6 @@ impl Visibility {
                 Surface::Selection => !visibility.hide_selection,
             }),
         }
-    }
-
-    #[cfg(any(windows, test))]
-    fn entry_update(&self, id: &str, surface: Surface, show: bool) -> Res<(String, BTreeMap<String, HiddenSurfaces>)> {
-        let mut hidden = match self {
-            Self::Saved { hidden, .. } => hidden.clone(),
-            Self::Missing => BTreeMap::new(),
-            Self::Invalid => return Err("入口偏好无法读取，请修正后刷新插件。".into()),
-        };
-        let choice = hidden.entry(id.into()).or_default();
-        match surface {
-            Surface::Launcher => choice.hide_launcher = !show,
-            Surface::Selection => choice.hide_selection = !show,
-        }
-        if !choice.hide_launcher && !choice.hide_selection { hidden.remove(id); }
-        let raw = serde_json::to_string_pretty(&hidden).map_err(|error| error.to_string())?;
-        if raw.len() as u64 > MANIFEST_MAX { return Err("入口偏好超过 128 KiB。".into()); }
-        Ok((raw, hidden))
     }
 
     #[cfg(windows)]
@@ -672,13 +625,10 @@ pub struct Registry {
     pub errors: Vec<String>,
     state: EnabledState,
     visibility: Visibility,
-    shortcut_visibility: Visibility,
-    text_preset_visibility: Visibility,
     translation: Option<TranslationBinding>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Match {
-    ambiguous_id: Option<std::sync::Arc<String>>,
     pub id: String,
     pub title: String,
     pub plugin: String,
@@ -759,27 +709,6 @@ pub(crate) struct QuickWorkbenchMatch {
     input_kind: InputKind,
     pub(crate) command: Shortcut,
     pub(crate) input: String,
-}
-
-// Count visible labels across the entire saved library. Neither filtering
-// by text nor hiding another category can make a clipped label unambiguous.
-#[cfg(any(windows, test))]
-pub(crate) fn quick_workbench_label_counts(
-    commands: &[Shortcut], visible_identity: impl Fn(&Shortcut) -> String,
-) -> BTreeMap<String, usize> {
-    let mut counts = BTreeMap::new();
-    for command in commands { *counts.entry(visible_identity(command)).or_insert(0) += 1; }
-    counts
-}
-
-#[cfg(any(windows, test))]
-pub(crate) fn scope_quick_workbench_rows(
-    mut rows: Vec<QuickWorkbenchMatch>, scope: &core::shortcut_library::Scope,
-    counts: &BTreeMap<String, usize>, visible_identity: impl Fn(&Shortcut) -> String,
-) -> Vec<QuickWorkbenchMatch> {
-    rows.retain(|hit| scope.includes(&hit.command) && counts.get(&visible_identity(&hit.command)) == Some(&1));
-    rows.truncate(80);
-    rows
 }
 
 #[derive(Clone, Copy)]
@@ -1020,7 +949,6 @@ fn entry(a: &ActionDef, id: &str, root: &Path) -> Res<Entry> {
         }
     };
     Ok(Entry {
-        ambiguous_id: None,
         id: format!("{id}/{}", a.id),
         plugin: id.into(),
         title: a.title.clone(),
@@ -1042,7 +970,6 @@ fn builtin_entry(plugin: &str, title: String, keyword: &str, run: Run, featured:
         rules.push((Rule::Featured, Some(vec![Surface::Launcher])));
     }
     Entry {
-        ambiguous_id: None,
         id: format!("{plugin}/{}", keyword.to_lowercase()),
         plugin: plugin.into(),
         title,
@@ -1149,17 +1076,6 @@ impl Match {
         }
         shortcut_paths(input, kinds, extensions)
     }
-
-    pub(crate) fn file_shortcut_history_id(&self) -> Option<&str> {
-        let Run::Shortcut(command) = &self.run else { return None; };
-        if self.surface != Surface::Selection || self.input_kind != InputKind::FileList
-            || self.plugin != SHORTCUTS
-            || !matches!(self.rule, MatchRule::Files(FileRule::ShortcutExtensions(_)))
-        {
-            return None;
-        }
-        command.history_id.as_deref().filter(|id| core::valid_shortcut_history_id(id))
-    }
 }
 
 fn shortcut_entry(v: &Shortcut, history_id: Option<String>, errors: &mut Vec<String>) -> Entry {
@@ -1179,14 +1095,13 @@ fn shortcut_entry(v: &Shortcut, history_id: Option<String>, errors: &mut Vec<Str
     }) {
         item.rules.retain(|(r, _)| !matches!(r, Rule::Any));
     }
-    match core::shortcut_panel_file_extensions(
-        Path::new(&v.path), v.panel_files_only, v.file_extensions.iter().map(String::as_str),
-    ) {
-        Ok(extensions) if !extensions.is_empty() => {
-            item.rules.push((Rule::Files(FileRule::ShortcutExtensions(extensions)), Some(vec![Surface::Selection])));
+    if !v.file_extensions.is_empty() {
+        match core::shortcut_file_extensions(v.file_extensions.iter().map(String::as_str)) {
+            Ok(extensions) if core::supported_file_shortcut(Path::new(&v.path)) => {
+                item.rules.push((Rule::Files(FileRule::ShortcutExtensions(extensions)), Some(vec![Surface::Selection])));
+            }
+            _ => errors.push(format!("快捷指令 {}：面板文件规则仅支持普通后缀及 .ps1 / .exe。", v.name)),
         }
-        Err(error) => errors.push(format!("快捷指令 {}：{error}", v.name)),
-        Ok(_) => {}
     }
     for rule in v.matchers.iter().take(12) {
         if matches!(rule.kind, RuleKind::NoInput | RuleKind::Image | RuleKind::Files) {
@@ -1255,7 +1170,6 @@ fn text_preset_entry(p: &Preset, policy: core::TextDispatch) -> Option<Entry> {
         core::TextDispatchMode::Compose => "打开草稿",
     };
     Some(Entry {
-        ambiguous_id: None,
         id: anywhere_preset_id(&p.keyword),
         plugin: ANYWHERE.into(), title: format!("{} · {verb}", p.name),
         surfaces, rules: vec![(Rule::PresetText(p.keyword.clone()), None)],
@@ -1317,20 +1231,11 @@ impl Registry {
             s.errors.push(format!("插件入口配置无法读取，已暂停显示插件动作：{error}"));
             Visibility::Invalid
         });
-        s.shortcut_visibility = Visibility::read_shortcuts(user_dir).unwrap_or_else(|error| {
-            s.errors.push(format!("快捷指令入口偏好无法读取，请修正后刷新：{error}"));
-            Visibility::Invalid
-        });
-        s.text_preset_visibility = Visibility::read_text_presets(user_dir).unwrap_or_else(|error| {
-            s.errors.push(format!("Anywhere 文字入口偏好无法读取，请修正后刷新：{error}"));
-            Visibility::Invalid
-        });
         for raw in [BUILTIN_ANYWHERE, BUILTIN_SHORTCUTS] {
             let m = manifest(raw).expect("bundled plugin manifest");
             s.package(&m, None, true);
         }
         s.entries.push(Entry {
-            ambiguous_id: None,
             id: SYSTEM_RESOURCE.into(),
             plugin: String::new(),
             title: "系统资源速览".into(),
@@ -1349,7 +1254,6 @@ impl Registry {
             ("core/panel/settings", "打开设置", Run::OpenSettings),
         ] {
             s.entries.push(Entry {
-                ambiguous_id: None,
                 id: id.into(), plugin: String::new(), title: title.into(),
                 surfaces: vec![Surface::Selection],
                 rules: vec![(Rule::Input(InputKind::None), None)],
@@ -1366,7 +1270,6 @@ impl Registry {
             ("core/object/reveal", "在资源管理器中定位", InputKind::FileList, Run::RevealLocalFile),
         ] {
             s.entries.push(Entry {
-                ambiguous_id: None,
                 id: id.into(), plugin: String::new(), title: title.into(),
                 surfaces: vec![Surface::Launcher, Surface::Selection],
                 rules: vec![(if kind == InputKind::FileList {
@@ -1377,7 +1280,6 @@ impl Registry {
             });
         }
         s.entries.push(Entry {
-            ambiguous_id: None,
             id: COPY_FILE_STEMS.into(),
             plugin: String::new(),
             title: "复制文件名（不含扩展名）".into(),
@@ -1387,7 +1289,6 @@ impl Registry {
             run: Run::CopyObject(ObjectCopy::FileStems),
         });
         s.entries.push(Entry {
-            ambiguous_id: None,
             id: COPY_SELECTION_TEXT.into(),
             plugin: String::new(),
             title: "复制所选文本".into(),
@@ -1399,13 +1300,11 @@ impl Registry {
         if s.enabled(ANYWHERE) {
             // Both composers also support explicit local copy without a provider.
             s.entries.push(Entry {
-                ambiguous_id: None,
                 id: ASK_ABOUT_SELECTION.into(), plugin: ANYWHERE.into(), title: "带上选区提问…".into(),
                 surfaces: vec![Surface::Selection], rules: vec![(Rule::Input(InputKind::Text), None)],
                 preview: None, run: Run::AskAboutSelection,
             });
             s.entries.push(Entry {
-                ambiguous_id: None,
                 id: HOME_CLIPBOARD_QUESTION.into(), plugin: ANYWHERE.into(), title: "用剪贴板背景提问…".into(),
                 surfaces: vec![Surface::Launcher], rules: vec![(Rule::HomeClipboardQuestion, None)],
                 preview: None, run: Run::AskAboutClipboard,
@@ -1421,7 +1320,6 @@ impl Registry {
                 (home, Surface::Launcher, Rule::HomeTranslation),
             ] {
                 s.entries.push(Entry {
-                    ambiguous_id: None,
                     id: id.into(), plugin: ANYWHERE.into(), title: title.clone(),
                     surfaces: vec![surface], rules: vec![(rule, None)], preview: None, run: run.clone(),
                 });
@@ -1447,7 +1345,6 @@ impl Registry {
             // identity outside the user keyword namespace.
             if !matches!(&s.state, EnabledState::Invalid) {
                 s.entries.push(Entry {
-                    ambiguous_id: None,
                     id: PICK_QUICK_WORKBENCH.into(), plugin: SHORTCUTS.into(),
                     title: "打开快捷指令".into(), surfaces: vec![Surface::Selection],
                     rules: vec![(Rule::Input(InputKind::None), None)],
@@ -1457,11 +1354,7 @@ impl Registry {
             let counts = settings.shortcut_history_id_counts();
             for v in &settings.shortcuts {
                 let history_id = v.history_id.clone().filter(|id| counts.get(id) == Some(&1));
-                let mut entry = shortcut_entry(v, history_id, &mut s.errors);
-                if let Some(id) = v.history_id.as_ref().filter(|id| counts.get(*id).is_some_and(|n| *n > 1)) {
-                    entry.ambiguous_id = Some(std::sync::Arc::new(id.clone()));
-                }
-                s.entries.push(entry);
+                s.entries.push(shortcut_entry(v, history_id, &mut s.errors));
             }
         }
         let mut roots = vec![user_dir.join("plugins"), app_dir.join("bundled-plugins")];
@@ -1743,125 +1636,8 @@ impl Registry {
         Ok(registry.query_with_kinds(hit.surface, input, false, kinds, None, None).contains(hit))
     }
 
-    fn command_allows(preferences: &Visibility, ambiguous_id: Option<&String>, run: &Run, surface: Surface) -> bool {
-        let Run::Shortcut(command) = run else { return true; };
-        if matches!(preferences, Visibility::Invalid) { return false; }
-        command.history_id.as_ref().or(ambiguous_id)
-            .is_none_or(|id| preferences.allows(id, surface))
-    }
-
-    fn host_entry_visible(&self, entry: &Entry, surface: Surface) -> bool {
-        self.plugin_visible(&entry.plugin, surface)
-            && Self::command_allows(&self.shortcut_visibility, entry.ambiguous_id.as_deref(), &entry.run, surface)
-            && match &entry.run {
-                Run::TextPreset(preset) => Self::text_preset_allows(&self.text_preset_visibility, preset, surface),
-                _ => true,
-            }
-    }
-
-    fn text_preset_allows(preferences: &Visibility, preset: &Preset, surface: Surface) -> bool {
-        // Old presets lacking an identity cannot have an individual preference.
-        // A duplicated ID still inherits a hidden flag; it cannot be edited.
-        preset.history_id.as_deref().is_none_or(|id| preferences.allows(id, surface))
-    }
-
-    #[cfg(any(windows, test))]
-    pub(crate) fn text_preset_visible_on_disk(user: &Path, preset: &Preset, surface: Surface) -> Res<bool> {
-        if preset.history_id.is_none() { return Ok(true); }
-        Ok(Self::text_preset_allows(&Visibility::read_text_presets(user)?, preset, surface))
-    }
-
-    #[cfg(any(windows, test))]
-    pub(crate) fn text_preset_visibility_rows<'a>(&'a self, settings: &Settings)
-        -> Vec<(&'a Preset, bool, [Option<bool>; 2])> {
-        let counts = settings.preset_history_id_counts();
-        self.entries.iter().filter_map(|entry| {
-            let Run::TextPreset(preset) = &entry.run else { return None; };
-            let editable = preset.history_id.as_ref().is_some_and(|id| counts.get(id) == Some(&1));
-            let allowed = [Surface::Launcher, Surface::Selection].map(|surface| {
-                entry.surfaces.contains(&surface)
-                    .then(|| Self::text_preset_allows(&self.text_preset_visibility, preset, surface))
-            });
-            Some((preset, editable, allowed))
-        }).collect()
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn set_text_preset_visibility(&mut self, user: &Path, preset: &Preset, surface: Surface,
-        show: bool, settings: &Settings, verify_config: impl Fn() -> Res<()>) -> Res<()> {
-        let Some(id) = preset.history_id.as_deref() else { return Err("缺少预设标识。".into()); };
-        let Some((_, _, [home, pick])) = self.text_preset_visibility_rows(settings).into_iter()
-            .find(|(current, editable, _)| *current == preset && *editable) else {
-            return Err("预设已改变，请刷新插件后重试。".into());
-        };
-        let allowed = match surface { Surface::Launcher => home, Surface::Selection => pick }
-            .ok_or("预设未配置这个文字入口，不能在这里启用。")?;
-        let revision = self.text_preset_visibility.revision()?;
-        let verify = || {
-            if !Self::enabled_on_disk(user, ANYWHERE, true)?
-                || Visibility::read_text_presets(user)?.revision()? != revision {
-                return Err("插件状态或文字入口偏好已改变，请刷新后重试。".into());
-            }
-            verify_config()
-        };
-        verify()?;
-        if allowed == show { return Ok(()); }
-        let (raw, hidden) = self.text_preset_visibility.entry_update(id, surface, show)?;
-        std::fs::create_dir_all(user).map_err(|error| error.to_string())?;
-        crate::native::save_json_checked(user, TEXT_PRESET_VISIBILITY_FILE, &raw, verify)?;
-        self.text_preset_visibility = Visibility::Saved { raw, hidden };
-        Ok(())
-    }
-
-    #[cfg(any(windows, test))]
-    pub(crate) fn shortcut_visible_on_disk(&self, user: &Path, hit: &Match) -> Res<bool> {
-        Ok(Self::visibility_on_disk(user, SHORTCUTS, hit.surface)?
-            && Self::command_allows(&Visibility::read_shortcuts(user)?, hit.ambiguous_id.as_deref(), &hit.run, hit.surface))
-    }
-
-    #[cfg(any(windows, test))]
-    pub(crate) fn command_visibility_rows(&self) -> Vec<(&Shortcut, [bool; 2])> {
-        self.entries.iter().filter_map(|entry| {
-            let Run::Shortcut(cmd) = &entry.run else { return None; };
-            Some((cmd, [Surface::Launcher, Surface::Selection].map(|s|
-                Self::command_allows(&self.shortcut_visibility, entry.ambiguous_id.as_deref(), &entry.run, s))))
-        }).collect()
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn set_command_visibility(&mut self, user: &Path, id: &str, surface: Surface,
-        show: bool, verify_config: impl Fn() -> Res<()>) -> Res<()> {
-        if !self.enabled(SHORTCUTS) || !core::valid_shortcut_history_id(id)
-            || self.command_visibility_rows().iter().filter(|(cmd, _)| cmd.history_id.as_deref() == Some(id)).count() != 1 {
-            return Err("指令身份已改变，请到快捷指令设置重新保存。".into());
-        }
-        let revision = self.shortcut_visibility.revision()?;
-        let verify = || {
-            if !Self::enabled_on_disk(user, SHORTCUTS, true)?
-                || Visibility::read_shortcuts(user)?.revision()? != revision {
-                return Err("插件状态或指令入口偏好已改变，请刷新后重试。".into());
-            }
-            verify_config()
-        };
-        verify()?;
-        if self.shortcut_visibility.allows(id, surface) == show { return Ok(()); }
-        let mut hidden = match &self.shortcut_visibility {
-            Visibility::Saved { hidden, .. } => hidden.clone(),
-            _ => BTreeMap::new(),
-        };
-        let choice = hidden.entry(id.into()).or_default();
-        match surface { Surface::Launcher => choice.hide_launcher = !show, Surface::Selection => choice.hide_selection = !show }
-        if !choice.hide_launcher && !choice.hide_selection { hidden.remove(id); }
-        let raw = serde_json::to_string_pretty(&hidden).map_err(|e| e.to_string())?;
-        if raw.len() as u64 > MANIFEST_MAX { return Err("指令入口偏好超过 128 KiB。".into()); }
-        std::fs::create_dir_all(user).map_err(|e| e.to_string())?;
-        crate::native::save_json_checked(user, SHORTCUT_VISIBILITY_FILE, &raw, verify)?;
-        self.shortcut_visibility = Visibility::Saved { raw, hidden };
-        Ok(())
-    }
-
     pub fn action_supports(&self, id: &str, surface: Surface) -> bool {
-        self.entries.iter().any(|entry| entry.id == id && self.host_entry_visible(entry, surface)
+        self.entries.iter().any(|entry| entry.id == id && self.plugin_visible(&entry.plugin, surface)
             && entry.rules_for(surface).next().is_some())
     }
     #[cfg(any(windows, test))]
@@ -1886,18 +1662,6 @@ impl Registry {
             matches!(&entry.run, Run::Shortcut(shortcut) if shortcut.history_id.as_deref() == Some(id))
                 && entry.rules_for(Surface::Launcher).any(|rule| matches!(rule, Rule::Keyword(_)))
         })
-    }
-
-    #[cfg(any(windows, test))]
-    pub(crate) fn file_shortcut_history_eligible(&self, user: &Path, id: &str) -> bool {
-        let surface = Surface::Selection;
-        self.entries.iter().any(|entry| entry.plugin == SHORTCUTS
-            && matches!(&entry.run, Run::Shortcut(command) if command.history_id.as_deref() == Some(id))
-            && self.host_entry_visible(entry, surface)
-            && entry.rules_for(surface).any(|rule| matches!(rule, Rule::Files(FileRule::ShortcutExtensions(_)))))
-            && Self::enabled_on_disk(user, SHORTCUTS, true) == Ok(true)
-            && Self::visibility_on_disk(user, SHORTCUTS, surface) == Ok(true)
-            && Visibility::read_shortcuts(user).is_ok_and(|prefs| prefs.allows(id, surface))
     }
 
     #[cfg(any(windows, test))]
@@ -1933,7 +1697,7 @@ impl Registry {
                 (Surface::Launcher, "主页", &browse, "输入 > 浏览"),
                 (Surface::Selection, "超级面板", &no_selection, "无选区"),
             ] {
-                if !self.host_entry_visible(entry, surface) {
+                if !self.plugin_visible(plugin, surface) {
                     lines.push(format!("{caption}：已隐藏"));
                     continue;
                 }
@@ -2138,7 +1902,6 @@ impl Registry {
         let t = input.as_text().unwrap_or("").trim();
         self.score_entries(QueryScope::Host(surface), input, command_only, kinds, translation_body, launcher_exact_text)
             .into_iter().map(|ScoredEntry { entry, score, input, rule }| Match {
-                ambiguous_id: entry.ambiguous_id.clone(),
                 id: entry.id.clone(),
                 score,
                 title: entry.title.clone(),
@@ -2176,7 +1939,7 @@ impl Registry {
         let mut result = vec![];
         for a in &self.entries {
             let visible = match scope {
-                QueryScope::Host(surface) => self.host_entry_visible(a, surface),
+                QueryScope::Host(surface) => self.plugin_visible(&a.plugin, surface),
                 #[cfg(any(windows, test))]
                 QueryScope::QuickWorkbench => a.plugin == SHORTCUTS && matches!(a.run, Run::Shortcut(_)),
             };
@@ -2451,56 +2214,6 @@ mod tests {
         {
             let network = HostInput::files(vec![PathBuf::from(r"\\example.invalid\fixture\not-local.png")]).unwrap();
             assert!(registry.query_pick(&network, &[File]).iter().all(|m| m.id != typed));
-        }
-    }
-
-    #[test]
-    fn shortcut_panel_files_only_preserves_explicit_text_routes_and_rejects_stale_panel_text() {
-        let mut settings = Settings::parse(r#"{"Shortcuts":[
-            {"Name":"File fixture","Keyword":"files-fixture","Path":"fixture.ps1",
-             "UseInput":true,"FileExtensions":[".PNG","jpg"],
-             "Match":[{"Kind":"Regex","Value":"^typed (.+)$","Capture":1},
-                      {"Kind":"Url","Surfaces":["Selection"]}]}
-        ]}"#).unwrap();
-        let root = Path::new("synthetic-panel-file-only");
-        let id = format!("{SHORTCUTS}/files-fixture");
-        let before = Registry::load(&settings, root, root);
-        let text = HostInput::text("typed argument").unwrap();
-        let url = HostInput::text("https://example.invalid/test").unwrap();
-        let prior_text = before.query_pick(&text, &[]).into_iter().find(|hit| hit.id == id).unwrap();
-        assert!(before.query_pick(&url, &[]).iter().any(|hit| hit.id == id));
-        assert!(!serde_json::to_string(&settings).unwrap().contains("PanelFilesOnly"));
-
-        settings.shortcuts[0].panel_files_only = true;
-        let settings = Settings::parse(&serde_json::to_string(&settings).unwrap()).unwrap();
-        assert!(settings.shortcuts[0].panel_files_only);
-        let after = Registry::load(&settings, root, root);
-        let refreshed = after.query_pick(&text, &[]);
-        assert!(!refreshed.contains(&prior_text) && refreshed.iter().all(|hit| hit.id != id));
-        assert!(after.query_pick(&url, &[]).iter().all(|hit| hit.id != id));
-        assert!(after.query_pick(&HostInput::None, &[]).iter().all(|hit| hit.id != id));
-        for (query, wanted) in [("files-fixture argument", "argument"), ("typed argument", "argument")] {
-            let input = HostInput::text(query).unwrap();
-            assert!(after.query_launcher_input(&input, true, &format!(">{query}"))
-                .iter().any(|hit| hit.id == id && hit.input == wanted));
-            assert!(after.query_quick_workbench(&input, true).iter().any(|hit| hit.id == id && hit.input == wanted));
-        }
-        assert_eq!(Registry::preview_shortcut(&settings.shortcuts[0], ">files-fixture argument").unwrap(),
-            [Some("argument".into()), None]);
-
-        use ShellItemKind::{File, Folder};
-        let local = if cfg!(windows) { Path::new(r"C:\QingDock-Fixture") } else { Path::new("/qingdock-fixture") };
-        let paths = vec![local.join("first.PNG"), local.join("second.jpg")];
-        let input = HostInput::files(paths.clone()).unwrap();
-        let files = after.query_pick(&input, &[File, File]).into_iter().find(|hit| hit.id == id).unwrap();
-        assert_eq!(files.shortcut_file_paths(&input, &[File, File]), Some(paths.as_slice()));
-        assert!(after.query_pick(&input, &[File, Folder]).iter().all(|hit| hit.id != id));
-        let wrong = HostInput::files(vec![paths[0].clone(), local.join("second.pdf")]).unwrap();
-        assert!(after.query_pick(&wrong, &[File, File]).iter().all(|hit| hit.id != id));
-
-        for (path, extensions) in [("fixture.exe", "[]"), ("fixture.exe", r#"["lnk"]"#), ("fixture.cmd", r#"["png"]"#)] {
-            assert!(Settings::parse(&format!(r#"{{"Shortcuts":[{{"Name":"Invalid","Keyword":"bad",
-                "Path":"{path}","PanelFilesOnly":true,"FileExtensions":{extensions}}}]}}"#)).is_err());
         }
     }
 
@@ -2887,158 +2600,6 @@ mod tests {
     }
 
     #[test]
-    fn enabled_file_validation_preserves_specific_diagnostics() {
-        let (root, _) = fixture();
-        let file = root.join(ENABLED_FILE);
-        let rejected = || EnabledState::read(&root).err().unwrap();
-        std::fs::create_dir(&file).unwrap();
-        assert_eq!(rejected(), "插件启停配置必须是普通文件。");
-        std::fs::remove_dir(&file).unwrap();
-        std::fs::write(&file, vec![b' '; MANIFEST_MAX as usize + 1]).unwrap();
-        assert_eq!(rejected(), "插件启停配置超过 128 KiB。");
-        std::fs::write(&file, [0xff]).unwrap();
-        assert_eq!(rejected(), "插件启停配置必须是 UTF-8。");
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    fn command_visibility_settings() -> Settings {
-        Settings::parse(r#"{"Shortcuts":[
-            {"Name":"相同显示名","Keyword":"clipa","Path":"never-run.exe","HistoryId":"11111111111111111111111111111111"},
-            {"Name":"相同显示名","Keyword":"clipb","Path":"never-run.exe","HistoryId":"22222222222222222222222222222222"}
-        ]}"#).unwrap()
-    }
-
-    #[test]
-    fn individual_visibility_filters_only_matching_host_entries_and_rechecks_old_hits() {
-        let (root, _) = fixture();
-        let settings = command_visibility_settings();
-        let load = || Registry::load(&settings, &root, &root);
-        let before = load();
-        let input = HostInput::text("clipa 正文").unwrap();
-        let rows = |r: &Registry| r.query_pick(&input, &[]);
-        let pick = rows(&before);
-        let old = pick.iter().find(|m| matches!(&m.run, Run::Shortcut(c) if c.keyword == "clipa")).unwrap();
-        let expected: Vec<_> = pick.iter().filter(|m| *m != old).cloned().collect();
-        let home = before.query_launcher_input(&input, false, "clipa 正文");
-        let home_hit = home.iter().find(|m| matches!(&m.run, Run::Shortcut(c) if c.keyword == "clipa")).unwrap();
-        let bench = before.query_quick_workbench(&HostInput::None, false);
-        assert_eq!(bench.len(), 2);
-        let prefs = root.join(SHORTCUT_VISIBILITY_FILE);
-        std::fs::write(&prefs, r#"{"11111111111111111111111111111111":{"HideSelection":true}}"#).unwrap();
-        let after = load();
-        assert_eq!(rows(&after), expected, "the other action, other plugins and their scores stay untouched");
-        assert!(expected.iter().any(|m| matches!(&m.run, Run::Shortcut(c) if c.keyword == "clipb")));
-        assert_eq!(after.query_launcher_input(&input, false, "clipa 正文"), home);
-        assert_eq!(after.query_quick_workbench(&HostInput::None, false), bench);
-        assert!(!before.shortcut_visible_on_disk(&root, old).unwrap());
-        assert!(before.shortcut_visible_on_disk(&root, home_hit).unwrap());
-        assert_eq!(after.command_visibility_rows()[0].1, [true, false]);
-        assert!(after.action_catalog(SHORTCUTS).iter().any(|s| s.contains("clipa") && s.contains("超级面板：已隐藏")));
-        std::fs::write(root.join(VISIBILITY_FILE), r#"{"qingdock.shortcuts":{"HideLauncher":true,"HideSelection":true}}"#).unwrap();
-        let hidden = load();
-        assert!(rows(&hidden).iter().all(|h| h.plugin != SHORTCUTS));
-        assert!(!after.shortcut_visible_on_disk(&root, home_hit).unwrap());
-        assert_eq!(hidden.query_quick_workbench(&HostInput::None, false), bench);
-        std::fs::remove_file(root.join(VISIBILITY_FILE)).unwrap();
-        assert_eq!(rows(&load()), expected);
-        std::fs::write(&prefs, "{}").unwrap();
-        assert_eq!(rows(&load()), pick);
-        assert!(before.shortcut_visible_on_disk(&root, old).unwrap());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn command_visibility_does_not_guess_or_repair_legacy_identity() {
-        let (root, _) = fixture();
-        let mut settings = command_visibility_settings();
-        settings.shortcuts[1].history_id = settings.shortcuts[0].history_id.clone();
-        let mut missing = settings.shortcuts[0].clone();
-        missing.keyword = "legacy".into();
-        missing.history_id = None;
-        settings.shortcuts.push(missing);
-        let input = HostInput::text("selection").unwrap();
-        let load = || Registry::load(&settings, &root, &root);
-        assert_eq!(load().query_pick(&input, &[]).iter().filter(|h| matches!(h.run, Run::Shortcut(_))).count(), 3);
-        std::fs::write(root.join(SHORTCUT_VISIBILITY_FILE),
-            r#"{"11111111111111111111111111111111":{"HideSelection":true}}"#).unwrap();
-        let r = load();
-        assert!(r.command_visibility_rows().iter().all(|(c, _)| c.history_id.is_none()));
-        assert_eq!(r.query_pick(&input, &[]).into_iter().filter_map(|h| if let Run::Shortcut(c) = h.run {
-            Some(c.keyword) } else { None }).collect::<Vec<_>>(), ["legacy"]);
-        std::fs::write(root.join(SHORTCUT_VISIBILITY_FILE), r#"{"legacy":{"HideSelection":true}}"#).unwrap();
-        let bad = load();
-        assert!(bad.query_pick(&input, &[]).iter().all(|h| !matches!(h.run, Run::Shortcut(_))));
-        assert_eq!(bad.query_quick_workbench(&HostInput::None, false).len(), 3);
-        assert!(bad.query_pick(&HostInput::None, &[]).iter().any(|h| matches!(h.run, Run::OpenQuickWorkbench)));
-        assert!(!root.join("config.json").exists());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn saved_command_visibility_changes_only_its_file_and_detects_stale_writes() {
-        let (root, _) = fixture();
-        let settings = command_visibility_settings();
-        let id = settings.shortcuts[0].history_id.as_deref().unwrap();
-        let mut r = Registry::load(&settings, &root, &root);
-        let mut stale = Registry::load(&settings, &root, &root);
-        r.set_command_visibility(&root, id, Surface::Selection, false, || Ok(())).unwrap();
-        let file = root.join(SHORTCUT_VISIBILITY_FILE);
-        let hidden = std::fs::read(&file).unwrap();
-        assert!(stale.set_command_visibility(&root, id, Surface::Launcher, false, || Ok(())).is_err());
-        // A configuration change at staged rename must not overwrite a saved choice.
-        let visits = std::cell::Cell::new(0);
-        assert!(r.set_command_visibility(&root, id, Surface::Selection, true, || {
-            visits.set(visits.get() + 1); if visits.get() == 1 { Ok(()) } else { Err("changed".into()) }
-        }).is_err());
-        assert_eq!(std::fs::read(&file).unwrap(), hidden);
-        assert!(!root.join("config.json").exists() && !root.join(ENABLED_FILE).exists() && !root.join(VISIBILITY_FILE).exists());
-        let mut reopened = Registry::load(&settings, &root, &root);
-        assert_eq!(reopened.command_visibility_rows()[0].1, [true, false]);
-        reopened.set_command_visibility(&root, id, Surface::Selection, true, || Ok(())).unwrap();
-        assert_eq!(Registry::load(&settings, &root, &root).command_visibility_rows()[0].1, [true, true]);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn workbench_category_filters_before_limit_without_unmasking_ambiguous_commands() {
-        use crate::core::shortcut_library::Scope;
-        let seed = Settings::default().shortcuts.remove(0);
-        let hit = |i: usize, category: Option<&str>| {
-            let mut command = seed.clone();
-            command.name = "同名指令".into();
-            command.history_id = Some(format!("{i:032x}"));
-            command.keyword = format!("key-{i}");
-            command.category = category.map(str::to_owned);
-            QuickWorkbenchMatch { id: format!("id-{i}"), score: 100,
-                input_kind: InputKind::Text, command, input: "正文".into() }
-        };
-        let mut rows = (0..81).map(|i| hit(i, None)).collect::<Vec<_>>();
-        let target = hit(81, Some("工具"));
-        let prefix = "k".repeat(80);
-        let mut ambiguous = hit(82, Some("工具"));
-        ambiguous.command.keyword = format!("{prefix}1");
-        let mut hidden = hit(83, None);
-        hidden.command.keyword = format!("{prefix}2");
-        hidden.command.path = "different.exe".into();
-        rows.extend([target.clone(), ambiguous]);
-        // The distinct saved keyword in another category is not a result of
-        // this query, but clipping makes its visible identity ambiguous.
-        let commands = rows.iter().chain(std::iter::once(&hidden))
-            .map(|row| row.command.clone()).collect::<Vec<_>>();
-        let label = |entry: &Shortcut| format!("{} [{}]", entry.name,
-            entry.keyword.chars().take(80).collect::<String>()).to_lowercase();
-        let counts = quick_workbench_label_counts(&commands, label);
-        let project = |scope: Scope| scope_quick_workbench_rows(rows.clone(), &scope, &counts, label);
-        assert_eq!(project(Scope::Named("工具".into())), [target.clone()]);
-        let all = project(Scope::All);
-        assert_eq!(all.len(), 80);
-        assert!(!all.contains(&target) && all.iter().all(|row| row.command.category.is_none()));
-        assert_eq!(project(Scope::Unfiled), all);
-        assert!(project(Scope::Named("不存在".into())).is_empty());
-    }
-
-    #[test]
     fn workbench_has_its_own_scope_but_keeps_quick_command_rules() {
         let settings = Settings::parse(r#"{"Shortcuts":[
             {"Name":"Mirror","Keyword":"mirror","Path":"fixture.exe","Confirm":true,"UseInput":true}
@@ -3397,7 +2958,6 @@ mod tests {
         let mut custom = Registry::default();
         let mut add = |id: &str, placements: Vec<Surface>, rule: Rule, scope: Option<Vec<Surface>>| {
             custom.entries.push(Entry {
-                ambiguous_id: None,
                 id: format!("fixture/{id}"), plugin: "fixture".into(), title: id.into(),
                 surfaces: placements, rules: vec![(rule, scope)], preview: None, run: Run::ObjectDetails,
             });
@@ -3601,7 +3161,6 @@ mod tests {
         let mut registry = Registry::load(&Settings::default(), &root, &root);
         // A normal plugin action should retain its existing default order.
         registry.entries.push(Entry {
-            ambiguous_id: None,
             id: "fixture/ordinary".into(), plugin: String::new(), title: "测试动作".into(),
             surfaces: vec![Surface::Selection], rules: vec![(Rule::Any, None)],
             preview: None, run: Run::ObjectDetails,
@@ -3632,7 +3191,6 @@ mod tests {
         let root = std::env::temp_dir().join("QingDock-stem-matching-fixture");
         let mut registry = Registry::load(&Settings::default(), &root, &root);
         registry.entries.push(Entry {
-            ambiguous_id: None,
             id: "fixture/whole-batch".into(),
             plugin: "fixture".into(),
             title: "原始路径".into(),
@@ -4120,127 +3678,6 @@ mod text_preset_dispatch_tests {
         settings
     }
 
-    fn text_visibility_root() -> PathBuf {
-        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!("qd-text-visibility-{}-{nonce}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
-        root
-    }
-
-    fn text_visibility_settings() -> Settings {
-        let mut settings = home_vision_settings();
-        let (a, b, c) = ("1".repeat(32), "2".repeat(32), "3".repeat(32));
-        for preset in &mut settings.presets[..3] {
-            preset.name = "同名预设".into();
-        }
-        settings.presets[0].history_id = Some(a);
-        settings.presets[0].text_dispatch.as_mut().unwrap().super_panel = true;
-        settings.presets[1].history_id = Some(b);
-        settings.presets[1].text_dispatch.as_mut().unwrap().super_panel = true;
-        settings.presets[2].history_id = Some(c);
-        settings.presets[2].text_dispatch.as_mut().unwrap().super_panel = false;
-        settings.presets[3].text_dispatch = None; // unchanged legacy API route
-        settings
-    }
-
-    #[test]
-    fn individual_text_visibility_is_per_surface_and_preserves_nontext_routes() {
-        let root = text_visibility_root();
-        let settings = text_visibility_settings();
-        let before = settings.presets.clone();
-        let load = || Registry::load(&settings, &root, &root);
-        let input = HostInput::text("合成文字").unwrap();
-        let hits = |registry: &Registry, surface| registry.query_input(surface, &input, false);
-        let visible = |registry: &Registry, i: usize, surface| hits(registry, surface).iter()
-            .any(|hit| matches!(&hit.run, Run::TextPreset(p) if p == &settings.presets[i]));
-        let (home, pick) = (Surface::Launcher, Surface::Selection);
-        let active = load();
-        assert!(visible(&active, 0, home) && visible(&active, 0, pick));
-        assert!(visible(&active, 1, home) && visible(&active, 1, pick));
-        assert!(visible(&active, 2, home) && !visible(&active, 2, pick));
-        assert_eq!(active.text_preset_visibility_rows(&settings)[2].2, [Some(true), None]);
-        let identity = |text: &str, _: usize| text.to_owned();
-        let vision = active.query_home_vision(&settings, HomeVisionScope::QuestionAndImage, "", identity);
-        assert!(!vision.is_empty());
-        let legacy = HostInput::text(&format!("{} 问题", settings.presets[3].keyword)).unwrap();
-        let has_legacy = |r: &Registry| r.query_input(home, &legacy, false).iter().any(|hit|
-            matches!(&hit.run, Run::Preset(p) if p == &settings.presets[3]));
-        assert!(has_legacy(&active));
-        let file = root.join(TEXT_PRESET_VISIBILITY_FILE);
-        let change = |id: &str, surface, show| {
-            let previous = Visibility::read_text_presets(&root).unwrap();
-            std::fs::write(&file, previous.entry_update(id, surface, show).unwrap().0).unwrap();
-        };
-        let id = |i: usize| settings.presets[i].history_id.as_deref().unwrap();
-        change(id(0), home, false);
-        change(id(1), pick, false);
-        let hidden = load();
-        assert!(!visible(&hidden, 0, home) && visible(&hidden, 0, pick));
-        assert!(visible(&hidden, 1, home) && !visible(&hidden, 1, pick));
-        assert!(visible(&hidden, 2, home) && !visible(&hidden, 2, pick));
-        assert!(hidden.query_home_vision(&settings, HomeVisionScope::QuestionAndImage, "", identity) == vision);
-        assert!(has_legacy(&hidden));
-        assert!(visible(&active, 0, home));
-        assert!(!Registry::text_preset_visible_on_disk(&root, &settings.presets[0], home).unwrap());
-        assert!(Registry::text_preset_visible_on_disk(&root, &settings.presets[0], pick).unwrap());
-
-        let enabled = root.join(ENABLED_FILE);
-        std::fs::write(&enabled, r#"{"qingdock.anywhere":false}"#).unwrap();
-        assert!(!visible(&load(), 0, pick));
-        std::fs::write(&enabled, "{}").unwrap();
-        assert!(!visible(&load(), 0, home) && !visible(&load(), 1, pick));
-        let global = root.join(VISIBILITY_FILE);
-        std::fs::write(&global, r#"{"qingdock.anywhere":{"HideSelection":true}}"#).unwrap();
-        change(id(0), home, true);
-        change(id(1), pick, true);
-        assert!(visible(&load(), 0, home) && !visible(&load(), 1, pick));
-        std::fs::remove_file(global).unwrap();
-        assert!(visible(&load(), 0, pick) && visible(&load(), 1, pick));
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}");
-        assert_eq!(settings.presets, before);
-        assert!(!root.join("config.json").exists() && !root.join(SHORTCUT_VISIBILITY_FILE).exists());
-
-        let mut collision = settings.clone();
-        collision.presets[3].history_id = collision.presets[0].history_id.clone();
-        assert!(!Registry::load(&collision, &root, &root).text_preset_visibility_rows(&collision)[0].1);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn saved_text_preset_visibility_reopens_without_changing_config_or_bypassing_conflicts() {
-        let root = text_visibility_root();
-        let settings = text_visibility_settings();
-        let config = root.join("config.json");
-        let raw = serde_json::to_vec(&settings).unwrap();
-        std::fs::write(&config, &raw).unwrap();
-        let mut registry = Registry::load(&settings, &root, &root);
-        let mut stale = Registry::load(&settings, &root, &root);
-        let first = &settings.presets[0];
-        let home_only = &settings.presets[2];
-        let (home, pick) = (Surface::Launcher, Surface::Selection);
-        let file = root.join(TEXT_PRESET_VISIBILITY_FILE);
-        assert!(registry.set_text_preset_visibility(&root, home_only, pick, true, &settings, || Ok(())).is_err());
-        assert!(!file.exists());
-        registry.set_text_preset_visibility(&root, first, home, false, &settings, || Ok(())).unwrap();
-        let saved = std::fs::read(&file).unwrap();
-        assert!(stale.set_text_preset_visibility(&root, first, pick, false, &settings, || Ok(())).is_err());
-        let visits = std::cell::Cell::new(0);
-        assert!(registry.set_text_preset_visibility(&root, first, home, true, &settings, || {
-            visits.set(visits.get() + 1);
-            if visits.get() == 1 { Ok(()) } else { Err("changed".into()) }
-        }).is_err());
-        assert_eq!(std::fs::read(&file).unwrap(), saved);
-        let mut reopened = Registry::load(&settings, &root, &root);
-        assert_eq!(reopened.text_preset_visibility_rows(&settings)[0].2, [Some(false), Some(true)]);
-        reopened.set_text_preset_visibility(&root, first, home, true, &settings, || Ok(())).unwrap();
-        assert_eq!(Registry::load(&settings, &root, &root).text_preset_visibility_rows(&settings)[0].2,
-            [Some(true), Some(true)]);
-        assert_eq!(std::fs::read(config).unwrap(), raw);
-        assert!(!root.join(ENABLED_FILE).exists() && !root.join(VISIBILITY_FILE).exists());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
     #[test]
     fn staged_trial_uses_home_locator_and_preserves_pick_selection_without_registering_it() {
         let settings = home_vision_settings();
@@ -4393,50 +3830,6 @@ mod text_preset_dispatch_tests {
         settings.revoke_vision_connection(&settings.providers[0].id.clone());
         assert!(registry.query_home_vision(&settings, HomeVisionScope::QuestionAndImage,
             "", identity).is_empty());
-    }
-
-    #[test]
-    fn retiring_shared_connection_preserves_exact_preset_routes_until_explicit_rebind_and_save() {
-        use crate::core::ConnectionRemoval::{Confirm, Rebind, SaveBindingsFirst};
-        let mut s = Settings::default();
-        let a = s.providers[0].clone();
-        let b = core::Provider { id: "new".into(), ..a.clone() };
-        let c = core::Provider { id: "other".into(), ..a.clone() };
-        s.providers.extend([b.clone(), c.clone()]);
-        s.presets[0].name = "同名".into();
-        s.presets[0].provider = Some(a.id.to_ascii_uppercase());
-        s.presets[0].text_dispatch = Some(serde_json::from_str(
-            r#"{"Mode":"Compose","Home":true,"SuperPanel":true}"#).unwrap());
-        s.presets[1].name = "同名".into();
-        s.presets[1].provider = Some(a.id.clone()); // legacy API route
-        s.presets[2].provider = Some(c.id.clone());
-        s.presets[3].provider = Some(a.id.clone()); // web route, not an API dependency
-        let original = s.clone();
-        let saved = s.saved_preset_connections();
-        assert_eq!(s.connection_removal(&a.id, &saved), Rebind(vec![0, 1]));
-        assert_eq!(s.presets, original.presets); // inspect, then dismiss without selecting
-        assert_eq!(s.providers, original.providers);
-        assert_ne!(s.presets[0].keyword, s.presets[1].keyword);
-        s.presets[1].provider = Some(b.id.clone());
-        assert_eq!(s.connection_removal(&a.id, &saved), Rebind(vec![0]));
-        s.presets[0].provider = Some(b.id.clone());
-        assert_eq!(s.connection_removal(&a.id, &saved), SaveBindingsFirst);
-        let mut reopened = Settings::parse(&serde_json::to_string(&s).unwrap()).unwrap();
-        assert_eq!(reopened.connection_removal(&a.id, &reopened.saved_preset_connections()), Confirm);
-        reopened.providers.remove(0);
-        let final_config = Settings::parse(&serde_json::to_string(&reopened).unwrap()).unwrap();
-        assert_eq!(final_config.providers, [b.clone(), c]);
-        let mut expected = original.presets;
-        expected[0].provider = Some(b.id.clone());
-        expected[1].provider = Some(b.id);
-        assert_eq!(final_config.presets, expected);
-        let empty = std::env::temp_dir().join("QingDock-CI-Empty");
-        let registry = Registry::load(&final_config, &empty, &empty);
-        let input = HostInput::text("例子").unwrap();
-        let correct = |hits: Vec<Match>| hits.iter().any(|hit|
-            matches!(&hit.run, Run::TextPreset(p) if p == &expected[0]));
-        assert!(correct(registry.query_launcher_input(&input, true, ">tr 例子")));
-        assert!(correct(registry.query_pick(&input, &[])));
     }
 
     #[test]

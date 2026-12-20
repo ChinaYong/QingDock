@@ -249,43 +249,9 @@ pub struct Preset {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) text_dispatch: Option<TextDispatch>,
 }
-// Mirrors the Anywhere save contract: a web route does not require an API
-// connection. Old API presets without a TextDispatch still require theirs.
-impl Preset {
-    pub(crate) fn api_binding(&self) -> Option<&str> {
-        self.provider.as_deref().filter(|_| self.web_url.is_none())
-    }
-}
-
-#[cfg(any(windows, test))]
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum ConnectionRemoval {
-    Rebind(Vec<usize>),
-    SaveBindingsFirst,
-    Confirm,
-}
-
-#[cfg(any(windows, test))]
-impl Settings {
-    pub(crate) fn saved_preset_connections(&self) -> std::collections::BTreeSet<String> {
-        self.presets.iter().filter_map(Preset::api_binding).map(str::to_ascii_lowercase).collect()
-    }
-
-    pub(crate) fn connection_removal(&self, id: &str, saved: &std::collections::BTreeSet<String>) -> ConnectionRemoval {
-        let rows: Vec<_> = self.presets.iter().enumerate().filter_map(|(row, preset)|
-            preset.api_binding().is_some_and(|target| target.eq_ignore_ascii_case(id)).then_some(row)
-        ).collect();
-        if !rows.is_empty() { ConnectionRemoval::Rebind(rows) }
-        else if saved.contains(&id.to_ascii_lowercase()) { ConnectionRemoval::SaveBindingsFirst }
-        else { ConnectionRemoval::Confirm }
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct Shortcut {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub category: Option<String>,
     #[serde(default, deserialize_with = "read_shortcut_history_id", skip_serializing_if = "Option::is_none")]
     pub history_id: Option<String>,
     pub name: String,
@@ -301,12 +267,7 @@ pub struct Shortcut {
     pub matchers: Vec<crate::plugins::RuleDef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_extensions: Vec<String>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub panel_files_only: bool,
 }
-#[path = "shortcut_library.rs"]
-pub(crate) mod shortcut_library;
-
 pub(crate) fn valid_shortcut_history_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
@@ -412,7 +373,6 @@ fn settings_areas_keep_sibling_and_host_fields() {
 pub(crate) enum AppearanceChange {
     Theme(crate::launcher_theme::ThemeChoice),
     Layout(crate::result_layout::ResultLayout),
-    PanelGrid(bool),
     DoublePinyin(crate::search::ShuangpinScheme),
 }
 
@@ -421,7 +381,6 @@ impl AppearanceChange {
         match self {
             Self::Theme(_) => Self::Theme(settings.ui_theme),
             Self::Layout(_) => Self::Layout(settings.result_layout),
-            Self::PanelGrid(_) => Self::PanelGrid(settings.panel_grid),
             Self::DoublePinyin(_) => Self::DoublePinyin(settings.double_pinyin),
         }
     }
@@ -430,7 +389,6 @@ impl AppearanceChange {
         match self {
             Self::Theme(value) => value != settings.ui_theme,
             Self::Layout(value) => value != settings.result_layout,
-            Self::PanelGrid(value) => value != settings.panel_grid,
             Self::DoublePinyin(value) => value != settings.double_pinyin,
         }
     }
@@ -439,7 +397,6 @@ impl AppearanceChange {
         match self {
             Self::Theme(value) => settings.ui_theme = value,
             Self::Layout(value) => settings.result_layout = value,
-            Self::PanelGrid(value) => settings.panel_grid = value,
             Self::DoublePinyin(value) => settings.double_pinyin = value,
         }
     }
@@ -448,11 +405,14 @@ impl AppearanceChange {
         let (key, value) = match self {
             Self::Theme(value) => ("UiTheme", serde_json::to_string(&value)),
             Self::Layout(value) => ("ResultLayout", serde_json::to_string(&value)),
-            Self::PanelGrid(value) => ("PanelGrid", serde_json::to_string(&value)),
             Self::DoublePinyin(value) => ("DoublePinyin", serde_json::to_string(&value)),
         };
         patch_config_field(raw, key, &value.map_err(|e| e.to_string())?)
     }
+}
+
+pub(crate) fn patch_panel_grid(raw: &str, grouped: bool) -> Res<String> {
+    patch_config_field(raw, "PanelGrid", if grouped { "true" } else { "false" })
 }
 
 fn patch_config_field(raw: &str, key: &str, value: &str) -> Res<String> {
@@ -512,17 +472,10 @@ fn panel_grid_preference_round_trips_independently() {
     assert!(!Settings::default().panel_grid);
     assert!(!old.panel_grid);
 
-    let grouped = AppearanceChange::PanelGrid(true);
-    let grouped_json = grouped.update_json(legacy).unwrap();
+    let grouped_json = patch_panel_grid(legacy, true).unwrap();
     let reloaded = Settings::parse(&grouped_json).unwrap();
     assert!(reloaded.panel_grid);
     assert_eq!(reloaded.result_layout, ResultLayout::Grouped);
-    assert!(grouped.changes(&old));
-    let mut live = old.clone();
-    grouped.apply(&mut live);
-    assert!(!grouped.changes(&live));
-    assert!(matches!(grouped.current(&live), AppearanceChange::PanelGrid(true)));
-    assert_eq!(live.result_layout, old.result_layout);
 
     let mut parked_host = old;
     parked_host.result_layout = ResultLayout::List;
@@ -530,7 +483,7 @@ fn panel_grid_preference_round_trips_independently() {
     assert!(host_saved.panel_grid);
     assert_eq!(host_saved.result_layout, ResultLayout::List);
 
-    let list_json = AppearanceChange::PanelGrid(false).update_json(&grouped_json).unwrap();
+    let list_json = patch_panel_grid(&grouped_json, false).unwrap();
     assert_eq!(list_json, grouped_json.replacen("\"PanelGrid\":true", "\"PanelGrid\":false", 1));
     assert_eq!(grouped_json.replacen(",\"PanelGrid\":true", "", 1), legacy);
     let reloaded = Settings::parse(&list_json).unwrap();
@@ -593,7 +546,6 @@ impl Default for Settings {
                 },
             ],
             shortcuts: vec![Shortcut {
-                category: None,
                 history_id: None,
                 name: "统计并回显输入".into(),
                 keyword: "echo".into(),
@@ -603,7 +555,6 @@ impl Default for Settings {
                 confirm: true,
                 matchers: vec![],
                 file_extensions: vec![],
-                panel_files_only: false,
             }],
         }
     }
@@ -653,7 +604,7 @@ impl Settings {
     }
 
     #[cfg(any(windows, test))]
-    pub(crate) fn preset_history_id_counts(&self) -> std::collections::HashMap<String, usize> {
+    fn preset_history_id_counts(&self) -> std::collections::HashMap<String, usize> {
         let mut counts = std::collections::HashMap::new();
         for id in self.presets.iter().filter_map(|preset| preset.history_id.as_ref())
             .filter(|id| valid_shortcut_history_id(id))
@@ -726,11 +677,10 @@ impl Settings {
             return Err("目标语言不能为空。".into());
         }
         for shortcut in &mut v.shortcuts {
-            shortcut.category = shortcut_library::category(shortcut.category.as_deref().unwrap_or_default())?;
-            shortcut.file_extensions = shortcut_panel_file_extensions(
-                std::path::Path::new(&shortcut.path), shortcut.panel_files_only,
-                shortcut.file_extensions.iter().map(String::as_str),
-            )?;
+            shortcut.file_extensions = shortcut_file_extensions(shortcut.file_extensions.iter().map(String::as_str))?;
+            if !shortcut.file_extensions.is_empty() && !supported_file_shortcut(std::path::Path::new(&shortcut.path)) {
+                return Err("处理面板选中文件的快捷指令只支持 .ps1 或 .exe。".into());
+            }
         }
         Ok(v)
     }
@@ -1128,24 +1078,6 @@ pub(crate) fn selection_question_payload(question: &str, context: &str, source: 
     Ok(format!("{PREFIX}{question}{label}{context}"))
 }
 
-/// Printable shortcut draft. Only the existing hotkey grammar may round-trip.
-#[cfg(any(windows, test))]
-pub(crate) fn recorded_hotkey(mods: u32, key: u32, repeat: bool) -> Option<String> {
-    if repeat || !(1..=15).contains(&mods) { return None; }
-    let name = match key {
-        0x20 => "Space".into(),
-        0x30..=0x39 | 0x41..=0x5a => char::from_u32(key)?.to_string(),
-        0x70..=0x87 => format!("F{}", key - 0x6f),
-        _ => return None,
-    };
-    let mut text = String::new();
-    for (flag, label) in [(2, "Ctrl+"), (1, "Alt+"), (4, "Shift+"), (8, "Win+")] {
-        if mods & flag != 0 { text.push_str(label); }
-    }
-    text.push_str(&name);
-    Some(text)
-}
-
 pub fn hotkey(s: &str) -> Option<(u32, u32)> {
     let (m, k) = s.rsplit_once('+')?;
     let mut mods = 0x4000;
@@ -1176,22 +1108,7 @@ pub fn hotkey(s: &str) -> Option<(u32, u32)> {
     };
     Some((mods, code))
 }
-pub(crate) fn shortcut_panel_file_extensions<'a>(
-    path: &std::path::Path,
-    files_only: bool,
-    values: impl IntoIterator<Item = &'a str>,
-) -> Res<Vec<String>> {
-    let extensions = shortcut_file_extensions(values)?;
-    if files_only && extensions.is_empty() {
-        return Err("勾选「超级面板仅文件」时，请至少填写一个有效面板文件后缀。".into());
-    }
-    if !extensions.is_empty() && !supported_file_shortcut(path) {
-        return Err("处理面板选中文件的快捷指令只支持 .ps1 或 .exe。".into());
-    }
-    Ok(extensions)
-}
-
-fn shortcut_file_extensions<'a>(values: impl IntoIterator<Item = &'a str>) -> Res<Vec<String>> {
+pub(crate) fn shortcut_file_extensions<'a>(values: impl IntoIterator<Item = &'a str>) -> Res<Vec<String>> {
     let mut result = Vec::new();
     for (index, value) in values.into_iter().enumerate() {
         let token = value.strip_prefix('.').unwrap_or(value);
@@ -1568,17 +1485,6 @@ mod tests {
         assert_eq!(hotkey("ctrl+ctrl+q"), None);
         assert_eq!(hotkey("shift+F12"), Some((0x4004, 123)));
         assert_eq!(hotkey("shift+F25"), None);
-        assert_eq!(recorded_hotkey(7, 81, false).as_deref(), Some("Ctrl+Alt+Shift+Q"));
-        for mods in 1..=15 {
-            for key in (0x30..=0x39).chain(0x41..=0x5a).chain(0x70..=0x87).chain([0x20]) {
-                assert_eq!(recorded_hotkey(mods, key, false).as_deref().and_then(hotkey),
-                    Some((0x4000 | mods, key)));
-            }
-        }
-        for (mods, key, repeat) in [(0, 65, false), (16, 65, false), (2, 65, true),
-                                    (2, 0xe5, false), (2, 0x88, false)] {
-            assert!(recorded_hotkey(mods, key, repeat).is_none());
-        }
     }
     #[test]
     fn search() {

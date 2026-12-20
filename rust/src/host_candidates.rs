@@ -10,7 +10,7 @@ use crate::{
     plugins::{self, Pins, Registry, ReopenOutput, Run, Surface},
     search::{SearchKey, SearchQuery},
 };
-use std::{cmp::Reverse, path::{Path, PathBuf}, sync::Arc};
+use std::{cmp::Reverse, path::{Path, PathBuf}};
 
 pub(crate) struct IndexedApp {
     pub(crate) label: String,
@@ -18,121 +18,10 @@ pub(crate) struct IndexedApp {
     pub(crate) search: SearchKey,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct PackagedRow {
-    version: u64,
-    slot: usize,
-    bookmark: Arc<str>,
-}
-
-impl PackagedRow {
-    // Home return may re-select a fresh native row of the same registered app,
-    // but this equality never authorizes execution or replaces version checks.
-    pub(crate) fn same_bookmark(&self, other: &Self) -> bool { self.bookmark == other.bookmark }
-}
-
-// Checked on both direct and menu activation: the pasted object is
-// caller-owned even while the Home result still shows a text-search row.
-pub(crate) fn packaged_activation_input(kind: InputKind, queued: bool, reading: bool) -> Result<(), &'static str> {
-    if queued || reading { return Err("仍在读取剪贴板，请稍后重试。"); }
-    if kind != InputKind::None { return Err("输入对象正在改变，请重新选择。"); }
-    Ok(())
-}
-
-pub(crate) struct IndexedPackagedApp {
-    name: String,
-    provenance: Option<String>,
-    search: SearchKey,
-    row: PackagedRow,
-}
-
-pub(crate) struct PackagedIndex<T> {
-    apps: Vec<IndexedPackagedApp>,
-    native: Vec<T>,
-}
-
-impl<T> Default for PackagedIndex<T> {
-    fn default() -> Self { Self { apps: vec![], native: vec![] } }
-}
-
-impl<T> PackagedIndex<T> {
-    /// Only the OS enumerator supplies these tuples in production. Saved
-    /// history strings never manufacture a native ID or an activation row.
-    pub(crate) fn from_catalog(version: u64, entries: impl IntoIterator<Item = (String, String, T)>) -> Self {
-        let mut index = Self::default();
-        let mut seen = std::collections::HashSet::new();
-        for (name, key, native) in entries {
-            if name.trim().is_empty() || !launcher_history::valid_packaged_key(&key) || !seen.insert(key.clone()) {
-                continue;
-            }
-            let row = PackagedRow { version, slot: index.native.len(), bookmark: Arc::from(key) };
-            index.apps.push(IndexedPackagedApp { search: SearchKey::new(&name), row, name, provenance: None });
-            index.native.push(native);
-        }
-        index.disambiguate_names();
-        index
-    }
-
-    fn disambiguate_names(&mut self) {
-        use std::collections::HashMap;
-        let mut names = HashMap::<String, usize>::new();
-        for app in &self.apps { *names.entry(app.name.to_lowercase()).or_default() += 1; }
-
-        // This is display-only, never package provenance for authorization.
-        // For a canonical AUMID like family_publisher!entry, prefer the more
-        // recognizable family name + entry; retain publisher when needed.
-        let short = |key: &str| -> String {
-            key.split_once('!').and_then(|(family, entry)| {
-                let (name, _) = family.rsplit_once('_')?;
-                Some(format!("{name} / {entry}"))
-            }).unwrap_or_else(|| key.into())
-        };
-        let mut sources = HashMap::<(String, String), usize>::new();
-        for app in &self.apps {
-            let name = app.name.to_lowercase();
-            if names[&name] > 1 { *sources.entry((name, short(app.key()))).or_default() += 1; }
-        }
-        for app in &mut self.apps {
-            let name = app.name.to_lowercase();
-            if names[&name] > 1 {
-                let displayed = (name, short(app.key()));
-                app.provenance = Some(if sources[&displayed] == 1 { displayed.1 } else { app.key().to_owned() });
-            }
-        }
-    }
-
-    pub(crate) fn apps(&self) -> &[IndexedPackagedApp] { &self.apps }
-
-    pub(crate) fn restore_row(&self, previous: &Self, row: &PackagedRow) -> Option<PackagedRow>
-    where T: Eq {
-        let (key, old_id) = previous.resolve(row)?;
-        self.apps.iter().find(|app| app.key() == key && self.native.get(app.row.slot) == Some(old_id))
-            .map(|app| app.row.clone())
-    }
-
-    pub(crate) fn resolve(&self, row: &PackagedRow) -> Option<(&str, &T)> {
-        let app = self.apps.get(row.slot).filter(|app| &app.row == row)?;
-        Some((app.key(), self.native.get(row.slot)?))
-    }
-}
-
-impl IndexedPackagedApp {
-    fn key(&self) -> &str { &self.row.bookmark }
-
-    fn label(&self) -> String {
-        match &self.provenance {
-            Some(source) => format!("{}  ·  {source}  ·  Windows 应用", self.name),
-            None => format!("{}  ·  Windows 应用", self.name),
-        }
-    }
-}
-
 pub(crate) enum SurfaceInput<'a> {
     Home { raw: &'a str, object: &'a HostInput },
     Pick { raw: &'a str, object: &'a HostInput, kinds: &'a [ShellItemKind], unavailable: bool },
 }
-
-pub(crate) const HOME_RECENT_FOLDED: usize = 12;
 
 pub(crate) struct SurfaceQuery<'a> {
     surface: Surface,
@@ -143,7 +32,6 @@ pub(crate) struct SurfaceQuery<'a> {
     command_only: bool,
     home_object: bool,
     confirmed_pick_empty: bool,
-    expanded_home_recents: bool,
 }
 
 impl<'a> SurfaceQuery<'a> {
@@ -170,17 +58,11 @@ impl<'a> SurfaceQuery<'a> {
         } else {
             HostInput::text(if launcher { query } else { raw }).ok()
         };
-        Self { surface, raw, query, payload, kinds, command_only, home_object,
-            confirmed_pick_empty: false, expanded_home_recents: false }
+        Self { surface, raw, query, payload, kinds, command_only, home_object, confirmed_pick_empty: false }
     }
 
     pub(crate) fn with_confirmed_pick_empty(mut self, confirmed: bool) -> Self {
         self.confirmed_pick_empty = confirmed;
-        self
-    }
-
-    pub(crate) fn with_expanded_home_recents(mut self, expanded: bool) -> Self {
-        self.expanded_home_recents = expanded;
         self
     }
 
@@ -220,7 +102,6 @@ pub(crate) struct Catalog<'a> {
     pub(crate) registry: &'a Registry,
     pub(crate) pins: &'a Pins,
     pub(crate) apps: &'a [IndexedApp],
-    pub(crate) packaged: &'a [IndexedPackagedApp],
     pub(crate) history: &'a AppHistory,
     pub(crate) settings: &'a Settings,
     // Exact display-only receipt for a retained terminal output; never a launch.
@@ -240,7 +121,6 @@ pub(crate) fn reopen_output(quick: Option<u64>, translation: Option<u64>, confir
 
 pub(crate) enum Target<T> {
     App(PathBuf),
-    Packaged(PackagedRow),
     Registered(Box<plugins::Match>),
     Extra(T),
 }
@@ -249,7 +129,6 @@ type Ranked<T> = (i32, (String, Target<T>));
 pub(crate) struct Plan<T> {
     pub(crate) rows: Vec<(String, Target<T>)>,
     pub(crate) blank_home: bool,
-    pub(crate) home_recent_count: usize,
     pub(crate) filtered_out: bool,
     pub(crate) default_row: usize,
 }
@@ -257,26 +136,8 @@ pub(crate) struct Plan<T> {
 pub(crate) fn plan<T>(
     q: &SurfaceQuery<'_>, catalog: Catalog<'_>, extras: impl IntoIterator<Item = (i32, (String, T))>,
 ) -> Plan<T> {
-    let Catalog { registry, pins, apps, packaged, history, settings, terminal_quick_output, terminal_pick_translation } = catalog;
+    let Catalog { registry, pins, apps, history, settings, terminal_quick_output, terminal_pick_translation } = catalog;
     let launcher = q.surface == Surface::Launcher;
-    if launcher && !q.home_object && q.raw.trim().is_empty() {
-        // Blank Home is an MRU view. The cache, not the history file, is
-        // authoritative about which applications still exist.
-        let order = history.order();
-        let mut recent: Vec<_> = apps.iter().filter_map(|app|
-            history.recent.contains(&app.path).then(|| {
-                let prefix = if history.launcher.contains(&app.path) { "★  " } else { "" };
-                (order.app(&app.path), format!("{prefix}{}", app.label), Target::App(app.path.clone()))
-            })
-        ).chain(packaged.iter().filter_map(|app|
-            order.packaged(app.key()).map(|rank| (Some(rank), app.label(), Target::Packaged(app.row.clone())))
-        )).collect();
-        recent.sort_by_key(|(rank, _, _)| *rank);
-        let home_recent_count = recent.len();
-        let limit = if q.expanded_home_recents { home_recent_count } else { HOME_RECENT_FOLDED };
-        let rows = recent.into_iter().take(limit).map(|(_, label, target)| (label, target)).collect();
-        return Plan { rows, blank_home: true, home_recent_count, filtered_out: false, default_row: 0 };
-    }
     // Unavailable is deliberately not HostInput::None; an error never
     // inherits generic no-selection shortcuts or pinned apps.
     let kind = q.payload.as_ref().map_or(InputKind::Text, HostInput::kind);
@@ -330,12 +191,12 @@ pub(crate) fn plan<T>(
         let searched = SearchQuery::new(q.query);
         for a in apps {
             let pinned = existing(if launcher { &history.launcher } else { &history.panel }, &a.path);
+            let recent = existing(&history.recent, &a.path);
             let score = if !launcher {
                 let Some(i) = pinned else { continue; };
                 90 - i as i32
             } else if empty_dashboard {
-                // Preserve the other (non-blank Home) object projections.
-                let Some(i) = existing(&history.recent, &a.path) else { continue; };
+                let Some(i) = recent else { continue; };
                 200 - i as i32
             } else {
                 let base = a.search.rank_query_with(&searched, settings.double_pinyin);
@@ -345,15 +206,10 @@ pub(crate) fn plan<T>(
             let prefix = if pinned.is_some() { "★  " } else { "" };
             rows.push((score, (format!("{prefix}{}", a.label), Target::App(a.path.clone()))));
         }
-        if launcher && !q.home_object && !empty_dashboard {
-            for app in packaged {
-                let score = app.search.rank_query_with(&searched, settings.double_pinyin);
-                if score >= 0 { rows.push((score, (app.label(), Target::Packaged(app.row.clone())))); }
-            }
-        }
     }
 
-    let limit = if q.home_object { 12 } else { 80 };
+    let blank_home = launcher && !q.home_object && q.raw.trim().is_empty();
+    let limit = if blank_home || q.home_object { 12 } else { 80 };
     let mut default_row = 0;
     if launcher && !q.query.is_empty() && kind == InputKind::Text {
         let order = history.order();
@@ -361,8 +217,6 @@ pub(crate) fn plan<T>(
         rows.sort_by_cached_key(|(score, (_, target))| {
             let rank = match target {
                 Target::App(path) => order.app(path),
-                Target::Packaged(row) => packaged.get(row.slot).filter(|app| app.row == *row)
-                    .and_then(|app| order.packaged(app.key())),
                 Target::Registered(hit) => launcher_history::registered_key(hit)
                     .filter(|(group, id)| *group != launcher_history::PRESET_HISTORY || preset_ids.contains(id))
                     .and_then(|key| order.action(key)),
@@ -384,8 +238,7 @@ pub(crate) fn plan<T>(
                 Target::Registered(hit) => launcher_history::file_copy_action_id(hit)
                     .and_then(|id| order.action((launcher_history::FILE_COPY_HISTORY, id)))
                     .or_else(|| launcher_history::file_process_key(hit)
-                        .and_then(|(group, id)| order.action((&group, &id))))
-                    .or_else(|| launcher_history::file_shortcut_key(hit).and_then(|key| order.action(key))),
+                        .and_then(|(group, id)| order.action((&group, &id)))),
                 _ => None,
             };
             launcher_history::sort_key(rank, *score)
@@ -400,10 +253,7 @@ pub(crate) fn plan<T>(
     } else {
         rows.sort_by_key(|row| Reverse(row.0));
     }
-    Plan {
-        rows: rows.into_iter().take(limit).map(|row| row.1).collect(),
-        blank_home: false, home_recent_count: 0, filtered_out, default_row,
-    }
+    Plan { rows: rows.into_iter().take(limit).map(|row| row.1).collect(), blank_home, filtered_out, default_row }
 }
 
 #[cfg(test)]
@@ -456,7 +306,7 @@ mod tests {
         let history = AppHistory::default();
         let none = HostInput::None;
         let make = |registry: &Registry, input| plan::<()>(&SurfaceQuery::new(input),
-            Catalog { registry, pins: &pins, apps: &[], packaged: &[], history: &history,
+            Catalog { registry, pins: &pins, apps: &[], history: &history,
                 settings: &settings, terminal_quick_output: None, terminal_pick_translation: None }, []);
         const EMPTY: &str = "本次无文字，可输入关键字＋空格＋文字";
         const CONFIRM: &str = "执行前确认";
@@ -518,7 +368,7 @@ mod tests {
         let history = AppHistory::default();
         let none = HostInput::None;
         let make = |registry: &Registry, input: SurfaceInput<'_>| plan(&SurfaceQuery::new(input),
-            Catalog { registry, pins: &pins, apps: &[], packaged: &[], history: &history,
+            Catalog { registry, pins: &pins, apps: &[], history: &history,
                 settings: &settings, terminal_quick_output: None, terminal_pick_translation: None },
             std::iter::empty::<(i32, (String, ()))>());
         let is_target = |action: &Target<()>, id: &str| matches!(action, Target::Registered(hit) if hit.id == id);
@@ -579,7 +429,7 @@ mod tests {
         for index in 0..13 { history.touch(&path(&format!("Other-{index}"))); }
         history.panel.push(path("sys first"));
         assert!(pins.toggle(Surface::Selection, plugins::SYSTEM_RESOURCE));
-        let catalog = || Catalog { registry: &registry, pins: &pins, apps: &apps, packaged: &[], history: &history,
+        let catalog = || Catalog { registry: &registry, pins: &pins, apps: &apps, history: &history,
             settings: &settings, terminal_quick_output: None, terminal_pick_translation: None };
         let make = |input| plan(&SurfaceQuery::new(input), catalog(), Vec::<(i32, (String, ()))>::new());
         let home = make(SurfaceInput::Home { raw: "sys", object: &none });
@@ -609,78 +459,6 @@ mod tests {
     }
 
     #[test]
-    fn packaged_open_waits_for_both_queued_and_in_flight_paste() {
-        assert!(packaged_activation_input(InputKind::None, false, false).is_ok());
-        for (queued, reading) in [(true, false), (false, true), (true, true)] {
-            assert!(packaged_activation_input(InputKind::None, queued, reading).is_err());
-        }
-        for kind in [InputKind::Text, InputKind::Image, InputKind::FileList] {
-            assert!(packaged_activation_input(kind, false, false).is_err());
-        }
-    }
-
-    #[test]
-    fn packaged_candidates_keep_paths_distinct_and_never_revive_a_stale_native_row() {
-        let profile = Profile::create();
-        let settings = Settings { shortcuts: vec![], presets: vec![], ..Default::default() };
-        let registry = Registry::load(&settings, &profile.0, &profile.0);
-        let pins = Pins::default();
-        let none = HostInput::None;
-        let mut history = AppHistory::default();
-        let a = "synthetic.alpha_123!app";
-        let b = "synthetic.beta_456!app";
-        let apps = [IndexedApp { label: "Visual App".into(), path: "Visual App.lnk".into(),
-            search: SearchKey::new("Visual App") }];
-        history.touch(&apps[0].path);
-        assert!(!history.complete_packaged(b, false));
-        assert!(history.complete_packaged(a, true));
-        let entries = |version| PackagedIndex::from_catalog(version,
-            [("Visual App".into(), a.into(), 23), ("Visual App".into(), b.into(), 42)]);
-        let original = entries(7);
-        let project = |text, object, package: &PackagedIndex<i32>| plan::<()>(
-            &SurfaceQuery::new(SurfaceInput::Home { raw: text, object }),
-            Catalog { registry: &registry, pins: &pins, apps: &apps, packaged: package.apps(),
-                history: &history, settings: &settings, terminal_quick_output: None, terminal_pick_translation: None }, []);
-        let query = project("va", &none, &original);
-        assert!(matches!(query.rows.as_slice(), [(label_a, Target::Packaged(first)),
-            (path_label, Target::App(path)), (label_b, Target::Packaged(second))]
-            if label_a.contains("synthetic.alpha / app") && label_b.contains("synthetic.beta / app")
-                && label_a != label_b && path_label == "Visual App"
-                && original.resolve(first) == Some((a, &23)) && original.resolve(second) == Some((b, &42))
-                && path == &apps[0].path));
-        let Target::Packaged(stale_row) = &query.rows[0].1 else { panic!("expected package") };
-        assert!(project("", &none, &original).rows.iter().all(|(_, target)|
-            !matches!(target, Target::Packaged(row) if original.resolve(row) == Some((b, &42)))));
-        assert_eq!(project("", &none, &original).home_recent_count, 2);
-        let object = HostInput::text("separate object").unwrap();
-        for denied in [project(">va", &none, &original), project("va", &object, &original)] {
-            assert!(denied.rows.iter().all(|(_, target)| !matches!(target, Target::Packaged(_))));
-        }
-        let replacement = PackagedIndex::from_catalog(8, [("Visual App".into(), b.into(), 42)]);
-        // Same numeric slot + same title is insufficient, even if the uninstalled
-        // package's old history credit still exists on disk.
-        assert_eq!(replacement.resolve(stale_row), None);
-        assert!(replacement.restore_row(&original, stale_row).is_none());
-        let reordered = PackagedIndex::from_catalog(9, [
-            ("Visual App".into(), b.into(), 42), ("Visual App".into(), a.into(), 23),
-        ]);
-        let fresh = reordered.restore_row(&original, stale_row).unwrap();
-        assert!(&fresh != stale_row && fresh.same_bookmark(stale_row) && reordered.resolve(&fresh) == Some((a, &23)));
-        let sibling = &replacement.apps()[0].row;
-        assert!(!sibling.same_bookmark(stale_row));
-        assert_eq!(project("", &none, &replacement).home_recent_count, 1);
-        assert!(matches!(project("va", &none, &replacement).rows.as_slice(),
-            [(_, Target::App(_)), (label, Target::Packaged(row))]
-                if label == "Visual App  ·  Windows 应用" && replacement.resolve(row) == Some((b, &42))));
-        let twin = PackagedIndex::from_catalog(10, [
-            ("Visual App".into(), "synthetic.alpha_999!app".into(), 2),
-            ("Visual App".into(), a.into(), 3),
-        ]);
-        let labels = twin.apps().iter().map(IndexedPackagedApp::label).collect::<Vec<_>>();
-        assert!(labels[0].contains("synthetic.alpha_999!app") && labels[1].contains(a));
-    }
-
-    #[test]
     fn pick_requires_the_whole_file_receipt_but_keeps_mixed_generic_actions() {
         let profile = Profile::create();
         let sample = profile.0.join("plugins/whole-files");
@@ -702,7 +480,7 @@ mod tests {
             SurfaceQuery::new(SurfaceInput::Pick { raw: "", object: files, kinds, unavailable: false })
         }
         let plan_for = |q: &SurfaceQuery<'_>| plan(q,
-            Catalog { registry: &registry, pins: &pins, apps: &[], packaged: &[], history: &history,
+            Catalog { registry: &registry, pins: &pins, apps: &[], history: &history,
                 settings: &settings, terminal_quick_output: None, terminal_pick_translation: None },
             std::iter::empty::<(i32, (String, ()))>());
 
@@ -745,7 +523,7 @@ mod tests {
         let history = AppHistory::default();
         let none = HostInput::None;
         let render = |input, proof, fill| plan(&SurfaceQuery::new(input).with_confirmed_pick_empty(proof),
-            Catalog { registry: &registry, pins: &pins, apps: &[], packaged: &[], history: &history,
+            Catalog { registry: &registry, pins: &pins, apps: &[], history: &history,
                 settings: &settings, terminal_quick_output: None, terminal_pick_translation: None },
             (0..fill).map(|i| (0, (format!("safe row {i}"), i))));
         let pick = |raw, unavailable| SurfaceInput::Pick { raw, object: &none, kinds: &[], unavailable };
@@ -784,7 +562,7 @@ mod tests {
         let none = HostInput::None;
         let receipts = |input, proof| {
             let plan = plan::<()>(&SurfaceQuery::new(input).with_confirmed_pick_empty(proof), Catalog {
-                registry: &registry, pins: &pins, apps: &[], packaged: &[], history: &history, settings: &settings,
+                registry: &registry, pins: &pins, apps: &[], history: &history, settings: &settings,
                 terminal_quick_output: Some(4), terminal_pick_translation: Some(5),
             }, []);
             plan.rows.into_iter().filter_map(|(label, target)| match target {
@@ -852,7 +630,7 @@ mod tests {
         assert!(!serialized.contains("directory.txt") && !serialized.contains("one.jpg"));
         let history = AppHistory::read(serialized.as_bytes()).unwrap();
         let plan_for = |input| plan(&SurfaceQuery::new(input),
-            Catalog { registry: &registry, pins: &pins, apps: &[], packaged: &[], history: &history,
+            Catalog { registry: &registry, pins: &pins, apps: &[], history: &history,
                 settings: &settings, terminal_quick_output: None, terminal_pick_translation: None },
             std::iter::empty::<(i32, (String, ()))>());
         let id = |p: &Plan<()>, row: usize| -> String {
@@ -882,84 +660,6 @@ mod tests {
     }
 
     #[test]
-    fn file_shortcuts_share_file_order_only_after_matching_the_whole_group() {
-        const FIRST: &str = "11111111111111111111111111111111";
-        const SECOND: &str = "22222222222222222222222222222222";
-        let profile = Profile::create();
-        let settings = Settings::parse(&format!(r#"{{"Shortcuts":[
-            {{"Name":"Same name","Keyword":"first","Path":"do-not-run.ps1","HistoryId":"{FIRST}","FileExtensions":["png"]}},
-            {{"Name":"Same name","Keyword":"second","Path":"do-not-run.ps1","HistoryId":"{SECOND}","FileExtensions":["png","jpg"]}},
-            {{"Name":"Old command","Keyword":"legacy","Path":"do-not-run.ps1","FileExtensions":["png"]}}
-        ]}}"#)).unwrap();
-        let registry = Registry::load(&settings, &profile.0, &profile.0);
-        let pins = Pins::default();
-        let local = Path::new(if cfg!(windows) { r"C:\QingDock-Fixture" } else { "/qingdock-fixture" });
-        let files = HostInput::files(["private-one.png", "private-two.png"].map(|name| local.join(name)).into()).unwrap();
-        let mixed_extensions = HostInput::files(["private-one.png", "private-two.jpg"].map(|name| local.join(name)).into()).unwrap();
-        let both_files = [ShellItemKind::File; 2];
-        let first = format!("{}/first", plugins::SHORTCUTS);
-        let second = format!("{}/second", plugins::SHORTCUTS);
-        let legacy = format!("{}/legacy", plugins::SHORTCUTS);
-        let hits = registry.query_pick(&files, &both_files);
-        let key_for = |action: &str| hits.iter().find(|hit| hit.id == action)
-            .and_then(launcher_history::file_shortcut_key);
-        let key = key_for(&first).unwrap();
-        let other = key_for(&second).unwrap();
-        assert_eq!((key.1, other.1), (FIRST, SECOND));
-        assert_ne!(key.0, plugins::SHORTCUTS);
-        assert!(hits.iter().any(|hit| hit.id == legacy));
-        assert_eq!(key_for(&legacy), None);
-        let own = |(group, id): (&str, &str)| (group.to_owned(), id.to_owned());
-        let render = |registry: &Registry, input: SurfaceInput<'_>, history: &AppHistory| plan(&SurfaceQuery::new(input),
-            Catalog { registry, pins: &pins, apps: &[], packaged: &[], history, settings: &settings,
-                terminal_quick_output: None, terminal_pick_translation: None },
-            std::iter::empty::<(i32, (String, ()))>());
-        let pick = |object, kinds| SurfaceInput::Pick { raw: "", object, kinds, unavailable: false };
-        let row_ids = |plan: &Plan<()>| plan.rows.iter().filter_map(|(_, row)| match row {
-            Target::Registered(hit) => Some(hit.id.clone()),
-            _ => None,
-        }).collect::<Vec<_>>();
-
-        let mut history = AppHistory::default();
-        let input = || pick(&files, &both_files);
-        let baseline = render(&registry, input(), &history);
-        assert!(history.complete_action(Some(own((plugins::SHORTCUTS, SECOND))), true));
-        assert_eq!(row_ids(&render(&registry, input(), &history)), row_ids(&baseline));
-        assert!(history.complete_action(Some(own((launcher_history::FILE_COPY_HISTORY, plugins::COPY_FILE_NAMES))), true));
-        assert!(history.complete_action(Some(own(other)), true));
-        assert!(history.complete_action(Some(own(key)), true));
-        assert!(!history.complete_action(Some(own(other)), false));
-        let serialized = history.json().unwrap();
-        for sensitive in ["private-one", "private-two", "Same name", "do-not-run"] {
-            assert!(!serialized.contains(sensitive));
-        }
-        let history = AppHistory::read(serialized.as_bytes()).unwrap();
-        let ranked = render(&registry, input(), &history);
-        let ranked_ids = row_ids(&ranked);
-        assert_eq!(&ranked_ids[..3], &[first.as_str(), second.as_str(), plugins::COPY_FILE_NAMES]);
-        assert_eq!(ranked_ids[ranked.default_row], row_ids(&baseline)[baseline.default_row]);
-        let mixed = row_ids(&render(&registry, pick(&mixed_extensions, &both_files), &history));
-        assert_eq!(mixed[0], second);
-        assert!(!mixed.contains(&first));
-        let folder = row_ids(&render(&registry, pick(&files, &[ShellItemKind::File, ShellItemKind::Folder]), &history));
-        assert!(!folder.contains(&first) && !folder.contains(&second));
-        let home = row_ids(&render(&registry, SurfaceInput::Home { raw: "", object: &files }, &history));
-        assert!(!home.contains(&first) && !home.contains(&second));
-        let text = HostInput::text("selected text").unwrap();
-        assert!(registry.query_pick(&text, &[]).iter().all(|hit| launcher_history::file_shortcut_key(hit).is_none()));
-
-        let visibility = profile.0.join(plugins::SHORTCUT_VISIBILITY_FILE);
-        assert!(registry.file_shortcut_history_eligible(&profile.0, FIRST));
-        std::fs::write(&visibility, format!(r#"{{"{FIRST}":{{"HideSelection":true}}}}"#)).unwrap();
-        assert!(!registry.file_shortcut_history_eligible(&profile.0, FIRST));
-        assert!(registry.file_shortcut_history_eligible(&profile.0, SECOND));
-        let hidden = Registry::load(&settings, &profile.0, &profile.0);
-        assert!(!row_ids(&render(&hidden, input(), &history)).contains(&first));
-        std::fs::write(profile.0.join("plugins-enabled.json"), r#"{"qingdock.shortcuts":false}"#).unwrap();
-        assert!(!registry.file_shortcut_history_eligible(&profile.0, SECOND));
-    }
-
-    #[test]
     fn file_copy_recency_joins_exact_actions_only_after_whole_selection_eligibility() {
         let profile = Profile::create();
         let settings = Settings::default();
@@ -980,7 +680,7 @@ mod tests {
         let mixed = [ShellItemKind::File, ShellItemKind::Folder];
         let file_pair = [ShellItemKind::File; 2];
         let plan_for = |surface, history: &AppHistory| plan(&SurfaceQuery::new(surface),
-            Catalog { registry: &registry, pins: &pins, apps: &[], packaged: &[], history,
+            Catalog { registry: &registry, pins: &pins, apps: &[], history,
                 settings: &settings, terminal_quick_output: None, terminal_pick_translation: None },
             std::iter::empty::<(i32, (String, ()))>());
         let ids = |p: Plan<()>| p.rows.into_iter().filter_map(|(_, row)| match row {
@@ -1015,61 +715,6 @@ mod tests {
     }
 
     #[test]
-    fn blank_home_recents_expand_eligible_mru_without_changing_other_queries() {
-        let profile = Profile::create();
-        let settings = Settings::default();
-        let registry = Registry::load(&settings, &profile.0, &profile.0);
-        let pins = Pins::default();
-        let mut history = AppHistory::default();
-        let mut apps: Vec<_> = (1..=18).rev().map(|n| app(&format!("Fixture App {n:02}"))).collect();
-        for item in &apps { history.touch(&item.path); }
-        history.touch(Path::new("Fixture App 19 removed from index"));
-        history.launcher.push(apps[17].path.clone());
-        history.panel.push(apps[17].path.clone());
-        apps.push(app("Fixture App unlaunched"));
-        let before = history.json().unwrap();
-        let none = HostInput::None;
-        let files = HostInput::files(vec![profile.0.join("fixture.txt")]).unwrap();
-        let text_object = HostInput::text("explicit text object").unwrap();
-        let make = |input, expanded| plan(&SurfaceQuery::new(input).with_expanded_home_recents(expanded),
-            Catalog { registry: &registry, pins: &pins, apps: &apps, packaged: &[], history: &history,
-                settings: &settings, terminal_quick_output: None, terminal_pick_translation: None },
-            [(300, ("fixture projected action".into(), ()))]);
-        let home = |raw, object| SurfaceInput::Home { raw, object };
-        let folded = make(home("", &none), false);
-        let expanded = make(home("", &none), true);
-        assert!(folded.blank_home && expanded.blank_home);
-        assert_eq!(folded.home_recent_count, 18);
-        assert_eq!(expanded.home_recent_count, 18);
-        let expected = apps[..18].iter().rev().map(|item| &item.path).collect::<Vec<_>>();
-        let assert_rows = |plan: &Plan<()>, count: usize| {
-            assert_eq!(plan.rows.len(), count);
-            for ((_, target), &path) in plan.rows.iter().zip(&expected) {
-                assert!(matches!(target, Target::App(found) if found == path));
-            }
-            assert_eq!(plan.rows[0].0, "★  Fixture App 01");
-        };
-        assert_rows(&folded, HOME_RECENT_FOLDED);
-        assert_rows(&expanded, 18);
-        let kinds = [ShellItemKind::File];
-        for input in [home("Fixture App", &none), home(">", &none), home("", &files),
-            home("", &text_object),
-            SurfaceInput::Pick { raw: "", object: &none, kinds: &kinds[..0], unavailable: false }]
-        {
-            let query = SurfaceQuery::new(input);
-            let catalog = || Catalog { registry: &registry, pins: &pins, apps: &apps, packaged: &[], history: &history,
-                settings: &settings, terminal_quick_output: None, terminal_pick_translation: None };
-            let closed = plan(&query, catalog(), [(300, ("fixture projected action".into(), ()))]);
-            let open = plan(&query.with_expanded_home_recents(true), catalog(),
-                [(300, ("fixture projected action".into(), ()))]);
-            assert_eq!(labels(&open), labels(&closed));
-            assert_eq!(open.default_row, closed.default_row);
-            assert!(!open.blank_home && open.home_recent_count == 0);
-        }
-        assert_eq!(history.json().unwrap(), before);
-    }
-
-    #[test]
     fn typed_object_labels_filter_only_compatible_rows_and_keep_the_home_limit() {
         let profile = Profile::create();
         let settings = Settings::default();
@@ -1077,7 +722,7 @@ mod tests {
         let pins = Pins::default();
         let history = AppHistory::default();
         let files = HostInput::files(vec![profile.0.join("owned.txt")]).unwrap();
-        let catalog = || Catalog { registry: &registry, pins: &pins, apps: &[], packaged: &[], history: &history,
+        let catalog = || Catalog { registry: &registry, pins: &pins, apps: &[], history: &history,
             settings: &settings, terminal_quick_output: None, terminal_pick_translation: None };
         let q = SurfaceQuery::new(SurfaceInput::Home { raw: "no-action-matches-this", object: &files });
         let empty = plan(&q, catalog(), Vec::<(i32, (String, ()))>::new());

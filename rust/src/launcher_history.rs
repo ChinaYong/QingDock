@@ -12,19 +12,8 @@ const USE_LIMIT: usize = 64;
 const BYTE_LIMIT: usize = 1024 * 1024;
 
 pub(crate) type RegisteredId = (String, String);
-// Persist in the existing tagged Registered shape, so even older builds
-// keep reading all path recents and pins. '/' cannot occur in any plugin ID.
-const PACKAGED_APP_HISTORY: &str = "host/packaged-app";
-
-pub(crate) fn valid_packaged_key(key: &str) -> bool {
-    !key.is_empty() && key.len() <= 130
-        && key.bytes().all(|byte| byte.is_ascii_graphic() && !byte.is_ascii_uppercase())
-        && !key.contains(['/', '\\', ':'])
-}
-
 const FILE_PROCESS_PREFIX: &str = "file-list/";
 pub(crate) const FILE_COPY_HISTORY: &str = "qingdock.host.file-copy";
-const FILE_SHORTCUT_HISTORY: &str = "host/file-shortcut";
 pub(crate) const PRESET_HISTORY: &str = "qingdock.anywhere.history";
 pub(crate) const HOME_VISION_HISTORY: &str = "qingdock.anywhere.home-vision-direct";
 
@@ -73,10 +62,6 @@ pub(crate) fn file_process_key(hit: &Match) -> Option<RegisteredId> {
         .then(|| (format!("{FILE_PROCESS_PREFIX}{plugin}"), action.clone()))
 }
 
-pub(crate) fn file_shortcut_key(hit: &Match) -> Option<(&'static str, &str)> {
-    hit.file_shortcut_history_id().map(|id| (FILE_SHORTCUT_HISTORY, id))
-}
-
 // Manifest actions and shortcuts each have their own persistent identity.
 pub(crate) fn registered_key(hit: &Match) -> Option<(&str, &str)> {
     match &hit.run {
@@ -92,16 +77,11 @@ pub(crate) fn registered_key(hit: &Match) -> Option<(&str, &str)> {
 pub(crate) struct Recency<'a> {
     apps: HashMap<&'a Path, usize>,
     actions: HashMap<(&'a str, &'a str), usize>,
-    packaged: HashMap<&'a str, usize>,
 }
 
 impl Recency<'_> {
     pub(crate) fn app(&self, path: &Path) -> Option<usize> {
         self.apps.get(path).copied()
-    }
-
-    pub(crate) fn packaged(&self, key: &str) -> Option<usize> {
-        self.packaged.get(key).copied()
     }
 
     pub(crate) fn action(&self, key: (&str, &str)) -> Option<usize> {
@@ -127,13 +107,11 @@ impl AppHistory {
             list.truncate(APP_LIMIT);
         }
         history.used.retain(|target| match target {
-            UsedTarget::Registered((group, key)) if group == PACKAGED_APP_HISTORY => valid_packaged_key(key),
             UsedTarget::Registered((plugin, action)) if plugin == FILE_COPY_HISTORY => valid_file_copy_id(action),
             UsedTarget::Registered((group, action)) if group.starts_with(FILE_PROCESS_PREFIX) =>
                 group.strip_prefix(FILE_PROCESS_PREFIX).is_some_and(plugins::ident) && plugins::ident(action),
             UsedTarget::App(path) => history.recent.contains(path),
-            UsedTarget::Registered((plugin, action)) if plugin == crate::plugins::SHORTCUTS
-                || plugin == FILE_SHORTCUT_HISTORY || plugin == PRESET_HISTORY || plugin == HOME_VISION_HISTORY => {
+            UsedTarget::Registered((plugin, action)) if plugin == crate::plugins::SHORTCUTS || plugin == PRESET_HISTORY || plugin == HOME_VISION_HISTORY => {
                 crate::core::valid_shortcut_history_id(action)
             }
             UsedTarget::Registered((plugin, action)) => {
@@ -169,22 +147,6 @@ impl AppHistory {
         self.used.retain(|target| !matches!(target, UsedTarget::App(old) if old == path));
     }
 
-    pub(crate) fn complete_packaged(&mut self, key: &str, succeeded: bool) -> bool {
-        if !succeeded || !valid_packaged_key(key) { return false; }
-        self.note_use(UsedTarget::Registered((PACKAGED_APP_HISTORY.into(), key.into())));
-        true
-    }
-
-    pub(crate) fn forget_packaged(&mut self, key: &str) {
-        self.used.retain(|target| !matches!(target, UsedTarget::Registered((group, id))
-            if group == PACKAGED_APP_HISTORY && id == key));
-    }
-
-    pub(crate) fn has_packaged(&self, key: &str) -> bool {
-        self.used.iter().any(|target| matches!(target, UsedTarget::Registered((group, id))
-            if group == PACKAGED_APP_HISTORY && id == key))
-    }
-
     pub(crate) fn complete_action(&mut self, id: Option<RegisteredId>, succeeded: bool) -> bool {
         let Some(id) = id.filter(|_| succeeded) else { return false; };
         self.note_use(UsedTarget::Registered(id));
@@ -200,7 +162,6 @@ impl AppHistory {
     pub(crate) fn order(&self) -> Recency<'_> {
         let mut apps: HashMap<&Path, usize> = HashMap::with_capacity(self.recent.len());
         let mut actions = HashMap::new();
-        let mut packaged = HashMap::new();
         // Legacy app order is older than activity recorded with this format.
         for (index, path) in self.recent.iter().enumerate().rev() {
             apps.insert(path, self.used.len() + index);
@@ -208,15 +169,12 @@ impl AppHistory {
         for (index, target) in self.used.iter().enumerate().rev() {
             match target {
                 UsedTarget::App(path) => { apps.insert(path, index); }
-                UsedTarget::Registered((plugin, action)) if plugin == PACKAGED_APP_HISTORY => {
-                    packaged.insert(action.as_str(), index);
-                }
                 UsedTarget::Registered((plugin, action)) => {
                     actions.insert((plugin.as_str(), action.as_str()), index);
                 }
             }
         }
-        Recency { apps, actions, packaged }
+        Recency { apps, actions }
     }
 
     pub(crate) fn toggle(list: &mut Vec<PathBuf>, path: PathBuf) {
@@ -238,9 +196,7 @@ mod tests {
             {"Registered":["qingdock.shortcuts","sys"]},
             {"Registered":["qingdock.shortcuts","AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"]},
             {"Registered":["qingdock.shortcuts","11111111111111111111111111111111"]},
-            {"Registered":["example.plugin","inspect"]},
-            {"Registered":["host/file-shortcut","test-command"]},
-            {"Registered":["host/file-shortcut","22222222222222222222222222222222"]}
+            {"Registered":["example.plugin","inspect"]}
         ]}"#;
         let history = AppHistory::read(raw.as_slice()).unwrap();
         let order = history.order();
@@ -248,8 +204,6 @@ mod tests {
         assert_eq!(order.action((crate::plugins::SHORTCUTS, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")), None);
         assert_eq!(order.action((crate::plugins::SHORTCUTS, "11111111111111111111111111111111")), Some(0));
         assert_eq!(order.action(("example.plugin", "inspect")), Some(1));
-        assert_eq!(order.action((FILE_SHORTCUT_HISTORY, "test-command")), None);
-        assert_eq!(order.action((FILE_SHORTCUT_HISTORY, "22222222222222222222222222222222")), Some(2));
     }
     use super::*;
     use crate::{core::Settings, host_input::HostInput, plugins::{Registry, Surface}, search::SearchKey};
@@ -358,28 +312,6 @@ mod tests {
         let mut files = fs::read_dir(&root.0).unwrap();
         assert_eq!(files.next().unwrap().unwrap().file_name().as_os_str(), std::ffi::OsStr::new(name));
         assert!(files.next().is_none(), "save left a staging file");
-    }
-
-    #[test]
-    fn package_recency_does_not_rewrite_or_alias_path_history() {
-        let legacy = r#"{"recent":["legacy.lnk"],"launcher":["one.lnk"],"panel":["two.lnk"]}"#;
-        let path = Path::new("legacy.lnk");
-        let key = "example.calculator_123!app";
-        let mut history = AppHistory::read(legacy.as_bytes()).unwrap();
-        assert!(!history.complete_packaged(key, false) && !history.has_packaged(key));
-        assert!(history.complete_packaged(key, true));
-        assert!(!history.complete_packaged("c:/program.lnk", true));
-        let mut history = AppHistory::read(history.json().unwrap().as_bytes()).unwrap();
-        let order = history.order();
-        assert_eq!(order.packaged(key), Some(0));
-        assert_eq!(order.action((PACKAGED_APP_HISTORY, key)), None);
-        assert!(order.app(path) > order.packaged(key));
-        assert_eq!(history.recent, [path.to_path_buf()]);
-        assert_eq!(history.launcher, [PathBuf::from("one.lnk")]);
-        assert_eq!(history.panel, [PathBuf::from("two.lnk")]);
-        history.forget_packaged(key);
-        assert!(!history.has_packaged(key));
-        assert_eq!(history.order().app(path), Some(0));
     }
 
     #[test]

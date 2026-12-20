@@ -1,10 +1,7 @@
-#[path = "hotkey_recorder.rs"]
-mod hotkey_recorder;
 #[path = "shortcut_transfer.rs"]
 mod shortcut_transfer;
 
 use crate::{
-    anywhere_model_picker::{self, Choice as ModelChoice, Fixture as ModelPickerFixture},
     core::{self, AppearanceChange, Preset, Provider, Res, Settings, SettingsArea, Shortcut,
         TextDispatch, TextDispatchMode, VisionConnection},
     credentials::{self, Changes},
@@ -78,29 +75,13 @@ const PRESET_TEXT_DISPATCH: u16 = 119;
 const RESTORE_SHORTCUT: u16 = 120;
 const IMPORT_SHORTCUTS: u16 = 121;
 const TRANSLATION_PROVIDER: u16 = 122;
-const SEARCH_PRESET_MODEL: u16 = 123;
-const PICK_LOCAL_FILE: u16 = 124;
-const PICK_LOCAL_FOLDER: u16 = 125;
-const LOCAL_PATH_FIELD: usize = 1;
-const COMMAND_SCOPE: u16 = 126;
-const RECORD_HOME: u16 = 130;
-const RECORD_PANEL: u16 = 131;
-const RECORD_STATUS: u16 = 132;
-const COMMAND_PANEL_FILES_ONLY_FIELD: usize = 10;
-const COMMAND_CATEGORY_FIELD: usize = 11;
-const COMMAND_PANEL_FILES_ONLY_CHECK: u16 = 220 + COMMAND_PANEL_FILES_ONLY_FIELD as u16;
-const SHORTCUT_ADD_PATH_REQUIRED: &str = "请先为新指令选择脚本或程序，或移除这条草稿。";
-use crate::core::shortcut_library::{self, Scope};
 const TRANSLATION_PROVIDER_FIELD: usize = 4;
 const MODEL_FIELD: usize = 2;
 const EDIT_CHANGED: u16 = 0x0300;
 const PRESET_PROVIDER_FIELD: usize = 2;
 const LIVE_THEME: u16 = 240;
 const LIVE_LAYOUT: u16 = 241;
-const LIVE_PANEL_LAYOUT: u16 = 242;
-const LIVE_DOUBLE_PINYIN: u16 = 243;
-const APPEARANCE_FIELDS: usize = 4;
-const fn appearance_slot(id: u16) -> usize { (id - LIVE_THEME) as usize }
+const LIVE_DOUBLE_PINYIN: u16 = 242;
 const EDIT_READ_LIMIT: usize = 25_000;
 const PARAGRAPH_EDIT: u16 = 260;
 const SHORTCUT_FIND_LIMIT: usize = 128;
@@ -156,7 +137,6 @@ const LAYOUT_CHOICES: [(ResultLayout, &str); 2] = [
     (ResultLayout::List, "单列列表"),
     (ResultLayout::Grouped, "聚合卡片"),
 ];
-const PANEL_LAYOUT_CHOICES: [(bool, &str); 2] = [(false, "单列列表"), (true, "四列聚合")];
 const SHUANGPIN_CHOICES: [(ShuangpinScheme, &str); 4] = [
     (ShuangpinScheme::Off, "不启用双拼（保留全拼和首字母）"),
     (ShuangpinScheme::Xiaohe, "小鹤双拼"),
@@ -199,7 +179,7 @@ impl Mode {
             Self::Agents => "还没有预设。点「添加」创建一个。",
             Self::Commands => "还没有快捷指令。点「添加」配置一个。",
             Self::Providers => "还没有模型连接。点「添加」配置一个。",
-            Self::LocalLaunch => "暂无自定义入口。点「添加」，再选择文件或文件夹，也可以粘贴路径。",
+            Self::LocalLaunch => "暂无自定义入口。点「添加」，输入名称和本地路径。",
             _ => "",
         }
     }
@@ -213,8 +193,8 @@ impl Mode {
                 "主页：关键字 + 文字"
             }
             Self::Providers => "填完整推理 URL，含 /chat/completions。更换地址后请重填 API 密钥。",
-            Self::Appearance => "确认选择后立即保存。双拼仅用于应用搜索。",
-            Self::LocalLaunch => "选择或粘贴本地路径，显示名称可留空。保存后可在主页搜索。",
+            Self::Appearance => "选择后立即保存。双拼仅用于应用名搜索，不影响 Windows 输入法。",
+            Self::LocalLaunch => "把程序、文件或文件夹加入搜索，保存后生效。",
         }
     }
 }
@@ -294,8 +274,6 @@ fn fields(m: Mode) -> &'static [Field] {
                     check("传入 QINGDOCK_INPUT"),
                     check("执行前弹确认"),
                     field("面板文件后缀"),
-                    check("超级面板仅文件"),
-                    field("分类（选填）"),
                 ]
             }
         }
@@ -303,14 +281,13 @@ fn fields(m: Mode) -> &'static [Field] {
             const {
                 &[
                     field("启动器主题"),
-                    field("快捷主页布局"),
-                    field("超级面板布局"),
+                    field("搜索结果布局"),
                     field("双拼方案"),
                 ]
             }
         }
         Mode::LocalLaunch => {
-            const { &[field("显示名称（选填）"), field("本地绝对路径")] }
+            const { &[field("显示名称"), field("本地绝对路径")] }
         }
         Mode::Providers => {
             const {
@@ -332,7 +309,6 @@ enum Event {
     Command(u16, u16),
     RestoreShortcut(ShortcutRestoreReceipt),
     ImportShortcuts(shortcut_transfer::Activation),
-    SearchPresetModel(u64),
     Close,
     Resize,
 }
@@ -366,22 +342,7 @@ thread_local! {
     static EVENTS: RefCell<BTreeMap<usize, VecDeque<Event>>> = const { RefCell::new(BTreeMap::new()) };
     static CHROME: RefCell<BTreeMap<usize, Chrome>> = const { RefCell::new(BTreeMap::new()) };
     static DETACHED_EDITOR_FOCUS: RefCell<BTreeMap<usize, DetachedEditorFocus>> = const { RefCell::new(BTreeMap::new()) };
-    static PRESET_SEARCH_REVISION: RefCell<BTreeMap<usize, u64>> = const { RefCell::new(BTreeMap::new()) };
     static RESTORE_SENDER: Cell<usize> = const { Cell::new(0) };
-}
-
-fn preset_search_revision(editor: HWND) -> Option<u64> {
-    PRESET_SEARCH_REVISION.with(|values| values.borrow().get(&(editor as usize)).copied())
-}
-
-fn invalidate_preset_search(editor: HWND) {
-    PRESET_SEARCH_REVISION.with(|values| {
-        let mut values = values.borrow_mut();
-        if let Some(revision) = values.get_mut(&(editor as usize)) {
-            if let Some(next) = revision.checked_add(1) { *revision = next; }
-            else { values.remove(&(editor as usize)); }
-        }
-    });
 }
 
 const DETACHED_EDITOR_FOCUS_SUBCLASS: usize = 1;
@@ -691,7 +652,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
             );
             return 1;
         }
-        WM_DRAWITEM if l != 0 && matches!(w as u16, ADD | REMOVE | TEMPLATE_SHORTCUT | RESTORE_SHORTCUT | IMPORT_SHORTCUTS | FIND_SHORTCUT | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK | OPEN_PLUGINS | FETCH_MODELS | SEARCH_PRESET_MODEL | PICK_LOCAL_FILE | PICK_LOCAL_FOLDER | RECORD_HOME | RECORD_PANEL) => {
+        WM_DRAWITEM if l != 0 && matches!(w as u16, ADD | REMOVE | TEMPLATE_SHORTCUT | RESTORE_SHORTCUT | IMPORT_SHORTCUTS | FIND_SHORTCUT | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK | OPEN_PLUGINS | FETCH_MODELS) => {
             launcher_theme::draw_settings_button(
                 h, &*(l as *const DRAWITEMSTRUCT), chrome_palette(h), w == SAVE as usize,
             );
@@ -706,22 +667,6 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
     if m == WM_COMMAND {
         let command = w as u16;
         let notice = (w >> 16) as u16;
-        if matches!(command, RECORD_HOME | RECORD_PANEL) {
-            if notice == 0 && l != 0 && GetDlgItem(h, i32::from(command)) == l as HWND {
-                hotkey_recorder::clicked(h, l as HWND);
-            }
-            return 0;
-        }
-        if matches!(command, PICK_LOCAL_FILE | PICK_LOCAL_FOLDER) {
-            let child = GetDlgItem(h, i32::from(command));
-            if notice == 0 && !child.is_null() && l as HWND == child && GetFocus() == child
-                && IsWindowEnabled(child) != 0 && IsWindowVisible(child) != 0
-            {
-                EVENTS.with(|events| events.borrow_mut().entry(h as usize).or_default()
-                    .push_back(Event::Command(command, notice)));
-            }
-            return 0;
-        }
         if matches!(command, RESTORE_SHORTCUT | IMPORT_SHORTCUTS) {
             let child = GetDlgItem(h, i32::from(command));
             if !child.is_null() && l as HWND == child && notice == 0
@@ -738,31 +683,9 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
             }
             return 0;
         }
-        if command == SEARCH_PRESET_MODEL {
-            let child = GetDlgItem(h, i32::from(command));
-            if let Some(revision) = preset_search_revision(h).filter(|_| notice == 0
-                && !child.is_null() && l as HWND == child && GetFocus() == child
-                && IsWindowEnabled(child) != 0 && IsWindowVisible(child) != 0)
-            {
-                EVENTS.with(|events| events.borrow_mut().entry(h as usize).or_default()
-                    .push_back(Event::SearchPresetModel(revision)));
-            }
-            return 0;
-        }
-        if l != 0 && GetDlgItem(h, i32::from(command)) == l as HWND
-            && (matches!(command, CAT | LIST | CAT_RAIL | PRESET_PROVIDER | PRESET_TEXT_DISPATCH)
-                    && matches!(u32::from(notice), CBN_SELCHANGE | CBN_DROPDOWN | CBN_CLOSEUP)
-                || matches!(command, ADD | REMOVE | SAVE | CANCEL | MATCH_TOGGLE) && notice == 0
-                || matches!(command, 200 | 201 | 203 | PARAGRAPH_EDIT | MATCH_SAMPLE) && notice == EDIT_CHANGED
-                || matches!(command, 225 | 227 | 228 | PRESET_IMAGE_CHECK | PRESET_FILE_BODY_CHECK
-                    | PRESET_PANEL_PNG_CHECK | PRESET_PANEL_JPEG_CHECK | PRESET_PANEL_LARGE_JPEG_CHECK)
-                    && notice == 0)
-        {
-            invalidate_preset_search(h);
-        }
         // Observe only real mutations of the Quick form and its selected row.
         if restore_generation(h).is_some() && l != 0 && GetDlgItem(h, i32::from(command)) == l as HWND
-            && ((command == LIST && notice == ON_SEL) || (command == COMMAND_SCOPE && notice != 0)
+            && ((command == LIST && notice == ON_SEL)
                 || fields(Mode::Commands).iter().enumerate().any(|(i, field)| {
                     command == shortcut_field_id(i, field) && notice == (if field.check { 0 } else { EDIT_CHANGED })
                 }))
@@ -770,9 +693,8 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
             invalidate_restore(h);
         }
     }
-    if m == WM_CLOSE { invalidate_preset_search(h); }
     let event = match m {
-        WM_COMMAND if (matches!(w as u16, CAT | COMMAND_SCOPE | TRANSLATION_PROVIDER | PRESET_PROVIDER | PRESET_TEXT_DISPATCH | FETCH_MODELS | MODEL_CATALOG | TEMPLATE_SHORTCUT | FIND_SHORTCUT | LIVE_THEME | LIVE_LAYOUT | LIVE_PANEL_LAYOUT | LIVE_DOUBLE_PINYIN)
+        WM_COMMAND if (matches!(w as u16, CAT | TRANSLATION_PROVIDER | PRESET_PROVIDER | PRESET_TEXT_DISPATCH | FETCH_MODELS | MODEL_CATALOG | TEMPLATE_SHORTCUT | FIND_SHORTCUT | LIVE_THEME | LIVE_LAYOUT | LIVE_DOUBLE_PINYIN)
             || (matches!(w as u16, LIST | ADD | REMOVE | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK)
                 && crate::plugin_frame::is_plugin_frame(GetAncestor(h, GA_ROOT)))
             || (matches!(w as u16, PROVIDER_VISION_CHECK | PRESET_IMAGE_CHECK | PRESET_FILE_BODY_CHECK | PRESET_PANEL_PNG_CHECK | PRESET_PANEL_JPEG_CHECK | PRESET_PANEL_LARGE_JPEG_CHECK)
@@ -953,11 +875,6 @@ struct Editor {
     heading: HWND,
     empty: HWND,
     list: HWND,
-    command_scope: HWND,
-    scope: Scope,
-    scope_choices: Vec<Scope>,
-    scope_drop: Cell<Option<bool>>,
-    command_rows: Vec<usize>,
     shortcut_find_label: HWND,
     shortcut_find_edit: HWND,
     shortcut_find_next: HWND,
@@ -974,8 +891,6 @@ struct Editor {
     save: HWND,
     cancel: HWND,
     browse: HWND,
-    local_path_buttons: [HWND; 2],
-    record_keys: [HWND; 2],
     script_editor: HWND,
     match_toggle: HWND,
     match_label: HWND,
@@ -986,7 +901,6 @@ struct Editor {
     password: HWND,
     credentials: Changes,
     original_targets: BTreeSet<String>,
-    saved_preset_connections: BTreeSet<String>,
     vision_draft: Option<(VisionConnection, Option<String>)>,
     config_dir: PathBuf,
     exe_dir: PathBuf,
@@ -1002,7 +916,6 @@ struct Editor {
     translation_drop: Option<bool>,
     provider_picker: HWND,
     provider_label: HWND,
-    search_preset_model: HWND,
     provider_choices: Vec<Option<String>>,
     provider_index: usize,
     provider_drop: Option<bool>,
@@ -1022,8 +935,8 @@ struct Editor {
     catalog_drop: Option<bool>,
     catalog_password_target: Option<String>,
     checks: [HWND; FIELD_COUNT],
-    appearance: [HWND; APPEARANCE_FIELDS],
-    appearance_labels: [HWND; APPEARANCE_FIELDS],
+    appearance: [HWND; 3],
+    appearance_labels: [HWND; 3],
     general: Settings,
     area: SettingsArea,
     mode: Mode,
@@ -1032,9 +945,6 @@ struct Editor {
     shortcut_restore_baseline: Option<ShortcutRestoreBaseline>,
     local_new: bool,
     shortcut_template: Option<ShortcutTemplate>,
-    // Keep provenance until a durable Save. Restore after a failed save can
-    // still reset a new command to its original, incomplete Add baseline.
-    shortcut_additions: Vec<usize>,
     accept: bool,
     done: bool,
 }
@@ -1042,7 +952,6 @@ impl Drop for Editor {
     fn drop(&mut self) {
         unsafe {
             DETACHED_EDITOR_FOCUS.with(|states| states.borrow_mut().remove(&(self.h as usize)));
-            PRESET_SEARCH_REVISION.with(|values| values.borrow_mut().remove(&(self.h as usize)));
             // Keep paint brushes alive until Win32 destroys all child HWNDs.
             DestroyWindow(self.h);
             CHROME.with(|c| c.borrow_mut().remove(&(self.h as usize)));
@@ -1132,9 +1041,6 @@ impl Editor {
             } else {
                 [null_mut(); 3]
             };
-        let command_scope = if area == SettingsArea::Shortcuts {
-            win(h, "ComboBox", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32, 0, COMMAND_SCOPE)
-        } else { null_mut() };
         let list = win(
             h,
             "ListBox",
@@ -1171,15 +1077,12 @@ impl Editor {
         let mut password = null_mut();
         let mut password_label = null_mut();
         let mut browse = null_mut();
-        let mut local_path_buttons = [null_mut(); 2];
-        let mut record_keys = [null_mut(); 2];
         let mut script_editor = null_mut();
         // Keep each native label just before its edit control so its accessible
         // Name describes the field, not another row's label or its value.
         let mut translation_picker = null_mut();
         let mut provider_picker = null_mut();
         let mut provider_label = null_mut();
-        let mut search_preset_model = null_mut();
         let mut dispatch_picker = null_mut();
         let mut dispatch_label = null_mut();
         let mut fetch_models = null_mut();
@@ -1189,16 +1092,6 @@ impl Editor {
             let label = win(h, "Static", "", 0, 0, 0);
             let edit = win(h, "Edit", "", WS_TABSTOP | ES_AUTOHSCROLL as u32,
                 WS_EX_CLIENTEDGE, 200 + i as u16);
-            if area == SettingsArea::Host && i < 2 {
-                record_keys[i] = win(h, "Button", hotkey_recorder::label(i), WS_TABSTOP | BS_OWNERDRAW as u32,
-                    0, [RECORD_HOME, RECORD_PANEL][i]);
-            }
-            if area == SettingsArea::Host && i == LOCAL_PATH_FIELD {
-                local_path_buttons = [
-                    win(h, "Button", "选择文件…", WS_TABSTOP | BS_OWNERDRAW as u32, 0, PICK_LOCAL_FILE),
-                    win(h, "Button", "选择文件夹…", WS_TABSTOP | BS_OWNERDRAW as u32, 0, PICK_LOCAL_FOLDER),
-                ];
-            }
             if i == PASSWORD_FIELD {
                 password_label = win(h, "Static", "", 0, 0, 0);
                 password = win(h, "Edit", "", WS_TABSTOP | (ES_PASSWORD | ES_AUTOHSCROLL) as u32,
@@ -1224,10 +1117,6 @@ impl Editor {
                 provider_label = win(h, "Static", "", 0, 0, 0);
                 provider_picker = win(h, "ComboBox", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
                     0, PRESET_PROVIDER);
-                if area == SettingsArea::Anywhere {
-                    search_preset_model = win(h, "Button", "搜索模型…", WS_TABSTOP | BS_OWNERDRAW as u32,
-                        0, SEARCH_PRESET_MODEL);
-                }
             }
             if i == MODEL_FIELD {
                 fetch_models = win(h, "Button", "获取模型列表", WS_TABSTOP | BS_OWNERDRAW as u32, 0, FETCH_MODELS);
@@ -1250,7 +1139,7 @@ impl Editor {
         let checks = rows.map(|(_, _, check)| check);
         // A Static immediately precedes each ComboBox in native tab order, so
         // Windows accessibility can associate the visible label with its field.
-        let appearance_fields: [(HWND, HWND); APPEARANCE_FIELDS] = std::array::from_fn(|i| {
+        let appearance_fields: [(HWND, HWND); 3] = std::array::from_fn(|i| {
             let label = win(h, "Static", fields(Mode::Appearance)[i].name, 0, 0, 0);
             let combo = win(
                 h,
@@ -1280,7 +1169,7 @@ impl Editor {
         } else {
             null_mut()
         };
-        let err = win(h, "Static", "", WS_VISIBLE, 0, RECORD_STATUS);
+        let err = win(h, "Static", "", WS_VISIBLE, 0, 0);
         let save = win(h, "Button", "保存", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, SAVE);
         let cancel = win(h, "Button", "取消", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, CANCEL);
         if [cat, rail, plugins, heading, empty, list, hint, err, add, remove, save, cancel, browse, script_editor, password, password_label,
@@ -1296,17 +1185,15 @@ impl Editor {
             .chain([match_toggle, match_label, match_sample, match_check, match_result])
             .any(|v| v.is_null())
             || (area == SettingsArea::Shortcuts
-                && [command_scope, template_shortcut, shortcut_find_label, shortcut_find_edit, shortcut_find_next]
+                && [template_shortcut, shortcut_find_label, shortcut_find_edit, shortcut_find_next]
                     .iter().any(|field| field.is_null()))
             || (has_restore && (restore_shortcut_hint.is_null() || [restore_shortcut, import_shortcut].into_iter()
                 .any(|button| button.is_null() || SetWindowSubclass(
                     button, Some(shortcut_restore_button_proc), SHORTCUT_RESTORE_SUBCLASS, h as usize,
                 ) == 0)))
-            || (area == SettingsArea::Host
-                && (translation_picker.is_null() || local_path_buttons.iter().any(|button| button.is_null())
-                    || record_keys.into_iter().any(|button| !hotkey_recorder::attach(button))))
+            || (area == SettingsArea::Host && translation_picker.is_null())
             || (area == SettingsArea::Anywhere
-                && [dispatch_picker, dispatch_label, dispatch_help, search_preset_model].iter().any(|field| field.is_null()))
+                && [dispatch_picker, dispatch_label, dispatch_help].iter().any(|field| field.is_null()))
         {
             DETACHED_EDITOR_FOCUS.with(|states| states.borrow_mut().remove(&(h as usize)));
             DestroyWindow(h);
@@ -1315,9 +1202,6 @@ impl Editor {
         let custom_checks = checks.iter().all(|&h| {
             SetWindowSubclass(h, Some(check_subclass), CHECK_SUBCLASS, 0) != 0
         });
-        if area == SettingsArea::Anywhere {
-            PRESET_SEARCH_REVISION.with(|values| values.borrow_mut().insert(h as usize, 0));
-        }
         let mut editor = Self {
             h,
             detached,
@@ -1335,8 +1219,6 @@ impl Editor {
             heading,
             empty,
             list,
-            command_scope, scope: Scope::All, scope_choices: Vec::new(),
-            scope_drop: Cell::new(None), command_rows: Vec::new(),
             shortcut_find_label,
             shortcut_find_edit,
             shortcut_find_next,
@@ -1353,8 +1235,6 @@ impl Editor {
             save,
             cancel,
             browse,
-            local_path_buttons,
-            record_keys,
             script_editor,
             match_toggle,
             match_label,
@@ -1364,9 +1244,6 @@ impl Editor {
             match_open: false,
             password,
             credentials: Changes::default(),
-            saved_preset_connections: if area == SettingsArea::Anywhere {
-                current.saved_preset_connections()
-            } else { BTreeSet::new() },
             original_targets: if area == SettingsArea::Anywhere {
                 current.providers.iter().filter_map(|p| credentials::target(config_dir, p).ok()).collect()
             } else {
@@ -1387,7 +1264,6 @@ impl Editor {
             translation_drop: None,
             provider_picker,
             provider_label,
-            search_preset_model,
             provider_choices: Vec::new(),
             provider_index: 0,
             provider_drop: None,
@@ -1417,7 +1293,6 @@ impl Editor {
             shortcut_restore_baseline: None,
             local_new: false,
             shortcut_template: None,
-            shortcut_additions: Vec::new(),
             accept: false,
             done: false,
         };
@@ -1435,8 +1310,7 @@ impl Editor {
         }
         add_choices(appearance[0], &THEME_CHOICES);
         add_choices(appearance[1], &LAYOUT_CHOICES);
-        add_choices(appearance[appearance_slot(LIVE_PANEL_LAYOUT)], &PANEL_LAYOUT_CHOICES);
-        add_choices(appearance[appearance_slot(LIVE_DOUBLE_PINYIN)], &SHUANGPIN_CHOICES);
+        add_choices(appearance[2], &SHUANGPIN_CHOICES);
         if area == SettingsArea::Anywhere {
             add_choices(dispatch_picker, &DISPATCH_CHOICES);
             if msg(dispatch_picker, CB_GETCOUNT, 0, 0) != DISPATCH_CHOICES.len() as isize {
@@ -1526,10 +1400,7 @@ impl Editor {
             } else { 0 };
             let vision_extra = if self.mode == Mode::Providers && self.index.is_some() { VISION_EXTRA_HEIGHT } else { 0 };
             let extra = dispatch_extra + vision_extra + if match_open { MATCH_EXTRA_HEIGHT } else { 0 };
-            // Below the width required for three legible flags on one line,
-            // keep the stacked controls and allow the form to scroll.
-            let min_form = if self.mode == Mode::Commands && client.right * 96 / dpi < 448 { 490 } else { MIN_FORM_HEIGHT };
-            let height = px(min_form + extra).max(client.bottom);
+            let height = px(MIN_FORM_HEIGHT + extra).max(client.bottom);
             let previous = scroll_info(self.h, SIF_POS).nPos;
             let scroll = SCROLLINFO {
                 cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
@@ -1550,7 +1421,7 @@ impl Editor {
             // Adding the vertical bar can change the available client width.
             GetClientRect(self.h, &mut client);
             let w = client.right * 96 / dpi;
-            let h = (client.bottom * 96 / dpi - extra).max(min_form);
+            let h = (client.bottom * 96 / dpi - extra).max(MIN_FORM_HEIGHT);
             let rail_mode = w >= RAIL_AT;
             let old_navigation = self.category();
             let nav_focused = GetFocus() == old_navigation;
@@ -1628,9 +1499,9 @@ impl Editor {
                     msg(h, WM_SETFONT, self.font as usize, 1);
                 }
                 for field in [self.template_shortcut, self.restore_shortcut, self.restore_shortcut_hint, self.import_shortcut,
-                    self.command_scope, self.shortcut_find_label, self.shortcut_find_edit, self.shortcut_find_next,
-                    self.translation_picker, self.dispatch_picker, self.dispatch_label, self.dispatch_help, self.search_preset_model]
-                    .into_iter().chain(self.local_path_buttons).chain(self.record_keys).filter(|field| !field.is_null())
+                    self.shortcut_find_label, self.shortcut_find_edit, self.shortcut_find_next,
+                    self.translation_picker, self.dispatch_picker, self.dispatch_label, self.dispatch_help]
+                    .into_iter().filter(|field| !field.is_null())
                 {
                     msg(field, WM_SETFONT, self.font as usize, 1);
                 }
@@ -1699,13 +1570,7 @@ impl Editor {
                 }
             }
             let list_bottom = if m == Mode::Commands { action_y - 83 } else { action_y };
-            let list_top = if m == Mode::Commands {
-                rect(self.command_scope, content, form_top, collection, 180);
-                msg(self.command_scope, CB_SETDROPPEDWIDTH, px(collection.max(230)) as usize, 0);
-                show(self.command_scope, true);
-                form_top + 28
-            } else { form_top };
-            rect(self.list, content, list_top, collection, list_bottom - list_top - 8);
+            rect(self.list, content, form_top, collection, list_bottom - form_top - 8);
             if m == Mode::Commands {
                 rect(self.template_shortcut, content, action_y - 34, collection, 28);
                 show(self.template_shortcut, true);
@@ -1747,10 +1612,6 @@ impl Editor {
                 SetFocus(self.category());
             }
             let mut y = form_top;
-            let file_scope_label = if compact { 86 } else { 104 };
-            let file_scope_check = if compact { 114 } else { 136 };
-            let inline_file_scope = m == Mode::Commands
-                && w - left - EDGE >= file_scope_label + file_scope_check + 78;
             let gap = if compact {
                 2
             } else if h < 530 {
@@ -1803,9 +1664,6 @@ impl Editor {
                 if i == PRESET_PROVIDER_FIELD {
                     show(self.provider_label, is_provider && f.is_some());
                     show(self.provider_picker, is_provider && f.is_some());
-                    if !self.search_preset_model.is_null() {
-                        show(self.search_preset_model, is_provider && f.is_some());
-                    }
                 }
                 let standard_edit = m != Mode::Appearance && !is_password && !is_provider && !is_dispatch
                     && paragraph.is_none() && f.is_some_and(|f| !f.check);
@@ -1813,6 +1671,12 @@ impl Editor {
                 show(self.texts[i], standard_edit && !is_translation);
                 show(self.checks[i], f.is_some_and(|f| f.check));
                 if let Some(f) = f {
+                    if m == Mode::Commands && i == FILE_EXTENSIONS_FIELD {
+                        put(active_label, f.name);
+                        rect(active_label, content, list_bottom, collection, 18);
+                        rect(self.texts[i], content, list_bottom + 20, collection, 22);
+                        continue;
+                    }
                     let label = if compact && m == Mode::Commands && i == 5 {
                         "捕获组（选填）"
                     } else {
@@ -1838,29 +1702,6 @@ impl Editor {
                         f.tall
                     };
                     let script = i == 2 && m == Mode::Commands;
-                    if inline_file_scope && i == COMMAND_PANEL_FILES_ONLY_FIELD { continue; }
-                    if inline_file_scope && i == FILE_EXTENSIONS_FIELD {
-                        // Keep the opt-in next to its rule, without displacing the footer
-                        // of the compact window. Narrow forms stack and already scroll.
-                        let check_x = w - EDGE - file_scope_check;
-                        rect(active_label, left, y + 3, file_scope_label - 4, row_height);
-                        rect(self.text_at(i), left + file_scope_label, y,
-                            check_x - left - file_scope_label - 8, row_height);
-                        rect(self.checks[COMMAND_PANEL_FILES_ONLY_FIELD], check_x, y, file_scope_check, row_height);
-                        y += row_height + gap;
-                        continue;
-                    }
-                    if m == Mode::Commands && (6..=8).contains(&i) && w - left - EDGE >= 276 {
-                        // Keep the two text fields and all three flags usable in the
-                        // compact plugin window without overlapping the command list.
-                        let slots = ["匹配纯网址", "传入输入内容", "运行前确认"];
-                        let space = w - left - EDGE;
-                        let n = i as i32 - 6;
-                        put(self.checks[i], slots[n as usize]);
-                        rect(self.checks[i], left + space*n/3, y, space*(n+1)/3-space*n/3, row_height);
-                        if i == 8 { y += row_height + gap; }
-                        continue;
-                    }
                     if f.check {
                         rect(self.checks[i], left, y, w - left - 16, row_height);
                     } else {
@@ -1868,16 +1709,7 @@ impl Editor {
                             active_label,
                             left, y + 3, tag - 5, row_height,
                         );
-                        let has_model_search = is_provider && !self.search_preset_model.is_null();
-                        let available = w - EDGE - left - tag;
-                        // In a narrow settings window, shrink the combo before
-                        // hiding either way to choose a connection.
-                        let search_width = (available / 2).clamp(70, 96);
-                        let recorder = m == Mode::General && i < self.record_keys.len();
-                        let record_width = (available / 2).clamp(60, 104);
-                        if recorder { rect(self.record_keys[i], w - EDGE - record_width, y, record_width, row_height); }
-                        let reserved = if recorder { EDGE + record_width + 6 } else if script && inline_script { 174 }
-                            else if has_model_search { EDGE + search_width + 6 } else { 18 };
+                        let reserved = if script && inline_script { 174 } else { 18 };
                         rect(
                             if m == Mode::Appearance {
                                 self.appearance[i]
@@ -1897,11 +1729,6 @@ impl Editor {
                             w - left - tag - reserved,
                             if m == Mode::Appearance || is_provider || is_dispatch || is_translation { 176 } else { row_height },
                         );
-                        if has_model_search {
-                            rect(self.search_preset_model, w - EDGE - search_width, y,
-                                search_width, row_height.max(20));
-                            msg(self.provider_picker, CB_SETDROPPEDWIDTH, px(available.max(160)) as usize, 0);
-                        }
                         if script {
                             if !inline_script {
                                 y += row_height + gap;
@@ -1911,14 +1738,6 @@ impl Editor {
                         }
                     }
                     y += row_height + gap;
-                    if m == Mode::LocalLaunch && i == LOCAL_PATH_FIELD {
-                        let start = if w - EDGE - left - tag >= 208 { left + tag } else { left };
-                        let width = ((w - EDGE - start - 8) / 2).min(100);
-                        let height = row_height.max(22);
-                        rect(self.local_path_buttons[0], start, y, width, height);
-                        rect(self.local_path_buttons[1], start + width + 8, y, width, height);
-                        y += height + gap;
-                    }
                     if password_visible && i == MODEL_FIELD {
                         let button_width = tag - 7;
                         rect(self.fetch_models, left, y, button_width, row_height.max(22));
@@ -1937,12 +1756,6 @@ impl Editor {
                 self.refresh_dispatch_controls();
             }
             show(self.browse, m == Mode::Commands && self.index.is_some());
-            for button in self.record_keys.into_iter().filter(|b| !b.is_null()) {
-                show(button, m == Mode::General);
-            }
-            for button in self.local_path_buttons.into_iter().filter(|button| !button.is_null()) {
-                show(button, m == Mode::LocalLaunch && self.index.is_some());
-            }
             show(
                 self.script_editor,
                 m == Mode::Commands && self.index.is_some(),
@@ -1957,80 +1770,7 @@ impl Editor {
             }
         }
     }
-    // index always addresses the configuration draft. The native list and
-    // native activation receipts address only rows of the current projection.
-    fn visible_row(&self, doc: usize) -> Option<usize> {
-        if self.mode == Mode::Commands { self.command_rows.iter().position(|&i| i == doc) }
-        else { Some(doc) }
-    }
-    fn doc_row(&self, visible: usize) -> Option<usize> {
-        if self.mode == Mode::Commands { self.command_rows.get(visible).copied() }
-        else { Some(visible) }
-    }
-    fn fill_command_scope(&mut self) {
-        self.scope_choices = Scope::choices(&self.general.shortcuts);
-        let active = self.scope_choices.iter().position(|scope| scope == &self.scope).unwrap_or(0);
-        self.scope = self.scope_choices[active].clone();
-        self.scope_drop.set(None);
-        msg(self.command_scope, CB_RESETCONTENT, 0, 0);
-        for scope in &self.scope_choices {
-            msg(self.command_scope, CB_ADDSTRING, 0, wide(&scope.label()).as_ptr() as isize);
-        }
-        msg(self.command_scope, CB_SETCURSEL, active, 0);
-        self.command_rows = self.scope.rows(&self.general.shortcuts);
-    }
-    fn active_scope_choice(&self) -> usize {
-        self.scope_choices.iter().position(|s| s == &self.scope).unwrap_or(0)
-    }
-    fn reset_scope_selection(&self) {
-        if self.command_scope.is_null() { return; }
-        self.scope_drop.set(None);
-        if msg(self.command_scope, CB_GETDROPPEDSTATE, 0, 0) != 0 {
-            msg(self.command_scope, CB_SHOWDROPDOWN, 0, 0);
-        }
-        msg(self.command_scope, CB_SETCURSEL, self.active_scope_choice(), 0);
-    }
-    fn shortcut_path_missing(&self, row: usize) -> bool {
-        self.general.shortcuts.get(row).is_none_or(|item| !extension_ok(&item.path))
-    }
-    fn cannot_leave_shortcut_addition(&self, row: usize) -> bool {
-        self.shortcut_additions.contains(&row) && self.shortcut_path_missing(row)
-            && !extension_ok(unquote_windows_path(self.val(2).trim()))
-    }
-    fn scope_notification(&mut self, code: u16) -> Res<()> {
-        let old = self.active_scope_choice();
-        let apply = match u32::from(code) {
-            CBN_DROPDOWN => { self.scope_drop.set(Some(false)); false }
-            CBN_SELENDOK if self.scope_drop.get().is_some() => { self.scope_drop.set(Some(true)); false }
-            CBN_SELENDCANCEL if self.scope_drop.get().is_some() => { self.scope_drop.set(Some(false)); false }
-            CBN_CLOSEUP => match self.scope_drop.take() {
-                Some(true) => true,
-                Some(false) => { msg(self.command_scope, CB_SETCURSEL, old, 0); false }
-                None => false,
-            },
-            CBN_SELCHANGE => self.scope_drop.get().is_none() && msg(self.command_scope, CB_GETDROPPEDSTATE, 0, 0) == 0,
-            _ => false,
-        };
-        if !apply { return Ok(()); }
-        let choice = usize::try_from(msg(self.command_scope, CB_GETCURSEL, 0, 0)).ok()
-            .and_then(|i| self.scope_choices.get(i)).cloned();
-        if let Some(scope) = choice.filter(|s| s != &self.scope) {
-            if self.index.is_some_and(|row| self.cannot_leave_shortcut_addition(row)) {
-                msg(self.command_scope, CB_SETCURSEL, old, 0);
-                return Err(SHORTCUT_ADD_PATH_REQUIRED.into());
-            }
-            if !self.plugin_fields_unchanged() {
-                msg(self.command_scope, CB_SETCURSEL, old, 0);
-                return Err("请先保存或恢复当前指令的修改，再切换分类。".into());
-            }
-            self.scope = scope;
-            self.fill();
-            put(self.err, "");
-        }
-        Ok(())
-    }
     fn fill(&mut self) {
-        invalidate_preset_search(self.h);
         self.cancel_shortcut_import();
         shortcut_transfer::record_enter(self.h, None);
         if !self.restore_shortcut.is_null() { invalidate_restore(self.h); }
@@ -2046,7 +1786,6 @@ impl Editor {
         put(self.hint, self.mode.hint());
         put(self.empty, self.mode.empty());
         msg(self.list, LB_RESETCONTENT, 0, 0);
-        if self.mode == Mode::Commands { self.fill_command_scope(); }
         let options: Vec<String> = match self.mode {
             Mode::General | Mode::Appearance => vec![],
             Mode::Agents => self
@@ -2055,7 +1794,10 @@ impl Editor {
                 .iter()
                 .map(|v| format!("{}   [{}]", v.name, v.keyword))
                 .collect(),
-            Mode::Commands => self.command_rows.iter().map(|&i| &self.general.shortcuts[i])
+            Mode::Commands => self
+                .general
+                .shortcuts
+                .iter()
                 .map(|v| if v.keyword.is_empty() { "新指令（未保存）".into() }
                     else { format!("{}   [{}]", v.name, v.keyword) })
                 .collect(),
@@ -2075,20 +1817,18 @@ impl Editor {
         for x in &options {
             msg(self.list, LB_ADDSTRING, 0, wide(x).as_ptr() as isize);
         }
-        self.index = if self.mode == Mode::Commands {
-            self.index.filter(|i| self.command_rows.contains(i)).or_else(|| self.command_rows.first().copied())
-        } else if options.is_empty() {
+        self.index = if options.is_empty() {
             None
         } else {
             Some(self.index.unwrap_or(0).min(options.len() - 1))
         };
-        if let Some(i) = self.index.and_then(|doc| self.visible_row(doc)) {
+        if let Some(i) = self.index {
             msg(self.list, LB_SETCURSEL, i, 0);
         }
         // Win32 edit handles are shared by all modes. Clear unrelated cues
         // on mode switches so a local path example never appears in an AI form.
         let cues = if self.mode == Mode::LocalLaunch {
-            ["留空时使用文件或文件夹名称", r"例如：D:\Apps\Editor.exe"]
+            ["例如：我的编辑器", r"例如：D:\Apps\Editor.exe"]
         } else {
             ["", ""]
         };
@@ -2111,8 +1851,7 @@ impl Editor {
             (Mode::Appearance, _) => {
                 select_choice(self.appearance[0], &THEME_CHOICES, &self.general.ui_theme);
                 select_choice(self.appearance[1], &LAYOUT_CHOICES, &self.general.result_layout);
-                select_choice(self.appearance[appearance_slot(LIVE_PANEL_LAYOUT)], &PANEL_LAYOUT_CHOICES, &self.general.panel_grid);
-                select_choice(self.appearance[appearance_slot(LIVE_DOUBLE_PINYIN)], &SHUANGPIN_CHOICES, &self.general.double_pinyin);
+                select_choice(self.appearance[2], &SHUANGPIN_CHOICES, &self.general.double_pinyin);
             }
             (Mode::General, _) => {
                 self.values(&[
@@ -2154,8 +1893,6 @@ impl Editor {
                 self.flag(6, url);
                 self.flag(7, v.use_input);
                 self.flag(8, v.confirm);
-                self.flag(COMMAND_PANEL_FILES_ONLY_FIELD, v.panel_files_only);
-                put(self.texts[COMMAND_CATEGORY_FIELD], v.category.as_deref().unwrap_or(""));
                 put(self.texts[FILE_EXTENSIONS_FIELD], &v.file_extensions.join(","));
                 msg(self.texts[FILE_EXTENSIONS_FIELD], 0x1501, 0, wide("例如 png,jpg").as_ptr() as isize);
             }
@@ -2186,9 +1923,6 @@ impl Editor {
         unsafe {
             EnableWindow(self.remove, self.index.is_some() as i32);
             if !self.template_shortcut.is_null() {
-                if self.index.is_none() && self.scope != Scope::All {
-                    put(self.empty, "本分类还没有指令。可添加一条，或切换到全部指令。");
-                }
                 let has_items = self.index.is_some();
                 EnableWindow(self.template_shortcut, (has_items && self.shortcut_template.is_none()) as i32);
                 EnableWindow(self.shortcut_find_edit, has_items as i32);
@@ -2198,7 +1932,7 @@ impl Editor {
         self.layout();
         self.loaded_plugin_fields = self.plugin_field_values();
         self.shortcut_restore_baseline = (|| {
-            if self.mode != Mode::Commands { return None; }
+            if self.restore_shortcut.is_null() { return None; }
             let row = self.index?;
             Some(ShortcutRestoreBaseline { row, record: self.general.shortcuts.get(row)?.clone(),
                 values: self.loaded_plugin_fields.as_ref()?.clone() })
@@ -2214,12 +1948,12 @@ impl Editor {
 
     fn plugin_field_values_at(&self, selected_list_row: Option<usize>) -> Option<Vec<PluginFieldValue>> {
         if self.area == SettingsArea::Host || self.category_drop.is_some()
-            || self.provider_drop.is_some() || self.catalog_drop.is_some() || self.dispatch_drop.is_some() || self.scope_drop.get().is_some()
-            || [self.cat, self.provider_picker, self.model_catalog, self.dispatch_picker, self.command_scope].into_iter()
+            || self.provider_drop.is_some() || self.catalog_drop.is_some() || self.dispatch_drop.is_some()
+            || [self.cat, self.provider_picker, self.model_catalog, self.dispatch_picker].into_iter()
                 .filter(|control| !control.is_null())
                 .any(|control| msg(control, CB_GETDROPPEDSTATE, 0, 0) != 0)
             || unsafe { IsWindow(self.list) } == 0
-            || msg(self.list, LB_GETCURSEL, 0, 0) != selected_list_row.and_then(|doc| self.visible_row(doc)).map_or(-1, |row| row as isize)
+            || msg(self.list, LB_GETCURSEL, 0, 0) != selected_list_row.map_or(-1, |row| row as isize)
             // A pending key is always a draft. Never copy its value.
             || edit_length(self.password)? != 0 || composing(self.password)
         {
@@ -2421,103 +2155,13 @@ impl Editor {
         };
         if apply {
             let index = msg(self.provider_picker, CB_GETCURSEL, 0, 0) as usize;
-            self.apply_preset_provider(index);
-        }
-        if self.index.is_some() { self.refresh_dispatch_controls(); }
-    }
-
-    fn apply_preset_provider(&mut self, index: usize) -> bool {
-        let Some(choice) = self.provider_choices.get(index) else { return false; };
-        let changed = Some(choice) != self.provider_choices.get(self.provider_index);
-        if index != self.provider_index {
-            // Preserve the combo's existing clearing of these opt-ins even
-            // when a legacy list has two rows with the very same ID.
-            if self.offer_file_body { self.flag(DISPATCH_FILE_BODY_FIELD, false); }
-            if self.offer_panel_png { self.flag(DISPATCH_PANEL_PNG_FIELD, false); }
-        }
-        self.provider_index = index;
-        if changed {
-            // The picker and the combo share the exact same remapping rule.
-            // A new destination may not inherit the old attachment opt-ins.
-            for field in [DISPATCH_IMAGE_FIELD, DISPATCH_FILE_BODY_FIELD, DISPATCH_PANEL_PNG_FIELD,
-                DISPATCH_PANEL_JPEG_FIELD, DISPATCH_PANEL_LARGE_JPEG_FIELD]
-            {
-                self.flag(field, false);
+            if index < self.provider_choices.len() && index != self.provider_index {
+                self.provider_index = index;
+                // A new destination must not inherit the explicit Explorer opt-ins.
+                if self.offer_file_body { self.flag(DISPATCH_FILE_BODY_FIELD, false); }
+                if self.offer_panel_png { self.flag(DISPATCH_PANEL_PNG_FIELD, false); }
             }
-            if self.match_open { put(self.match_result, "样本或预设已变更，点「检查」。"); }
         }
-        changed
-    }
-
-    fn preset_search_current(&self, owner: HWND, revision: u64) -> bool {
-        self.area == SettingsArea::Anywhere && self.mode == Mode::Agents && self.index.is_some()
-            && !self.done && self.modal_return_is_current()
-            && preset_search_revision(self.h) == Some(revision)
-            && msg(self.provider_picker, CB_GETCOUNT, 0, 0) == self.provider_choices.len() as isize
-            && unsafe { GetForegroundWindow() == owner && GetAncestor(self.h, GA_ROOT) == owner
-                && IsWindowVisible(self.h) != 0 && IsWindowEnabled(self.h) != 0
-                && IsWindowVisible(self.search_preset_model) != 0 && IsWindowEnabled(self.search_preset_model) != 0 }
-    }
-
-    fn search_preset_provider(&mut self, revision: u64, fixture: Option<ModelPickerFixture>) -> Res<()> {
-        let owner = unsafe { GetAncestor(self.h, GA_ROOT) };
-        if !self.preset_search_current(owner, revision)
-            || unsafe { GetFocus() } != self.search_preset_model
-        { return Ok(()); }
-        let Some(row) = self.index else { return Ok(()); };
-        let Some(preset) = self.general.presets.get(row) else { return Ok(()); };
-        let Some(fields) = self.plugin_field_values() else { return Ok(()); };
-        let previous = self.provider_index;
-        let mut counts = BTreeMap::<String, usize>::new();
-        for provider in &self.general.providers {
-            *counts.entry(provider.id.to_lowercase()).or_default() += 1;
-        }
-        let (bindings, choices): (Vec<_>, Vec<_>) =
-            self.general.providers.iter().enumerate().filter_map(|(i, provider)| {
-                let combo_row = i + 1; // row 0 is explicitly unbound.
-                let id = self.provider_choices.get(combo_row)?.as_deref()?;
-                if !provider.id.eq_ignore_ascii_case(id) || counts.get(&provider.id.to_lowercase()) != Some(&1) {
-                    return None;
-                }
-                let endpoint = provider.endpoint().ok()?;
-                let (alias, model) = crate::app::text_preset_direct_labels(provider).ok()?;
-                if alias.is_empty() || alias != provider.id || model != provider.model
-                    || alias.trim() != alias || model.trim() != model || model.is_empty()
-                { return None; }
-                // Show only the canonical origin, never endpoint path,
-                // query, credential data, or environment variable name.
-                Some(((combo_row, provider), ModelChoice::new(&alias, &model, endpoint.origin().ascii_serialization())))
-            }).unzip();
-        if choices.is_empty() {
-            return Err("没有可搜索的有效模型连接。可在「模型连接」检查配置，或使用原下拉框。".into());
-        }
-        let selected = bindings.iter().position(|(combo_row, _)| *combo_row == previous);
-        let picked = anywhere_model_picker::choose_for_preset(owner, &choices, selected, fixture);
-        if !self.preset_search_current(owner, revision) || self.index != Some(row)
-            || self.general.presets.get(row) != Some(preset) || self.provider_index != previous
-            || self.plugin_field_values().as_ref() != Some(&fields)
-        { return Ok(()); }
-        // Win32 can return focus to the frame rather than its child. Restore
-        // only the exact still-current trigger, never another focused control.
-        let focus = unsafe { GetFocus() };
-        if focus == owner || focus == self.h || focus.is_null() {
-            unsafe { SetFocus(self.search_preset_model); }
-        }
-        if unsafe { GetFocus() } != self.search_preset_model || !self.preset_search_current(owner, revision) {
-            return Ok(());
-        }
-        let Some((combo_row, provider)) = picked?.and_then(|index| bindings.get(index).copied())
-            .filter(|(combo_row, _)| *combo_row != previous)
-        else { return Ok(()); };
-        if self.general.providers.get(combo_row - 1) != Some(provider)
-            || !self.provider_choices.get(combo_row).and_then(Option::as_deref)
-                .is_some_and(|id| provider.id.eq_ignore_ascii_case(id))
-            || msg(self.provider_picker, CB_SETCURSEL, combo_row, 0) != combo_row as isize
-        { return Ok(()); }
-
-        self.provider_notification(CBN_SELCHANGE as u16);
-        put(self.err, "已选入预设草稿。保存后生效；没有发送请求。");
-        Ok(())
     }
 
     fn invalidate_provider_vision_if_changed(&mut self) {
@@ -2806,67 +2450,35 @@ impl Editor {
         if require_path && (path.is_empty() || !extension_ok(path)) {
             return Err("请选择 .ps1、.exe、.cmd 或 .bat 文件。".into());
         }
-        let (panel_files_only, file_extensions) = self.read_shortcut_panel_files(path)?;
-        let current = &self.general.shortcuts[index];
-        let preserve_literal = self.shortcut_template.is_some();
-        let args_units = plugin_edit_units(self.text_at(COMMAND_ARGUMENTS_FIELD))
-            .ok_or("无法完整读取静态参数，请结束输入法组字或缩短参数。")?;
-        let loaded_args = self.shortcut_restore_baseline.as_ref().filter(|base|
-            base.row == index && matches!(base.values.get(COMMAND_ARGUMENTS_FIELD),
-                Some(PluginFieldValue::Text(units)) if units == &args_units));
-        let args = if let Some(base) = loaded_args {
-            // Win32's multiline text cannot distinguish a line break inside
-            // an argument from a delimiter. Unedited text is not a new argv.
-            base.record.args.clone()
-        } else {
-            let text = String::from_utf16(&args_units).map_err(|_| "静态参数包含无法识别的文字。")?;
-            if preserve_literal && text == shortcut_args_text(&current.args, template) {
-                current.args.clone()
-            } else {
-                text.lines().map(str::to_owned).collect()
-            }
-        };
-        Ok(Shortcut {
-            category: shortcut_library::category(&self.val(COMMAND_CATEGORY_FIELD))?,
-            history_id: current.history_id.clone(),
-            name,
-            keyword,
-            path: if preserve_literal && raw_path == current.path { current.path.clone() } else { path.to_owned() },
-            args,
-            use_input: self.checked(7),
-            confirm: self.checked(8),
-            matchers: self.read_shortcut_text_matchers(index)?,
-            file_extensions,
-            panel_files_only,
-        })
-    }
-
-    fn read_shortcut_panel_files(&self, path: &str) -> Res<(bool, Vec<String>)> {
         let raw_extensions = self.val(FILE_EXTENSIONS_FIELD);
         if raw_extensions.len() > 192 {
             return Err("面板文件后缀输入过长。".into());
         }
-        let files_only = self.checked(COMMAND_PANEL_FILES_ONLY_FIELD);
-        let extensions = core::shortcut_panel_file_extensions(
-            Path::new(path), files_only, raw_extensions
-                .split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | '，' | '、'))
-                .filter(|part| !part.is_empty()),
-        )?;
-        Ok((files_only, extensions))
-    }
-
-    fn read_shortcut_text_matchers(&self, index: usize) -> Res<Vec<crate::plugins::RuleDef>> {
-        // File-scope edits must not trim or reconstruct untouched text
-        // rules. An unscoped regex can also be used by Home and Workbench.
-        if let Some(base) = self.shortcut_restore_baseline.as_ref().filter(|base| base.row == index) {
-            let unchanged = [4, 5].into_iter().all(|i| {
-                matches!(base.values.get(i), Some(PluginFieldValue::Text(units))
-                    if plugin_edit_units(self.text_at(i)).as_ref() == Some(units))
-            }) && matches!(base.values.get(6), Some(PluginFieldValue::Choice(choice))
-                if (*choice == BST_CHECKED as isize) == self.checked(6));
-            if unchanged { return Ok(base.record.matchers.clone()); }
+        let file_extensions = core::shortcut_file_extensions(raw_extensions
+            .split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | '，' | '、'))
+            .filter(|part| !part.is_empty()))?;
+        if !file_extensions.is_empty() && !core::supported_file_shortcut(Path::new(path)) {
+            return Err("处理面板选中文件的快捷指令只支持 .ps1 或 .exe。".into());
         }
-        merge_simple(&self.general.shortcuts[index].matchers, &self.one(4), &self.one(5), self.checked(6))
+        let current = &self.general.shortcuts[index];
+        let preserve_literal = self.shortcut_template.is_some();
+        let args = self.val(3);
+        Ok(Shortcut {
+            history_id: current.history_id.clone(),
+            name,
+            keyword,
+            path: if preserve_literal && raw_path == current.path { current.path.clone() } else { path.to_owned() },
+            // While a template is staged, unchanged text retains the exact argument structure.
+            args: if preserve_literal && args == shortcut_args_text(&current.args, template) {
+                current.args.clone()
+            } else {
+                args.lines().map(str::to_owned).collect()
+            },
+            use_input: self.checked(7),
+            confirm: self.checked(8),
+            matchers: merge_simple(&current.matchers, &self.one(4), &self.one(5), self.checked(6))?,
+            file_extensions,
+        })
     }
 
     // Parse the controls without applying them: Save and the sample inspect the same draft.
@@ -3037,7 +2649,7 @@ impl Editor {
             let shortcut = self.read_shortcut(index, false)?;
             let [home, panel] = crate::plugins::Registry::preview_shortcut(&shortcut, &sample)?;
             Ok(format_shortcut_preview(home.as_deref(), panel.as_deref(), shortcut.use_input,
-                shortcut.panel_files_only, sample.contains(['\r', '\n']), at_limit))
+                sample.contains(['\r', '\n']), at_limit))
         })();
         let shown = preview.unwrap_or_else(|error| compact_match_text(&error, 72));
         put(self.match_result, &shown);
@@ -3283,27 +2895,7 @@ impl Editor {
                 let pristine = self.shortcut_template.as_ref().is_some_and(|draft| draft.row != i)
                     && selected_list_row.is_some_and(|row| row < self.general.shortcuts.len())
                     && self.plugin_fields_unchanged_at(selected_list_row);
-                // Label, category and panel file rules may be edited
-                // without round-tripping the unrelated command payload.
-                let metadata_or_file_scope = self.shortcut_template.is_none().then(|| {
-                    let base = self.shortcut_restore_baseline.as_ref().filter(|base| base.row == i)?;
-                    let now = self.plugin_field_values_at(selected_list_row)?;
-                    (now.len() == base.values.len() && extension_ok(&base.record.path)
-                        && valid_keyword(&base.record.name, &base.record.keyword).is_ok()
-                        && now.iter().zip(&base.values).enumerate()
-                        .all(|(n, (a, b))| matches!(n, 0 | COMMAND_CATEGORY_FIELD
-                            | FILE_EXTENSIONS_FIELD | COMMAND_PANEL_FILES_ONLY_FIELD) || a == b))
-                        .then(|| (base.record.clone(), now.first() != base.values.first()))
-                }).flatten();
-                if let Some((mut exact, renamed)) = metadata_or_file_scope {
-                    if renamed {
-                        exact.name = self.one(0);
-                        valid_keyword(&exact.name, &exact.keyword)?;
-                    }
-                    exact.category = shortcut_library::category(&self.val(COMMAND_CATEGORY_FIELD))?;
-                    (exact.panel_files_only, exact.file_extensions) = self.read_shortcut_panel_files(&exact.path)?;
-                    self.general.shortcuts[i] = exact;
-                } else if !pristine {
+                if !pristine {
                     self.general.shortcuts[i] = self.read_shortcut(i, true)?;
                     if self.shortcut_template.is_some() {
                         // A failed Save can leave a newly staged row visible.
@@ -3313,10 +2905,9 @@ impl Editor {
             }
             (Mode::LocalLaunch, Some(i)) => {
                 let name = self.one(0);
-                let path = self.one(LOCAL_PATH_FIELD);
-                let entry = LocalLaunchEntry::from_editor(
-                    &name, Path::new(unquote_windows_path(&path)), local_plain_file,
-                ).map_err(|error| error.to_string())?;
+                let path = self.one(1);
+                let entry = LocalLaunchEntry::new(name, PathBuf::from(unquote_windows_path(&path)))
+                    .map_err(|error| error.to_string())?;
                 let mut next = self.general.local_launch.as_slice().to_vec();
                 if let Some(old) = next.get_mut(i) {
                     *old = entry;
@@ -3419,9 +3010,7 @@ impl Editor {
                         .map(|x| x.keyword.as_str())
                         .chain(self.general.shortcuts.iter().map(|x| x.keyword.as_str())),
                 );
-                self.shortcut_additions.push(self.general.shortcuts.len());
                 self.general.shortcuts.push(Shortcut {
-                    category: self.scope.new_category(),
                     history_id: None,
                     name: "新指令".into(),
                     keyword: key,
@@ -3431,7 +3020,6 @@ impl Editor {
                     confirm: true,
                     matchers: vec![],
                     file_extensions: vec![],
-                    panel_files_only: false,
                 });
                 self.general.shortcuts.len()
             }
@@ -3469,12 +3057,12 @@ impl Editor {
     fn restore_shortcut_fields(&mut self, receipt: ShortcutRestoreReceipt) -> Res<()> {
         if self.area != SettingsArea::Shortcuts || self.mode != Mode::Commands
             || !self.detached.is_some_and(crate::plugin_frame::Identity::accepts_ui)
-            || self.index.is_none() || self.index != self.doc_row(receipt.row)
-            || msg(self.list, LB_GETCOUNT, 0, 0) != self.command_rows.len() as isize
+            || self.index != Some(receipt.row)
+            || msg(self.list, LB_GETCOUNT, 0, 0) != self.general.shortcuts.len() as isize
             || composing(self.shortcut_find_edit) || composing(self.match_sample)
             || shortcut_restore_receipt(self.h, self.restore_shortcut).as_ref() != Some(&receipt)
         { return Ok(()); }
-        let row = self.index.expect("checked current document row");
+        let row = receipt.row;
         let Some(baseline) = self.shortcut_restore_baseline.as_ref().filter(|base| base.row == row)
             else { return Ok(()); };
         let Some(current_record) = self.general.shortcuts.get(row) else { return Ok(()); };
@@ -3541,15 +3129,18 @@ impl Editor {
             put(self.err, "请输入名称或关键字。");
             return Ok(());
         }
-        let count = self.command_rows.len();
-        let Some((visible, target)) = shortcut_library::find_next(&self.general.shortcuts, &self.command_rows, current, &needle) else {
+        let count = self.general.shortcuts.len();
+        // Walk the staged records in native list order, wrapping once. The
+        // list is never filtered or remapped, even for an unsaved template.
+        let target = (current + 1..count).chain(0..=current).find(|&row| {
+            let record = &self.general.shortcuts[row];
+            record.name.to_lowercase().contains(&needle) || record.keyword.to_lowercase().contains(&needle)
+        });
+        let Some(target) = target else {
             put(self.err, "没有匹配的快捷指令。");
             return Ok(());
         };
         if target != current {
-            if self.cannot_leave_shortcut_addition(current) {
-                return Err(SHORTCUT_ADD_PATH_REQUIRED.into());
-            }
             if !self.plugin_fields_unchanged() {
                 return Err("请先保存或恢复当前指令的修改，再查找其他指令。".into());
             }
@@ -3562,7 +3153,7 @@ impl Editor {
             // normal capture here would normalize an untouched regex or path.
             self.index = Some(target);
             self.fill();
-            if msg(self.list, LB_GETCURSEL, 0, 0) != visible as isize
+            if msg(self.list, LB_GETCURSEL, 0, 0) != target as isize
                 || msg(self.list, LB_GETCOUNT, 0, 0) != count as isize
             {
                 self.index = Some(current);
@@ -3570,7 +3161,7 @@ impl Editor {
                 return Err("无法定位这条指令，请重试。".into());
             }
         }
-        put(self.err, &format!("已定位列表中的第 {} 条指令。", visible + 1));
+        put(self.err, &format!("已定位列表中的第 {} 条指令。", target + 1));
         Ok(())
     }
 
@@ -3585,9 +3176,6 @@ impl Editor {
         if !self.plugin_fields_unchanged() {
             return Err("请先保存或恢复这条指令的修改，再新建。".into());
         }
-        if source.panel_files_only {
-            return Err("不能从仅文件指令派生模板；请用「添加」新建，再配置面板文件规则。".into());
-        }
         // One native line per argument cannot honestly display a stored embedded newline.
         let projected_args = shortcut_args_text(&source.args, true);
         let native_units = projected_args.encode_utf16().count() + projected_args.bytes().filter(|&b| b == b'\n').count();
@@ -3599,7 +3187,6 @@ impl Editor {
         }
         let row = self.general.shortcuts.len();
         let draft = Shortcut {
-            category: source.category.clone(),
             history_id: None,
             name: "新指令".into(),
             keyword: String::new(),
@@ -3609,7 +3196,6 @@ impl Editor {
             confirm: true,
             matchers: vec![],
             file_extensions: vec![],
-            panel_files_only: false,
         };
         let original_keyword = source.keyword.to_lowercase();
         self.general.shortcuts.push(draft);
@@ -3646,84 +3232,11 @@ impl Editor {
         self.detached.is_none_or(crate::plugin_frame::Identity::accepts_ui)
     }
 
-    fn provider_removal_still_current(&self, i: usize) -> bool {
-        self.area == SettingsArea::Anywhere && self.mode == Mode::Providers
-            && self.index == Some(i) && self.modal_return_is_current() && !self.done
-            && msg(self.list, LB_GETCURSEL, 0, 0) == i as isize
-            && !EVENTS.with(|q| q.borrow().get(&(self.h as usize)).is_some_and(|events|
-                events.iter().any(|event| matches!(event, Event::Close |
-                    Event::Command(LIST | CAT_RAIL, ON_SEL) | Event::Command(CAT, _) |
-                    Event::Command(ADD | REMOVE | SAVE | CANCEL, 0)))))
-    }
-
-    // Return true if the removal was handled without staging a deletion.
-    fn inspect_connection_removal(&mut self, i: usize, pick: impl FnOnce(HWND, HMENU, RECT) -> usize) -> Res<bool> {
-        let Some(provider) = self.general.providers.get(i) else { return Ok(true); };
-        let rows = match self.general.connection_removal(&provider.id, &self.saved_preset_connections) {
-            core::ConnectionRemoval::Confirm => return Ok(false),
-            core::ConnectionRemoval::SaveBindingsFirst => {
-                return Err("预设绑定已在草稿中更改。请先保存设置，再移除这个连接。".into());
-            }
-            core::ConnectionRemoval::Rebind(rows) => rows,
-        };
-        // Open the existing preset editor, not a second settings window. No
-        // capture on cancel or navigation: it could stage a key or change grants.
-        let owner = self.modal_owner();
-        if !self.provider_removal_still_current(i) { return Ok(true); }
-        let caption = |value: &str| compact_match_text(value, 64).replace('&', "&&");
-        let chosen = unsafe {
-            let mut rect = RECT::default();
-            if GetWindowRect(self.remove, &mut rect) == 0 { return Err("无法定位移除按钮。".into()); }
-            let menu = CreatePopupMenu();
-            if menu.is_null() { return Err("无法列出使用此连接的预设。".into()); }
-            let add = |flags, id, text: &str| AppendMenuW(menu, flags, id, wide(text).as_ptr()) != 0;
-            let title = format!("「{}」仍被 {} 个预设使用，选择一项修改绑定", caption(&provider.id), rows.len());
-            let ok = add(MF_GRAYED, 0, &title) && add(MF_SEPARATOR, 0, "") &&
-                rows.iter().enumerate().all(|(n, &row)| {
-                    let p = &self.general.presets[row];
-                    add(MF_STRING, n + 1, &format!("第 {} 项 · {}  [{}]", row + 1, caption(&p.name), caption(&p.keyword)))
-                }) && add(MF_SEPARATOR, 0, "") && add(MF_STRING, rows.len() + 1, "取消，保留连接");
-            let picked = if ok { pick(owner, menu, rect) } else { 0 };
-            DestroyMenu(menu);
-            if !ok { return Err("无法完整列出使用此连接的预设。连接未移除。".into()); }
-            picked
-        };
-        let Some(&row) = chosen.checked_sub(1).and_then(|pos| rows.get(pos)) else { return Ok(true); };
-        // The menu pumps native messages. Never jump from an editor that was
-        // closed/switched underneath it, or discard pending provider edits.
-        if !self.provider_removal_still_current(i) { return Ok(true); }
-        if !self.plugin_fields_unchanged() {
-            return Err("连接有未保存的修改。请先保存或恢复这些修改，再定位预设。".into());
-        }
-        let category = Mode::for_area(self.area).iter().position(|m| *m == Mode::Agents)
-            .ok_or("未找到预设管理。连接未移除。")?;
-        self.select_category(category);
-        self.mode = Mode::Agents;
-        self.index = Some(row);
-        self.fill();
-        put(self.err, "连接未移除。请核对本预设，手动更改绑定并保存。");
-        unsafe { make_field_visible(self.h, self.provider_picker); SetFocus(self.provider_picker); }
-        Ok(true)
-    }
-
     fn remove_item(&mut self) -> Res<()> {
-        self.remove_item_with(|owner, menu, rect| unsafe {
-            TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
-                rect.left, rect.bottom, 0, owner, null()) as usize
-        }, confirm)
-    }
-
-    fn remove_item_with(&mut self, pick: impl FnOnce(HWND, HMENU, RECT) -> usize,
-        confirm: impl FnOnce(HWND, &str) -> bool) -> Res<()> {
         let Some(i) = self.index else {
             return Ok(());
         };
-        if self.mode == Mode::Providers {
-            if !self.provider_removal_still_current(i) || self.inspect_connection_removal(i, pick)? { return Ok(()); }
-            let Some(provider) = self.general.providers.get(i) else { return Ok(()); };
-            let title = format!("从本次草稿移除模型连接「{}」？保存设置后才会生效。", provider.id);
-            if !confirm(self.modal_owner(), &title) || !self.provider_removal_still_current(i) { return Ok(()); }
-        } else if !(self.mode == Mode::LocalLaunch && self.local_new)
+        if !(self.mode == Mode::LocalLaunch && self.local_new)
             && !confirm(self.modal_owner(), "从本次配置草稿移除这一项？不会删除本地文件。")
         {
             return Ok(());
@@ -3737,11 +3250,6 @@ impl Editor {
             }
             Mode::Commands => {
                 self.general.shortcuts.remove(i);
-                self.shortcut_additions.retain_mut(|row| {
-                    if *row == i { return false; }
-                    *row -= usize::from(i < *row);
-                    true
-                });
                 if self.shortcut_template.as_ref().is_some_and(|draft| draft.row == i) {
                     self.shortcut_template = None;
                     put(self.err, "");
@@ -3764,50 +3272,6 @@ impl Editor {
         self.fill();
         Ok(())
     }
-
-    fn local_picker_context(&self, button: HWND) -> Option<(HWND, usize, String, String)> {
-        let row = self.index?;
-        if self.area != SettingsArea::Host || self.mode != Mode::LocalLaunch || self.done
-            || button.is_null() || msg(self.list, LB_GETCURSEL, 0, 0) != row as isize
-        {
-            return None;
-        }
-        let owner = unsafe { GetAncestor(self.h, GA_ROOT) };
-        let current = unsafe {
-            !owner.is_null() && GetForegroundWindow() == owner
-                && IsWindowVisible(button) != 0 && IsWindowEnabled(button) != 0
-        };
-        current.then(|| (owner, row, self.val(0), self.val(LOCAL_PATH_FIELD)))
-    }
-
-    fn choose_local_path(&self, folder: bool) -> Res<()> {
-        let button = self.local_path_buttons[usize::from(folder)];
-        let Some(context) = self.local_picker_context(button).filter(|_| unsafe { GetFocus() == button })
-            else { return Ok(()); };
-        let picked = pick_local_launch_path(context.0, folder);
-        // The native dialog pumps messages. Don't write to a closed editor
-        // or an edit/list row that is no longer current when it returns.
-        if self.local_picker_context(button).as_ref() != Some(&context)
-            || EVENTS.with(|events| events.borrow().get(&(self.h as usize)).is_some_and(|pending|
-                pending.iter().any(|event| matches!(event, Event::Close
-                    | Event::Command(CAT | CAT_RAIL | LIST | ADD | REMOVE | SAVE | CANCEL, _)))))
-        {
-            return Ok(());
-        }
-        self.stage_local_choice(picked?)
-    }
-
-    fn stage_local_choice(&self, path: Option<PathBuf>) -> Res<()> {
-        let Some(path) = path else { return Ok(()); };
-        let selected = LocalLaunchEntry::new("本地启动", path).map_err(|error| error.to_string())?;
-        if !crate::native::shortcut_files_on_local_drives(&[selected.path().to_path_buf()]) {
-            return Err("请选择本地磁盘上的文件或文件夹。".into());
-        }
-        put(self.texts[LOCAL_PATH_FIELD], selected.path().to_str().ok_or("无法读取所选本地路径。")?);
-        put(self.err, "");
-        Ok(())
-    }
-
     fn browse(&self) {
         unsafe {
             let mut b = vec![0u16; 4096];
@@ -3842,7 +3306,6 @@ impl Editor {
             .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "ps1" | "cmd" | "bat"));
         if is_text_script {
             let draft = Shortcut {
-                category: None,
                 history_id: None,
                 name: String::new(),
                 keyword: String::new(),
@@ -3852,7 +3315,6 @@ impl Editor {
                 confirm: true,
                 matchers: vec![],
                 file_extensions: vec![],
-                panel_files_only: false,
             };
             if let Ok(found) = crate::native::script_path(&draft, &self.exe_dir, &self.config_dir) {
                 return self.open_as_text(&found);
@@ -3974,27 +3436,35 @@ impl Editor {
             }
             Event::Command(LIST, ON_SEL) => {
                 let n = msg(self.list, LB_GETCURSEL, 0, 0);
-                if let Some(doc) = usize::try_from(n).ok().and_then(|v| self.doc_row(v)).filter(|&doc| self.index != Some(doc)) {
+                if n >= 0 && self.index != Some(n as usize) {
                     // The native selection has moved, but these controls still display
                     // the old row until capture succeeds and fill loads the new one.
-                    if let Err(e) = self.capture_at(Some(doc)) {
-                        if let Some(i) = self.index.and_then(|r| self.visible_row(r)) {
+                    if let Err(e) = self.capture_at(Some(n as usize)) {
+                        if let Some(i) = self.index {
                             msg(self.list, LB_SETCURSEL, i, 0);
                         }
                         return Err(e);
                     }
-                    self.index = Some(doc);
+                    self.index = Some(n as usize);
                     self.fill();
                 }
             }
-            Event::Command(COMMAND_SCOPE, code) if self.mode == Mode::Commands => self.scope_notification(code)?,
             Event::Command(TRANSLATION_PROVIDER, code) if self.mode == Mode::General => {
                 self.translation_notification(code);
             }
             Event::Command(PRESET_PROVIDER, code) if self.mode == Mode::Agents => {
+                let before = self.provider_choices.get(self.provider_index).cloned();
                 self.provider_notification(code);
+                if before.as_ref() != self.provider_choices.get(self.provider_index) {
+                    // Remapping doesn't copy opted-in attachments to a new connection.
+                    self.flag(DISPATCH_IMAGE_FIELD, false);
+                    self.flag(DISPATCH_FILE_BODY_FIELD, false);
+                    self.flag(DISPATCH_PANEL_PNG_FIELD, false);
+                    self.flag(DISPATCH_PANEL_JPEG_FIELD, false);
+                    self.flag(DISPATCH_PANEL_LARGE_JPEG_FIELD, false);
+                }
+                if self.index.is_some() { self.refresh_dispatch_controls(); }
             }
-            Event::SearchPresetModel(revision) => self.search_preset_provider(revision, None)?,
             Event::Command(PRESET_TEXT_DISPATCH, code) if self.mode == Mode::Agents && self.index.is_some() => {
                 self.dispatch_notification(code);
             }
@@ -4037,24 +3507,18 @@ impl Editor {
             Event::ImportShortcuts(seed) => self.start_shortcut_import(seed)?,
             Event::Command(FIND_SHORTCUT, 0) => self.find_next_shortcut()?,
             Event::Command(REMOVE, 0) => self.remove_item()?,
-            Event::Command(command @ (PICK_LOCAL_FILE | PICK_LOCAL_FOLDER), 0) =>
-                self.choose_local_path(command == PICK_LOCAL_FOLDER)?,
             Event::Command(BROWSE, 0) => self.browse(),
             Event::Command(SCRIPT_EDITOR, 0) => self.author_script()?,
             Event::Command(MATCH_TOGGLE, 0) => self.toggle_match_preview(),
             Event::Command(MATCH_CHECK, 0) => self.check_match_preview(),
-            Event::Command(MATCH_SAMPLE | 200 | 201 | 202 | 204 | 205 | 209, EDIT_CHANGED)
-            | Event::Command(226 | 227 | COMMAND_PANEL_FILES_ONLY_CHECK, 0)
-                if self.match_open && self.mode == Mode::Commands => {
+            Event::Command(MATCH_SAMPLE | 200 | 201 | 204 | 205, 0x0300)
+            | Event::Command(226 | 227, 0) if self.match_open && self.mode == Mode::Commands => {
                 put(self.match_result, "样本或规则已变更，点「检查」。");
             }
             Event::Command(SAVE, 0) => {
                 if self.mode == Mode::Providers { self.clear_catalog(); }
                 if self.area == SettingsArea::Host { self.verify_translation_binding_on_save()?; }
                 self.capture()?;
-                if self.shortcut_additions.iter().any(|&row| self.shortcut_path_missing(row)) {
-                    return Err(SHORTCUT_ADD_PATH_REQUIRED.into());
-                }
                 if let Some(template) = &self.shortcut_template {
                     let draft = self.general.shortcuts.get(template.row).ok_or("新指令草稿已失效，请重新新建。")?;
                     valid_keyword(&draft.name, &draft.keyword)?;
@@ -4069,7 +3533,7 @@ impl Editor {
                 if self.area == SettingsArea::Anywhere {
                     for a in &self.general.presets {
                         if a.web_url.is_none() {
-                            let Some(id) = a.api_binding() else {
+                            let Some(id) = a.provider.as_deref() else {
                                 return Err(format!("请为预设「{}」选择模型连接，或填写 HTTPS 网页地址。", a.name));
                             };
                             let provider = self.general.provider(id).map_err(|_| {
@@ -4131,101 +3595,6 @@ fn relative_if_in_config(path: &Path, dir: &Path) -> PathBuf {
     path.to_owned()
 }
 // Explorer's "Copy as path" can add one pair of double quotes.
-fn local_plain_file(path: &Path) -> bool {
-    use std::{fs, os::windows::fs::MetadataExt};
-    use windows_sys::Win32::Storage::FileSystem::{
-        GetDriveTypeW, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_REPARSE_POINT,
-    };
-    // Called only for validated drive-absolute paths ending in .exe/.lnk.
-    // No contents read, no metadata for mapped network drives, and no
-    // deliberate traversal of links, mounted folders or online-only files.
-    let Some((drive, rest)) = path.to_str().and_then(|text| text.split_at_checked(3)) else { return false; };
-    if !matches!(unsafe { GetDriveTypeW(wide(drive).as_ptr()) }, 2 | 3) { return false; }
-    let mut current = PathBuf::from(drive);
-    let mut parts = rest.split('\\').peekable();
-    for _ in 0..96 {
-        let Some(part) = parts.next() else { return false; };
-        current.push(part);
-        let Ok(metadata) = fs::symlink_metadata(&current) else { return false; };
-        if metadata.file_attributes() & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return false;
-        }
-        if parts.peek().is_none() { return metadata.is_file(); }
-        if !metadata.is_dir() { return false; }
-    }
-    false
-}
-
-fn local_picker_root() -> Res<[u16; 4]> {
-    use windows_sys::Win32::{
-        Storage::FileSystem::GetDriveTypeW,
-        System::SystemInformation::GetSystemWindowsDirectoryW,
-    };
-    let mut system_path = [0; 260];
-    let len = unsafe { GetSystemWindowsDirectoryW(system_path.as_mut_ptr(), system_path.len() as u32) } as usize;
-    let root = [system_path[0], system_path[1], system_path[2], 0];
-    if !(3..system_path.len()).contains(&len) || !u8::try_from(root[0]).is_ok_and(|c| c.is_ascii_alphabetic())
-        || root[1..3] != [b':' as u16, b'\\' as u16]
-        || unsafe { GetDriveTypeW(root.as_ptr()) } != 3
-    {
-        return Err("无法确定本地磁盘的起始位置，可以直接粘贴本地路径。".into());
-    }
-    Ok(root)
-}
-
-fn pick_local_launch_path(owner: HWND, folder: bool) -> Res<Option<PathBuf>> {
-    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
-    use windows::{
-        core::{HRESULT, PCWSTR},
-        Win32::{
-            Foundation::HWND as ComHwnd,
-            System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
-                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED},
-            UI::Shell::{FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
-                FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_HIDEMRUPLACES,
-                FOS_HIDEPINNEDPLACES, FOS_NOCHANGEDIR, FOS_NODEREFERENCELINKS, FOS_PATHMUSTEXIST,
-                FOS_PICKFOLDERS, SIGDN_FILESYSPATH},
-        },
-    };
-    struct Apartment;
-    impl Drop for Apartment {
-        fn drop(&mut self) { unsafe { CoUninitialize(); } }
-    }
-
-    let root = local_picker_root()?;
-    unsafe {
-        if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
-            return Err("无法初始化系统选择器，可以直接粘贴本地路径。".into());
-        }
-        let _apartment = Apartment;
-        let dialog: IFileOpenDialog =
-            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
-                .map_err(|_| "无法打开系统选择器，可以直接粘贴本地路径。".to_owned())?;
-        let mode = if folder { FOS_PICKFOLDERS } else { FOS_FILEMUSTEXIST };
-        dialog.SetOptions(mode | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR
-            | FOS_DONTADDTORECENT | FOS_HIDEMRUPLACES | FOS_HIDEPINNEDPLACES | FOS_NODEREFERENCELINKS)
-            .map_err(|_| "无法配置系统选择器。".to_owned())?;
-        // Do not initialize the dialog from the edit box, the working
-        // directory, or the most recently used location (which may be UNC).
-        let start: IShellItem = SHCreateItemFromParsingName(PCWSTR(root.as_ptr()), None)
-            .map_err(|_| "无法读取本地磁盘的起始位置。".to_owned())?;
-        dialog.SetFolder(&start).map_err(|_| "无法设置本地磁盘的起始位置。".to_owned())?;
-        let title = wide(if folder { "选择本地文件夹" } else { "选择本地程序或文件" });
-        let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
-        match dialog.Show(Some(ComHwnd(owner))) {
-            Ok(()) => {}
-            Err(error) if error.code() == HRESULT::from_win32(1223) => return Ok(None),
-            Err(_) => return Err("系统选择器未能正常完成。".into()),
-        }
-        let display = dialog.GetResult().and_then(|item| item.GetDisplayName(SIGDN_FILESYSPATH))
-            .map_err(|_| "无法读取所选路径，请选择本地文件或文件夹。".to_owned())?;
-        if display.is_null() { return Err("无法读取所选路径。".into()); }
-        let path = OsString::from_wide(PCWSTR(display.0).as_wide());
-        CoTaskMemFree(Some(display.0.cast()));
-        Ok(Some(PathBuf::from(path)))
-    }
-}
-
 fn unquote_windows_path(path: &str) -> &str {
     path.strip_prefix('"').and_then(|p| p.strip_suffix('"')).unwrap_or(path)
 }
@@ -4285,15 +3654,11 @@ fn describe_shortcut_match(input: Option<&str>, opt_in: bool) -> String {
     }
 }
 
-fn format_shortcut_preview(
-    home: Option<&str>, panel: Option<&str>, opt_in: bool, panel_files_only: bool, multiline: bool, at_limit: bool,
-) -> String {
+fn format_shortcut_preview(home: Option<&str>, panel: Option<&str>, opt_in: bool, multiline: bool, at_limit: bool) -> String {
     let home = home.filter(|_| !multiline);
     let home_status = if multiline { "多行样本未检查（主页搜索框为单行）".into() }
         else { describe_shortcut_match(home, opt_in) };
-    let panel_status = if panel_files_only { "仅文件（不匹配文字）".into() }
-        else { describe_shortcut_match(panel, opt_in) };
-    let mut result = format!("主页：{home_status}\r\n面板：{panel_status}");
+    let mut result = format!("主页：{home_status}\r\n面板：{}", describe_shortcut_match(panel, opt_in));
     if at_limit { result.push_str("\r\n已到 512 个 UTF-16 码元上限；只检查框内文字。"); }
     if opt_in {
         let fields = [("主页传入", home), ("面板传入", panel)];
@@ -4652,12 +4017,9 @@ pub struct Panel {
     editor: Editor,
     last_focus: Cell<HWND>,
     revealed_focus: HWND,
-    appearance_drop: [Option<bool>; APPEARANCE_FIELDS],
+    appearance_drop: [Option<bool>; 3],
     pristine_when_parked: bool,
 }
-
-pub(crate) use hotkey_recorder::{expired_hotkey, leave_host as leave_hotkey_recorder, recorder_drain,
-    suppress_unrouted_hotkey, RECORDER_DRAIN};
 
 pub enum Outcome {
     Appearance(AppearanceChange),
@@ -4691,7 +4053,7 @@ impl Panel {
         let mut panel = Self {
             last_focus: Cell::new(editor.category()),
             revealed_focus: null_mut(),
-            appearance_drop: [None; APPEARANCE_FIELDS],
+            appearance_drop: [None; 3],
             pristine_when_parked: false,
             editor,
         };
@@ -4709,33 +4071,6 @@ impl Panel {
         self.editor.area
     }
 
-    /// Only called for a fresh or verified pristine editor. Never send or persist.
-    pub(crate) fn select_repair_preset(&mut self, old: &Preset) -> Res<()> {
-        if self.area() != SettingsArea::Anywhere { return Err("未打开预设管理。".into()); }
-        let row = crate::anywhere_question::preset_repair_row(&self.editor.general.presets, old)
-            .ok_or("原预设已删除或无法唯一识别。可从「插件管理 → AI Anywhere → 设置」手动核对。未选择替代项。")?;
-        let category = Mode::for_area(self.area()).iter().position(|m| *m == Mode::Agents)
-            .ok_or("未找到预设管理。")?;
-        self.editor.mode = Mode::Agents;
-        self.editor.select_category(category);
-        self.editor.index = Some(row);
-        self.editor.fill();
-        self.editor.layout();
-        if !self.repair_preset_selected(old) { return Err("未能定位原预设，请手动核对。".into()); }
-        let field = self.editor.search_preset_model;
-        self.last_focus.set(field);
-        DETACHED_EDITOR_FOCUS.with(|states| {
-            if let Some(state) = states.borrow_mut().get_mut(&(self.hwnd() as usize)) { state.child = field; }
-        });
-        self.show_error("检查此预设的模型连接。保存后，请从原入口重新选择预设；不会重发原草稿。");
-        Ok(())
-    }
-    pub(crate) fn repair_preset_selected(&self, old: &Preset) -> bool {
-        self.editor.mode == Mode::Agents && self.editor.index.is_some_and(|row|
-            crate::anywhere_question::preset_repair_row(&self.editor.general.presets, old) == Some(row)
-                && msg(self.editor.list, LB_GETCURSEL, 0, 0) == row as isize)
-    }
-
     pub(crate) fn select_initial_shortcut(&mut self, row: usize, shortcut: &Shortcut) -> bool {
         if self.area() != SettingsArea::Shortcuts || self.editor.mode != Mode::Commands
             || self.editor.general.shortcuts.get(row) != Some(shortcut) { return false; }
@@ -4748,23 +4083,17 @@ impl Panel {
 
     pub(crate) fn shortcut_selected(&self, row: usize, shortcut: &Shortcut) -> bool {
         self.editor.index == Some(row)
-            && msg(self.editor.list, LB_GETCOUNT, 0, 0) == self.editor.command_rows.len() as isize
-            && self.editor.visible_row(row).is_some_and(|visible| msg(self.editor.list, LB_GETCURSEL, 0, 0) == visible as isize)
+            && msg(self.editor.list, LB_GETCOUNT, 0, 0) == self.editor.general.shortcuts.len() as isize
+            && msg(self.editor.list, LB_GETCURSEL, 0, 0) == row as isize
             && self.editor.general.shortcuts.get(row) == Some(shortcut)
     }
 
     pub(crate) fn resume(&mut self, current: &Settings) {
         let refresh_translation = self.area() == SettingsArea::Host
             && self.editor.mode == Mode::General && self.editor.general.providers != current.providers;
-        let refresh_panel_layout = self.area() == SettingsArea::Host && self.editor.general.panel_grid != current.panel_grid;
         self.editor.general = self.area().merge(current, &self.editor.general);
         self.editor.applied_theme = current.ui_theme;
         if refresh_translation { self.editor.fill_translation_picker(); }
-        if refresh_panel_layout {
-            // Pick can save its own layout while this editor is parked.
-            self.appearance_drop[appearance_slot(LIVE_PANEL_LAYOUT)] = None;
-            self.set_appearance(AppearanceChange::PanelGrid(current.panel_grid));
-        }
     }
 
     pub(crate) fn abandon_catalog(&mut self) {
@@ -4791,7 +4120,6 @@ impl Panel {
         // set. A reused editor must not replay a previous secret mutation.
         self.editor.general = current.clone();
         self.editor.credentials = Changes::default();
-        self.editor.saved_preset_connections = current.saved_preset_connections();
         self.editor.original_targets = current.providers.iter()
             .filter_map(|provider| credentials::target(&self.editor.config_dir, provider).ok()).collect();
         put(self.editor.password, "");
@@ -4803,21 +4131,14 @@ impl Panel {
         // Publish the repaired identities from disk, not the pre-Save draft.
         self.editor.general = current.clone();
         self.editor.shortcut_template = None;
-        self.editor.shortcut_additions.clear();
-        if let Some(saved) = self.editor.index.and_then(|doc| current.shortcuts.get(doc)) {
-            if !self.editor.scope.includes(saved) {
-                self.editor.scope = saved.category.clone().map_or(Scope::Unfiled, Scope::Named);
-            }
-        }
         self.editor.fill();
         self.show_error("已保存快捷指令。");
     }
 
     pub(crate) fn discard_detached_events(&self) {
         shortcut_transfer::stop_pending(self.hwnd());
-        self.editor.reset_scope_selection();
         EVENTS.with(|events| events.borrow_mut().remove(&(self.hwnd() as usize)));
-        let row = self.editor.index.and_then(|doc| self.editor.visible_row(doc)).unwrap_or(usize::MAX);
+        let row = self.editor.index.map_or(usize::MAX, |row| row);
         let current = msg(self.editor.list, LB_GETCURSEL, 0, 0);
         if current != row as isize { msg(self.editor.list, LB_SETCURSEL, row, 0); }
     }
@@ -4874,9 +4195,7 @@ impl Panel {
     }
 
     pub(crate) fn park(&mut self, current: &Settings) {
-        hotkey_recorder::leave_panel(self.hwnd());
         let editor = &mut self.editor;
-        editor.reset_scope_selection();
         if !editor.dispatch_picker.is_null()
             && (editor.dispatch_drop.take().is_some() || msg(editor.dispatch_picker, CB_GETDROPPEDSTATE, 0, 0) != 0)
         {
@@ -4935,21 +4254,6 @@ impl Panel {
         }
     }
 
-    pub(crate) fn recorder_fixture_controls(&self) -> Option<[(HWND, HWND); 2]> {
-        (self.editor.area == SettingsArea::Host && self.editor.mode == Mode::General)
-            .then(|| std::array::from_fn(|i| (self.editor.record_keys[i], self.editor.texts[i])))
-    }
-
-    pub(crate) fn recording_hotkey(&self, host: HWND) -> bool {
-        self.editor.area == SettingsArea::Host && self.editor.mode == Mode::General
-            && hotkey_recorder::armed_in(&self.editor, host)
-    }
-
-    pub(crate) fn record_hotkey(&self, host: HWND, message: &MSG, bindings: &crate::hotkeys::Hotkeys) -> bool {
-        self.editor.area == SettingsArea::Host && self.editor.mode == Mode::General
-            && hotkey_recorder::input(&self.editor, host, message, bindings)
-    }
-
     pub fn preprocess(&self, message: &MSG) -> bool {
         let focus = unsafe { GetFocus() };
         if focus != self.hwnd() && self.owns(focus) {
@@ -5006,9 +4310,7 @@ impl Panel {
             }
             return true;
         }
-        if !focus.is_null() && focus == message.hwnd
-            && ([e.plugins, e.fetch_models, e.search_preset_model].contains(&focus)
-                || (e.mode == Mode::LocalLaunch && e.local_path_buttons.contains(&focus)))
+        if focus == message.hwnd && [e.plugins, e.fetch_models].contains(&focus)
             && message.message == WM_KEYDOWN && message.wParam == VK_RETURN as usize
         {
             if message.lParam & (1 << 30) == 0 {
@@ -5030,7 +4332,7 @@ impl Panel {
         }
         if message.message == WM_KEYDOWN
             && matches!(message.wParam as u16, VK_ESCAPE | VK_RETURN)
-            && [e.cat, e.translation_picker, e.provider_picker, e.model_catalog, e.dispatch_picker, e.command_scope]
+            && [e.cat, e.translation_picker, e.provider_picker, e.model_catalog, e.dispatch_picker]
                 .into_iter().chain(e.appearance)
                 .filter(|h| !h.is_null()).any(|h| msg(h, CB_GETDROPPEDSTATE, 0, 0) != 0)
         {
@@ -5088,7 +4390,7 @@ impl Panel {
     }
 
     pub(crate) fn stage_connection_picker_fixture(&mut self) -> Result<String, &'static str> {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_F4, VK_UP};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_F4};
 
         let category = |panel: &mut Self, mode: Mode| {
             let editor = &panel.editor;
@@ -5105,12 +4407,10 @@ impl Panel {
             return Err("preset form");
         }
         let combo = self.editor.provider_picker;
-        let search = self.editor.search_preset_model;
-        if !smoke_accessible_name(combo, "模型连接") || !smoke_accessible_name(search, "搜索模型…")
-            || unsafe { GetNextDlgTabItem(self.hwnd(), self.editor.texts[1], 0) != combo
-                || GetNextDlgTabItem(self.hwnd(), combo, 0) != search
-                || GetNextDlgTabItem(self.hwnd(), search, 0) != self.editor.texts[3] }
-        {
+        if !smoke_accessible_name(combo, "模型连接") || unsafe {
+            GetNextDlgTabItem(self.hwnd(), self.editor.texts[1], 0) != combo
+                || GetNextDlgTabItem(self.hwnd(), combo, 0) != self.editor.texts[3]
+        } {
             return Err("connection label or tab order");
         }
         if !category(self, Mode::Providers) || self.editor.mode != Mode::Providers {
@@ -5150,73 +4450,10 @@ impl Panel {
             return Err("cancel temporary connection choice");
         }
         if !key(self, VK_DOWN) || !self.provider_picker_fixture_is("picker-fixture")
-            || unsafe { GetFocus() } != combo || !key(self, VK_UP) || !self.provider_picker_fixture_is("local")
+            || unsafe { GetFocus() } != combo
         {
             return Err("select staged connection");
         }
-
-        // The staged provider's catalog fixture has finished. These next
-        // interactions exercise only the local picker; nothing is saved here.
-        let presets = self.editor.general.presets.clone();
-        let providers = self.editor.general.providers.clone();
-        let vision = self.editor.general.vision_connections.clone();
-        let config = self.editor.config_dir.join("config.json");
-        let disk = std::fs::read(&config).map_err(|_| "read owned picker config")?;
-        let dispatch = self.editor.dispatch_picker;
-        msg(dispatch, CB_SETCURSEL, 1, 0);
-        msg(self.hwnd(), WM_COMMAND, PRESET_TEXT_DISPATCH as usize | (CBN_SELCHANGE as usize) << 16,
-            dispatch as isize);
-        if self.take_outcome().is_some() || self.editor.dispatch_choice() != Some(Some(TextDispatchMode::Compose)) {
-            return Err("stage picker policy");
-        }
-        let see_file = self.editor.checks[DISPATCH_FILE_BODY_FIELD];
-        if unsafe { IsWindowEnabled(see_file) } == 0 { return Err("stage authorized file control"); }
-        msg(see_file, BM_SETCHECK, BST_CHECKED as usize, 0);
-        self.editor.toggle_match_preview();
-        put(self.editor.match_sample, "保持这段本地试配样本");
-        if self.take_outcome().is_some() { return Err("stage local picker sample"); }
-        self.editor.check_match_preview();
-        let preview = get(self.editor.match_result);
-        let values = self.editor.plugin_field_values().ok_or("exact picker form")?;
-        let activate = |panel: &mut Self, fixture| -> Result<(), &'static str> {
-            unsafe { SetFocus(search); }
-            if unsafe { GetFocus() } != search || panel.take_outcome().is_some() {
-                return Err("focus preset model search");
-            }
-            msg(search, BM_CLICK, 0, 0);
-            // The real Button command must create a fresh editor activation.
-            // Select the deterministic modal driver only in this owned smoke.
-            let event = EVENTS.with(|events| events.borrow_mut().get_mut(&(panel.hwnd() as usize))
-                .and_then(VecDeque::pop_front));
-            let Some(Event::SearchPresetModel(revision)) = event else {
-                return Err("activate preset model search");
-            };
-            panel.editor.search_preset_provider(revision, Some(fixture)).map_err(|_| "run native preset search")?;
-            if unsafe { GetFocus() } != search || panel.take_outcome().is_some() {
-                return Err("return from preset model search");
-            }
-            Ok(())
-        };
-        for choice in [ModelPickerFixture::Cancel, ModelPickerFixture::SelectPreset("ＬＯＣＡＬ　ＦＩＸＴＵＲＥ")] {
-            activate(self, choice)?;
-            if self.editor.plugin_field_values().as_ref() != Some(&values)
-                || get(self.editor.match_result) != preview
-            { return Err("cancel or reselect preserves preset draft and opt-ins"); }
-        }
-        activate(self, ModelPickerFixture::SelectPreset("ＰＩＣＫＥＲ　ＥＸＡＣＴ"))?;
-        if !self.provider_picker_fixture_is("picker-fixture") || self.editor.checked(DISPATCH_FILE_BODY_FIELD)
-            || get(self.editor.match_sample) != "保持这段本地试配样本"
-            || !get(self.editor.match_result).contains("已变更")
-            || !get(self.editor.err).contains("保存后生效")
-            || self.editor.general.presets != presets || self.editor.general.providers != providers
-            || self.editor.general.vision_connections != vision || self.editor.catalog_read.is_some()
-            || std::fs::read(config).as_ref().ok() != Some(&disk)
-        { return Err("preset search only changes the local binding and resets the old opt-in"); }
-
-        // The caller keeps its existing explicit Save and history checks.
-        self.editor.clear_match_preview();
-        self.editor.fill_dispatch_picker(presets[0].text_dispatch);
-        self.editor.layout();
         Ok(endpoint)
     }
 
@@ -5347,17 +4584,6 @@ impl Panel {
         editor.mode == Mode::Agents
             && msg(editor.provider_picker, CB_GETCURSEL, 0, 0) == editor.provider_index as isize
             && editor.provider_choices.get(editor.provider_index).and_then(Option::as_deref) == Some(expected)
-    }
-
-    pub(crate) fn stage_repair_connection_fixture(&self, expected: &Preset, id: &str) -> bool {
-        if !self.repair_preset_selected(expected) { return false; }
-        let editor = &self.editor;
-        let Some(row) = editor.provider_choices.iter().position(|p| p.as_deref() == Some(id)) else { return false; };
-        let control = editor.provider_picker;
-        unsafe { SetFocus(control); }
-        if unsafe { GetFocus() } != control || msg(control, CB_SETCURSEL, row, 0) != row as isize { return false; }
-        msg(editor.h, WM_COMMAND, PRESET_PROVIDER as usize | ((CBN_SELCHANGE as usize) << 16), control as isize);
-        true
     }
 
     pub(crate) fn stage_anywhere_save_fixture(&self) -> bool {
@@ -5632,30 +4858,6 @@ impl Panel {
         true
     }
 
-    pub(crate) fn layout_controls_fixture(&self) -> Option<(HWND, HWND)> {
-        let editor = &self.editor;
-        let home_slot = appearance_slot(LIVE_LAYOUT);
-        let panel_slot = appearance_slot(LIVE_PANEL_LAYOUT);
-        let (home, panel) = (editor.appearance[home_slot], editor.appearance[panel_slot]);
-        // Win32 associates each control with the immediately preceding Static.
-        (editor.mode == Mode::Appearance && unsafe {
-            IsWindowVisible(home) != 0 && IsWindowVisible(panel) != 0
-                && GetWindow(home, GW_HWNDPREV) == editor.appearance_labels[home_slot]
-                && GetWindow(panel, GW_HWNDPREV) == editor.appearance_labels[panel_slot]
-                && GetNextDlgTabItem(editor.h, home, 0) == panel
-        } && get(editor.appearance_labels[home_slot]) == "快捷主页布局"
-           && get(editor.appearance_labels[panel_slot]) == "超级面板布局")
-            .then_some((home, panel))
-    }
-
-    pub(crate) fn layouts_fixture(&self, home: ResultLayout, panel: bool, error: &str) -> bool {
-        self.editor.mode == Mode::Appearance
-            && self.editor.general.result_layout == home && self.editor.general.panel_grid == panel
-            && current_choice(self.editor.appearance[appearance_slot(LIVE_LAYOUT)], &LAYOUT_CHOICES).ok() == Some(home)
-            && current_choice(self.editor.appearance[appearance_slot(LIVE_PANEL_LAYOUT)], &PANEL_LAYOUT_CHOICES).ok() == Some(panel)
-            && get(self.editor.err) == error
-    }
-
     pub(crate) fn focus_appearance_theme_fixture(&self) -> Option<HWND> {
         let editor = &self.editor;
         let theme = editor.appearance[0];
@@ -5674,14 +4876,13 @@ impl Panel {
         editor.mode == Mode::Appearance
             && current_choice(control, &THEME_CHOICES).ok() == Some(theme)
             && (msg(control, CB_GETDROPPEDSTATE, 0, 0) != 0) == dropped
-            && current_choice(editor.appearance[appearance_slot(LIVE_DOUBLE_PINYIN)], &SHUANGPIN_CHOICES).ok()
-                == Some(editor.general.double_pinyin)
+            && current_choice(editor.appearance[2], &SHUANGPIN_CHOICES).ok() == Some(editor.general.double_pinyin)
             && (dropped || unsafe { GetFocus() } == control)
             && get(editor.err) == error
     }
 
     pub(crate) fn focus_double_pinyin_fixture(&self) -> Option<HWND> {
-        let control = self.editor.appearance[appearance_slot(LIVE_DOUBLE_PINYIN)];
+        let control = self.editor.appearance[2];
         if self.editor.mode != Mode::Appearance || unsafe { IsWindowVisible(control) } == 0 {
             return None;
         }
@@ -5693,7 +4894,7 @@ impl Panel {
         &self, shown: ShuangpinScheme, accepted: ShuangpinScheme, dropped: bool, error: &str,
     ) -> bool {
         let editor = &self.editor;
-        let control = editor.appearance[appearance_slot(LIVE_DOUBLE_PINYIN)];
+        let control = editor.appearance[2];
         editor.mode == Mode::Appearance
             && current_choice(control, &SHUANGPIN_CHOICES).ok() == Some(shown)
             && editor.general.double_pinyin == accepted
@@ -5740,17 +4941,14 @@ impl Panel {
             AppearanceChange::Layout(layout) => {
                 select_choice(self.editor.appearance[1], &LAYOUT_CHOICES, &layout);
             }
-            AppearanceChange::PanelGrid(grouped) => {
-                select_choice(self.editor.appearance[appearance_slot(LIVE_PANEL_LAYOUT)], &PANEL_LAYOUT_CHOICES, &grouped);
-            }
             AppearanceChange::DoublePinyin(scheme) => {
-                select_choice(self.editor.appearance[appearance_slot(LIVE_DOUBLE_PINYIN)], &SHUANGPIN_CHOICES, &scheme);
+                select_choice(self.editor.appearance[2], &SHUANGPIN_CHOICES, &scheme);
             }
         }
     }
 
     fn appearance_notification(&mut self, id: u16, code: u16) -> Option<AppearanceChange> {
-        let slot = appearance_slot(id);
+        let slot = usize::from(id - LIVE_THEME);
         let control = self.editor.appearance[slot];
         let state = &mut self.appearance_drop[slot];
         let apply = match u32::from(code) {
@@ -5763,7 +4961,6 @@ impl Panel {
                     match id {
                         LIVE_THEME => select_choice(control, &THEME_CHOICES, &self.editor.general.ui_theme),
                         LIVE_LAYOUT => select_choice(control, &LAYOUT_CHOICES, &self.editor.general.result_layout),
-                        LIVE_PANEL_LAYOUT => select_choice(control, &PANEL_LAYOUT_CHOICES, &self.editor.general.panel_grid),
                         LIVE_DOUBLE_PINYIN => select_choice(control, &SHUANGPIN_CHOICES, &self.editor.general.double_pinyin),
                         _ => unreachable!(),
                     }
@@ -5778,7 +4975,6 @@ impl Panel {
         match id {
             LIVE_THEME => current_choice(control, &THEME_CHOICES).ok().map(AppearanceChange::Theme),
             LIVE_LAYOUT => current_choice(control, &LAYOUT_CHOICES).ok().map(AppearanceChange::Layout),
-            LIVE_PANEL_LAYOUT => current_choice(control, &PANEL_LAYOUT_CHOICES).ok().map(AppearanceChange::PanelGrid),
             LIVE_DOUBLE_PINYIN => current_choice(control, &SHUANGPIN_CHOICES).ok().map(AppearanceChange::DoublePinyin),
             _ => None,
         }
@@ -5795,7 +4991,7 @@ impl Panel {
                 self.discard_detached_events();
                 return None;
             }
-            if let Event::Command(id @ (LIVE_THEME | LIVE_LAYOUT | LIVE_PANEL_LAYOUT | LIVE_DOUBLE_PINYIN), code) = event {
+            if let Event::Command(id @ (LIVE_THEME | LIVE_LAYOUT | LIVE_DOUBLE_PINYIN), code) = event {
                 if self.editor.area == SettingsArea::Host {
                     if let Some(change) = self.appearance_notification(id, code) {
                         return Some(Outcome::Appearance(change));
@@ -6089,173 +5285,9 @@ pub(crate) fn smoke_focused_footer_resize(parent: HWND, current: &Settings) -> R
     Ok(())
 }
 
-// Use the real plugin settings controls and Save/Cancel outcomes in the
-// existing Settings smoke. No scripts, process launch, clipboard or new runner.
-fn exercise_shortcut_categories(parent: HWND, dpi: i32) -> Result<(), &'static str> {
-    let mut seed = Settings::default();
-    let template = seed.shortcuts[0].clone();
-    seed.shortcuts = [("one", None), ("two", Some("工作")), ("three", Some("归档")), ("four", Some("工作"))]
-        .into_iter().enumerate().map(|(i,(keyword, group))| {
-            let mut item = template.clone();
-            item.name = "近似指令".into();
-            item.keyword = keyword.into();
-            item.category = group.map(str::to_owned);
-            item.history_id = Some(format!("{i:032x}"));
-            item
-        }).collect();
-    // A category-only edit must not normalize hidden, legacy argument structure.
-    seed.shortcuts[3].args = vec!["第一行\n第二行".into()];
-    let open = |settings: &Settings| -> Result<Panel, &'static str> {
-        let mut panel = Panel::open_area(parent, settings, Path::new("."), Path::new("."), SettingsArea::Shortcuts)
-            .map_err(|_| "open")?;
-        panel.set_bounds(0, 0, 720 * dpi / 96, 580 * dpi / 96);
-        Ok(panel)
-    };
-    let select_scope = |p: &mut Panel, scope: Scope| -> Result<(), &'static str> {
-        let index = p.editor.scope_choices.iter().position(|s| s == &scope).ok_or("choice missing")?;
-        let picker = p.editor.command_scope;
-        msg(picker, CB_SETCURSEL, index, 0);
-        msg(p.hwnd(), WM_COMMAND, usize::from(COMMAND_SCOPE) | (CBN_SELCHANGE as usize)<<16, picker as isize);
-        if p.take_outcome().is_some() { return Err("unexpected action selecting scope"); }
-        Ok(())
-    };
-    let named = Scope::Named("工作".into());
-    let mut panel = open(&seed)?;
-    select_scope(&mut panel, named.clone())?;
-    if !panel.shortcut_selected(1, &seed.shortcuts[1]) || panel.editor.command_rows != [1,3] { return Err("filter identity"); }
-    put(panel.editor.shortcut_find_edit, "three");
-    msg(panel.editor.shortcut_find_next, BM_CLICK, 0, 0);
-    if panel.take_outcome().is_some() || !panel.shortcut_selected(1, &seed.shortcuts[1]) { return Err("cross-category search"); }
-    put(panel.editor.shortcut_find_edit, "four");
-    msg(panel.editor.shortcut_find_next, BM_CLICK, 0, 0);
-    if panel.take_outcome().is_some() || !panel.shortcut_selected(3, &seed.shortcuts[3]) { return Err("in-category search"); }
-    let category = panel.editor.texts[COMMAND_CATEGORY_FIELD];
-    put(category, "新分类");
-    select_scope(&mut panel, Scope::All)?;
-    if panel.editor.scope != named || get(category) != "新分类" || panel.shortcut_draft_unchanged(&seed.shortcuts) {
-        return Err("dirty category lost");
-    }
-    msg(panel.editor.save, BM_CLICK, 0, 0);
-    let Some(Outcome::Save(draft)) = panel.take_outcome() else { return Err("save"); };
-    let mut expected = seed.shortcuts.clone();
-    expected[3].category = Some("新分类".into());
-    if expected != draft.settings.shortcuts { return Err("metadata-only edit changed wrong record"); }
-    let json = serde_json::to_string(&draft.settings).map_err(|_| "serialize")?;
-    let persisted = Settings::parse(&json).map_err(|_| "reload")?;
-    drop(panel);
-    let mut panel = open(&persisted)?;
-    select_scope(&mut panel, Scope::Named("新分类".into()))?;
-    if !panel.shortcut_selected(3, &expected[3]) { return Err("reload identity"); }
-    put(panel.editor.texts[COMMAND_CATEGORY_FIELD], "");
-    msg(panel.editor.cancel, BM_CLICK, 0, 0);
-    if !matches!(panel.take_outcome(),Some(Outcome::Cancel)) || persisted.shortcuts != expected { return Err("cancel"); }
-    drop(panel);
-    let mut panel = open(&persisted)?;
-    select_scope(&mut panel, Scope::Named("新分类".into()))?;
-    put(panel.editor.texts[COMMAND_CATEGORY_FIELD], "");
-    msg(panel.editor.save, BM_CLICK, 0, 0);
-    let Some(Outcome::Save(draft)) = panel.take_outcome() else { return Err("clear"); };
-    expected[3].category = None;
-    if draft.settings.shortcuts != expected { return Err("clear changed data"); }
-    panel.commit_shortcuts(&draft.settings);
-    if panel.editor.scope != Scope::Unfiled || !panel.shortcut_selected(3, &expected[3]) { return Err("clear selection"); }
-    select_scope(&mut panel, Scope::All)?;
-    if panel.editor.command_rows != [0,1,2,3] || !panel.shortcut_selected(3, &expected[3]) { return Err("all"); }
-    select_scope(&mut panel, named.clone())?;
-    msg(panel.editor.add, BM_CLICK, 0, 0);
-    if panel.take_outcome().is_some() || panel.editor.index != Some(4)
-        || panel.editor.command_rows != [1,4] || get(panel.editor.texts[COMMAND_CATEGORY_FIELD]) != "工作" {
-        return Err("new in category");
-    }
-    select_scope(&mut panel, Scope::Named("归档".into()))?;
-    if panel.editor.scope != named || panel.editor.index != Some(4)
-        || msg(panel.editor.command_scope, CB_GETCURSEL, 0, 0) != panel.editor.active_scope_choice() as isize
-        || get(panel.editor.err) != SHORTCUT_ADD_PATH_REQUIRED
-    {
-        return Err("incomplete Add switched category");
-    }
-    put(panel.editor.shortcut_find_edit, "two");
-    msg(panel.editor.shortcut_find_next, BM_CLICK, 0, 0);
-    if panel.take_outcome().is_some() || panel.editor.index != Some(4)
-        || get(panel.editor.err) != SHORTCUT_ADD_PATH_REQUIRED
-    {
-        return Err("incomplete Add moved by Find");
-    }
-    msg(panel.editor.save, BM_CLICK, 0, 0);
-    if panel.take_outcome().is_some() || !panel.editor.general.shortcuts[4].path.is_empty() {
-        return Err("incomplete Add submitted");
-    }
-    put(panel.editor.text_at(2), &template.path);
-    msg(panel.editor.save, BM_CLICK, 0, 0);
-    let Some(Outcome::Save(new)) = panel.take_outcome() else { return Err("save new"); };
-    if new.settings.shortcuts.len() != 5 || new.settings.shortcuts[..4] != expected[..]
-        || new.settings.shortcuts[4].category.as_deref() != Some("工作") { return Err("saved new identity"); }
-    Ok(())
-}
-
-fn exercise_shortcut_panel_files_only(parent: HWND, dpi: i32) -> Result<(), &'static str> {
-    let mut seed = Settings::default();
-    seed.shortcuts[0].args = vec!["literal\nargument".into(), String::new()];
-    seed.shortcuts[0].matchers = serde_json::from_str(r#"[
-        {"Kind":"Regex","Value":" ^ do not trim $ "},
-        {"Kind":"Url","Surfaces":["Selection"]}
-    ]"#).map_err(|_| "fixture matchers")?;
-    let mut panel = Panel::open_area(parent, &seed, Path::new("."), Path::new("."), SettingsArea::Shortcuts)
-        .map_err(|_| "open command Settings")?;
-    panel.set_bounds(0, 0, 490 * dpi / 96, 361 * dpi / 96);
-    let editor = &panel.editor;
-    let (check, extensions, save) = (editor.checks[COMMAND_PANEL_FILES_ONLY_FIELD],
-        editor.texts[FILE_EXTENSIONS_FIELD], editor.save);
-    let check_fits = unsafe {
-        IsWindowVisible(check) != 0 && IsWindowEnabled(check) != 0
-            && settings_child_rect(editor.h, check).zip(settings_child_rect(editor.h, extensions))
-                .zip(settings_child_rect(editor.h, editor.err)).is_some_and(|((check, ext), err)|
-                    ext.right <= check.left && ext.top == check.top && check.bottom <= err.top)
-    };
-    if !check_fits || get(check) != "超级面板仅文件" || editor.checked(COMMAND_PANEL_FILES_ONLY_FIELD) {
-        return Err("default off and compact layout");
-    }
-    msg(check, BM_CLICK, 0, 0);
-    msg(save, BM_CLICK, 0, 0);
-    if panel.take_outcome().is_some() || panel.editor.general.shortcuts != seed.shortcuts
-        || !get(panel.editor.err).contains("至少填写一个有效面板文件后缀")
-    {
-        return Err("reject invalid draft without saving");
-    }
-    put(extensions, ".PNG，jpg,png");
-    msg(panel.editor.match_toggle, BM_CLICK, 0, 0);
-    let _ = panel.take_outcome();
-    put(panel.editor.match_sample, ">echo fixture");
-    msg(panel.editor.match_check, BM_CLICK, 0, 0);
-    let preview = panel.take_outcome().is_none() && {
-        let text = get(panel.editor.match_result);
-        text.contains("主页：匹配") && text.contains("面板：仅文件（不匹配文字）")
-    };
-    if !preview { return Err("preview shows Home unchanged and panel files only"); }
-    msg(save, BM_CLICK, 0, 0);
-    let Some(Outcome::Save(draft)) = panel.take_outcome() else { return Err("valid save"); };
-    let mut expected = seed.shortcuts;
-    expected[0].panel_files_only = true;
-    expected[0].file_extensions = vec!["jpg".into(), "png".into()];
-    if draft.settings.shortcuts != expected { return Err("only saves normalized rule and opt-in"); }
-    drop(panel);
-    let mut reopened = Panel::open_area(parent, &draft.settings, Path::new("."), Path::new("."), SettingsArea::Shortcuts)
-        .map_err(|_| "reopen")?;
-    reopened.set_bounds(0, 0, 490 * dpi / 96, 361 * dpi / 96);
-    if !reopened.editor.checked(COMMAND_PANEL_FILES_ONLY_FIELD) { return Err("restores opt-in"); }
-    msg(reopened.editor.template_shortcut, BM_CLICK, 0, 0);
-    if reopened.take_outcome().is_some() || reopened.editor.general.shortcuts != expected
-        || !get(reopened.editor.err).contains("不能从仅文件指令派生模板")
-    {
-        return Err("template does not silently drop file-only restriction");
-    }
-    Ok(())
-}
-
 fn exercise_shortcut_template(parent: HWND, dpi: i32, report: impl FnOnce(std::fmt::Arguments<'_>)) -> bool {
     let mut seed = Settings::default();
     seed.shortcuts = vec![Shortcut {
-        category: None,
         history_id: Some("3".repeat(32)),
         name: "CI 模板原件".into(),
         keyword: "qdoc-original".into(),
@@ -6270,7 +5302,6 @@ fn exercise_shortcut_template(parent: HWND, dpi: i32, report: impl FnOnce(std::f
             {"Kind":"Url","Surfaces":["Selection"]}
         ]"#).expect("owned fixture rules"),
         file_extensions: vec!["png".into()],
-        panel_files_only: false,
     }];
     let another = Shortcut {
         history_id: Some("4".repeat(32)),
@@ -6653,7 +5684,7 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
         if GetWindowRect(ui.script_editor, &mut script) == 0
             || GetWindowRect(ui.save, &mut save) == 0
             || GetWindowRect(ui.err, &mut error_row) == 0
-            || GetWindowRect(ui.texts[COMMAND_CATEGORY_FIELD], &mut last) == 0
+            || GetWindowRect(ui.checks[8], &mut last) == 0
             || GetWindowRect(ui.texts[2], &mut path) == 0
             || path.right - path.left < 150 * dpi / 96
             || script.top < path.bottom
@@ -6705,13 +5736,7 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
                 && GetWindowLongW(ui.text_at(3), GWL_STYLE) & ES_MULTILINE as i32 != 0
         };
     drop(commands);
-    let categories = exercise_shortcut_categories(parent, dpi);
-    report(format_args!("settings shortcut categories: {categories:?}"));
-    if categories.is_err() { return false; }
     if !exercise_shortcut_template(parent, dpi, &report) { return false; }
-    let panel_files_only = exercise_shortcut_panel_files_only(parent, dpi);
-    report(format_args!("settings shortcut panel files only: {panel_files_only:?}"));
-    if panel_files_only.is_err() { return false; }
 
     let mut anywhere_seed = Settings::default();
     let literal_prompt = "CI 第一行\r\n原换行与尾空格  🦊";
@@ -6898,24 +5923,9 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
     if ui.event(Event::Command(CAT, ON_SEL)).is_err() || ui.mode != Mode::Appearance {
         return false;
     }
-    let panel_slot = appearance_slot(LIVE_PANEL_LAYOUT);
-    let panel_layout = ui.appearance[panel_slot];
-    // A parked editor must pick up the preference saved from Pick's menu,
-    // without touching the Home layout or committing a draft.
-    let mut after_pick = current.clone();
-    after_pick.panel_grid = !current.panel_grid;
-    panel.resume(&after_pick);
-    let resumed_layout = current_choice(panel_layout, &PANEL_LAYOUT_CHOICES).ok() == Some(after_pick.panel_grid)
-        && current_choice(panel.editor.appearance[1], &LAYOUT_CHOICES).ok() == Some(current.result_layout);
-    panel.resume(current);
-    if !resumed_layout || current_choice(panel_layout, &PANEL_LAYOUT_CHOICES).ok() != Some(current.panel_grid) {
-        return false;
-    }
-    let ui = &mut panel.editor;
     if msg(ui.appearance[0], CB_GETCOUNT, 0, 0) != 3
         || msg(ui.appearance[1], CB_GETCOUNT, 0, 0) != 2
-        || msg(panel_layout, CB_GETCOUNT, 0, 0) != 2
-        || msg(ui.appearance[appearance_slot(LIVE_DOUBLE_PINYIN)], CB_GETCOUNT, 0, 0) != 4
+        || msg(ui.appearance[2], CB_GETCOUNT, 0, 0) != 4
     {
         return false;
     }
@@ -6926,8 +5936,7 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
     } else {
         ShuangpinScheme::Microsoft
     };
-    select_choice(panel_layout, &PANEL_LAYOUT_CHOICES, &!current.panel_grid);
-    select_choice(ui.appearance[appearance_slot(LIVE_DOUBLE_PINYIN)], &SHUANGPIN_CHOICES, &unsaved_scheme);
+    select_choice(ui.appearance[2], &SHUANGPIN_CHOICES, &unsaved_scheme);
     if ui.event(Event::Command(SAVE, 0)).is_err() {
         return false;
     }
@@ -6937,7 +5946,6 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
         .is_some_and(|settings| {
             settings.ui_theme == current.ui_theme
                 && settings.result_layout == current.result_layout
-                && settings.panel_grid == current.panel_grid
                 && settings.double_pinyin == current.double_pinyin
         });
     let saved = matches!(panel.take_outcome(), Some(Outcome::Save(_)));
@@ -6949,8 +5957,6 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
         && get(ui.heading) == "外观与搜索";
     let original_local = ui.general.local_launch.clone();
     let n = original_local.len();
-    let visible_style = |window| unsafe { GetWindowLongW(window, GWL_STYLE) as u32 & WS_VISIBLE != 0 };
-    if ui.local_path_buttons.into_iter().any(visible_style) { return false; }
     msg(ui.rail, LB_SETCURSEL, 2, 0);
     if ui.event(Event::Command(CAT_RAIL, ON_SEL)).is_err()
         || ui.mode != Mode::LocalLaunch
@@ -6958,7 +5964,6 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
         || ui.index != Some(n)
         || ui.general.local_launch != original_local
         || ui.capture().is_ok()
-        || !ui.local_path_buttons.into_iter().all(visible_style)
     {
         return false;
     }
@@ -6999,26 +6004,13 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
     if ui.event(Event::Command(ADD, 0)).is_err() {
         return false;
     }
-    let Ok(root) = local_picker_root() else { return false; };
-    let Ok(root) = String::from_utf16(&root[..3]) else { return false; };
-    let picked = PathBuf::from(root).join("QingDock-CI").join("Local Launch Saved.txt");
-    put(ui.texts[0], "保留自定义名称");
-    if ui.stage_local_choice(Some(picked.clone())).is_err()
-        || ui.stage_local_choice(None).is_err()
-        || ui.stage_local_choice(Some(PathBuf::from(r"\\test.invalid\share\do-not-read.txt"))).is_ok()
-        || ui.val(0) != "保留自定义名称"
-        || Path::new(&ui.val(LOCAL_PATH_FIELD)) != picked
-        || ui.general.local_launch != original_local || ui.done || ui.accept
-    {
-        return false;
-    }
-    put(ui.texts[0], "");
+    put(ui.texts[0], "可检索入口");
+    put(ui.texts[1], r"C:\QingDock-CI\Local Launch Saved.txt");
     if ui.event(Event::Command(SAVE, 0)).is_err() {
         return false;
     }
     let local_saved = matches!(panel.take_outcome(), Some(Outcome::Save(draft))
-        if draft.settings.local_launch.as_slice().get(n).is_some_and(|entry|
-            entry.label() == "Local Launch Saved.txt" && entry.path() == picked));
+        if draft.settings.local_launch.as_slice().get(n).is_some_and(|entry| entry.label() == "可检索入口"));
     drop(panel);
     let Ok(mut canceled) = Panel::open(parent, current, Path::new("."), Path::new(".")) else {
         return false;
@@ -7037,91 +6029,6 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
 #[cfg(test)]
 mod tests {
     use super::*;
-    // Real controls, native menu strings and Settings Save handler; only the
-    // two blocking OS dialog choices are supplied. Never send desktop input.
-    #[test]
-    fn remove_shared_connection_uses_exact_row_and_existing_save() {
-        struct Owner(HWND);
-        impl Drop for Owner { fn drop(&mut self) { unsafe { DestroyWindow(self.0); } } }
-        let owner = Owner(unsafe { CreateWindowExW(0, wide("STATIC").as_ptr(), wide("fixture").as_ptr(),
-            WS_POPUP, 0, 0, 700, 720, null_mut(), null_mut(), GetModuleHandleW(null()), null()) });
-        assert!(!owner.0.is_null());
-        let mut seed = Settings::default();
-        let make_provider = |id: &str| Provider { id: id.into(), url: "https://fixture.invalid/v1/chat/completions".into(),
-            model: "offline-fixture".into(), token_env: None };
-        seed.providers = ["A", "B", "C"].map(make_provider).into();
-        for (row, p) in seed.presets.iter_mut().take(3).enumerate() {
-            p.provider = Some(if row == 2 { "C" } else { "A" }.into());
-            if row < 2 { p.name = "同名".into(); }
-        }
-        seed.presets[0].text_dispatch = Some(serde_json::from_str(
-            r#"{"Mode":"Compose","Home":true,"SuperPanel":true}"#).unwrap());
-        let scope = std::env::temp_dir().join("QingDock-tests-synthetic-retire");
-        let open = |cfg: &Settings| {
-            let mut panel = Panel::open_area(owner.0, cfg, &scope, &scope, SettingsArea::Anywhere).unwrap();
-            panel.set_bounds(0, 0, 700, 720);
-            panel.editor.change_category(1).unwrap();
-            assert!(panel.take_outcome().is_none());
-            panel
-        };
-        let pick = |p: &mut Panel, labels: &[&str], command: usize| {
-            p.editor.remove_item_with(|_, menu, _| {
-                assert_eq!(unsafe { GetMenuItemCount(menu) }, labels.len() as i32 + 4);
-                for (i, keyword) in labels.iter().enumerate() {
-                    let mut text = [0; 200];
-                    let len = unsafe { GetMenuStringW(menu, i as u32 + 1, text.as_mut_ptr(), 200, MF_BYCOMMAND) };
-                    let text = String::from_utf16(&text[..len as usize]).unwrap();
-                    assert!(text.contains("同名") && text.contains(keyword));
-                }
-                command
-            }, |_, _| panic!("a referenced connection cannot reach confirmation"))
-        };
-        let bind = |p: &mut Panel, row| {
-            assert!(p.editor.mode == Mode::Agents && p.editor.index == Some(row));
-            assert_eq!(msg(p.editor.list, LB_GETCURSEL, 0, 0), row as isize);
-            let field = p.editor.provider_picker;
-            msg(field, CB_SETCURSEL, 2, 0); // None, A, B, C
-            msg(p.hwnd(), WM_COMMAND, PRESET_PROVIDER as usize | (CBN_SELCHANGE as usize) << 16, field as isize);
-            assert!(p.take_outcome().is_none());
-            p.editor.change_category(1).unwrap();
-            assert!(p.take_outcome().is_none());
-        };
-        let save = |p: &mut Panel| {
-            msg(p.editor.save, BM_CLICK, 0, 0);
-            match p.take_outcome() { Some(Outcome::Save(d)) => d.settings, _ => panic!("expected normal Settings Save") }
-        };
-        let mut p = open(&seed);
-        pick(&mut p, &["[tr]", "[rw]"], 0).unwrap();
-        assert!(p.editor.mode == Mode::Providers && p.editor.general.presets == seed.presets
-            && p.editor.general.providers == seed.providers && p.editor.credentials.is_empty());
-        put(p.editor.text_at(MODEL_FIELD), "unsaved edit");
-        assert!(p.take_outcome().is_none());
-        assert!(pick(&mut p, &["[tr]", "[rw]"], 2).is_err());
-        assert_eq!(p.editor.val(MODEL_FIELD), "unsaved edit");
-        put(p.editor.text_at(MODEL_FIELD), "offline-fixture");
-        assert!(p.take_outcome().is_none());
-        pick(&mut p, &["[tr]", "[rw]"], 2).unwrap();
-        bind(&mut p, 1);
-        pick(&mut p, &["[tr]"], 1).unwrap();
-        bind(&mut p, 0);
-        let no_menu = |_, _, _| panic!("no dependent menu expected");
-        assert!(p.editor.remove_item_with(no_menu, |_, _| panic!("save bindings first")).is_err());
-        let rebound = save(&mut p);
-        // A failed/declined durable save must not unlock removal. Reuse the
-        // same native editor, just as the production success callback does.
-        assert!(p.editor.remove_item_with(no_menu, |_, _| panic!("not committed")).is_err());
-        p.commit_anywhere(&rebound);
-        assert!(p.take_outcome().is_none());
-        p.editor.remove_item_with(no_menu, |_, title| { assert!(title.contains("「A」")); false }).unwrap();
-        assert!(p.editor.general.providers == seed.providers && p.editor.credentials.is_empty());
-        p.editor.remove_item_with(no_menu, |_, _| true).unwrap();
-        let final_cfg = save(&mut p);
-        let mut expected = seed.presets;
-        for preset in &mut expected[..2] { preset.provider = Some("B".into()); }
-        assert_eq!(final_cfg.presets, expected);
-        assert_eq!(final_cfg.providers, seed.providers[1..]);
-    }
-
     #[test]
     fn copied_shortcut_path_preserves_spaces_and_unicode() {
         let quoted = r#""C:\示例 目录\本地 指令.ps1""#;
@@ -7130,25 +6037,6 @@ mod tests {
         assert_eq!(unquote_windows_path(plain), plain);
         assert!(extension_ok(unquote_windows_path(quoted)));
         assert_eq!(unquote_windows_path(r#""C:\one.ps1"#), r#""C:\one.ps1"#);
-    }
-
-    #[test]
-    fn local_name_inference_distinguishes_an_executable_path_from_a_dotted_folder() {
-        let dir = std::env::temp_dir().join(format!("qingdock-local-name-{}", std::process::id()));
-        let file = dir.join("编辑器.EXE");
-        let folder = dir.join("工作区.exe");
-        std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(&file, "fixture, never launched").unwrap();
-        let entry = LocalLaunchEntry::from_editor("", &file, local_plain_file).unwrap();
-        let inferred = LocalLaunchEntry::from_editor("", &folder, local_plain_file).unwrap();
-        let indexed = LocalLaunchEntries::new(vec![entry.clone(), inferred.clone()]).unwrap();
-        let removed = indexed.without(entry.path()).unwrap();
-        assert_eq!(entry.label(), "编辑器");
-        assert_eq!(inferred.label(), "工作区.exe");
-        assert_eq!(removed.as_slice(), &[inferred]);
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "fixture, never launched");
-        assert!(folder.is_dir());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -708,7 +708,7 @@ impl App {
                 if self.file_body_claim_is_current(&claim, true) && self.focus_for_pick_action()
                     && unsafe { GetForegroundWindow() } == self.h && self.file_body_snapshot_is_current(&claim)
                 {
-                    self.show_offline_text_preview(home_text_preview::Report::from_pick(preview));
+                    self.show_offline_text_preview(preview);
                 }
                 return Ok(());
             }

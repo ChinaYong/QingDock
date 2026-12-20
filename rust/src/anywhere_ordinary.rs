@@ -2,7 +2,6 @@
 //! It shares only the App's existing job broker, not the host conversation.
 use super::*;
 use crate::anywhere_question_window::{Action as QuestionAction, Receipt};
-use crate::anywhere_model_picker::{Choice as ModelChoice, Fixture as ModelPickerFixture};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct OrdinaryOwner { session: u64, pub(super) request: u64 }
@@ -67,7 +66,7 @@ impl App {
         let available = self.registry.enabled(plugins::ANYWHERE);
         let destination = lane.model.as_ref().filter(|p| available && Self::saved_ordinary_provider(&self.settings, p))
             .and_then(|p| anywhere_integration::attachment_destination(p).ok())
-            .map(|(origin, model, alias)| format!("{model} @ {origin} · {alias}"));
+            .map(|(origin, model, _)| format!("{model} @ {origin}"));
         let can_send = destination.is_some();
         OrdinaryPaint {
             session: lane.session,
@@ -212,7 +211,7 @@ impl App {
         }
         self.require_anywhere_use_enabled()?;
         match receipt.action {
-            QuestionAction::Model => self.choose_ordinary_model(receipt, None),
+            QuestionAction::Model => self.choose_ordinary_model(receipt),
             QuestionAction::Send => {
                 let raw = self.anywhere_question.as_ref().unwrap().raw_question()?;
                 let provider = self.ordinary_anywhere.model.clone().ok_or("请先选择模型。")?;
@@ -271,36 +270,37 @@ impl App {
             || EVENTS.with(|events| events.borrow().iter().any(|event| matches!(event, Event::Tray(_))))
     }
 
-    fn choose_ordinary_model(&mut self, receipt: Receipt, fixture: Option<ModelPickerFixture>) -> Res<()> {
+    fn choose_ordinary_model(&mut self, receipt: Receipt) -> Res<()> {
         if self.ordinary_anywhere.pending.is_some() { return Ok(()); }
         let window = self.anywhere_question.as_ref().filter(|w| w.current(receipt)).ok_or("提问已改变。")?;
         let draft = window.raw_question()?;
         let disk = ConfigRevision::read(&self.config)?.settings()?;
-        let (providers, choices): (Vec<_>, Vec<_>) = self.settings.providers.iter().filter_map(|provider| {
+        let options = self.settings.providers.iter().filter_map(|provider| {
             if !Self::saved_ordinary_provider(&self.settings, provider)
                 || !Self::saved_ordinary_provider(&disk, provider) { return None; }
             let (origin, model, alias) = anywhere_integration::attachment_destination(provider).ok()?;
-            Some((provider, ModelChoice::new(alias, model, origin)))
-        }).unzip();
-        if choices.is_empty() { return Err("没有可用的模型连接。请在「设置」中添加或检查。".into()); }
-        let selected = providers.iter().position(|&provider| self.ordinary_anywhere.model.as_ref() == Some(provider));
-        let chosen = window.choose_ordinary_model(receipt, &choices, selected, fixture);
-        let result = match chosen {
-            Ok(Some(index)) if index < providers.len() => {
-                let provider = (*providers[index]).clone();
-                self.commit_ordinary_model(receipt, provider, &draft)
-            }
-            Ok(_) => Ok(()),
-            Err(error) => Err(error),
+            Some((provider, format!("{model} @ {origin} · {alias}")))
+        }).collect::<Vec<_>>();
+        if options.is_empty() { return Err("没有可用的模型连接。请在「设置」中添加或检查。".into()); }
+        let mut anchor = RECT::default();
+        let chosen = unsafe {
+            if GetWindowRect(window.action_control(QuestionAction::Model), &mut anchor) == 0 { return Ok(()); }
+            let menu = CreatePopupMenu();
+            if menu.is_null() { return Err("无法打开模型菜单。".into()); }
+            let ok = options.iter().enumerate().all(|(index, (provider, label))| {
+                let check = if self.ordinary_anywhere.model.as_ref() == Some(*provider) { MF_CHECKED } else { MF_UNCHECKED };
+                AppendMenuW(menu, MF_STRING | check, index + 1, wide(label).as_ptr()) != 0
+            });
+            let id = if ok { TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                anchor.left, anchor.bottom, 0, window.hwnd(), null()) } else { 0 };
+            DestroyMenu(menu);
+            if !ok { return Err("无法显示模型连接。".into()); }
+            id
         };
-        if !Self::ordinary_modal_stale() {
-            if let Some(window) = self.anywhere_question.as_ref().filter(|w|
-                receipt.ordinary.is_some_and(|session| w.ordinary_is_showing(session)))
-            {
-                window.focus_ordinary_after_recall();
-            }
-        }
-        result
+        let Some((provider, _)) = usize::try_from(chosen).ok().and_then(|id| id.checked_sub(1))
+            .and_then(|index| options.get(index)) else { return Ok(()); };
+        let chosen = (**provider).clone();
+        self.commit_ordinary_model(receipt, chosen, &draft)
     }
 
     fn commit_ordinary_model(&mut self, receipt: Receipt, provider: Provider, draft: &str) -> Res<()> {
@@ -489,22 +489,14 @@ impl App {
             let path = std::env::temp_dir().join(format!("qd-ordinary-{}-{nonce}", std::process::id()));
             std::fs::create_dir(&path).ok()?;
             let owned = TempConfig(path);
-            let (mut provider, loopback) = if hosted {
+            let (provider, loopback) = if hosted {
                 let (provider, trace) = smoke::ordinary_loopback().ok()?;
                 (provider, Some(trace))
             } else {
-                (Provider { id: "ordinary-local-fixture".into(), model: "qingdock-owned-fixture".into(),
+                (Provider { id: "ordinary-local-fixture".into(), model: "owned-fixture".into(),
                     url: "http://127.0.0.1:1/v1/chat/completions".into(), token_env: None }, None)
             };
-            provider.id = "ordinary-fixture-main".into();
-            let mut decoy = provider.clone();
-            decoy.id = "ordinary-fixture-alternate".into();
-            decoy.url = "http://127.0.0.1:1/v1/chat/completions".into();
-            let mut unrelated = decoy.clone();
-            unrelated.id = "另一处".into();
-            unrelated.model = "not-a-match".into();
-            let configured = vec![unrelated, decoy, provider.clone()];
-            self.settings.providers = configured.clone();
+            self.settings.providers = vec![provider.clone()];
             self.settings.presets.clear();
             self.settings.auto_translate = false;
             self.config = owned.0.join("config.json");
@@ -651,28 +643,24 @@ impl App {
                 && get(edit) == DRAFT && edit_selection(edit) == (1, 4) && unsafe { GetFocus() == edit }
                 && self.next == start;
 
-            // Drive the same owned Edit/List dialog with synthetic messages,
-            // not the commit helper. No real provider, clipboard, or hotkey
-            // from the picker path; explicit Send below remains separate.
-            phase = "model_picker_cancel";
+            // The native popup itself is not driven by smoke. Exercise its
+            // exact returned-provider commit under a real focused model button.
+            phase = "initial_model_receipt";
             unsafe { SetFocus(model); }
-            let receipt = self.anywhere_question.as_ref()?.ordinary_model_smoke_receipt()?;
-            self.choose_ordinary_model(receipt, Some(ModelPickerFixture::Cancel)).ok()?;
-            let canceled_picker = self.ordinary_anywhere.model.is_none()
-                && get(edit) == DRAFT && edit_selection(edit) == (1, 4)
-                && unsafe { GetFocus() == edit } && self.next == start && self.busy.is_none()
-                && loopback.as_ref().is_none_or(smoke::LoopbackProbe::awaiting_first_request);
-            phase = "model_picker_search_and_select";
-            unsafe { SetFocus(model); }
-            let receipt = self.anywhere_question.as_ref()?.ordinary_model_smoke_receipt()?;
-            self.choose_ordinary_model(receipt, Some(ModelPickerFixture::Select)).ok()?;
+            let model_receipt = self.anywhere_question.as_ref()?.ordinary_model_smoke_receipt();
+            Self::record_smoke(format_args!(
+                "ordinary Anywhere model admission: ordinary_foreground={} model_focus={} model_visible={} model_enabled={} receipt={}",
+                self.ordinary_has_foreground(),
+                unsafe { GetFocus() == model },
+                unsafe { IsWindowVisible(model) != 0 },
+                unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(model) != 0 },
+                model_receipt.is_some()));
+            let model_receipt = model_receipt?;
+            phase = "initial_model_commit";
+            self.commit_ordinary_model(model_receipt, provider.clone(), DRAFT).ok()?;
             let model_chosen_without_send = self.ordinary_anywhere.model.as_ref() == Some(&provider)
                 && self.next == start && get(edit) == DRAFT && edit_selection(edit) == (1, 4)
-                && unsafe { GetFocus() == edit } && self.settings.providers == configured
-                && ConfigRevision::read(&self.config).ok()?.settings().ok()?.providers == configured
                 && loopback.as_ref().is_none_or(smoke::LoopbackProbe::awaiting_first_request);
-            Self::record_smoke(format_args!(
-                "ordinary Anywhere model picker: cancel_no_request={canceled_picker} filtered_keyboard_choice_no_request={model_chosen_without_send}"));
             let mut transport = None;
             let mut expansion = None;
             let mut cancellation = None;
@@ -752,7 +740,7 @@ impl App {
             ));
             Some(opened && no_request && settings_preserved && retained_answer
                 && hotkey_home.unwrap_or(!hosted) && pick_hidden && pick_same_frame && close_recall
-                && exact_recall && canceled_picker && model_chosen_without_send && reconnected_without_history && host_untouched && (!hosted
+                && exact_recall && model_chosen_without_send && reconnected_without_history && host_untouched && (!hosted
                 || (transport == Some(true) && expansion == Some(true) && cancellation == Some(true))))
         })() == Some(true);
         if !passed {

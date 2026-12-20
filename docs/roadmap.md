@@ -4,14 +4,14 @@
 
 ## 当前基线
 
-整表基线为 [`b39b6d7a`](https://github.com/ChinaYong/QingDock/commit/b39b6d7a910d7e4c318169b481b87523952056e8)，T1、T2 和 Home 文件粘贴按[后续实施证据](implementation-plan.md)更新。试用时按短 SHA 区分，不把下表整份套到下载包上。[v07 原型](design/README.md)的资产已入库，不代表原生功能同步落地。
+核对的是 [`b39b6d7a`](https://github.com/ChinaYong/QingDock/commit/b39b6d7a910d7e4c318169b481b87523952056e8)。[Cargo 版本](../rust/Cargo.toml)仍为 `0.8.0-alpha.19`，但该提交比[同名标签](https://github.com/ChinaYong/QingDock/tree/v0.8.0-alpha.19)多 223 个提交。试用时用短 SHA 区分版本，不能把下表整份套到下载包上。
 
 | 用户能做什么 | 代码已有的能力 | 还差什么 |
 | --- | --- | --- |
 | 搜索并打开目标 · L1/L3 | 开始菜单和[本地启动](../rust/src/local_launch.rs)，名称、缩写、拼音、双拼，[固定与最近使用](../rust/src/launcher_history.rs)，列表和聚合，收起后续搜 | 实机核对干净配置下的启动、中文输入、同名目标、跨屏重唤和搜索响应 |
-| 快捷命令 · L4/Q1 | 界面名「快捷指令」。已有[关键字、网址和正则匹配](../rust/src/plugins.rs)、[设置试配](../rust/src/settings_ui.rs)、[工作台](../rust/src/quick_workbench.rs)和[输出](../rust/src/quick_output.rs)。默认有 `echo` 示例 | 主页有用法和传入摘要，默认及自定义指令已在托管 Windows 验证。实机输入法、布局和同机性能待验 |
-| AI Anywhere · A1/M1 | 已有[文字预设](../rust/src/anywhere_integration.rs)、[独立草稿窗口](../rust/src/anywhere_question_window.rs)、直发、翻译和图文路径。直发已可提示目标 | 保存前可本地试配两入口；同一已保存预设的双入口、草稿零请求及显式回环发送已在托管 Windows 验证。真实模型与实机待验 |
-| 就地处理内容 · P1–P4/O1 | [前台取词](../rust/src/native.rs)、[Explorer 活动视图](../rust/src/explorer_selection.rs)、[整组选项](../rust/src/host_candidates.rs)，侧键与热键，复制文字和路径。Home 支持显式粘贴；读不全的文件列表不回退为图文，合法列表可重试。已有离线文本和图片处理 | 区分记事本、Tabbit 普通页和 ChatGPT 正文／编辑区。真实 Explorer 标签、物理首击、切窗时晚回包和图像返回分项验证 |
+| 快捷命令 · L4/Q1 | 界面名「快捷指令」。已有[关键字、网址和正则匹配](../rust/src/plugins.rs)、[设置试配](../rust/src/settings_ui.rs)、[工作台](../rust/src/quick_workbench.rs)和[输出](../rust/src/quick_output.rs)。默认有 `echo` 示例 | 设置可测试匹配，主页选中快捷指令时还缺用法和传入摘要。需要验证换一条指令仍可复用，搜索零启动 |
+| AI Anywhere · A1/M1 | 已有[文字预设](../rust/src/anywhere_integration.rs)、[独立草稿窗口](../rust/src/anywhere_question_window.rs)、直发、翻译和图文路径。直发已可提示目标 | 设置里已有模式提示，仍需让用户在保存前用样本检查两端输入与去向，验证试配和草稿零请求、明确发送一次 |
+| 就地处理内容 · P1–P4/O1 | [前台取词](../rust/src/native.rs)、[Explorer 活动视图](../rust/src/explorer_selection.rs)、[整组选项](../rust/src/host_candidates.rs)，侧键与热键，复制文字和路径。Home 支持显式粘贴，已有离线文本和图片处理 | 区分记事本、Tabbit 普通页和 ChatGPT 正文／编辑区。真实 Explorer 标签、物理首击、切窗时晚回包和图像返回分项验证 |
 | UU 远程划词 · P5 | [现有取词](architecture.md#本机与远程窗口的取词边界)依赖本机前台来源。没有专门的跨机取词通道 | 待实测。目标是在 UU 远程里选中另一台电脑上的文字，直接唤出本机轻坞处理。手动复制另记 |
 | 安装和使用工具 · L2/M1/E1/E2 | [v1 清单及匹配](../rust/src/plugins.rs)、[目录检查](../rust/src/plugin_preflight.rs)、[导入](../rust/src/plugin_import.rs)、默认停用、入口可见性、刷新、确认、Process 输出和 Window 独立开窗 | 随包只有一个[网址示例](../rust/assets/sample/url-inspect/plugin.json)，它有专用分支。[通用测试包](../tools/fixtures/external-v1/)用于回归。还需用日用工具检验作者接入、用户安装和停用全过程 |
 | 保持轻快、可退回 · UX/PERF | [图标缓存](../rust/src/app_icons.rs)、后台索引、[只读采样](../tools/Measure-Launcher.ps1)、原生滚动夹具和[便携包校验](../tools/verify-portable.py) | 缺同机基线、与 uTools 的等价任务对照、候选包实机升级和退回。没有得出更快或更省的结论 |

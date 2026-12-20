@@ -35,7 +35,7 @@
 | 要替代哪些日常任务，哪些事有意不做？ | [产品需求](https://github.com/ChinaYong/QingDock/blob/main/docs/requirements.md) |
 | 配置、插件、基座怎么选，在哪里改？ | [宿主架构与扩展边界](https://github.com/ChinaYong/QingDock/blob/main/docs/architecture.md) |
 | 这次改动要验哪些成功和失败场景？ | [工作流验收用例](https://github.com/ChinaYong/QingDock/blob/main/docs/workflow-acceptance.md) |
-| 怎么判定更快、省资源、好看？ | [同机任务与质量对照](https://github.com/ChinaYong/QingDock/blob/main/docs/quality.md) · [视觉与交互](https://github.com/ChinaYong/QingDock/blob/main/DESIGN.md) · [v07 最终交互原型（设计，不是实装）](https://github.com/ChinaYong/QingDock/blob/main/docs/design/README.md) |
+| 怎么判定更快、省资源、好看？ | [同机任务与质量对照](https://github.com/ChinaYong/QingDock/blob/main/docs/quality.md) · [视觉与交互](https://github.com/ChinaYong/QingDock/blob/main/DESIGN.md) · [认可的 v03 原型](https://github.com/ChinaYong/QingDock/blob/main/docs/design/QingDock-UI-v03.pen) |
 
 ## 构建与验收
 

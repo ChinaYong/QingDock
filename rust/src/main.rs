@@ -1,8 +1,6 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 #[cfg(windows)]
 mod app;
-#[cfg(windows)]
-mod windows_apps;
 mod build_info;
 #[cfg(any(windows, test))]
 mod action_session;
@@ -70,8 +68,6 @@ mod plugins;
 mod settings_ui;
 #[cfg(windows)]
 mod plugin_frame;
-#[cfg(any(windows, test))]
-mod quick_receipt;
 #[cfg(windows)]
 mod quick_output;
 #[cfg(windows)]
@@ -84,8 +80,6 @@ mod anywhere_wic;
 mod offline_image;
 #[cfg(windows)]
 mod anywhere_vision;
-#[cfg(any(windows, test))]
-mod anywhere_model_picker;
 #[cfg(windows)]
 mod anywhere_question_window;
 #[cfg(windows)]
