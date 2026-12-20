@@ -166,7 +166,7 @@ mod win {
         ACTIVE.with(Cell::get)
     }
 
-    pub(crate) unsafe fn create_interface_font(preference: &InterfaceFont, height: i32, weight: i32) -> HFONT {
+    pub(crate) unsafe fn create_interface_font(preference: &InterfaceFont, height: i32, weight: i32) -> (HFONT, bool) {
         let create = |face: &str| CreateFontW(
             -height.max(1), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET as u32,
             0, 0, 5, 0, wide(face).as_ptr(),
@@ -184,13 +184,25 @@ mod win {
                     DeleteDC(dc);
                     let end = face.iter().position(|unit| *unit == 0).unwrap_or(face.len());
                     if count > 0 && String::from_utf16_lossy(&face[..end]).to_lowercase() == requested.to_lowercase() {
-                        return candidate;
+                        return (candidate, false);
                     }
                 }
                 DeleteObject(candidate);
             }
         }
-        create("Microsoft YaHei UI")
+        let mut metrics = NONCLIENTMETRICSW {
+            cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
+            ..std::mem::zeroed()
+        };
+        if SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, metrics.cbSize, (&mut metrics as *mut NONCLIENTMETRICSW).cast(), 0) != 0 {
+            let mut font = metrics.lfMessageFont;
+            font.lfHeight = -height.max(1);
+            font.lfWidth = 0;
+            font.lfWeight = weight;
+            let handle = CreateFontIndirectW(&font);
+            if !handle.is_null() { return (handle, !requested.is_empty()); }
+        }
+        (create("Microsoft YaHei UI"), !requested.is_empty())
     }
 
     fn system_prefers_light() -> bool {

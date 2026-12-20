@@ -173,11 +173,12 @@ enum Mode {
     Providers,
     Appearance,
     LocalLaunch,
+    About,
 }
 impl Mode {
     fn for_area(area: SettingsArea) -> &'static [Mode] {
         match area {
-            SettingsArea::Host => &[Self::General, Self::Appearance, Self::LocalLaunch],
+            SettingsArea::Host => &[Self::General, Self::Appearance, Self::LocalLaunch, Self::About],
             SettingsArea::Anywhere => &[Self::Agents, Self::Providers],
             SettingsArea::Shortcuts => &[Self::Commands],
         }
@@ -193,6 +194,7 @@ impl Mode {
             Self::Providers => "模型连接",
             Self::Appearance => "外观与搜索",
             Self::LocalLaunch => "本地启动",
+            Self::About => "关于",
         }
     }
     fn empty(self) -> &'static str {
@@ -214,8 +216,9 @@ impl Mode {
                 "主页：关键字 + 文字"
             }
             Self::Providers => "填完整推理 URL，含 /chat/completions。更换地址后请重填 API 密钥。",
-            Self::Appearance => "确认选择后立即保存。双拼仅用于应用搜索。",
+            Self::Appearance => "布局和双拼确认后生效。应用字体时，缺少的字体会回退到系统字体。",
             Self::LocalLaunch => "可批量拖入文件或文件夹，也可选择或粘贴路径。保存后可在主页搜索。",
+            Self::About => "轻坞 QingDock · Windows 快捷启动与选区工具",
         }
     }
 }
@@ -298,6 +301,7 @@ fn fields(m: Mode) -> &'static [Field] {
                 ]
             }
         }
+        Mode::About => &[],
         Mode::Appearance => {
             const {
                 &[
@@ -924,6 +928,7 @@ struct Editor {
     font: *mut std::ffi::c_void,
     title_font: *mut std::ffi::c_void,
     font_height: i32,
+    font_fallback: bool,
     viewport_height: i32,
     applied_theme: ThemeChoice,
     custom_checks: bool,
@@ -1297,6 +1302,7 @@ impl Editor {
             font: null_mut(),
             title_font: null_mut(),
             font_height: 0,
+            font_fallback: false,
             viewport_height: 0,
             applied_theme: current.ui_theme,
             custom_checks,
@@ -1542,9 +1548,10 @@ impl Editor {
             let font_height = px((preference.size() - if compact { 2 } else { 0 }).max(13));
             if self.font.is_null() || self.font_height != font_height {
                 let prior = self.font;
-                let font = launcher_theme::create_interface_font(preference, font_height, 400);
+                let (font, fallback) = launcher_theme::create_interface_font(preference, font_height, 400);
                 if !font.is_null() {
                     self.font = font;
+                    self.font_fallback = fallback;
                     self.font_height = font_height;
                 }
                 for h in [
@@ -1596,7 +1603,7 @@ impl Editor {
                 {
                     msg(field, WM_SETFONT, self.font as usize, 1);
                 }
-                let title_font = launcher_theme::create_interface_font(
+                let (title_font, _) = launcher_theme::create_interface_font(
                     preference, px(20 + preference.size() - 15), 600,
                 );
                 if !title_font.is_null() {
@@ -1609,6 +1616,14 @@ impl Editor {
                 if !prior.is_null() && prior != self.font { DeleteObject(prior); }
             }
             let m = self.mode;
+            if m == Mode::Appearance {
+                let hint = if self.font_fallback {
+                    "系统中找不到所选字体，当前使用系统字体。"
+                } else {
+                    m.hint()
+                };
+                if get(self.hint) != hint { put(self.hint, hint); }
+            }
             let content = if rail_mode { EDGE + RAIL_WIDTH + EDGE } else { EDGE };
             let collection = if !m.has_items() { 0 } else if rail_mode { 128 } else if compact { 104 } else { 144 };
             let left = content + collection + if collection == 0 { 0 } else { 8 };
@@ -1723,7 +1738,7 @@ impl Editor {
             show(self.fetch_models, password_visible);
             show(self.catalog_status, password_visible);
             self.show_catalog();
-            show(self.empty, m.has_items() && self.index.is_none());
+            show(self.empty, m == Mode::About || (m.has_items() && self.index.is_none()));
             for (j, paragraph) in self.paragraphs.into_iter().enumerate() {
                 let visible = self.index.is_some()
                     && matches!((m, j), (Mode::Agents, 0) | (Mode::Commands, 1));
@@ -1903,10 +1918,14 @@ impl Editor {
         self.flag(PROVIDER_VISION_FIELD, false);
         put(self.heading, self.mode.label());
         put(self.hint, self.mode.hint());
-        put(self.empty, self.mode.empty());
+        if self.mode == Mode::About {
+            put(self.empty, &format!("{}\r\nRust + Win32", crate::build_info::label()));
+        } else {
+            put(self.empty, self.mode.empty());
+        }
         msg(self.list, LB_RESETCONTENT, 0, 0);
         let options: Vec<String> = match self.mode {
-            Mode::General | Mode::Appearance => vec![],
+            Mode::General | Mode::Appearance | Mode::About => vec![],
             Mode::Agents => self
                 .general
                 .presets
@@ -3051,23 +3070,7 @@ impl Editor {
                 }
             }
             (Mode::LocalLaunch, Some(i)) => {
-                let name = self.one(0);
-                let path = self.one(LOCAL_PATH_FIELD);
-                let entry = LocalLaunchEntry::from_editor(
-                    &name, Path::new(unquote_windows_path(&path)), local_plain_file,
-                ).map_err(|error| error.to_string())?;
-                let mut next = self.general.local_launch.as_slice().to_vec();
-                if let Some(old) = next.get_mut(i) {
-                    *old = entry;
-                } else if i == next.len() && self.local_new {
-                    next.push(entry);
-                } else {
-                    return Err("本地启动入口已失效，请重新选择。".into());
-                }
-                // Replace by row, not upsert by path: editing an entry must
-                // never overwrite another existing entry with the new path.
-                self.general.local_launch = LocalLaunchEntries::new(next)
-                    .map_err(|error| error.to_string())?;
+                self.general.local_launch = self.local_launch_with_current_edit(i)?;
                 self.local_new = false;
             }
             (Mode::Providers, Some(i)) => {
@@ -3127,7 +3130,7 @@ impl Editor {
     fn add_item(&mut self) -> Res<()> {
         self.capture()?;
         let n = match self.mode {
-            Mode::General | Mode::Appearance => return Ok(()),
+            Mode::General | Mode::Appearance | Mode::About => return Ok(()),
             Mode::Agents => {
                 let key = unique(
                     "agent",
@@ -3363,6 +3366,24 @@ impl Editor {
         Ok(())
     }
 
+    fn local_launch_with_current_edit(&self, row: usize) -> Res<LocalLaunchEntries> {
+        let name = self.one(0);
+        let path = self.one(LOCAL_PATH_FIELD);
+        let entry = LocalLaunchEntry::from_editor(
+            &name, Path::new(unquote_windows_path(&path)), local_plain_file,
+        ).map_err(|error| error.to_string())?;
+        let mut next = self.general.local_launch.as_slice().to_vec();
+        if let Some(old) = next.get_mut(row) {
+            *old = entry;
+        } else if row == next.len() && self.local_new {
+            next.push(entry);
+        } else {
+            return Err("本地启动入口已失效，请重新选择。".into());
+        }
+        // Replacing a row must not overwrite another entry with the same path.
+        LocalLaunchEntries::new(next).map_err(|error| error.to_string())
+    }
+
     fn remove_local_item(&mut self, i: usize) -> Res<()> {
         if self.local_new && i == self.general.local_launch.len() {
             self.local_new = false;
@@ -3392,7 +3413,7 @@ impl Editor {
         }
         if !self.modal_return_is_current() { return Ok(()); }
         match self.mode {
-            Mode::General | Mode::Appearance => return Ok(()),
+            Mode::General | Mode::Appearance | Mode::About => return Ok(()),
             Mode::LocalLaunch => self.remove_local_item(i)?,
             Mode::Agents => {
                 self.general.presets.remove(i);
@@ -3497,10 +3518,12 @@ impl Editor {
 
         let blank_new = self.local_new && self.one(0).trim().is_empty()
             && self.one(LOCAL_PATH_FIELD).trim().is_empty();
-        if !blank_new { self.capture()?; }
-        let old_len = self.general.local_launch.len();
-        let (next, duplicates) = self.general.local_launch.with_added(entries)
-            .map_err(|error| error.to_string())?;
+        let current = match self.index {
+            Some(row) if !blank_new => self.local_launch_with_current_edit(row)?,
+            _ => self.general.local_launch.clone(),
+        };
+        let old_len = current.len();
+        let (next, duplicates) = current.with_added(entries).map_err(|error| error.to_string())?;
         let added = next.len() - old_len;
         if added != 0 {
             self.general.local_launch = next;
@@ -6393,6 +6416,25 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
     if ui.event(Event::Command(CAT, ON_SEL)).is_err() || ui.mode != Mode::Appearance {
         return false;
     }
+    let expected_font = InterfaceFont { family: "QingDock Missing Fixture Font".into(), size: 17 };
+    put(ui.appearance[appearance_slot(FONT_FAMILY)], &expected_font.family);
+    select_choice(ui.appearance[appearance_slot(FONT_SIZE)], &FONT_SIZES, &expected_font.size);
+    msg(ui.font_actions[0], BM_CLICK, 0, 0);
+    let Some(Outcome::Appearance(AppearanceChange::Font(requested_font))) = panel.take_outcome()
+        else { return false; };
+    if requested_font != expected_font { return false; }
+    panel.set_appearance(AppearanceChange::Font(requested_font));
+    if !panel.editor.font_fallback || panel.editor.general.interface_font != expected_font {
+        return false;
+    }
+    msg(panel.editor.font_actions[1], BM_CLICK, 0, 0);
+    if !matches!(panel.take_outcome(), Some(Outcome::Appearance(AppearanceChange::Font(value)))
+        if value == InterfaceFont::default())
+    {
+        return false;
+    }
+    panel.set_appearance(AppearanceChange::Font(current.interface_font.clone()));
+    let ui = &mut panel.editor;
     let panel_slot = appearance_slot(LIVE_PANEL_LAYOUT);
     let panel_layout = ui.appearance[panel_slot];
     // A parked editor must pick up the preference saved from Pick's menu,
@@ -6569,7 +6611,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("qingdock-local-name-{}", std::process::id()));
         let file = dir.join("编辑器.EXE");
         let folder = dir.join("工作区.exe");
-        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(&folder).unwrap();
         std::fs::write(&file, "fixture, never launched").unwrap();
         let entry = LocalLaunchEntry::from_editor("", &file, local_plain_file).unwrap();
         let inferred = LocalLaunchEntry::from_editor("", &folder, local_plain_file).unwrap();

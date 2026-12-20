@@ -48,7 +48,9 @@ impl LocalLaunchEntry {
         // Folders can end in .exe or .lnk as well. Strip only for a
         // confirmed local file, never from an unknown or inaccessible item.
         let name = executable_stem(leaf).filter(|_| is_plain_file(&path)).unwrap_or(leaf);
-        Self::new(name, &path)
+        let mut end = name.len().min(MAX_LOCAL_LABEL_BYTES);
+        while !name.is_char_boundary(end) { end -= 1; }
+        Self::new(&name[..end], &path)
     }
 
     pub fn label(&self) -> &str { &self.label }
@@ -326,6 +328,10 @@ mod tests {
         let candidate = LocalLaunchEntry::from_editor(" 自定义名称 ", Path::new(r"D:\Tools\test.exe"),
             |_| panic!("an explicit name needs no filesystem check")).unwrap();
         assert_eq!(candidate.label(), "自定义名称");
+        let long_path = format!(r"D:\Tools\{}", "文".repeat(81));
+        let candidate = LocalLaunchEntry::from_editor("", Path::new(&long_path), |_| false).unwrap();
+        assert_eq!(candidate.label(), "文".repeat(80));
+        assert_eq!(candidate.path(), Path::new(&long_path));
         assert_eq!(LocalLaunchEntry::from_editor("", Path::new(r"\\test.invalid\share\test.exe"),
             |_| panic!("an invalid path must not be probed")), Err(LocalLaunchError::InvalidPath));
         assert!(LocalLaunchEntries::parse_json(r#"[{"Label":"","Path":"D:\\Tools\\test.exe"}]"#).is_err());

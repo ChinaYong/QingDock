@@ -3409,7 +3409,7 @@ impl App {
             let dpi_changed = d != self.dpi;
             let preference = &self.settings.interface_font;
             if self.font.is_null() || dpi_changed || self.layout_font != *preference {
-                let font = launcher_theme::create_interface_font(preference, preference.size() * d as i32 / 96, 400);
+                let (font, _) = launcher_theme::create_interface_font(preference, preference.size() * d as i32 / 96, 400);
                 self.clear_pick_grid();
                 if !font.is_null() {
                     for h in self.controls() {
@@ -11683,6 +11683,14 @@ impl App {
                     }
                     return true;
                 }
+            }
+            if key == VK_RETURN && ctrl && shift && !alt && matches!(self.view, View::Home | View::Pick)
+                && (f == self.search || f == self.active_results())
+                && matches!(self.items.get(self.selected_row() as usize), Some((_, Action::App(_))))
+            {
+                // The prototype reserves this chord for elevated launch.
+                // An unsupported chord must never fall through to normal launch.
+                return true;
             }
             if key == VK_RETURN
                 && ((self.view == View::Home && f == self.search)
