@@ -54,16 +54,28 @@ impl InputEpoch {
 
     pub(crate) fn automatic_translation(&self, enabled: bool, text: &str, target: &str) -> Option<TranslationPermit> {
         (enabled && crate::core::translate_text(text, target))
-            .then(|| TranslationPermit(self.0.clone(), self.current()))
+            .then(|| TranslationPermit {
+                epoch: self.0.clone(), generation: self.current(), before_send: None,
+            })
     }
 }
 
 #[derive(Clone)]
-pub(crate) struct TranslationPermit(Arc<AtomicU64>, u64);
+pub(crate) struct TranslationPermit {
+    epoch: Arc<AtomicU64>,
+    generation: u64,
+    before_send: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
 
 impl TranslationPermit {
     pub(crate) fn is_current(&self) -> bool {
-        self.0.load(Ordering::Acquire) == self.1
+        self.epoch.load(Ordering::Acquire) == self.generation
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn with_send_check(mut self, check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.before_send = Some(Arc::new(check));
+        self
     }
 }
 
@@ -72,6 +84,13 @@ pub(crate) fn send_if_current<T>(
     stop: &AtomicBool,
     send: impl FnOnce() -> T,
 ) -> Option<T> {
+    if permit.is_some_and(|permit| !permit.is_current()
+        || permit.before_send.as_ref().is_some_and(|check| !check()))
+    {
+        return None;
+    }
+    // The final check may involve disk I/O. A cancellation during that check
+    // must still prevent the send.
     if stop.load(Ordering::Acquire) || permit.is_some_and(|permit| !permit.is_current()) {
         return None;
     }
@@ -84,6 +103,21 @@ mod tests {
 
     const AT_CLICK: ActionStamp = ActionStamp { input: 7, catalog: 2 };
     const URL: &str = "https://example.invalid/a?x=1";
+
+    #[test]
+    fn automatic_translation_checks_the_connection_and_input_at_send_time() {
+        let epoch = Arc::new(InputEpoch::default());
+        let stop = AtomicBool::new(false);
+        let permit = epoch.automatic_translation(true, "composer", "zh-CN").unwrap();
+        let revoked = permit.clone().with_send_check(|| false);
+        assert_eq!(send_if_current(Some(&revoked), &stop, || "request sent"), None);
+
+        let stale = permit.with_send_check(move || {
+            epoch.invalidate();
+            true
+        });
+        assert_eq!(send_if_current(Some(&stale), &stop, || "request sent"), None);
+    }
 
     #[test]
     fn delayed_write_guard_does_not_revive_in_a_new_input() {

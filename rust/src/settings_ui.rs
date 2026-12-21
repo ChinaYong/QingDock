@@ -272,6 +272,8 @@ fn fields(m: Mode) -> &'static [Field] {
                     field("翻译连接"),
                     field("翻译目标语言"),
                     check("划词失败时允许临时复制"),
+                    check("超级面板自动翻译"),
+                    check("允许向已绑定的远程连接自动发送选区"),
                 ]
             }
         }
@@ -2044,6 +2046,8 @@ impl Editor {
                 ]);
                 self.fill_translation_picker();
                 self.flag(6, self.general.clipboard_fallback);
+                self.flag(7, self.general.auto_translate);
+                self.flag(8, self.general.allow_remote_auto_translate);
             }
             (Mode::Agents, Some(i)) => {
                 let v = &self.general.presets[i];
@@ -2262,6 +2266,7 @@ impl Editor {
             if let Some(choice) = self.translation_choices.get(index).filter(|_| index != self.translation_index) {
                 self.translation_index = index;
                 self.translation_binding = choice.clone();
+                self.flag(8, false);
             }
         }
     }
@@ -3118,6 +3123,8 @@ impl Editor {
                 self.general.select_translation_provider(provider);
                 self.general.target_language = lang;
                 self.general.clipboard_fallback = self.checked(6);
+                self.general.auto_translate = self.checked(7);
+                self.general.allow_remote_auto_translate = self.checked(8);
             }
             (Mode::Agents, Some(i)) => {
                 self.general.presets[i] = self.read_preset(i)?;
@@ -3199,6 +3206,7 @@ impl Editor {
     fn clear_host_translation(&mut self) {
         self.general.translation_provider.clear();
         self.general.host_translation_provider.clear();
+        self.general.allow_remote_auto_translate = false;
         self.translation_binding = TranslationBinding::Unbound;
     }
 

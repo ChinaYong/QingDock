@@ -38,6 +38,7 @@ pub(crate) struct PanelLayoutInput {
     pub has_hint: bool,
     pub has_copy: bool,
     pub has_status: bool,
+    pub has_translation: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +60,7 @@ pub(crate) struct PanelLayout {
     pub copy: LayoutRect,
     pub pin: LayoutRect,
     pub status: LayoutRect,
+    pub translation: LayoutRect,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -299,6 +301,8 @@ pub(crate) fn compute_pick_layout(
     let norm_footer_gap = if footer_h > 0 || input.has_status { px(8) } else { 0 };
     let norm_status_gap = if footer_h > 0 { px(6) } else { 0 };
     let full_status_h = px(20);
+    let full_translation_h = px(84);
+    let translation_gap = px(6);
     let norm_bottom_pad = if input.has_status { px(8) } else { px(10) };
 
     let section_count = usize::from(pref_hint > 0) + usize::from(pref_list > 0);
@@ -309,6 +313,11 @@ pub(crate) fn compute_pick_layout(
             norm_status_gap + full_status_h + norm_bottom_pad
         } else {
             norm_bottom_pad
+        }
+        + if input.has_translation {
+            translation_gap + full_translation_h
+        } else {
+            0
         };
     let mut preferred_client_h = (norm_top_pad
         + header_h
@@ -332,6 +341,7 @@ pub(crate) fn compute_pick_layout(
         hint_h: i32,
         list_h: i32,
         status_h: i32,
+        translation_h: i32,
     }
 
     let try_pack = |top_pad: i32,
@@ -342,7 +352,8 @@ pub(crate) fn compute_pick_layout(
                     bottom_pad: i32,
                     use_hint: bool,
                     use_list: bool,
-                    use_status: bool|
+                    use_status: bool,
+                    use_translation: bool|
      -> Option<Packed> {
         let use_hint = use_hint && input.has_hint;
         let use_list = use_list && visible_rows > 0;
@@ -350,12 +361,14 @@ pub(crate) fn compute_pick_layout(
 
         let y_start = top_pad + header_h + header_gap;
         let st_h = if use_status { full_status_h } else { 0 };
+        let tr_h = if use_translation && input.has_translation { full_translation_h } else { 0 };
         let footer_reserve = footer_h
             + if use_status {
                 status_gap + st_h + bottom_pad
             } else {
                 bottom_pad
-            };
+            }
+            + if tr_h > 0 { translation_gap + tr_h } else { 0 };
         let budget = client_h - y_start - footer_gap - footer_reserve;
 
         let min_hint = if use_hint { pref_hint } else { 0 };
@@ -378,6 +391,7 @@ pub(crate) fn compute_pick_layout(
             hint_h: min_hint,
             list_h,
             status_h: st_h,
+            translation_h: tr_h,
         })
     };
 
@@ -386,11 +400,12 @@ pub(crate) fn compute_pick_layout(
     // Preserve the reason or a complete action row as space gets tight.
     let packed = try_pack(
         norm_top_pad, norm_header_gap, norm_sec_gap, norm_footer_gap,
-        norm_status_gap, norm_bottom_pad, true, true, true,
+        norm_status_gap, norm_bottom_pad, true, true, true, true,
     )
-    .or_else(|| try_pack(c_pad, c_gap, c_gap, c_gap, c_gap, c_pad, true, true, true))
-    .or_else(|| try_pack(c_pad, c_gap, c_gap, c_gap, c_gap, c_pad, true, true, false))
-    .or_else(|| try_pack(c_pad, c_gap, c_gap, c_gap, c_gap, c_pad, true, false, false))
+    .or_else(|| try_pack(c_pad, c_gap, c_gap, c_gap, c_gap, c_pad, true, true, true, true))
+    .or_else(|| try_pack(c_pad, c_gap, c_gap, c_gap, c_gap, c_pad, true, true, true, false))
+    .or_else(|| try_pack(c_pad, c_gap, c_gap, c_gap, c_gap, c_pad, true, true, false, false))
+    .or_else(|| try_pack(c_pad, c_gap, c_gap, c_gap, c_gap, c_pad, true, false, false, false))
     .unwrap_or(Packed {
         top_pad: c_pad,
         header_gap: c_gap,
@@ -401,6 +416,7 @@ pub(crate) fn compute_pick_layout(
         hint_h: 0,
         list_h: 0,
         status_h: 0,
+        translation_h: 0,
     });
 
     let more_w = px(58).min((content_w / 4).max(1));
@@ -455,7 +471,8 @@ pub(crate) fn compute_pick_layout(
             packed.status_gap + packed.status_h + packed.bottom_pad
         } else {
             packed.bottom_pad
-        };
+        }
+        + if packed.translation_h > 0 { translation_gap + packed.translation_h } else { 0 };
     let footer_y = if client_h >= y_start + footer_reserve {
         (client_h - footer_reserve).max(content_bottom + packed.footer_gap.min((client_h - footer_reserve - content_bottom).max(0)))
     } else {
@@ -486,6 +503,13 @@ pub(crate) fn compute_pick_layout(
         width: content_w,
         height: packed.status_h,
     };
+    let translation = LayoutRect {
+        x: gutter,
+        y: footer_y + footer_h + translation_gap
+            + if packed.status_h > 0 { packed.status_gap + packed.status_h } else { 0 },
+        width: content_w,
+        height: packed.translation_h,
+    };
 
     PanelLayout {
         window_width: preferred_window_w,
@@ -501,6 +525,7 @@ pub(crate) fn compute_pick_layout(
         copy,
         pin,
         status,
+        translation,
     }
 }
 
@@ -862,6 +887,7 @@ mod tests {
                     has_hint: count == 0,
                     has_copy: true,
                     has_status: true,
+                    has_translation: false,
                 };
                 let line = px(18);
                 let plan = match count {
@@ -899,6 +925,7 @@ mod tests {
     fn contextual_ninth_text_action_keeps_all_rows_only_if_they_fit() {
         let nine = PanelLayoutInput {
             dpi: 96, item_count: 9, has_hint: false, has_copy: true, has_status: true,
+            has_translation: false,
         };
         let eight = PanelLayoutInput { item_count: 8, ..nine };
         let plan = plan_grid_with_text_question(nine, PanelState::Ready, (336, 500), 18).unwrap();
@@ -926,6 +953,7 @@ mod tests {
                 has_hint: false,
                 has_copy: true,
                 has_status: true,
+                has_translation: false,
             };
             let line = 18 * dpi as i32 / 96;
             let plan = plan_grid(input, PanelState::Ready, (1800, 1400), line).unwrap();
@@ -948,6 +976,7 @@ mod tests {
             has_hint: false,
             has_copy: false,
             has_status: false,
+            has_translation: false,
         };
         assert_eq!(plan_grid(input, PanelState::Unavailable, (336, 500), 16),
             Err(GridFallback::SelectionUnavailable));
@@ -958,6 +987,25 @@ mod tests {
         assert_eq!(large.min_window_height - compact.min_window_height, 32);
         assert_eq!(plan_grid(input, PanelState::Ready, (336, compact.min_window_height), 24),
             Err(GridFallback::TooShort));
+    }
+
+    #[test]
+    fn inline_translation_preserves_the_existing_action_rows() {
+        let input = PanelLayoutInput {
+            dpi: 144, item_count: 4, has_hint: false, has_copy: true,
+            has_status: true, has_translation: true,
+        };
+        let translated = compute_layout(input, None);
+        let normal = compute_layout(PanelLayoutInput { has_translation: false, ..input }, None);
+        assert_eq!(translated.list, normal.list);
+        assert_eq!(translated.copy, normal.copy);
+        assert!(translated.translation.height > 0);
+        assert!(translated.translation.y > translated.status.bottom());
+        assert!(translated.translation.bottom() <= translated.client_height);
+
+        let compact = compute_layout(input, Some((normal.client_width, normal.client_height)));
+        assert!(compact.list.height >= normal.row_height);
+        assert!(compact.translation.height == 0 || compact.translation.bottom() <= compact.client_height);
     }
 
     #[test]
@@ -972,6 +1020,7 @@ mod tests {
                 has_hint: true,
                 has_copy: false,
                 has_status: false,
+                has_translation: false,
             };
             let no_input_short = PanelLayoutInput {
                 dpi,
@@ -979,6 +1028,7 @@ mod tests {
                 has_hint: false,
                 has_copy: false,
                 has_status: false,
+                has_translation: false,
             };
             let ready_text = PanelLayoutInput {
                 dpi,
@@ -986,6 +1036,7 @@ mod tests {
                 has_hint: false,
                 has_copy: true,
                 has_status: false,
+                has_translation: false,
             };
             let unavailable = PanelLayoutInput {
                 dpi,
@@ -993,6 +1044,7 @@ mod tests {
                 has_hint: true,
                 has_copy: false,
                 has_status: false,
+                has_translation: false,
             };
             let long_six = PanelLayoutInput {
                 dpi,
@@ -1000,6 +1052,7 @@ mod tests {
                 has_hint: false,
                 has_copy: false,
                 has_status: false,
+                has_translation: false,
             };
             let long_twelve = PanelLayoutInput {
                 dpi,
@@ -1007,6 +1060,7 @@ mod tests {
                 has_hint: false,
                 has_copy: false,
                 has_status: false,
+                has_translation: false,
             };
             for (name, input) in [
                 ("no_match", no_match),
@@ -1076,6 +1130,7 @@ mod tests {
             has_hint: false,
             has_copy: false,
             has_status: true,
+            has_translation: false,
         };
         let l150 = compute_layout(exact_150, Some((PANEL_OUTER_WIDTH_DIP * 144 / 96 - PANEL_BORDER_PX * 2, 225)));
         assert_valid_layout(exact_150, l150, true, "dpi=144:225px");
@@ -1090,6 +1145,7 @@ mod tests {
                 has_hint: false,
                 has_copy: false,
                 has_status: true,
+                has_translation: false,
             };
             let pref = compute_layout(full, None);
             for dip_h in [110i32, 130, 150, 180, 220, 260] {

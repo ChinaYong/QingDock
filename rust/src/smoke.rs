@@ -133,6 +133,11 @@ pub fn translation_loopback() -> Res<(Provider, LoopbackProbe)> {
     start_loopback(vec![(QUESTION, FIRST.into())], Fixture::Regular)
 }
 
+pub fn automatic_pick_translation_loopback() -> Res<(Provider, LoopbackProbe)> {
+    start_loopback(vec![("composer", "作曲家".into())],
+        Fixture::HomeTranslation { system: "把用户内容翻译为 zh-CN。保留结构和专有名词，只输出译文。单词给出主要词义，常见缩写给出全称及含义。" })
+}
+
 #[derive(Clone, Copy)]
 enum Fixture {
     Regular,

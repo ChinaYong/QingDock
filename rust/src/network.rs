@@ -105,11 +105,12 @@ pub fn ask_scoped(
 
 pub(crate) fn ask_host_translation(
     provider: &Provider, scope: &Path, turns: &[Turn], cancel: &AtomicBool,
+    auto: Option<&TranslationPermit>,
     on_delta: impl FnMut(&str) -> Res<()>,
 ) -> Res<core::Reply> {
     let target = credentials::target_in(scope, provider, credentials::Namespace::Host)?;
     let saved_key = credentials::read(&target)?;
-    ask_inner(provider, saved_key, turns, cancel, None, false, on_delta)
+    ask_inner(provider, saved_key, turns, cancel, auto, false, on_delta)
 }
 
 /// Explicit Anywhere worker only. Keep the existing detached-reply policy

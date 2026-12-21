@@ -1283,6 +1283,14 @@ pub fn rank(label: &str, q: &str) -> i32 {
 }
 pub fn translate_text(text: &str, target: &str) -> bool {
     let t = text.trim();
+    let target = target.to_ascii_lowercase();
+    // Terms and acronyms have no spaces. Require only letters so URLs, paths,
+    // email addresses and identifier-like selections don't take this branch.
+    if target.starts_with("zh") && (2..=40).contains(&t.len())
+        && t.bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        return t.len() >= 4 || t.bytes().all(|b| b.is_ascii_uppercase());
+    }
     if t.len() > 12_000
         || t.contains("://")
         || t.contains('`')
@@ -1322,7 +1330,6 @@ pub fn translate_text(text: &str, target: &str) -> bool {
     if alpha < 4 {
         return false;
     }
-    let target = target.to_ascii_lowercase();
     let japanese = kana >= 3 && kana * 4 >= alpha;
     let korean = hangul >= 4 && hangul * 2 >= alpha;
     if target.starts_with("zh") {
@@ -1636,6 +1643,16 @@ mod tests {
             assert!(!translate_text(t, "zh-CN"));
         }
         assert!(translate_text("这是一个中文问题", "en-US"));
+    }
+    #[test]
+    fn automatic_translation_accepts_words_and_abbreviations_without_accepting_paths() {
+        for text in ["composer", "HTML", "API"] {
+            assert!(translate_text(text, "zh-CN"), "{text}");
+            assert!(!translate_text(text, "en-US"), "{text}");
+        }
+        for text in ["example.com", "docs/readme", "dev@example.com", "2026", "***", " "] {
+            assert!(!translate_text(text, "zh-CN"), "{text}");
+        }
     }
     #[test]
     fn east_asian_prose_can_match_without_spaces_without_sending_mixed_chinese() {
