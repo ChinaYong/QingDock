@@ -2047,7 +2047,7 @@ impl Editor {
                 self.fill_translation_picker();
                 self.flag(6, self.general.clipboard_fallback);
                 self.flag(7, self.general.auto_translate);
-                self.flag(8, self.general.allow_remote_auto_translate);
+                self.flag(8, self.general.bound_remote_translation_is_approved());
             }
             (Mode::Agents, Some(i)) => {
                 let v = &self.general.presets[i];
@@ -3124,7 +3124,7 @@ impl Editor {
                 self.general.target_language = lang;
                 self.general.clipboard_fallback = self.checked(6);
                 self.general.auto_translate = self.checked(7);
-                self.general.allow_remote_auto_translate = self.checked(8);
+                self.general.set_remote_auto_translation(self.checked(8))?;
             }
             (Mode::Agents, Some(i)) => {
                 self.general.presets[i] = self.read_preset(i)?;
@@ -3206,7 +3206,7 @@ impl Editor {
     fn clear_host_translation(&mut self) {
         self.general.translation_provider.clear();
         self.general.host_translation_provider.clear();
-        self.general.allow_remote_auto_translate = false;
+        let _ = self.general.set_remote_auto_translation(false);
         self.translation_binding = TranslationBinding::Unbound;
     }
 

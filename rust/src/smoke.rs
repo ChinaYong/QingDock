@@ -134,7 +134,7 @@ pub fn translation_loopback() -> Res<(Provider, LoopbackProbe)> {
 }
 
 pub fn automatic_pick_translation_loopback() -> Res<(Provider, LoopbackProbe)> {
-    start_loopback(vec![("composer", "作曲家".into())],
+    start_loopback(vec![("composer", "作曲家".into()), ("composer", "作曲家".into())],
         Fixture::HomeTranslation { system: "把用户内容翻译为 zh-CN。保留结构和专有名词，只输出译文。单词给出主要词义，常见缩写给出全称及含义。" })
 }
 
@@ -311,7 +311,9 @@ fn serve_exchanges(
             {
                 return Err(fail("text_preset_request_shape_or_history"));
             }
-        } else if let Some((previous_ask, previous_answer)) = i.checked_sub(1).and_then(|j| exchanges.get(j)) {
+        } else if let Some((previous_ask, previous_answer)) = i.checked_sub(1)
+            .filter(|_| translation_system.is_none()).and_then(|j| exchanges.get(j))
+        {
             if !messages.windows(3).any(|turns| {
                 turns[0]["role"] == "user" && turns[0]["content"].as_str() == Some(*previous_ask)
                     && turns[1]["role"] == "assistant" && turns[1]["content"].as_str() == Some(previous_answer.as_str())

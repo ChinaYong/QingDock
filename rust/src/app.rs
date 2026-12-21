@@ -239,6 +239,7 @@ enum Event {
     CopyQuestion { token: isize, sequence: u32 },
     CopyOfflineText { token: isize, sequence: u32 },
     PickTranslationAction { id: u16, input: u64 },
+    StartPickTranslation(u64),
     PickLayoutRefresh,
     PickPress(usize, Option<(i32, i32)>),
     SideTestTick,
@@ -263,6 +264,8 @@ enum Event {
 thread_local! {static TASKBAR_CREATED:Cell<u32>=const{Cell::new(0)};}
 thread_local! {static EVENTS:RefCell<VecDeque<Event>>=const{RefCell::new(VecDeque::new())};}
 thread_local! {static INPUT_EPOCH: InputEpoch = InputEpoch::default();}
+thread_local! {static PICK_TRANSLATION_EPOCH: InputEpoch = InputEpoch::default();}
+thread_local! {static PICK_MENU_RETURN_THREAD: Cell<u32> = const { Cell::new(0) };}
 thread_local! {
     static WPF_SMOKE_UIA: RefCell<Option<(usize, u32, Arc<native::SmokeUiaTrace>)>> = const { RefCell::new(None) };
 }
@@ -537,9 +540,16 @@ fn enqueue(e: Event) {
         | Event::MouseCapture(..) | Event::Dropped(_) | Event::LauncherPaste(_)
         | Event::Command(SEARCH | EDIT, EN_CHANGE_CODE)
         | Event::Command(NAV_HOME | NAV_PLUGINS | NAV_SETTINGS | NAV_RELOAD
-            | NAV_MORE | NAV_CLEAR_INPUT | NAV_IMPORT | EXIT, 0))
+            | NAV_CLEAR_INPUT | NAV_IMPORT | EXIT, 0))
     {
         INPUT_EPOCH.with(InputEpoch::invalidate);
+        let returning_from_pick_menu = matches!(e, Event::ForegroundLost(thread)
+            if thread != 0 && PICK_MENU_RETURN_THREAD.with(Cell::get) == thread);
+        if !returning_from_pick_menu { PICK_TRANSLATION_EPOCH.with(InputEpoch::invalidate); }
+    } else if matches!(e, Event::Command(NAV_MORE, 0)) {
+        INPUT_EPOCH.with(InputEpoch::invalidate);
+    } else if matches!(e, Event::Hot(..)) {
+        PICK_TRANSLATION_EPOCH.with(InputEpoch::invalidate);
     }
     EVENTS.with(|v| {
         let mut pending = v.borrow_mut();
@@ -1336,6 +1346,7 @@ enum Worker {
     Selected(u64, Option<(i32, i32)>, Res<Option<String>>, bool), // positive complete-empty provenance
     SelectedObject(u64, Option<(i32, i32)>, Box<HostInput>, Vec<ShellItemKind>, Option<usize>),
     AutomaticPickTranslation(u64, Option<String>),
+    OpenAutomaticPickTranslation { session: u64, input: u64, selection_current: bool },
     IndexReady(u64, Vec<IndexedApp>),
     Chunk(u64, String),
     Done(u64, Res<String>, bool), // final flag: qualifying assistant completion
@@ -3841,21 +3852,11 @@ impl App {
         unsafe { KillTimer(self.h, PICK_VISIBILITY_TIMER); }
     }
     fn dismiss_on_pick_press(&mut self, ticket: usize, point: Option<(i32, i32)>) {
-        let Some((x, y)) = point else { return; };
-        if ticket == 0 || ticket != self.panel_press_ticket || self.view != View::Pick {
-            return;
-        }
-        unsafe {
-            let foreground = GetForegroundWindow();
-            let mut bounds: RECT = std::mem::zeroed();
-            if IsWindowVisible(self.h) != 0 && foreground != self.h
-                && GetWindowRect(self.h, &mut bounds) != 0
-                && (x < bounds.left || x >= bounds.right || y < bounds.top || y >= bounds.bottom)
-            {
-                // This is an outside click, not Escape: never activate a
-                // different window or try to restore the original focus.
-                self.dismiss();
-            }
+        if ticket != 0 && ticket == self.panel_press_ticket && self.view == View::Pick
+            && point.is_some_and(|point| mouse::is_panel_outside_press(self.h, point))
+        {
+            // An outside click never restores focus to the source.
+            self.dismiss();
         }
     }
     fn clear_pick_window_state(&mut self) {
@@ -4024,7 +4025,9 @@ impl App {
         if unsafe { GetForegroundWindow() } == self.h {
             if let Some(source) = origin.and_then(PickOrigin::target) {
                 self.set_pick_passive(true);
+                PICK_MENU_RETURN_THREAD.with(|slot| slot.set(unsafe { GetWindowThreadProcessId(source, null_mut()) }));
                 unsafe { SetForegroundWindow(source); }
+                PICK_MENU_RETURN_THREAD.with(|slot| slot.set(0));
             }
         }
         let foreground = unsafe { GetForegroundWindow() };
@@ -7881,7 +7884,7 @@ impl App {
         set(self.status, "");
         self.render();
         self.reveal();
-        self.start_automatic_pick_translation();
+        enqueue(Event::StartPickTranslation(self.pick_session));
     }
     // Synthetic paths have one explicit Unknown per item, never a partial Shell receipt.
     fn capture_done_object(&mut self, input: HostInput) {
@@ -8700,7 +8703,7 @@ impl App {
     }
     fn automatic_translation_enabled(settings: &Settings, binding: &plugins::TranslationBinding) -> bool {
         settings.auto_translate && binding.host
-            && (binding.provider.is_local() || settings.allow_remote_auto_translate)
+            && (binding.provider.is_local() || settings.remote_auto_translation_allowed(&binding.provider))
     }
 
     fn automatic_translation_matches(path: &Path, binding: &plugins::TranslationBinding) -> bool {
@@ -8719,7 +8722,7 @@ impl App {
             return;
         }
         let Some(binding) = self.registry.translation_binding().cloned() else { return; };
-        let Some(permit) = INPUT_EPOCH.with(|epoch| epoch.automatic_translation(
+        let Some(permit) = PICK_TRANSLATION_EPOCH.with(|epoch| epoch.automatic_translation(
             Self::automatic_translation_enabled(&self.settings, &binding),
             &self.selection_input, &self.settings.target_language,
         )) else { return; };
@@ -8734,24 +8737,53 @@ impl App {
         });
         let bridge = self.bridge.clone();
         let focused = self.pick_source_focus;
+        let passive = self.pick_is_passive();
+        let source_text = self.selection_input.clone();
         let started = thread::Builder::new().name("pick-translation".into()).spawn(move || {
             let panel = bridge.hwnd;
+            let watch_cancel = cancel.clone();
+            let selection_current = Arc::new(move |sending: bool| {
+                if mouse::watched_panel_outside_press() { return false; }
+                let Some(source) = origin.target() else { return false; };
+                let foreground = unsafe { GetForegroundWindow() } as usize;
+                if foreground == panel { return !passive || !sending; }
+                foreground == origin.window && focused.is_some_and(|focus| {
+                    native::selection_still_matches(source as usize, panel, focus, &source_text, &watch_cancel, true)
+                        && !mouse::watched_panel_outside_press()
+                })
+            });
             let expected = binding.clone();
+            let send_selection = selection_current.clone();
             let permit = permit.with_send_check(move || {
-                Self::automatic_translation_matches(&config, &expected) && {
-                    let foreground = unsafe { GetForegroundWindow() } as usize;
-                    origin.target().is_some_and(|source| foreground == panel
-                        || (foreground == origin.window && Some(native::focused_window(source) as usize) == focused))
-                }
+                send_selection(true) && Self::automatic_translation_matches(&config, &expected)
+                    && !mouse::watched_panel_outside_press()
+                    && origin.target().is_some_and(|source| {
+                        let foreground = unsafe { GetForegroundWindow() };
+                        if passive { foreground == source && focused.is_some_and(|focus| capture_focus_matches(source, focus)) }
+                        else { foreground as usize == panel }
+                    })
             });
             let result = network::ask_host_translation(&binding.provider, &scope, &turns, &cancel, Some(&permit), |_| Ok(()))
                 .ok().filter(|reply| {
                     let translated = reply.text.trim();
                     reply.complete_for_history && !translated.is_empty()
                         && !translated.eq_ignore_ascii_case(turns[1].content.trim())
+                        && permit.is_current() && selection_current(false)
                 })
                 .map(|reply| reply.text);
+            let watch_source = passive && result.is_some();
             bridge.send(Worker::AutomaticPickTranslation(session, result));
+            // While a side-button panel is visible the original app can still
+            // change its selection without changing HWNDs. Read only the same
+            // focused source, with no temporary clipboard fallback.
+            while watch_source && permit.is_current() && !cancel.load(Ordering::Acquire) {
+                thread::sleep(std::time::Duration::from_millis(300));
+                if cancel.load(Ordering::Acquire) || !permit.is_current() { break; }
+                if !selection_current(false) {
+                    bridge.send(Worker::AutomaticPickTranslation(session, None));
+                    break;
+                }
+            }
         });
         if started.is_err() { self.clear_automatic_pick_translation(); }
     }
@@ -8764,10 +8796,12 @@ impl App {
             || !Self::automatic_translation_matches(&self.config, &translation.binding)
         {
             self.clear_automatic_pick_translation();
+            if self.pick_action_is_current() { self.refresh_pick(); }
             return;
         }
         let Some(text) = text else {
             self.clear_automatic_pick_translation();
+            self.refresh_pick();
             return;
         };
         let preview = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -8786,6 +8820,7 @@ impl App {
 
     fn clear_automatic_pick_translation(&mut self) {
         let Some(translation) = self.automatic_pick_translation.take() else { return; };
+        PICK_TRANSLATION_EPOCH.with(InputEpoch::invalidate);
         translation.cancel.store(true, Ordering::Release);
         show(self.pick_translation_label, false);
         for button in self.pick_translation_buttons { show(button, false); }
@@ -8806,12 +8841,43 @@ impl App {
             self.refresh_pick();
             if restore_focus && unsafe { GetForegroundWindow() } == self.h { self.focus(); }
         } else if id == COPY_PICK_TRANSLATION {
-            let is_current = INPUT_EPOCH.with(InputEpoch::guard);
-            let sequence = host_clipboard::launcher_clipboard_sequence();
-            native::copy_if_unchanged(self.h, &lines(&text), sequence, is_current)?;
-            self.status("已复制译文。");
-        } else if id == OPEN_PICK_TRANSLATION && self.focus_for_pick_action() {
-            if self.user_job_active() { return Err("请等当前操作完成，或先取消它。".into()); }
+            self.request_object_copy(plugins::ObjectCopy::SelectedText, lines(&text), true, None,
+                Some(self.selection_input.clone()))?;
+        } else if id == OPEN_PICK_TRANSLATION {
+            if self.pick_is_passive() {
+                let Some((origin, focused)) = self.pick_origin.zip(self.pick_source_focus) else { return Ok(()); };
+                let session = self.pick_session;
+                let source_text = self.selection_input.clone();
+                let cancel = translation.cancel.clone();
+                let bridge = self.bridge.clone();
+                thread::Builder::new().name("verify-pick-translation".into()).spawn(move || {
+                    let selection_current = origin.target().is_some() && native::selection_still_matches(
+                        origin.window, bridge.hwnd, focused, &source_text, &cancel, false,
+                    ) && !mouse::watched_panel_outside_press();
+                    bridge.send(Worker::OpenAutomaticPickTranslation { session, input, selection_current });
+                }).map_err(|_| "无法复核当前选区。")?;
+            } else {
+                self.open_automatic_pick_translation(self.pick_session, input, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn open_automatic_pick_translation(&mut self, session: u64, input: u64, selection_current: bool) -> Res<()> {
+        if self.pick_session != session || INPUT_EPOCH.with(InputEpoch::current) != input
+            || !self.pick_action_is_current() || has_pending_pick_change(&self.hotkeys)
+        {
+            return Ok(());
+        }
+        let Some(translation) = &self.automatic_pick_translation else { return Ok(()); };
+        if !selection_current || !Self::automatic_translation_matches(&self.config, &translation.binding) {
+            self.clear_automatic_pick_translation();
+            self.refresh_pick();
+            return Ok(());
+        }
+        let Some(text) = self.pick_translation_text().map(str::to_owned) else { return Ok(()); };
+        if self.user_job_active() { return Err("请等当前操作完成，或先取消它。".into()); }
+        if self.focus_for_pick_action() && self.pick_action_is_current() && !has_pending_pick_change(&self.hotkeys) {
             self.next += 1;
             self.translation_output = TranslationOutput::start(self.next, self.pick_origin, true);
             self.translation_output.text = text;
@@ -10005,7 +10071,7 @@ impl App {
     }
 
     fn request_object_copy(&mut self, kind: plugins::ObjectCopy, value: String, from_pick: bool,
-        action_id: Option<&'static str>) -> Res<()>
+        action_id: Option<&'static str>, expected_selection: Option<String>) -> Res<()>
     {
         use plugins::ObjectCopy::{FileStems, SelectedText};
 
@@ -10033,6 +10099,7 @@ impl App {
         let passive_focus = if from_pick && foreground != self.h as usize && self.pick_is_passive() {
             self.pick_source_focus
         } else { None };
+        let press_ticket = if passive_focus.is_some() { self.panel_press_ticket } else { 0 };
         // Both ways to copy selected text stay in the panel, like the original footer.
         let return_on_ok = self.view == View::Pick && self.pick_origin.is_some() && kind != SelectedText;
         // Clipboard ownership changes can notify the previous owner. Don't wait
@@ -10040,6 +10107,14 @@ impl App {
         let bridge = self.bridge.clone();
         let smoke = if self.test { OBJECT_COPY_SMOKE.with(|slot| slot.borrow_mut().take()) } else { None };
         thread::Builder::new().name("qingdock-copy-object".into()).spawn(move || {
+            if let Some((expected, focus)) = expected_selection.as_deref().zip(passive_focus) {
+                let valid = native::selection_still_matches(foreground, bridge.hwnd, focus, expected, &AtomicBool::new(false), false);
+                if !valid {
+                    bridge.send(Worker::ObjectCopied(source_session, false, worker_credit,
+                        Err("选区已改变，没有复制旧译文。".into())));
+                    return;
+                }
+            }
             let first = Cell::new(true);
             let resumed = Cell::new(false);
             let copied = native::copy_if_unchanged(bridge.hwnd as HWND, &value, sequence, || {
@@ -10055,6 +10130,7 @@ impl App {
                 }
                 current() && (unsafe { GetForegroundWindow() }) as usize == foreground
                     && passive_focus.is_none_or(|focus| capture_focus_matches(foreground as HWND, focus))
+                    && !mouse::panel_outside_press_pending(press_ticket)
             });
             if let Some(gate) = smoke {
                 let _ = gate.rejected_as_stale.send(resumed.get()
@@ -10171,7 +10247,7 @@ impl App {
                     (&self.launcher_object, &[][..])
                 };
                 let value = kind.text(object, kinds)?;
-                self.request_object_copy(kind, value, from_pick, launcher_history::file_copy_action_id(&m))?;
+                self.request_object_copy(kind, value, from_pick, launcher_history::file_copy_action_id(&m), None)?;
             }
             Run::RevealLocalFile => {
                 let object = if self.view == View::Pick { &self.selection_object } else { &self.launcher_object };
@@ -10383,6 +10459,9 @@ impl App {
             match event {
                 Worker::AutomaticPickTranslation(session, text) => {
                     self.receive_automatic_pick_translation(session, text);
+                }
+                Worker::OpenAutomaticPickTranslation { session, input, selection_current } => {
+                    if let Err(error) = self.open_automatic_pick_translation(session, input, selection_current) { self.status(&error); }
                 }
                 Worker::UrlFingerprint(id, result) => {
                     if self.url_check.as_ref().is_some_and(|check| check.id == id) {
@@ -10697,7 +10776,7 @@ impl App {
             if !self.pick_action_is_current() { return Ok(()); }
             let kind = plugins::ObjectCopy::SelectedText;
             let value = kind.text(&self.pick_input()?, &[])?;
-            return self.request_object_copy(kind, value, true, None);
+            return self.request_object_copy(kind, value, true, None, None);
         }
         if self.question_preview_is_open() {
             return Err("请先收起原文，再复制回答。".into());
@@ -11145,6 +11224,8 @@ impl App {
                 }
             }
             Event::PickTranslationAction { id, input } => self.pick_translation_action(id, input)?,
+            Event::StartPickTranslation(session) if session == self.pick_session => self.start_automatic_pick_translation(),
+            Event::StartPickTranslation(_) => {},
             Event::PickVisibilityTick => self.check_pick_visibility(),
             Event::QuestionPasteTick => self.question_paste_tick(),
             Event::HomeVisionPasteTick => self.home_vision_paste_tick(),
@@ -20975,7 +21056,12 @@ exit $Code
     fn exercise_automatic_pick_translation(&mut self) -> bool {
         let Ok((provider, probe)) = smoke::automatic_pick_translation_loopback() else { return false; };
         let source = unsafe { Self::smoke_dialog_window() };
-        let Some(origin) = PickOrigin::read(source) else { return false; };
+        if source.is_null() { return false; }
+        let edit = unsafe { ctl(source, "Edit", "", WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32, 0, 1) };
+        if edit.is_null() {
+            unsafe { DestroyWindow(source); }
+            return false;
+        }
         let root = std::env::temp_dir().join(format!("QingDock-AutoPickTranslation-{}", std::process::id()));
         if std::fs::create_dir(&root).is_err() {
             unsafe { DestroyWindow(source); }
@@ -20999,17 +21085,24 @@ exit $Code
         self.config_revision = ConfigRevision::read(&self.config).ok();
         let present = |app: &mut Self, text: &str| {
             app.dismiss();
-            unsafe { ShowWindow(source, SW_SHOW); SetForegroundWindow(source); }
+            unsafe {
+                MoveWindow(edit, 8, 8, 190, 23, 1);
+                ShowWindow(source, SW_SHOW);
+                SetForegroundWindow(source);
+                SetFocus(edit);
+            }
+            set(edit, text);
+            send(edit, EM_SETSEL, 0, -1);
             app.pump_paste_test(100, |_| true);
-            app.finish_capture_with_exact_source(Ok(Some(text.into())), HostInput::None,
-                None, Vec::new(), Some((origin, false)), Some(source as usize), None, false);
+            app.capture_from(source as usize, None, true);
+            app.pump_paste_test(2000, |app| app.pick_action_is_current() && app.selection_input == text)
         };
-        let (excluded, shown, opened, expired, reply_ms) = if published {
-            present(self, "https://example.invalid/docs");
-            let excluded = self.automatic_pick_translation.is_none() && probe.awaiting_first_request();
+        let (excluded, captured, shown, opened, replaced, expired, reply_ms) = if published {
+            let excluded = present(self, "https://example.invalid/docs")
+                && self.automatic_pick_translation.is_none() && probe.awaiting_first_request();
             let start = std::time::Instant::now();
-            present(self, "composer");
-            let shown = self.pump_paste_test(3000, |app| app.pick_translation_text() == Some("作曲家"))
+            let captured = present(self, "composer");
+            let shown = captured && self.pump_paste_test(3000, |app| app.pick_translation_text() == Some("作曲家"))
                 && unsafe { IsWindowVisible(self.pick_translation_label) != 0 };
             let reply_ms = shown.then(|| start.elapsed().as_millis());
             let session = self.pick_session;
@@ -21018,15 +21111,23 @@ exit $Code
                 self.pump_paste_test(400, |app| app.view == View::Translation);
             }
             let opened = self.view == View::Translation && self.translation_output.text == "作曲家";
-            present(self, "https://example.invalid/replaced");
+            let shown_again = present(self, "composer")
+                && self.pump_paste_test(3000, |app| app.pick_translation_text() == Some("作曲家"));
+            let replaced = if shown_again {
+                send(edit, EM_SETSEL, 0, 1);
+                self.pump_paste_test(2000, |app| app.pick_translation_text().is_none())
+            } else {
+                false
+            };
             self.receive_automatic_pick_translation(session, Some("过时译文".into()));
             let expired = self.pick_translation_text().is_none()
                 && unsafe { IsWindowVisible(self.pick_translation_label) == 0 };
-            (excluded, shown, opened, expired, reply_ms)
+            (excluded, captured, shown, opened, replaced, expired, reply_ms)
         } else {
-            (false, false, false, false, None)
+            (false, false, false, false, false, false, None)
         };
-        let served = probe.finish(shown).state == "served";
+        let server = probe.finish(replaced);
+        let served = server.state == "served";
         self.dismiss();
         self.config = saved_config;
         self.settings = saved_settings;
@@ -21038,8 +21139,8 @@ exit $Code
         let _ = std::fs::remove_dir(&root);
         self.switch(View::Home);
         self.reveal();
-        Self::record_smoke(format_args!("automatic Pick translation: excluded={excluded} shown={shown} opened={opened} expired={expired} loopback_served={served} reply_ms={reply_ms:?}"));
-        excluded && shown && opened && expired && served
+        Self::record_smoke(format_args!("automatic Pick translation: excluded={excluded} captured={captured} shown={shown} opened={opened} replaced={replaced} expired={expired} loopback={}/{} reply_ms={reply_ms:?}", server.stage, server.state));
+        excluded && captured && shown && opened && replaced && expired && served
     }
 
     fn exercise_home_translation(&mut self) -> bool {

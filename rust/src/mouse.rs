@@ -28,13 +28,33 @@ pub const PANEL_PRESS: u32 = WM_APP + 14;
 // Only armed while a visible panel is outside the foreground. Reuse
 // the existing side-button listener; don't install another global hook.
 static PANEL_WATCH: AtomicUsize = AtomicUsize::new(0);
+static PANEL_OUTSIDE_PRESS: AtomicUsize = AtomicUsize::new(0);
 
 pub fn watch_panel_press(ticket: usize) {
     PANEL_WATCH.store(ticket, Ordering::Release);
 }
 
 fn post_panel_press(owner: HWND, ticket: usize, point: (i32, i32)) -> bool {
+    if ticket != 0 && is_panel_outside_press(owner, point) {
+        PANEL_OUTSIDE_PRESS.store(ticket, Ordering::Release);
+    }
     ticket != 0 && unsafe { PostMessageW(owner, PANEL_PRESS, ticket, encode_point(point)) != 0 }
+}
+
+pub(crate) fn is_panel_outside_press(owner: HWND, (x, y): (i32, i32)) -> bool {
+    unsafe {
+        let mut bounds = std::mem::zeroed();
+        IsWindowVisible(owner) != 0 && GetForegroundWindow() != owner && GetWindowRect(owner, &mut bounds) != 0
+            && (x < bounds.left || x >= bounds.right || y < bounds.top || y >= bounds.bottom)
+    }
+}
+
+pub(crate) fn panel_outside_press_pending(ticket: usize) -> bool {
+    ticket != 0 && PANEL_OUTSIDE_PRESS.load(Ordering::Acquire) == ticket
+}
+
+pub(crate) fn watched_panel_outside_press() -> bool {
+    panel_outside_press_pending(PANEL_WATCH.load(Ordering::Acquire))
 }
 
 pub fn smoke_panel_press(owner: HWND, point: (i32, i32)) -> bool {

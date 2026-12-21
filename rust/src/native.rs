@@ -1648,6 +1648,7 @@ fn send_copy_to_edit(hwnd: HWND, cancel: &AtomicBool) -> Res<bool> {
 }
 
 static UIA_BUSY: AtomicBool = AtomicBool::new(false);
+static UIA_SELECTION_CHECK_BUSY: AtomicBool = AtomicBool::new(false);
 const UIA_WAIT: Duration = Duration::from_millis(650);
 
 fn request_accessibility(
@@ -1720,14 +1721,14 @@ pub fn selection(
     cancel: &AtomicBool,
     confirmed_empty: &mut bool,
 ) -> Res<Option<String>> {
-    selection_with_lease(source_id, owner_id, fallback, None, &UIA_BUSY, cancel, None, confirmed_empty)
+    selection_with_lease(source_id, owner_id, fallback, None, true, &UIA_BUSY, cancel, None, confirmed_empty)
 }
 
 pub(crate) fn selection_with_smoke_trace(
     source_id: usize, owner_id: usize, fallback: bool, cancel: &AtomicBool, trace: Arc<SmokeUiaTrace>,
     confirmed_empty: &mut bool,
 ) -> Res<Option<String>> {
-    selection_with_lease(source_id, owner_id, fallback, None, &UIA_BUSY, cancel, Some(trace), confirmed_empty)
+    selection_with_lease(source_id, owner_id, fallback, None, true, &UIA_BUSY, cancel, Some(trace), confirmed_empty)
 }
 
 pub(crate) fn selection_at_focus(
@@ -1736,7 +1737,16 @@ pub(crate) fn selection_at_focus(
     focused: usize,
     cancel: &AtomicBool,
 ) -> Res<Option<String>> {
-    selection_with_lease(source_id, owner_id, false, Some(focused), &UIA_BUSY, cancel, None, &mut false)
+    selection_with_lease(source_id, owner_id, false, Some(focused), false, &UIA_BUSY, cancel, None, &mut false)
+}
+
+pub(crate) fn selection_still_matches(
+    source: usize, owner: usize, focused: usize, expected: &str, cancel: &AtomicBool, background: bool,
+) -> bool {
+    // A background check must not take the lease for a fresh, user-triggered read.
+    let lease = if background { &UIA_SELECTION_CHECK_BUSY } else { &UIA_BUSY };
+    selection_with_lease(source, owner, false, Some(focused), true, lease, cancel, None, &mut false)
+        .is_ok_and(|text| text.as_deref() == Some(expected))
 }
 
 // No independent native selection is available. Only a focus-bound, complete
@@ -1751,6 +1761,7 @@ fn selection_with_lease(
     owner_id: usize,
     fallback: bool,
     expected_focus: Option<usize>,
+    allow_document: bool,
     lease: &'static AtomicBool,
     cancel: &AtomicBool,
     trace: Option<Arc<SmokeUiaTrace>>,
@@ -1773,7 +1784,7 @@ fn selection_with_lease(
     if standard_edit_password(focused) == Some(true) {
         return Err("不读取密码字段。".into());
     }
-    let selected = request_accessibility(source_id, focused as usize, expected_focus.is_none(), lease, trace)?;
+    let selected = request_accessibility(source_id, focused as usize, allow_document, lease, trace)?;
     selection_still_requested(cancel)?;
     if !same_capture_focus(source, focused) {
         return Err("前台窗口或输入位置已改变。".into());
@@ -1872,7 +1883,7 @@ pub fn smoke_busy_provider(source: HWND, edit: HWND, owner: HWND, fixture: &str)
     let value = wide("轻坞 CI 剪贴板 🦊").into_iter()
         .flat_map(u16::to_le_bytes).collect::<Vec<_>>();
     let cancel = AtomicBool::new(false);
-    let capture = |allowed| selection_with_lease(source as usize, owner as usize, allowed, None, &STALLED_UIA, &cancel, None, &mut false);
+    let capture = |allowed| selection_with_lease(source as usize, owner as usize, allowed, None, true, &STALLED_UIA, &cancel, None, &mut false);
     {
         let Ok(_c) = clip(owner) else { return (false, "fixture clipboard open failed".into()); };
         if put_formats(&[(13, value.clone())]).is_err() {
@@ -2007,7 +2018,7 @@ pub(crate) fn smoke_stalled_fallback_capture(
     let before = read_plain_clipboard(owner)?;
     let seq_before = unsafe { GetClipboardSequenceNumber() };
     let cancel = AtomicBool::new(false);
-    let result = selection_with_lease(source as usize, owner as usize, true, None, &STALLED_UIA, &cancel, None, &mut false);
+    let result = selection_with_lease(source as usize, owner as usize, true, None, true, &STALLED_UIA, &cancel, None, &mut false);
     let seq_changed = unsafe { GetClipboardSequenceNumber() != seq_before };
     let restored = read_plain_clipboard(owner) == Some(before) && STALLED_UIA.load(Ordering::SeqCst);
     Some((result, seq_changed, restored))

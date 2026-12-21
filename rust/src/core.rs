@@ -331,6 +331,8 @@ pub struct Settings {
     pub mouse_hold_ms: u32,
     pub auto_translate: bool,
     pub allow_remote_auto_translate: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) approved_remote_translation: Option<Provider>,
     pub translation_provider: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub(crate) host_translation_provider: String,
@@ -567,6 +569,7 @@ impl Default for Settings {
             mouse_hold_ms: 420,
             auto_translate: true,
             allow_remote_auto_translate: false,
+            approved_remote_translation: None,
             // Offering a starter connection is not a saved choice to use it.
             translation_provider: String::new(),
             host_translation_provider: String::new(),
@@ -780,11 +783,40 @@ impl Settings {
         self.host_providers.is_none() && !self.translation_provider.trim().is_empty()
     }
 
+    pub(crate) fn remote_auto_translation_allowed(&self, provider: &Provider) -> bool {
+        self.allow_remote_auto_translate && self.approved_remote_translation.as_ref() == Some(provider)
+    }
+
+    fn bound_host_translation_provider(&self) -> Option<&Provider> {
+        if self.uses_legacy_translation() { return None; }
+        let id = self.translation_provider_id();
+        let mut matching = self.translation_providers().filter(|provider| provider.id.eq_ignore_ascii_case(id));
+        let first = matching.next()?;
+        (matching.next().is_none()).then_some(first)
+    }
+
+    pub(crate) fn bound_remote_translation_is_approved(&self) -> bool {
+        self.bound_host_translation_provider().is_some_and(|provider| self.remote_auto_translation_allowed(provider))
+    }
+
+    pub(crate) fn set_remote_auto_translation(&mut self, allow: bool) -> Res<()> {
+        let approved = if allow {
+            let provider = self.bound_host_translation_provider().filter(|provider| !provider.is_local())
+                .ok_or("请先选择要允许自动翻译的远程连接。")?;
+            Some(provider.clone())
+        } else {
+            None
+        };
+        self.allow_remote_auto_translate = allow;
+        self.approved_remote_translation = approved;
+        Ok(())
+    }
+
     pub(crate) fn translation_provider_id(&self) -> &str {
         if self.host_providers.is_some() { &self.host_translation_provider } else { &self.translation_provider }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub(crate) fn select_translation_provider(&mut self, id: String) {
         if self.host_providers.is_some() {
             self.translation_provider.clear();
@@ -1284,12 +1316,13 @@ pub fn rank(label: &str, q: &str) -> i32 {
 pub fn translate_text(text: &str, target: &str) -> bool {
     let t = text.trim();
     let target = target.to_ascii_lowercase();
+    let target = target.split(['-', '_']).next().unwrap_or("");
     // Terms and acronyms have no spaces. Require only letters so URLs, paths,
     // email addresses and identifier-like selections don't take this branch.
-    if target.starts_with("zh") && (2..=40).contains(&t.len())
+    if target == "zh" && (2..=32).contains(&t.len())
         && t.bytes().all(|b| b.is_ascii_alphabetic())
     {
-        return t.len() >= 4 || t.bytes().all(|b| b.is_ascii_uppercase());
+        return if t.bytes().all(|b| b.is_ascii_uppercase()) { t.len() <= 8 } else { t.len() >= 3 };
     }
     if t.len() > 12_000
         || t.contains("://")
@@ -1297,7 +1330,8 @@ pub fn translate_text(text: &str, target: &str) -> bool {
         || t.starts_with('{')
         || t.starts_with('<')
         || t.contains("=>")
-        || t.contains('\\')
+        || t.contains(['/', '\\', '@'])
+        || (!t.chars().any(char::is_whitespace) && t.trim_end_matches('.').contains('.'))
         || t.contains("-----BEGIN")
         || t.lines().any(|l| l.trim_end().ends_with(';'))
     {
@@ -1310,12 +1344,14 @@ pub fn translate_text(text: &str, target: &str) -> bool {
     let mut hangul = 0;
     let mut space = false;
     let mut count = 0;
+    let mut digits = 0;
     for c in t.chars() {
         count += 1;
         if count > 4_000 {
             return false;
         }
         space |= c.is_whitespace();
+        digits += usize::from(c.is_numeric());
         if c.is_alphabetic() {
             alpha += 1;
             match c as u32 {
@@ -1327,17 +1363,19 @@ pub fn translate_text(text: &str, target: &str) -> bool {
             }
         }
     }
-    if alpha < 4 {
+    if alpha < 4 || digits >= alpha {
         return false;
     }
     let japanese = kana >= 3 && kana * 4 >= alpha;
     let korean = hangul >= 4 && hangul * 2 >= alpha;
-    if target.starts_with("zh") {
-        japanese || korean || (space && han == 0 && (latin * 2 >= alpha || alpha >= 8))
-    } else if target.starts_with("en") {
-        japanese || korean || han * 2 >= alpha
-    } else {
-        false
+    let chinese = !japanese && !korean && han * 2 >= alpha;
+    let latin_prose = space && latin * 2 >= alpha && han == 0;
+    match target {
+        "zh" => japanese || korean || (space && han == 0 && (latin * 2 >= alpha || alpha >= 8)),
+        "ja" => korean || latin_prose,
+        "ko" => japanese || chinese || latin_prose,
+        "en" | "fr" | "es" | "de" | "it" | "pt" => japanese || korean || chinese,
+        _ => false,
     }
 }
 
@@ -1650,9 +1688,13 @@ mod tests {
             assert!(translate_text(text, "zh-CN"), "{text}");
             assert!(!translate_text(text, "en-US"), "{text}");
         }
-        for text in ["example.com", "docs/readme", "dev@example.com", "2026", "***", " "] {
+        for text in ["example.com", "docs/readme", "C:/Program Files/Readme.txt", "dev@example.com",
+            "123456 ABcd", "ABCDEFGHIJKLMNOP", "2026", "***", " "] {
             assert!(!translate_text(text, "zh-CN"), "{text}");
         }
+        assert!(translate_text("今天下午三点开会。", "fr-FR"));
+        assert!(!translate_text("composer", "fr-FR"));
+        assert!(!translate_text("例子.测试", "en-US"));
     }
     #[test]
     fn east_asian_prose_can_match_without_spaces_without_sending_mixed_chinese() {
@@ -1672,6 +1714,23 @@ mod tests {
             r#"{"Presets":[{"Name":"a","Keyword":"dup"},{"Name":"b","Keyword":"dup"}]}"#
         )
         .is_err());
+    }
+    #[test]
+    fn remote_automatic_translation_approval_does_not_follow_a_retargeted_connection() {
+        let mut settings = Settings::default();
+        let provider = Provider { id: "translation".into(), url: "https://first.example.invalid/v1/chat/completions".into(),
+            model: "fixture-model".into(), token_env: None };
+        settings.host_providers = Some(vec![HostProvider { provider: provider.clone(), enabled: true }]);
+        settings.select_translation_provider(provider.id.clone());
+        settings.allow_remote_auto_translate = true;
+        assert!(!settings.remote_auto_translation_allowed(&provider));
+
+        settings.set_remote_auto_translation(true).unwrap();
+        let mut disk = Settings::parse(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert!(disk.bound_remote_translation_is_approved());
+        let replacement = &mut disk.host_providers.as_mut().unwrap()[0].provider;
+        replacement.url = "https://second.example.invalid/v1/chat/completions".into();
+        assert!(!disk.bound_remote_translation_is_approved());
     }
     #[test]
     fn translation_request_keeps_configured_language_and_user_role() {
