@@ -694,6 +694,22 @@ impl App {
         self.enter_anywhere_settings()
     }
 
+    pub(super) fn open_anywhere_settings_from_home(&mut self, hit: &plugins::Match) -> Res<()> {
+        let stamp = self.action_stamp();
+        let current = |app: &Self| {
+            app.view == View::Home && app.action_window_is_current(Surface::Launcher)
+                && app.action_stamp() == stamp && !has_pending_session_event_since(0)
+                && matches!(app.items.get(app.selected_row() as usize),
+                    Some((_, Action::Registered(selected))) if selected.as_ref() == hit)
+        };
+        if !current(self) { return Ok(()); }
+        self.ensure_anywhere_frame()?;
+        self.prepare_anywhere_settings()?;
+        if !current(self) { return Err("首页选中项已改变，请重新选择 AI Anywhere 设置。".into()); }
+        self.require_plugin_visible(plugins::ANYWHERE, Surface::Launcher)?;
+        self.enter_anywhere_settings()
+    }
+
     pub(super) fn prepare_anywhere_settings(&mut self) -> Res<()> {
         let Some(window) = &mut self.anywhere_question else { return Err("无法打开 AI Anywhere。".into()); };
         let config_dir = self.config.parent().ok_or("找不到配置目录。")?;

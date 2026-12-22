@@ -128,6 +128,7 @@ pub enum ReopenOutput {
 pub enum Run {
     System,
     OpenSettings,
+    OpenAnywhereSettings,
     OpenConversation,
     OpenQuickWorkbench,
     AskAboutSelection,
@@ -1306,15 +1307,6 @@ impl Registry {
                 run,
             });
         }
-        s.entries.push(Entry {
-            id: "core/home/settings".into(),
-            plugin: String::new(),
-            title: "轻坞设置".into(),
-            surfaces: vec![Surface::Launcher],
-            rules: ["设置", "settings"].map(|word| (Rule::Keyword(word.into()), None)).into(),
-            preview: None,
-            run: Run::OpenSettings,
-        });
         for (id, title, kind, run) in [
             ("core/object/image", "查看图片信息", InputKind::Image, Run::ObjectDetails),
             ("core/object/files", "查看文件清单", InputKind::FileList, Run::ObjectDetails),
@@ -1547,6 +1539,28 @@ impl Registry {
                 }
             }
         }
+        // Host navigation is separate from the existing external action capacity.
+        s.entries.push(Entry {
+            id: "core/home/settings".into(),
+            plugin: String::new(),
+            title: "轻坞设置".into(),
+            surfaces: vec![Surface::Launcher],
+            rules: ["设置", "settings"].map(|word| (Rule::Keyword(word.into()), None)).into(),
+            preview: None,
+            run: Run::OpenSettings,
+        });
+        if s.enabled(ANYWHERE) {
+            s.entries.push(Entry {
+                id: "core/home/anywhere-settings".into(),
+                plugin: ANYWHERE.into(),
+                title: "打开 AI Anywhere 设置".into(),
+                surfaces: vec![Surface::Launcher],
+                rules: vec![(Rule::Regex(Regex::new(r"(?i)\A(?:AI[ ]+)?Anywhere\z")
+                    .expect("built-in Anywhere settings matcher"), None), None)],
+                preview: None,
+                run: Run::OpenAnywhereSettings,
+            });
+        }
         s
     }
     fn package(&mut self, m: &Manifest, root: Option<PathBuf>, default_on: bool) {
@@ -1777,7 +1791,10 @@ impl Registry {
                         Rule::Keyword(word) if entry.needs_url_payload() => format!("关键字 {word} 加网址"),
                         Rule::Keyword(word) => format!("关键字 {word}"),
                         Rule::Regex(_, _) if entry.needs_url_payload() => "正则提取有效网址".into(),
-                        Rule::Regex(_, _) => "符合正则的文字".into(),
+                        Rule::Regex(pattern, capture) => match capture {
+                            Some(group) => format!("正则 {}，取捕获组 {group}", pattern.as_str()),
+                            None => format!("正则 {}", pattern.as_str()),
+                        },
                         Rule::Url => "有效网页地址".into(),
                         Rule::Any if entry.needs_url_payload() => "有效网页地址".into(),
                         Rule::Any | Rule::PresetText(_) | Rule::Input(InputKind::Text) => if surface == Surface::Launcher {
@@ -2218,6 +2235,11 @@ mod tests {
         }
         assert!(!registry.query_input(Surface::Launcher, &HostInput::None, false)
             .iter().any(|hit| hit.run == Run::OpenSettings));
+        let anywhere = HostInput::text("AI Anywhere").unwrap();
+        assert!(registry.query_input(Surface::Launcher, &anywhere, false).iter()
+            .any(|hit| hit.plugin == ANYWHERE && hit.run == Run::OpenAnywhereSettings));
+        assert!(!registry.query_pick(&anywhere, &[]).iter()
+            .any(|hit| hit.run == Run::OpenAnywhereSettings));
     }
 
     #[test]

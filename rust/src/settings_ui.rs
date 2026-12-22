@@ -94,7 +94,12 @@ const PANEL_HOTKEY_PRESETS: u16 = 134;
 const HOLD_SLIDER: u16 = 135;
 const TBM_GETPOS: u32 = WM_USER;
 const RESTORE_WAKE_DEFAULTS: u16 = 136;
+const SIDE_TRIGGER: u16 = 137;
+const TEST_SIDE_TRIGGER: u16 = 138;
 const HOLD_PRESETS: [u32; 5] = [250, 300, 350, 420, 600];
+const SIDE_TRIGGERS: [(&str, &str); 3] = [
+    ("Back", "长按鼠标后退键"), ("Forward", "长按鼠标前进键"), ("Off", "关闭鼠标侧键"),
+];
 const TRANSLATION_PROVIDER_FIELD: usize = 4;
 const TRANSLATOR_REGION_FIELD: usize = 9;
 const TRANSLATOR_REGION_EDIT: u16 = 200 + TRANSLATOR_REGION_FIELD as u16;
@@ -199,6 +204,12 @@ enum Mode {
     Appearance,
     LocalLaunch,
     About,
+}
+
+pub(crate) struct HostSettingLocation {
+    mode: Mode,
+    field: Option<usize>,
+    row: Option<usize>,
 }
 impl Mode {
     fn for_area(area: SettingsArea) -> &'static [Mode] {
@@ -742,7 +753,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
             local_drop_target::draw(h, &*(l as *const DRAWITEMSTRUCT));
             return 1;
         }
-        WM_DRAWITEM if l != 0 && matches!(w as u16, ADD | REMOVE | TEMPLATE_SHORTCUT | RESTORE_SHORTCUT | IMPORT_SHORTCUTS | FIND_SHORTCUT | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK | TRIAL_HOME | TRIAL_PICK | OPEN_PLUGINS | FETCH_MODELS | PICK_LOCAL_FILE | PICK_LOCAL_FOLDER | RECORD_HOME | RECORD_PANEL | APPLY_FONT | RESET_FONT | HOME_HOTKEY_PRESETS | PANEL_HOTKEY_PRESETS | RESTORE_WAKE_DEFAULTS) => {
+        WM_DRAWITEM if l != 0 && matches!(w as u16, ADD | REMOVE | TEMPLATE_SHORTCUT | RESTORE_SHORTCUT | IMPORT_SHORTCUTS | FIND_SHORTCUT | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK | TRIAL_HOME | TRIAL_PICK | OPEN_PLUGINS | FETCH_MODELS | PICK_LOCAL_FILE | PICK_LOCAL_FOLDER | RECORD_HOME | RECORD_PANEL | APPLY_FONT | RESET_FONT | HOME_HOTKEY_PRESETS | PANEL_HOTKEY_PRESETS | RESTORE_WAKE_DEFAULTS | TEST_SIDE_TRIGGER) => {
             launcher_theme::draw_settings_button(
                 h, &*(l as *const DRAWITEMSTRUCT), chrome_palette(h), w == SAVE as usize,
             );
@@ -822,7 +833,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
             }
             Event::LocalDrop(input)
         }
-        WM_COMMAND if (matches!(w as u16, CAT | TRANSLATION_PROVIDER | PRESET_PROVIDER | PRESET_TEXT_DISPATCH | FETCH_MODELS | MODEL_CATALOG | TEMPLATE_SHORTCUT | FIND_SHORTCUT | LIVE_THEME | LIVE_LAYOUT | LIVE_PANEL_LAYOUT | LIVE_DOUBLE_PINYIN | APPLY_FONT | RESET_FONT | TRIAL_HOME | TRIAL_PICK | HOME_HOTKEY_PRESETS | PANEL_HOTKEY_PRESETS | RESTORE_WAKE_DEFAULTS)
+        WM_COMMAND if (matches!(w as u16, CAT | TRANSLATION_PROVIDER | PRESET_PROVIDER | PRESET_TEXT_DISPATCH | FETCH_MODELS | MODEL_CATALOG | TEMPLATE_SHORTCUT | FIND_SHORTCUT | LIVE_THEME | LIVE_LAYOUT | LIVE_PANEL_LAYOUT | LIVE_DOUBLE_PINYIN | FONT_FAMILY | FONT_SIZE | APPLY_FONT | RESET_FONT | TRIAL_HOME | TRIAL_PICK | HOME_HOTKEY_PRESETS | PANEL_HOTKEY_PRESETS | RESTORE_WAKE_DEFAULTS | SIDE_TRIGGER | TEST_SIDE_TRIGGER)
             || (matches!(w as u16, LIST | ADD | REMOVE | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK)
                 && crate::plugin_frame::is_plugin_frame(GetAncestor(h, GA_ROOT)))
             || (matches!(w as u16, PROVIDER_VISION_CHECK | PRESET_IMAGE_CHECK | PRESET_FILE_BODY_CHECK | PRESET_PANEL_PNG_CHECK | PRESET_PANEL_JPEG_CHECK | PRESET_PANEL_LARGE_JPEG_CHECK)
@@ -1071,6 +1082,8 @@ struct Editor {
     hotkey_presets: [HWND; 2],
     hold_slider: HWND,
     restore_wake: HWND,
+    side_trigger: HWND,
+    test_side: HWND,
     script_editor: HWND,
     match_toggle: HWND,
     match_label: HWND,
@@ -1384,6 +1397,13 @@ impl Editor {
         let hotkey_presets = [HOME_HOTKEY_PRESETS, PANEL_HOTKEY_PRESETS]
             .map(|id| wake_button(id, "推荐…"));
         let restore_wake = wake_button(RESTORE_WAKE_DEFAULTS, "恢复唤出默认");
+        let test_side = wake_button(TEST_SIDE_TRIGGER, "测试");
+        let side_trigger = if area == SettingsArea::Host {
+            win(h, "ComboBox", "", WS_TABSTOP | CBS_DROPDOWNLIST as u32, 0, SIDE_TRIGGER)
+        } else { null_mut() };
+        if !side_trigger.is_null() {
+            for (_, label) in SIDE_TRIGGERS { msg(side_trigger, CB_ADDSTRING, 0, wide(label).as_ptr() as isize); }
+        }
         let hold_slider = if area == SettingsArea::Host {
             win(h, "msctls_trackbar32", "侧键长按时长", WS_TABSTOP, 0, HOLD_SLIDER)
         } else { null_mut() };
@@ -1420,6 +1440,7 @@ impl Editor {
             || (area == SettingsArea::Host
                 && (translation_picker.is_null() || local_path_buttons.iter().any(|button| button.is_null())
                     || hotkey_presets.iter().any(|button| button.is_null()) || restore_wake.is_null()
+                    || side_trigger.is_null() || test_side.is_null()
                     || record_keys.into_iter().any(|button| !hotkey_recorder::attach(button))))
             || (area == SettingsArea::Anywhere
                 && [dispatch_picker, dispatch_label, dispatch_help].iter().any(|field| field.is_null()))
@@ -1471,6 +1492,8 @@ impl Editor {
             hotkey_presets,
             hold_slider,
             restore_wake,
+            side_trigger,
+            test_side,
             script_editor,
             match_toggle,
             match_label,
@@ -1742,7 +1765,9 @@ impl Editor {
                     self.shortcut_find_label, self.shortcut_find_edit, self.shortcut_find_next,
                     self.translation_picker, self.dispatch_picker, self.dispatch_label, self.dispatch_help]
                     .into_iter().chain(self.local_path_buttons).chain(self.record_keys)
-                    .chain(self.hotkey_presets).chain([self.restore_wake, self.hold_slider]).filter(|field| !field.is_null())
+                    .chain(self.hotkey_presets)
+                    .chain([self.restore_wake, self.hold_slider, self.side_trigger, self.test_side])
+                    .filter(|field| !field.is_null())
                 {
                     msg(field, WM_SETFONT, self.font as usize, 1);
                 }
@@ -1898,8 +1923,11 @@ impl Editor {
                 show(paragraph, visible);
                 show(self.paragraph_labels[j], visible);
             }
-            for h in self.appearance.into_iter().chain(self.appearance_labels).chain(self.font_actions) {
+            for h in self.appearance.into_iter().chain(self.appearance_labels) {
                 show(h, m == Mode::Appearance);
+            }
+            for (index, control) in self.font_actions.into_iter().enumerate() {
+                show(control, m == Mode::Appearance && (index != 0 || GetWindowLongPtrW(self.h, GWLP_USERDATA) != 1));
             }
             for i in 0..FIELD_COUNT {
                 let is_password = m.is_provider() && i == PASSWORD_FIELD;
@@ -1907,6 +1935,7 @@ impl Editor {
                 let is_dispatch = m == Mode::Agents && i == DISPATCH_MODE_FIELD;
                 let is_translation = m == Mode::General && i == TRANSLATION_PROVIDER_FIELD
                     && !self.translation_picker.is_null();
+                let is_side_trigger = m == Mode::General && i == 2;
                 let f = fields(m)
                     .get(i)
                     .filter(|_| !m.has_items() || self.index.is_some())
@@ -1982,14 +2011,20 @@ impl Editor {
                             show(self.hotkey_presets[i], use_preset);
                         }
                         let hold = m == Mode::General && i == 3 && w - EDGE - left - tag >= 176;
+                        if is_side_trigger {
+                            rect(self.test_side, w - EDGE - 54, y, 54, row_height);
+                        }
                         if m == Mode::General && i == 3 {
                             if hold { rect(self.hold_slider, left + tag + 65, y, w - EDGE - left - tag - 65, row_height); }
                             show(self.hold_slider, hold);
                         }
                         let font_action = (m == Mode::Appearance).then(|| i.checked_sub(appearance_slot(FONT_FAMILY)))
-                            .flatten().and_then(|index| self.font_actions.get(index)).copied();
+                            .flatten().and_then(|index| self.font_actions.get(index)).copied()
+                            .filter(|&button| button != self.font_actions[0]
+                                || GetWindowLongPtrW(self.h, GWLP_USERDATA) != 1);
                         if let Some(button) = font_action { rect(button, w - EDGE - 76, y, 76, row_height); }
                         let reserved = if recorder { EDGE + record_width + 6 + if use_preset { 68 } else { 0 } }
+                            else if is_side_trigger { EDGE + 60 }
                             else if font_action.is_some() { EDGE + 82 }
                             else if script && inline_script { 174 } else { 18 };
                         rect(
@@ -1999,6 +2034,8 @@ impl Editor {
                                 self.provider_picker
                             } else if is_translation {
                                 self.translation_picker
+                            } else if is_side_trigger {
+                                self.side_trigger
                             } else if is_dispatch {
                                 self.dispatch_picker
                             } else if is_password {
@@ -2009,8 +2046,9 @@ impl Editor {
                             left + tag,
                             y,
                             if hold { 59 } else { w - left - tag - reserved },
-                            if m == Mode::Appearance || is_provider || is_dispatch || is_translation { 176 } else { row_height },
+                            if m == Mode::Appearance || is_provider || is_dispatch || is_translation || is_side_trigger { 176 } else { row_height },
                         );
+                        if is_side_trigger { show(self.text_at(i), false); }
                         if script {
                             if !inline_script {
                                 y += row_height + gap;
@@ -2046,6 +2084,8 @@ impl Editor {
                 self.refresh_dispatch_controls();
             }
             show(self.browse, m == Mode::Commands && self.index.is_some());
+            show(self.side_trigger, m == Mode::General);
+            show(self.test_side, m == Mode::General);
             if m != Mode::General {
                 show(self.hold_slider, false);
                 for button in self.hotkey_presets { show(button, false); }
@@ -2184,6 +2224,7 @@ impl Editor {
                     self.general.target_language.clone(),
                 ]);
                 msg(self.hold_slider, TBM_SETPOS, 1, self.general.mouse_hold_ms as isize);
+                self.show_side_trigger();
                 self.fill_translation_picker();
                 self.flag(6, self.general.clipboard_fallback);
                 self.flag(7, self.general.auto_translate);
@@ -3739,10 +3780,13 @@ impl Editor {
         let Some(i) = self.index else {
             return Ok(());
         };
+        let autosave = self.area == SettingsArea::Host
+            && unsafe { GetWindowLongPtrW(self.h, GWLP_USERDATA) == 1 };
+        let generation = crate::app::settings_action_generation();
         let prompt = if self.mode == Mode::HostProviders {
-            "从草稿移除此提供商？保存后将移除它的主程序密钥，并解除使用它的翻译绑定。"
+            "移除此提供商？生效时会移除它的主程序密钥，并解除使用它的翻译绑定。"
         } else {
-            "从本次配置草稿移除这一项？不会删除本地文件。"
+            "移除这一项？不会删除本地文件。"
         };
         if !(self.mode == Mode::LocalLaunch && self.local_new)
             && !confirm(self.modal_owner(), prompt)
@@ -3750,6 +3794,12 @@ impl Editor {
             return Ok(());
         }
         if !self.modal_return_is_current() { return Ok(()); }
+        if autosave && (generation != crate::app::settings_action_generation()
+            || msg(self.list, LB_GETCURSEL, 0, 0) != i as isize
+            || unsafe { IsWindowVisible(self.h) == 0 || GetForegroundWindow() != GetAncestor(self.h, GA_ROOT) })
+        {
+            return Err("设置窗口或选中项已改变，未移除。".into());
+        }
         match self.mode {
             Mode::General | Mode::Appearance | Mode::About => return Ok(()),
             Mode::LocalLaunch => self.remove_local_item(i)?,
@@ -3848,6 +3898,12 @@ impl Editor {
         let family = current.family();
         put(self.appearance[appearance_slot(FONT_FAMILY)], if family.is_empty() { SYSTEM_FONT } else { family });
         select_choice(self.appearance[appearance_slot(FONT_SIZE)], &FONT_SIZES, &current.size());
+    }
+
+    fn show_side_trigger(&self) {
+        if let Some(index) = SIDE_TRIGGERS.iter().position(|(value, _)| self.one(2).eq_ignore_ascii_case(value)) {
+            msg(self.side_trigger, CB_SETCURSEL, index, 0);
+        }
     }
 
     fn font_preference(&self) -> Res<InterfaceFont> {
@@ -4146,6 +4202,8 @@ impl Editor {
                 {
                     put(self.text_at(i), value);
                 }
+                self.flag(6, defaults.clipboard_fallback);
+                self.show_side_trigger();
                 msg(self.hold_slider, TBM_SETPOS, 1, defaults.mouse_hold_ms as isize);
             }
             Event::HoldSlider { milliseconds, .. } if self.mode == Mode::General => {
@@ -4819,6 +4877,7 @@ pub enum Outcome {
     Back,
     Save(SettingsDraft),
     Autosave(SettingsDraft),
+    TestSideTrigger,
     Trial(ShortcutTrial),
 }
 
@@ -4906,13 +4965,10 @@ impl Panel {
         if e.mode == Mode::General {
             msg(e.hold_slider, TBM_SETPOS, 1, current.mouse_hold_ms as isize);
         }
-        if e.mode == Mode::HostProviders {
-            let row = e.catalog_password_target.as_deref();
-            if row.is_some() {
-                put(e.password, "");
-                msg(e.password, EM_EMPTYUNDOBUFFER, 0, 0);
-                e.flag(REMOVE_PASSWORD_FIELD, false);
-            }
+        if matches!(e.mode, Mode::HostProviders | Mode::LocalLaunch) {
+            let top = msg(e.list, LB_GETTOPINDEX, 0, 0).max(0) as usize;
+            e.fill();
+            msg(e.list, LB_SETTOPINDEX, top, 0);
         }
         put(e.err, "已自动保存");
     }
@@ -5134,9 +5190,19 @@ impl Panel {
     }
 
     /// Locate a host setting using the same labels as the visible form.
-    pub(crate) fn locate_host_setting(&mut self, query: &str) -> Res<()> {
+    pub(crate) fn find_host_setting(&self, query: &str) -> Res<HostSettingLocation> {
         let query = query.trim().to_ascii_lowercase();
         if query.is_empty() { return Err("请输入设置项名称。".into()); }
+        let provider = self.editor.general.host_providers.iter().flatten()
+            .enumerate().filter_map(|(row, item)| {
+                let id = item.provider.id.to_ascii_lowercase();
+                let model = item.provider.model.to_ascii_lowercase();
+                (id.contains(&query) || model.contains(&query))
+                    .then_some((id != query && model != query, row))
+            }).min();
+        if let Some((_, row)) = provider {
+            return Ok(HostSettingLocation { mode: Mode::HostProviders, field: Some(0), row: Some(row) });
+        }
         let (mode, field) = match query.as_str() {
             "唤出与快捷键" | "唤出" | "hotkeys" => (Mode::General, None),
             "侧键" => (Mode::General, Some(2)),
@@ -5155,13 +5221,25 @@ impl Panel {
                     .ok_or("没有找到此设置项。")?
             }
         };
+        Ok(HostSettingLocation { mode, field, row: None })
+    }
+
+    pub(crate) fn locate_host_setting(&mut self, location: HostSettingLocation) -> Res<()> {
+        let HostSettingLocation { mode, field, row } = location;
         let e = &mut self.editor;
         let index = Mode::for_area(SettingsArea::Host).iter().position(|&item| item == mode)
             .ok_or("这一页不属于主程序设置。")?;
         e.change_category(index)?;
+        if let Some(row) = row.filter(|&row| e.index != Some(row)) {
+            e.capture_at(Some(row))?;
+            e.index = Some(row);
+            e.fill();
+        }
         let target = field.map(|i| match mode {
             Mode::Appearance => e.appearance[i],
             Mode::General if i == TRANSLATION_PROVIDER_FIELD => e.translation_picker,
+            Mode::General if i == 2 => e.side_trigger,
+            Mode::HostProviders if i == PASSWORD_FIELD => e.password,
             _ if fields(mode)[i].check => e.checks[i],
             _ => e.text_at(i),
         });
@@ -5180,6 +5258,11 @@ impl Panel {
     pub(crate) fn recorder_fixture_controls(&self) -> Option<[(HWND, HWND); 2]> {
         (self.editor.area == SettingsArea::Host && self.editor.mode == Mode::General)
             .then(|| std::array::from_fn(|i| (self.editor.record_keys[i], self.editor.texts[i])))
+    }
+
+    pub(crate) fn restore_recorder_field_fixture(&mut self, slot: usize, value: &str) {
+        put(self.editor.texts[slot], value);
+        self.host_dirty = false;
     }
 
     pub(crate) fn recording_hotkey(&self, host: HWND) -> bool {
@@ -5250,7 +5333,7 @@ impl Panel {
         }
         if !focus.is_null() && focus == message.hwnd
             && ([e.plugins, e.fetch_models].into_iter().chain(e.trial_buttons).any(|h| h == focus)
-                || (e.mode == Mode::General && (focus == e.restore_wake || e.hotkey_presets.contains(&focus)))
+                || (e.mode == Mode::General && (focus == e.restore_wake || focus == e.test_side || e.hotkey_presets.contains(&focus)))
                 || (e.mode == Mode::LocalLaunch && e.local_path_buttons.contains(&focus))
                 || (e.mode == Mode::Appearance && e.font_actions.contains(&focus)))
             && message.message == WM_KEYDOWN && message.wParam == VK_RETURN as usize
@@ -5274,7 +5357,7 @@ impl Panel {
         }
         if message.message == WM_KEYDOWN
             && matches!(message.wParam as u16, VK_ESCAPE | VK_RETURN)
-            && [e.cat, e.translation_picker, e.provider_picker, e.model_catalog, e.dispatch_picker]
+            && [e.cat, e.translation_picker, e.provider_picker, e.model_catalog, e.dispatch_picker, e.side_trigger]
                 .into_iter().chain(e.appearance)
                 .filter(|h| !h.is_null()).any(|h| msg(h, CB_GETDROPPEDSTATE, 0, 0) != 0)
         {
@@ -5900,8 +5983,9 @@ impl Panel {
     }
 
     pub(crate) fn stage_config_save_fixture(&self) {
-        put(self.editor.texts[5], "zh-TW");
-        msg(self.editor.save, BM_CLICK, 0, 0);
+        let field = self.editor.texts[5];
+        unsafe { SetWindowTextW(field, wide("zh-TW").as_ptr()); }
+        msg(self.hwnd(), WM_COMMAND, 205 | (EDIT_LOST_FOCUS as usize) << 16, field as isize);
     }
 
     pub(crate) fn config_fixture_preserved(&self, message: &str) -> bool {
@@ -5956,6 +6040,7 @@ impl Panel {
                         LIVE_LAYOUT => select_choice(control, &LAYOUT_CHOICES, &self.editor.general.result_layout),
                         LIVE_PANEL_LAYOUT => select_choice(control, &PANEL_LAYOUT_CHOICES, &self.editor.general.panel_grid),
                         LIVE_DOUBLE_PINYIN => select_choice(control, &SHUANGPIN_CHOICES, &self.editor.general.double_pinyin),
+                        FONT_FAMILY | FONT_SIZE => self.editor.show_font_preferences(),
                         _ => unreachable!(),
                     }
                     false
@@ -5963,6 +6048,7 @@ impl Panel {
                 None => false,
             },
             CBN_SELCHANGE => state.is_none() && msg(control, CB_GETDROPPEDSTATE, 0, 0) == 0,
+            CBN_KILLFOCUS if id == FONT_FAMILY => state.is_none(),
             _ => false,
         };
         if !apply || self.editor.mode != Mode::Appearance { return None; }
@@ -5971,6 +6057,12 @@ impl Panel {
             LIVE_LAYOUT => current_choice(control, &LAYOUT_CHOICES).ok().map(AppearanceChange::Layout),
             LIVE_PANEL_LAYOUT => current_choice(control, &PANEL_LAYOUT_CHOICES).ok().map(AppearanceChange::PanelGrid),
             LIVE_DOUBLE_PINYIN => current_choice(control, &SHUANGPIN_CHOICES).ok().map(AppearanceChange::DoublePinyin),
+            FONT_FAMILY | FONT_SIZE if self.host_autosaves() => {
+                match self.editor.font_preference() {
+                    Ok(preference) => Some(AppearanceChange::Font(preference)),
+                    Err(error) => { self.show_error(&error); None }
+                }
+            }
             _ => None,
         }
     }
@@ -5993,7 +6085,7 @@ impl Panel {
                 self.discard_detached_events();
                 return None;
             }
-            if let Event::Command(id @ (LIVE_THEME | LIVE_LAYOUT | LIVE_PANEL_LAYOUT | LIVE_DOUBLE_PINYIN), code) = event {
+            if let Event::Command(id @ (LIVE_THEME | LIVE_LAYOUT | LIVE_PANEL_LAYOUT | LIVE_DOUBLE_PINYIN | FONT_FAMILY | FONT_SIZE), code) = event {
                 if self.editor.area == SettingsArea::Host {
                     if let Some(change) = self.appearance_notification(id, code) {
                         return Some(Outcome::Appearance(change));
@@ -6036,6 +6128,26 @@ impl Panel {
             }
             let auto = self.host_autosaves();
             let mut used_preset = false;
+            if self.editor.mode == Mode::General {
+                if let Event::Command(TEST_SIDE_TRIGGER, 0) = event {
+                    return Some(Outcome::TestSideTrigger);
+                }
+                if let Event::Command(SIDE_TRIGGER, code) = event {
+                    let control = self.editor.side_trigger;
+                    if u32::from(code) == CBN_SELENDCANCEL {
+                        self.editor.show_side_trigger();
+                    } else if u32::from(code) == CBN_SELENDOK || u32::from(code) == CBN_SELCHANGE
+                        && msg(control, CB_GETDROPPEDSTATE, 0, 0) == 0
+                    {
+                        if let Some(value) = current_choice(control, &SIDE_TRIGGERS).ok()
+                            .filter(|&value| self.editor.one(2) != value)
+                        {
+                            put(self.editor.text_at(2), value);
+                            used_preset = true;
+                        }
+                    }
+                }
+            }
             if auto && self.editor.mode == Mode::General {
                 if let Event::Command(id @ (HOME_HOTKEY_PRESETS | PANEL_HOTKEY_PRESETS), 0) = event {
                     let slot = usize::from(id == PANEL_HOTKEY_PRESETS);
@@ -7148,17 +7260,24 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
 mod tests {
     use super::*;
 
+    struct TestWindow(HWND);
+    impl Drop for TestWindow {
+        fn drop(&mut self) { unsafe { DestroyWindow(self.0); } }
+    }
+    impl TestWindow {
+        fn new() -> Self {
+            let window = unsafe {
+                CreateWindowExW(0, wide("Static").as_ptr(), null(), WS_OVERLAPPEDWINDOW,
+                    0, 0, 760, 480, null_mut(), null_mut(), GetModuleHandleW(null()), null())
+            };
+            assert!(!window.is_null());
+            Self(window)
+        }
+    }
+
     #[test]
     fn host_form_autosaves_completed_native_edits_and_keeps_invalid_input() {
-        struct TestWindow(HWND);
-        impl Drop for TestWindow {
-            fn drop(&mut self) { unsafe { DestroyWindow(self.0); } }
-        }
-        let owner = TestWindow(unsafe {
-            CreateWindowExW(0, wide("Static").as_ptr(), null(), WS_OVERLAPPEDWINDOW,
-                0, 0, 760, 480, null_mut(), null_mut(), GetModuleHandleW(null()), null())
-        });
-        assert!(!owner.0.is_null());
+        let owner = TestWindow::new();
         let current = Settings::default();
         let profile = Path::new("synthetic-host-autosave");
         let mut panel = Panel::open(owner.0, &current, profile, profile).unwrap();
@@ -7184,20 +7303,13 @@ mod tests {
     }
 
     #[test]
-    fn host_provider_settings_save_a_separate_native_editor_draft() {
-        struct TestWindow(HWND);
-        impl Drop for TestWindow {
-            fn drop(&mut self) { unsafe { DestroyWindow(self.0); } }
-        }
-        let owner = TestWindow(unsafe {
-            CreateWindowExW(0, wide("Static").as_ptr(), null(), WS_OVERLAPPEDWINDOW,
-                0, 0, 760, 480, null_mut(), null_mut(), GetModuleHandleW(null()), null())
-        });
-        assert!(!owner.0.is_null());
+    fn host_provider_autosaves_a_separate_connection_and_credential() {
+        let owner = TestWindow::new();
         let current = Settings::default();
         let profile = Path::new("qingdock-host-provider-native-fixture");
         let mut panel = Panel::open(owner.0, &current, profile, profile).unwrap();
         panel.set_bounds(0, 0, 760, 480);
+        panel.enable_host_autosave();
         let category = Mode::for_area(SettingsArea::Host).iter()
             .position(|mode| *mode == Mode::HostProviders).unwrap();
         panel.editor.change_category(category).unwrap();
@@ -7210,12 +7322,13 @@ mod tests {
         put(panel.editor.texts[MODEL_FIELD], "host-native-fixture");
         put(panel.editor.password, "synthetic-fixture-key");
         assert!(panel.take_outcome().is_none());
-        msg(panel.editor.save, BM_CLICK, 0, 0);
-        let Some(Outcome::Save(draft)) = panel.take_outcome() else {
+        msg(panel.hwnd(), WM_COMMAND, usize::from(PASSWORD) | (EDIT_LOST_FOCUS as usize) << 16,
+            panel.editor.password as isize);
+        let Some(Outcome::Autosave(draft)) = panel.take_outcome() else {
             panic!("host provider draft did not save: {}", get(panel.editor.err));
         };
         assert_eq!(draft.settings.providers, current.providers);
-        let entries = draft.settings.host_providers.unwrap();
+        let entries = draft.settings.host_providers.as_ref().unwrap();
         assert_eq!(entries.len(), 1);
         assert!(entries[0].enabled);
         assert_eq!(entries[0].provider.model, "host-native-fixture");
@@ -7223,6 +7336,33 @@ mod tests {
         assert!(draft.credentials.lookup(&host).is_some_and(|key| key.is_some()));
         let legacy = credentials::target(profile, provider).unwrap();
         assert!(draft.credentials.lookup(&legacy).is_none());
+        panel.host_saved(&draft.settings);
+        assert!(get(panel.editor.password).is_empty());
+        assert!(!panel.has_pending_host_changes());
+    }
+
+    #[test]
+    fn changing_online_translation_region_does_not_autosave_old_consent() {
+        let owner = TestWindow::new();
+        let current = Settings {
+            azure_translator_region: "eastasia".into(),
+            approved_azure_auto_translation_region: Some("eastasia".into()),
+            ..Settings::default()
+        };
+        let profile = Path::new("synthetic-translation-autosave");
+        let mut panel = Panel::open(owner.0, &current, profile, profile).unwrap();
+        panel.enable_host_autosave();
+        assert!(panel.editor.checked(8));
+        let field = panel.editor.text_at(TRANSLATOR_REGION_FIELD);
+        unsafe { SetWindowTextW(field, wide("westus").as_ptr()); }
+        msg(panel.hwnd(), WM_COMMAND, usize::from(TRANSLATOR_REGION_EDIT) | (EDIT_LOST_FOCUS as usize) << 16, field as isize);
+        let Some(Outcome::Autosave(draft)) = panel.take_outcome() else {
+            panic!("changing only the region should produce a valid draft without consent");
+        };
+        assert_eq!(draft.settings.azure_translator_region, "westus");
+        assert!(draft.settings.approved_azure_auto_translation_region.is_none());
+        assert!(!panel.editor.checked(8));
+        assert!(draft.credentials.is_empty());
     }
 
     #[test]

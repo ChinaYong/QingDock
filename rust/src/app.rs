@@ -507,6 +507,10 @@ fn has_pending_session_event_since(start: usize) -> bool {
     })
 }
 
+pub(crate) fn settings_action_generation() -> u64 {
+    INPUT_EPOCH.with(InputEpoch::current)
+}
+
 fn has_pending_pick_change(hotkeys: &Hotkeys) -> bool {
     EVENTS.with(|events| events.borrow().iter().any(|event| match event {
         Event::Hot(id, combo) => hotkeys.action(*id, *combo).is_some(),
@@ -597,6 +601,13 @@ unsafe extern "system" fn launcher_edit_proc(
         return 0;
     }
     DefSubclassProc(hwnd, message, w, l)
+}
+
+unsafe extern "system" fn settings_query_proc(
+    hwnd: HWND, message: u32, w: WPARAM, l: LPARAM, _id: usize, _parent: usize,
+) -> LRESULT {
+    track_ime_subclass(hwnd, message, w, l)
+        .unwrap_or_else(|| DefSubclassProc(hwnd, message, w, l))
 }
 fn edit_selection(edit: HWND) -> (u32, u32) {
     let (mut first, mut last) = (0u32, 0u32);
@@ -3055,6 +3066,7 @@ impl App {
             .chain(buttons)
             .chain(plugin_visibility_buttons)
             .any(|x| x.is_null())
+            || SetWindowSubclass(settings_query, Some(settings_query_proc), 1, 0) == 0
             || SetWindowSubclass(question_copy, Some(home_preview_button_proc), 1, edit as usize) == 0
             || SetWindowSubclass(offline_text_copy, Some(home_preview_button_proc), 1, 0) == 0
         {
@@ -7210,8 +7222,9 @@ impl App {
             }
             return Ok(());
         }
+        let target = self.settings_panel.as_ref().ok_or("设置页已关闭。")?.find_host_setting(query)?;
         if self.view == View::Plugins { self.graphical_settings()?; }
-        self.settings_panel.as_mut().ok_or("设置页已关闭。")?.locate_host_setting(query)?;
+        self.settings_panel.as_mut().ok_or("设置页已关闭。")?.locate_host_setting(target)?;
         self.update_settings_caption();
         Ok(())
     }
@@ -7247,14 +7260,21 @@ impl App {
             return false;
         }
         let key = message.wParam as u16;
+        let owns = header.contains(&target)
+            || self.settings_panel.as_ref().is_some_and(|panel| panel.owns_message(message));
+        if !owns { return false; }
+        if unsafe { probe_ime(target) }.is_active() {
+            unsafe {
+                TranslateMessage(message);
+                DispatchMessageW(message);
+            }
+            return true;
+        }
         if key == VK_TAB
-            && (header.contains(&target) || self.settings_panel.as_ref().is_some_and(|p| p.owns_message(message)))
         {
             return unsafe { IsDialogMessageW(self.h, message) != 0 };
         }
-        if !header.contains(&target) || unsafe { probe_ime(target) }.is_active() {
-            return false;
-        }
+        if !header.contains(&target) { return false; }
         let plain = unsafe { [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN].into_iter()
             .all(|modifier| GetKeyState(i32::from(modifier)) >= 0) };
         if !plain { return false; }
@@ -7267,7 +7287,11 @@ impl App {
         if first {
             if target == self.settings_query {
                 if let Err(error) = self.navigate_host_setting(&get(self.settings_query)) {
-                    if let Some(panel) = &self.settings_panel { panel.show_error(&error); }
+                    if self.view == View::Plugins {
+                        self.status(&error);
+                    } else if let Some(panel) = &self.settings_panel {
+                        panel.show_error(&error);
+                    }
                 }
             } else {
                 send(target, BM_CLICK, 0, 0);
@@ -7587,6 +7611,11 @@ impl App {
     }
 
     fn publish_graphical_settings(&mut self, edit: settings_ui::SettingsDraft, autosave: bool) -> Res<()> {
+        if self.quit || EVENTS.with(|events| events.borrow().iter().any(|event|
+            matches!(event, Event::Shutdown | Event::Command(EXIT, 0))))
+        {
+            return Err("轻坞正在退出，未保存设置。".into());
+        }
         self.ensure_config_revision()?;
         let draft = SettingsArea::Host.merge(&self.settings, &edit.settings);
         let parent = self.config.parent().ok_or("找不到配置目录。")?;
@@ -7793,6 +7822,11 @@ impl App {
                 }
                 settings_ui::Outcome::Autosave(edit) => {
                     if let Err(error) = self.publish_graphical_settings(edit, true) {
+                        if let Some(panel) = &self.settings_panel { panel.show_error(&error); }
+                    }
+                }
+                settings_ui::Outcome::TestSideTrigger => {
+                    if let Err(error) = self.toggle_side_test() {
                         if let Some(panel) = &self.settings_panel { panel.show_error(&error); }
                     }
                 }
@@ -10598,7 +10632,7 @@ impl App {
             self.require_plugin_visible(&m.plugin, m.surface)?;
         }
         let opens_ui = match &m.run {
-            Run::ObjectDetails | Run::System | Run::OpenSettings | Run::OpenConversation
+            Run::ObjectDetails | Run::System | Run::OpenSettings | Run::OpenAnywhereSettings | Run::OpenConversation
                 | Run::Shortcut(_) | Run::ExternalWindow { .. } | Run::External { .. } => true,
             Run::Preset(cfg) => cfg.web_url.is_none(),
             _ => false,
@@ -10651,6 +10685,7 @@ impl App {
                 self.complete_registered_use(launcher_use, succeeded);
             }
             Run::OpenSettings => self.graphical_settings()?,
+            Run::OpenAnywhereSettings => self.open_anywhere_settings_from_home(&m)?,
             Run::OpenConversation => self.open_ordinary_from_host(Some(&m))?,
             Run::OpenQuickWorkbench => self.open_pick_quick_workbench(&m)?,
             Run::TextPreset(_) => self.status("请移到该文字预设后按 Enter，或点击该动作。"),
@@ -11857,15 +11892,18 @@ impl App {
                 (NAV_TRANSLATION, 0) if self.view != View::Pick
                     && !self.translation_output.status.is_empty() => self.switch(View::Translation),
                 (NAV_PLUGINS, 0) if self.view != View::Plugins && self.focus_for_pick_action() => {
-                    self.plugins_return_to_settings = false;
-                    self.switch(View::Plugins);
+                    if self.view != View::Settings { self.graphical_settings()?; }
+                    self.navigate_host_setting("插件功能管理")?;
                 }
                 (NAV_SETTINGS, 0) if self.focus_for_pick_action() => self.graphical_settings()?,
                 (NAV_DISCARD_HOST_EDITS, 0) if self.has_embedded_settings()
                     && self.settings_panel.as_ref().is_some_and(settings_ui::Panel::has_pending_host_changes) =>
                 {
+                    let generation = settings_action_generation();
                     if dialog(self.h, "放弃当前未保存的设置修改？", "轻坞设置",
                         MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDOK
+                        && generation == settings_action_generation()
+                        && unsafe { GetForegroundWindow() == self.h }
                     {
                         self.settings_panel = None;
                         self.close_graphical_settings();
@@ -13461,11 +13499,10 @@ impl App {
             ..unsafe { std::mem::zeroed() } };
         let [(home, home_edit), (panel, panel_edit)] = self.settings_panel.as_ref()?.recorder_fixture_controls()?;
         let old_fields = [get(home_edit), get(panel_edit)];
-        let epoch = INPUT_EPOCH.with(InputEpoch::current);
         let temporary = self.hotkeys.empty();
+        let prior_bindings = Hotkeys::desired(&self.settings).ok();
         if temporary { self.hotkeys.initial(self.h, [(0x4007, 0x86), (0x4007, 0x87)]); }
         let check = (|| {
-            let hp = [self.hotkeys.fixture_message(0)?, self.hotkeys.fixture_message(1)?];
             let arm = |app: &App, button: HWND| {
                 unsafe { SetFocus(button); }
                 send(button, BM_CLICK, 0, 0);
@@ -13486,7 +13523,11 @@ impl App {
             if unsafe { SetKeyboardState(keys.as_ptr()) } == 0 { return None; }
             self.dispatch_native_message(&make(home, WM_KEYDOWN, 0x77, 1, tick()));
             if unsafe { SetKeyboardState(saved.as_ptr()) } == 0 { return None; }
-            let new_combo = get(home_edit) == "Ctrl+F8" && get(panel_edit) == old_fields[1];
+            let new_combo = get(home_edit) == "Ctrl+F8" && get(panel_edit) == old_fields[1]
+                && self.settings.launcher_hotkey == "Ctrl+F8"
+                && ConfigRevision::read(&self.config).ok()?.settings().ok()?.launcher_hotkey == "Ctrl+F8";
+            let hp = [self.hotkeys.fixture_message(0)?, self.hotkeys.fixture_message(1)?];
+            let epoch = INPUT_EPOCH.with(InputEpoch::current);
             if !arm(self, panel) { return None; }
             self.dispatch_native_message(&make(panel, WM_KEYDOWN, VK_ESCAPE as usize, 1, tick()));
             let cancel = self.view == View::Settings && get(panel_edit) == old_fields[1]
@@ -13506,13 +13547,19 @@ impl App {
                 self.dispatch_native_message(&make(self.h, WM_HOTKEY, id, packed, tick()));
                 let expected = core::recorded_hotkey(packed as u32 & 15, packed as u32 >> 16, false)?;
                 if get(edit) != expected || self.settings_panel.as_ref()?.recording_hotkey(self.h) { return None; }
+                let saved = ConfigRevision::read(&self.config).ok()?.settings().ok()?;
+                if saved.launcher_hotkey != "Ctrl+F8" || saved.selection_hotkey != old_fields[1] { return None; }
+                self.settings_panel.as_mut()?.restore_recorder_field_fixture(slot, &before);
             }
             let quiet = self.view == View::Settings && epoch == INPUT_EPOCH.with(InputEpoch::current)
                 && hp == [self.hotkeys.fixture_message(0)?, self.hotkeys.fixture_message(1)?];
-            Self::record_smoke(format_args!("host hotkey recorder: native_draft={new_combo} esc={cancel} stale_after_blur={blur} owned_receipts_quiet={quiet}"));
+            Self::record_smoke(format_args!("host hotkey recorder: native_autosave={new_combo} esc={cancel} stale_after_blur={blur} conflicts_kept_bindings={quiet}"));
             Some(new_combo && cancel && blur && quiet)
         })();
         if temporary { self.hotkeys.clear(self.h); }
+        else if let Some(prior) = prior_bindings {
+            if self.hotkeys.replace(self.h, prior, || Ok(())).is_err() { return Some(false); }
+        }
         check
     }
     fn exercise_config_conflict(&mut self) -> bool {
@@ -13520,6 +13567,7 @@ impl App {
         if std::fs::create_dir(&root).is_err() { return false; }
         let old_cfg = std::mem::replace(&mut self.config, root.join("config.json"));
         let old_revision = self.config_revision.take();
+        let old_settings = self.settings.clone();
         let ok = (|| {
             let baseline = serde_json::to_string(&self.settings).ok()?;
             std::fs::write(&self.config, &baseline).ok()?;
@@ -13527,6 +13575,7 @@ impl App {
             let unchanged = self.ensure_config_revision().is_ok();
             self.graphical_settings().ok()?;
             let recorder = self.exercise_recorder_in_settings()?;
+            let published = serde_json::to_string(&self.settings).ok()?;
             let mut external = self.settings.clone();
             external.target_language = "ja-JP".into();
             if external.target_language == self.settings.target_language {
@@ -13541,13 +13590,14 @@ impl App {
             self.reload(true);
             let reload_blocked = self.settings_panel.as_ref()?.config_fixture_preserved(SETTINGS_RELOAD_DRAFT)
                 && self.view == View::Settings
-                && serde_json::to_string(&self.settings).ok()? == baseline;
+                && serde_json::to_string(&self.settings).ok()? == published;
             Self::record_smoke(format_args!("external config edit: unchanged_accepted={unchanged} disk_preserved={blocked} open_draft_protected={reload_blocked}"));
             Some(recorder && unchanged && blocked && reload_blocked)
         })().unwrap_or(false);
         self.settings_panel = None;
         self.config = old_cfg;
         self.config_revision = old_revision;
+        self.settings = old_settings;
         self.switch(View::Home);
         let _ = std::fs::remove_dir_all(root);
         ok
@@ -18541,9 +18591,12 @@ exit $Code
             && self.view == View::Settings;
         let back = self.event(Event::Command(NAV_HOME, 0)).is_ok()
             && self.view == View::Home
-            && unsafe { IsWindowVisible(panel_hwnd) == 0 };
+            && self.settings_panel.is_none()
+            && unsafe { IsWindow(panel_hwnd) == 0 };
         let resume = self.graphical_settings().is_ok()
-            && self.settings_panel.as_ref().is_some_and(|p| p.hwnd() == panel_hwnd);
+            && self.settings_panel.as_ref().is_some_and(|p| unsafe {
+                GetParent(p.hwnd()) == self.h && IsWindowVisible(p.hwnd()) != 0
+            });
         if let Some(path) = std::env::var_os("QINGDOCK_CI_CAPTURE") {
             let dest = std::path::Path::new(&path).with_file_name("QingDock-settings-fixture.bmp");
             let _ = launcher_theme::capture_fixture(self.h, &dest);
