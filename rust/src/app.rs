@@ -800,12 +800,13 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         WM_DRAWITEM if (w == LIST as usize || w == NAV_MORE as usize) && l != 0 => {
             let item = &*(l as *const DRAWITEMSTRUCT);
             let menu = w == NAV_MORE as usize;
-            if menu && !item.hwndItem.is_null() && item.hwndItem == GetDlgItem(hwnd, NAV_MORE as i32)
-                && GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) != 0
-            {
-                launcher_theme::draw_home_settings(hwnd, item);
-            } else {
-                launcher_theme::draw(hwnd, item, menu);
+            let header_style = if menu && !item.hwndItem.is_null()
+                && item.hwndItem == GetDlgItem(hwnd, NAV_MORE as i32)
+            { GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) } else { 0 };
+            match header_style {
+                1 => launcher_theme::draw_home_settings(hwnd, item),
+                2 => launcher_theme::draw_glyph_button(hwnd, item, '⋯' as u16),
+                _ => launcher_theme::draw(hwnd, item, menu),
             }
             return 1;
         }
@@ -3375,10 +3376,15 @@ impl App {
             View::Pick => ("菜单", 1),
             _ => ("更多  ⋯", 2),
         };
+        // Keep the native button's accessible name as the header changes.
+        let header_style = if view == View::Home { 1 } else if self.has_embedded_settings() { 2 } else { 0 };
+        unsafe {
+            if GetWindowLongPtrW(self.more, GWLP_USERDATA) != header_style {
+                SetWindowLongPtrW(self.more, GWLP_USERDATA, header_style);
+                launcher_theme::invalidate(self.more);
+            }
+        }
         if get(self.more) == caption { return; }
-        // Only Home paints the sliders. Keep the same native Button and
-        // accessibility name, tab stop, notifications and menu routes.
-        unsafe { SetWindowLongPtrW(self.more, GWLP_USERDATA, if view == View::Home { 1 } else { 0 }); }
         set(self.more, caption);
         if !self.tooltip.is_null() {
             let text = &self.more_tooltip_text[tip];
@@ -20049,7 +20055,7 @@ exit $Code
             wake(self);
             if self.view != View::Settings || get(self.more) != "更多  ⋯"
                 || !self.smoke_more_tooltip_is(MORE_TOOLTIP)
-                || unsafe { GetWindowLongPtrW(self.more, GWLP_USERDATA) } != 0
+                || unsafe { GetWindowLongPtrW(self.more, GWLP_USERDATA) } != 2
             { return None; }
             let host = self.settings_panel.as_ref()?;
             let host_hwnd = host.hwnd();

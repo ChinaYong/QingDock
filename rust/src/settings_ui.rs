@@ -135,6 +135,7 @@ const SUPER_PANEL_PNG_ROUTE_READY: bool = true;
 const VISION_EXTRA_HEIGHT: i32 = 32;
 const CHECK_SUBCLASS: usize = 1;
 const RAIL_AT: i32 = 640;
+const EMBEDDED_RAIL_AT: i32 = 600;
 const EDGE: i32 = 16;
 const RAIL_WIDTH: i32 = 148;
 const NAV_ROW_HEIGHT: i32 = 36;
@@ -1699,7 +1700,8 @@ impl Editor {
             GetClientRect(self.h, &mut client);
             let w = client.right * 96 / dpi;
             let h = (client.bottom * 96 / dpi - extra).max(MIN_FORM_HEIGHT);
-            let rail_mode = w >= RAIL_AT;
+            let autosave = GetWindowLongPtrW(self.h, GWLP_USERDATA) == 1;
+            let rail_mode = w >= if autosave { EMBEDDED_RAIL_AT } else { RAIL_AT };
             let old_navigation = self.category();
             let nav_focused = GetFocus() == old_navigation;
             if rail_mode != self.rail_mode {
@@ -1801,7 +1803,8 @@ impl Editor {
             let tag = if compact { 124 } else { 144 };
             let form_top = if short { 66 } else if compact { 76 } else { 88 };
             let action_y = if compact { h - 92 } else { h - 112 };
-            let err_y = (if compact { h - 64 } else { h - 76 }) + dispatch_extra + vision_extra;
+            let err_y = if autosave { h + extra - 36 }
+                else { (if compact { h - 64 } else { h - 76 }) + dispatch_extra + vision_extra };
             let inline_script = w - left - tag >= 328;
             let rect = |hw: HWND, x: i32, y: i32, ww: i32, hh: i32| {
                 MoveWindow(hw, px(x), px(y) - offset, px(ww.max(1)), px(hh.max(1)), 1)
@@ -4978,6 +4981,7 @@ impl Panel {
         e.legacy_translation_draft = None;
         if e.mode == Mode::General {
             msg(e.hold_slider, TBM_SETPOS, 1, current.mouse_hold_ms as isize);
+            put(e.hint, e.mode.hint());
         }
         if matches!(e.mode, Mode::HostProviders | Mode::LocalLaunch) {
             let top = msg(e.list, LB_GETTOPINDEX, 0, 0).max(0) as usize;
@@ -6012,6 +6016,12 @@ impl Panel {
 
     pub fn show_error(&self, error: &str) {
         put(self.editor.err, error);
+        if self.host_autosaves() && unsafe {
+            settings_child_rect(self.hwnd(), self.editor.err)
+                .is_some_and(|rect| rect.top < 0 || rect.bottom > self.editor.viewport_height)
+        } {
+            put(self.editor.hint, error);
+        }
     }
 
     pub(crate) fn set_appearance(&mut self, value: AppearanceChange) {
@@ -6186,21 +6196,28 @@ impl Panel {
                     }
                 }
             }
-            let old_binding = self.editor.translation_binding.clone();
+            let old_binding = (auto && matches!(event, Event::Command(TRANSLATION_PROVIDER, _)))
+                .then(|| self.editor.translation_binding.clone());
+            let old_model = (auto && matches!(event, Event::Command(MODEL_CATALOG, _)))
+                .then(|| self.editor.one(MODEL_FIELD));
+            let clicked_checkbox = match event {
+                Event::Command(id, 0) => id.checked_sub(220).and_then(|i|
+                    fields(self.editor.mode).get(usize::from(i))).is_some_and(|field| field.check),
+                _ => false,
+            };
             let edited = auto && (used_preset || matches!(event, Event::Command(ADD, 0) | Event::LocalDrop(_)
                 | Event::Command(REMOVE | PICK_LOCAL_FILE | PICK_LOCAL_FOLDER | RESTORE_WAKE_DEFAULTS, 0)
-                | Event::Command(225..=231, 0)
-                | Event::Command(MODEL_CATALOG, 8)
-                | Event::HoldSlider { .. }));
+                | Event::HoldSlider { .. }) || clicked_checkbox);
             let commit = auto && (matches!(event, Event::CommitHostEdit)
                 || edited && !matches!(event, Event::Command(ADD, 0) | Event::HoldSlider { commit: false, .. }));
             if let Err(error) = self.editor.event(event) {
-                put(self.editor.err, &error);
+                self.show_error(&error);
                 continue;
             }
-            let binding_changed = auto && old_binding != self.editor.translation_binding;
-            self.host_dirty |= edited || binding_changed;
-            if commit || binding_changed {
+            let selected = old_binding.is_some_and(|prior| prior != self.editor.translation_binding)
+                || old_model.is_some_and(|prior| prior != self.editor.one(MODEL_FIELD));
+            self.host_dirty |= edited || selected;
+            if commit || selected {
                 match self.pending_host_autosave() {
                     Ok(Some(draft)) => return Some(Outcome::Autosave(draft)),
                     Ok(None) => {}
@@ -7332,7 +7349,8 @@ mod tests {
     #[test]
     fn host_provider_autosaves_a_separate_connection_and_credential() {
         let owner = TestWindow::new();
-        let current = Settings::default();
+        let mut current = Settings::default();
+        current.translation_provider = current.providers[0].id.clone();
         let profile = Path::new("qingdock-host-provider-native-fixture");
         let mut panel = Panel::open(owner.0, &current, profile, profile).unwrap();
         panel.set_bounds(0, 0, 760, 480);
@@ -7342,7 +7360,7 @@ mod tests {
         panel.editor.change_category(category).unwrap();
         assert_eq!(get(panel.editor.heading), "AI 提供商");
         msg(panel.editor.add, BM_CLICK, 0, 0);
-        assert!(panel.take_outcome().is_none());
+        assert!(panel.take_outcome().is_none(), "adding a draft must not publish the default endpoint or clear the live translation binding");
         let provider = &current.providers[0];
         put(panel.editor.texts[0], &provider.id);
         put(panel.editor.texts[1], &provider.url);
