@@ -176,7 +176,15 @@ pub(super) fn input(editor: &Editor, host: HWND, m: &MSG, bindings: &crate::hotk
     if let Some(text) = core::recorded_hotkey(mods, key, false) {
         finish(a);
         put(editor.texts[index], &text);
-        put(editor.err, "已填入草稿，保存后才会更换快捷键。");
+        if unsafe { GetWindowLongPtrW(editor.h, GWLP_USERDATA) == 1 } {
+            EVENTS.with(|events| {
+                let mut events = events.borrow_mut();
+                let queue = events.entry(editor.h as usize).or_default();
+                queue.extend([Event::HostTextChanged, Event::CommitHostEdit]);
+            });
+        } else {
+            put(editor.err, "已填入草稿，保存后才会更换快捷键。");
+        }
     } else {
         put(editor.err, "请按 Ctrl、Alt、Shift 或 Win 加字母、数字、F1–F24 或空格；Esc 取消。");
     }

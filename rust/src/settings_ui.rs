@@ -46,6 +46,7 @@ use windows_sys::Win32::{
             },
             BST_CHECKED, EM_EMPTYUNDOBUFFER, EM_GETPASSWORDCHAR, EM_GETSEL, EM_LIMITTEXT,
             DRAWITEMSTRUCT, EM_SCROLLCARET, EM_SETSEL, MEASUREITEMSTRUCT, SetScrollInfo, ShowScrollBar,
+            TBM_SETPOS, TBM_SETRANGEMIN, TBM_SETRANGEMAX, TBM_SETTIC, TB_THUMBTRACK,
         },
         HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::{
@@ -88,12 +89,20 @@ const LOCAL_PATH_FIELD: usize = 1;
 const RECORD_HOME: u16 = 130;
 const RECORD_PANEL: u16 = 131;
 const RECORD_STATUS: u16 = 132;
+const HOME_HOTKEY_PRESETS: u16 = 133;
+const PANEL_HOTKEY_PRESETS: u16 = 134;
+const HOLD_SLIDER: u16 = 135;
+const TBM_GETPOS: u32 = WM_USER;
+const RESTORE_WAKE_DEFAULTS: u16 = 136;
+const HOLD_PRESETS: [u32; 5] = [250, 300, 350, 420, 600];
 const TRANSLATION_PROVIDER_FIELD: usize = 4;
 const TRANSLATOR_REGION_FIELD: usize = 9;
+const TRANSLATOR_REGION_EDIT: u16 = 200 + TRANSLATOR_REGION_FIELD as u16;
 const TRANSLATOR_KEY_FIELD: usize = 10;
 const TRANSLATOR_REMOVE_KEY_FIELD: usize = 11;
 const MODEL_FIELD: usize = 2;
 const EDIT_CHANGED: u16 = 0x0300;
+const EDIT_LOST_FOCUS: u16 = 0x0200;
 const PRESET_PROVIDER_FIELD: usize = 2;
 const LIVE_THEME: u16 = 240;
 const LIVE_LAYOUT: u16 = 241;
@@ -171,6 +180,15 @@ const SHUANGPIN_CHOICES: [(ShuangpinScheme, &str); 4] = [
     (ShuangpinScheme::Ziranma, "自然码双拼"),
 ];
 
+pub(crate) const HOST_SETTINGS_SECTIONS: [&str; 6] = [
+    "外观与搜索", "快捷键与翻译", "本地启动", "插件功能管理", "AI 提供商", "关于",
+];
+pub(crate) const PLUGIN_SETTINGS_SECTION: usize = 3;
+
+pub(crate) fn is_plugin_settings_query(query: &str) -> bool {
+    ["插件", "插件管理", HOST_SETTINGS_SECTIONS[PLUGIN_SETTINGS_SECTION], "plugin", "plugins"]
+        .iter().any(|label| query.trim().eq_ignore_ascii_case(label))
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     General,
@@ -362,11 +380,17 @@ fn fields(m: Mode) -> &'static [Field] {
 
 enum Event {
     Command(u16, u16),
+    HostTextChanged,
+    CommitHostEdit,
+    HoldSlider { milliseconds: u32, commit: bool },
     LocalDrop(Option<crate::host_input::HostInput>),
     RestoreShortcut(ShortcutRestoreReceipt),
     ImportShortcuts(shortcut_transfer::Activation),
     Close,
     Resize,
+}
+thread_local! {
+    static PUTTING_TEXT: Cell<bool> = const { Cell::new(false) };
 }
 struct Chrome {
     hint: HWND,
@@ -670,6 +694,12 @@ unsafe fn make_field_visible(h: HWND, field: HWND) {
 
 unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
+        WM_HSCROLL if l != 0 && l as HWND == GetDlgItem(h, i32::from(HOLD_SLIDER)) => {
+            let milliseconds = msg(l as HWND, TBM_GETPOS, 0, 0) as u32;
+            EVENTS.with(|events| events.borrow_mut().entry(h as usize).or_default()
+                .push_back(Event::HoldSlider { milliseconds, commit: u32::from(w as u16) != TB_THUMBTRACK }));
+            return 0;
+        }
         WM_VSCROLL if l == 0 => {
             let info = scroll_info(h, SIF_RANGE | SIF_PAGE | SIF_POS | SIF_TRACKPOS);
             let step = (24 * GetDpiForWindow(h).max(96) / 96) as i32;
@@ -712,7 +742,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
             local_drop_target::draw(h, &*(l as *const DRAWITEMSTRUCT));
             return 1;
         }
-        WM_DRAWITEM if l != 0 && matches!(w as u16, ADD | REMOVE | TEMPLATE_SHORTCUT | RESTORE_SHORTCUT | IMPORT_SHORTCUTS | FIND_SHORTCUT | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK | TRIAL_HOME | TRIAL_PICK | OPEN_PLUGINS | FETCH_MODELS | PICK_LOCAL_FILE | PICK_LOCAL_FOLDER | RECORD_HOME | RECORD_PANEL | APPLY_FONT | RESET_FONT) => {
+        WM_DRAWITEM if l != 0 && matches!(w as u16, ADD | REMOVE | TEMPLATE_SHORTCUT | RESTORE_SHORTCUT | IMPORT_SHORTCUTS | FIND_SHORTCUT | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK | TRIAL_HOME | TRIAL_PICK | OPEN_PLUGINS | FETCH_MODELS | PICK_LOCAL_FILE | PICK_LOCAL_FOLDER | RECORD_HOME | RECORD_PANEL | APPLY_FONT | RESET_FONT | HOME_HOTKEY_PRESETS | PANEL_HOTKEY_PRESETS | RESTORE_WAKE_DEFAULTS) => {
             launcher_theme::draw_settings_button(
                 h, &*(l as *const DRAWITEMSTRUCT), chrome_palette(h), w == SAVE as usize,
             );
@@ -727,6 +757,19 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
     if m == WM_COMMAND {
         let command = w as u16;
         let notice = (w >> 16) as u16;
+        if GetWindowLongPtrW(h, GWLP_USERDATA) == 1 && l != 0
+            && GetDlgItem(h, i32::from(command)) == l as HWND
+            && ((200..200 + FIELD_COUNT as u16).contains(&command) || command == PASSWORD)
+        {
+            let change = match notice {
+                EDIT_CHANGED if !PUTTING_TEXT.with(Cell::get) => Some(Event::HostTextChanged),
+                EDIT_LOST_FOCUS => Some(Event::CommitHostEdit),
+                _ => None,
+            };
+            if let Some(change) = change {
+                EVENTS.with(|events| events.borrow_mut().entry(h as usize).or_default().push_back(change));
+            }
+        }
         if matches!(command, RECORD_HOME | RECORD_PANEL) {
             if notice == 0 && l != 0 && GetDlgItem(h, i32::from(command)) == l as HWND {
                 hotkey_recorder::clicked(h, l as HWND);
@@ -779,7 +822,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
             }
             Event::LocalDrop(input)
         }
-        WM_COMMAND if (matches!(w as u16, CAT | TRANSLATION_PROVIDER | PRESET_PROVIDER | PRESET_TEXT_DISPATCH | FETCH_MODELS | MODEL_CATALOG | TEMPLATE_SHORTCUT | FIND_SHORTCUT | LIVE_THEME | LIVE_LAYOUT | LIVE_PANEL_LAYOUT | LIVE_DOUBLE_PINYIN | APPLY_FONT | RESET_FONT | TRIAL_HOME | TRIAL_PICK)
+        WM_COMMAND if (matches!(w as u16, CAT | TRANSLATION_PROVIDER | PRESET_PROVIDER | PRESET_TEXT_DISPATCH | FETCH_MODELS | MODEL_CATALOG | TEMPLATE_SHORTCUT | FIND_SHORTCUT | LIVE_THEME | LIVE_LAYOUT | LIVE_PANEL_LAYOUT | LIVE_DOUBLE_PINYIN | APPLY_FONT | RESET_FONT | TRIAL_HOME | TRIAL_PICK | HOME_HOTKEY_PRESETS | PANEL_HOTKEY_PRESETS | RESTORE_WAKE_DEFAULTS)
             || (matches!(w as u16, LIST | ADD | REMOVE | SAVE | CANCEL | BROWSE | SCRIPT_EDITOR | MATCH_TOGGLE | MATCH_CHECK)
                 && crate::plugin_frame::is_plugin_frame(GetAncestor(h, GA_ROOT)))
             || (matches!(w as u16, PROVIDER_VISION_CHECK | PRESET_IMAGE_CHECK | PRESET_FILE_BODY_CHECK | PRESET_PANEL_PNG_CHECK | PRESET_PANEL_JPEG_CHECK | PRESET_PANEL_LARGE_JPEG_CHECK)
@@ -826,9 +869,11 @@ fn msg(h: HWND, m: u32, w: usize, l: isize) -> isize {
     unsafe { SendMessageW(h, m, w, l) }
 }
 fn put(h: HWND, v: &str) {
-    unsafe {
-        SetWindowTextW(h, wide(v).as_ptr());
-    }
+    PUTTING_TEXT.with(|writing| {
+        let previous = writing.replace(true);
+        unsafe { SetWindowTextW(h, wide(v).as_ptr()); }
+        writing.set(previous);
+    });
 }
 fn get(h: HWND) -> String {
     unsafe {
@@ -856,6 +901,30 @@ fn show(h: HWND, v: bool) {
 fn norm(v: String) -> Option<String> {
     let v = v.trim();
     (!v.is_empty()).then(|| v.to_owned())
+}
+fn picked_hotkey(button: HWND, options: &[&'static str]) -> Option<&'static str> {
+    unsafe {
+        let owner = GetAncestor(button, GA_ROOT);
+        if GetForegroundWindow() != owner || GetFocus() != button || IsWindowVisible(button) == 0 {
+            return None;
+        }
+        let menu = CreatePopupMenu();
+        if menu.is_null() { return None; }
+        for (index, label) in options.iter().enumerate() {
+            AppendMenuW(menu, MF_STRING, index + 1, wide(label).as_ptr());
+        }
+        let mut bounds = std::mem::zeroed();
+        GetWindowRect(button, &mut bounds);
+        let selected = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTALIGN,
+            bounds.right, bounds.bottom, 0, owner, null());
+        DestroyMenu(menu);
+        if selected <= 0 || GetForegroundWindow() != owner || GetFocus() != button
+            || IsWindowVisible(button) == 0
+        {
+            return None;
+        }
+        options.get(selected as usize - 1).copied()
+    }
 }
 fn confirm(h: HWND, txt: &str) -> bool {
     unsafe {
@@ -999,6 +1068,9 @@ struct Editor {
     browse: HWND,
     local_path_buttons: [HWND; 2],
     record_keys: [HWND; 2],
+    hotkey_presets: [HWND; 2],
+    hold_slider: HWND,
+    restore_wake: HWND,
     script_editor: HWND,
     match_toggle: HWND,
     match_label: HWND,
@@ -1306,6 +1378,22 @@ impl Editor {
             null_mut()
         };
         let err = win(h, "Static", "", WS_VISIBLE, 0, RECORD_STATUS);
+        let wake_button = |id, label| if area == SettingsArea::Host {
+            win(h, "Button", label, WS_TABSTOP | BS_OWNERDRAW as u32, 0, id)
+        } else { null_mut() };
+        let hotkey_presets = [HOME_HOTKEY_PRESETS, PANEL_HOTKEY_PRESETS]
+            .map(|id| wake_button(id, "推荐…"));
+        let restore_wake = wake_button(RESTORE_WAKE_DEFAULTS, "恢复唤出默认");
+        let hold_slider = if area == SettingsArea::Host {
+            win(h, "msctls_trackbar32", "侧键长按时长", WS_TABSTOP, 0, HOLD_SLIDER)
+        } else { null_mut() };
+        if !hold_slider.is_null() {
+            msg(hold_slider, TBM_SETRANGEMIN, 0, HOLD_PRESETS[0] as isize);
+            msg(hold_slider, TBM_SETRANGEMAX, 1, HOLD_PRESETS[4] as isize);
+            for tick in HOLD_PRESETS[1..4].iter().copied() {
+                msg(hold_slider, TBM_SETTIC, 0, tick as isize);
+            }
+        }
         let save = win(h, "Button", "保存", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, SAVE);
         let cancel = win(h, "Button", "取消", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, CANCEL);
         if [cat, rail, plugins, heading, empty, list, hint, err, add, remove, save, cancel, browse, script_editor, password, password_label,
@@ -1331,6 +1419,7 @@ impl Editor {
                 ) == 0)))
             || (area == SettingsArea::Host
                 && (translation_picker.is_null() || local_path_buttons.iter().any(|button| button.is_null())
+                    || hotkey_presets.iter().any(|button| button.is_null()) || restore_wake.is_null()
                     || record_keys.into_iter().any(|button| !hotkey_recorder::attach(button))))
             || (area == SettingsArea::Anywhere
                 && [dispatch_picker, dispatch_label, dispatch_help].iter().any(|field| field.is_null()))
@@ -1379,6 +1468,9 @@ impl Editor {
             browse,
             local_path_buttons,
             record_keys,
+            hotkey_presets,
+            hold_slider,
+            restore_wake,
             script_editor,
             match_toggle,
             match_label,
@@ -1649,7 +1741,8 @@ impl Editor {
                 for field in [self.template_shortcut, self.restore_shortcut, self.restore_shortcut_hint, self.import_shortcut,
                     self.shortcut_find_label, self.shortcut_find_edit, self.shortcut_find_next,
                     self.translation_picker, self.dispatch_picker, self.dispatch_label, self.dispatch_help]
-                    .into_iter().chain(self.local_path_buttons).chain(self.record_keys).filter(|field| !field.is_null())
+                    .into_iter().chain(self.local_path_buttons).chain(self.record_keys)
+                    .chain(self.hotkey_presets).chain([self.restore_wake, self.hold_slider]).filter(|field| !field.is_null())
                 {
                     msg(field, WM_SETFONT, self.font as usize, 1);
                 }
@@ -1700,7 +1793,16 @@ impl Editor {
                 button_x
             } else { plugins_x };
             rect(self.heading, content, 12, heading_end - content - 8, 26);
-            rect(self.plugins, plugins_x, 12, 96, 26);
+            if rail_mode && self.area == SettingsArea::Host {
+                let after_sections = 12 + NAV_ROW_HEIGHT * Mode::for_area(self.area).len() as i32 + 8;
+                rect(self.plugins, EDGE, after_sections, RAIL_WIDTH, 30);
+            } else {
+                rect(self.plugins, plugins_x, 12, 96, 26);
+            }
+            if m == Mode::General {
+                rect(self.restore_wake, (w - EDGE - 128).max(content), 40, 128, 24);
+            }
+            show(self.restore_wake, m == Mode::General);
             if m == Mode::Commands {
                 let edit_width = (w - content - 182).clamp(64, 160);
                 let hint_x = content + edit_width + 150;
@@ -1713,7 +1815,8 @@ impl Editor {
                     show(field, true);
                 }
             } else {
-                rect(self.hint, content, 42, w - content - EDGE, if short { 22 } else { 32 });
+                let reserved = if m == Mode::General { 136 } else { 0 };
+                rect(self.hint, content, 42, w - content - EDGE - reserved, if short { 22 } else { 32 });
             }
             if !self.translation_picker.is_null() {
                 show(self.translation_picker, m == Mode::General);
@@ -1872,11 +1975,21 @@ impl Editor {
                         );
                         let recorder = m == Mode::General && i < self.record_keys.len();
                         let record_width = ((w - EDGE - left - tag) / 2).clamp(60, 104);
-                        if recorder { rect(self.record_keys[i], w - EDGE - record_width, y, record_width, row_height); }
+                        let use_preset = recorder && w - EDGE - left - tag >= 222;
+                        if recorder {
+                            rect(self.record_keys[i], w - EDGE - record_width, y, record_width, row_height);
+                            if use_preset { rect(self.hotkey_presets[i], w - EDGE - record_width - 68, y, 62, row_height); }
+                            show(self.hotkey_presets[i], use_preset);
+                        }
+                        let hold = m == Mode::General && i == 3 && w - EDGE - left - tag >= 176;
+                        if m == Mode::General && i == 3 {
+                            if hold { rect(self.hold_slider, left + tag + 65, y, w - EDGE - left - tag - 65, row_height); }
+                            show(self.hold_slider, hold);
+                        }
                         let font_action = (m == Mode::Appearance).then(|| i.checked_sub(appearance_slot(FONT_FAMILY)))
                             .flatten().and_then(|index| self.font_actions.get(index)).copied();
                         if let Some(button) = font_action { rect(button, w - EDGE - 76, y, 76, row_height); }
-                        let reserved = if recorder { EDGE + record_width + 6 }
+                        let reserved = if recorder { EDGE + record_width + 6 + if use_preset { 68 } else { 0 } }
                             else if font_action.is_some() { EDGE + 82 }
                             else if script && inline_script { 174 } else { 18 };
                         rect(
@@ -1895,7 +2008,7 @@ impl Editor {
                             },
                             left + tag,
                             y,
-                            w - left - tag - reserved,
+                            if hold { 59 } else { w - left - tag - reserved },
                             if m == Mode::Appearance || is_provider || is_dispatch || is_translation { 176 } else { row_height },
                         );
                         if script {
@@ -1933,6 +2046,10 @@ impl Editor {
                 self.refresh_dispatch_controls();
             }
             show(self.browse, m == Mode::Commands && self.index.is_some());
+            if m != Mode::General {
+                show(self.hold_slider, false);
+                for button in self.hotkey_presets { show(button, false); }
+            }
             for button in self.record_keys.into_iter().filter(|b| !b.is_null()) {
                 show(button, m == Mode::General);
             }
@@ -2066,6 +2183,7 @@ impl Editor {
                     String::new(),
                     self.general.target_language.clone(),
                 ]);
+                msg(self.hold_slider, TBM_SETPOS, 1, self.general.mouse_hold_ms as isize);
                 self.fill_translation_picker();
                 self.flag(6, self.general.clipboard_fallback);
                 self.flag(7, self.general.auto_translate);
@@ -3961,6 +4079,14 @@ impl Editor {
             Event::Command(TRANSLATION_PROVIDER, code) if self.mode == Mode::General => {
                 self.translation_notification(code);
             }
+            Event::Command(TRANSLATOR_REGION_EDIT, EDIT_CHANGED) if self.mode == Mode::General => {
+                let region = crate::online_translation::region(&self.one(TRANSLATOR_REGION_FIELD));
+                if region.as_deref().ok() != Some(self.general.azure_translator_region.as_str())
+                    && self.translation_binding.engine() == crate::core::PickTranslationEngine::OnlineMachine
+                {
+                    self.flag(8, false);
+                }
+            }
             Event::Command(PRESET_PROVIDER, code) if self.mode == Mode::Agents => {
                 let before = self.provider_choices.get(self.provider_index).cloned();
                 self.provider_notification(code);
@@ -4013,6 +4139,18 @@ impl Editor {
             }
             Event::Command(225, 0) if self.mode.is_provider() => self.clear_catalog(),
             Event::Command(ADD, 0) => self.add_item()?,
+            Event::Command(RESTORE_WAKE_DEFAULTS, 0) if self.mode == Mode::General => {
+                let defaults = Settings::default();
+                for (i, value) in [defaults.launcher_hotkey, defaults.selection_hotkey,
+                    defaults.mouse_side_button, defaults.mouse_hold_ms.to_string()].iter().enumerate()
+                {
+                    put(self.text_at(i), value);
+                }
+                msg(self.hold_slider, TBM_SETPOS, 1, defaults.mouse_hold_ms as isize);
+            }
+            Event::HoldSlider { milliseconds, .. } if self.mode == Mode::General => {
+                put(self.text_at(3), &milliseconds.to_string());
+            }
             Event::Command(TEMPLATE_SHORTCUT, 0) => self.add_shortcut_from_template()?,
             Event::RestoreShortcut(receipt) => self.restore_shortcut_fields(receipt)?,
             Event::ImportShortcuts(seed) => self.start_shortcut_import(seed)?,
@@ -4668,6 +4806,7 @@ pub struct Panel {
     revealed_focus: HWND,
     appearance_drop: [Option<bool>; APPEARANCE_FIELDS],
     pristine_when_parked: bool,
+    host_dirty: bool,
 }
 
 pub(crate) use hotkey_recorder::{expired_hotkey, leave_host as leave_hotkey_recorder, recorder_drain,
@@ -4679,6 +4818,7 @@ pub enum Outcome {
     OpenPlugins,
     Back,
     Save(SettingsDraft),
+    Autosave(SettingsDraft),
     Trial(ShortcutTrial),
 }
 
@@ -4718,6 +4858,7 @@ impl Panel {
             revealed_focus: null_mut(),
             appearance_drop: [None; APPEARANCE_FIELDS],
             pristine_when_parked: false,
+            host_dirty: false,
             editor,
         };
         let mut bounds: RECT = unsafe { std::mem::zeroed() };
@@ -4728,6 +4869,52 @@ impl Panel {
 
     pub fn hwnd(&self) -> HWND {
         self.editor.h
+    }
+
+    pub(crate) fn enable_host_autosave(&self) {
+        unsafe { SetWindowLongPtrW(self.hwnd(), GWLP_USERDATA, 1); }
+        show(self.editor.save, false);
+        show(self.editor.cancel, false);
+        put(self.editor.err, "自动保存");
+    }
+
+    fn host_autosaves(&self) -> bool {
+        unsafe { GetWindowLongPtrW(self.hwnd(), GWLP_USERDATA) == 1 }
+    }
+
+    pub(crate) fn has_pending_host_changes(&self) -> bool {
+        self.host_dirty
+    }
+
+    pub(crate) fn pending_host_autosave(&mut self) -> Res<Option<SettingsDraft>> {
+        if !self.host_dirty { return Ok(None); }
+        let e = &mut self.editor;
+        e.capture()?;
+        e.verify_translation_binding_on_save()?;
+        let targets = host_credential_targets(&e.config_dir, &e.general);
+        e.credentials.reconcile(&e.original_targets, &targets);
+        Ok(Some(SettingsDraft { settings: e.general.clone(), credentials: e.credentials.clone() }))
+    }
+
+    pub(crate) fn host_saved(&mut self, current: &Settings) {
+        self.host_dirty = false;
+        let e = &mut self.editor;
+        e.general.clone_from(current);
+        e.original_targets = host_credential_targets(&e.config_dir, current);
+        e.credentials = Changes::default();
+        e.legacy_translation_draft = None;
+        if e.mode == Mode::General {
+            msg(e.hold_slider, TBM_SETPOS, 1, current.mouse_hold_ms as isize);
+        }
+        if e.mode == Mode::HostProviders {
+            let row = e.catalog_password_target.as_deref();
+            if row.is_some() {
+                put(e.password, "");
+                msg(e.password, EM_EMPTYUNDOBUFFER, 0, 0);
+                e.flag(REMOVE_PASSWORD_FIELD, false);
+            }
+        }
+        put(e.err, "已自动保存");
     }
 
     pub(crate) fn area(&self) -> SettingsArea {
@@ -4942,6 +5129,54 @@ impl Panel {
         }
     }
 
+    pub(crate) fn section_name(&self) -> &'static str {
+        self.editor.mode.label()
+    }
+
+    /// Locate a host setting using the same labels as the visible form.
+    pub(crate) fn locate_host_setting(&mut self, query: &str) -> Res<()> {
+        let query = query.trim().to_ascii_lowercase();
+        if query.is_empty() { return Err("请输入设置项名称。".into()); }
+        let (mode, field) = match query.as_str() {
+            "唤出与快捷键" | "唤出" | "hotkeys" => (Mode::General, None),
+            "侧键" => (Mode::General, Some(2)),
+            "字体" => (Mode::Appearance, Some(appearance_slot(FONT_FAMILY))),
+            "关于轻坞" | "about" => (Mode::About, None),
+            _ => {
+                let modes = Mode::for_area(SettingsArea::Host);
+                modes.iter().find(|&&mode| mode.label().to_ascii_lowercase() == query)
+                    .map(|&mode| (mode, None))
+                    .or_else(|| modes.iter().find_map(|&mode| {
+                        fields(mode).iter().position(|field| field.name.to_ascii_lowercase().contains(&query))
+                            .map(|index| (mode, Some(index)))
+                    }))
+                    .or_else(|| modes.iter().find(|&&mode| mode.label().to_ascii_lowercase().contains(&query))
+                        .map(|&mode| (mode, None)))
+                    .ok_or("没有找到此设置项。")?
+            }
+        };
+        let e = &mut self.editor;
+        let index = Mode::for_area(SettingsArea::Host).iter().position(|&item| item == mode)
+            .ok_or("这一页不属于主程序设置。")?;
+        e.change_category(index)?;
+        let target = field.map(|i| match mode {
+            Mode::Appearance => e.appearance[i],
+            Mode::General if i == TRANSLATION_PROVIDER_FIELD => e.translation_picker,
+            _ if fields(mode)[i].check => e.checks[i],
+            _ => e.text_at(i),
+        });
+        let focus = target.filter(|&control| unsafe {
+            !control.is_null() && IsWindowVisible(control) != 0 && IsWindowEnabled(control) != 0
+        }).unwrap_or_else(|| e.category());
+        put(e.err, "");
+        unsafe {
+            SetFocus(focus);
+            make_field_visible(e.h, focus);
+        }
+        self.last_focus.set(focus);
+        Ok(())
+    }
+
     pub(crate) fn recorder_fixture_controls(&self) -> Option<[(HWND, HWND); 2]> {
         (self.editor.area == SettingsArea::Host && self.editor.mode == Mode::General)
             .then(|| std::array::from_fn(|i| (self.editor.record_keys[i], self.editor.texts[i])))
@@ -5015,6 +5250,7 @@ impl Panel {
         }
         if !focus.is_null() && focus == message.hwnd
             && ([e.plugins, e.fetch_models].into_iter().chain(e.trial_buttons).any(|h| h == focus)
+                || (e.mode == Mode::General && (focus == e.restore_wake || e.hotkey_presets.contains(&focus)))
                 || (e.mode == Mode::LocalLaunch && e.local_path_buttons.contains(&focus))
                 || (e.mode == Mode::Appearance && e.font_actions.contains(&focus)))
             && message.message == WM_KEYDOWN && message.wParam == VK_RETURN as usize
@@ -5057,6 +5293,14 @@ impl Panel {
         }
         let is_editor = e.texts.contains(&message.hwnd) || e.paragraphs.contains(&message.hwnd)
             || [e.password, e.match_sample, e.match_result, e.shortcut_find_edit].contains(&message.hwnd);
+        if self.host_autosaves() && is_editor && focus == message.hwnd && message.message == WM_KEYDOWN
+            && message.wParam == VK_RETURN as usize && !composing(message.hwnd)
+        {
+            if message.lParam & (1 << 30) == 0 {
+                EVENTS.with(|events| events.borrow_mut().entry(e.h as usize).or_default().push_back(Event::CommitHostEdit));
+            }
+            return true;
+        }
         if is_editor && select_all_edit(message, message.hwnd) {
             return true;
         }
@@ -5736,6 +5980,13 @@ impl Panel {
         while !self.editor.done {
             let event = EVENTS.with(|v| v.borrow_mut().get_mut(&owner).and_then(VecDeque::pop_front));
             let Some(event) = event else { break; };
+            if self.host_autosaves() && matches!(event, Event::HostTextChanged) {
+                self.host_dirty = true;
+                continue;
+            }
+            if self.host_autosaves() && matches!(event, Event::Close) {
+                return Some(Outcome::Back);
+            }
             if !self.editor.modal_return_is_current() {
                 // An earlier modal may have lost foreground or queued a close.
                 // Do not dispatch a second editor command on that old receipt.
@@ -5783,8 +6034,39 @@ impl Panel {
                 }
                 continue;
             }
+            let auto = self.host_autosaves();
+            let mut used_preset = false;
+            if auto && self.editor.mode == Mode::General {
+                if let Event::Command(id @ (HOME_HOTKEY_PRESETS | PANEL_HOTKEY_PRESETS), 0) = event {
+                    let slot = usize::from(id == PANEL_HOTKEY_PRESETS);
+                    let options = if slot == 0 { ["Ctrl+Shift+Space", "Alt+Space", "Ctrl+Space"] }
+                        else { ["Ctrl+Alt+Q", "Alt+Q", "Ctrl+Shift+Q"] };
+                    if let Some(choice) = picked_hotkey(self.editor.hotkey_presets[slot], &options) {
+                        put(self.editor.text_at(slot), choice);
+                        used_preset = true;
+                    }
+                }
+            }
+            let old_binding = self.editor.translation_binding.clone();
+            let edited = auto && (used_preset || matches!(event, Event::Command(ADD, 0) | Event::LocalDrop(_)
+                | Event::Command(REMOVE | PICK_LOCAL_FILE | PICK_LOCAL_FOLDER | RESTORE_WAKE_DEFAULTS, 0)
+                | Event::Command(225..=231, 0)
+                | Event::Command(MODEL_CATALOG, 8)
+                | Event::HoldSlider { .. }));
+            let commit = auto && (matches!(event, Event::CommitHostEdit)
+                || edited && !matches!(event, Event::Command(ADD, 0) | Event::HoldSlider { commit: false, .. }));
             if let Err(error) = self.editor.event(event) {
                 put(self.editor.err, &error);
+                continue;
+            }
+            let binding_changed = auto && old_binding != self.editor.translation_binding;
+            self.host_dirty |= edited || binding_changed;
+            if commit || binding_changed {
+                match self.pending_host_autosave() {
+                    Ok(Some(draft)) => return Some(Outcome::Autosave(draft)),
+                    Ok(None) => {}
+                    Err(error) => self.show_error(&error),
+                }
             }
         }
         let editor = &mut self.editor;
@@ -6865,6 +7147,41 @@ pub fn smoke(parent: HWND, current: &Settings, report: impl Fn(std::fmt::Argumen
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_form_autosaves_completed_native_edits_and_keeps_invalid_input() {
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) { unsafe { DestroyWindow(self.0); } }
+        }
+        let owner = TestWindow(unsafe {
+            CreateWindowExW(0, wide("Static").as_ptr(), null(), WS_OVERLAPPEDWINDOW,
+                0, 0, 760, 480, null_mut(), null_mut(), GetModuleHandleW(null()), null())
+        });
+        assert!(!owner.0.is_null());
+        let current = Settings::default();
+        let profile = Path::new("synthetic-host-autosave");
+        let mut panel = Panel::open(owner.0, &current, profile, profile).unwrap();
+        panel.enable_host_autosave();
+        let field = panel.editor.text_at(3);
+        let owner = panel.hwnd();
+        let complete = || msg(owner, WM_COMMAND, 203 | (EDIT_LOST_FOCUS as usize) << 16, field as isize);
+        unsafe { SetWindowTextW(field, wide("510").as_ptr()); }
+        assert!(panel.take_outcome().is_none(), "typing in a field does not commit a partial value");
+        complete();
+        let Some(Outcome::Autosave(draft)) = panel.take_outcome() else {
+            panic!("a valid completed edit should produce an automatic save");
+        };
+        assert_eq!(draft.settings.mouse_hold_ms, 510);
+        assert!(draft.credentials.is_empty());
+        panel.host_saved(&draft.settings);
+        assert!(!panel.has_pending_host_changes());
+        unsafe { SetWindowTextW(field, wide("abc").as_ptr()); }
+        complete();
+        assert!(panel.take_outcome().is_none());
+        assert_eq!(get(field), "abc");
+        assert!(panel.has_pending_host_changes());
+    }
 
     #[test]
     fn host_provider_settings_save_a_separate_native_editor_draft() {

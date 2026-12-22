@@ -1306,6 +1306,15 @@ impl Registry {
                 run,
             });
         }
+        s.entries.push(Entry {
+            id: "core/home/settings".into(),
+            plugin: String::new(),
+            title: "轻坞设置".into(),
+            surfaces: vec![Surface::Launcher],
+            rules: ["设置", "settings"].map(|word| (Rule::Keyword(word.into()), None)).into(),
+            preview: None,
+            run: Run::OpenSettings,
+        });
         for (id, title, kind, run) in [
             ("core/object/image", "查看图片信息", InputKind::Image, Run::ObjectDetails),
             ("core/object/files", "查看文件清单", InputKind::FileList, Run::ObjectDetails),
@@ -1734,6 +1743,11 @@ impl Registry {
         Ok(ExternalDeclarationSnapshot {
             id: plugin.into(), root, revision, enabled: package.enabled, visibility, registered_ids,
         })
+    }
+
+    pub(crate) fn action_titles<'a>(&'a self, plugin: &'a str) -> impl Iterator<Item = &'a str> {
+        self.entries.iter().filter(move |entry| entry.plugin == plugin)
+            .take(64).map(|entry| entry.title.as_str())
     }
 
     pub fn action_catalog(&self, plugin: &str) -> Vec<String> {
@@ -2192,6 +2206,19 @@ pub(crate) fn parse_enabled_state_json(raw: &str) -> Res<BTreeMap<String, bool>>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn home_finds_settings_without_displacing_the_empty_dashboard() {
+        let settings = Settings::default();
+        let dir = Path::new("synthetic-home-settings");
+        let registry = Registry::load(&settings, dir, dir);
+        for query in ["设置", "settings"] {
+            let input = HostInput::text(query).unwrap();
+            assert!(registry.query_input(Surface::Launcher, &input, false).iter().any(|hit|
+                hit.plugin.is_empty() && hit.run == Run::OpenSettings));
+        }
+        assert!(!registry.query_input(Surface::Launcher, &HostInput::None, false)
+            .iter().any(|hit| hit.run == Run::OpenSettings));
+    }
 
     #[test]
     fn shortcut_trial_uses_checked_surface_input_and_latest_program_fields() {

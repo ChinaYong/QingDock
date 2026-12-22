@@ -188,7 +188,7 @@ const NAV_PLUGIN_PANEL_VISIBILITY: u16 = 140;
 const NAV_PLUGIN_IMPORT: u16 = 141;
 const HOME_HELP_TITLE: &str = "快捷主页操作帮助";
 const HOME_OBJECT_READY: &str = "已接收对象；按 Esc 或选择「清除对象」可恢复搜索。";
-const HOME_SEARCH_CUE: &str = "输入名称、拼音或指令，也可粘贴图片 / 文件";
+const HOME_SEARCH_CUE: &str = "搜索应用、设置、指令，或粘贴图片 / 文件";
 const HOME_HELP_TEXT: &str = "Tab 切换控件，方向键选择结果。\r\nEnter 打开，Ctrl+V 粘贴，右键更多操作。\r\n搜索框 Ctrl+Alt+V：用剪贴板背景提问。\r\n点击窗外收起。";
 const DO: u16 = 120;
 const COPY: u16 = 121;
@@ -206,6 +206,12 @@ const NAV_HOME_RECENTS: u16 = 152;
 const COPY_PICK_TRANSLATION: u16 = 153;
 const OPEN_PICK_TRANSLATION: u16 = 154;
 const CLOSE_PICK_TRANSLATION: u16 = 155;
+const NAV_SETTINGS_QUERY: u16 = 156;
+const NAV_SETTINGS_HOME: u16 = 157;
+const NAV_SETTINGS_SECTIONS: u16 = 158;
+const NAV_PLUGIN_FEATURES: u16 = 159;
+const NAV_PLUGIN_RULES: u16 = 160;
+const NAV_DISCARD_HOST_EDITS: u16 = 161;
 const SESSION_NEW: usize = 700;
 const SESSION_FIRST: usize = 710;
 const TRAY_ID: u32 = 1;
@@ -766,6 +772,10 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             launcher_theme::draw_glyph_button(hwnd, &*(l as *const DRAWITEMSTRUCT), glyph as u16);
             return 1;
         }
+        WM_DRAWITEM if w == NAV_SETTINGS_HOME as usize && l != 0 => {
+            launcher_theme::draw_glyph_button(hwnd, &*(l as *const DRAWITEMSTRUCT), '⌂' as u16);
+            return 1;
+        }
         WM_DRAWITEM if l != 0 && (w == NAV_HOME as usize || w == NAV_INLINE_OPEN as usize
             || w == NAV_CLEAR_INPUT as usize || w == COPY_QUESTION as usize
             || w == COPY_OFFLINE_TEXT as usize || w == NAV_HOME_RECENTS as usize
@@ -895,6 +905,10 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             }
             Event::PickTranslationAction { id: w as u16, input: INPUT_EPOCH.with(InputEpoch::current) }
         }
+        WM_COMMAND if w as u16 == NAV_SETTINGS_QUERY => return 0,
+        WM_COMMAND if matches!(w as u16, NAV_SETTINGS_SECTIONS | NAV_PLUGIN_FEATURES | NAV_PLUGIN_RULES)
+            && l as HWND != GetDlgItem(hwnd, i32::from(w as u16)) => return 0,
+        WM_COMMAND if w == NAV_SETTINGS_HOME as usize && l as HWND != GetDlgItem(hwnd, NAV_SETTINGS_HOME as i32) => return 0,
         WM_COMMAND if w == NAV_CLEAR_SEARCH as usize && l as HWND != GetDlgItem(hwnd, NAV_CLEAR_SEARCH as i32) => return 0,
         WM_COMMAND if w == NAV_HOME_RECENTS as usize => {
             let button = l as HWND;
@@ -1210,6 +1224,7 @@ enum RebuildSelection<'a> {
 }
 
 struct HomeLayoutSnapshot {
+    results_focus: bool,
     search_range: (u32, u32),
     selected: Option<Action>,
     selected_visible: bool,
@@ -1293,7 +1308,7 @@ impl ConfigRevision {
     }
 }
 const SETTINGS_FILE_CONFLICT: &str = "磁盘配置已改变。未覆盖文件；取消本页后可重新读取配置。";
-const SETTINGS_RELOAD_DRAFT: &str = "宿主设置仍打开。若要放弃，请点「取消」后重新读取。磁盘已改变时无法保存。";
+const SETTINGS_RELOAD_DRAFT: &str = "请关闭宿主设置后重新读取。若还有草稿，可在「更多」中放弃未保存的设置。";
 const PANEL_GRID_SAVE_FAILED: &str = "未保存超级面板布局：";
 
 fn update_host_config(raw: &str, current: &Settings, draft: &Settings) -> Res<String> {
@@ -1962,6 +1977,11 @@ struct App {
     offline_text_copy: HWND,
     view: View,
     settings_panel: Option<settings_ui::Panel>,
+    settings_query: HWND,
+    settings_home: HWND,
+    settings_sections: HWND,
+    plugin_detail_tabs: [HWND; 2],
+    plugin_show_rules: bool,
     settings_home_layout: Option<HomeLayoutSnapshot>,
     command_home_return: Option<CommandHomeReturn>,
     plugins_return_to_settings: bool,
@@ -2966,6 +2986,23 @@ impl App {
         send(edit, EM_LIMITTEXT, core::MAX_TEXT, 0);
         SetWindowSubclass(edit, Some(edit_ime_proc), 1, h as usize);
         let nav = [ctl(h, "Button", "‹ 返回搜索", WS_TABSTOP | BS_OWNERDRAW as u32, 0, NAV_HOME)];
+        let settings_query = ctl(h, "Edit", "", WS_TABSTOP | ES_AUTOHSCROLL as u32,
+            WS_EX_CLIENTEDGE, NAV_SETTINGS_QUERY);
+        let settings_home = ctl(h, "Button", "返回快捷主页", WS_TABSTOP | BS_OWNERDRAW as u32,
+            0, NAV_SETTINGS_HOME);
+        let settings_sections = ctl(h, "ListBox", "", WS_TABSTOP | LBS_NOTIFY as u32,
+            0, NAV_SETTINGS_SECTIONS);
+        let plugin_detail_tabs = [(NAV_PLUGIN_FEATURES, "功能"), (NAV_PLUGIN_RULES, "匹配")].map(|(id, name)| {
+            ctl(h, "Button", name, WS_TABSTOP | BS_AUTORADIOBUTTON as u32
+                | if id == NAV_PLUGIN_FEATURES { WS_GROUP } else { 0 }, 0, id)
+        });
+        for section in settings_ui::HOST_SETTINGS_SECTIONS {
+            send(settings_sections, LB_ADDSTRING, 0, wide(section).as_ptr() as isize);
+        }
+        if !settings_query.is_null() {
+            send(settings_query, EM_LIMITTEXT, 80, 0);
+            send(settings_query, 0x1501, 1, wide("搜索设置项（如快捷键、双拼、字体）").as_ptr() as isize);
+        }
         let more = ctl(h, "Button", "更多  ⋯", WS_TABSTOP | BS_OWNERDRAW as u32, 0, NAV_MORE);
         let preview_heading = ctl(h, "Static", "", 0, 0, 0);
         let preview_body = ctl(h, "Static", "", SS_NOPREFIX_CODE, 0, 0);
@@ -3012,6 +3049,8 @@ impl App {
         if [title, hint, status, search_label, search, edit, list, text, results.hwnd(), preview_heading, preview_body, preview_open, preview_thumbnail]
             .into_iter()
             .chain(nav)
+            .chain([settings_query, settings_home, settings_sections])
+            .chain(plugin_detail_tabs)
             .chain([question_copy, offline_text_copy, more, home_help, home_recent_toggle, home_empty, home_object_chip, home_object_clear, home_search_clear, plugin_import_button, plugin_settings_button, plugin_file_check_button])
             .chain(buttons)
             .chain(plugin_visibility_buttons)
@@ -3175,6 +3214,11 @@ impl App {
             offline_text_copy,
             view: View::Home,
             settings_panel: None,
+            settings_query,
+            settings_home,
+            settings_sections,
+            plugin_detail_tabs,
+            plugin_show_rules: false,
             settings_home_layout: None,
             command_home_return: None,
             plugins_return_to_settings: false,
@@ -3513,6 +3557,8 @@ impl App {
         .chain([self.question_copy, self.offline_text_copy, self.more, self.home_help, self.home_recent_toggle, self.home_empty, self.home_object_chip,
             self.home_object_clear, self.home_search_clear, self.preview_heading, self.preview_body, self.preview_open,
             self.preview_thumbnail, self.plugin_import_button, self.plugin_settings_button, self.plugin_file_check_button])
+        .chain([self.settings_query, self.settings_home, self.settings_sections])
+        .chain(self.plugin_detail_tabs)
         .chain(self.plugin_visibility_buttons)
         .chain([self.pick_translation_label])
         .chain(self.pick_translation_buttons)
@@ -3716,37 +3762,69 @@ impl App {
                 launcher_theme::invalidate(self.h);
                 return;
             }
-            MoveWindow(self.nav[0], gutter, px(10), px(110), px(31), 1);
-            let more_width = px(92).min(width / 3);
-            MoveWindow(self.title, gutter + px(126), px(15),
-                (width - px(126) - more_width - px(8)).max(1), px(24), 1);
-            MoveWindow(self.more, gutter + width - more_width, px(10), more_width, px(31), 1);
+            let embedded = self.has_embedded_settings();
+            if embedded {
+                let capsule = (width / 3).min(px(244)).max(1);
+                let icon_width = (width / 8).clamp(1, px(40));
+                let end = gutter + width;
+                let query_x = gutter + capsule + px(8);
+                let menu_x = end - 2 * icon_width - px(8);
+                MoveWindow(self.nav[0], gutter, px(10), capsule, px(31), 1);
+                MoveWindow(self.settings_query, query_x, px(10), (menu_x - query_x - px(8)).max(1), px(31), 1);
+                MoveWindow(self.more, menu_x, px(10), icon_width, px(31), 1);
+                MoveWindow(self.settings_home, end - icon_width, px(10), icon_width, px(31), 1);
+                if self.view == View::Settings {
+                    if let Some(panel) = &mut self.settings_panel {
+                        panel.set_bounds(0, px(48), w, (h - px(48)).max(1));
+                    }
+                    return;
+                }
+            } else {
+                MoveWindow(self.nav[0], gutter, px(10), px(110), px(31), 1);
+                let more_width = px(92).min(width / 3);
+                MoveWindow(self.title, gutter + px(126), px(15),
+                    (width - px(126) - more_width - px(8)).max(1), px(24), 1);
+                MoveWindow(self.more, gutter + width - more_width, px(10), more_width, px(31), 1);
+            }
             if self.view == View::Settings {
                 if let Some(panel) = &mut self.settings_panel {
                     panel.set_bounds(0, px(46), w, (h - px(46)).max(1));
                 }
                 return;
             }
-            mv(self.hint, 54, 27);
+            if !embedded { mv(self.hint, 54, 27); }
             mv(self.search, 111, 32);
             mv(self.edit, 82, 82);
-            let top = if matches!(self.view, View::Log | View::Translation | View::Plugins | View::Quick) {
+            let top = if embedded { 56 } else if matches!(self.view, View::Log | View::Translation | View::Plugins | View::Quick) {
                 82
             } else {
                 172
             };
             let main = (h - px(top) - px(66)).max(1);
             if self.view == View::Plugins {
-                let sidebar = (width / 3).max(px(144)).min(width / 2);
-                MoveWindow(self.list, gutter, px(top), sidebar, main, 1);
-                let details_x = gutter + sidebar + px(10);
-                let details_width = (width - sidebar - px(10)).max(1);
+                let section_width = if embedded { px(148).min(width / 3) } else { 0 };
+                let content_x = gutter + section_width + if embedded { px(8) } else { 0 };
+                let content_width = (gutter + width - content_x).max(1);
+                if embedded {
+                    MoveWindow(self.settings_sections, gutter, px(top), section_width, main, 1);
+                }
+                let sidebar = (content_width / 3).max(px(114)).min(content_width / 2);
+                MoveWindow(self.list, content_x, px(top), sidebar.max(1), main, 1);
+                let details_x = content_x + sidebar + px(10);
+                let details_width = (gutter + width - details_x).max(1);
                 let button_width = ((details_width - px(8)) / 2).clamp(1, px(140));
                 for (i, button) in self.plugin_visibility_buttons.into_iter().enumerate() {
                     MoveWindow(button, details_x + i as i32 * (button_width + px(8)), px(top),
                         button_width, px(28), 1);
                 }
-                MoveWindow(self.text, details_x, px(top + 36), details_width, (main - px(36)).max(1), 1);
+                let details_top = if embedded { 64 } else { 36 };
+                if embedded {
+                    for (i, button) in self.plugin_detail_tabs.into_iter().enumerate() {
+                        MoveWindow(button, details_x + i as i32 * (button_width + px(8)),
+                            px(top + 32), button_width, px(26), 1);
+                    }
+                }
+                MoveWindow(self.text, details_x, px(top + details_top), details_width, (main - px(details_top)).max(1), 1);
             } else {
                 MoveWindow(self.list, gutter, px(top), width, main, 1);
                 MoveWindow(self.text, gutter, px(top), width, main, 1);
@@ -4478,7 +4556,8 @@ impl App {
         unsafe {
             let current = GetWindowLongW(self.h, GWL_STYLE) as u32;
             let flags = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
-            let requested = if view == View::Home { current & !flags } else { current | flags };
+            let embedded = self.has_embedded_settings();
+            let requested = if view == View::Home || embedded { current & !flags } else { current | flags };
             if requested != current {
                 SetWindowLongW(self.h, GWL_STYLE, requested as i32);
                 SetWindowPos(self.h, null_mut(), 0, 0, 0, 0,
@@ -4518,7 +4597,22 @@ impl App {
         launcher_theme::enable(self.h, matches!(view, View::Home | View::Pick | View::Settings | View::Plugins), self.settings.ui_theme);
         self.update_more_control(view);
         let builtin = self.builtin_settings_area().filter(|_| view == View::Settings);
-        set(self.nav[0], &format!("‹ {}", self.back_caption()));
+        let host_settings = self.has_embedded_settings();
+        let plugin_settings = host_settings && view == View::Plugins;
+        if host_settings { self.update_settings_caption(); }
+        else { set(self.nav[0], &format!("‹ {}", self.back_caption())); }
+        show(self.settings_query, host_settings);
+        show(self.settings_home, host_settings);
+        show(self.settings_sections, plugin_settings);
+        if plugin_settings {
+            send(self.settings_sections, LB_SETCURSEL, settings_ui::PLUGIN_SETTINGS_SECTION, 0);
+        }
+        for (index, button) in self.plugin_detail_tabs.into_iter().enumerate() {
+            show(button, plugin_settings);
+            if plugin_settings {
+                send(button, BM_SETCHECK, usize::from(self.plugin_show_rules == (index == 1)), 0);
+            }
+        }
         self.results.colors();
         set(self.title, match builtin {
             Some(SettingsArea::Anywhere) => "AI Anywhere 设置",
@@ -4527,7 +4621,7 @@ impl App {
             _ if view == View::Log && self.log_process.is_some() => "外部插件输出",
             _ => view.title(),
         });
-        show(self.title, view != View::Home);
+        show(self.title, view != View::Home && !host_settings);
         show(self.more, builtin.is_none() && (view != View::Pick || self.pick_retry_focus.is_none()));
         show(self.plugin_import_button, view == View::Plugins);
         show(self.plugin_file_check_button, false);
@@ -4552,7 +4646,7 @@ impl App {
         }
         let action_view = !matches!(view, View::Home | View::Settings);
         if view != View::Home {
-            show(self.hint, view != View::Settings);
+            show(self.hint, !host_settings && view != View::Settings);
         }
         if view != View::Home {
             show(self.status, view != View::Settings && (view != View::Pick || self.pick_has_status()));
@@ -5843,7 +5937,12 @@ impl App {
         }
         let state = if package.problem.is_some() { "启用失败" } else if package.enabled { "已启用" } else { "已停用" };
         set(self.buttons[0], if package.enabled { "停用" } else { "启用" });
-        let details = if let Some(target) = &target {
+        let details = if self.has_embedded_settings() && !self.plugin_show_rules && package.enabled && package.problem.is_none() {
+            let titles: Vec<_> = self.registry.action_titles(id)
+                .map(|title| plugin_detail_text(title, 120)).collect();
+            if titles.is_empty() { "没有已注册的功能。".into() }
+            else { titles.join("\n") }
+        } else if let Some(target) = &target {
             let check = self.plugin_file_check.as_ref().filter(|r| r.target == *target)
                 .map_or("尚未检查。", |receipt| receipt.result
                     .map_or("正在检查程序文件…", PluginFileCheck::caption));
@@ -6449,6 +6548,12 @@ impl App {
                 }
             }
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            if app.has_embedded_settings()
+                && app.settings_panel.as_ref().is_some_and(settings_ui::Panel::has_pending_host_changes)
+            {
+                AppendMenuW(menu, MF_STRING, NAV_DISCARD_HOST_EDITS as usize,
+                    wide("放弃未保存的设置…").as_ptr());
+            }
             AppendMenuW(menu, MF_STRING, NAV_SETTINGS as usize, wide("设置").as_ptr());
             let mut rect: RECT = std::mem::zeroed();
             GetWindowRect(app.more, &mut rect);
@@ -7048,6 +7153,7 @@ impl App {
     fn graphical_settings(&mut self) -> Res<()> {
         if self.view == View::Home {
             self.settings_home_layout = self.home_layout_snapshot();
+            set(self.settings_query, "");
         } else if self.settings_panel.is_none() {
             if self.view != View::Settings { self.settings_home_layout = None; }
         }
@@ -7058,6 +7164,7 @@ impl App {
                 self.config.parent().unwrap_or(&self.exe),
                 &self.exe,
             )?;
+            panel.enable_host_autosave();
             let keyboard = self.hotkey_registration_issue();
             match (keyboard, self.mouse_registration_issue) {
                 (Some(keys), Some(mouse)) => panel.show_error(&format!("{keys} {mouse}")),
@@ -7075,6 +7182,98 @@ impl App {
         self.switch(View::Settings);
         self.reveal();
         Ok(())
+    }
+
+    fn update_settings_caption(&self) {
+        if let Some(panel) = &self.settings_panel {
+            let section = if self.view == View::Plugins {
+                settings_ui::HOST_SETTINGS_SECTIONS[settings_ui::PLUGIN_SETTINGS_SECTION]
+            } else {
+                panel.section_name()
+            };
+            let text = format!("轻坞设置 · {section}  ×");
+            if get(self.nav[0]) != text { set(self.nav[0], &text); }
+        }
+    }
+
+    fn has_embedded_settings(&self) -> bool {
+        (self.view == View::Settings && self.builtin_settings_area().is_none())
+            || (self.view == View::Plugins && self.plugins_return_to_settings && self.settings_panel.is_some())
+    }
+
+    fn navigate_host_setting(&mut self, query: &str) -> Res<()> {
+        if settings_ui::is_plugin_settings_query(query) {
+            if self.view != View::Plugins {
+                self.plugins_return_to_settings = true;
+                self.plugin_show_rules = false;
+                self.switch(View::Plugins);
+            }
+            return Ok(());
+        }
+        if self.view == View::Plugins { self.graphical_settings()?; }
+        self.settings_panel.as_mut().ok_or("设置页已关闭。")?.locate_host_setting(query)?;
+        self.update_settings_caption();
+        Ok(())
+    }
+
+    fn close_graphical_settings(&mut self) {
+        let pending = self.settings_panel.as_mut().map(settings_ui::Panel::pending_host_autosave);
+        let saved = match pending {
+            Some(Ok(Some(draft))) => self.publish_graphical_settings(draft, true),
+            Some(Err(error)) => Err(error),
+            _ => Ok(()),
+        };
+        self.finish_side_test(SIDE_TEST_CANCELED);
+        self.side_test_notice = None;
+        self.plugins_return_to_settings = false;
+        if saved.is_ok() { self.settings_panel = None; }
+        self.switch(View::Home);
+        if let Err(error) = saved {
+            if let Some(panel) = &self.settings_panel { panel.show_error(&error); }
+            self.status("设置未保存。回到设置可继续修正。");
+        }
+    }
+
+    fn preprocess_settings_header(&mut self, message: &MSG) -> bool {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_LWIN, VK_RWIN, VK_TAB};
+        if !self.has_embedded_settings() {
+            return false;
+        }
+        let target = message.hwnd;
+        let header = [self.nav[0], self.settings_query, self.more, self.settings_home];
+        if message.message != WM_KEYDOWN || target.is_null() || unsafe {
+            GetFocus() != target || GetForegroundWindow() != self.h
+        } {
+            return false;
+        }
+        let key = message.wParam as u16;
+        if key == VK_TAB
+            && (header.contains(&target) || self.settings_panel.as_ref().is_some_and(|p| p.owns_message(message)))
+        {
+            return unsafe { IsDialogMessageW(self.h, message) != 0 };
+        }
+        if !header.contains(&target) || unsafe { probe_ime(target) }.is_active() {
+            return false;
+        }
+        let plain = unsafe { [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN].into_iter()
+            .all(|modifier| GetKeyState(i32::from(modifier)) >= 0) };
+        if !plain { return false; }
+        let first = message.lParam & (1 << 30) == 0;
+        if key == VK_ESCAPE || (key == VK_BACK && target == self.settings_query && get(target).is_empty()) {
+            if first { self.close_graphical_settings(); }
+            return true;
+        }
+        if key != VK_RETURN { return false; }
+        if first {
+            if target == self.settings_query {
+                if let Err(error) = self.navigate_host_setting(&get(self.settings_query)) {
+                    if let Some(panel) = &self.settings_panel { panel.show_error(&error); }
+                }
+            } else {
+                send(target, BM_CLICK, 0, 0);
+            }
+        }
+        true
     }
 
     fn builtin_settings_area(&self) -> Option<SettingsArea> {
@@ -7307,6 +7506,7 @@ impl App {
         let selected = usize::try_from(self.results.selected()).ok();
         let top = self.results.first_visible();
         Some(HomeLayoutSnapshot {
+            results_focus: unsafe { GetFocus() == self.results.hwnd() },
             search_range: self.search_selection(),
             selected: selected
                 .and_then(|row| self.items.get(row))
@@ -7365,23 +7565,41 @@ impl App {
 
     fn restore_settings_home(&mut self) {
         if let Some(snapshot) = self.settings_home_layout.take() {
-            if self.restore_home_layout(snapshot) {
+            if self.restore_settings_home_layout(snapshot) {
                 self.status("原选中项已不在结果中，请重新选择。");
             }
         }
     }
 
+    fn restore_settings_home_layout(&mut self, snapshot: HomeLayoutSnapshot) -> bool {
+        let results_focus = snapshot.results_focus;
+        let removed = self.restore_home_layout(snapshot);
+        if results_focus && !removed && unsafe {
+            GetForegroundWindow() == self.h && IsWindowVisible(self.results.hwnd()) != 0
+        } {
+            unsafe { SetFocus(self.results.hwnd()); }
+        }
+        removed
+    }
+
     fn apply_graphical_settings(&mut self, edit: settings_ui::SettingsDraft) -> Res<()> {
+        self.publish_graphical_settings(edit, false)
+    }
+
+    fn publish_graphical_settings(&mut self, edit: settings_ui::SettingsDraft, autosave: bool) -> Res<()> {
         self.ensure_config_revision()?;
         let draft = SettingsArea::Host.merge(&self.settings, &edit.settings);
         let parent = self.config.parent().ok_or("找不到配置目录。")?;
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        let data = serde_json::to_string_pretty(&draft).map_err(|e| e.to_string())?;
+        let data = match self.config_revision.as_ref() {
+            Some(ConfigRevision::File(raw)) => update_host_config(raw, &self.settings, &draft)?,
+            _ => serde_json::to_string_pretty(&draft).map_err(|e| e.to_string())?,
+        };
         Settings::parse(&data)?;
         if data.len() as u64 > ConfigRevision::MAX_BYTES { return Err("配置超过 2 MiB。".into()); }
         let config = &self.config;
         let previous = &self.config_revision;
-        self.hotkeys.replace(self.h, Hotkeys::desired(&draft)?, || {
+        let persist = || {
             let verify_revision = || {
                 if previous.as_ref() != Some(&ConfigRevision::read(config)?) {
                     return Err(SETTINGS_FILE_CONFLICT.into());
@@ -7390,11 +7608,28 @@ impl App {
             };
             verify_revision()?;
             edit.credentials.commit_with(|| native::save_json_checked(parent, "config.json", &data, verify_revision))
-        })?;
+        };
+        let desired = Hotkeys::desired(&draft)?;
+        if !autosave || Hotkeys::desired(&self.settings).ok() != Some(desired) {
+            self.hotkeys.replace(self.h, desired, persist)?;
+        } else {
+            persist()?;
+        }
         self.config_revision = Some(ConfigRevision::File(data));
         let refresh_apps = self.settings.local_launch != draft.local_launch;
         let choose_translation = self.settings.host_providers != draft.host_providers
             && !self.settings.translation_provider_id().is_empty() && draft.translation_provider_id().is_empty();
+        if autosave {
+            self.settings = draft;
+            if let Some(panel) = &mut self.settings_panel {
+                panel.host_saved(&self.settings);
+                if choose_translation {
+                    panel.show_error("已保存。请在「快捷键与翻译」重新选择翻译连接。");
+                }
+            }
+            self.refresh_configuration(false, refresh_apps);
+            return Ok(());
+        }
         let home_snapshot = self.settings_home_layout.take()
             .or_else(|| (self.settings.result_layout != draft.result_layout)
                 .then(|| self.home_layout_snapshot()).flatten());
@@ -7404,7 +7639,7 @@ impl App {
         self.settings_panel = None;
         self.switch(View::Home);
         self.refresh_configuration(false, refresh_apps);
-        let removed = home_snapshot.is_some_and(|snapshot| self.restore_home_layout(snapshot));
+        let removed = home_snapshot.is_some_and(|snapshot| self.restore_settings_home_layout(snapshot));
         self.status(if choose_translation {
             "配置已保存。请在「快捷键与翻译」重新选择翻译连接。"
         } else if removed {
@@ -7542,18 +7777,11 @@ impl App {
                     }
                 }
                 settings_ui::Outcome::Appearance(_) | settings_ui::Outcome::Trial(_) => {}
+                settings_ui::Outcome::Back if area.is_none() => self.close_graphical_settings(),
                 settings_ui::Outcome::Back => self.return_to_plugins(true),
                 settings_ui::Outcome::Cancel if area.is_some() => self.return_to_plugins(false),
-                settings_ui::Outcome::Cancel => {
-                    self.finish_side_test(SIDE_TEST_CANCELED);
-                    self.side_test_notice = None;
-                    self.settings_panel = None;
-                    self.switch(View::Home);
-                }
-                settings_ui::Outcome::OpenPlugins => {
-                    self.plugins_return_to_settings = true;
-                    self.switch(View::Plugins);
-                }
+                settings_ui::Outcome::Cancel => self.close_graphical_settings(),
+                settings_ui::Outcome::OpenPlugins => { let _ = self.navigate_host_setting("插件功能管理"); }
                 settings_ui::Outcome::Save(edit) => {
                     let saved = match area {
                         Some(area) => self.apply_builtin_settings(area, edit),
@@ -7563,7 +7791,15 @@ impl App {
                         if let Some(panel) = &mut self.settings_panel { panel.show_error(&error); }
                     }
                 }
+                settings_ui::Outcome::Autosave(edit) => {
+                    if let Err(error) = self.publish_graphical_settings(edit, true) {
+                        if let Some(panel) = &self.settings_panel { panel.show_error(&error); }
+                    }
+                }
             }
+        }
+        if self.view == View::Settings && self.builtin_settings_area().is_none() {
+            self.update_settings_caption();
         }
     }
 
@@ -11553,6 +11789,21 @@ impl App {
                     self.reveal_launcher();
                 }
                 (NAV_PLUGIN_SETTINGS, 0) => self.open_builtin_settings()?,
+                (NAV_SETTINGS_SECTIONS, 1) if self.view == View::Plugins && self.has_embedded_settings() => {
+                    let row = send(self.settings_sections, LB_GETCURSEL, 0, 0);
+                    if let Some(section) = settings_ui::HOST_SETTINGS_SECTIONS.get(row as usize) {
+                        self.navigate_host_setting(section)?;
+                    }
+                }
+                (id @ (NAV_PLUGIN_FEATURES | NAV_PLUGIN_RULES), 0)
+                    if self.view == View::Plugins && self.has_embedded_settings() =>
+                {
+                    self.plugin_show_rules = id == NAV_PLUGIN_RULES;
+                    for (index, tab) in self.plugin_detail_tabs.into_iter().enumerate() {
+                        send(tab, BM_SETCHECK, usize::from(self.plugin_show_rules == (index == 1)), 0);
+                    }
+                    self.refresh_plugin_details();
+                }
                 (NAV_PLUGIN_IMPORT, 0) if self.view == View::Plugins => self.import_external_plugin()?,
                 (NAV_PLUGIN_HOME_VISIBILITY, 0) => {
                     self.change_plugin_visibility(Surface::Launcher, self.plugin_visibility_buttons[0])?;
@@ -11562,6 +11813,9 @@ impl App {
                 }
                 (NAV_HOME, 0) if self.view == View::Settings && self.builtin_settings_area().is_some() => {
                     self.return_to_plugins(true);
+                }
+                (NAV_HOME | NAV_SETTINGS_HOME, 0) if self.has_embedded_settings() => {
+                    self.close_graphical_settings();
                 }
                 (NAV_HOME, 0) if self.view == View::Plugins && self.plugins_return_to_settings => {
                     self.graphical_settings()?;
@@ -11607,6 +11861,17 @@ impl App {
                     self.switch(View::Plugins);
                 }
                 (NAV_SETTINGS, 0) if self.focus_for_pick_action() => self.graphical_settings()?,
+                (NAV_DISCARD_HOST_EDITS, 0) if self.has_embedded_settings()
+                    && self.settings_panel.as_ref().is_some_and(settings_ui::Panel::has_pending_host_changes) =>
+                {
+                    if dialog(self.h, "放弃当前未保存的设置修改？", "轻坞设置",
+                        MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDOK
+                    {
+                        self.settings_panel = None;
+                        self.close_graphical_settings();
+                        self.reload(true);
+                    }
+                }
                 (NAV_SIDE_TEST, 0) if self.focus_for_pick_action() => self.toggle_side_test()?,
                 (NAV_CONFIG_FILE, 0) => self.open_config()?,
                 (NAV_RELOAD, 0) => {
@@ -12462,6 +12727,8 @@ impl App {
             // The stamped Pick gesture owns client left clicks in both layouts.
             // Default LISTBOX handling can take focus or track mouse-up itself.
             // Selection is applied only after the same-row release is accepted.
+            true
+        } else if self.preprocess_settings_header(message) {
             true
         } else if let Some(panel) = self.settings_panel.as_mut().filter(|_| self.view == View::Settings) {
             panel.preprocess(message)
