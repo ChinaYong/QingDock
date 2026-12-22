@@ -177,7 +177,7 @@ fn read_on_surface(hit: &Match, input: &HostInput, kinds: &[ShellItemKind], user
     };
     let enabled_and_visible = || -> Res<bool> {
         Ok(Registry::enabled_on_disk(user, &hit.plugin, false)?
-            && Registry::visibility_on_disk(user, &hit.plugin, surface)?)
+            && Registry::action_visibility_on_disk(user, &hit.plugin, &hit.id, surface)?)
     };
     if !enabled_and_visible()? { return Err(CHANGED.into()); }
 
@@ -200,7 +200,7 @@ fn read_on_surface(hit: &Match, input: &HostInput, kinds: &[ShellItemKind], user
     let manifest_identity = ordinary_handle(&file, false)?;
     let manifest = plugins::read_bounded(&mut file)?;
     if ordinary_handle(&file, false)? != manifest_identity
-        || !Registry::external_manifest_matches(hit, input, kinds, &manifest)?
+        || !Registry::external_manifest_matches_for_user(hit, input, kinds, &manifest, user)?
         || !root_path_is_held()?
     {
         return Err(CHANGED.into());

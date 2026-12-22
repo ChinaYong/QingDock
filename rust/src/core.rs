@@ -333,6 +333,10 @@ pub struct Settings {
     pub panel_grid: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) embedded_plugin_editors: Vec<String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) action_aliases: std::collections::BTreeMap<String, Vec<String>>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) action_hotkeys: std::collections::BTreeMap<String, String>,
     pub double_pinyin: crate::search::ShuangpinScheme,
     pub local_launch: crate::local_launch::LocalLaunchEntries,
     pub selection_hotkey: String,
@@ -378,6 +382,8 @@ impl SettingsArea {
             // These preferences are saved independently of the host draft.
             next.panel_grid = current.panel_grid;
             next.embedded_plugin_editors.clone_from(&current.embedded_plugin_editors);
+            next.action_aliases.clone_from(&current.action_aliases);
+            next.action_hotkeys.clone_from(&current.action_hotkeys);
             next.double_pinyin = current.double_pinyin;
             next.interface_font.clone_from(&current.interface_font);
             next.providers.clone_from(&current.providers);
@@ -579,6 +585,8 @@ impl Default for Settings {
             result_layout: Default::default(),
             panel_grid: false,
             embedded_plugin_editors: Vec::new(),
+            action_aliases: std::collections::BTreeMap::new(),
+            action_hotkeys: std::collections::BTreeMap::new(),
             double_pinyin: Default::default(),
             local_launch: Default::default(),
             selection_hotkey: "Ctrl+Alt+Q".into(),
@@ -1296,6 +1304,49 @@ pub fn hotkey(s: &str) -> Option<(u32, u32)> {
     };
     Some((mods, code))
 }
+#[cfg(any(windows, test))]
+pub(crate) fn canonical_hotkey(s: &str) -> Option<String> {
+    let (mods, key) = hotkey(s)?;
+    recorded_hotkey(mods & 15, key, false)
+}
+pub(crate) fn clean_action_aliases(values: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in values {
+        let token = raw.trim();
+        if token.is_empty() || token.chars().count() > 48
+            || token.starts_with('>')
+            || token.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            continue;
+        }
+        if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(token)) {
+            out.push(token.to_owned());
+            if out.len() == 8 { break; }
+        }
+    }
+    out
+}
+#[cfg(any(windows, test))]
+pub(crate) fn parse_action_aliases_input(raw: &str) -> Res<Vec<String>> {
+    let mut out = Vec::new();
+    for part in raw.split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | '，' | ';' | '；')) {
+        let token = part.trim();
+        if token.is_empty() { continue; }
+        if token.starts_with('>') {
+            return Err("查询别名不能以 > 开头。".into());
+        }
+        if token.chars().count() > 48 || token.chars().any(char::is_control) {
+            return Err("单个查询别名最多 48 个可见字符，且不能包含控制字符。".into());
+        }
+        if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(token)) {
+            if out.len() >= 8 {
+                return Err("单个动作最多设置 8 个查询别名。".into());
+            }
+            out.push(token.to_owned());
+        }
+    }
+    Ok(out)
+}
 pub(crate) fn shortcut_file_extensions<'a>(values: impl IntoIterator<Item = &'a str>) -> Res<Vec<String>> {
     let mut result = Vec::new();
     for (index, value) in values.into_iter().enumerate() {
@@ -2001,5 +2052,33 @@ data: [DONE]
     fn packet_cap() {
         let v = vec![b'x'; MAX_PACKET + 1];
         assert!(decode_reply(&v[..], true, |_| Ok(())).is_err());
+    }
+    #[test]
+    fn action_aliases_and_hotkeys_parse_and_preserve_on_host_merge() {
+        assert_eq!(
+            parse_action_aliases_input("  huixian, HX，hx ; 回显 ").unwrap(),
+            vec!["huixian", "HX", "回显"]
+        );
+        assert!(parse_action_aliases_input(">bad").is_err());
+        assert!(parse_action_aliases_input(&"a".repeat(49)).is_err());
+        assert!(parse_action_aliases_input("a b c d e f g h i").is_err());
+        assert_eq!(canonical_hotkey("ctrl+shift+space").as_deref(), Some("Ctrl+Shift+Space"));
+        assert_eq!(canonical_hotkey("alt+f19").as_deref(), Some("Alt+F19"));
+        assert_eq!(canonical_hotkey("invalid"), None);
+
+        let mut current = Settings::default();
+        current.action_aliases.insert("qingdock.shortcuts/echo".into(), vec!["hx".into()]);
+        current.action_hotkeys.insert("qingdock.shortcuts/echo".into(), "Ctrl+Alt+F19".into());
+        let mut draft = Settings::default();
+        draft.mouse_hold_ms = 500;
+        let merged = SettingsArea::Host.merge(&current, &draft);
+        assert_eq!(merged.mouse_hold_ms, 500);
+        assert_eq!(merged.action_aliases, current.action_aliases);
+        assert_eq!(merged.action_hotkeys, current.action_hotkeys);
+
+        let json = serde_json::to_string(&merged).unwrap();
+        let parsed = Settings::parse(&json).unwrap();
+        assert_eq!(parsed.action_aliases, current.action_aliases);
+        assert_eq!(parsed.action_hotkeys, current.action_hotkeys);
     }
 }

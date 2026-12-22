@@ -197,6 +197,7 @@ impl ObjectCopy {
 #[derive(Clone)]
 enum Rule {
     Keyword(String),
+    Alias(String),
     PresetText(String),
     Regex(Regex, Option<usize>),
     Url,
@@ -266,6 +267,54 @@ impl Entry {
         self.rules_for(Surface::Launcher).any(|rule| matches!(rule,
             Rule::Keyword(_) | Rule::PresetText(_) | Rule::Regex(..) | Rule::Url | Rule::Any | Rule::Input(InputKind::Text)
         ))
+    }
+
+    fn supports_launcher_alias(&self) -> bool {
+        !self.plugin.is_empty() && self.id.contains('/') && self.surfaces.contains(&Surface::Launcher)
+            && self.rules_for(Surface::Launcher).any(|rule| matches!(rule,
+                Rule::Keyword(_) | Rule::Alias(_) | Rule::PresetText(_) | Rule::Regex(..)
+                | Rule::Url | Rule::Any | Rule::Featured | Rule::HomeClipboardQuestion
+                | Rule::Input(InputKind::Text)
+            ))
+    }
+
+    fn alias_takes_text(&self) -> bool {
+        matches!(self.run, Run::Shortcut(_) | Run::Preset(_) | Run::TextPreset(_)
+            | Run::External { .. } | Run::Translation)
+            && self.rules_for(Surface::Launcher).any(|rule| matches!(rule,
+                Rule::Keyword(_) | Rule::PresetText(_) | Rule::Regex(..) | Rule::Url | Rule::Any | Rule::Input(InputKind::Text)
+            ))
+    }
+
+    fn supports_action_hotkey(&self) -> bool {
+        !self.plugin.is_empty() && self.id.contains('/')
+            && (self.supports_launcher_alias() || matches!(self.run, Run::OpenQuickWorkbench))
+    }
+
+    fn apply_action_aliases(&mut self, aliases: &[String]) -> Vec<String> {
+        if !self.supports_launcher_alias() { return Vec::new(); }
+        let cleaned = core::clean_action_aliases(aliases);
+        if cleaned.is_empty() { return Vec::new(); }
+        let preset_text = self.rules_for(Surface::Launcher).any(|r| matches!(r, Rule::PresetText(_)));
+        let takes_text = self.alias_takes_text();
+        let mut applied = Vec::new();
+        for alias in cleaned {
+            let exists = self.rules_for(Surface::Launcher).any(|r| match r {
+                Rule::Keyword(k) | Rule::Alias(k) | Rule::PresetText(k) => k.eq_ignore_ascii_case(&alias),
+                _ => false,
+            });
+            if exists { continue; }
+            let rule = if preset_text {
+                Rule::PresetText(alias.clone())
+            } else if takes_text {
+                Rule::Keyword(alias.clone())
+            } else {
+                Rule::Alias(alias.clone())
+            };
+            self.rules.push((rule, Some(vec![Surface::Launcher])));
+            applied.push(alias);
+        }
+        applied
     }
 
     fn rules_for(&self, surface: Surface) -> impl Iterator<Item = &Rule> {
@@ -637,7 +686,32 @@ pub struct Registry {
     pub errors: Vec<String>,
     state: EnabledState,
     visibility: Visibility,
+    action_aliases: BTreeMap<String, Vec<String>>,
     translation: Option<TranslationBinding>,
+}
+#[cfg(any(windows, test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ActionHotkeyTarget {
+    OpenQuickWorkbench,
+    OpenAnywhereSettings,
+    OpenConversation,
+    OpenSettings,
+    System,
+    LauncherQuery {
+        plugin: String,
+        id: String,
+        title: String,
+        query: String,
+    },
+}
+#[cfg(windows)]
+pub(crate) struct ManagedAction<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) title: &'a str,
+    pub(crate) surfaces: [bool; 2],
+    pub(crate) supports_alias: bool,
+    pub(crate) supports_hotkey: bool,
+    pub(crate) aliases: &'a [String],
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Match {
@@ -1566,6 +1640,16 @@ impl Registry {
                 run: Run::OpenAnywhereSettings,
             });
         }
+        if !settings.action_aliases.is_empty() {
+            for entry in &mut s.entries {
+                if let Some(aliases) = settings.action_aliases.get(&entry.id) {
+                    let applied = entry.apply_action_aliases(aliases);
+                    if !applied.is_empty() {
+                        s.action_aliases.insert(entry.id.clone(), applied);
+                    }
+                }
+            }
+        }
         s
     }
     fn package(&mut self, m: &Manifest, root: Option<PathBuf>, default_on: bool) {
@@ -1706,6 +1790,20 @@ impl Registry {
     }
 
     #[cfg(any(windows, test))]
+    fn action_aliases_on_disk(user: &Path) -> Res<BTreeMap<String, Vec<String>>> {
+        let file = match std::fs::File::open(user.join("config.json")) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Err(error) => return Err(error.to_string()),
+        };
+        const MAX_CONFIG: u64 = 2 * 1024 * 1024;
+        let mut raw = String::new();
+        file.take(MAX_CONFIG + 1).read_to_string(&mut raw).map_err(|e| e.to_string())?;
+        if raw.len() as u64 > MAX_CONFIG { return Err("配置文件超过 2 MiB。".into()); }
+        Ok(Settings::parse(&raw)?.action_aliases)
+    }
+
+    #[cfg(any(windows, test))]
     pub(crate) fn external_match_is_current(
         hit: &Match, input: &HostInput, kinds: &[ShellItemKind], user: &Path,
     ) -> Res<bool> {
@@ -1720,14 +1818,25 @@ impl Registry {
         }
         let file = root.join("plugin.json");
         if !file.symlink_metadata().is_ok_and(|meta| meta.file_type().is_file()) { return Ok(false); }
-        Self::external_manifest_matches(hit, input, kinds, &read(&file)?)
+        Self::external_manifest_matches_for_user(hit, input, kinds, &read(&file)?, user)
     }
 
-    /// Replay one exact external Match from the manifest already read by the
-    /// caller. This does not authorize enablement, visibility, or execution.
     #[cfg(any(windows, test))]
-    pub(crate) fn external_manifest_matches(
+    pub(crate) fn external_manifest_matches_for_user(
+        hit: &Match, input: &HostInput, kinds: &[ShellItemKind], raw: &str, user: &Path,
+    ) -> Res<bool> {
+        let aliases = if hit.surface == Surface::Launcher {
+            Some(Self::action_aliases_on_disk(user)?)
+        } else {
+            None
+        };
+        Self::external_manifest_matches_with_aliases(hit, input, kinds, raw, aliases.as_ref())
+    }
+
+    #[cfg(any(windows, test))]
+    fn external_manifest_matches_with_aliases(
         hit: &Match, input: &HostInput, kinds: &[ShellItemKind], raw: &str,
+        aliases: Option<&BTreeMap<String, Vec<String>>>,
     ) -> Res<bool> {
         let root = match &hit.run {
             Run::External { root, .. } | Run::ExternalWindow { root, .. } => root,
@@ -1739,7 +1848,11 @@ impl Registry {
         let mut entries = Vec::new();
         for action in &package.actions {
             if !ids.insert(&action.id) { return Ok(false); }
-            entries.push(entry(action, &package.id, root)?);
+            let mut compiled = entry(action, &package.id, root)?;
+            if let Some(list) = aliases.and_then(|map| map.get(&compiled.id)) {
+                compiled.apply_action_aliases(list);
+            }
+            entries.push(compiled);
         }
         let registry = Self { entries, ..Self::default() };
         Ok(registry.query_with_kinds(hit.surface, input, false, kinds, None, None).contains(hit))
@@ -1804,10 +1917,84 @@ impl Registry {
     }
 
     #[cfg(windows)]
-    pub(crate) fn managed_actions<'a>(&'a self, plugin: &'a str) -> impl Iterator<Item = (&'a str, &'a str, [bool; 2])> {
+    pub(crate) fn managed_actions<'a>(&'a self, plugin: &'a str) -> impl Iterator<Item = ManagedAction<'a>> {
         self.entries.iter().filter(move |entry| entry.plugin == plugin && entry.id.contains('/'))
-            .map(|entry| (entry.id.as_str(), entry.title.as_str(), [Surface::Launcher, Surface::Selection]
-                .map(|surface| entry.rules_for(surface).next().is_some())))
+            .map(move |entry| ManagedAction {
+                id: entry.id.as_str(),
+                title: entry.title.as_str(),
+                surfaces: [Surface::Launcher, Surface::Selection]
+                    .map(|surface| entry.rules_for(surface).next().is_some()),
+                supports_alias: entry.supports_launcher_alias(),
+                supports_hotkey: entry.supports_action_hotkey(),
+                aliases: self.action_aliases(&entry.id),
+            })
+    }
+
+    pub(crate) fn action_aliases(&self, id: &str) -> &[String] {
+        self.action_aliases.get(id).map_or(&[], Vec::as_slice)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn action_alias_conflict(&self, target_id: &str, aliases: &[String]) -> Option<(String, String)> {
+        for alias in aliases {
+            for entry in &self.entries {
+                if entry.id == target_id || !entry.surfaces.contains(&Surface::Launcher) { continue; }
+                let clash = entry.rules_for(Surface::Launcher).any(|rule| match rule {
+                    Rule::Keyword(word) | Rule::Alias(word) | Rule::PresetText(word) => word.eq_ignore_ascii_case(alias),
+                    _ => false,
+                });
+                if clash {
+                    return Some((alias.clone(), entry.title.clone()));
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn action_hotkey_target(&self, id: &str) -> Option<ActionHotkeyTarget> {
+        let entry = self.entries.iter().find(|entry| entry.id == id && !entry.plugin.is_empty())?;
+        if !self.enabled(&entry.plugin) { return None; }
+        if matches!(entry.run, Run::OpenQuickWorkbench) {
+            return self.quick_workbench_enabled().then_some(ActionHotkeyTarget::OpenQuickWorkbench);
+        }
+        if !entry.surfaces.contains(&Surface::Launcher) || !self.action_visible(&entry.plugin, &entry.id, Surface::Launcher) {
+            return None;
+        }
+        match &entry.run {
+            Run::OpenAnywhereSettings => Some(ActionHotkeyTarget::OpenAnywhereSettings),
+            Run::OpenConversation => Some(ActionHotkeyTarget::OpenConversation),
+            Run::OpenSettings => Some(ActionHotkeyTarget::OpenSettings),
+            Run::System => Some(ActionHotkeyTarget::System),
+            Run::OpenQuickWorkbench => Some(ActionHotkeyTarget::OpenQuickWorkbench),
+            _ => {
+                let query = if let Some(alias) = self.action_aliases(&entry.id).first() {
+                    if entry.alias_takes_text() { format!(">{alias} ") } else { format!(">{alias}") }
+                } else if let Some(word) = entry.rules_for(Surface::Launcher).find_map(|rule| match rule {
+                    Rule::Keyword(word) | Rule::PresetText(word) | Rule::Alias(word) => Some(word.as_str()),
+                    _ => None,
+                }) {
+                    if entry.alias_takes_text() { format!(">{word} ") } else { format!(">{word}") }
+                } else if entry.rules_for(Surface::Launcher).any(|rule| matches!(rule, Rule::HomeTranslation)) {
+                    ">fy ".into()
+                } else if entry.rules_for(Surface::Launcher).any(|rule| matches!(rule, Rule::HomeClipboardQuestion)) {
+                    "剪贴板".into()
+                } else {
+                    ">".into()
+                };
+                Some(ActionHotkeyTarget::LauncherQuery {
+                    plugin: entry.plugin.clone(),
+                    id: entry.id.clone(),
+                    title: entry.title.clone(),
+                    query,
+                })
+            }
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn action_is_enabled_for_hotkey(&self, id: &str) -> bool {
+        self.action_hotkey_target(id).is_some()
     }
 
     pub fn action_catalog(&self, plugin: &str) -> Vec<String> {
@@ -1836,6 +2023,7 @@ impl Registry {
                         Rule::HomeClipboardQuestion => "搜索「剪贴板」并选择动作".into(),
                         Rule::Keyword(word) if entry.needs_url_payload() => format!("关键字 {word} 加网址"),
                         Rule::Keyword(word) => format!("关键字 {word}"),
+                        Rule::Alias(word) => format!("查询别名 {word}"),
                         Rule::Regex(_, _) if entry.needs_url_payload() => "正则提取有效网址".into(),
                         Rule::Regex(pattern, capture) => match capture {
                             Some(group) => format!("正则 {}，取捕获组 {group}", pattern.as_str()),
@@ -2086,6 +2274,14 @@ impl Registry {
                     Rule::Keyword(k) if !head.is_empty() && tail.is_empty() => {
                         let a = core::rank(k, head).max(core::rank(&a.title, head));
                         (a >= 0).then_some((a, ""))
+                    }
+                    Rule::Alias(k) if !head.is_empty() && tail.is_empty() => {
+                        if head.eq_ignore_ascii_case(k) {
+                            Some((EXACT_KEYWORD_SCORE, ""))
+                        } else {
+                            let score = core::rank(k, head);
+                            (score >= 0).then_some((score, ""))
+                        }
                     }
                     Rule::Regex(p, g) if !t.is_empty() => p.captures(t).and_then(|v| {
                         if let Some(i) = g {
@@ -4108,5 +4304,82 @@ mod text_preset_dispatch_tests {
         let files = HostInput::files(vec![empty.join("sample.txt")]).unwrap();
         assert!(registry.query_pick(&files, &[ShellItemKind::File]).iter().all(|hit| !is_opt_in(hit)));
         assert!(registry.query_input(Surface::Launcher, &phrase, false).iter().any(|hit| matches!(hit.run, Run::Preset(_))));
+    }
+
+    #[test]
+    fn action_aliases_match_builtins_external_and_recheck_disk() {
+        let root = std::env::temp_dir().join(format!("QingDock-AliasTest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ext_dir = root.join("plugins").join("alias-tool");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(ext_dir.join("plugin.json"), r#"{
+            "ApiVersion": 1,
+            "Id": "fixture.alias",
+            "Name": "别名测试工具",
+            "Version": "1.0.0",
+            "Description": "验证动作别名",
+            "Actions": [{
+                "Id": "run",
+                "Title": "别名外部工具",
+                "Surfaces": ["Launcher"],
+                "Run": { "Kind": "Process", "Path": "tool.ps1" },
+                "Match": [{ "Kind": "Keyword", "Value": "orig", "Surfaces": ["Launcher"] }]
+            }]
+        }"#).unwrap();
+        std::fs::write(root.join("plugins-enabled.json"), r#"{"fixture.alias":true}"#).unwrap();
+
+        let mut settings = Settings::default();
+        settings.action_aliases.insert("qingdock.shortcuts/echo".into(), vec!["huixian".into()]);
+        settings.action_aliases.insert("core/home/anywhere-settings".into(), vec!["aaset".into()]);
+        settings.action_aliases.insert(PICK_QUICK_WORKBENCH.into(), vec!["should-not-leak".into()]);
+        settings.action_aliases.insert("fixture.alias/run".into(), vec!["extalias".into()]);
+        std::fs::write(root.join("config.json"), serde_json::to_string_pretty(&settings).unwrap()).unwrap();
+
+        let registry = Registry::load(&settings, &root, &root);
+        // Shortcut alias works in Home and QuickWorkbench with payload extraction.
+        let input = HostInput::text("huixian 轻坞").unwrap();
+        let home_hit = registry.query_launcher_input(&input, false, "huixian 轻坞")
+            .into_iter().find(|hit| hit.id == "qingdock.shortcuts/echo").expect("shortcut alias hit");
+        assert_eq!(home_hit.input, "轻坞");
+        assert_eq!(home_hit.score, EXACT_KEYWORD_SCORE);
+        assert!(registry.query_quick_workbench(&input, false).iter().any(|hit| hit.input == "轻坞"));
+
+        // Command-only action alias matches bare alias, not alias with tail text.
+        let bare = HostInput::text("aaset").unwrap();
+        assert!(registry.query_launcher_input(&bare, false, "aaset")
+            .iter().any(|hit| hit.id == "core/home/anywhere-settings" && hit.input.is_empty()));
+        let with_tail = HostInput::text("aaset extra").unwrap();
+        assert!(!registry.query_launcher_input(&with_tail, false, "aaset extra")
+            .iter().any(|hit| hit.id == "core/home/anywhere-settings"));
+
+        // Selection-only action must not gain a Launcher alias.
+        let leaked = HostInput::text("should-not-leak").unwrap();
+        assert!(!registry.query_launcher_input(&leaked, false, "should-not-leak")
+            .iter().any(|hit| hit.id == PICK_QUICK_WORKBENCH));
+
+        // External v1 alias matches and validates against disk config.json.
+        let ext_in = HostInput::text("extalias payload").unwrap();
+        let ext_hit = registry.query_launcher_input(&ext_in, false, "extalias payload")
+            .into_iter().find(|hit| hit.id == "fixture.alias/run").expect("external alias hit");
+        assert_eq!(ext_hit.input, "payload");
+        assert!(Registry::external_match_is_current(&ext_hit, &ext_in, &[], &root).unwrap());
+
+        // Removing the alias from disk invalidates the old external match.
+        settings.action_aliases.remove("fixture.alias/run");
+        std::fs::write(root.join("config.json"), serde_json::to_string_pretty(&settings).unwrap()).unwrap();
+        assert!(!Registry::external_match_is_current(&ext_hit, &ext_in, &[], &root).unwrap());
+
+        // Conflict detection catches another action's existing keyword.
+        assert!(registry.action_alias_conflict("core/home/anywhere-settings", &["echo".into()]).is_some());
+        assert!(registry.action_alias_conflict("qingdock.shortcuts/echo", &["echo".into()]).is_none());
+
+        // Hotkey targets resolve cleanly.
+        assert_eq!(registry.action_hotkey_target(PICK_QUICK_WORKBENCH), Some(ActionHotkeyTarget::OpenQuickWorkbench));
+        assert!(matches!(
+            registry.action_hotkey_target("qingdock.shortcuts/echo"),
+            Some(ActionHotkeyTarget::LauncherQuery { ref id, .. }) if id == "qingdock.shortcuts/echo"
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -214,6 +214,8 @@ const NAV_PLUGIN_RULES: u16 = 160;
 const NAV_DISCARD_HOST_EDITS: u16 = 161;
 const NAV_PICK_LAYOUT_BUTTON: u16 = 162;
 const NAV_PLUGIN_ACTIONS: u16 = 163;
+const NAV_QUICK_SETTINGS: u16 = 164;
+const NAV_QUICK_DETACH: u16 = 165;
 const SESSION_NEW: usize = 700;
 const SESSION_FIRST: usize = 710;
 const TRAY_ID: u32 = 1;
@@ -515,10 +517,10 @@ pub(crate) fn settings_action_generation() -> u64 {
 
 fn has_pending_pick_change(hotkeys: &Hotkeys) -> bool {
     EVENTS.with(|events| events.borrow().iter().any(|event| match event {
-        Event::Hot(id, combo) => hotkeys.action(*id, *combo).is_some(),
+        Event::Hot(id, combo) => hotkeys.matches_any(*id, *combo),
         Event::ForegroundLost(_) | Event::Hide | Event::Shutdown | Event::Reopen
         | Event::Tray(_) | Event::MouseCapture(..) | Event::PickPress(..)
-        | Event::Command(NAV_HOME | NAV_ANSWER | NAV_LOG | NAV_HOST_LOG | NAV_QUICK_RUN | NAV_TRANSLATION | NAV_SETTINGS | NAV_PLUGINS | NAV_RELOAD | EXIT, 0) => true,
+        | Event::Command(NAV_HOME | NAV_ANSWER | NAV_LOG | NAV_HOST_LOG | NAV_QUICK_RUN | NAV_QUICK_SETTINGS | NAV_QUICK_DETACH | NAV_TRANSLATION | NAV_SETTINGS | NAV_PLUGINS | NAV_RELOAD | EXIT, 0) => true,
         _ => false,
     }))
 }
@@ -792,7 +794,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         WM_DRAWITEM if l != 0 && (w == NAV_HOME as usize || w == NAV_INLINE_OPEN as usize
             || w == NAV_CLEAR_INPUT as usize || w == COPY_QUESTION as usize
             || w == COPY_OFFLINE_TEXT as usize || w == NAV_HOME_RECENTS as usize
-            || matches!(w as u16, NAV_PLUGIN_IMPORT | NAV_PLUGIN_HOME_VISIBILITY | NAV_PLUGIN_PANEL_VISIBILITY | NAV_PLUGIN_CHECK_FILES | NAV_PICK_LAYOUT_BUTTON | NAV_PLUGIN_ACTIONS)
+            || matches!(w as u16, NAV_PLUGIN_IMPORT | NAV_PLUGIN_HOME_VISIBILITY | NAV_PLUGIN_PANEL_VISIBILITY | NAV_PLUGIN_CHECK_FILES | NAV_PICK_LAYOUT_BUTTON | NAV_PLUGIN_ACTIONS | NAV_QUICK_SETTINGS | NAV_QUICK_DETACH)
             || (DO as usize..=PIN as usize).contains(&w)) =>
         {
             launcher_theme::draw_settings_button(hwnd, &*(l as *const DRAWITEMSTRUCT),
@@ -922,7 +924,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         WM_COMMAND if w as u16 == NAV_SETTINGS_QUERY => return 0,
         WM_COMMAND if w == NAV_PICK_LAYOUT_BUTTON as usize
             && l as HWND != GetDlgItem(hwnd, i32::from(NAV_PICK_LAYOUT_BUTTON)) => return 0,
-        WM_COMMAND if matches!(w as u16, NAV_SETTINGS_SECTIONS | NAV_PLUGIN_FEATURES | NAV_PLUGIN_RULES | NAV_PLUGIN_ACTIONS)
+        WM_COMMAND if matches!(w as u16, NAV_SETTINGS_SECTIONS | NAV_PLUGIN_FEATURES | NAV_PLUGIN_RULES | NAV_PLUGIN_ACTIONS | NAV_QUICK_SETTINGS | NAV_QUICK_DETACH)
             && l as HWND != GetDlgItem(hwnd, i32::from(w as u16)) => return 0,
         WM_COMMAND if w == NAV_SETTINGS_HOME as usize && l as HWND != GetDlgItem(hwnd, NAV_SETTINGS_HOME as i32) => return 0,
         WM_COMMAND if w == NAV_CLEAR_SEARCH as usize && l as HWND != GetDlgItem(hwnd, NAV_CLEAR_SEARCH as i32) => return 0,
@@ -991,7 +993,8 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             return DefWindowProcW(hwnd, msg, w, l);
         }
         settings_ui::RECORDER_DRAIN => { settings_ui::recorder_drain(hwnd, w); return 0; }
-        WM_HOTKEY if settings_ui::suppress_unrouted_hotkey(hwnd, GetMessageTime() as u32) => return 0,
+        WM_HOTKEY if settings_ui::suppress_unrouted_hotkey(hwnd, GetMessageTime() as u32)
+            || ACTION_HOTKEY_DIALOG_OPEN.with(Cell::get) => return 0,
         WM_HOTKEY => Event::Hot(w, l),
         registered if registered >= 0xc000 && TASKBAR_CREATED.with(|m| m.get() == registered) => {
             Event::TaskbarCreated
@@ -1047,6 +1050,7 @@ enum View {
     Pick,
     Answer,
     Quick,
+    QuickWorkbench,
     Log,
     Translation,
     Plugins,
@@ -1062,6 +1066,7 @@ impl View {
             Self::Pick => "超级面板",
             Self::Answer => "AI 对话",
             Self::Quick => "AI 快速结果",
+            Self::QuickWorkbench => "快捷指令",
             Self::Log => "工具输出",
             Self::Translation => "翻译结果",
             Self::Plugins => "插件管理",
@@ -2040,9 +2045,13 @@ struct App {
     command_home_return: Option<CommandHomeReturn>,
     plugins_return_to_settings: bool,
     inline_plugin_returns_home: bool,
+    inline_plugin_returns_quick_workbench: bool,
     parked_host_settings: Option<settings_ui::Panel>,
     plugin_settings_drafts: [Option<settings_ui::Panel>; 2],
     quick_settings: Option<QuickSettingsWindow>,
+    embedded_quick_run: Option<QuickRunPage>,
+    quick_workbench_settings_btn: HWND,
+    quick_workbench_detach_btn: HWND,
     shortcut_settings_home: Option<CommandHomeReturn>,
     plugin_import_button: HWND,
     plugin_file_check_button: HWND,
@@ -2382,6 +2391,305 @@ fn shortcut_file_disclosure(paths: &[&str]) -> Res<String> {
 
 fn dialog(h: HWND, msg: &str, title: &str, flags: u32) -> i32 {
     unsafe { MessageBoxW(h, wide(msg).as_ptr(), wide(title).as_ptr(), flags) }
+}
+
+fn prompt_action_aliases_dialog(owner: HWND, title: &str, prompt: &str, initial: &str) -> Option<String> {
+    use windows_sys::Win32::Graphics::Gdi::{GetStockObject, DEFAULT_GUI_FONT};
+
+    #[repr(C, align(4))]
+    struct Template {
+        header: DLGTEMPLATE,
+        menu_class_title: [u16; 3],
+    }
+
+    struct State<'a> {
+        title: &'a [u16],
+        prompt: &'a [u16],
+        initial: &'a [u16],
+        result: RefCell<Option<String>>,
+    }
+
+    const INPUT_ID: i32 = 1001;
+    const CLEAR_ID: i32 = 1002;
+
+    unsafe extern "system" fn dlg_proc(h: HWND, message: u32, w: WPARAM, l: LPARAM) -> isize {
+        if message == WM_INITDIALOG { SetWindowLongPtrW(h, GWLP_USERDATA, l); }
+        let Some(state) = (GetWindowLongPtrW(h, GWLP_USERDATA) as *const State<'_>).as_ref() else { return 0; };
+        match message {
+            WM_INITDIALOG => {
+                let mut bounds = RECT::default();
+                GetClientRect(h, &mut bounds);
+                let instance = GetModuleHandleW(null());
+                let dpi = GetDpiForWindow(h).max(96) as i32;
+                let px = |dp| dp * dpi / 96;
+                let margin = px(14);
+                let width = (bounds.right - 2 * margin).max(1);
+                let label = CreateWindowExW(0, wide("Static").as_ptr(), state.prompt.as_ptr(),
+                    WS_VISIBLE | WS_CHILD, margin, margin, width, px(36), h, null_mut(), instance, null());
+                let edit = CreateWindowExW(WS_EX_CLIENTEDGE, wide("Edit").as_ptr(), state.initial.as_ptr(),
+                    WS_VISIBLE | WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+                    margin, margin + px(42), width, px(26), h, INPUT_ID as usize as _, instance, null());
+                let footer = bounds.bottom - px(42);
+                let clear = CreateWindowExW(0, wide("Button").as_ptr(), wide("清除").as_ptr(),
+                    WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON as u32,
+                    margin, footer, px(68), px(28), h, CLEAR_ID as usize as _, instance, null());
+                let ok = CreateWindowExW(0, wide("Button").as_ptr(), wide("保存").as_ptr(),
+                    WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+                    bounds.right - px(168), footer, px(74), px(28), h, IDOK as usize as _, instance, null());
+                let cancel = CreateWindowExW(0, wide("Button").as_ptr(), wide("取消").as_ptr(),
+                    WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON as u32,
+                    bounds.right - px(88), footer, px(74), px(28), h, IDCANCEL as usize as _, instance, null());
+                if [label, edit, clear, ok, cancel].into_iter().any(|c| c.is_null()) {
+                    EndDialog(h, IDCANCEL as isize);
+                    return 1;
+                }
+                let font = GetStockObject(DEFAULT_GUI_FONT);
+                for control in [label, edit, clear, ok, cancel] {
+                    SendMessageW(control, WM_SETFONT, font as usize, 1);
+                }
+                SendMessageW(edit, EM_LIMITTEXT, 512, 0);
+                SendMessageW(edit, EM_SETSEL, 0, -1);
+                SetWindowTextW(h, state.title.as_ptr());
+                SendMessageW(h, DM_SETDEFID, IDOK as usize, 0);
+                SetFocus(edit);
+                0
+            }
+            WM_COMMAND if w as u16 == CLEAR_ID as u16 && (w >> 16) == 0 => {
+                let edit = GetDlgItem(h, INPUT_ID);
+                if !edit.is_null() {
+                    SetWindowTextW(edit, wide("").as_ptr());
+                    SetFocus(edit);
+                }
+                1
+            }
+            WM_COMMAND if w as u16 == IDOK as u16 && (w >> 16) == 0 => {
+                let edit = GetDlgItem(h, INPUT_ID);
+                if !edit.is_null() {
+                    *state.result.borrow_mut() = Some(get(edit));
+                }
+                EndDialog(h, IDOK as isize);
+                1
+            }
+            WM_CLOSE | WM_COMMAND if message == WM_CLOSE || (w as u16 == IDCANCEL as u16 && (w >> 16) == 0) => {
+                EndDialog(h, IDCANCEL as isize);
+                1
+            }
+            _ => 0,
+        }
+    }
+
+    let template = Template {
+        header: DLGTEMPLATE {
+            style: WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME as u32 | DS_CENTER as u32,
+            dwExtendedStyle: 0,
+            cdit: 0,
+            x: 0, y: 0, cx: 248, cy: 96,
+        },
+        menu_class_title: [0; 3],
+    };
+    let title = wide(title);
+    let prompt = wide(prompt);
+    let initial = wide(initial);
+    let state = State { title: &title, prompt: &prompt, initial: &initial, result: RefCell::new(None) };
+    let answer = unsafe {
+        DialogBoxIndirectParamW(GetModuleHandleW(null()), &template.header, owner,
+            Some(dlg_proc), &state as *const State<'_> as LPARAM)
+    };
+    (answer == IDOK as isize).then(|| state.result.into_inner()).flatten()
+}
+
+thread_local! {
+    static ACTION_HOTKEY_DIALOG_OPEN: Cell<bool> = const { Cell::new(false) };
+}
+
+fn prompt_action_hotkey_dialog(owner: HWND, title: &str, prompt: &str, initial: &str) -> Option<String> {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) { ACTION_HOTKEY_DIALOG_OPEN.with(|open| open.set(self.0)); }
+    }
+    let _guard = Guard(ACTION_HOTKEY_DIALOG_OPEN.with(|open| open.replace(true)));
+    use windows_sys::Win32::{
+        Graphics::Gdi::{GetStockObject, DEFAULT_GUI_FONT},
+        UI::Input::KeyboardAndMouse::{VK_LWIN, VK_RWIN},
+    };
+
+    #[repr(C, align(4))]
+    struct Template {
+        header: DLGTEMPLATE,
+        menu_class_title: [u16; 3],
+    }
+
+    struct State<'a> {
+        title: &'a [u16],
+        prompt: &'a [u16],
+        initial: &'a [u16],
+        armed: Cell<bool>,
+        result: RefCell<Option<String>>,
+    }
+
+    const INPUT_ID: i32 = 1001;
+    const RECORD_ID: i32 = 1002;
+    const CLEAR_ID: i32 = 1003;
+
+    unsafe extern "system" fn record_proc(
+        button: HWND, message: u32, w: WPARAM, l: LPARAM, id: usize, data: usize,
+    ) -> LRESULT {
+        let dialog = data as HWND;
+        let state = (GetWindowLongPtrW(dialog, GWLP_USERDATA) as *const State<'_>).as_ref();
+        if matches!(message, WM_KILLFOCUS | WM_CANCELMODE | WM_NCDESTROY) {
+            if let Some(state) = state {
+                if state.armed.replace(false) && message != WM_NCDESTROY {
+                    SetWindowTextW(button, wide("录入组合键").as_ptr());
+                }
+            }
+            if message == WM_NCDESTROY {
+                RemoveWindowSubclass(button, Some(record_proc), id);
+            }
+        }
+        if let Some(state) = state.filter(|s| s.armed.get()) {
+            if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+                let key = w as u32;
+                let repeat = l & (1 << 30) != 0;
+                if repeat || matches!(key, 0x10..=0x12 | 0x5b | 0x5c | 0xa0..=0xa5) {
+                    return 0;
+                }
+                if key == u32::from(VK_ESCAPE) {
+                    state.armed.set(false);
+                    SetWindowTextW(button, wide("录入组合键").as_ptr());
+                    return 0;
+                }
+                let down = |vk: u16| GetKeyState(i32::from(vk)) < 0;
+                let mods = u32::from(down(VK_MENU))
+                    | (u32::from(down(VK_CONTROL)) << 1)
+                    | (u32::from(down(VK_SHIFT)) << 2)
+                    | (u32::from(down(VK_LWIN) || down(VK_RWIN)) << 3);
+                if let Some(text) = core::recorded_hotkey(mods, key, false) {
+                    state.armed.set(false);
+                    SetWindowTextW(button, wide("录入组合键").as_ptr());
+                    let edit = GetDlgItem(dialog, INPUT_ID);
+                    if !edit.is_null() {
+                        SetWindowTextW(edit, wide(&text).as_ptr());
+                    }
+                    let ok = GetDlgItem(dialog, IDOK);
+                    if !ok.is_null() { SetFocus(ok); }
+                }
+                return 0;
+            }
+            if matches!(message, WM_CHAR | WM_SYSCHAR) {
+                return 0;
+            }
+        }
+        DefSubclassProc(button, message, w, l)
+    }
+
+    unsafe extern "system" fn dlg_proc(h: HWND, message: u32, w: WPARAM, l: LPARAM) -> isize {
+        if message == WM_INITDIALOG { SetWindowLongPtrW(h, GWLP_USERDATA, l); }
+        let Some(state) = (GetWindowLongPtrW(h, GWLP_USERDATA) as *const State<'_>).as_ref() else { return 0; };
+        match message {
+            WM_INITDIALOG => {
+                let mut bounds = RECT::default();
+                GetClientRect(h, &mut bounds);
+                let instance = GetModuleHandleW(null());
+                let dpi = GetDpiForWindow(h).max(96) as i32;
+                let px = |dp| dp * dpi / 96;
+                let margin = px(14);
+                let width = (bounds.right - 2 * margin).max(1);
+                let record_w = px(92);
+                let label = CreateWindowExW(0, wide("Static").as_ptr(), state.prompt.as_ptr(),
+                    WS_VISIBLE | WS_CHILD, margin, margin, width, px(36), h, null_mut(), instance, null());
+                let edit = CreateWindowExW(WS_EX_CLIENTEDGE, wide("Edit").as_ptr(), state.initial.as_ptr(),
+                    WS_VISIBLE | WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+                    margin, margin + px(42), (width - record_w - px(8)).max(1), px(26),
+                    h, INPUT_ID as usize as _, instance, null());
+                let record = CreateWindowExW(0, wide("Button").as_ptr(), wide("录入组合键").as_ptr(),
+                    WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON as u32,
+                    margin + width - record_w, margin + px(41), record_w, px(28),
+                    h, RECORD_ID as usize as _, instance, null());
+                let footer = bounds.bottom - px(42);
+                let clear = CreateWindowExW(0, wide("Button").as_ptr(), wide("清除").as_ptr(),
+                    WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON as u32,
+                    margin, footer, px(68), px(28), h, CLEAR_ID as usize as _, instance, null());
+                let ok = CreateWindowExW(0, wide("Button").as_ptr(), wide("保存").as_ptr(),
+                    WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+                    bounds.right - px(168), footer, px(74), px(28), h, IDOK as usize as _, instance, null());
+                let cancel = CreateWindowExW(0, wide("Button").as_ptr(), wide("取消").as_ptr(),
+                    WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON as u32,
+                    bounds.right - px(88), footer, px(74), px(28), h, IDCANCEL as usize as _, instance, null());
+                if [label, edit, record, clear, ok, cancel].into_iter().any(|c| c.is_null())
+                    || SetWindowSubclass(record, Some(record_proc), 1, h as usize) == 0
+                {
+                    EndDialog(h, IDCANCEL as isize);
+                    return 1;
+                }
+                let font = GetStockObject(DEFAULT_GUI_FONT);
+                for control in [label, edit, record, clear, ok, cancel] {
+                    SendMessageW(control, WM_SETFONT, font as usize, 1);
+                }
+                SendMessageW(edit, EM_LIMITTEXT, 64, 0);
+                SendMessageW(edit, EM_SETSEL, 0, -1);
+                SetWindowTextW(h, state.title.as_ptr());
+                SendMessageW(h, DM_SETDEFID, IDOK as usize, 0);
+                SetFocus(edit);
+                0
+            }
+            WM_COMMAND if w as u16 == RECORD_ID as u16 && (w >> 16) == 0 => {
+                let record = GetDlgItem(h, RECORD_ID);
+                if !record.is_null() {
+                    let armed = !state.armed.get();
+                    state.armed.set(armed);
+                    SetWindowTextW(record, wide(if armed { "按组合键…" } else { "录入组合键" }).as_ptr());
+                    if armed { SetFocus(record); }
+                }
+                1
+            }
+            WM_COMMAND if w as u16 == CLEAR_ID as u16 && (w >> 16) == 0 => {
+                state.armed.set(false);
+                let record = GetDlgItem(h, RECORD_ID);
+                if !record.is_null() { SetWindowTextW(record, wide("录入组合键").as_ptr()); }
+                let edit = GetDlgItem(h, INPUT_ID);
+                if !edit.is_null() {
+                    SetWindowTextW(edit, wide("").as_ptr());
+                    SetFocus(edit);
+                }
+                1
+            }
+            WM_COMMAND if w as u16 == IDOK as u16 && (w >> 16) == 0 => {
+                let edit = GetDlgItem(h, INPUT_ID);
+                if !edit.is_null() {
+                    *state.result.borrow_mut() = Some(get(edit));
+                }
+                EndDialog(h, IDOK as isize);
+                1
+            }
+            WM_CLOSE | WM_COMMAND if message == WM_CLOSE || (w as u16 == IDCANCEL as u16 && (w >> 16) == 0) => {
+                EndDialog(h, IDCANCEL as isize);
+                1
+            }
+            _ => 0,
+        }
+    }
+
+    let template = Template {
+        header: DLGTEMPLATE {
+            style: WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME as u32 | DS_CENTER as u32,
+            dwExtendedStyle: 0,
+            cdit: 0,
+            x: 0, y: 0, cx: 256, cy: 96,
+        },
+        menu_class_title: [0; 3],
+    };
+    let title = wide(title);
+    let prompt = wide(prompt);
+    let initial = wide(initial);
+    let state = State {
+        title: &title, prompt: &prompt, initial: &initial,
+        armed: Cell::new(false), result: RefCell::new(None),
+    };
+    let answer = unsafe {
+        DialogBoxIndirectParamW(GetModuleHandleW(null()), &template.header, owner,
+            Some(dlg_proc), &state as *const State<'_> as LPARAM)
+    };
+    (answer == IDOK as isize).then(|| state.result.into_inner()).flatten()
 }
 
 const URL_SMOKE_TIMER: usize = 927;
@@ -3049,6 +3357,8 @@ impl App {
         let settings_home = ctl(h, "Button", "返回快捷主页", WS_TABSTOP | BS_OWNERDRAW as u32,
             0, NAV_SETTINGS_HOME);
         let plugin_actions = ctl(h, "Button", "管理动作…", WS_TABSTOP | BS_OWNERDRAW as u32, 0, NAV_PLUGIN_ACTIONS);
+        let quick_workbench_settings_btn = ctl(h, "Button", "指令设置", WS_TABSTOP | BS_OWNERDRAW as u32, 0, NAV_QUICK_SETTINGS);
+        let quick_workbench_detach_btn = ctl(h, "Button", "独立窗口", WS_TABSTOP | BS_OWNERDRAW as u32, 0, NAV_QUICK_DETACH);
         let settings_sections = ctl(h, "ListBox", "", WS_TABSTOP | LBS_NOTIFY as u32,
             0, NAV_SETTINGS_SECTIONS);
         let plugin_detail_tabs = [(NAV_PLUGIN_FEATURES, "功能"), (NAV_PLUGIN_RULES, "匹配")].map(|(id, name)| {
@@ -3111,7 +3421,7 @@ impl App {
             .chain([pick_layout_button])
             .chain([settings_query, settings_home, settings_sections])
             .chain(plugin_detail_tabs)
-            .chain([plugin_actions])
+            .chain([plugin_actions, quick_workbench_settings_btn, quick_workbench_detach_btn])
             .chain([question_copy, offline_text_copy, more, home_help, home_recent_toggle, home_empty, home_object_chip, home_object_clear, home_search_clear, plugin_import_button, plugin_settings_button, plugin_file_check_button])
             .chain(buttons)
             .chain(plugin_visibility_buttons)
@@ -3286,9 +3596,13 @@ impl App {
             command_home_return: None,
             plugins_return_to_settings: false,
             inline_plugin_returns_home: false,
+            inline_plugin_returns_quick_workbench: false,
             parked_host_settings: None,
             plugin_settings_drafts: [None, None],
             quick_settings: None,
+            embedded_quick_run: None,
+            quick_workbench_settings_btn,
+            quick_workbench_detach_btn,
             shortcut_settings_home: None,
             plugin_import_button,
             plugin_file_check_button,
@@ -3633,7 +3947,7 @@ impl App {
             self.preview_thumbnail, self.plugin_import_button, self.plugin_settings_button, self.plugin_file_check_button])
         .chain([self.settings_query, self.settings_home, self.settings_sections])
         .chain(self.plugin_detail_tabs)
-        .chain([self.plugin_actions])
+        .chain([self.plugin_actions, self.quick_workbench_settings_btn, self.quick_workbench_detach_btn])
         .chain(self.plugin_visibility_buttons)
         .chain([self.pick_translation_label, self.pick_layout_button])
         .chain(self.pick_translation_buttons)
@@ -3650,6 +3964,9 @@ impl App {
                 if !font.is_null() {
                     for h in self.controls() {
                         send(h, WM_SETFONT, font as usize, 1);
+                    }
+                    if let Some(run) = &self.embedded_quick_run {
+                        run.controls.set_font(font);
                     }
                     if !self.font.is_null() {
                         DeleteObject(self.font);
@@ -3854,6 +4171,25 @@ impl App {
                     }
                     return;
                 }
+            } else if self.view == View::QuickWorkbench {
+                let back_width = px(152).min(width / 3).max(1);
+                let more_width = px(40).min(width / 8).max(1);
+                let action_width = px(82).min(width / 4).max(1);
+                let end = gutter + width;
+                let more_x = end - more_width;
+                let detach_x = more_x - action_width - px(6);
+                let settings_x = detach_x - action_width - px(6);
+                MoveWindow(self.nav[0], gutter, px(10), back_width, px(31), 1);
+                let title_x = gutter + back_width + px(10);
+                MoveWindow(self.title, title_x, px(15), (settings_x - title_x - px(8)).max(1), px(24), 1);
+                MoveWindow(self.quick_workbench_settings_btn, settings_x, px(10), action_width, px(31), 1);
+                MoveWindow(self.quick_workbench_detach_btn, detach_x, px(10), action_width, px(31), 1);
+                MoveWindow(self.more, more_x, px(10), more_width, px(31), 1);
+                if let Some(run) = &self.embedded_quick_run {
+                    let bounds = RECT { left: 0, top: px(48), right: w, bottom: h.max(px(49)) };
+                    run.controls.show(bounds, d);
+                }
+                return;
             } else {
                 MoveWindow(self.nav[0], gutter, px(10), px(110), px(31), 1);
                 let more_width = px(92).min(width / 3);
@@ -4387,6 +4723,10 @@ impl App {
             if let Some(panel) = &self.settings_panel { panel.focus(); }
             return;
         }
+        if self.view == View::QuickWorkbench {
+            if let Some(run) = &self.embedded_quick_run { run.controls.focus_query(); }
+            return;
+        }
         unsafe {
             SetFocus(match self.view {
                 View::Home => self.search,
@@ -4395,7 +4735,7 @@ impl App {
                 View::Answer => self.edit,
                 View::Log | View::Translation | View::Quick => self.text,
                 View::Plugins => self.list,
-                View::Settings => return,
+                View::Settings | View::QuickWorkbench => return,
             });
         }
     }
@@ -4623,6 +4963,7 @@ impl App {
     fn back_caption(&self) -> &'static str {
         match self.view {
             View::Settings if self.shortcut_settings_home.is_some() => "返回搜索",
+            View::Settings if self.inline_plugin_returns_quick_workbench => "返回运行页",
             View::Settings if self.builtin_settings_area().is_some() => "返回插件",
             View::Plugins if self.plugins_return_to_settings => "返回设置",
             View::Log if self.offline_text_report.as_ref().is_some_and(|report| !report.is_home()) => "关闭预览",
@@ -4635,7 +4976,11 @@ impl App {
             let current = GetWindowLongW(self.h, GWL_STYLE) as u32;
             let flags = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
             let embedded = self.has_embedded_settings();
-            let requested = if view == View::Home || embedded { current & !flags } else { current | flags };
+            let requested = if view == View::Home || embedded || view == View::QuickWorkbench {
+                current & !flags
+            } else {
+                current | flags
+            };
             if requested != current {
                 SetWindowLongW(self.h, GWL_STYLE, requested as i32);
                 SetWindowPos(self.h, null_mut(), 0, 0, 0, 0,
@@ -4673,16 +5018,22 @@ impl App {
                 }
             }
         }
-        launcher_theme::enable(self.h, matches!(view, View::Home | View::Pick | View::Settings | View::Plugins), self.settings.ui_theme);
+        launcher_theme::enable(self.h, matches!(view, View::Home | View::Pick | View::Settings | View::Plugins | View::QuickWorkbench), self.settings.ui_theme);
         self.update_more_control(view);
         let builtin = self.builtin_settings_area().filter(|_| view == View::Settings);
         let host_settings = self.has_embedded_settings();
         let plugin_settings = host_settings && view == View::Plugins;
         if host_settings { self.update_settings_caption(); }
+        else if view == View::QuickWorkbench { set(self.nav[0], "‹ 快捷指令 · 返回"); }
         else { set(self.nav[0], &format!("‹ {}", self.back_caption())); }
         show(self.settings_query, host_settings);
         show(self.settings_home, host_settings);
         show(self.settings_sections, plugin_settings);
+        show(self.quick_workbench_settings_btn, view == View::QuickWorkbench);
+        show(self.quick_workbench_detach_btn, view == View::QuickWorkbench);
+        if view != View::QuickWorkbench {
+            if let Some(run) = &self.embedded_quick_run { run.controls.hide(); }
+        }
         if !plugin_settings { show(self.plugin_actions, false); }
         if plugin_settings {
             send(self.settings_sections, LB_SETCURSEL, settings_ui::PLUGIN_SETTINGS_SECTION, 0);
@@ -4724,12 +5075,12 @@ impl App {
         if let Some(panel) = &self.settings_panel {
             show(panel.hwnd(), view == View::Settings);
         }
-        let action_view = !matches!(view, View::Home | View::Settings);
+        let action_view = !matches!(view, View::Home | View::Settings | View::QuickWorkbench);
         if view != View::Home {
-            show(self.hint, !host_settings && view != View::Settings);
+            show(self.hint, !host_settings && !matches!(view, View::Settings | View::QuickWorkbench));
         }
         if view != View::Home {
-            show(self.status, view != View::Settings && (view != View::Pick || self.pick_has_status()));
+            show(self.status, !matches!(view, View::Settings | View::QuickWorkbench) && (view != View::Pick || self.pick_has_status()));
         }
         show(self.buttons[0], action_view);
         if view != View::Answer || self.selection_question.is_none() { show(self.question_copy, false); }
@@ -4884,7 +5235,7 @@ impl App {
                     self.refresh_plugin_details();
                 }
             }
-            View::Settings => {}
+            View::Settings | View::QuickWorkbench => {}
         }
         if matches!(view, View::Quick | View::Answer) {
             self.update_reply_save_action();
@@ -5036,7 +5387,7 @@ impl App {
             }
             View::Log => self.log_text(),
             View::Translation => &self.translation_output.text,
-            View::Home | View::Pick | View::Plugins | View::Settings => return false,
+            View::Home | View::Pick | View::Plugins | View::Settings | View::QuickWorkbench => return false,
         };
         let (start, end) = edit_selection(self.text);
         let first_line = send(self.text, EM_GETFIRSTVISIBLELINE, 0, 0);
@@ -6027,10 +6378,36 @@ impl App {
         let state = if package.problem.is_some() { "启用失败" } else if package.enabled { "已启用" } else { "已停用" };
         set(self.buttons[0], if package.enabled { "停用" } else { "启用" });
         let details = if self.has_embedded_settings() && !self.plugin_show_rules && package.enabled && package.problem.is_none() {
-            let titles: Vec<_> = self.registry.action_titles(id)
-                .map(|title| plugin_detail_text(title, 120)).collect();
-            if titles.is_empty() { "没有已注册的功能。".into() }
-            else { titles.join("\n") }
+            let mut rows = Vec::new();
+            for action in self.registry.managed_actions(id).take(64) {
+                let mut line = plugin_detail_text(action.title, 120);
+                if !action.aliases.is_empty() {
+                    line.push_str(&format!("  ·  别名：{}", plugin_detail_text(&action.aliases.join(" / "), 80)));
+                }
+                if let Some(hotkey) = self.settings.action_hotkeys.get(action.id) {
+                    line.push_str(&format!("  ·  快捷键：{}", plugin_detail_text(hotkey, 48)));
+                }
+                let mut flags = Vec::new();
+                if action.surfaces[0] && !self.registry.action_visibility_preference(action.id, Surface::Launcher) {
+                    flags.push("主页隐藏");
+                }
+                if action.surfaces[1] && !self.registry.action_visibility_preference(action.id, Surface::Selection) {
+                    flags.push("面板隐藏");
+                }
+                if self.pins.pinned(Surface::Launcher, action.id) { flags.push("主页固定"); }
+                if self.pins.pinned(Surface::Selection, action.id) { flags.push("面板固定"); }
+                if !flags.is_empty() {
+                    line.push_str(&format!("  [{}]", flags.join(" / ")));
+                }
+                rows.push(line);
+            }
+            if rows.is_empty() {
+                let titles: Vec<_> = self.registry.action_titles(id)
+                    .map(|title| plugin_detail_text(title, 120)).collect();
+                if titles.is_empty() { "没有已注册的功能。".into() } else { titles.join("\n") }
+            } else {
+                rows.join("\n")
+            }
         } else if let Some(target) = &target {
             let check = self.plugin_file_check.as_ref().filter(|r| r.target == *target)
                 .map_or("尚未检查。", |receipt| receipt.result
@@ -6717,8 +7094,23 @@ impl App {
             || unsafe { GetForegroundWindow() != self.h || IsWindowVisible(self.plugin_actions) == 0 }
         { return Ok(()); }
         let Some(plugin) = self.selected_plugin_package().map(|package| package.id.clone()) else { return Ok(()); };
+        struct Row {
+            id: String,
+            title: String,
+            surfaces: [bool; 2],
+            supports_alias: bool,
+            supports_hotkey: bool,
+            aliases: Vec<String>,
+        }
         let actions: Vec<_> = self.registry.managed_actions(&plugin)
-            .map(|(id, title, surfaces)| (id.to_owned(), plugin_detail_text(title, 80), surfaces)).collect();
+            .map(|action| Row {
+                id: action.id.to_owned(),
+                title: plugin_detail_text(action.title, 80),
+                surfaces: action.surfaces,
+                supports_alias: action.supports_alias,
+                supports_hotkey: action.supports_hotkey,
+                aliases: action.aliases.to_vec(),
+            }).collect();
         let catalog = self.catalog_revision;
         let detail = PLUGIN_DETAIL_EPOCH.with(Cell::get);
         let generation = settings_action_generation();
@@ -6726,30 +7118,55 @@ impl App {
             let menu = CreatePopupMenu();
             if menu.is_null() { return Err("无法打开动作管理菜单。".into()); }
             if matches!(plugin.as_str(), plugins::SHORTCUTS | plugins::ANYWHERE) {
-                let caption = if self.settings.embedded_plugin_editors.contains(&plugin) {
-                    "设置改用独立窗口"
-                } else { "设置改在快捷主页内打开" };
+                let caption = match (plugin.as_str(), self.settings.embedded_plugin_editors.contains(&plugin)) {
+                    (plugins::SHORTCUTS, true) => "设置与运行页改用独立窗口",
+                    (plugins::SHORTCUTS, false) => "设置与运行页改在快捷主页内打开",
+                    (_, true) => "设置改用独立窗口",
+                    (_, false) => "设置改在快捷主页内打开",
+                };
                 AppendMenuW(menu, MF_STRING, 1, wide(caption).as_ptr());
+                if plugin == plugins::SHORTCUTS && self.registry.quick_workbench_enabled() {
+                    AppendMenuW(menu, MF_STRING, 2, wide("打开快捷指令运行页").as_ptr());
+                }
             }
-            for (row, (id, title, surfaces)) in actions.iter().enumerate() {
+            for (row, action) in actions.iter().enumerate() {
                 let submenu = CreatePopupMenu();
                 if submenu.is_null() { continue; }
+                let base = 16 + row * 8;
                 for (offset, (surface, name)) in [(Surface::Launcher, "首页"), (Surface::Selection, "超级面板")].into_iter().enumerate() {
-                    if !surfaces[offset] { continue; }
-                    let preference = self.registry.action_visibility_preference(id, surface);
+                    if !action.surfaces[offset] { continue; }
+                    let preference = self.registry.action_visibility_preference(&action.id, surface);
                     let visible = if preference { "隐藏于" } else { "允许显示于" };
                     let editable = self.registry.can_edit_visibility();
-                    AppendMenuW(submenu, MF_STRING | if editable { 0 } else { MF_GRAYED }, 16 + row * 4 + offset,
+                    AppendMenuW(submenu, MF_STRING | if editable { 0 } else { MF_GRAYED }, base + offset,
                         wide(&format!("{visible}{name}")).as_ptr());
-                    let pinned = self.pins.pinned(surface, id);
+                    let pinned = self.pins.pinned(surface, &action.id);
                     let pin = if pinned { "取消固定到" } else { "固定到" };
-                    let can_pin = self.registry.action_visible(&plugin, id, surface);
+                    let can_pin = self.registry.action_visible(&plugin, &action.id, surface);
                     AppendMenuW(submenu, MF_STRING | if can_pin || pinned { 0 } else { MF_GRAYED },
-                        18 + row * 4 + offset, wide(&format!("{pin}{name}")).as_ptr());
+                        base + 2 + offset, wide(&format!("{pin}{name}")).as_ptr());
                 }
-                let caption = if actions.iter().any(|(other, name, _)| other != id && name == title) {
-                    format!("{title} · {}", plugin_detail_text(id, 80))
-                } else { title.clone() };
+                if action.supports_alias || action.supports_hotkey {
+                    AppendMenuW(submenu, MF_SEPARATOR, 0, null());
+                }
+                if action.supports_alias {
+                    let alias_caption = if action.aliases.is_empty() {
+                        "设置查询别名…".to_owned()
+                    } else {
+                        format!("查询别名：{}…", plugin_detail_text(&action.aliases.join(", "), 40).replace('&', "&&"))
+                    };
+                    AppendMenuW(submenu, MF_STRING, base + 4, wide(&alias_caption).as_ptr());
+                }
+                if action.supports_hotkey {
+                    let hk_caption = match self.settings.action_hotkeys.get(&action.id) {
+                        Some(hk) if !hk.is_empty() => format!("全局快捷键：{}…", plugin_detail_text(hk, 32).replace('&', "&&")),
+                        _ => "设置全局快捷键…".to_owned(),
+                    };
+                    AppendMenuW(submenu, MF_STRING, base + 5, wide(&hk_caption).as_ptr());
+                }
+                let caption = if actions.iter().any(|other| other.id != action.id && other.title == action.title) {
+                    format!("{} · {}", action.title, plugin_detail_text(&action.id, 80))
+                } else { action.title.clone() };
                 let caption = caption.replace('&', "&&");
                 if AppendMenuW(menu, MF_POPUP, submenu as usize, wide(&caption).as_ptr()) == 0 {
                     DestroyMenu(submenu);
@@ -6767,17 +7184,138 @@ impl App {
             || self.selected_plugin_package().is_none_or(|p| p.id != plugin)
         { return Ok(()); }
         if command == 1 { return self.change_plugin_window_mode(&plugin); }
+        if command == 2 && plugin == plugins::SHORTCUTS { return self.open_quick_workbench(); }
         let Ok(offset) = usize::try_from(command - 16) else { return Ok(()); };
-        let Some((id, _, surfaces)) = actions.get(offset / 4) else { return Ok(()); };
-        if !surfaces[offset % 2] { return Ok(()); }
-        let surface = if offset % 2 == 0 { Surface::Launcher } else { Surface::Selection };
-        if offset % 4 >= 2 { return self.change_action_pin(id, surface); }
-        let directory = self.config.parent().unwrap_or(&self.exe).to_path_buf();
-        self.registry.toggle_action_visibility(&directory, &plugin, id, surface)?;
-        self.invalidate_action_catalog();
-        self.invalidate_plugin_detail_receipts();
-        self.refresh_plugin_details();
+        let Some(action) = actions.get(offset / 8) else { return Ok(()); };
+        match offset % 8 {
+            0 | 1 => {
+                let slot = offset % 2;
+                if !action.surfaces[slot] { return Ok(()); }
+                let surface = if slot == 0 { Surface::Launcher } else { Surface::Selection };
+                let directory = self.config.parent().unwrap_or(&self.exe).to_path_buf();
+                self.registry.toggle_action_visibility(&directory, &plugin, &action.id, surface)?;
+                self.invalidate_action_catalog();
+                self.invalidate_plugin_detail_receipts();
+                self.sync_action_hotkeys();
+                self.refresh_plugin_details();
+                Ok(())
+            }
+            2 | 3 => {
+                let slot = offset % 2;
+                if !action.surfaces[slot] { return Ok(()); }
+                let surface = if slot == 0 { Surface::Launcher } else { Surface::Selection };
+                self.change_action_pin(&action.id, surface)
+            }
+            4 if action.supports_alias => {
+                let initial = action.aliases.join(" ");
+                let prompt = format!("为「{}」设置快捷主页查询别名（空格或逗号分隔，最多 8 个；留空则清除）：", action.title);
+                if let Some(input) = prompt_action_aliases_dialog(self.h, "设置查询别名", &prompt, &initial) {
+                    self.set_action_aliases(&plugin, &action.id, &input)?;
+                }
+                Ok(())
+            }
+            5 if action.supports_hotkey => {
+                let initial = self.settings.action_hotkeys.get(&action.id).map(String::as_str).unwrap_or("");
+                let prompt = format!("为「{}」设置全局快捷键（如 Ctrl+Alt+E；留空或点「清除」取消）：", action.title);
+                if let Some(input) = prompt_action_hotkey_dialog(self.h, "设置全局快捷键", &prompt, initial) {
+                    self.set_action_hotkey(&plugin, &action.id, &input)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn set_action_aliases(&mut self, plugin: &str, action_id: &str, raw: &str) -> Res<()> {
+        if !self.registry.managed_actions(plugin).any(|action| action.id == action_id && action.supports_alias) {
+            return Err("该动作不支持设置查询别名。".into());
+        }
+        let aliases = core::parse_action_aliases_input(raw)?;
+        if let Some((alias, other)) = self.registry.action_alias_conflict(action_id, &aliases) {
+            return Err(format!("查询别名「{alias}」已被动作「{other}」占用。"));
+        }
+        let mut next = self.settings.action_aliases.clone();
+        let cleared = aliases.is_empty();
+        if cleared {
+            next.remove(action_id);
+        } else {
+            next.insert(action_id.to_owned(), aliases);
+        }
+        let value = serde_json::to_string(&next).map_err(|error| error.to_string())?;
+        self.save_config_field(|raw| core::patch_config_field(raw, "ActionAliases", &value))?;
+        self.settings.action_aliases = next;
+        self.refresh_registry();
+        if self.view == View::Plugins { self.refresh_plugin_details(); }
+        self.status(if cleared { "已清除查询别名。" } else { "查询别名已保存。" });
         Ok(())
+    }
+
+    fn set_action_hotkey(&mut self, plugin: &str, action_id: &str, raw: &str) -> Res<()> {
+        if !self.registry.managed_actions(plugin).any(|action| action.id == action_id && action.supports_hotkey) {
+            return Err("该动作不支持设置全局快捷键。".into());
+        }
+        let parsed = Hotkeys::validate_action_hotkey(&self.settings, action_id, raw)?;
+        let mut next = self.settings.action_hotkeys.clone();
+        let label = match &parsed {
+            Some((canonical, _)) => {
+                next.insert(action_id.to_owned(), canonical.clone());
+                Some(canonical.clone())
+            }
+            None => {
+                next.remove(action_id);
+                None
+            }
+        };
+        let value = serde_json::to_string(&next).map_err(|error| error.to_string())?;
+        self.ensure_config_revision()?;
+        let register_combo = parsed.map(|(_, combo)| combo)
+            .filter(|_| self.registry.action_is_enabled_for_hotkey(action_id));
+        let config = &self.config;
+        let baseline = &self.config_revision;
+        let snapshot = &self.settings;
+        let mut written: Option<String> = None;
+        let persist = || -> Res<()> {
+            let revision = ConfigRevision::read(config)?;
+            if baseline.as_ref() != Some(&revision) {
+                return Err(SETTINGS_FILE_CONFLICT.into());
+            }
+            let initial;
+            let raw_json = match &revision {
+                ConfigRevision::Missing => {
+                    initial = serde_json::to_string(snapshot).map_err(|error| error.to_string())?;
+                    &initial
+                }
+                ConfigRevision::File(raw) => raw,
+            };
+            let data = core::patch_config_field(raw_json, "ActionHotkeys", &value)?;
+            if data.len() as u64 > ConfigRevision::MAX_BYTES { return Err("配置超过 2 MiB。".into()); }
+            let parent = config.parent().ok_or("找不到配置目录。")?;
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            native::save_json_checked(parent, "config.json", &data, || {
+                if baseline.as_ref() != Some(&ConfigRevision::read(config)?) {
+                    return Err(SETTINGS_FILE_CONFLICT.into());
+                }
+                Ok(())
+            })?;
+            written = Some(data);
+            Ok(())
+        };
+        self.hotkeys.replace_action(self.h, action_id, register_combo, persist)?;
+        if let Some(data) = written {
+            self.config_revision = Some(ConfigRevision::File(data));
+        }
+        self.settings.action_hotkeys = next;
+        if self.view == View::Plugins { self.refresh_plugin_details(); }
+        self.status(&match label {
+            Some(hk) => format!("已设置全局快捷键：{hk}"),
+            None => "已清除全局快捷键。".into(),
+        });
+        Ok(())
+    }
+
+    fn sync_action_hotkeys(&mut self) {
+        let desired = Hotkeys::desired_actions(&self.settings, |id| self.registry.action_is_enabled_for_hotkey(id));
+        let _failed = self.hotkeys.sync_actions(self.h, &desired);
     }
 
     fn change_plugin_window_mode(&mut self, plugin: &str) -> Res<()> {
@@ -6801,7 +7339,13 @@ impl App {
         self.save_config_field(|raw| core::patch_config_field(raw, "EmbeddedPluginEditors", &value))?;
         self.settings.embedded_plugin_editors = choices;
         if !embed { self.plugin_settings_drafts[index] = None; }
-        self.status(if embed { "下次从快捷主页内打开插件设置。" } else { "下次在独立窗口打开插件设置。" });
+        let notice = match (plugin, embed) {
+            (plugins::SHORTCUTS, true) => "下次在快捷主页内打开快捷指令设置与运行页。",
+            (plugins::SHORTCUTS, false) => "下次在独立窗口打开快捷指令设置与运行页。",
+            (_, true) => "下次从快捷主页内打开插件设置。",
+            (_, false) => "下次在独立窗口打开插件设置。",
+        };
+        self.status(notice);
         Ok(())
     }
 
@@ -6875,6 +7419,7 @@ impl App {
         self.registry.toggle_visibility(user, id, surface)?;
         self.invalidate_plugin_detail_receipts();
         self.invalidate_action_catalog();
+        self.sync_action_hotkeys();
         self.refresh_plugin_details();
         self.status("插件入口偏好已保存。");
         Ok(())
@@ -6885,6 +7430,7 @@ impl App {
         self.invalidate_action_catalog();
         let user = self.config.parent().unwrap_or(&self.exe);
         self.registry = Registry::load(&self.settings, &self.exe, user);
+        self.sync_action_hotkeys();
         self.sync_ordinary_composer(false, false);
         let invalid_credit = self.busy.as_ref().and_then(|job| job.launcher_use.as_ref())
             .is_some_and(|(plugin, id)| match plugin.as_str() {
@@ -7581,6 +8127,7 @@ impl App {
         };
         editor.resume(&self.settings);
         self.inline_plugin_returns_home = self.view == View::Home;
+        self.inline_plugin_returns_quick_workbench = self.view == View::QuickWorkbench;
         if self.inline_plugin_returns_home { self.settings_home_layout = self.home_layout_snapshot(); }
         self.parked_host_settings = self.settings_panel.replace(editor);
         self.switch(View::Settings);
@@ -7719,6 +8266,7 @@ impl App {
         let mut editor = self.settings_panel.take()?;
         self.shortcut_settings_home = None;
         self.inline_plugin_returns_home = false;
+        self.inline_plugin_returns_quick_workbench = false;
         editor.park(&self.settings);
         if keep_draft { self.plugin_settings_drafts[index] = Some(editor); }
         self.settings_panel = self.parked_host_settings.take();
@@ -7728,7 +8276,13 @@ impl App {
     fn return_to_plugins(&mut self, keep_draft: bool) {
         let direct = self.shortcut_settings_home.take();
         let return_home = self.inline_plugin_returns_home;
+        let return_workbench = self.inline_plugin_returns_quick_workbench;
         let Some(area) = self.detach_builtin_settings(keep_draft) else { return; };
+        if return_workbench && area == SettingsArea::Shortcuts && self.embedded_quick_run.is_some() {
+            self.switch(View::QuickWorkbench);
+            self.refresh_embedded_quick_workbench();
+            return;
+        }
         if return_home {
             self.switch(View::Home);
             return;
@@ -8022,6 +8576,7 @@ impl App {
 
     fn process_settings_outcome(&mut self) {
         self.process_quick_settings();
+        self.process_embedded_quick_workbench();
         if let Some(window) = &self.translation_window {
             match window.frame.take_event() {
                 Some(FrameEvent::Layout) => window.layout(),
@@ -8527,6 +9082,38 @@ impl App {
     }
 
     fn open_quick_workbench(&mut self) -> Res<()> {
+        if self.settings.embedded_plugin_editors.iter().any(|id| id == plugins::SHORTCUTS) {
+            self.open_embedded_quick_workbench()
+        } else {
+            self.open_detached_quick_workbench()
+        }
+    }
+
+    fn open_embedded_quick_workbench(&mut self) -> Res<()> {
+        if !self.registry.quick_workbench_enabled() {
+            return Err("快捷指令已停用，请先在插件管理中启用。".into());
+        }
+        if let Some(window) = &mut self.quick_settings {
+            if window.page == QuickPage::Run || window.frame.is_foreground() { window.park(&self.settings); }
+        }
+        if self.embedded_quick_run.is_none() {
+            let controls = Workbench::create_embedded(self.h)?;
+            controls.set_font(self.font);
+            self.embedded_quick_run = Some(QuickRunPage {
+                controls, rows: Vec::new(), raw: Vec::new(), catalog: None,
+            });
+        }
+        if self.view == View::Home {
+            self.settings_home_layout = self.home_layout_snapshot();
+        }
+        self.switch(View::QuickWorkbench);
+        self.reveal();
+        if let Some(run) = &self.embedded_quick_run { run.controls.focus_query(); }
+        self.refresh_embedded_quick_workbench();
+        Ok(())
+    }
+
+    fn open_detached_quick_workbench(&mut self) -> Res<()> {
         self.prepare_quick_output()?;
         let window = self.quick_settings.as_mut().ok_or("快捷指令窗口已关闭。")?;
         let from_quick = window.frame.is_foreground();
@@ -8542,9 +9129,220 @@ impl App {
         window.layout();
         if !window.frame.is_foreground() { return Ok(()); }
         if let Some(run) = &window.run { run.controls.focus_query(); }
-        if !from_quick && matches!(self.view, View::Home | View::Pick) { self.dismiss(); }
+        if !from_quick && matches!(self.view, View::Home | View::Pick | View::QuickWorkbench) {
+            if self.view == View::QuickWorkbench { self.switch(View::Home); }
+            self.dismiss();
+        }
         self.refresh_quick_workbench();
         Ok(())
+    }
+
+    fn refresh_embedded_quick_workbench(&mut self) {
+        let Some(run) = self.embedded_quick_run.as_ref() else { return; };
+        let raw = run.controls.query();
+        if run.catalog == Some(self.catalog_revision) && raw.as_ref() == Some(&run.raw)
+            && !run.controls.needs_rows()
+        {
+            run.controls.sync_run();
+            return;
+        }
+        let result = raw.as_ref().ok_or_else(|| "查询超出可读取范围。".to_owned())
+            .and_then(|raw| self.quick_workbench_matches(raw));
+        let (mut rows, mut status) = match result {
+            Ok(rows) => {
+                let status = if rows.is_empty() { "没有可运行的指令；可点右上角「指令设置」新增或检查规则。".into() }
+                    else { "选中后按 Enter 或点「运行所选指令」。".into() };
+                (rows, status)
+            }
+            Err(error) => (Vec::new(), error),
+        };
+        let labels: Vec<_> = rows.iter().map(|hit| Self::quick_workbench_label(&hit.command)).collect();
+        let Some(run) = self.embedded_quick_run.as_mut() else { return; };
+        if !run.controls.publish(&labels, None) {
+            rows.clear();
+            status = "无法显示指令结果，请重新输入。".into();
+        }
+        run.raw = raw.unwrap_or_default();
+        run.catalog = Some(self.catalog_revision);
+        run.rows = rows;
+        run.controls.status(&status);
+    }
+
+    fn process_embedded_quick_workbench(&mut self) {
+        if self.view != View::QuickWorkbench || unsafe { GetForegroundWindow() != self.h } {
+            return;
+        }
+        self.refresh_embedded_quick_workbench();
+        let queued = self.embedded_quick_run.as_ref().and_then(|run| run.controls.take_request());
+        if let Some(request) = queued {
+            if let Err(error) = self.run_embedded_quick_workbench(request) {
+                if self.view == View::QuickWorkbench && unsafe { GetForegroundWindow() == self.h } {
+                    if let Some(run) = &self.embedded_quick_run { run.controls.status(&error); }
+                }
+            }
+        }
+    }
+
+    fn run_embedded_quick_workbench(&mut self, request: quick_workbench::Request) -> Res<()> {
+        let stale = || "窗口、查询或指令已改变，未运行。".to_owned();
+        let run = self.embedded_quick_run.as_ref().filter(|_| self.view == View::QuickWorkbench).ok_or_else(stale)?;
+        let owner = self.h;
+        let hit = run.rows.get(request.row).cloned().ok_or_else(stale)?;
+        let raw = run.raw.clone();
+        let catalog = self.catalog_revision;
+        let command = hit.command.clone();
+        let is_current = |app: &Self| {
+            !app.quit && catalog == app.catalog_revision && !has_pending_session_event_since(0)
+                && !EVENTS.with(|events| events.borrow().iter().any(|event| matches!(event, Event::Tray(_))))
+                && !Self::quick_window_transition_pending(owner)
+                && app.view == View::QuickWorkbench && unsafe { GetForegroundWindow() == owner }
+                && app.embedded_quick_run.as_ref().is_some_and(|run| run.catalog == Some(catalog)
+                    && run.raw == raw && run.controls.query().as_ref() == Some(&raw)
+                    && run.controls.accepts(request) && run.rows.get(request.row) == Some(&hit))
+        };
+        let verify = |app: &Self| -> Res<()> {
+            if app.user_job_active() { return Err("已有操作在运行，可去「快捷指令输出」查看或取消。".into()); }
+            if !app.registry.quick_workbench_enabled() { return Err("快捷指令未启用或无法核对启停状态。".into()); }
+            if !is_current(app) || !app.quick_workbench_matches(&raw)?.contains(&hit) { return Err(stale()); }
+            let user = app.config.parent().ok_or_else(stale)?;
+            app.ensure_config_revision()?;
+            if !Registry::enabled_on_disk(user, plugins::SHORTCUTS, true)? || !is_current(app) {
+                return Err(stale());
+            }
+            Ok(())
+        };
+        verify(self)?;
+        let user = self.config.parent().ok_or("配置目录不存在。")?;
+        let program = native::script_path(&command, &self.exe, user)?;
+        if command.confirm {
+            let message = Self::quick_text_confirmation(&command, &program, &hit.input);
+            let answer = dialog(owner, &message, "确认执行", MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONQUESTION);
+            if catalog == self.catalog_revision && !has_pending_session_event_since(0)
+                && !Self::quick_window_transition_pending(owner)
+                && self.view == View::QuickWorkbench && unsafe { GetForegroundWindow() == owner }
+            {
+                if let Some(run) = self.embedded_quick_run.as_ref().filter(|run|
+                    run.raw == raw && run.controls.query().as_ref() == Some(&raw))
+                {
+                    run.controls.restore_dialog_focus(request, owner);
+                }
+            }
+            if answer != IDOK { return Ok(()); }
+        }
+        if native::script_path(&command, &self.exe, user)? != program {
+            return Err("指令程序路径已变化，请重新确认。".into());
+        }
+        verify(self)?;
+        self.prepare_quick_output()?;
+        self.start_quick_text_script(command, program, hit.input, None)
+    }
+
+    fn preprocess_embedded_quick_workbench(&self, message: &MSG) -> bool {
+        if self.view != View::QuickWorkbench || unsafe { GetForegroundWindow() != self.h } {
+            return false;
+        }
+        let Some(run) = self.embedded_quick_run.as_ref().filter(|run| run.controls.owns(message.hwnd)) else {
+            return false;
+        };
+        if message.wParam == VK_RETURN as usize
+            && matches!(message.message, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYUP)
+        {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LWIN, VK_RWIN};
+            let key_up = message.message == WM_KEYUP;
+            let release_bits = 3isize << 30;
+            let plain = message.message != WM_SYSKEYUP
+                && (!key_up || message.lParam & release_bits == release_bits)
+                && unsafe {
+                    [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN].into_iter()
+                        .all(|key| GetKeyState(i32::from(key)) >= 0)
+                        && !probe_ime(message.hwnd).is_active()
+                };
+            if !plain {
+                run.controls.cancel_enter();
+                return false;
+            }
+            return run.controls.handle_enter(message.hwnd, key_up, message.lParam & (1 << 30) != 0);
+        }
+        if message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE as usize
+            && !unsafe { probe_ime(message.hwnd) }.is_active()
+        {
+            if message.lParam & (1 << 30) == 0 {
+                enqueue(Event::Command(NAV_HOME, 0));
+            }
+            return true;
+        }
+        if message.message == WM_KEYDOWN && message.wParam == VK_TAB as usize {
+            return unsafe { IsDialogMessageW(self.h, message) != 0 };
+        }
+        false
+    }
+
+    fn trigger_action_hotkey(&mut self, action_id: &str) -> Res<()> {
+        let Some(target) = self.registry.action_hotkey_target(action_id) else {
+            return Ok(());
+        };
+        let user = self.config.parent().unwrap_or(&self.exe);
+        match target {
+            plugins::ActionHotkeyTarget::OpenQuickWorkbench => {
+                if !Registry::enabled_on_disk(user, plugins::SHORTCUTS, true)? {
+                    return Err("快捷指令已停用，全局快捷键不可用。".into());
+                }
+                self.open_quick_workbench()
+            }
+            plugins::ActionHotkeyTarget::OpenAnywhereSettings => {
+                if !Registry::enabled_on_disk(user, plugins::ANYWHERE, true)?
+                    || !Registry::action_visibility_on_disk(user, plugins::ANYWHERE, action_id, Surface::Launcher)?
+                {
+                    return Err("AI Anywhere 已停用或已隐藏，全局快捷键不可用。".into());
+                }
+                if self.settings.embedded_plugin_editors.iter().any(|id| id == plugins::ANYWHERE) {
+                    self.open_inline_builtin_settings(SettingsArea::Anywhere)?;
+                    self.reveal();
+                    Ok(())
+                } else {
+                    self.open_detached_anywhere_settings_from_management()
+                }
+            }
+            plugins::ActionHotkeyTarget::OpenConversation => {
+                if !Registry::enabled_on_disk(user, plugins::ANYWHERE, true)?
+                    || !Registry::action_visibility_on_disk(user, plugins::ANYWHERE, action_id, Surface::Launcher)?
+                {
+                    return Err("AI Anywhere 已停用或已隐藏，全局快捷键不可用。".into());
+                }
+                self.open_ordinary_from_host(None)
+            }
+            plugins::ActionHotkeyTarget::OpenSettings => self.graphical_settings(),
+            plugins::ActionHotkeyTarget::System => {
+                let (report, _) = native::system();
+                self.log = report;
+                self.switch(View::Log);
+                self.reveal();
+                Ok(())
+            }
+            plugins::ActionHotkeyTarget::LauncherQuery { plugin, id, title, query } => {
+                let default_on = matches!(plugin.as_str(), plugins::ANYWHERE | plugins::SHORTCUTS);
+                if !Registry::enabled_on_disk(user, &plugin, default_on)?
+                    || !Registry::action_visibility_on_disk(user, &plugin, &id, Surface::Launcher)?
+                {
+                    return Err(format!("「{title}」已停用或已在首页隐藏，全局快捷键不可用。"));
+                }
+                if self.view != View::Home { self.switch(View::Home); }
+                if self.launcher_object.kind() != InputKind::None { self.restore_launcher_draft(); }
+                self.reveal_launcher();
+                set(self.search, &query);
+                let len = wide(&query).len().saturating_sub(1);
+                send(self.search, EM_SETSEL, len, len as isize);
+                self.rebuild_home_edit();
+                if let Some(row) = self.items.iter().position(|(_, action)| {
+                    matches!(action, Action::Registered(hit) if hit.id == id)
+                }) {
+                    self.select_row(row);
+                    self.refresh_inline_preview();
+                }
+                self.status(&format!("已通过全局快捷键定位「{title}」；按 Enter 确认执行。"));
+                Ok(())
+            }
+        }
     }
 
     fn refresh_quick_workbench(&mut self) {
@@ -11494,7 +12292,7 @@ impl App {
             View::Quick => self.quick_copy_text(false)?,
             View::Log => self.log_text(),
             View::Translation => &self.translation_output.text,
-            View::Home | View::Plugins | View::Settings => "",
+            View::Home | View::Plugins | View::Settings | View::QuickWorkbench => "",
         };
         if text.trim().is_empty() {
             return Err("没有内容可复制。".into());
@@ -11551,7 +12349,7 @@ impl App {
             View::Log if self.offline_text_report.is_some() => None,
             View::Log => Some(self.log_text()),
             View::Translation => Some(&self.translation_output.text),
-            View::Home | View::Pick | View::Plugins | View::Settings => None,
+            View::Home | View::Pick | View::Plugins | View::Settings | View::QuickWorkbench => None,
         }
     }
     fn reply_export(&self) -> Result<(&str, Option<&str>), &'static str> {
@@ -12029,7 +12827,7 @@ impl App {
             // Sent/reentrant or previously queued internal events have no source
             // MSG timestamp. Do not apply them to a new recorder or execute an
             // action under it; only the exact fresh posted receipt may record.
-            Event::Hot(id, combo) if self.view == View::Settings && self.hotkeys.action(id, combo).is_some()
+            Event::Hot(id, combo) if self.view == View::Settings && self.hotkeys.matches_any(id, combo)
                 && self.settings_panel.as_ref().is_some_and(|p| p.recording_hotkey(self.h)) => {}
             Event::Hot(id, combo) if self.hotkeys.action(id, combo) == Some(0) => {
                 INPUT_EPOCH.with(InputEpoch::invalidate);
@@ -12048,6 +12846,12 @@ impl App {
             Event::Hot(id, combo) if self.hotkeys.action(id, combo) == Some(1) => {
                 INPUT_EPOCH.with(InputEpoch::invalidate);
                 self.capture()
+            }
+            Event::Hot(id, combo) if self.hotkeys.action_id(id, combo).is_some() => {
+                INPUT_EPOCH.with(InputEpoch::invalidate);
+                if let Some(action_id) = self.hotkeys.action_id(id, combo).map(str::to_owned) {
+                    self.trigger_action_hotkey(&action_id)?;
+                }
             }
             Event::MouseCapture(target, anchor) => {
                 if let Some(until) = self.side_test_until {
@@ -12166,6 +12970,12 @@ impl App {
                 (NAV_ANSWER, 0) => self.switch(View::Answer),
                 (NAV_QUICK_RUN, 0) if self.focus_for_pick_action() && unsafe { GetForegroundWindow() == self.h } => {
                     self.open_quick_workbench()?;
+                }
+                (NAV_QUICK_SETTINGS, 0) if self.view == View::QuickWorkbench => {
+                    self.open_inline_builtin_settings(SettingsArea::Shortcuts)?;
+                }
+                (NAV_QUICK_DETACH, 0) if self.view == View::QuickWorkbench => {
+                    self.open_detached_quick_workbench()?;
                 }
                 (NAV_LOG, 0) if self.focus_for_pick_action() && unsafe { GetForegroundWindow() == self.h } => {
                     self.prepare_quick_output()?;
@@ -12552,6 +13362,12 @@ impl App {
                 if m.lParam & (1 << 30) == 0 { send(f, BM_CLICK, 0, 0); }
                 return true;
             }
+            if self.view == View::QuickWorkbench && key == VK_RETURN && plain
+                && [self.quick_workbench_settings_btn, self.quick_workbench_detach_btn, self.nav[0]].contains(&f)
+            {
+                if m.lParam & (1 << 30) == 0 { send(f, BM_CLICK, 0, 0); }
+                return true;
+            }
             if self.view == View::Log && self.offline_text_report.is_some() && key == VK_RETURN
                 && m.hwnd == f && (f == self.offline_text_copy || f == self.nav[0])
             {
@@ -12602,7 +13418,7 @@ impl App {
                     self.restore_launcher_draft();
                     return true;
                 }
-                if self.view == View::Settings { self.switch(View::Home); }
+                if self.view == View::Settings || self.view == View::QuickWorkbench { self.switch(View::Home); }
                 else { self.dismiss_and_return(); }
                 return true;
             }
@@ -13072,6 +13888,8 @@ impl App {
             // Selection is applied only after the same-row release is accepted.
             true
         } else if self.preprocess_settings_header(message) {
+            true
+        } else if self.preprocess_embedded_quick_workbench(message) {
             true
         } else if let Some(panel) = self.settings_panel.as_mut().filter(|_| self.view == View::Settings) {
             panel.preprocess(message)
@@ -27820,5 +28638,113 @@ mod tray_callback_tests {
             DestroyWindow(h);
             UnregisterClassW(class.as_ptr(), instance);
         }
+    }
+
+    #[test]
+    fn v08_action_aliases_hotkeys_and_embedded_quick_workbench_fixture() {
+        let root = std::env::temp_dir().join(format!("QingDock-V08Features-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let instance = unsafe { GetModuleHandleW(null()) };
+        let class = wide("QingDockV08FeatureTest");
+        unsafe {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(wnd),
+                hInstance: instance,
+                lpszClassName: class.as_ptr(),
+                ..std::mem::zeroed()
+            };
+            assert_ne!(RegisterClassW(&wc), 0);
+        }
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW, class.as_ptr(), wide("v08-test").as_ptr(), WS_OVERLAPPEDWINDOW,
+                0, 0, 760, 540, null_mut(), null_mut(), instance, null(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        let mut app = unsafe { App::new(hwnd, true, null_mut()) }.expect("init app");
+        app.config = root.join("config.json");
+        let initial_json = serde_json::to_string_pretty(&app.settings).unwrap();
+        std::fs::write(&app.config, &initial_json).unwrap();
+        app.config_revision = Some(ConfigRevision::File(initial_json));
+        app.refresh_registry();
+
+        // 1. Action query aliases persist to config.json, match in Home, reject conflicts, and clear cleanly.
+        let echo_id = "qingdock.shortcuts/echo";
+        app.set_action_aliases(plugins::SHORTCUTS, echo_id, "huixian, hx").unwrap();
+        assert_eq!(app.settings.action_aliases.get(echo_id).unwrap(), &vec!["huixian".to_owned(), "hx".to_owned()]);
+        let persisted = Settings::parse(&std::fs::read_to_string(&app.config).unwrap()).unwrap();
+        assert_eq!(persisted.action_aliases.get(echo_id).unwrap(), &vec!["huixian".to_owned(), "hx".to_owned()]);
+        set(app.search, "huixian 轻坞");
+        app.rebuild_home_edit();
+        assert!(app.items.iter().any(|(_, action)| matches!(
+            action, Action::Registered(hit) if hit.id == echo_id && hit.input == "轻坞"
+        )));
+        assert!(app.set_action_aliases(plugins::ANYWHERE, "core/home/anywhere-settings", "huixian").is_err());
+
+        // 2. Per-action global hotkeys persist, register natively, locate action without auto-running, and respect disable.
+        let before_jobs = app.next;
+        app.set_action_hotkey(plugins::SHORTCUTS, echo_id, "ctrl+alt+shift+f19").unwrap();
+        assert_eq!(app.settings.action_hotkeys.get(echo_id).map(String::as_str), Some("Ctrl+Alt+Shift+F19"));
+        let (hk_id, hk_packed) = app.hotkeys.fixture_action_message(echo_id).expect("registered echo hotkey");
+        app.switch(View::Log);
+        app.event(Event::Hot(hk_id, hk_packed)).unwrap();
+        assert_eq!(app.view, View::Home);
+        assert_eq!(app.next, before_jobs, "global hotkey must not silently execute a local script");
+        assert!(app.busy.is_none());
+        let selected = app.items.get(app.selected_row() as usize);
+        assert!(matches!(selected, Some((_, Action::Registered(hit))) if hit.id == echo_id));
+
+        // Disabling the plugin on disk rejects triggering the stale hotkey.
+        let enabled_file = root.join("plugins-enabled.json");
+        std::fs::write(&enabled_file, format!(r#"{{"{}":false}}"#, plugins::SHORTCUTS)).unwrap();
+        assert!(app.trigger_action_hotkey(echo_id).is_err());
+        std::fs::remove_file(&enabled_file).unwrap();
+
+        // Clearing aliases and hotkeys removes them cleanly.
+        app.set_action_aliases(plugins::SHORTCUTS, echo_id, "").unwrap();
+        assert!(!app.settings.action_aliases.contains_key(echo_id));
+        app.set_action_hotkey(plugins::SHORTCUTS, echo_id, "").unwrap();
+        assert!(app.hotkeys.fixture_action_message(echo_id).is_none());
+
+        // 3. Embedded Quick Commands runner workbench inside main launcher window.
+        app.change_plugin_window_mode(plugins::SHORTCUTS).unwrap();
+        assert!(app.settings.embedded_plugin_editors.iter().any(|id| id == plugins::SHORTCUTS));
+        app.set_action_hotkey(plugins::SHORTCUTS, plugins::PICK_QUICK_WORKBENCH, "Ctrl+Alt+Shift+F20").unwrap();
+        let (wb_id, wb_packed) = app.hotkeys.fixture_action_message(plugins::PICK_QUICK_WORKBENCH).expect("workbench hotkey");
+        set(app.search, "记事本");
+        app.rebuild_home_edit();
+        app.event(Event::Hot(wb_id, wb_packed)).unwrap();
+        assert_eq!(app.view, View::QuickWorkbench);
+        assert!(app.quick_settings.is_none(), "embedded workbench must not open detached frame");
+        let run = app.embedded_quick_run.as_ref().expect("embedded workbench created");
+        let (wb_query, wb_results, _) = run.controls.fixture_controls();
+        set(wb_query, "echo 苹果");
+        app.refresh_embedded_quick_workbench();
+        let run = app.embedded_quick_run.as_ref().unwrap();
+        assert!(run.rows.iter().any(|hit| hit.command.keyword == "echo" && hit.input == "苹果"));
+        assert!(send(wb_results, LB_GETCOUNT, 0, 0) >= 1);
+        assert_eq!(app.next, before_jobs);
+
+        // Switching to embedded Shortcuts settings and back returns to QuickWorkbench.
+        app.event(Event::Command(NAV_QUICK_SETTINGS, 0)).unwrap();
+        assert_eq!(app.view, View::Settings);
+        assert_eq!(app.builtin_settings_area(), Some(SettingsArea::Shortcuts));
+        app.event(Event::Command(NAV_HOME, 0)).unwrap();
+        assert_eq!(app.view, View::QuickWorkbench);
+
+        // Returning to Home hides embedded workbench and restores prior search query.
+        app.event(Event::Command(NAV_HOME, 0)).unwrap();
+        assert_eq!(app.view, View::Home);
+        assert_eq!(get(app.search), "记事本");
+
+        app.hotkeys.clear(app.h);
+        drop(app);
+        unsafe {
+            DestroyWindow(hwnd);
+            UnregisterClassW(class.as_ptr(), instance);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

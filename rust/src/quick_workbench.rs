@@ -40,9 +40,35 @@ struct Press {
     raw: Vec<u16>,
 }
 
+#[derive(Clone, Copy)]
+enum Host {
+    Frame(Identity),
+    Embedded(HWND),
+}
+
+impl Host {
+    fn hwnd(self) -> HWND {
+        match self {
+            Self::Frame(frame) => frame.hwnd,
+            Self::Embedded(hwnd) => hwnd,
+        }
+    }
+
+    fn accepts_ui(self) -> bool {
+        match self {
+            Self::Frame(frame) => frame.accepts_ui(),
+            Self::Embedded(hwnd) => unsafe {
+                !hwnd.is_null() && GetForegroundWindow() == hwnd
+                    && IsWindowVisible(hwnd) != 0 && IsWindowEnabled(hwnd) != 0
+                    && IsIconic(hwnd) == 0
+            },
+        }
+    }
+}
+
 struct Slot {
     hwnd: HWND,
-    frame: Identity,
+    host: Host,
     id: u64,
     revision: u64,
     dirty: bool,
@@ -90,7 +116,7 @@ unsafe fn press(pane: HWND, from: HWND, source: PressSource) {
         selected_row(pane).zip(read_query(head))
     } else { None };
     slot_for(pane, |slot| {
-        slot.held = candidate.filter(|_| slot.shown && !slot.dirty && slot.pending.is_none() && slot.frame.accepts_ui())
+        slot.held = candidate.filter(|_| slot.shown && !slot.dirty && slot.pending.is_none() && slot.host.accepts_ui())
             .map(|(row, raw)| Press {
                 source, request: Request { editor: slot.id, revision: slot.revision, from, row }, raw,
             });
@@ -109,18 +135,18 @@ unsafe fn release(pane: HWND, from: HWND, source: PressSource) -> Option<Request
         && !crate::app::probe_ime(head).is_active()
         && selected_row(pane) == Some(request.row) && read_query(head).as_ref() == Some(&press.raw);
     (current && slot_for(pane, |slot| slot.shown && !slot.dirty && slot.pending.is_none()
-        && slot.id == request.editor && slot.revision == request.revision && slot.frame.accepts_ui()).unwrap_or(false))
+        && slot.id == request.editor && slot.revision == request.revision && slot.host.accepts_ui()).unwrap_or(false))
         .then_some(request)
 }
 
 fn queue_action(pane: HWND, request: Request) {
     slot_for(pane, |slot| {
         if slot.shown && !slot.dirty && slot.pending.is_none()
-            && slot.id == request.editor && slot.revision == request.revision && slot.frame.accepts_ui()
+            && slot.id == request.editor && slot.revision == request.revision && slot.host.accepts_ui()
             && unsafe { GetFocus() } == request.from
         {
             slot.pending = Some(request);
-            unsafe { PostMessageW(slot.frame.hwnd, WM_NULL, 0, 0); }
+            unsafe { PostMessageW(slot.host.hwnd(), WM_NULL, 0, 0); }
         }
     });
 }
@@ -187,7 +213,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) ->
                         slot.held = None;
                         slot.button_release = None;
                         if id == SEARCH { slot.dirty = true; }
-                        PostMessageW(slot.frame.hwnd, WM_NULL, 0, 0);
+                        PostMessageW(slot.host.hwnd(), WM_NULL, 0, 0);
                     }
                 });
             } else if (id, code) == (RUN, 0) && GetFocus() == from
@@ -229,6 +255,15 @@ pub(crate) struct Workbench {
 impl Workbench {
     pub(crate) fn create(owner: HWND) -> Res<Self> {
         let frame = plugin_frame::identity(owner).ok_or("快捷指令窗口已关闭。")?;
+        Self::create_with_host(owner, Host::Frame(frame))
+    }
+
+    pub(crate) fn create_embedded(host: HWND) -> Res<Self> {
+        if host.is_null() { return Err("主窗口不可用。".into()); }
+        Self::create_with_host(host, Host::Embedded(host))
+    }
+
+    fn create_with_host(owner: HWND, host: Host) -> Res<Self> {
         unsafe {
             let module = GetModuleHandleW(null());
             let class = wide(CLASS);
@@ -275,10 +310,19 @@ impl Workbench {
                 value
             });
             SLOTS.with(|slots| slots.borrow_mut().push(Slot {
-                hwnd, frame, id: generation, revision: 0, dirty: true, shown: false, pending: None,
+                hwnd, host, id: generation, revision: 0, dirty: true, shown: false, pending: None,
                 held: None, button_release: None, destroyed: false,
             }));
             Ok(Self { hwnd, generation, search, results, run, label, status })
+        }
+    }
+
+    pub(crate) fn set_font(&self, font: *mut std::ffi::c_void) {
+        if font.is_null() { return; }
+        unsafe {
+            for field in [self.label, self.search, self.results, self.run, self.status] {
+                SendMessageW(field, WM_SETFONT, font as usize, 1);
+            }
         }
     }
 
@@ -359,7 +403,7 @@ impl Workbench {
     }
 
     pub(crate) fn focus_query(&self) {
-        if self.slot(|s| s.shown && s.frame.accepts_ui()).unwrap_or(false)
+        if self.slot(|s| s.shown && s.host.accepts_ui()).unwrap_or(false)
             && unsafe { IsWindowVisible(self.search) != 0 }
         {
             unsafe { SetFocus(self.search); }
@@ -374,7 +418,7 @@ impl Workbench {
 
     pub(crate) fn handle_enter(&self, child: HWND, key_up: bool, repeated: bool) -> bool {
         if unsafe { GetFocus() != child } || ![self.search, self.results, self.run].contains(&child)
-            || !self.slot(|s| s.shown && s.frame.accepts_ui()).unwrap_or(false)
+            || !self.slot(|s| s.shown && s.host.accepts_ui()).unwrap_or(false)
         {
             self.cancel_enter();
             return false;
@@ -402,7 +446,7 @@ impl Workbench {
     }
 
     fn owns_request(&self, request: Request) -> bool {
-        self.slot(|s| s.shown && !s.dirty && s.pending.is_none() && s.frame.accepts_ui()
+        self.slot(|s| s.shown && !s.dirty && s.pending.is_none() && s.host.accepts_ui()
             && s.id == request.editor && s.revision == request.revision).unwrap_or(false)
             && [self.results, self.run].contains(&request.from)
             && self.selected() == Some(request.row)

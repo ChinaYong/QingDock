@@ -55,7 +55,7 @@ pub(crate) fn suppress_unrouted_hotkey(host: HWND, time: u32) -> bool {
 }
 pub(crate) fn expired_hotkey(host: HWND, message: &MSG, bindings: &crate::hotkeys::Hotkeys) -> bool {
     message.message == WM_HOTKEY && message.hwnd == host
-        && bindings.action(message.wParam, message.lParam).is_some() && closed_at(host, message.time)
+        && bindings.matches_any(message.wParam, message.lParam) && closed_at(host, message.time)
 }
 fn stop_if(test: impl FnOnce(Armed) -> bool) {
     if let Some(a) = ARMED.get().filter(|a| test(*a)) {
@@ -137,7 +137,7 @@ pub(super) fn input(editor: &Editor, host: HWND, m: &MSG, bindings: &crate::hotk
         // action() normally masks bits. Here require the exact registered receipt,
         // never reinterpret a malformed ID/payload as a typed shortcut.
         if a.is_none() || m.hwnd != host || m.lParam < 0 || (m.lParam as usize) & !0xffff000f != 0
-            || bindings.action(m.wParam, m.lParam).is_none() { return false; }
+            || !bindings.matches_any(m.wParam, m.lParam) { return false; }
         ((m.lParam as u32) & 15, (m.lParam as u32) >> 16)
     } else {
         if m.hwnd != button { return false; }
