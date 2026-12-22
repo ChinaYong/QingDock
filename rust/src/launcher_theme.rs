@@ -53,24 +53,24 @@ const fn rgb(r: u32, g: u32, b: u32) -> u32 {
 }
 
 const DARK: Palette = Palette {
-    background: rgb(17, 22, 34),
-    surface: rgb(27, 36, 53),
-    selection: rgb(42, 57, 84),
-    outline: rgb(104, 122, 152),
-    text: rgb(242, 246, 253),
-    muted: rgb(168, 184, 209),
-    accent: rgb(145, 185, 255),
+    background: rgb(0x1B, 0x1E, 0x26),
+    surface: rgb(0x25, 0x29, 0x34),
+    selection: rgb(0x2A, 0x3B, 0x52),
+    outline: rgb(0x70, 0x80, 0x9C),
+    text: rgb(0xF5, 0xF7, 0xFC),
+    muted: rgb(0xC8, 0xD0, 0xDC),
+    accent: rgb(0x74, 0xC6, 0xFF),
     dark: true,
 };
 
 const LIGHT: Palette = Palette {
-    background: rgb(244, 247, 252),
-    surface: rgb(255, 255, 255),
-    selection: rgb(219, 233, 255),
-    outline: rgb(108, 125, 151),
-    text: rgb(19, 34, 58),
-    muted: rgb(72, 86, 107),
-    accent: rgb(36, 80, 159),
+    background: rgb(0xF3, 0xF5, 0xF9),
+    surface: rgb(0xFF, 0xFF, 0xFF),
+    selection: rgb(0xDF, 0xED, 0xFA),
+    outline: rgb(0x6E, 0x7A, 0x8C),
+    text: rgb(0x18, 0x1A, 0x1E),
+    muted: rgb(0x47, 0x4E, 0x57),
+    accent: rgb(0x00, 0x5D, 0xA6),
     dark: false,
 };
 
@@ -118,14 +118,14 @@ fn home_empty_badge(left: i32, width: i32, content_top: i32, label_top: i32, dpi
 #[cfg(windows)]
 mod win {
     use super::{home_empty_badge, resolve_palette, rgb, InterfaceFont, Palette, ThemeChoice};
-    use crate::native::wide;
+    use crate::{
+        native::wide,
+        ui_d2d, ui_home, ui_icons::UiIcon, ui_pick, ui_tokens::UiTokens,
+    };
     use std::{cell::{Cell, RefCell}, ptr::{null, null_mut}};
     use windows_sys::Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-        Graphics::{
-            Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_ROUND},
-            Gdi::*,
-        },
+        Graphics::Gdi::*,
         System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
         UI::{
             Accessibility::{HIGHCONTRASTW, HCF_HIGHCONTRASTON},
@@ -161,9 +161,14 @@ mod win {
         static BODY: RefCell<Option<Brushes>> = const { RefCell::new(None) };
         static SEARCH: Cell<(RECT, HWND)> = const { Cell::new((RECT { left: 0, top: 0, right: 0, bottom: 0 }, null_mut())) };
         static PRIMARY_STATIC: Cell<HWND> = const { Cell::new(null_mut()) };
+        static SURFACE_STATICS: Cell<[HWND; 3]> = const { Cell::new([null_mut(); 3]) };
     }
     pub fn palette() -> Option<Palette> {
         ACTIVE.with(Cell::get)
+    }
+
+    pub(crate) fn tokens() -> Option<UiTokens> {
+        palette().map(|p| if p.dark { UiTokens::DARK } else { UiTokens::LIGHT })
     }
 
     pub(crate) unsafe fn create_interface_font(preference: &InterfaceFont, height: i32, weight: i32) -> (HFONT, bool) {
@@ -256,13 +261,8 @@ mod win {
                 Brushes(CreateSolidBrush(p.background), CreateSolidBrush(p.surface))
             });
         });
-        let mode = i32::from(next.is_some_and(|p| p.dark));
-        let corner = if next.is_some() { DWMWCP_ROUND } else { DWMWCP_DEFAULT };
-        unsafe {
-            // These attributes are optional on older Windows builds.
-            DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, (&mode as *const i32).cast(), 4);
-            DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE as u32, (&corner as *const i32).cast(), 4);
-        }
+        let ui_tok = next.map(|p| if p.dark { UiTokens::DARK } else { UiTokens::LIGHT });
+        ui_d2d::apply_win11_chrome(hwnd, ui_tok);
         invalidate(hwnd);
     }
     pub fn search_frame(rect: RECT, edit: HWND) {
@@ -270,6 +270,9 @@ mod win {
     }
     pub fn primary_static(hwnd: HWND) {
         PRIMARY_STATIC.with(|s| s.set(hwnd));
+    }
+    pub fn surface_statics(handles: [HWND; 3]) {
+        SURFACE_STATICS.with(|s| s.set(handles));
     }
     pub fn invalidate(hwnd: HWND) {
         unsafe { RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN); }
@@ -319,6 +322,9 @@ mod win {
     pub(crate) fn layout_home_empty_badge(owner: HWND, left: i32, width: i32, content_top: i32, label_top: i32, dpi: u32) {
         let bounds = home_empty_badge(left, width, content_top, label_top, dpi);
         update_home_empty(owner, |state| state.bounds = bounds);
+        if let Some(b) = bounds {
+            ui_home::set_home_empty_rect(owner, badge_rect(b));
+        }
     }
 
     fn home_empty_fill(p: Palette) -> u32 {
@@ -376,26 +382,39 @@ mod win {
             if message == WM_ERASEBKGND {
                 let mut client = std::mem::zeroed();
                 GetClientRect(hwnd, &mut client);
-                FillRect(dc, &client, base);
-                let saved = SaveDC(dc);
-                if saved != 0 {
-                    let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-                    let corner = 12 * dpi / 96;
-                    rounded(dc, &frame, corner, p.outline);
-                    frame.left += 1; frame.right -= 1; frame.top += 1; frame.bottom -= 1;
-                    rounded(dc, &frame, corner, p.surface);
-                    // With a contrast theme the normal system erase path remains text-only.
-                    draw_home_empty(hwnd, dc, dpi, p);
-                    RestoreDC(dc, saved);
+                let dpi = GetDpiForWindow(hwnd).max(96);
+                let ui_tok = if p.dark { UiTokens::DARK } else { UiTokens::LIGHT };
+                let has_search = frame.right > frame.left && frame.bottom > frame.top;
+                let drawn = if has_search {
+                    ui_home::paint_home_background(hwnd, dc, client, dpi, ui_tok)
+                } else {
+                    ui_pick::paint_pick_background(hwnd, dc, client, dpi, ui_tok)
+                };
+                if !drawn {
+                    FillRect(dc, &client, base);
+                    let saved = SaveDC(dc);
+                    if saved != 0 {
+                        let dpi_i = dpi as i32;
+                        let corner = 12 * dpi_i / 96;
+                        rounded(dc, &frame, corner, p.outline);
+                        frame.left += 1; frame.right -= 1; frame.top += 1; frame.bottom -= 1;
+                        rounded(dc, &frame, corner, p.surface);
+                        draw_home_empty(hwnd, dc, dpi_i, p);
+                        RestoreDC(dc, saved);
+                    }
                 }
                 return Some(1);
             }
             let target = l as HWND;
-            let for_search = target == edit;
-            let primary_label = !for_search && target == PRIMARY_STATIC.with(Cell::get);
-            SetTextColor(dc, if for_search || primary_label { p.text } else { p.muted });
-            SetBkColor(dc, if for_search { p.surface } else { p.background });
-            Some(if for_search { surface as isize } else { base as isize })
+            let on_surface = target == edit || SURFACE_STATICS.with(|s| s.get().contains(&target));
+            let primary_label = !on_surface && target == PRIMARY_STATIC.with(Cell::get);
+            let card_heading = target != edit && SURFACE_STATICS.with(|s| {
+                let arr = s.get();
+                target == arr[0] || target == arr[1]
+            });
+            SetTextColor(dc, if target == edit || primary_label || card_heading { p.text } else { p.muted });
+            SetBkColor(dc, if on_surface { p.surface } else { p.background });
+            Some(if on_surface { surface as isize } else { base as isize })
         })
     }
 
@@ -420,9 +439,29 @@ mod win {
         if rc.right <= rc.left || rc.bottom <= rc.top { RestoreDC(dc, saved); return; }
         IntersectClipRect(dc, rc.left, rc.top, rc.right, rc.bottom);
         let dpi = GetDpiForWindow(owner).max(96) as i32;
-        let px = |n: i32| n * dpi / 96;
         let selected = item.itemState & ODS_SELECTED != 0;
         let focused = item.itemState & ODS_FOCUS != 0;
+        if let Some(p) = palette {
+            if !menu && item.itemID != u32::MAX {
+                let ui_tok = if p.dark { UiTokens::DARK } else { UiTokens::LIGHT };
+                let visual = ui_pick::pick_visual(owner, item.itemID as usize).unwrap_or_else(|| {
+                    let mut label = [0u16; 768];
+                    let len = SendMessageW(item.hwndItem, LB_GETTEXTLEN, item.itemID as usize, 0);
+                    let text = if len > 0 && (len as usize) < label.len() {
+                        let n = SendMessageW(item.hwndItem, LB_GETTEXT, item.itemID as usize, label.as_mut_ptr() as isize) as usize;
+                        String::from_utf16_lossy(&label[..n.min(label.len())])
+                    } else {
+                        String::new()
+                    };
+                    ui_home::ActionVisual::fallback(&text)
+                });
+                if ui_pick::paint_pick_row(dc, rc, dpi as u32, ui_tok, &visual, selected, focused) {
+                    RestoreDC(dc, saved);
+                    return;
+                }
+            }
+        }
+        let px = |n: i32| n * dpi / 96;
         let text_color = match palette {
             Some(p) if menu => p.muted,
             Some(p) => p.text,
@@ -486,28 +525,92 @@ mod win {
     pub unsafe fn draw_settings_button(
         owner: HWND, item: &DRAWITEMSTRUCT, p: Option<Palette>, primary: bool,
     ) {
-        draw_button(owner, item, p, primary, None);
+        draw_button_styled(owner, item, p, primary, false, false, None);
+    }
+
+    pub unsafe fn draw_card_button(
+        owner: HWND, item: &DRAWITEMSTRUCT, primary: bool,
+    ) {
+        draw_button_styled(owner, item, palette(), primary, false, true, None);
+    }
+
+    pub unsafe fn draw_link_button(owner: HWND, item: &DRAWITEMSTRUCT) {
+        draw_button_styled(owner, item, palette(), false, true, false, None);
     }
 
     pub unsafe fn draw_glyph_button(owner: HWND, item: &DRAWITEMSTRUCT, glyph: u16) {
-        draw_button(owner, item, palette(), false, Some(ButtonIcon::Glyph(glyph)));
+        draw_button_styled(owner, item, palette(), false, false, false, Some(ButtonIcon::Glyph(glyph)));
     }
 
     pub unsafe fn draw_home_settings(owner: HWND, item: &DRAWITEMSTRUCT) {
-        draw_button(owner, item, palette(), false, Some(ButtonIcon::SettingsSliders));
+        draw_button_styled(owner, item, palette(), false, false, false, Some(ButtonIcon::SettingsSliders));
     }
 
-    unsafe fn draw_button(
-        owner: HWND, item: &DRAWITEMSTRUCT, p: Option<Palette>, primary: bool, icon: Option<ButtonIcon>,
+    pub unsafe fn draw_pick_layout_button(owner: HWND, item: &DRAWITEMSTRUCT, grid_active: bool) {
+        if let Some(t) = tokens() {
+            let dpi = GetDpiForWindow(owner).max(96);
+            let pressed = item.itemState & ODS_SELECTED != 0;
+            let focused = item.itemState & ODS_FOCUS != 0;
+            if ui_pick::paint_pick_layout_toggle(item.hDC, item.rcItem, dpi, t, grid_active, pressed, focused) {
+                return;
+            }
+        }
+        draw_settings_button(owner, item, palette(), false);
+    }
+
+    pub unsafe fn draw_pick_icon_button(owner: HWND, item: &DRAWITEMSTRUCT, icon: UiIcon, on_card: bool) {
+        if let Some(t) = tokens() {
+            let dpi = GetDpiForWindow(owner).max(96);
+            let pressed = item.itemState & ODS_SELECTED != 0;
+            let focused = item.itemState & ODS_FOCUS != 0;
+            let disabled = item.itemState & ODS_DISABLED != 0;
+            let bg = if on_card { t.paper } else { t.bg };
+            if ui_home::paint_icon_button(item.hDC, item.rcItem, dpi, t, icon, bg, !on_card, pressed, focused, disabled) {
+                return;
+            }
+        }
+        draw_settings_button(owner, item, palette(), false);
+    }
+
+    unsafe fn draw_button_styled(
+        owner: HWND, item: &DRAWITEMSTRUCT, p: Option<Palette>, primary: bool, flat_link: bool, on_paper: bool, icon: Option<ButtonIcon>,
     ) {
+        let pressed = item.itemState & ODS_SELECTED != 0;
+        let focused = item.itemState & ODS_FOCUS != 0;
+        let disabled = item.itemState & ODS_DISABLED != 0;
+        if let Some(p) = p {
+            let t = if p.dark { UiTokens::DARK } else { UiTokens::LIGHT };
+            let dpi = GetDpiForWindow(owner).max(96);
+            let drawn = match icon {
+                Some(ButtonIcon::SettingsSliders) => {
+                    ui_home::paint_icon_button(item.hDC, item.rcItem, dpi, t, UiIcon::Settings, t.bg, true, pressed, focused, disabled)
+                }
+                Some(ButtonIcon::Glyph(g)) => {
+                    let (ui_icon, bg, card_style) = match char::from_u32(g as u32) {
+                        Some('×') => (UiIcon::Close, t.paper, false),
+                        Some('?') => (UiIcon::HelpCircle, t.bg, false),
+                        Some('⋯') => (UiIcon::MoreHorizontal, t.bg, true),
+                        Some('⌂') => (UiIcon::Settings, t.bg, true),
+                        _ => (UiIcon::MoreHorizontal, t.bg, true),
+                    };
+                    ui_home::paint_icon_button(item.hDC, item.rcItem, dpi, t, ui_icon, bg, card_style, pressed, focused, disabled)
+                }
+                None => {
+                    let mut text = [0u16; 64];
+                    let n = GetWindowTextW(item.hwndItem, text.as_mut_ptr(), text.len() as i32).max(0) as usize;
+                    let label = String::from_utf16_lossy(&text[..n]);
+                    ui_home::paint_fluent_button(item.hDC, item.rcItem, dpi, t, &label, primary, flat_link, on_paper, pressed, focused, disabled)
+                }
+            };
+            if drawn {
+                return;
+            }
+        }
         let dc = item.hDC;
         let saved = SaveDC(dc);
         if saved == 0 { return; }
         let rc = item.rcItem;
         let px = |n: i32| n * GetDpiForWindow(owner).max(96) as i32 / 96;
-        let pressed = item.itemState & ODS_SELECTED != 0;
-        let focused = item.itemState & ODS_FOCUS != 0;
-        let disabled = item.itemState & ODS_DISABLED != 0;
         let sliders = matches!(icon, Some(ButtonIcon::SettingsSliders));
         let text_color = if let Some(p) = p {
             fill(dc, &rc, p.background);
@@ -614,16 +717,20 @@ mod win {
                 };
                 let dpi = GetDpiForWindow(owner).max(96) as i32;
                 let px = |n| n * dpi / 96;
-                let x = (rect.left + rect.right - px(26)) / 2;
-                let y = (rect.top + rect.bottom - px(26)) / 2;
-                let pixel = |a, b| GetPixel(dc, x + px(a), y + px(b));
-                let badge = home_empty_fill(p);
-                let (shape, alternate) = match glyph {
-                    HomeEmptyGlyph::Recent => (pixel(13, 8), pixel(22, 22)),
-                    HomeEmptyGlyph::NoMatches => (pixel(22, 22), pixel(13, 8)),
-                };
-                shape == p.muted && alternate == badge && pixel(0, 0) == badge
-                    && GetPixel(dc, x_mid, rect.top - 1) == p.background
+                let badge = UiTokens::from_dark(p.dark).surface.to_colorref();
+                let mut has_ink = false;
+                for dy in (rect.top + px(6))..(rect.bottom - px(6)) {
+                    for dx in (rect.left + px(6))..(rect.right - px(6)) {
+                        let c = GetPixel(dc, dx, dy);
+                        if c != p.background && c != badge {
+                            has_ink = true;
+                            break;
+                        }
+                    }
+                    if has_ink { break; }
+                }
+                let _ = glyph;
+                has_ink && GetPixel(dc, x_mid, rect.top - 1) == p.background
             })
         }
     }
@@ -638,15 +745,16 @@ mod win {
                 let id = GetDlgCtrlID(button) as u32;
                 let item = DRAWITEMSTRUCT { CtlID: id, hwndItem: button, hDC: dc, rcItem: rc, ..std::mem::zeroed() };
                 let sent = SendMessageW(owner, WM_DRAWITEM, id as usize, (&item as *const DRAWITEMSTRUCT) as isize) == 1;
-                let dpi = GetDpiForWindow(owner).max(96) as i32;
-                let px = |n| n * dpi / 96;
-                let left = (rc.right - px(20)) / 2;
-                let top = (rc.bottom - px(20)) / 2;
-                let ink = palette().map_or_else(|| GetSysColor(COLOR_BTNTEXT), |p| p.muted);
-                // The knobs sit at different heights and are wider than their tracks.
-                let marks = [(1, 11), (7, 6), (13, 13), (3, 3), (9, 3), (15, 3)];
-                sent && marks.into_iter().all(|(x, y)| GetPixel(dc, left + px(x), top + px(y)) == ink)
-                    && GetPixel(dc, left + px(1), top + px(3)) != ink
+                let center_bg = GetPixel(dc, rc.right / 2, rc.bottom / 2);
+                let mut distinct_pixels = 0usize;
+                for y in (rc.bottom / 5)..(rc.bottom * 4 / 5) {
+                    for x in (rc.right / 5)..(rc.right * 4 / 5) {
+                        if GetPixel(dc, x, y) != center_bg {
+                            distinct_pixels += 1;
+                        }
+                    }
+                }
+                sent && distinct_pixels >= 12
             })
         }
     }

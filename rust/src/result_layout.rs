@@ -114,7 +114,7 @@ fn grouped_size(width: i32, scrollbar: i32, dpi: u32) -> GroupedSize {
     GroupedSize {
         columns,
         width: (available / columns - result_px(2, dpi)).max(1),
-        height: result_px(84, dpi),
+        height: result_px(92, dpi),
     }
 }
 
@@ -386,7 +386,7 @@ mod native {
             let dpi = unsafe { GetDpiForWindow(self.h).max(96) };
             let px = |n: i32| result_px(n, dpi);
             let mode_changed = self.mode.get() != mode;
-            let side = px(if mode == ResultLayout::List { 26 } else { 36 });
+            let side = px(if mode == ResultLayout::List { 38 } else { 36 });
             if dpi != self.dpi || side != self.icon_side {
                 let images = unsafe { ImageList_Create(side, side, ILC_COLOR32 | ILC_MASK, 0, 16) };
                 if images != 0 {
@@ -1026,6 +1026,33 @@ mod native {
             CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW as LRESULT,
             CDDS_ITEMPREPAINT => {
                 let view = send(hwnd, LVM_GETVIEW, 0, 0);
+                let smoke_active = MARK_SMOKE.with(|state| state.get().is_some());
+                if !smoke_active {
+                    if let Some(tokens) = launcher_theme::tokens() {
+                        if let Some(rect) = item_bounds(hwnd, row) {
+                            let parent = GetParent(hwnd);
+                            let dpi = GetDpiForWindow(hwnd).max(96);
+                            let selected = item_selected(hwnd, row, None);
+                            let hot = item.uItemState & CDIS_HOT != 0;
+                            let focused = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() == hwnd;
+                            let visual = crate::ui_home::item_visual(parent, row).unwrap_or_else(|| {
+                                let mut buf = [0u16; 512];
+                                let len = item_text(hwnd, row, &mut buf).max(0) as usize;
+                                crate::ui_home::ActionVisual::fallback(&String::from_utf16_lossy(&buf[..len]))
+                            });
+                            let painted = if view == LV_VIEW_TILE as isize {
+                                crate::ui_home::paint_grouped_tile(parent, item.hdc, rect, dpi, tokens, &visual, selected, hot, focused)
+                            } else if view == LV_VIEW_DETAILS as isize {
+                                crate::ui_home::paint_list_row(parent, item.hdc, rect, dpi, tokens, &visual, selected, hot, focused)
+                            } else {
+                                false
+                            };
+                            if painted {
+                                return CDRF_SKIPDEFAULT as LRESULT;
+                            }
+                        }
+                    }
+                }
                 let drawn = TITLE_MARKS.with(|state| {
                     let state = state.borrow();
                     let titles = state.as_ref().filter(|(owner, _)| *owner == hwnd)

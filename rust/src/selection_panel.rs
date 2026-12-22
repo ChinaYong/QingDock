@@ -4,10 +4,10 @@ use crate::host_input::{HostInput, InputKind, ShellItemKind};
 
 pub(crate) const MAX_FILE_NAME_CHARS: usize = 20;
 pub(crate) const MAX_REASON_CHARS: usize = 22;
-// Both v03 themes use a 304 DIP frame, including its border.
-pub(crate) const PANEL_OUTER_WIDTH_DIP: i32 = 304;
-pub(crate) const PANEL_MIN_HEIGHT_DIP: i32 = 110;
-pub(crate) const PANEL_ROW_HEIGHT_DIP: i32 = 34;
+// v08 modern compact floating card uses a 354 DIP frame.
+pub(crate) const PANEL_OUTER_WIDTH_DIP: i32 = 354;
+pub(crate) const PANEL_MIN_HEIGHT_DIP: i32 = 116;
+pub(crate) const PANEL_ROW_HEIGHT_DIP: i32 = 40;
 pub(crate) const PANEL_MAX_VISIBLE_ROWS: usize = 6;
 pub(crate) const PANEL_BORDER_PX: i32 = 1;
 
@@ -282,7 +282,7 @@ pub(crate) fn compute_pick_layout(
     let gap = px(8);
     let content_w = (client_w - gutter * 2).max(1);
 
-    let header_h = px(28);
+    let header_h = px(32);
     let visible_rows = input.item_count.min(PANEL_MAX_VISIBLE_ROWS);
     let row_height = px(PANEL_ROW_HEIGHT_DIP).max(1);
 
@@ -295,16 +295,16 @@ pub(crate) fn compute_pick_layout(
         0
     };
 
-    let norm_top_pad = px(8);
-    let norm_header_gap = px(6);
-    let norm_sec_gap = px(6);
-    let footer_h = if input.has_copy || visible_rows > 0 { px(28) } else { 0 };
+    let norm_top_pad = px(10);
+    let norm_header_gap = px(10);
+    let norm_sec_gap = px(8);
+    let footer_h = if input.has_copy || visible_rows > 0 { px(30) } else { 0 };
     let norm_footer_gap = if footer_h > 0 || input.has_status { px(8) } else { 0 };
     let norm_status_gap = if footer_h > 0 { px(6) } else { 0 };
     let full_status_h = px(20);
-    let full_translation_h = px(84);
-    let translation_gap = px(6);
-    let norm_bottom_pad = if input.has_status { px(8) } else { px(10) };
+    let full_translation_h = px(98);
+    let translation_gap = px(8);
+    let norm_bottom_pad = if input.has_status { px(10) } else { px(12) };
 
     let section_count = usize::from(pref_hint > 0) + usize::from(pref_list > 0);
     let pref_content_h = pref_hint + pref_list
@@ -420,9 +420,9 @@ pub(crate) fn compute_pick_layout(
         translation_h: 0,
     });
 
-    let more_w = px(58).min((content_w / 4).max(1));
+    let more_w = px(32).min((content_w / 4).max(1));
     let more_x = (client_w - gutter - more_w).max(gutter);
-    let toggle_w = if visible_rows > 0 && content_w >= px(202) { px(50) } else { 0 };
+    let toggle_w = if visible_rows > 0 && content_w >= px(180) { px(60) } else { 0 };
     let title_w = (more_x - gap - gutter - if toggle_w > 0 { toggle_w + gap } else { 0 }).max(1);
     let title = LayoutRect {
         x: gutter,
@@ -530,7 +530,7 @@ pub(crate) fn compute_pick_layout(
 
 pub(crate) const GRID_COLUMNS: usize = 4;
 const GRID_MAX_ROWS: usize = 2;
-const GRID_MAX_WINDOW_DIP: i32 = 336;
+const GRID_MAX_WINDOW_DIP: i32 = 354;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum GridFallback {
@@ -595,7 +595,7 @@ fn plan_grid_budget(
 
     let dpi = input.dpi.clamp(96, u32::from(u16::MAX));
     let px = |dip: i32| dip * dpi as i32 / 96;
-    let slot_width = px(72);
+    let slot_width = px(80);
     let min_width = GRID_COLUMNS as i32 * slot_width + 2 * (px(12) + PANEL_BORDER_PX);
     let max_width = px(GRID_MAX_WINDOW_DIP).min(work_area.0);
     if min_width > max_width {
@@ -603,8 +603,8 @@ fn plan_grid_budget(
     }
 
     let rows = input.item_count.div_ceil(GRID_COLUMNS);
-    let card_height = i64::from(px(66)).max(i64::from(px(42)) + 2 * i64::from(font_line_px));
-    let slot_height = card_height + i64::from(px(6));
+    let card_height = i64::from(px(74)).max(i64::from(px(46)) + 2 * i64::from(font_line_px));
+    let slot_height = card_height + i64::from(px(4));
     let list_layout = compute_layout(PanelLayoutInput { dpi, ..input }, None);
     let chrome_height = i64::from(list_layout.window_height - list_layout.list.height);
     let min_height = chrome_height + rows as i64 * slot_height;
@@ -905,10 +905,10 @@ mod tests {
                 let (min, max) = plan.window_width;
                 let height = plan.min_window_height;
                 let original = compute_layout(input, None);
-                assert_eq!(original.window_width, px(304));
-                assert_eq!(min, 4 * px(72) + 2 * (px(12) + PANEL_BORDER_PX));
-                assert_eq!(max, px(336));
-                assert_eq!(plan.min_card, (px(64), px(42) + line * 2));
+                assert_eq!(original.window_width, px(PANEL_OUTER_WIDTH_DIP));
+                assert_eq!(min, 4 * px(80) + 2 * (px(12) + PANEL_BORDER_PX));
+                assert_eq!(max, px(GRID_MAX_WINDOW_DIP));
+                assert_eq!(plan.min_card, (px(64), px(46) + line * 2));
                 assert_eq!(height, original.window_height - original.list.height
                     + count.div_ceil(4) as i32 * plan.slot.1);
                 assert!(plan_grid(input, PanelState::NoInput, (min, height), line).is_ok());
@@ -927,20 +927,20 @@ mod tests {
             has_translation: false,
         };
         let eight = PanelLayoutInput { item_count: 8, ..nine };
-        let plan = plan_grid_with_text_question(nine, PanelState::Ready, (336, 500), 18).unwrap();
+        let plan = plan_grid_with_text_question(nine, PanelState::Ready, (360, 560), 18).unwrap();
         let layout = compute_pick_layout(nine, None, Some(&plan));
         assert_eq!(layout.list.height, 3 * plan.slot.1);
         assert_valid_layout(nine, layout, false, "third text question row");
         assert!(layout.list.bottom() < layout.copy.y && layout.pin.bottom() < layout.status.y);
-        assert_eq!(plan_grid_with_text_question(eight, PanelState::Ready, (336, 500), 18),
-            plan_grid(eight, PanelState::Ready, (336, 500), 18));
-        assert_eq!(plan_grid(nine, PanelState::Ready, (336, 500), 18), Err(GridFallback::TooManyActions));
-        assert_eq!(plan_grid_with_text_question(nine, PanelState::NoInput, (336, 500), 18),
+        assert_eq!(plan_grid_with_text_question(eight, PanelState::Ready, (360, 560), 18),
+            plan_grid(eight, PanelState::Ready, (360, 560), 18));
+        assert_eq!(plan_grid(nine, PanelState::Ready, (360, 560), 18), Err(GridFallback::TooManyActions));
+        assert_eq!(plan_grid_with_text_question(nine, PanelState::NoInput, (360, 560), 18),
             Err(GridFallback::TooManyActions));
         assert_eq!(plan_grid_with_text_question(PanelLayoutInput { item_count: 10, ..nine },
-            PanelState::Ready, (336, 500), 18), Err(GridFallback::TooManyActions));
+            PanelState::Ready, (360, 560), 18), Err(GridFallback::TooManyActions));
         assert_eq!(plan_grid_with_text_question(nine, PanelState::Ready,
-            (336, plan.min_window_height - 1), 18), Err(GridFallback::TooShort));
+            (360, plan.min_window_height - 1), 18), Err(GridFallback::TooShort));
     }
 
     #[test]
@@ -977,14 +977,14 @@ mod tests {
             has_status: false,
             has_translation: false,
         };
-        assert_eq!(plan_grid(input, PanelState::Unavailable, (336, 500), 16),
+        assert_eq!(plan_grid(input, PanelState::Unavailable, (360, 560), 16),
             Err(GridFallback::SelectionUnavailable));
-        assert_eq!(plan_grid(input, PanelState::NoInput, (336, 500), 0),
+        assert_eq!(plan_grid(input, PanelState::NoInput, (360, 560), 0),
             Err(GridFallback::FontUnmeasured));
-        let compact = plan_grid(input, PanelState::Ready, (336, 500), 16).unwrap();
-        let large = plan_grid(input, PanelState::Ready, (336, 500), 24).unwrap();
+        let compact = plan_grid(input, PanelState::Ready, (360, 560), 16).unwrap();
+        let large = plan_grid(input, PanelState::Ready, (360, 560), 24).unwrap();
         assert_eq!(large.min_window_height - compact.min_window_height, 32);
-        assert_eq!(plan_grid(input, PanelState::Ready, (336, compact.min_window_height), 24),
+        assert_eq!(plan_grid(input, PanelState::Ready, (360, compact.min_window_height), 24),
             Err(GridFallback::TooShort));
     }
 
@@ -1080,8 +1080,8 @@ mod tests {
                     layout.window_height
                 );
                 assert_valid_layout(input, layout, false, &format!("dpi={dpi}:{name}"));
-                assert_eq!(layout.window_width, 304 * dpi as i32 / 96);
-                assert_eq!(layout.more.width, 58 * dpi as i32 / 96);
+                assert_eq!(layout.window_width, PANEL_OUTER_WIDTH_DIP * dpi as i32 / 96);
+                assert_eq!(layout.more.width, 32 * dpi as i32 / 96);
                 if input.item_count > 0 {
                     assert_eq!(layout.pin.width, 76 * dpi as i32 / 96);
                 }
@@ -1125,7 +1125,7 @@ mod tests {
 
     #[test]
     fn clamped_height_keeps_full_action_row_or_clean_alternative_at_150_percent_and_all_dpis() {
-        // Preserve a full 51px row at 150% on a constrained client.
+        // Preserve a full 60px row at 150% on a constrained client.
         let exact_150 = PanelLayoutInput {
             dpi: 144,
             item_count: 6,
@@ -1136,7 +1136,7 @@ mod tests {
         };
         let l150 = compute_layout(exact_150, Some((PANEL_OUTER_WIDTH_DIP * 144 / 96 - PANEL_BORDER_PX * 2, 225)));
         assert_valid_layout(exact_150, l150, true, "dpi=144:225px");
-        assert_eq!(l150.row_height, 51);
+        assert_eq!(l150.row_height, PANEL_ROW_HEIGHT_DIP * 144 / 96);
         assert!(l150.list.height >= l150.row_height, "150% 225px list={} < row={}", l150.list.height, l150.row_height);
         assert!(l150.pin.bottom() <= 225);
 

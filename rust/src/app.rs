@@ -48,7 +48,8 @@ use crate::{
     plugins::{self, Pins, Registry, Run, Surface},
     selection_panel::{self, LayoutRect, PanelLayoutInput, PanelSnapshot, PanelView},
     app_icons, context, launcher_theme, result_layout::{ResultLayout, Results, TileDirection}, settings_ui, smoke,
-    search::{SearchKey, ShuangpinScheme},
+    search::{self, SearchKey, ShuangpinScheme},
+    ui_home, ui_icons::UiIcon, ui_pick, ui_tokens::IconTone,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -168,7 +169,7 @@ const NAV_PLUGINS: u16 = 116;
 const NAV_CONFIG_FILE: u16 = 117;
 const NAV_MORE: u16 = 118;
 const HOME_SETTINGS_NAME: &str = "设置";
-const HOME_SETTINGS_DIP: i32 = 40;
+const HOME_SETTINGS_DIP: i32 = 44;
 const HOME_MORE_TOOLTIP: &str = "左键打开设置，在「外观与搜索」选择布局；右键打开轻坞菜单";
 const PICK_MORE_TOOLTIP: &str = "打开面板菜单；点击窗外收起";
 const MORE_TOOLTIP: &str = "打开轻坞菜单";
@@ -216,6 +217,7 @@ const NAV_PICK_LAYOUT_BUTTON: u16 = 162;
 const NAV_PLUGIN_ACTIONS: u16 = 163;
 const NAV_QUICK_SETTINGS: u16 = 164;
 const NAV_QUICK_DETACH: u16 = 165;
+const PICK_TRANSLATION_CARD: u16 = 166;
 const SESSION_NEW: usize = 700;
 const SESSION_FIRST: usize = 710;
 const TRAY_ID: u32 = 1;
@@ -791,10 +793,41 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             launcher_theme::draw_glyph_button(hwnd, &*(l as *const DRAWITEMSTRUCT), '⌂' as u16);
             return 1;
         }
-        WM_DRAWITEM if l != 0 && (w == NAV_HOME as usize || w == NAV_INLINE_OPEN as usize
-            || w == NAV_CLEAR_INPUT as usize || w == COPY_QUESTION as usize
-            || w == COPY_OFFLINE_TEXT as usize || w == NAV_HOME_RECENTS as usize
-            || matches!(w as u16, NAV_PLUGIN_IMPORT | NAV_PLUGIN_HOME_VISIBILITY | NAV_PLUGIN_PANEL_VISIBILITY | NAV_PLUGIN_CHECK_FILES | NAV_PICK_LAYOUT_BUTTON | NAV_PLUGIN_ACTIONS | NAV_QUICK_SETTINGS | NAV_QUICK_DETACH)
+        WM_DRAWITEM if w == PICK_TRANSLATION_CARD as usize && l != 0 => {
+            let item = &*(l as *const DRAWITEMSTRUCT);
+            if let Some(tokens) = launcher_theme::tokens() {
+                let dpi = GetDpiForWindow(hwnd).max(96);
+                ui_pick::paint_pick_translation_body(hwnd, item.hDC, item.rcItem, dpi, tokens);
+            }
+            return 1;
+        }
+        WM_DRAWITEM if w == NAV_HOME_RECENTS as usize && l != 0 => {
+            launcher_theme::draw_link_button(hwnd, &*(l as *const DRAWITEMSTRUCT));
+            return 1;
+        }
+        WM_DRAWITEM if w == NAV_PICK_LAYOUT_BUTTON as usize && l != 0 => {
+            let item = &*(l as *const DRAWITEMSTRUCT);
+            let grid_active = !item.hwndItem.is_null() && GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) != 0;
+            launcher_theme::draw_pick_layout_button(hwnd, item, grid_active);
+            return 1;
+        }
+        WM_DRAWITEM if matches!(w as u16, COPY_PICK_TRANSLATION | OPEN_PICK_TRANSLATION | CLOSE_PICK_TRANSLATION) && l != 0 => {
+            let icon = match w as u16 {
+                COPY_PICK_TRANSLATION => UiIcon::Copy,
+                OPEN_PICK_TRANSLATION => UiIcon::ExternalLink,
+                _ => UiIcon::Close,
+            };
+            launcher_theme::draw_pick_icon_button(hwnd, &*(l as *const DRAWITEMSTRUCT), icon, true);
+            return 1;
+        }
+        WM_DRAWITEM if (w == NAV_INLINE_OPEN as usize || w == NAV_CLEAR_INPUT as usize) && l != 0 => {
+            launcher_theme::draw_card_button(hwnd, &*(l as *const DRAWITEMSTRUCT), false);
+            return 1;
+        }
+        WM_DRAWITEM if l != 0 && (w == NAV_HOME as usize
+            || w == COPY_QUESTION as usize
+            || w == COPY_OFFLINE_TEXT as usize
+            || matches!(w as u16, NAV_PLUGIN_IMPORT | NAV_PLUGIN_HOME_VISIBILITY | NAV_PLUGIN_PANEL_VISIBILITY | NAV_PLUGIN_CHECK_FILES | NAV_PLUGIN_ACTIONS | NAV_QUICK_SETTINGS | NAV_QUICK_DETACH)
             || (DO as usize..=PIN as usize).contains(&w)) =>
         {
             launcher_theme::draw_settings_button(hwnd, &*(l as *const DRAWITEMSTRUCT),
@@ -831,6 +864,39 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         WM_DROPFILES => {
             if w != 0 { DragFinish(w as _); }
             return 0;
+        }
+        WM_NOTIFY if w == NAV_PICK_GRID as usize && l != 0 => {
+            use windows_sys::Win32::UI::Controls::{
+                CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDIS_HOT, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW,
+                CDRF_SKIPDEFAULT, LVIR_BOUNDS, LVIS_SELECTED, LVM_GETITEMRECT, LVM_GETITEMSTATE,
+            };
+            let notice = &*(l as *const NMHDR);
+            if notice.code == NM_CUSTOMDRAW {
+                let draw = &*(l as *const NMLVCUSTOMDRAW);
+                let item = &draw.nmcd;
+                return match item.dwDrawStage {
+                    CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW as LRESULT,
+                    CDDS_ITEMPREPAINT => {
+                        if let Some(tokens) = launcher_theme::tokens() {
+                            let row = item.dwItemSpec;
+                            let mut rect = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
+                            if send(item.hdr.hwndFrom, LVM_GETITEMRECT, row, &mut rect as *mut RECT as isize) != 0 {
+                                let selected = send(item.hdr.hwndFrom, LVM_GETITEMSTATE, row, LVIS_SELECTED as isize) & LVIS_SELECTED as isize != 0;
+                                let hot = item.uItemState & CDIS_HOT != 0;
+                                let dpi = GetDpiForWindow(hwnd).max(96);
+                                let visual = ui_pick::pick_visual(hwnd, row)
+                                    .unwrap_or_else(|| ui_home::ActionVisual::fallback(""));
+                                if ui_pick::paint_pick_tile(item.hdc, rect, dpi, tokens, &visual, selected, hot) {
+                                    return CDRF_SKIPDEFAULT as LRESULT;
+                                }
+                            }
+                        }
+                        CDRF_DODEFAULT as LRESULT
+                    }
+                    _ => CDRF_DODEFAULT as LRESULT,
+                };
+            }
+            return DefWindowProcW(hwnd, msg, w, l);
         }
         WM_NOTIFY if w == RESULTS as usize && l != 0 => {
             let notice = &*(l as *const NMHDR);
@@ -949,6 +1015,10 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             }
         }
         WM_COMMAND => {
+            if w as u16 == SEARCH && matches!((w >> 16) as u16, 0x0100 | 0x0200) {
+                ui_home::set_home_search_focused(hwnd, (w >> 16) as u16 == 0x0100);
+                windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd, null(), 1);
+            }
             if w as u16 == LIST && (w >> 16) as u16 == 1 {
                 // Invalidate at native notification time, even if A→B→A
                 // happens before the normal App event pump runs again.
@@ -3281,13 +3351,20 @@ impl App {
         let title = ctl(h, "Static", "轻坞  /  QingDock", WS_VISIBLE | SS_NOPREFIX_CODE | 0x4000, 0, 0);
         let hint = ctl(h, "Static", "", WS_VISIBLE | 0x4000, 0, 0);
         let status = ctl(h, "Static", "", WS_VISIBLE | 0x4000, 0, 0);
-        let pick_translation_label = ctl(h, "Static", "", SS_NOPREFIX_CODE, 0, 0);
+        let pick_translation_label = ctl(
+            h,
+            "Static",
+            "",
+            SS_NOPREFIX_CODE | windows_sys::Win32::System::SystemServices::SS_OWNERDRAW,
+            0,
+            PICK_TRANSLATION_CARD,
+        );
         let pick_layout_button = ctl(h, "Button", "列表", WS_TABSTOP | BS_OWNERDRAW as u32, 0, NAV_PICK_LAYOUT_BUTTON);
         let pick_translation_buttons = [
             ("复制译文", COPY_PICK_TRANSLATION),
             ("完整译文", OPEN_PICK_TRANSLATION),
             ("收起", CLOSE_PICK_TRANSLATION),
-        ].map(|(label, id)| ctl(h, "Button", label, WS_TABSTOP, 0, id));
+        ].map(|(label, id)| ctl(h, "Button", label, WS_TABSTOP | BS_OWNERDRAW as u32, 0, id));
         // A non-visible native label gives the edit a stable accessibility
         // name when the cue banner has been replaced by the user's search.
         let search_label = ctl(h, "Static", "搜索应用和操作", 0, 0, 0);
@@ -3744,7 +3821,7 @@ impl App {
             _ => ("更多  ⋯", 2),
         };
         // Keep the native button's accessible name as the header changes.
-        let header_style = if view == View::Home { 1 } else if self.has_embedded_settings() { 2 } else { 0 };
+        let header_style = if view == View::Home { 1 } else if view == View::Pick || self.has_embedded_settings() { 2 } else { 0 };
         unsafe {
             if GetWindowLongPtrW(self.more, GWLP_USERDATA) != header_style {
                 SetWindowLongPtrW(self.more, GWLP_USERDATA, header_style);
@@ -3859,10 +3936,21 @@ impl App {
                     show(hw, false);
                 }
             };
-            place(self.title, layout.title);
+            let px = |a: i32| a * d as i32 / 96;
+            let icon_pad = if launcher_theme::tokens().is_some() { px(34) } else { 0 };
+            let title_rect = LayoutRect {
+                x: layout.title.x + icon_pad,
+                width: (layout.title.width - icon_pad).max(1),
+                ..layout.title
+            };
+            place(self.title, title_rect);
             place(self.more, layout.more);
             let label = if self.settings.panel_grid { "列表" } else { "聚合" };
             if get(self.pick_layout_button) != label { set(self.pick_layout_button, label); }
+            let grid_flag = isize::from(self.settings.panel_grid);
+            if GetWindowLongPtrW(self.pick_layout_button, GWLP_USERDATA) != grid_flag {
+                SetWindowLongPtrW(self.pick_layout_button, GWLP_USERDATA, grid_flag);
+            }
             place_optional(self.pick_layout_button, layout.layout_toggle, self.pick_retry_focus.is_none());
             place_optional(self.hint, layout.hint, input.has_hint);
             if let Some(grid) = &self.pick_grid {
@@ -3878,19 +3966,59 @@ impl App {
             place(self.buttons[5], layout.pin);
             place_optional(self.status, layout.status, input.has_status);
             let card = layout.translation;
-            let button_height = 26 * d as i32 / 96;
-            let has_card = card.height > button_height;
+            let header_strip = px(28);
+            let btn_side = px(24);
+            let has_card = card.height > header_strip + px(12);
             place_optional(self.pick_translation_label, LayoutRect {
-                height: card.height - button_height, ..card
+                x: card.x + px(11),
+                y: card.y + header_strip,
+                width: (card.width - px(22)).max(1),
+                height: (card.height - header_strip - px(8)).max(1),
             }, has_card);
+            let btn_gap = px(3);
+            let btn_y = card.y + px(5);
             for (index, button) in self.pick_translation_buttons.into_iter().enumerate() {
-                let left = card.width * index as i32 / 3;
-                let right = card.width * (index + 1) as i32 / 3;
+                let offset = (2 - index as i32) * (btn_side + btn_gap);
                 place_optional(button, LayoutRect {
-                    x: card.x + left, y: card.y + card.height - button_height,
-                    width: (right - left - 2).max(1), height: button_height,
+                    x: card.x + card.width - px(8) - btn_side - offset,
+                    y: btn_y,
+                    width: btn_side,
+                    height: btn_side,
                 }, has_card);
             }
+            let (header_icon, header_tone) = if self.selection_object.as_image().is_some() {
+                (UiIcon::Image, IconTone::Orange)
+            } else if self.selection_object.as_files().is_some() {
+                (UiIcon::Files, IconTone::Blue)
+            } else if !self.selection_input.trim().is_empty() {
+                (UiIcon::TextSelect, IconTone::Blue)
+            } else if self.selection_error.is_some() {
+                (UiIcon::AlertTriangle, IconTone::Orange)
+            } else {
+                (UiIcon::LayoutGrid, IconTone::Blue)
+            };
+            let header_rc = RECT {
+                left: layout.title.x,
+                top: layout.title.y,
+                right: layout.title.x + layout.title.width,
+                bottom: layout.title.y + layout.title.height,
+            };
+            let card_rc = has_card.then_some(RECT {
+                left: card.x,
+                top: card.y,
+                right: card.x + card.width,
+                bottom: card.y + card.height,
+            });
+            let tr_raw = if has_card { get(self.pick_translation_label) } else { String::new() };
+            ui_pick::set_pick_chrome(
+                self.h,
+                header_icon,
+                header_tone,
+                header_rc,
+                layout.title.y + layout.title.height + px(5),
+                card_rc,
+                &tr_raw,
+            );
             launcher_theme::search_frame(RECT { left: 0, top: 0, right: 0, bottom: 0 }, self.edit);
             launcher_theme::invalidate(self.h);
         }
@@ -4018,14 +4146,14 @@ impl App {
                 // The header reserves space for settings, not a second layout switch.
                 let search_width = (width - more_width - px(18)).max(1);
                 let object = self.launcher_draft.is_some() || self.home_vision_active();
-                let start = gutter + px(8);
+                let start = gutter + px(12);
                 let mut summary_width = 0;
                 if object {
                     let gap = px(6).min(search_width / 12);
                     let chip = px(160).min(search_width / 3);
                     let clear = px(76).min(search_width / 3);
-                    MoveWindow(self.home_object_chip, start, px(23), chip, px(31), 1);
-                    MoveWindow(self.home_object_clear, start + chip + gap, px(23), clear, px(31), 1);
+                    MoveWindow(self.home_object_chip, start, px(24), chip, px(30), 1);
+                    MoveWindow(self.home_object_clear, start + chip + gap, px(24), clear, px(30), 1);
                     summary_width = chip + clear + 2 * gap;
                 }
                 for control in [self.home_object_chip, self.home_object_clear] {
@@ -4033,20 +4161,20 @@ impl App {
                         show(control, object);
                     }
                 }
-                let available = (search_width - summary_width).max(1);
+                let available = (search_width - summary_width - px(4)).max(1);
                 let (edit_width, clear_width) = launcher_theme::search_clear_widths(available, d);
-                MoveWindow(self.search, start + summary_width, px(23), edit_width, px(31), 1);
-                MoveWindow(self.home_search_clear, start + search_width - clear_width, px(23),
-                    clear_width, px(31), 1);
+                MoveWindow(self.search, start + summary_width, px(26), edit_width, px(26), 1);
+                MoveWindow(self.home_search_clear, start + search_width - px(4) - clear_width, px(26),
+                    clear_width, px(26), 1);
                 windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
                     self.home_search_clear, i32::from(clear_width > 0));
                 self.update_home_search_clear();
-                MoveWindow(self.more, gutter + width - more_width, px(15), more_width, px(HOME_SETTINGS_DIP), 1);
+                MoveWindow(self.more, gutter + width - more_width, px(17), more_width, px(HOME_SETTINGS_DIP), 1);
                 self.layout_home_caption(gutter, width, d);
                 if self.home_help_visible.get() { self.position_home_help(); }
                 let results_hwnd = self.results.hwnd();
-                let results_top = px(96);
-                let available = (h - px(128)).max(1);
+                let results_top = px(102);
+                let available = (h - px(134)).max(1);
                 let with_preview = (available - px(116)).max(1);
                 let measurement_height = if object || !self.preview_shown { available } else { with_preview };
                 let mut current: RECT = std::mem::zeroed();
@@ -4127,17 +4255,25 @@ impl App {
                 }
                 let has_thumbnail = show_preview && self.launcher_object.as_image().is_some()
                     && INLINE_THUMBNAIL.with(|thumb| thumb.borrow().is_some());
-                if show_preview {
-                    let top = results_top + results_height + px(7);
-                    MoveWindow(self.preview_heading, gutter + px(2), top + px(6), width - px(108), px(23), 1);
-                    MoveWindow(self.preview_open, gutter + width - px(98), top, px(98), px(29), 1);
+                let preview_card = if show_preview {
+                    let top = results_top + results_height + px(8);
+                    MoveWindow(self.preview_heading, gutter + px(12), top + px(10), width - px(124), px(22), 1);
+                    MoveWindow(self.preview_open, gutter + width - px(108), top + px(6), px(96), px(29), 1);
                     let thumbnail = if has_thumbnail { px(132) } else { 0 };
-                    MoveWindow(self.preview_body, gutter + px(2), top + px(37), (width - px(4) - thumbnail).max(1), px(72), 1);
+                    MoveWindow(self.preview_body, gutter + px(12), top + px(39), (width - px(24) - thumbnail).max(1), px(66), 1);
                     if has_thumbnail {
-                        MoveWindow(self.preview_thumbnail, gutter + width - thumbnail + px(4), top + px(33),
-                            thumbnail - px(4), px(77), 1);
+                        MoveWindow(self.preview_thumbnail, gutter + width - thumbnail - px(4), top + px(35),
+                            thumbnail - px(6), px(72), 1);
                     }
-                }
+                    Some(RECT {
+                        left: gutter,
+                        top,
+                        right: gutter + width,
+                        bottom: top + px(112),
+                    })
+                } else {
+                    None
+                };
                 self.show_inline_preview(show_preview, has_thumbnail);
                 if reflow {
                     self.request_visible_icons();
@@ -4146,10 +4282,11 @@ impl App {
                 MoveWindow(self.status, gutter + px(2), h - px(28), width, px(22), 1);
                 let frame = RECT {
                     left: gutter,
-                    top: px(15),
-                    right: gutter + search_width + px(14),
-                    bottom: px(56),
+                    top: px(14),
+                    right: gutter + search_width + px(12),
+                    bottom: px(64),
                 };
+                ui_home::set_home_chrome_rects(self.h, frame, GetFocus() == self.search, preview_card);
                 launcher_theme::search_frame(frame, self.search);
                 launcher_theme::invalidate(self.h);
                 return;
@@ -5005,6 +5142,11 @@ impl App {
             launcher_theme::set_home_empty_glyph(self.h, None);
         }
         launcher_theme::primary_static(if view == View::Pick { self.title } else { null_mut() });
+        launcher_theme::surface_statics(if view == View::Home {
+            [self.home_object_chip, self.preview_heading, self.preview_body]
+        } else {
+            [null_mut(); 3]
+        });
         unsafe {
             for hw in [self.title, self.hint, self.status] {
                 let current = GetWindowLongW(hw, GWL_STYLE) as u32;
@@ -5019,6 +5161,13 @@ impl App {
             }
         }
         launcher_theme::enable(self.h, matches!(view, View::Home | View::Pick | View::Settings | View::Plugins | View::QuickWorkbench), self.settings.ui_theme);
+        if let Some(tokens) = launcher_theme::tokens() {
+            crate::ui_d2d::apply_control_theme(self.list, tokens.dark);
+            crate::ui_d2d::apply_control_theme(self.results.hwnd(), tokens.dark);
+            if let Some(grid) = &self.pick_grid {
+                crate::ui_d2d::apply_control_theme(grid.window, tokens.dark);
+            }
+        }
         self.update_more_control(view);
         let builtin = self.builtin_settings_area().filter(|_| view == View::Settings);
         let host_settings = self.has_embedded_settings();
@@ -5522,13 +5671,13 @@ impl App {
         let help_width = px(26).min(width);
         let help_left = gutter + width - help_width;
         unsafe {
-            MoveWindow(self.home_help, help_left, px(67), help_width, px(25), 1);
+            MoveWindow(self.home_help, help_left, px(72), help_width, px(24), 1);
             let recent_width = if GetWindowLongW(self.home_recent_toggle, GWL_STYLE) as u32 & WS_VISIBLE != 0 {
-                let w = px(88).min((width - help_width - px(8)).max(1));
-                MoveWindow(self.home_recent_toggle, help_left - px(4) - w, px(67), w, px(25), 1);
+                let w = px(92).min((width - help_width - px(8)).max(1));
+                MoveWindow(self.home_recent_toggle, help_left - px(4) - w, px(72), w, px(24), 1);
                 w + px(4)
             } else { 0 };
-            MoveWindow(self.hint, gutter + px(2), px(70),
+            MoveWindow(self.hint, gutter + px(4), px(75),
                 (width - help_width - recent_width - px(8)).max(1), px(22), 1);
         }
     }
@@ -5586,6 +5735,10 @@ impl App {
             set(self.hint, label);
         }
         launcher_theme::set_home_empty_glyph(self.h, glyph);
+        ui_home::set_home_empty_kind(self.h, glyph.map(|g| match g {
+            HomeEmptyGlyph::Recent => ui_home::HomeEmptyKind::Recent,
+            HomeEmptyGlyph::NoMatches => ui_home::HomeEmptyKind::NoMatches,
+        }));
         for (control, visible) in [
             (self.home_empty, empty), (self.hint, !empty),
             (self.home_help, !empty), (self.results.hwnd(), !empty),
@@ -5752,6 +5905,7 @@ impl App {
                 self.items.iter().map(|(label, _)| label.as_str()), selected, anchor.is_none(),
             );
             self.update_home_title_marks(&visible_query);
+            self.sync_action_visuals(&visible_query);
             let had_preview = self.preview_shown;
             self.refresh_inline_preview();
             // Visibility changes already lay out the controls. If the preview
@@ -5773,7 +5927,10 @@ impl App {
             send(self.list, LB_ADDSTRING, 0, wide(s).as_ptr() as isize);
         }
         send(self.list, LB_SETCURSEL, selected.filter(|&index| index < self.items.len()).unwrap_or(usize::MAX), 0);
-        if self.view == View::Pick { self.refresh_pick_pin(); }
+        if self.view == View::Pick {
+            self.sync_action_visuals("");
+            self.refresh_pick_pin();
+        }
         send(self.list, WM_SETREDRAW, 1, 0);
         unsafe {
             windows_sys::Win32::Graphics::Gdi::InvalidateRect(self.list, null(), 1);
@@ -6452,16 +6609,123 @@ impl App {
             }
         }));
     }
+    fn sync_action_visuals(&self, query: &str) {
+        let is_pick = self.view == View::Pick;
+        let query_trimmed = query.trim();
+        let visuals: Vec<ui_home::ActionVisual> = self.items.iter().map(|(label, action)| {
+            let clean_label = label.strip_prefix("★  ").unwrap_or(label);
+            let pinned_prefix = label.starts_with("★");
+            let (title, short_title, subtitle, icon, tone, hicon, pinned, is_app) = match action {
+                Action::App(path) => {
+                    let pin = pinned_prefix || self.app_history.launcher.contains(path);
+                    let h = self.icons.get(path).map_or(0, |ic| ic as usize);
+                    (
+                        clean_label.to_owned(),
+                        clean_label.to_owned(),
+                        if pin { "已固定" } else { "本地应用" }.to_owned(),
+                        UiIcon::Layers,
+                        IconTone::Blue,
+                        h,
+                        pin,
+                        true,
+                    )
+                }
+                Action::Registered(hit) => {
+                    let pin = pinned_prefix || self.pins.pinned(hit.surface, &hit.id);
+                    let (icon, tone, sub) = match &hit.run {
+                        Run::Translation | Run::ConfigureTranslation => (UiIcon::Languages, IconTone::Green, if is_pick { "翻译" } else { "内置翻译" }),
+                        Run::TextPreset(preset) | Run::Preset(preset) => {
+                            if hit.title.contains("翻译") {
+                                (UiIcon::Languages, IconTone::Green, if is_pick { "翻译" } else { "AI 翻译" })
+                            } else {
+                                let sub = if !is_pick {
+                                    "AI Anywhere"
+                                } else if preset.text_dispatch.is_some_and(|d| d.mode == core::TextDispatchMode::Direct) {
+                                    "直发"
+                                } else {
+                                    "AI 预设"
+                                };
+                                (UiIcon::Sparkles, IconTone::Violet, sub)
+                            }
+                        }
+                        Run::AskAboutSelection | Run::AskAboutClipboard | Run::OpenConversation | Run::OpenAnywhereSettings => {
+                            (UiIcon::Sparkles, IconTone::Violet, "AI Anywhere")
+                        }
+                        Run::Shortcut(_) | Run::OpenQuickWorkbench | Run::ReopenProcessOutput { .. } => {
+                            (UiIcon::Terminal, IconTone::Blue, if is_pick { "指令" } else { "快捷指令" })
+                        }
+                        Run::System => (UiIcon::Activity, IconTone::Green, "系统工具"),
+                        Run::OpenSettings => (UiIcon::Settings, IconTone::Blue, "轻坞设置"),
+                        Run::CopyObject(_) => (UiIcon::Copy, IconTone::Blue, "快捷操作"),
+                        Run::RevealLocalFile | Run::ObjectDetails => (UiIcon::Files, IconTone::Blue, "文件工具"),
+                        Run::External { .. } | Run::ExternalWindow { .. } => {
+                            if hit.id.contains("url") {
+                                (UiIcon::Link, IconTone::Blue, "网址拆解")
+                            } else {
+                                (UiIcon::Puzzle, IconTone::Violet, "外部插件")
+                            }
+                        }
+                    };
+                    let title_str = if hit.title.is_empty() { clean_label.to_owned() } else { hit.title.clone() };
+                    (title_str.clone(), title_str, sub.to_owned(), icon, tone, 0, pin, false)
+                }
+                Action::Vision(_) | Action::PastedCompose(_) => {
+                    (clean_label.to_owned(), clean_label.to_owned(), "AI 识图".to_owned(), UiIcon::Image, IconTone::Violet, 0, pinned_prefix, false)
+                }
+                Action::PastedPrompt | Action::RecoverClipboardQuestion => {
+                    (clean_label.to_owned(), clean_label.to_owned(), "AI Anywhere".to_owned(), UiIcon::Sparkles, IconTone::Violet, 0, pinned_prefix, false)
+                }
+                Action::OfflineHomeImage | Action::PrepareHomePng(_) | Action::PrepareDroppedImageCopy(_) => {
+                    (clean_label.to_owned(), clean_label.to_owned(), "图像处理".to_owned(), UiIcon::Image, IconTone::Orange, 0, pinned_prefix, false)
+                }
+                Action::FileBody(_) | Action::OfflineHomeText(_) => {
+                    (clean_label.to_owned(), clean_label.to_owned(), "文档预览".to_owned(), UiIcon::FileText, IconTone::Blue, 0, pinned_prefix, false)
+                }
+                Action::PluginToggle(_) | Action::PluginIssues => {
+                    (clean_label.to_owned(), clean_label.to_owned(), "插件管理".to_owned(), UiIcon::Puzzle, IconTone::Violet, 0, pinned_prefix, false)
+                }
+            };
+            let marks = if !is_pick && !query_trimmed.is_empty() {
+                search::title_hits(&title, query_trimmed)
+                    .into_iter()
+                    .map(|r| (r.start as u32, r.end as u32))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            ui_home::ActionVisual {
+                title,
+                short_title,
+                subtitle,
+                icon,
+                tone,
+                hicon,
+                pinned,
+                is_app,
+                marks,
+            }
+        }).collect();
+        if is_pick {
+            ui_pick::set_pick_visuals(self.h, visuals);
+        } else {
+            ui_home::set_home_visuals(self.h, visuals, self.settings.interface_font.family());
+        }
+    }
+
     fn refresh_result_icons(&self, refresh: bool) {
         if self.view != View::Home || (!refresh && self.dpi == 0) {
             return;
         }
-        self.results.update_icons(self.items.iter().enumerate().filter_map(|(row, (_, action))| {
+        let updates: Vec<_> = self.items.iter().enumerate().filter_map(|(row, (_, action))| {
             match action {
                 Action::App(path) => self.icons.get(path).map(|icon| (row, icon)),
                 _ => None,
             }
-        }));
+        }).collect();
+        for &(row, icon) in &updates {
+            ui_home::update_home_item_icon(self.h, row, icon);
+        }
+        self.results.update_icons(updates);
     }
     fn active_results(&self) -> HWND {
         if self.view == View::Home { self.results.hwnd() }
@@ -23178,7 +23442,7 @@ exit $Code
         let icon_side = px(32);
         unsafe {
             let window = ctl(self.h, "SysListView32", "超级面板操作",
-                WS_TABSTOP | (LVS_ICON | LVS_SINGLESEL | LVS_NOSCROLL | LVS_SHAREIMAGELISTS | LVS_SHOWSELALWAYS) as u32, 0, 0);
+                WS_TABSTOP | (LVS_ICON | LVS_SINGLESEL | LVS_NOSCROLL | LVS_SHAREIMAGELISTS | LVS_SHOWSELALWAYS) as u32, 0, NAV_PICK_GRID);
             if window.is_null() { return Err("create".into()); }
             let mut grid = PickGrid { window, images: 0, dpi, plan, width, height };
             if SetWindowSubclass(window, Some(pick_grid_proc), 1, 0) == 0 {
@@ -23409,7 +23673,7 @@ exit $Code
             let dpi = unsafe { GetDpiForWindow(self.h).max(96) } as i32;
             let monitor = unsafe { MonitorFromWindow(self.h, MONITOR_DEFAULTTONEAREST) };
             let compact_frame = unsafe { monitor_work(monitor) }
-                .is_some_and(|work| width(self.h) == (304 * dpi / 96).min(work.right - work.left));
+                .is_some_and(|work| width(self.h) == (selection_panel::PANEL_OUTER_WIDTH_DIP * dpi / 96).min(work.right - work.left));
             let first_hit = self.row_bounds(0).is_some_and(|row| {
                 let x = (row.left + row.right) / 2;
                 let y = (row.top + row.bottom) / 2;

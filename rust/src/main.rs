@@ -9,6 +9,16 @@ mod url_input;
 #[cfg(any(windows, test))]
 mod launcher_theme;
 #[cfg(any(windows, test))]
+mod ui_tokens;
+#[cfg(windows)]
+mod ui_d2d;
+#[cfg(windows)]
+mod ui_icons;
+#[cfg(windows)]
+mod ui_home;
+#[cfg(windows)]
+mod ui_pick;
+#[cfg(any(windows, test))]
 mod result_layout;
 #[cfg(any(windows, test))]
 mod keyboard_menu;
