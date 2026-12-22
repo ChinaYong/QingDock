@@ -35,6 +35,7 @@ pub(crate) struct SurfaceQuery<'a> {
     home_object: bool,
     confirmed_pick_empty: bool,
     expanded_home_recents: bool,
+    show_home_pins: bool,
 }
 
 impl<'a> SurfaceQuery<'a> {
@@ -63,7 +64,7 @@ impl<'a> SurfaceQuery<'a> {
         };
         Self {
             surface, raw, query, payload, kinds, command_only, home_object,
-            confirmed_pick_empty: false, expanded_home_recents: false,
+            confirmed_pick_empty: false, expanded_home_recents: false, show_home_pins: false,
         }
     }
 
@@ -74,6 +75,12 @@ impl<'a> SurfaceQuery<'a> {
 
     pub(crate) fn with_expanded_home_recents(mut self, expanded: bool) -> Self {
         self.expanded_home_recents = expanded;
+        self
+    }
+
+    #[cfg(all(windows, feature = "tauri-ui"))]
+    pub(crate) fn with_home_pins(mut self, enabled: bool) -> Self {
+        self.show_home_pins = enabled;
         self
     }
 
@@ -150,6 +157,7 @@ pub(crate) fn plan<T>(
 ) -> Plan<T> {
     let Catalog { registry, pins, apps, history, settings, terminal_quick_output, terminal_pick_translation } = catalog;
     let launcher = q.surface == Surface::Launcher;
+    let blank_home = launcher && !q.home_object && q.raw.trim().is_empty();
     // Unavailable is deliberately not HostInput::None; an error never
     // inherits generic no-selection shortcuts or pinned apps.
     let kind = q.payload.as_ref().map_or(InputKind::Text, HostInput::kind);
@@ -197,12 +205,19 @@ pub(crate) fn plan<T>(
     // Registered, specialized rows, then applications is the old stable tie
     // order. An extra supplied by the owner does not inherit registry/MRU keys.
     rows.extend(extras.into_iter().map(|(score, (label, target))| (score, (label, Target::Extra(target)))));
+    let mut home_pins = Vec::new();
     if (!object && launcher && !q.command_only) || (!launcher && kind == InputKind::None) {
         let existing = |paths: &[PathBuf], target: &Path| paths.iter().position(|p| p == target);
         let empty_dashboard = launcher && q.query.is_empty();
         let searched = SearchQuery::new(q.query);
         for a in apps {
             let pinned = existing(if launcher { &history.launcher } else { &history.panel }, &a.path);
+            if blank_home && q.show_home_pins {
+                if let Some(index) = pinned {
+                    home_pins.push((index, (format!("★  {}", a.label), Target::App(a.path.clone()))));
+                    continue;
+                }
+            }
             let recent = existing(&history.recent, &a.path);
             let score = if !launcher {
                 let Some(i) = pinned else { continue; };
@@ -220,7 +235,6 @@ pub(crate) fn plan<T>(
         }
     }
 
-    let blank_home = launcher && !q.home_object && q.raw.trim().is_empty();
     let home_recent_count = if blank_home { rows.len() } else { 0 };
     let limit = if blank_home {
         if q.expanded_home_recents { home_recent_count } else { HOME_RECENT_FOLDED }
@@ -268,8 +282,9 @@ pub(crate) fn plan<T>(
     } else {
         rows.sort_by_key(|row| Reverse(row.0));
     }
+    home_pins.sort_by_key(|(index, _)| *index);
     Plan {
-        rows: rows.into_iter().take(limit).map(|row| row.1).collect(),
+        rows: rows.into_iter().take(limit).map(|row| row.1).chain(home_pins.into_iter().map(|row| row.1)).collect(),
         blank_home, home_recent_count, filtered_out, default_row,
     }
 }
@@ -332,6 +347,27 @@ mod tests {
         assert_eq!(labels(&expanded)[0], "Fixture App 15");
         assert_eq!(labels(&expanded)[14], "Fixture App 01");
         assert_eq!(labels(&plan_home("Fixture App", false)), labels(&plan_home("Fixture App", true)));
+    }
+
+    #[test]
+    #[cfg(all(windows, feature = "tauri-ui"))]
+    fn home_pins_follow_recent_apps_and_keep_one_row_per_app() {
+        let profile = Profile::create();
+        let settings = Settings::default();
+        let registry = Registry::load(&settings, &profile.0, &profile.0);
+        let apps = [app("recent"), app("used pin"), app("new pin")];
+        let mut history = AppHistory::default();
+        history.touch(&apps[0].path);
+        history.touch(&apps[1].path);
+        history.launcher = vec![apps[2].path.clone(), apps[1].path.clone(), "missing pin".into()];
+        let output = plan::<()>(
+            &SurfaceQuery::new(SurfaceInput::Home { raw: "", object: &HostInput::None }).with_home_pins(true),
+            Catalog { registry: &registry, pins: &Pins::default(), apps: &apps, history: &history,
+                settings: &settings, terminal_quick_output: None, terminal_pick_translation: None },
+            [],
+        );
+        assert_eq!(output.home_recent_count, 1);
+        assert_eq!(labels(&output), ["recent", "★  new pin", "★  used pin"]);
     }
 
     #[test]

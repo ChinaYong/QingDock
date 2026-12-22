@@ -28,14 +28,22 @@ pub const PANEL_PRESS: u32 = WM_APP + 14;
 // Only armed while a visible panel is outside the foreground. Reuse
 // the existing side-button listener; don't install another global hook.
 static PANEL_WATCH: AtomicUsize = AtomicUsize::new(0);
+static PANEL_WINDOW: AtomicUsize = AtomicUsize::new(0);
 static PANEL_OUTSIDE_PRESS: AtomicUsize = AtomicUsize::new(0);
 
 pub fn watch_panel_press(ticket: usize) {
+    watch_panel_window(ticket, null_mut());
+}
+
+pub fn watch_panel_window(ticket: usize, window: HWND) {
+    PANEL_WINDOW.store(window as usize, Ordering::Release);
     PANEL_WATCH.store(ticket, Ordering::Release);
 }
 
 fn post_panel_press(owner: HWND, ticket: usize, point: (i32, i32)) -> bool {
-    if ticket != 0 && is_panel_outside_press(owner, point) {
+    let window = PANEL_WINDOW.load(Ordering::Acquire);
+    let window = if window == 0 { owner } else { window as HWND };
+    if ticket != 0 && is_panel_outside_press(window, point) {
         PANEL_OUTSIDE_PRESS.store(ticket, Ordering::Release);
     }
     ticket != 0 && unsafe { PostMessageW(owner, PANEL_PRESS, ticket, encode_point(point)) != 0 }

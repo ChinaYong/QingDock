@@ -40,10 +40,17 @@ const MAX_ICON_SOURCE_BYTES: u64 = 768 * 1024 * 1024;
 // Non-shared icon from ExtractIconExW, transferable within this process.
 // Retaining the handle as an integer keeps Win32 pointer types out of the
 // worker message, while Drop ensures exactly one DestroyIcon per handle.
-struct Icon(usize);
+struct Icon {
+    handle: usize,
+    #[cfg(feature = "tauri-ui")]
+    web: Option<String>,
+}
 impl Icon {
+    fn new(handle: HICON) -> Self {
+        Self { handle: handle as usize, #[cfg(feature = "tauri-ui")] web: None }
+    }
     fn handle(&self) -> HICON {
-        self.0 as HICON
+        self.handle as HICON
     }
 }
 impl Drop for Icon {
@@ -137,6 +144,7 @@ pub struct IconCache {
     fixture_root: Option<PathBuf>,
     inbox: Arc<Inbox>,
     worker_started: bool,
+    web_icons: bool,
     desired: Vec<PathBuf>,
     icons: Lru<Icon>,
     // Cache misses independently; they never take an owned icon's slot.
@@ -150,6 +158,7 @@ impl IconCache {
             fixture_root: None,
             inbox: Arc::new(Inbox::default()),
             worker_started: false,
+            web_icons: false,
             desired: Vec::new(),
             icons: Lru::default(),
             misses: Lru::default(),
@@ -193,9 +202,10 @@ impl IconCache {
             let inbox = self.inbox.clone();
             let notify = self.notify;
             let fixture_root = self.fixture_root.clone();
+            let web_icons = self.web_icons;
             if thread::Builder::new()
                 .name("qingdock-icons".into())
-                .spawn(move || worker(inbox, notify, fixture_root))
+                .spawn(move || worker(inbox, notify, fixture_root, web_icons))
                 .is_err()
             {
                 return;
@@ -252,6 +262,14 @@ impl IconCache {
         self.icons.get(path).map(Icon::handle)
     }
 
+    #[cfg(feature = "tauri-ui")]
+    pub fn enable_web_icons(&mut self) { self.web_icons = true; }
+
+    #[cfg(feature = "tauri-ui")]
+    pub fn web_icon(&self, path: &Path) -> Option<&str> {
+        self.icons.get(path)?.web.as_deref()
+    }
+
     pub fn shutdown(&mut self) {
         let mut work = self.inbox.lock();
         work.closed = true;
@@ -302,7 +320,9 @@ pub fn create_scroll_fixture(root: &Path, count: usize) -> Option<Vec<PathBuf>> 
     }
 }
 
-fn worker(inbox: Arc<Inbox>, notify: usize, fixture_root: Option<PathBuf>) {
+fn worker(inbox: Arc<Inbox>, notify: usize, fixture_root: Option<PathBuf>, web_icons: bool) {
+    #[cfg(not(feature = "tauri-ui"))]
+    let _ = web_icons;
     unsafe {
         if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
             inbox.lock().closed = true;
@@ -339,6 +359,15 @@ fn worker(inbox: Arc<Inbox>, notify: usize, fixture_root: Option<PathBuf>) {
             }
         };
         let icon = extract_link(&path, &roots);
+        #[cfg(feature = "tauri-ui")]
+        let icon = icon.map(|mut icon| {
+            if web_icons {
+                use base64::{engine::general_purpose::STANDARD, Engine};
+                icon.web = crate::anywhere_wic::encode_shell_icon(icon.handle())
+                    .map(|png| format!("data:image/png;base64,{}", STANDARD.encode(png)));
+            }
+            icon
+        });
         let mut work = inbox.lock();
         work.working = None;
         if work.closed {
@@ -472,7 +501,7 @@ fn extract_resource(path: &Path, index: i32) -> Option<Icon> {
     let path = native::wide_os(path.as_os_str()).ok()?;
     let mut handle = null_mut();
     let count = unsafe { ExtractIconExW(path.as_ptr(), index, &mut handle, null_mut(), 1) };
-    let owned = (!handle.is_null()).then(|| Icon(handle as usize));
+    let owned = (!handle.is_null()).then(|| Icon::new(handle));
     if count == 1 { owned } else { None }
 }
 
@@ -507,7 +536,7 @@ mod tests {
         // Search "vs", then clear the query while the VSC extraction is in flight.
         cache.request([visual_studio.as_path(), vsc.as_path()]);
         cache.request(std::iter::empty::<&Path>());
-        assert!(cache.inbox.lock().publish(vsc.clone(), Some(Icon(h as usize))));
+        assert!(cache.inbox.lock().publish(vsc.clone(), Some(Icon::new(h))));
 
         // A narrow query must reuse the still-pending completed icon.
         cache.request([vsc.as_path()]);
@@ -533,7 +562,7 @@ mod tests {
         use windows_sys::Win32::UI::WindowsAndMessaging::{CopyIcon, LoadIconW, IDI_APPLICATION};
         let icon = unsafe { CopyIcon(LoadIconW(null_mut(), IDI_APPLICATION)) };
         assert!(!icon.is_null());
-        Icon(icon as usize)
+        Icon::new(icon)
     }
 
     #[test]

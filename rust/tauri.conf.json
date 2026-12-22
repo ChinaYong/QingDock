@@ -1,0 +1,15 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "QingDock",
+  "version": "0.8.0-alpha.19",
+  "identifier": "com.qingdock.desktop",
+  "build": { "frontendDist": "../frontend/dist" },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost; base-uri 'none'; form-action 'none'; frame-src 'none'",
+      "capabilities": ["home", "pick", "settings", "quick"]
+    }
+  },
+  "bundle": { "active": false, "icon": ["assets/qingdock.ico"] }
+}

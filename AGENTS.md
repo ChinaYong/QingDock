@@ -22,3 +22,17 @@
 - 用户可见改动由非作者从实际入口独立审查；同一问题连续两次尝试仍无新证据，就记录阻塞、恢复条件，继续不依赖它的任务。误执行、错对象、误发或丢数据未解决时，不验收受影响的路径。
 - 汇报变更、验证结果、遗留问题。任务状态变化才更新实施计划对应行，阶段结论变化才改路线图。无需反复改写全部文档。
 - 提交可回退，不强推。推送、合并、打标签和发布均需明确授权。
+
+## Agent skills
+
+### Issue tracker
+
+任务和缺陷在 `ChinaYong/QingDock` 的 GitHub Issues 跟踪。见 [任务跟踪](docs/agents/issue-tracker.md)。
+
+### Triage labels
+
+使用工程技能的五个默认分诊标签。见 [标签映射](docs/agents/triage-labels.md)。
+
+### Domain docs
+
+采用单一领域（single-context）布局。见 [领域文档](docs/agents/domain.md)。

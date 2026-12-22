@@ -1,0 +1,6 @@
+{
+  "identifier": "quick",
+  "description": "Bundled Quick Commands workbench",
+  "windows": ["quick"],
+  "permissions": ["allow-quick-request", "core:event:allow-listen", "core:event:allow-unlisten", "core:window:allow-start-dragging"]
+}

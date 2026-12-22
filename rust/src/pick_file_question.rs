@@ -239,6 +239,13 @@ impl App {
         self.pick_file_body.keyboard = source;
     }
 
+    #[cfg(feature = "tauri-ui")]
+    pub(super) fn has_keyboard_file_pick_actions(&self) -> bool {
+        self.pick_file_body.keyboard.is_some() && self.items.iter().any(|(_, action)| {
+            matches!(action, Action::FileBody(candidate) if candidate.accepts_keyboard_file())
+        })
+    }
+
     pub(super) fn clear_keyboard_file_source(&mut self) {
         self.pick_file_body.keyboard = None;
         self.clear_keyboard_file_press();
@@ -562,7 +569,7 @@ impl App {
             && self.pick_generation == claim.row.generation && self.action_stamp() == claim.stamp
             && self.selected_row() == claim.row.index as isize
             && self.pick_grid.as_ref().is_none_or(|grid| grid.selected(claim.row.index))
-            && unsafe { IsWindowVisible(self.h) != 0 }
+            && unsafe { IsWindowVisible(self.pick_window()) != 0 }
             && self.pick_origin == Some(claim.origin) && claim.origin.target().is_some()
             && self.pick_source_focus == Some(claim.focus) && self.pick_retry_focus.is_none()
             && self.selection_error.is_none() && self.selection_read.is_none() && self.selection_input.is_empty()

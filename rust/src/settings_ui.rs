@@ -89,6 +89,9 @@ const RECORD_HOME: u16 = 130;
 const RECORD_PANEL: u16 = 131;
 const RECORD_STATUS: u16 = 132;
 const TRANSLATION_PROVIDER_FIELD: usize = 4;
+const TRANSLATOR_REGION_FIELD: usize = 9;
+const TRANSLATOR_KEY_FIELD: usize = 10;
+const TRANSLATOR_REMOVE_KEY_FIELD: usize = 11;
 const MODEL_FIELD: usize = 2;
 const EDIT_CHANGED: u16 = 0x0300;
 const PRESET_PROVIDER_FIELD: usize = 2;
@@ -269,11 +272,14 @@ fn fields(m: Mode) -> &'static [Field] {
                     field("划词快捷键"),
                     field("鼠标侧键"),
                     field("长按毫秒"),
-                    field("翻译连接"),
+                    field("翻译引擎"),
                     field("翻译目标语言"),
                     check("划词失败时允许临时复制"),
                     check("超级面板自动翻译"),
-                    check("允许向已绑定的远程连接自动发送选区"),
+                    check("允许向所选在线翻译服务自动发送选区"),
+                    field("微软机翻区域"),
+                    field("微软机翻密钥"),
+                    check("移除已保存的微软机翻密钥"),
                 ]
             }
         }
@@ -874,7 +880,16 @@ pub struct SettingsDraft {
 // Keep one transport slot process-wide even if the editor is closed meanwhile.
 static CATALOG_BUSY: AtomicBool = AtomicBool::new(false);
 
-struct CatalogSlot;
+pub(crate) struct CatalogSlot;
+impl CatalogSlot {
+    pub(crate) fn acquire() -> Res<Self> {
+        if CATALOG_BUSY.swap(true, Ordering::AcqRel) {
+            Err("上一次读取尚未结束。请重试，或手动填写模型名。".into())
+        } else {
+            Ok(Self)
+        }
+    }
+}
 impl Drop for CatalogSlot {
     fn drop(&mut self) { CATALOG_BUSY.store(false, Ordering::Release); }
 }
@@ -1190,8 +1205,11 @@ impl Editor {
         let mut catalog_label = null_mut();
         let rows: [(HWND, HWND, HWND); FIELD_COUNT] = std::array::from_fn(|i| {
             let label = win(h, "Static", "", 0, 0, 0);
-            let edit = win(h, "Edit", "", WS_TABSTOP | ES_AUTOHSCROLL as u32,
+            let secret = area == SettingsArea::Host && i == TRANSLATOR_KEY_FIELD;
+            let edit = win(h, "Edit", "", WS_TABSTOP | ES_AUTOHSCROLL as u32
+                | if secret { ES_PASSWORD as u32 } else { 0 },
                 WS_EX_CLIENTEDGE, 200 + i as u16);
+            if secret { msg(edit, EM_LIMITTEXT, credentials::MAX_KEY_LEN + 1, 0); }
             if area == SettingsArea::Host && i < 2 {
                 record_keys[i] = win(h, "Button", hotkey_recorder::label(i), WS_TABSTOP | BS_OWNERDRAW as u32,
                     0, [RECORD_HOME, RECORD_PANEL][i]);
@@ -1375,9 +1393,7 @@ impl Editor {
             original_targets: match area {
                 SettingsArea::Anywhere => current.providers.iter()
                     .filter_map(|p| credentials::target(config_dir, p).ok()).collect(),
-                SettingsArea::Host => current.host_providers.iter().flatten()
-                    .filter_map(|entry| credentials::target_in(config_dir, &entry.provider, credentials::Namespace::Host).ok())
-                    .collect(),
+                SettingsArea::Host => host_credential_targets(config_dir, current),
                 SettingsArea::Shortcuts => BTreeSet::new(),
             },
             vision_draft: None,
@@ -1391,7 +1407,7 @@ impl Editor {
             translation_picker,
             translation_choices: vec![],
             legacy_translation_draft: None,
-            translation_binding: TranslationBinding::Original(current.translation_provider_id().to_owned()),
+            translation_binding: TranslationBinding::from_settings(current),
             translation_index: 0,
             translation_drop: None,
             provider_picker,
@@ -1541,7 +1557,8 @@ impl Editor {
             let vision_extra = if self.mode == Mode::Providers && self.index.is_some() { VISION_EXTRA_HEIGHT } else { 0 };
             let extra = dispatch_extra + vision_extra + if match_open { MATCH_EXTRA_HEIGHT } else { 0 }
                 + if trial_visible { 28 } else { 0 }
-                + if self.mode == Mode::Appearance { 44 } else { 0 };
+                + if self.mode == Mode::Appearance { 44 } else { 0 }
+                + if self.mode == Mode::General { 105 } else { 0 };
             let height = px(MIN_FORM_HEIGHT + extra).max(client.bottom);
             let previous = scroll_info(self.h, SIF_POS).nPos;
             let scroll = SCROLLINFO {
@@ -1957,6 +1974,11 @@ impl Editor {
         self.catalog_password_target = None;
         put(self.password, "");
         msg(self.password, EM_EMPTYUNDOBUFFER, 0, 0);
+        if self.area == SettingsArea::Host {
+            put(self.texts[TRANSLATOR_KEY_FIELD], "");
+            msg(self.texts[TRANSLATOR_KEY_FIELD], EM_EMPTYUNDOBUFFER, 0, 0);
+            self.flag(TRANSLATOR_REMOVE_KEY_FIELD, false);
+        }
         self.flag(REMOVE_PASSWORD_FIELD, false);
         self.vision_draft = None;
         self.flag(PROVIDER_VISION_FIELD, false);
@@ -2047,7 +2069,19 @@ impl Editor {
                 self.fill_translation_picker();
                 self.flag(6, self.general.clipboard_fallback);
                 self.flag(7, self.general.auto_translate);
-                self.flag(8, self.general.bound_remote_translation_is_approved());
+                self.flag(8, match self.translation_binding.engine() {
+                    crate::core::PickTranslationEngine::OnlineMachine => self.general.azure_auto_translation_allowed(),
+                    crate::core::PickTranslationEngine::Ai => self.general.bound_remote_translation_is_approved(),
+                    crate::core::PickTranslationEngine::OfflineMachine => false,
+                });
+                self.update_translation_permission_control();
+                put(self.texts[TRANSLATOR_REGION_FIELD], &self.general.azure_translator_region);
+                msg(self.texts[TRANSLATOR_REGION_FIELD], 0x1501, 1,
+                    wide("全局资源留空，区域资源如 eastasia").as_ptr() as isize);
+                let stored = crate::online_translation::credential_target(&self.config_dir).is_ok_and(|target|
+                    self.credentials.lookup(&target).map_or_else(|| credentials::exists(&target), |staged| staged.is_some()));
+                msg(self.texts[TRANSLATOR_KEY_FIELD], 0x1501, 1,
+                    wide(if stored { "已设置，留空保留" } else { "填写微软 Translator API 密钥" }).as_ptr() as isize);
             }
             (Mode::Agents, Some(i)) => {
                 let v = &self.general.presets[i];
@@ -2229,7 +2263,11 @@ impl Editor {
         msg(combo, CB_RESETCONTENT, 0, 0);
         let providers: Vec<_> = self.general.translation_providers().cloned().collect();
         let (options, selected) = translation_choices(&providers, &self.translation_binding);
-        for (choice, label) in options {
+        let offline_available = crate::offline_translation::Pack::installed(&self.exe_dir).is_some();
+        for (choice, mut label) in options {
+            if matches!(choice, TranslationBinding::Unbound) && !offline_available {
+                label.push_str(" · 未安装语言包");
+            }
             if msg(combo, CB_ADDSTRING, 0, wide(&label).as_ptr() as isize)
                 != self.translation_choices.len() as isize
             {
@@ -2267,8 +2305,14 @@ impl Editor {
                 self.translation_index = index;
                 self.translation_binding = choice.clone();
                 self.flag(8, false);
+                self.update_translation_permission_control();
             }
         }
+    }
+
+    fn update_translation_permission_control(&self) {
+        let external = self.translation_binding.engine() != crate::core::PickTranslationEngine::OfflineMachine;
+        unsafe { EnableWindow(self.checks[8], i32::from(external)); }
     }
 
     fn capture_translation_binding(&self) -> Res<String> {
@@ -2278,7 +2322,7 @@ impl Editor {
             || msg(combo, CB_GETCOUNT, 0, 0) != self.translation_choices.len() as isize
             || msg(combo, CB_GETCURSEL, 0, 0) != self.translation_index as isize
         {
-            return Err("请选择有效的翻译连接，或选「不绑定翻译连接」。".into());
+            return Err("请选择在线机翻、离线机翻或可用的 AI 连接。".into());
         }
         let providers: Vec<_> = self.general.translation_providers().cloned().collect();
         translation_value(&self.translation_binding, &providers)
@@ -3005,10 +3049,7 @@ impl Editor {
         if token.is_none() && provider.token_env.is_some() {
             return Err("模型列表只使用此连接的 API 密钥。使用环境变量时请手动填写模型名。".into());
         }
-        if CATALOG_BUSY.swap(true, Ordering::AcqRel) {
-            return Err("上一次读取尚未结束。请重试，或手动填写模型名。".into());
-        }
-        let slot = CatalogSlot;
+        let slot = CatalogSlot::acquire()?;
         let (tx, answer) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
@@ -3120,11 +3161,43 @@ impl Editor {
                 self.general.selection_hotkey = selection;
                 self.general.mouse_side_button = side;
                 self.general.mouse_hold_ms = hold;
-                self.general.select_translation_provider(provider);
+                use crate::core::PickTranslationEngine;
+                let engine = self.translation_binding.engine();
+                let allow_remote = self.checked(8);
+                let region = crate::online_translation::region(&self.one(TRANSLATOR_REGION_FIELD))?;
+                let key = self.one(TRANSLATOR_KEY_FIELD);
+                let remove = self.checked(TRANSLATOR_REMOVE_KEY_FIELD);
+                let machine_target = crate::online_translation::credential_target(&self.config_dir)?;
+                if remove && !key.is_empty() {
+                    return Err("请只选择填写新机翻密钥或移除已保存密钥。".into());
+                }
+                if !key.is_empty() { credentials::validate(&key)?; }
+                let authorizes_machine = allow_remote && engine == PickTranslationEngine::OnlineMachine && !remove;
+                if authorizes_machine && key.is_empty()
+                    && !self.credentials.lookup(&machine_target).map_or_else(
+                        || credentials::exists(&machine_target), |staged| staged.is_some())
+                {
+                    return Err("启用在线机翻前，请先填写微软 Translator 的 API 密钥。".into());
+                }
+                self.general.pick_translation_engine = Some(engine);
+                if engine == PickTranslationEngine::Ai {
+                    self.general.select_translation_provider(provider);
+                }
+                self.general.set_remote_auto_translation(allow_remote && engine == PickTranslationEngine::Ai)?;
+                self.general.approved_azure_auto_translation_region = authorizes_machine.then(|| region.clone());
+                self.general.azure_translator_region = region;
+                if remove {
+                    self.credentials.remove(machine_target);
+                    if engine == PickTranslationEngine::OnlineMachine { self.flag(8, false); }
+                } else if !key.is_empty() {
+                    self.credentials.set(machine_target, key);
+                }
+                put(self.texts[TRANSLATOR_KEY_FIELD], "");
+                msg(self.texts[TRANSLATOR_KEY_FIELD], EM_EMPTYUNDOBUFFER, 0, 0);
+                self.flag(TRANSLATOR_REMOVE_KEY_FIELD, false);
                 self.general.target_language = lang;
                 self.general.clipboard_fallback = self.checked(6);
                 self.general.auto_translate = self.checked(7);
-                self.general.set_remote_auto_translation(self.checked(8))?;
             }
             (Mode::Agents, Some(i)) => {
                 self.general.presets[i] = self.read_preset(i)?;
@@ -3204,10 +3277,12 @@ impl Editor {
     }
 
     fn clear_host_translation(&mut self) {
+        let engine = self.general.pick_translation_engine();
         self.general.translation_provider.clear();
         self.general.host_translation_provider.clear();
         let _ = self.general.set_remote_auto_translation(false);
-        self.translation_binding = TranslationBinding::Unbound;
+        self.general.pick_translation_engine = Some(engine);
+        self.translation_binding = TranslationBinding::from_settings(&self.general);
     }
 
     fn capture_host_provider(&mut self, row: usize) -> Res<()> {
@@ -3991,9 +4066,7 @@ impl Editor {
                     self.credentials.reconcile(&self.original_targets, &current_targets);
                 }
                 if self.area == SettingsArea::Host {
-                    let current_targets = self.general.host_providers.iter().flatten().filter_map(|entry|
-                        credentials::target_in(&self.config_dir, &entry.provider, credentials::Namespace::Host).ok())
-                        .collect();
+                    let current_targets = host_credential_targets(&self.config_dir, &self.general);
                     self.credentials.reconcile(&self.original_targets, &current_targets);
                 }
                 self.done = true;
@@ -4042,7 +4115,7 @@ fn relative_if_in_config(path: &Path, dir: &Path) -> PathBuf {
     path.to_owned()
 }
 // Explorer's "Copy as path" can add one pair of double quotes.
-fn local_plain_file(path: &Path) -> bool {
+pub(crate) fn local_plain_file(path: &Path) -> bool {
     use std::{fs, os::windows::fs::MetadataExt};
     use windows_sys::Win32::Storage::FileSystem::{
         GetDriveTypeW, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_REPARSE_POINT,
@@ -4084,7 +4157,7 @@ fn local_picker_root() -> Res<[u16; 4]> {
     Ok(root)
 }
 
-fn pick_local_launch_path(owner: HWND, folder: bool) -> Res<Option<PathBuf>> {
+pub(crate) fn pick_local_launch_path(owner: HWND, folder: bool) -> Res<Option<PathBuf>> {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt};
     use windows::{
         core::{HRESULT, PCWSTR},
@@ -4137,7 +4210,7 @@ fn pick_local_launch_path(owner: HWND, folder: bool) -> Res<Option<PathBuf>> {
     }
 }
 
-fn unquote_windows_path(path: &str) -> &str {
+pub(crate) fn unquote_windows_path(path: &str) -> &str {
     path.strip_prefix('"').and_then(|p| p.strip_suffix('"')).unwrap_or(path)
 }
 
@@ -4337,13 +4410,41 @@ fn merge_simple(
 #[derive(Clone, PartialEq, Eq)]
 enum TranslationBinding {
     Original(String),
+    Online,
     Unbound,
     Model(Provider),
 }
 
+impl TranslationBinding {
+    fn from_settings(settings: &Settings) -> Self {
+        use crate::core::PickTranslationEngine::*;
+        match settings.pick_translation_engine() {
+            OnlineMachine => Self::Online,
+            OfflineMachine => Self::Unbound,
+            Ai => Self::Original(settings.translation_provider_id().to_owned()),
+        }
+    }
+
+    fn engine(&self) -> crate::core::PickTranslationEngine {
+        use crate::core::PickTranslationEngine::*;
+        match self {
+            Self::Online => OnlineMachine,
+            Self::Unbound => OfflineMachine,
+            Self::Original(_) | Self::Model(_) => Ai,
+        }
+    }
+}
+
 const TRANSLATION_RESELECT: &str = "翻译连接已改变或不再可用。草稿未保存，请刷新并重新选择连接。";
 
-fn eligible_translation_provider<'a>(providers: &'a [Provider], id: &str) -> Option<&'a Provider> {
+pub(crate) fn host_credential_targets(scope: &Path, settings: &Settings) -> BTreeSet<String> {
+    settings.host_providers.iter().flatten()
+        .filter_map(|entry| credentials::target_in(scope, &entry.provider, credentials::Namespace::Host).ok())
+        .chain(crate::online_translation::credential_target(scope).ok())
+        .collect()
+}
+
+pub(crate) fn eligible_translation_provider<'a>(providers: &'a [Provider], id: &str) -> Option<&'a Provider> {
     if id.trim().is_empty() { return None; }
     let mut found = providers.iter().filter(|provider| provider.id.eq_ignore_ascii_case(id));
     let provider = found.next()?;
@@ -4370,34 +4471,37 @@ fn translation_choices(providers: &[Provider], staged: &TranslationBinding)
     let eligible = providers.iter().filter(|provider| !provider.id.trim().is_empty()
         && counts.get(&provider.id.to_ascii_lowercase()) == Some(&1)
         && provider.endpoint().is_ok()).collect::<Vec<_>>();
-    let none = if eligible.is_empty() { "不绑定（可到「AI 提供商」添加模型）" } else { "不绑定翻译连接" };
-    let mut rows = vec![(TranslationBinding::Unbound, none.into())];
+    let mut rows = vec![
+        (TranslationBinding::Online, "在线机翻 · Microsoft Translator".into()),
+        (TranslationBinding::Unbound, "离线机翻（英译简中）".into()),
+    ];
     let mut selected = match staged {
-        TranslationBinding::Original(raw) if raw.is_empty() => Some(0),
-        TranslationBinding::Unbound => Some(0),
+        TranslationBinding::Online => Some(0),
+        TranslationBinding::Unbound => Some(1),
         _ => None,
     };
     for (ordinal, provider) in eligible.iter().copied().enumerate() {
         let selected_model = match staged {
             TranslationBinding::Original(raw) => provider.id.eq_ignore_ascii_case(raw),
             TranslationBinding::Model(model) => model == provider,
-            TranslationBinding::Unbound => false,
+            TranslationBinding::Online | TranslationBinding::Unbound => false,
         };
         if selected_model { selected = Some(rows.len()); }
         let locality = if provider.is_local() { "本机" } else { "已配置" };
         let model = translation_display_name(&provider.model).unwrap_or("模型");
         let alias = translation_display_name(&provider.id).map(str::to_owned)
             .unwrap_or_else(|| format!("连接 {}", ordinal + 1));
-        rows.push((TranslationBinding::Model(provider.clone()), format!("{}. {locality} · {model}（{alias}）", ordinal + 1)));
+        rows.push((TranslationBinding::Model(provider.clone()), format!("AI · {locality} · {model}（{alias}）")));
     }
     // No usable row is silently selected if the old ID is missing, an
     // endpoint is invalid, or a newly chosen same-ID destination has changed.
     let selected = selected.unwrap_or_else(|| {
         let label = match staged {
+            TranslationBinding::Original(raw) if raw.is_empty() => "AI 翻译（未绑定模型）",
             TranslationBinding::Original(_) if eligible.is_empty() => "原连接不可用（可到「AI 提供商」配置）",
             TranslationBinding::Original(_) => "原连接不可用（保留原设置）",
             TranslationBinding::Model(_) => "所选连接已改变，请重新选择",
-            TranslationBinding::Unbound => unreachable!(),
+            TranslationBinding::Online | TranslationBinding::Unbound => unreachable!(),
         };
         rows.push((staged.clone(), label.into()));
         rows.len() - 1
@@ -4408,7 +4512,7 @@ fn translation_choices(providers: &[Provider], staged: &TranslationBinding)
 fn translation_value(staged: &TranslationBinding, providers: &[Provider]) -> Res<String> {
     match staged {
         TranslationBinding::Original(raw) => Ok(raw.clone()),
-        TranslationBinding::Unbound => Ok(String::new()),
+        TranslationBinding::Online | TranslationBinding::Unbound => Ok(String::new()),
         TranslationBinding::Model(model) if eligible_translation_provider(providers, &model.id) == Some(model) =>
             Ok(model.id.clone()),
         TranslationBinding::Model(_) => Err(TRANSLATION_RESELECT.into()),
@@ -4432,10 +4536,11 @@ fn translation_picker_preserves_legacy_and_requires_the_exact_new_destination() 
     let (rows, selected) = translation_choices(&settings.providers, &original);
     assert!(matches!(&rows[selected].0, TranslationBinding::Model(model) if model == &local));
     assert_eq!(translation_value(&original, &settings.providers).unwrap(), "LoCaL");
-    assert_eq!(rows.len(), 3); // unbound, two eligible models; no invalid HTTP profile
-    assert!(rows[2].1.contains("daily-model") && rows[2].1.contains("fixture"));
-    assert!(!rows[2].1.contains("https:") && !rows[2].1.contains("private-route")
-        && !rows[2].1.contains("DO_NOT_DISPLAY_TOKEN_ENV"));
+    assert_eq!(rows.len(), 4); // Two machine engines and two eligible models.
+    let (_, cloud_title) = rows.iter().find(|(choice, _)| *choice == TranslationBinding::Model(cloud.clone())).unwrap();
+    assert!(cloud_title.contains("daily-model") && cloud_title.contains("fixture"));
+    assert!(!cloud_title.contains("https:") && !cloud_title.contains("private-route")
+        && !cloud_title.contains("DO_NOT_DISPLAY_TOKEN_ENV"));
     assert!(translation_display_name("https://example.invalid").is_none());
     assert!(translation_display_name("sk-fixture").is_none());
 
@@ -4444,8 +4549,10 @@ fn translation_picker_preserves_legacy_and_requires_the_exact_new_destination() 
     assert!(rows[selected].0 == missing && rows[selected].1.contains("原连接不可用"));
     assert_eq!(translation_value(&missing, &settings.providers).unwrap(), "missing-legacy-id");
     let (rows, selected) = translation_choices(&settings.providers, &TranslationBinding::Unbound);
-    assert!(selected == 0 && rows[selected].0 == TranslationBinding::Unbound);
+    assert!(selected == 1 && rows[selected].0 == TranslationBinding::Unbound);
     assert_eq!(translation_value(&rows[selected].0, &settings.providers).unwrap(), "");
+    let (rows, selected) = translation_choices(&settings.providers, &TranslationBinding::from_settings(&settings));
+    assert!(selected == 0 && rows[selected].0 == TranslationBinding::Online);
 
     let chosen = TranslationBinding::Model(cloud.clone());
     assert_eq!(translation_value(&chosen, &settings.providers).unwrap(), "fixture");

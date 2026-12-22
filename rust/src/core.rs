@@ -315,6 +315,14 @@ fn null_vec<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Er
 fn yes() -> bool {
     true
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum PickTranslationEngine {
+    OnlineMachine,
+    OfflineMachine,
+    Ai,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct Settings {
@@ -330,6 +338,12 @@ pub struct Settings {
     pub mouse_side_button: String,
     pub mouse_hold_ms: u32,
     pub auto_translate: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) pick_translation_engine: Option<PickTranslationEngine>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub(crate) azure_translator_region: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) approved_azure_auto_translation_region: Option<String>,
     pub allow_remote_auto_translate: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) approved_remote_translation: Option<Provider>,
@@ -568,6 +582,9 @@ impl Default for Settings {
             mouse_side_button: "Back".into(),
             mouse_hold_ms: 420,
             auto_translate: true,
+            pick_translation_engine: None,
+            azure_translator_region: String::new(),
+            approved_azure_auto_translation_region: None,
             allow_remote_auto_translate: false,
             approved_remote_translation: None,
             // Offering a starter connection is not a saved choice to use it.
@@ -814,6 +831,20 @@ impl Settings {
 
     pub(crate) fn translation_provider_id(&self) -> &str {
         if self.host_providers.is_some() { &self.host_translation_provider } else { &self.translation_provider }
+    }
+
+    pub(crate) fn pick_translation_engine(&self) -> PickTranslationEngine {
+        self.pick_translation_engine.unwrap_or_else(|| {
+            if self.translation_provider_id().trim().is_empty() {
+                PickTranslationEngine::OnlineMachine
+            } else {
+                PickTranslationEngine::Ai
+            }
+        })
+    }
+
+    pub(crate) fn azure_auto_translation_allowed(&self) -> bool {
+        self.approved_azure_auto_translation_region.as_deref() == Some(&self.azure_translator_region)
     }
 
     #[cfg(any(windows, test))]

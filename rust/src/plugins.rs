@@ -1359,9 +1359,9 @@ impl Registry {
         if translation_plugin.is_empty() || s.enabled(translation_plugin) {
             s.translation = TranslationBinding::from_settings(settings);
             let (home, panel, title, run) = if s.translation.is_some() {
-                (HOME_TRANSLATION, PICK_TRANSLATION, format!("翻译 → {}", settings.target_language), Run::Translation)
+                (HOME_TRANSLATION, PICK_TRANSLATION, format!("AI 翻译 → {}", settings.target_language), Run::Translation)
             } else {
-                (HOME_TRANSLATION_SETUP, PICK_TRANSLATION_SETUP, "设置翻译连接…".into(), Run::ConfigureTranslation)
+                (HOME_TRANSLATION_SETUP, PICK_TRANSLATION_SETUP, "设置 AI 翻译连接…".into(), Run::ConfigureTranslation)
             };
             for (id, surface, rule) in [
                 (panel, Surface::Selection, Rule::Any),
@@ -3182,7 +3182,7 @@ mod tests {
                 let found = routes(&registry, raw, surface);
                 assert_eq!(found.len(), 1);
                 assert_eq!(found[0].id, id);
-                assert_eq!(found[0].title, "设置翻译连接…");
+                assert_eq!(found[0].title, "设置 AI 翻译连接…");
                 assert_eq!(found[0].run, Run::ConfigureTranslation);
                 assert!(found[0].input.is_empty() && found[0].preview.is_none());
             }
@@ -3583,7 +3583,7 @@ mod tests {
         assert!(results.iter().any(|x| x.plugin == SHORTCUTS
             && x.input == "选中的文本"
             && matches!(&x.run,Run::Shortcut(s) if s.keyword=="echo")));
-        assert_eq!(results[0].title, "翻译 → zh-CN");
+        assert_eq!(results[0].title, "AI 翻译 → zh-CN");
         assert!(r
             .packages
             .iter()

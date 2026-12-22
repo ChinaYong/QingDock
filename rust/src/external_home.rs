@@ -136,6 +136,7 @@ impl Claim {
     }
 
     fn source_current(&self, app: &App) -> bool {
+        let web_pick = matches!(self.source, Source::Pick { .. }) && app.pick_window() != app.h;
         if !app.action_source_is_current(self.hit.surface)
             || self.stamp != app.action_stamp() || app.selected_row() != self.row as isize
             || !matches!(app.items.get(self.row), Some((_, Action::Registered(hit))) if hit.as_ref() == &self.hit)
@@ -145,7 +146,7 @@ impl Claim {
             || has_pending_session_event_since(0)
             || EVENTS.with(|queue| queue.borrow().iter().any(|event| matches!(event, Event::Tray(_))))
             || self.focus.is_null() || !unsafe { GetAncestor(self.focus, GA_ROOT) == app.h
-                && IsWindowVisible(self.focus) != 0
+                && (web_pick || IsWindowVisible(self.focus) != 0)
                 && windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(self.focus) != 0 }
         {
             return false;
@@ -181,7 +182,7 @@ impl Claim {
                         if *passive {
                             foreground == source && app.panel_fallback_source == source as usize
                                 && captured_focus.is_some_and(|focus| capture_focus_matches(source, focus))
-                        } else { foreground == app.h }
+                        } else { foreground == app.pick_window() }
                     })
             }
         }
@@ -190,13 +191,14 @@ impl Claim {
     fn current(&self, app: &App) -> bool {
         self.source_current(app)
             && (matches!(&self.source, Source::Pick { passive: true, .. })
+                || (matches!(&self.source, Source::Pick { .. }) && app.pick_window() != app.h)
                 || unsafe { GetFocus() == self.focus })
     }
 
     fn prepare_confirmation(&mut self, app: &mut App) -> bool {
         if !self.current(app) { return false; }
         if let Source::Pick { passive, .. } = &mut self.source {
-            if *passive {
+            if *passive || app.pick_window() != app.h {
                 // Only after both the chosen row and the initial worker proof
                 // are current. A passive click never borrows Home's focus rule.
                 if !app.focus_for_pick_action() { return false; }

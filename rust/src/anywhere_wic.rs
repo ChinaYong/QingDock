@@ -843,6 +843,26 @@ fn encode(factory: &IWICImagingFactory, raster: &Raster) -> Result<Vec<u8>, Medi
         raster.stride, &raster.pixels)
 }
 
+#[cfg(feature = "tauri-ui")]
+pub(crate) fn encode_shell_icon(icon: windows_sys::Win32::UI::WindowsAndMessaging::HICON) -> Option<Vec<u8>> {
+    use windows::Win32::UI::WindowsAndMessaging::HICON;
+    // Called by the existing STA icon worker for a local shell icon it owns.
+    unsafe {
+        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let bitmap = factory.CreateBitmapFromHICON(HICON(icon)).ok()?;
+        let (mut width, mut height) = (0, 0);
+        bitmap.GetSize(&mut width, &mut height).ok()?;
+        if !(1..=64).contains(&width) || !(1..=64).contains(&height) { return None; }
+        let converted = factory.CreateFormatConverter().ok()?;
+        converted.Initialize(&bitmap, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone,
+            None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        let stride = width * 4;
+        let mut pixels = vec![0; (stride * height) as usize];
+        converted.CopyPixels(null(), stride, &mut pixels).ok()?;
+        encode_pixels(&factory, LocalCopyFormat::Png, (width, height), stride, &pixels).ok()
+    }
+}
+
 fn encode_pixels(factory: &IWICImagingFactory, format: LocalCopyFormat, (width, height): (u32, u32),
     stride: u32, pixels: &[u8],
 ) -> Result<Vec<u8>, MediaError> {

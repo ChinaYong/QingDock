@@ -21,7 +21,7 @@ use windows_sys::Win32::{
 pub const MAX_KEY_LEN: usize = 2560;
 
 #[derive(Clone, Copy)]
-pub(crate) enum Namespace { Shared, Host }
+pub(crate) enum Namespace { Shared, Host, MachineTranslation }
 
 // The Credential Manager target name comparison is case-insensitive. Encode the
 // exact endpoint and delimit all components, so two case-sensitive paths and
@@ -46,6 +46,7 @@ pub(crate) fn target_for_endpoint_in(
     let mut key = String::from(match namespace {
         Namespace::Shared => "QingDock/API/v1/",
         Namespace::Host => "QingDock/HostAPI/v1/",
+        Namespace::MachineTranslation => "QingDock/MachineTranslation/v1/",
     });
     for n in scope.as_os_str().encode_wide() {
         let _ = write!(key, "{n:04x}");

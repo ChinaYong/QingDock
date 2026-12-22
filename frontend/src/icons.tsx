@@ -1,0 +1,51 @@
+const paths: Record<string, string> = {
+  search: "M20 20l-4-4m2-5a7 7 0 1 1-14 0 7 7 0 0 1 14 0Z",
+  settings: "M4 6h5m6 0h5M4 18h9m6 0h1M15 6a3 3 0 1 0-6 0 3 3 0 0 0 6 0Zm4 12a3 3 0 1 0-6 0 3 3 0 0 0 6 0Z",
+  close: "m6 6 12 12M6 18 18 6",
+  clock: "M12 7v5l3 2m6-2a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z",
+  pin: "m12 16 0 6m5-12V4h-2V2H9v2H7v6l-3 4v2h16v-2l-3-4Z",
+  layers: "m12 2 10 5-10 5L2 7l10-5Zm10 10-10 5-10-5m20 5-10 5-10-5",
+  back: "M20 5v7a3 3 0 0 1-3 3H4m5-5-5 5 5 5",
+  down: "m6 9 6 6 6-6",
+  up: "m6 15 6-6 6 6",
+  help: "M12 17h.01M9.1 9a3 3 0 1 1 5.1 2.1c-1.4 1.1-2.2 1.6-2.2 3m9-2a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z",
+  app: "M4 4h16a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1Zm-1 5h18M6 6.5h.01M9 6.5h.01m0 7h6m-6 3h6",
+  folder: "M3 7V5a1 1 0 0 1 1-1h5l2 3h9a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V7Zm0 3h18",
+  terminal: "M4 4h16a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1Zm3 5 3 3-3 3m6 0h4",
+  translate: "M3 5h12m-6-3v3m3 0c-1 5-4 8-9 10m11 0C10 13 7 10 6 8m7 13 4.5-10L22 21m-7.5-3h6",
+  sparkles: "m9 2 1.8 5.2L16 9l-5.2 1.8L9 16l-1.8-5.2L2 9l5.2-1.8L9 2Zm9 11 1.2 3.8L23 18l-3.8 1.2L18 23l-1.2-3.8L13 18l3.8-1.2L18 13Z",
+  activity: "M2 12h4l3-8 4 16 3-8h6",
+  action: "m13 2-8 12h6l-1 8 9-12h-6l0-8Z",
+  shield: "m12 2 8 3v6c0 5-3 8-8 11-5-3-8-6-8-11V5l8-3Zm-3 10 2 2 4-4",
+  trash: "M3 6h18M8 6V3h8v3m3 0-1 15H6L5 6m5 4v7m4-7v7",
+  edit: "m13 6 5 5m-14 9 1-5L16 4a3.5 3.5 0 0 1 5 5L10 20l-6 1Z",
+  clipboard: "M9 5H5v16h14V5h-4m-6-2h6v5H9V3Z",
+  copy: "M9 8h11v12H9zm-4 7H4V4h11v1",
+  external: "M13 4h7v7m0-7-8 8m7 1v7H4V5h7",
+  list: "M9 6h12M9 12h12M9 18h12M3 6h1m-1 6h1m-1 6h1",
+  grid: "M4 4h6v6H4zm10 0h6v6h-6zM4 14h6v6H4zm10 0h6v6h-6z",
+  text: "M6 5h12M12 5v14m-3 0h6M3 9V4a1 1 0 0 1 1-1h3m10 0h3a1 1 0 0 1 1 1v5M3 15v5a1 1 0 0 0 1 1h3m10 0h3a1 1 0 0 0 1-1v-5",
+  image: "M4 4h16v16H4zm0 13 6-6 4 4 2-2 4 4M15 8h.01",
+  warning: "M12 3 2 21h20L12 3Zm0 6v5m0 3h.01",
+  right: "m9 6 6 6-6 6",
+  keyboard: "M3 5h18a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1Zm3 4h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M10 13h.01M14 13h.01M18 13h.01M8 16h8",
+  puzzle: "M5 4h5a2.5 2.5 0 1 1 5 0h5v6a2.5 2.5 0 1 0 0 5v5h-6a2.5 2.5 0 1 0-5 0H4v-6a2.5 2.5 0 1 0 0-5V4Z",
+  cloud: "M6 19h12a4 4 0 0 0 .7-8A6.5 6.5 0 0 0 6 10a4.5 4.5 0 0 0 0 9Z",
+  info: "M12 11v6m0-10h.01M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0Z",
+  check: "m5 12 4 4L19 6",
+  reset: "M4 11a8 8 0 1 1 1 6M4 5v6h6",
+  refresh: "M3 11a9 9 0 0 1 15-6l3 3m0-5v5h-5m5 5a9 9 0 0 1-15 6l-3-3m0 5v-5h5",
+  plus: "M12 5v14M5 12h14",
+  mouse: "M12 2a7 7 0 0 0-7 7v6a7 7 0 0 0 14 0V9a7 7 0 0 0-7-7Zm0 4v4",
+  more: "M5 12h.01M12 12h.01M19 12h.01",
+  flask: "M8 3h8m-6 0v7L4.5 18a2 2 0 0 0 1.7 3h11.6a2 2 0 0 0 1.7-3L14 10V3m-6 12h8",
+  play: "M7 4l14 8-14 8V4Z",
+  code: "m8 6-6 6 6 6m8-12 6 6-6 6m-4-14-2 16",
+}
+
+export function Icon({ name, size = 17 }: { name: string; size?: number }) {
+  return <svg aria-hidden="true" width={size} height={size} viewBox="0 0 24 24" fill="none"
+    stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+    <path d={paths[name] ?? paths.action} />
+  </svg>
+}

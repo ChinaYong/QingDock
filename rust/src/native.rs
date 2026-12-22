@@ -1579,18 +1579,22 @@ fn same_capture_focus(source: HWND, focused: HWND) -> bool {
         && (focused.is_null() || focused_window(source) == focused)
 }
 
-/// Classify the exact focused HWND. A class read failure is different from
-/// a verified non-edit HWND.
-pub(crate) fn is_standard_text_edit(hwnd: HWND) -> Option<bool> {
+fn edit_class_name(hwnd: HWND) -> Option<String> {
     if hwnd.is_null() { return None; }
     unsafe {
         let mut buf = [0u16; 64];
         let n = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
         if n == 0 || n as usize == buf.len() - 1 { return None; }
-        let class = String::from_utf16_lossy(&buf[..n as usize]);
-        Some(["Edit", "RichEdit20W", "RichEdit20A", "RichEdit50W"]
-            .iter().any(|name| class.eq_ignore_ascii_case(name)))
+        Some(String::from_utf16_lossy(&buf[..n as usize]))
     }
+}
+
+/// Classify the exact focused HWND. A class read failure is different from
+/// a verified non-edit HWND.
+pub(crate) fn is_standard_text_edit(hwnd: HWND) -> Option<bool> {
+    let class = edit_class_name(hwnd)?;
+    Some(["Edit", "RichEdit20W", "RichEdit20A", "RichEdit50W"]
+        .iter().any(|name| class.eq_ignore_ascii_case(name)))
 }
 
 fn standard_edit_password(hwnd: HWND) -> Option<bool> {
@@ -1628,6 +1632,101 @@ fn native_edit_selection(hwnd: HWND) -> EditEvidence {
     } else {
         EditEvidence::Selected
     }
+}
+
+fn edit_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> Option<usize> {
+    let mut result = 0;
+    (unsafe { SendMessageTimeoutW(hwnd, message, wparam, lparam,
+        SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 100, &mut result) } != 0).then_some(result)
+}
+
+fn classic_edit_range(hwnd: HWND) -> Option<(usize, usize)> {
+    use windows_sys::Win32::UI::Controls::EM_GETSEL;
+    let (mut start, mut end) = (u32::MAX, u32::MAX);
+    let packed = edit_message(hwnd, EM_GETSEL, (&mut start as *mut u32) as usize, (&mut end as *mut u32) as isize)? as u32;
+    if end != u32::MAX && start <= end {
+        Some((start as usize, end as usize))
+    } else {
+        let (start, end) = (packed & 0xffff, packed >> 16);
+        (packed != u32::MAX && start <= end).then_some((start as usize, end as usize))
+    }
+}
+
+fn classic_edit_selection(hwnd: HWND) -> Res<Option<Selection>> {
+    use windows_sys::Win32::UI::Controls::EM_GETPASSWORDCHAR;
+    if !edit_class_name(hwnd).is_some_and(|name| name.eq_ignore_ascii_case("Edit"))
+        || unsafe { IsWindowUnicode(hwnd) } == 0
+    {
+        return Ok(None);
+    }
+    if standard_edit_password(hwnd) == Some(true) { return Ok(Some(Selection::Password)); }
+    match edit_message(hwnd, EM_GETPASSWORDCHAR, 0, 0) {
+        Some(0) => {}
+        Some(_) => return Ok(Some(Selection::Password)),
+        None => return Ok(None),
+    }
+    let Some((start, end)) = classic_edit_range(hwnd) else { return Ok(None); };
+    if start == end { return Ok(Some(Selection::ConfirmedEmpty)); }
+    if end - start > crate::host_input::MAX_TEXT_BYTES {
+        return Ok(Some(Selection::Incomplete));
+    }
+    // WM_GETTEXT marshals across processes but takes a prefix. Bound that
+    // prefix and retain only the exact selection, never the surrounding text.
+    if end > 256 * 1024 { return Ok(None); }
+    let mut prefix = vec![0u16; end + 1];
+    let Some(copied) = edit_message(hwnd, WM_GETTEXT, prefix.len(), prefix.as_mut_ptr() as isize) else {
+        return Ok(None);
+    };
+    if copied != end || classic_edit_range(hwnd) != Some((start, end)) {
+        return Err("选区在读取时已改变，请重试。".into());
+    }
+    if standard_edit_password(hwnd) != Some(false)
+        || edit_message(hwnd, EM_GETPASSWORDCHAR, 0, 0) != Some(0)
+    {
+        return Err("无法确认编辑框可读取。".into());
+    }
+    let text = String::from_utf16(&prefix[start..end]).map_err(|_| INCOMPLETE_SELECTION)?;
+    Ok(Some(Selection::Found(text)))
+}
+
+#[cfg(test)]
+#[test]
+fn classic_edit_reads_only_current_selection_and_excludes_password_controls() {
+    use windows_sys::Win32::{System::LibraryLoader::GetModuleHandleW, UI::Controls::EM_SETSEL};
+
+    let prefix = "This line stays unselected.\r\n";
+    let expected = "Open the settings 😀.";
+    let text = wide(&format!("{prefix}{expected}\r\nThis line stays unselected too."));
+    let class = wide("Edit");
+    let create = |value: &[u16], style: u32| unsafe {
+        CreateWindowExW(0, class.as_ptr(), value.as_ptr(), WS_POPUP | style,
+            0, 0, 320, 200, null_mut(), null_mut(), GetModuleHandleW(null()), null_mut())
+    };
+    let edit = create(&text, ES_MULTILINE as u32);
+    assert!(!edit.is_null());
+    let start = prefix.encode_utf16().count();
+    let end = start + expected.encode_utf16().count();
+    unsafe { SendMessageW(edit, EM_SETSEL, start, end as isize); }
+    let mut times = Vec::new();
+    for _ in 0..30 {
+        let started = Instant::now();
+        let selected = classic_edit_selection(edit).unwrap();
+        times.push(started.elapsed().as_micros());
+        assert!(matches!(selected, Some(Selection::Found(found)) if found == expected));
+    }
+    times.sort_unstable();
+    eprintln!("synthetic classic Edit read: samples=30 median_us={} p95_us={}", times[15], times[28]);
+    unsafe { SendMessageW(edit, EM_SETSEL, start, start as isize); }
+    let empty = classic_edit_selection(edit).unwrap();
+    unsafe { DestroyWindow(edit); }
+    assert!(matches!(empty, Some(Selection::ConfirmedEmpty)));
+
+    let password = create(&wide("synthetic password"), ES_PASSWORD as u32);
+    assert!(!password.is_null());
+    unsafe { SendMessageW(password, EM_SETSEL, 0, -1); }
+    let blocked = classic_edit_selection(password).unwrap();
+    unsafe { DestroyWindow(password); }
+    assert!(matches!(blocked, Some(Selection::Password)));
 }
 
 fn selection_still_requested(cancel: &AtomicBool) -> Res<()> {
@@ -1799,15 +1898,33 @@ fn selection_with_lease(
         | Selection::FocusUnverified | Selection::DocumentUnreadable(_) | Selection::TimedOut
         | Selection::Unknown | Selection::Busy => {}
     }
+    if let Some(direct) = classic_edit_selection(focused)? {
+        selection_still_requested(cancel)?;
+        if !same_capture_focus(source, focused) {
+            return Err("前台窗口或输入位置已改变。".into());
+        }
+        return match direct {
+            Selection::Found(text) => Ok(Some(text)),
+            Selection::Password => Err("不读取密码字段。".into()),
+            _ => empty_or_unavailable(&direct, fallback, confirmed_empty),
+        };
+    }
+    clipboard_edit_selection(source, focused, owner, fallback, &selected, cancel, confirmed_empty)
+}
+
+fn clipboard_edit_selection(
+    source: HWND, focused: HWND, owner: HWND, fallback: bool,
+    selected: &Selection, cancel: &AtomicBool, confirmed_empty: &mut bool,
+) -> Res<Option<String>> {
     if !fallback {
-        return empty_or_unavailable(&selected, false, confirmed_empty);
+        return empty_or_unavailable(selected, false, confirmed_empty);
     }
     // A busy UIA provider does not prevent checking an independently verifiable
     // native edit. All the existing same-focus/clipboard safeguards still apply.
     match native_edit_selection(focused) {
         EditEvidence::Password => return Err("不读取密码字段。".into()),
         EditEvidence::Empty => { *confirmed_empty = true; return Ok(None); }
-        EditEvidence::Unknown => return empty_or_unavailable(&selected, true, confirmed_empty),
+        EditEvidence::Unknown => return empty_or_unavailable(selected, true, confirmed_empty),
         EditEvidence::Selected => {}
     }
     unsafe {
@@ -1883,7 +2000,12 @@ pub fn smoke_busy_provider(source: HWND, edit: HWND, owner: HWND, fixture: &str)
     let value = wide("轻坞 CI 剪贴板 🦊").into_iter()
         .flat_map(u16::to_le_bytes).collect::<Vec<_>>();
     let cancel = AtomicBool::new(false);
-    let capture = |allowed| selection_with_lease(source as usize, owner as usize, allowed, None, true, &STALLED_UIA, &cancel, None, &mut false);
+    let capture = |allowed| {
+        selection_still_requested(&cancel)?;
+        if !same_capture_focus(source, edit) { return Err("测试选区失去焦点。".into()); }
+        let selected = request_accessibility(source as usize, edit as usize, true, &STALLED_UIA, None)?;
+        clipboard_edit_selection(source, edit, owner, allowed, &selected, &cancel, &mut false)
+    };
     {
         let Ok(_c) = clip(owner) else { return (false, "fixture clipboard open failed".into()); };
         if put_formats(&[(13, value.clone())]).is_err() {

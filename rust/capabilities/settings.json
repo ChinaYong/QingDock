@@ -1,0 +1,6 @@
+{
+  "identifier": "settings",
+  "description": "Bundled QingDock settings",
+  "windows": ["settings"],
+  "permissions": ["allow-settings-request", "core:event:allow-listen", "core:event:allow-unlisten", "core:window:allow-start-dragging"]
+}

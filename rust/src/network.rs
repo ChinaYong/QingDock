@@ -4,6 +4,7 @@ use crate::{
     core::{self, Provider, Res, Turn},
     credentials,
     native::wide,
+    online_translation,
 };
 use std::{
     ffi::c_void,
@@ -111,6 +112,64 @@ pub(crate) fn ask_host_translation(
     let target = credentials::target_in(scope, provider, credentials::Namespace::Host)?;
     let saved_key = credentials::read(&target)?;
     ask_inner(provider, saved_key, turns, cancel, auto, false, on_delta)
+}
+
+pub(crate) fn translate_online(
+    translation: &online_translation::Translation,
+    scope: &Path,
+    text: &str,
+    cancel: &AtomicBool,
+    permit: &TranslationPermit,
+) -> Res<Option<String>> {
+    let key = credentials::read(&online_translation::credential_target(scope)?)?
+        .ok_or("请先保存微软 Translator 的 API 密钥。")?;
+    let (url, body) = translation.request(text)?;
+    let reply = post_machine_translation(&url, &translation.headers(&key), &body, cancel, permit)?;
+    translation.decode(&reply)
+}
+
+fn post_machine_translation(
+    url: &url::Url,
+    headers: &str,
+    body: &[u8],
+    cancel: &AtomicBool,
+    permit: &TranslationPermit,
+) -> Res<Vec<u8>> {
+    const MAX_REPLY: u64 = 128 * 1024;
+    if cancel.load(Ordering::Acquire) || !permit.is_current() { return Err("本次翻译已取消。".into()); }
+    let host = wide(url.host_str().ok_or("在线机翻地址无效。")?);
+    let path = wide(&url[url::Position::BeforePath..]);
+    let method = wide("POST");
+    let agent = wide("QingDock/Translator");
+    let headers = wide(headers);
+    let https = url.scheme() == "https";
+    let access = if https { WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY } else { WINHTTP_ACCESS_TYPE_NO_PROXY };
+    unsafe {
+        let session = make(WinHttpOpen(agent.as_ptr(), access, null(), null(), 0), "无法初始化在线机翻")?;
+        check(WinHttpSetTimeouts(session.0, 4000, 4000, 6000, 8000), "无法设置机翻超时")?;
+        let connection = make(WinHttpConnect(session.0, host.as_ptr(),
+            url.port_or_known_default().ok_or("在线机翻端口无效。")?, 0), "无法连接机翻服务")?;
+        let request = make(WinHttpOpenRequest(connection.0, method.as_ptr(), path.as_ptr(), null(),
+            null(), null(), if https { WINHTTP_FLAG_SECURE } else { 0 }), "无法创建机翻请求")?;
+        let disabled = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
+        check(WinHttpSetOption(request.0, WINHTTP_OPTION_DISABLE_FEATURE,
+            (&disabled as *const u32).cast(), 4), "无法限制机翻请求")?;
+        check(send_if_current(Some(permit), cancel, || WinHttpSendRequest(request.0, headers.as_ptr(),
+            (headers.len() - 1) as u32, body.as_ptr().cast(), body.len() as u32,
+            body.len() as u32, 0)).ok_or("本次翻译已取消。")?, "机翻请求发送失败")?;
+        check(WinHttpReceiveResponse(request.0, null_mut()), "未收到机翻响应")?;
+        let (mut status, mut size) = (0u32, 4u32);
+        check(WinHttpQueryHeaders(request.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            null(), (&mut status as *mut u32).cast(), &mut size, null_mut()), "无法读取机翻响应状态")?;
+        if status != 200 {
+            return Err(format!("微软 Translator 返回 HTTP {status}。"));
+        }
+        let mut bytes = Vec::new();
+        Response(&request, cancel).take(MAX_REPLY + 1).read_to_end(&mut bytes)
+            .map_err(|_| "未能读取完整机翻响应。")?;
+        if bytes.len() as u64 > MAX_REPLY { return Err("机翻响应过大。".into()); }
+        Ok(bytes)
+    }
 }
 
 /// Explicit Anywhere worker only. Keep the existing detached-reply policy
@@ -721,6 +780,72 @@ mod tests {
             assert!(!error.contains("99999") && !error.contains("untrusted server body"));
             assert!(visible.is_empty());
         }
+    }
+
+    #[test]
+    fn winhttp_machine_translation_rechecks_approval_and_does_not_follow_redirects() {
+        use crate::{action_session::InputEpoch, core::Settings};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = url::Url::parse(&format!("http://{}/translate?api-version=3.0&to=zh-hans",
+            listener.local_addr().unwrap())).unwrap();
+        let settings = Settings {
+            approved_azure_auto_translation_region: Some(String::new()),
+            ..Settings::default()
+        };
+        let translation = online_translation::Translation::from_settings(&settings).unwrap();
+        let source = "Please save your work.";
+        let (_, body) = translation.request(source).unwrap();
+        let headers = translation.headers("machine-fixture-key");
+        let epoch = InputEpoch::default();
+        let permit = epoch.automatic_translation(true, source, "zh-CN").unwrap();
+        let stopped = AtomicBool::new(false);
+        let denied = permit.clone().with_send_check(|| false);
+        assert!(post_machine_translation(&url, &headers, &body, &stopped, &denied)
+            .unwrap_err().contains("已取消"));
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+
+        let worker = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                        thread::sleep(Duration::from_millis(10)),
+                    Err(error) => panic!("machine translation fixture: {error}"),
+                }
+            };
+            let mut reader = fixture_reader(socket, Duration::from_secs(3));
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("POST /translate?api-version=3.0&to=zh-hans "));
+            let mut received_key = false;
+            let mut length = None;
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" { break; }
+                let (name, value) = line.split_once(':').unwrap();
+                if name.eq_ignore_ascii_case("Ocp-Apim-Subscription-Key") {
+                    received_key = value.trim() == "machine-fixture-key";
+                }
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = Some(value.trim().parse::<usize>().unwrap());
+                }
+                assert!(!name.eq_ignore_ascii_case("cookie") && !name.eq_ignore_ascii_case("authorization"));
+            }
+            let mut received = vec![0; length.unwrap().min(1024)];
+            reader.read_exact(&mut received).unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&received).unwrap()[0]["Text"], source);
+            assert!(received_key);
+            write!(reader.get_mut(),
+                "HTTP/1.1 302 Fixture\r\nLocation: /do-not-follow\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            listener
+        });
+        assert!(post_machine_translation(&url, &headers, &body, &stopped, &permit)
+            .unwrap_err().contains("HTTP 302"));
+        let listener = worker.join().unwrap();
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
     }
 
     #[test]
