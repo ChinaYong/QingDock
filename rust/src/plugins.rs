@@ -357,6 +357,7 @@ pub(crate) struct ExternalDeclarationSnapshot {
     revision: ExternalManifestRevision,
     enabled: bool,
     visibility: [Option<bool>; 2],
+    action_visibility: BTreeMap<String, [bool; 2]>,
     registered_ids: HashSet<String>,
 }
 
@@ -427,8 +428,10 @@ impl ExternalDeclarationSnapshot {
                 };
                 Ok(DeclarationSurface { state, rules, supported_rules })
             };
-            let home = project_surface(Surface::Launcher, self.visibility[0])?;
-            let pick = project_surface(Surface::Selection, self.visibility[1])?;
+            let visibility = |index: usize| self.visibility[index].map(|package_visible|
+                package_visible && self.action_visibility.get(&parsed.id).is_none_or(|choices| choices[index]));
+            let home = project_surface(Surface::Launcher, visibility(0))?;
+            let pick = project_surface(Surface::Selection, visibility(1))?;
             let run = match parsed.run {
                 Run::External { .. } => DeclarationRun::Process,
                 Run::ExternalWindow { .. } => DeclarationRun::Window,
@@ -574,7 +577,9 @@ impl Visibility {
         if raw.len() as u64 > MANIFEST_MAX { return Err("插件入口配置超过 128 KiB。".into()); }
         let hidden: BTreeMap<String, HiddenSurfaces> =
             serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
-        if hidden.keys().any(|id| !ident(id)) { return Err("插件入口配置的 ID 无效。".into()); }
+        if hidden.keys().any(|id| !ident(id) && !id.split_once('/').is_some_and(|(package, action)| {
+            ident(package) && !action.is_empty() && action.len() <= 289 && !action.chars().any(char::is_control)
+        })) { return Err("插件入口配置的 ID 无效。".into()); }
         Ok(Self::Saved { raw, hidden })
     }
 
@@ -702,7 +707,7 @@ pub(crate) struct HomeVisionMatch {
     pub(crate) target: core::VisionTarget,
 }
 
-fn anywhere_preset_id(keyword: &str) -> String {
+pub(crate) fn anywhere_preset_id(keyword: &str) -> String {
     format!("{ANYWHERE}/{}", keyword.to_lowercase())
 }
 
@@ -1622,6 +1627,15 @@ impl Registry {
         self.visibility.allows(plugin, surface)
     }
 
+    pub(crate) fn action_visible(&self, plugin: &str, id: &str, surface: Surface) -> bool {
+        self.plugin_visible(plugin, surface) && (plugin.is_empty() || self.visibility.allows(id, surface))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn action_visibility_preference(&self, id: &str, surface: Surface) -> bool {
+        self.visibility.allows(id, surface)
+    }
+
     #[cfg(windows)]
     pub(crate) fn can_edit_visibility(&self) -> bool {
         !matches!(self.visibility, Visibility::Invalid)
@@ -1629,6 +1643,21 @@ impl Registry {
 
     #[cfg(windows)]
     pub(crate) fn toggle_visibility(&mut self, user: &Path, plugin: &str, surface: Surface) -> Res<()> {
+        self.toggle_visibility_key(user, plugin, plugin, surface)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn toggle_action_visibility(&mut self, user: &Path, plugin: &str, id: &str, surface: Surface) -> Res<()> {
+        if !id.contains('/') || !self.entries.iter().any(|item|
+            item.plugin == plugin && item.id == id && item.rules_for(surface).next().is_some())
+        {
+            return Err("动作已改变或不支持此入口。".into());
+        }
+        self.toggle_visibility_key(user, plugin, id, surface)
+    }
+
+    #[cfg(windows)]
+    fn toggle_visibility_key(&mut self, user: &Path, plugin: &str, key: &str, surface: Surface) -> Res<()> {
         if !self.packages.iter().any(|p| p.id == plugin && p.enabled && p.problem.is_none()) {
             return Err("请先选择已启用的插件。".into());
         }
@@ -1644,12 +1673,12 @@ impl Registry {
             Visibility::Saved { hidden, .. } => hidden.clone(),
             _ => BTreeMap::new(),
         };
-        let choice = hidden.entry(plugin.into()).or_default();
+        let choice = hidden.entry(key.into()).or_default();
         match surface {
             Surface::Launcher => choice.hide_launcher = !choice.hide_launcher,
             Surface::Selection => choice.hide_selection = !choice.hide_selection,
         }
-        if !choice.hide_launcher && !choice.hide_selection { hidden.remove(plugin); }
+        if !choice.hide_launcher && !choice.hide_selection { hidden.remove(key); }
         let raw = serde_json::to_string_pretty(&hidden).map_err(|e| e.to_string())?;
         if raw.len() as u64 > MANIFEST_MAX { return Err("插件入口配置超过 128 KiB。".into()); }
         std::fs::create_dir_all(user).map_err(|e| e.to_string())?;
@@ -1662,6 +1691,13 @@ impl Registry {
     pub(crate) fn visibility_on_disk(user: &Path, plugin: &str, surface: Surface) -> Res<bool> {
         if plugin.is_empty() { return Ok(true); }
         Ok(Visibility::read(user)?.allows(plugin, surface))
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn action_visibility_on_disk(user: &Path, plugin: &str, id: &str, surface: Surface) -> Res<bool> {
+        if plugin.is_empty() { return Ok(true); }
+        let visibility = Visibility::read(user)?;
+        Ok(visibility.allows(plugin, surface) && visibility.allows(id, surface))
     }
 
     #[cfg(any(windows, test))]
@@ -1678,7 +1714,7 @@ impl Registry {
             _ => return Ok(false),
         };
         if !Self::enabled_on_disk(user, &hit.plugin, false)?
-            || !Self::visibility_on_disk(user, &hit.plugin, hit.surface)?
+            || !Self::action_visibility_on_disk(user, &hit.plugin, &hit.id, hit.surface)?
         {
             return Ok(false);
         }
@@ -1710,7 +1746,7 @@ impl Registry {
     }
 
     pub fn action_supports(&self, id: &str, surface: Surface) -> bool {
-        self.entries.iter().any(|entry| entry.id == id && self.plugin_visible(&entry.plugin, surface)
+        self.entries.iter().any(|entry| entry.id == id && self.action_visible(&entry.plugin, id, surface)
             && entry.rules_for(surface).next().is_some())
     }
     #[cfg(any(windows, test))]
@@ -1754,14 +1790,24 @@ impl Registry {
         });
         let registered_ids = self.entries.iter().filter(|entry| entry.plugin == plugin)
             .map(|entry| entry.id.clone()).collect();
+        let action_visibility = self.entries.iter().filter(|entry| entry.plugin == plugin)
+            .map(|entry| (entry.id.clone(), [Surface::Launcher, Surface::Selection]
+                .map(|surface| self.visibility.allows(&entry.id, surface)))).collect();
         Ok(ExternalDeclarationSnapshot {
-            id: plugin.into(), root, revision, enabled: package.enabled, visibility, registered_ids,
+            id: plugin.into(), root, revision, enabled: package.enabled, visibility, action_visibility, registered_ids,
         })
     }
 
     pub(crate) fn action_titles<'a>(&'a self, plugin: &'a str) -> impl Iterator<Item = &'a str> {
         self.entries.iter().filter(move |entry| entry.plugin == plugin)
             .take(64).map(|entry| entry.title.as_str())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn managed_actions<'a>(&'a self, plugin: &'a str) -> impl Iterator<Item = (&'a str, &'a str, [bool; 2])> {
+        self.entries.iter().filter(move |entry| entry.plugin == plugin && entry.id.contains('/'))
+            .map(|entry| (entry.id.as_str(), entry.title.as_str(), [Surface::Launcher, Surface::Selection]
+                .map(|surface| entry.rules_for(surface).next().is_some())))
     }
 
     pub fn action_catalog(&self, plugin: &str) -> Vec<String> {
@@ -1775,7 +1821,7 @@ impl Registry {
                 (Surface::Launcher, "主页", &browse, "输入 > 浏览"),
                 (Surface::Selection, "超级面板", &no_selection, "无选区"),
             ] {
-                if !self.plugin_visible(plugin, surface) {
+                if !self.action_visible(plugin, &entry.id, surface) {
                     lines.push(format!("{caption}：已隐藏"));
                     continue;
                 }
@@ -1910,7 +1956,8 @@ impl Registry {
         // actionable just because a filter matched text outside the label.
         let filter = filter.trim().to_lowercase();
         let mut rows = rows.into_iter().filter_map(|(label, key, id, preset, target)| {
-            if ids.get(&id) != Some(&1) || labels.get(&key) != Some(&1) { return None; }
+            if ids.get(&id) != Some(&1) || labels.get(&key) != Some(&1)
+                || !self.action_visible(ANYWHERE, &id, Surface::Launcher) { return None; }
             // A pasted draft may authorize only its original exact matches.
             // Intersect before taking the ranked shortlist, so ungranted
             // history cannot take one of the permitted slots.
@@ -2020,7 +2067,7 @@ impl Registry {
         let mut result = vec![];
         for a in &self.entries {
             let visible = match scope {
-                QueryScope::Host(surface) => self.plugin_visible(&a.plugin, surface),
+                QueryScope::Host(surface) => self.action_visible(&a.plugin, &a.id, surface),
                 #[cfg(any(windows, test))]
                 QueryScope::QuickWorkbench => a.plugin == SHORTCUTS && matches!(a.run, Run::Shortcut(_)),
             };
@@ -2422,6 +2469,19 @@ mod tests {
         assert_eq!(declared[2].pick.state, State::Hidden);
         assert_eq!(registry.query(Surface::Launcher, "report example", false)
             .into_iter().find(|hit| hit.id == report).unwrap().input, "example");
+
+        let input = HostInput::text("report example").unwrap();
+        let former = registry.query_launcher_input(&input, false, "report example")
+            .into_iter().find(|hit| hit.id == report).unwrap();
+        std::fs::write(root.join(VISIBILITY_FILE),
+            r#"{"fixture.declared/report":{"HideLauncher":true}}"#).unwrap();
+        let hidden = load();
+        let declared = hidden.external_declaration_snapshot(id).unwrap().project(&read(&file).unwrap()).unwrap();
+        assert_eq!(declared[0].home.state, State::Hidden);
+        assert_eq!(declared[0].pick.state, State::Effective);
+        assert_eq!(declared[2].pick.state, State::Effective);
+        assert!(!hidden.query_launcher_input(&input, false, "report example").iter().any(|hit| hit.id == report));
+        assert!(!Registry::external_match_is_current(&former, &input, &[], &root).unwrap());
 
         std::fs::remove_file(root.join(VISIBILITY_FILE)).unwrap();
         let registry = load();

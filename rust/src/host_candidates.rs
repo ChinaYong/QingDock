@@ -141,6 +141,7 @@ pub(crate) struct Plan<T> {
     pub(crate) rows: Vec<(String, Target<T>)>,
     pub(crate) blank_home: bool,
     pub(crate) home_recent_count: usize,
+    pub(crate) home_pinned_start: Option<usize>,
     pub(crate) filtered_out: bool,
     pub(crate) default_row: usize,
 }
@@ -150,6 +151,7 @@ pub(crate) fn plan<T>(
 ) -> Plan<T> {
     let Catalog { registry, pins, apps, history, settings, terminal_quick_output, terminal_pick_translation } = catalog;
     let launcher = q.surface == Surface::Launcher;
+    let blank_home = launcher && !q.home_object && q.raw.trim().is_empty();
     // Unavailable is deliberately not HostInput::None; an error never
     // inherits generic no-selection shortcuts or pinned apps.
     let kind = q.payload.as_ref().map_or(InputKind::Text, HostInput::kind);
@@ -168,6 +170,7 @@ pub(crate) fn plan<T>(
     }
 
     let mut rows: Vec<Ranked<T>> = vec![];
+    let mut home_pins: Vec<Ranked<T>> = Vec::new();
     for mut hit in matches {
         // Legacy empty presentation can still offer built-ins. Only a
         // complete, owned Pick receipt admits the external no-input actions.
@@ -184,15 +187,17 @@ pub(crate) fn plan<T>(
             }
             *receipt = Some(output);
         }
-        if launcher && kind == InputKind::None && !q.command_only { continue; }
+        let pinned = pins.pinned(hit.surface, &hit.id);
+        if launcher && kind == InputKind::None && !q.command_only && !(blank_home && pinned) { continue; }
         let label = if hit.plugin.is_empty() {
             format!("工具  ·  {}", hit.title)
         } else {
             registry.packages.iter().find(|p| p.id == hit.plugin)
                 .map(|p| format!("{}  ·  {}", p.name, hit.title)).unwrap_or_else(|| hit.title.clone())
         };
-        let label = if pins.pinned(hit.surface, &hit.id) { format!("★  {label}") } else { label };
-        rows.push((pins.adjust(&hit), (label, Target::Registered(Box::new(hit)))));
+        let label = if pinned { format!("★  {label}") } else { label };
+        let row = (pins.adjust(&hit), (label, Target::Registered(Box::new(hit))));
+        if blank_home && pinned { home_pins.push(row); } else { rows.push(row); }
     }
     // Registered, specialized rows, then applications is the old stable tie
     // order. An extra supplied by the owner does not inherit registry/MRU keys.
@@ -203,12 +208,15 @@ pub(crate) fn plan<T>(
         let searched = SearchQuery::new(q.query);
         for a in apps {
             let pinned = existing(if launcher { &history.launcher } else { &history.panel }, &a.path);
-            let recent = existing(&history.recent, &a.path);
+            if let Some(index) = pinned.filter(|_| blank_home) {
+                home_pins.push((200 - index as i32, (format!("★  {}", a.label), Target::App(a.path.clone()))));
+                continue;
+            }
             let score = if !launcher {
                 let Some(i) = pinned else { continue; };
                 90 - i as i32
             } else if empty_dashboard {
-                let Some(i) = recent else { continue; };
+                let Some(i) = existing(&history.recent, &a.path) else { continue; };
                 200 - i as i32
             } else {
                 let base = a.search.rank_query_with(&searched, settings.double_pinyin);
@@ -220,7 +228,6 @@ pub(crate) fn plan<T>(
         }
     }
 
-    let blank_home = launcher && !q.home_object && q.raw.trim().is_empty();
     let home_recent_count = if blank_home { rows.len() } else { 0 };
     let limit = if blank_home {
         if q.expanded_home_recents { home_recent_count } else { HOME_RECENT_FOLDED }
@@ -268,9 +275,13 @@ pub(crate) fn plan<T>(
     } else {
         rows.sort_by_key(|row| Reverse(row.0));
     }
+    rows.truncate(limit);
+    let home_pinned_start = (!home_pins.is_empty()).then_some(rows.len());
+    home_pins.sort_by_key(|row| Reverse(row.0));
+    rows.extend(home_pins);
     Plan {
-        rows: rows.into_iter().take(limit).map(|row| row.1).collect(),
-        blank_home, home_recent_count, filtered_out, default_row,
+        rows: rows.into_iter().map(|row| row.1).collect(),
+        blank_home, home_recent_count, home_pinned_start, filtered_out, default_row,
     }
 }
 
@@ -332,6 +343,27 @@ mod tests {
         assert_eq!(labels(&expanded)[0], "Fixture App 15");
         assert_eq!(labels(&expanded)[14], "Fixture App 01");
         assert_eq!(labels(&plan_home("Fixture App", false)), labels(&plan_home("Fixture App", true)));
+    }
+
+    #[test]
+    fn blank_home_shows_pinned_apps_once_in_their_own_section() {
+        let profile = Profile::create();
+        let settings = Settings::default();
+        let registry = Registry::load(&settings, &profile.0, &profile.0);
+        let apps = [app("Recent"), app("Also Recent"), app("Never Opened")];
+        let mut history = AppHistory::default();
+        history.touch(&apps[0].path);
+        history.touch(&apps[1].path);
+        history.launcher = [apps[2].path.clone(), apps[1].path.clone(), "Missing".into()].into();
+        let plan = plan::<()>(
+            &SurfaceQuery::new(SurfaceInput::Home { raw: "", object: &HostInput::None }),
+            Catalog { registry: &registry, pins: &Pins::default(), apps: &apps, history: &history,
+                settings: &settings, terminal_quick_output: None, terminal_pick_translation: None },
+            [],
+        );
+        assert_eq!(plan.home_pinned_start, Some(1));
+        assert_eq!(plan.home_recent_count, 1);
+        assert_eq!(labels(&plan), ["Recent", "★  Never Opened", "★  Also Recent"]);
     }
 
     #[test]

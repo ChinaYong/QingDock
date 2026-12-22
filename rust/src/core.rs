@@ -331,6 +331,8 @@ pub struct Settings {
     pub(crate) interface_font: crate::launcher_theme::InterfaceFont,
     pub result_layout: crate::result_layout::ResultLayout,
     pub panel_grid: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) embedded_plugin_editors: Vec<String>,
     pub double_pinyin: crate::search::ShuangpinScheme,
     pub local_launch: crate::local_launch::LocalLaunchEntries,
     pub selection_hotkey: String,
@@ -375,6 +377,7 @@ impl SettingsArea {
             let mut next = draft.clone();
             // These preferences are saved independently of the host draft.
             next.panel_grid = current.panel_grid;
+            next.embedded_plugin_editors.clone_from(&current.embedded_plugin_editors);
             next.double_pinyin = current.double_pinyin;
             next.interface_font.clone_from(&current.interface_font);
             next.providers.clone_from(&current.providers);
@@ -477,7 +480,7 @@ impl AppearanceChange {
     }
 }
 
-fn patch_config_field(raw: &str, key: &str, value: &str) -> Res<String> {
+pub(crate) fn patch_config_field(raw: &str, key: &str, value: &str) -> Res<String> {
     use serde_json::value::RawValue;
     let json = raw.trim_start_matches('\u{feff}');
     if !json.trim_start().starts_with('{') {
@@ -575,6 +578,7 @@ impl Default for Settings {
             interface_font: Default::default(),
             result_layout: Default::default(),
             panel_grid: false,
+            embedded_plugin_editors: Vec::new(),
             double_pinyin: Default::default(),
             local_launch: Default::default(),
             selection_hotkey: "Ctrl+Alt+Q".into(),

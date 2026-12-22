@@ -298,7 +298,7 @@ impl App {
 
     fn checked_text_preset_provider(&self, preset: &core::Preset, surface: Surface) -> Res<Provider> {
         self.require_anywhere_use_enabled()?;
-        self.require_plugin_visible(plugins::ANYWHERE, surface)?;
+        self.require_action_visibility(plugins::ANYWHERE, &plugins::anywhere_preset_id(&preset.keyword), surface)?;
         let policy = preset.text_dispatch.ok_or("文字预设规则已改变。")?;
         let applies = match surface { Surface::Launcher => policy.home, Surface::Selection => policy.super_panel };
         if !applies || preset.web_url.is_some() {
@@ -703,6 +703,10 @@ impl App {
                     Some((_, Action::Registered(selected))) if selected.as_ref() == hit)
         };
         if !current(self) { return Ok(()); }
+        if self.settings.embedded_plugin_editors.iter().any(|plugin| plugin == plugins::ANYWHERE) {
+            self.require_plugin_visible(plugins::ANYWHERE, Surface::Launcher)?;
+            return self.open_inline_builtin_settings(SettingsArea::Anywhere);
+        }
         self.ensure_anywhere_frame()?;
         self.prepare_anywhere_settings()?;
         if !current(self) { return Err("首页选中项已改变，请重新选择 AI Anywhere 设置。".into()); }

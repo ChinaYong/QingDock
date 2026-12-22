@@ -55,6 +55,7 @@ pub(crate) struct PanelLayout {
     pub visible_rows: usize,
     pub title: LayoutRect,
     pub more: LayoutRect,
+    pub layout_toggle: LayoutRect,
     pub hint: LayoutRect,
     pub list: LayoutRect,
     pub copy: LayoutRect,
@@ -421,7 +422,8 @@ pub(crate) fn compute_pick_layout(
 
     let more_w = px(58).min((content_w / 4).max(1));
     let more_x = (client_w - gutter - more_w).max(gutter);
-    let title_w = (more_x - gap - gutter).max(1);
+    let toggle_w = if visible_rows > 0 && content_w >= px(202) { px(50) } else { 0 };
+    let title_w = (more_x - gap - gutter - if toggle_w > 0 { toggle_w + gap } else { 0 }).max(1);
     let title = LayoutRect {
         x: gutter,
         y: packed.top_pad,
@@ -435,6 +437,10 @@ pub(crate) fn compute_pick_layout(
         height: header_h,
     };
 
+    let layout_toggle = LayoutRect {
+        x: more_x - gap - toggle_w, y: packed.top_pad, width: toggle_w,
+        height: if toggle_w > 0 { header_h } else { 0 },
+    };
     let y_start = packed.top_pad + header_h + packed.header_gap;
     let mut y = y_start;
     let mut placed_any = false;
@@ -463,6 +469,7 @@ pub(crate) fn compute_pick_layout(
     };
 
     let hint = place_section(packed.hint_h);
+    let translation = place_section(packed.translation_h);
     let list = place_section(packed.list_h);
     let content_bottom = y;
 
@@ -471,8 +478,7 @@ pub(crate) fn compute_pick_layout(
             packed.status_gap + packed.status_h + packed.bottom_pad
         } else {
             packed.bottom_pad
-        }
-        + if packed.translation_h > 0 { translation_gap + packed.translation_h } else { 0 };
+        };
     let footer_y = if client_h >= y_start + footer_reserve {
         (client_h - footer_reserve).max(content_bottom + packed.footer_gap.min((client_h - footer_reserve - content_bottom).max(0)))
     } else {
@@ -503,14 +509,6 @@ pub(crate) fn compute_pick_layout(
         width: content_w,
         height: packed.status_h,
     };
-    let translation = LayoutRect {
-        x: gutter,
-        y: footer_y + footer_h + translation_gap
-            + if packed.status_h > 0 { packed.status_gap + packed.status_h } else { 0 },
-        width: content_w,
-        height: packed.translation_h,
-    };
-
     PanelLayout {
         window_width: preferred_window_w,
         window_height: preferred_client_h + PANEL_BORDER_PX * 2,
@@ -520,6 +518,7 @@ pub(crate) fn compute_pick_layout(
         visible_rows,
         title,
         more,
+        layout_toggle,
         hint,
         list,
         copy,
@@ -997,10 +996,13 @@ mod tests {
         };
         let translated = compute_layout(input, None);
         let normal = compute_layout(PanelLayoutInput { has_translation: false, ..input }, None);
-        assert_eq!(translated.list, normal.list);
-        assert_eq!(translated.copy, normal.copy);
+        assert_eq!(translated.list.width, normal.list.width);
+        assert_eq!(translated.list.height, normal.list.height);
+        assert_eq!(translated.copy.width, normal.copy.width);
+        assert!(translated.copy.y >= translated.list.bottom());
         assert!(translated.translation.height > 0);
-        assert!(translated.translation.y > translated.status.bottom());
+        assert!(translated.translation.y >= translated.title.bottom());
+        assert!(translated.translation.bottom() <= translated.list.y);
         assert!(translated.translation.bottom() <= translated.client_height);
 
         let compact = compute_layout(input, Some((normal.client_width, normal.client_height)));

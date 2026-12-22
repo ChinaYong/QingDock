@@ -13,6 +13,7 @@ const CLASS: &str = "QingDockPluginFrame";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     Shortcuts,
+    Translation,
     #[allow(dead_code)] // Reserved for the Anywhere frame; never creates a placeholder.
     Anywhere,
 }
@@ -21,6 +22,7 @@ impl Kind {
     fn title(self) -> &'static str {
         match self {
             Self::Shortcuts => "快捷指令",
+            Self::Translation => "翻译结果",
             Self::Anywhere => "AI Anywhere",
         }
     }

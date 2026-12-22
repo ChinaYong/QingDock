@@ -326,6 +326,7 @@ mod native {
         icon_side: i32,
         tile_size: Option<GroupedSize>,
         count: usize,
+        home_pinned_start: Option<usize>,
         placeholder: i32,
         copied_icons: Vec<Cell<Option<IconSlot>>>,
     }
@@ -365,12 +366,19 @@ mod native {
                 icon_side: 0,
                 tile_size: None,
                 count: 0,
+                home_pinned_start: None,
                 placeholder: I_IMAGENONE,
                 copied_icons: Vec::new(),
             }
         }
 
         pub fn hwnd(&self) -> HWND { self.h }
+
+        pub fn set_home_pinned_start(&mut self, start: Option<usize>) -> bool {
+            let changed = self.home_pinned_start != start;
+            self.home_pinned_start = start;
+            changed
+        }
 
         pub fn mode(&self) -> ResultLayout { self.mode.get() }
 
@@ -593,6 +601,21 @@ mod native {
             let visible = unsafe { IsWindowVisible(self.h) != 0 };
             if visible { send(self.h, WM_SETREDRAW, 0, 0); }
             send(self.h, LVM_DELETEALLITEMS, 0, 0);
+            send(self.h, LVM_ENABLEGROUPVIEW, 0, 0);
+            send(self.h, LVM_REMOVEALLGROUPS, 0, 0);
+            let groups = self.home_pinned_start.filter(|&split| {
+                let insert = |id, title| {
+                    let mut caption = wide(title);
+                    let mut group: LVGROUP = unsafe { std::mem::zeroed() };
+                    group.cbSize = std::mem::size_of::<LVGROUP>() as u32;
+                    group.mask = LVGF_GROUPID | LVGF_HEADER;
+                    group.iGroupId = id;
+                    group.pszHeader = caption.as_mut_ptr();
+                    send(self.h, LVM_INSERTGROUP, usize::MAX, &group as *const _ as isize) >= 0
+                };
+                (split == 0 || insert(1, "最近使用")) && insert(2, "已固定")
+                    && send(self.h, LVM_ENABLEGROUPVIEW, 1, 0) >= 0
+            });
             if self.images != 0 {
                 // Reuse the existing shared placeholder on a cold-to-cold
                 // search. Otherwise discard only the prior result image set.
@@ -608,6 +631,10 @@ mod native {
                 let mut row: LVITEMW = unsafe { std::mem::zeroed() };
                 row.mask = LVIF_TEXT | LVIF_IMAGE;
                 row.iItem = self.count as i32;
+                if let Some(split) = groups {
+                    row.mask |= LVIF_GROUPID;
+                    row.iGroupId = if self.count < split { 1 } else { 2 };
+                }
                 row.pszText = text.as_mut_ptr();
                 row.iImage = self.placeholder;
                 if send(self.h, LVM_INSERTITEMW, 0, &row as *const _ as isize) >= 0 {

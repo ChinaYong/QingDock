@@ -141,7 +141,8 @@ impl Claim {
             || !matches!(app.items.get(self.row), Some((_, Action::Registered(hit))) if hit.as_ref() == &self.hit)
             || app.config != self.config || (self.is_process() && app.user_job_active())
             || app.url_check.is_some() || app.url_consent.is_some()
-            || !app.registry.enabled(&self.hit.plugin) || !app.registry.plugin_visible(&self.hit.plugin, self.hit.surface)
+            || !app.registry.enabled(&self.hit.plugin)
+            || !app.registry.action_visible(&self.hit.plugin, &self.hit.id, self.hit.surface)
             || has_pending_session_event_since(0)
             || EVENTS.with(|queue| queue.borrow().iter().any(|event| matches!(event, Event::Tray(_))))
             || self.focus.is_null() || !unsafe { GetAncestor(self.focus, GA_ROOT) == app.h

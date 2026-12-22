@@ -212,6 +212,8 @@ const NAV_SETTINGS_SECTIONS: u16 = 158;
 const NAV_PLUGIN_FEATURES: u16 = 159;
 const NAV_PLUGIN_RULES: u16 = 160;
 const NAV_DISCARD_HOST_EDITS: u16 = 161;
+const NAV_PICK_LAYOUT_BUTTON: u16 = 162;
+const NAV_PLUGIN_ACTIONS: u16 = 163;
 const SESSION_NEW: usize = 700;
 const SESSION_FIRST: usize = 710;
 const TRAY_ID: u32 = 1;
@@ -790,7 +792,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         WM_DRAWITEM if l != 0 && (w == NAV_HOME as usize || w == NAV_INLINE_OPEN as usize
             || w == NAV_CLEAR_INPUT as usize || w == COPY_QUESTION as usize
             || w == COPY_OFFLINE_TEXT as usize || w == NAV_HOME_RECENTS as usize
-            || matches!(w as u16, NAV_PLUGIN_IMPORT | NAV_PLUGIN_HOME_VISIBILITY | NAV_PLUGIN_PANEL_VISIBILITY | NAV_PLUGIN_CHECK_FILES)
+            || matches!(w as u16, NAV_PLUGIN_IMPORT | NAV_PLUGIN_HOME_VISIBILITY | NAV_PLUGIN_PANEL_VISIBILITY | NAV_PLUGIN_CHECK_FILES | NAV_PICK_LAYOUT_BUTTON | NAV_PLUGIN_ACTIONS)
             || (DO as usize..=PIN as usize).contains(&w)) =>
         {
             launcher_theme::draw_settings_button(hwnd, &*(l as *const DRAWITEMSTRUCT),
@@ -918,7 +920,9 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             Event::PickTranslationAction { id: w as u16, input: INPUT_EPOCH.with(InputEpoch::current) }
         }
         WM_COMMAND if w as u16 == NAV_SETTINGS_QUERY => return 0,
-        WM_COMMAND if matches!(w as u16, NAV_SETTINGS_SECTIONS | NAV_PLUGIN_FEATURES | NAV_PLUGIN_RULES)
+        WM_COMMAND if w == NAV_PICK_LAYOUT_BUTTON as usize
+            && l as HWND != GetDlgItem(hwnd, i32::from(NAV_PICK_LAYOUT_BUTTON)) => return 0,
+        WM_COMMAND if matches!(w as u16, NAV_SETTINGS_SECTIONS | NAV_PLUGIN_FEATURES | NAV_PLUGIN_RULES | NAV_PLUGIN_ACTIONS)
             && l as HWND != GetDlgItem(hwnd, i32::from(w as u16)) => return 0,
         WM_COMMAND if w == NAV_SETTINGS_HOME as usize && l as HWND != GetDlgItem(hwnd, NAV_SETTINGS_HOME as i32) => return 0,
         WM_COMMAND if w == NAV_CLEAR_SEARCH as usize && l as HWND != GetDlgItem(hwnd, NAV_CLEAR_SEARCH as i32) => return 0,
@@ -1098,6 +1102,43 @@ struct PickTranslationOutput {
     origin: PickOrigin,
     complete: bool,
     host: bool,
+}
+
+struct TranslationWindow {
+    text: HWND,
+    frame: plugin_frame::Frame,
+}
+
+impl TranslationWindow {
+    fn open(owner: HWND, icon: HICON, output: &TranslationOutput) -> Res<Self> {
+        use windows_sys::Win32::Graphics::Gdi::{GetStockObject, DEFAULT_GUI_FONT};
+
+        let frame = plugin_frame::Frame::create(plugin_frame::Kind::Translation, owner, icon)?;
+        let body = format!("{}\n\n{}", output.status, output.text);
+        let text = unsafe {
+            ctl(frame.hwnd(), "Edit", &lines(&body), WS_VISIBLE | WS_TABSTOP | WS_VSCROLL
+                | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32, WS_EX_CLIENTEDGE, 0)
+        };
+        if text.is_null() { return Err("无法打开独立译文。".into()); }
+        let font = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
+        send(text, WM_SETFONT, font as usize, 1);
+        let window = Self { text, frame };
+        window.layout();
+        window.frame.reveal();
+        if !window.frame.is_foreground() { return Err("Windows 未切换到独立译文。".into()); }
+        unsafe { SetFocus(text); }
+        Ok(window)
+    }
+
+    fn layout(&self) {
+        unsafe {
+            let mut rect = RECT::default();
+            if GetClientRect(self.frame.hwnd(), &mut rect) == 0 { return; }
+            let margin = 10 * GetDpiForWindow(self.frame.hwnd()).max(96) as i32 / 96;
+            MoveWindow(self.text, margin, margin, (rect.right - 2 * margin).max(0),
+                (rect.bottom - 2 * margin).max(0), 1);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1993,10 +2034,12 @@ struct App {
     settings_home: HWND,
     settings_sections: HWND,
     plugin_detail_tabs: [HWND; 2],
+    plugin_actions: HWND,
     plugin_show_rules: bool,
     settings_home_layout: Option<HomeLayoutSnapshot>,
     command_home_return: Option<CommandHomeReturn>,
     plugins_return_to_settings: bool,
+    inline_plugin_returns_home: bool,
     parked_host_settings: Option<settings_ui::Panel>,
     plugin_settings_drafts: [Option<settings_ui::Panel>; 2],
     quick_settings: Option<QuickSettingsWindow>,
@@ -2028,6 +2071,7 @@ struct App {
     selection_error: Option<String>,
     automatic_pick_translation: Option<AutomaticPickTranslation>,
     pick_translation_label: HWND,
+    pick_layout_button: HWND,
     pick_translation_buttons: [HWND; 3],
     selection_item_kinds: Vec<ShellItemKind>,
     log: String,
@@ -2039,6 +2083,7 @@ struct App {
     home_image_inspection: Option<HomeImageInspection>,
     offline_text_report: Option<home_text_preview::Report>,
     translation_output: TranslationOutput,
+    translation_window: Option<TranslationWindow>,
     conv: Conversation,
     selection_question: Option<SelectionQuestion>,
     recent: Recent,
@@ -2929,6 +2974,7 @@ impl App {
         let hint = ctl(h, "Static", "", WS_VISIBLE | 0x4000, 0, 0);
         let status = ctl(h, "Static", "", WS_VISIBLE | 0x4000, 0, 0);
         let pick_translation_label = ctl(h, "Static", "", SS_NOPREFIX_CODE, 0, 0);
+        let pick_layout_button = ctl(h, "Button", "列表", WS_TABSTOP | BS_OWNERDRAW as u32, 0, NAV_PICK_LAYOUT_BUTTON);
         let pick_translation_buttons = [
             ("复制译文", COPY_PICK_TRANSLATION),
             ("完整译文", OPEN_PICK_TRANSLATION),
@@ -3002,6 +3048,7 @@ impl App {
             WS_EX_CLIENTEDGE, NAV_SETTINGS_QUERY);
         let settings_home = ctl(h, "Button", "返回快捷主页", WS_TABSTOP | BS_OWNERDRAW as u32,
             0, NAV_SETTINGS_HOME);
+        let plugin_actions = ctl(h, "Button", "管理动作…", WS_TABSTOP | BS_OWNERDRAW as u32, 0, NAV_PLUGIN_ACTIONS);
         let settings_sections = ctl(h, "ListBox", "", WS_TABSTOP | LBS_NOTIFY as u32,
             0, NAV_SETTINGS_SECTIONS);
         let plugin_detail_tabs = [(NAV_PLUGIN_FEATURES, "功能"), (NAV_PLUGIN_RULES, "匹配")].map(|(id, name)| {
@@ -3061,8 +3108,10 @@ impl App {
         if [title, hint, status, search_label, search, edit, list, text, results.hwnd(), preview_heading, preview_body, preview_open, preview_thumbnail]
             .into_iter()
             .chain(nav)
+            .chain([pick_layout_button])
             .chain([settings_query, settings_home, settings_sections])
             .chain(plugin_detail_tabs)
+            .chain([plugin_actions])
             .chain([question_copy, offline_text_copy, more, home_help, home_recent_toggle, home_empty, home_object_chip, home_object_clear, home_search_clear, plugin_import_button, plugin_settings_button, plugin_file_check_button])
             .chain(buttons)
             .chain(plugin_visibility_buttons)
@@ -3231,10 +3280,12 @@ impl App {
             settings_home,
             settings_sections,
             plugin_detail_tabs,
+            plugin_actions,
             plugin_show_rules: false,
             settings_home_layout: None,
             command_home_return: None,
             plugins_return_to_settings: false,
+            inline_plugin_returns_home: false,
             parked_host_settings: None,
             plugin_settings_drafts: [None, None],
             quick_settings: None,
@@ -3266,6 +3317,7 @@ impl App {
             selection_error: None,
             automatic_pick_translation: None,
             pick_translation_label,
+            pick_layout_button,
             pick_translation_buttons,
             selection_item_kinds: Vec::new(),
             log: String::new(),
@@ -3277,6 +3329,7 @@ impl App {
             home_image_inspection: None,
             offline_text_report: None,
             translation_output: TranslationOutput::default(),
+            translation_window: None,
             conv: Conversation::default(),
             selection_question: None,
             recent: Recent::default(),
@@ -3494,6 +3547,9 @@ impl App {
             };
             place(self.title, layout.title);
             place(self.more, layout.more);
+            let label = if self.settings.panel_grid { "列表" } else { "聚合" };
+            if get(self.pick_layout_button) != label { set(self.pick_layout_button, label); }
+            place_optional(self.pick_layout_button, layout.layout_toggle, self.pick_retry_focus.is_none());
             place_optional(self.hint, layout.hint, input.has_hint);
             if let Some(grid) = &self.pick_grid {
                 if MoveWindow(grid.window, layout.list.x, layout.list.y, grid.width, grid.height, 0) == 0 {
@@ -3577,8 +3633,9 @@ impl App {
             self.preview_thumbnail, self.plugin_import_button, self.plugin_settings_button, self.plugin_file_check_button])
         .chain([self.settings_query, self.settings_home, self.settings_sections])
         .chain(self.plugin_detail_tabs)
+        .chain([self.plugin_actions])
         .chain(self.plugin_visibility_buttons)
-        .chain([self.pick_translation_label])
+        .chain([self.pick_translation_label, self.pick_layout_button])
         .chain(self.pick_translation_buttons)
         .chain(self.buttons)
     }
@@ -3837,10 +3894,13 @@ impl App {
                 }
                 let details_top = if embedded { 64 } else { 36 };
                 if embedded {
+                    let tab_width = ((details_width - px(16)) / 3).max(1);
                     for (i, button) in self.plugin_detail_tabs.into_iter().enumerate() {
-                        MoveWindow(button, details_x + i as i32 * (button_width + px(8)),
-                            px(top + 32), button_width, px(26), 1);
+                        MoveWindow(button, details_x + i as i32 * (tab_width + px(8)),
+                            px(top + 32), tab_width, px(26), 1);
                     }
+                    MoveWindow(self.plugin_actions, details_x + 2 * (tab_width + px(8)),
+                        px(top + 32), tab_width, px(26), 1);
                 }
                 MoveWindow(self.text, details_x, px(top + details_top), details_width, (main - px(details_top)).max(1), 1);
             } else {
@@ -4586,6 +4646,7 @@ impl App {
     fn render(&mut self) {
         self.reply_projection = None;
         let view = self.view;
+        if view != View::Pick { show(self.pick_layout_button, false); }
         if view != View::Plugins { self.invalidate_plugin_detail_receipts(); }
         unsafe { DragAcceptFiles(self.h, i32::from(view == View::Home)); }
         if view != View::Pick {
@@ -4622,6 +4683,7 @@ impl App {
         show(self.settings_query, host_settings);
         show(self.settings_home, host_settings);
         show(self.settings_sections, plugin_settings);
+        if !plugin_settings { show(self.plugin_actions, false); }
         if plugin_settings {
             send(self.settings_sections, LB_SETCURSEL, settings_ui::PLUGIN_SETTINGS_SECTION, 0);
         }
@@ -4789,10 +4851,11 @@ impl App {
                 }
             }
             View::Translation => {
-                set(self.hint, "选区翻译 · 可滚动和复制");
+                set(self.hint, "译文");
                 set(self.text, &lines(&self.translation_output.text));
                 set(self.status, &self.translation_output.status);
                 set(self.buttons[1], "复制译文");
+                self.update_translation_window_action();
             }
             View::Plugins => {
                 set(
@@ -5119,7 +5182,7 @@ impl App {
         }
     }
 
-    fn update_home_results(&self, blank: bool, empty: bool, filtered_out: bool, recent_count: usize) {
+    fn update_home_results(&self, blank: bool, empty: bool, filtered_out: bool, recent_count: usize, has_pins: bool) {
         use launcher_theme::HomeEmptyGlyph;
         self.update_home_search_clear();
         let show_recents = blank && recent_count > host_candidates::HOME_RECENT_FOLDED;
@@ -5166,6 +5229,7 @@ impl App {
             let label = if self.home_vision_active() { "图片预设 · 问题＋一张图片" }
                 else { match self.launcher_object.kind() {
                     InputKind::Image => "图片动作", InputKind::FileList => "文件动作",
+                    _ if has_pins => "应用和操作",
                     _ if blank => "最近使用", _ => "匹配结果",
                 } };
             set(self.hint, label);
@@ -5197,6 +5261,7 @@ impl App {
         let mut visible_query = String::new();
         let mut blank_home = false;
         let mut recent_count = 0;
+        let mut pinned_start = None;
         let mut filtered_out = false;
         let mut default_row = 0;
         let next: Vec<Item> = if self.view == View::Plugins {
@@ -5260,6 +5325,7 @@ impl App {
             let plan = host_candidates::plan(&query, catalog, extras);
             blank_home = plan.blank_home;
             recent_count = plan.home_recent_count;
+            pinned_start = plan.home_pinned_start;
             filtered_out = plan.filtered_out;
             default_row = plan.default_row;
             plan.rows.into_iter().map(|(label, target)| (label, match target {
@@ -5272,7 +5338,7 @@ impl App {
         };
         if self.view == View::Home { self.launcher_history_dirty = false; }
         if self.view == View::Home {
-            self.update_home_results(blank_home, next.is_empty(), filtered_out, recent_count);
+            self.update_home_results(blank_home, next.is_empty(), filtered_out, recent_count, pinned_start.is_some());
         }
         let same_pick_items = self.view == View::Pick
             && self.items_view == Some(View::Pick)
@@ -5292,7 +5358,8 @@ impl App {
             }
         };
         // Preserve native scroll and selection when neither the labels nor targets changed.
-        let same_labels = self.items_view == Some(self.view)
+        let groups_changed = self.view == View::Home && self.results.set_home_pinned_start(pinned_start);
+        let same_labels = !groups_changed && self.items_view == Some(self.view)
             && (self.view != View::Pick || self.items_pick_session == Some(self.pick_session))
             && self.items.len() == next.len()
             && self.items.iter().zip(&next).all(|(a, b)| a.0 == b.0 && a.1.same_target(&b.1));
@@ -5909,6 +5976,10 @@ impl App {
         let target = self.plugin_detail_target();
         show(self.plugin_file_check_button, target.is_some());
         let package = self.selected_plugin_package();
+        show(self.plugin_actions, self.has_embedded_settings()
+            && package.is_some_and(|p| (p.enabled && p.problem.is_none()
+                && self.registry.managed_actions(&p.id).next().is_some())
+                || matches!(p.id.as_str(), plugins::SHORTCUTS | plugins::ANYWHERE)));
         let editable = self.registry.can_edit_visibility()
             && package.is_some_and(|p| p.enabled && p.problem.is_none());
         for (button, surface, name) in [
@@ -6340,10 +6411,32 @@ impl App {
         if self.config_revision.as_ref() != Some(&revision) || revision.settings()?.shortcuts != self.settings.shortcuts {
             return Err(SETTINGS_FILE_CONFLICT.into());
         }
-        self.require_plugin_visible(plugins::SHORTCUTS, Surface::Launcher)?;
+        self.require_action_visible(target)?;
         let config_dir = self.config.parent().unwrap_or(&self.exe);
         if !Registry::enabled_on_disk(config_dir, plugins::SHORTCUTS, true)? {
             return Err("快捷指令已停用，请重新选择。".into());
+        }
+        if self.settings.embedded_plugin_editors.iter().any(|id| id == plugins::SHORTCUTS) {
+            let (index, _) = Self::builtin_settings_identity(SettingsArea::Shortcuts);
+            if self.plugin_settings_drafts[index].as_ref().is_some_and(|editor| !editor.pristine_when_parked()) {
+                return Err("请先在主页内完成或取消设置草稿。".into());
+            }
+            let mut editor = settings_ui::Panel::open_area_hidden(
+                self.h, &self.settings, config_dir, &self.exe, SettingsArea::Shortcuts)?;
+            if !editor.select_initial_shortcut(row, shortcut) || !self.home_shortcut_edit_current(&edit, target) {
+                return Err(changed());
+            }
+            self.ensure_config_revision()?;
+            if let Some(window) = &mut self.quick_settings {
+                if window.page == QuickPage::Settings { window.park(&self.settings); }
+                window.editor = None;
+            }
+            self.plugin_settings_drafts[index] = None;
+            self.parked_host_settings = self.settings_panel.replace(editor);
+            self.shortcut_settings_home = Some(edit.home);
+            self.inline_plugin_returns_home = false;
+            self.switch(View::Settings);
+            return Ok(());
         }
         let h = self.ensure_quick_settings_frame()?;
         let config_dir = self.config.parent().unwrap_or(&self.exe);
@@ -6586,17 +6679,7 @@ impl App {
                 .then_some(command as u16)
         });
         match command {
-            Some(NAV_PICK_GRID) if self.pick_pin_is_current() => {
-                let grouped = !self.settings.panel_grid;
-                if let Err(error) = self.apply_appearance(&AppearanceChange::PanelGrid(grouped)) {
-                    self.status(&format!("{PANEL_GRID_SAVE_FAILED}{error}"));
-                    return;
-                }
-                if get(self.status).starts_with(PANEL_GRID_SAVE_FAILED) { self.status(""); }
-                self.invalidate_pick_click();
-                self.refresh_pick();
-                if unsafe { GetForegroundWindow() } == self.h { self.focus(); }
-            }
+            Some(NAV_PICK_GRID) => self.toggle_pick_layout(),
             Some(home_vision_acquire::USE_PASTED) => {
                 if let Some(seed) = pasted_image {
                     if let Err(error) = self.start_pasted_home_image(seed, stamp) { self.status(&error); }
@@ -6617,6 +6700,111 @@ impl App {
         self.pick_action_is_current() && !has_pending_pick_change(&self.hotkeys)
     }
 
+    fn toggle_pick_layout(&mut self) {
+        if self.view != View::Pick || !self.pick_pin_is_current() { return; }
+        if let Err(error) = self.apply_appearance(&AppearanceChange::PanelGrid(!self.settings.panel_grid)) {
+            self.status(&format!("{PANEL_GRID_SAVE_FAILED}{error}"));
+            return;
+        }
+        if get(self.status).starts_with(PANEL_GRID_SAVE_FAILED) { self.status(""); }
+        self.invalidate_pick_click();
+        self.refresh_pick();
+        if unsafe { GetForegroundWindow() } == self.h { self.focus(); }
+    }
+
+    fn manage_plugin_actions(&mut self) -> Res<()> {
+        if self.view != View::Plugins || !self.has_embedded_settings()
+            || unsafe { GetForegroundWindow() != self.h || IsWindowVisible(self.plugin_actions) == 0 }
+        { return Ok(()); }
+        let Some(plugin) = self.selected_plugin_package().map(|package| package.id.clone()) else { return Ok(()); };
+        let actions: Vec<_> = self.registry.managed_actions(&plugin)
+            .map(|(id, title, surfaces)| (id.to_owned(), plugin_detail_text(title, 80), surfaces)).collect();
+        let catalog = self.catalog_revision;
+        let detail = PLUGIN_DETAIL_EPOCH.with(Cell::get);
+        let generation = settings_action_generation();
+        let command = unsafe {
+            let menu = CreatePopupMenu();
+            if menu.is_null() { return Err("无法打开动作管理菜单。".into()); }
+            if matches!(plugin.as_str(), plugins::SHORTCUTS | plugins::ANYWHERE) {
+                let caption = if self.settings.embedded_plugin_editors.contains(&plugin) {
+                    "设置改用独立窗口"
+                } else { "设置改在快捷主页内打开" };
+                AppendMenuW(menu, MF_STRING, 1, wide(caption).as_ptr());
+            }
+            for (row, (id, title, surfaces)) in actions.iter().enumerate() {
+                let submenu = CreatePopupMenu();
+                if submenu.is_null() { continue; }
+                for (offset, (surface, name)) in [(Surface::Launcher, "首页"), (Surface::Selection, "超级面板")].into_iter().enumerate() {
+                    if !surfaces[offset] { continue; }
+                    let preference = self.registry.action_visibility_preference(id, surface);
+                    let visible = if preference { "隐藏于" } else { "允许显示于" };
+                    let editable = self.registry.can_edit_visibility();
+                    AppendMenuW(submenu, MF_STRING | if editable { 0 } else { MF_GRAYED }, 16 + row * 4 + offset,
+                        wide(&format!("{visible}{name}")).as_ptr());
+                    let pinned = self.pins.pinned(surface, id);
+                    let pin = if pinned { "取消固定到" } else { "固定到" };
+                    let can_pin = self.registry.action_visible(&plugin, id, surface);
+                    AppendMenuW(submenu, MF_STRING | if can_pin || pinned { 0 } else { MF_GRAYED },
+                        18 + row * 4 + offset, wide(&format!("{pin}{name}")).as_ptr());
+                }
+                let caption = if actions.iter().any(|(other, name, _)| other != id && name == title) {
+                    format!("{title} · {}", plugin_detail_text(id, 80))
+                } else { title.clone() };
+                let caption = caption.replace('&', "&&");
+                if AppendMenuW(menu, MF_POPUP, submenu as usize, wide(&caption).as_ptr()) == 0 {
+                    DestroyMenu(submenu);
+                }
+            }
+            let mut bounds: RECT = std::mem::zeroed();
+            GetWindowRect(self.plugin_actions, &mut bounds);
+            let command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTALIGN, bounds.right, bounds.bottom, 0, self.h, null());
+            DestroyMenu(menu);
+            command
+        };
+        if command == 0 || generation != settings_action_generation() || catalog != self.catalog_revision
+            || detail != PLUGIN_DETAIL_EPOCH.with(Cell::get)
+            || has_pending_session_event_since(0) || unsafe { GetForegroundWindow() != self.h }
+            || self.selected_plugin_package().is_none_or(|p| p.id != plugin)
+        { return Ok(()); }
+        if command == 1 { return self.change_plugin_window_mode(&plugin); }
+        let Ok(offset) = usize::try_from(command - 16) else { return Ok(()); };
+        let Some((id, _, surfaces)) = actions.get(offset / 4) else { return Ok(()); };
+        if !surfaces[offset % 2] { return Ok(()); }
+        let surface = if offset % 2 == 0 { Surface::Launcher } else { Surface::Selection };
+        if offset % 4 >= 2 { return self.change_action_pin(id, surface); }
+        let directory = self.config.parent().unwrap_or(&self.exe).to_path_buf();
+        self.registry.toggle_action_visibility(&directory, &plugin, id, surface)?;
+        self.invalidate_action_catalog();
+        self.invalidate_plugin_detail_receipts();
+        self.refresh_plugin_details();
+        Ok(())
+    }
+
+    fn change_plugin_window_mode(&mut self, plugin: &str) -> Res<()> {
+        let area = match plugin {
+            plugins::SHORTCUTS => SettingsArea::Shortcuts,
+            plugins::ANYWHERE => SettingsArea::Anywhere,
+            _ => return Err("外部插件自行管理窗口。".into()),
+        };
+        let (index, _) = Self::builtin_settings_identity(area);
+        let mut choices = self.settings.embedded_plugin_editors.clone();
+        let embed = !choices.iter().any(|id| id == plugin);
+        if embed {
+            choices.push(plugin.into());
+        } else {
+            if self.plugin_settings_drafts[index].as_ref().is_some_and(|panel| !panel.pristine_when_parked()) {
+                return Err("请先在主页内完成或取消设置草稿。".into());
+            }
+            choices.retain(|id| id != plugin);
+        }
+        let value = serde_json::to_string(&choices).map_err(|error| error.to_string())?;
+        self.save_config_field(|raw| core::patch_config_field(raw, "EmbeddedPluginEditors", &value))?;
+        self.settings.embedded_plugin_editors = choices;
+        if !embed { self.plugin_settings_drafts[index] = None; }
+        self.status(if embed { "下次从快捷主页内打开插件设置。" } else { "下次在独立窗口打开插件设置。" });
+        Ok(())
+    }
+
     fn toggle_pin(&mut self) -> Res<()> {
         if self.view == View::Pick && !self.pick_pin_is_current() { return Ok(()); }
         if !matches!(self.view, View::Home | View::Pick) {
@@ -6633,7 +6821,7 @@ impl App {
         self.change_action_pin(&id, m.surface)
     }
     fn change_action_pin(&mut self, id: &str, surface: Surface) -> Res<()> {
-        if !self.registry.action_supports(id, surface) {
+        if !self.pins.pinned(surface, id) && !self.registry.action_supports(id, surface) {
             return Err("这个动作不支持该入口。".into());
         }
         let mut next = self.pins.clone();
@@ -6646,7 +6834,10 @@ impl App {
         }
         self.pins = next;
         let grid = self.pick_grid.is_some();
-        self.rebuild();
+        let prior = (self.view == View::Plugins).then(|| self.items.get(self.selected_row() as usize))
+            .flatten().map(|(_, action)| action.clone());
+        if prior.is_some() { self.rebuild_with_selection(RebuildSelection::Restore(prior.as_ref())); }
+        else { self.rebuild(); }
         if let Some(i) = self
             .items
             .iter()
@@ -6655,6 +6846,7 @@ impl App {
             self.select_row(i);
         }
         if grid && self.view == View::Pick { self.refresh_pick(); }
+        if self.view == View::Plugins { self.refresh_plugin_details(); }
         let name = if surface == Surface::Launcher { "搜索框" } else { "超级面板" };
         self.status(&if pinned {
             format!("已固定到{name}；只有条件匹配时才出现。")
@@ -7347,17 +7539,40 @@ impl App {
         if !self.registry.packages.iter().any(|package| package.id == *id && package.root.is_none()) {
             return Ok(());
         }
+        if self.settings.embedded_plugin_editors.contains(id) {
+            return self.open_inline_builtin_settings(area);
+        }
         if area == SettingsArea::Shortcuts {
             return self.open_quick_settings();
         }
         self.open_detached_anywhere_settings_from_management()
     }
 
-    // The old in-host editor is kept exclusively for its compatibility
-    // smoke cases. There is no production command that creates it.
     fn open_inline_anywhere_settings_fixture(&mut self) -> Res<()> {
         if !self.test { return Err("AI Anywhere 设置在独立窗口中。".into()); }
-        let area = SettingsArea::Anywhere;
+        self.open_inline_builtin_settings(SettingsArea::Anywhere)
+    }
+
+    fn open_inline_builtin_settings(&mut self, area: SettingsArea) -> Res<()> {
+        let detached_dirty = match area {
+            SettingsArea::Anywhere => self.anywhere_question.as_ref().is_some_and(QuestionWindow::dirty_settings),
+            SettingsArea::Shortcuts => self.quick_settings.as_ref().is_some_and(|window| window.editor.as_ref()
+                .is_some_and(|editor| !editor.shortcut_draft_unchanged(&window.baseline))),
+            SettingsArea::Host => return Err("请选择内置插件。".into()),
+        };
+        if detached_dirty { return Err("请先在独立窗口中完成或取消设置草稿。".into()); }
+        match area {
+            SettingsArea::Anywhere => {
+                if let Some(window) = &mut self.anywhere_question { window.abandon_clean_settings(); }
+            }
+            SettingsArea::Shortcuts => {
+                if let Some(window) = &mut self.quick_settings {
+                    if window.page == QuickPage::Settings { window.park(&self.settings); }
+                    window.editor = None;
+                }
+            }
+            SettingsArea::Host => {}
+        }
         let (index, _) = Self::builtin_settings_identity(area);
         let mut editor = match self.plugin_settings_drafts[index].take() {
             Some(editor) => editor,
@@ -7365,6 +7580,8 @@ impl App {
                 self.config.parent().unwrap_or(&self.exe), &self.exe, area)?,
         };
         editor.resume(&self.settings);
+        self.inline_plugin_returns_home = self.view == View::Home;
+        if self.inline_plugin_returns_home { self.settings_home_layout = self.home_layout_snapshot(); }
         self.parked_host_settings = self.settings_panel.replace(editor);
         self.switch(View::Settings);
         Ok(())
@@ -7501,6 +7718,7 @@ impl App {
         let (index, _) = Self::builtin_settings_identity(area);
         let mut editor = self.settings_panel.take()?;
         self.shortcut_settings_home = None;
+        self.inline_plugin_returns_home = false;
         editor.park(&self.settings);
         if keep_draft { self.plugin_settings_drafts[index] = Some(editor); }
         self.settings_panel = self.parked_host_settings.take();
@@ -7509,7 +7727,12 @@ impl App {
 
     fn return_to_plugins(&mut self, keep_draft: bool) {
         let direct = self.shortcut_settings_home.take();
+        let return_home = self.inline_plugin_returns_home;
         let Some(area) = self.detach_builtin_settings(keep_draft) else { return; };
+        if return_home {
+            self.switch(View::Home);
+            return;
+        }
         if let Some(saved) = direct.filter(|_| area == SettingsArea::Shortcuts) {
             // The separately parked host editor keeps its own Home bookmark.
             let host_home = self.settings_home_layout.take();
@@ -7799,6 +8022,13 @@ impl App {
 
     fn process_settings_outcome(&mut self) {
         self.process_quick_settings();
+        if let Some(window) = &self.translation_window {
+            match window.frame.take_event() {
+                Some(FrameEvent::Layout) => window.layout(),
+                Some(FrameEvent::Close | FrameEvent::Destroyed) => self.translation_window = None,
+                None => {}
+            }
+        }
         while self.view == View::Settings {
             let area = self.builtin_settings_area();
             let Some(result) = self.settings_panel.as_mut().and_then(|p| p.take_outcome()) else {
@@ -8285,7 +8515,7 @@ impl App {
         {
             return Err("快捷指令已停用，请重新呼出面板。".into());
         }
-        self.require_plugin_visible(plugins::SHORTCUTS, Surface::Selection)?;
+        self.require_action_visible(hit)?;
         if !current(self) || !self.focus_for_pick_action()
             || unsafe { GetForegroundWindow() } != self.h || !current(self)
         {
@@ -9332,7 +9562,7 @@ impl App {
         if !admitted || hit.plugin != plugins::TranslationBinding::plugin(&self.settings) || hit.input_kind != InputKind::Text {
             return Err(TRANSLATION_UNAVAILABLE.into());
         }
-        self.require_plugin_visible(&hit.plugin, hit.surface)?;
+        self.require_action_visible(hit)?;
         let user = self.config.parent().ok_or(TRANSLATION_UNAVAILABLE)?;
         if !hit.plugin.is_empty() && (!self.registry.enabled(&hit.plugin)
             || !Registry::enabled_on_disk(user, &hit.plugin, true).map_err(|_| TRANSLATION_UNAVAILABLE)?)
@@ -9397,7 +9627,7 @@ impl App {
         {
             return Err(changed());
         }
-        self.require_plugin_visible(&hit.plugin, Surface::Selection)?;
+        self.require_action_visible(hit)?;
         if !current(self) { return Err(changed()); }
         if !self.focus_for_pick_action() { return Ok(()); }
         if !current(self) || unsafe { GetForegroundWindow() } != self.h { return Err(changed()); }
@@ -9428,6 +9658,27 @@ impl App {
             }
             _ => Err(TRANSLATION_UNAVAILABLE.into()),
         }
+    }
+
+    fn can_detach_translation(&self) -> bool {
+        self.view == View::Translation && !self.translation_output.text.trim().is_empty()
+            && !self.busy.as_ref().is_some_and(|job| job.kind == Job::Translation && !job.is_stale())
+    }
+
+    fn update_translation_window_action(&self) {
+        let button = self.buttons[4];
+        let ready = self.can_detach_translation();
+        set(button, "分离窗口");
+        unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(button, i32::from(ready)); }
+        show(button, ready);
+    }
+
+    fn detach_translation(&mut self) -> Res<()> {
+        if !self.can_detach_translation() || unsafe { GetForegroundWindow() != self.h } { return Ok(()); }
+        let window = TranslationWindow::open(self.h, self.icon, &self.translation_output)?;
+        self.translation_window = Some(window);
+        self.dismiss();
+        Ok(())
     }
     fn require_question_plugin(&self, source: core::QuestionContext) -> Res<()> {
         let surface = match source {
@@ -10156,8 +10407,24 @@ impl App {
         }
     }
 
+    fn require_action_visible(&self, hit: &plugins::Match) -> Res<()> {
+        self.require_action_visibility(&hit.plugin, &hit.id, hit.surface)
+    }
+
+    fn require_action_visibility(&self, plugin: &str, id: &str, surface: Surface) -> Res<()> {
+        if plugin.is_empty() { return Ok(()); }
+        let user = self.config.parent().ok_or("找不到配置目录。")?;
+        if self.registry.action_visible(plugin, id, surface)
+            && Registry::action_visibility_on_disk(user, plugin, id, surface)?
+        {
+            Ok(())
+        } else {
+            Err("动作已在当前入口隐藏，请重新选择。".into())
+        }
+    }
+
     fn url_sample_evidence(&self, surface: Surface, root: &Path, input: &str) -> Res<UrlSampleEvidence> {
-        self.require_plugin_visible("example.url-inspect", surface)?;
+        self.require_action_visibility("example.url-inspect", plugins::URL_INSPECT, surface)?;
         let sample_path = Path::new("url-inspect.exe");
         let program = native::local_plugin_exe(root, sample_path)?;
         let state_path = self.config.parent().ok_or("找不到配置目录。")?.join("plugins-enabled.json");
@@ -10406,7 +10673,7 @@ impl App {
             return Err(changed());
         }
         let user = self.config.parent().ok_or_else(changed)?;
-        self.require_plugin_visible(plugins::SHORTCUTS, Surface::Launcher)?;
+        self.require_action_visible(hit)?;
         self.ensure_config_revision()?;
         if !Registry::enabled_on_disk(user, plugins::SHORTCUTS, true)? || !is_current() {
             return Err(changed());
@@ -10430,7 +10697,7 @@ impl App {
         if hit.surface == Surface::Selection {
             self.verify_pick_launch(stamp, session, origin, hit, input, kinds)?;
         }
-        self.require_plugin_visible(&hit.plugin, hit.surface)?;
+        self.require_action_visible(hit)?;
         Ok(true)
     }
 
@@ -10451,7 +10718,7 @@ impl App {
             {
                 return Err("捕获的文件选区或动作已改变，请重新选择。".into());
             }
-            app.require_plugin_visible(&hit.plugin, Surface::Selection)?;
+            app.require_action_visible(hit)?;
             app.verify_pick_launch(stamp, session, origin, hit, frozen, kinds)
         };
         verify(self)?;
@@ -10624,6 +10891,7 @@ impl App {
             | Action::OfflineHomeText(_) | Action::RecoverClipboardQuestion => return Ok(()),
             Action::Registered(m) => m,
         };
+        self.require_action_visible(&m)?;
         if m.id == plugins::URL_INSPECT {
             return self.authorize_url(m.as_ref());
         }
@@ -10646,9 +10914,6 @@ impl App {
         }
         if m.id == plugins::ASK_ABOUT_SELECTION && matches!(m.run, Run::AskAboutSelection) {
             return self.open_selection_question(&m);
-        }
-        if !matches!(m.run, Run::OpenQuickWorkbench) {
-            self.require_plugin_visible(&m.plugin, m.surface)?;
         }
         let opens_ui = match &m.run {
             Run::ObjectDetails | Run::System | Run::OpenSettings | Run::OpenAnywhereSettings | Run::OpenConversation
@@ -11134,6 +11399,8 @@ impl App {
                         if self.view == View::Translation {
                             self.update_output();
                             self.status(&self.translation_output.status);
+                            self.update_translation_window_action();
+                            self.layout();
                         }
                         continue;
                     }
@@ -11843,6 +12110,8 @@ impl App {
                     self.reveal_launcher();
                 }
                 (NAV_PLUGIN_SETTINGS, 0) => self.open_builtin_settings()?,
+                (NAV_PLUGIN_ACTIONS, 0) => self.manage_plugin_actions()?,
+                (NAV_PICK_LAYOUT_BUTTON, 0) => self.toggle_pick_layout(),
                 (NAV_SETTINGS_SECTIONS, 1) if self.view == View::Plugins && self.has_embedded_settings() => {
                     let row = send(self.settings_sections, LB_GETCURSEL, 0, 0);
                     if let Some(section) = settings_ui::HOST_SETTINGS_SECTIONS.get(row as usize) {
@@ -11953,6 +12222,7 @@ impl App {
                     self.copy_value()?;
                     show(self.h, false);
                 }
+                (SESSION, 0) if self.view == View::Translation => self.detach_translation()?,
                 (SESSION, 0) => self.sessions_menu()?,
                 (CANCEL, 0) if self.can_cancel_in_view() => {
                     if let Some(j) = &self.busy {
@@ -12200,6 +12470,18 @@ impl App {
                 }
                 return true;
             }
+            if self.view == View::Pick && f == self.pick_layout_button && key == VK_RETURN {
+                if plain && m.hwnd == f && m.lParam & (1 << 30) == 0 {
+                    send(f, BM_CLICK, 0, 0);
+                }
+                return true;
+            }
+            if self.view == View::Translation && f == self.buttons[4] && key == VK_RETURN && plain {
+                if m.hwnd == f && m.lParam & (1 << 30) == 0 {
+                    send(f, BM_CLICK, 0, 0);
+                }
+                return true;
+            }
             if self.view == View::Home && f == self.home_help {
                 if key == VK_ESCAPE && plain {
                     self.show_focused_home_help(false);
@@ -12264,6 +12546,10 @@ impl App {
                 if m.lParam & (1 << 30) == 0 {
                     if let Err(e) = self.open_builtin_settings() { self.status(&e); }
                 }
+                return true;
+            }
+            if self.view == View::Plugins && f == self.plugin_actions && key == VK_RETURN && plain {
+                if m.lParam & (1 << 30) == 0 { send(f, BM_CLICK, 0, 0); }
                 return true;
             }
             if self.view == View::Log && self.offline_text_report.is_some() && key == VK_RETURN
@@ -18978,7 +19264,7 @@ exit $Code
             self.settings.result_layout = layout;
             for count in [0, 1, original_items.len()] {
                 self.items = original_items.iter().take(count).cloned().collect();
-                self.update_home_results(false, count == 0, false, 0);
+                self.update_home_results(false, count == 0, false, 0, false);
                 self.results.reset(self.items.iter().map(|(name, _)| name.as_str()),
                     (count != 0).then_some(0));
                 self.refresh_inline_preview();
@@ -19002,7 +19288,7 @@ exit $Code
         }
         self.items = original_items;
         self.settings.result_layout = original_mode;
-        self.update_home_results(false, self.items.is_empty(), false, 0);
+        self.update_home_results(false, self.items.is_empty(), false, 0, false);
         self.results.reset(self.items.iter().map(|(name, _)| name.as_str()), Some(0));
         self.refresh_inline_preview();
         resize(self, (original.right - original.left, original.bottom - original.top), false) && passed
