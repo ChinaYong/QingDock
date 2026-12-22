@@ -768,6 +768,9 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
     if m == WM_COMMAND {
         let command = w as u16;
         let notice = (w >> 16) as u16;
+        if command == FONT_FAMILY && u32::from(notice) == CBN_EDITCHANGE && PUTTING_TEXT.with(Cell::get) {
+            return 0;
+        }
         if GetWindowLongPtrW(h, GWLP_USERDATA) == 1 && l != 0
             && GetDlgItem(h, i32::from(command)) == l as HWND
             && ((200..200 + FIELD_COUNT as u16).contains(&command) || command == PASSWORD)
@@ -4202,7 +4205,8 @@ impl Editor {
                 {
                     put(self.text_at(i), value);
                 }
-                self.flag(6, defaults.clipboard_fallback);
+                // Restoring wake controls is not consent to use the clipboard.
+                self.flag(6, false);
                 self.show_side_trigger();
                 msg(self.hold_slider, TBM_SETPOS, 1, defaults.mouse_hold_ms as isize);
             }
@@ -4865,6 +4869,7 @@ pub struct Panel {
     appearance_drop: [Option<bool>; APPEARANCE_FIELDS],
     pristine_when_parked: bool,
     host_dirty: bool,
+    font_dirty: bool,
 }
 
 pub(crate) use hotkey_recorder::{expired_hotkey, leave_host as leave_hotkey_recorder, recorder_drain,
@@ -4918,6 +4923,7 @@ impl Panel {
             appearance_drop: [None; APPEARANCE_FIELDS],
             pristine_when_parked: false,
             host_dirty: false,
+            font_dirty: false,
             editor,
         };
         let mut bounds: RECT = unsafe { std::mem::zeroed() };
@@ -4942,7 +4948,15 @@ impl Panel {
     }
 
     pub(crate) fn has_pending_host_changes(&self) -> bool {
-        self.host_dirty
+        self.host_dirty || self.font_dirty
+    }
+
+    pub(crate) fn pending_font_edit(&self) -> Res<Option<AppearanceChange>> {
+        if self.font_dirty {
+            self.editor.font_preference().map(AppearanceChange::Font).map(Some)
+        } else {
+            Ok(None)
+        }
     }
 
     pub(crate) fn pending_host_autosave(&mut self) -> Res<Option<SettingsDraft>> {
@@ -4967,7 +4981,11 @@ impl Panel {
         }
         if matches!(e.mode, Mode::HostProviders | Mode::LocalLaunch) {
             let top = msg(e.list, LB_GETTOPINDEX, 0, 0).max(0) as usize;
+            let pending_selection = msg(e.list, LB_GETCURSEL, 0, 0);
             e.fill();
+            if (0..msg(e.list, LB_GETCOUNT, 0, 0)).contains(&pending_selection) {
+                msg(e.list, LB_SETCURSEL, pending_selection as usize, 0);
+            }
             msg(e.list, LB_SETTOPINDEX, top, 0);
         }
         put(e.err, "已自动保存");
@@ -5193,21 +5211,11 @@ impl Panel {
     pub(crate) fn find_host_setting(&self, query: &str) -> Res<HostSettingLocation> {
         let query = query.trim().to_ascii_lowercase();
         if query.is_empty() { return Err("请输入设置项名称。".into()); }
-        let provider = self.editor.general.host_providers.iter().flatten()
-            .enumerate().filter_map(|(row, item)| {
-                let id = item.provider.id.to_ascii_lowercase();
-                let model = item.provider.model.to_ascii_lowercase();
-                (id.contains(&query) || model.contains(&query))
-                    .then_some((id != query && model != query, row))
-            }).min();
-        if let Some((_, row)) = provider {
-            return Ok(HostSettingLocation { mode: Mode::HostProviders, field: Some(0), row: Some(row) });
-        }
-        let (mode, field) = match query.as_str() {
-            "唤出与快捷键" | "唤出" | "hotkeys" => (Mode::General, None),
-            "侧键" => (Mode::General, Some(2)),
-            "字体" => (Mode::Appearance, Some(appearance_slot(FONT_FAMILY))),
-            "关于轻坞" | "about" => (Mode::About, None),
+        let static_target = match query.as_str() {
+            "唤出与快捷键" | "唤出" | "hotkeys" => Some((Mode::General, None)),
+            "侧键" => Some((Mode::General, Some(2))),
+            "字体" => Some((Mode::Appearance, Some(appearance_slot(FONT_FAMILY)))),
+            "关于轻坞" | "about" => Some((Mode::About, None)),
             _ => {
                 let modes = Mode::for_area(SettingsArea::Host);
                 modes.iter().find(|&&mode| mode.label().to_ascii_lowercase() == query)
@@ -5218,10 +5226,20 @@ impl Panel {
                     }))
                     .or_else(|| modes.iter().find(|&&mode| mode.label().to_ascii_lowercase().contains(&query))
                         .map(|&mode| (mode, None)))
-                    .ok_or("没有找到此设置项。")?
             }
         };
-        Ok(HostSettingLocation { mode, field, row: None })
+        if let Some((mode, field)) = static_target {
+            return Ok(HostSettingLocation { mode, field, row: None });
+        }
+        let provider = self.editor.general.host_providers.iter().flatten()
+            .enumerate().filter_map(|(row, item)| {
+                let id = item.provider.id.to_ascii_lowercase();
+                let model = item.provider.model.to_ascii_lowercase();
+                (id.contains(&query) || model.contains(&query))
+                    .then_some((id != query && model != query, row))
+            }).min();
+        provider.map(|(_, row)| HostSettingLocation { mode: Mode::HostProviders, field: Some(0), row: Some(row) })
+            .ok_or_else(|| "没有找到此设置项。".into())
     }
 
     pub(crate) fn locate_host_setting(&mut self, location: HostSettingLocation) -> Res<()> {
@@ -6005,6 +6023,7 @@ impl Panel {
                 select_choice(self.editor.appearance[0], &THEME_CHOICES, &theme);
             }
             AppearanceChange::Font(_) => {
+                self.font_dirty = false;
                 self.editor.show_font_preferences();
                 put(self.editor.err, "");
                 if changed {
@@ -6025,6 +6044,10 @@ impl Panel {
     }
 
     fn appearance_notification(&mut self, id: u16, code: u16) -> Option<AppearanceChange> {
+        if self.editor.mode != Mode::Appearance { return None; }
+        if id == FONT_FAMILY && u32::from(code) == CBN_EDITCHANGE && self.host_autosaves() {
+            self.font_dirty = true;
+        }
         let slot = appearance_slot(id);
         let control = self.editor.appearance[slot];
         let state = &mut self.appearance_drop[slot];
@@ -6051,13 +6074,14 @@ impl Panel {
             CBN_KILLFOCUS if id == FONT_FAMILY => state.is_none(),
             _ => false,
         };
-        if !apply || self.editor.mode != Mode::Appearance { return None; }
+        if !apply { return None; }
         match id {
             LIVE_THEME => current_choice(control, &THEME_CHOICES).ok().map(AppearanceChange::Theme),
             LIVE_LAYOUT => current_choice(control, &LAYOUT_CHOICES).ok().map(AppearanceChange::Layout),
             LIVE_PANEL_LAYOUT => current_choice(control, &PANEL_LAYOUT_CHOICES).ok().map(AppearanceChange::PanelGrid),
             LIVE_DOUBLE_PINYIN => current_choice(control, &SHUANGPIN_CHOICES).ok().map(AppearanceChange::DoublePinyin),
             FONT_FAMILY | FONT_SIZE if self.host_autosaves() => {
+                self.font_dirty = true;
                 match self.editor.font_preference() {
                     Ok(preference) => Some(AppearanceChange::Font(preference)),
                     Err(error) => { self.show_error(&error); None }
@@ -6098,7 +6122,10 @@ impl Panel {
                     let preference = if id == RESET_FONT { Ok(InterfaceFont::default()) }
                         else { self.editor.font_preference() };
                     match preference {
-                        Ok(value) => return Some(Outcome::Appearance(AppearanceChange::Font(value))),
+                        Ok(value) => {
+                            self.font_dirty = self.host_autosaves();
+                            return Some(Outcome::Appearance(AppearanceChange::Font(value)));
+                        }
                         Err(error) => self.show_error(&error),
                     }
                 }
@@ -7363,6 +7390,27 @@ mod tests {
         assert!(draft.settings.approved_azure_auto_translation_region.is_none());
         assert!(!panel.editor.checked(8));
         assert!(draft.credentials.is_empty());
+    }
+
+    #[test]
+    fn font_autosave_keeps_its_draft_until_the_host_persists_it() {
+        let owner = TestWindow::new();
+        let current = Settings::default();
+        let profile = Path::new("synthetic-font-autosave");
+        let mut panel = Panel::open(owner.0, &current, profile, profile).unwrap();
+        panel.enable_host_autosave();
+        let location = panel.find_host_setting("字体").unwrap();
+        panel.locate_host_setting(location).unwrap();
+        let field = panel.editor.appearance[appearance_slot(FONT_FAMILY)];
+        unsafe { SetWindowTextW(field, wide("QingDock Fixture Font").as_ptr()); }
+        msg(panel.hwnd(), WM_COMMAND, usize::from(FONT_FAMILY) | (CBN_KILLFOCUS as usize) << 16, field as isize);
+        let Some(Outcome::Appearance(change @ AppearanceChange::Font(_))) = panel.take_outcome() else {
+            panic!("font edit should request an appearance save on completion");
+        };
+        assert!(panel.has_pending_host_changes());
+        assert!(panel.pending_font_edit().unwrap().is_some());
+        panel.set_appearance(change);
+        assert!(!panel.has_pending_host_changes());
     }
 
     #[test]

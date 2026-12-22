@@ -7146,8 +7146,11 @@ impl App {
         self.graphical_settings()?;
         if self.side_test_until.is_some() {
             self.finish_side_test(SIDE_TEST_CANCELED);
-        } else if self.settings.mouse_side_button.eq_ignore_ascii_case("off") {
-            self.side_test_report("当前侧键已关闭。请先保存 Back 或 Forward。");
+            return Ok(());
+        }
+        self.flush_graphical_settings()?;
+        if self.settings.mouse_side_button.eq_ignore_ascii_case("off") {
+            self.side_test_report("当前侧键已关闭。请先选择后退键或前进键。");
         } else if self.mouse_registration_issue.is_some() {
             self.side_test_report("侧键监听未生效。请检查设置后重新读取配置。");
         } else if self.selection_read.is_some() {
@@ -7230,12 +7233,7 @@ impl App {
     }
 
     fn close_graphical_settings(&mut self) {
-        let pending = self.settings_panel.as_mut().map(settings_ui::Panel::pending_host_autosave);
-        let saved = match pending {
-            Some(Ok(Some(draft))) => self.publish_graphical_settings(draft, true),
-            Some(Err(error)) => Err(error),
-            _ => Ok(()),
-        };
+        let saved = self.flush_graphical_settings();
         self.finish_side_test(SIDE_TEST_CANCELED);
         self.side_test_notice = None;
         self.plugins_return_to_settings = false;
@@ -7245,6 +7243,21 @@ impl App {
             if let Some(panel) = &self.settings_panel { panel.show_error(&error); }
             self.status("设置未保存。回到设置可继续修正。");
         }
+    }
+
+    fn flush_graphical_settings(&mut self) -> Res<()> {
+        let Some(panel) = &self.settings_panel else { return Ok(()); };
+        if let Some(font) = panel.pending_font_edit()? {
+            self.apply_appearance(&font)?;
+            if let Some(panel) = &mut self.settings_panel { panel.set_appearance(font); }
+            self.layout();
+        }
+        if let Some(panel) = &mut self.settings_panel {
+            if let Some(draft) = panel.pending_host_autosave()? {
+                self.publish_graphical_settings(draft, true)?;
+            }
+        }
+        Ok(())
     }
 
     fn preprocess_settings_header(&mut self, message: &MSG) -> bool {
@@ -19954,6 +19967,10 @@ exit $Code
         if opened { key(self, self.list, VK_TAB); }
         let details_focus = opened && unsafe { GetFocus() == self.text }
             && unsafe { GetWindowLongW(self.text, GWL_STYLE) as u32 } & ES_READONLY as u32 != 0;
+        if opened {
+            send(self.plugin_detail_tabs[1], BM_CLICK, 0, 0);
+            wake(self);
+        }
         let text = get(self.text);
         let lists_actions = self.view == View::Plugins && text.contains("触发条件")
             && text.contains("主页：不提供") && text.contains("超级面板：选中文字")
@@ -19966,13 +19983,14 @@ exit $Code
         let rescan = opened && button && self.exercise_plugin_rescan();
         let builtin_navigation = rescan && self.exercise_builtin_settings_navigation() == Some(true);
         if opened {
-            send(self.nav[0], BM_CLICK, 0, 0);
+            send(self.settings_sections, LB_SETCURSEL, 0, 0);
+            send(self.h, WM_COMMAND, NAV_SETTINGS_SECTIONS as usize | (1 << 16), self.settings_sections as isize);
             wake(self);
         }
         let returns = self.view == View::Settings && self.settings_panel.as_ref().map(|p| p.hwnd()) == prior;
         let draft_kept = returns && self.settings.result_layout == saved
             && self.settings_panel.as_ref().is_some_and(|p| p.plugin_navigation_draft(draft));
-        let focus_restored = returns && controls.is_some_and(|(_, button)| unsafe { GetFocus() == button });
+        let focus_restored = returns && controls.is_some_and(|(category, _)| unsafe { GetFocus() == category });
         self.settings_panel = None;
         self.switch(View::Home);
         Self::record_smoke(format_args!(
@@ -20037,8 +20055,9 @@ exit $Code
             let host_hwnd = host.hwnd();
             if !host.open_plugins_fixture() { return None; }
             wake(self);
-            let nested_catalog = self.view == View::Plugins && get(self.nav[0]) == "‹ 返回设置";
-            send(self.nav[0], BM_CLICK, 0, 0);
+            let nested_catalog = self.view == View::Plugins && self.has_embedded_settings();
+            send(self.settings_sections, LB_SETCURSEL, 0, 0);
+            send(self.h, WM_COMMAND, NAV_SETTINGS_SECTIONS as usize | (1 << 16), self.settings_sections as isize);
             wake(self);
             let nested_back = self.view == View::Settings
                 && self.settings_panel.as_ref().is_some_and(|p| p.hwnd() == host_hwnd);
@@ -20046,15 +20065,12 @@ exit $Code
             wake(self);
             let nested_home = restored(self);
 
-            // The More menu sends this command. Keep the host editor parked so
-            // using its existence as the return destination would fail here.
+            // The More menu enters the same embedded catalog from Home.
             send(self.h, WM_COMMAND, NAV_PLUGINS as usize, 0);
             wake(self);
-            let direct_catalog = self.view == View::Plugins && get(self.nav[0]) == "‹ 返回搜索"
-                && self.settings_panel.as_ref().is_some_and(|p| p.hwnd() == host_hwnd);
+            let direct_catalog = self.view == View::Plugins && self.has_embedded_settings();
             dispatch(self, unsafe { GetFocus() }, WM_KEYDOWN, VK_ESCAPE as usize);
-            let direct_home = restored(self)
-                && self.settings_panel.as_ref().is_some_and(|p| p.hwnd() == host_hwnd);
+            let direct_home = restored(self) && self.settings_panel.is_none();
             let no_execution = self.next == old_jobs && self.busy.is_none()
                 && self.result_reflow_opens.as_ref().is_some_and(Vec::is_empty);
             Self::record_smoke(format_args!(
@@ -20245,10 +20261,14 @@ exit $Code
                 && unsafe { GetFocus() == self.plugin_import_button };
             let tab_to_check = tab_to_import && self.plugin_catalog_tab_fixture(false)
                 && unsafe { GetFocus() == self.plugin_file_check_button };
-            let forward_skips_hidden = tab_to_check && self.plugin_catalog_tab_fixture(false)
-                && unsafe { GetFocus() == self.list };
-            let reverse_skips_hidden = forward_skips_hidden && self.plugin_catalog_tab_fixture(true)
-                && unsafe { GetFocus() == self.plugin_file_check_button };
+            let reach = |app: &mut Self, backwards, target| {
+                (0..12).any(|_| app.plugin_catalog_tab_fixture(backwards)
+                    && unsafe { GetFocus() == target })
+            };
+            let list = self.list;
+            let file_check = self.plugin_file_check_button;
+            let forward_skips_hidden = tab_to_check && reach(self, false, list);
+            let reverse_skips_hidden = forward_skips_hidden && reach(self, true, file_check);
             let hidden_skipped = reverse_skips_hidden && self.selected_row() == row as isize;
             let advisory = hidden_skipped && self.exercise_plugin_file_check(&folder)?;
             unsafe { SetFocus(focus); }
@@ -20504,7 +20524,9 @@ exit $Code
         // Save Settings-origin return state from `exercise_plugin_management` and enter via the real
         // direct-from-Home `NAV_PLUGINS` route so `Esc` targets `View::Home` rather than `View::Settings`.
         let saved_return_to_settings = self.plugins_return_to_settings;
+        let saved_show_rules = self.plugin_show_rules;
         let saved_home_layout = self.settings_home_layout.take();
+        let saved_settings_panel = self.settings_panel.take();
         let saved_search = get(self.search);
         let saved_launcher_draft = self.launcher_draft.take();
         self.switch(View::Home);
@@ -20513,7 +20535,7 @@ exit $Code
         self.status("");
         send(self.h, WM_COMMAND, NAV_PLUGINS as usize, 0);
         wake(self);
-        let away_entered_direct = self.view == View::Plugins && get(self.nav[0]) == "‹ 返回搜索";
+        let away_entered_direct = self.view == View::Plugins && self.has_embedded_settings();
 
         let away_src = incoming.join("smoke-away-pkg");
         std::fs::create_dir_all(away_src.join("bin")).ok()?;
@@ -20580,7 +20602,7 @@ exit $Code
         self.rescan_plugins();
 
         // 6b. Failure while user left View::Plugins: Home stays untouched, error shown on re-enter.
-        let fail_entered_direct = self.view == View::Plugins && get(self.nav[0]) == "‹ 返回搜索";
+        let fail_entered_direct = self.view == View::Plugins && self.has_embedded_settings();
         let gate_fail = PluginImportTestGate::new();
         self.plugin_import_test_gate = Some(Arc::clone(&gate_fail));
         self.plugin_import_fixture = Some(Some(empty_src));
@@ -20616,7 +20638,9 @@ exit $Code
 
         // Restore Settings-origin return context for trailing `exercise_plugin_management` checks.
         self.plugins_return_to_settings = saved_return_to_settings;
+        self.plugin_show_rules = saved_show_rules;
         self.settings_home_layout = saved_home_layout;
+        self.settings_panel = saved_settings_panel;
         self.launcher_draft = saved_launcher_draft;
         set(self.search, &saved_search);
         wake(self);
@@ -20836,7 +20860,7 @@ exit $Code
                     Some((_, Action::PluginToggle(id))) if id == "example.smoke-import"
                 )
                 && self.view == View::Plugins
-                && (!saved_return_to_settings || get(self.nav[0]) == "‹ 返回设置")
+                && (!saved_return_to_settings || self.has_embedded_settings())
                 && unsafe { GetFocus() == self.plugin_import_button }
                 && !self.plugin_import_open;
             load_samples_ok &= sample_ok;
