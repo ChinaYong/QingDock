@@ -2,9 +2,9 @@
 
 ## 选型结论
 
-**建议淘汰四个 WebView2 窗口全部常驻的方案。** 在这台机器上，当前 QingDock 的私有提交为 uTools 的 1.52 倍。两页 Tauri 低内存方案能在收起一段时间后减少物理内存占用，重新显示时的私有工作集接近 uTools，频繁调用时仍偏高。就希望日常使用明显轻于 uTools 的目标而言，常驻前端值得换。
+这份记录基于 `4f26a6b` 的试验构建。在这台机器上，四个 WebView2 窗口常驻的 QingDock 试用版私有提交为 uTools 的 1.52 倍。两页 Tauri 低内存方案在收起一段时间后减少了物理内存占用，频繁调用时私有工作集仍偏高。
 
-建议先用 Rust + Slint 软件渲染做完整的 v07 首页，通过对照后再迁超级面板。设置与快捷指令工作台保留现有 Tauri 界面，打开时加载，关闭后释放，并检查最后一个 WebView 关闭后浏览器进程是否退出。Rust 宿主继续负责候选、取词、确认与执行。Slint 本次只验证了简化首页的成本。切换正式版本前还需核对 v07 交互、中文输入、侧键首击、跨屏缩放和真实搜索端到端表现。
+本次也测量了 Slint 软件渲染的简化首页。此后选定 Rust + Win32 作为宿主界面基线，Win32 候选版本的同机资源及端到端响应数据待测。[前端架构决定](../adr/0001-win32-frontend.md)
 
 ## 日常使用中的两个程序
 
@@ -44,7 +44,7 @@
 | 首页、超级面板 | 97.6–100.5 | 202.6–203.9 |
 | 首页、超级面板、设置、快捷指令 | 130.3–133.3 | 290.6–291.3 |
 
-减少两个管理窗口可省约 30–36 MiB 的驻留内存。空白页已有浏览器管理、GPU、渲染、网络及其他辅助进程，优化 React 组件能影响的只是其中一部分。现有代码[启动时创建四个窗口](../../rust/src/web_ui.rs#L254)，共用一个 WebView2 数据目录，[设置](../../rust/src/app_web_settings.rs#L294)与[工作台](../../rust/src/app_web_quick.rs#L306)关闭时调用 hide。进程分工参见 [WebView2 进程模型](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/process-model)。
+减少两个管理窗口可省约 30–36 MiB 的驻留内存。空白页已有浏览器管理、GPU、渲染、网络及其他辅助进程，优化 React 组件能影响的只是其中一部分。试验代码在启动时创建四个窗口，共用一个 WebView2 数据目录，设置和工作台关闭时隐藏窗口。[试验源码](https://github.com/ChinaYong/QingDock/blob/4f26a6b/rust/src/web_ui.rs#L254) · [WebView2 进程模型](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/process-model)
 
 ## 图形加速能解释多少差距
 

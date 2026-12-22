@@ -1,6 +1,0 @@
-{
-  "identifier": "home",
-  "description": "Bundled launcher UI",
-  "windows": ["home"],
-  "permissions": ["allow-home-request", "core:event:allow-listen", "core:event:allow-unlisten"]
-}

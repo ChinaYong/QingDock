@@ -1,6 +1,0 @@
-{
-  "identifier": "pick",
-  "description": "Bundled selection panel",
-  "windows": ["pick"],
-  "permissions": ["allow-pick-request", "core:event:allow-listen", "core:event:allow-unlisten"]
-}

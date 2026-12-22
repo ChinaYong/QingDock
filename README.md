@@ -41,6 +41,6 @@
 
 Windows 安装 Rust stable（MSVC）和 C++ Build Tools；在仓库根目录运行 `cargo test --locked --manifest-path rust/Cargo.toml`。详见[构建、运行和证据范围](https://github.com/ChinaYong/QingDock/blob/main/docs/architecture.md#构建与核对)及 [Windows 构建记录](https://github.com/ChinaYong/QingDock/actions/workflows/windows.yml)。普通 CI 的便携包不是正式发布；真实 Tabbit、Explorer、物理输入以及同机性能不能用托管绿灯代替。[旧文档与版本说明](https://github.com/ChinaYong/QingDock/blob/main/docs/archive/README.md)
 
-[Tauri 首页预览](docs/design/frontend-migration.md)可单独构建和试用，包含技术选型、已迁移范围和启动命令。
+宿主界面统一使用 Win32，当前交互目标为 v08。[技术选型](docs/adr/0001-win32-frontend.md) · [v08 交互原型](docs/design/README.md)
 
 组装可选 Windows x64 离线语言包时，运行 `python tools/build-offline-translation.py <QingDock.exe 所在目录> --cache <下载缓存目录>`。脚本下载并校验固定版本的运行时和模型，在程序旁生成 `offline-translation/`。Python 仅用于组装，语言包自带运行时。

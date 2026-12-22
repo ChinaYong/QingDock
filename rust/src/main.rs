@@ -1,8 +1,6 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 #[cfg(windows)]
 mod app;
-#[cfg(all(windows, feature = "tauri-ui"))]
-mod web_ui;
 mod build_info;
 #[cfg(any(windows, test))]
 mod action_session;
@@ -108,10 +106,6 @@ fn main() {
         std::process::exit(if app::run(true, false) { 0 } else { 1 });
     }
     let tray = std::env::args().any(|a| a == "--tray");
-    #[cfg(feature = "tauri-ui")]
-    if !std::env::args().any(|a| a == "--native-ui") {
-        std::process::exit(if web_ui::run(tray) { 0 } else { 1 });
-    }
     let _ = app::run(false, tray);
 }
 #[cfg(not(windows))]

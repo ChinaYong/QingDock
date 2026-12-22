@@ -124,18 +124,6 @@ const TRAY_WAKE_MSG: u32 = WM_APP + 15;
 const REOPEN_MSG: u32 = WM_APP + 24;
 const URL_COMMIT_MSG: u32 = WM_APP + 25;
 const MAIN_WINDOW_CLASS: &str = "QingDockRustMain";
-#[cfg(feature = "tauri-ui")]
-#[path = "app_web_home.rs"]
-mod web_home;
-#[cfg(feature = "tauri-ui")]
-#[path = "app_web_pick.rs"]
-mod web_pick;
-#[cfg(feature = "tauri-ui")]
-#[path = "app_web_settings.rs"]
-pub(crate) mod web_settings;
-#[cfg(feature = "tauri-ui")]
-#[path = "app_web_quick.rs"]
-pub(crate) mod web_quick;
 const OUTPUT_TIMER: usize = 27;
 const QUESTION_MODEL_BUTTON: &str = "模型 ▾";
 const PICK_VISIBILITY_TIMER: usize = 28;
@@ -1276,7 +1264,7 @@ impl PickOrigin {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 enum ConfigRevision {
     Missing,
     File(String),
@@ -1327,7 +1315,7 @@ fn update_host_config(raw: &str, current: &Settings, draft: &Settings) -> Res<St
 
 #[cfg(test)]
 #[test]
-fn web_host_save_preserves_legacy_and_unknown_fields() {
+fn shortcut_settings_preserve_legacy_and_unknown_fields() {
     use serde_json::value::RawValue;
     use std::collections::BTreeMap;
     let raw = "\u{feff}{\"TargetLanguage\":\"ja\",\"AutoTranslate\":true,\"ApprovedAzureAutoTranslationRegion\":\"eastasia\",\"NewerVersionField\":{\"example\":1e10000}}";
@@ -1889,10 +1877,6 @@ impl QuickSettingsWindow {
 }
 
 struct App {
-    #[cfg(feature = "tauri-ui")]
-    web_home: Option<web_home::Home>,
-    #[cfg(feature = "tauri-ui")]
-    web_pick: Option<web_pick::Pick>,
     h: HWND,
     font: *mut std::ffi::c_void,
     layout_font: launcher_theme::InterfaceFont,
@@ -1978,16 +1962,12 @@ struct App {
     offline_text_copy: HWND,
     view: View,
     settings_panel: Option<settings_ui::Panel>,
-    #[cfg(feature = "tauri-ui")]
-    web_settings: Option<web_settings::WebSettings>,
     settings_home_layout: Option<HomeLayoutSnapshot>,
     command_home_return: Option<CommandHomeReturn>,
     plugins_return_to_settings: bool,
     parked_host_settings: Option<settings_ui::Panel>,
     plugin_settings_drafts: [Option<settings_ui::Panel>; 2],
     quick_settings: Option<QuickSettingsWindow>,
-    #[cfg(feature = "tauri-ui")]
-    web_quick: Option<web_quick::WebQuick>,
     shortcut_settings_home: Option<CommandHomeReturn>,
     plugin_import_button: HWND,
     plugin_file_check_button: HWND,
@@ -3120,10 +3100,6 @@ impl App {
             hint,
             status,
             home_feedback: RefCell::new(String::new()),
-            #[cfg(feature = "tauri-ui")]
-            web_home: None,
-            #[cfg(feature = "tauri-ui")]
-            web_pick: None,
             search,
             edit,
             list,
@@ -3199,16 +3175,12 @@ impl App {
             offline_text_copy,
             view: View::Home,
             settings_panel: None,
-            #[cfg(feature = "tauri-ui")]
-            web_settings: None,
             settings_home_layout: None,
             command_home_return: None,
             plugins_return_to_settings: false,
             parked_host_settings: None,
             plugin_settings_drafts: [None, None],
             quick_settings: None,
-            #[cfg(feature = "tauri-ui")]
-            web_quick: None,
             shortcut_settings_home: None,
             plugin_import_button,
             plugin_file_check_button,
@@ -3810,14 +3782,6 @@ impl App {
     fn reveal(&mut self) {
         self.reply_projection = None;
         self.suppress_context_keyup = None;
-        #[cfg(feature = "tauri-ui")]
-        if self.reveal_web_home() { return; }
-        #[cfg(feature = "tauri-ui")]
-        if self.reveal_web_settings() { return; }
-        self.reveal_native();
-    }
-
-    fn reveal_native(&mut self) {
         if self.view == View::Pick {
             self.reveal_pick();
             return;
@@ -3884,12 +3848,6 @@ impl App {
     }
 
     fn reveal_pick(&mut self) {
-        #[cfg(feature = "tauri-ui")]
-        if self.has_keyboard_file_pick_actions() {
-            // File-body hotkey actions require a native Enter-up and a verified
-            // foreground handoff back to the original Explorer view.
-            if let Some(pick) = &mut self.web_pick { pick.native_pick = true; }
-        }
         unsafe {
             let source = GetForegroundWindow();
             let passive = self.pick_is_passive();
@@ -3899,8 +3857,6 @@ impl App {
                 self.dismiss();
                 return;
             }
-            #[cfg(feature = "tauri-ui")]
-            if self.reveal_web_pick(source, passive) { return; }
             let shown = SetWindowPos(self.h, HWND_TOPMOST, 0, 0, 0, 0,
                 SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
             if passive {
@@ -3924,14 +3880,8 @@ impl App {
     }
     fn watch_unfocused_pick(&mut self, source: HWND) {
         self.panel_fallback_source = source as usize;
-        self.arm_pick_press_watch();
-        self.start_pick_visibility_timer();
-    }
-    fn arm_pick_press_watch(&mut self) {
         self.panel_press_ticket = self.panel_press_ticket.wrapping_add(1).max(1);
-        mouse::watch_panel_window(self.panel_press_ticket, self.pick_window());
-    }
-    fn start_pick_visibility_timer(&mut self) {
+        mouse::watch_panel_press(self.panel_press_ticket);
         let timer = unsafe { SetTimer(self.h, PICK_VISIBILITY_TIMER, 100, None) };
         if timer == 0 && self.pick_retry_focus.is_some() {
             self.dismiss();
@@ -3946,15 +3896,13 @@ impl App {
     }
     fn dismiss_on_pick_press(&mut self, ticket: usize, point: Option<(i32, i32)>) {
         if ticket != 0 && ticket == self.panel_press_ticket && self.view == View::Pick
-            && point.is_some_and(|point| mouse::is_panel_outside_press(self.pick_window(), point))
+            && point.is_some_and(|point| mouse::is_panel_outside_press(self.h, point))
         {
             // An outside click never restores focus to the source.
             self.dismiss();
         }
     }
     fn clear_pick_window_state(&mut self) {
-        #[cfg(feature = "tauri-ui")]
-        self.hide_web_pick();
         self.clear_pick_grid();
         self.pick_retry_focus = None;
         self.stop_pick_watch();
@@ -3968,22 +3916,17 @@ impl App {
         }
     }
     fn check_pick_visibility(&mut self) {
-        let panel = self.pick_window();
-        if self.view != View::Pick || unsafe { IsWindowVisible(panel) } == 0 {
+        if self.view != View::Pick || unsafe { IsWindowVisible(self.h) } == 0 {
             self.clear_pick_window_state();
             return;
         }
         let foreground = unsafe { GetForegroundWindow() };
-        if panel != self.h && self.pick_is_passive() && foreground == panel {
-            self.dismiss_and_return();
-            return;
-        }
         if self.pick_retry_source_changed(foreground) || self.passive_pick_focus_changed(foreground) {
             self.dismiss();
             return;
         }
         let current = foreground as usize;
-        if current == panel as usize {
+        if current == self.h as usize {
             self.stop_pick_watch();
         } else if current != 0 && current != self.panel_fallback_source {
             self.dismiss();
@@ -4077,17 +4020,7 @@ impl App {
         self.pick_view().title
     }
     fn focus_for_pick_action(&mut self) -> bool {
-        #[cfg(feature = "tauri-ui")]
-        if self.view == View::Pick && self.web_pick_is_visible() { return self.focus_web_pick_owner(); }
         self.focus_pick_if_current(|window| unsafe { SetForegroundWindow(window); })
-    }
-
-    fn pick_window(&self) -> HWND {
-        #[cfg(feature = "tauri-ui")]
-        if self.web_pick_is_visible() {
-            if let Some(pick) = &self.web_pick { return pick.hwnd as HWND; }
-        }
-        self.h
     }
 
     fn focus_pick_if_current(&mut self, request: impl FnOnce(HWND)) -> bool {
@@ -4475,14 +4408,6 @@ impl App {
 
     fn switch_with_output(&mut self, v: View, process: Option<u64>, image: Option<ImageCopyReport>,
                           offline_text: Option<home_text_preview::Report>, inspection: Option<HomeImageInspection>) {
-        #[cfg(feature = "tauri-ui")]
-        if self.view != v {
-            self.hide_web_home();
-            self.hide_web_pick();
-            self.hide_web_settings();
-            self.stop_pick_watch();
-            if let Some(home) = &mut self.web_home { home.native_home = false; }
-        }
         self.cancel_home_text_preview();
         self.discard_offline_text_preview();
         self.discard_home_image_inspection();
@@ -5196,8 +5121,6 @@ impl App {
             let query = SurfaceQuery::new(input)
                 .with_confirmed_pick_empty(self.has_confirmed_empty_pick_input())
                 .with_expanded_home_recents(self.home_recents_expanded);
-            #[cfg(feature = "tauri-ui")]
-            let query = query.with_home_pins(self.web_home.is_some());
             visible_query.push_str(query.home_highlight_query());
             let mut extras = Vec::new();
             if self.view == View::Home {
@@ -5237,8 +5160,6 @@ impl App {
         };
         if self.view == View::Home { self.launcher_history_dirty = false; }
         if self.view == View::Home {
-            #[cfg(feature = "tauri-ui")]
-            if let Some(home) = &mut self.web_home { home.recent_count = recent_count; }
             self.update_home_results(blank_home, next.is_empty(), filtered_out, recent_count);
         }
         let same_pick_items = self.view == View::Pick
@@ -5435,8 +5356,6 @@ impl App {
     fn refresh_inline_preview(&mut self) {
         self.update_home_selected_hint();
         let home_visible = unsafe { IsWindowVisible(self.h) != 0 && IsIconic(self.h) == 0 };
-        #[cfg(feature = "tauri-ui")]
-        let home_visible = home_visible || self.web_home_is_visible();
         let selected = if self.view == View::Home && self.items_view == Some(View::Home) {
             usize::try_from(self.results.selected()).ok().and_then(|row| {
                 match self.items.get(row) {
@@ -5957,13 +5876,6 @@ impl App {
         set(self.text, &lines(&body));
     }
     fn request_visible_icons(&mut self) {
-        #[cfg(feature = "tauri-ui")]
-        if self.web_home_is_visible() {
-            self.icons.request(self.items.iter().filter_map(|(_, action)| {
-                if let Action::App(path) = action { Some(path.as_path()) } else { None }
-            }));
-            return;
-        }
         if self.test && !self.scroll_fixture_icons || self.view != View::Home || unsafe { IsWindowVisible(self.h) == 0 } {
             return;
         }
@@ -6316,8 +6228,6 @@ impl App {
         if !Registry::enabled_on_disk(config_dir, plugins::SHORTCUTS, true)? {
             return Err("快捷指令已停用，请重新选择。".into());
         }
-        #[cfg(feature = "tauri-ui")]
-        if self.web_quick.is_some() { return self.open_web_quick_editor(row, shortcut); }
         let h = self.ensure_quick_settings_frame()?;
         let config_dir = self.config.parent().unwrap_or(&self.exe);
         let mut editor = settings_ui::Panel::open_area_hidden(h, &self.settings, config_dir, &self.exe, SettingsArea::Shortcuts)?;
@@ -6906,10 +6816,6 @@ impl App {
         }
     }
     fn toggle_plugin(&mut self, id: &str) -> Res<()> {
-        self.toggle_plugin_from(id, self.h)
-    }
-
-    fn toggle_plugin_from(&mut self, id: &str, owner: HWND) -> Res<()> {
         let old = self
             .registry
             .packages
@@ -6923,7 +6829,7 @@ impl App {
         if next
             && old.root.is_some()
             && dialog(
-                owner,
+                self.h,
                 &format!(
                     "启用「{}」？
 
@@ -6935,9 +6841,6 @@ impl App {
             ) != IDOK
         {
             return Ok(());
-        }
-        if owner != self.h && unsafe { GetForegroundWindow() } != owner {
-            return Err("设置窗口已离开前台，请重新操作。".into());
         }
         update.save(parent)?;
         if !next && id == plugins::ANYWHERE {
@@ -6975,10 +6878,6 @@ impl App {
         if self.test { None } else { self.hotkeys.registration_issue(&self.settings) }
     }
     fn explicit_reload_blocker(&self) -> Option<String> {
-        #[cfg(feature = "tauri-ui")]
-        if self.web_settings_has_draft() { return Some(SETTINGS_RELOAD_DRAFT.into()); }
-        #[cfg(feature = "tauri-ui")]
-        if self.web_quick_has_draft() { return Some("快捷指令工作台仍有草稿。请保存或取消后重新读取。".into()); }
         if let Some(panel) = &self.settings_panel {
             return Some(match panel.area() {
                 SettingsArea::Host => SETTINGS_RELOAD_DRAFT,
@@ -7152,13 +7051,6 @@ impl App {
         } else if self.settings_panel.is_none() {
             if self.view != View::Settings { self.settings_home_layout = None; }
         }
-        #[cfg(feature = "tauri-ui")]
-        if self.web_settings.is_some() {
-            if self.builtin_settings_area().is_some() { self.detach_builtin_settings(true); }
-            self.switch(View::Settings);
-            self.reveal();
-            return Ok(());
-        }
         if self.settings_panel.is_none() {
             let panel = settings_ui::Panel::open(
                 self.h,
@@ -7248,8 +7140,6 @@ impl App {
     }
 
     fn open_quick_settings(&mut self) -> Res<()> {
-        #[cfg(feature = "tauri-ui")]
-        if self.web_quick.is_some() { return self.open_web_quick(true); }
         let h = self.ensure_quick_settings_frame()?;
         let window = self.quick_settings.as_mut().ok_or("无法打开快捷指令窗口。")?;
         let replace_pristine = window.baseline != self.settings.shortcuts && window.editor.as_ref()
@@ -7482,37 +7372,11 @@ impl App {
     }
 
     fn apply_graphical_settings(&mut self, edit: settings_ui::SettingsDraft) -> Res<()> {
-        let (draft, refresh_apps, choose_translation) = self.commit_host_settings(edit, false)?;
-        let home_snapshot = self.settings_home_layout.take()
-            .or_else(|| (self.settings.result_layout != draft.result_layout)
-                .then(|| self.home_layout_snapshot()).flatten());
-        self.settings = draft;
-        self.finish_side_test(SIDE_TEST_CANCELED);
-        self.side_test_notice = None;
-        self.settings_panel = None;
-        self.switch(View::Home);
-        self.refresh_configuration(false, refresh_apps);
-        let removed = home_snapshot.is_some_and(|snapshot| self.restore_home_layout(snapshot));
-        self.status(if choose_translation {
-            "配置已保存。请在「快捷键与翻译」重新选择翻译连接。"
-        } else if removed {
-            "配置已保存。原选中项已不在结果中，请重新选择。"
-        } else {
-            self.mouse_registration_issue.unwrap_or("配置已保存。")
-        });
-        Ok(())
-    }
-
-    fn commit_host_settings(&mut self, edit: settings_ui::SettingsDraft, preserve_unedited: bool) -> Res<(Settings, bool, bool)> {
         self.ensure_config_revision()?;
         let draft = SettingsArea::Host.merge(&self.settings, &edit.settings);
         let parent = self.config.parent().ok_or("找不到配置目录。")?;
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        let data = if let (true, Some(ConfigRevision::File(raw))) = (preserve_unedited, self.config_revision.as_ref()) {
-            update_host_config(raw, &self.settings, &draft)?
-        } else {
-            serde_json::to_string_pretty(&draft).map_err(|e| e.to_string())?
-        };
+        let data = serde_json::to_string_pretty(&draft).map_err(|e| e.to_string())?;
         Settings::parse(&data)?;
         if data.len() as u64 > ConfigRevision::MAX_BYTES { return Err("配置超过 2 MiB。".into()); }
         let config = &self.config;
@@ -7531,7 +7395,24 @@ impl App {
         let refresh_apps = self.settings.local_launch != draft.local_launch;
         let choose_translation = self.settings.host_providers != draft.host_providers
             && !self.settings.translation_provider_id().is_empty() && draft.translation_provider_id().is_empty();
-        Ok((draft, refresh_apps, choose_translation))
+        let home_snapshot = self.settings_home_layout.take()
+            .or_else(|| (self.settings.result_layout != draft.result_layout)
+                .then(|| self.home_layout_snapshot()).flatten());
+        self.settings = draft;
+        self.finish_side_test(SIDE_TEST_CANCELED);
+        self.side_test_notice = None;
+        self.settings_panel = None;
+        self.switch(View::Home);
+        self.refresh_configuration(false, refresh_apps);
+        let removed = home_snapshot.is_some_and(|snapshot| self.restore_home_layout(snapshot));
+        self.status(if choose_translation {
+            "配置已保存。请在「快捷键与翻译」重新选择翻译连接。"
+        } else if removed {
+            "配置已保存。原选中项已不在结果中，请重新选择。"
+        } else {
+            self.mouse_registration_issue.unwrap_or("配置已保存。")
+        });
+        Ok(())
     }
 
     fn apply_builtin_settings(&mut self, area: SettingsArea, edit: settings_ui::SettingsDraft) -> Res<()> {
@@ -7701,10 +7582,6 @@ impl App {
     }
 
     fn dismiss(&mut self) {
-        #[cfg(feature = "tauri-ui")]
-        self.hide_web_home();
-        #[cfg(feature = "tauri-ui")]
-        self.hide_web_settings();
         if self.view == View::Plugins { self.invalidate_plugin_detail_receipts(); }
         self.cancel_home_text_preview();
         let offline = self.discard_offline_text_preview();
@@ -7740,8 +7617,6 @@ impl App {
     }
 
     fn hide_after_open(&mut self) {
-        #[cfg(feature = "tauri-ui")]
-        self.hide_web_home();
         if self.offline_text_report.is_some() || self.home_image_inspection.is_some() { self.dismiss(); return; }
         self.cancel_home_text_preview();
         self.retire_home_vision(false);
@@ -7757,7 +7632,7 @@ impl App {
     }
 
     fn dismiss_and_return(&mut self) {
-        if self.view == View::Pick && unsafe { GetForegroundWindow() == self.pick_window() } {
+        if self.view == View::Pick && unsafe { GetForegroundWindow() == self.h } {
             if let Some(origin) = self.pick_origin.and_then(PickOrigin::target) {
                 // Windows may decline activation. Do not attach input queues,
                 // simulate keys, or bring back the old window after another app wins.
@@ -7768,8 +7643,6 @@ impl App {
     }
 
     fn reveal_launcher(&mut self) {
-        #[cfg(feature = "tauri-ui")]
-        if let Some(home) = &mut self.web_home { home.native_home = false; }
         self.discard_selection_read();
         // The primary entry opens the launcher, not a previously captured
         // selection. Settings and full conversation still recall their own page.
@@ -7799,11 +7672,6 @@ impl App {
     }
 
     fn launcher_hotkey(&mut self) {
-        #[cfg(feature = "tauri-ui")]
-        if self.web_home_owns_foreground() || self.web_settings_foreground() {
-            self.dismiss();
-            return;
-        }
         if self.view != View::Pick && unsafe { IsWindowVisible(self.h) != 0 && GetForegroundWindow() == self.h } {
             self.dismiss();
         } else {
@@ -7815,8 +7683,6 @@ impl App {
         if self.quit || self.view != View::Home || self.launcher_object.kind() != InputKind::None {
             return false;
         }
-        #[cfg(feature = "tauri-ui")]
-        if self.web_home_is_visible() { return true; }
         self.action_window_is_current(Surface::Launcher)
     }
 
@@ -7913,18 +7779,12 @@ impl App {
     }
 
     fn capture_from(&mut self, source: usize, mouse_anchor: Option<(i32, i32)>, passive: bool) {
-        #[cfg(feature = "tauri-ui")]
-        if self.web_home.as_ref().is_some_and(|home| source == home.hwnd)
-            || self.web_pick.as_ref().is_some_and(|pick| source == pick.hwnd)
-            || self.web_settings.as_ref().is_some_and(|settings| source == settings.hwnd)
-            || self.web_quick.as_ref().is_some_and(|quick| source == quick.hwnd)
-        { return; }
         if source == 0 || source == self.h as usize || plugin_frame::owns_capture_source(source as HWND)
             || unsafe { GetForegroundWindow() } as usize != source
         {
             return;
         }
-        if self.view == View::Pick && unsafe { IsWindowVisible(self.pick_window()) } != 0 {
+        if self.view == View::Pick && unsafe { IsWindowVisible(self.h) } != 0 {
             self.dismiss();
         }
         if let Some(pending) = &self.selection_read {
@@ -8049,12 +7909,6 @@ impl App {
         kinds: Vec<ShellItemKind>, source: Option<(PickOrigin, bool)>, confirmed_empty: bool,
     ) {
         self.stop_pick_watch();
-        #[cfg(feature = "tauri-ui")]
-        {
-            self.hide_web_home();
-            self.hide_web_pick();
-            if let Some(pick) = &mut self.web_pick { pick.native_pick = false; }
-        }
         self.retire_home_vision(false);
         self.cancel_question_paste();
         self.remember();
@@ -8091,8 +7945,6 @@ impl App {
         set(self.status, "");
         self.render();
         self.reveal();
-        #[cfg(feature = "tauri-ui")]
-        if self.web_pick_is_visible() { return; } // Start only after the web window acknowledges the show.
         enqueue(Event::StartPickTranslation(self.pick_session));
     }
     // Synthetic paths have one explicit Unknown per item, never a partial Shell receipt.
@@ -8156,8 +8008,6 @@ impl App {
     }
 
     fn open_quick_workbench(&mut self) -> Res<()> {
-        #[cfg(feature = "tauri-ui")]
-        if self.web_quick.is_some() { return self.open_web_quick(false); }
         self.prepare_quick_output()?;
         let window = self.quick_settings.as_mut().ok_or("快捷指令窗口已关闭。")?;
         let from_quick = window.frame.is_foreground();
@@ -8366,11 +8216,6 @@ impl App {
 
     fn start_quick_text_script(&mut self, command: core::Shortcut, path: PathBuf, input: String,
         home: Option<CommandHomeReturn>) -> Res<()> {
-        self.start_quick_text_target(command, path, input, home, None)
-    }
-
-    fn start_quick_text_target(&mut self, command: core::Shortcut, path: PathBuf, input: String,
-        home: Option<CommandHomeReturn>, expected: Option<native::ExecutableIdentity>) -> Res<()> {
         let launcher_use = command.history_id.as_ref()
             .filter(|id| self.registry.shortcut_history_eligible(id))
             .map(|id| (plugins::SHORTCUTS.into(), id.clone()));
@@ -8379,12 +8224,7 @@ impl App {
         self.open_running_quick_output(id, "正在运行……", home);
         if self.test && SHORTCUT_HISTORY_SMOKE.get() { return Ok(()); }
         let bridge = self.bridge.clone();
-        thread::spawn(move || {
-            let result = if expected.is_some_and(|identity| native::shortcut_program_identity(&path) != Ok(identity)) {
-                Err("指令程序已变化，请重新确认。".into())
-            } else { native::script(&command, &path, &input, &stop) };
-            bridge.send(Worker::Done(id, result, false));
-        });
+        thread::spawn(move || bridge.send(Worker::Done(id, native::script(&command, &path, &input, &stop), false)));
         Ok(())
     }
 
@@ -8397,8 +8237,6 @@ impl App {
     }
 
     fn prepare_quick_output(&mut self) -> Res<()> {
-        #[cfg(feature = "tauri-ui")]
-        if self.web_quick.is_some() { return Ok(()); }
         let owner = self.ensure_quick_settings_frame()?;
         let window = self.quick_settings.as_mut().ok_or("快捷指令窗口已关闭。")?;
         if window.output.is_none() { window.output = Some(quick_output::Pane::create(owner)?); }
@@ -8434,8 +8272,6 @@ impl App {
     }
 
     fn reveal_quick_output_page(&mut self, page: QuickPage) -> bool {
-        #[cfg(feature = "tauri-ui")]
-        if self.web_quick.is_some() { return self.reveal_web_quick_output(page == QuickPage::TrialOutput); }
         let Some(window) = &mut self.quick_settings else { return false; };
         if window.output.is_none() || window.frame.has_close_pending() { return false; }
         let from_quick = window.frame.is_foreground();
@@ -8844,13 +8680,9 @@ impl App {
         let Some(output) = output.filter(|output| output.id == job.id) else { return; };
         output.text = text;
         output.status = status;
-        #[cfg(feature = "tauri-ui")]
-        if lane == ProcessLane::Quick { self.record_web_quick_history(job.id, succeeded); }
         // The same output may be hidden. Update its controls without showing
         // or focusing the window, and never touch a different document.
         if lane != ProcessLane::Host {
-            #[cfg(feature = "tauri-ui")]
-            self.publish_web_quick();
             let page = if lane == ProcessLane::Quick { QuickPage::Output } else { QuickPage::TrialOutput };
             if self.quick_settings.as_ref().is_some_and(|window| window.page == page) {
                 self.refresh_quick_output();
@@ -8993,7 +8825,7 @@ impl App {
         let bridge = self.bridge.clone();
         let focused = self.pick_source_focus;
         let passive = self.pick_is_passive();
-        let panel = self.pick_window() as usize;
+        let panel = self.h as usize;
         let source_text = self.selection_input.clone();
         let started = thread::Builder::new().name("pick-translation".into()).spawn(move || {
             let clipboard_owner = bridge.hwnd;
@@ -9431,7 +9263,7 @@ impl App {
             && self.pick_source_focus == Some(claim.focus) && claim.origin.target().is_some()
             && self.selected_row() == claim.row.index as isize
             && self.pick_grid.is_none()
-            && (self.pick_window() != self.h || unsafe { IsWindowVisible(self.list) != 0 })
+            && unsafe { IsWindowVisible(self.list) != 0 }
             && matches!(self.items.as_slice(), [(_, Action::RecoverClipboardQuestion)])
             && self.action_source_is_current(Surface::Selection)
             && !has_pending_pick_change(&self.hotkeys) && self.paste_target.is_none()
@@ -10002,8 +9834,7 @@ impl App {
     }
 
     fn action_window_is_current(&self, surface: Surface) -> bool {
-        let panel = if (surface, self.view) == (Surface::Selection, View::Pick) { self.pick_window() } else { self.h };
-        if self.quit || unsafe { IsWindowVisible(panel) } == 0 {
+        if self.quit || unsafe { IsWindowVisible(self.h) } == 0 {
             return false;
         }
         let foreground = unsafe { GetForegroundWindow() };
@@ -10016,7 +9847,7 @@ impl App {
                 if self.pick_origin.is_some() && origin.is_none() {
                     return false;
                 }
-                (foreground == panel && (panel == self.h || !self.pick_is_passive())) || (!foreground.is_null()
+                foreground == self.h || (!foreground.is_null()
                     && self.panel_fallback_source == foreground as usize && origin == Some(foreground)
                     && !self.passive_pick_focus_changed(foreground))
             }
@@ -10390,7 +10221,7 @@ impl App {
         let foreground = if from_pick {
             let foreground = unsafe { GetForegroundWindow() } as usize;
             if has_pending_pick_change(&self.hotkeys) || !self.pick_action_is_current()
-                || (foreground != self.pick_window() as usize && foreground != self.panel_fallback_source)
+                || (foreground != self.h as usize && foreground != self.panel_fallback_source)
                 || foreground == 0
             {
                 return Err("选区已改变，没有复制旧内容。".into());
@@ -10408,7 +10239,7 @@ impl App {
         let source_session = (self.view == View::Pick).then_some(self.pick_session);
         let credit = action_id.map(|id| Arc::new(FileCopyUse { id, stamp: self.action_stamp() }));
         let worker_credit = credit.clone();
-        let passive_focus = if from_pick && foreground != self.pick_window() as usize && self.pick_is_passive() {
+        let passive_focus = if from_pick && foreground != self.h as usize && self.pick_is_passive() {
             self.pick_source_focus
         } else { None };
         let press_ticket = if passive_focus.is_some() { self.panel_press_ticket } else { 0 };
@@ -11638,10 +11469,6 @@ impl App {
             Event::Tray(_) => {}
             Event::TaskbarCreated if !self.test => self.tray(true),
             Event::TaskbarCreated => {}
-            #[cfg(feature = "tauri-ui")]
-            Event::Hot(id, combo) if self.hotkeys.action(id, combo).is_some() && self.web_settings_recording() => {
-                if let Some(slot) = self.hotkeys.action(id, combo) { self.receive_web_settings_hotkey(slot); }
-            }
             // Sent/reentrant or previously queued internal events have no source
             // MSG timestamp. Do not apply them to a new recorder or execute an
             // action under it; only the exact fresh posted receipt may record.
@@ -12712,21 +12539,13 @@ impl App {
         if !self.quit {
             self.flush_pending_pick_refresh();
             self.finish_keyboard_file_return();
-            #[cfg(feature = "tauri-ui")]
-            self.update_web_home(message.message);
-            #[cfg(feature = "tauri-ui")]
-            self.update_web_pick(message);
-            #[cfg(feature = "tauri-ui")]
-            self.update_web_settings(message.message);
-            #[cfg(feature = "tauri-ui")]
-            self.update_web_quick(message.message);
         }
     }
 
     fn activate_pick_row(&mut self, row: RowKey) -> Res<()> {
         if self.quit || self.view != View::Pick || row.session != self.pick_session
             || row.generation != self.pick_generation || row.index >= self.items.len()
-            || unsafe { IsWindowVisible(self.pick_window()) } == 0
+            || unsafe { IsWindowVisible(self.h) } == 0
         {
             return Ok(());
         }
@@ -12734,9 +12553,7 @@ impl App {
             self.dismiss();
             return Ok(());
         }
-        // Only the native results surface presents the direct-send disclosure
-        // checked by the preset path. A Web Pick row must confirm after handoff.
-        let already_selected = self.pick_window() == self.h && self.selected_row() == row.index as isize;
+        let already_selected = self.selected_row() == row.index as isize;
         self.select_row(row.index);
         if !self.activate_pick_external(Some(row))?
             && !self.start_pick_clipboard_recovery(row)? && !self.start_pick_file_body(row)?
@@ -27017,29 +26834,6 @@ unsafe fn reopen_existing() -> bool {
 }
 
 pub fn run(test: bool, tray_start: bool) -> bool {
-    run_host(test, tray_start, |_| {})
-}
-
-#[cfg(feature = "tauri-ui")]
-pub(crate) fn run_web(tray_start: bool, window: tauri::WebviewWindow, hwnd: usize,
-    pick: tauri::WebviewWindow, pick_hwnd: usize,
-    settings: tauri::WebviewWindow, settings_hwnd: usize, quick: tauri::WebviewWindow, quick_hwnd: usize,
-    quick_focus: Arc<std::sync::atomic::AtomicUsize>,
-) -> bool {
-    run_host(false, tray_start, move |app| {
-        app.attach_web_home(window, hwnd);
-        app.attach_web_pick(pick, pick_hwnd);
-        app.attach_web_settings(settings, settings_hwnd);
-        app.attach_web_quick(quick, quick_hwnd, quick_focus);
-    })
-}
-
-#[cfg(feature = "tauri-ui")]
-pub(crate) fn web_startup_error(error: &str) {
-    dialog(null_mut(), &format!("无法启动轻坞的 Tauri 界面。\n\n{error}"), "轻坞", MB_OK);
-}
-
-fn run_host(test: bool, tray_start: bool, setup: impl FnOnce(&mut App)) -> bool {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         TASKBAR_CREATED.with(|m| m.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr())));
@@ -27102,7 +26896,6 @@ fn run_host(test: bool, tray_start: bool, setup: impl FnOnce(&mut App)) -> bool 
         let ok = if h.is_null() {
             false
         } else if let Some(mut app) = App::new(h, test, icon) {
-            setup(&mut app);
             if test {
                 app.smoke()
             } else {
