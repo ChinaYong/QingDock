@@ -1,12 +1,11 @@
 //! Direct2D + DirectWrite modern renderer for the QingDock Quick Home launcher.
 //!
-//! Aligns Home window chrome, 52 DIP Fluent search bar, gear settings button,
+//! Aligns Home window chrome, 54 DIP Fluent search bar, gear settings button,
 //! 6-column grouped cards, spacious list rows, inline preview card, and empty state
 //! with the v08 Fluent design system (`QingDock-UI-v08.png` / `QingDock-UI-v08.html`).
-#![allow(dead_code)]
 
 use crate::{
-    ui_d2d::{self, TextAlign, TextWeight},
+    ui_d2d::{self, rect_to_dip, TextAlign, TextWeight},
     ui_icons::{draw_icon, UiIcon},
     ui_tokens::{IconTone, RectF, Rgba, UiTokens},
 };
@@ -14,11 +13,10 @@ use std::cell::RefCell;
 use windows_sys::Win32::{
     Foundation::{HWND, RECT},
     Graphics::Gdi::HDC,
-    UI::WindowsAndMessaging::HICON,
 };
 
 /// Visual metadata attached to each Home or Super Panel candidate row so Direct2D
-/// can render v08 semantic icon boxes, owner subtitles, high-res HICONs, and bold blue hits.
+/// can render v08 semantic icon boxes, owner subtitles, pre-baked icon bitmaps, and bold blue hits.
 #[derive(Clone, Debug)]
 pub(crate) struct ActionVisual {
     pub title: String,
@@ -26,17 +24,14 @@ pub(crate) struct ActionVisual {
     pub subtitle: String,
     pub icon: UiIcon,
     pub tone: IconTone,
-    pub hicon: usize,
-    pub pinned: bool,
-    pub is_app: bool,
+    /// Monotonic Direct2D bitmap ID produced by `ui_d2d::prebake_hicon` (0 = use vector icon box).
+    pub bitmap_id: u64,
     pub marks: Vec<(u32, u32)>,
 }
 
 impl ActionVisual {
     pub(crate) fn fallback(label: &str) -> Self {
-        let trimmed = label.trim();
-        let pinned = trimmed.starts_with("★");
-        let clean = trimmed.trim_start_matches('★').trim().to_owned();
+        let clean = label.trim().trim_start_matches('★').trim().to_owned();
         let (icon, tone, subtitle) = classify_label(&clean);
         Self {
             short_title: clean.clone(),
@@ -44,15 +39,13 @@ impl ActionVisual {
             subtitle: subtitle.to_owned(),
             icon,
             tone,
-            hicon: 0,
-            pinned,
-            is_app: false,
+            bitmap_id: 0,
             marks: Vec::new(),
         }
     }
 }
 
-/// Heuristic fallback classifier when only a label string is available.
+/// Heuristic fallback classifier when only a display label is available.
 pub(crate) fn classify_label(label: &str) -> (UiIcon, IconTone, &'static str) {
     let lower = label.to_lowercase();
     if lower.contains("翻译") || lower.contains("译文") || lower.contains("translate") {
@@ -83,14 +76,11 @@ pub(crate) fn classify_label(label: &str) -> (UiIcon, IconTone, &'static str) {
 #[derive(Clone, Default)]
 pub(crate) struct HomePaintState {
     pub owner: usize,
-    pub font_family: String,
     pub search_frame: RECT,
     pub search_focused: bool,
     pub preview_card: Option<RECT>,
     pub empty_kind: Option<HomeEmptyKind>,
     pub empty_rect: Option<RECT>,
-    pub empty_title: String,
-    pub empty_subtitle: String,
     pub items: Vec<ActionVisual>,
 }
 
@@ -104,21 +94,29 @@ thread_local! {
     static HOME_STATE: RefCell<HomePaintState> = RefCell::new(HomePaintState::default());
 }
 
-pub(crate) fn set_home_visuals(owner: HWND, items: Vec<ActionVisual>, font_family: &str) {
+pub(crate) fn clear_home_state(owner: HWND) {
+    HOME_STATE.with(|slot| {
+        let mut s = slot.borrow_mut();
+        if s.owner == owner as usize {
+            *s = HomePaintState::default();
+        }
+    });
+}
+
+pub(crate) fn set_home_visuals(owner: HWND, items: Vec<ActionVisual>) {
     HOME_STATE.with(|slot| {
         let mut s = slot.borrow_mut();
         s.owner = owner as usize;
-        s.font_family = font_family.to_owned();
         s.items = items;
     });
 }
 
-pub(crate) fn update_home_item_icon(owner: HWND, row: usize, hicon: HICON) {
+pub(crate) fn update_home_item_bitmap(owner: HWND, row: usize, bitmap_id: u64) {
     HOME_STATE.with(|slot| {
         let mut s = slot.borrow_mut();
         if s.owner == owner as usize {
             if let Some(item) = s.items.get_mut(row) {
-                item.hicon = hicon as usize;
+                item.bitmap_id = bitmap_id;
             }
         }
     });
@@ -139,30 +137,17 @@ pub(crate) fn set_home_chrome_rects(
     });
 }
 
-pub(crate) fn set_home_empty_state(
-    owner: HWND,
-    kind: Option<HomeEmptyKind>,
-    rect: Option<RECT>,
-    title: &str,
-    subtitle: &str,
-) {
-    HOME_STATE.with(|slot| {
-        let mut s = slot.borrow_mut();
-        s.owner = owner as usize;
-        s.empty_kind = kind;
-        s.empty_rect = rect;
-        s.empty_title = title.to_owned();
-        s.empty_subtitle = subtitle.to_owned();
-    });
-}
-
-pub(crate) fn set_home_search_focused(owner: HWND, focused: bool) {
+pub(crate) fn set_home_search_focused(owner: HWND, focused: bool) -> Option<RECT> {
     HOME_STATE.with(|slot| {
         let mut s = slot.borrow_mut();
         if s.owner == owner as usize {
             s.search_focused = focused;
+            let r = s.search_frame;
+            (r.right > r.left && r.bottom > r.top).then_some(r)
+        } else {
+            None
         }
-    });
+    })
 }
 
 pub(crate) fn set_home_empty_kind(owner: HWND, kind: Option<HomeEmptyKind>) {
@@ -173,11 +158,11 @@ pub(crate) fn set_home_empty_kind(owner: HWND, kind: Option<HomeEmptyKind>) {
     });
 }
 
-pub(crate) fn set_home_empty_rect(owner: HWND, rect: RECT) {
+pub(crate) fn set_home_empty_rect(owner: HWND, rect: Option<RECT>) {
     HOME_STATE.with(|slot| {
         let mut s = slot.borrow_mut();
         s.owner = owner as usize;
-        s.empty_rect = Some(rect);
+        s.empty_rect = rect;
     });
 }
 
@@ -186,20 +171,6 @@ pub(crate) fn item_visual(owner: HWND, row: usize) -> Option<ActionVisual> {
         let s = slot.borrow();
         (s.owner == owner as usize).then(|| s.items.get(row).cloned()).flatten()
     })
-}
-
-pub(crate) fn font_family() -> String {
-    HOME_STATE.with(|slot| slot.borrow().font_family.clone())
-}
-
-fn rect_to_dip(r: RECT, dpi: u32) -> RectF {
-    let scale = 96.0 / dpi.max(96) as f32;
-    RectF::new(
-        r.left as f32 * scale,
-        r.top as f32 * scale,
-        (r.right - r.left).max(0) as f32 * scale,
-        (r.bottom - r.top).max(0) as f32 * scale,
-    )
 }
 
 /// Paint the Home window background, Fluent search card, optional preview card container,
@@ -217,9 +188,8 @@ pub(crate) unsafe fn paint_home_background(
     });
     let Some(state) = state else { return false; };
 
-    ui_d2d::paint_buffered(dc, client, dpi, &state.font_family, |c| {
+    ui_d2d::paint_buffered(dc, client, dpi, |c| {
         c.clear(tokens.bg);
-        // Subtle 1px inner top highlight for Win11 glass depth.
         let top_glint = if tokens.dark {
             Rgba::rgba(255, 255, 255, 18)
         } else {
@@ -227,13 +197,11 @@ pub(crate) unsafe fn paint_home_background(
         };
         c.fill_rect(RectF::new(0.0, 0.0, c.width(), 1.0), top_glint);
 
-        // Fluent 52 DIP rounded search card (no internal magnifier per v08).
         let search_r = rect_to_dip(state.search_frame, dpi);
         if !search_r.is_empty() {
             c.draw_search_card(search_r, state.search_focused, tokens);
         }
 
-        // Inline preview rounded paper card behind preview controls.
         if let Some(preview) = state.preview_card {
             let pr = rect_to_dip(preview, dpi);
             if !pr.is_empty() {
@@ -243,7 +211,6 @@ pub(crate) unsafe fn paint_home_background(
             }
         }
 
-        // Modern vector empty state badge directly above the empty caption.
         if let (Some(kind), Some(er)) = (state.empty_kind, state.empty_rect) {
             let badge = rect_to_dip(er, dpi);
             if badge.w >= 24.0 && badge.h >= 24.0 {
@@ -261,7 +228,6 @@ pub(crate) unsafe fn paint_home_background(
 
 /// Paint a v08 6-column grouped card tile in the Home results view via Direct2D.
 pub(crate) unsafe fn paint_grouped_tile(
-    owner: HWND,
     dc: HDC,
     cell: RECT,
     dpi: u32,
@@ -271,9 +237,7 @@ pub(crate) unsafe fn paint_grouped_tile(
     hot: bool,
     focused: bool,
 ) -> bool {
-    let _ = owner;
-    let family = font_family();
-    ui_d2d::paint_buffered(dc, cell, dpi, &family, |c| {
+    ui_d2d::paint_buffered(dc, cell, dpi, |c| {
         let w = c.width();
         let h = c.height();
         c.clear(tokens.bg);
@@ -289,25 +253,22 @@ pub(crate) unsafe fn paint_grouped_tile(
             c.fill_rounded_rect(card, radius, tokens.hover);
         }
 
-        // Top-right enter return glyph (`↵`) on selected tile, matching QingDock-UI-v08.png.
         if selected && card.w >= 54.0 {
             let enter_r = RectF::new(card.right() - 20.0, card.y + 6.0, 13.0, 13.0);
             draw_icon(c, UiIcon::CornerDownLeft, enter_r, tokens.blue.with_alpha(0.75));
         }
 
-        // Centered 38x38 app HICON or 40x40 soft colored v08 semantic icon box.
-        let icon_s = if visual.hicon != 0 { 36.0 } else { 38.0 };
+        let icon_s = if visual.bitmap_id != 0 { 36.0 } else { 38.0 };
         let icon_x = card.x + (card.w - icon_s) * 0.5;
         let icon_y = card.y + ((card.h - 24.0) - icon_s).max(8.0) * 0.48;
         let icon_r = RectF::new(icon_x, icon_y, icon_s, icon_s);
-        let drew_hicon = visual.hicon != 0 && c.draw_hicon(visual.hicon as HICON, icon_r);
-        if !drew_hicon {
+        let drew_bmp = visual.bitmap_id != 0 && c.draw_icon_bitmap(visual.bitmap_id, icon_r);
+        if !drew_bmp {
             c.draw_icon_box(icon_r, 10.0, visual.tone, tokens, |c, gr, fg| {
                 draw_icon(c, visual.icon, gr, fg);
             });
         }
 
-        // Centered single-line title with DirectWrite bold blue hit highlighting.
         let label = if visual.short_title.is_empty() { &visual.title } else { &visual.short_title };
         let text_r = RectF::new(card.x + 5.0, icon_r.bottom() + 5.0, (card.w - 10.0).max(1.0), (card.bottom() - icon_r.bottom() - 7.0).max(16.0));
         let fg = if selected { tokens.blue } else { tokens.ink };
@@ -329,7 +290,6 @@ pub(crate) unsafe fn paint_grouped_tile(
 
 /// Paint a v08 single-column list row in the Home results view via Direct2D.
 pub(crate) unsafe fn paint_list_row(
-    owner: HWND,
     dc: HDC,
     row_rect: RECT,
     dpi: u32,
@@ -339,9 +299,7 @@ pub(crate) unsafe fn paint_list_row(
     hot: bool,
     focused: bool,
 ) -> bool {
-    let _ = owner;
-    let family = font_family();
-    ui_d2d::paint_buffered(dc, row_rect, dpi, &family, |c| {
+    ui_d2d::paint_buffered(dc, row_rect, dpi, |c| {
         let w = c.width();
         let h = c.height();
         c.clear(tokens.bg);
@@ -355,7 +313,6 @@ pub(crate) unsafe fn paint_list_row(
             } else {
                 c.stroke_rounded_rect(card, radius, 1.0, tokens.blue.with_alpha(0.18));
             }
-            // Win11 left accent indicator bar.
             let bar_h = (card.h * 0.44).clamp(12.0, 20.0);
             let bar = RectF::new(card.x + 3.0, card.y + (card.h - bar_h) * 0.5, 3.0, bar_h);
             c.fill_rounded_rect(bar, 1.5, tokens.cta);
@@ -363,17 +320,15 @@ pub(crate) unsafe fn paint_list_row(
             c.fill_rounded_rect(card, radius, tokens.hover);
         }
 
-        // Left icon box or high-res HICON.
         let icon_s = (card.h - 10.0).clamp(22.0, 32.0);
         let icon_r = RectF::new(card.x + 12.0, card.y + (card.h - icon_s) * 0.5, icon_s, icon_s);
-        let drew_hicon = visual.hicon != 0 && c.draw_hicon(visual.hicon as HICON, icon_r);
-        if !drew_hicon {
+        let drew_bmp = visual.bitmap_id != 0 && c.draw_icon_bitmap(visual.bitmap_id, icon_r);
+        if !drew_bmp {
             c.draw_icon_box(icon_r, 8.0, visual.tone, tokens, |c, gr, fg| {
                 draw_icon(c, visual.icon, gr, fg);
             });
         }
 
-        // Right-side `Enter` kbd badge on selected row + muted owner subtitle.
         let mut right_edge = card.right() - 10.0;
         if selected && card.w >= 210.0 {
             let kbd_w = 42.0;
@@ -400,7 +355,6 @@ pub(crate) unsafe fn paint_list_row(
             }
         }
 
-        // Main title with bold blue match highlights.
         let title_x = icon_r.right() + 11.0;
         let title_r = RectF::new(title_x, card.y, (right_edge - title_x).max(16.0), card.h);
         let fg = if selected { tokens.blue } else { tokens.ink };
@@ -433,8 +387,7 @@ pub(crate) unsafe fn paint_icon_button(
     focused: bool,
     disabled: bool,
 ) -> bool {
-    let family = font_family();
-    ui_d2d::paint_buffered(dc, rect, dpi, &family, |c| {
+    ui_d2d::paint_buffered(dc, rect, dpi, |c| {
         let w = c.width();
         let h = c.height();
         c.clear(bg_surface);
@@ -482,8 +435,7 @@ pub(crate) unsafe fn paint_fluent_button(
     focused: bool,
     disabled: bool,
 ) -> bool {
-    let family = font_family();
-    ui_d2d::paint_buffered(dc, rect, dpi, &family, |c| {
+    ui_d2d::paint_buffered(dc, rect, dpi, |c| {
         let w = c.width();
         let h = c.height();
         let outer_bg = if on_paper { tokens.paper } else { tokens.bg };

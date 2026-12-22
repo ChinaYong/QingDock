@@ -1041,9 +1041,9 @@ mod native {
                                 crate::ui_home::ActionVisual::fallback(&String::from_utf16_lossy(&buf[..len]))
                             });
                             let painted = if view == LV_VIEW_TILE as isize {
-                                crate::ui_home::paint_grouped_tile(parent, item.hdc, rect, dpi, tokens, &visual, selected, hot, focused)
+                                crate::ui_home::paint_grouped_tile(item.hdc, rect, dpi, tokens, &visual, selected, hot, focused)
                             } else if view == LV_VIEW_DETAILS as isize {
-                                crate::ui_home::paint_list_row(parent, item.hdc, rect, dpi, tokens, &visual, selected, hot, focused)
+                                crate::ui_home::paint_list_row(item.hdc, rect, dpi, tokens, &visual, selected, hot, focused)
                             } else {
                                 false
                             };

@@ -3,12 +3,12 @@
 //! Renders the v08 compact 354 DIP floating card with:
 //! - Header icon box + bold summary + subtle divider
 //! - Segmented List / Grid layout toggle + menu icon
-//! - Dedicated rounded auto-translation card (word head + phonetic + body + 3 icon buttons)
+//! - Dedicated rounded auto-translation card shell (header in background, body in owner-draw static)
 //! - 4-column colored icon-box tile grid & spacious 40 DIP compact action list
 
 use crate::{
-    ui_d2d::{self, TextAlign, TextWeight},
-    ui_home::{self, ActionVisual},
+    ui_d2d::{self, rect_to_dip, TextAlign, TextWeight},
+    ui_home::ActionVisual,
     ui_icons::{draw_icon, UiIcon},
     ui_tokens::{IconTone, RectF, Rgba, UiTokens},
 };
@@ -16,7 +16,6 @@ use std::cell::RefCell;
 use windows_sys::Win32::{
     Foundation::{HWND, RECT},
     Graphics::Gdi::HDC,
-    UI::WindowsAndMessaging::HICON,
 };
 
 #[derive(Clone, Default)]
@@ -38,8 +37,16 @@ thread_local! {
     static PICK_STATE: RefCell<PickPaintState> = RefCell::new(PickPaintState::default());
 }
 
+pub(crate) fn clear_pick_state(owner: HWND) {
+    PICK_STATE.with(|slot| {
+        let mut s = slot.borrow_mut();
+        if s.owner == owner as usize {
+            *s = PickPaintState::default();
+        }
+    });
+}
+
 /// Parse raw Super Panel translation text into `(meta_header, word_head, phonetic_extra, body)`.
-/// Handles formats like `"离线机翻 · composer /kəmˈpəʊzə(r)/\nn. 作曲家"` or `"机器翻译\n译文"`.
 pub(crate) fn parse_translation_display(raw: &str) -> (String, String, String, String) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -49,7 +56,6 @@ pub(crate) fn parse_translation_display(raw: &str) -> (String, String, String, S
     let first = lines.next().unwrap_or("");
     let rest: Vec<&str> = lines.collect();
     if rest.is_empty() {
-        // Single-line text: try splitting `"引擎：译文"` or `"引擎 · 译文"`.
         if let Some((meta, body)) = first.split_once("：").or_else(|| first.split_once(": ")) {
             return (meta.trim().to_owned(), String::new(), String::new(), body.trim().to_owned());
         }
@@ -116,17 +122,9 @@ pub(crate) fn pick_visual(owner: HWND, row: usize) -> Option<ActionVisual> {
     })
 }
 
-fn rect_to_dip(r: RECT, dpi: u32) -> RectF {
-    let scale = 96.0 / dpi.max(96) as f32;
-    RectF::new(
-        r.left as f32 * scale,
-        r.top as f32 * scale,
-        (r.right - r.left).max(0) as f32 * scale,
-        (r.bottom - r.top).max(0) as f32 * scale,
-    )
-}
-
-/// Paint the Super Panel background, header icon box, divider, and rounded auto-translation card.
+/// Paint the Super Panel background, header icon box, divider, and rounded auto-translation card shell.
+/// Note: The translation body text is drawn once by `paint_pick_translation_body` inside the
+/// `SS_OWNERDRAW` label child control to avoid redundant double-painting.
 pub(crate) unsafe fn paint_pick_background(
     hwnd: HWND,
     dc: HDC,
@@ -139,13 +137,11 @@ pub(crate) unsafe fn paint_pick_background(
         (s.owner == hwnd as usize).then(|| s.clone())
     });
     let Some(state) = state else { return false; };
-    let family = ui_home::font_family();
 
-    ui_d2d::paint_buffered(dc, client, dpi, &family, |c| {
+    ui_d2d::paint_buffered(dc, client, dpi, |c| {
         c.clear(tokens.bg);
         let scale = 96.0 / dpi.max(96) as f32;
 
-        // Subtle inner top border glint.
         let glint = if tokens.dark {
             Rgba::rgba(255, 255, 255, 22)
         } else {
@@ -153,7 +149,6 @@ pub(crate) unsafe fn paint_pick_background(
         };
         c.fill_rect(RectF::new(0.0, 0.0, c.width(), 1.0), glint);
 
-        // Header left soft colored icon badge (`.pickhead .box`).
         if let (Some(icon), Some(tone)) = (state.header_icon, state.header_tone) {
             let hr = rect_to_dip(state.header_rect, dpi);
             if !hr.is_empty() {
@@ -165,13 +160,11 @@ pub(crate) unsafe fn paint_pick_background(
             }
         }
 
-        // Crisp 1px header bottom divider.
         if state.divider_y > 0 {
             let dy = state.divider_y as f32 * scale;
             c.fill_rect(RectF::new(12.0, dy, (c.width() - 24.0).max(0.0), 1.0), tokens.edge);
         }
 
-        // Dedicated rounded auto-translation card (`.autoTranslate`).
         if let Some(card_px) = state.translation_card {
             let card = rect_to_dip(card_px, dpi);
             if !card.is_empty() {
@@ -179,7 +172,6 @@ pub(crate) unsafe fn paint_pick_background(
                 c.fill_rounded_rect(card, 10.0, tokens.paper);
                 c.stroke_rounded_rect(card, 10.0, 1.0, tokens.edge);
 
-                // Top header strip: Languages icon + engine/kind label.
                 let icon_r = RectF::new(card.x + 11.0, card.y + 9.0, 14.0, 14.0);
                 draw_icon(c, UiIcon::Languages, icon_r, tokens.blue);
                 let meta_r = RectF::new(icon_r.right() + 6.0, card.y + 7.0, (card.w - 118.0).max(40.0), 18.0);
@@ -193,47 +185,6 @@ pub(crate) unsafe fn paint_pick_background(
                     true,
                     tokens.note,
                 );
-
-                // Optional word head + phonetic line.
-                let mut body_y = card.y + 28.0;
-                if !state.translation_head.is_empty() {
-                    let head_text = if state.translation_extra.is_empty() {
-                        state.translation_head.clone()
-                    } else {
-                        format!("{}  {}", state.translation_head, state.translation_extra)
-                    };
-                    let head_len = state.translation_head.encode_utf16().count() as u32;
-                    let lex_r = RectF::new(card.x + 11.0, body_y, (card.w - 22.0).max(20.0), 20.0);
-                    c.draw_text_marked(
-                        &head_text,
-                        lex_r,
-                        13.5,
-                        TextWeight::Normal,
-                        TextAlign::Left,
-                        false,
-                        true,
-                        tokens.note,
-                        &[(0, head_len)],
-                        tokens.ink,
-                    );
-                    body_y += 22.0;
-                }
-
-                // Multi-line translated body.
-                if !state.translation_body.is_empty() {
-                    let body_h = (card.bottom() - body_y - 8.0).max(16.0);
-                    let body_r = RectF::new(card.x + 11.0, body_y, (card.w - 22.0).max(20.0), body_h);
-                    c.draw_text(
-                        &state.translation_body,
-                        body_r,
-                        13.0,
-                        TextWeight::Normal,
-                        TextAlign::Left,
-                        true,
-                        false,
-                        tokens.ink,
-                    );
-                }
             }
         }
     })
@@ -252,13 +203,12 @@ pub(crate) unsafe fn paint_pick_translation_body(
         (s.owner == hwnd as usize).then(|| s.clone())
     });
     let Some(state) = state else { return false; };
-    let family = ui_home::font_family();
-    ui_d2d::paint_buffered(dc, rect, dpi, &family, |c| {
+    ui_d2d::paint_buffered(dc, rect, dpi, |c| {
         let w = c.width();
         let h = c.height();
         c.clear(tokens.paper);
-        let mut y = 2.0f32;
-        if !state.translation_head.is_empty() {
+        let mut y = 1.0f32;
+        if !state.translation_head.is_empty() && h >= 36.0 {
             let head_text = if state.translation_extra.is_empty() {
                 state.translation_head.clone()
             } else {
@@ -277,12 +227,13 @@ pub(crate) unsafe fn paint_pick_translation_body(
                 &[(0, head_len)],
                 tokens.ink,
             );
-            y += 22.0;
+            y += 21.0;
         }
-        if !state.translation_body.is_empty() {
+        let body_h = (h - y).max(0.0);
+        if !state.translation_body.is_empty() && body_h > 4.0 {
             c.draw_text(
                 &state.translation_body,
-                RectF::new(0.0, y, w, (h - y).max(16.0)),
+                RectF::new(0.0, y, w, body_h),
                 13.0,
                 TextWeight::Normal,
                 TextAlign::Left,
@@ -303,9 +254,9 @@ pub(crate) unsafe fn paint_pick_tile(
     visual: &ActionVisual,
     selected: bool,
     hot: bool,
+    focused: bool,
 ) -> bool {
-    let family = ui_home::font_family();
-    ui_d2d::paint_buffered(dc, cell, dpi, &family, |c| {
+    ui_d2d::paint_buffered(dc, cell, dpi, |c| {
         let w = c.width();
         let h = c.height();
         c.clear(tokens.bg);
@@ -315,7 +266,8 @@ pub(crate) unsafe fn paint_pick_tile(
         if selected {
             c.draw_soft_shadow(card, radius, tokens);
             c.fill_rounded_rect(card, radius, tokens.paper);
-            c.stroke_rounded_rect(card, radius, 1.0, tokens.line);
+            let border = if focused { tokens.cta } else { tokens.line };
+            c.stroke_rounded_rect(card, radius, if focused { 1.5 } else { 1.0 }, border);
         } else if hot {
             c.fill_rounded_rect(card, radius, tokens.hover);
         }
@@ -327,8 +279,8 @@ pub(crate) unsafe fn paint_pick_tile(
             icon_s,
             icon_s,
         );
-        let drew_hicon = visual.hicon != 0 && c.draw_hicon(visual.hicon as HICON, icon_r);
-        if !drew_hicon {
+        let drew_bmp = visual.bitmap_id != 0 && c.draw_icon_bitmap(visual.bitmap_id, icon_r);
+        if !drew_bmp {
             c.draw_icon_box(icon_r, 8.0, visual.tone, tokens, |c, gr, fg| {
                 draw_icon(c, visual.icon, gr, fg);
             });
@@ -364,8 +316,7 @@ pub(crate) unsafe fn paint_pick_row(
     selected: bool,
     focused: bool,
 ) -> bool {
-    let family = ui_home::font_family();
-    ui_d2d::paint_buffered(dc, row_rect, dpi, &family, |c| {
+    ui_d2d::paint_buffered(dc, row_rect, dpi, |c| {
         let w = c.width();
         let h = c.height();
         c.clear(tokens.bg);
@@ -387,8 +338,8 @@ pub(crate) unsafe fn paint_pick_row(
 
         let icon_s = (card.h - 10.0).clamp(20.0, 26.0);
         let icon_r = RectF::new(card.x + 10.0, card.y + (card.h - icon_s) * 0.5, icon_s, icon_s);
-        let drew_hicon = visual.hicon != 0 && c.draw_hicon(visual.hicon as HICON, icon_r);
-        if !drew_hicon {
+        let drew_bmp = visual.bitmap_id != 0 && c.draw_icon_bitmap(visual.bitmap_id, icon_r);
+        if !drew_bmp {
             c.draw_icon_box(icon_r, 6.5, visual.tone, tokens, |c, gr, fg| {
                 draw_icon(c, visual.icon, gr, fg);
             });
@@ -443,8 +394,7 @@ pub(crate) unsafe fn paint_pick_layout_toggle(
     pressed: bool,
     focused: bool,
 ) -> bool {
-    let family = ui_home::font_family();
-    ui_d2d::paint_buffered(dc, rect, dpi, &family, |c| {
+    ui_d2d::paint_buffered(dc, rect, dpi, |c| {
         let w = c.width();
         let h = c.height();
         c.clear(tokens.bg);

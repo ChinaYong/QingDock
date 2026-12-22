@@ -1,12 +1,8 @@
-//! Hardware/software-accelerated Direct2D + DirectWrite + WIC rendering engine
-//! for QingDock's modern Win11 Fluent UI layer.
+//! Direct2D + DirectWrite + WIC rendering engine for QingDock's modern Win11 Fluent UI layer.
 //!
-//! Uses a thread-local Direct2D/DirectWrite/WIC runtime and double-buffered
-//! offscreen 32-bit DIB rendering (`ID2D1DCRenderTarget` -> `BitBlt`) so that:
-//! - Every rounded corner, shadow, vector icon, and glyph is anti-aliased at any DPI.
-//! - Zero flicker on resize, hover, scroll, or show/hide transitions.
-//! - `PrintWindow`, `WM_PRINTCLIENT`, `WM_DRAWITEM`, and offscreen fixtures all work seamlessly.
-#![allow(dead_code)]
+//! Uses a thread-local Direct2D/DirectWrite/WIC runtime with a reusable 32-bit offscreen DIB
+//! buffer (`ID2D1DCRenderTarget` + `D2D1_ALPHA_MODE_IGNORE` for true ClearType -> `BitBlt`)
+//! and monotonic pre-baked icon bitmap IDs so painting never touches dangling `HICON`s.
 
 use crate::ui_tokens::{IconTone, RectF, Rgba, UiTokens};
 use std::{
@@ -21,7 +17,7 @@ use windows::{
         Graphics::{
             Direct2D::{
                 Common::{
-                    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+                    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
                     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN,
                     D2D1_PIXEL_FORMAT, D2D_RECT_F,
                 },
@@ -58,7 +54,10 @@ use windows::{
                 WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom,
             },
         },
-        System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED},
+        System::Com::{
+            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+            COINIT_APARTMENTTHREADED,
+        },
         UI::WindowsAndMessaging::HICON as WinHicon,
     },
 };
@@ -66,7 +65,7 @@ use windows_sys::Win32::{
     Foundation::{HWND, RECT},
     Graphics::Gdi::{
         BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject,
-        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, SRCCOPY,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
     },
     UI::WindowsAndMessaging::HICON,
 };
@@ -83,7 +82,6 @@ pub(crate) enum TextWeight {
     Normal,
     Medium,
     SemiBold,
-    Bold,
 }
 
 impl TextWeight {
@@ -92,7 +90,6 @@ impl TextWeight {
             Self::Normal => DWRITE_FONT_WEIGHT_NORMAL,
             Self::Medium => DWRITE_FONT_WEIGHT_MEDIUM,
             Self::SemiBold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            Self::Bold => DWRITE_FONT_WEIGHT_BOLD,
         }
     }
 }
@@ -106,20 +103,145 @@ struct TextFormatKey {
     vcenter: bool,
 }
 
+/// Reusable offscreen 32-bit DIB buffer avoiding per-item kernel allocations.
+struct ScratchDib {
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    width: i32,
+    height: i32,
+}
+
+impl ScratchDib {
+    unsafe fn ensure(&mut self, target_dc: HDC, w: i32, h: i32) -> bool {
+        if !self.dc.is_null() && !self.bmp.is_null() && self.width >= w && self.height >= h {
+            return true;
+        }
+        self.release();
+        let alloc_w = w.max(self.width).max(64);
+        let alloc_h = h.max(self.height).max(64);
+        let dc = CreateCompatibleDC(target_dc);
+        if dc.is_null() {
+            return false;
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: alloc_w,
+                biHeight: -alloc_h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..std::mem::zeroed()
+            },
+            ..std::mem::zeroed()
+        };
+        let mut bits = null_mut();
+        let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if bmp.is_null() || bits.is_null() {
+            if !bmp.is_null() { DeleteObject(bmp); }
+            DeleteDC(dc);
+            return false;
+        }
+        let old = SelectObject(dc, bmp);
+        self.dc = dc;
+        self.bmp = bmp;
+        self.old = old;
+        self.width = alloc_w;
+        self.height = alloc_h;
+        true
+    }
+
+    fn release(&mut self) {
+        unsafe {
+            if !self.dc.is_null() {
+                if !self.old.is_null() {
+                    SelectObject(self.dc, self.old);
+                }
+                if !self.bmp.is_null() {
+                    DeleteObject(self.bmp);
+                }
+                DeleteDC(self.dc);
+            }
+        }
+        self.dc = null_mut();
+        self.bmp = null_mut();
+        self.old = null_mut();
+        self.width = 0;
+        self.height = 0;
+    }
+}
+
+impl Default for ScratchDib {
+    fn default() -> Self {
+        Self {
+            dc: null_mut(),
+            bmp: null_mut(),
+            old: null_mut(),
+            width: 0,
+            height: 0,
+        }
+    }
+}
+
+impl Drop for ScratchDib {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 struct D2dRuntime {
     factory: ID2D1Factory,
     dwrite: IDWriteFactory,
     wic: Option<IWICImagingFactory>,
     rt: ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
+    accent_brush: ID2D1SolidColorBrush,
     round_stroke: ID2D1StrokeStyle,
+    scratch: ScratchDib,
     font_family: String,
+    font_scale: f32,
     formats: HashMap<TextFormatKey, IDWriteTextFormat>,
-    icons: HashMap<usize, ID2D1Bitmap>,
+    icons: HashMap<u64, ID2D1Bitmap>,
+    next_icon_id: u64,
+    com_initialized: bool,
+}
+
+impl Drop for D2dRuntime {
+    fn drop(&mut self) {
+        self.icons.clear();
+        self.formats.clear();
+        self.scratch.release();
+        if self.com_initialized {
+            unsafe { CoUninitialize(); }
+        }
+    }
 }
 
 thread_local! {
     static RUNTIME: RefCell<Option<D2dRuntime>> = const { RefCell::new(None) };
+    static FONT_PREF: RefCell<(String, f32)> = RefCell::new((String::new(), 1.0));
+}
+
+/// Update shared DirectWrite font family and scale factor (derived from `InterfaceFont`).
+pub(crate) fn set_interface_font(family: &str, size_px: i32) {
+    let scale = (size_px.clamp(13, 17) as f32) / 15.0;
+    FONT_PREF.with(|slot| {
+        let mut pref = slot.borrow_mut();
+        pref.0.clear();
+        pref.0.push_str(family.trim());
+        pref.1 = scale;
+    });
+}
+
+pub(crate) fn rect_to_dip(r: RECT, dpi: u32) -> RectF {
+    let scale = 96.0 / dpi.max(96) as f32;
+    RectF::new(
+        r.left as f32 * scale,
+        r.top as f32 * scale,
+        (r.right - r.left).max(0) as f32 * scale,
+        (r.bottom - r.top).max(0) as f32 * scale,
+    )
 }
 
 fn to_d2d_color(c: Rgba) -> D2D1_COLOR_F {
@@ -142,27 +264,55 @@ macro_rules! d2d_pt {
 impl D2dRuntime {
     fn create() -> Option<Self> {
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let com_initialized = hr.is_ok();
             let factory: ID2D1Factory =
-                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?;
-            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+                match D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) {
+                    Ok(f) => f,
+                    Err(_) => {
+                        if com_initialized { CoUninitialize(); }
+                        return None;
+                    }
+                };
+            let dwrite: IDWriteFactory = match DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) {
+                Ok(d) => d,
+                Err(_) => {
+                    if com_initialized { CoUninitialize(); }
+                    return None;
+                }
+            };
             let wic: Option<IWICImagingFactory> =
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok();
+            // Opaque target (`D2D1_ALPHA_MODE_IGNORE`) enables true ClearType subpixel text.
             let props = D2D1_RENDER_TARGET_PROPERTIES {
                 r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
                 },
                 dpiX: 96.0,
                 dpiY: 96.0,
                 usage: D2D1_RENDER_TARGET_USAGE_NONE,
                 minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
             };
-            let rt = factory.CreateDCRenderTarget(&props).ok()?;
+            let rt = match factory.CreateDCRenderTarget(&props) {
+                Ok(rt) => rt,
+                Err(_) => {
+                    if com_initialized { CoUninitialize(); }
+                    return None;
+                }
+            };
             rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
-            let brush = rt.CreateSolidColorBrush(&to_d2d_color(Rgba::rgb(0, 0, 0)), None).ok()?;
+            let black = to_d2d_color(Rgba::rgb(0, 0, 0));
+            let Ok(brush) = rt.CreateSolidColorBrush(&black, None) else {
+                if com_initialized { CoUninitialize(); }
+                return None;
+            };
+            let Ok(accent_brush) = rt.CreateSolidColorBrush(&black, None) else {
+                if com_initialized { CoUninitialize(); }
+                return None;
+            };
             let stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
                 startCap: D2D1_CAP_STYLE_ROUND,
                 endCap: D2D1_CAP_STYLE_ROUND,
@@ -171,36 +321,45 @@ impl D2dRuntime {
                 miterLimit: 4.0,
                 ..Default::default()
             };
-            let round_stroke = factory.CreateStrokeStyle(&stroke_props, None).ok()?;
+            let Ok(round_stroke) = factory.CreateStrokeStyle(&stroke_props, None) else {
+                if com_initialized { CoUninitialize(); }
+                return None;
+            };
             Some(Self {
                 factory,
                 dwrite,
                 wic,
                 rt,
                 brush,
+                accent_brush,
                 round_stroke,
-                font_family: "Segoe UI Variable Text".to_owned(),
+                scratch: ScratchDib::default(),
+                font_family: "Segoe UI".to_owned(),
+                font_scale: 1.0,
                 formats: HashMap::new(),
                 icons: HashMap::new(),
+                next_icon_id: 1,
+                com_initialized,
             })
         }
     }
 
-    fn ensure_font_family(&mut self, family: &str) {
-        let effective = if family.trim().is_empty() {
-            "Segoe UI"
-        } else {
-            family.trim()
-        };
-        if self.font_family != effective {
-            self.font_family = effective.to_owned();
-            self.formats.clear();
-        }
+    fn sync_font_pref(&mut self) {
+        FONT_PREF.with(|slot| {
+            let pref = slot.borrow();
+            let effective = if pref.0.is_empty() { "Segoe UI" } else { pref.0.as_str() };
+            if self.font_family != effective {
+                self.font_family = effective.to_owned();
+                self.formats.clear();
+            }
+            self.font_scale = pref.1;
+        });
     }
 
-    fn text_format(&mut self, size: f32, weight: TextWeight, align: TextAlign, wrap: bool, vcenter: bool) -> Option<IDWriteTextFormat> {
+    fn text_format(&mut self, base_size: f32, weight: TextWeight, align: TextAlign, wrap: bool, vcenter: bool) -> Option<IDWriteTextFormat> {
+        let size = (base_size * self.font_scale).max(8.0);
         let key = TextFormatKey {
-            size_tenths: (size.max(8.0) * 10.0).round() as u32,
+            size_tenths: (size * 10.0).round() as u32,
             weight,
             align,
             wrap,
@@ -218,7 +377,7 @@ impl D2dRuntime {
                 weight.dwrite(),
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
-                size.max(8.0),
+                size,
                 w!("zh-CN"),
             ).ok()?;
             let _ = fmt.SetTextAlignment(match align {
@@ -254,13 +413,9 @@ impl D2dRuntime {
         }
     }
 
-    fn hicon_bitmap(&mut self, hicon: HICON) -> Option<ID2D1Bitmap> {
+    fn bake_hicon(&mut self, hicon: HICON) -> Option<u64> {
         if hicon.is_null() {
             return None;
-        }
-        let key = hicon as usize;
-        if let Some(bmp) = self.icons.get(&key) {
-            return Some(bmp.clone());
         }
         let wic = self.wic.as_ref()?;
         unsafe {
@@ -275,16 +430,33 @@ impl D2dRuntime {
                 WICBitmapPaletteTypeCustom,
             ).ok()?;
             let d2d_bmp = self.rt.CreateBitmapFromWicBitmap(&conv, None).ok()?;
-            if self.icons.len() >= 128 {
+            if self.icons.len() >= 192 {
                 self.icons.clear();
             }
-            self.icons.insert(key, d2d_bmp.clone());
-            Some(d2d_bmp)
+            let id = self.next_icon_id;
+            self.next_icon_id = self.next_icon_id.wrapping_add(1).max(1);
+            self.icons.insert(id, d2d_bmp);
+            Some(id)
         }
     }
 }
 
-/// Drop cached HICON bitmaps (for example when IconCache evicts or resets).
+/// Immediately convert a live non-owning `HICON` into an owned Direct2D bitmap and return
+/// a unique monotonic ID. Safe even after `IconCache` subsequently destroys the `HICON`.
+pub(crate) fn prebake_hicon(hicon: HICON) -> u64 {
+    if hicon.is_null() {
+        return 0;
+    }
+    RUNTIME.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        if borrow.is_none() {
+            *borrow = D2dRuntime::create();
+        }
+        borrow.as_mut().and_then(|rt| rt.bake_hicon(hicon)).unwrap_or(0)
+    })
+}
+
+/// Release all pre-baked icon bitmaps (called when rebuilding results or leaving a view).
 pub(crate) fn clear_icon_bitmaps() {
     RUNTIME.with(|slot| {
         if let Some(rt) = slot.borrow_mut().as_mut() {
@@ -293,9 +465,9 @@ pub(crate) fn clear_icon_bitmaps() {
     });
 }
 
-/// Apply Win11 dark or light native scrollbar theme (`DarkMode_Explorer` / `Explorer`)
-/// to a Win32 scroll-bearing child control (`ListBox` / `SysListView32`).
-pub(crate) fn apply_control_theme(hwnd: HWND, dark: bool) {
+/// Apply Win11 dark (`Some(true)`), light (`Some(false)`), or system default (`None`, for
+/// high-contrast mode) scrollbar/control theme to a Win32 child control.
+pub(crate) fn apply_control_theme(hwnd: HWND, dark: Option<bool>) {
     if hwnd.is_null() {
         return;
     }
@@ -315,14 +487,22 @@ pub(crate) fn apply_control_theme(hwnd: HWND, dark: bool) {
             return;
         };
         let set_theme: SetWindowThemeFn = std::mem::transmute(proc);
-        let name = if dark { "DarkMode_Explorer" } else { "Explorer" };
-        let mut name_w: Vec<u16> = name.encode_utf16().collect();
-        name_w.push(0);
-        let _ = set_theme(hwnd, name_w.as_ptr(), std::ptr::null());
+        match dark {
+            Some(is_dark) => {
+                let name = if is_dark { "DarkMode_Explorer" } else { "Explorer" };
+                let mut name_w: Vec<u16> = name.encode_utf16().collect();
+                name_w.push(0);
+                let _ = set_theme(hwnd, name_w.as_ptr(), std::ptr::null());
+            }
+            None => {
+                let _ = set_theme(hwnd, std::ptr::null(), std::ptr::null());
+            }
+        }
     }
 }
 
-/// Apply Win11 DWM rounded corners, dark-mode titlebar hint, and refined 1px theme border.
+/// Apply Win11 DWM rounded corners, dark-mode hint, and refined 1px theme border.
+/// Resets border color to `DWMWA_COLOR_DEFAULT` (`0xFFFF_FFFF`) when `tokens` is `None`.
 pub(crate) fn apply_win11_chrome(hwnd: HWND, tokens: Option<UiTokens>) {
     if hwnd.is_null() {
         return;
@@ -331,6 +511,7 @@ pub(crate) fn apply_win11_chrome(hwnd: HWND, tokens: Option<UiTokens>) {
         let h = WinHwnd(hwnd as _);
         let dark = i32::from(tokens.is_some_and(|t| t.dark));
         let corner: DWM_WINDOW_CORNER_PREFERENCE = if tokens.is_some() { DWMWCP_ROUND } else { DWMWCP_DEFAULT };
+        let border: u32 = tokens.map_or(0xFFFF_FFFF, |t| t.window_border.to_colorref());
         let _ = DwmSetWindowAttribute(
             h,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -343,15 +524,12 @@ pub(crate) fn apply_win11_chrome(hwnd: HWND, tokens: Option<UiTokens>) {
             (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
             std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
         );
-        if let Some(t) = tokens {
-            let border = t.window_border.to_colorref();
-            let _ = DwmSetWindowAttribute(
-                h,
-                DWMWA_BORDER_COLOR,
-                (&border as *const u32).cast(),
-                std::mem::size_of::<u32>() as u32,
-            );
-        }
+        let _ = DwmSetWindowAttribute(
+            h,
+            DWMWA_BORDER_COLOR,
+            (&border as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
     }
 }
 
@@ -474,18 +652,6 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Push an axis-aligned clip rect for scrollable viewports.
-    pub(crate) fn push_clip(&mut self, rect: RectF) {
-        unsafe {
-            self.rt.rt.PushAxisAlignedClip(&to_d2d_rect(rect), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        }
-    }
-
-    pub(crate) fn pop_clip(&mut self) {
-        unsafe { self.rt.rt.PopAxisAlignedClip(); }
-    }
-
-    /// Draw single-line or wrapped DirectWrite text.
     pub(crate) fn draw_text(
         &mut self,
         text: &str,
@@ -522,8 +688,8 @@ impl<'a> Canvas<'a> {
                 return;
             };
             if !marks.is_empty() {
-                if let Ok(accent_brush) = self.rt.rt.CreateSolidColorBrush(&to_d2d_color(accent), None) {
-                    let effect: windows::core::IUnknown = accent_brush.cast().unwrap();
+                self.rt.accent_brush.SetColor(&to_d2d_color(accent));
+                if let Ok(effect) = self.rt.accent_brush.cast::<windows::core::IUnknown>() {
                     let total = wide.len() as u32;
                     for &(start, end) in marks {
                         if start < end && start < total {
@@ -540,9 +706,12 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Draw a cached high-quality anti-aliased `HICON` into `rect`.
-    pub(crate) fn draw_hicon(&mut self, hicon: HICON, rect: RectF) -> bool {
-        let Some(bmp) = self.rt.hicon_bitmap(hicon) else { return false; };
+    /// Draw a pre-baked high-quality icon bitmap by its monotonic `bitmap_id`.
+    pub(crate) fn draw_icon_bitmap(&mut self, bitmap_id: u64, rect: RectF) -> bool {
+        if bitmap_id == 0 {
+            return false;
+        }
+        let Some(bmp) = self.rt.icons.get(&bitmap_id).cloned() else { return false; };
         unsafe {
             let dest = to_d2d_rect(rect);
             self.rt.rt.DrawBitmap(
@@ -556,7 +725,6 @@ impl<'a> Canvas<'a> {
         true
     }
 
-    /// Draw a v08 Fluent search card frame (paper fill + 1px border + focus accent bar).
     pub(crate) fn draw_search_card(&mut self, rect: RectF, focused: bool, tokens: UiTokens) {
         let radius = 10.0;
         self.draw_soft_shadow(rect, radius, tokens);
@@ -564,27 +732,17 @@ impl<'a> Canvas<'a> {
         let border = if focused { tokens.cta.with_alpha(0.55) } else { tokens.line };
         self.stroke_rounded_rect(rect, radius, 1.0, border);
         if focused {
-            // Fluent bottom accent highlight bar inside the card bottom edge.
             let bar = RectF::new(rect.x + 8.0, rect.bottom() - 2.0, (rect.w - 16.0).max(0.0), 2.0);
             self.fill_rounded_rect(bar, 1.0, tokens.cta);
         }
     }
 
-    /// Draw a small keyboard shortcut badge (e.g. `Enter`) like v08 `<kbd>`.
     pub(crate) fn draw_kbd_chip(&mut self, rect: RectF, label: &str, tokens: UiTokens) {
         self.fill_rounded_rect(rect, 5.0, tokens.paper);
         self.stroke_rounded_rect(rect, 5.0, 1.0, tokens.line);
         self.draw_text(label, rect, 11.0, TextWeight::SemiBold, TextAlign::Center, false, true, tokens.muted);
     }
 
-    /// Draw a pill tag badge (`.tag`).
-    pub(crate) fn draw_pill_tag(&mut self, rect: RectF, label: &str, tone: IconTone, tokens: UiTokens) {
-        let (fg, bg) = tokens.tone_colors(tone);
-        self.fill_rounded_rect(rect, 6.0, bg);
-        self.draw_text(label, rect, 11.5, TextWeight::Medium, TextAlign::Center, false, true, fg);
-    }
-
-    /// Draw a v08 colored soft icon tile box (`.box`), then invoke `draw_glyph` inside it.
     pub(crate) fn draw_icon_box(
         &mut self,
         rect: RectF,
@@ -601,15 +759,12 @@ impl<'a> Canvas<'a> {
     }
 }
 
-/// Paint into `target_dc` using an offscreen 32bpp DIB buffer + Direct2D `ID2D1DCRenderTarget`,
-/// then `BitBlt` cleanly to `target_dc` at `dest_rect`.
-///
-/// Returns `true` if Direct2D painted successfully, `false` to allow fallback.
+/// Paint into `target_dc` using the reusable offscreen 32bpp DIB buffer + Direct2D
+/// `ID2D1DCRenderTarget`, then `BitBlt` cleanly to `target_dc` at `dest_rect`.
 pub(crate) unsafe fn paint_buffered(
     target_dc: HDC,
     dest_rect: RECT,
     dpi: u32,
-    font_family: &str,
     paint: impl FnOnce(&mut Canvas<'_>),
 ) -> bool {
     let w = dest_rect.right - dest_rect.left;
@@ -617,44 +772,22 @@ pub(crate) unsafe fn paint_buffered(
     if target_dc.is_null() || w <= 0 || h <= 0 || w > 8192 || h > 8192 {
         return false;
     }
-
-    let mem_dc = CreateCompatibleDC(target_dc);
-    if mem_dc.is_null() {
-        return false;
-    }
-    let info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            biHeight: -h,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            ..std::mem::zeroed()
-        },
-        ..std::mem::zeroed()
-    };
-    let mut bits = null_mut();
-    let dib = CreateDIBSection(mem_dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-    if dib.is_null() || bits.is_null() {
-        if !dib.is_null() { DeleteObject(dib); }
-        DeleteDC(mem_dc);
-        return false;
-    }
-    let old = SelectObject(mem_dc, dib);
     let dpi_f = dpi.max(96) as f32;
     let width_dip = w as f32 * 96.0 / dpi_f;
     let height_dip = h as f32 * 96.0 / dpi_f;
 
-    let ok = RUNTIME.with(|slot| {
+    RUNTIME.with(|slot| {
         let mut borrow = slot.borrow_mut();
         if borrow.is_none() {
             *borrow = D2dRuntime::create();
         }
         let Some(rt) = borrow.as_mut() else { return false; };
-        rt.ensure_font_family(font_family);
+        rt.sync_font_pref();
+        if !rt.scratch.ensure(target_dc, w, h) {
+            return false;
+        }
         let bind_rect = WinRect { left: 0, top: 0, right: w, bottom: h };
-        if rt.rt.BindDC(WinHdc(mem_dc as _), &bind_rect).is_err() {
+        if rt.rt.BindDC(WinHdc(rt.scratch.dc as _), &bind_rect).is_err() {
             *borrow = None;
             return false;
         }
@@ -666,21 +799,12 @@ pub(crate) unsafe fn paint_buffered(
         }
         let end = rt.rt.EndDraw(None, None);
         if end.is_err() {
-            // Re-create runtime cleanly on D2DERR_RECREATE_TARGET.
             *borrow = None;
             return false;
         }
+        BitBlt(target_dc, dest_rect.left, dest_rect.top, w, h, rt.scratch.dc, 0, 0, SRCCOPY);
         true
-    });
-
-    if ok {
-        BitBlt(target_dc, dest_rect.left, dest_rect.top, w, h, mem_dc, 0, 0, SRCCOPY);
-    }
-
-    SelectObject(mem_dc, old);
-    DeleteObject(dib);
-    DeleteDC(mem_dc);
-    ok
+    })
 }
 
 #[cfg(test)]
@@ -711,7 +835,7 @@ mod tests {
             assert!(!bmp.is_null());
             let old = SelectObject(dc, bmp);
             let rect = RECT { left: 0, top: 0, right: 240, bottom: 120 };
-            let painted = paint_buffered(dc, rect, 96, "", |c| {
+            let painted = paint_buffered(dc, rect, 96, |c| {
                 let t = UiTokens::LIGHT;
                 c.clear(t.bg);
                 c.draw_search_card(RectF::new(12.0, 12.0, 216.0, 48.0), true, t);
@@ -732,7 +856,6 @@ mod tests {
                 );
             });
             assert!(painted, "Direct2D offscreen buffered paint should succeed");
-            // Verify corner has background color and search card interior has paper color.
             assert_eq!(GetPixel(dc, 2, 2), UiTokens::LIGHT.bg.to_colorref());
             assert_eq!(GetPixel(dc, 120, 30), UiTokens::LIGHT.paper.to_colorref());
             SelectObject(dc, old);

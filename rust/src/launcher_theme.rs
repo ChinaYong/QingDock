@@ -155,20 +155,54 @@ mod win {
         glyph: Option<HomeEmptyGlyph>,
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum HostSurface {
+        Other,
+        Home,
+        Pick,
+    }
+
+    #[derive(Clone, Copy)]
+    pub(crate) struct SurfaceStatics {
+        pub chip: HWND,
+        pub preview_heading: HWND,
+        pub preview_body: HWND,
+    }
+
+    impl Default for SurfaceStatics {
+        fn default() -> Self {
+            Self { chip: null_mut(), preview_heading: null_mut(), preview_body: null_mut() }
+        }
+    }
+
+    impl SurfaceStatics {
+        fn contains(self, hwnd: HWND) -> bool {
+            !hwnd.is_null() && (hwnd == self.chip || hwnd == self.preview_heading || hwnd == self.preview_body)
+        }
+        fn is_heading(self, hwnd: HWND) -> bool {
+            !hwnd.is_null() && (hwnd == self.chip || hwnd == self.preview_heading)
+        }
+    }
+
     thread_local! {
         static ACTIVE: Cell<Option<Palette>> = const { Cell::new(None) };
+        static SURFACE: Cell<HostSurface> = const { Cell::new(HostSurface::Other) };
         static HOME_EMPTY_BADGE: Cell<Option<HomeEmptyBadge>> = const { Cell::new(None) };
         static BODY: RefCell<Option<Brushes>> = const { RefCell::new(None) };
         static SEARCH: Cell<(RECT, HWND)> = const { Cell::new((RECT { left: 0, top: 0, right: 0, bottom: 0 }, null_mut())) };
         static PRIMARY_STATIC: Cell<HWND> = const { Cell::new(null_mut()) };
-        static SURFACE_STATICS: Cell<[HWND; 3]> = const { Cell::new([null_mut(); 3]) };
+        static SURFACE_STATICS: Cell<SurfaceStatics> = Cell::new(SurfaceStatics::default());
     }
     pub fn palette() -> Option<Palette> {
         ACTIVE.with(Cell::get)
     }
 
+    pub(crate) fn set_surface(surface: HostSurface) {
+        SURFACE.with(|s| s.set(surface));
+    }
+
     pub(crate) fn tokens() -> Option<UiTokens> {
-        palette().map(|p| if p.dark { UiTokens::DARK } else { UiTokens::LIGHT })
+        palette().map(|p| UiTokens::from_dark(p.dark))
     }
 
     pub(crate) unsafe fn create_interface_font(preference: &InterfaceFont, height: i32, weight: i32) -> (HFONT, bool) {
@@ -261,7 +295,7 @@ mod win {
                 Brushes(CreateSolidBrush(p.background), CreateSolidBrush(p.surface))
             });
         });
-        let ui_tok = next.map(|p| if p.dark { UiTokens::DARK } else { UiTokens::LIGHT });
+        let ui_tok = next.map(|p| UiTokens::from_dark(p.dark));
         ui_d2d::apply_win11_chrome(hwnd, ui_tok);
         invalidate(hwnd);
     }
@@ -271,8 +305,8 @@ mod win {
     pub fn primary_static(hwnd: HWND) {
         PRIMARY_STATIC.with(|s| s.set(hwnd));
     }
-    pub fn surface_statics(handles: [HWND; 3]) {
-        SURFACE_STATICS.with(|s| s.set(handles));
+    pub(crate) fn surface_statics(statics: SurfaceStatics) {
+        SURFACE_STATICS.with(|s| s.set(statics));
     }
     pub fn invalidate(hwnd: HWND) {
         unsafe { RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN); }
@@ -322,9 +356,7 @@ mod win {
     pub(crate) fn layout_home_empty_badge(owner: HWND, left: i32, width: i32, content_top: i32, label_top: i32, dpi: u32) {
         let bounds = home_empty_badge(left, width, content_top, label_top, dpi);
         update_home_empty(owner, |state| state.bounds = bounds);
-        if let Some(b) = bounds {
-            ui_home::set_home_empty_rect(owner, badge_rect(b));
-        }
+        ui_home::set_home_empty_rect(owner, bounds.map(badge_rect));
     }
 
     fn home_empty_fill(p: Palette) -> u32 {
@@ -383,35 +415,37 @@ mod win {
                 let mut client = std::mem::zeroed();
                 GetClientRect(hwnd, &mut client);
                 let dpi = GetDpiForWindow(hwnd).max(96);
-                let ui_tok = if p.dark { UiTokens::DARK } else { UiTokens::LIGHT };
-                let has_search = frame.right > frame.left && frame.bottom > frame.top;
-                let drawn = if has_search {
-                    ui_home::paint_home_background(hwnd, dc, client, dpi, ui_tok)
-                } else {
-                    ui_pick::paint_pick_background(hwnd, dc, client, dpi, ui_tok)
+                let ui_tok = UiTokens::from_dark(p.dark);
+                let surface_kind = SURFACE.with(Cell::get);
+                let drawn = match surface_kind {
+                    HostSurface::Home => ui_home::paint_home_background(hwnd, dc, client, dpi, ui_tok),
+                    HostSurface::Pick => ui_pick::paint_pick_background(hwnd, dc, client, dpi, ui_tok),
+                    HostSurface::Other => false,
                 };
                 if !drawn {
                     FillRect(dc, &client, base);
                     let saved = SaveDC(dc);
                     if saved != 0 {
                         let dpi_i = dpi as i32;
-                        let corner = 12 * dpi_i / 96;
-                        rounded(dc, &frame, corner, p.outline);
-                        frame.left += 1; frame.right -= 1; frame.top += 1; frame.bottom -= 1;
-                        rounded(dc, &frame, corner, p.surface);
-                        draw_home_empty(hwnd, dc, dpi_i, p);
+                        if frame.right > frame.left && frame.bottom > frame.top {
+                            let corner = 12 * dpi_i / 96;
+                            rounded(dc, &frame, corner, p.outline);
+                            frame.left += 1; frame.right -= 1; frame.top += 1; frame.bottom -= 1;
+                            rounded(dc, &frame, corner, p.surface);
+                        }
+                        if surface_kind == HostSurface::Home {
+                            draw_home_empty(hwnd, dc, dpi_i, p);
+                        }
                         RestoreDC(dc, saved);
                     }
                 }
                 return Some(1);
             }
             let target = l as HWND;
-            let on_surface = target == edit || SURFACE_STATICS.with(|s| s.get().contains(&target));
+            let statics = SURFACE_STATICS.with(Cell::get);
+            let on_surface = target == edit || statics.contains(target);
             let primary_label = !on_surface && target == PRIMARY_STATIC.with(Cell::get);
-            let card_heading = target != edit && SURFACE_STATICS.with(|s| {
-                let arr = s.get();
-                target == arr[0] || target == arr[1]
-            });
+            let card_heading = target != edit && statics.is_heading(target);
             SetTextColor(dc, if target == edit || primary_label || card_heading { p.text } else { p.muted });
             SetBkColor(dc, if on_surface { p.surface } else { p.background });
             Some(if on_surface { surface as isize } else { base as isize })
@@ -442,8 +476,8 @@ mod win {
         let selected = item.itemState & ODS_SELECTED != 0;
         let focused = item.itemState & ODS_FOCUS != 0;
         if let Some(p) = palette {
-            if !menu && item.itemID != u32::MAX {
-                let ui_tok = if p.dark { UiTokens::DARK } else { UiTokens::LIGHT };
+            if !menu && item.itemID != u32::MAX && SURFACE.with(Cell::get) == HostSurface::Pick {
+                let ui_tok = UiTokens::from_dark(p.dark);
                 let visual = ui_pick::pick_visual(owner, item.itemID as usize).unwrap_or_else(|| {
                     let mut label = [0u16; 768];
                     let len = SendMessageW(item.hwndItem, LB_GETTEXTLEN, item.itemID as usize, 0);
@@ -579,7 +613,7 @@ mod win {
         let focused = item.itemState & ODS_FOCUS != 0;
         let disabled = item.itemState & ODS_DISABLED != 0;
         if let Some(p) = p {
-            let t = if p.dark { UiTokens::DARK } else { UiTokens::LIGHT };
+            let t = UiTokens::from_dark(p.dark);
             let dpi = GetDpiForWindow(owner).max(96);
             let drawn = match icon {
                 Some(ButtonIcon::SettingsSliders) => {
@@ -590,7 +624,7 @@ mod win {
                         Some('×') => (UiIcon::Close, t.paper, false),
                         Some('?') => (UiIcon::HelpCircle, t.bg, false),
                         Some('⋯') => (UiIcon::MoreHorizontal, t.bg, true),
-                        Some('⌂') => (UiIcon::Settings, t.bg, true),
+                        Some('⌂') => (UiIcon::Home, t.bg, true),
                         _ => (UiIcon::MoreHorizontal, t.bg, true),
                     };
                     ui_home::paint_icon_button(item.hDC, item.rcItem, dpi, t, ui_icon, bg, card_style, pressed, focused, disabled)
@@ -719,18 +753,25 @@ mod win {
                 let px = |n| n * dpi / 96;
                 let badge = UiTokens::from_dark(p.dark).surface.to_colorref();
                 let mut has_ink = false;
+                let mut bottom_right_ink = false;
+                let br_x = rect.left + (rect.right - rect.left) * 2 / 3;
+                let br_y = rect.top + (rect.bottom - rect.top) * 2 / 3;
                 for dy in (rect.top + px(6))..(rect.bottom - px(6)) {
                     for dx in (rect.left + px(6))..(rect.right - px(6)) {
                         let c = GetPixel(dc, dx, dy);
                         if c != p.background && c != badge {
                             has_ink = true;
-                            break;
+                            if dx >= br_x && dy >= br_y {
+                                bottom_right_ink = true;
+                            }
                         }
                     }
-                    if has_ink { break; }
                 }
-                let _ = glyph;
-                has_ink && GetPixel(dc, x_mid, rect.top - 1) == p.background
+                let shape_matches = match glyph {
+                    HomeEmptyGlyph::Recent => has_ink,
+                    HomeEmptyGlyph::NoMatches => has_ink && bottom_right_ink,
+                };
+                shape_matches && GetPixel(dc, x_mid, rect.top - 1) == p.background
             })
         }
     }

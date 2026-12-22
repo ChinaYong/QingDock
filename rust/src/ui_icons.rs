@@ -1,6 +1,5 @@
 //! Anti-aliased Lucide/Fluent-inspired vector icon primitives drawn via Direct2D.
 //! All coordinates are defined on a normalized 24x24 grid and mapped into the target `RectF`.
-#![allow(dead_code)]
 
 use crate::ui_d2d::Canvas;
 use crate::ui_tokens::{RectF, Rgba};
@@ -8,21 +7,18 @@ use crate::ui_tokens::{RectF, Rgba};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum UiIcon {
     Settings,
+    Home,
     Clock,
-    Pin,
     Layers,
     Search,
     CornerDownLeft,
     ChevronRight,
-    ChevronDown,
-    ChevronUp,
     Close,
     Copy,
     Languages,
     Sparkles,
     Terminal,
     FileText,
-    Folder,
     Files,
     Image,
     Link,
@@ -31,11 +27,9 @@ pub(crate) enum UiIcon {
     LayoutList,
     LayoutGrid,
     ExternalLink,
-    Lock,
     AlertTriangle,
     MoreHorizontal,
     Puzzle,
-    Sliders,
     HelpCircle,
 }
 
@@ -61,32 +55,22 @@ pub(crate) fn draw_icon(canvas: &mut Canvas<'_>, icon: UiIcon, rect: RectF, colo
 
     match icon {
         UiIcon::Settings => {
-            // Refined 6-spoke Fluent/Lucide gear icon.
             canvas.stroke_circle(ox + 12.0 * k, oy + 12.0 * k, 3.3 * k, sw, color);
             canvas.stroke_circle(ox + 12.0 * k, oy + 12.0 * k, 7.2 * k, sw, color);
             for i in 0..8 {
                 let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
                 let (sn, cs) = angle.sin_cos();
-                let x1 = 12.0 + cs * 7.6;
-                let y1 = 12.0 + sn * 7.6;
-                let x2 = 12.0 + cs * 10.2;
-                let y2 = 12.0 + sn * 10.2;
-                line(canvas, x1, y1, x2, y2);
+                line(canvas, 12.0 + cs * 7.6, 12.0 + sn * 7.6, 12.0 + cs * 10.2, 12.0 + sn * 10.2);
             }
         }
-        UiIcon::Sliders => {
-            for (x, knob_y) in [(6.0, 14.0), (12.0, 9.0), (18.0, 16.0)] {
-                line(canvas, x, 4.0, x, 20.0);
-                line(canvas, x - 2.4, knob_y, x + 2.4, knob_y);
-            }
+        UiIcon::Home => {
+            poly(canvas, &[(3.5, 11.0), (12.0, 4.0), (20.5, 11.0)], false);
+            poly(canvas, &[(6.0, 9.5), (6.0, 19.5), (18.0, 19.5), (18.0, 9.5)], false);
+            poly(canvas, &[(10.0, 19.5), (10.0, 14.0), (14.0, 14.0), (14.0, 19.5)], false);
         }
         UiIcon::Clock => {
             canvas.stroke_circle(ox + 12.0 * k, oy + 12.0 * k, 9.0 * k, sw, color);
             poly(canvas, &[(12.0, 7.0), (12.0, 12.0), (15.8, 14.2)], false);
-        }
-        UiIcon::Pin => {
-            poly(canvas, &[(9.0, 4.0), (15.0, 4.0), (14.0, 10.5), (17.5, 13.5), (6.5, 13.5), (10.0, 10.5)], true);
-            line(canvas, 12.0, 13.5, 12.0, 20.5);
         }
         UiIcon::Layers => {
             poly(canvas, &[(12.0, 3.5), (21.0, 8.2), (12.0, 13.0), (3.0, 8.2)], true);
@@ -103,12 +87,6 @@ pub(crate) fn draw_icon(canvas: &mut Canvas<'_>, icon: UiIcon, rect: RectF, colo
         }
         UiIcon::ChevronRight => {
             poly(canvas, &[(9.5, 6.0), (15.5, 12.0), (9.5, 18.0)], false);
-        }
-        UiIcon::ChevronDown => {
-            poly(canvas, &[(6.0, 9.5), (12.0, 15.5), (18.0, 9.5)], false);
-        }
-        UiIcon::ChevronUp => {
-            poly(canvas, &[(6.0, 14.5), (12.0, 8.5), (18.0, 14.5)], false);
         }
         UiIcon::Close => {
             line(canvas, 6.5, 6.5, 17.5, 17.5);
@@ -127,7 +105,6 @@ pub(crate) fn draw_icon(canvas: &mut Canvas<'_>, icon: UiIcon, rect: RectF, colo
             line(canvas, 14.2, 17.2, 18.8, 17.2);
         }
         UiIcon::Sparkles => {
-            // 4-point star + secondary sparkle dot.
             let star = [
                 (12.0, 3.0), (14.1, 9.9), (21.0, 12.0), (14.1, 14.1),
                 (12.0, 21.0), (9.9, 14.1), (3.0, 12.0), (9.9, 9.9),
@@ -148,9 +125,6 @@ pub(crate) fn draw_icon(canvas: &mut Canvas<'_>, icon: UiIcon, rect: RectF, colo
             line(canvas, 9.0, 12.2, 15.2, 12.2);
             line(canvas, 9.0, 16.0, 14.0, 16.0);
         }
-        UiIcon::Folder => {
-            poly(canvas, &[(3.0, 6.0), (9.5, 6.0), (11.5, 8.5), (21.0, 8.5), (21.0, 19.0), (3.0, 19.0)], true);
-        }
         UiIcon::Files => {
             rrect(canvas, 8.0, 4.0, 12.0, 13.5, 2.0);
             poly(canvas, &[(5.0, 8.5), (5.0, 20.0), (15.5, 20.0)], false);
@@ -169,7 +143,6 @@ pub(crate) fn draw_icon(canvas: &mut Canvas<'_>, icon: UiIcon, rect: RectF, colo
             poly(canvas, &[(3.0, 12.5), (7.2, 12.5), (9.8, 5.5), (14.2, 18.5), (16.8, 12.5), (21.0, 12.5)], false);
         }
         UiIcon::TextSelect => {
-            // Corner brackets + text lines matching v08 Super Panel header.
             poly(canvas, &[(4.0, 7.5), (4.0, 4.5), (7.5, 4.5)], false);
             poly(canvas, &[(16.5, 4.5), (20.0, 4.5), (20.0, 7.5)], false);
             poly(canvas, &[(4.0, 16.5), (4.0, 19.5), (7.5, 19.5)], false);
@@ -193,10 +166,6 @@ pub(crate) fn draw_icon(canvas: &mut Canvas<'_>, icon: UiIcon, rect: RectF, colo
             poly(canvas, &[(14.5, 4.5), (19.5, 4.5), (19.5, 9.5)], false);
             line(canvas, 11.0, 13.0, 19.5, 4.5);
             poly(canvas, &[(18.5, 13.5), (18.5, 19.5), (4.5, 19.5), (4.5, 5.5), (10.5, 5.5)], false);
-        }
-        UiIcon::Lock => {
-            rrect(canvas, 5.0, 10.5, 14.0, 9.5, 2.4);
-            poly(canvas, &[(8.2, 10.5), (8.2, 7.2), (9.5, 5.2), (12.0, 4.5), (14.5, 5.2), (15.8, 7.2), (15.8, 10.5)], false);
         }
         UiIcon::AlertTriangle => {
             poly(canvas, &[(12.0, 4.0), (20.8, 19.5), (3.2, 19.5)], true);
